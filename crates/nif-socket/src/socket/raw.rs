@@ -3,15 +3,15 @@
 //! Mutexes are `ErlNifMutex*` (heap-allocated). The fields they protect sit next to them in
 //! the descriptor, as in prim_socket_int.h. Every `unsafe` for that layout lives here.
 
-use super::Requestor;
 use super::esock_descriptor::{
     ESockDescriptor, ESockMeta, ESockMonitor, ESockRequestQueue, ESockRequestQueueElement,
-    ESockRequestor, ErlNifBinary, ErlNifMonitor, ErlNifPid, INVALID_SOCKET, Socket,
+    ESockRequestor, ESockSendfileCounters, ErlNifBinary, ErlNifMonitor, ErlNifPid, INVALID_SOCKET,
+    Socket,
 };
-use arinsal_etf::OwnedTerm as O;
+use super::{ReqView, Requestor};
 use arinsal_nif::ErlNifEnv;
 use arinsal_term::MagicBin;
-use arinsal_term::{Term, to_owned};
+use arinsal_term::Term;
 use socket2::{SockAddr, SockRef};
 use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
@@ -48,6 +48,19 @@ pub(super) fn descriptor(owner: &MagicBin) -> Option<&ESockDescriptor> {
     let data = super::resource_data(owner)?;
     // SAFETY: the registered socket type identifies the initialized descriptor and the
     // shared borrow of the counted owner keeps that data live.
+    Some(unsafe { &*data.cast::<ESockDescriptor>() })
+}
+
+/// `ESOCK_GET_RESOURCE(env, term, &descP)`: `enif_get_resource` with the `sockets` type.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (ESOCK_GET_RESOURCE), OTP-29.1.1.
+pub(super) fn get_resource<'a>(env: *mut ErlNifEnv, term: Term) -> Option<&'a ESockDescriptor> {
+    let kind = super::nifs::SOCKET_RESOURCE_TYPE.load(std::sync::atomic::Ordering::Acquire);
+    let mut data = ptr::null_mut();
+    if arinsal_nif::enif_get_resource(env, term, kind, &mut data) == 0 {
+        return None;
+    }
+    // SAFETY: the `sockets` type identifies an initialized descriptor, and `term`, an
+    // argument of the running NIF call, holds a count on the resource for the call.
     Some(unsafe { &*data.cast::<ESockDescriptor>() })
 }
 
@@ -146,42 +159,49 @@ pub(crate) fn monitor_init() -> ESockMonitor {
 /// `esock_requestor_init`.
 pub(crate) fn requestor_init() -> ESockRequestor {
     ESockRequestor {
-        pid: ErlNifPid { pid: 0 },
+        pid: pid_undefined(),
         mon: monitor_init(),
         env: ptr::null_mut(),
-        r#ref: 0,
+        r#ref: atom_undefined(),
         sock: INVALID_SOCKET,
         data_p: ptr::null_mut(),
     }
 }
 
-pub(crate) fn store_pid(slot: &UnsafeCell<ErlNifPid>, pid: Option<&O>) {
-    update(slot, |slot| set_pid(slot, pid));
+/// `enif_set_pid_undefined`.
+pub(crate) fn pid_undefined() -> ErlNifPid {
+    let mut pid = Term::NIL;
+    arinsal_nif::enif_set_pid_undefined(&mut pid);
+    ErlNifPid { pid }
 }
 
-pub(crate) fn load_pid(slot: &UnsafeCell<ErlNifPid>) -> Option<O> {
-    pid_from_word(view(slot, |slot| slot.pid))
+/// `esock_atom_undefined`.
+pub(crate) fn atom_undefined() -> Term {
+    arinsal_nif::enif_make_atom_len(ptr::null_mut(), c"undefined".as_ptr(), "undefined".len())
 }
 
-fn set_pid(slot: &mut ErlNifPid, pid: Option<&O>) {
-    slot.pid = pid.map(pid_word).unwrap_or(0);
+pub(crate) fn store_pid(slot: &UnsafeCell<ErlNifPid>, pid: Option<&ErlNifPid>) {
+    update(slot, |slot| {
+        *slot = pid.copied().unwrap_or_else(pid_undefined)
+    });
 }
 
-fn pid_word(pid: &O) -> usize {
-    let O::Pid { id, serial, .. } = pid else {
-        return 0;
-    };
-    Term::pid(*id, *serial)
-        .map(|term| term.word() as usize)
-        .unwrap_or(0)
+pub(crate) fn load_pid(slot: &UnsafeCell<ErlNifPid>) -> Option<ErlNifPid> {
+    let pid = view(slot, |slot| *slot);
+    (arinsal_nif::enif_is_pid_undefined(&pid.pid) == 0).then_some(pid)
 }
 
-fn pid_from_word(word: usize) -> Option<O> {
-    if word == 0 {
-        return None;
-    }
-    // SAFETY: `word` is a local pid immediate stored by `store_pid`.
-    to_owned(unsafe { Term::from_raw_bits(word as u64) }).ok()
+pub(crate) fn read_env(field: &UnsafeCell<*mut ErlNifEnv>) -> *mut ErlNifEnv {
+    view(field, |v| *v)
+}
+pub(crate) fn write_env(field: &UnsafeCell<*mut ErlNifEnv>, value: *mut ErlNifEnv) {
+    update(field, |v| *v = value);
+}
+pub(crate) fn read_term(field: &UnsafeCell<Term>) -> Term {
+    view(field, |v| *v)
+}
+pub(crate) fn write_term(field: &UnsafeCell<Term>, value: Term) {
+    update(field, |v| *v = value);
 }
 
 pub(crate) fn store_monitor(slot: &UnsafeCell<ESockMonitor>, mon: Option<u64>) {
@@ -209,85 +229,98 @@ fn get_monitor(slot: &ESockMonitor) -> Option<u64> {
     (id != 0).then_some(id)
 }
 
-struct TermEnv {
-    term: O,
+/// `setopt(otp, meta)`: `enif_clear_env(descP->meta.env)`, then
+/// `descP->meta.ref = CP_TERM(descP->meta.env, eVal)`; covered by `writeMtx`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_setopt_otp_meta), OTP-29.1.1.
+pub(crate) fn store_meta(meta: &UnsafeCell<ESockMeta>, value: Term) {
+    update(meta, |meta| {
+        arinsal_nif::enif_clear_env(meta.env);
+        meta.r#ref = arinsal_nif::enif_make_copy(meta.env, value);
+    });
 }
 
-pub(crate) fn store_env_term(env: &UnsafeCell<*mut c_void>, term: Option<&O>) {
-    update(env, |env| set_env_term(env, term));
+/// `CP_TERM(env, descP->meta.ref)`; covered by `writeMtx`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_otp_meta), OTP-29.1.1.
+pub(crate) fn load_meta(meta: &UnsafeCell<ESockMeta>, env: *mut ErlNifEnv) -> Term {
+    view(meta, |meta| arinsal_nif::enif_make_copy(env, meta.r#ref))
 }
 
-pub(crate) fn load_env_term(env: &UnsafeCell<*mut c_void>) -> Option<O> {
-    get_env_term(view(env, |env| *env))
+/// `enif_clear_env(descP->meta.env); descP->meta.ref = esock_atom_undefined`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_close_socket), OTP-29.1.1.
+pub(crate) fn clear_meta(meta: &UnsafeCell<ESockMeta>) {
+    update(meta, |meta| {
+        arinsal_nif::enif_clear_env(meta.env);
+        meta.r#ref = atom_undefined();
+    });
 }
 
-/// `descP->meta.env`, covered by `writeMtx`.
-pub(crate) fn store_meta_env(meta: &UnsafeCell<ESockMeta>, term: Option<&O>) {
-    update(meta, |meta| set_env_term(&mut meta.env, term));
-}
-
-/// `descP->meta.env`, covered by `writeMtx`.
-pub(crate) fn load_meta_env(meta: &UnsafeCell<ESockMeta>) -> Option<O> {
-    get_env_term(view(meta, |meta| meta.env))
-}
-
-fn set_env_term(env: &mut *mut c_void, term: Option<&O>) {
-    free_env(*env);
-    *env = match term {
-        Some(term) => Box::into_raw(Box::new(TermEnv { term: term.clone() })).cast(),
-        None => ptr::null_mut(),
-    };
-}
-
-fn get_env_term(env: *mut c_void) -> Option<O> {
-    if env.is_null() {
-        return None;
+/// `esock_free_env`.
+pub(crate) fn esock_free_env(env: *mut ErlNifEnv) {
+    if !env.is_null() {
+        arinsal_nif::enif_free_env(env);
     }
-    // SAFETY: `env` is a `TermEnv` allocated by `set_env_term` and still owned by the field.
-    Some(unsafe { &*env.cast::<TermEnv>() }.term.clone())
 }
 
-pub(crate) fn free_env(env: *mut c_void) {
-    if env.is_null() {
-        return;
-    }
-    // SAFETY: `env` is a unique `TermEnv` allocated by `store_env_term`.
-    drop(unsafe { Box::from_raw(env.cast::<TermEnv>()) });
-}
-
+/// Move `req` into `dst`: the slot takes over the env.
 fn store_requestor(dst: &mut ESockRequestor, req: Requestor, sock: Socket) {
-    set_pid(&mut dst.pid, Some(&req.pid));
+    esock_free_env(dst.env);
+    let req = std::mem::ManuallyDrop::new(req);
+    dst.pid = req.pid;
     set_monitor(&mut dst.mon, req.mon);
-    set_env_term(&mut dst.env, Some(&req.reference));
-    dst.r#ref = 0;
+    dst.env = req.env;
+    dst.r#ref = req.r#ref;
     dst.sock = sock;
     dst.data_p = ptr::null_mut();
 }
 
-fn load_requestor(src: &ESockRequestor) -> Option<Requestor> {
-    if src.env.is_null() && src.pid.pid == 0 {
-        return None;
-    }
-    Some(Requestor {
-        pid: pid_from_word(src.pid.pid)?,
-        reference: get_env_term(src.env)?,
+fn view_requestor(src: &ESockRequestor) -> ReqView {
+    ReqView {
+        pid: src.pid,
         mon: get_monitor(&src.mon),
-    })
+        r#ref: src.r#ref,
+    }
 }
 
+/// Move the requestor out of `src` and reset the slot (`esock_requestor_init`).
+fn take_requestor(src: &mut ESockRequestor) -> Requestor {
+    let req = Requestor {
+        pid: src.pid,
+        mon: get_monitor(&src.mon),
+        env: src.env,
+        r#ref: src.r#ref,
+    };
+    *src = requestor_init();
+    req
+}
+
+/// `esock_requestor_release` without the demonitor, which the callers do.
 fn release_requestor(dst: &mut ESockRequestor) {
-    free_env(dst.env);
+    if !dst.env.is_null() {
+        arinsal_nif::enif_clear_env(dst.env);
+    }
+    esock_free_env(dst.env);
     *dst = requestor_init();
 }
 
-pub(crate) fn load_current(
+pub(crate) fn view_current(
+    requestor: &UnsafeCell<ESockRequestor>,
+    pointer: &UnsafeCell<*mut ESockRequestor>,
+) -> Option<ReqView> {
+    if view(pointer, |p| p.is_null()) {
+        return None;
+    }
+    Some(view(requestor, view_requestor))
+}
+
+pub(crate) fn take_current(
     requestor: &UnsafeCell<ESockRequestor>,
     pointer: &UnsafeCell<*mut ESockRequestor>,
 ) -> Option<Requestor> {
     if view(pointer, |p| p.is_null()) {
         return None;
     }
-    view(requestor, load_requestor)
+    update(pointer, |p| *p = ptr::null_mut());
+    Some(update(requestor, take_requestor))
 }
 
 pub(crate) fn store_current(
@@ -310,6 +343,22 @@ pub(crate) fn store_current(
     update(pointer, |p| *p = target);
 }
 
+/// `enif_clear_env(reqP->env); reqP->ref = CP_TERM(reqP->env, ref)`.
+pub(crate) fn set_requestor_ref(requestor: &UnsafeCell<ESockRequestor>, reference: Term) {
+    update(requestor, |slot| {
+        if slot.env.is_null() {
+            slot.env = arinsal_nif::enif_alloc_env();
+        } else {
+            arinsal_nif::enif_clear_env(slot.env);
+        }
+        slot.r#ref = arinsal_nif::enif_make_copy(slot.env, reference);
+    });
+}
+
+pub(crate) fn set_requestor_mon(requestor: &UnsafeCell<ESockRequestor>, mon: Option<u64>) {
+    update(requestor, |slot| set_monitor(&mut slot.mon, mon));
+}
+
 pub(crate) fn queue_len(queue: *mut ESockRequestQueue) -> usize {
     // SAFETY: the caller holds the mutex covering this queue.
     unsafe {
@@ -323,14 +372,13 @@ pub(crate) fn queue_len(queue: *mut ESockRequestQueue) -> usize {
     }
 }
 
-pub(crate) fn queue_search(queue: *mut ESockRequestQueue, pid: &O) -> bool {
+/// `qsearch4pid`.
+pub(crate) fn queue_search(queue: *mut ESockRequestQueue, pid: &ErlNifPid) -> bool {
     // SAFETY: the caller holds the mutex covering this queue.
     unsafe {
         let mut cur = (*queue).first;
         while !cur.is_null() {
-            if let Some(req) = load_requestor(&(*cur).data)
-                && req.pid == *pid
-            {
+            if (*cur).data.pid == *pid {
                 return true;
             }
             cur = (*cur).next_p;
@@ -339,6 +387,7 @@ pub(crate) fn queue_search(queue: *mut ESockRequestQueue, pid: &O) -> bool {
     }
 }
 
+/// `qpush`.
 pub(crate) fn queue_push(queue: *mut ESockRequestQueue, req: Requestor, sock: Socket) {
     let mut element = Box::new(ESockRequestQueueElement {
         next_p: ptr::null_mut(),
@@ -357,6 +406,7 @@ pub(crate) fn queue_push(queue: *mut ESockRequestQueue, req: Requestor, sock: So
     }
 }
 
+/// `qpop`.
 pub(crate) fn queue_pop(queue: *mut ESockRequestQueue) -> Option<Requestor> {
     // SAFETY: the caller holds the mutex covering this queue.
     unsafe {
@@ -369,26 +419,24 @@ pub(crate) fn queue_pop(queue: *mut ESockRequestQueue) -> Option<Requestor> {
             (*queue).last = ptr::null_mut();
         }
         let mut element = Box::from_raw(first);
-        let req = load_requestor(&element.data);
-        release_requestor(&mut element.data);
-        req
+        Some(take_requestor(&mut element.data))
     }
 }
 
+/// `qunqueue`: the first element of `pid` (with `reference`, when given) is removed.
 pub(crate) fn queue_unqueue(
     queue: *mut ESockRequestQueue,
-    pid: &O,
-    reference: Option<&O>,
+    pid: &ErlNifPid,
+    reference: Option<Term>,
 ) -> Option<Requestor> {
     // SAFETY: the caller holds the mutex covering this queue.
     unsafe {
         let mut prev: *mut ESockRequestQueueElement = ptr::null_mut();
         let mut cur = (*queue).first;
         while !cur.is_null() {
-            let req = load_requestor(&(*cur).data);
-            let matched = req.as_ref().is_some_and(|req| {
-                req.pid == *pid && reference.is_none_or(|reference| reference == &req.reference)
-            });
+            let data = &(*cur).data;
+            let matched = data.pid == *pid
+                && reference.is_none_or(|r| arinsal_nif::enif_compare(data.r#ref, r) == 0);
             if matched {
                 let next = (*cur).next_p;
                 if prev.is_null() {
@@ -400,9 +448,7 @@ pub(crate) fn queue_unqueue(
                     (*queue).last = prev;
                 }
                 let mut element = Box::from_raw(cur);
-                let req = load_requestor(&element.data);
-                release_requestor(&mut element.data);
-                return req;
+                return Some(take_requestor(&mut element.data));
             }
             prev = cur;
             cur = (*cur).next_p;
@@ -411,21 +457,22 @@ pub(crate) fn queue_unqueue(
     }
 }
 
-pub(crate) fn queue_drain(queue: *mut ESockRequestQueue) -> Vec<Requestor> {
-    let mut out = Vec::new();
-    while let Some(req) = queue_pop(queue) {
-        out.push(req);
-    }
-    out
-}
-
 pub(crate) fn free_queue(queue: *mut ESockRequestQueue) {
-    let _ = queue_drain(queue);
+    while queue_pop(queue).is_some() {}
 }
 
-/// `esock_recv_alloc_buf` on `descP->buf`; the caller holds `readMtx`.
-pub(crate) fn recv_alloc_buf(buf: &UnsafeCell<ErlNifBinary>, size: usize) {
-    update(buf, |buf| alloc_buf(buf, size));
+/// `recv_alloc_buf` on `descP->buf`; the caller holds `readMtx`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (recv_alloc_buf), OTP-29.1.1.
+pub(crate) fn recv_alloc_buf(buf: &UnsafeCell<ErlNifBinary>, size: usize) -> bool {
+    update(buf, |buf| {
+        if buf.data.is_null() {
+            arinsal_nif::enif_alloc_binary(size, buf) != 0
+        } else if size != buf.size {
+            arinsal_nif::enif_realloc_binary(buf, size) != 0
+        } else {
+            true
+        }
+    })
 }
 
 /// `descP->buf` data and size; the caller holds `readMtx`.
@@ -433,60 +480,70 @@ pub(crate) fn recv_buf_ptr(buf: &UnsafeCell<ErlNifBinary>) -> (*mut u8, usize) {
     view(buf, |buf| (buf.data, buf.size))
 }
 
-/// `esock_recv_create_bin` from `descP->buf`; the caller holds `readMtx`.
-pub(crate) fn recv_create_bin(buf: &UnsafeCell<ErlNifBinary>, size: usize) -> Vec<u8> {
-    update(buf, |buf| create_bin(buf, size))
-}
-
-fn alloc_buf(buf: &mut ErlNifBinary, size: usize) {
-    let old = buf.size;
-    if buf.data.is_null() {
-        let mut storage = vec![0u8; size];
-        buf.data = storage.as_mut_ptr();
-        std::mem::forget(storage);
-        buf.size = size;
-        return;
-    }
-    if old == size {
-        return;
-    }
-    // SAFETY: `data` is the unique receive buffer allocated here.
-    let mut storage = unsafe { Vec::from_raw_parts(buf.data, old, old) };
-    storage.resize(size, 0);
-    storage.shrink_to_fit();
-    buf.data = storage.as_mut_ptr();
-    buf.size = storage.len();
-    std::mem::forget(storage);
-}
-
-fn create_bin(buf: &mut ErlNifBinary, size: usize) -> Vec<u8> {
-    let (data, buffer_size) = (buf.data, buf.size);
-    if data.is_null() {
-        return vec![0u8; size];
-    }
-    if size >= (buffer_size & !4095) || size >= (buffer_size >> 1) + (buffer_size >> 2) {
-        // SAFETY: hand off the unique receive allocation.
-        let mut binary = unsafe { Vec::from_raw_parts(data, buffer_size, buffer_size) };
-        buf.data = ptr::null_mut();
-        buf.size = 0;
-        binary.truncate(size);
-        binary.shrink_to_fit();
-        binary
-    } else {
-        // SAFETY: `readMtx` covers `buf`; copy out of the unique receive allocation.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
-    }
+/// `recv_create_bin` from `descP->buf`; the caller holds `readMtx`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (recv_create_bin), OTP-29.1.1.
+pub(crate) fn recv_create_bin(buf: &UnsafeCell<ErlNifBinary>, size: usize) -> Option<ErlNifBinary> {
+    update(buf, |buf| {
+        let mut bin = ErlNifBinary::default();
+        if size >= buf.size {
+            std::mem::swap(&mut bin, buf);
+            buf.size = bin.size;
+            Some(bin)
+        } else if size >= (buf.size & !4095) || size >= (buf.size >> 1) + (buf.size >> 2) {
+            std::mem::swap(&mut bin, buf);
+            buf.size = bin.size;
+            (arinsal_nif::enif_realloc_binary(&mut bin, size) != 0).then_some(bin)
+        } else {
+            if arinsal_nif::enif_alloc_binary(size, &mut bin) == 0 {
+                return None;
+            }
+            // SAFETY: both binaries hold at least `size` bytes and are distinct allocations.
+            unsafe { ptr::copy_nonoverlapping(buf.data, bin.data, size) };
+            Some(bin)
+        }
+    })
 }
 
 fn free_buf(buf: &mut ErlNifBinary) {
-    if buf.data.is_null() {
-        return;
+    if !buf.data.is_null() {
+        arinsal_nif::enif_release_binary(buf);
+        buf.data = ptr::null_mut();
     }
-    let size = buf.size;
-    // SAFETY: destructor owns the receive allocation.
-    drop(unsafe { Vec::from_raw_parts(buf.data, size, size) });
-    buf.data = ptr::null_mut();
-    buf.size = 0;
+}
+
+/// The bytes of an inspected or allocated `ErlNifBinary`.
+pub(crate) fn binary_bytes(bin: &ErlNifBinary) -> &[u8] {
+    if bin.data.is_null() {
+        return &[];
+    }
+    // SAFETY: `enif_inspect_binary` / `enif_alloc_binary` set `size` readable bytes at
+    // `data`, alive while the term (or the binary) is.
+    unsafe { std::slice::from_raw_parts(bin.data, bin.size) }
+}
+
+/// A `SockAddr` copied into an `ESockAddress` (`sockaddr_storage`).
+pub(crate) fn sockaddr_storage_of(addr: &SockAddr) -> libc::sockaddr_storage {
+    let mut storage = zeroed_storage();
+    // SAFETY: `addr.len()` bytes fit `sockaddr_storage`.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            addr.as_ptr().cast::<u8>(),
+            (&mut storage as *mut libc::sockaddr_storage).cast::<u8>(),
+            addr.len() as usize,
+        );
+        storage
+    }
+}
+
+/// The bytes of a `sockaddr_storage` (`ESockAddress`).
+pub(crate) fn storage_bytes(storage: &libc::sockaddr_storage) -> &[u8] {
+    // SAFETY: plain-old-data viewed as its own size in bytes.
+    unsafe {
+        std::slice::from_raw_parts(
+            (storage as *const libc::sockaddr_storage).cast::<u8>(),
+            size_of::<libc::sockaddr_storage>(),
+        )
+    }
 }
 
 /// `sock_close`: the errno of `close(2)`, or 0.
@@ -519,6 +576,85 @@ pub(crate) fn with_sock<R>(fd: i32, f: impl FnOnce(SockRef<'_>) -> R) -> R {
     with_fd(fd, |borrowed| f(SockRef::from(&borrowed)))
 }
 
+/// `descP->sendfileCountersP`, allocated on first use; covered by `writeMtx`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_sendfile_start), OTP-29.1.1.
+#[allow(clippy::mut_from_ref)]
+pub(crate) fn sendfile_counters(
+    slot: &UnsafeCell<*mut ESockSendfileCounters>,
+) -> &mut ESockSendfileCounters {
+    update(slot, |p| {
+        if p.is_null() {
+            *p = Box::into_raw(Box::default());
+        }
+    });
+    // SAFETY: the block is allocated above and owned by the descriptor until dealloc; the
+    // caller holds `writeMtx`, the only lock covering it.
+    unsafe { &mut *view(slot, |p| *p) }
+}
+
+/// A copy of `*descP->sendfileCountersP`, `None` while it is NULL.
+pub(crate) fn sendfile_counters_view(
+    slot: &UnsafeCell<*mut ESockSendfileCounters>,
+) -> Option<ESockSendfileCounters> {
+    let p = view(slot, |p| *p);
+    // SAFETY: a non-null pointer is the live block allocated by `sendfile_counters`.
+    (!p.is_null()).then(|| unsafe { *p })
+}
+
+/// `sendfile(2)` for `essio_sendfile`: `(res, bytes_sent, error)`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_sendfile), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+pub(crate) fn sock_sendfile(
+    sock: i32,
+    file: i32,
+    offset: &mut i64,
+    chunk: usize,
+) -> (isize, usize, i32) {
+    let prev = *offset;
+    let mut off = *offset as libc::off_t;
+    // SAFETY: both fds are owned by the descriptor during the call; `off` is writable.
+    let res = unsafe { libc::sendfile(sock, file, &mut off, chunk) };
+    let error = if res < 0 { sock_errno() } else { 0 };
+    *offset = off as i64;
+    (res, (*offset - prev) as usize, error)
+}
+/// `sendfile(2)` for `essio_sendfile`: `(res, bytes_sent, error)`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_sendfile, __DARWIN__),
+// OTP-29.1.1.
+#[cfg(target_os = "macos")]
+pub(crate) fn sock_sendfile(
+    sock: i32,
+    file: i32,
+    offset: &mut i64,
+    chunk: usize,
+) -> (isize, usize, i32) {
+    let mut sbytes = chunk as libc::off_t;
+    // SAFETY: both fds are owned by the descriptor during the call; `sbytes` is writable.
+    let res = unsafe {
+        libc::sendfile(
+            file,
+            sock,
+            *offset as libc::off_t,
+            &mut sbytes,
+            ptr::null_mut(),
+            0,
+        )
+    } as isize;
+    let error = if res < 0 { sock_errno() } else { 0 };
+    if res < 0 && error != libc::EAGAIN && error != libc::EINTR {
+        sbytes = 0;
+    } else {
+        *offset += sbytes as i64;
+    }
+    (res, sbytes as usize, error)
+}
+
+fn sock_errno() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EINVAL)
+}
+
 /// `essio_dtor` resource cleanup of pointer fields after requestors are demonitored.
 pub(crate) fn free_descriptor_storage(desc: &mut ESockDescriptor) {
     free_buf(desc.buf.get_mut());
@@ -533,18 +669,23 @@ pub(crate) fn free_descriptor_storage(desc: &mut ESockDescriptor) {
     free_queue(desc.readers_q.get());
     free_queue(desc.writers_q.get());
     free_queue(desc.acceptors_q.get());
-    if !desc.sendfile_counters_p.is_null() {
-        // SAFETY: unique sendfile counter block allocated with the descriptor.
-        drop(unsafe { Box::from_raw(desc.sendfile_counters_p) });
-        desc.sendfile_counters_p = ptr::null_mut();
+    let counters = desc.sendfile_counters_p.get_mut();
+    if !counters.is_null() {
+        // SAFETY: unique sendfile counter block allocated by `sendfile_counters`.
+        drop(unsafe { Box::from_raw(*counters) });
+        *counters = ptr::null_mut();
     }
     let sendfile = desc.sendfile_handle.get_mut();
     if *sendfile != INVALID_SOCKET {
         close_fd(*sendfile);
         *sendfile = INVALID_SOCKET;
     }
-    set_env_term(desc.close_env.get_mut(), None);
-    set_env_term(&mut desc.meta.get_mut().env, None);
+    esock_free_env(std::mem::replace(desc.close_env.get_mut(), ptr::null_mut()));
+    // `esock_dealloc_descriptor`: `esock_free_env(descP->meta.env)`.
+    esock_free_env(std::mem::replace(
+        &mut desc.meta.get_mut().env,
+        ptr::null_mut(),
+    ));
 }
 
 /// `argv[0..argc]` of a NIF call.
@@ -676,11 +817,10 @@ pub(crate) extern "C" fn esock_down(
             mon.cast::<u64>().read_unaligned(),
         )
     };
-    if let Ok(pid) = to_owned(pid) {
-        with_callback_socket(obj, |socket| {
-            super::lifecycle::essio_down(env, socket, &pid, id)
-        });
-    }
+    let pid = super::ErlNifPid { pid };
+    with_callback_socket(obj, |socket| {
+        super::lifecycle::essio_down(env, socket, &pid, id)
+    });
 }
 
 // `prim_socket_nif.c` calls these emulator functions through `erl_nif.h`; they are
@@ -715,15 +855,172 @@ pub(crate) fn enif_select_x(
     unsafe { c_enif_select_x(env.cast(), event, flags, obj, pid, msg, ptr::null_mut()) }
 }
 
-/// `enif_send(env, pid, NULL, msg)`.
-pub(crate) fn enif_send(env: *mut ErlNifEnv, pid: &Term, msg: Term) -> bool {
-    // SAFETY: the VM exports the OTP C ABI symbol; `pid` is a live local pid and `msg` was
-    // built in `env`.
-    unsafe { c_enif_send(env.cast(), pid, ptr::null_mut(), msg) != 0 }
+/// `enif_send(env, pid, msg_env, msg)`; `msg_env` null means `msg` lives in `env`.
+pub(crate) fn enif_send(
+    env: *mut ErlNifEnv,
+    pid: &Term,
+    msg_env: *mut ErlNifEnv,
+    msg: Term,
+) -> bool {
+    // SAFETY: the VM exports the OTP C ABI symbol; `pid` is a pid term and `msg` was built
+    // in `msg_env` (or `env` when it is null).
+    unsafe { c_enif_send(env.cast(), pid, msg_env.cast(), msg) != 0 }
+}
+
+/// `dup(2)`: a new descriptor for `fd`, or -1 with `errno` set.
+pub(crate) fn dup(fd: i32) -> i32 {
+    // SAFETY: dup only reads the descriptor number; the kernel validates it.
+    unsafe { libc::dup(fd) }
 }
 
 /// `sock_getopt(sock, level, opt, NULL, NULL)`.
 pub(crate) fn getsockopt_no_buffer(fd: i32, level: c_int, opt: c_int) -> c_int {
     // SAFETY: getsockopt accepts NULL optval and optlen; the kernel validates them.
     unsafe { libc::getsockopt(fd, level, opt, ptr::null_mut(), ptr::null_mut()) }
+}
+
+/// `sock_setopt(sock, level, opt, val, sizeof(val))`.
+pub(crate) fn sock_setopt(fd: i32, level: c_int, opt: c_int, val: &[u8]) -> c_int {
+    // SAFETY: `val` is live for the call and its length is the option length.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            val.as_ptr().cast(),
+            val.len() as libc::socklen_t,
+        )
+    }
+}
+
+/// `sock_getopt(sock, level, opt, val.data, &vsz)`: the returned length, or -1.
+pub(crate) fn sock_getopt(fd: i32, level: c_int, opt: c_int, val: &mut [u8]) -> isize {
+    let mut len = val.len() as libc::socklen_t;
+    // SAFETY: `val` is writable for `len` bytes and `len` starts at its size.
+    let res = unsafe { libc::getsockopt(fd, level, opt, val.as_mut_ptr().cast(), &mut len) };
+    if res < 0 { -1 } else { len as isize }
+}
+
+/// `iovec->iovcnt`, first lowered to `limit` when given (`iovec->iovcnt = iov_max`).
+pub(crate) fn iovec_cnt(iov: *mut arinsal_nif::ErlNifIOVec, limit: Option<usize>) -> usize {
+    // SAFETY: `iov` is the live `ErlNifIOVec` `enif_inspect_iovec` returned.
+    unsafe {
+        if let Some(limit) = limit {
+            (*iov).iovcnt = limit as c_int;
+        }
+        (*iov).iovcnt as usize
+    }
+}
+
+/// An all-zero `ESockAddress` (`sys_memzero`).
+pub(crate) fn zeroed_storage() -> libc::sockaddr_storage {
+    // SAFETY: `sockaddr_storage` is plain data; all zero bytes is a valid value.
+    unsafe { std::mem::zeroed() }
+}
+
+/// `iovec->iov[i].iov_len`.
+pub(crate) fn iovec_len(iov: *mut arinsal_nif::ErlNifIOVec, i: usize) -> usize {
+    // SAFETY: `i < iovcnt` and `iov->iov` holds `iovcnt` entries.
+    unsafe { (*(*iov).iov.add(i)).iov_len }
+}
+
+/// `sock_sendv`: `writev(sock, iovec->iov, iovec->iovcnt)`.
+pub(crate) fn sock_sendv(fd: i32, iov: *mut arinsal_nif::ErlNifIOVec) -> isize {
+    // SAFETY: `SysIOVec` is `struct iovec`; `iov` holds `iovcnt` entries over live binaries.
+    unsafe { libc::writev(fd, (*iov).iov.cast::<libc::iovec>(), (*iov).iovcnt) }
+}
+
+/// `sock_sendmsg` with `msg_name` = `addr`, `msg_iov` = the iovec and no control data.
+pub(crate) fn sock_sendmsg(
+    fd: i32,
+    addr: Option<&SockAddr>,
+    iov: *mut arinsal_nif::ErlNifIOVec,
+    flags: c_int,
+) -> isize {
+    // SAFETY: zeroed msghdr is valid; every pointer set below outlives the call.
+    unsafe {
+        let mut hdr: libc::msghdr = std::mem::zeroed();
+        if let Some(addr) = addr {
+            hdr.msg_name = addr.as_ptr().cast_mut().cast();
+            hdr.msg_namelen = addr.len();
+        }
+        hdr.msg_iov = (*iov).iov.cast::<libc::iovec>();
+        hdr.msg_iovlen = (*iov).iovcnt as _;
+        libc::sendmsg(fd, &hdr, flags)
+    }
+}
+
+/// `sock_recv` into `descP->buf`.
+pub(crate) fn sock_recv(fd: i32, buf: (*mut u8, usize), flags: c_int) -> isize {
+    // SAFETY: `buf` is the live receive binary of `buf.1` bytes; readMtx is held.
+    unsafe { libc::recv(fd, buf.0.cast(), buf.1, flags) }
+}
+
+/// `sock_recvfrom` into `descP->buf`.
+pub(crate) fn sock_recvfrom(
+    fd: i32,
+    buf: (*mut u8, usize),
+    flags: c_int,
+    from: &mut libc::sockaddr_storage,
+    from_len: &mut libc::socklen_t,
+) -> isize {
+    // SAFETY: `buf` is the live receive binary; `from`/`from_len` are writable.
+    unsafe {
+        libc::recvfrom(
+            fd,
+            buf.0.cast(),
+            buf.1,
+            flags,
+            (from as *mut libc::sockaddr_storage).cast(),
+            from_len,
+        )
+    }
+}
+
+/// `sock_recvmsg` into `descP->buf` with a ctrl binary; returns the result, the address
+/// length, `msg_flags` and `msg_controllen`.
+pub(crate) fn sock_recvmsg(
+    fd: i32,
+    buf: (*mut u8, usize),
+    ctrl: &ErlNifBinary,
+    flags: c_int,
+    addr: &mut libc::sockaddr_storage,
+) -> (isize, libc::socklen_t, c_int, usize) {
+    // SAFETY: zeroed msghdr is valid; data, ctrl and address buffers are writable with the
+    // lengths set below and outlive the call.
+    unsafe {
+        let mut iov = libc::iovec {
+            iov_base: buf.0.cast(),
+            iov_len: buf.1,
+        };
+        let mut hdr: libc::msghdr = std::mem::zeroed();
+        hdr.msg_name = (addr as *mut libc::sockaddr_storage).cast();
+        hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = ctrl.data.cast();
+        hdr.msg_controllen = ctrl.size as _;
+        let result = libc::recvmsg(fd, &mut hdr, flags);
+        (
+            result,
+            hdr.msg_namelen,
+            hdr.msg_flags,
+            hdr.msg_controllen as usize,
+        )
+    }
+}
+
+/// `sock_connect(descP->sock, (struct sockaddr*) addrP, addrLen)`: 0, or -1 with `errno` set.
+pub(crate) fn sock_connect(fd: i32, addr: &libc::sockaddr_storage, len: libc::socklen_t) -> c_int {
+    // SAFETY: `addr` is a live `ESockAddress` and `len` does not exceed its size; the kernel
+    // validates `fd` and the address.
+    unsafe { libc::connect(fd, ptr::from_ref(addr).cast(), len) }
+}
+
+/// `ioctl(descP->sock, req, arg)`: 0, or -1 with `errno` set.
+pub(crate) fn sock_ioctl(fd: i32, request: u64, arg: *mut c_void) -> c_int {
+    // SAFETY: the descriptor is an open socket protected by its read lock, and each caller
+    // supplies a live request buffer with the platform `ifreq`/`ifconf`/`int` layout the
+    // request expects, until return.
+    unsafe { libc::ioctl(fd, request as libc::c_ulong, arg) }
 }

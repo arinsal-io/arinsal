@@ -1,67 +1,71 @@
 //! Port of erts/emulator/nifs/common/prim_socket_nif.c and nifs/unix/unix_socket_syncio.c.
 
-/// Name of the `prim_socket:p_get/1` snapshot for the OS this crate is built for.
-#[cfg(target_os = "macos")]
-macro_rules! os_supports_fixture {
-    () => {
-        "mac_otp29_supports.etf"
-    };
-}
-#[cfg(target_os = "linux")]
-macro_rules! os_supports_fixture {
-    () => {
-        "linux_otp29_supports.etf"
-    };
-}
-
-use std::io::{self, IoSlice};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::os::fd::{FromRawFd, IntoRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::io;
+use std::os::fd::IntoRawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use arinsal_etf::OwnedTerm as O;
-use arinsal_term::MagicBin;
-use socket2::{Domain, MsgHdr, Protocol, SockAddr, Socket, Type};
+use arinsal_term::{MagicBin, Term};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::{atom, errno, error, field, last_error, list, map, name, number, ok, pair};
-
+mod connection;
 mod esock_descriptor;
+mod ioctl;
 mod lifecycle;
 mod nifs;
 mod options;
 mod raw;
+mod sendfile;
+mod socket_util;
+mod supports;
+mod syncio;
 
 pub use nifs::prim_socket_nif_init;
-
-/// A NIF failure: `badarg`, or `enif_raise_exception` with `Raise`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Fail {
-    /// `enif_make_badarg`.
-    Badarg,
-    /// `enif_raise_exception`.
-    Raise(O),
-}
-
-impl Fail {
-    /// `BIF_ERROR(c_p, BADARG)`.
-    pub const BADARG: Fail = Fail::Badarg;
-}
 
 use esock_descriptor::INVALID_SOCKET;
 pub(crate) use esock_descriptor::{
     RECV_BUFFER_SIZE_DEFAULT, RECV_CTRL_BUFFER_SIZE_DEFAULT, SEND_CTRL_BUFFER_SIZE_DEFAULT,
 };
-use options::bool_atom;
 
-const MAGIC: u32 = 0x534f_434b;
-static DEBUG: AtomicBool = AtomicBool::new(false);
-static SOCKET_DEBUG: AtomicBool = AtomicBool::new(false);
-static USE_REGISTRY: AtomicBool = AtomicBool::new(true);
-static REGISTRY_PID: Mutex<Option<O>> = Mutex::new(None);
-static NEXT_CLOSE_REF: AtomicU64 = AtomicU64::new(1);
-static TOTALS: Mutex<Totals> = Mutex::new(Totals::new());
+/// The global socket data, `ESockData data`. erts reads and writes `dbg`, `useReg`,
+/// `sockDbg` and `regPid` without a lock (`regPid` is set once by `on_load`); relaxed
+/// atomics are the Rust form of those plain fields. The counters are under `cntMtx`.
+// Port of erts/emulator/nifs/common/prim_socket_int.h (ESockData), OTP-29.1.1.
+pub(crate) struct ESockData {
+    pub(crate) dbg: AtomicBool,
+    pub(crate) use_reg: AtomicBool,
+    /// `regPid` as `serial << 32 | number` of the local pid.
+    reg_pid: AtomicU64,
+    /// `cntMtx` and the counters it locks.
+    cnt: Mutex<Totals>,
+    pub(crate) sock_dbg: AtomicBool,
+}
+
+impl ESockData {
+    /// `data.regPid = pid`.
+    fn set_reg_pid(&self, pid: ErlNifPid) {
+        let (number, serial) = pid.pid.as_pid().expect("a local pid");
+        self.reg_pid.store(
+            u64::from(serial) << 32 | u64::from(number),
+            Ordering::Relaxed,
+        );
+    }
+    /// `data.regPid`.
+    fn reg_pid(&self) -> ErlNifPid {
+        let word = self.reg_pid.load(Ordering::Relaxed);
+        let pid = Term::pid(word as u32, (word >> 32) as u32).expect("regPid is a local pid");
+        ErlNifPid { pid }
+    }
+}
+
+/// `data`.
+pub(crate) static DATA: ESockData = ESockData {
+    dbg: AtomicBool::new(false),
+    use_reg: AtomicBool::new(true),
+    reg_pid: AtomicU64::new(0),
+    cnt: Mutex::new(Totals::new()),
+    sock_dbg: AtomicBool::new(false),
+};
 
 /// Socket state bits, `ESOCK_STATE_*`.
 #[allow(dead_code)]
@@ -90,13 +94,45 @@ pub(crate) mod state_bits {
     }
 }
 
-/// A process waiting for an operation on the socket, `ESockRequestor`.
-#[derive(Clone, Debug, PartialEq)]
+/// A process waiting for an operation on the socket, `ESockRequestor` moved out of (or
+/// into) its descriptor slot: `ref` lives in `env`, which the requestor owns.
+// Port of erts/emulator/nifs/common/prim_socket_int.h (ESockRequestor), OTP-29.1.1.
 pub(crate) struct Requestor {
-    pub pid: O,
-    pub reference: O,
+    pub pid: ErlNifPid,
     /// Monitor of `pid` from `enif_monitor_process`, when the process was alive.
     pub mon: Option<u64>,
+    pub env: Env,
+    pub r#ref: Term,
+}
+
+impl Requestor {
+    /// `reqP->env = esock_alloc_env(..); reqP->ref = CP_TERM(reqP->env, ref)`.
+    pub(crate) fn new(pid: ErlNifPid, mon: Option<u64>, reference: Term) -> Self {
+        let env = arinsal_nif::enif_alloc_env();
+        let r#ref = arinsal_nif::enif_make_copy(env, reference);
+        Self {
+            pid,
+            mon,
+            env,
+            r#ref,
+        }
+    }
+}
+
+impl Drop for Requestor {
+    /// `esock_free_env(reqP->env)`.
+    fn drop(&mut self) {
+        raw::esock_free_env(self.env);
+    }
+}
+
+/// A requestor read in place in its descriptor slot (`descP->currentXP->...`); `ref` is a
+/// term of the slot's env and is valid while the slot holds it.
+#[derive(Clone, Copy)]
+pub(crate) struct ReqView {
+    pub pid: ErlNifPid,
+    pub mon: Option<u64>,
+    pub r#ref: Term,
 }
 
 /// Which request queue of a socket an operation concerns.
@@ -109,7 +145,7 @@ pub(crate) enum Kind {
     Reader,
 }
 
-pub(crate) use esock_descriptor::{DescLock as State, Handle};
+pub(crate) use esock_descriptor::{DescLock as State, ErlNifPid, Handle};
 
 /// The socket resource, `ESockDescriptor`: the payload of a magic reference, as the
 /// descriptor is the data of a NIF resource. The resource destructor runs when the last
@@ -136,44 +172,10 @@ impl std::ops::Deref for Sock {
     }
 }
 
-thread_local! {
-    /// The references `esock_alloc_descriptor` holds while a NIF builds its result. They are
-    /// released with `enif_release_resource` once the result term owns the resource.
-    static CREATED: std::cell::RefCell<Vec<Sock>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// How many descriptors the running thread holds, taken when a NIF call starts.
-pub(crate) fn created_mark() -> usize {
-    CREATED.with(|created| created.borrow().len())
-}
-
-/// `enif_release_resource` for the descriptors the NIF call that took `mark` allocated.
-pub(crate) fn release_created(mark: usize) {
-    let created = CREATED.with(|created| created.borrow_mut().split_off(mark));
-    drop(created);
-}
-
 pub(crate) fn resource_data(bin: &MagicBin) -> Option<*mut std::ffi::c_void> {
     arinsal_nif::resource_data_for_type(bin, nifs::SOCKET_RESOURCE_TYPE.load(Ordering::Acquire))
 }
 
-/// The owner a socket handle term carries, like the `mb` pointer of an `ErtsMRefThing`.
-fn owner_of(value: &O) -> Option<MagicBin> {
-    let O::MagicRef(handle) = value else {
-        return None;
-    };
-    arinsal_term::magic_handle_owner(handle)
-}
-/// `enif_get_resource`: the descriptor behind a socket reference.
-fn handle(value: &O) -> Result<Sock, Fail> {
-    resource(value).map(Sock).ok_or(Fail::BADARG)
-}
-/// The magic reference of the socket `handle`, if the socket is still alive.
-pub(super) fn resource(handle: &O) -> Option<MagicBin> {
-    let magic = owner_of(handle)?;
-    resource_data(&magic)?;
-    Some(magic)
-}
 /// `descP->type == SOCK_STREAM`. Domain/type/protocol are set at alloc and not mutated.
 fn is_stream(h: &Handle) -> bool {
     h.type_ == libc::SOCK_STREAM
@@ -239,117 +241,117 @@ impl Totals {
         }
     }
 }
+/// `MLOCK(data.cntMtx)`.
 fn totals() -> std::sync::MutexGuard<'static, Totals> {
-    TOTALS
+    DATA.cnt
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-/// `esock_alloc_descriptor` plus the bookkeeping `essio_open4` and
-/// `essio_accept_accepted` do for a new descriptor: the controlling process is
-/// monitored, the global counters count it and the registry hears about it.
+/// `esock_inc_socket`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_inc_socket), OTP-29.1.1.
+pub(crate) fn esock_inc_socket(domain: i32, type_: i32, protocol: i32) {
+    totals().update(domain, type_, protocol, true);
+}
+/// `esock_dec_socket`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_dec_socket), OTP-29.1.1.
+pub(crate) fn esock_dec_socket(domain: i32, type_: i32, protocol: i32) {
+    totals().update(domain, type_, protocol, false);
+}
+/// `esock_alloc_descriptor` with `descP->ctrlPid = self` and the rest of the fields the
+/// open functions set before `enif_make_resource`.
 #[allow(clippy::too_many_arguments)]
-fn reference(
-    env: Env,
+fn alloc_descriptor(
     sock: i32,
     domain: i32,
     type_: i32,
     protocol: i32,
-    owner: Option<O>,
+    owner: ErlNifPid,
     dbg: bool,
     use_registry: bool,
     orig_fd: i32,
     close_on_close: bool,
-) -> O {
-    let magic = raw::alloc_descriptor(nifs::SOCKET_RESOURCE_TYPE.load(Ordering::Acquire), || {
-        let desc = esock_descriptor::alloc(
-            sock,
-            domain,
-            type_,
-            protocol,
-            orig_fd,
-            close_on_close,
-            dbg,
-            use_registry,
-        );
-        if let Some(pid) = owner.as_ref() {
-            raw::store_pid(&desc.ctrl_pid, Some(pid));
-        }
-        desc
-    });
-    let reference = O::MagicRef(arinsal_term::magic_handle(magic.clone()));
-    let h = Sock(magic);
-    CREATED.with(|created| created.borrow_mut().push(h.clone()));
-    if let Some(pid) = owner.as_ref() {
-        let mon = monitor_process(env, &h, pid);
-        h.lock_both().set_ctrl_mon(mon);
-    }
-    totals().update(domain, type_, protocol, true);
-    if use_reg(&h) {
-        send_reg_msg(env, "add", &h);
-    }
-    reference
+) -> Sock {
+    Sock(raw::alloc_descriptor(
+        nifs::SOCKET_RESOURCE_TYPE.load(Ordering::Acquire),
+        || {
+            let desc = esock_descriptor::alloc(
+                sock,
+                domain,
+                type_,
+                protocol,
+                orig_fd,
+                close_on_close,
+                dbg,
+                use_registry,
+            );
+            raw::store_pid(&desc.ctrl_pid, Some(&owner));
+            desc
+        },
+    ))
 }
-/// `esock_get_bool_from_map`.
-fn bool_from_map(map: &O, key: &str, default: bool) -> bool {
-    match field(map, key).and_then(name) {
-        Some("true") => true,
-        Some("false") => false,
-        _ => default,
+/// The tail of `essio_open_plain` / `essio_open_with_fd` after `enif_make_resource`:
+/// `MONP` of the controlling process, `esock_inc_socket` and the registry `add` message.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_plain), OTP-29.1.1.
+fn open_descriptor(env: Env, h: &Handle, sock_ref: Term) {
+    let mut st = h.lock_both();
+    if let Some(owner) = st.ctrl_pid() {
+        let mon = monitor_process(env, h, &owner);
+        st.set_ctrl_mon(mon);
+    }
+    let registered = st.use_reg();
+    drop(st);
+    esock_inc_socket(h.domain, h.type_, h.protocol);
+    if registered {
+        send_reg_add_msg(env, sock_ref);
     }
 }
-/// The `debug` and `use_registry` defaults a new descriptor takes from the open options
-/// and the global settings.
-fn initial_flags(opts: Option<&O>) -> (bool, bool) {
-    let debug = SOCKET_DEBUG.load(Ordering::Relaxed);
-    let registry = USE_REGISTRY.load(Ordering::Relaxed);
-    match opts {
-        Some(opts) => (
-            bool_from_map(opts, "debug", debug),
-            bool_from_map(opts, "use_registry", registry),
-        ),
-        None => (debug, registry),
-    }
-}
-/// `descP->useReg`.
-fn use_reg(h: &Handle) -> bool {
-    h.lock_write().use_reg()
-}
-/// `esock_send_reg_add_msg` and `esock_send_reg_del_msg`: `{'$socket', add | del, Socket}`.
-fn send_reg_msg(env: Env, tag: &str, h: &Sock) {
-    let Some(registry) = REGISTRY_PID.lock().unwrap().clone() else {
-        return;
-    };
-    let sock_ref = h.make_resource(env);
+/// `mk_reg_msg`: `{'$socket', add | del, Socket}`.
+fn mk_reg_msg(env: Env, tag: &str, sock_ref: Term) -> Term {
     let socket = mk_socket(env, sock_ref);
     let tag = mk_atom(env, tag);
-    let message = mk_tuple(env, &[mk_atom(env, "$socket"), tag, socket]);
-    send_msg(env, &registry, message);
+    mk_tuple(env, &[mk_atom(env, "$socket"), tag, socket])
 }
-/// The part of the `load_nif` info map that the socket NIF reads on load: the registry
-/// process and the global defaults.
-pub(super) fn load_info(info: &O) {
-    if let Some(pid @ O::Pid { .. }) = field(info, "registry") {
-        *REGISTRY_PID.lock().unwrap() = Some(pid.clone());
+/// `esock_send_reg_add_msg` and `esock_send_reg_del_msg` to `data.regPid`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_reg_add_msg,
+// esock_send_reg_del_msg), OTP-29.1.1.
+fn send_reg_msg(env: Env, tag: &str, sock_ref: Term) {
+    let message = mk_reg_msg(env, tag, sock_ref);
+    send_msg(env, &DATA.reg_pid(), message, std::ptr::null_mut());
+}
+pub(crate) fn send_reg_add_msg(env: Env, sock_ref: Term) {
+    send_reg_msg(env, "add", sock_ref);
+}
+pub(crate) fn send_reg_del_msg(env: Env, sock_ref: Term) {
+    send_reg_msg(env, "del", sock_ref);
+}
+/// The part of `on_load` that reads the `load_nif` info map: `data.regPid` (the load
+/// fails without it), `data.useReg`, `data.dbg` and `data.sockDbg`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (on_load, esock_extract_pid_from_map),
+// OTP-29.1.1.
+pub(super) fn esock_load_info(env: Env, load_info: Term) -> bool {
+    let mut pid = Term::NIL;
+    let found = map_value(env, load_info, "registry")
+        .is_some_and(|epid| arinsal_nif::enif_get_local_pid(env, epid, &mut pid) != 0);
+    if !found {
+        return false;
     }
-    USE_REGISTRY.store(
-        bool_from_map(info, "use_registry", USE_REGISTRY.load(Ordering::Relaxed)),
+    DATA.set_reg_pid(ErlNifPid { pid });
+    DATA.use_reg.store(
+        esock_get_bool_from_map(env, load_info, "use_registry", true),
         Ordering::Relaxed,
     );
-    DEBUG.store(bool_from_map(info, "debug", false), Ordering::Relaxed);
-    SOCKET_DEBUG.store(
-        bool_from_map(info, "socket_debug", false),
+    DATA.dbg.store(
+        esock_get_bool_from_map(env, load_info, "debug", false),
         Ordering::Relaxed,
     );
+    DATA.sock_dbg.store(
+        esock_get_bool_from_map(env, load_info, "socket_debug", false),
+        Ordering::Relaxed,
+    );
+    true
 }
 /// The calling NIF's (or resource callback's) environment, `ErlNifEnv*`.
 pub(crate) type Env = *mut arinsal_nif::ErlNifEnv;
-/// The local pid term of a stored `ErlNifPid`.
-fn local_pid(pid: &O) -> Option<arinsal_term::Term> {
-    let O::Pid { id, serial, .. } = pid else {
-        return None;
-    };
-    arinsal_term::Term::pid(*id, *serial)
-}
 fn mk_atom(env: Env, name: &str) -> arinsal_term::Term {
     arinsal_nif::enif_make_atom_len(env, name.as_ptr().cast(), name.len())
 }
@@ -374,21 +376,20 @@ pub(crate) fn mk_socket_msg(
         &[mk_atom(env, "$socket"), socket, mk_atom(env, tag), info],
     )
 }
-/// `esock_send_msg`: `enif_send(env, pid, NULL, msg)`.
+/// `esock_send_msg`: `enif_send(env, pid, msgEnv, msg)`, then `esock_free_env(msgEnv)`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_msg), OTP-29.1.1.
-pub(crate) fn send_msg(env: Env, pid: &O, message: arinsal_term::Term) -> bool {
-    let Some(pid) = local_pid(pid) else {
-        return false;
-    };
-    raw::enif_send(env, &pid, message)
+pub(crate) fn send_msg(env: Env, pid: &ErlNifPid, message: Term, msg_env: Env) -> bool {
+    let sent = raw::enif_send(env, &pid.pid, msg_env, message);
+    raw::esock_free_env(msg_env);
+    sent
 }
 /// The process making the NIF call, `enif_self`.
-pub(crate) fn self_pid(env: Env) -> Option<O> {
-    let mut pid = arinsal_term::Term::NIL;
+pub(crate) fn self_pid(env: Env) -> Option<ErlNifPid> {
+    let mut pid = Term::NIL;
     if arinsal_nif::enif_self(env, &mut pid).is_null() {
         return None;
     }
-    arinsal_term::to_owned(pid).ok()
+    Some(ErlNifPid { pid })
 }
 const SELECT_READ: i32 = 1;
 const SELECT_WRITE: i32 = 1 << 1;
@@ -400,49 +401,62 @@ const SELECT_CUSTOM_MSG: i32 = 1 << 4;
 /// to the calling process.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_select_read, mk_select_msg),
 // OTP-29.1.1.
-fn select_mode(env: Env, h: &Sock, fd: i32, mode: i32, pid: Option<&O>, reference: &O) -> i32 {
-    let pid = match pid {
-        Some(pid) => match local_pid(pid) {
-            Some(pid) => Some(pid),
-            None => return i32::MIN | crate::SELECT_FAILED,
-        },
-        None => None,
-    };
+fn select_mode(
+    env: Env,
+    h: &Handle,
+    fd: i32,
+    mode: i32,
+    pid: Option<&ErlNifPid>,
+    select_ref: Term,
+) -> i32 {
     let sock_ref = h.make_resource(env);
-    let select_ref = nifs::make(env, reference);
     let message = mk_socket_msg(env, sock_ref, "select", select_ref);
     raw::enif_select_x(
         env,
         fd,
         mode | SELECT_CUSTOM_MSG,
         h.data(),
-        pid.as_ref(),
+        pid.map(|pid| &pid.pid),
         message,
     )
 }
 /// `esock_select_read`.
-pub(crate) fn select_read(env: Env, h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
-    select_mode(env, h, fd, SELECT_READ, pid, reference)
+pub(crate) fn select_read(
+    env: Env,
+    h: &Handle,
+    fd: i32,
+    pid: Option<&ErlNifPid>,
+    select_ref: Term,
+) -> i32 {
+    select_mode(env, h, fd, SELECT_READ, pid, select_ref)
 }
 /// `esock_select_write`; see [`select_read`].
-pub(crate) fn select_write(env: Env, h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
-    select_mode(env, h, fd, SELECT_WRITE, pid, reference)
+pub(crate) fn select_write(
+    env: Env,
+    h: &Handle,
+    fd: i32,
+    pid: Option<&ErlNifPid>,
+    select_ref: Term,
+) -> i32 {
+    select_mode(env, h, fd, SELECT_WRITE, pid, select_ref)
 }
 /// `esock_select_stop`: `enif_select(env, fd, ERL_NIF_SELECT_STOP, descP, NULL, undefined)`.
-pub(crate) fn select_stop(env: Env, h: &Sock, fd: i32) -> i32 {
+pub(crate) fn select_stop(env: Env, h: &Handle, fd: i32) -> i32 {
     let undefined = mk_atom(env, "undefined");
     raw::enif_select_x(env, fd, SELECT_STOP, h.data(), None, undefined)
 }
 /// `esock_select_cancel`: `enif_select(env, fd, ERL_NIF_SELECT_CANCEL | mode, descP, NULL,
 /// undefined)`.
-pub(crate) fn select_cancel(env: Env, h: &Sock, fd: i32, read: bool) -> i32 {
+pub(crate) fn select_cancel(env: Env, h: &Handle, fd: i32, read: bool) -> i32 {
     let mode = if read { SELECT_READ } else { SELECT_WRITE };
     let undefined = mk_atom(env, "undefined");
     raw::enif_select_x(env, fd, SELECT_CANCEL | mode, h.data(), None, undefined)
 }
 /// `esock_cancel_mode_select`: `ok` when the select was cancelled, `select_sent`
 /// when its message was already sent.
-pub(crate) fn cancel_mode_select(env: Env, h: &Sock, fd: i32, read: bool) -> O {
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_cancel_mode_select),
+// OTP-29.1.1.
+pub(crate) fn esock_cancel_mode_select(env: Env, h: &Handle, fd: i32, read: bool) -> Term {
     let cancelled = if read {
         crate::SELECT_READ_CANCELLED
     } else {
@@ -450,53 +464,61 @@ pub(crate) fn cancel_mode_select(env: Env, h: &Sock, fd: i32, read: bool) -> O {
     };
     let result = select_cancel(env, h, fd, read);
     if result < 0 {
-        atom("not_found")
+        mk_atom(env, "not_found")
     } else if result & cancelled != 0 {
-        atom("ok")
+        mk_atom(env, "ok")
     } else {
-        atom("select_sent")
+        mk_atom(env, "select_sent")
     }
 }
-/// `esock_cancel_read_select`.
-pub(crate) fn cancel_read_select(env: Env, h: &Sock, fd: i32) -> O {
-    cancel_mode_select(env, h, fd, true)
+/// `esock_make_ok2`: `{ok, Any}`.
+// Port of erts/emulator/nifs/common/socket_util.c (esock_make_ok2, esock_make_error,
+// esock_make_error_closed, esock_make_error_errno, esock_raise_invalid), OTP-29.1.1.
+pub(crate) fn esock_make_ok2(env: Env, any: Term) -> Term {
+    mk_tuple(env, &[mk_atom(env, "ok"), any])
 }
-/// `esock_cancel_write_select`.
-pub(crate) fn cancel_write_select(env: Env, h: &Sock, fd: i32) -> O {
-    cancel_mode_select(env, h, fd, false)
+/// `esock_make_error`: `{error, Reason}`.
+pub(crate) fn esock_make_error(env: Env, reason: Term) -> Term {
+    mk_tuple(env, &[mk_atom(env, "error"), reason])
 }
-/// The exception `{Tag, Sres}` raised when a select fails (`select_read`, `select_write`).
-pub(crate) fn raise_select(tag: &str, sres: i32) -> Fail {
-    crate::raise(pair(atom(tag), O::Int(sres.into())))
+/// `esock_make_error_closed`: `{error, closed}`.
+pub(crate) fn esock_make_error_closed(env: Env) -> Term {
+    esock_make_error(env, mk_atom(env, "closed"))
 }
-/// `esock_make_error_invalid`: `{error, {invalid, What}}`.
-pub(crate) fn error_invalid(what: &str) -> O {
-    pair(atom("error"), invalid(what))
+/// `esock_make_error_errno`: `{error, erl_errno_id(Errno)}`.
+pub(crate) fn esock_make_error_errno(env: Env, err: i32) -> Term {
+    esock_make_error(env, mk_atom(env, &arinsal_drv::errno_id(err)))
+}
+/// `esock_make_invalid`: `{invalid, What}`.
+pub(crate) fn esock_make_invalid(env: Env, what: &str) -> Term {
+    mk_tuple(env, &[mk_atom(env, "invalid"), mk_atom(env, what)])
 }
 /// `esock_raise_invalid`: raise `{invalid, What}`.
-pub(crate) fn raise_invalid(what: &str) -> Fail {
-    crate::raise(invalid(what))
+pub(crate) fn esock_raise_invalid(env: Env, what: &str) -> Term {
+    let reason = esock_make_invalid(env, what);
+    arinsal_nif::enif_raise_exception(env, reason)
 }
-/// `esock_send_abort_msg`: `{'$socket', Socket, abort, {Ref, Reason}}` to the requestor.
-// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_abort_msg), OTP-29.1.1.
-pub(crate) fn send_abort_msg(env: Env, h: &Sock, req: &Requestor, reason: &O) {
-    let sock_ref = h.make_resource(env);
-    let info = mk_tuple(
-        env,
-        &[nifs::make(env, &req.reference), nifs::make(env, reason)],
-    );
-    let message = mk_socket_msg(env, sock_ref, "abort", info);
-    send_msg(env, &req.pid, message);
+/// `esock_send_abort_msg`: `{'$socket', Socket, abort, {Ref, Reason}}` built in the
+/// requestor's env and sent with it; the env is consumed (`reqP->env = NULL`).
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_abort_msg, mk_abort_msg),
+// OTP-29.1.1.
+pub(crate) fn send_abort_msg(env: Env, sock_ref: Term, req: &mut Requestor, reason: Term) {
+    let msg_env = req.env;
+    let sock_ref = arinsal_nif::enif_make_copy(msg_env, sock_ref);
+    let reason = arinsal_nif::enif_make_copy(msg_env, reason);
+    let info = mk_tuple(msg_env, &[req.r#ref, reason]);
+    let message = mk_socket_msg(msg_env, sock_ref, "abort", info);
+    send_msg(env, &req.pid, message, msg_env);
+    req.env = std::ptr::null_mut();
 }
 /// `MONP`: `enif_monitor_process(env, descP, pid, &mon)`.
-pub(crate) fn monitor_process(env: Env, h: &Sock, pid: &O) -> Option<u64> {
-    let pid = local_pid(pid)?;
+pub(crate) fn monitor_process(env: Env, h: &Handle, pid: &ErlNifPid) -> Option<u64> {
     let mut mon = [0u8; 32];
-    (arinsal_nif::enif_monitor_process(env, h.data(), &pid, &mut mon) == 0)
+    (arinsal_nif::enif_monitor_process(env, h.data(), &pid.pid, &mut mon) == 0)
         .then(|| u64::from_ne_bytes(mon[..8].try_into().unwrap()))
 }
 /// `DEMONP`: `enif_demonitor_process(env, descP, &mon)`.
-pub(crate) fn demonitor_process(env: Env, h: &Sock, _pid: &O, monitor: Option<u64>) {
+pub(crate) fn demonitor_process(env: Env, h: &Handle, monitor: Option<u64>) {
     if let Some(monitor) = monitor {
         let mut mon = [0u8; 32];
         mon[..8].copy_from_slice(&monitor.to_ne_bytes());
@@ -504,15 +526,15 @@ pub(crate) fn demonitor_process(env: Env, h: &Sock, _pid: &O, monitor: Option<u6
     }
 }
 /// `esock_requestor_release`.
-pub(crate) fn requestor_release(env: Env, h: &Sock, st: &mut State, kind: Kind) {
+pub(crate) fn requestor_release(env: Env, h: &Handle, st: &mut State, kind: Kind) {
     if let Some(req) = st.take_current(kind) {
-        demonitor_process(env, h, &req.pid, req.mon);
+        demonitor_process(env, h, req.mon);
     }
 }
 /// `esock_activate_next_{acceptor,writer,reader}`: pop the queue and select for the
 /// next requestor with its own pid. A failed select aborts that requestor with
 /// `{select_failed, Sres}` and the next one is tried.
-pub(crate) fn activate_next(env: Env, h: &Sock, st: &mut State, fd: i32, kind: Kind) -> bool {
+pub(crate) fn activate_next(env: Env, h: &Handle, st: &mut State, fd: i32, kind: Kind) -> bool {
     loop {
         if !st.pop(kind) {
             return false;
@@ -521,16 +543,21 @@ pub(crate) fn activate_next(env: Env, h: &Sock, st: &mut State, fd: i32, kind: K
             return false;
         };
         let sres = match kind {
-            Kind::Acceptor | Kind::Reader => {
-                select_read(env, h, fd, Some(&req.pid), &req.reference)
-            }
-            Kind::Writer => select_write(env, h, fd, Some(&req.pid), &req.reference),
+            Kind::Acceptor | Kind::Reader => select_read(env, h, fd, Some(&req.pid), req.r#ref),
+            Kind::Writer => select_write(env, h, fd, Some(&req.pid), req.r#ref),
         };
         if sres < 0 {
-            let reason = pair(atom("select_failed"), O::Int(sres.into()));
-            send_abort_msg(env, h, &req, &reason);
-            demonitor_process(env, h, &req.pid, req.mon);
-            st.set_current(kind, None);
+            let reason = mk_tuple(
+                env,
+                &[
+                    mk_atom(env, "select_failed"),
+                    arinsal_nif::enif_make_int(env, sres),
+                ],
+            );
+            if let Some(mut req) = st.take_current(kind) {
+                send_abort_msg(env, h.make_resource(env), &mut req, reason);
+                demonitor_process(env, h, req.mon);
+            }
         } else {
             match kind {
                 Kind::Writer => st.or_write_state(state_bits::SELECTED),
@@ -540,2625 +567,249 @@ pub(crate) fn activate_next(env: Env, h: &Sock, st: &mut State, fd: i32, kind: K
         }
     }
 }
-/// A select that registers for the calling process and ignores failures. The caller holds
-/// the descriptor lock and `st`, so the select is ordered against `close` and the stop
-/// callback. Superseded by [`select_read`] and [`select_write`] (and the request queues)
-/// in the send and receive paths.
-fn selected(env: Env, h: &Sock, st: &mut State, fd: i32, reference: &O, read: bool) -> O {
-    let sres = if read {
-        select_read(env, h, fd, None, reference)
-    } else {
-        select_write(env, h, fd, None, reference)
-    };
-    if sres >= 0 {
-        if read {
-            st.or_read_state(state_bits::SELECTED);
-        } else {
-            st.or_write_state(state_bits::SELECTED);
-        }
-    }
-    atom("select")
-}
-fn fail(err: &io::Error) -> O {
-    errno(err.raw_os_error().unwrap_or(libc::EINVAL))
-}
-fn io_result(result: io::Result<()>) -> O {
-    match result {
-        Ok(()) => atom("ok"),
-        Err(e) => fail(&e),
-    }
-}
-fn invalid(what: &str) -> O {
-    pair(atom("invalid"), atom(what))
-}
-fn integer(value: &O) -> Result<i32, Fail> {
-    number(value)
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or(Fail::BADARG)
-}
-fn u16_value(value: &O) -> Option<u16> {
-    number(value).and_then(|n| u16::try_from(n).ok())
-}
-fn tuple_ip(value: &O) -> Option<IpAddr> {
-    let O::Tuple(parts) = value else { return None };
-    match parts.as_slice() {
-        [a, b, c, d] => Some(IpAddr::V4(Ipv4Addr::new(
-            u8::try_from(number(a)?).ok()?,
-            u8::try_from(number(b)?).ok()?,
-            u8::try_from(number(c)?).ok()?,
-            u8::try_from(number(d)?).ok()?,
-        ))),
-        [a, b, c, d, e, f, g, h] => Some(IpAddr::V6(Ipv6Addr::new(
-            u16_value(a)?,
-            u16_value(b)?,
-            u16_value(c)?,
-            u16_value(d)?,
-            u16_value(e)?,
-            u16_value(f)?,
-            u16_value(g)?,
-            u16_value(h)?,
-        ))),
-        _ => None,
-    }
-}
-/// `enif_get_int`.
-fn get_int(value: &O) -> Option<i32> {
-    number(value).and_then(|n| i32::try_from(n).ok())
-}
 
-/// `enif_get_uint`.
-fn get_uint(value: &O) -> Option<u32> {
-    number(value).and_then(|n| u32::try_from(n).ok())
-}
-
-/// `enif_get_ulong` for values that fit `i64` (ioctl request codes do).
-fn get_ulong(value: &O) -> Option<u64> {
-    number(value).and_then(|n| u64::try_from(n).ok())
-}
-
-/// Port of erts/emulator/nifs/common/socket_util.c:1769 (esock_decode_in_addr), OTP-29.1.1.
-fn decode_in_addr(value: &O) -> Option<Ipv4Addr> {
-    match value {
-        O::Atom(s) if s == "loopback" => Some(Ipv4Addr::LOCALHOST),
-        O::Atom(s) if s == "any" => Some(Ipv4Addr::UNSPECIFIED),
-        O::Atom(s) if s == "broadcast" => Some(Ipv4Addr::BROADCAST),
-        O::Tuple(parts) if parts.len() == 4 => {
-            let oct = |v: &O| {
-                let n = get_int(v)?;
-                (0..=255).contains(&n).then_some(n as u8)
-            };
-            Some(Ipv4Addr::new(
-                oct(&parts[0])?,
-                oct(&parts[1])?,
-                oct(&parts[2])?,
-                oct(&parts[3])?,
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// Port of erts/emulator/nifs/common/socket_util.c:1881 (esock_decode_in6_addr), OTP-29.1.1.
-fn decode_in6_addr(value: &O) -> Option<Ipv6Addr> {
-    match value {
-        O::Atom(s) if s == "loopback" => Some(Ipv6Addr::LOCALHOST),
-        O::Atom(s) if s == "any" => Some(Ipv6Addr::UNSPECIFIED),
-        O::Tuple(parts) if parts.len() == 8 => {
-            let seg = |v: &O| {
-                let n = get_int(v)?;
-                (0..=65535).contains(&n).then_some(n as u16)
-            };
-            Some(Ipv6Addr::new(
-                seg(&parts[0])?,
-                seg(&parts[1])?,
-                seg(&parts[2])?,
-                seg(&parts[3])?,
-                seg(&parts[4])?,
-                seg(&parts[5])?,
-                seg(&parts[6])?,
-                seg(&parts[7])?,
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// Port of erts/emulator/nifs/common/socket_util.c:2163 (esock_decode_domain), OTP-29.1.1.
-enum DomainDecode {
-    Inet,
-    Inet6,
-    Local,
-    Unspec,
-    Native(i32),
-}
-
-fn decode_domain(value: &O) -> Option<DomainDecode> {
-    match name(value) {
-        Some("inet") => Some(DomainDecode::Inet),
-        Some("inet6") => Some(DomainDecode::Inet6),
-        Some("local") => Some(DomainDecode::Local),
-        Some("unspec") => Some(DomainDecode::Unspec),
-        _ => Some(DomainDecode::Native(get_int(value)?)),
-    }
-}
-
-/// Port of erts/emulator/nifs/common/socket_util.c:484 (esock_decode_sockaddr) for
-/// `AF_INET` / `AF_INET6`, OTP-29.1.1. `port` is `GET_INT` then `htons` (truncates to u16).
-pub(super) fn to_addr(value: &O) -> Option<SocketAddr> {
-    match decode_domain(field(value, "family")?)? {
-        DomainDecode::Inet => {
-            let port = get_int(field(value, "port")?)? as u16;
-            let ip = decode_in_addr(field(value, "addr")?)?;
-            Some(SocketAddr::new(ip.into(), port))
-        }
-        DomainDecode::Inet6 => {
-            let port = get_int(field(value, "port")?)? as u16;
-            let flowinfo = get_uint(field(value, "flowinfo")?)?;
-            let scope_id = get_uint(field(value, "scope_id")?)?;
-            let ip = decode_in6_addr(field(value, "addr")?)?;
-            Some(SocketAddr::V6(SocketAddrV6::new(
-                ip, port, flowinfo, scope_id,
-            )))
-        }
-        _ => None,
-    }
-}
-pub(super) fn from_addr(addr: SocketAddr) -> O {
-    match addr {
-        SocketAddr::V4(a) => map(&[
-            ("family", atom("inet")),
-            (
-                "addr",
-                O::tuple(a.ip().octets().map(|x| O::Int(x.into())).into()),
-            ),
-            ("port", O::Int(a.port().into())),
-        ]),
-        SocketAddr::V6(a) => map(&[
-            ("family", atom("inet6")),
-            (
-                "addr",
-                O::tuple(a.ip().segments().map(|x| O::Int(x.into())).into()),
-            ),
-            ("port", O::Int(a.port().into())),
-            ("flowinfo", O::Int(a.flowinfo().into())),
-            ("scope_id", O::Int(a.scope_id().into())),
-        ]),
-    }
-}
-/// Port of erts/emulator/nifs/common/socket_util.c:484 (esock_decode_sockaddr), OTP-29.1.1.
-fn to_sock_addr(value: &O) -> Option<SockAddr> {
-    match decode_domain(field(value, "family")?)? {
-        DomainDecode::Local => {
-            let O::Binary(bytes) = field(value, "path")? else {
-                return None;
-            };
-            raw::decode_sockaddr_un(bytes)
-        }
-        DomainDecode::Unspec => {
-            let O::Binary(bytes) = field(value, "addr")? else {
-                return None;
-            };
-            raw::decode_sockaddr_native(libc::AF_UNSPEC, bytes)
-        }
-        DomainDecode::Native(family) => {
-            let O::Binary(bytes) = field(value, "addr")? else {
-                return None;
-            };
-            raw::decode_sockaddr_native(family, bytes)
-        }
-        DomainDecode::Inet | DomainDecode::Inet6 => to_addr(value).map(SockAddr::from),
-    }
-}
-fn from_sock_addr(value: &SockAddr) -> Option<O> {
-    value.as_socket().map(from_addr).or_else(|| {
-        if value.domain() != Domain::UNIX {
-            return None;
-        }
-        // Port of erts/emulator/nifs/common/socket_util.c (esock_encode_sockaddr_un),
-        // OTP-29.1.1: an unnamed local socket is encoded with an empty path; Linux abstract
-        // names retain their leading NUL byte in the returned path binary.
-        let path = value
-            .as_pathname()
-            .map(|path| path.as_os_str().as_bytes().to_vec())
-            .or_else(|| {
-                value.as_abstract_namespace().map(|name| {
-                    let mut path = Vec::with_capacity(name.len() + 1);
-                    path.push(0);
-                    path.extend_from_slice(name);
-                    path
-                })
-            })
-            .unwrap_or_default();
-        Some(map(&[("family", atom("local")), ("path", O::Binary(path))]))
-    })
-}
-
-fn open(env: Env, args: &[O]) -> Result<O, Fail> {
-    // Port of erts/emulator/nifs/common/prim_socket_nif.c:5733 (nif_open), OTP-29.1.1.
-    let owner = self_pid(env);
-    let (domain, kind, protocol) = if args.len() == 4 {
-        let domain = match name(&args[0]) {
-            Some("inet") => Domain::IPV4,
-            Some("inet6") => Domain::IPV6,
-            Some("local") => Domain::UNIX,
-            _ => return Ok(invalid("domain")),
-        };
-        let kind = match name(&args[1]) {
-            Some("stream") => Type::STREAM,
-            Some("dgram") => Type::DGRAM,
-            Some("seqpacket") => Type::SEQPACKET,
-            Some("raw") => Type::RAW,
-            _ => return Ok(invalid("type")),
-        };
-        let protocol = integer(&args[2])?;
-        if !matches!(args[3], O::Map(_)) {
-            return Err(Fail::BADARG);
-        }
-        (domain, kind, protocol)
-    } else {
-        let fd = integer(&args[0])?;
-        if fd < 0 {
-            return Ok(error("ebadf"));
-        }
-        // SAFETY: dup creates a fresh descriptor; mark it close-on-exec before
-        // transferring ownership to the Socket.
-        let copied = unsafe {
-            let copied = libc::dup(fd);
-            if copied >= 0 && libc::fcntl(copied, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                let error = io::Error::last_os_error();
-                libc::close(copied);
-                return Ok(fail(&error));
-            }
-            copied
-        };
-        if copied < 0 {
-            return Ok(last_error());
-        }
-        // SAFETY: copied is a valid, uniquely owned descriptor from dup.
-        let socket = unsafe { Socket::from_raw_fd(copied) };
-        if let Err(e) = socket.set_nonblocking(true) {
-            return Ok(fail(&e));
-        }
-        let domain = match socket.local_addr().map(|addr| i32::from(addr.family())) {
-            Ok(libc::AF_INET6) => libc::AF_INET6,
-            Ok(libc::AF_UNIX) => libc::AF_UNIX,
-            _ => libc::AF_INET,
-        };
-        let kind = match socket.r#type() {
-            Ok(t) if t == Type::DGRAM => libc::SOCK_DGRAM,
-            Ok(t) if t == Type::RAW => libc::SOCK_RAW,
-            Ok(t) if t == Type::SEQPACKET => libc::SOCK_SEQPACKET,
-            _ => libc::SOCK_STREAM,
-        };
-        let protocol = field(&args[1], "protocol")
-            .and_then(number)
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(match (domain, kind) {
-                (libc::AF_INET | libc::AF_INET6, libc::SOCK_STREAM) => libc::IPPROTO_TCP,
-                (libc::AF_INET | libc::AF_INET6, libc::SOCK_DGRAM) => libc::IPPROTO_UDP,
-                _ => 0,
-            });
-        let (dbg, use_registry) = initial_flags(Some(&args[1]));
-        let sock = socket.into_raw_fd();
-        return Ok(ok(reference(
-            env,
-            sock,
-            domain,
-            kind,
-            protocol,
-            owner,
-            dbg,
-            use_registry,
-            fd,
-            true,
-        )));
-    };
-    let proto = (protocol != 0).then_some(Protocol::from(protocol));
-    match Socket::new(domain, kind, proto) {
-        Ok(socket) => {
-            if let Err(e) = socket.set_nonblocking(true) {
-                return Ok(fail(&e));
-            }
-            let d = if domain == Domain::IPV4 {
-                libc::AF_INET
-            } else if domain == Domain::IPV6 {
-                libc::AF_INET6
-            } else {
-                libc::AF_UNIX
-            };
-            let k = if kind == Type::STREAM {
-                libc::SOCK_STREAM
-            } else if kind == Type::DGRAM {
-                libc::SOCK_DGRAM
-            } else if kind == Type::SEQPACKET {
-                libc::SOCK_SEQPACKET
-            } else {
-                libc::SOCK_RAW
-            };
-            let (dbg, use_registry) = initial_flags(Some(&args[3]));
-            Ok(ok(reference(
-                env,
-                socket.into_raw_fd(),
-                d,
-                k,
-                protocol,
-                owner,
-                dbg,
-                use_registry,
-                INVALID_SOCKET,
-                true,
-            )))
-        }
-        Err(e) => Ok(fail(&e)),
-    }
-}
-
-fn bind(args: &[O]) -> Result<O, Fail> {
-    if args.len() == 3 {
-        return Err(crate::notsup());
-    }
-    let h = handle(&args[0])?;
-    let Some(addr) = to_sock_addr(&args[1]) else {
-        return Ok(invalid("sockaddr"));
-    };
-    let mut st = h.lock_read();
-    Ok(match st.open_sock(st.read_state()) {
-        Some(fd) => {
-            let result = raw::with_sock(fd, |s| io_result(s.bind(&addr)));
-            if result == atom("ok") {
-                st.or_read_state(state_bits::BOUND);
-            }
-            result
-        }
-        None => error("closed"),
-    })
-}
-fn connect(env: Env, args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let target = if args.len() == 3 {
-        if !matches!(args[1], O::Ref { .. }) {
-            return Err(Fail::BADARG);
-        }
-        Some(to_sock_addr(&args[2]))
-    } else {
-        None
-    };
-    let mut st = h.lock_write();
-    let Some(fd) = st.open_sock(st.write_state()) else {
-        return Ok(error("closed"));
-    };
-    let Some(me) = self_pid(env) else {
-        return Err(Fail::BADARG);
-    };
-    if st.current_writer().is_some() {
-        return Ok(error_invalid("state"));
-    }
-    if let Some(connector) = st.connector() {
-        if connector.pid != me {
-            return if target.is_some() {
-                Ok(error("already"))
-            } else {
-                Err(raise_invalid("state"))
-            };
-        }
-        if let Some(req) = st.take_connector() {
-            demonitor_process(env, &h, &req.pid, req.mon);
-        }
-        st.and_write_state(!state_bits::CONNECTING);
-        let result = verify_is_connected(fd);
-        if result == atom("ok") {
-            st.or_write_state(state_bits::CONNECTED);
-        }
-        return Ok(result);
-    }
-    let Some(target) = target else {
-        return Err(raise_invalid("state"));
-    };
-    let Some(addr) = target else {
-        return Ok(invalid("sockaddr"));
-    };
-    match raw::with_sock(fd, |s| s.connect(&addr)) {
-        Ok(()) => {
-            st.or_write_state(state_bits::CONNECTED);
-            Ok(atom("ok"))
-        }
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {
-            let sres = select_write(env, &h, fd, None, &args[1]);
-            if sres < 0 {
-                return Err(raise_select("select_write", sres));
-            }
-            let mon = monitor_process(env, &h, &me);
-            st.set_connector(Some(Requestor {
-                pid: me,
-                reference: args[1].clone(),
-                mon,
-            }));
-            st.or_write_state(state_bits::CONNECTING | state_bits::SELECTED);
-            Ok(atom("select"))
-        }
-        Err(e) => Ok(fail(&e)),
-    }
-}
-fn verify_is_connected(fd: i32) -> O {
-    let mut code = 0i32;
-    let mut len = std::mem::size_of_val(&code) as libc::socklen_t;
-    // SAFETY: code and len point to initialized writable stack storage.
-    let status = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&mut code as *mut i32).cast(),
-            &mut len,
-        )
-    };
-    if status < 0 {
-        last_error()
-    } else if code == 0 {
-        atom("ok")
-    } else {
-        errno(code)
-    }
-}
-fn is_would_block(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(libc::EAGAIN)
-}
-fn listen(args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let backlog = match integer(&args[1]) {
-        Ok(backlog) => backlog,
-        Err(_) if number(&args[1]).is_some() => {
-            return Ok(invalid_integer_range(number(&args[1]).unwrap_or_default()));
-        }
-        Err(error) => return Err(error),
-    };
-    let mut st = h.lock_read();
-    let Some(fd) = st.open_sock(st.read_state()) else {
-        return Ok(error("closed"));
-    };
-    Ok(match raw::with_sock(fd, |s| s.listen(backlog)) {
-        Ok(()) => {
-            st.or_read_state(state_bits::LISTENING);
-            atom("ok")
-        }
-        Err(e) => fail(&e),
-    })
-}
-fn invalid_integer_range(value: i64) -> O {
-    pair(atom("invalid"), pair(atom("integer_range"), O::Int(value)))
-}
-fn accept(env: Env, args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let mut st = h.lock_both();
-    let Some(fd) = st.open_sock(st.read_state()) else {
-        return Ok(error("closed"));
-    };
-    let Some(caller) = self_pid(env) else {
-        return Err(Fail::BADARG);
-    };
-    if st.current_reader().is_some() {
-        return Ok(error_invalid("state"));
-    }
-    match st.current_acceptor() {
-        None => {
-            st.add_acc_tries(1);
-            match raw::with_sock(fd, |s| s.accept()) {
-                Err(e) => accept_listening_error(env, &h, &mut st, fd, &args[1], &caller, &e),
-                Ok((socket, _)) => Ok(accepted(env, &h, &mut st, socket.into_raw_fd(), &caller)),
-            }
-        }
-        Some(current) if current.pid == caller => {
-            accept_accepting_current(env, &h, &mut st, fd, &args[1])
-        }
-        Some(_) => {
-            if st.search4pid(Kind::Acceptor, &caller) {
-                Err(raise_invalid("state"))
-            } else {
-                st.push(env, &h, Kind::Acceptor, &caller, &args[1]);
-                Ok(atom("select"))
-            }
-        }
-    }
-}
-fn accept_listening_error(
-    env: Env,
-    h: &Sock,
-    st: &mut State,
-    fd: i32,
-    reference: &O,
-    caller: &O,
-    e: &io::Error,
-) -> Result<O, Fail> {
-    if !is_would_block(e) {
-        st.add_acc_fails(1);
-        return Ok(fail(e));
-    }
-    let mon = monitor_process(env, h, caller);
-    st.set_current(
-        Kind::Acceptor,
-        Some(Requestor {
-            pid: caller.clone(),
-            reference: reference.clone(),
-            mon,
-        }),
-    );
-    accept_busy_retry(env, h, st, fd, reference, None)
-}
-fn accept_busy_retry(
-    env: Env,
-    h: &Sock,
-    st: &mut State,
-    fd: i32,
-    reference: &O,
-    pid: Option<&O>,
-) -> Result<O, Fail> {
-    let sres = select_read(env, h, fd, pid, reference);
-    if sres < 0 {
-        if let Some(current) = st.current_acceptor() {
-            demonitor_process(env, h, &current.pid, current.mon);
-        }
-        if !activate_next(env, h, st, fd, Kind::Acceptor) {
-            st.and_read_state(!state_bits::ACCEPTING);
-            st.set_current(Kind::Acceptor, None);
-        }
-        return Err(raise_select("select_read", sres));
-    }
-    st.or_read_state(state_bits::ACCEPTING | state_bits::SELECTED);
-    Ok(atom("select"))
-}
-fn accept_accepting_current(
-    env: Env,
-    h: &Sock,
-    st: &mut State,
-    fd: i32,
-    reference: &O,
-) -> Result<O, Fail> {
-    st.add_acc_tries(1);
-    match raw::with_sock(fd, |s| s.accept()) {
-        Ok((socket, _)) => {
-            let Some(current) = st.current_acceptor() else {
-                return Err(Fail::BADARG);
-            };
-            let result = accepted(env, h, st, socket.into_raw_fd(), &current.pid);
-            demonitor_process(env, h, &current.pid, current.mon);
-            if !activate_next(env, h, st, fd, Kind::Acceptor) {
-                st.and_read_state(!state_bits::ACCEPTING);
-                st.set_current(Kind::Acceptor, None);
-            }
-            Ok(result)
-        }
-        Err(e) if is_would_block(&e) => {
-            st.add_acc_waits(1);
-            let Some(current) = st.current_acceptor() else {
-                return Err(Fail::BADARG);
-            };
-            let result = cancel_read_select(env, h, fd);
-            if result != atom("ok") {
-                return Ok(result);
-            }
-            send_abort_msg(env, h, &current, &atom("cancelled"));
-            st.set_current(
-                Kind::Acceptor,
-                Some(Requestor {
-                    pid: current.pid.clone(),
-                    reference: reference.clone(),
-                    mon: current.mon,
-                }),
-            );
-            accept_busy_retry(env, h, st, fd, reference, Some(&current.pid))
-        }
-        Err(e) => {
-            st.add_acc_fails(1);
-            requestor_release(env, h, st, Kind::Acceptor);
-            let result = fail(&e);
-            let reason = errno_reason(&e);
-            while st.pop(Kind::Acceptor) {
-                if let Some(request) = st.take_current(Kind::Acceptor) {
-                    send_abort_msg(env, h, &request, &reason);
-                    demonitor_process(env, h, &request.pid, request.mon);
-                }
-            }
-            st.set_current(Kind::Acceptor, None);
-            Ok(result)
-        }
-    }
-}
-fn errno_reason(err: &io::Error) -> O {
-    match &fail(err) {
-        O::Tuple(parts) if parts.len() == 2 => parts[1].clone(),
-        other => other.clone(),
-    }
-}
-fn accepted(env: Env, h: &Handle, st: &mut State, sock: i32, pid: &O) -> O {
-    st.add_acc_success(1);
-    if let Err(e) = raw::with_sock(sock, |s| s.set_nonblocking(true)) {
-        return fail(&e);
-    }
-    let accepted = reference(
-        env,
-        sock,
-        h.domain,
-        h.type_,
-        h.protocol,
-        Some(pid.clone()),
-        st.dbg(),
-        st.use_reg(),
-        INVALID_SOCKET,
-        true,
-    );
-    if let Ok(new) = handle(&accepted) {
-        let mut child = new.lock_both();
-        child.set_r_buf_sz(st.r_buf_sz());
-        child.set_r_num(st.r_num());
-        child.set_r_ctrl_sz(st.r_ctrl_sz());
-        child.set_w_ctrl_sz(st.w_ctrl_sz());
-        child.set_iow(st.iow());
-        child.or_write_state(state_bits::CONNECTED);
-    }
-    ok(accepted)
-}
-/// `IOV_MAX`: the most elements `enif_inspect_iovec` takes per call.
-const IOV_MAX: usize = 1024;
-/// `esock_make_error_integer_range`.
-fn integer_range(value: &O) -> O {
-    pair(atom("invalid"), pair(atom("integer_range"), value.clone()))
-}
-/// `GET_INT` with the `integer_range` / `badarg` fallbacks of the send NIFs.
-fn int_arg(value: &O) -> Result<i32, Result<O, Fail>> {
-    match integer(value) {
-        Ok(number) => Ok(number),
-        Err(error) => match value {
-            O::Int(_) | O::BigInt(_) => Err(Ok(integer_range(value))),
-            _ => Err(Err(error)),
-        },
-    }
-}
-fn nif_send(env: Env, args: &[O], destination: Option<&O>) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let (flags, reference) = if destination.is_some() {
-        (&args[3], &args[4])
-    } else {
-        (&args[2], &args[3])
-    };
-    let O::Binary(data) = &args[1] else {
-        return Err(Fail::BADARG);
-    };
-    if !matches!(reference, O::Ref { .. }) {
-        return Err(Fail::BADARG);
-    }
-    let flags = match int_arg(flags) {
-        Ok(flags) => flags,
-        Err(result) => return result,
-    };
-    let address = match destination {
-        Some(address) => match to_sock_addr(address) {
-            Some(address) => Some(address),
-            None => return Ok(invalid("sockaddr")),
-        },
-        None => None,
-    };
-    essio_send(env, &h, reference, data, flags, address.as_ref())
-}
-/// `essio_send` and `essio_sendto`.
-fn essio_send(
-    env: Env,
-    h: &Sock,
-    send_ref: &O,
-    data: &[u8],
-    flags: i32,
-    to: Option<&SockAddr>,
-) -> Result<O, Fail> {
-    let mut st = h.lock_write();
-    let Some(fd) = st.open_sock(st.write_state()) else {
-        return Ok(error("closed"));
-    };
-    if st.connector().is_some() {
-        return Ok(error_invalid("state"));
-    }
-    if let Some(result) = send_check_writer(env, h, &mut st, send_ref)? {
-        return Ok(result);
-    }
-    st.add_write_tries(1);
-    let result = raw::with_sock(fd, |s| match to {
-        Some(address) => s.send_to_with_flags(data, address, flags),
-        None => s.send_with_flags(data, flags),
-    });
-    send_check_result(env, h, &mut st, fd, result, data.len(), false, send_ref)
-}
-/// The binaries `enif_inspect_iovec` took, and what is left of the list.
-struct IoVec<'a> {
-    slices: Vec<IoSlice<'a>>,
-    tail: Tail<'a>,
-}
-/// The rest of the list after the first `IOV_MAX` elements.
-struct Tail<'a> {
-    elems: &'a [O],
-    term: &'a O,
-}
-impl Tail<'_> {
-    /// `enif_is_empty_list(tail)`.
-    fn is_empty(&self) -> bool {
-        self.elems.is_empty() && *self.term == O::Nil
-    }
-    /// The loop skipping empty binaries at the head of the tail.
-    fn skip_empty_binaries(&mut self) {
-        while let Some(O::Binary(binary)) = self.elems.first() {
-            if !binary.is_empty() {
-                break;
-            }
-            self.elems = &self.elems[1..];
-        }
-    }
-}
-/// Port of erts/emulator/beam/erl_nif.c (enif_inspect_iovec) and
-/// erts/emulator/nifs/unix/unix_socket_syncio.c (essio_sendv), OTP-29.1.1.
-fn inspect_iovec(value: &O) -> Option<IoVec<'_>> {
-    let (elems, term): (&[O], &O) = match value {
-        O::Nil => (&[], value),
-        O::List { elems, tail } => (elems, tail),
-        _ => return None,
-    };
-    let taken = elems.len().min(IOV_MAX);
-    let mut slices = Vec::new();
-    for element in &elems[..taken] {
-        let O::Binary(binary) = element else {
-            return None;
-        };
-        if !binary.is_empty() {
-            slices.push(IoSlice::new(binary.as_slice()));
-        }
-    }
-    let tail = Tail {
-        elems: &elems[taken..],
-        term,
-    };
-    if tail.elems.is_empty() && *tail.term != O::Nil {
-        return None;
-    }
-    Some(IoVec { slices, tail })
-}
-/// The part of `essio_sendv` and `essio_sendmsg` after the iovec is inspected:
-/// the iovec limits and the data size.
-fn iovec_data_size(h: &Handle, iovec: &mut IoVec<'_>, data_in_tail: bool) -> Result<usize, O> {
-    if iovec.slices.len() > IOV_MAX {
-        if is_stream(h) {
-            iovec.slices.truncate(IOV_MAX);
-        } else {
-            return Err(invalid("iov"));
-        }
-    }
-    if data_in_tail && !is_stream(h) {
-        return Err(invalid("iov"));
-    }
-    let mut size = 0usize;
-    for slice in &iovec.slices {
-        size = match size
-            .checked_add(slice.len())
-            .filter(|size| isize::try_from(*size).is_ok())
-        {
-            Some(size) => size,
-            None => return Err(invalid("iov")),
-        };
-    }
-    Ok(size)
-}
-fn nif_sendv(env: Env, args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    if !matches!(args[2], O::Ref { .. }) {
-        return Err(Fail::BADARG);
-    }
-    essio_sendv(env, &h, &args[2], &args[1])
-}
-/// `essio_sendv`.
-fn essio_sendv(env: Env, h: &Sock, send_ref: &O, iov: &O) -> Result<O, Fail> {
-    let mut st = h.lock_write();
-    let Some(fd) = st.open_sock(st.write_state()) else {
-        return Ok(error("closed"));
-    };
-    if st.connector().is_some() {
-        return Ok(error_invalid("state"));
-    }
-    if let Some(result) = send_check_writer(env, h, &mut st, send_ref)? {
-        return Ok(result);
-    }
-    let Some(mut iovec) = inspect_iovec(iov) else {
-        return Ok(invalid("iov"));
-    };
-    let data_in_tail = !iovec.tail.is_empty();
-    let size = match iovec_data_size(h, &mut iovec, data_in_tail) {
-        Ok(size) => size,
-        Err(result) => return Ok(result),
-    };
-    st.add_write_tries(1);
-    let result = raw::with_fd(fd, |s| {
-        rustix::io::writev(s, &iovec.slices).map_err(io::Error::from)
-    });
-    send_check_result(env, h, &mut st, fd, result, size, data_in_tail, send_ref)
-}
-fn nif_sendmsg(env: Env, args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let (message, reference, iov) = (&args[1], &args[3], &args[4]);
-    if !matches!(reference, O::Ref { .. }) || !matches!(message, O::Map(_)) {
-        return Err(Fail::BADARG);
-    }
-    let flags = match int_arg(&args[2]) {
-        Ok(flags) => flags,
-        Err(result) => return result,
-    };
-    essio_sendmsg(env, &h, reference, message, flags, iov)
-}
-/// `essio_sendmsg`.
-fn essio_sendmsg(
-    env: Env,
-    h: &Sock,
-    send_ref: &O,
-    message: &O,
-    flags: i32,
-    iov: &O,
-) -> Result<O, Fail> {
-    let mut st = h.lock_write();
-    let Some(fd) = st.open_sock(st.write_state()) else {
-        return Ok(error("closed"));
-    };
-    if st.connector().is_some() {
-        return Ok(error_invalid("state"));
-    }
-    if let Some(result) = send_check_writer(env, h, &mut st, send_ref)? {
-        return Ok(result);
-    }
-    let address = match field(message, "addr") {
-        None => None,
-        Some(address) => match to_sock_addr(address) {
-            Some(address) => Some(address),
-            None => return Ok(invalid("addr")),
-        },
-    };
-    let Some(mut iovec) = inspect_iovec(iov) else {
-        return Ok(invalid("iov"));
-    };
-    iovec.tail.skip_empty_binaries();
-    let data_in_tail = !iovec.tail.is_empty();
-    let size = match iovec_data_size(h, &mut iovec, data_in_tail) {
-        Ok(size) => size,
-        Err(result) => return Ok(result),
-    };
-    if let Some(ctrl) = field(message, "ctrl") {
-        match list(ctrl) {
-            Some([]) => {}
-            Some(_) => return Err(crate::notsup()),
-            None => return Ok(invalid("ctrl")),
-        }
-    }
-    st.add_write_tries(1);
-    let buffers: Vec<IoSlice<'_>> = iovec
-        .slices
-        .iter()
-        .map(|slice| IoSlice::new(slice))
-        .collect();
-    let result = raw::with_sock(fd, |s| {
-        let mut header = MsgHdr::new().with_buffers(&buffers);
-        if let Some(address) = address.as_ref() {
-            header = header.with_addr(address);
-        }
-        s.sendmsg(&header, flags)
-    });
-    send_check_result(env, h, &mut st, fd, result, size, data_in_tail, send_ref)
-}
-/// `send_check_writer`: `Some` is the result to return, `None` means this
-/// process is the current writer or there is none.
-fn send_check_writer(env: Env, h: &Sock, st: &mut State, reference: &O) -> Result<Option<O>, Fail> {
-    let Some(current) = st.current_writer() else {
-        return Ok(None);
-    };
-    let Some(caller) = self_pid(env) else {
-        return Err(Fail::BADARG);
-    };
-    if current.pid == caller {
-        return Ok(None);
-    }
-    if st.search4pid(Kind::Writer, &caller) {
-        return Err(raise_invalid("state"));
-    }
-    st.push(env, h, Kind::Writer, &caller, reference);
-    Ok(Some(atom("select")))
-}
-/// `send_check_result`.
-#[allow(clippy::too_many_arguments)]
-fn send_check_result(
-    env: Env,
-    h: &Sock,
-    st: &mut State,
-    fd: i32,
-    result: io::Result<usize>,
-    data_size: usize,
-    data_in_tail: bool,
-    send_ref: &O,
-) -> Result<O, Fail> {
-    match result {
-        Err(e) => {
-            let err = e.raw_os_error().unwrap_or(libc::EINVAL);
-            if err != libc::EAGAIN && err != libc::EINTR {
-                Ok(send_check_fail(env, h, st, &e))
-            } else {
-                send_check_retry(env, h, st, fd, None, send_ref)
-            }
-        }
-        Ok(written) => {
-            debug_assert!(data_size >= written);
-            if written < data_size {
-                send_check_retry(env, h, st, fd, Some(written), send_ref)
-            } else if data_in_tail {
-                send_check_retry(env, h, st, fd, Some(written), &atom("iov"))
-            } else {
-                Ok(send_check_ok(env, h, st, fd, written))
-            }
-        }
-    }
-}
-/// `send_check_ok`.
-fn send_check_ok(env: Env, h: &Sock, st: &mut State, fd: i32, written: usize) -> O {
-    st.add_write_pkg(1);
-    st.add_write_byte(written as u64);
-    st.add_write_pkg_max_cnt(written as u64);
-    st.finish_write_pkg_max();
-    if let Some(current) = st.current_writer() {
-        demonitor_process(env, h, &current.pid, current.mon);
-    }
-    if !activate_next(env, h, st, fd, Kind::Writer) {
-        st.set_current(Kind::Writer, None);
-    }
-    atom("ok")
-}
-/// `send_check_fail`.
-fn send_check_fail(env: Env, h: &Sock, st: &mut State, e: &io::Error) -> O {
-    st.add_write_fails(1);
-    let reason = errno_reason(e);
-    if e.raw_os_error() != Some(libc::EINVAL) && st.current_writer().is_some() {
-        requestor_release(env, h, st, Kind::Writer);
-        send_error_waiting_writers(env, h, st, &reason);
-        st.set_current(Kind::Writer, None);
-    }
-    pair(atom("error"), reason)
-}
-/// `send_error_waiting_writers`: abort every queued writer.
-fn send_error_waiting_writers(env: Env, h: &Sock, st: &mut State, reason: &O) {
-    while st.pop(Kind::Writer) {
-        if let Some(request) = st.take_current(Kind::Writer) {
-            send_abort_msg(env, h, &request, reason);
-            demonitor_process(env, h, &request.pid, request.mon);
-        }
-    }
-}
-/// `send_check_retry`: `written` is `None` when the send would have blocked.
-fn send_check_retry(
-    env: Env,
-    h: &Sock,
-    st: &mut State,
-    fd: i32,
-    written: Option<usize>,
-    send_ref: &O,
-) -> Result<O, Fail> {
-    if let Some(written) = written {
-        st.add_write_pkg_max_cnt(written as u64);
-        if !is_stream(h) {
-            st.finish_write_pkg_max();
-            st.add_write_pkg(1);
-            st.add_write_byte(written as u64);
-            if let Some(current) = st.current_writer() {
-                demonitor_process(env, h, &current.pid, current.mon);
-            }
-            if !activate_next(env, h, st, fd, Kind::Writer) {
-                st.set_current(Kind::Writer, None);
-            }
-            return Ok(ok(O::Int(written as i64)));
-        }
-    }
-    match st.current_writer() {
-        None => {
-            let Some(pid) = self_pid(env) else {
-                return Err(Fail::BADARG);
-            };
-            let mon = monitor_process(env, h, &pid);
-            st.set_current(
-                Kind::Writer,
-                Some(Requestor {
-                    pid,
-                    reference: send_ref.clone(),
-                    mon,
-                }),
-            );
-        }
-        Some(mut current) => {
-            current.reference = send_ref.clone();
-            st.set_current(Kind::Writer, Some(current));
-        }
-    }
-    if *send_ref == atom("iov") {
-        return Ok(pair(
-            atom("iov"),
-            O::Int(written.unwrap_or_default() as i64),
-        ));
-    }
-    let sres = select_write(env, h, fd, None, send_ref);
-    if sres < 0 {
-        if let Some(current) = st.current_writer() {
-            demonitor_process(env, h, &current.pid, current.mon);
-        }
-        let reason = pair(atom("select_write"), O::Int(sres.into()));
-        requestor_release(env, h, st, Kind::Writer);
-        send_error_waiting_writers(env, h, st, &reason);
-        st.set_current(Kind::Writer, None);
-        return Err(raise_select("select_write", sres));
-    }
-    st.add_write_waits(1);
-    st.or_write_state(state_bits::SELECTED);
-    Ok(match written {
-        Some(written) => pair(atom("select"), O::Int(written as i64)),
-        None => atom("select"),
-    })
-}
-#[cfg(target_os = "macos")]
-fn sendfile_once(file: i32, socket: i32, offset: i64, count: usize) -> (i32, usize) {
-    let mut sent = count as libc::off_t;
-    // Port of erts/emulator/nifs/unix/unix_socket_syncio.c:9210 (essio_sendfile), OTP-29.1.1.
-    // SAFETY: both fds are owned during the call and sent is a writable output count.
-    let status = unsafe {
-        libc::sendfile(
-            file,
-            socket,
-            offset as libc::off_t,
-            &mut sent,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (status, sent.max(0) as usize)
-}
-#[cfg(target_os = "linux")]
-fn sendfile_once(file: i32, socket: i32, offset: i64, count: usize) -> (i32, usize) {
-    let mut offset = offset as libc::off_t;
-    // Port of erts/emulator/nifs/unix/unix_socket_syncio.c:9186 (essio_sendfile), OTP-29.1.1.
-    // SAFETY: both fds are owned during the call and offset is writable.
-    let sent = unsafe { libc::sendfile(socket, file, &mut offset, count) };
-    (if sent < 0 { -1 } else { 0 }, sent.max(0) as usize)
-}
-fn sendfile(env: Env, args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    if args.len() == 1 {
-        let mut st = h.lock_write();
-        return Ok(if st.sendfile_handle().is_some() {
-            st.set_sendfile_handle(None);
-            atom("ok")
-        } else {
-            pair(atom("error"), pair(atom("invalid"), atom("state")))
-        });
-    }
-    let reference = &args[1];
-    if !matches!(reference, O::Ref { .. }) {
-        return Err(Fail::BADARG);
-    }
-    let offset = number(&args[2]).ok_or(Fail::BADARG)?;
-    let requested = number(&args[3])
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or(Fail::BADARG)?;
-    let mut st = h.lock_write();
-    let Some(socket) = st.open_sock(st.write_state()) else {
-        return Ok(error("closed"));
-    };
-    if args.len() == 5 {
-        if st.sendfile_handle().is_some() {
-            return Ok(pair(atom("error"), pair(atom("invalid"), atom("state"))));
-        }
-        let fd = integer(&args[4])?;
-        // SAFETY: dup creates a fresh descriptor; mark it close-on-exec before
-        // storing it on the socket handle.
-        let owned = unsafe {
-            let owned = libc::dup(fd);
-            if owned >= 0 && libc::fcntl(owned, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                let error = io::Error::last_os_error();
-                libc::close(owned);
-                return Ok(fail(&error));
-            }
-            owned
-        };
-        if owned < 0 {
-            return Ok(last_error());
-        }
-        st.set_sendfile_handle(Some(owned));
-    }
-    let Some(file_fd) = st.sendfile_handle() else {
-        return Ok(pair(atom("error"), pair(atom("invalid"), atom("state"))));
-    };
-    let mut total = 0usize;
-    for _ in 0..4 {
-        let remaining = if requested == 0 {
-            512 * 1024
-        } else {
-            requested.saturating_sub(total).min(512 * 1024)
-        };
-        if remaining == 0 {
-            break;
-        }
-        let (status, sent) = sendfile_once(file_fd, socket, offset + total as i64, remaining);
-        total += sent;
-        if status < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                st.add_write_waits(1);
-                selected(env, &h, &mut st, socket, reference, false);
-                return Ok(pair(atom("select"), O::Int(total as i64)));
-            }
-            st.set_sendfile_handle(None);
-            return Ok(fail(&err));
-        }
-        if sent == 0 || (requested > 0 && total >= requested) {
-            st.set_sendfile_handle(None);
-            return Ok(ok(O::Int(total as i64)));
-        }
-    }
-    selected(env, &h, &mut st, socket, reference, false);
-    Ok(pair(atom("select"), O::Int(total as i64)))
-}
-const RECV_BUFFER_SIZE_MAX: usize = 16 * 1024 * 1024;
-
-type Early = Result<O, Fail>;
-
-/// `esock_make_error_integer_range`.
-fn integer_range_error(value: &O) -> O {
-    pair(atom("invalid"), pair(atom("integer_range"), value.clone()))
-}
-fn is_integer(value: &O) -> bool {
-    matches!(value, O::Int(_) | O::BigInt(_))
-}
-/// `GET_UINT64` fitting `ssize_t`, else `{invalid, {integer_range, Value}}`.
-fn recv_size(value: &O) -> Result<usize, Early> {
-    match value {
-        O::Int(n) if *n >= 0 => Ok(*n as usize),
-        O::Int(_) | O::BigInt(_) => Err(Ok(integer_range_error(value))),
-        _ => Err(Err(Fail::BADARG)),
-    }
-}
-/// `GET_INT`, else `{invalid, {integer_range, Value}}`.
-fn recv_flags(value: &O) -> Result<i32, Early> {
-    match value {
-        O::Int(n) => i32::try_from(*n).map_err(|_| Ok(integer_range_error(value))),
-        O::BigInt(_) => Err(Ok(integer_range_error(value))),
-        _ => Err(Err(Fail::BADARG)),
-    }
-}
-/// The buffer size, the ctrl size and the flags of `nif_recv`, `nif_recvfrom` and
-/// `nif_recvmsg`, validated in the order of the C code.
-fn recv_args(args: &[O], msg: bool) -> Result<(usize, usize, i32), Early> {
-    if msg {
-        let buf = recv_size(&args[1])?;
-        let ctrl = recv_size(&args[2])?;
-        let flags = recv_flags(&args[3])?;
-        Ok((buf, ctrl, flags))
-    } else {
-        if !is_integer(&args[1]) || !is_integer(&args[2]) {
-            return Err(Err(Fail::BADARG));
-        }
-        let len = recv_size(&args[1])?;
-        let flags = recv_flags(&args[2])?;
-        Ok((len, 0, flags))
-    }
-}
-/// `rBufSz`, `rNum` and `selectRead` of the descriptor.
-struct RecvConfig {
-    buf_sz: usize,
-    num: u32,
-    select_read: bool,
-}
-fn recv_config(st: &State) -> RecvConfig {
-    RecvConfig {
-        buf_sz: st.r_buf_sz().max(1),
-        num: st.r_num(),
-        select_read: st.select_read(),
-    }
-}
-
-/// What `essio_recv`, `essio_recvfrom` and `essio_recvmsg` share for one call.
-struct Receiver<'a> {
-    env: Env,
-    h: &'a Sock,
-    fd: i32,
-    reference: &'a O,
-    caller: &'a O,
-    zero: bool,
-    stream: bool,
-    config: RecvConfig,
-}
-
-fn recv(env: Env, args: &[O], from: bool, msg: bool) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let reference = if msg { &args[4] } else { &args[3] };
-    let zero = name(reference) == Some("zero");
-    if !matches!(reference, O::Ref { .. }) && !zero {
-        return Err(Fail::BADARG);
-    }
-    let (len, ctrl_len, flags) = match recv_args(args, msg) {
-        Ok(decoded) => decoded,
-        Err(early) => return early,
-    };
-    let Some(caller) = self_pid(env) else {
-        return Err(Fail::BADARG);
-    };
-    let mut st = h.lock_read();
-    let config = recv_config(&st);
-    let buf_sz = if len != 0 { len } else { config.buf_sz };
-    // `ctrlSz = (ctrlLen != 0 ? ctrlLen : descP->rCtrlSz)` (essio_recvmsg).
-    let ctrl_len = if msg && ctrl_len == 0 {
-        st.r_ctrl_sz()
-    } else {
-        ctrl_len
-    };
-    let Some(fd) = st.open_sock(st.read_state()) else {
-        return Ok(error("closed"));
-    };
-    let rx = Receiver {
-        env,
-        h: &h,
-        fd,
-        reference,
-        caller: &caller,
-        zero,
-        stream: is_stream(&h),
-        config,
-    };
-    if let Some(early) = rx.check_entry(&mut st) {
-        return early;
-    }
-    st.recv_alloc_buf(buf_sz.min(RECV_BUFFER_SIZE_MAX));
-    let buffer_size = st.recv_buf_len();
-    st.add_read_tries(1);
-    // SAFETY: zeroed storage is valid for a returned sockaddr, and size is initialized.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let mut returned_flags = 0;
-    let mut control: Vec<u64> = Vec::new();
-    let mut control_len = 0usize;
-    let received = if msg {
-        let mut iov = libc::iovec {
-            iov_base: st.recv_buf_ptr().0.cast(),
-            iov_len: buffer_size,
-        };
-        // SAFETY: zeroed msghdr is valid after setting all buffers used by recvmsg.
-        let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-        header.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
-        header.msg_namelen = addr_len;
-        header.msg_iov = &mut iov;
-        header.msg_iovlen = 1;
-        // u64 storage keeps the control buffer aligned for cmsghdr.
-        control = vec![0u64; ctrl_len.div_ceil(8)];
-        if ctrl_len > 0 {
-            header.msg_control = control.as_mut_ptr().cast();
-            header.msg_controllen = ctrl_len as _;
-        }
-        // SAFETY: header points to writable data, iov, control and address buffers with valid lengths.
-        let value = unsafe { libc::recvmsg(rx.fd, &mut header, flags) };
-        addr_len = header.msg_namelen;
-        returned_flags = header.msg_flags;
-        control_len = if ctrl_len > 0 {
-            header.msg_controllen as usize
-        } else {
-            0
-        };
-        value
-    } else {
-        // SAFETY: data and storage are writable buffers with matching lengths.
-        unsafe {
-            libc::recvfrom(
-                rx.fd,
-                st.recv_buf_ptr().0.cast(),
-                buffer_size,
-                flags,
-                (&mut storage as *mut libc::sockaddr_storage).cast(),
-                &mut addr_len,
-            )
-        }
-    };
-    let errno = if received < 0 {
-        io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EINVAL)
-    } else {
-        0
-    };
-    if let Some(early) = rx.check_result(&mut st, received, errno) {
-        return early;
-    }
-    let data = st.recv_create_bin(received as usize);
-    if !msg && !from {
-        return if data.len() < buffer_size {
-            rx.check_partial(&mut st, len, data)
-        } else {
-            rx.check_full(&mut st, len, data)
-        };
-    }
-    let size = data.len() as u64;
-    st.set_r_num_cnt(0);
-    st.add_read_pkg(1);
-    st.add_read_byte(size);
-    st.bump_read_pkg_max(size);
-    let binary = O::Binary(data);
-    let address = if addr_len > 0 {
-        sockaddr_storage_to_term(&storage)
-    } else {
-        None
-    };
-    let message = if msg {
-        let flags = [
-            (libc::MSG_OOB, "oob"),
-            (libc::MSG_PEEK, "peek"),
-            (libc::MSG_DONTROUTE, "dontroute"),
-            (libc::MSG_EOR, "eor"),
-            (libc::MSG_TRUNC, "trunc"),
-            (libc::MSG_CTRUNC, "ctrunc"),
-        ]
-        .into_iter()
-        .filter(|(bit, _)| returned_flags & bit != 0)
-        .map(|(_, name)| atom(name))
-        .collect();
-        let mut entries = vec![
-            (atom("iov"), O::list(vec![binary])),
-            (atom("ctrl"), encode_cmsgs(&control, control_len)),
-            (atom("flags"), O::list(flags)),
-        ];
-        if let Some(addr) = address {
-            entries.push((atom("addr"), addr));
-        }
-        O::Map(entries)
-    } else {
-        pair(address.unwrap_or_else(|| atom("undefined")), binary)
-    };
-    if rx.config.select_read && !rx.zero {
-        rx.check_select(&mut st, pair(atom("select_read"), message))
-    } else {
-        rx.update_current_reader(&mut st);
-        Ok(ok(message))
-    }
-}
-
-/// `CMSG_ALIGN`: Darwin aligns to 4 bytes, elsewhere to `sizeof(size_t)`.
-const CMSG_ALIGNMENT: usize = if cfg!(target_os = "macos") {
-    4
-} else {
-    std::mem::size_of::<usize>()
-};
-
-/// The control messages of a `recvmsg` as a list of `cmsg()` maps.
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (encode_cmsgs) and
-// erts/emulator/nifs/common/prim_socket_nif.c (esock_encode_cmsg, the socket, ip and ipv6
-// tables): types outside the tables are reported by number without a value.
-fn encode_cmsgs(control: &[u64], len: usize) -> O {
-    let bytes: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
-    let bytes = &bytes[..len.min(bytes.len())];
-    let header = std::mem::size_of::<libc::cmsghdr>();
-    let data_start = header.div_ceil(CMSG_ALIGNMENT) * CMSG_ALIGNMENT;
-    let mut out = Vec::new();
-    let mut off = 0;
-    while off + header <= bytes.len() {
-        let total = if header == 16 {
-            u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()) as usize
-        } else {
-            u32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()) as usize
-        };
-        let (level, kind) = if header == 16 {
-            (
-                i32::from_ne_bytes(bytes[off + 8..off + 12].try_into().unwrap()),
-                i32::from_ne_bytes(bytes[off + 12..off + 16].try_into().unwrap()),
-            )
-        } else {
-            (
-                i32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()),
-                i32::from_ne_bytes(bytes[off + 8..off + 12].try_into().unwrap()),
-            )
-        };
-        if total < header || off + total > bytes.len() {
-            out.push(atom("bad_data"));
-            break;
-        }
-        let data = &bytes[(off + data_start).min(off + total)..off + total];
-        let level_term = match level {
-            libc::SOL_SOCKET => atom("socket"),
-            libc::IPPROTO_IP => atom("ip"),
-            libc::IPPROTO_IPV6 => atom("ipv6"),
-            libc::IPPROTO_TCP => atom("tcp"),
-            libc::IPPROTO_UDP => atom("udp"),
-            n => O::Int(n.into()),
-        };
-        let int = || {
-            data.get(..4)
-                .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let uchar = || data.first().copied().map(i32::from);
-        let (type_term, value): (O, Option<O>) = match (level, kind) {
-            (libc::IPPROTO_IP, libc::IP_TOS) => (atom("tos"), uchar().map(options::encode_ip_tos)),
-            (libc::IPPROTO_IP, libc::IP_RECVTOS) => {
-                (atom("recvtos"), uchar().map(options::encode_ip_tos))
-            }
-            (libc::IPPROTO_IP, libc::IP_TTL) => (atom("ttl"), int().map(|v| O::Int(v.into()))),
-            (libc::IPPROTO_IP, libc::IP_RECVTTL) => {
-                (atom("recvttl"), uchar().map(|v| O::Int(v.into())))
-            }
-            (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
-                (atom("hoplimit"), int().map(|v| O::Int(v.into())))
-            }
-            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
-                (atom("tclass"), int().map(|v| O::Int(v.into())))
-            }
-            (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS) => {
-                (atom("recvtclass"), int().map(|v| O::Int(v.into())))
-            }
-            (_, n) => (O::Int(n.into()), None),
-        };
-        let mut entries = vec![
-            (atom("level"), level_term),
-            (atom("type"), type_term),
-            (atom("data"), O::Binary(data.to_vec())),
-        ];
-        if let Some(value) = value {
-            entries.push((atom("value"), value));
-        }
-        out.push(O::Map(entries));
-        off += total.div_ceil(CMSG_ALIGNMENT) * CMSG_ALIGNMENT;
-    }
-    O::list(out)
-}
-
-impl Receiver<'_> {
-    /// `recv_check_entry`: `Some(result)` when the call is done without reading.
-    fn check_entry(&self, st: &mut State) -> Option<Early> {
-        if st.current_acceptor().is_some() {
-            return Some(Ok(error_invalid("state")));
-        }
-        if let Some(current) = st.current_reader()
-            && &current.pid != self.caller
-        {
-            if st.search4pid(Kind::Reader, self.caller) {
-                return Some(Err(raise_invalid("state")));
-            }
-            if self.zero {
-                return Some(Ok(atom("timeout")));
-            }
-            st.push(self.env, self.h, Kind::Reader, self.caller, self.reference);
-            return Some(Ok(atom("select")));
-        }
-        None
-    }
-
-    /// `recv_check_result`: end of stream and receive errors.
-    fn check_result(&self, st: &mut State, received: isize, errno: i32) -> Option<Early> {
-        if received == 0 && self.stream {
-            let reason = atom("closed");
-            st.add_read_fails(1);
-            self.error_current_reader(st, &reason);
-            Some(Ok(pair(atom("error"), reason)))
-        } else if received < 0 {
-            Some(self.check_fail(st, errno))
-        } else {
-            None
-        }
-    }
-
-    /// `recv_check_full`: the buffer was filled.
-    fn check_full(&self, st: &mut State, len: usize, data: Vec<u8>) -> Early {
-        if len == 0 && self.stream {
-            self.check_full_maybe_done(st, data)
-        } else {
-            self.check_full_done(st, data)
-        }
-    }
-
-    /// `recv_check_full_maybe_done`: `{more, Bin}` until `rNum` buffers were read.
-    fn check_full_maybe_done(&self, st: &mut State, data: Vec<u8>) -> Early {
-        let size = data.len() as u64;
-        st.add_read_byte(size);
-        st.add_read_pkg_max_cnt(size);
-        st.set_r_num_cnt(st.r_num_cnt() + 1);
-        if st.r_num_cnt() >= self.config.num {
-            self.check_full_done(st, data)
-        } else {
-            self.init_current_reader(st);
-            Ok(pair(atom("more"), O::Binary(data)))
-        }
-    }
-
-    /// `recv_check_full_done`: `{ok | select_read, Bin}`.
-    fn check_full_done(&self, st: &mut State, data: Vec<u8>) -> Early {
-        st.set_r_num_cnt(0);
-        let size = data.len() as u64;
-        st.add_read_pkg(1);
-        st.add_read_byte(size);
-        st.add_read_pkg_max_cnt(size);
-        st.finish_read_pkg_max();
-        let bin = O::Binary(data);
-        if self.config.select_read && !self.zero {
-            self.check_select(st, pair(atom("select_read"), bin))
-        } else {
-            self.update_current_reader(st);
-            Ok(ok(bin))
-        }
-    }
-
-    /// `recv_check_fail`: a receive error, or would block.
-    fn check_fail(&self, st: &mut State, errno: i32) -> Early {
-        st.set_r_num_cnt(0);
-        if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-            if self.zero {
-                self.update_current_reader(st);
-                Ok(atom("timeout"))
-            } else {
-                self.check_select(st, atom("select"))
-            }
-        } else {
-            st.add_read_fails(1);
-            let reason = errno_reason(&io::Error::from_raw_os_error(errno));
-            self.error_current_reader(st, &reason);
-            Ok(pair(atom("error"), reason))
-        }
-    }
-
-    /// `recv_check_select`: select for more data and return `msg`, or raise.
-    fn check_select(&self, st: &mut State, msg: O) -> Early {
-        let sres = select_read(self.env, self.h, self.fd, None, self.reference);
-        if sres < 0 {
-            self.update_current_reader(st);
-            return Err(raise_select("select_read", sres));
-        }
-        self.init_current_reader(st);
-        st.or_read_state(state_bits::SELECTED);
-        Ok(msg)
-    }
-
-    /// `recv_check_partial`: the buffer was not filled, `{ok | timeout | select | select_read, Bin}`.
-    fn check_partial(&self, st: &mut State, len: usize, data: Vec<u8>) -> Early {
-        st.set_r_num_cnt(0);
-        let size = data.len() as u64;
-        st.add_read_byte(size);
-        st.add_read_pkg_max_cnt(size);
-        st.finish_read_pkg_max();
-        let bin = O::Binary(data);
-        if self.stream && len > 0 {
-            if self.zero {
-                st.add_read_pkg(1);
-                self.update_current_reader(st);
-                Ok(pair(atom("timeout"), bin))
-            } else {
-                self.check_select(st, pair(atom("select"), bin))
-            }
-        } else {
-            st.add_read_pkg(1);
-            if self.config.select_read && !self.zero {
-                self.check_select(st, pair(atom("select_read"), bin))
-            } else {
-                self.update_current_reader(st);
-                Ok(ok(bin))
-            }
-        }
-    }
-
-    /// `recv_init_current_reader`: the caller becomes the current reader, or, on a
-    /// retry, the current reader gets the new reference.
-    fn init_current_reader(&self, st: &mut State) {
-        match st.current_reader() {
-            None => {
-                let mon = monitor_process(self.env, self.h, self.caller);
-                st.set_current(
-                    Kind::Reader,
-                    Some(Requestor {
-                        pid: self.caller.clone(),
-                        reference: self.reference.clone(),
-                        mon,
-                    }),
-                );
-            }
-            Some(mut current) => {
-                current.reference = self.reference.clone();
-                st.set_current(Kind::Reader, Some(current));
-            }
-        }
-    }
-
-    /// `recv_update_current_reader`: demonitor the current reader and activate the next one.
-    fn update_current_reader(&self, st: &mut State) {
-        if let Some(current) = st.current_reader() {
-            demonitor_process(self.env, self.h, &current.pid, current.mon);
-            if !activate_next(self.env, self.h, st, self.fd, Kind::Reader) {
-                st.set_current(Kind::Reader, None);
-            }
-        }
-    }
-
-    /// `recv_error_current_reader`: abort every waiting reader with `reason`.
-    fn error_current_reader(&self, st: &mut State, reason: &O) {
-        if st.current_reader().is_some() {
-            requestor_release(self.env, self.h, st, Kind::Reader);
-            while st.pop(Kind::Reader) {
-                if let Some(request) = st.take_current(Kind::Reader) {
-                    send_abort_msg(self.env, self.h, &request, reason);
-                    demonitor_process(self.env, self.h, &request.pid, request.mon);
-                }
-            }
-            st.set_current(Kind::Reader, None);
-        }
-    }
-}
-
-fn sockaddr_storage_to_term(storage: &libc::sockaddr_storage) -> Option<O> {
-    match i32::from(storage.ss_family) {
-        libc::AF_INET => {
-            // SAFETY: ss_family identifies sockaddr_in and storage has sufficient size.
-            let a = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
-            Some(from_addr(SocketAddr::new(
-                Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into(),
-                u16::from_be(a.sin_port),
-            )))
-        }
-        libc::AF_INET6 => {
-            // SAFETY: ss_family identifies sockaddr_in6 and storage has sufficient size.
-            let a = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
-            Some(from_addr(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(a.sin6_addr.s6_addr),
-                u16::from_be(a.sin6_port),
-                a.sin6_flowinfo,
-                a.sin6_scope_id,
-            ))))
-        }
-        libc::AF_UNIX => {
-            // SAFETY: ss_family identifies sockaddr_un and storage has sufficient size.
-            let a = unsafe { &*(storage as *const _ as *const libc::sockaddr_un) };
-            let path: Vec<u8> = a
-                .sun_path
-                .iter()
-                .map(|c| c.to_ne_bytes()[0])
-                .take_while(|c| *c != 0)
-                .collect();
-            Some(map(&[("family", atom("local")), ("path", O::Binary(path))]))
-        }
-        _ => None,
-    }
-}
-fn shutdown(args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let how = match name(&args[1]) {
-        Some("read") => std::net::Shutdown::Read,
-        Some("write") => std::net::Shutdown::Write,
-        Some("read_write") => std::net::Shutdown::Both,
-        _ => {
-            return Err(crate::raise(pair(
-                atom("invalid"),
-                pair(atom("how"), args[1].clone()),
-            )));
-        }
-    };
-    let st = h.lock_read();
-    Ok(match st.open_sock(st.read_state()) {
-        Some(fd) => raw::with_sock(fd, |s| io_result(s.shutdown(how))),
-        None => error("closed"),
-    })
-}
-const IFNAMSIZ: usize = libc::IFNAMSIZ;
-
-// Port of the `struct ifreq` accesses in unix_socket_syncio.c:5904, OTP-29.1.1.
-// libc does not expose ifreq on Linux, so keep its ABI size and alignment here.
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-#[repr(C, align(8))]
-struct IoctlIfReq {
-    name: [libc::c_char; IFNAMSIZ],
-    data: [u8; 24],
-}
-
-#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-#[repr(C, align(4))]
-struct IoctlIfReq {
-    name: [libc::c_char; IFNAMSIZ],
-    data: [u8; 16],
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C, align(4))]
-struct IoctlIfReq {
-    name: [libc::c_char; IFNAMSIZ],
-    data: [u8; 16],
-}
-
-impl IoctlIfReq {
-    fn empty() -> Self {
-        Self {
-            name: [0; IFNAMSIZ],
-            data: [0; std::mem::size_of::<Self>() - IFNAMSIZ],
-        }
-    }
-
-    fn for_name(name: [libc::c_char; IFNAMSIZ]) -> Self {
-        Self {
-            data: [0; std::mem::size_of::<Self>() - IFNAMSIZ],
-            name,
-        }
-    }
-
-    fn int(&self) -> i32 {
-        i32::from_ne_bytes(self.data[..4].try_into().unwrap())
-    }
-
-    fn set_int(&mut self, value: i32) {
-        self.data[..4].copy_from_slice(&value.to_ne_bytes());
-    }
-
-    fn short(&self) -> i16 {
-        i16::from_ne_bytes(self.data[..2].try_into().unwrap())
-    }
-
-    fn set_short(&mut self, value: i16) {
-        self.data[..2].copy_from_slice(&value.to_ne_bytes());
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct IoctlIfConf {
-    len: libc::c_int,
-    buffer: *mut libc::c_char,
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C, packed(4))]
-struct IoctlIfConf {
-    len: libc::c_int,
-    buffer: *mut libc::c_char,
-}
-
-// Port of erts/emulator/nifs/common/prim_socket_nif.c:5510 (esock_supports_ioctl_requests),
-// OTP-29.1.1. The existing OTP support snapshot is the platform's compiled #ifdef table.
-fn ioctl_request_code(request_name: &str) -> Option<u64> {
-    list(&supports(Some(&atom("ioctl_requests"))))?
-        .iter()
-        .find_map(|row| {
-            let O::Tuple(parts) = row else { return None };
-            (parts.len() == 2 && name(&parts[0]) == Some(request_name))
-                .then(|| number(&parts[1]).and_then(|n| u64::try_from(n).ok()))
-                .flatten()
-        })
-}
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c:5364,5431,5540 (essio_ioctl2/3/4),
-// OTP-29.1.1. The dispatch implements these requests even when supports omits their names.
-fn ioctl_request_name(request: u64) -> Option<String> {
-    if let Some(tag) = list(&supports(Some(&atom("ioctl_requests")))).and_then(|rows| {
-        rows.iter().find_map(|row| {
-            let O::Tuple(parts) = row else { return None };
-            (parts.len() == 2
-                && number(&parts[1]).and_then(|n| u64::try_from(n).ok()) == Some(request))
-            .then(|| name(&parts[0]).map(str::to_owned))
-            .flatten()
-        })
-    }) {
-        return Some(tag);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if request == 0x0000_891c {
-            return Some("sifnetmask".into());
-        }
-        if request == 0x0000_8924 {
-            return Some("sifhwaddr".into());
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if request == 0x8020_6916 {
-        return Some("sifnetmask".into());
-    }
-    None
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:2917 (esock_decode_string) and
-// erts/emulator/nifs/unix/unix_socket_syncio.c:5912-5919 (IOCTL_GET_REQUEST3_DECL), OTP-29.1.1.
-fn ioctl_ifname(value: &O) -> Result<[libc::c_char; IFNAMSIZ], Fail> {
-    let chars = list(value).ok_or(Fail::BADARG)?;
-    let mut result = [0; IFNAMSIZ];
-    for (length, ch) in chars.iter().enumerate() {
-        let ch = u8::try_from(number(ch).ok_or(Fail::BADARG)?).map_err(|_| Fail::BADARG)?;
-        if ch == 0 || length == IFNAMSIZ - 1 {
-            break;
-        }
-        result[length] = ch as libc::c_char;
-    }
-    Ok(result)
-}
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c:6721 (encode_ioctl_ifreq_name), OTP-29.1.1.
-fn ioctl_ifname_term(name: &[libc::c_char; IFNAMSIZ]) -> O {
-    O::list(
-        name.iter()
-            .take_while(|ch| **ch != 0)
-            .map(|ch| O::Int(i64::from(u8::from_ne_bytes((*ch).to_ne_bytes()))))
-            .collect(),
-    )
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:726 (esock_encode_sockaddr), OTP-29.1.1.
-fn ioctl_sockaddr_term(bytes: &[u8]) -> Option<O> {
-    if bytes.len() < 2 {
-        return None;
-    }
-    #[cfg(target_os = "linux")]
-    let family = i32::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
-    #[cfg(target_os = "macos")]
-    let family = i32::from(bytes[1]);
-    match family {
-        libc::AF_INET if bytes.len() >= 16 => {
-            Some(from_addr(SocketAddr::V4(std::net::SocketAddrV4::new(
-                Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]),
-                u16::from_be_bytes([bytes[2], bytes[3]]),
-            ))))
-        }
-        #[cfg(target_os = "macos")]
-        libc::AF_INET6 if bytes.len() >= 28 => {
-            let addr = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?);
-            Some(from_addr(SocketAddr::V6(SocketAddrV6::new(
-                addr,
-                u16::from_be_bytes([bytes[2], bytes[3]]),
-                u32::from_ne_bytes(bytes[4..8].try_into().ok()?),
-                u32::from_ne_bytes(bytes[24..28].try_into().ok()?),
-            ))))
-        }
-        #[cfg(target_os = "macos")]
-        libc::AF_LINK => ioctl_sockaddr_dl_term(bytes),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        libc::AF_UNIX => {
-            let data_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-            let path = &bytes[data_offset.min(bytes.len())..];
-            let nul = path
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(path.len());
-            #[cfg(target_os = "linux")]
-            let path_len = if nul == 0 && !path.is_empty() { 1 } else { nul };
-            #[cfg(target_os = "macos")]
-            let path_len = nul;
-            Some(map(&[
-                ("family", atom("local")),
-                ("path", O::Binary(path[..path_len].to_vec())),
-            ]))
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        libc::AF_UNSPEC => Some(map(&[
-            ("family", atom("unspec")),
-            ("addr", O::Binary(bytes[2..].to_vec())),
-        ])),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        family => Some(map(&[
-            ("family", O::Int(i64::from(family))),
-            ("addr", O::Binary(bytes[2..].to_vec())),
-        ])),
-    }
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:1599 (esock_encode_sockaddr_dl), OTP-29.1.1.
-#[cfg(target_os = "macos")]
-fn ioctl_sockaddr_dl_term(bytes: &[u8]) -> Option<O> {
-    let length = usize::from(*bytes.first()?);
-    let data_offset = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
-    let native_len = data_offset;
-    let length = length.min(bytes.len());
-    if length >= native_len {
-        Some(map(&[
-            ("family", atom("link")),
-            (
-                "index",
-                O::Int(i64::from(u16::from_ne_bytes([bytes[2], bytes[3]]))),
-            ),
-            (
-                "type",
-                match bytes[4] {
-                    1 => atom("other"),
-                    3 => atom("hdh1822"),
-                    4 => atom("x25ddn"),
-                    5 => atom("x25"),
-                    6 => atom("ether"),
-                    23 => atom("ppp"),
-                    24 => atom("loop"),
-                    55 => atom("gif"),
-                    56 => atom("faith"),
-                    57 => atom("stf"),
-                    209 => atom("bridge"),
-                    255 => atom("cellular"),
-                    value => O::Int(i64::from(value)),
-                },
-            ),
-            ("nlen", O::Int(i64::from(bytes[5]))),
-            ("alen", O::Int(i64::from(bytes[6]))),
-            ("slen", O::Int(i64::from(bytes[7]))),
-            ("data", O::Binary(bytes[data_offset..length].to_vec())),
-        ]))
-    } else {
-        Some(map(&[
-            ("family", atom("link")),
-            ("addr", O::Binary(bytes[2..length].to_vec())),
-        ]))
-    }
-}
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c:6287 (SIZEA), OTP-29.1.1.
-fn ioctl_ifconf_record_size(_address: &[u8]) -> usize {
-    #[cfg(target_os = "linux")]
-    let address_size = std::mem::size_of::<libc::sockaddr>();
-    #[cfg(target_os = "macos")]
-    let address_size = usize::from(_address.first().copied().unwrap_or(0))
-        .max(std::mem::size_of::<libc::sockaddr>());
-    (IFNAMSIZ + address_size).max(std::mem::size_of::<IoctlIfReq>())
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:484 (esock_decode_sockaddr), OTP-29.1.1.
-fn ioctl_sockaddr_bytes(value: &O) -> Option<Vec<u8>> {
-    let family = field(value, "family")?;
-    match name(family) {
-        Some("inet") => {
-            let port = i32::try_from(number(field(value, "port")?)?).ok()? as u16;
-            let address = field(value, "addr")?;
-            let addr = match name(address) {
-                Some("any") => Ipv4Addr::UNSPECIFIED,
-                Some("loopback") => Ipv4Addr::LOCALHOST,
-                Some("broadcast") => Ipv4Addr::BROADCAST,
-                _ => match tuple_ip(address)? {
-                    IpAddr::V4(addr) => addr,
-                    IpAddr::V6(_) => return None,
-                },
-            };
-            let mut bytes = vec![0; 16];
-            #[cfg(target_os = "linux")]
-            bytes[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-            #[cfg(target_os = "macos")]
-            {
-                bytes[0] = 16;
-                bytes[1] = libc::AF_INET as u8;
-            }
-            bytes[2..4].copy_from_slice(&port.to_be_bytes());
-            bytes[4..8].copy_from_slice(&addr.octets());
-            Some(bytes)
-        }
-        Some("inet6") => {
-            let port = i32::try_from(number(field(value, "port")?)?).ok()? as u16;
-            let flowinfo = u32::try_from(number(field(value, "flowinfo")?)?).ok()?;
-            let scope_id = u32::try_from(number(field(value, "scope_id")?)?).ok()?;
-            let address = field(value, "addr")?;
-            let addr = match name(address) {
-                Some("any") => Ipv6Addr::UNSPECIFIED,
-                Some("loopback") => Ipv6Addr::LOCALHOST,
-                _ => match tuple_ip(address)? {
-                    IpAddr::V6(addr) => addr,
-                    IpAddr::V4(_) => return None,
-                },
-            };
-            let mut bytes = vec![0; 28];
-            #[cfg(target_os = "linux")]
-            bytes[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
-            #[cfg(target_os = "macos")]
-            {
-                // esock_decode_sockaddr_in6 sets sin6_len from sockaddr_in.
-                bytes[0] = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                bytes[1] = libc::AF_INET6 as u8;
-            }
-            bytes[2..4].copy_from_slice(&port.to_be_bytes());
-            bytes[4..8].copy_from_slice(&flowinfo.to_ne_bytes());
-            bytes[8..24].copy_from_slice(&addr.octets());
-            bytes[24..28].copy_from_slice(&scope_id.to_ne_bytes());
-            Some(bytes)
-        }
-        Some("local") => {
-            let O::Binary(path) = field(value, "path")? else {
-                return None;
-            };
-            let max_path = std::mem::size_of::<libc::sockaddr_un>()
-                - std::mem::offset_of!(libc::sockaddr_un, sun_path);
-            #[cfg(target_os = "linux")]
-            let path_len = path.len() + usize::from(path.first().is_some_and(|byte| *byte != 0));
-            #[cfg(target_os = "macos")]
-            let path_len = path.len() + 1;
-            if path_len > max_path {
-                return None;
-            }
-            let data_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-            let mut bytes = vec![0; data_offset + path.len()];
-            #[cfg(target_os = "linux")]
-            bytes[..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
-            #[cfg(target_os = "macos")]
-            {
-                bytes[0] = bytes.len() as u8;
-                bytes[1] = libc::AF_UNIX as u8;
-            }
-            bytes[data_offset..].copy_from_slice(path);
-            Some(bytes)
-        }
-        Some("unspec") => ioctl_sockaddr_native(value, libc::AF_UNSPEC),
-        _ => {
-            let family = i32::try_from(number(family)?).ok()?;
-            ioctl_sockaddr_native(value, family)
-        }
-    }
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:2788 (esock_decode_sockaddr_native), OTP-29.1.1.
-fn ioctl_sockaddr_native(value: &O, family: i32) -> Option<Vec<u8>> {
-    let O::Binary(address) = field(value, "addr")? else {
-        return None;
-    };
-    let data_offset = 2;
-    if address.len() > std::mem::size_of::<libc::sockaddr_storage>() - data_offset {
-        return None;
-    }
-    let mut bytes = vec![0; data_offset + address.len()];
-    #[cfg(target_os = "linux")]
-    bytes[..2].copy_from_slice(&(family as u16).to_ne_bytes());
-    #[cfg(target_os = "macos")]
-    {
-        bytes[0] = bytes.len() as u8;
-        bytes[1] = family as u8;
-    }
-    bytes[data_offset..].copy_from_slice(address);
-    Some(bytes)
-}
-
-const IOCTL_FLAG_ORDER: &[&str] = &[
-    "up",
-    "broadcast",
-    "debug",
-    "loopback",
-    "pointopoint",
-    "notrailers",
-    "knowsepoch",
-    "running",
-    "noarp",
-    "promisc",
-    "allmulti",
-    "master",
-    "oactive",
-    "slave",
-    "simplex",
-    "multicast",
-    "link0",
-    "link1",
-    "link2",
-    "portsel",
-    "automedia",
-    "dynamic",
-    "cantconfig",
-    "lower_up",
-    "ppromisc",
-    "dormant",
-    "monitor",
-    "echo",
-    "staticarp",
-    "dying",
-    "renaming",
-    "nogroup",
-    "dhcprunning",
-    "private",
-];
-
-// Port of erts/emulator/nifs/common/prim_socket_nif.c:5631 (esock_supports_ioctl_flags),
+/// `IS_INTEGER`.
+fn is_integer_term(t: Term) -> bool {
+    t.classify() == arinsal_term::TermKind::Number && t.float_value().is_none()
+}
+/// `GET_INT`.
+fn get_int_term(env: Env, t: Term) -> Option<i32> {
+    let mut value = 0;
+    (arinsal_nif::enif_get_int(env, t, &mut value) != 0).then_some(value)
+}
+/// `esock_make_error_integer_range`: `{invalid, {integer_range, I}}`.
+// Port of erts/emulator/nifs/common/socket_util.c (esock_make_error_integer_range),
 // OTP-29.1.1.
-fn ioctl_flag_code(flag_name: &str) -> i32 {
-    list(&supports(Some(&atom("ioctl_flags"))))
-        .into_iter()
-        .flatten()
-        .find_map(|row| {
-            let O::Tuple(parts) = row else { return None };
-            (parts.len() == 2 && name(&parts[0]) == Some(flag_name))
-                .then(|| number(&parts[1]).and_then(|n| i32::try_from(n).ok()))
-                .flatten()
-        })
-        .unwrap_or(0)
+fn esock_make_error_integer_range(env: Env, i: Term) -> Term {
+    let range = mk_tuple(env, &[mk_atom(env, "integer_range"), i]);
+    mk_tuple(env, &[mk_atom(env, "invalid"), range])
 }
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c:6467 (encode_ioctl_flags), OTP-29.1.1.
-fn ioctl_flags_term(flags: i16) -> O {
-    let mut remaining = flags as u16;
-    let mut encoded = Vec::new();
-    for flag_name in IOCTL_FLAG_ORDER {
-        let flag = ioctl_flag_code(flag_name) as u16;
-        if flag != 0 && remaining & flag == flag {
-            encoded.push(atom(flag_name));
-            remaining &= !flag;
-        }
+/// `GET_MAP_VAL(env, map, atom, &value)`.
+fn map_value(env: Env, map: Term, key: &str) -> Option<Term> {
+    let mut value = Term::NIL;
+    (arinsal_nif::enif_get_map_value(env, map, mk_atom(env, key), &mut value) != 0).then_some(value)
+}
+/// `esock_get_bool_from_map`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_get_bool_from_map),
+// OTP-29.1.1.
+fn esock_get_bool_from_map(env: Env, map: Term, key: &str, def: bool) -> bool {
+    match map_value(env, map, key) {
+        Some(value) if arinsal_nif::enif_is_identical(value, mk_atom(env, "true")) != 0 => true,
+        Some(value) if arinsal_nif::enif_is_identical(value, mk_atom(env, "false")) != 0 => false,
+        _ => def,
     }
-    if remaining != 0 {
-        encoded.push(O::Int(i64::from(remaining as i16)));
-    }
-    O::list(encoded)
 }
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c:6623 (decode_ioctl_flags), OTP-29.1.1.
-fn ioctl_flags_value(value: &O, current: i16) -> Result<i16, Fail> {
-    let O::Map(entries) = value else {
-        return Err(Fail::BADARG);
-    };
-    let mut flags = i32::from(current);
-    for (key, set) in entries {
-        let flag = number(key)
-            .and_then(|value| i32::try_from(value).ok())
-            .ok_or(Fail::BADARG)?;
-        if name(set) == Some("true") {
-            flags |= flag;
-        } else {
-            flags &= !flag;
-        }
-    }
-    Ok(flags as i16)
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:936 (esock_encode_hwsockaddr), OTP-29.1.1.
-fn ioctl_hwaddr_family(family: u16) -> O {
-    atom(match family {
-        0 => "netrom",
-        1 => "ether",
-        6 => "ieee802",
-        15 => "dlci",
-        24 => "ieee1394",
-        519 => "rawip",
-        770 => "frelay",
-        772 => "loopback",
-        65534 => "none",
-        _ => return O::Int(i64::from(family)),
-    })
-}
-
-// Port of erts/emulator/nifs/common/socket_util.c:1023 (esock_decode_hwsockaddr), OTP-29.1.1.
-fn ioctl_hwaddr_value(value: &O) -> Option<Vec<u8>> {
-    let family: u16 = match name(field(value, "family")?)? {
-        "netrom" => 0,
-        "ether" => 1,
-        "ieee802" => 6,
-        "dlci" => 15,
-        "ieee1394" => 24,
-        "rawip" => 519,
-        "frelay" => 770,
-        "loopback" => 772,
-        "none" => 65534,
-        _ => return None,
-    };
-    let O::Binary(address) = field(value, "addr")? else {
-        return None;
-    };
-    if address.len() > std::mem::size_of::<libc::sockaddr_storage>() - 2 {
-        return None;
-    }
-    let mut bytes = vec![0; 2 + address.len()];
-    bytes[..2].copy_from_slice(&family.to_ne_bytes());
-    bytes[2..2 + address.len()].copy_from_slice(address);
-    Some(bytes)
-}
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c:5620 (essio_ioctl_gifconf), OTP-29.1.1.
-fn ioctl_gifconf(request: u64, call: &dyn Fn(u64, *mut libc::c_void) -> io::Result<()>) -> O {
-    let mut previous_len = 0;
-    let mut buffer = vec![0; 100 * std::mem::size_of::<IoctlIfReq>()];
-    let mut conf = IoctlIfConf {
-        len: 0,
-        buffer: std::ptr::null_mut(),
-    };
-    loop {
-        conf.len = buffer.len() as libc::c_int;
-        conf.buffer = buffer.as_mut_ptr().cast();
-        let conf_ptr = (&mut conf as *mut IoctlIfConf).cast::<libc::c_void>();
-        if let Err(err) = call(request, conf_ptr) {
-            if err.raw_os_error() != Some(libc::EINVAL) || previous_len != 0 {
-                return fail(&err);
+/// `esock_decode_domain`: 1 for a domain atom, -1 for an integer, 0 otherwise.
+// Port of erts/emulator/nifs/common/socket_util.c (esock_decode_domain), OTP-29.1.1.
+fn esock_decode_domain(env: Env, edomain: Term, domain: &mut i32) -> i32 {
+    let is = |name: &str| arinsal_nif::enif_is_identical(edomain, mk_atom(env, name)) != 0;
+    *domain = if is("inet") {
+        libc::AF_INET
+    } else if is("inet6") {
+        libc::AF_INET6
+    } else if is("local") {
+        libc::AF_UNIX
+    } else if is("unspec") {
+        libc::AF_UNSPEC
+    } else {
+        return match get_int_term(env, edomain) {
+            Some(d) => {
+                *domain = d;
+                -1
             }
-        } else if conf.len == previous_len {
-            let result_len = usize::try_from(conf.len).unwrap_or(0).min(buffer.len());
-            let mut entries = Vec::new();
-            let mut offset = 0;
-            while offset + IFNAMSIZ + std::mem::size_of::<libc::sockaddr>() <= result_len {
-                let address_start = offset + IFNAMSIZ;
-                let stride = ioctl_ifconf_record_size(&buffer[address_start..result_len]);
-                if offset + stride > result_len {
-                    break;
-                }
-                let entry = &buffer[offset..offset + stride];
-                let name_bytes: [libc::c_char; IFNAMSIZ] = entry[..IFNAMSIZ]
-                    .iter()
-                    .map(|byte| *byte as libc::c_char)
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .unwrap();
-                let address =
-                    ioctl_sockaddr_term(&entry[IFNAMSIZ..]).unwrap_or_else(|| atom("undefined"));
-                entries.push(map(&[
-                    ("name", ioctl_ifname_term(&name_bytes)),
-                    ("addr", address),
-                ]));
-                offset += stride;
-            }
-            return ok(O::list(entries));
-        } else {
-            previous_len = conf.len;
-        }
-        buffer.resize(buffer.len() + 10 * std::mem::size_of::<IoctlIfReq>(), 0);
-    }
-}
-
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_ioctl2/3/4), OTP-29.1.1.
-// Port of erts/emulator/nifs/common/prim_socket_nif.c:13794 (nif_ioctl) and
-// erts/emulator/nifs/unix/unix_socket_syncio.c:5364,5431,5540 (essio_ioctl2/3/4), OTP-29.1.1.
-fn ioctl(args: &[O]) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let request = get_ulong(&args[1]).ok_or(Fail::BADARG)?;
-    let st = h.lock_read();
-    let Some(fd) = st.open_sock(st.read_state()) else {
-        return Ok(error("closed"));
-    };
-    let call = |request: u64, arg: *mut libc::c_void| -> io::Result<()> {
-        // SAFETY: the descriptor is an open socket protected by its read lock, and each caller
-        // supplies a live request buffer with the platform `ifreq`/`ifconf` layout until return.
-        let status = unsafe { libc::ioctl(fd, request as libc::c_ulong, arg) };
-        if status < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    };
-    let request_name = ioctl_request_name(request);
-
-    if args.len() == 2 {
-        return Ok(match request_name.as_deref() {
-            Some("nread") => match raw::with_fd(fd, |s| rustix::io::ioctl_fionread(s)) {
-                Ok(value) => ok(O::Int(i64::from(value as i32))),
-                Err(err) => fail(&io::Error::from(err)),
-            },
-            Some("atmark" | "nwrite" | "nspace") => {
-                let mut value = 0i32;
-                match call(request, (&mut value as *mut i32).cast()) {
-                    Ok(()) if request_name.as_deref() == Some("atmark") => {
-                        ok(bool_atom(value != 0))
-                    }
-                    Ok(()) => ok(O::Int(i64::from(value))),
-                    Err(err) => fail(&err),
-                }
-            }
-            Some("gifconf") => ioctl_gifconf(request, &call),
-            _ => error("enotsup"),
-        });
-    }
-
-    if args.len() == 3 {
-        let Some(request_name) = request_name.as_deref() else {
-            return Ok(error("enotsup"));
+            None => 0,
         };
-        if request_name == "gifname" {
-            let index = integer(&args[2])?;
-            let mut ifreq = IoctlIfReq::empty();
-            ifreq.set_int(index);
-            return Ok(
-                match call(request, (&mut ifreq as *mut IoctlIfReq).cast()) {
-                    Ok(()) => ok(ioctl_ifname_term(&ifreq.name)),
-                    Err(err) => fail(&err),
-                },
+    };
+    1
+}
+/// `esock_decode_type`.
+// Port of erts/emulator/nifs/common/socket_util.c (esock_decode_type), OTP-29.1.1.
+fn esock_decode_type(env: Env, etype: Term) -> Option<i32> {
+    let is = |name: &str| arinsal_nif::enif_is_identical(etype, mk_atom(env, name)) != 0;
+    if is("stream") {
+        Some(libc::SOCK_STREAM)
+    } else if is("seqpacket") {
+        Some(libc::SOCK_SEQPACKET)
+    } else if is("dgram") {
+        Some(libc::SOCK_DGRAM)
+    } else if is("raw") {
+        Some(libc::SOCK_RAW)
+    } else {
+        get_int_term(env, etype)
+    }
+}
+/// `nif_open(FD, Opts)` and `nif_open(Domain, Type, Protocol, Opts)`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (nif_open), OTP-29.1.1.
+pub(super) fn nif_open(env: Env, argv: &[Term]) -> Term {
+    if argv.len() == 2 {
+        let Some(fd) = get_int_term(env, argv[0]) else {
+            return if is_integer_term(argv[0]) {
+                esock_make_error_integer_range(env, argv[0])
+            } else {
+                arinsal_nif::enif_make_badarg(env)
+            };
+        };
+        if arinsal_nif::enif_is_map(env, argv[1]) == 0 {
+            return arinsal_nif::enif_make_badarg(env);
+        }
+        essio_open_with_fd(env, fd, argv[1])
+    } else {
+        let Some(proto) = get_int_term(env, argv[2]) else {
+            return if is_integer_term(argv[2]) {
+                esock_make_error_integer_range(env, argv[2])
+            } else {
+                arinsal_nif::enif_make_badarg(env)
+            };
+        };
+        if arinsal_nif::enif_is_map(env, argv[3]) == 0 {
+            return arinsal_nif::enif_make_badarg(env);
+        }
+        let mut domain = 0;
+        if esock_decode_domain(env, argv[0], &mut domain) == 0 {
+            return esock_make_invalid(env, "domain");
+        }
+        let Some(type_) = esock_decode_type(env, argv[1]) else {
+            return esock_make_invalid(env, "type");
+        };
+        essio_open_plain(env, domain, type_, proto, argv[3])
+    }
+}
+/// `esock_open_which_protocol`: `SO_PROTOCOL` where the platform has it.
+fn esock_open_which_protocol(sock: i32) -> Option<i32> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        options::esock_getopt_int(sock, libc::SOL_SOCKET, libc::SO_PROTOCOL).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    {
+        let _ = sock;
+        None
+    }
+}
+/// `open_which_domain`: `SO_DOMAIN` where the platform has it.
+fn open_which_domain(sock: i32) -> Option<i32> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        options::esock_getopt_int(sock, libc::SOL_SOCKET, libc::SO_DOMAIN).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    {
+        let _ = sock;
+        None
+    }
+}
+/// `SET_NONBLOCKING`.
+fn set_nonblocking(sock: i32) {
+    let _ = raw::with_sock(sock, |s| s.set_nonblocking(true));
+}
+/// The `enif_make_resource` + `enif_release_resource` step of the open functions.
+fn open_resource(env: Env, h: Sock) -> Term {
+    let sock_ref = h.make_resource(env);
+    open_descriptor(env, &h, sock_ref);
+    esock_make_ok2(env, sock_ref)
+}
+/// `essio_open_with_fd`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_with_fd), OTP-29.1.1.
+fn essio_open_with_fd(env: Env, fd: i32, eopts: Term) -> Term {
+    let dbg = esock_get_bool_from_map(env, eopts, "debug", DATA.sock_dbg.load(Ordering::Relaxed));
+    let use_reg = esock_get_bool_from_map(
+        env,
+        eopts,
+        "use_registry",
+        DATA.use_reg.load(Ordering::Relaxed),
+    );
+    let Some(me) = self_pid(env) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let domain = match open_which_domain(fd) {
+        Some(domain) => domain,
+        None => {
+            let mut domain = 0;
+            match map_value(env, eopts, "domain") {
+                Some(edomain) if esock_decode_domain(env, edomain, &mut domain) != 0 => domain,
+                _ => return esock_make_invalid(env, "domain"),
+            }
+        }
+    };
+    let type_ = match options::esock_getopt_int(fd, libc::SOL_SOCKET, libc::SO_TYPE).ok() {
+        Some(type_) => type_,
+        None => match map_value(env, eopts, "type").and_then(|t| esock_decode_type(env, t)) {
+            Some(type_) => type_,
+            None => return esock_make_invalid(env, "type"),
+        },
+    };
+    let protocol = esock_open_which_protocol(fd)
+        .or_else(|| map_value(env, eopts, "protocol").and_then(|p| get_int_term(env, p)))
+        .unwrap_or(0);
+    let (sock, close_on_close) = if esock_get_bool_from_map(env, eopts, "dup", true) {
+        let sock = raw::dup(fd);
+        if sock < 0 {
+            return esock_make_error_errno(
+                env,
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EBADF),
             );
         }
-        if !matches!(
-            request_name,
-            "gifindex"
-                | "gifflags"
-                | "gifaddr"
-                | "gifdstaddr"
-                | "gifbrdaddr"
-                | "gifnetmask"
-                | "gifmtu"
-                | "gifhwaddr"
-                | "genaddr"
-                | "gifmap"
-                | "giftxqlen"
-        ) {
-            return Ok(error("enotsup"));
-        }
-        let name = ioctl_ifname(&args[2])?;
-        let mut ifreq = IoctlIfReq::for_name(name);
-        return Ok(
-            match call(request, (&mut ifreq as *mut IoctlIfReq).cast()) {
-                Err(err) => fail(&err),
-                Ok(()) => match request_name {
-                    "gifindex" => ok(O::Int(i64::from(ifreq.int()))),
-                    "gifflags" => ok(ioctl_flags_term(ifreq.short())),
-                    "gifaddr" | "gifdstaddr" | "gifbrdaddr" | "gifnetmask" => {
-                        ok(ioctl_sockaddr_term(&ifreq.data[..16])
-                            .unwrap_or_else(|| atom("undefined")))
-                    }
-                    "gifmtu" | "giftxqlen" => ok(O::Int(i64::from(ifreq.int()))),
-                    "gifhwaddr" => {
-                        let family = u16::from_ne_bytes(ifreq.data[..2].try_into().unwrap());
-                        ok(map(&[
-                            ("family", ioctl_hwaddr_family(family)),
-                            ("addr", O::Binary(ifreq.data[2..16].to_vec())),
-                        ]))
-                    }
-                    "gifmap" => {
-                        let word = std::mem::size_of::<libc::c_ulong>();
-                        let mem_start =
-                            libc::c_ulong::from_ne_bytes(ifreq.data[..word].try_into().unwrap());
-                        let mem_end = libc::c_ulong::from_ne_bytes(
-                            ifreq.data[word..2 * word].try_into().unwrap(),
-                        );
-                        ok(map(&[
-                            ("mem_start", O::Int(mem_start as i64)),
-                            ("mem_end", O::Int(mem_end as i64)),
-                            (
-                                "base_addr",
-                                O::Int(i64::from(u16::from_ne_bytes(
-                                    ifreq.data[2 * word..2 * word + 2].try_into().unwrap(),
-                                ))),
-                            ),
-                            ("irq", O::Int(i64::from(ifreq.data[2 * word + 2]))),
-                            ("dma", O::Int(i64::from(ifreq.data[2 * word + 3]))),
-                            ("port", O::Int(i64::from(ifreq.data[2 * word + 4]))),
-                        ]))
-                    }
-                    _ => error("enotsup"),
-                },
-            },
-        );
+        (sock, true)
+    } else {
+        (fd, false)
+    };
+    set_nonblocking(sock);
+    let h = alloc_descriptor(
+        sock,
+        domain,
+        type_,
+        protocol,
+        me,
+        dbg,
+        use_reg,
+        fd,
+        close_on_close,
+    );
+    if raw::with_sock(sock, |s| s.peer_addr()).is_ok() {
+        h.lock_both().or_write_state(state_bits::CONNECTED);
     }
-
-    if args.len() == 4 {
-        let Some(request_name) = request_name.as_deref() else {
-            return Ok(error("enotsup"));
-        };
-        if !matches!(
-            request_name,
-            "sifflags"
-                | "sifaddr"
-                | "sifdstaddr"
-                | "sifbrdaddr"
-                | "sifnetmask"
-                | "sifmtu"
-                | "siftxqlen"
-                | "sifhwaddr"
-        ) {
-            return Ok(error("enotsup"));
-        }
-        let name = ioctl_ifname(&args[2])?;
-        let mut ifreq = IoctlIfReq::for_name(name);
-        if request_name == "sifflags" {
-            let Some(get_flags) = ioctl_request_code("gifflags") else {
-                return Ok(error("enotsup"));
-            };
-            if let Err(err) = call(get_flags, (&mut ifreq as *mut IoctlIfReq).cast()) {
-                return Ok(fail(&err));
-            }
-            let flags = ioctl_flags_value(&args[3], ifreq.short())?;
-            ifreq.set_short(flags);
-        } else if matches!(request_name, "sifmtu" | "siftxqlen") {
-            let value = match integer(&args[3]) {
-                Ok(value) => value,
-                Err(_) => {
-                    return Ok(invalid(if request_name == "sifmtu" {
-                        "mtu"
-                    } else {
-                        "txqlen"
-                    }));
-                }
-            };
-            ifreq.set_int(value);
-        } else {
-            let encoded = if request_name == "sifhwaddr" {
-                ioctl_hwaddr_value(&args[3])
-            } else {
-                ioctl_sockaddr_bytes(&args[3])
-            };
-            let Some(encoded) = encoded else {
-                return Ok(invalid(if request_name == "sifhwaddr" {
-                    "hwaddr"
-                } else {
-                    "sockaddr"
-                }));
-            };
-            let copy_len = encoded.len().min(ifreq.data.len());
-            ifreq.data[..copy_len].copy_from_slice(&encoded[..copy_len]);
-        }
-        return Ok(
-            match call(request, (&mut ifreq as *mut IoctlIfReq).cast()) {
-                Ok(()) => atom("ok"),
-                Err(err) => fail(&err),
-            },
-        );
-    }
-
-    Ok(error("enotsup"))
+    open_resource(env, h)
 }
-/// The protocol database rows as `getprotoent(3)` yields them: name, number, aliases.
-fn protocol_entries() -> Vec<(String, i64, Vec<String>)> {
-    let Ok(text) = std::fs::read_to_string("/etc/protocols") else {
-        return Vec::new();
+/// `essio_open_plain`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_plain), OTP-29.1.1.
+fn essio_open_plain(env: Env, domain: i32, type_: i32, protocol: i32, eopts: Term) -> Term {
+    let dbg = esock_get_bool_from_map(env, eopts, "debug", DATA.sock_dbg.load(Ordering::Relaxed));
+    let use_reg = esock_get_bool_from_map(
+        env,
+        eopts,
+        "use_registry",
+        DATA.use_reg.load(Ordering::Relaxed),
+    );
+    let Some(me) = self_pid(env) else {
+        return arinsal_nif::enif_make_badarg(env);
     };
-    text.lines()
-        .filter_map(|line| {
-            let line = line.split('#').next().unwrap_or("");
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?;
-            let number = fields.next()?.parse().ok()?;
-            Some((name.to_owned(), number, fields.map(str::to_owned).collect()))
-        })
-        .collect()
-}
-
-// Port of erts/emulator/nifs/common/prim_socket_nif.c:5396 (esock_supports_protocols),
-// OTP-29.1.1. Atoms are created in the C order (each entry's aliases, then its
-// name) because their table indices are observable through map key order.
-fn supports_protocols() -> O {
-    let make_atom = |text: &str| {
-        let _ = arinsal_term::global_atoms().intern(text);
-        atom(text)
+    let socket = match Socket::new(
+        Domain::from(domain),
+        Type::from(type_),
+        Some(Protocol::from(protocol)),
+    ) {
+        Ok(socket) => socket,
+        Err(e) => return esock_make_error_errno(env, e.raw_os_error().unwrap_or(libc::EINVAL)),
     };
-    let mut protocols = Vec::new();
-    for (name, number, aliases) in protocol_entries() {
-        let mut names = Vec::new();
-        for alias in &aliases {
-            names.insert(0, make_atom(alias));
-        }
-        names.insert(0, make_atom(&name));
-        protocols.insert(0, pair(O::list(names), O::Int(number)));
-    }
-    // Defaults prepended so that maps:from_list/2 keeps getprotoent's entries.
-    let mut defaults = vec![
-        ("ip", i64::from(libc::IPPROTO_IP)),
-        ("ipv6", i64::from(libc::IPPROTO_IPV6)),
-        ("tcp", i64::from(libc::IPPROTO_TCP)),
-        ("udp", i64::from(libc::IPPROTO_UDP)),
-        ("igmp", i64::from(libc::IPPROTO_IGMP)),
-    ];
-    if cfg!(target_os = "linux") {
-        defaults.push(("mptcp", 262));
-    }
-    for (name, number) in defaults {
-        protocols.insert(0, pair(O::list(vec![atom(name)]), O::Int(number)));
-    }
-    O::list(protocols)
-}
-
-pub(crate) fn supports(key: Option<&O>) -> O {
-    // Snapshot of OTP 29.1.1's NIF tables for this OS, captured via prim_socket:p_get/1.
-    // These tables describe the OS ABI compiled into the reference runtime.
-    let snapshot = arinsal_etf::decode(include_bytes!(concat!(
-        "../tests/fixtures/",
-        os_supports_fixture!()
-    )))
-    .expect("OTP support fixture");
-    let O::Tuple(ref parts) = snapshot else {
-        unreachable!()
+    let sock = socket.into_raw_fd();
+    let proto = if protocol == 0 {
+        esock_open_which_protocol(sock).unwrap_or(protocol)
+    } else {
+        protocol
     };
-    if key.is_none() {
-        return parts[0].clone();
-    }
-    let Some(tag) = key.and_then(name) else {
-        return O::Nil;
-    };
-    if tag == "protocols" {
-        return supports_protocols();
-    }
-    let Some((_, O::Map(entries))) = list(&parts[1]).and_then(|rows| {
-        rows.iter().find_map(|row| {
-            if let O::Tuple(pair) = row
-                && pair.len() == 2
-                && name(&pair[0]) == Some(tag)
-            {
-                Some((&pair[0], &pair[1]))
-            } else {
-                None
-            }
-        })
-    }) else {
-        return O::Nil;
-    };
-    match tag {
-        "msg_flags" | "ioctl_requests" | "ioctl_flags" => O::list(
-            entries
-                .iter()
-                .map(|(k, v)| pair(k.clone(), v.clone()))
-                .collect(),
-        ),
-        "protocols" => O::list(
-            entries
-                .iter()
-                .filter_map(|(k, v)| number(k).map(|n| pair(v.clone(), O::Int(n))))
-                .collect(),
-        ),
-        "options" => {
-            let mut groups: Vec<(O, O, Vec<O>)> = Vec::new();
-            for (key, value) in entries {
-                let O::Tuple(parts) = key else { continue };
-                if parts.len() != 2 {
-                    continue;
-                }
-                let level = parts[0].clone();
-                let option = parts[1].clone();
-                let (level_number, option) = if let O::Tuple(codes) = value {
-                    if codes.len() != 2 {
-                        continue;
-                    }
-                    (codes[0].clone(), pair(option, codes[1].clone()))
-                } else {
-                    (
-                        match name(&level) {
-                            Some("socket") => atom("socket"),
-                            Some("ip") => O::Int(libc::IPPROTO_IP.into()),
-                            Some("ipv6") => O::Int(libc::IPPROTO_IPV6.into()),
-                            Some("tcp") => O::Int(libc::IPPROTO_TCP.into()),
-                            Some("udp") => O::Int(libc::IPPROTO_UDP.into()),
-                            _ => continue,
-                        },
-                        option,
-                    )
-                };
-                if let Some((_, _, items)) = groups.iter_mut().find(|(l, _, _)| l == &level) {
-                    items.push(option);
-                } else {
-                    groups.push((level, level_number, vec![option]));
-                }
-            }
-            O::list(
-                groups
-                    .into_iter()
-                    .map(|(level, number, items)| O::tuple(vec![level, number, O::list(items)]))
-                    .collect(),
-            )
-        }
-        _ => O::Nil,
-    }
-}
-pub(super) fn dispatch(env: Env, name: &str, args: &[O]) -> Result<O, Fail> {
-    match (name, args.len()) {
-        ("nif_open", 2 | 4) => open(env, args),
-        ("nif_bind", 2 | 3) => bind(args),
-        ("nif_connect", 1 | 3) => connect(env, args),
-        ("nif_listen", 2) => listen(args),
-        ("nif_accept", 2) => accept(env, args),
-        ("nif_send", 4) => nif_send(env, args, None),
-        ("nif_sendto", 5) => nif_send(env, args, Some(&args[2])),
-        ("nif_sendmsg", 5) => nif_sendmsg(env, args),
-        ("nif_sendv", 3) => nif_sendv(env, args),
-        ("nif_recv", 4) => recv(env, args, false, false),
-        ("nif_recvfrom", 4) => recv(env, args, true, false),
-        ("nif_recvmsg", 5) => recv(env, args, false, true),
-        ("nif_close", 1) => lifecycle::close(env, &args[0]),
-        ("nif_finalize_close", 1) => lifecycle::finalize_close(env, &args[0]),
-        ("nif_shutdown", 2) => shutdown(args),
-        ("nif_setopt", 5) => options::option(env, args, true),
-        ("nif_getopt", 3 | 5) => options::option(env, args, false),
-        ("nif_sockname" | "nif_peername", 1) => {
-            let h = handle(&args[0])?;
-            let st = h.lock_read();
-            Ok(match st.open_sock(st.read_state()) {
-                Some(fd) => {
-                    let result = raw::with_sock(fd, |s| {
-                        if name == "nif_sockname" {
-                            s.local_addr()
-                        } else {
-                            s.peer_addr()
-                        }
-                    });
-                    match result {
-                        Ok(a) => from_sock_addr(&a)
-                            .map(ok)
-                            .unwrap_or_else(|| error("eafnosupport")),
-                        Err(e) => fail(&e),
-                    }
-                }
-                None => error("closed"),
-            })
-        }
-        ("nif_info", 1) => options::info(&args[0]),
-        ("nif_cancel", 3) => lifecycle::cancel(env, args),
-        ("nif_supports", 0) => Ok(supports(None)),
-        ("nif_supports", 1) => Ok(supports(Some(&args[0]))),
-        ("nif_info", 0) => Ok(options::global_info()),
-        ("nif_command", 1) => options::command(&args[0]),
-        (
-            "nif_sendmmsg" | "nif_recvmmsg" | "nif_peeloff" | "nif_socknames" | "nif_peernames",
-            _,
-        ) => Err(crate::notsup()),
-        ("nif_ioctl", 2..=4) => ioctl(args),
-        ("nif_sendfile", 1 | 4 | 5) => sendfile(env, args),
-        _ => Err(Fail::BADARG),
-    }
+    set_nonblocking(sock);
+    let h = alloc_descriptor(
+        sock,
+        domain,
+        type_,
+        proto,
+        me,
+        dbg,
+        use_reg,
+        INVALID_SOCKET,
+        false,
+    );
+    open_resource(env, h)
 }
