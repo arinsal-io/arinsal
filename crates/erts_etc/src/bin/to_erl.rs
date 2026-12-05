@@ -17,6 +17,11 @@ const PIPE_STUBNAME: &[u8] = b"erlang.pipe";
 const FILENAME_MAX: usize = 250;
 const RUN_ERL_HI_VER: u32 = 1;
 const RUN_ERL_LO_VER: u32 = 0;
+// to_erl.c ORs XTABS where defined (Linux) and OXTABS where defined (BSD, Darwin).
+#[cfg(target_os = "linux")]
+const EXPAND_TABS: libc::tcflag_t = libc::XTABS;
+#[cfg(target_os = "macos")]
+const EXPAND_TABS: libc::tcflag_t = libc::OXTABS;
 
 static RECV_SIG: AtomicI32 = AtomicI32::new(0);
 
@@ -127,7 +132,7 @@ fn main() {
     if let Some(old_terminal) = old_terminal.as_ref() {
         let mut terminal = *old_terminal;
         terminal.c_iflag = libc::BRKINT | libc::IGNPAR;
-        terminal.c_oflag = libc::OPOST | libc::XTABS;
+        terminal.c_oflag = libc::OPOST | EXPAND_TABS;
         terminal.c_lflag = 0;
         terminal.c_cc[libc::VMIN] = 0;
         terminal.c_cc[libc::VTIME] = 0;

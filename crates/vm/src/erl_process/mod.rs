@@ -1296,7 +1296,10 @@ pub fn erts_sched_bind_atfork_child(binding: &AtForkBinding) {
 /// Release the parent side of the fork's CPU topology read lock.
 // Port of erts/emulator/beam/erl_cpu_topology.c:833-839 (erts_sched_bind_atfork_parent), OTP-29.1.1.
 pub fn erts_sched_bind_atfork_parent(binding: AtForkBinding) {
+    #[cfg(target_os = "linux")]
     drop(binding);
+    #[cfg(not(target_os = "linux"))]
+    let _ = binding;
 }
 
 /// Run `f` on the pending signal slot of the normal scheduler running the caller: `local` when

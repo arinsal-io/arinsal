@@ -167,6 +167,8 @@ pub fn system(command: &CStr) -> libc::c_int {
 }
 
 pub fn open(path: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<RawFd> {
+    // C promotes the variadic mode_t argument to unsigned int; Darwin's mode_t is u16.
+    let mode = mode as libc::c_uint;
     // SAFETY: `path` is NUL-terminated and valid for the synchronous call.
     let fd = unsafe { libc::open(path.as_ptr(), flags, mode) };
     if fd < 0 {
@@ -383,8 +385,8 @@ fn openpty_fallback() -> io::Result<(RawFd, CString, RawFd)> {
             &mut master,
             &mut slave_fd,
             name.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     } < 0
     {
@@ -477,8 +479,13 @@ pub fn terminal_window_size(fd: RawFd) -> io::Result<(u16, u16)> {
 }
 
 pub fn set_controlling_terminal(fd: RawFd) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let request = libc::TIOCSCTTY;
+    // Darwin's ioctl takes an unsigned long request; libc types TIOCSCTTY as c_uint there.
+    #[cfg(target_os = "macos")]
+    let request = libc::c_ulong::from(libc::TIOCSCTTY);
     // SAFETY: The descriptor is the PTY slave opened after setsid.
-    if unsafe { libc::ioctl(fd, libc::TIOCSCTTY, std::ptr::null_mut::<libc::c_void>()) } == 0 {
+    if unsafe { libc::ioctl(fd, request, std::ptr::null_mut::<libc::c_void>()) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

@@ -595,6 +595,9 @@ fn sockaddr(address: SocketAddr) -> (libc::c_int, libc::sockaddr_storage, libc::
     let length = match address {
         SocketAddr::V4(address) => {
             let value = libc::sockaddr_in {
+                // SET_ADDR memsets the address, so sin_len stays 0.
+                #[cfg(target_os = "macos")]
+                sin_len: 0,
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: address.port().to_be(),
                 sin_addr: libc::in_addr {
@@ -609,6 +612,9 @@ fn sockaddr(address: SocketAddr) -> (libc::c_int, libc::sockaddr_storage, libc::
         }
         SocketAddr::V6(address) => {
             let value = libc::sockaddr_in6 {
+                // SET_ADDR6 memsets the address, so sin6_len stays 0.
+                #[cfg(target_os = "macos")]
+                sin6_len: 0,
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: address.port().to_be(),
                 sin6_flowinfo: address.flowinfo(),

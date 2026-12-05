@@ -865,13 +865,14 @@ fn decode_nameinfo_flags(env: *mut ErlNifEnv, term: Term) -> Option<c_int> {
         } else if is_atom(env, head, "numericserv") {
             libc::NI_NUMERICSERV
         } else {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            // `#if defined(NI_IDN)`: glibc defines it, Darwin does not.
+            #[cfg(target_os = "linux")]
             if is_atom(env, head, "idn") {
                 libc::NI_IDN
             } else {
                 return None;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(target_os = "linux"))]
             return None;
         };
         tail = next;
