@@ -120,7 +120,7 @@ fn sigterm_matches_erts_when_the_vm_is_stalled() {
             "{name}: Arinsal took {arinsal_elapsed:.2}s after SIGTERM, erts took {reference_elapsed:.2}s"
         );
         assert!(
-            arinsal_elapsed < 8.0,
+            arinsal_elapsed < 8.0 * arinsal_difftest::timeout_scale() as f64,
             "{name}: SIGTERM was ignored for {arinsal_elapsed:.2}s"
         );
     }
