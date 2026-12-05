@@ -5,6 +5,29 @@ Erlang Run-Time System (ERTS). It runs the same `.beam` files and OTP libraries
 without changes, so Erlang and Elixir code runs as is. The compatibility target
 is Erlang/OTP 29.1.1.
 
+## Install
+
+Install Arinsal with [asdf](https://asdf-vm.com):
+
+```sh
+asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
+asdf install arinsal latest
+```
+
+Then use it in place of Erlang in `.tool-versions`:
+
+```text
+arinsal 0.1.0
+elixir 1.20.4-otp-29
+```
+
+Arinsal provides `erl`, `erlc` and `escript`, so Erlang and Elixir tools use it
+as is. To go back to ERTS, replace the `arinsal` line with `erlang 29.1.1`.
+
+Each release has two builds. The default build is for servers. The `-wx` build
+(for example `0.1.0-wx`) also includes wx and observer for desktop use; it needs
+the wxWidgets libraries on Linux.
+
 ## Platforms
 
 - Linux on x86-64
@@ -24,7 +47,7 @@ such as terms, processes, scheduling, and ETS, plus a command-line executable.
 The workspace also contains compatibility tests, examples, and benchmarks
 comparing Arinsal with ERTS.
 
-## Build
+## Build from source
 
 Requires the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml).
 
