@@ -119,11 +119,12 @@ pub(super) fn load_callbacks(
     result
 }
 
-pub(super) fn commit_resource_types(lib: &Arc<ModuleNif>) {
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif: prepare_opened_rt), OTP-29.1.1.
+pub(super) fn prepare_opened_rt(lib: &Arc<ModuleNif>) {
     // SAFETY: the type's reference retains the ModuleNif and its library fields in this allocation.
     unsafe {
         lib.library
-            .commit_resource_types(&(Arc::new(super::ModuleRefs(Arc::clone(lib))) as Arc<_>))
+            .prepare_opened_rt(&(Arc::new(super::ModuleRefs(Arc::clone(lib))) as Arc<_>))
     };
 }
 
@@ -136,23 +137,17 @@ struct NifCallTab(UnsafeCell<HashMap<usize, usize>>);
 // SAFETY: every access to the table holds ERTS_NIF_CALL_TAB_LOCK.
 unsafe impl Sync for NifCallTab {}
 
-static ERTS_NIF_CALL_TAB_LOCK: OnceLock<ErtsRwMtx> = OnceLock::new();
 static ERTS_NIF_CALL_TAB: OnceLock<NifCallTab> = OnceLock::new();
 
 /// Initializes the call table and its long-lived lock.
 // Port of erts/emulator/beam/erl_nif.c (nif_call_table_init), OTP-29.1.1.
 pub(super) fn nif_call_table_init() {
-    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
-        lived: EthrRwMutexLived::Long,
-        ..Default::default()
-    });
-    assert!(ERTS_NIF_CALL_TAB_LOCK.set(lock).is_ok());
     let table = NifCallTab(UnsafeCell::new(HashMap::with_capacity(100)));
     assert!(ERTS_NIF_CALL_TAB.set(table).is_ok());
 }
 
 fn erts_nif_call_tab_lock() -> Pin<&'static ErtsRwMtx> {
-    Pin::static_ref(ERTS_NIF_CALL_TAB_LOCK.get().expect("erl_nif_init has run"))
+    arinsal_nif::erts_nif_call_tab_lock()
 }
 
 fn erts_nif_call_tab() -> *mut HashMap<usize, usize> {

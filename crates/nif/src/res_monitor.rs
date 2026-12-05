@@ -2,12 +2,13 @@
 
 use crate::ErlNifEnv;
 use crate::resources::{self, Resource};
+use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_term::monitor_link::{
     InlineReference, MonLnkTree, Monitor, MonitorInfo, MonitorRef, MonitorReference, OriginMonitor,
 };
 use arinsal_term::{MagicBin, Term, atoms};
+use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
-use std::sync::Mutex;
 
 /// Either of the two halves in the shared `ERTS_MON_TYPE_RESOURCE` allocation.
 pub type ResourceMonitor = Monitor<MonitorInfo, OriginMonitor>;
@@ -15,7 +16,9 @@ pub type ResourceMonitor = Monitor<MonitorInfo, OriginMonitor>;
 /// `ErtsResourceMonitors`, inline after the resource's user data.
 // Port of erts/emulator/beam/global.h (ErtsResourceMonitors), OTP-29.1.1.
 pub(crate) struct ResourceMonitors {
-    lock: Mutex<MonitorState>,
+    /// `lock`: protects `root` and `refc`.
+    lock: ErtsMtx,
+    state: UnsafeCell<MonitorState>,
     pub(crate) user_data_size: usize,
 }
 
@@ -47,21 +50,28 @@ impl MonitorState {
 impl ResourceMonitors {
     pub(crate) fn new(user_data_size: usize) -> Self {
         Self {
-            lock: Mutex::new(MonitorState::default()),
+            lock: ErtsMtx::new(),
+            state: UnsafeCell::new(MonitorState::default()),
             user_data_size,
         }
     }
 
+    /// Run `visit` between `erts_mtx_lock(&rm->lock)` and `erts_mtx_unlock(&rm->lock)`.
+    fn locked<R>(&self, visit: impl FnOnce(&mut MonitorState) -> R) -> R {
+        crate::raw::with_locked_monitors(&self.lock, &self.state, visit)
+    }
+
     // Port of erts/emulator/beam/erl_nif.c (run_resource_dtor), OTP-29.1.1.
     pub(crate) fn detach_for_destruction(&self) -> (MonLnkTree<ResourceMonitor>, usize) {
-        let mut state = self.lock.lock().unwrap();
-        let root = if state.is_dying() {
-            MonLnkTree::default()
-        } else {
-            state.refc |= MonitorState::DYING;
-            std::mem::take(&mut state.root)
-        };
-        (root, state.count())
+        self.locked(|state| {
+            let root = if state.is_dying() {
+                MonLnkTree::default()
+            } else {
+                state.refc |= MonitorState::DYING;
+                std::mem::take(&mut state.root)
+            };
+            (root, state.count())
+        })
     }
 }
 
@@ -89,8 +99,7 @@ pub fn monitored_resource_ref(
 pub fn erts_fire_nif_monitor(target: ResourceMonitor) {
     let bin = crate::raw::resource_monitor_binary(target.view().resource());
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
-    let (active, free_me) = {
-        let mut state = monitors(resource).lock.lock().unwrap();
+    let (active, free_me) = monitors(resource).locked(|state| {
         let remaining = state.decrement();
         if !state.is_dying() && target.down_origin().is_some() {
             let origin = state.root.remove_down_origin(&target);
@@ -99,7 +108,7 @@ pub fn erts_fire_nif_monitor(target: ResourceMonitor) {
         } else {
             (None, state.is_dying() && remaining == 0)
         }
-    };
+    });
     if let Some((origin, counted)) = active {
         if let Some(counted) = counted {
             resources::call_down(
@@ -119,10 +128,7 @@ pub fn erts_fire_nif_monitor(target: ResourceMonitor) {
 pub fn erts_nif_demonitored(origin: ResourceMonitor, target: ResourceMonitor) {
     let bin = crate::raw::resource_monitor_binary(target.view().resource());
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
-    let free_me = {
-        let mut state = monitors(resource).lock.lock().unwrap();
-        state.decrement() == 0 && state.is_dying()
-    };
+    let free_me = monitors(resource).locked(|state| state.decrement() == 0 && state.is_dying());
     if free_me {
         crate::raw::finish_dead_monitor(&bin);
     }
@@ -134,13 +140,12 @@ pub fn erts_nif_demonitored(origin: ResourceMonitor, target: ResourceMonitor) {
 pub fn resource_monitor_not_sent(target: ResourceMonitor) {
     let bin = crate::raw::resource_monitor_binary(target.view().resource());
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
-    let origin = {
-        let mut state = monitors(resource).lock.lock().unwrap();
+    let origin = monitors(resource).locked(|state| {
         debug_assert!(!state.is_dying());
         let origin = state.root.remove_down_origin(&target);
         state.decrement();
         origin
-    };
+    });
     ResourceMonitor::release_both(origin, target);
 }
 
@@ -154,10 +159,11 @@ pub fn resource_monitor(bin: &MagicBin, target: Term, id: u64) -> ResourceMonito
         MonitorReference::ordinary(reference.term()),
         target,
     );
-    let mut state = monitors(resource).lock.lock().unwrap();
-    debug_assert!(!state.is_dying());
-    state.root.insert(origin);
-    state.refc += 1;
+    monitors(resource).locked(|state| {
+        debug_assert!(!state.is_dying());
+        state.root.insert(origin);
+        state.refc += 1;
+    });
     target
 }
 
@@ -165,13 +171,11 @@ pub fn resource_monitor(bin: &MagicBin, target: Term, id: u64) -> ResourceMonito
 // Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
 pub fn remove_resource_monitor(bin: &MagicBin, id: u64) -> Option<ResourceMonitor> {
     let resource = bin.downcast_ref::<Resource>()?;
-    let mut state = crate::raw::resource_monitors(resource)?
-        .lock
-        .lock()
-        .unwrap();
-    debug_assert!(!state.is_dying());
     let reference = InlineReference::ordinary(id);
-    state.root.remove(reference.term())
+    crate::raw::resource_monitors(resource)?.locked(|state| {
+        debug_assert!(!state.is_dying());
+        state.root.remove(reference.term())
+    })
 }
 
 /// `enif_monitor_process`: 0 on success, 1 when the process is gone, -1 without `down`.

@@ -1210,9 +1210,11 @@ fn prepare_stubs(
 // and the code barrier to load_nif_1st_finisher), OTP-29.1.1.
 fn publish_nif(instance: &ModuleInstance, lib: &Arc<ModuleNif>) {
     raw::install_on_halt_callback(lib);
-    let publication = raw::nif_call_tab_rwlock();
     instance.bind_nif(Arc::clone(lib));
-    raw::commit_resource_types(lib);
+    raw::prepare_opened_rt(lib);
+    // The call table lock makes all NIFs and callbacks in the module accessible atomically.
+    let publication = raw::nif_call_tab_rwlock();
+    lib.library.commit_opened_rt();
     if let Some(finish) = &*raw::lock_load_finish(lib) {
         for stub in &finish.beam_stubv {
             finish.version.erts_asm_bp_set_flag(
@@ -1224,6 +1226,7 @@ fn publish_nif(instance: &ModuleInstance, lib: &Arc<ModuleNif>) {
     lib.publishing
         .store(false, std::sync::atomic::Ordering::Release);
     drop(publication);
+    lib.library.cleanup_opened_rt();
     erts_schedule_code_barrier(lib, load_nif_1st_finisher, 0);
 }
 
