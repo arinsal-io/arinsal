@@ -208,7 +208,11 @@ fn call(reference: &RefErl, vm: &mut Vm, function: &str, argument: OwnedTerm) {
 #[test]
 fn bs_match_segments_match_otp() {
     let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
-    assert!(reference.otp_version().starts_with("29.1.1"));
+    assert!(
+        reference
+            .otp_version()
+            .starts_with(env!("ARINSAL_OTP_VERSION"))
+    );
     let source = module_source();
     let beam = reference
         .compile_named(MODULE, &source, &[])

@@ -19,7 +19,7 @@ fn chars(s: &str) -> OwnedTerm {
 #[test]
 fn version_and_basic_calls() {
     let erl = RefErl::start().unwrap();
-    assert_eq!(erl.otp_version(), "29.1.1");
+    assert_eq!(erl.otp_version(), env!("ARINSAL_OTP_VERSION"));
     assert_eq!(
         erl.call("erlang", "abs", &[int(-9)]),
         CallResult::Ok(int(9))

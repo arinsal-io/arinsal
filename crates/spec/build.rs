@@ -1,9 +1,14 @@
 use std::{env, fmt::Write as _, fs, path::PathBuf};
 
 fn main() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/otp-29.1.1");
-    let genop = root.join("genop.tab");
-    let bif = root.join("bif.tab");
+    let otp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../third_party/otp");
+    let genop = otp.join("lib/compiler/src/genop.tab");
+    let bif = otp.join("erts/emulator/beam/bif.tab");
+    assert!(
+        genop.is_file() && bif.is_file(),
+        "OTP spec files missing under {}; run ./tools/otp_sources.sh build",
+        otp.display()
+    );
     println!("cargo:rerun-if-changed={}", genop.display());
     println!("cargo:rerun-if-changed={}", bif.display());
     let ops = fs::read_to_string(genop).expect("genop.tab");
@@ -45,7 +50,7 @@ fn main() {
         "/// FNV-1a checksum of bif.tab.\npub const BIF_TAB_HASH: &str = \"{:016x}\";\n",
         checksum(bifs.as_bytes())
     ));
-    out.push_str("/// An OTP 29.1.1 generic BEAM opcode.\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n#[repr(u8)]\npub enum Opcode {\n");
+    out.push_str("/// An OTP generic BEAM opcode.\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n#[repr(u8)]\npub enum Opcode {\n");
     for (i, (name, _, _)) in entries.iter().enumerate() {
         let variant = camel(name);
         out.push_str(&format!("    /// `{name}`.\n    {variant} = {},\n", i + 1));
@@ -141,7 +146,7 @@ fn generate_bifs(bifs: &str, out: &mut String, dest: &std::path::Path) {
     )
     .unwrap();
     let header = format!(
-        r#"// Generated from OTP 29.1.1 bif.tab by the port of make_tables.
+        r#"// Generated from third_party/otp bif.tab by the port of make_tables.
 /// Number of entries in bif_table.
 pub const BIF_SIZE: usize = {size};
 {constants}

@@ -15,7 +15,7 @@ Builds a PGO-optimized release `arinsal` binary on the host architecture:
   4. Rebuild `arinsal` with -C profile-use
 
 Environment:
-  ARINSAL_OTP_ROOT   OTP 29.1.1 root for erlc and training run (default: queried from `erl`)
+  ARINSAL_OTP_ROOT   OTP root for erlc and training run (default: queried from `erl`)
   CARGO_TARGET_DIR   Cargo target directory (default: <repo>/target)
   RUSTFLAGS          Extra flags preserved for target builds (e.g. --remap-path-prefix=...)
 EOF
@@ -61,6 +61,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+eval "$("$repo/tools/otp_version.sh")"
 host=$(rustc -vV | sed -n 's/^host: //p')
 if [ -z "$target" ]; then
     target=$host
@@ -168,6 +169,9 @@ esac
 
 LLVM_PROFILE_FILE="$pgo_work/raw/arinsal_%p_%m.profraw" \
 ARINSAL_OTP_ROOT="$otp_root" \
+ERL_ROOTDIR="$otp_root" \
+ROOTDIR="$otp_root" \
+BINDIR="$otp_root/erts-${ERTS_VERSION}/bin" \
     "$inst_bin" +S 8 +sbt db -noshell -pa "$pgo_work/ebin" "${train_args[@]}" \
     > "$pgo_work/train.log"
 

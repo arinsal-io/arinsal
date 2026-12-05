@@ -942,13 +942,13 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         .or_else(|| discover_otp_root(env))
         .unwrap_or_default();
     let bin_dir = root_override
-        .map(|root| format!("{root}/erts-17.1/bin"))
+        .map(|root| format!("{root}/erts-{}/bin", env!("ARINSAL_ERTS_VERSION")))
         .or_else(|| env.get("BINDIR"))
         .unwrap_or_else(|| {
             if root_dir.is_empty() {
                 String::new()
             } else {
-                format!("{root_dir}/erts-17.1/bin")
+                format!("{root_dir}/erts-{}/bin", env!("ARINSAL_ERTS_VERSION"))
             }
         });
     let progname = env.get("PROGNAME").unwrap_or_else(|| "erl".into());
@@ -956,7 +956,11 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     let mut args = Vec::new();
     let mut extras = Vec::new();
     let mut ending_start = Vec::new();
-    let release_flags = tokenize(&env.get("ERL_OTP29_FLAGS").unwrap_or_default(), false);
+    let release_flags = tokenize(
+        &env.get(concat!("ERL_OTP", env!("ARINSAL_OTP_RELEASE"), "_FLAGS"))
+            .unwrap_or_default(),
+        false,
+    );
     massage_source(
         release_flags,
         true,

@@ -54,7 +54,8 @@ fn bifs_match_live_erl() {
             bif.index
         );
     }
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/otp-29.1.1/bif.tab");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../third_party/otp/erts/emulator/beam/bif.tab");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/bifs.escript");
     let output = Command::new("escript").arg(script).arg(source).output();
     let Ok(output) = output else {

@@ -51,11 +51,24 @@ comparing Arinsal with ERTS.
 
 ## Build from source
 
-Requires the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml).
+Requires the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml)
+and a C compiler (no installed Erlang/OTP is needed). Packaging the full OTP
+libraries also requires OpenSSL development headers.
+
+Clone the repository and initialize the pinned Erlang/OTP submodule:
 
 ```sh
+git clone https://github.com/arinsal-io/arinsal.git
+cd arinsal
+./tools/otp_sources.sh build
 cargo build --release --bin arinsal
 ```
+
+A plain `git clone --recursive` also works (shallow checkout of `third_party/otp`);
+`./tools/otp_sources.sh build` keeps the checkout minimal by omitting ERTS C
+sources and OTP test suites. Contributors who need the ERTS C sources or OTP
+test suites should run `./tools/otp_sources.sh dev` (see
+[CONTRIBUTING.md](CONTRIBUTING.md)).
 
 The executable is named `arinsal`. For example, to print its version:
 

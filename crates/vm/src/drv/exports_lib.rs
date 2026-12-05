@@ -130,9 +130,17 @@ const fn info_size(offset: usize, size: usize) -> usize {
     offset + size
 }
 
-/// ERTS version and OTP release of the reference system (erts-17.1, OTP 29).
-const ERTS_VERSION: &CStr = c"17.1";
-const OTP_RELEASE: &CStr = c"29";
+/// ERTS version and OTP release read from `third_party/otp` at build time.
+const ERTS_VERSION: &CStr =
+    match CStr::from_bytes_with_nul(concat!(env!("ARINSAL_ERTS_VERSION"), "\0").as_bytes()) {
+        Ok(s) => s,
+        Err(_) => panic!("ARINSAL_ERTS_VERSION contains interior NUL"),
+    };
+const OTP_RELEASE: &CStr =
+    match CStr::from_bytes_with_nul(concat!(env!("ARINSAL_OTP_RELEASE"), "\0").as_bytes()) {
+        Ok(s) => s,
+        Err(_) => panic!("ARINSAL_OTP_RELEASE contains interior NUL"),
+    };
 
 /// Port of io.c:7438 (driver_system_info): fields by the size the driver was built with.
 fn system_info(sip: *mut ErlDrvSysInfo, si_size: usize) {

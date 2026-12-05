@@ -13,7 +13,7 @@ fn hello_entry_point_preserves_unaligned_binary_match_tail() {
         return;
     };
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/otp/erts/emulator/test/hello_SUITE_data/hello.erl");
+        .join("../../third_party/otp/erts/emulator/test/hello_SUITE_data/hello.erl");
     let source = source.to_str().expect("OTP source path is UTF-8");
     assert!(source.is_ascii() && !source.contains('"'));
     let compiled = reference

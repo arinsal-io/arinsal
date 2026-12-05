@@ -81,7 +81,7 @@ fn run_timeout(program: &PathBuf) -> (Option<i32>, Vec<u8>) {
 fn otp_heart() -> PathBuf {
     let root = arinsal_difftest::reference::otp_root()
         .expect("reference OTP is required; set ARINSAL_OTP_ROOT or put erl on PATH");
-    root.join("erts-17.1/bin")
+    root.join(format!("erts-{}/bin", arinsal_difftest::ERTS_VERSION))
         .join(arinsal_difftest::reference::program("heart"))
 }
 

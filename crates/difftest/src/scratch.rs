@@ -83,7 +83,11 @@ pub fn test_bindir(helper: &Path) -> PathBuf {
         .unwrap_or_else(|error| panic!("create test BINDIR {}: {error}", dir.display()));
     link_into(&helper, &dir, "erl_child_setup");
     if let Some(root) = crate::reference::otp_root() {
-        let src = root.join("erts-17.1/bin/inet_gethost");
+        let src = root.join(concat!(
+            "erts-",
+            env!("ARINSAL_ERTS_VERSION"),
+            "/bin/inet_gethost"
+        ));
         if src.is_file() {
             link_into(&src, &dir, "inet_gethost");
         }

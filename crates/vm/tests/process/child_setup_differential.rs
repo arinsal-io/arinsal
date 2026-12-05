@@ -188,7 +188,11 @@ fn erl_child_setup_rejects_missing_max_files_like_otp() {
         eprintln!("erl unavailable; skipping erl_child_setup argv test");
         return;
     };
-    let reference = root.join("erts-17.1/bin/erl_child_setup");
+    let reference = root.join(concat!(
+        "erts-",
+        env!("ARINSAL_ERTS_VERSION"),
+        "/bin/erl_child_setup"
+    ));
     if !reference.is_file() {
         eprintln!("OTP erl_child_setup missing; skipping argv test");
         return;

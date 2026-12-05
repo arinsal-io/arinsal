@@ -107,7 +107,7 @@ pub fn erl_start(
     );
     // `load_preloaded` is the VM's only file-based loading step; init and code_server handle
     // the boot path after the first process starts.
-    let erts_ebin = root.join("lib/erts-17.1/ebin");
+    let erts_ebin = root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin"));
     // erl_init.c (early_init): initialize check_io before publishing the ethread topology.
     crate::drv::check_io::erts_init_check_io(flags.scheduler_polling.unwrap_or(true));
     early_init_thread_topology(workers);

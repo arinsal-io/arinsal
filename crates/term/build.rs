@@ -2,8 +2,8 @@ use std::{collections::HashMap, env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=atom.names");
-    println!("cargo:rerun-if-changed=../../spec/otp-29.1.1/bif.tab");
-    let mut code = String::from("/// Predefined OTP 29.1.1 atom indices.\n");
+    println!("cargo:rerun-if-changed=../../third_party/otp/erts/emulator/beam/bif.tab");
+    let mut code = String::from("/// Predefined OTP atom indices.\n");
     let mut names = Vec::new();
     let mut indices = HashMap::new();
     let mut declarations = Vec::new();
@@ -38,7 +38,7 @@ fn main() {
     }
     // Port of erts/emulator/utils/make_tables:92-102, OTP-29.1.1: erl_atom_table.c
     // continues with the module and function atoms of every BIF in bif.tab order.
-    for line in include_str!("../../spec/otp-29.1.1/bif.tab").lines() {
+    for line in include_str!("../../third_party/otp/erts/emulator/beam/bif.tab").lines() {
         let mut fields = line.split_whitespace();
         if !matches!(fields.next(), Some("bif" | "ubif" | "hbif")) {
             continue;

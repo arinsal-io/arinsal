@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Ensure .tool-versions erlang pin matches third_party/otp/OTP_VERSION.
+./tools/otp_version.sh --check-tool-versions
+
 # About 4 seconds. Fails if any crate exceeds tools/unsafe_census/baseline.json.
 python3 tools/unsafe_census/census.py --check
 

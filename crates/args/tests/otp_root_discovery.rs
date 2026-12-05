@@ -30,7 +30,8 @@ fn bundled_root_is_resolved_relative_to_the_arinsal_executable() {
     let prefix = std::env::temp_dir().join(format!("arinsal-bundle-root-{nonce}"));
     let executable = prefix.join("bin/arinsal");
     let root = prefix.join("lib/arinsal/otp");
-    std::fs::create_dir_all(root.join("lib/erts-17.1/ebin")).unwrap();
+    std::fs::create_dir_all(root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin")))
+        .unwrap();
     std::fs::create_dir_all(root.join("lib/kernel-11.0.4/ebin")).unwrap();
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
 

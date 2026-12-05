@@ -27,11 +27,14 @@ jobs:
       tag: ${{ steps.tag.outputs.value }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
+          submodules: true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -43,14 +46,19 @@ jobs:
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           dockerfile=tools/docker/Dockerfile
+          otp=$(./tools/otp_version.sh --otp)
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
             dockerfile=base/tools/docker/Dockerfile
+            otp=$(tr -d '[:space:]' < base/third_party/otp/OTP_VERSION)
           fi
-          echo "value=otp29.1.1-$(sha256sum "$dockerfile" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "otp=$otp" >> "$GITHUB_OUTPUT"
+          echo "value=otp${otp}-$(sha256sum "$dockerfile" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: tools/docker/Dockerfile
+          build-args: |
+            OTP=${{ steps.tag.outputs.otp }}
           push: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
           tags: ghcr.io/arinsal-io/arinsal-ci:${{ steps.tag.outputs.value }}
 
@@ -66,6 +74,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: ./tools/otp_sources.sh build
+      - run: ./tools/otp_version.sh --check-tool-versions
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
@@ -79,8 +91,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Install Erlang (headers for build scripts)
-        run: brew install erlang
+        with:
+          submodules: true
+      - run: ./tools/otp_sources.sh build
+      - run: ./tools/otp_version.sh --check-tool-versions
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
@@ -98,6 +112,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: ./tools/otp_sources.sh dev
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
@@ -122,6 +139,9 @@ jobs:
         partition: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: ./tools/otp_sources.sh dev
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}

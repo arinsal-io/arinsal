@@ -221,7 +221,7 @@ fn persistent_term_contended_updates_and_scan_traps_match_erts() {
 #[test]
 fn persistent_term_large_table_traps_and_charges_reductions_like_erts() {
     let reference = RefErl::start_with_erl_args(&["+S", "1:1"]).expect("OTP 29.1.1");
-    similar_asserts::assert_eq!(reference.otp_version(), "29.1.1");
+    similar_asserts::assert_eq!(reference.otp_version(), env!("ARINSAL_OTP_VERSION"));
     let module = "persistent_term_bifs_differential";
     let beam = reference
         .compile_named(module, SOURCE, &[])

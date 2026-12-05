@@ -5,5 +5,5 @@ Arinsal includes code ported from Erlang/OTP.
 Erlang/OTP is Copyright Ericsson AB 1996-2026 and is licensed under
 the Apache License, Version 2.0.
 
-The files in spec/otp-29.1.1/ are copies of Erlang/OTP 29.1.1 files.
+The third_party/otp git submodule pins Erlang/OTP 29.1.1 sources.
 Release packages include the Erlang/OTP 29.1.1 libraries without changes.

@@ -271,9 +271,9 @@ fn iex_shell_mix_project_starts_and_evaluates() {
             "defmodule IexShellMix.MixProject do\n  use Mix.Project\n  def project, do: [app: :iex_shell_mix, version: \"0.1.0\", deps: []]\nend\n",
         )
         .unwrap();
-        std::fs::write(
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tool-versions"),
             project.join(".tool-versions"),
-            "erlang 29.1.1\nelixir 1.20.4-otp-29\n",
         )
         .unwrap();
         project

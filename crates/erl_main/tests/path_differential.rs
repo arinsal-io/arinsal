@@ -28,6 +28,9 @@ fn run(binary: &str, timeout: bool) -> String {
 #[test]
 fn bindir_leads_path_like_erl() {
     let expected = run("erl", false);
-    assert!(expected.contains("erts-17.1/bin"), "{expected}");
+    assert!(
+        expected.contains(concat!("erts-", env!("ARINSAL_ERTS_VERSION"), "/bin")),
+        "{expected}"
+    );
     assert_eq!(run(env!("CARGO_BIN_EXE_arinsal"), true), expected);
 }
