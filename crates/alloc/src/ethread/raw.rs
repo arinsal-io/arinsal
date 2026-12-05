@@ -12,6 +12,11 @@ use std::sync::atomic::{
     AtomicI32, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, Ordering::*, fence,
 };
 
+#[path = "cond/raw.rs"]
+mod cond;
+
+pub(super) use cond::EthrCond;
+
 #[cfg(target_os = "macos")]
 use arinsal_thr_progress::raw::DarwinEvent as PlatformEvent;
 #[cfg(not(target_os = "macos"))]
@@ -111,6 +116,11 @@ impl Drop for EthrMutexGuard<'_> {
 pub(super) fn erts_mtx(lock: Pin<&super::ErtsMtx>) -> Pin<&EthrMutex> {
     // SAFETY: the wrapper has one field and never moves it after pinning.
     unsafe { lock.map_unchecked(|lock| &lock.0) }
+}
+
+pub(super) fn erts_cnd(condition: Pin<&super::ErtsCnd>) -> Pin<&EthrCond> {
+    // SAFETY: the wrapper has one field and never moves it after pinning.
+    unsafe { condition.map_unchecked(|condition| &condition.0) }
 }
 
 /// `erts_mtx_unlock` of an acquisition whose guard was forgotten.

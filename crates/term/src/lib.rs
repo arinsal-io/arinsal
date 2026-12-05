@@ -79,7 +79,7 @@ pub use fun::{
 };
 pub use gc::{
     FragmentAlloc, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck, erts_next_heap_size,
-    gc_cost, heap_sizes, normalize_heap_minimum, set_gc_clock_for_long_gc, spawned_heap_words,
+    erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum, spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,

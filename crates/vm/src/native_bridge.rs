@@ -4,12 +4,18 @@ use super::*;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::pin::Pin;
 use std::sync::OnceLock;
 
-fn perf_map_file() -> &'static Mutex<Option<File>> {
-    static FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
-    FILE.get_or_init(|| Mutex::new(open_perf_map()))
+use arinsal_alloc::ethread::ErtsMtx;
+
+/// `JitPerfSupport::mutex`: serializes the perf map writes of concurrent loaders.
+// Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:510-515 (JitPerfSupport), OTP-29.1.1.
+static PERF_MUTEX: ErtsMtx = ErtsMtx::new();
+
+fn perf_map_file() -> Option<&'static File> {
+    static FILE: OnceLock<Option<File>> = OnceLock::new();
+    FILE.get_or_init(open_perf_map).as_ref()
 }
 
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:470-501 (JitPerfMap), OTP-29.1.1.
@@ -47,21 +53,16 @@ fn open_perf_map() -> Option<File> {
 
 /// Whether the perf map is being written.
 fn perf_map_enabled() -> bool {
-    perf_map_file()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
+    perf_map_file().is_some()
 }
 
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:535-552 (JitPerfSupport::update), OTP-29.1.1:
 // one line per function of the module's code header.
 fn update_perf_map(code_hdr: usize, code_end: usize) {
-    let mut file = perf_map_file()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = file.as_mut() else {
+    let Some(mut file) = perf_map_file() else {
         return;
     };
+    let _held = Pin::static_ref(&PERF_MUTEX).lock();
     let functions = crate::code_ix::raw::code_header_functions(code_hdr);
     let atoms = arinsal_term::global_atoms();
     for (index, &ci) in functions[..functions.len() - 1].iter().enumerate() {

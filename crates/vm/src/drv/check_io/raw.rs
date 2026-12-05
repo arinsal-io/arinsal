@@ -1,6 +1,7 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c and erl_process.c, OTP-29.1.1.
 
-use super::{PollThread, erts_poll_max_fds};
+use super::erts_poll_max_fds;
+use arinsal_alloc::ethread::{ErtsCnd, ErtsMtx};
 use arinsal_thr_progress::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::UnsafeCell;
@@ -8,6 +9,7 @@ use std::ffi::c_void;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::RawFd;
+use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,29 +30,67 @@ pub(super) fn register_poll_thread(thread_data: &'static PollThread) {
     unsafe { erts_thr_progress_register_managed_thread(callbacks, false, true) };
 }
 
+/// `ErtsBlockPollThreadData`: the block state of one poll thread under `mtx`.
+// Port of erts/emulator/beam/erl_process.c:410-415 (ErtsBlockPollThreadData), OTP-29.1.1.
+pub(super) struct PollThread {
+    mtx: ErtsMtx,
+    cnd: ErtsCnd,
+    blocked: UnsafeCell<bool>,
+    id: usize,
+}
+
+// SAFETY: `blocked` is accessed only while `mtx` is held.
+unsafe impl Sync for PollThread {}
+
+impl PollThread {
+    pub(super) const fn new(id: usize) -> Self {
+        Self {
+            mtx: ErtsMtx::new(),
+            cnd: ErtsCnd::new(),
+            blocked: UnsafeCell::new(false),
+            id,
+        }
+    }
+
+    pub(super) fn id(&self) -> usize {
+        self.id
+    }
+}
+
+/// # Safety
+/// `arg` is the callback argument `register_poll_thread` installed.
+unsafe fn poll_thread_data(arg: *mut c_void) -> &'static PollThread {
+    // SAFETY: The callback argument points to the permanent, leaked PollThread.
+    unsafe { &*arg.cast::<PollThread>() }
+}
+
 // Port of erl_process.c (pt_wake), OTP-29.1.1.
 unsafe fn pt_wake(arg: *mut c_void) {
-    // SAFETY: The callback argument points to the permanent PollThread.
-    let thread = unsafe { &*arg.cast::<PollThread>() };
-    let mut blocked = thread.blocked.lock().unwrap();
-    *blocked = false;
-    thread.blocked_event.notify_one();
+    // SAFETY: thread progress passes back the argument of register_poll_thread.
+    let bpt = unsafe { poll_thread_data(arg) };
+    let _held = Pin::static_ref(&bpt.mtx).lock();
+    // SAFETY: `_held` protects `blocked`.
+    unsafe { *bpt.blocked.get() = false };
+    Pin::static_ref(&bpt.cnd).signal();
 }
 
 // Port of erl_process.c (pt_prep_wait), OTP-29.1.1.
 unsafe fn pt_prep_wait(arg: *mut c_void) {
-    // SAFETY: The callback argument points to the permanent PollThread.
-    let thread = unsafe { &*arg.cast::<PollThread>() };
-    *thread.blocked.lock().unwrap() = true;
+    // SAFETY: thread progress passes back the argument of register_poll_thread.
+    let bpt = unsafe { poll_thread_data(arg) };
+    let _held = Pin::static_ref(&bpt.mtx).lock();
+    // SAFETY: `_held` protects `blocked`.
+    unsafe { *bpt.blocked.get() = true };
 }
 
 // Port of erl_process.c (pt_wait), OTP-29.1.1.
 unsafe fn pt_wait(arg: *mut c_void) {
-    // SAFETY: The callback argument points to the permanent PollThread.
-    let thread = unsafe { &*arg.cast::<PollThread>() };
-    let mut blocked = thread.blocked.lock().unwrap();
-    while *blocked {
-        blocked = thread.blocked_event.wait(blocked).unwrap();
+    // SAFETY: thread progress passes back the argument of register_poll_thread.
+    let bpt = unsafe { poll_thread_data(arg) };
+    let mut held = Pin::static_ref(&bpt.mtx).lock();
+    // SAFETY: `held` protects `blocked`; erts_cnd_wait reacquires it before returning.
+    while unsafe { *bpt.blocked.get() } {
+        Pin::static_ref(&bpt.cnd).wait(&mut held);
     }
 }
 

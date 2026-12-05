@@ -202,14 +202,11 @@ impl Process {
             node_type::MONITOR_PROC => {
                 let c_p =
                     crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
-                crate::erts_proc_sched_data_ref(self, |esdp| {
-                    crate::signals::erts_proc_sig_send_demonitor(esdp, c_p, origin);
-                })
-                .expect("demonitor signal handling runs on a scheduler");
+                crate::signals::erts_proc_sig_send_demonitor(c_p, origin);
             }
             node_type::MONITOR_PORT => {
                 let port = origin.view().other();
-                crate::port::demonitor_port(self.runtime, pid, port, origin);
+                crate::port::demonitor_port(pid, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
                 crate::dist::demonitor_remote(self.runtime, pid, origin);
@@ -319,7 +316,6 @@ impl Process {
                     crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                         &mut self.psd,
                         &mut self.inbox,
-                        self.runtime,
                         self.heap.abi.self_pid,
                     );
                 }
@@ -387,7 +383,6 @@ impl Process {
                     crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                         &mut self.psd,
                         &mut self.inbox,
-                        self.runtime,
                         self.heap.abi.self_pid,
                     );
                 }

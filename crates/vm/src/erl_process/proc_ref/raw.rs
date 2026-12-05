@@ -171,30 +171,23 @@ pub(crate) fn init_ptab_interval(abi: &mut NativeAbi, interval: u64) {
 }
 
 impl Process {
-    /// `p->common.u.alive.reg->name` under MAIN.
-    // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux), OTP-29.1.1.
-    pub(crate) fn registered_name(&self) -> Option<arinsal_term::Atom> {
+    /// The published `p->common.u.alive.reg`; the caller holds MAIN.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
+    pub(crate) fn registered_atom(&self) -> Option<arinsal_term::Atom> {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned());
-        // SAFETY: the name is immutable while registered. A writer must clear this slot
-        // under MAIN before erasing the hash object and freeing its storage.
-        unsafe {
-            let entry = self.reg_slot().read().cast::<crate::register::RegProc>();
-            NonNull::new(entry).map(|p| (*p.as_ptr()).name)
-        }
+        // SAFETY: the alive member holds the registry slot and MAIN excludes unregister.
+        unsafe { crate::register::raw::registered_atom(self.reg_slot().read().cast()) }
     }
 
-    /// Publish or erase the process's `RegProc *` while MAIN and the registry lock are held.
+    /// Publish or erase the registry entry under MAIN and the register lock.
     // Port of erts/emulator/beam/register.c (erts_register_name, erts_unregister_name), OTP-29.1.1.
-    pub(crate) fn set_registered_name(&self, entry: Option<NonNull<crate::register::RegProc>>) {
+    pub(crate) fn set_registered(&self, reg: *const crate::register::RegProc) {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned());
         // SAFETY: MAIN excludes process readers. The registry writer either owns the new
         // hash object or clears the old pointer before erasing it.
-        unsafe {
-            self.reg_slot()
-                .write(entry.map_or(std::ptr::null_mut(), |p| p.as_ptr().cast()))
-        };
+        unsafe { self.reg_slot().write(reg.cast_mut().cast()) };
     }
 }
 
@@ -379,26 +372,6 @@ impl CP<'_> {
 }
 
 impl Process {
-    /// Queue the task on this live process under STATUS, after testing its failure mask.
-    // Port of erts/emulator/beam/erl_process.c:7221 (schedule_process_sys_task), OTP-29.1.1.
-    pub fn schedule_process_sys_task(
-        &self,
-        esdp: &crate::ErtsSchedulerData,
-        prio: crate::Priority,
-        task: crate::SysTask,
-        fail_state: u32,
-    ) -> Result<(), crate::SysTaskRefused> {
-        let process = std::ptr::from_ref(self).cast_mut().cast();
-        // SAFETY: the live process borrow covers the call and the scheduler takes its own
-        // reference if the state change enqueues the process.
-        unsafe {
-            ProcRef::with_borrowed(process, |rp| {
-                esdp.run_queue
-                    .schedule_process_sys_task(rp, prio, task, fail_state)
-            })
-        }
-    }
-
     /// Flush postponed trace messages with MAIN held.
     // Port of erts/emulator/beam/erl_trace.c (erts_flush_trace_messages), OTP-29.1.1.
     pub fn erts_flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
@@ -483,7 +456,7 @@ pub(crate) fn with_slot_managed_word<R>(
     let slot = (base as *const u8)
         .wrapping_add(pix * std::mem::size_of::<AtomicPtr<()>>())
         .cast::<AtomicPtr<()>>();
-    // SAFETY: `ProcessTable::process_slots` points into its owned, contiguous pointer table;
+    // SAFETY: `erts_proc().process_slots` points into its owned, contiguous pointer table;
     // `pix` is masked by the table's `pix_mask`, and thread progress keeps the table and slot
     // allocation alive for this managed lookup.
     let raw = unsafe { &*slot }.load(Ordering::Acquire);

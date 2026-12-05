@@ -20,10 +20,7 @@ use arinsal_term::{Term, global_atoms};
 /// pid, a registered name (`erts_whereis_name_to_id`; a port or nobody resolves to no
 /// process), or an old incarnation of this node (no process). `Err` for anything else.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_MONITOR_P: `watched`), OTP-29.1.1.
-fn watched_process(
-    runtime: &crate::process::Runtime,
-    watched: Term,
-) -> Result<(Option<Pid>, Option<String>), crate::VmError> {
+fn watched_process(watched: Term) -> Result<(Option<Pid>, Option<String>), crate::VmError> {
     if let Some(pid) = watched.as_pid_data() {
         return Ok((Some(Pid::from_data(pid)), None));
     }
@@ -32,7 +29,7 @@ fn watched_process(
             .text(name)
             .ok_or_else(badarg)?
             .to_owned();
-        return Ok((runtime.reg.whereis_proc(name), Some(text)));
+        return Ok((crate::register::whereis_proc(None, name), Some(text)));
     }
     if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {
         return Ok((None, None));
@@ -51,7 +48,7 @@ pub(super) fn incoming_monitor(
     watched: Term,
     reference: Term,
 ) -> Result<(), crate::VmError> {
-    let (pid, name) = watched_process(runtime, watched)?;
+    let (pid, name) = watched_process(watched)?;
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     if let Some(pid) = pid {
         let flags = if name.is_some() { node_flag::NAME } else { 0 };
@@ -71,17 +68,13 @@ pub(super) fn incoming_monitor(
             return Ok(());
         }
         let signal = Signal::Monitor { half: target };
-        let target =
-            match runtime
-                .scheduler()?
-                .signal_ordered_node(remote, pid, plain_event_node(signal))
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => match error.into_parts().1 {
-                    Signal::Monitor { half } => half,
-                    _ => unreachable!("a rejected monitor send returns its monitor half"),
-                },
-            };
+        let target = match crate::proc_queue_signal(None, remote, pid, plain_event_node(signal)) {
+            Ok(()) => return Ok(()),
+            Err(error) => match error.into_parts().1.into_value().payload {
+                Signal::Monitor { half } => half,
+                _ => unreachable!("a rejected monitor send returns its monitor half"),
+            },
+        };
         // Failed to send to the local process: take the origin half back out of the
         // connection (`erts_monitor_dist_delete(&mdp->origin)`) and release it.
         if let Some(origin) = mld.monitor_delete_other(&target) {
@@ -104,7 +97,6 @@ pub(super) fn incoming_monitor(
 /// of this node is ignored, a name takes the origin half out of `mld->orig_name_monitors`.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_DEMONITOR_P), OTP-29.1.1.
 pub(super) fn incoming_demonitor(
-    runtime: &crate::process::Runtime,
     handle: u64,
     remote: Term,
     watched: Term,
@@ -122,9 +114,7 @@ pub(super) fn incoming_demonitor(
         )
         .expect("distributed demonitor reference size");
         node.payload = Signal::DistDemonitor(reference);
-        let _ = runtime
-            .scheduler()?
-            .signal_ordered_node(remote, Pid::from_data(pid), node);
+        let _ = crate::proc_queue_signal(None, remote, Pid::from_data(pid), node);
     } else if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {
         // Old incarnation; ignore it.
     } else if watched.as_atom().is_some() {
@@ -132,9 +122,7 @@ pub(super) fn incoming_demonitor(
             let origin: ProcessMonitor = origin;
             let to = Pid::from_internal(origin.view().other());
             let payload = Signal::DemonitorOrigin(origin);
-            let _ = runtime
-                .scheduler()?
-                .signal_ordered_node(remote, to, plain_event_node(payload));
+            let _ = crate::proc_queue_signal(None, remote, to, plain_event_node(payload));
         }
     } else {
         return Err(badarg());
@@ -297,16 +285,14 @@ pub(crate) fn handle_dist_demonitor(
 
 /// Deliver one detached monitor half as a DOWN or a demonitor signal.
 // Port of erts/emulator/beam/dist.c (monitor_connection_down), OTP-29.1.1.
-pub(super) fn monitor_connection_down(
-    scheduler: &crate::Scheduler,
-    monitor: ProcessMonitor,
-) -> isize {
+pub(super) fn monitor_connection_down(monitor: ProcessMonitor) -> isize {
     if monitor.view().is_target() {
-        send_monitor_down_noconnection(scheduler, monitor);
+        send_monitor_down_noconnection(monitor);
     } else {
         let to = Pid::from_internal(monitor.view().other());
         let from = monitor.view().watcher();
-        scheduler.proc_queue_signal(
+        let _ = crate::proc_queue_signal(
+            None,
             from,
             to,
             crate::proc_create::ProcessMonitorData::half_signal(monitor),
@@ -335,10 +321,10 @@ pub(super) fn dist_pend_spawn_exit_connection_down(
 /// never join it.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down with
 // am_noconnection), OTP-29.1.1.
-pub(crate) fn send_monitor_down_noconnection(scheduler: &crate::Scheduler, half: ProcessMonitor) {
+pub(crate) fn send_monitor_down_noconnection(half: ProcessMonitor) {
     let view = half.view();
     let watcher = Pid::from_internal(view.other());
-    let _ = scheduler.signal(
+    let _ = crate::erts_proc_sig_send_from(
         view.target(),
         watcher,
         Signal::MonitorDownHalf {
@@ -388,18 +374,17 @@ pub(crate) fn create_origin(
 /// [`create_origin`] followed by the `noconnection` DOWN when the target half reached no
 /// connection, for an origin half the caller inserts itself.
 pub(crate) fn create_origin_or_down(
-    runtime: &crate::process::Runtime,
     ix: Option<usize>,
     reference: crate::monitor_link::MonitorReference,
     watcher: Pid,
     info: crate::proc_create::MonitorInfo,
     target: DistTarget,
-) -> Result<ProcessMonitor, crate::VmError> {
+) -> ProcessMonitor {
     let (origin, rejected) = create_origin(ix, reference, watcher, info, target);
     if let Some(target) = rejected {
-        send_monitor_down_noconnection(runtime.scheduler()?, target);
+        send_monitor_down_noconnection(target);
     }
-    Ok(origin)
+    origin
 }
 
 /// Release an origin half of a monitor of a remote process that leaves the watcher's

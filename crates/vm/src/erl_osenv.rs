@@ -2,20 +2,18 @@
 //! The process-wide OS environment and the per-port merged environment.
 
 use std::ffi::OsString;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 mod raw;
 pub(crate) use raw::ErlOsEnv;
-
-static GLOBAL_ENV: RwLock<ErlOsEnv> = RwLock::new(ErlOsEnv::new());
+use raw::{GlobalOsEnvRead, GlobalOsEnvWrite};
 
 /// Port of `erts_sys_env_init` and Unix `import_initial_env`: import `environ` during boot.
 // Port of erts/emulator/sys/unix/sys_env.c:40-45,134-153 (`erts_sys_env_init`,
 // `import_initial_env`), OTP-29.1.1.
 pub(crate) fn erts_sys_env_init(initial_env: &[(String, String)]) {
     use std::os::unix::ffi::OsStrExt;
-    let mut env = GLOBAL_ENV.write().unwrap();
-    *env = ErlOsEnv::new();
+    raw::init_sysenv_rwmtx();
+    let mut env = write();
     for (key, value) in std::env::vars_os() {
         env.put(key.as_os_str().as_bytes(), value.as_os_str().as_bytes());
     }
@@ -26,14 +24,14 @@ pub(crate) fn erts_sys_env_init(initial_env: &[(String, String)]) {
 
 /// Port of `erts_sys_rlock_global_osenv`.
 // Port of erts/emulator/sys/unix/sys_env.c:48-51 (`erts_sys_rlock_global_osenv`), OTP-29.1.1.
-pub(crate) fn read() -> RwLockReadGuard<'static, ErlOsEnv> {
-    GLOBAL_ENV.read().unwrap()
+pub(crate) fn read() -> GlobalOsEnvRead {
+    raw::erts_sys_rlock_global_osenv()
 }
 
 /// Port of `erts_sys_rwlock_global_osenv`.
 // Port of erts/emulator/sys/unix/sys_env.c:53-56 (`erts_sys_rwlock_global_osenv`), OTP-29.1.1.
-pub(crate) fn write() -> RwLockWriteGuard<'static, ErlOsEnv> {
-    GLOBAL_ENV.write().unwrap()
+pub(crate) fn write() -> GlobalOsEnvWrite {
+    raw::erts_sys_rwlock_global_osenv()
 }
 
 /// Port of `erts_sys_explicit_8bit_getenv`, used by driver-facing VM code.
@@ -82,6 +80,10 @@ mod tests {
         const KEY: &str = "ARINSAL_OSENV_DUP";
         const CHILD: &str = "ARINSAL_OSENV_DUP_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            // erl_init.c (early_init): erts_thr_init and erts_thr_late_init precede
+            // erl_sys_args.
+            crate::boot::early_init(1, 1).expect("early_init");
+            crate::boot::early_init_thread_topology(1);
             erts_sys_env_init(&[]);
             let value = get(KEY.as_bytes()).expect("startup imported the duplicate key");
             println!("OSENV_VALUE={}", String::from_utf8(value).unwrap());

@@ -636,19 +636,13 @@ impl Message {
                 Event,
             >(true);
         }
-        use crate::monitor_link::node_type::MONITOR_RESOURCE;
         match signal {
             crate::Signal::Monitor { half }
-                if (from_term.is_pid() || half.view().kind() == MONITOR_RESOURCE)
-                    && half.view().is_target()
-                    && half.origin_id() == from_term =>
+                if half.view().is_target() && half.origin_id() == from_term =>
             {
                 ProcessMonitorData::half_signal(half)
             }
-            crate::Signal::DemonitorOrigin(half)
-                if (from_term.is_pid() || half.view().kind() == MONITOR_RESOURCE)
-                    && !half.view().is_target() =>
-            {
+            crate::Signal::DemonitorOrigin(half) if !half.view().is_target() => {
                 ProcessMonitorData::half_signal(half)
             }
             signal => crate::plain_event_node(signal),
@@ -706,7 +700,7 @@ fn erts_try_alloc_message_on_heap_fields(
 // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
 pub(crate) fn erts_queue_dist_message(
     sched: &crate::Scheduler,
-    rcvr: Pid,
+    rcvr: &crate::ProcRef,
     dist_ext: crate::dist::DistInput<'_>,
     token: Term,
     from: Term,

@@ -23,11 +23,50 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+// Port of erts/emulator/beam/beam_bif_load.c (sys_proc_outstanding_req_limit), OTP-29.1.1.
+static SYS_PROC_OUTSTANDING_REQ_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Initialize the outstanding request limit in `erts_beam_bif_load_init`.
+pub(crate) fn init_outstanding_system_requests_limit(limit: u64) {
+    assert!((1..u64::from(arinsal_term::ptab::PTAB_MAX_SIZE)).contains(&limit));
+    SYS_PROC_OUTSTANDING_REQ_LIMIT.store(limit, Ordering::Relaxed);
+}
+
+/// `erts_get_outstanding_system_requests_limit` of `beam_bif_load.c`.
+pub(crate) fn erts_get_outstanding_system_requests_limit() -> u64 {
+    SYS_PROC_OUTSTANDING_REQ_LIMIT.load(Ordering::Relaxed)
+}
+
+/// `erts_set_outstanding_system_requests_limit` exchanges valid limits and returns the old one.
+pub(crate) fn erts_set_outstanding_system_requests_limit(limit: u64) -> Option<u64> {
+    (1..u64::from(arinsal_term::ptab::PTAB_MAX_SIZE))
+        .contains(&limit)
+        .then(|| SYS_PROC_OUTSTANDING_REQ_LIMIT.swap(limit, Ordering::Relaxed))
+}
 
 static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
+
+// Port of erts/emulator/beam/beam_bif_load.c (erts_code_purger, erts_literal_area_collector,
+// purger_lop_data, later_literal_area_switch), OTP-29.1.1.
+pub(crate) static ERTS_CODE_PURGER: OnceLock<crate::ProcRef> = OnceLock::new();
+pub(crate) static ERTS_LITERAL_AREA_COLLECTOR: OnceLock<crate::ProcRef> = OnceLock::new();
+static PURGER_LOP_DATA: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+static LATER_LITERAL_AREA_SWITCH: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
+
+// Port of erts/emulator/beam/beam_bif_load.c (committer_state), OTP-29.1.1.
+static COMMITTER_STATE: CommitterState = CommitterState {
+    stager: AtomicPtr::new(std::ptr::null_mut()),
+    barrier: crate::code_ix::ErtsCodeBarrier::new(),
+};
+
+struct CommitterState {
+    stager: AtomicPtr<()>,
+    barrier: crate::code_ix::ErtsCodeBarrier,
+}
 
 /// Initialize the `erts_internal` continuation installed by `init_release_literal_areas`.
 // Port of erts/emulator/beam/beam_bif_load.c:1604 (`erts_export_put`), OTP-29.1.1.
@@ -50,43 +89,32 @@ fn wait_release_literal_area_switch_export() -> &'static arinsal_term::ExportEnt
 /// Port of erts/emulator/beam/beam_bif_load.c (`erts_schedule_code_barrier` of
 /// `committer_state.barrier`, `commit_code_ix`), OTP-29.1.1.
 fn schedule_commit_code_ix(c_p: &mut Process) {
-    let runtime = c_p.runtime;
     let stager = c_p
         .signal_probe()
         .expect("a running stager")
         .erts_proc_inc_refc();
-    runtime.code.save_stager(stager);
+    COMMITTER_STATE.save_stager(stager);
     crate::code_ix::erts_schedule_code_barrier(
-        &runtime.code.barrier,
+        &COMMITTER_STATE.barrier,
         commit_code_ix,
-        runtime as *const Runtime as *mut (),
+        std::ptr::null_mut(),
     );
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix), OTP-29.1.1.
-fn commit_code_ix(data: *mut ()) {
-    let runtime = crate::code_ix::later_data::<Runtime>(data);
-    runtime.code.commit_ended();
-    let stager = runtime.code.take_stager();
-    release_code_load_permission(runtime);
+fn commit_code_ix(_data: *mut ()) {
+    crate::code_ix::erts_commit_staging_code_ix();
+    let stager = COMMITTER_STATE.take_stager();
+    release_code_load_permission();
     let mut status = stager.lock_status();
     if stager.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-        runtime
-            .scheduler()
-            .expect("commit runs on a scheduler")
-            .erts_resume_process_locked(&stager, &mut status);
+        stager.erts_resume_locked(&mut status);
     }
 }
 
-/// Port of erts/emulator/beam/beam_bif_load.c:50-66 (`purge_state`), OTP-29.1.1.
+/// The fields of `purge_state` (beam_bif_load.c:50-66) that `purge_state.mtx` protects.
 /// One purge may be prepared at a time; funs into the old instance are "pending
 /// purge" until it completes or aborts.
-#[derive(Default)]
-pub(crate) struct PurgeState {
-    inner: Mutex<PurgeInner>,
-}
-
-#[derive(Default)]
 struct PurgeInner {
     module: Option<String>,
     /// `sprocs`: processes suspended in `erts_code_purger:pending_purge_lambda/3`.
@@ -98,7 +126,12 @@ struct PurgeInner {
 }
 
 /// `static ErtsPurgeState purge_state` of beam_bif_load.c: one per runtime system.
-static PURGE_STATE: std::sync::LazyLock<PurgeState> = std::sync::LazyLock::new(PurgeState::default);
+static PURGE_STATE: PurgeState = PurgeState::new(PurgeInner {
+    module: None,
+    sprocs: Vec::new(),
+    funs: Vec::new(),
+    saved_old: None,
+});
 
 /// The runtime system's `purge_state` (beam_bif_load.c).
 // Port of erts/emulator/beam/beam_bif_load.c:66 (`purge_state`), OTP-29.1.1.
@@ -111,8 +144,12 @@ impl PurgeState {
     /// Port of erts/emulator/beam/beam_bif_load.c:1977
     /// (`erts_suspend_process_on_pending_purge_lambda`), OTP-29.1.1.
     /// Returns true when the caller was registered and suspended.
-    pub(crate) fn suspend_on_pending_lambda(&self, process: &mut Process, module: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+    pub(crate) fn suspend_on_pending_lambda(
+        &'static self,
+        process: &mut Process,
+        module: &str,
+    ) -> bool {
+        let mut inner = self.lock();
         if inner.module.as_deref() != Some(module) {
             return false;
         }
@@ -123,28 +160,28 @@ impl PurgeState {
         true
     }
 
-    fn is_prepared(&self) -> bool {
-        self.inner.lock().unwrap().module.is_some()
+    fn is_prepared(&'static self) -> bool {
+        self.lock().module.is_some()
     }
 
-    fn is_module(&self, name: &str) -> bool {
-        self.inner.lock().unwrap().module.as_deref() == Some(name)
+    fn is_module(&'static self, name: &str) -> bool {
+        self.lock().module.as_deref() == Some(name)
     }
 
-    fn has_pending_funs(&self) -> bool {
-        !self.inner.lock().unwrap().funs.is_empty()
+    fn has_pending_funs(&'static self) -> bool {
+        !self.lock().funs.is_empty()
     }
 
     // Port of erts/emulator/beam/erl_fun.c:157-189 (fun_purge_foreach,
     // erts_fun_purge_prepare), OTP-29.1.1.
     fn prepare(
-        &self,
+        &'static self,
         name: &str,
         saved_old: Option<crate::module::ModuleInstance>,
         code_ix: usize,
         code: Option<std::ops::Range<usize>>,
     ) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.module = Some(name.to_owned());
         inner.saved_old = saved_old;
         if let Some(code) = code {
@@ -158,8 +195,8 @@ impl PurgeState {
 
     /// Restores only the active addresses before the abort thread-progress barrier.
     // Port of erts/emulator/beam/erl_fun.c:190-203 (erts_fun_purge_abort_prepare), OTP-29.1.1.
-    fn abort_prepare(&self, code_ix: usize) -> bool {
-        let inner = self.inner.lock().unwrap();
+    fn abort_prepare(&'static self, code_ix: usize) -> bool {
+        let inner = self.lock();
         for entry in &inner.funs {
             entry.abort_fun_purge_prepare(code_ix);
         }
@@ -168,24 +205,24 @@ impl PurgeState {
 
     /// Clears active purge markers before the old code allocation is released.
     // Port of erts/emulator/beam/erl_fun.c:224-239 (erts_fun_purge_complete), OTP-29.1.1.
-    fn complete_fun_purge(&self, code_ix: usize) {
-        let inner = self.inner.lock().unwrap();
+    fn complete_fun_purge(&'static self, code_ix: usize) {
+        let inner = self.lock();
         for entry in &inner.funs {
             entry.complete_fun_purge(code_ix);
         }
     }
 
     // Port of erts/emulator/beam/erl_fun.c:205-223 (erts_fun_purge_abort_finalize), OTP-29.1.1.
-    fn abort_finalize(&self, code_ix: usize) {
-        for entry in &self.inner.lock().unwrap().funs {
+    fn abort_finalize(&'static self, code_ix: usize) {
+        for entry in &self.lock().funs {
             entry.abort_fun_purge_finalize(code_ix);
         }
     }
 
     // Port of erts/emulator/beam/beam_bif_load.c:2010-2059 (finalize_purge_operation), OTP-29.1.1.
-    fn finish(&self, runtime: &Runtime) {
+    fn finish(&'static self, runtime: &Runtime) {
         let scheduler = runtime.scheduler().expect("purge has a scheduler");
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.module = None;
         for pid in inner.sprocs.drain(..) {
             if let Some(process) = scheduler.erts_proc_lookup_ref(pid) {
@@ -205,7 +242,7 @@ impl PurgeState {
 const LOADER_STATE_MAGIC_ORIG_SIZE: usize = 24 + 568;
 
 mod raw;
-use raw::Prepared;
+use raw::{Prepared, PurgeState};
 
 /// `erlang:has_prepared_code_on_load/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (has_prepared_code_on_load_1), OTP-29.1.1.
@@ -674,7 +711,7 @@ fn finish(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     let result = finish_stage(process, args);
     // A load waiting for its code barrier keeps the permission; commit_code_ix releases it.
     if !matches!(result, Err(VmError::TrapExport(_))) {
-        release_code_load_permission(process.runtime);
+        release_code_load_permission();
     }
     result
 }
@@ -699,7 +736,7 @@ fn finish_stage(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         return Err(system_limit());
     }
 
-    let staging = crate::code_ix::global().start_staging(modules.len());
+    let staging = crate::code_ix::erts_start_staging_code_ix(modules.len());
     let conflicts = {
         let ix = staging.ix();
         for &(_, module, _) in &modules {
@@ -730,16 +767,16 @@ fn finish_stage(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         return staging_epilogue(process, staging, false, false, std::iter::empty(), result);
     }
 
-    let blocking = !crate::trace_bp::on_load_patterns_of(process).is_empty()
+    let blocking = !crate::trace_bp::on_load_patterns_of().is_empty()
         || modules.iter().any(|&(_, module, _)| {
             let name = global_atoms().text(module).expect("prepared module atom");
-            crate::trace_bp::module_has_breakpoints(process, name)
+            crate::trace_bp::module_has_breakpoints(name)
         });
     let finalize = |process: &mut Process| {
         if blocking {
             for &(_, module, _) in &modules {
                 let name = global_atoms().text(module).expect("prepared module atom");
-                crate::trace_bp::module_code_changed(process, name);
+                crate::trace_bp::module_code_changed(name);
             }
         }
         let mut on_load_modules = Vec::new();
@@ -813,7 +850,7 @@ fn staging_epilogue(
     if blocking {
         staging.end().commit();
         for module in modules {
-            crate::natives::erl_bif_trace::set_on_load_trace_pattern(process, module);
+            crate::natives::erl_bif_trace::set_on_load_trace_pattern(module);
         }
         crate::code_ix::erts_blocking_code_barrier();
         return Ok(res);
@@ -941,7 +978,7 @@ fn get_debug_info(process: &mut Process, module: Term) -> Result<Term, VmError> 
 
 // Port of erts/emulator/beam/beam_bif_load.c:679-736 (delete_module_1), OTP-29.1.1.
 fn delete(process: &mut Process, name: &str) -> Result<Term, VmError> {
-    let staging = crate::code_ix::global().start_staging(0);
+    let staging = crate::code_ix::erts_start_staging_code_ix(0);
     let ix = staging.ix();
     let module = erts_get_module(name, ix);
     let (success, res) = match module {
@@ -967,12 +1004,12 @@ fn delete(process: &mut Process, name: &str) -> Result<Term, VmError> {
         Some(_) => (true, Term::atom(atoms::TRUE)),
     };
     // Tracing needs to go single threaded.
-    let blocking = module.and_then(Module::curr).is_some()
-        && crate::trace_bp::module_has_breakpoints(process, name);
+    let blocking =
+        module.and_then(Module::curr).is_some() && crate::trace_bp::module_has_breakpoints(name);
     let finalize = |process: &mut Process| {
         if let Some(module) = module {
             if blocking {
-                crate::trace_bp::module_code_changed(process, name);
+                crate::trace_bp::module_code_changed(name);
             }
             // delete_code.
             crate::export::delete_code(module.module, ix);
@@ -999,7 +1036,7 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
     match phase {
         "prepare" | "prepare_on_load" => {
             if state.is_prepared() {
-                return purge_badarg(runtime, state);
+                return purge_badarg(state);
             }
             if !try_seize_code_stage_permission(process) {
                 return Err(erts_bif_yield(
@@ -1008,10 +1045,9 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
                     args,
                 ));
             }
-            let code = &runtime.code;
-            let code_ix = code.active();
+            let code_ix = erts_active_code_ix();
             let Some(module) = erts_get_module(name, code_ix) else {
-                release_code_stage_permission(runtime);
+                release_code_stage_permission();
                 return Ok(Term::atom(atoms::FALSE));
             };
             let prepare = |old: &crate::module::ModuleInstance, saved_old| {
@@ -1029,29 +1065,29 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
                 module.old().map(|old| prepare(old, None))
             };
             if prepared.is_none() {
-                release_code_stage_permission(runtime);
+                release_code_stage_permission();
                 return Ok(Term::atom(atoms::FALSE));
             }
             if !state.has_pending_funs() {
-                release_code_stage_permission(runtime);
+                release_code_stage_permission();
             }
             runtime.scheduler()?.erts_schedule_thr_prgr_later_op(
                 resume_purger,
                 runtime as *const Runtime as *mut (),
-                runtime.purger_later_op.as_list_node(),
+                PURGER_LOP_DATA.as_list_node(),
             );
             crate::suspend::suspend_self(process);
             Err(erts_bif_yield_return(process, Term::atom(atoms::TRUE)))
         }
         "abort" => {
             if !state.is_module(name) {
-                return purge_badarg(runtime, state);
+                return purge_badarg(state);
             }
-            if state.abort_prepare(runtime.code.active()) {
+            if state.abort_prepare(erts_active_code_ix()) {
                 runtime.scheduler()?.erts_schedule_thr_prgr_later_op(
                     finalize_purge_abort,
                     runtime as *const Runtime as *mut (),
-                    runtime.purger_later_op.as_list_node(),
+                    PURGER_LOP_DATA.as_list_node(),
                 );
                 crate::suspend::suspend_self(process);
                 return Err(erts_bif_yield_return(process, Term::atom(atoms::FALSE)));
@@ -1061,7 +1097,7 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
         }
         "complete" => {
             if !state.is_module(name) {
-                return purge_badarg(runtime, state);
+                return purge_badarg(state);
             }
             if !try_seize_code_mod_permission(process) {
                 return Err(erts_bif_yield(
@@ -1070,7 +1106,7 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
                     args,
                 ));
             }
-            let code_ix = runtime.code.active();
+            let code_ix = erts_active_code_ix();
             let module = erts_get_module(name, code_ix).expect("prepared module entry");
             let old_code = erts_rwlock_old_code(code_ix);
             let old = module.old();
@@ -1079,13 +1115,13 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
                 old.unload_nif();
                 crate::load::remove_code_size(old.code_length());
                 state.complete_fun_purge(code_ix);
-                let saved_old = state.inner.lock().unwrap().saved_old.take();
+                let saved_old = state.lock().saved_old.take();
                 module.purge_old(saved_old, code_ix)
             });
             drop(old_code);
-            release_code_mod_permission(runtime);
+            release_code_mod_permission();
             if state.has_pending_funs() {
-                release_code_stage_permission(runtime);
+                release_code_stage_permission();
             }
             state.finish(runtime);
             if let Some(area) = literals {
@@ -1097,14 +1133,14 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
             }
             Ok(Term::atom(if removed { atoms::TRUE } else { atoms::FALSE }))
         }
-        _ => purge_badarg(runtime, state),
+        _ => purge_badarg(state),
     }
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2330 (raise_badarg), OTP-29.1.1.
-fn purge_badarg(runtime: &Runtime, state: &PurgeState) -> Result<Term, VmError> {
+fn purge_badarg(state: &'static PurgeState) -> Result<Term, VmError> {
     if state.has_pending_funs() {
-        release_code_stage_permission(runtime);
+        release_code_stage_permission();
     }
     Err(badarg())
 }
@@ -1112,7 +1148,7 @@ fn purge_badarg(runtime: &Runtime, state: &PurgeState) -> Result<Term, VmError> 
 // Port of erts/emulator/beam/beam_bif_load.c:2064 (resume_purger), OTP-29.1.1.
 fn resume_purger(data: *mut ()) {
     let runtime = crate::code_ix::later_data::<Runtime>(data);
-    let purger = runtime.code_purger.get().expect("the system purger");
+    let purger = ERTS_CODE_PURGER.get().expect("the system purger");
     runtime
         .scheduler()
         .expect("purge has a scheduler")
@@ -1123,8 +1159,8 @@ fn resume_purger(data: *mut ()) {
 fn finalize_purge_abort(data: *mut ()) {
     let runtime = crate::code_ix::later_data::<Runtime>(data);
     let state = erts_purge_state();
-    state.abort_finalize(runtime.code.active());
-    release_code_stage_permission(runtime);
+    state.abort_finalize(erts_active_code_ix());
+    release_code_stage_permission();
     state.finish(runtime);
     resume_purger(data);
 }
@@ -1139,15 +1175,14 @@ fn finish_after_on_load(process: &mut Process, module: Atom, keep: bool) -> Resu
         return Err(badarg());
     }
     let result = Term::atom(atoms::TRUE);
-    let code = crate::code_ix::global();
     if !keep {
-        crate::export::finish_after_on_load(module, false, code.active());
+        crate::export::finish_after_on_load(module, false, erts_active_code_ix());
         return Ok(result);
     }
 
-    let staging = code.start_staging(0);
+    let staging = crate::code_ix::erts_start_staging_code_ix(0);
     let ix = staging.ix();
-    let blocking = !crate::trace_bp::on_load_patterns_of(process).is_empty();
+    let blocking = !crate::trace_bp::on_load_patterns_of().is_empty();
     let scheduler = process.runtime.scheduler()?;
     let finalize = || {
         let entry = erts_get_module(&module, ix).expect("module with pending on_load code");
@@ -1184,13 +1219,13 @@ fn delete_module_1_body(process: &mut Process, args: &[Term]) -> Result<Term, Vm
     let result = delete(process, &name);
     // A delete waiting for its code barrier keeps the permission; commit_code_ix releases it.
     if !matches!(result, Err(VmError::TrapExport(_))) {
-        release_code_load_permission(process.runtime);
+        release_code_load_permission();
     }
     result
 }
 
 fn purge_module_2_body(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let allowed = process.runtime.code_purger.get().is_some_and(|purger| {
+    let allowed = ERTS_CODE_PURGER.get().is_some_and(|purger| {
         process
             .signal_probe()
             .expect("the running caller")
@@ -1200,7 +1235,7 @@ fn purge_module_2_body(process: &mut Process, args: &[Term]) -> Result<Term, VmE
         return Err(notsup());
     }
     let (Some(name), Some(phase)) = (module_name(args[0]), module_name(args[1])) else {
-        return purge_badarg(process.runtime, erts_purge_state());
+        return purge_badarg(erts_purge_state());
     };
     purge(process, &name, &phase, args)
 }
@@ -1266,7 +1301,7 @@ fn finish_after_on_load_2_body(process: &mut Process, args: &[Term]) -> Result<T
     }
     let result = finish_after_on_load(process, module, keep == atoms::TRUE);
     if !matches!(result, Err(VmError::TrapExport(_))) {
-        release_code_load_permission(process.runtime);
+        release_code_load_permission();
     }
     result
 }
@@ -1278,16 +1313,12 @@ fn notsup() -> VmError {
 // Port of erts/emulator/beam/beam_bif_load.c:1804 (`BIF_P != erts_literal_area_collector`),
 // OTP-29.1.1.
 fn literal_collector(process: &Process) -> bool {
-    process
-        .runtime
-        .literal_collector
-        .get()
-        .is_some_and(|collector| {
-            process
-                .signal_probe()
-                .expect("a running collector")
-                .is_process(collector)
-        })
+    ERTS_LITERAL_AREA_COLLECTOR.get().is_some_and(|collector| {
+        process
+            .signal_probe()
+            .expect("a running collector")
+            .is_process(collector)
+    })
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1794
@@ -1306,7 +1337,7 @@ fn release_area_switch(process: &mut Process) -> Result<Term, VmError> {
             runtime.scheduler()?.erts_schedule_thr_prgr_later_op(
                 rla_resume,
                 runtime as *const Runtime as *mut (),
-                runtime.literal_area_switch_later_op.as_list_node(),
+                LATER_LITERAL_AREA_SWITCH.as_list_node(),
             );
             crate::suspend::suspend_self(process);
             if new_area {
@@ -1335,8 +1366,7 @@ fn release_area_switch(process: &mut Process) -> Result<Term, VmError> {
 // Port of erts/emulator/beam/beam_bif_load.c:1610 (`rla_resume`), OTP-29.1.1.
 fn rla_resume(data: *mut ()) {
     let runtime = crate::code_ix::later_data::<Runtime>(data);
-    let collector = runtime
-        .literal_collector
+    let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
         .expect("the system collector");
     runtime
@@ -1352,13 +1382,12 @@ pub(crate) fn unblock_release_literal_area(runtime: &'static Runtime) {
         .scheduler()
         .expect("literal release unblocks after scheduler initialization");
     let sched_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
-    scheduler.erts_schedule_misc_aux_work(sched_id, move || wakeup_literal_area_collector(runtime));
+    scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1684 (wakeup_literal_area_collector), OTP-29.1.1.
-fn wakeup_literal_area_collector(runtime: &Runtime) {
-    let collector = runtime
-        .literal_collector
+fn wakeup_literal_area_collector() {
+    let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
         .expect("the system collector");
     let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
@@ -1375,8 +1404,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
     let runtime = raw::process_runtime(c_p);
     let process = raw::bif_process_fields(c_p.cast());
     let requester = process.pid();
-    if !runtime
-        .literal_collector
+    if !ERTS_LITERAL_AREA_COLLECTOR
         .get()
         .is_some_and(|collector| collector.pid() == requester)
     {
@@ -1388,9 +1416,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
     raw::with_proc_sched_data(c_p, |esdp| {
         let how = how.as_atom();
         if how == Some(atoms::INIT) {
-            crate::natives::sys::erts_proc_sig_send_cla_request(
-                esdp, runtime, process, target, req_id,
-            );
+            crate::natives::sys::erts_proc_sig_send_cla_request(runtime, process, target, req_id);
         } else if matches!(how, Some(atoms::CHECK_GC | atoms::NEED_GC)) {
             // Port of erts/emulator/beam/erl_process.c (erts_schedule_cla_gc), OTP-29.1.1.
             let check = Term::atom(if how == Some(atoms::CHECK_GC) {
@@ -1407,7 +1433,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
                 [check, Term::NON_VALUE],
             ));
             let rejected = crate::erts_proc_lookup_raw(esdp, target, |target| {
-                crate::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
+                crate::erts_schedule_cla_gc(target, task.take().unwrap())
             });
             let task = match rejected {
                 Some(Ok(())) => None,
@@ -1542,7 +1568,7 @@ mod tests {
             .unwrap();
 
         let mut vm = crate::boot::test_node();
-        crate::code_ix::global().set_coverage_mode(CoverageMode::FunctionCounters);
+        crate::erl_init::set_erts_coverage_mode(CoverageMode::FunctionCounters);
         loaded(&mut vm, &beam);
         vm.eval_exported(module, "run", &[]).unwrap();
         let actual = vm
@@ -1584,7 +1610,7 @@ mod tests {
             .unwrap();
 
         let mut vm = crate::boot::test_node();
-        crate::code_ix::global().set_coverage_mode(CoverageMode::LineCounters);
+        crate::erl_init::set_erts_coverage_mode(CoverageMode::LineCounters);
         loaded(&mut vm, &beam);
         vm.eval_exported(module, "run", &[]).unwrap();
         let module = crate::atom_cache::put(module);
@@ -1697,7 +1723,7 @@ mod tests {
             .eval("code:get_coverage(function, code_bifs_function_flags)")
             .unwrap();
         let mut vm = crate::boot::test_node();
-        crate::code_ix::global().set_coverage_mode(CoverageMode::Function);
+        crate::erl_init::set_erts_coverage_mode(CoverageMode::Function);
         loaded(&mut vm, &beam);
         vm.eval_exported(module, "run", &[]).unwrap();
         let actual = vm

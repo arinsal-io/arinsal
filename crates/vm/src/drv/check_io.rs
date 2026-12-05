@@ -22,7 +22,7 @@ use std::io;
 use std::os::fd::RawFd;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -206,12 +206,7 @@ enum PollSetKind {
     Fallback,
 }
 
-// Port of erl_process.c (ErtsBlockPollThreadData), OTP-29.1.1.
-struct PollThread {
-    id: usize,
-    blocked: Mutex<bool>,
-    blocked_event: Condvar,
-}
+use raw::PollThread;
 
 impl CheckIoState {
     // Port of erts/emulator/sys/common/erl_check_io.c (get_pollset), OTP-29.1.1.
@@ -331,17 +326,10 @@ pub fn erts_init_check_io(scheduler_polling: bool) {
 // Port of erts/emulator/beam/erl_process.c (erts_start_schedulers), OTP-29.1.1.
 pub fn erts_start_poll_threads() {
     // erl_process.c (erts_start_schedulers): permanent block_poll_thread_data array.
-    let block_poll_thread_data: &'static [_] = Box::leak(
-        (0..erts_no_poll_threads())
-            .map(|id| PollThread {
-                id,
-                blocked: Mutex::new(false),
-                blocked_event: Condvar::new(),
-            })
-            .collect(),
-    );
+    let block_poll_thread_data: &'static [_] =
+        Box::leak((0..erts_no_poll_threads()).map(PollThread::new).collect());
     for thread_data in block_poll_thread_data {
-        let id = thread_data.id;
+        let id = thread_data.id();
         thread::Builder::new()
             .name(format!("erts_poll_{id}"))
             .spawn(move || poll_thread(thread_data))
@@ -486,7 +474,7 @@ pub fn deregister(registration: Registration) {
 
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
 fn poll_thread(thread_data: &'static PollThread) {
-    let id = thread_data.id;
+    let id = thread_data.id();
     crate::drv::erts_msacc_init_thread("poll", id, false);
     raw::register_poll_thread(thread_data);
     // erl_check_io.c:erts_create_pollset_thread. Each dedicated thread owns its result array.

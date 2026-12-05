@@ -10,9 +10,8 @@ pub(crate) type CP<'a> = crate::CP<'a>;
 /// erts' `ErtsSchedulerData *esdp` of the VM: monomorphic over the VM process, as erts' is.
 // Port of erts/emulator/beam/erl_process.h:687 (struct ErtsSchedulerData_), OTP-29.1.1.
 pub(crate) type ErtsSchedulerData = crate::ErtsSchedulerData;
-use arinsal_term::ptab::PtabIdRing;
 use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, size_object};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod executor;

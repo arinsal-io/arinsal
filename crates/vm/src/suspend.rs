@@ -105,7 +105,8 @@ pub(crate) fn suspend_remote(
             Err(crate::SignalFreeError::NoProcess) => {}
             Err(crate::SignalFreeError::Busy) => {
                 let half = target_half.take().expect("new suspend target half");
-                match scheduler.signal_ordered_node(
+                match crate::proc_queue_signal(
+                    None,
                     origin.into(),
                     target,
                     ProcessMonitorData::half_signal(half),
@@ -118,7 +119,8 @@ pub(crate) fn suspend_remote(
                         });
                     }
                     Err(error) => {
-                        let (_, Signal::Monitor { half }) = error.into_parts() else {
+                        let Signal::Monitor { half } = error.into_parts().1.into_value().payload
+                        else {
                             unreachable!("rejected suspend monitor signal")
                         };
                         target_half = Some(half);
@@ -155,12 +157,11 @@ pub(crate) fn send_sync_suspend(
     let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words).expect("sync suspend tag");
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
     heap.set_sync_suspend_data(message, me.into(), asynchronous);
-    let scheduler = process.runtime.scheduler()?;
-    match scheduler.signal_ordered_node(me.into(), target, node) {
+    match crate::proc_queue_signal(None, me.into(), target, node) {
         Ok(()) => Ok(true),
         Err(error) => {
             let (_, reply) = prepare_sync_reply(
-                error.into_node(),
+                error.into_parts().1,
                 Term::atom(arinsal_term::atoms::SYSTEM),
                 |asynchronous| {
                     Some(Term::atom(if asynchronous {
@@ -221,13 +222,12 @@ pub(crate) fn resume_remote(process: &mut Process, me: Pid, target: Pid) -> Opti
             .monitors
             .remove_suspend(target.into())
             .expect("retiring suspend origin half");
-        if let Ok(scheduler) = process.runtime.scheduler() {
-            let _ = scheduler.signal_ordered_node(
-                me.into(),
-                target,
-                ProcessMonitorData::half_signal(origin),
-            );
-        }
+        let _ = crate::proc_queue_signal(
+            None,
+            me.into(),
+            target,
+            ProcessMonitorData::half_signal(origin),
+        );
     }
     Some(())
 }
@@ -245,17 +245,12 @@ pub(crate) fn suspendee_down(
 
 /// Send the target half to the suspender when its suspendee exits.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-pub(crate) fn send_suspend_down(
-    c_p: &crate::erl_process::Process,
-    esdp: &crate::process::ErtsSchedulerData,
-    target: ProcessMonitor,
-) {
+pub(crate) fn send_suspend_down(c_p: &crate::erl_process::Process, target: ProcessMonitor) {
     use arinsal_term::message::sigtag;
     let origin = Pid::from_internal(target.view().other());
     let signal =
         ProcessMonitorData::half_down_signal(target, Term::atom(arinsal_term::atoms::UNDEFINED));
-    let _ =
-        crate::erts_proc_sig_send_signal_node(esdp, c_p, origin, signal, sigtag::OP_MONITOR_DOWN);
+    let _ = crate::erts_proc_sig_send_signal_node(c_p, origin, signal, sigtag::OP_MONITOR_DOWN);
 }
 
 /// `process_info(P, suspending)` rows `{Suspendee, Active, Outstanding}` for this process

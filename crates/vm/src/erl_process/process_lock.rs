@@ -11,7 +11,9 @@
 
 pub(crate) mod flags;
 
-use super::{ErtsSchedulerData, Event, Pid, ProcBtm, Process, Scheduler, SignalFreeError};
+use super::{
+    ErtsSchedulerData, Event, Pid, ProcBtm, Process, Scheduler, SignalFreeError, erts_proc,
+};
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
 use crate::proc_ref::{ProcRef, SignalProbe, TaskCell};
@@ -157,8 +159,7 @@ impl Scheduler {
         body: impl FnOnce(&mut crate::Process, u32) -> R,
     ) -> Result<R, SignalFreeError> {
         let fail_state = fail_state | psflg::SIG_Q | psflg::SIG_IN_Q;
-        self.inner
-            .table
+        erts_proc()
             .with_live(pid, |p| {
                 let state = p.proc_state();
                 let current = state.load(Ordering::Relaxed);
@@ -204,11 +205,7 @@ impl Scheduler {
         pause_receive_timer: impl FnOnce(&mut crate::Process),
         activate_monitor: impl FnOnce(&mut crate::Process),
     ) -> Result<(), SignalFreeError> {
-        let p = self
-            .inner
-            .table
-            .lookup(pid)
-            .ok_or(SignalFreeError::NoProcess)?;
+        let p = erts_proc().lookup(pid).ok_or(SignalFreeError::NoProcess)?;
         let state = p.proc_state();
         let fail = psflg::SIG_Q
             | psflg::SIG_IN_Q
@@ -270,7 +267,7 @@ impl Scheduler {
                                 | psflg::DIRTY_RUNNING_SYS)
                             == psflg::ACTIVE
                     {
-                        self.inner.profile_runnable_proc(&p, false);
+                        p.profile_runnable_proc(false);
                     }
                     break;
                 }
@@ -339,10 +336,10 @@ impl Side<'_, '_> {
     }
 }
 
-/// Lock `b_need_locks` on `b` while `a` (`c_p`) keeps `a_have_locks`: unlock those of `a`'s
-/// locks that would violate the lock order, then take everything in lock order. Locks of the
+/// Lock `b_need_locks` on `b` and `a_need_locks` on `a` (`c_p`): unlock those of `a`'s
+/// held locks that would violate the lock order, then take everything in lock order. Locks of the
 /// same order are taken on the process with the lower `common.id` first.
-// Port of erts/emulator/beam/erl_process_lock.c:581-804 (proc_safelock), OTP-29.1.1, with
+// Port of erts/emulator/beam/erl_process_lock.c:581-804 (proc_safelock), OTP-29.1.1.
 fn proc_safelock<'p>(
     a: Option<&'p Process>,
     a_have_locks: ErtsProcLocks,
@@ -455,31 +452,6 @@ fn proc_safelock<'p>(
     }
     debug_assert_eq!(need_locks1 | need_locks2, 0);
     let _ = (have_locks1, have_locks2);
-}
-
-/// Acquire both MAIN locks in process lock order, returning with the caller's MAIN held.
-// Port of erts/emulator/beam/erl_process_lock.c (erts_proc_safelock), OTP-29.1.1.
-pub(crate) fn erts_proc_safelock_main<R>(
-    caller: &Process,
-    caller_locks: ErtsProcLocks,
-    target: &Process,
-    body: impl FnOnce() -> R,
-) -> R {
-    if std::ptr::eq(caller, target) {
-        if caller_locks == 0 {
-            caller.erts_proc_lock_main();
-        }
-        return body();
-    }
-    let mut held = ProcLocksHeld::new(target);
-    proc_safelock(
-        Some(caller),
-        caller_locks,
-        ERTS_PROC_LOCK_MAIN,
-        &mut held,
-        ERTS_PROC_LOCK_MAIN,
-    );
-    body()
 }
 
 /// `ERTS_PROC_IS_EXITING(p)`.
@@ -599,7 +571,7 @@ fn pid2proc_opt<R>(
     } else {
         pid_need_locks
     };
-    let table = &esdp.run_queue.table;
+    let table = erts_proc();
     let lock_and_use = |proc: &ProcRef| {
         let mut held = ProcLocksHeld::new(proc);
         // Try a quick trylock to grab all the locks we need.
@@ -641,6 +613,39 @@ fn pid2proc_opt<R>(
         let proc = table.lookup(pid).ok_or(Pid2ProcError::NoProcess)?;
         lock_and_use(&proc)
     }
+}
+
+/// Acquire the target's MAIN and restore the caller's MAIN in process lock order.
+// Port of erts/emulator/beam/erl_process_lock.c (erts_proc_safelock), OTP-29.1.1.
+pub(crate) fn erts_proc_safelock_main<R>(
+    caller: Option<&Process>,
+    caller_locked: &mut bool,
+    target: &Process,
+    body: impl FnOnce() -> R,
+) -> R {
+    if let Some(caller) = caller.filter(|caller| std::ptr::eq(*caller, target)) {
+        if !*caller_locked {
+            caller.erts_proc_lock_main();
+            *caller_locked = true;
+        }
+        return body();
+    }
+    let have = if *caller_locked {
+        ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
+    let need = if caller.is_some() {
+        ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
+    let mut held = ProcLocksHeld::new(target);
+    proc_safelock(caller, have, need, &mut held, ERTS_PROC_LOCK_MAIN);
+    *caller_locked = caller.is_some();
+    let result = body();
+    held.unlock(ERTS_PROC_LOCK_MAIN);
+    result
 }
 
 impl SignalProbe {
@@ -731,7 +736,7 @@ impl Process {
         delete_unalive_refs();
         {
             let _rq = esdp.runq().lock();
-            crate::erts_ptab_delete_element(esdp, self.pid());
+            crate::erts_ptab_delete_element(self.pid());
         }
         self.proc_state().fetch_or(psflg::FREE, Ordering::Release);
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);

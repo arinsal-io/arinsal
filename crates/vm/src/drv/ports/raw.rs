@@ -1,6 +1,20 @@
 //! Port of erts/emulator/beam/erl_port_task.c (enqueue_port, pop_port), OTP-29.1.1.
 
 use crate::drv::{Port, PortRef};
+
+impl Port {
+    /// `prt->common.u.alive.reg->name`, read with the port lock held.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
+    pub(crate) fn registered_atom(&self) -> Option<arinsal_term::Atom> {
+        debug_assert!(self.lock().is_locked());
+        // SAFETY: the port lock excludes both a change to the entry and its freeing.
+        unsafe {
+            crate::register::raw::registered_atom(
+                self.reg.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+    }
+}
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
@@ -277,6 +291,13 @@ fn xports_list_free(block: NonNull<XPort>) {
     }
 }
 
+/// Read `prt->common.id`, assigned before the table publishes the port.
+pub(crate) fn port_id(port: &Port) -> arinsal_term::Term {
+    let word = port.id.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: Port::new and Port::init_id only write tagged Term values.
+    unsafe { arinsal_term::Term::from_raw_bits(word) }
+}
+
 impl Port {
     /// Publish a port from the creator's driver callback, retaining the child's individual
     /// lock until `erts_port_handle_xports`.
@@ -353,9 +374,6 @@ pub unsafe fn release_for_exit(port: &Port) {
     // SAFETY: The caller owns the lock and will never reach the guard that acquired it.
     unsafe { port.lock().unlock() };
 }
-
-/// Raw slots of the global port table.
-pub mod ptab;
 
 /// `Port *` on a run queue. The port's table reference is retained until task cleanup.
 #[repr(transparent)]

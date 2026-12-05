@@ -664,9 +664,7 @@ fn call_driver_control(
     let started = std::time::Instant::now();
     let reply = drv.control(op, bytes, caller_data(caller));
     crate::natives::erts_debug::after_port_task(
-        runtime,
         id,
-        caller,
         "proc_sig",
         started.elapsed().as_nanos() as u64,
     );
@@ -1336,9 +1334,7 @@ fn port_sig_link(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData)
             None,
             Term::NIL,
         );
-        port_reply_source(port)
-            .0
-            .proc_queue_signal(*port_id, pid, node);
+        let _ = crate::proc_queue_signal(None, *port_id, pid, node);
     }
     REDS_LINK
 }
@@ -1351,7 +1347,7 @@ pub(super) fn unlink(
     drv: &Port,
     operation: UnlinkOp,
 ) -> Result<Option<Term>, VmError> {
-    let synchronous = process.runtime.port_synchronous_ops;
+    let synchronous = super::ERTS_PORT_SYNCHRONOUS_OPS.load(Ordering::Relaxed);
     let reductions_left = process.heap.abi.fcalls.max(0) as u32;
     match drv.try_imm_call(SFLGS_DEAD, 0, !synchronous, "unlink", reductions_left) {
         Ok(imm) => {
@@ -1361,7 +1357,7 @@ pub(super) fn unlink(
             return Ok(None);
         }
         Err(ImmFail::InvalidPort) => {
-            send_unlink_ack(handle.scheduler(), handle.id(), operation);
+            send_unlink_ack(handle.id(), operation);
             return Ok(None);
         }
         Err(_) => {}
@@ -1393,7 +1389,7 @@ fn port_sig_unlink(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigDa
     if op == SigOp::Exec {
         port_unlink(port.expect("executing unlink signal has a port"), operation);
     } else {
-        send_unlink_ack(port_signal_scheduler(), *port_id, operation);
+        send_unlink_ack(*port_id, operation);
     }
     data.reply_atom(port, atoms::TRUE);
     REDS_UNLINK
@@ -1492,7 +1488,7 @@ fn port_sig_monitor(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDa
             .with(port, |monitors| monitors.insert(target));
     } else {
         let caller = Pid::from_internal(target.view().other());
-        let _ = port_reply_source(port).0.signal(
+        let _ = crate::erts_proc_sig_send_from(
             *port_id,
             caller,
             crate::Signal::MonitorDownHalf {

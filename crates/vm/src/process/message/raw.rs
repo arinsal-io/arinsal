@@ -104,11 +104,7 @@ fn change_off_heap_msgq(data: *mut ()) {
     let data = NonNull::new(data.cast::<ErtsChangeOffHeapMessageQueue>()).expect("later op data");
     // SAFETY: only the scheduled operation uses this allocation, which its caller initialized.
     let pid = Pid::from_term(unsafe { data.as_ref().pid }).expect("internal pid");
-    let scheduler = crate::erl_init::erts_runtime()
-        .expect("message queue change runs in the runtime")
-        .scheduler()
-        .expect("message queue change runs on a scheduler");
-    let _ = scheduler.signal_null_sender(
+    let _ = crate::erts_proc_sig_send_from(
         Term::atom(arinsal_term::atoms::SYSTEM),
         pid,
         Signal::MoveMsgqOffHeap(None),

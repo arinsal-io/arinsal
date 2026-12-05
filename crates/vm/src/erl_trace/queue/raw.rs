@@ -1,0 +1,196 @@
+//! Port of erts/emulator/beam/erl_trace.c (ErtsSysMsgQ, smq_element, enqueue_sys_msg), OTP-29.1.1.
+
+use super::super::SysMsgQ;
+use crate::trace::{ErtsTraceSession, raw::reference};
+use arinsal_alloc::ethread::{ErtsCnd, ErtsMtx, EthrMutexGuard};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use std::cell::UnsafeCell;
+use std::mem::{MaybeUninit, size_of};
+use std::pin::Pin;
+use std::ptr::{self, NonNull};
+
+const PRE_ALLOCATED: usize = 20;
+
+#[repr(C)]
+struct ErtsSysMsgQ {
+    next: *mut ErtsSysMsgQ,
+    message: SysMsgQ,
+}
+
+struct State {
+    first: *mut ErtsSysMsgQ,
+    last: *mut ErtsSysMsgQ,
+    local: *mut ErtsSysMsgQ,
+    free: *mut ErtsSysMsgQ,
+    wait: bool,
+}
+
+pub(in crate::erl_trace) struct SysMessageQueue {
+    mtx: ErtsMtx,
+    cnd: ErtsCnd,
+    state: UnsafeCell<State>,
+    pool: UnsafeCell<[MaybeUninit<ErtsSysMsgQ>; PRE_ALLOCATED]>,
+}
+
+// SAFETY: smq_mtx serializes the shared queue and its free list. There is one dispatcher and
+// its detached entries cannot be reached by any producer before the dispatcher reclaims them.
+unsafe impl Sync for SysMessageQueue {}
+
+pub(in crate::erl_trace) static SYS_MESSAGE_QUEUE: SysMessageQueue = SysMessageQueue {
+    mtx: ErtsMtx::new(),
+    cnd: ErtsCnd::new(),
+    state: UnsafeCell::new(State {
+        first: ptr::null_mut(),
+        last: ptr::null_mut(),
+        local: ptr::null_mut(),
+        free: ptr::null_mut(),
+        wait: false,
+    }),
+    pool: UnsafeCell::new([const { MaybeUninit::uninit() }; PRE_ALLOCATED]),
+};
+
+impl SysMessageQueue {
+    // Port of erl_trace.c (init_sys_msg_dispatcher -> init_smq_element_alloc), OTP-29.1.1.
+    pub(in crate::erl_trace) fn init(&'static self) {
+        let mut locked = self.lock();
+        let state = locked.state();
+        let pool = self.pool.get().cast::<ErtsSysMsgQ>();
+        for index in (0..PRE_ALLOCATED).rev() {
+            let entry = pool.wrapping_add(index);
+            // SAFETY: this unused static slot reserves the entry's aligned storage. Only the
+            // first word is initialized while it is on the free list.
+            unsafe { ptr::addr_of_mut!((*entry).next).write(state.free) };
+            state.free = entry;
+        }
+    }
+
+    pub(in crate::erl_trace) fn lock(&'static self) -> QueueLock {
+        // SAFETY: the queue and its pthread objects are stored at fixed addresses for VM life.
+        let mtx = unsafe { Pin::new_unchecked(&self.mtx) };
+        QueueLock {
+            queue: self,
+            guard: mtx.lock(),
+        }
+    }
+
+    fn cnd(&'static self) -> Pin<&'static ErtsCnd> {
+        // SAFETY: the condition variable is part of the static queue.
+        unsafe { Pin::new_unchecked(&self.cnd) }
+    }
+}
+
+pub(in crate::erl_trace) struct QueueLock {
+    queue: &'static SysMessageQueue,
+    guard: EthrMutexGuard<'static>,
+}
+
+impl QueueLock {
+    fn state(&mut self) -> &mut State {
+        // SAFETY: this guard holds smq_mtx and no mutable state borrow survives cnd_wait.
+        unsafe { &mut *self.queue.state.get() }
+    }
+
+    pub(in crate::erl_trace) fn is_empty(&mut self) -> bool {
+        self.state().first.is_null()
+    }
+
+    pub(in crate::erl_trace) fn waiting(&mut self) -> bool {
+        self.state().wait
+    }
+
+    pub(in crate::erl_trace) fn set_waiting(&mut self, waiting: bool) {
+        self.state().wait = waiting;
+    }
+
+    pub(in crate::erl_trace) fn wait(&mut self) {
+        self.queue.cnd().wait(&mut self.guard);
+    }
+
+    pub(in crate::erl_trace) fn signal(&self) {
+        self.queue.cnd().signal();
+    }
+
+    // Port of erl_trace.c (enqueue_sys_msg_unlocked), OTP-29.1.1.
+    pub(in crate::erl_trace) fn push(
+        &mut self,
+        mut message: SysMsgQ,
+        session: Option<&ErtsTraceSession>,
+    ) {
+        let state = self.state();
+        let entry = if state.free.is_null() {
+            let size = size_of::<ErtsSysMsgQ>();
+            erts_alloc_fnf(ErtsAlcType::SYS_MSG_Q, size)
+                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SYS_MSG_Q, size))
+                .cast::<ErtsSysMsgQ>()
+                .as_ptr()
+        } else {
+            let entry = state.free;
+            // SAFETY: a free entry's link is initialized before it joins the free list.
+            state.free = unsafe { ptr::addr_of!((*entry).next).read() };
+            entry
+        };
+        message.session = session.map(reference);
+        // SAFETY: entry is uniquely owned storage from the allocator or the locked free list.
+        unsafe {
+            entry.write(ErtsSysMsgQ {
+                next: ptr::null_mut(),
+                message,
+            });
+        }
+        if state.last.is_null() {
+            state.first = entry;
+        } else {
+            // SAFETY: the lock protects the initialized tail of the pending list.
+            unsafe { (*state.last).next = entry };
+        }
+        state.last = entry;
+        self.signal();
+    }
+
+    // Port of erl_trace.c (sys_msg_dispatcher_func, free the previous batch), OTP-29.1.1.
+    pub(in crate::erl_trace) fn free_previous(&mut self) {
+        let pool = self.queue.pool.get().cast::<ErtsSysMsgQ>();
+        let pool = pool..pool.wrapping_add(PRE_ALLOCATED);
+        let state = self.state();
+        while let Some(entry) = NonNull::new(state.local) {
+            let ptr = entry.as_ptr();
+            // SAFETY: only the dispatcher takes and releases the local list. The previous
+            // dispatch ended, and each initialized entry and its message are owned here.
+            unsafe {
+                state.local = (*ptr).next;
+                ptr::drop_in_place(ptr::addr_of_mut!((*ptr).message));
+            }
+            if pool.contains(&ptr) {
+                // SAFETY: the reclaimed static entry has no live payload and is locked.
+                unsafe { ptr::addr_of_mut!((*ptr).next).write(state.free) };
+                state.free = ptr;
+            } else {
+                erts_free(ErtsAlcType::SYS_MSG_Q, entry.cast());
+            }
+        }
+    }
+
+    // Port of erl_trace.c (sys_msg_dispatcher_func, fetch pending queue), OTP-29.1.1.
+    pub(in crate::erl_trace) fn take_batch(&mut self) -> Batch {
+        let state = self.state();
+        state.local = state.first;
+        state.first = ptr::null_mut();
+        state.last = ptr::null_mut();
+        Batch(state.local)
+    }
+}
+
+pub(in crate::erl_trace) struct Batch(*mut ErtsSysMsgQ);
+
+impl Batch {
+    pub(in crate::erl_trace) fn for_each(self, mut dispatch: impl FnMut(&mut SysMsgQ)) {
+        let mut current = self.0;
+        while let Some(mut entry) = NonNull::new(current) {
+            // SAFETY: the sole dispatcher owns the detached queue until its next mutex
+            // acquisition. No producer's first or last pointer reaches these entries.
+            let entry = unsafe { entry.as_mut() };
+            dispatch(&mut entry.message);
+            current = entry.next;
+        }
+    }
+}

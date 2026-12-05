@@ -191,7 +191,10 @@ mod tests {
 
     #[test]
     fn queued_dist_external_retains_entry_until_decode_or_discard() {
-        arinsal_difftest::start_test_allocators();
+        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
+        crate::boot::early_init(1, 1).expect("early_init");
+        crate::boot::early_init_thread_topology(1);
+        crate::node_tables::erts_init_node_tables();
         crate::node_tables::test_node_tab_delayed_delete(0);
         let sysname = arinsal_term::global_atoms()
             .intern("queued_dist_external@localhost")
@@ -223,7 +226,10 @@ mod tests {
 
     #[test]
     fn fragmented_dist_payload_is_joined_after_control_decode() {
-        arinsal_difftest::start_test_allocators();
+        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
+        crate::boot::early_init(1, 1).expect("early_init");
+        crate::boot::early_init_thread_topology(1);
+        crate::node_tables::erts_init_node_tables();
         crate::node_tables::test_node_tab_delayed_delete(0);
         let sysname = arinsal_term::global_atoms()
             .intern("fragmented_dist_external@localhost")

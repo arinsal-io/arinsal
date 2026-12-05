@@ -5,81 +5,161 @@
 
 use std::cell::UnsafeCell;
 use std::mem::size_of;
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::ErtsThrPrgrLaterOp;
+use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef};
+use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
 use crate::beam_ranges::Range;
 
-// Port of erts/emulator/beam/code_ix.c:52-79 (code_permission_queue_item), OTP-29.1.1.
+/// Static code modification or staging permission and its wait queue.
+// Port of erts/emulator/beam/code_ix.c:51-93 (code_permission), OTP-29.1.1.
+#[repr(C)]
+pub(super) struct CodePermission {
+    lock: ErtsMtx,
+    state: UnsafeCell<CodePermissionState>,
+    queue: CodePermissionQueue,
+    pub(super) handover_flag: u32,
+}
+
+// SAFETY: The mutex serializes the permission state and both queue links.
+unsafe impl Sync for CodePermission {}
+
+#[repr(C)]
+pub(super) struct CodePermissionState {
+    pub(super) owner: *mut (),
+    pub(super) aux_func: Option<ErtsMiscAuxWorkFunction>,
+    pub(super) aux_arg: usize,
+    pub(super) seized: bool,
+}
+
+impl CodePermission {
+    pub(super) const fn new(handover_flag: u32) -> Self {
+        Self {
+            lock: ErtsMtx::new(),
+            state: UnsafeCell::new(CodePermissionState {
+                owner: ptr::null_mut(),
+                aux_func: None,
+                aux_arg: 0,
+                seized: false,
+            }),
+            queue: CodePermissionQueue {
+                first: UnsafeCell::new(ptr::null_mut()),
+                tail_p: UnsafeCell::new(ptr::null_mut()),
+            },
+            handover_flag,
+        }
+    }
+
+    // Port of erts/emulator/beam/code_ix.c:84-93 (code_permission_init), OTP-29.1.1.
+    pub(super) fn init(&'static self) {
+        self.with_lock(|_, queue| {
+            // SAFETY: The queue is static and empty during code-index initialization.
+            unsafe { queue.tail_p.get().write(queue.first.get()) };
+        });
+    }
+
+    pub(super) fn with_lock<R>(
+        &'static self,
+        f: impl FnOnce(&mut CodePermissionState, &CodePermissionQueue) -> R,
+    ) -> R {
+        // SAFETY: The mutex is in a static code permission and never moves.
+        let _lock = unsafe { Pin::new_unchecked(&self.lock) }.lock();
+        // SAFETY: The mutex gives this closure exclusive access to the state and queue.
+        f(unsafe { &mut *self.state.get() }, &self.queue)
+    }
+}
+
+// Port of erts/emulator/beam/code_ix.c:69-75 (code_permission_queue_item), OTP-29.1.1.
+#[repr(C)]
 struct CodePermissionQueueItem {
-    waiter: super::CodePermissionWaiter,
+    process: Option<ProcRef>,
+    aux_func: Option<ErtsMiscAuxWorkFunction>,
+    aux_arg: usize,
     next: *mut Self,
 }
 
-#[derive(Default)]
+#[repr(C)]
 pub(super) struct CodePermissionQueue {
-    first: *mut CodePermissionQueueItem,
-    last: *mut CodePermissionQueueItem,
+    first: UnsafeCell<*mut CodePermissionQueueItem>,
+    tail_p: UnsafeCell<*mut *mut CodePermissionQueueItem>,
 }
-
-// SAFETY: the queue owns the boxes and is touched only under the permission mutex.
-unsafe impl Send for CodePermissionQueue {}
 
 impl CodePermissionQueue {
-    pub(super) fn push(&mut self, waiter: super::CodePermissionWaiter) {
-        let item = Box::into_raw(Box::new(CodePermissionQueueItem {
-            waiter,
-            next: std::ptr::null_mut(),
-        }));
-        if self.last.is_null() {
-            self.first = item;
-        } else {
-            // SAFETY: last points to the final node owned by this locked queue.
-            unsafe { (*self.last).next = item };
+    // Port of erts/emulator/beam/code_ix.c:261-284 (try_seize_code_permission), OTP-29.1.1.
+    pub(super) fn push(
+        &self,
+        process: impl FnOnce() -> Option<ProcRef>,
+        aux_func: Option<ErtsMiscAuxWorkFunction>,
+        aux_arg: usize,
+    ) {
+        let size = size_of::<CodePermissionQueueItem>();
+        let item = erts_alloc_fnf(ErtsAlcType::CODE_IX_LOCK_Q, size)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::CODE_IX_LOCK_Q, size))
+            .cast::<CodePermissionQueueItem>();
+        let process = process();
+        // SAFETY: The block is fresh. Under the permission mutex tail_p points to the empty
+        // head link or the last node's empty next link.
+        unsafe {
+            item.as_ptr().write(CodePermissionQueueItem {
+                process,
+                aux_func,
+                aux_arg,
+                next: ptr::null_mut(),
+            });
+            let tail_p = self.tail_p.get().read();
+            debug_assert!(tail_p.read().is_null());
+            tail_p.write(item.as_ptr());
+            self.tail_p
+                .get()
+                .write(ptr::addr_of_mut!((*item.as_ptr()).next));
         }
-        self.last = item;
     }
 
-    pub(super) fn pop(&mut self) -> Option<super::CodePermissionWaiter> {
-        if self.first.is_null() {
-            return None;
+    // Port of erts/emulator/beam/code_ix.c:307-314 (release_code_permission), OTP-29.1.1.
+    pub(super) fn pop(&self) -> Option<CodePermissionWaiter> {
+        // SAFETY: The locked FIFO owns the initialized first node and both links.
+        unsafe {
+            let item = NonNull::new(self.first.get().read())?;
+            let next = (*item.as_ptr()).next;
+            self.first.get().write(next);
+            if next.is_null() {
+                self.tail_p.get().write(self.first.get());
+            }
+            Some(CodePermissionWaiter(item))
         }
-        // SAFETY: first is an owned Box pointer and this queue removes it exactly once.
-        let item = unsafe { Box::from_raw(self.first) };
-        self.first = item.next;
-        if self.first.is_null() {
-            self.last = std::ptr::null_mut();
-        }
-        Some(item.waiter)
     }
 }
 
-impl Drop for CodePermissionQueue {
+/// One dequeued node, freed after the process reference or aux job has been handed off.
+pub(super) struct CodePermissionWaiter(NonNull<CodePermissionQueueItem>);
+
+impl CodePermissionWaiter {
+    pub(super) fn take_process(&mut self) -> Option<ProcRef> {
+        // SAFETY: This waiter exclusively owns the unlinked node.
+        unsafe { self.0.as_mut().process.take() }
+    }
+
+    pub(super) fn aux_job(&self) -> (ErtsMiscAuxWorkFunction, usize) {
+        // SAFETY: The dequeued node remains initialized until it is freed.
+        let item = unsafe { self.0.as_ref() };
+        (
+            item.aux_func.expect("auxiliary permission waiter"),
+            item.aux_arg,
+        )
+    }
+}
+
+impl Drop for CodePermissionWaiter {
     fn drop(&mut self) {
-        while self.pop().is_some() {}
-    }
-}
-
-impl super::CodeIndexes {
-    /// Save the reference taken by the stager, until the publication callback.
-    // Port of erts/emulator/beam/beam_bif_load.c:550-562 (staging_epilogue), OTP-29.1.1.
-    pub(crate) fn save_stager(&self, stager: crate::ProcRef) {
-        debug_assert!(self.commit_stager.load(Ordering::Relaxed).is_null());
-        self.commit_stager
-            .store(stager.into_raw(), Ordering::Relaxed);
-    }
-
-    /// Take the stager's reference back before releasing the load permissions.
-    // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix), OTP-29.1.1.
-    pub(crate) fn take_stager(&self) -> crate::ProcRef {
-        let stager = self
-            .commit_stager
-            .swap(std::ptr::null_mut(), Ordering::Relaxed);
-        // SAFETY: save_stager retained this Process and only the publication callback takes it.
-        unsafe { crate::ProcRef::from_raw(stager) }
+        // SAFETY: This unlinked node owns the initialized allocation until this drop.
+        unsafe {
+            ptr::drop_in_place(self.0.as_ptr());
+        }
+        erts_free(ErtsAlcType::CODE_IX_LOCK_Q, self.0.cast());
     }
 }
 

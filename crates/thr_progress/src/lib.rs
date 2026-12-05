@@ -1135,8 +1135,17 @@ pub struct UnmanagedRegistration {
 
 /// Hold the current progress point while looking up unreferenced data, as
 /// `erts_thr_progress_unmanaged_delay()` does on managed and unmanaged threads.
+// Port of erts/emulator/beam/erl_thr_progress.h (erts_thr_progress_unmanaged_delay),
+// OTP-29.1.1: a managed thread returns ERTS_THR_PRGR_DHANDLE_MANAGED without touching the
+// shared state; only an unmanaged thread reaches `intrnl`.
 #[inline]
 pub fn erts_thr_progress_unmanaged_delay() -> UnmanagedDelay<'static> {
+    if is_managed_thread() {
+        return UnmanagedDelay {
+            progress: None,
+            handle: Some(DelayHandle::Managed),
+        };
+    }
     let progress = INTRNL.get().expect("thread progress initialized");
     // erl_thr_progress.c (erts_thr_progress_unmanaged_delay__) also accepts foreign threads.
     UnmanagedDelay::new(progress)
@@ -1224,7 +1233,8 @@ fn unmanaged_continue_ix(progress: &ThrProgress, umrefc_ix: usize) {
 /// A held [`unmanaged_delay`] that its holder ends with [`UnmanagedDelay::continue_`] (erts
 /// `erts_thr_progress_unmanaged_continue(dhndl)`), or when it drops.
 pub struct UnmanagedDelay<'a> {
-    progress: &'a ThrProgress,
+    /// The domain an unmanaged delay holds a reference count in; a managed delay has none.
+    progress: Option<&'a ThrProgress>,
     handle: Option<DelayHandle>,
 }
 
@@ -1232,7 +1242,7 @@ impl<'a> UnmanagedDelay<'a> {
     /// `erts_thr_progress_unmanaged_delay()`.
     pub fn new(progress: &'a ThrProgress) -> Self {
         Self {
-            progress,
+            progress: Some(progress),
             handle: Some(unmanaged_delay(progress)),
         }
     }
@@ -1248,8 +1258,10 @@ impl<'a> UnmanagedDelay<'a> {
     }
 
     fn end(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            unmanaged_continue(self.progress, handle);
+        if let Some(handle) = self.handle.take()
+            && let Some(progress) = self.progress
+        {
+            unmanaged_continue(progress, handle);
         }
     }
 }
@@ -1332,6 +1344,18 @@ pub fn unblock(progress: &ThrProgress) {
         let tpd = tpd.filter(|tpd| std::ptr::eq(Arc::as_ptr(&tpd.progress), progress));
         thr_progress_unblock(progress, tpd);
     });
+}
+
+/// Block thread progress from a runtime thread using the process-wide progress state.
+// Port of erl_thr_progress.c (erts_thr_progress_block), OTP-29.1.1.
+pub fn erts_thr_progress_block() {
+    block(INTRNL.get().expect("thread progress initialized"));
+}
+
+/// Release a process-wide [`erts_thr_progress_block`].
+// Port of erl_thr_progress.c (erts_thr_progress_unblock), OTP-29.1.1.
+pub fn erts_thr_progress_unblock() {
+    unblock(INTRNL.get().expect("thread progress initialized"));
 }
 
 /// Whether the calling managed thread has blocked process-wide thread progress.

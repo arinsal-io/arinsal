@@ -3,7 +3,8 @@ use arinsal_difftest::{CallResult, RefErl};
 const MODULE: &str = "ptab_list_trap";
 const SOURCE: &str = r#"
 -module(ptab_list_trap).
--export([many_processes/0, ports_are_listed/0, churn_during_processes/0]).
+-export([many_processes/0, ports_are_listed/0, port_table_lifecycle/0,
+         churn_during_processes/0]).
 
 many_processes() ->
     Pids = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 1500)],
@@ -15,6 +16,16 @@ many_processes() ->
     end.
 
 ports_are_listed() -> erlang:ports() =/= [].
+
+port_table_lifecycle() ->
+    Before = erlang:ports(),
+    Port = open_port({spawn_driver, "ram_file_drv"}, []),
+    During = erlang:ports(),
+    Count = erlang:system_info(port_count),
+    true = erlang:port_close(Port),
+    {lists:member(Port, During), During -- [Port] =:= Before,
+     Count =:= length(During), erlang:ports() =:= Before,
+     erlang:port_info(Port) =:= undefined}.
 
 churn_during_processes() ->
     Parent = self(),
@@ -80,6 +91,27 @@ fn processes_with_many_live_processes_match_erts() {
 #[test]
 fn ports_matches_erts() {
     let (expected, actual) = both("ports_are_listed");
+    similar_asserts::assert_eq!(expected, actual);
+}
+
+#[test]
+fn port_table_publishes_and_removes_the_opened_port_like_erts() {
+    let (expected, actual) = both("port_table_lifecycle");
+    similar_asserts::assert_eq!(expected, actual);
+}
+
+#[test]
+fn legacy_port_table_next_id_and_lifecycle_match_erts() {
+    let flags = ["+Q", "1024", "+Q", "legacy"];
+    let reference = RefErl::start_with_erl_args(&flags).expect("OTP 29.1.1");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let expr = "begin erts_debug:set_internal_state(available_internal_state, true), \
+        Next = erts_debug:set_internal_state(next_port, 5123), \
+        {Next, erlang:system_info(port_limit), ptab_list_trap:port_table_lifecycle(), \
+        erts_debug:get_internal_state(next_port)} end";
+    let expected = reference.eval(expr).unwrap();
+    let actual = crate::common::peer_eval(&flags, &[&beam], expr);
     similar_asserts::assert_eq!(expected, actual);
 }
 

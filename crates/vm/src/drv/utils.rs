@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/utils.c (do_allocate_logger_message, do_send_logger_message,
 //! do_send_to_logger), OTP-29.1.1.
 
-use crate::drv::erl_trace::{SysMsgQ, SysMsgType, enqueue_sys_msg, erts_get_system_logger};
+use crate::erl_trace::erts_queue_error_logger_message;
 use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::message::{MessageHeap, MessageHeapBlock};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, TermError, atoms};
@@ -73,13 +73,10 @@ pub fn do_send_logger_message(
     let mut message_heap = MessageHeapBlock::with_words(words);
     let term =
         arinsal_term::copy_struct_litopt_infallible(term, &mut message_heap, words, &literals);
-    enqueue_sys_msg(SysMsgQ {
-        ty: SysMsgType::Errlgr,
-        from: from.unwrap_or(Term::NIL),
-        to: erts_get_system_logger(),
-        term,
-        heap: Some(MessageHeap::Heap(message_heap)),
-    });
+    erts_queue_error_logger_message(
+        from.unwrap_or(Term::NIL),
+        (term, Some(MessageHeap::Heap(message_heap))),
+    );
 }
 
 fn atom(name: &str) -> Term {

@@ -599,7 +599,6 @@ pub(crate) fn compile(
     module: &mut arinsal_loader::Module,
     literals: arinsal_beamjit::BeamFileLiterals,
     line_breakpoints: bool,
-    code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
 ) -> Option<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner)> {
     let debugger_flags = if line_breakpoints {
@@ -618,7 +617,7 @@ pub(crate) fn compile(
     let mut stp = match arinsal_beamjit::beam_load_prepare_emit(
         crate::beam_jit_main::bga(),
         beam,
-        coverage_mode(code_ix.coverage_mode()),
+        coverage_mode(crate::erl_init::erts_coverage_mode()),
         debugger_flags,
         asm_path.as_deref(),
     ) {

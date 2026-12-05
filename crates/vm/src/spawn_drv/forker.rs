@@ -17,6 +17,9 @@ use super::sys;
 use crate::VmError;
 use crate::child_setup::{FORKER_FRAME_LEN, SigChld};
 
+// Port of erts/emulator/sys/unix/sys_drivers.c (forker_port), OTP-29.1.1.
+static FORKER_PORT: OnceLock<arinsal_term::Term> = OnceLock::new();
+
 /// `ERTS_FORKER_DRV_CONTROL_MAGIC_NUMBER` (sys.h).
 const FORKER_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x050a_7800;
 
@@ -32,13 +35,12 @@ fn driver() -> Arc<crate::drv::Driver> {
 struct ForkerData {
     fd: RawFd,
     first_call: AtomicBool,
-    runtime: &'static crate::process::Runtime,
 }
 
 /// Port of sys_drivers.c:170 (erl_sys_late_init): open the forker port, `forker_start`
 /// starting `erl_child_setup`. The node's first port, so its id is zero.
-pub(crate) fn open_forker(runtime: &'static crate::process::Runtime) -> Result<(), VmError> {
-    let id = crate::port::open_sys_driver_port(runtime, driver(), "forker", |port| {
+pub(crate) fn open_forker() -> Result<(), VmError> {
+    let id = crate::port::open_sys_driver_port(driver(), "forker", |port| {
         // Port of sys_drivers.c:1589 (forker_start).
         // erts never waits for erl_child_setup: it exits on end of file of its socket when
         // the node's OS process ends.
@@ -49,12 +51,10 @@ pub(crate) fn open_forker(runtime: &'static crate::process::Runtime) -> Result<(
         port.start_native(Arc::new(ForkerData {
             fd,
             first_call: AtomicBool::new(true),
-            runtime,
         }));
         Ok(())
     })?;
-    runtime
-        .forker_port
+    FORKER_PORT
         .set(id)
         .map_err(|_| VmError::Unsupported("forker port already open".into()))
 }
@@ -62,13 +62,9 @@ pub(crate) fn open_forker(runtime: &'static crate::process::Runtime) -> Result<(
 /// `erl_drv_port_control(forker_port, ERTS_FORKER_DRV_CONTROL_MAGIC_NUMBER, proto)` of
 /// spawn_start: hand a Start request to the forker port. `false` when the forker port is
 /// gone; the caller then closes the child's ends of the pipes.
-pub(crate) fn request_start(
-    runtime: &crate::process::Runtime,
-    proto: [u8; FORKER_FRAME_LEN],
-) -> bool {
-    runtime.forker_port.get().is_some_and(|&id| {
-        runtime
-            .ports
+pub(crate) fn request_start(proto: [u8; FORKER_FRAME_LEN]) -> bool {
+    FORKER_PORT.get().is_some_and(|&id| {
+        crate::port::erts_port()
             .lookup_with_unmanaged_refc(id, |handle| {
                 handle.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
             })
@@ -90,16 +86,12 @@ fn forker_deq(port: &Port, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
 
 /// Port of sys_drivers.c:1713 (forker_sigchld): an asynchronous control of the spawn port
 /// `port_id`, as `command` is already the spawn driver's output.
-fn forker_sigchld(
-    runtime: &crate::process::Runtime,
-    port_id: Option<arinsal_term::Term>,
-    error: i32,
-) {
+fn forker_sigchld(port_id: Option<arinsal_term::Term>, error: i32) {
     // erl_drv_port_control of THE_NON_VALUE finds no port.
     let Some(port_id) = port_id else {
         return;
     };
-    runtime.ports.lookup_with_unmanaged_refc(port_id, |handle| {
+    crate::port::erts_port().lookup_with_unmanaged_refc(port_id, |handle| {
         handle.port_control_async(
             super::SPAWN_DRV_CONTROL_MAGIC_NUMBER,
             crate::child_setup::sigchld_frame(port_id, error).to_vec(),
@@ -115,9 +107,9 @@ impl NativeDriver for Forker {
 
     // Port of sys_drivers.c:1728 (forker_ready_input), without FORKER_PROTO_START_ACK.
     fn ready_input(&self, port: &Port, fd: i32) {
-        let Some(data) = port.native_data::<ForkerData>() else {
+        if port.native_data::<ForkerData>().is_none() {
             return;
-        };
+        }
         let mut proto = [0u8; FORKER_FRAME_LEN];
         match sys::read(fd, &mut proto) {
             Err(errno) if errno == libc::EAGAIN || errno == libc::EINTR => {}
@@ -128,7 +120,7 @@ impl NativeDriver for Forker {
             Ok(_) => {
                 if let Some(SigChld { port_id, status }) = crate::child_setup::parse_sigchld(&proto)
                 {
-                    forker_sigchld(data.runtime, port_id, status);
+                    forker_sigchld(port_id, status);
                 }
             }
         }
@@ -136,9 +128,9 @@ impl NativeDriver for Forker {
 
     // Port of sys_drivers.c:1768 (forker_ready_output), without FORKER_PROTO_START_ACK.
     fn ready_output(&self, port: &Port, fd: i32) {
-        let Some(data) = port.native_data::<ForkerData>() else {
+        if port.native_data::<ForkerData>().is_none() {
             return;
-        };
+        }
         let mut loops = 10;
         while port.sizeq() > 0 && {
             loops -= 1;
@@ -150,11 +142,7 @@ impl NativeDriver for Forker {
                 if errno == libc::EAGAIN || errno == libc::EINTR {
                     return;
                 } else if errno == libc::EMFILE {
-                    forker_sigchld(
-                        data.runtime,
-                        crate::child_setup::start_port_id(&proto),
-                        errno,
-                    );
+                    forker_sigchld(crate::child_setup::start_port_id(&proto), errno);
                     if forker_deq(port, &proto) == 0 {
                         port.select(fd, SELECT_WRITE, false);
                     }
@@ -192,11 +180,7 @@ impl NativeDriver for Forker {
                 port.select(data.fd, SELECT_WRITE | SELECT_USE, true);
                 return done;
             } else if errno == libc::EMFILE {
-                forker_sigchld(
-                    data.runtime,
-                    crate::child_setup::start_port_id(&proto),
-                    errno,
-                );
+                forker_sigchld(crate::child_setup::start_port_id(&proto), errno);
                 forker_deq(port, &proto);
                 return done;
             }

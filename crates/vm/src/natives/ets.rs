@@ -249,7 +249,6 @@ pub(crate) fn ets_new_2(
     let refn = esdp.erts_sched_make_ref_in_array();
     let tid = crate::erts_get_current_process(esdp, |owner| {
         crate::raw::ets::db_create_table(
-            &rt.ets,
             &data.ets_tables,
             &mut state.tab,
             opts,

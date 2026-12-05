@@ -8,7 +8,7 @@
 //! one process table and the one port table of this OS process is global, as
 //! `erts_proc` and `erts_port` are in erts.
 
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Bits of identifier data in a local pid or port word.
 // Port of erts/emulator/beam/erl_ptab.h:171 (ERTS_PTAB_ID_DATA_SIZE), OTP-29.1.1.
@@ -17,6 +17,8 @@ pub const PTAB_ID_DATA_SIZE: u32 = 60;
 pub const PTAB_ID_DATA_MASK: u64 = (1 << PTAB_ID_DATA_SIZE) - 1;
 /// Data of the invalid element; never handed out.
 pub const PTAB_INVALID_DATA: u64 = PTAB_ID_DATA_MASK;
+/// Slot value for an invalid element or a slot reserved by legacy insertion.
+pub const PTAB_INVALID_SLOT: *mut () = std::ptr::without_provenance_mut(usize::MAX);
 /// The tagged invalid process identifier, used by a phony process.
 // Port of erts/emulator/beam/erl_node_container_utils.h (ERTS_INVALID_PID), OTP-29.1.1.
 pub const INVALID_PID: crate::Term = crate::Term::pid_from_pixdata(PTAB_INVALID_DATA);
@@ -154,36 +156,8 @@ impl Default for PtabLayout {
 }
 
 static PROCESS_TABLE_BITS: AtomicU8 = AtomicU8::new(20);
-/// Zero until the first use fixes the default size from the environment.
-static PORT_TABLE_BITS: AtomicU8 = AtomicU8::new(0);
-
-/// Size of the port table when neither `+Q` nor `ERL_MAX_PORTS` is given: the larger of
-/// `ERTS_DEFAULT_MAX_PORTS` and the descriptor limit.
-// Port of erts/emulator/beam/erl_init.c (erl_start) and io.c (erts_init_io), OTP-29.1.1.
-fn default_port_table_size() -> u32 {
-    const DEFAULT_MAX_PORTS: usize = 1 << 16;
-    const MIN_PORTS: usize = 1024;
-    const MAX_PORTS: usize = PTAB_MAX_SIZE as usize - 1;
-    if let Some(size) = std::env::var("ERL_MAX_PORTS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        return size.clamp(MIN_PORTS, MAX_PORTS) as u32;
-    }
-    DEFAULT_MAX_PORTS
-        .max(arinsal_alloc::cpuinfo::poll_max_fds())
-        .clamp(MIN_PORTS, MAX_PORTS) as u32
-}
-
-#[cold]
-fn init_port_table_bits() -> u8 {
-    let bits = PtabLayout::new(default_port_table_size()).bits as u8;
-    // A concurrent `set_port_table_layout` (+Q) wins.
-    match PORT_TABLE_BITS.compare_exchange(0, bits, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => bits,
-        Err(set) => set,
-    }
-}
+// `erts_init_io` sets the node's geometry after resolving its size and descriptor limit.
+static PORT_TABLE_BITS: AtomicU8 = AtomicU8::new(16);
 
 /// Layout of this OS process's Erlang process table (`erts_proc`).
 #[inline]
@@ -199,11 +173,7 @@ pub fn set_process_table_layout(layout: PtabLayout) {
 /// Layout of this OS process's port table (`erts_port`).
 #[inline]
 pub fn port_table_layout() -> PtabLayout {
-    let bits = match PORT_TABLE_BITS.load(Ordering::Relaxed) {
-        0 => init_port_table_bits(),
-        bits => bits,
-    };
-    PtabLayout::from_bits(u32::from(bits))
+    PtabLayout::from_bits(u32::from(PORT_TABLE_BITS.load(Ordering::Relaxed)))
 }
 
 /// Install the port table layout; done once when the emulator sizes its table.
@@ -224,10 +194,21 @@ pub struct PtabIdRing {
     count: AtomicU32,
     aid_ix: AtomicU32,
     fid_ix: AtomicU32,
+    last_data: AtomicU64,
     words: Box<[PtabCacheLine]>,
-    ring_offset: u32,
-    has_process_slots: bool,
+    slot_count: u32,
+    legacy: bool,
     invalid_pix: Option<u32>,
+}
+
+// Port of erts/emulator/beam/erl_ptab.c (last_data_cmp), OTP-29.1.1.
+fn last_data_before(left: u64, right: u64) -> bool {
+    let midpoint = left.wrapping_add(1 << 63);
+    if left < midpoint {
+        left < right && right < midpoint
+    } else {
+        left != right && !(midpoint <= right && right < left)
+    }
 }
 
 impl PtabIdRing {
@@ -235,7 +216,11 @@ impl PtabIdRing {
     /// table index, although erts stores the ring in word sized `erts_atomic_t` entries.
     // Port of erts/emulator/beam/erl_ptab.c:349 (erts_ptab_mem_size), OTP-29.1.1.
     pub fn free_id_bytes(&self) -> usize {
-        self.layout.max() as usize * std::mem::size_of::<u32>()
+        if self.legacy {
+            0
+        } else {
+            self.layout.max() as usize * std::mem::size_of::<u32>()
+        }
     }
 
     /// Allocator for a table asked to hold `capacity` elements. At most
@@ -243,21 +228,26 @@ impl PtabIdRing {
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:359 (erts_ptab_init_table), OTP-29.1.1.
     pub fn new(capacity: u32) -> Self {
-        Self::with_process_slots(capacity, false)
+        Self::init_table(capacity, false, false)
     }
 
-    /// Allocate the `tab` and `free_id_data` arrays in the single aligned block used by
-    /// `erts_ptab_init_table` for a non-legacy process table.
+    /// Allocate the `tab` and `free_id_data` arrays in a single aligned block.
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:359 (erts_ptab_init_table), OTP-29.1.1.
-    pub fn new_process_table(capacity: u32) -> Self {
-        Self::with_process_slots(capacity, true)
+    pub fn new_table(capacity: u32) -> Self {
+        Self::init_table(capacity, true, false)
     }
 
-    fn with_process_slots(capacity: u32, has_process_slots: bool) -> Self {
+    /// Allocate the legacy `tab` array, with `free_id_data` unset.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
+    pub fn new_legacy_table(capacity: u32) -> Self {
+        Self::init_table(capacity, true, true)
+    }
+
+    fn init_table(capacity: u32, has_slots: bool, legacy: bool) -> Self {
         let layout = PtabLayout::new(capacity);
-        let ring_offset = if has_process_slots { layout.max() } else { 0 };
-        let word_count = layout.max() as usize * if has_process_slots { 2 } else { 1 };
+        let slot_count = if has_slots { layout.max() } else { 0 };
+        let word_count = (slot_count + u32::from(!legacy) * layout.max()) as usize;
         // A full-size table parks the invalid element in its slot so only
         // ERTS_PTAB_MAX_SIZE-1 identifiers are ever handed out (erl_ptab.c:470).
         let invalid_pix =
@@ -268,6 +258,7 @@ impl PtabIdRing {
             count: AtomicU32::new(u32::from(invalid_pix.is_some())),
             aid_ix: AtomicU32::new(u32::MAX),
             fid_ix: AtomicU32::new(u32::MAX),
+            last_data: AtomicU64::new(u64::MAX),
             // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table: free_id_data),
             // OTP-29.1.1.
             words: (0..word_count / IX_PER_CACHE_LINE as usize)
@@ -277,12 +268,14 @@ impl PtabIdRing {
                     ))
                 })
                 .collect(),
-            ring_offset,
-            has_process_slots,
+            slot_count,
+            legacy,
             invalid_pix,
         };
-        for dix in 0..layout.max() {
-            ring.store_ring_word(dix, layout.initial_free_id_data(dix), Ordering::Relaxed);
+        if !legacy {
+            for dix in 0..layout.max() {
+                ring.store_ring_word(dix, layout.initial_free_id_data(dix), Ordering::Relaxed);
+            }
         }
         ring
     }
@@ -316,7 +309,7 @@ impl PtabIdRing {
     }
 
     fn slot(&self, dix: u32) -> &AtomicPtr<()> {
-        self.word(self.ring_offset + dix)
+        self.word(self.slot_count + dix)
     }
 
     fn store_ring_word(&self, dix: u32, value: u64, ordering: Ordering) {
@@ -352,11 +345,7 @@ impl PtabIdRing {
 
     /// Number of process-table slots in a combined `tab`/`free_id_data` allocation.
     pub fn process_slot_count(&self) -> u32 {
-        if self.has_process_slots {
-            self.layout.max()
-        } else {
-            0
-        }
+        self.slot_count
     }
 
     /// Read a process pointer word from the `tab` array.
@@ -369,6 +358,13 @@ impl PtabIdRing {
         (pix < self.process_slot_count()).then(|| self.word(pix))
     }
 
+    /// The pointer array in physical table index order, excluding the free ID ring.
+    pub fn table_slots(&self) -> impl Iterator<Item = &AtomicPtr<()>> {
+        self.words[..self.slot_count as usize / IX_PER_CACHE_LINE as usize]
+            .iter()
+            .flat_map(|line| line.0.iter())
+    }
+
     /// The `tab` words from index `first` on, one slice per cache line (the first one starts at
     /// `first`), for a scan of consecutive slots: erts reads `tab[pix]` of a flat array per
     /// slot (`ptab_pix2el` in `erts_ptab_processes_next`), so the scan pays no per-slot index
@@ -376,11 +372,8 @@ impl PtabIdRing {
     pub fn process_slot_chunks(&self, first: u32) -> impl Iterator<Item = &[AtomicPtr<()>]> {
         let line = (first / IX_PER_CACHE_LINE) as usize;
         let skip = (first % IX_PER_CACHE_LINE) as usize;
-        let words = if self.has_process_slots {
-            &self.words[line.min(self.words.len())..]
-        } else {
-            &self.words[..0]
-        };
+        let slot_lines = self.slot_count as usize / IX_PER_CACHE_LINE as usize;
+        let words = &self.words[line.min(slot_lines)..slot_lines];
         words
             .iter()
             .enumerate()
@@ -398,6 +391,12 @@ impl PtabIdRing {
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:500 (erts_ptab_new_element), OTP-29.1.1.
     pub fn reserve(&self) -> Option<u64> {
+        self.reserve_count().then(|| self.next_free_id())
+    }
+
+    /// Increment `ptab->vola.tile.count` while holding the listing lock.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+    pub fn reserve_count(&self) -> bool {
         let mut count = self.count.fetch_add(1, Ordering::Acquire) + 1;
         if count > self.limit {
             loop {
@@ -407,7 +406,7 @@ impl PtabIdRing {
                     Ordering::Release,
                     Ordering::Relaxed,
                 ) {
-                    Ok(_) => return None,
+                    Ok(_) => return false,
                     Err(actual) => count = actual,
                 }
                 if count <= self.limit {
@@ -415,14 +414,99 @@ impl PtabIdRing {
                 }
             }
         }
+        true
+    }
+
+    /// Whether this table uses the legacy slot reservation algorithm.
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+
+    /// Take one item from `free_id_data` after reserving the count.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+    pub fn next_free_id(&self) -> u64 {
         loop {
             let ix = self.aid_ix.fetch_add(1, Ordering::Acquire).wrapping_add(1);
             let dix = self.layout.ix_to_free_id_data_ix(ix);
             let data = self.swap_ring_word(dix, PTAB_INVALID_DATA, Ordering::Relaxed);
             if data != PTAB_INVALID_DATA {
-                return Some(data);
+                return data;
             }
         }
+    }
+
+    /// Reserve a legacy slot. After the read-lock miss limit, the caller restarts under
+    /// the write lock without a limit or another count reservation.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+    pub fn reserve_legacy_slot(&self, mut misses: Option<u32>) -> Option<u64> {
+        let mut last_data = self.last_data.load(Ordering::Acquire);
+        loop {
+            last_data = last_data.wrapping_add(1);
+            let pix = self.layout.data2pix(last_data & PTAB_ID_DATA_MASK);
+            let slot = self.word(pix);
+            if slot.load(Ordering::Relaxed).is_null()
+                && slot
+                    .compare_exchange(
+                        std::ptr::null_mut(),
+                        PTAB_INVALID_SLOT,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                break;
+            }
+            if let Some(remaining) = &mut misses {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    return None;
+                }
+            }
+        }
+
+        last_data = self.valid_last_data(last_data);
+        let mut expected = self.last_data.load(Ordering::Relaxed);
+        while !last_data_before(last_data, expected) {
+            match self.last_data.compare_exchange(
+                expected,
+                last_data,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => expected = actual,
+            }
+        }
+        Some(last_data & PTAB_ID_DATA_MASK)
+    }
+
+    fn valid_last_data(&self, last: u64) -> u64 {
+        if last & PTAB_ID_DATA_MASK == PTAB_INVALID_DATA {
+            last.wrapping_add(u64::from(self.layout.max()))
+        } else {
+            last
+        }
+    }
+
+    /// Inspect or set the legacy allocator's last ID under the listing write lock.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_test_next_id), OTP-29.1.1.
+    pub fn test_next_legacy_id(&self, set: bool, next: u64) -> i64 {
+        let last = if set {
+            let last = self.valid_last_data(next);
+            self.last_data.store(last, Ordering::Release);
+            last
+        } else {
+            self.last_data.load(Ordering::Relaxed)
+        };
+        let mask = u64::from(self.layout.max() - 1);
+        for offset in 1..=self.layout.max() {
+            let candidate = last.wrapping_add(u64::from(offset));
+            let pix = (candidate & mask) as u32;
+            if self.word(pix).load(Ordering::Relaxed).is_null() {
+                return (self.valid_last_data(candidate) & PTAB_ID_DATA_MASK) as i64;
+            }
+        }
+        -1
     }
 
     /// Release the element identified by `data` after its slot was cleared; the
@@ -430,6 +514,10 @@ impl PtabIdRing {
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:675 (erts_ptab_delete_element), OTP-29.1.1.
     pub fn release(&self, data: u64) {
+        if self.legacy {
+            self.count.fetch_sub(1, Ordering::Release);
+            return;
+        }
         let max = u64::from(self.layout.max());
         let mut data = (data + max) & PTAB_ID_DATA_MASK;
         if data == PTAB_INVALID_DATA {
@@ -497,11 +585,12 @@ impl PtabIdRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn table_words_match_erts_aligned_allocation_sizes() {
-        let process = PtabIdRing::new_process_table(1 << 20);
-        let port = PtabIdRing::new(1 << 20);
+        let process = PtabIdRing::new_table(1 << 20);
+        let port = PtabIdRing::new_legacy_table(1 << 20);
         assert_eq!(
             process.words.len() * std::mem::size_of::<PtabCacheLine>(),
             16 << 20
@@ -511,14 +600,27 @@ mod tests {
             8 << 20
         );
         assert_eq!(process.process_slot_count(), 1 << 20);
-        assert_eq!(port.process_slot_count(), 0);
+        assert_eq!(port.process_slot_count(), 1 << 20);
+        assert_eq!(port.free_id_bytes(), 0);
         assert_eq!((process.words.as_ptr() as usize) % 64, 0);
         assert_eq!((port.words.as_ptr() as usize) % 64, 0);
     }
 
     #[test]
+    fn legacy_allocator_restarts_from_last_data_after_slot_contention() {
+        let table = PtabIdRing::new_legacy_table(16);
+        assert!(table.reserve_count());
+        assert_eq!(table.reserve_legacy_slot(Some(1)), Some(0));
+        table.test_next_legacy_id(true, 15);
+        assert!(table.reserve_count());
+        assert_eq!(table.reserve_legacy_slot(Some(1)), None);
+        assert_eq!(table.reserve_legacy_slot(None), Some(17));
+        assert_eq!(table.count(), 2);
+    }
+
+    #[test]
     fn slot_chunks_walk_the_table_words_in_index_order() {
-        let table = PtabIdRing::new_process_table(64);
+        let table = PtabIdRing::new_table(64);
         for (marker, pix) in (1_usize..).zip([0, 5, 8, 13, 63]) {
             table.process_slot_store(pix, marker as *mut (), Ordering::Relaxed);
         }

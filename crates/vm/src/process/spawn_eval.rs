@@ -1,3 +1,4 @@
+// Port of erts/emulator/beam/erl_init.c (erl_init and erl_first_process_otp), OTP-29.1.1.
 use super::*;
 use std::sync::{Arc, OnceLock};
 
@@ -44,7 +45,7 @@ impl Runtime {
         };
         let arg_size = arinsal_term::size_object_litopt(decoded_args, &literals);
         let group_leader_words = arinsal_term::size_object(group_leader);
-        let min_heap = crate::natives::sys::normalize_spawn_heap_minimum(self, None, false);
+        let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
         let heap_words = arinsal_term::spawned_heap_words(
             arg_size
                 .saturating_add(arinsal_term::S_RESERVED)
@@ -53,6 +54,14 @@ impl Runtime {
         );
         let mut child =
             Process::with_spawn_registers_sized(self, args.len().max(3), heap_words, min_heap);
+        let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
+        child.heap.set_flag(
+            arinsal_term::pflags::F_ASYNC_DIST,
+            flags & crate::erl_process::SPO_ASYNC_DIST != 0,
+        );
+        if flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
+            child.init_off_heap_msgq();
+        }
         child.heap.abi.group_leader = arinsal_term::copy_struct(
             group_leader,
             &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
@@ -105,7 +114,7 @@ impl Runtime {
                 );
                 child.links.insert(proc_half);
                 if let Err(dist_half) = dist_half.dist_insert(dist) {
-                    crate::dist::send_link_exit_noconnection(self, dist_half);
+                    crate::dist::send_link_exit_noconnection(dist_half);
                 }
             }
             // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR with a
@@ -142,8 +151,17 @@ impl Vm {
         function: &str,
         args: &[Term],
         priority: crate::Priority,
+        off_heap_msgq: bool,
     ) -> Result<Pid, VmError> {
         let mut process = Process::with_spawn_registers(runtime, args.len().max(3));
+        let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
+        process.heap.set_flag(
+            arinsal_term::pflags::F_ASYNC_DIST,
+            flags & crate::erl_process::SPO_ASYNC_DIST != 0,
+        );
+        if off_heap_msgq || flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
+            process.init_off_heap_msgq();
+        }
         // erl_create_process: copy_struct of the arguments into the new heap.
         let literals = arinsal_term::copy_literal_areas();
         let mut copied = Vec::with_capacity(args.len());
@@ -295,6 +313,7 @@ impl Vm {
             "start",
             &[modname, argv],
             crate::Priority::Normal,
+            false,
         )
     }
 
@@ -316,10 +335,10 @@ impl Vm {
             "start",
             &[],
             Priority::High,
+            true,
         )?;
         assert!(
-            runtime
-                .code_purger
+            crate::natives::code::ERTS_CODE_PURGER
                 .set(
                     scheduler
                         .erts_proc_lookup_ref(code_purger)
@@ -333,10 +352,10 @@ impl Vm {
             "start",
             &[],
             Priority::High,
+            true,
         )?;
         assert!(
-            runtime
-                .literal_collector
+            crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR
                 .set(
                     scheduler
                         .erts_proc_lookup_ref(literal_collector)
@@ -352,6 +371,7 @@ impl Vm {
                 "start",
                 &[],
                 priority,
+                true,
             )?;
             Ok::<_, VmError>(
                 scheduler
@@ -359,84 +379,48 @@ impl Vm {
                     .expect("just spawned the dirty signal handler"),
             )
         };
-        assert!(scheduler.set_dirty_signal_handlers(
+        crate::init_dirty_signal_handlers(
             spawn_handler(Priority::Normal)?,
             spawn_handler(Priority::High)?,
             spawn_handler(Priority::Max)?,
-        ));
-        self.erl_spawn_system_process(
+        );
+        let cleaner = self.erl_spawn_system_process(
             runtime,
             "erts_trace_cleaner",
             "start",
             &[],
             Priority::Normal,
+            true,
         )?;
+        let cleaner = scheduler
+            .erts_proc_lookup_ref(cleaner)
+            .expect("new trace cleaner");
+        assert!(
+            crate::natives::erl_bif_trace::ERTS_TRACE_CLEANER
+                .set(cleaner)
+                .is_ok()
+        );
         Ok(())
     }
 }
 
 impl Runtime {
     /// The node's runtime-system tables, built once by `erl_init` before the preloaded
-    /// modules load: the process and port tables, the registered-name table, ETS, the trap
-    /// exports and the statistics state. The scheduler is installed by
+    /// modules load: ETS, the trap exports and the statistics state. The scheduler is installed by
     /// [`Runtime::erts_init_scheduling`].
-    // Port of erts/emulator/beam/erl_init.c:248 (erl_init: erts_init_process, erts_ptab_init,
-    // init_register_table, init_db, erts_init_io, erts_init_bif), OTP-29.1.1.
-    pub(crate) fn erl_init_tables(
-        schedulers: usize,
-        system_flags: crate::natives::sys::SystemFlags,
-    ) -> &'static Runtime {
-        let code = Arc::clone(crate::code_ix::global());
+    // Port of erts/emulator/beam/erl_init.c:248 (erl_init: init_db,
+    // erts_init_bif), OTP-29.1.1.
+    pub(crate) fn erl_init_tables(schedulers: usize) -> &'static Runtime {
         crate::bif_traps::init_bif_c_trap_exports();
         crate::natives::init_trap_exports();
-        let port_layout = arinsal_term::ptab::port_table_layout();
-        let port_ids = PtabIdRing::new(port_layout.max());
         let flags = arinsal_args::active_emulator_flags();
         crate::db::init_db(
             schedulers,
             flags.ets_busy_wait_threshold.as_deref().unwrap_or("medium"),
         );
-        let ets = crate::db::Db::new();
-        let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
-        let trace_session_list = crate::trace::raw::TraceSessionList::new();
-        let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
+        arinsal_pterm::init_global_store(schedulers);
         Box::leak(Box::new(Runtime {
-            statistics: crate::natives::sys::StatisticsState::new(
-                crate::natives::sys::erts_statistics_origins(),
-            ),
-            cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState::new(),
-            code,
-            literal_collector: OnceLock::new(),
-            code_purger: OnceLock::new(),
-            purger_later_op: crate::ErtsThrPrgrLaterOp::new(),
-            literal_area_switch_later_op: crate::ErtsThrPrgrLaterOp::new(),
             scheduler: OnceLock::new(),
-            reg: crate::register::RegisterTable::new(),
-            next_trace_weak_id: AtomicU64::new(0),
-            erts_trace_session_0,
-            trace_session_list,
-            erts_new_procs_trace_cnt: AtomicU64::new(0),
-            erts_new_ports_trace_cnt: AtomicU64::new(0),
-            trace_cleaner_lists,
-            ports: crate::port::PortTable::new(port_layout),
-            port_synchronous_ops: flags.port_synchronous_ops,
-            port_schedule_all_ops: flags.port_schedule_all_ops,
-            forker_port: OnceLock::new(),
-            system_monitor: Mutex::new(None),
-            session_monitors: Mutex::new(Vec::new()),
-            system_monitor_flags: AtomicU8::new(0),
-            port_ids,
-            ets,
-            finish_bp: Mutex::new(None),
-            finish_bp_barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            trace_info_state: Mutex::new(None),
-            trace_info_barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            breakpoints: Arc::new(crate::trace_bp::BpNode::new()),
-            system_flags: Mutex::new(system_flags),
-            gc_defaults: crate::natives::sys::GcDefaults::boot(),
-            persistent_terms: arinsal_pterm::init_global_store(schedulers),
-            persistent_term_later_op: crate::ErtsThrPrgrLaterOp::new(),
-            persistent_term_permission: Default::default(),
         }))
     }
 
@@ -444,9 +428,12 @@ impl Runtime {
     /// starting a thread, and attaches the tables that free through thread progress.
     // Port of erts/emulator/beam/erl_process.c:6090 (erts_init_scheduling), called from
     // erl_init.c:248 (erl_init), OTP-29.1.1.
-    pub(crate) fn erts_init_scheduling(&'static self, workers: usize) -> Result<(), VmError> {
-        let (dirty_cpu_schedulers, dirty_cpu_online, dirty_io_schedulers) =
-            crate::natives::sys::dirty_scheduler_defaults(self);
+    pub(crate) fn erts_init_scheduling(
+        &'static self,
+        workers: usize,
+        counts: (usize, usize, usize, usize),
+    ) -> Result<(), VmError> {
+        let (online, dirty_cpu_schedulers, dirty_cpu_online, dirty_io_schedulers) = counts;
         let scheduler_options = arinsal_args::active_scheduler_options().0;
         let config = Config {
             workers,
@@ -474,12 +461,8 @@ impl Runtime {
             }),
             max_processes: arinsal_term::ptab::process_table_layout().max(),
         };
-        // `erts_no_schedulers` is what `system_info(schedulers)` reports; a run with fewer
-        // worker threads than that keeps the layout of the reported scheduler count.
         crate::unique::init_unique_scheduler_count(
-            config
-                .workers
-                .max(crate::natives::sys::schedulers_total(self)) as u32,
+            config.workers as u32,
             config.dirty_cpu_schedulers as u32,
             config.dirty_io_schedulers as u32,
         );
@@ -491,10 +474,7 @@ impl Runtime {
                 .workers
                 .min(arinsal_alloc::cpuinfo::cpu_info().configured.max(1)),
         );
-        let scheduler = Arc::new(Scheduler::init_scheduling(config, dirty_cpu_online));
-        let online = crate::natives::sys::scheduler_online_default(self);
-        let _ = scheduler.set_online_schedulers(online.min(workers.max(1)));
-        self.ports.attach(scheduler.progress());
+        let scheduler = Arc::new(Scheduler::init_scheduling(config, online, dirty_cpu_online));
         self.scheduler
             .set(scheduler)
             .map_err(|_| VmError::Unsupported("runtime scheduler already set".into()))?;

@@ -64,17 +64,16 @@ pub fn erl_start(
     distribution_buffer_busy_limit_kb: Option<u64>,
     initial_env: &[(String, String)],
 ) -> Result<Vm, VmError> {
+    let workers = workers.max(1);
     let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
-    let dirty_cpu_workers = arinsal_args::resolve_scheduler_count_online(
-        arinsal_args::active_emulator_flags().dirty_cpu_schedulers,
+    let counts = scheduler_counts_from(
+        workers,
         cpus,
         cpus_online,
-    )
-    .map_or(cpus, |(total, _)| total)
-    .clamp(1, workers.max(1));
+        &arinsal_args::active_emulator_flags(),
+    );
+    let (_, dirty_cpu_workers, _, _) = counts;
     early_init(workers, dirty_cpu_workers)?;
-    // erts_sys_env_init runs from erl_sys_args after erts_sys_pre_init and before erl_sys_init.
-    crate::erl_osenv::erts_sys_env_init(initial_env);
     // Port of erts/emulator/sys/common/erl_sys_common_misc.c (erts_init_sys_common_misc):
     // the locale is read once at boot and decides the native file name encoding.
     crate::natives::erl_unicode::set_locale_utf8(arinsal_nif_tty::locale_is_utf8());
@@ -110,14 +109,15 @@ pub fn erl_start(
     // the boot path after the first process starts.
     let erts_ebin = root.join("lib/erts-17.1/ebin");
     // erl_init.c (early_init): initialize check_io before publishing the ethread topology.
-    crate::port::erts_init_io();
-    let system_flags = crate::natives::sys::SystemFlags::boot();
-    let no_schedulers = workers.max(system_flags.schedulers_total());
-    early_init_thread_topology(no_schedulers);
+    crate::drv::check_io::erts_init_check_io(flags.scheduler_polling.unwrap_or(true));
+    early_init_thread_topology(workers);
+    // Port of erl_init.c:1281 (early_init -> erl_sys_args -> erts_sys_env_init), OTP-29.1.1:
+    // after erts_thr_late_init, since sysenv_rwmtx is an ethread rwmutex.
+    crate::erl_osenv::erts_sys_env_init(initial_env);
     let (mut vm, runtime) = crate::erl_init::erl_init(
         root.to_path_buf(),
         workers,
-        system_flags,
+        counts,
         debugger_support,
         line_breakpoints,
     )?;
@@ -213,7 +213,7 @@ pub(crate) fn early_init_thread_topology(no_schedulers: usize) {
 // `erts_end_staging_code_ix(); erts_commit_staging_code_ix();`, OTP-29.1.1: modules load in
 // the generated preload.c order, each name interned first.
 fn load_preloaded(erts_ebin: &Path) -> Result<(), VmError> {
-    let staging = crate::code_ix::global().start_staging(PRELOADED.len());
+    let staging = crate::code_ix::erts_start_staging_code_ix(PRELOADED.len());
     for module in PRELOADED {
         let path = erts_ebin.join(format!("{module}.beam"));
         if crate::calls::trace_boot_enabled() {
@@ -332,6 +332,30 @@ pub fn workers_from_emulator_flags(flags: &arinsal_args::EmulatorFlags) -> usize
     arinsal_args::resolve_scheduler_count_online(flags.schedulers, cpus.max(1), online.max(1))
         .map_or(cpus.max(1), |(total, _)| total)
         .max(1)
+}
+
+/// Initial normal online, dirty CPU total and online, and dirty I/O scheduler counts.
+// Port of erts/emulator/beam/erl_init.c:851-867,951-1140,1193-1211 (erl_start), OTP-29.1.1.
+pub(crate) fn scheduler_counts_from(
+    workers: usize,
+    cpus: usize,
+    cpus_online: usize,
+    flags: &arinsal_args::EmulatorFlags,
+) -> (usize, usize, usize, usize) {
+    let (_, online) =
+        arinsal_args::resolve_scheduler_count_online(flags.schedulers, cpus, cpus_online)
+            .unwrap_or((cpus, cpus_online));
+    let online = online.clamp(1, workers);
+    let (dirty_cpu, dirty_online) =
+        arinsal_args::resolve_scheduler_count_online(flags.dirty_cpu_schedulers, cpus, cpus_online)
+            .unwrap_or((cpus, cpus_online));
+    let dirty_cpu = dirty_cpu.clamp(1, workers);
+    let dirty_online = dirty_online.clamp(1, dirty_cpu).min(online);
+    let dirty_io = flags
+        .dirty_io_schedulers
+        .map_or(10, |count| count as usize)
+        .max(1);
+    (online, dirty_cpu, dirty_online, dirty_io)
 }
 
 /// Directory containing this build's `erl_child_setup` (forker_start's `$BINDIR`).

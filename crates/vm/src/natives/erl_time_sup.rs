@@ -25,10 +25,38 @@ use arinsal_erts_process::erl_time_sup;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "erl_time_sup/raw.rs"]
 mod raw;
+
+// Port of erts/emulator/beam/erl_time_sup.c (runtime_prev, wall_clock_prev), OTP-29.1.1.
+#[repr(align(64))]
+struct WallClockPrev(AtomicI64);
+static WALL_CLOCK_PREV: WallClockPrev = WallClockPrev(AtomicI64::new(0));
+
+/// User CPU time in milliseconds and the change since the preceding sample.
+// Port of erts/emulator/beam/erl_time_sup.c (erts_runtime_elapsed_both), OTP-29.1.1.
+pub(super) fn erts_runtime_elapsed_both() -> (i64, i64) {
+    let sample = raw::process_runtime_ms();
+    let previous = raw::replace_runtime_sample(sample);
+    (sample.0, sample.0 - previous.0)
+}
+
+/// Monotonic time since boot and the change since the preceding wall clock sample.
+// Port of erts/emulator/beam/erl_time_sup.c (erts_wall_clock_elapsed_both), OTP-29.1.1.
+pub(super) fn erts_wall_clock_elapsed_both(
+    esdp: Option<&arinsal_erts_process::ErtsSchedulerData>,
+) -> (i64, i64) {
+    let now = erl_time_sup::monotonic_time_raw_nanos();
+    if let Some(esdp) = esdp {
+        erl_time_sup::update_last_mtime(esdp, now as u64);
+    }
+    let elapsed = now / 1_000_000;
+    let previous = WALL_CLOCK_PREV.0.swap(elapsed, Ordering::SeqCst);
+    (elapsed, elapsed - previous)
+}
 
 const NATIVE: i128 = 1_000_000_000;
 

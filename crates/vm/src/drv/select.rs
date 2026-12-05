@@ -155,7 +155,7 @@ pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
     // `ERL_MESSAGE_TERM(e->mp) == THE_NON_VALUE`, word 2 of the node, tells a select
     // signal from a message.
     if !mp.is_message() {
-        if let Err(undelivered) = scheduler.erts_proc_sig_send_nif_select(pid, mp) {
+        if let Err(undelivered) = crate::erl_process::erts_proc_sig_send_nif_select(pid, mp) {
             let (_, fd) = crate::process::nif_select_signal_data(&undelivered);
             crate::check_io::erts_io_clear_nif_select(fd);
             drop(undelivered);
@@ -270,7 +270,7 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
     };
     let text = if events != 0 {
         let (io_str, port) = if events == READ | WRITE {
-            let same = matches!((inport, outport), (Some(a), Some(b)) if a.id == b.id);
+            let same = matches!((inport, outport), (Some(a), Some(b)) if a.id() == b.id());
             ("input/output", if same { inport.as_ref() } else { None })
         } else if events & READ != 0 {
             ("input", inport.as_ref())
@@ -610,7 +610,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mode: c_int, on: bool) -> c_in
                 continue;
             }
             let other = table.get().and_then(|s| s.dirs[dir].owner.as_ref());
-            if other.is_some_and(|owner| owner.id != port.id) {
+            if other.is_some_and(|owner| owner.id() != port.id()) {
                 steal(table, fd, port, mode, on);
             }
         }

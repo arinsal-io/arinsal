@@ -3,11 +3,14 @@
 //! Port of `erts/emulator/beam/erl_trace.c` and `erl_bif_trace.c` (OTP-29.1.1).
 
 use super::ErtsTraceSession;
+use arinsal_alloc::ethread::{
+    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexType,
+};
 use arinsal_term::{Term, atoms};
 use std::cell::UnsafeCell;
 use std::ops::Deref;
+use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 
 /// Walk the running process's tracer refs under MAIN.
@@ -249,14 +252,10 @@ impl SessionPointer {
         unsafe { self.ptr.as_ref().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE }
     }
 
-    pub(super) fn event_pattern(
-        &self,
-        runtime: &crate::process::Runtime,
-        event: &str,
-    ) -> super::EventPattern {
+    pub(super) fn event_pattern(&self, event: &str) -> super::EventPattern {
         // SAFETY: the tracee's lock pins this session until its stored ref is removed.
         let session = unsafe { self.ptr.as_ref() };
-        super::event_pattern_for_session(runtime, session, event).expect("send or receive event")
+        super::event_pattern_for_session(session, event).expect("send or receive event")
     }
 
     pub(crate) fn same(&self, session: &ErtsTraceSession) -> bool {
@@ -331,42 +330,88 @@ unsafe impl Sync for SessionLinks {}
 
 /// `erts_trace_session_0` and its `next` chain under `erts_trace_session_list_lock`.
 pub(crate) struct TraceSessionList {
-    lock: RwLock<()>,
+    lock: ErtsRwMtx,
+}
+
+pub(crate) struct TraceSessionIter<'a> {
+    next: Option<NonNull<ErtsTraceSession>>,
+    lifetime: std::marker::PhantomData<&'a ErtsTraceSession>,
+}
+
+impl<'a> TraceSessionIter<'a> {
+    fn new(_lock: &'a impl Sized, head: &'a ErtsTraceSession) -> Self {
+        Self {
+            next: Some(NonNull::from(head)),
+            lifetime: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'a> Iterator for TraceSessionIter<'a> {
+    type Item = &'a ErtsTraceSession;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // SAFETY: the list lock keeps the node linked until the iterator and its yielded
+        // references expire. The legacy head is stored statically.
+        let session = unsafe { self.next?.as_ref() };
+        // SAFETY: the same lock protects each session's next link.
+        self.next = unsafe { (*session.links.0.get()).next };
+        Some(session)
+    }
 }
 
 impl TraceSessionList {
+    // Port of erts/emulator/beam/erl_bif_trace.c (erts_bif_trace_init), OTP-29.1.1.
     pub(crate) fn new() -> Self {
         Self {
-            lock: RwLock::new(()),
+            lock: ErtsRwMtx::with_options(EthrRwMutexOptions {
+                kind: EthrRwMutexType::ExtremelyFrequentRead,
+                lived: EthrRwMutexLived::Long,
+                ..Default::default()
+            }),
         }
+    }
+
+    fn lock(&'static self) -> Pin<&'static ErtsRwMtx> {
+        // SAFETY: erl_init places the lock in static storage before any acquisition.
+        unsafe { Pin::new_unchecked(&self.lock) }
     }
 
     /// Visit linked sessions in list order while holding the read lock.
     // Port of `erl_trace.c` session-list walks and `erl_bif_trace.c:217-235` (term_to_session),
     // OTP-29.1.1.
     pub(crate) fn walk(
-        &self,
+        &'static self,
         head: &ErtsTraceSession,
         mut visit: impl for<'a> FnMut(&'a ErtsTraceSession) -> bool,
     ) {
-        let _lock = self.lock.read().unwrap();
-        let mut current = Some(NonNull::from(head));
-        while let Some(node) = current {
-            // SAFETY: The read lock excludes unlink; zero-ref sessions are pinned by their
-            // destructor until they have been unlinked, and the legacy head is runtime-owned.
-            let session = unsafe { node.as_ref() };
-            if !visit(session) {
-                break;
-            }
-            // SAFETY: The read lock protects the next link from concurrent updates.
-            current = unsafe { (*session.links.0.get()).next };
-        }
+        self.read_with(head, |mut sessions| {
+            sessions.all(&mut visit);
+        });
+    }
+
+    pub(crate) fn read_with<R>(
+        &'static self,
+        head: &ErtsTraceSession,
+        use_list: impl FnOnce(TraceSessionIter<'_>) -> R,
+    ) -> R {
+        let lock = self.lock().read();
+        use_list(TraceSessionIter::new(&lock, head))
+    }
+
+    pub(crate) fn write_with<R>(
+        &'static self,
+        head: &ErtsTraceSession,
+        use_list: impl FnOnce(TraceSessionIter<'_>) -> R,
+    ) -> R {
+        let lock = self.lock().write();
+        use_list(TraceSessionIter::new(&lock, head))
     }
 
     /// Find a linked session and take one owning reference to the matching object.
     // Port of `erl_bif_trace.c:217-235` (term_to_session), OTP-29.1.1.
     pub(crate) fn find(
-        &self,
+        &'static self,
         head: &ErtsTraceSession,
         mut matches: impl for<'a> FnMut(&'a ErtsTraceSession) -> bool,
     ) -> Option<SessionRef> {
@@ -382,8 +427,16 @@ impl TraceSessionList {
     }
 
     /// Insert at the head, as `erts_trace_session_init` does.
-    pub(crate) fn insert_after_head(&self, head: &ErtsTraceSession, session: &ErtsTraceSession) {
-        let _lock = self.lock.write().unwrap();
+    pub(crate) fn insert_after_head(
+        &'static self,
+        head: &ErtsTraceSession,
+        mut session: Box<ErtsTraceSession>,
+    ) -> SessionRef {
+        static NEXT_WEAK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let _lock = self.lock().write();
+        session.weak_id = NEXT_WEAK_ID.fetch_add(1, Ordering::Relaxed) as i64;
+        let reference = SessionRef::from_box(session);
+        let session = reference.get();
         let head = NonNull::from(head);
         let node = NonNull::from(session);
         // SAFETY: The write lock excludes all readers and writers of the session links.
@@ -397,11 +450,12 @@ impl TraceSessionList {
                 (*next.as_ref().links.0.get()).prev = Some(node);
             }
         }
+        reference
     }
 
     /// Remove a dynamic session, as `trace_session_destroy` does.
-    pub(crate) fn remove(&self, session: &ErtsTraceSession) {
-        let _lock = self.lock.write().unwrap();
+    pub(crate) fn remove(&'static self, session: &ErtsTraceSession) {
+        let _lock = self.lock().write();
         let node = NonNull::from(session);
         // SAFETY: The write lock excludes all readers and writers of the session links. The caller
         // owns a counted reference or the destructor pin and removes the node exactly once.
@@ -475,54 +529,58 @@ fn free_session_later(data: *mut ()) {
     unsafe { drop(Box::from_raw(session)) };
 }
 
-struct CleanerHeads {
-    wait: Option<NonNull<ErtsTraceSession>>,
-    do_list: Option<NonNull<ErtsTraceSession>>,
-}
-
-/// The cleaner's wait/do chains; every dynamic node carries one explicit session reference.
+/// `erts_trace_cleaner_lock` with the wait and do lists of erl_bif_trace.c. Every linked node
+/// carries one explicit session reference.
+// Port of erts/emulator/beam/erl_bif_trace.c:119-122 (erts_trace_cleaner_wait_list,
+// erts_trace_cleaner_do_list, erts_trace_cleaner_lock), OTP-29.1.1.
 pub(crate) struct TraceCleanerLists {
-    lock: RwLock<()>,
-    heads: UnsafeCell<CleanerHeads>,
+    lock: ErtsMtx,
+    /// `erts_trace_cleaner_wait_list`, under `lock`.
+    wait: UnsafeCell<Option<NonNull<ErtsTraceSession>>>,
+    /// `erts_trace_cleaner_do_list`: published under `lock`, then read and released only by
+    /// the cleaner round it belongs to.
+    do_list: UnsafeCell<Option<NonNull<ErtsTraceSession>>>,
 }
 
 impl TraceCleanerLists {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            lock: RwLock::new(()),
-            heads: UnsafeCell::new(CleanerHeads {
-                wait: None,
-                do_list: None,
-            }),
+            lock: ErtsMtx::new(),
+            wait: UnsafeCell::new(None),
+            do_list: UnsafeCell::new(None),
         }
+    }
+
+    fn lock(&'static self) -> EthrMutexGuard<'static> {
+        Pin::static_ref(&self.lock).lock()
     }
 
     /// Put a session on `erts_trace_cleaner_wait_list` after the breakpoint barrier.
     // Port of `erl_bif_trace.c:553-599` (smp_bp_finisher), OTP-29.1.1.
-    pub(crate) fn push_wait(&self, session: &SessionRef) {
-        let _lock = self.lock.write().unwrap();
+    pub(crate) fn push_wait(&'static self, session: &SessionRef) {
+        let _lock = self.lock();
         let node = session.clone().into_raw();
-        // SAFETY: The write lock excludes cleaner readers and writers. The transferred counted
-        // reference keeps the linked node alive until it is released from the do list.
+        // SAFETY: The lock protects the wait list and the links of its nodes. The transferred
+        // counted reference keeps the linked node alive until it is released from the do list.
         unsafe {
-            let heads = &mut *self.heads.get();
+            let wait = &mut *self.wait.get();
             let links = &mut *session.get().links.0.get();
-            links.next = heads.wait;
+            links.next = *wait;
             links.prev = None;
-            heads.wait = Some(node);
+            *wait = Some(node);
         }
     }
 
-    /// Visit the stable `erts_trace_cleaner_do_list` while holding its read lock.
+    /// Visit the `erts_trace_cleaner_do_list` of the current cleaning round.
     // Port of `erl_bif_trace.c:680-729` (handle_trace_clean_rpc), OTP-29.1.1.
     pub(crate) fn walk_do(&self, mut visit: impl for<'a> FnMut(&'a ErtsTraceSession)) {
-        let _lock = self.lock.read().unwrap();
-        // SAFETY: The read lock prevents round advancement from changing either head.
-        let mut current = unsafe { (*self.heads.get()).do_list };
+        // SAFETY: erts_trace_cleaner runs the trace_clean rpcs of a round only between two
+        // `erts_trace_cleaner_check/0` calls, so the do list and its links do not change here.
+        let mut current = unsafe { *self.do_list.get() };
         while let Some(node) = current {
             // SAFETY: Each cleaner-linked node owns a counted reference until round advancement.
             let session = unsafe { node.as_ref() };
-            // SAFETY: The read lock prevents changes to the current link.
+            // SAFETY: As above, the do list links are stable during the round.
             current = unsafe { (*session.links.0.get()).next };
             visit(session);
         }
@@ -531,31 +589,34 @@ impl TraceCleanerLists {
     /// Release the previous round, then promote the wait list to the do list.
     // Port of `erl_bif_trace.c:605-646` (erts_trace_cleaner_check_0), OTP-29.1.1.
     pub(crate) fn advance_round(
-        &self,
+        &'static self,
         mut release: impl for<'a> FnMut(&'a ErtsTraceSession),
     ) -> bool {
-        let _lock = self.lock.write().unwrap();
-        // SAFETY: The write lock excludes all cleaner readers and writers.
-        let heads = unsafe { &mut *self.heads.get() };
-        let mut current = heads.do_list.take();
+        // SAFETY: Only the cleaner process calls erts_trace_cleaner_check/0, after the rpcs of
+        // the round have completed; nothing else reads or writes the do list now.
+        let mut current = unsafe { (*self.do_list.get()).take() };
         while let Some(node) = current {
             // SAFETY: The do-list-owned counted reference keeps this node alive through release.
             let session = unsafe { node.as_ref() };
-            // SAFETY: The write lock protects the link and all other link mutation.
+            // SAFETY: The node is on the cleaner-owned do list, as above.
             current = unsafe { (*session.links.0.get()).next };
             release(session);
-            // SAFETY: The write lock protects these links; the node is removed from the do chain.
+            // SAFETY: As above; the node is removed from the do chain.
             unsafe { *session.links.0.get() = Links::default() };
             // SAFETY: `push_wait` transferred exactly one counted session reference to this node.
             drop(unsafe { SessionRef::from_raw(node) });
         }
-        heads.do_list = heads.wait.take();
-        heads.do_list.is_some()
+        let _lock = self.lock();
+        // SAFETY: The lock protects the wait list; the do list is cleaner-owned, as above.
+        unsafe {
+            *self.do_list.get() = (*self.wait.get()).take();
+            (*self.do_list.get()).is_some()
+        }
     }
 }
 
-// SAFETY: Cleaner heads are accessed only while `lock` is held; each linked node has an explicit
-// session reference until removed under that same lock.
+// SAFETY: The wait list is accessed only while `lock` is held, and the do list only by the
+// cleaner round that owns it. Each linked node has an explicit session reference.
 unsafe impl Send for TraceCleanerLists {}
-// SAFETY: Shared access to cleaner links uses the read lock and mutations use its write lock.
+// SAFETY: As for Send.
 unsafe impl Sync for TraceCleanerLists {}

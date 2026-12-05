@@ -5,7 +5,10 @@
 use crate::{Process, VmError};
 use arinsal_term::{Term, global_atoms};
 use std::collections::HashSet;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+#[path = "erl_cpu_topology/raw.rs"]
+mod raw;
+pub(crate) use raw::{TopologyReadGuard, read_topology, write_topology};
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
 pub(crate) fn max_main_threads(no_schedulers: usize) -> usize {
@@ -92,26 +95,40 @@ impl CpuGroupsMap {
     }
 }
 
-// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_groups_map), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_decentralized_counter_groups_map,
+// get_cpu_groups_map), OTP-29.1.1.
 pub(super) fn decentralized_counter_groups_map(process: &mut Process) -> Result<Term, VmError> {
-    let pairs = process
-        .runtime()
-        .scheduler()?
-        .decentralized_counter_groups_map();
+    let pairs = read_topology().decentralized_counter_groups_map.pairs();
     Ok(super::sys::cpu_groups_term(process, pairs))
 }
 
-/// The per-runtime `cpuinfo_rwmtx` and data protected by it.
-// Port of erts/emulator/beam/erl_cpu_topology.c (cpuinfo_rwmtx, user_cpudata, system_cpudata,
-// cpu_bind_order), OTP-29.1.1.
-pub(crate) struct CpuTopologyState {
-    cpuinfo_rwmtx: RwLock<CpuTopologyData>,
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_reader_groups_map,
+// get_cpu_groups_map), OTP-29.1.1.
+pub(super) fn reader_groups_map(process: &mut Process) -> Result<Term, VmError> {
+    let pairs = read_topology().reader_groups_map.pairs();
+    Ok(super::sys::cpu_groups_term(process, pairs))
 }
 
-struct CpuTopologyData {
+/// `ErtsCpuRelation` of `scheduler2cpu_map`: the CPU a scheduler should bind to and the one
+/// it is bound to, `None` for unbound (`-1`).
+// Port of erts/emulator/beam/erl_cpu_topology.c (scheduler2cpu_map), OTP-29.1.1.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ErtsCpuRelation {
+    pub(crate) bind_id: Option<usize>,
+    pub(crate) bound_id: Option<usize>,
+}
+
+/// The static state of erl_cpu_topology.c that `cpuinfo_rwmtx` protects.
+pub(crate) struct CpuTopologyData {
     user_cpudata: Option<arinsal_etf::OwnedTerm>,
     system_cpudata: Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry>,
     cpu_bind_order: CpuBindOrder,
+    /// `scheduler2cpu_map`, indexed by scheduler number - 1.
+    pub(crate) scheduler2cpu_map: Vec<ErtsCpuRelation>,
+    /// `reader_groups_map`.
+    pub(crate) reader_groups_map: CpuGroupsMap,
+    /// `decentralized_counter_groups_map`.
+    pub(crate) decentralized_counter_groups_map: CpuGroupsMap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,87 +185,88 @@ impl CpuBindOrder {
     }
 }
 
-impl CpuTopologyState {
-    /// Captures the detected topology and startup bind order while the runtime is initialized.
-    // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology,
-    // erts_init_scheduler_bind_type), OTP-29.1.1.
-    pub(crate) fn new() -> Self {
-        let bind_order = arinsal_args::active_scheduler_options()
-            .0
-            .bind_type
-            .as_deref()
-            .and_then(CpuBindOrder::from_config)
-            .unwrap_or(CpuBindOrder::None);
-        Self {
-            cpuinfo_rwmtx: RwLock::new(CpuTopologyData {
-                user_cpudata: None,
-                system_cpudata: arinsal_alloc::cpuinfo::cpu_topology().to_vec(),
-                cpu_bind_order: bind_order,
-            }),
-        }
-    }
+/// Captures the detected topology and startup bind order before creating the scheduler data.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology,
+// erts_init_scheduler_bind_type), OTP-29.1.1.
+pub(crate) fn erts_early_init_cpu_topology() {
+    let bind_order = arinsal_args::active_scheduler_options()
+        .0
+        .bind_type
+        .as_deref()
+        .and_then(CpuBindOrder::from_config)
+        .unwrap_or(CpuBindOrder::None);
+    raw::init_topology_data(CpuTopologyData {
+        user_cpudata: None,
+        system_cpudata: arinsal_alloc::cpuinfo::cpu_topology().to_vec(),
+        cpu_bind_order: bind_order,
+        scheduler2cpu_map: Vec::new(),
+        reader_groups_map: CpuGroupsMap::default(),
+        decentralized_counter_groups_map: CpuGroupsMap::default(),
+    });
+}
 
-    /// Applies the startup `+sbt` bind order to the scheduler threads, which the scheduler
-    /// start then binds on their first `erts_sched_check_cpu_bind`.
-    // Port of erts/emulator/beam/erl_cpu_topology.c:1725 (erts_init_cpu_topology: with a bind
-    // order other than NONE, `write_schedulers_bind_change` and
-    // `erts_sched_notify_check_cpu_bind`), OTP-29.1.1.
-    pub(crate) fn erts_init_cpu_topology(
-        &self,
-        scheduler: &crate::Scheduler,
-    ) -> Result<(), VmError> {
-        let data = self.write();
-        let reader_groups_map = make_cpu_groups_map(
-            reader_groups(scheduler.worker_count()),
-            data.user_cpudata.as_ref(),
-            &data.system_cpudata,
-        )?;
-        let decentralized_counter_groups_map = make_cpu_groups_map(
-            crate::db::flxctr::decentralized_counter_groups(),
-            data.user_cpudata.as_ref(),
-            &data.system_cpudata,
-        )?;
-        let bindings = if data.cpu_bind_order.is_unbound() {
-            None
-        } else {
-            scheduler_bindings_for_order(&data, data.cpu_bind_order, scheduler.worker_count())
-        };
-        scheduler.write_schedulers_bind_change(
-            bindings.as_deref(),
-            Some((reader_groups_map, decentralized_counter_groups_map)),
-        );
-        Ok(())
+/// Applies the startup `+sbt` bind order to the scheduler threads, which the scheduler
+/// start then binds on their first `erts_sched_check_cpu_bind`.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1725 (erts_init_cpu_topology: with a bind
+// order other than NONE, `write_schedulers_bind_change` and
+// `erts_sched_notify_check_cpu_bind`), OTP-29.1.1.
+pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(), VmError> {
+    raw::init_cpuinfo_rwmtx();
+    let mut data = write_topology();
+    data.scheduler2cpu_map = vec![ErtsCpuRelation::default(); scheduler.worker_count()];
+    data.reader_groups_map = make_cpu_groups_map(
+        reader_groups(scheduler.worker_count()),
+        data.user_cpudata.as_ref(),
+        &data.system_cpudata,
+    )?;
+    data.decentralized_counter_groups_map = make_cpu_groups_map(
+        crate::db::flxctr::decentralized_counter_groups(),
+        data.user_cpudata.as_ref(),
+        &data.system_cpudata,
+    )?;
+    if data.cpu_bind_order.is_unbound() {
+        return Ok(());
     }
+    let Some(bindings) =
+        scheduler_bindings_for_order(&data, data.cpu_bind_order, scheduler.worker_count())
+    else {
+        return Ok(());
+    };
+    write_schedulers_bind_change(&mut data, &bindings);
+    drop(data);
+    scheduler.erts_sched_notify_check_cpu_bind();
+    Ok(())
+}
 
-    fn read(&self) -> RwLockReadGuard<'_, CpuTopologyData> {
-        self.cpuinfo_rwmtx.read().expect("cpuinfo_rwmtx")
+/// Stores each scheduler's new bind target under the write lock of `cpuinfo_rwmtx`.
+// Port of erts/emulator/beam/erl_cpu_topology.c (write_schedulers_bind_change), OTP-29.1.1.
+fn write_schedulers_bind_change(data: &mut CpuTopologyData, bindings: &[Option<usize>]) {
+    debug_assert_eq!(bindings.len(), data.scheduler2cpu_map.len());
+    for (relation, &bind_id) in data.scheduler2cpu_map.iter_mut().zip(bindings) {
+        relation.bind_id = bind_id;
     }
+}
 
-    fn write(&self) -> RwLockWriteGuard<'_, CpuTopologyData> {
-        self.cpuinfo_rwmtx.write().expect("cpuinfo_rwmtx")
-    }
+pub(super) fn user_cpudata() -> Option<arinsal_etf::OwnedTerm> {
+    read_topology().user_cpudata.clone()
+}
 
-    pub(crate) fn user_cpudata(&self) -> Option<arinsal_etf::OwnedTerm> {
-        self.read().user_cpudata.clone()
-    }
+#[cfg(not(target_os = "linux"))]
+pub(super) fn system_cpudata() -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
+    read_topology().system_cpudata.clone()
+}
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn system_cpudata(&self) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
-        self.read().system_cpudata.clone()
-    }
+pub(super) fn scheduler_bind_type() -> &'static str {
+    read_topology().cpu_bind_order.sort_name()
+}
 
-    pub(crate) fn scheduler_bind_type(&self) -> &'static str {
-        self.read().cpu_bind_order.sort_name()
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn used_cpudata(&self) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
-        let data = self.read();
-        data.user_cpudata
-            .as_ref()
-            .map(topology_bind_entries)
-            .unwrap_or_else(|| data.system_cpudata.clone())
-    }
+#[cfg(target_os = "linux")]
+pub(super) fn used_cpudata() -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
+    let data = read_topology();
+    data.user_cpudata
+        .as_ref()
+        .map(topology_bind_entries)
+        .unwrap_or_else(|| data.system_cpudata.clone())
 }
 
 /// `erts_get_cpu_topology_term` for the `used`, `defined`, and `detected` selectors.
@@ -286,8 +304,7 @@ pub(crate) fn system_info_topology_item(
 }
 
 fn get_used_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
-    let topology_state = &process.runtime().cpu_topology;
-    let data = topology_state.read();
+    let data = read_topology();
     get_used_cpu_topology_term_locked(process, &data)
 }
 
@@ -306,8 +323,7 @@ fn get_used_cpu_topology_term_locked(
 }
 
 fn get_defined_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
-    let topology_state = &process.runtime().cpu_topology;
-    let data = topology_state.read();
+    let data = read_topology();
     match &data.user_cpudata {
         Some(topology) => arinsal_term::from_owned(
             topology,
@@ -319,8 +335,7 @@ fn get_defined_cpu_topology_term(process: &mut Process) -> Result<Term, VmError>
 }
 
 fn get_detected_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
-    let state = &process.runtime().cpu_topology;
-    let data = state.read();
+    let data = read_topology();
     topology_term(process, &data.system_cpudata)
 }
 
@@ -409,12 +424,11 @@ fn topology_term(
 /// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology), OTP-29.1.1.
 pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Term, VmError> {
-    let topology_state = &process.runtime().cpu_topology;
     let scheduler = process
         .runtime()
         .scheduler()
         .map_err(|_| super::sys::badarg())?;
-    let mut data = topology_state.write();
+    let mut data = write_topology();
     let previous = get_used_cpu_topology_term_locked(process, &data)?;
     let new = if value == Term::atom(arinsal_term::atoms::UNDEFINED) {
         None
@@ -436,14 +450,12 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Ter
         &data.system_cpudata,
     )?;
     data.user_cpudata = new;
+    data.reader_groups_map = reader_groups_map;
+    data.decentralized_counter_groups_map = decentralized_counter_groups_map;
     let bindings = scheduler_bindings(&data, scheduler.worker_count());
-    if !scheduler.write_schedulers_bind_change(
-        Some(&bindings),
-        Some((reader_groups_map, decentralized_counter_groups_map)),
-    ) {
-        drop(data);
-        return Err(super::sys::badarg());
-    }
+    write_schedulers_bind_change(&mut data, &bindings);
+    drop(data);
+    scheduler.erts_sched_notify_check_cpu_bind();
     Ok(previous)
 }
 
@@ -469,18 +481,14 @@ pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Result<Term
         let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
         let runtime = process.runtime();
         let scheduler = runtime.scheduler().map_err(|_| super::sys::badarg())?;
-        let mut data = runtime
-            .cpu_topology
-            .cpuinfo_rwmtx
-            .write()
-            .expect("cpuinfo_rwmtx");
+        let mut data = write_topology();
         let old = data.cpu_bind_order;
         let bindings = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
             .ok_or_else(super::sys::badarg)?;
-        if !scheduler.set_cpu_bindings(&bindings) {
-            return Err(super::sys::badarg());
-        }
+        write_schedulers_bind_change(&mut data, &bindings);
         data.cpu_bind_order = order;
+        drop(data);
+        scheduler.erts_sched_notify_check_cpu_bind();
         Ok(crate::atom_cache::put(old.sort_name()))
     }
     #[cfg(not(target_os = "linux"))]
