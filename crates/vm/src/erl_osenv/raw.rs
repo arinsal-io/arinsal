@@ -3,13 +3,87 @@
 //! Port of `erts_osenv_t` and the `env_rbt_*` tree instance in
 //! erts/emulator/sys/common/erl_osenv.c and erts/emulator/beam/erl_rbtree.h, OTP-29.1.1.
 
+use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
+
+use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
 
 use crate::erl_rbtree::raw::{Links, Rbt};
+
+// Port of erts/emulator/sys/unix/sys_env.c (sysenv_global_env, sysenv_rwmtx), OTP-29.1.1.
+struct SysenvGlobalEnv(UnsafeCell<ErlOsEnv>);
+
+// SAFETY: every access to the global environment holds SYSENV_RWMTX.
+unsafe impl Sync for SysenvGlobalEnv {}
+
+static SYSENV_GLOBAL_ENV: SysenvGlobalEnv = SysenvGlobalEnv(UnsafeCell::new(ErlOsEnv::new()));
+static SYSENV_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+
+/// Initializes `sysenv_rwmtx`.
+// Port of erts/emulator/sys/unix/sys_env.c (erts_sys_env_init), OTP-29.1.1.
+pub(super) fn init_sysenv_rwmtx() {
+    assert!(SYSENV_RWMTX.set(ErtsRwMtx::new()).is_ok());
+}
+
+fn sysenv_rwmtx() -> Pin<&'static ErtsRwMtx> {
+    Pin::static_ref(SYSENV_RWMTX.get().expect("erts_sys_env_init has run"))
+}
+
+/// The global environment under the read lock of `sysenv_rwmtx`.
+pub(crate) struct GlobalOsEnvRead {
+    _held: EthrRwMutexReadGuard<'static>,
+}
+
+/// The global environment under the write lock of `sysenv_rwmtx`.
+pub(crate) struct GlobalOsEnvWrite {
+    _held: EthrRwMutexWriteGuard<'static>,
+}
+
+// Port of erts/emulator/sys/unix/sys_env.c (erts_sys_rlock_global_osenv), OTP-29.1.1.
+pub(super) fn erts_sys_rlock_global_osenv() -> GlobalOsEnvRead {
+    GlobalOsEnvRead {
+        _held: sysenv_rwmtx().read(),
+    }
+}
+
+// Port of erts/emulator/sys/unix/sys_env.c (erts_sys_rwlock_global_osenv), OTP-29.1.1.
+pub(super) fn erts_sys_rwlock_global_osenv() -> GlobalOsEnvWrite {
+    GlobalOsEnvWrite {
+        _held: sysenv_rwmtx().write(),
+    }
+}
+
+impl Deref for GlobalOsEnvRead {
+    type Target = ErlOsEnv;
+
+    fn deref(&self) -> &ErlOsEnv {
+        // SAFETY: the read lock excludes writers for the guard's lifetime.
+        unsafe { &*SYSENV_GLOBAL_ENV.0.get() }
+    }
+}
+
+impl Deref for GlobalOsEnvWrite {
+    type Target = ErlOsEnv;
+
+    fn deref(&self) -> &ErlOsEnv {
+        // SAFETY: the write lock excludes every other reader and writer.
+        unsafe { &*SYSENV_GLOBAL_ENV.0.get() }
+    }
+}
+
+impl DerefMut for GlobalOsEnvWrite {
+    fn deref_mut(&mut self) -> &mut ErlOsEnv {
+        // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *SYSENV_GLOBAL_ENV.0.get() }
+    }
+}
 
 type NodePtr = *mut EnvRbNode;
 type EnvRbt = Rbt<EnvRbNode, libc::c_int, 0>;

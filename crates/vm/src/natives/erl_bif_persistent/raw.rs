@@ -1,12 +1,65 @@
 // Port of erts/emulator/beam/erl_bif_persistent.c (active table and later ops), OTP-29.1.1.
 
 use crate::ProcRef;
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_pterm::{
     EraseContext, PutContext, PutNewConflict, TableRef, TableUpdate, global_store,
 };
 use arinsal_term::Term;
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::ptr::NonNull;
+
+/// `update_table_permission_mtx` and the updater state it protects.
+// Port of erl_bif_persistent.c (update_table_permission_mtx, updater_process, update_queue).
+pub(super) struct UpdatePermission {
+    mtx: ErtsMtx,
+    state: UnsafeCell<super::UpdatePermissionState>,
+}
+
+// SAFETY: every access to the updater state holds `mtx`.
+unsafe impl Sync for UpdatePermission {}
+
+/// The updater state under `update_table_permission_mtx`.
+pub(super) struct UpdatePermissionLocked {
+    _held: EthrMutexGuard<'static>,
+    state: *mut super::UpdatePermissionState,
+}
+
+impl UpdatePermission {
+    pub(super) const fn new(state: super::UpdatePermissionState) -> Self {
+        Self {
+            mtx: ErtsMtx::new(),
+            state: UnsafeCell::new(state),
+        }
+    }
+
+    /// `erts_mtx_lock(&update_table_permission_mtx)`.
+    pub(super) fn lock(&'static self) -> UpdatePermissionLocked {
+        UpdatePermissionLocked {
+            _held: Pin::static_ref(&self.mtx).lock(),
+            state: self.state.get(),
+        }
+    }
+}
+
+impl Deref for UpdatePermissionLocked {
+    type Target = super::UpdatePermissionState;
+
+    fn deref(&self) -> &super::UpdatePermissionState {
+        // SAFETY: `_held` excludes every other access to the updater state.
+        unsafe { &*self.state }
+    }
+}
+
+impl DerefMut for UpdatePermissionLocked {
+    fn deref_mut(&mut self) -> &mut super::UpdatePermissionState {
+        // SAFETY: `_held` and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *self.state }
+    }
+}
 
 use super::scheduled_deleter;
 

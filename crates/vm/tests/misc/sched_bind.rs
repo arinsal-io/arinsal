@@ -1,5 +1,6 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, decode, encode};
+use similar_asserts::assert_eq;
 
 #[test]
 fn scheduler_binding_and_errors_match_otp() {
@@ -104,4 +105,50 @@ run() ->
         .unwrap_or_else(|error| panic!("stuck bound process VM error: {error:?}"));
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     similar_asserts::assert_eq!(expected, CallResult::Ok(canonical));
+}
+
+/// A bound caller of `system_flag(schedulers_online, _)` returns on its own scheduler.
+// Port of erts/emulator/beam/erl_process.c (erts_set_schedulers_online, suspend_scheduler), OTP-29.1.1.
+#[test]
+fn schedulers_online_waits_for_bound_caller_to_resume() {
+    let flags = ["+S", "4:4", "+SDcpu", "2:2", "+SDio", "1"];
+    let reference = RefErl::start_with_erl_args(&flags).expect("start OTP 29.1.1");
+    let source = r#"
+-module(sched_online_handoff_probe).
+-export([run/0]).
+
+run() ->
+    Parent = self(),
+    spawn_opt(fun() ->
+        Parent ! {started, erlang:system_info(scheduler_id)},
+        Old = erlang:system_flag(schedulers_online, 1),
+        Parent ! {done, Old, erlang:system_info(scheduler_id)}
+    end, [{scheduler, 4}]),
+    Started = receive {started, Id} -> Id end,
+    Early = receive {done, A, B} -> {A, B} after 250 -> waited end,
+    Previous = erlang:system_flag(schedulers_online, 4),
+    Back = case Early of
+        waited -> receive {done, C, D} -> {C, D} after 5000 -> timed_out end;
+        _ -> already_returned
+    end,
+    {Started, Early, Previous, Back}.
+"#;
+    let module = "sched_online_handoff_probe";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    assert_eq!(
+        expected,
+        CallResult::Ok(arinsal_etf::OwnedTerm::Tuple(vec![
+            arinsal_etf::OwnedTerm::Int(4),
+            arinsal_etf::OwnedTerm::atom("waited"),
+            arinsal_etf::OwnedTerm::Int(1),
+            arinsal_etf::OwnedTerm::Tuple(vec![
+                arinsal_etf::OwnedTerm::Int(4),
+                arinsal_etf::OwnedTerm::Int(4),
+            ]),
+        ]))
+    );
+    let actual = crate::common::peer_eval(&flags, &[&beam], "sched_online_handoff_probe:run()");
+    assert_eq!(expected, CallResult::Ok(actual));
 }

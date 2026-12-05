@@ -5,7 +5,6 @@
 
 use super::bif::{bif_badarg, bif_error, bif_system_limit, erts_bif_prep_error};
 use crate::Process;
-use crate::natives::sys::schedulers_total;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{
@@ -321,8 +320,8 @@ fn counters_layout(arity: usize, slots: usize) -> Option<(usize, usize, usize)> 
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (`ATOMICS_PER_COUNTER`), OTP-29.1.1.
-fn scheduler_slots(process: &Process) -> usize {
-    schedulers_total(process.runtime()) + 1
+fn scheduler_slots() -> usize {
+    crate::erts_no_schedulers() + 1
 }
 
 mod raw {
@@ -407,7 +406,7 @@ fn counters_new(process: &mut Process, x: &[Term]) -> Term {
     if count == 0 {
         return erts_bif_prep_error(process, exc::EXC_BADARG);
     }
-    let slots = scheduler_slots(process);
+    let slots = scheduler_slots();
     if count > usize::MAX / (ERTS_ATOMIC64_SIZE * 2 * slots) {
         return erts_bif_prep_error(process, exc::EXC_SYSTEM_LIMIT);
     }
@@ -425,7 +424,7 @@ fn counter_cell(cells: &[AtomicI64], index: usize, scheduler: usize, slots: usiz
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_get_2), OTP-29.1.1.
 fn counters_get(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term) = (x[0], x[1]);
-    let slots = scheduler_slots(process);
+    let slots = scheduler_slots();
     raw::with_counter_reference(reference, slots, |array, cells| {
         let index =
             unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
@@ -442,7 +441,7 @@ fn counters_get(process: &mut Process, x: &[Term]) -> Term {
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_add_3), OTP-29.1.1.
 fn counters_add(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, increment_term) = (x[0], x[1], x[2]);
-    let slots = scheduler_slots(process);
+    let slots = scheduler_slots();
     raw::with_counter_reference(reference, slots, |array, cells| {
         let index =
             unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
@@ -463,7 +462,7 @@ fn counters_add(process: &mut Process, x: &[Term]) -> Term {
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_put_3), OTP-29.1.1.
 fn counters_put(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, value_term) = (x[0], x[1], x[2]);
-    let slots = scheduler_slots(process);
+    let slots = scheduler_slots();
     raw::with_counter_reference(reference, slots, |array, cells| {
         let index =
             unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
@@ -483,7 +482,7 @@ fn counters_put(process: &mut Process, x: &[Term]) -> Term {
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_info_1), OTP-29.1.1.
 fn counters_info(process: &mut Process, x: &[Term]) -> Term {
     let reference = x[0];
-    let slots = scheduler_slots(process);
+    let slots = scheduler_slots();
     reference
         .with_magic_payload::<CountersArray, _>(|array| {
             let size = integer_term(process, array.arity as u64);

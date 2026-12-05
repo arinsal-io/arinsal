@@ -168,6 +168,9 @@ pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *
     unsafe { (*psd).data[ix].load(Ordering::Acquire) }
 }
 
+#[path = "system_monitor/raw.rs"]
+pub(crate) mod msgq_low;
+
 type PendingSuspend = crate::process::sig_queue::PendingSuspend;
 use crate::erl_process_psd::ERTS_PSD_PENDING_SUSPEND;
 
@@ -404,10 +407,7 @@ fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
         drop_dist_entry_slot(psd, ERTS_PSD_DIST_ENTRY);
         drop_slot::<crate::receive::PrioQInfo>(psd, ERTS_PSD_PRIO_Q_INFO);
         // `if (psd->data[ERTS_PSD_SYSMON_MSGQ_LEN_LOW]) erts_clear_all_msgq_low_sessions(p)`.
-        drop_slot::<crate::natives::erts_debug::ErtsSysMonMsgqLow>(
-            psd,
-            ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
-        );
+        msgq_low::clear(process_psd);
         *process_psd.get_mut() = std::ptr::null_mut();
         drop(Box::from_raw(psd));
     }
@@ -787,17 +787,11 @@ fn prepare_literal_gc(c_p: *mut Process, literal_words: usize, hibernated: bool)
 // Port of erts/emulator/beam/erl_gc.c:718-748 (set_proc_state_gc), OTP-29.1.1.
 pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
     // SAFETY: MAIN keeps the live process and its signal probe stable for these field reads.
-    let (state, xstate, runtime) = unsafe {
-        (
-            &(*c_p).heap.abi.state,
-            &(*c_p).heap.abi.xstate,
-            (*c_p).runtime,
-        )
-    };
+    let (state, xstate) = unsafe { (&(*c_p).heap.abi.state, &(*c_p).heap.abi.xstate) };
     if collecting {
         let handover = xstate.fetch_or(crate::pxsflg::GC, Ordering::Relaxed);
         state.fetch_or(crate::psflg::GC, Ordering::Relaxed);
-        crate::code_ix::reject_code_permissions(runtime, xstate, handover);
+        crate::code_ix::reject_code_permissions(xstate, handover);
     } else {
         xstate.fetch_and(!crate::pxsflg::GC, Ordering::Relaxed);
         state.fetch_and(!crate::psflg::GC, Ordering::Relaxed);
@@ -950,12 +944,7 @@ pub(crate) fn schedule_time_break(c_p: &crate::process::CP<'_>, out: bool) {
     let process = c_p.as_ptr();
     // SAFETY: MAIN covers the PSD slot, and the breakpoint state has node lifetime.
     unsafe {
-        crate::trace_bp::schedule_time_break(
-            &mut (*process).psd,
-            &(*process).runtime.breakpoints,
-            c_p.pid(),
-            out,
-        );
+        crate::trace_bp::schedule_time_break(&mut (*process).psd, c_p.pid(), out);
     }
 }
 
@@ -1349,11 +1338,11 @@ fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state:
         let scheduler = runtime
             .scheduler_arc()
             .expect("process scheduler is running");
-        crate::ddll::proc_dead(runtime, &scheduler, process);
+        crate::ddll::proc_dead(&scheduler, process);
         set_process_flag(c_p, arinsal_term::pflags::F_USING_DDLL, false);
     }
-    if process.registered_name().is_some() {
-        crate::natives::register::erts_unregister_name(runtime, process, None);
+    if process.registered_atom().is_some() {
+        crate::register::erts_unregister_name(Some(process), None, None);
     }
     // SAFETY: MAIN covers detaching these collections before process table deletion.
     unsafe {
@@ -1431,7 +1420,13 @@ unsafe fn continue_exit(
     unsafe {
         let runtime = (*c_p).runtime;
         let process = bif_process_fields(c_p.cast());
-        if matches!(state.phase, ExitPhase::Timers | ExitPhase::UsingDb) {
+        if matches!(
+            state.phase,
+            ExitPhase::Timers
+                | ExitPhase::BlockedMultiScheduling
+                | ExitPhase::BlockedNormalMultiScheduling
+                | ExitPhase::UsingDb
+        ) {
             let initial = (*c_p).heap.abi.fcalls.max(0) as isize;
             let mut reds = initial;
             // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
@@ -1443,21 +1438,35 @@ unsafe fn continue_exit(
                     );
                     return false;
                 }
+                if (*c_p)
+                    .heap
+                    .has_flag(arinsal_term::pflags::F_SCHDLR_ONLN_WAITQ)
+                {
+                    crate::abort_sched_onln_chng_waitq(&mut *c_p, process, esdp);
+                    reds -= 100;
+                }
+                state.phase = ExitPhase::BlockedMultiScheduling;
+            }
+            if reds > 0 && state.phase == ExitPhase::BlockedMultiScheduling {
+                if crate::natives::sys::release_multi_scheduling_blocks(&mut *c_p, esdp, false) {
+                    reds -= 100;
+                }
+                state.phase = ExitPhase::BlockedNormalMultiScheduling;
+            }
+            if reds > 0 && state.phase == ExitPhase::BlockedNormalMultiScheduling {
+                if crate::natives::sys::release_multi_scheduling_blocks(&mut *c_p, esdp, true) {
+                    reds -= 100;
+                }
                 state.phase = ExitPhase::UsingDb;
             }
             if reds <= 0 {
+                bump_fcalls(&mut (*c_p).heap.abi.fcalls, (initial - reds) as i32);
                 return false;
             }
             // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB).
             let done = if (*c_p).heap.has_flag(arinsal_term::pflags::F_USING_DB) {
-                let done = Process::exit_ets(
-                    runtime,
-                    &(*c_p).psd,
-                    process,
-                    esdp,
-                    &mut reds,
-                    &mut state.free_table,
-                );
+                let done =
+                    Process::exit_ets(&(*c_p).psd, process, esdp, &mut reds, &mut state.free_table);
                 if done {
                     (*c_p)
                         .heap
@@ -1480,7 +1489,7 @@ unsafe fn continue_exit(
             // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector.
             if state.block_rla_ref == 0 && (!state.reason.is_immed() || process.dirty_running()) {
                 let sched_ix = crate::erts_get_scheduler_id() - 1;
-                state.block_rla_ref = runtime.persistent_terms.block_release(sched_ix);
+                state.block_rla_ref = arinsal_pterm::global_store().block_release(sched_ix);
             }
             erts_set_gc_state_enable(c_p);
             if !exit_cleanup_sys_tasks(c_p, esdp) {
@@ -1526,7 +1535,7 @@ unsafe fn continue_exit(
         ) {
             let mut reds = (*c_p).heap.abi.fcalls.max(0);
             let initial = reds;
-            let done = Process::exit_links_and_monitors(c_p, runtime, esdp, state, &mut reds);
+            let done = Process::exit_links_and_monitors(c_p, runtime, state, &mut reds);
             bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
             if !done {
                 return false;
@@ -1670,7 +1679,6 @@ pub(crate) fn schedule_in_long_msgq(c_p: &mut crate::process::CP<'_>) {
         crate::natives::erts_debug::schedule_in_long_msgq(
             &mut (*process).psd,
             (*process).inbox.flags_mut(),
-            (*process).runtime,
         );
     }
 }

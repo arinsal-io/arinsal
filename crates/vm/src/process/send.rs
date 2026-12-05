@@ -166,7 +166,6 @@ impl Process {
                         info,
                     );
                     let _ = crate::erts_proc_sig_send_signal_node(
-                        esdp,
                         c_p,
                         pid,
                         node,

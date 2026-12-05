@@ -7,9 +7,27 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{
     HeapAlloc, MAX_SMALL, ProcessHeapHandle, THE_NON_VALUE, Term, TermBuilder, atoms, exc,
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
+
+/// The global size and flags used by `erts_max_heap_size` and `erl_create_process`.
+pub(crate) fn max_heap_size() -> crate::process::MaxHeap {
+    crate::process::MaxHeap::from_size_and_flags(
+        crate::erl_init::H_MAX_SIZE.load(Ordering::Relaxed),
+        crate::erl_init::H_MAX_FLAGS.load(Ordering::Relaxed),
+    )
+}
+
+/// Apply the signed global floor before rounding the requested process minimum.
+// Port of erts/emulator/beam/erl_process.c (erts_parse_spawn_opts) and bif.c (process_flag_2), OTP-29.1.1.
+pub(crate) fn process_heap_minimum(requested: i64, floor: i32) -> usize {
+    if requested < i64::from(floor) {
+        floor as usize
+    } else {
+        arinsal_term::erts_next_heap_size(requested as usize, 0)
+    }
+}
 
 // Port of erts/emulator/beam/erl_gc.c (ErtsGCInfoReq), OTP-29.1.1.
 struct ErtsGcInfoReq {

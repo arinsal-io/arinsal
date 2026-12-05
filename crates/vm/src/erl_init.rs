@@ -1,7 +1,68 @@
 //! Runtime-system globals set up at boot.
 // Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use arinsal_loader::CoverageMode;
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+// Port of erts/emulator/beam/erl_init.c (global GC defaults), OTP-29.1.1.
+pub(crate) static H_MIN_SIZE: AtomicI32 = AtomicI32::new(233);
+pub(crate) static BIN_VH_MIN_SIZE: AtomicI32 = AtomicI32::new(46_422);
+pub(crate) static H_MAX_SIZE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static H_MAX_FLAGS: AtomicU64 = AtomicU64::new(crate::process::MaxHeap::DEFAULT_FLAGS);
+pub(crate) static ERTS_MAX_GEN_GCS: AtomicU32 = AtomicU32::new(u16::MAX as u32);
+
+// Port of erts/emulator/beam/erl_init.c (erl_start, erl_init), OTP-29.1.1.
+fn init_heap_defaults() {
+    let emulator = arinsal_args::active_emulator_flags();
+    if let Some(words) = emulator.min_heap_size {
+        H_MIN_SIZE.store(
+            arinsal_term::erts_next_heap_size(words as usize, 0) as i32,
+            Ordering::Relaxed,
+        );
+    }
+    if let Some(words) = emulator.min_binary_heap_size {
+        BIN_VH_MIN_SIZE.store(
+            arinsal_term::erts_next_heap_size(words as usize, 0) as i32,
+            Ordering::Relaxed,
+        );
+    }
+    if let Some(words) = emulator.max_heap_size {
+        H_MAX_SIZE.store(words, Ordering::Relaxed);
+    }
+    let mut limit = crate::process::MaxHeap::default();
+    limit.kill = emulator.max_heap_kill.unwrap_or(limit.kill);
+    limit.log = emulator.max_heap_error_logger.unwrap_or(limit.log);
+    limit.include_shared_binaries = emulator
+        .max_heap_include_binaries
+        .unwrap_or(limit.include_shared_binaries);
+    H_MAX_FLAGS.store(limit.flags(), Ordering::Relaxed);
+    if let Ok(value) = std::env::var("ERL_FULLSWEEP_AFTER") {
+        ERTS_MAX_GEN_GCS.store(
+            u32::from(arinsal_args::atoi(&value) as u16),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_init.c (erts_coverage_mode), OTP-29.1.1.
+static ERTS_COVERAGE_MODE: AtomicU8 = AtomicU8::new(CoverageMode::None as u8);
+
+/// Coverage compiled into subsequently loaded modules.
+pub(crate) fn erts_coverage_mode() -> CoverageMode {
+    match ERTS_COVERAGE_MODE.load(Ordering::Relaxed) {
+        0 => CoverageMode::None,
+        1 => CoverageMode::Function,
+        2 => CoverageMode::FunctionCounters,
+        3 => CoverageMode::Line,
+        4 => CoverageMode::LineCounters,
+        _ => unreachable!("invalid coverage mode"),
+    }
+}
+
+/// Change the coverage model used by the loader.
+pub(crate) fn set_erts_coverage_mode(mode: CoverageMode) {
+    ERTS_COVERAGE_MODE.store(mode as u8, Ordering::Relaxed);
+}
 
 /// `erts_init_process_id` is assigned before system processes and schedulers start.
 // Port of erts/emulator/beam/erl_init.c (erts_init_process_id, erl_start), OTP-29.1.1.
@@ -162,7 +223,7 @@ pub(crate) fn erts_runtime() -> Option<&'static crate::process::Runtime> {
 pub(crate) fn erl_init(
     root: std::path::PathBuf,
     workers: usize,
-    system_flags: crate::natives::sys::SystemFlags,
+    scheduler_counts: (usize, usize, usize, usize),
     debugger_support: bool,
     line_breakpoints: bool,
 ) -> Result<(crate::Vm, &'static crate::process::Runtime), crate::VmError> {
@@ -174,41 +235,57 @@ pub(crate) fn erl_init(
     }
     // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
     init_modified_timing(arinsal_args::active_emulator_flags().modified_timing_level);
+    crate::erl_process::init_default_spo_flags(&arinsal_args::active_emulator_flags());
     // The atoms the C initialisers create, in erl_init call order, so that they get the
     // indices erts gives them (flatmap key order, HAMT hash of atom keys).
     crate::boot::erl_init_atoms()?;
     // os_info_init, init_dist, beamfile_init.
     crate::boot::erl_init_global_literals();
-    let no_schedulers = workers.max(system_flags.schedulers_total());
+    crate::natives::erl_cpu_topology::erts_early_init_cpu_topology();
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
     // the reference counters of init_reference are `crate::unique`'s.
-    arinsal_alloc::magic_ref::init_magic_ref_tables(no_schedulers);
+    arinsal_alloc::magic_ref::init_magic_ref_tables(workers);
+    crate::erl_process::erts_init_process(
+        arinsal_term::ptab::process_table_layout().max(),
+        workers.max(1),
+    );
     crate::trace_bp::configure_debugger(debugger_support, line_breakpoints);
     // erts_code_ix_init and the time/statistics origins, then argv.
     let vm = crate::Vm::new_with_otp_root(root);
-    // erts_init_process, erts_ptab_init, init_register_table, init_db, erts_init_io.
-    let runtime = crate::process::Runtime::erl_init_tables(no_schedulers, system_flags);
+    crate::module::init_module_table();
+    crate::register::init_register_table();
+    // init_db.
+    let runtime = crate::process::Runtime::erl_init_tables(workers);
     ERTS_RUNTIME
         .set(runtime)
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
-    runtime.erts_init_scheduling(workers.max(1))?;
-    // Port of erts/emulator/beam/io.c (erts_init_io, init_xports_list_alloc), OTP-29.1.1.
-    crate::drv::ports::raw::init_xports_list_alloc(no_schedulers);
+    runtime.erts_init_scheduling(workers, scheduler_counts)?;
+    // Must be after erts_init_scheduling and before the trace list lock is initialized.
+    crate::natives::erl_cpu_topology::erts_init_cpu_topology(runtime.scheduler()?)?;
+    init_heap_defaults();
+    crate::natives::erl_debugger::erts_init_debugger();
+    // Port of erts/emulator/beam/erl_init.c (erl_start, erl_init -> erts_beam_bif_load_init).
+    let outstanding_limit = arinsal_args::active_emulator_flags()
+        .outstanding_system_requests_limit
+        .unwrap_or(2 * workers.max(1) as u64);
+    crate::natives::code::init_outstanding_system_requests_limit(outstanding_limit);
     // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
     // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
+    // Port of erl_init.c:303-304 (erts_init_node_tables, init_dist), OTP-29.1.1.
+    crate::node_tables::erts_init_node_tables();
+    crate::node_tables::init_dist();
     crate::drv::erts_init_async(workers.max(1));
+    crate::port::erts_init_io(workers);
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
-    crate::erl_trace::init_sys_msg_dispatcher(runtime)?;
-    // Must be after erts_init_scheduling (erl_init.c:275).
-    runtime
-        .cpu_topology
-        .erts_init_cpu_topology(runtime.scheduler()?)?;
+    crate::erl_trace::init_sys_msg_dispatcher();
     // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the
     // node's first port.
-    crate::spawn_drv::open_forker(runtime)?;
+    crate::spawn_drv::open_forker()?;
+    // Port of erl_init.c:327 (erl_init -> erl_nif_init), OTP-29.1.1.
+    crate::natives::erl_nif::erl_nif_init();
     Ok((vm, runtime))
 }
 

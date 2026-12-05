@@ -2,9 +2,13 @@
 //! Intrusive driver links and DDLL fields protected by `erts_driver_list_lock`.
 
 use std::cell::{Cell, UnsafeCell};
-use std::sync::{Arc, Weak};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
 
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use arinsal_alloc::ethread::{
+    ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
+    EthrRwMutexWriteGuard,
+};
 
 use super::{DeHandle, HandleState, Status};
 use crate::drv::{Driver, InitFn};
@@ -49,34 +53,53 @@ pub(crate) struct DriverLinks {
     prev: Weak<Driver>,
 }
 
-static DRIVER_LIST_LOCK: RwLock<()> = RwLock::new(());
+static ERTS_DRIVER_LIST_LOCK: OnceLock<ErtsRwMtx> = OnceLock::new();
 static DRIVER_LIST: ListCell<Option<Arc<Driver>>> = ListCell::new(None);
 
 thread_local! {
     static DRIVER_LIST_LOCK_STATUS: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Initializes `erts_driver_list_lock` before the static drivers are listed.
+// Port of io.c (erts_init_io: erts_rwmtx_init_opt of erts_driver_list_lock), OTP-29.1.1.
+pub(crate) fn init_driver_list_lock() {
+    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+        kind: EthrRwMutexType::ExtremelyFrequentRead,
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+    assert!(ERTS_DRIVER_LIST_LOCK.set(lock).is_ok());
+}
+
+fn erts_driver_list_lock() -> Pin<&'static ErtsRwMtx> {
+    Pin::static_ref(
+        ERTS_DRIVER_LIST_LOCK
+            .get()
+            .expect("erts_init_io has initialized the driver list lock"),
+    )
+}
+
 /// Shared access to the driver list.
 pub struct DriverListRead {
-    _lock: RwLockReadGuard<'static, ()>,
+    _lock: EthrRwMutexReadGuard<'static>,
 }
 
 /// Exclusive access to the driver list.
 pub struct DriverListWrite {
-    _lock: Option<RwLockWriteGuard<'static, ()>>,
+    _lock: Option<EthrRwMutexWriteGuard<'static>>,
 }
 
 /// Acquire `erts_driver_list_lock` for reading.
 pub fn driver_list_read() -> DriverListRead {
     DriverListRead {
-        _lock: DRIVER_LIST_LOCK.read(),
+        _lock: erts_driver_list_lock().read(),
     }
 }
 
 /// Acquire `erts_driver_list_lock` for writing.
 pub fn driver_list_write() -> DriverListWrite {
     DriverListWrite {
-        _lock: Some(DRIVER_LIST_LOCK.write()),
+        _lock: Some(erts_driver_list_lock().write()),
     }
 }
 

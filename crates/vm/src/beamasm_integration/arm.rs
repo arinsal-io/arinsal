@@ -624,7 +624,6 @@ pub(crate) fn compile(
     module: &mut arinsal_loader::Module,
     literals: arinsal_beamjit::BeamFileLiterals,
     line_breakpoints: bool,
-    code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
 ) -> Option<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner)> {
     if lifetime_trace_enabled() {
@@ -654,13 +653,14 @@ pub(crate) fn compile(
             return None;
         }
     };
-    let mut compiled = match emit_parsed_module(&mut state, fragments, code_ix.coverage_mode()) {
-        Ok(compiled) => compiled,
-        Err(error) => {
-            *failure = Some(error);
-            return None;
-        }
-    };
+    let mut compiled =
+        match emit_parsed_module(&mut state, fragments, crate::erl_init::erts_coverage_mode()) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                *failure = Some(error);
+                return None;
+            }
+        };
     // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
     let literal_area = module.finish_literals(beam, &mut state.literals);
     for (index, term) in state.literals.entries() {

@@ -2,6 +2,7 @@
 
 mod raw;
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use arinsal_term::{Atom, IndexSlot, global_atoms};
@@ -9,7 +10,42 @@ use arinsal_term::{Atom, IndexSlot, global_atoms};
 use crate::load::CodeHeader;
 use crate::natives::nif::ModuleNif;
 
-pub(crate) use raw::ModuleTables;
+use raw::ModuleTables;
+
+// Port of erts/emulator/beam/module.c (module_tables, the_old_code_rwlocks,
+// tot_module_bytes, entries_at_start_staging), OTP-29.1.1.
+static MODULE_TABLES: OnceLock<ModuleTables> = OnceLock::new();
+static ENTRIES_AT_START_STAGING: AtomicUsize = AtomicUsize::new(0);
+
+/// Initializes the module tables and old-code locks before preloading code.
+// Port of erts/emulator/beam/module.c (init_module_table), OTP-29.1.1.
+pub(crate) fn init_module_table() {
+    MODULE_TABLES.get_or_init(ModuleTables::new);
+}
+
+fn module_tables() -> &'static ModuleTables {
+    MODULE_TABLES.get().expect("init_module_table has run")
+}
+
+/// Copy the active module instances into the staging index under staging permission.
+// Port of erts/emulator/beam/module.c (module_start_staging), OTP-29.1.1.
+pub(crate) fn module_start_staging() {
+    let entries = module_tables().start_staging(
+        crate::code_ix::erts_active_code_ix(),
+        crate::code_ix::erts_staging_code_ix(),
+    );
+    ENTRIES_AT_START_STAGING.store(entries, Ordering::Relaxed);
+}
+
+/// Discard module entries added during an aborted stage.
+// Port of erts/emulator/beam/module.c (module_end_staging), OTP-29.1.1.
+pub(crate) fn module_end_staging(commit: bool) {
+    module_tables().end_staging(
+        crate::code_ix::erts_staging_code_ix(),
+        ENTRIES_AT_START_STAGING.load(Ordering::Relaxed),
+        commit,
+    );
+}
 
 /// A module atom or the text by which the loader identifies it.
 pub(crate) trait ModuleKey {
@@ -224,24 +260,22 @@ pub(crate) fn erts_get_module(
     } else {
         code_ix
     };
-    crate::code_ix::global().modules.get(key.atom()?, ix)
+    module_tables().get(key.atom()?, ix)
 }
 
 /// Fetches or allocates a module entry in the staging code index.
 pub(crate) fn erts_put_module(atom: Atom) -> &'static Module {
-    crate::code_ix::global()
-        .modules
-        .put(atom, crate::code_ix::erts_staging_code_ix())
+    module_tables().put(atom, crate::code_ix::erts_staging_code_ix())
 }
 
 /// `module_code(i, code_ix)` in module.c.
 pub(crate) fn module_code(i: usize, code_ix: usize) -> Option<&'static Module> {
-    crate::code_ix::global().modules.lookup(i, code_ix)
+    module_tables().lookup(i, code_ix)
 }
 
 /// Number of entries of `module_tables[code_ix]`.
 pub(crate) fn module_code_size(code_ix: usize) -> usize {
-    crate::code_ix::global().modules.len(code_ix)
+    module_tables().len(code_ix)
 }
 
 /// Entries in the selected module table, in index order.
@@ -251,19 +285,19 @@ pub(crate) fn modules(code_ix: usize) -> impl Iterator<Item = &'static Module> {
 
 /// Total bytes of module entries and index-table growth across all code indexes.
 pub(crate) fn module_table_sz() -> usize {
-    crate::code_ix::global().modules.bytes()
+    module_tables().bytes()
 }
 
 /// `erts_rlock_old_code` / `erts_runlock_old_code` of module.h.
-pub(crate) fn erts_rlock_old_code(code_ix: usize) -> std::sync::RwLockReadGuard<'static, ()> {
-    crate::code_ix::global().modules.old_code[code_ix]
-        .read()
-        .unwrap()
+pub(crate) fn erts_rlock_old_code(
+    code_ix: usize,
+) -> arinsal_alloc::ethread::EthrRwMutexReadGuard<'static> {
+    std::pin::Pin::static_ref(&module_tables().old_code[code_ix]).read()
 }
 
 /// `erts_rwlock_old_code` / `erts_rwunlock_old_code` of module.h.
-pub(crate) fn erts_rwlock_old_code(code_ix: usize) -> std::sync::RwLockWriteGuard<'static, ()> {
-    crate::code_ix::global().modules.old_code[code_ix]
-        .write()
-        .unwrap()
+pub(crate) fn erts_rwlock_old_code(
+    code_ix: usize,
+) -> arinsal_alloc::ethread::EthrRwMutexWriteGuard<'static> {
+    std::pin::Pin::static_ref(&module_tables().old_code[code_ix]).write()
 }

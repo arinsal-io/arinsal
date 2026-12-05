@@ -382,6 +382,8 @@ pub struct EmulatorFlags {
     pub process_limit: Option<Limit>,
     /// `+Q`.
     pub port_limit: Option<Limit>,
+    /// `+Q legacy` selects the legacy allocator independently of the size.
+    pub legacy_port_table: bool,
     /// `+n s`: scheduled port operations return a reply reference.
     pub port_synchronous_ops: bool,
     /// `+n a`: force port operations to run as port tasks.
@@ -406,6 +408,18 @@ pub struct EmulatorFlags {
     pub replace_intr: bool,
     /// `+pad`: the default of the `async_dist` process flag (`erts_default_spo_flags`).
     pub async_dist: Option<bool>,
+    /// `+hmqd`: the default spawn message queue mode.
+    pub spawn_off_heap_msgq: Option<bool>,
+    /// `+hmax`: default process heap limit in words.
+    pub max_heap_size: Option<u64>,
+    /// `+hmaxk`: whether exceeding the default heap limit kills the process.
+    pub max_heap_kill: Option<bool>,
+    /// `+hmaxel`: whether exceeding the default heap limit logs an error.
+    pub max_heap_error_logger: Option<bool>,
+    /// `+hmaxib`: whether the default heap limit includes shared binaries.
+    pub max_heap_include_binaries: Option<bool>,
+    /// `+zosrl`: the number of outstanding system requests that can be queued.
+    pub outstanding_system_requests_limit: Option<u64>,
     /// `+zdntgc`: the delay before an unused node table entry is deleted.
     pub delayed_node_table_gc: Option<DelayedNodeTableGc>,
     /// `+C`.
@@ -1633,6 +1647,9 @@ fn parse_emulator_flag(
             };
             if name == "+P" {
                 out.process_limit = Some(limit);
+            } else if limit == Limit::Legacy {
+                out.legacy_port_table = true;
+                out.port_limit.get_or_insert(limit);
             } else {
                 out.port_limit = Some(limit);
             }
@@ -1782,6 +1799,16 @@ fn parse_emulator_flag(
                     )));
                 }
                 out.modified_timing_level = level.map(|level| level as u8);
+            } else if name == "+zosrl" {
+                // Port of erts/emulator/beam/erl_init.c (erl_start, -zosrl), OTP-29.1.1.
+                let arg = v.as_deref().unwrap_or("");
+                let requested = atoi(arg);
+                if !(1..(1 << 27)).contains(&requested) {
+                    return Err(ArgsError::ErlDiagnostic(format!(
+                        "Invalid outstanding requests limit {arg}"
+                    )));
+                }
+                out.outstanding_system_requests_limit = Some(requested as u64);
             } else if name == "+zhft" {
                 // Port of erts/emulator/beam/erl_init.c:2435-2448, OTP-29.1.1.
                 let arg = v.as_deref().unwrap_or("");
@@ -1826,6 +1853,7 @@ fn parse_emulator_flag(
                         "Invalid message_queue_data flag: {arg}"
                     )));
                 }
+                out.spawn_off_heap_msgq = Some(arg == "off_heap");
             } else if name == "+hmax" {
                 // Port of erts/emulator/beam/erl_init.c:1619 (erl_start -hmax), OTP-29.1.1.
                 let arg = v.as_deref().unwrap_or("");
@@ -1833,6 +1861,7 @@ fn parse_emulator_flag(
                 if !(0..=(1_i64 << 59) - 1).contains(&size) {
                     return Err(ArgsError::ErlDiagnostic(format!("bad max heap size {arg}")));
                 }
+                out.max_heap_size = Some(size as u64);
             } else if matches!(name, "+hmaxk" | "+hmaxel" | "+hmaxib") {
                 // Port of erts/emulator/beam/erl_init.c:1593 (erl_start -hmax*), OTP-29.1.1.
                 let arg = v.as_deref().unwrap_or("");
@@ -1846,6 +1875,12 @@ fn parse_emulator_flag(
                         "bad max heap {label} {arg}"
                     )));
                 }
+                let slot = match name {
+                    "+hmaxk" => &mut out.max_heap_kill,
+                    "+hmaxel" => &mut out.max_heap_error_logger,
+                    _ => &mut out.max_heap_include_binaries,
+                };
+                *slot = Some(arg == "true");
             } else if name == "+MBas" {
                 // Port of erts/emulator/beam/erl_alloc.c:1324 (handle_au_arg) and
                 // :1100 (bad_value), OTP-29.1.1.
@@ -2277,8 +2312,8 @@ fn invalid(flag: &str, value: &str) -> ArgsError {
 }
 
 /// C `atoi`: optional leading whitespace and sign, then decimal digits; 0 when none.
-fn atoi(text: &str) -> i64 {
-    let text = text.trim_start();
+pub fn atoi(text: &str) -> i64 {
+    let text = text.trim_ascii_start();
     let (negative, digits) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),
         Some(b'+') => (false, &text[1..]),

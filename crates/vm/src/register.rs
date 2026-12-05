@@ -1,335 +1,225 @@
-//! Process and port name registry.
-//!
-//! Port of erts/emulator/beam/register.c and the chained hash it uses
-//! (erts/emulator/beam/hash.c, hash.h), OTP-29.1.1. One table, keyed by atom
-//! index (`REG_HASH` = `atom_val`), guarded by `regtab_rwmtx`
-//! (`ERTS_RWMTX_TYPE_FREQUENT_READ`). `whereis`, `register`, `unregister`,
-//! `registered` and send-to-name are one lookup.
+//! Port of erts/emulator/beam/register.c, OTP-29.1.1.
 
 use crate::Pid;
-use arinsal_term::{Atom, Term, global_atoms};
-use std::cell::Cell;
-use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms, global_atoms};
+use std::ptr;
+use std::sync::atomic::Ordering;
 
-mod raw;
-use raw::RegProcOwner;
-pub(crate) use raw::{RegReadGuard, RegWriteGuard, RegisterTable};
+use crate::drv::Port;
 
-/// `p->common.u.alive.reg == NULL`. Atom indices stay below the table limit.
-pub(crate) const NO_REG_ATOM: u32 = u32::MAX;
+pub(crate) mod raw;
+pub(crate) use raw::{RegProc, erts_whereis_process, init_register_table};
 
-/// Initial `hash_init` size (`PREG_HASH_SIZE`).
-const PREG_HASH_SIZE: u32 = 10;
-/// `ERTS_SIZEOF_TERM * 8` on a 64-bit build (`MAX_SHIFT`).
-const MAX_SHIFT: u32 = 64;
-/// 2^64 / golden ratio, from hash.h `hash_get_slot`.
-const FIB64: u64 = 11_400_714_819_323_198_485;
+type ErtsProcess = crate::erl_process::Process;
 
-/// What a name resolves to. A `RegProc` has exactly one of `p` and `pt`.
+/// A registered process or port identifier returned under the register lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RegId {
     Proc(Pid),
     Port(Term),
 }
 
-pub(crate) struct RegProc {
-    next: Cell<Option<u32>>,
-    /// `HashBucket.hvalue`. For this table it is `atom_val(name)`.
-    hvalue: u64,
-    pub(crate) name: Atom,
-    pub(crate) kind: Kind,
-}
-
-pub(crate) enum Kind {
-    Proc(crate::ProcPtr),
-    Port { id: Term, word: Arc<AtomicU32> },
-}
-
-/// `struct hash process_reg` specialized to `RegProc`.
-pub(crate) struct ProcessReg {
-    shift: u32,
-    max_shift: u32,
-    shrink_threshold: i32,
-    grow_threshold: i32,
-    nobjs: i32,
-    buckets: Vec<Option<u32>>,
-    entries: Vec<Option<RegProcOwner>>,
-    free: Vec<u32>,
-}
-
-impl RegisterTable {
-    /// `erts_whereis_name_to_id`: one fetch, no liveness sweep.
-    pub(crate) fn whereis(&self, name: Atom) -> Option<RegId> {
-        self.read().fetch(name)
+/// Fetch an identifier under the registry read lock. A process caller has MAIN.
+// Port of erts/emulator/beam/register.c (erts_whereis_name_to_id, reg_safe_read_lock).
+pub(crate) fn erts_whereis_name_to_id(caller: Option<&ErtsProcess>, name: Atom) -> Option<RegId> {
+    let mut held_main = caller.is_some();
+    let table = raw::reg_safe_read_lock(caller, &mut held_main);
+    if let Some(caller) = caller.filter(|_| !held_main) {
+        caller.erts_proc_lock_main();
     }
+    table.get(name).map(RegProc::id)
+}
 
-    pub(crate) fn whereis_proc(&self, name: Atom) -> Option<Pid> {
-        match self.whereis(name) {
-            Some(RegId::Proc(pid)) => Some(pid),
-            _ => None,
+/// Read a process identifier for a table lookup issued without a caller holding MAIN.
+pub(crate) fn whereis_proc(caller: Option<&ErtsProcess>, name: Atom) -> Option<Pid> {
+    match erts_whereis_name_to_id(caller, name)? {
+        RegId::Proc(pid) => Some(pid),
+        RegId::Port(_) => None,
+    }
+}
+
+/// Read a port identifier for a table lookup issued without a caller holding MAIN.
+pub(crate) fn whereis_port(caller: Option<&ErtsProcess>, name: Atom) -> Option<Term> {
+    match erts_whereis_name_to_id(caller, name)? {
+        RegId::Port(id) => Some(id),
+        RegId::Proc(_) => None,
+    }
+}
+
+/// Look up a registered process by a name that already has an atom.
+pub(crate) fn whereis_proc_str(name: &str) -> Option<Pid> {
+    whereis_proc(None, global_atoms().get(name)?)
+}
+
+/// Register one live local process or port, returning the BIF error cause on failure.
+// Port of erts/emulator/beam/register.c (erts_register_name), OTP-29.1.1.
+pub(crate) fn erts_register_name(c_p: &ErtsProcess, name: Term, id: Term) -> Result<(), Atom> {
+    let name = name
+        .as_atom()
+        .filter(|&name| name != atoms::UNDEFINED)
+        .ok_or(atoms::NONE)?;
+    if Pid::from_term(id) == Some(c_p.pid()) {
+        let mut held_main = true;
+        let table = raw::reg_safe_write_lock(Some(c_p), &mut held_main);
+        if !held_main {
+            c_p.erts_proc_lock_main();
         }
+        return register_process(table, c_p, name);
     }
 
-    /// Resolve a name that is already interned. A missing atom is not registered.
-    pub(crate) fn whereis_proc_str(&self, name: &str) -> Option<Pid> {
-        self.whereis_proc(global_atoms().get(name)?)
+    let pid = Pid::from_term(id);
+    if pid.is_none() && !id.is_port() {
+        return Err(atoms::NONE);
     }
+    c_p.erts_proc_unlock_main();
+    let result = if let Some(pid) = pid {
+        let table = raw::reg_safe_write_lock(None, &mut false);
+        let notalive = global_atoms().get("notalive").expect("predefined atom");
+        use crate::erl_process::process_lock::{ERTS_PROC_LOCK_MAIN, erts_pid2proc_opt};
+        crate::erts_get_scheduler_data(|esdp| {
+            erts_pid2proc_opt(esdp, c_p, 0, pid, ERTS_PROC_LOCK_MAIN, 0, |_, target, _| {
+                register_process(table, target, name)
+            })
+            .unwrap_or(Err(notalive))
+        })
+        .expect("register/2 runs on a scheduler")
+    } else {
+        crate::port::erts_port()
+            .id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+                register_port(raw::reg_safe_write_lock(None, &mut false), port, name)
+            })
+            .unwrap_or(Err(atoms::NONE))
+    };
+    c_p.erts_proc_lock_main();
+    result
 }
 
-impl ProcessReg {
-    // Port of erts/emulator/beam/hash.c:121 (hash_init), OTP-29.1.1.
-    fn new() -> Self {
-        let mut pow = 1u32;
-        while (1u32 << pow) < PREG_HASH_SIZE {
-            pow += 1;
-        }
-        let shift = MAX_SHIFT - pow;
-        let mut table = Self {
-            shift,
-            max_shift: shift,
-            shrink_threshold: -1,
-            grow_threshold: 0,
-            nobjs: 0,
-            buckets: Vec::new(),
-            entries: Vec::new(),
-            free: Vec::new(),
-        };
-        table.buckets = vec![None; table.slots()];
-        table.set_thresholds();
-        table
+fn register_process(
+    mut table: raw::RegWriteLock,
+    target: &ErtsProcess,
+    name: Atom,
+) -> Result<(), Atom> {
+    if target.registered_atom().is_some() {
+        return Err(global_atoms()
+            .get("registered_name")
+            .expect("predefined atom"));
     }
-
-    fn slots(&self) -> usize {
-        1usize << (MAX_SHIFT - self.shift)
+    let entry = table.put(&raw::RegTemplate {
+        name,
+        p: ptr::from_ref(target),
+        pt: ptr::null(),
+    });
+    if !entry.process().is_some_and(|p| ptr::eq(p, target)) {
+        return Err(atoms::NONE);
     }
+    crate::trace::trace_proc(target, "register", &[Term::atom(name)]);
+    target.set_registered(ptr::from_ref(entry));
+    Ok(())
+}
 
-    // Port of erts/emulator/beam/hash.c:108 (set_thresholds), OTP-29.1.1.
-    fn set_thresholds(&mut self) {
-        let slots = self.slots() as i32;
-        self.grow_threshold = (8 * slots) / 5;
-        if self.shift < self.max_shift {
-            self.shrink_threshold = slots / 5;
+fn register_port(mut table: raw::RegWriteLock, port: &Port, name: Atom) -> Result<(), Atom> {
+    if port.registered_atom().is_some() {
+        return Err(global_atoms()
+            .get("registered_name")
+            .expect("predefined atom"));
+    }
+    let entry = table.put(&raw::RegTemplate {
+        name,
+        p: ptr::null(),
+        pt: ptr::from_ref(port),
+    });
+    if !entry.port().is_some_and(|p| ptr::eq(p, port)) {
+        return Err(atoms::NONE);
+    }
+    crate::trace::emit_port_event_scoped(
+        port,
+        port.scheduler(),
+        crate::trace::PORTS,
+        "register",
+        &[Term::atom(name)],
+    );
+    port.reg
+        .store(ptr::from_ref(entry).cast_mut(), Ordering::Relaxed);
+    Ok(())
+}
+
+/// Unregister an atom, or the caller's current name when `name` is `None`.
+// Port of erts/emulator/beam/register.c (erts_unregister_name), OTP-29.1.1.
+pub(crate) fn erts_unregister_name(
+    c_p: Option<&ErtsProcess>,
+    c_prt: Option<&Port>,
+    name: Option<Atom>,
+) -> bool {
+    use crate::drv::ports::raw::PortLockGuard;
+
+    let mut held_main = c_p.is_some();
+    let unregister = |held_main: &mut bool, pending: Option<(&Port, PortLockGuard<'_>)>| {
+        let mut table = raw::reg_safe_write_lock(c_p, held_main);
+        let name = if let Some(name) = name {
+            name
         } else {
-            self.shrink_threshold = -1;
-        }
-    }
-
-    // Port of erts/emulator/beam/hash.h:108 (hash_get_slot), OTP-29.1.1.
-    fn slot(&self, mut hv: u64) -> usize {
-        hv ^= hv >> self.shift;
-        ((FIB64.wrapping_mul(hv)) >> self.shift) as usize
-    }
-
-    // Port of erts/emulator/beam/hash.h:133 (hash_fetch) / hash.c:227 (hash_get).
-    pub(crate) fn fetch(&self, name: Atom) -> Option<RegId> {
-        Some(self.find(name)?.kind.id())
-    }
-
-    pub(crate) fn find(&self, name: Atom) -> Option<&RegProc> {
-        let index = self.fetch_index(name)?;
-        Some(self.entry(index))
-    }
-
-    fn entry(&self, index: u32) -> &RegProc {
-        self.entries[index as usize]
-            .as_deref()
-            .expect("linked entry")
-    }
-
-    pub(crate) fn contains(&self, name: Atom) -> bool {
-        self.fetch_index(name).is_some()
-    }
-
-    fn fetch_index(&self, name: Atom) -> Option<u32> {
-        let hval = u64::from(name.0);
-        let mut link = self.buckets[self.slot(hval)];
-        while let Some(index) = link {
-            let entry = self.entry(index);
-            if entry.hvalue == hval && entry.name == name {
-                return Some(index);
+            let process = c_p.expect("unregistering the current process");
+            if !*held_main {
+                process.erts_proc_lock_main();
+                *held_main = true;
             }
-            link = entry.next.get();
-        }
-        None
-    }
-
-    /// `hash_put`. False when `name` is already in the table (the old object is kept).
-    // Port of erts/emulator/beam/hash.c:235 (hash_put), OTP-29.1.1.
-    pub(crate) fn insert_proc(
-        &mut self,
-        name: Atom,
-        process: &crate::erl_process::Process,
-    ) -> Option<NonNull<RegProc>> {
-        self.insert(name, Kind::Proc(crate::ProcPtr::of(process)))
-    }
-
-    pub(crate) fn insert_port(&mut self, name: Atom, id: Term, word: Arc<AtomicU32>) -> bool {
-        self.insert(name, Kind::Port { id, word }).is_some()
-    }
-
-    fn insert(&mut self, name: Atom, kind: Kind) -> Option<NonNull<RegProc>> {
-        let hval = u64::from(name.0);
-        if self.fetch_index(name).is_some() {
-            return None;
-        }
-        let index = if let Some(index) = self.free.pop() {
-            index
-        } else {
-            let index = u32::try_from(self.entries.len()).expect("register table index");
-            self.entries.push(None);
-            index
+            let Some(name) = process.registered_atom() else {
+                return Ok(false);
+            };
+            name
         };
-        let bucket = self.slot(hval);
-        let entry = RegProcOwner::new(RegProc {
-            next: Cell::new(self.buckets[bucket]),
-            hvalue: hval,
-            name,
-            kind,
-        });
-        let registered = entry.pointer();
-        self.entries[index as usize] = Some(entry);
-        self.buckets[bucket] = Some(index);
-        self.nobjs += 1;
-        if self.nobjs > self.grow_threshold {
-            self.rehash(true);
+        let Some(entry) = table.get(name) else {
+            return Ok(false);
+        };
+        if entry.port().is_some() {
+            table.unregister_port(name, c_p, held_main, c_prt, pending)?;
+        } else if let Some(p) = entry.process() {
+            crate::erl_process::process_lock::erts_proc_safelock_main(c_p, held_main, p, || {
+                p.set_registered(ptr::null());
+                crate::trace::trace_proc(p, "unregister", &[Term::atom(name)]);
+            });
+            table.erase(name);
         }
-        Some(registered)
-    }
-
-    /// `hash_erase`. Clears the port's `reg` word before the object is dropped.
-    // Port of erts/emulator/beam/hash.c:262 (hash_erase), OTP-29.1.1.
-    pub(crate) fn erase(&mut self, name: Atom) -> bool {
-        let hval = u64::from(name.0);
-        let bucket = self.slot(hval);
-        let mut prev: Option<u32> = None;
-        let mut link = self.buckets[bucket];
-        while let Some(index) = link {
-            let entry = self.entry(index);
-            if entry.hvalue == hval && entry.name == name {
-                let next = entry.next.get();
-                if let Some(prev) = prev {
-                    self.entry(prev).next.set(next);
+        Ok(true)
+    };
+    let mut result = unregister(&mut held_main, None);
+    while let Err(port_id) = result {
+        result = crate::port::erts_port()
+            .lookup_with_unmanaged_refc(port_id, |port| {
+                let lock = port.guard();
+                if port.valid_state(crate::drv::SFLGS_INVALID_LOOKUP) {
+                    unregister(&mut held_main, Some((port, lock)))
                 } else {
-                    self.buckets[bucket] = next;
+                    drop(lock);
+                    unregister(&mut held_main, None)
                 }
-                let entry = self.entries[index as usize].take().expect("linked entry");
-                if let Kind::Port { word, .. } = &entry.kind {
-                    word.store(NO_REG_ATOM, Ordering::Release);
-                }
-                drop(entry);
-                self.free.push(index);
-                self.nobjs -= 1;
-                if self.nobjs < self.shrink_threshold {
-                    self.rehash(false);
-                }
-                return true;
-            }
-            prev = Some(index);
-            link = entry.next.get();
-        }
-        false
+            })
+            .unwrap_or_else(|| unregister(&mut held_main, None));
     }
-
-    /// `registered/0`. Each name is consed onto the front, so the list is the
-    /// reverse of the bucket walk.
-    // Port of erts/emulator/beam/register.c:567 (registered_foreach), OTP-29.1.1.
-    #[cfg(test)]
-    pub(crate) fn registered_atoms(&self) -> Vec<Atom> {
-        let mut names = Vec::with_capacity(self.registered_count());
-        self.for_each_registered_atom(|name| names.push(name));
-        names.reverse();
-        names
+    if let Some(c_p) = c_p.filter(|_| !held_main) {
+        c_p.erts_proc_lock_main();
     }
-
-    pub(crate) fn registered_count(&self) -> usize {
-        self.nobjs.max(0) as usize
-    }
-
-    pub(crate) fn for_each_registered_atom(&self, mut visit: impl FnMut(Atom)) {
-        for head in &self.buckets {
-            let mut link = *head;
-            while let Some(index) = link {
-                let entry = self.entry(index);
-                visit(entry.name);
-                link = entry.next.get();
-            }
-        }
-    }
-
-    // Port of erts/emulator/beam/hash.c:187 (rehash), OTP-29.1.1.
-    fn rehash(&mut self, grow: bool) {
-        if grow {
-            self.shift -= 1;
-        } else if self.shift == self.max_shift {
-            return;
-        } else {
-            self.shift += 1;
-        }
-        let n = self.slots();
-        let old = std::mem::take(&mut self.buckets);
-        self.buckets = vec![None; n];
-        for head in old.into_iter().flatten() {
-            let mut link = Some(head);
-            while let Some(index) = link {
-                let entry = self.entry(index);
-                let next = entry.next.get();
-                let bucket = self.slot(entry.hvalue);
-                entry.next.set(self.buckets[bucket]);
-                self.buckets[bucket] = Some(index);
-                link = next;
-            }
-        }
-        self.set_thresholds();
-    }
+    result.expect("port lock acquired or entry removed")
 }
 
-impl Kind {
-    fn id(&self) -> RegId {
-        match self {
-            Kind::Proc(process) => RegId::Proc(process.pid()),
-            Kind::Port { id, .. } => RegId::Port(*id),
-        }
+/// Build the list of registered names while holding the registry read lock.
+// Port of erts/emulator/beam/register.c (registered_0, registered_foreach), OTP-29.1.1.
+pub(crate) fn registered(c_p: *mut arinsal_term::NativeAbi) -> Term {
+    let caller = crate::proc_create::raw::bif_process_fields(c_p);
+    let mut held_main = true;
+    let registry = raw::reg_safe_read_lock(Some(caller), &mut held_main);
+    if !held_main {
+        caller.erts_proc_lock_main();
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use similar_asserts::assert_eq;
-
-    #[test]
-    fn hash_put_get_erase_grow_and_shrink() {
-        arinsal_difftest::start_test_allocators();
-        let mut table = ProcessReg::new();
-        let mut names = Vec::new();
-        for index in 0..40 {
-            let atom = global_atoms()
-                .intern(&format!("reg_hash_{index}"))
-                .expect("atom");
-            let id = Term::port(index + 1).unwrap();
-            assert!(table.insert_port(atom, id, Arc::new(AtomicU32::new(atom.0))));
-            let duplicate = Term::port(index + 100).unwrap();
-            assert!(!table.insert_port(atom, duplicate, Arc::new(AtomicU32::new(atom.0))));
-            names.push(atom);
-        }
-        for (index, atom) in names.iter().copied().enumerate() {
-            assert_eq!(
-                table.fetch(atom),
-                Some(RegId::Port(Term::port(index as u64 + 1).unwrap()))
-            );
-        }
-        assert_eq!(table.registered_atoms().len(), names.len());
-        for atom in names.iter().take(30) {
-            assert!(table.erase(*atom));
-            assert!(table.fetch(*atom).is_none());
-        }
-        assert_eq!(table.registered_atoms().len(), 10);
-        for atom in names.iter().take(30) {
-            let id = Term::port(7).unwrap();
-            assert!(table.insert_port(*atom, id, Arc::new(AtomicU32::new(atom.0))));
-            assert_eq!(table.fetch(*atom), Some(RegId::Port(id)));
-        }
+    let need = registry.count() * 2;
+    if need == 0 {
+        return Term::NIL;
     }
+    let process = crate::native_hooks::process_from_header(c_p).expect("registered/0 has a caller");
+    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+    let mut block = HeapReservation::new(&mut heap, need);
+    let mut builder = TermBuilder::new(&mut block);
+    let mut res = Term::NIL;
+    registry.foreach(|entry| res = builder.cons(Term::atom(entry.name()), res));
+    res
 }

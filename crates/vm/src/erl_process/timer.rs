@@ -907,9 +907,7 @@ fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, in
             }
         };
         if let Some(name) = index.receiver_name() {
-            if let Some(pid) =
-                crate::erl_init::erts_runtime().and_then(|runtime| runtime.reg.whereis_proc(name))
-            {
+            if let Some(pid) = crate::register::whereis_proc(None, name) {
                 crate::erts_proc_lookup(esdp, pid, |receiver| send(receiver.proc_ref()));
             }
         } else {
@@ -921,15 +919,15 @@ fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, in
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (hlt_proc_timeout), OTP-29.1.1.
-fn hlt_proc_timeout(esdp: &crate::ErtsSchedulerData, index: TimerPtr) {
-    if proc_timeout_common(esdp, index) {
+fn hlt_proc_timeout(index: TimerPtr) {
+    if proc_timeout_common(index) {
         TimerService::release_entry(index);
     }
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (proc_timeout_common), OTP-29.1.1.
 // MSG_RECEIVE serializes the timeout's state read with the receiver clearing ACTIVE.
-fn proc_timeout_common(esdp: &crate::ErtsSchedulerData, index: TimerPtr) -> bool {
+fn proc_timeout_common(index: TimerPtr) -> bool {
     index
         .with_receiver_proc(|process| {
             if process
@@ -948,7 +946,7 @@ fn proc_timeout_common(esdp: &crate::ErtsSchedulerData, index: TimerPtr) -> bool
             let state = process.proc_state().load(Ordering::Acquire);
             process.sig_inq().release_receive_lock();
             if state & (crate::psflg::ACTIVE | crate::psflg::EXITING) == 0 {
-                esdp.run_queue.schedule_process(process, Some(state), 0);
+                process.schedule_process(Some(state), 0);
             }
             true
         })
@@ -967,7 +965,7 @@ fn hlt_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, index: T
     if index.is_bif_timer() {
         bif_timer_timeout(esdp, service, index);
     } else if index.is_proc_timer() {
-        hlt_proc_timeout(esdp, index);
+        hlt_proc_timeout(index);
     } else if index.is_port_timer() {
         hlt_port_timeout(index);
     } else {
@@ -1029,13 +1027,10 @@ fn tw_bif_timer_timeout(arg: *mut ()) {
 // Port of erts/emulator/beam/erl_hl_timer.c (tw_proc_timeout), OTP-29.1.1.
 fn tw_proc_timeout(arg: *mut ()) {
     let index = TimerPtr::from_arg(arg);
-    crate::erts_get_scheduler_data(|esdp| {
-        if proc_timeout_common(esdp, index) {
-            TimerService::release_entry(index);
-        }
+    if proc_timeout_common(index) {
         TimerService::release_entry(index);
-    })
-    .expect("wheel timer timeout runs on the owning scheduler");
+    }
+    TimerService::release_entry(index);
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (tw_port_timeout), OTP-29.1.1.
@@ -1593,7 +1588,7 @@ mod tests {
             .scheduler
             .spawn(crate::Process::new(crate::boot::test_runtime_unstarted(1)))
             .unwrap();
-        let process = wheel.scheduler.inner.table.lookup(pid).unwrap();
+        let process = wheel.scheduler.erts_proc_lookup_ref(pid).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let message = Term::local_ref(&mut heap, ordinary_ref_words(refn(2)));
         let timer = wheel.service().insert_bif_timer(

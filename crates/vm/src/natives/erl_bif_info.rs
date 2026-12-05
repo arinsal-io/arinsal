@@ -410,6 +410,24 @@ fn system_version_jit_tag() -> &'static str {
 }
 
 fn system_info_result(process: &mut Process, key: &str) -> Result<Term, VmError> {
+    if key == "system_version" {
+        // erl_bif_info.c:492 (erts_print_system_version).
+        let [
+            [total, online, _],
+            [dirty_cpu, dirty_online, _],
+            [dirty_io, _, _],
+        ] = crate::erts_schedulers_state();
+        let async_threads = crate::drv::erts_async_max_threads();
+        let version = format!(
+            "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{total}:{online}] [ds:{dirty_cpu}:{dirty_online}:{dirty_io}] [async-threads:{async_threads}] [{jit}]\n",
+            env!("ARINSAL_OTP_RELEASE"),
+            env!("ARINSAL_ERTS_VERSION"),
+            env!("CARGO_PKG_VERSION"),
+            std::mem::size_of::<usize>() * 8,
+            jit = system_version_jit_tag()
+        );
+        return string(&mut HeapReservation::new(&mut process.heap, 0), &version);
+    }
     // Port of HAllocX/erts_heap_alloc: BIF heap allocation moves to a heap fragment if the
     // young heap cannot fit the next object.
     let mut heap = HeapReservation::new(&mut process.heap, 0);
@@ -418,22 +436,9 @@ fn system_info_result(process: &mut Process, key: &str) -> Result<Term, VmError>
 
 fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Result<Term, VmError> {
     let info = arinsal_alloc::cpuinfo::cpu_info();
-    let (cpus, online) = arinsal_alloc::cpuinfo::default_schedulers();
-    let (cpus, online) = (cpus as u64, online as u64);
     match key {
         "otp_release" => string(heap, env!("ARINSAL_OTP_RELEASE")),
         "version" => string(heap, env!("ARINSAL_ERTS_VERSION")),
-        "system_version" => string(
-            heap,
-            &format!(
-                "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{cpus}:{online}] [ds:{cpus}:{online}:10] [async-threads:1] [{jit}]\n",
-                env!("ARINSAL_OTP_RELEASE"),
-                env!("ARINSAL_ERTS_VERSION"),
-                env!("CARGO_PKG_VERSION"),
-                std::mem::size_of::<usize>() * 8,
-                jit = system_version_jit_tag()
-            ),
-        ),
         "wordsize" => integer(heap, std::mem::size_of::<usize>() as u64),
         // Port of erts/emulator/beam/erl_bif_info.c:2855-2858 (start_time, end_time) and
         // erl_time_sup.c (make_time_val), OTP-29.1.1.
@@ -451,7 +456,10 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
         // Port of erts/emulator/beam/erl_bif_info.c:2980 (system_info_1: async_dist reads
         // `erts_default_spo_flags & SPO_ASYNC_DIST`, +pad), OTP-29.1.1.
         "async_dist" => Ok(atom(
-            if arinsal_args::active_emulator_flags().async_dist == Some(true) {
+            if crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
+                & crate::erl_process::SPO_ASYNC_DIST
+                != 0
+            {
                 "true"
             } else {
                 "false"
@@ -474,18 +482,16 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
         }
         "c_compiler_used" => c_compiler_used(heap),
         "context_reductions" => integer(heap, 4000),
-        "schedulers" => integer(heap, cpus),
-        "schedulers_online" => integer(heap, online),
         "logical_processors" => integer(heap, info.configured as u64),
         "logical_processors_available" => integer(heap, info.available as u64),
         "logical_processors_online" => integer(heap, info.online as u64),
-        "dirty_cpu_schedulers" => integer(heap, cpus),
-        "dirty_cpu_schedulers_online" => integer(heap, online),
-        "dirty_io_schedulers" => integer(heap, 10),
         // Port of erts/emulator/beam/erl_bif_info.c:2876 and
         // erts/emulator/beam/erl_init.c:1354, OTP-29.1.1.
-        "outstanding_system_requests_limit" => integer(heap, cpus.saturating_mul(2)),
-        "thread_pool_size" => integer(heap, 1),
+        "outstanding_system_requests_limit" => integer(
+            heap,
+            crate::natives::code::erts_get_outstanding_system_requests_limit(),
+        ),
+        "thread_pool_size" => integer(heap, crate::drv::erts_async_max_threads() as u64),
         "process_limit" => integer(
             heap,
             u64::from(arinsal_term::ptab::process_table_layout().max()),
@@ -570,7 +576,17 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
             ],
         )),
         "multi_scheduling" => Ok(atom("enabled")),
-        "message_queue_data" => Ok(atom("on_heap")),
+        // Port of erts/emulator/beam/erl_bif_info.c (system_info_1, am_message_queue_data), OTP-29.1.1.
+        "message_queue_data" => Ok(atom(
+            if crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
+                & crate::erl_process::SPO_OFF_HEAP_MSGQ
+                != 0
+            {
+                "off_heap"
+            } else {
+                "on_heap"
+            },
+        )),
         "time_correction" => Ok(atom("true")),
         "kernel_poll" => Ok(atom(if env!("ARINSAL_KERNEL_POLL") == "true" {
             "true"

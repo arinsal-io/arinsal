@@ -20,18 +20,9 @@ impl Process {
     fn exit_stage1(&mut self, reason: Term) {
         let c_p = raw::bif_process_fields(std::ptr::from_mut(self).cast());
         let xstate = &self.heap.abi.xstate;
-        crate::code_ix::reject_code_permissions(
-            self.runtime,
-            xstate,
-            xstate.load(Ordering::Relaxed),
-        );
-        // erl_process.c:14200 (erts_trace_check_exiting) matches the system-monitor receiver.
-        crate::natives::erts_debug::monitor_process_exited(self, c_p.pid());
+        crate::code_ix::reject_code_permissions(xstate, xstate.load(Ordering::Relaxed));
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
         crate::trace::trace_proc(c_p, "exit", &[reason]);
-        // Port of erts/emulator/beam/erl_process.c:14318-14353
-        // (ERTS_CONTINUE_EXIT_BLCKD_MSHED / ERTS_CONTINUE_EXIT_BLCKD_NMSHED), OTP-29.1.1.
-        crate::natives::sys::release_multi_scheduling_blocks(self);
         // g_proc_sched: a terminating suspender releases every suspend it acquired.
         // g_port_fix: close owned ports synchronously on the termination path.
     }
@@ -41,7 +32,6 @@ impl Process {
     ///
     /// Port of erts/emulator/beam/erl_db.c:5031 (erts_db_process_exiting), OTP-29.1.1.
     pub(crate) fn exit_ets(
-        runtime: &Runtime,
         psd: &std::sync::atomic::AtomicPtr<ErtsPSD>,
         c_p: &crate::erl_process::Process,
         esdp: &crate::ErtsSchedulerData,
@@ -65,7 +55,7 @@ impl Process {
             let Some(owned_table) = crate::natives::ets::with_owned_tables(c_p, |first| *first)
             else {
                 let work = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
-                    runtime.ets.release_fixation(fixations)
+                    crate::db::Db.release_fixation(fixations)
                 });
                 let Some(work) = work else {
                     return true;
@@ -101,7 +91,6 @@ impl Process {
     pub(crate) fn exit_links_and_monitors(
         c_p: *mut Process,
         runtime: &'static Runtime,
-        esdp: &ErtsSchedulerData,
         trap_state: &mut crate::proc_create::ExitCont,
         reds: &mut i32,
     ) -> bool {
@@ -111,7 +100,7 @@ impl Process {
             // erl_monitor_link.c (erts_link_tree_foreach_delete_yielding).
             let dist_links = &mut trap_state.dist_links;
             if !rbt_foreach_delete_yielding(&mut trap_state.links, reds, |link, _| {
-                Self::erts_proc_exit_handle_link(c_p, runtime, esdp, link, reason, dist_links)
+                Self::erts_proc_exit_handle_link(c_p, runtime, link, reason, dist_links)
             }) {
                 return false;
             }
@@ -125,7 +114,6 @@ impl Process {
                 Self::erts_proc_exit_handle_monitor(
                     runtime,
                     raw::bif_process_fields(c_p.cast()),
-                    esdp,
                     monitor,
                     reason,
                     pend_spawn_monitors,
@@ -144,7 +132,6 @@ impl Process {
             *reds -= Self::erts_proc_exit_handle_monitor(
                 runtime,
                 raw::bif_process_fields(c_p.cast()),
-                esdp,
                 monitor,
                 reason,
                 pend_spawn_monitors,
@@ -276,7 +263,6 @@ impl Process {
     pub(super) fn erts_proc_exit_handle_monitor(
         runtime: &'static Runtime,
         c_p: &crate::erl_process::Process,
-        esdp: &ErtsSchedulerData,
         monitor: crate::proc_create::ProcessMonitor,
         reason: Term,
         pend_spawn_monitors: &mut crate::proc_create::MonitorTree,
@@ -299,12 +285,12 @@ impl Process {
                 return 1;
             }
             if kind == node_type::MONITOR_SUSPEND {
-                crate::suspend::send_suspend_down(c_p, esdp, monitor);
+                crate::suspend::send_suspend_down(c_p, monitor);
                 return 1;
             }
             if kind == node_type::MONITOR_PORT {
                 let reference = half.reference_term();
-                crate::port::fire_port_monitor(runtime, c_p, half.other(), reference);
+                crate::port::fire_port_monitor(c_p, half.other(), reference);
                 return 1;
             }
             // ERTS_MON_TYPE_DIST_PROC: an immediate reason goes out at once without a process
@@ -317,22 +303,22 @@ impl Process {
                 }
                 return 1;
             }
-            Self::erts_proc_sig_send_monitor_down(c_p, esdp, monitor, reason);
+            Self::erts_proc_sig_send_monitor_down(c_p, monitor, reason);
             return 1;
         }
         if kind == node_type::MONITOR_SUSPEND {
-            crate::signals::erts_proc_sig_send_demonitor(esdp, c_p, monitor);
+            crate::signals::erts_proc_sig_send_demonitor(c_p, monitor);
             return 1;
         }
         match monitor.state() {
             Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                crate::signals::erts_proc_sig_send_demonitor(esdp, c_p, monitor);
+                crate::signals::erts_proc_sig_send_demonitor(c_p, monitor);
             }
             Some(crate::proc_create::OriginMonitor::Port {
                 port_id: Some(port_id),
                 ..
             }) => {
-                crate::port::demonitor_port(runtime, c_p.pid(), port_id, monitor);
+                crate::port::demonitor_port(c_p.pid(), port_id, monitor);
             }
             // Port of erts/emulator/beam/erl_process.c:13931-13935
             // (erts_proc_exit_handle_monitor, ERTS_ML_FLG_SPAWN_PENDING) with dist.c:665
@@ -377,19 +363,16 @@ impl Process {
     // OTP-29.1.1.
     fn erts_proc_sig_send_monitor_down(
         c_p: &crate::erl_process::Process,
-        esdp: &ErtsSchedulerData,
         target: crate::proc_create::ProcessMonitor,
         reason: Term,
     ) {
         let to = Pid::from_internal(target.view().other());
         if reason.is_pointer() {
             let node = Message::monitor_down_signal(&target, c_p.pid().into(), reason);
-            let _ =
-                crate::erts_proc_sig_send_signal_node(esdp, c_p, to, node, sigtag::OP_MONITOR_DOWN);
+            let _ = crate::erts_proc_sig_send_signal_node(c_p, to, node, sigtag::OP_MONITOR_DOWN);
             drop(target);
         } else {
             let _ = crate::erts_proc_sig_send_signal(
-                esdp,
                 c_p,
                 to,
                 crate::Signal::MonitorDownHalf {
@@ -408,7 +391,6 @@ impl Process {
     pub(crate) fn erts_proc_exit_handle_link(
         c_p: *mut Process,
         runtime: &'static Runtime,
-        esdp: &ErtsSchedulerData,
         node: crate::monitor_link::Link,
         reason: Term,
         dist_links: &mut crate::proc_create::LinkTree,
@@ -429,20 +411,14 @@ impl Process {
             return 1;
         }
         if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
-            crate::port::owner_exit(runtime, process.pid(), reason, &[node.view().other()]);
+            crate::port::owner_exit(process.pid(), reason, &[node.view().other()]);
             return 1;
         }
         let pid = Pid::from_internal(node.view().other());
         let from = Term::from(process.pid());
         let token = crate::proc_create::raw::exit_seq_trace(c_p, pid, reason);
         let signal = Message::link_exit_signal(from, from, reason, None, token);
-        let _ = crate::erts_proc_sig_send_signal_node(
-            esdp,
-            process,
-            pid,
-            signal,
-            sigtag::OP_EXIT_LINKED,
-        );
+        let _ = crate::erts_proc_sig_send_signal_node(process, pid, signal, sigtag::OP_EXIT_LINKED);
         drop(node);
         1
     }
@@ -482,8 +458,8 @@ impl Process {
     /// (set_self_exiting: change_proc_schedule_state), OTP-29.1.1.
     pub(crate) fn erts_set_self_exiting(&mut self, reason: Term) {
         let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
-        crate::erts_proc_sched_data(self, |process, esdp| {
-            c_p.set_self_exiting(esdp, reason, || {
+        crate::erts_proc_sched_data(self, |process, _| {
+            c_p.set_self_exiting(reason, || {
                 process.heap.abi.exc.freason =
                     arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
                 // KILL_CATCHES(c_p): handle_error finds no catch.
@@ -536,7 +512,10 @@ impl Process {
         let c_p = raw::bif_process_fields(std::ptr::from_mut(self).cast());
         crate::erts_proc_sched_data(self, |process, esdp| {
             // erl_process.c:14209 cancels the receive timer before releasing the minor locks.
-            c_p.set_self_exiting(esdp, reason, || process.cancel_receive_timer());
+            c_p.set_self_exiting(reason, || {
+                crate::erl_trace::erts_trace_check_exiting(c_p.pid());
+                process.cancel_receive_timer();
+            });
             process.exit_stage1(reason);
             // erl_process.c:14227 (`p->u.terminate = NULL`): the continuation state starts on the
             // stack and is allocated only when the exit yields.

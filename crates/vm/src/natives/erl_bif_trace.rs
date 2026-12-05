@@ -21,14 +21,30 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{
     ErtsCodeMfa, ExportEntry, MagicBin, Term, TermBuilder, TermKind, atoms, global_atoms,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-static TRACE_INFO_FINISH_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
+#[path = "erl_bif_trace/raw.rs"]
+mod raw;
+use raw::{FINISH_BP, TRACE_INFO_STATE};
 
-/// Initialize the private epilogue for a call-time or call-memory query.
-// Port of erts/emulator/beam/erl_bif_trace.c:293 (erts_init_trace), OTP-29.1.1.
-pub(crate) fn init_trap_exports() {
+mod system_monitor;
+
+static TRACE_INFO_FINISH_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
+// Port of erts/emulator/beam/erl_bif_trace.c (erts_bif_trace_init), OTP-29.1.1.
+static ERTS_TRACE_SESSION_0: OnceLock<crate::trace::ErtsTraceSession> = OnceLock::new();
+static ERTS_TRACE_SESSION_LIST_LOCK: OnceLock<crate::trace::raw::TraceSessionList> =
+    OnceLock::new();
+pub(crate) static ERTS_NEW_PROCS_TRACE_CNT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ERTS_NEW_PORTS_TRACE_CNT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ERTS_TRACE_CLEANER_LISTS: crate::trace::raw::TraceCleanerLists =
+    crate::trace::raw::TraceCleanerLists::new();
+
+/// Set up the legacy trace session and the private trace-info epilogue.
+// Port of erts/emulator/beam/erl_bif_trace.c (erts_bif_trace_init), OTP-29.1.1.
+pub(crate) fn erts_bif_trace_init() {
+    ERTS_TRACE_SESSION_0.get_or_init(crate::trace::ErtsTraceSession::legacy);
+    ERTS_TRACE_SESSION_LIST_LOCK.get_or_init(crate::trace::raw::TraceSessionList::new);
     crate::bif_traps::init_hidden_export(
         &TRACE_INFO_FINISH_EXPORT,
         "erlang",
@@ -38,6 +54,24 @@ pub(crate) fn init_trap_exports() {
     );
 }
 
+/// The legacy session is also the head of the global session list.
+pub(crate) fn erts_trace_session_0() -> &'static crate::trace::ErtsTraceSession {
+    ERTS_TRACE_SESSION_0
+        .get()
+        .expect("erts_bif_trace_init has run")
+}
+
+/// The lock protecting the intrusive links of the trace-session list.
+pub(crate) fn erts_trace_session_list_lock() -> &'static crate::trace::raw::TraceSessionList {
+    ERTS_TRACE_SESSION_LIST_LOCK
+        .get()
+        .expect("erts_bif_trace_init has run")
+}
+
+/// The cleaner process retained when `erl_start` creates system processes.
+// Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_cleaner) and erl_init.c (erl_start).
+pub(crate) static ERTS_TRACE_CLEANER: OnceLock<ProcRef> = OnceLock::new();
+
 /// `erts_trace_cleaner:check/0`.
 // Port of erts/emulator/beam/erl_bif_trace.c:605 (erts_trace_cleaner_check_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_trace_cleaner_check_0(
@@ -45,8 +79,8 @@ pub(crate) extern "C" fn erts_trace_cleaner_check_0(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process(c_p, reg, i, |process, []| {
-        Ok(Term::atom(if crate::trace::trace_cleaner_check(process) {
+    crate::natives::bif::bif_process(c_p, reg, i, |_, []| {
+        Ok(Term::atom(if crate::trace::trace_cleaner_check() {
             atoms::TRUE
         } else {
             atoms::FALSE
@@ -63,9 +97,13 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     _i: u64,
 ) -> u64 {
     let [to] = bif_args::<1>(reg);
-    let runtime = crate::proc_create::raw::process_runtime(c_p.cast());
     let pid = crate::proc_create::raw::bif_process_fields(c_p).pid();
-    if runtime.reg.whereis_proc_str("erts_trace_cleaner") != Some(pid) {
+    if ERTS_TRACE_CLEANER
+        .get()
+        .expect("trace cleaner is running")
+        .pid()
+        != pid
+    {
         return crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_NOTSUP);
     }
     if let Some(pid) = Pid::from_term(to) {
@@ -81,11 +119,9 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     }
     if to.is_port() {
         // erl_bif_trace.c:665: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
-        runtime
-            .ports
-            .id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
-                crate::trace::delete_unalive_port_refs(port)
-            });
+        crate::port::erts_port().id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+            crate::trace::delete_unalive_port_refs(port)
+        });
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
     }
     crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARG)
@@ -123,15 +159,15 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
             &args,
         );
     }
-    let Some(session) = crate::trace::term_to_session(process, args[0], true) else {
-        release_code_mod_permission(process.runtime);
+    let Some(session) = crate::trace::term_to_session(args[0], true) else {
+        release_code_mod_permission();
         return bif_badarg_with_cause(c_p, crate::atom_cache::put("badopt"));
     };
-    if !crate::trace::begin_destroy_session(process.runtime, session.get()) {
-        release_code_mod_permission(process.runtime);
+    if !crate::trace::begin_destroy_session(session.get()) {
+        release_code_mod_permission();
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
     }
-    let finish = prepare_clear_all_trace_pattern(process.runtime, session);
+    let finish = prepare_clear_all_trace_pattern(session);
     start_smp_bp_finisher(process, finish);
     erts_bif_yield_return(process, Term::atom(atoms::TRUE))
 }
@@ -150,11 +186,11 @@ pub(crate) extern "C" fn trace_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
             &args,
         );
     }
-    let session = default_session(process);
+    let session = default_session();
     let mut continued = false;
     let result = trace_info(process, Some(&session), spec, item, &mut continued);
     if !continued {
-        release_code_mod_permission(process.runtime);
+        release_code_mod_permission();
     }
     bif_ret(c_p, i, result)
 }
@@ -180,8 +216,8 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     let session = if atom_name(session).as_deref() == Some("any") {
         None
     } else {
-        let Some(session) = live_session(process, session) else {
-            release_code_mod_permission(process.runtime);
+        let Some(session) = live_session(session) else {
+            release_code_mod_permission();
             return bif_badarg_with_cause(c_p, crate::atom_cache::put("session"));
         };
         Some(session)
@@ -189,7 +225,7 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     let mut continued = false;
     let result = trace_info(process, session.as_ref(), spec, item, &mut continued);
     if !continued {
-        release_code_mod_permission(process.runtime);
+        release_code_mod_permission();
     }
     bif_ret(c_p, i, result)
 }
@@ -212,9 +248,9 @@ pub(crate) extern "C" fn erts_internal_trace_3(
             &args,
         );
     }
-    let session = default_session(process);
+    let session = default_session();
     let result = trace(process, &session, spec, how, flags);
-    release_code_mod_permission(process.runtime);
+    release_code_mod_permission();
     bif_ret(c_p, i, result)
 }
 
@@ -236,12 +272,12 @@ pub(crate) extern "C" fn erts_internal_trace_4(
             &args,
         );
     }
-    let Some(session) = live_session(process, session) else {
-        release_code_mod_permission(process.runtime);
+    let Some(session) = live_session(session) else {
+        release_code_mod_permission();
         return bif_badarg_with_cause(c_p, crate::atom_cache::put("session"));
     };
     let result = trace(process, &session, spec, how, flags);
-    release_code_mod_permission(process.runtime);
+    release_code_mod_permission();
     bif_ret(c_p, i, result)
 }
 
@@ -263,7 +299,7 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_3(
             &args,
         );
     }
-    let session = default_session(process);
+    let session = default_session();
     let result = trace_pattern(process, session, spec, pattern, flags);
     bif_ret(c_p, i, result)
 }
@@ -286,8 +322,8 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_4(
             &args,
         );
     }
-    let Some(session) = live_session(process, session) else {
-        release_code_mod_permission(process.runtime);
+    let Some(session) = live_session(session) else {
+        release_code_mod_permission();
         return bif_badarg_with_cause(c_p, crate::atom_cache::put("session"));
     };
     let result = trace_pattern(process, session, spec, pattern, flags);
@@ -344,7 +380,7 @@ impl FinishBp {
 
     /// Run one barrier phase and tell the finisher whether more work remains.
     // Port of erts/emulator/beam/erl_bif_trace.c:2842 (erts_finish_breakpointing), OTP-29.1.1.
-    pub(crate) fn finish_breakpointing(&mut self, runtime: &Runtime) -> bool {
+    pub(crate) fn finish_breakpointing(&mut self) -> bool {
         let current = self.current;
         self.current += 1;
         if current == 0 && self.install {
@@ -360,25 +396,25 @@ impl FinishBp {
         match current {
             0 | 1 => {
                 self.current = 2;
-                trace_bp::commit_staged_runtime(runtime);
+                trace_bp::erts_commit_staged_bp();
             }
             2 if self.local || self.global => {
                 if (self.local && !self.install) || (self.global && self.install) {
-                    trace_bp::erts_uninstall_breakpoints(&runtime.breakpoints, &self.functions);
+                    trace_bp::erts_uninstall_breakpoints(&self.functions);
                 }
                 if (self.global && !self.install) || (self.local && self.install) {
-                    trace_bp::uninstall_exp_breakpoints(&runtime.breakpoints, &self.exports);
+                    trace_bp::uninstall_exp_breakpoints(&self.exports);
                 }
             }
             2 | 3 => {
                 self.current = 4;
-                trace_bp::consolidate_staged_runtime(runtime, &self.functions, &self.exports);
+                trace_bp::erts_consolidate_all_bp_data(&self.functions, &self.exports);
                 self.exports = Vec::new();
                 self.functions = Vec::new();
-                crate::trace::consolidate_event_tracing(runtime, &self.session);
+                crate::trace::consolidate_event_tracing(&self.session);
             }
             4 => {
-                trace_bp::free_breakpoints_runtime(runtime);
+                trace_bp::erts_free_breakpoints();
                 return false;
             }
             _ => unreachable!("invalid finish_bp stage"),
@@ -400,11 +436,12 @@ fn start_smp_bp_finisher(process: &Process, mut finish: FinishBp) {
 /// Schedule the first breakpoint barrier for a BIF or the session destructor.
 // Port of erts/emulator/beam/erl_bif_trace.c:507-516,1324-1348, OTP-29.1.1.
 pub(crate) fn schedule_smp_bp_finisher(runtime: &Runtime, finish: FinishBp) {
-    let mut pending = runtime.finish_bp.lock().unwrap();
-    assert!(pending.is_none());
-    *pending = Some(finish);
+    FINISH_BP.with_pending(|pending| {
+        assert!(pending.is_none());
+        *pending = Some(finish);
+    });
     erts_schedule_code_barrier(
-        &runtime.finish_bp_barrier,
+        &FINISH_BP.barrier,
         smp_bp_finisher,
         std::ptr::from_ref(runtime).cast_mut().cast(),
     );
@@ -413,33 +450,33 @@ pub(crate) fn schedule_smp_bp_finisher(runtime: &Runtime, finish: FinishBp) {
 // Port of erts/emulator/beam/erl_bif_trace.c:535 (smp_bp_finisher), OTP-29.1.1.
 fn smp_bp_finisher(data: *mut ()) {
     let runtime = crate::code_ix::later_data::<Runtime>(data);
-    let mut pending = runtime.finish_bp.lock().unwrap();
-    let finish = pending
-        .as_mut()
-        .expect("breakpoint state across the code barrier");
-    if finish.finish_breakpointing(runtime) {
-        erts_schedule_code_barrier(&runtime.finish_bp_barrier, smp_bp_finisher, data);
+    let finished = FINISH_BP.with_pending(|pending| {
+        let finish = pending
+            .as_mut()
+            .expect("breakpoint state across the code barrier");
+        if finish.finish_breakpointing() {
+            return None;
+        }
+        pending.take()
+    });
+    let Some(finish) = finished else {
+        erts_schedule_code_barrier(&FINISH_BP.barrier, smp_bp_finisher, data);
         return;
-    }
-    let finish = pending.take().expect("finished breakpoints");
-    drop(pending);
+    };
     if !finish.session.is_alive() {
         crate::trace::finish_destroy_session(runtime, &finish.session);
     }
-    release_code_mod_permission(runtime);
+    release_code_mod_permission();
     if let Some(stager) = finish.stager {
-        resume_trace_process(runtime, stager);
+        resume_trace_process(stager);
     }
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:574-580,2089-2094, OTP-29.1.1.
-fn resume_trace_process(runtime: &Runtime, process: ProcRef) {
+fn resume_trace_process(process: ProcRef) {
     let mut status = process.lock_status();
     if process.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING == 0 {
-        runtime
-            .scheduler()
-            .expect("trace finisher has a scheduler")
-            .erts_resume_process_locked(&process, &mut status);
+        process.erts_resume_locked(&mut status);
     }
 }
 
@@ -460,21 +497,17 @@ fn trace_session_destroy_aux(arg: *mut std::ffi::c_void) {
     let session = crate::trace::raw::PendingSessionRef::from_address(address)
         .expect("the destructor retains its session through aux work");
     let runtime = session.runtime();
-    if !crate::code_ix::try_seize_code_mod_permission_aux(
-        runtime,
-        trace_session_destroy_aux,
-        address,
-    ) {
+    if !crate::code_ix::try_seize_code_mod_permission_aux(trace_session_destroy_aux, address) {
         return;
     }
-    assert!(crate::trace::begin_destroy_session(runtime, &session));
-    let finish = prepare_clear_all_trace_pattern(runtime, session.claim());
+    assert!(crate::trace::begin_destroy_session(&session));
+    let finish = prepare_clear_all_trace_pattern(session.claim());
     schedule_smp_bp_finisher(runtime, finish);
 }
 
 /// Stage the local, export and event state of a session being destroyed.
 // Port of erts/emulator/beam/erl_bif_trace.c:2740 (prepare_clear_all_trace_pattern), OTP-29.1.1.
-pub(crate) fn prepare_clear_all_trace_pattern(runtime: &Runtime, session: SessionRef) -> FinishBp {
+pub(crate) fn prepare_clear_all_trace_pattern(session: SessionRef) -> FinishBp {
     let mut finish = FinishBp::new(session, false, true, true);
     let mfa = ErtsCodeMfa {
         module: 0,
@@ -483,13 +516,8 @@ pub(crate) fn prepare_clear_all_trace_pattern(runtime: &Runtime, session: Sessio
     };
     finish.exports = trace_bp::erts_bp_match_export(&mfa, 0);
     finish.functions = trace_bp::erts_bp_match_functions(&mfa, 0, false);
-    trace_bp::stage_clear_session_runtime(
-        runtime,
-        finish.session.key(),
-        &finish.exports,
-        &finish.functions,
-    );
-    crate::trace::stage_clear_event_patterns(runtime, &finish.session);
+    trace_bp::stage_clear_session(finish.session.key(), &finish.exports, &finish.functions);
+    crate::trace::stage_clear_event_patterns(&finish.session);
     finish
 }
 
@@ -509,7 +537,6 @@ pub(crate) struct TraceInfoState {
 }
 
 struct TraceInfoTrap {
-    runtime: &'static Runtime,
     is_active: AtomicBool,
 }
 
@@ -519,15 +546,12 @@ arinsal_term::magic_payload!(TraceInfoTrap => trace_info_trap_destructor);
 impl Drop for TraceInfoTrap {
     fn drop(&mut self) {
         if *self.is_active.get_mut() {
-            let state = self
-                .runtime
-                .trace_info_state
-                .lock()
-                .unwrap()
-                .take()
+            let state = TRACE_INFO_STATE
+                .with_pending(Option::take)
                 .expect("an active trace-info trap owns the sampling state");
             debug_assert!(state.trap_mbin.is_none());
-            release_code_mod_permission(self.runtime);
+            drop((state.time, state.memory));
+            release_code_mod_permission();
         }
     }
 }
@@ -542,10 +566,8 @@ fn trace_info_trap(
     key: Term,
     want: u32,
 ) {
-    let runtime = process.runtime;
     let bin = MagicBin::with_erts_payload_size_and_refn(
         TraceInfoTrap {
-            runtime,
             is_active: AtomicBool::new(true),
         },
         std::mem::size_of::<TraceInfoTrap>(),
@@ -565,67 +587,75 @@ fn trace_info_trap(
             .expect("erts_init_trace initialized the trap"),
         &[arg],
     );
-    let mut pending = runtime.trace_info_state.lock().unwrap();
-    assert!(pending.is_none());
-    *pending = Some(TraceInfoState {
-        phase: 0,
-        p: Some(p),
-        session,
-        mfa,
-        code_info,
-        key,
-        want,
-        trap_mbin: Some(bin),
-        time: None,
-        memory: None,
+    TRACE_INFO_STATE.with_pending(|pending| {
+        assert!(pending.is_none());
+        *pending = Some(TraceInfoState {
+            phase: 0,
+            p: Some(p),
+            session,
+            mfa,
+            code_info,
+            key,
+            want,
+            trap_mbin: Some(bin),
+            time: None,
+            memory: None,
+        });
     });
     erts_schedule_code_barrier(
-        &runtime.trace_info_barrier,
+        &TRACE_INFO_STATE.barrier,
         trace_info_finisher,
-        std::ptr::from_ref(runtime).cast_mut().cast(),
+        std::ptr::null_mut(),
     );
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:2052 (trace_info_finisher), OTP-29.1.1.
-fn trace_info_finisher(data: *mut ()) {
-    let runtime = crate::code_ix::later_data::<Runtime>(data);
-    let mut pending = runtime.trace_info_state.lock().unwrap();
-    let state = pending
-        .as_mut()
-        .expect("trace-info state across the code barrier");
-    let phase = state.phase;
-    state.phase += 1;
-    match phase {
-        0 => trace_bp::commit_staged_runtime(runtime),
-        1 => {
-            (state.time, state.memory) =
-                trace_bp::collect_timem_info_runtime(runtime, state.session.key(), state.code_info);
-            trace_bp::commit_staged_runtime(runtime);
+fn trace_info_finisher(_data: *mut ()) {
+    let finished = TRACE_INFO_STATE.with_pending(|pending| {
+        let state = pending
+            .as_mut()
+            .expect("trace-info state across the code barrier");
+        let phase = state.phase;
+        state.phase += 1;
+        match phase {
+            0 => trace_bp::erts_commit_staged_bp(),
+            1 => {
+                (state.time, state.memory) =
+                    trace_bp::collect_timem_info(state.session.key(), state.code_info);
+                trace_bp::erts_commit_staged_bp();
+            }
+            2 => {
+                (state.time, state.memory) = trace_bp::consolidate_timem_info(
+                    state.session.key(),
+                    state.code_info,
+                    state.time.take(),
+                    state.memory.take(),
+                );
+                let bin = state
+                    .trap_mbin
+                    .take()
+                    .expect("finisher owns a trap binary reference");
+                let p = state
+                    .p
+                    .take()
+                    .expect("trace-info caller is retained until resume");
+                return Some((p, bin));
+            }
+            _ => unreachable!("invalid trace_info_finisher phase"),
         }
-        2 => {
-            (state.time, state.memory) = trace_bp::consolidate_timem_info_runtime(
-                runtime,
-                state.session.key(),
-                state.code_info,
-                state.time.take(),
-                state.memory.take(),
-            );
-            let bin = state
-                .trap_mbin
-                .take()
-                .expect("finisher owns a trap binary reference");
-            let p = state
-                .p
-                .take()
-                .expect("trace-info caller is retained until resume");
-            drop(pending);
-            drop(bin);
-            resume_trace_process(runtime, p);
-            return;
-        }
-        _ => unreachable!("invalid trace_info_finisher phase"),
+        None
+    });
+    if let Some((p, bin)) = finished {
+        // The last binary reference can run the destructor and release permission.
+        drop(bin);
+        resume_trace_process(p);
+        return;
     }
-    erts_schedule_code_barrier(&runtime.trace_info_barrier, trace_info_finisher, data);
+    erts_schedule_code_barrier(
+        &TRACE_INFO_STATE.barrier,
+        trace_info_finisher,
+        std::ptr::null_mut(),
+    );
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:2103 (bif_trace_info_finish_trap), OTP-29.1.1.
@@ -634,16 +664,11 @@ extern "C" fn bif_trace_info_finish_trap(c_p: *mut ProcessHeader, reg: *mut u64,
         return arinsal_term::THE_NON_VALUE;
     };
     let [arg] = bif_args::<1>(reg);
-    let runtime = process.runtime;
-    let state = runtime
-        .trace_info_state
-        .lock()
-        .unwrap()
-        .take()
+    let state = TRACE_INFO_STATE
+        .with_pending(Option::take)
         .expect("trace info finished");
     debug_assert_eq!(state.phase, 3);
     let mut info = trace_bp::function_info(
-        process,
         state.session.key(),
         Some(state.code_info),
         export_info(&state.mfa),
@@ -660,7 +685,7 @@ extern "C" fn bif_trace_info_finish_trap(c_p: *mut ProcessHeader, reg: *mut u64,
         trap.is_active.store(false, Ordering::Relaxed);
     })
     .expect("the private trap has its magic reference");
-    release_code_mod_permission(runtime);
+    release_code_mod_permission();
     bif_ret(c_p, i, result)
 }
 
@@ -709,7 +734,8 @@ pub(crate) extern "C" fn erts_internal_system_monitor_1(
     i: u64,
 ) -> u64 {
     crate::natives::bif::bif_process(c_p, reg, i, |process, [session]| {
-        crate::natives::erts_debug::system_monitor_get(process, session)
+        let session = system_monitor::resolve(session)?;
+        system_monitor::get(process, session.get())
     })
 }
 
@@ -720,8 +746,13 @@ pub(crate) extern "C" fn erts_internal_system_monitor_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process(c_p, reg, i, |process, args: [Term; 3]| {
-        crate::natives::erts_debug::system_monitor_set(process, &args)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [session, receiver, list]| {
+        let session = system_monitor::resolve(session)?;
+        let c_p = crate::proc_create::raw::bif_process_fields(c_p);
+        crate::erts_proc_sched_data(process, |process, esdp| {
+            system_monitor::set(process, c_p, esdp, session.get(), receiver, list)
+        })
+        .expect("system_monitor runs on a scheduler")
     })
 }
 
@@ -759,17 +790,12 @@ fn caller_pid(process: &Process) -> Result<crate::Pid, VmError> {
 fn atom_name(term: Term) -> Option<String> {
     Some(global_atoms().text(term.as_atom()?)?.to_string())
 }
-/// Resolve the session used by the system-monitor trace BIFs.
-pub(crate) fn trace_session_id(process: &Process, session: Term) -> Option<u64> {
-    live_session(process, session).map(|session| session.key())
+fn default_session() -> SessionRef {
+    crate::trace::raw::reference(erts_trace_session_0())
 }
 
-fn default_session(process: &Process) -> SessionRef {
-    crate::trace::session_object_for_process(process, 0).expect("the legacy trace session exists")
-}
-
-fn live_session(process: &Process, session: Term) -> Option<SessionRef> {
-    crate::trace::term_to_session(process, session, false)
+fn live_session(session: Term) -> Option<SessionRef> {
+    crate::trace::term_to_session(session, false)
 }
 
 // Port of erts/emulator/beam/erl_process.h:1740 (F_TRACE_FLAG), OTP-29.1.1.
@@ -846,7 +872,7 @@ fn trace(
     let mut tracer = if session == 0 {
         crate::trace::Tracer::Pid(caller)
     } else {
-        match crate::trace::session_tracer(process, session).ok_or_else(badarg)? {
+        match crate::trace::session_tracer(session).ok_or_else(badarg)? {
             crate::trace::Tracer::Default => crate::trace::Tracer::Pid(caller),
             tracer => tracer,
         }
@@ -866,7 +892,7 @@ fn trace(
         // tracer is fixed at creation, so `{tracer, _}` is only valid for the legacy session.
         if session != 0
             && !matches!(
-                crate::trace::session_tracer(process, session),
+                crate::trace::session_tracer(session),
                 Some(crate::trace::Tracer::Default)
             )
         {
@@ -903,8 +929,7 @@ fn trace(
         crate::trace::start_trace(process, trace_session, pid, on, process_mask, &tracer)
     } else if spec.is_port() {
         // erl_bif_trace.c:978: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_TRACER_LOOKUP).
-        runtime
-            .ports
+        crate::port::erts_port()
             .id2port_sflgs(spec, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
                 crate::trace::start_port_trace(runtime, trace_session, port, on, port_mask, &tracer)
             })
@@ -936,7 +961,7 @@ fn trace(
             if existing && ports {
                 // erl_bif_trace.c (erts_set_trace_flags): erts walks the port table with
                 // thread progress blocked; here each port is changed under its prt->lock.
-                runtime.ports.for_each(|port| {
+                crate::port::erts_port().for_each(|port| {
                     if port.serialized(|| {
                         crate::trace::start_port_trace(
                             runtime,
@@ -954,7 +979,6 @@ fn trace(
             }
             if new && !only_ports && process_mask != 0 {
                 crate::trace::configure_new_processes(
-                    runtime,
                     trace_session,
                     on,
                     process_mask,
@@ -962,13 +986,7 @@ fn trace(
                 );
             }
             if new && !only_procs && port_mask != 0 {
-                crate::trace::configure_new_ports(
-                    runtime,
-                    trace_session,
-                    on,
-                    port_mask,
-                    tracer.clone(),
-                );
+                crate::trace::configure_new_ports(trace_session, on, port_mask, tracer.clone());
             }
             matches
         };
@@ -1149,33 +1167,23 @@ fn trace_info(
     continued: &mut bool,
 ) -> Result<Term, VmError> {
     let session = trace_session.map_or(0, SessionRef::key);
-    if trace_session.is_some() && atom_name(spec).as_deref() == Some("system") {
+    if let Some(trace_session) = trace_session
+        && atom_name(spec).as_deref() == Some("system")
+    {
         if atom_name(item).as_deref() != Some("all") {
             return Err(badarg());
         }
-        let runtime = process.runtime;
-        let state = runtime
-            .session_monitors
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(owner, _)| *owner == session)
-            .map(|(_, state)| state.clone());
-        let options = state.map_or_else(Vec::new, |state| {
-            crate::natives::erts_debug::monitor_options_for_trace_info(&state.options)
-        });
-        let options = arinsal_term::from_owned(
-            &arinsal_etf::OwnedTerm::list(options),
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .map_err(|_| badarg())?;
-        return make_tuple(process, &[spec, options]);
+        return Ok(system_monitor::make_result(
+            process,
+            trace_session.get(),
+            spec,
+        ));
     }
     if atom_name(spec).as_deref() == Some("on_load") {
         if trace_session.is_none() && atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace_bp::on_load_patterns_of(process)
+            let refs = crate::trace_bp::on_load_patterns_of()
                 .into_iter()
-                .filter_map(|(session, _)| crate::trace::session_ref(process, session))
+                .filter_map(|(session, _)| crate::trace::session_ref(session))
                 .collect();
             let refs = trace_session_refs_term(process, refs)?;
             return make_tuple(process, &[item, refs]);
@@ -1186,14 +1194,14 @@ fn trace_info(
         && matches!(event.as_str(), "send" | "receive")
     {
         if trace_session.is_none() && atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace::event_session_refs(process, &event);
+            let refs = crate::trace::session_refs();
             let refs = trace_session_refs_term(process, refs)?;
             return make_tuple(process, &[item, refs]);
         }
         if atom_name(item).as_deref() != Some("match_spec") {
             return Err(badarg());
         }
-        let (enabled, match_spec) = crate::trace::event_match_spec(process, session, &event);
+        let (enabled, match_spec) = crate::trace::event_match_spec(session, &event);
         let value = if !enabled {
             Term::atom(arinsal_term::atoms::FALSE)
         } else if let Some(match_spec) = match_spec {
@@ -1213,7 +1221,7 @@ fn trace_info(
     {
         // Port of erts/emulator/beam/erl_bif_trace.c:2427-2468
         // (trace_info_sessions), OTP-29.1.1.
-        let refs = crate::trace::session_refs(process)
+        let refs = crate::trace::session_refs()
             .into_iter()
             .map(|(name, weak_id)| {
                 let name = Term::atom(global_atoms().intern(&name).expect("session name atom"));
@@ -1230,7 +1238,7 @@ fn trace_info(
     }
     if matches!(atom_name(spec).as_deref(), Some("new" | "new_processes")) {
         if trace_session.is_none() && atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace::new_process_session_refs(process);
+            let refs = crate::trace::new_process_session_refs();
             let refs = trace_session_refs_term(process, refs)?;
             return make_tuple(process, &[item, refs]);
         }
@@ -1252,7 +1260,7 @@ fn trace_info(
     }
     if atom_name(spec).as_deref() == Some("new_ports") {
         if trace_session.is_none() && atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace::new_port_session_refs(process);
+            let refs = crate::trace::new_port_session_refs();
             let refs = trace_session_refs_term(process, refs)?;
             return make_tuple(process, &[item, refs]);
         }
@@ -1277,11 +1285,11 @@ fn trace_info(
         return trace_info_function(process, trace_session, mfa, item, continued);
     }
     if spec.is_port() {
-        if !crate::port::is_live(process, spec) {
+        if !crate::port::is_live(spec) {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
         if trace_session.is_none() && atom_name(item).as_deref() == Some("session") {
-            let refs = crate::trace::port_session_refs(process, spec)
+            let refs = crate::trace::port_session_refs(spec)
                 .into_iter()
                 .map(|(name, weak_id)| {
                     let name = Term::atom(global_atoms().intern(&name).expect("session name atom"));
@@ -1477,9 +1485,9 @@ fn trace_info_function(
         let Some(local) = local else {
             return make_tuple(process, &[item, Term::atom(arinsal_term::atoms::UNDEFINED)]);
         };
-        let refs = trace_bp::sessions_for_function(process, local, export)
+        let refs = trace_bp::sessions_for_function(local, export)
             .into_iter()
-            .filter_map(|session| crate::trace::session_ref(process, session))
+            .filter_map(crate::trace::session_ref)
             .collect();
         let refs = trace_session_refs_term(process, refs)?;
         return make_tuple(process, &[item, refs]);
@@ -1493,13 +1501,13 @@ fn trace_info_function(
         "all" => WANT_TRACE | WANT_META | WANT_COUNT | WANT_TIME | WANT_MEMORY,
         _ => return Err(badarg()),
     };
-    let info = trace_bp::function_info(process, session.key(), local, export, want);
+    let info = trace_bp::function_info(session.key(), local, export, want);
     if local.is_none() && info.got == 0 {
         return make_tuple(process, &[item, Term::atom(arinsal_term::atoms::UNDEFINED)]);
     }
     if info.counters_active {
         let local = local.expect("call time and memory are local breakpoints");
-        trace_bp::prepare_timem_info(process, session.key(), local, want);
+        trace_bp::prepare_timem_info(session.key(), local, want);
         trace_info_trap(process, session.clone(), mfa, local, item, want);
         *continued = true;
         return Ok(Term::NON_VALUE);
@@ -1677,7 +1685,7 @@ fn compile_trace_pattern(
 /// `trace_info(on_load, Key)` of a session.
 // Port of erts/emulator/beam/erl_bif_trace.c:2292-2420 (trace_info_on_load), OTP-29.1.1.
 fn trace_info_on_load(process: &mut Process, session: u64, item: Term) -> Result<Term, VmError> {
-    let Some(state) = crate::trace_bp::on_load_pattern(process, session) else {
+    let Some(state) = crate::trace_bp::on_load_pattern(session) else {
         return make_tuple(process, &[item, Term::atom(arinsal_term::atoms::FALSE)]);
     };
     let flags = state.flags;
@@ -1789,7 +1797,7 @@ fn trace_pattern(
         erts_bif_yield_return(process, matches);
         return Ok(Term::NON_VALUE);
     }
-    release_code_mod_permission(process.runtime);
+    release_code_mod_permission();
     result.map(|(matches, _)| matches)
 }
 
@@ -1830,14 +1838,14 @@ fn stage_trace_pattern(
             }
             (true, match_spec)
         };
-        crate::trace::stage_event_pattern(process, trace_session, &event, enabled, match_spec);
+        crate::trace::stage_event_pattern(trace_session, &event, enabled, match_spec);
         let finish = FinishBp::new(trace_session.clone(), enabled, false, false);
         return Ok((Term::small(1).expect("one matched event"), Some(finish)));
     }
     let flag_values = list(flags).ok_or_else(badarg)?;
     // Port of erts/emulator/beam/erl_bif_trace.c:344-420 (trace_pattern flag list), OTP-29.1.1.
     let session_tracer_nil = matches!(
-        crate::trace::session_tracer(process, session),
+        crate::trace::session_tracer(session),
         None | Some(crate::trace::Tracer::Default)
     );
     let mut names: Vec<String> = Vec::new();
@@ -1854,7 +1862,7 @@ fn stage_trace_pattern(
             "local" | "call_count" | "call_time" | "call_memory" if !is_global => {}
             "meta" if !is_global => {
                 if meta_tracer.is_none() {
-                    meta_tracer = Some(match crate::trace::session_tracer(process, session) {
+                    meta_tracer = Some(match crate::trace::session_tracer(session) {
                         None | Some(crate::trace::Tracer::Default) => {
                             crate::trace::Tracer::Pid(process.self_pid().ok_or_else(badarg)?)
                         }
@@ -1911,7 +1919,6 @@ fn stage_trace_pattern(
     }
     let (mfa, specified) = trace_bp::get_bp_mfa(spec).ok_or_else(badarg)?;
     let (count, finish) = erts_set_trace_pattern(
-        process,
         trace_session,
         &mfa,
         specified,
@@ -1931,7 +1938,6 @@ fn stage_trace_pattern(
 // Port of erts/emulator/beam/erl_bif_trace.c:2621 (erts_set_trace_pattern), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The arguments of erts_set_trace_pattern.
 pub(crate) fn erts_set_trace_pattern(
-    process: &Process,
     session: &SessionRef,
     mfa: &ErtsCodeMfa,
     specified: usize,
@@ -1950,7 +1956,6 @@ pub(crate) fn erts_set_trace_pattern(
     finish.functions = trace_bp::erts_bp_match_functions(mfa, specified, false);
     finish.exports = trace_bp::erts_bp_match_export(mfa, specified);
     trace_bp::stage_trace_pattern(
-        process,
         session.key(),
         &finish.functions,
         &finish.exports,
@@ -1979,17 +1984,16 @@ fn export_info(mfa: &ErtsCodeMfa) -> Option<usize> {
 
 /// Apply the session's on-load configuration while code loading blocks thread progress.
 // Port of erts/emulator/beam/beam_bif_load.c:944 (set_on_load_trace_pattern), OTP-29.1.1.
-pub(crate) fn set_on_load_trace_pattern(process: &Process, module: arinsal_term::Atom) {
+pub(crate) fn set_on_load_trace_pattern(module: arinsal_term::Atom) {
     let mfa = ErtsCodeMfa {
         module: crate::native_hooks::raw(Term::atom(module)),
         function: 0,
         arity: 0,
     };
-    crate::trace::walk_sessions(process.runtime, |session| {
+    crate::trace::walk_sessions(|session| {
         let pattern = session.on_load.read().unwrap();
         if pattern.is_on {
             let (_, mut finish) = erts_set_trace_pattern(
-                process,
                 &crate::trace::raw::reference(session),
                 &mfa,
                 1,
@@ -1999,7 +2003,7 @@ pub(crate) fn set_on_load_trace_pattern(process: &Process, module: arinsal_term:
                 pattern.flags,
                 &pattern.meta_tracer,
             );
-            while finish.finish_breakpointing(process.runtime) {}
+            while finish.finish_breakpointing() {}
         }
         true
     });

@@ -12,7 +12,7 @@ pub(crate) fn dist_command(port: &crate::drv::Port, initial_reds: i32) -> i32 {
 // Port of erts/emulator/beam/erl_trace.c:2299-2324 (trace_sched_ports_where), OTP-29.1.1.
 pub(crate) fn trace_sched_port(port: &crate::drv::Port, scheduled_in: bool, where_: Option<&str>) {
     let runtime = port.runtime();
-    if !crate::trace::port_trace_enabled(runtime, port.id(), crate::trace::RUNNING_PORTS) {
+    if !crate::trace::port_trace_enabled(port.id(), crate::trace::RUNNING_PORTS) {
         return;
     }
     let where_term = where_.map_or_else(|| Term::small(0).unwrap(), crate::atom_cache::put);
@@ -26,18 +26,7 @@ pub(crate) fn trace_sched_port(port: &crate::drv::Port, scheduled_in: bool, wher
 }
 
 pub(crate) fn task_done(port: &crate::drv::Port, op: &str, elapsed_ns: u64) {
-    let runtime = port.runtime();
-    if !crate::natives::erts_debug::runtime_long_schedule_monitored(runtime) {
-        return;
-    }
-    let handle = port;
-    crate::natives::erts_debug::after_port_task(
-        runtime,
-        port.id(),
-        handle.owner_pid(),
-        op,
-        elapsed_ns,
-    );
+    crate::natives::erts_debug::after_port_task(port.id(), op, elapsed_ns);
 }
 
 // Port of erts/emulator/beam/io.c:3388,3522,5878 (receiver lookup in deliver_read_message,
@@ -305,7 +294,7 @@ pub(crate) fn set_busy(port: &crate::drv::Port, on: bool) {
     let handle = port;
     // Processes suspended on distribution ports are normally queued on the dist entry.
     if !on && handle.dist_entry().is_some() {
-        crate::dist::erts_dist_port_not_busy(port.runtime(), port.id());
+        crate::dist::erts_dist_port_not_busy(port.id());
     }
 }
 
@@ -335,10 +324,6 @@ pub(crate) fn read_port_timer(port: &crate::drv::Port, handle: u64) -> i64 {
     raw::read_port_timer(port.runtime(), handle)
 }
 
-pub(crate) fn enqueue_port(port: &crate::drv::Port) {
-    raw::enqueue_port(port.scheduler(), port);
-}
-
 pub(crate) fn release_port(port: &crate::drv::Port) {
     raw::schedule_release_port(port);
 }
@@ -360,8 +345,8 @@ pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -
         crate::proc_create::OriginMonitor::PortOrigin,
     );
     // The caller's prt->lock orders a racing erts_fire_port_monitor after the insert.
-    let sent = port.scheduler().signal(
-        port.owner_pid(),
+    let sent = crate::erts_proc_sig_send_from(
+        port.id(),
         target,
         crate::Signal::Monitor { half: target_half },
     );
@@ -385,11 +370,7 @@ pub(crate) fn demonitor_process(port: &crate::drv::Port, monitor: u64) -> bool {
         return false;
     };
     let pid = Pid::from_internal(origin.view().other());
-    let _ = port.scheduler().signal(
-        port.owner_pid(),
-        pid,
-        crate::Signal::DemonitorOrigin(origin),
-    );
+    let _ = crate::erts_proc_sig_send_from(port.id(), pid, crate::Signal::DemonitorOrigin(origin));
     true
 }
 
@@ -460,45 +441,28 @@ pub(crate) fn create_port(
         handle.reference_referenced();
     }
     drop(list);
-    let reservation = reserve_port_id(runtime)
-        .inspect_err(|_| {
-            crate::ddll::port_closed(&driver);
-            crate::ddll::port_freed(scheduler, &driver);
-        })
-        .ok()?;
-    let port_id = reservation.id();
     let parallelism = creator.sched_flags() & crate::drv::port_task::PTS_FLG_PARALLELISM != 0;
-    let handle = make_driver_handle(
-        port_id,
-        owner,
-        true,
-        name.to_owned(),
-        runtime,
-        Arc::clone(&driver),
-    )
-    .inspect_err(|_| {
-        crate::ddll::port_closed(&driver);
-        crate::ddll::port_freed(scheduler, &driver);
-    })
-    .ok()?;
+    let handle = make_driver_handle(owner, true, name.to_owned(), Arc::clone(&driver));
     let drv_port = handle.arc();
-    raw::publish_created_port(creator, &drv_port, || {
-        drv_port.init_run_queue(scheduler.current_run_queue());
+    let port = raw::publish_created_port(creator, &drv_port, || {
         drv_port.set_parallelism(parallelism);
-        runtime.ports.insert(handle.clone());
-        reservation.commit();
-        install_drv_data(&handle);
+        let port_id = erts_port()
+            .insert(handle.clone())
+            .inspect_err(|_| {
+                crate::ddll::port_closed(&driver);
+            })
+            .ok()?;
+        crate::trace::port_opened(&drv_port);
         // io.c (driver_create_port): a failed link still releases the port's
         // driver reference through the normal erts_port_free path.
-        if scheduler
-            .signal(owner, owner, crate::Signal::PortLink(port_id))
-            .is_err()
+        if crate::erts_proc_sig_send_from(port_id, owner, crate::Signal::PortLink(port_id)).is_err()
         {
             crate::ddll::port_closed(&driver);
             kill_port(&handle);
             return None;
         }
-        crate::trace::port_opened(runtime, &drv_port);
         Some(drv_port.arc())
-    })
+    })?;
+    install_drv_data(&port);
+    Some(port)
 }

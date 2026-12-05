@@ -10,6 +10,8 @@
 //! the scheduler. `erts_internal:suspend_process/2` is `bif_table[].f` (`BIF_RET` of
 //! `erts_internal_suspend_process_2`; `maybe_elevate_sig_handling_prio` is the send path).
 
+use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MIN_SIZE};
+use crate::erl_process::{ERTS_DEFAULT_SPO_FLAGS, SPO_ASYNC_DIST, SPO_OFF_HEAP_MSGQ};
 use crate::natives::bif::{badarg, bif_ret};
 use crate::proc_create::AliasMode;
 use crate::process::{MaxHeap, Message, Runtime};
@@ -17,6 +19,7 @@ use crate::{Pid, Priority};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, atoms};
+use std::sync::atomic::Ordering;
 
 /// `ErlSpawnOpts`: the options `erl_create_process` takes.
 // Port of erts/emulator/beam/erl_process.h (ErlSpawnOpts, SPO_* flags), OTP-29.1.1.
@@ -36,8 +39,8 @@ pub(crate) struct ErlSpawnOpts {
     pub priority: Priority,
     /// `scheduler`: 0 is unbound.
     pub scheduler: usize,
-    /// `SPO_OFF_HEAP_MSGQ` / `SPO_ON_HEAP_MSGQ` when given; `None` keeps the system default.
-    pub off_heap_msgq: Option<bool>,
+    /// `SPO_OFF_HEAP_MSGQ`, selected by the boot default or a spawn option.
+    pub off_heap_msgq: bool,
     /// `SPO_ASYNC_DIST`.
     pub async_dist: bool,
     /// `SPO_SYSTEM_PROC`, set by `erl_spawn_system_process` (erl_init.c).
@@ -94,21 +97,22 @@ pub(crate) fn system_limit() -> VmError {
 impl ErlSpawnOpts {
     /// `ERTS_SET_DEFAULT_SPAWN_OPTS(&so)`: `erts_default_spo_flags`, no options, `spawn_reply`.
     // Port of erts/emulator/beam/erl_process.h (ERTS_SET_DEFAULT_SPAWN_OPTS), OTP-29.1.1.
-    pub(crate) fn new(runtime: &Runtime) -> Self {
-        let defaults = crate::natives::sys::gc_defaults(runtime);
+    pub(crate) fn new() -> Self {
+        let flags = ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
         Self {
             link: false,
             link_priority: false,
             monitor: None,
             use_args: false,
-            min_heap_size: defaults.min_heap_size() as usize,
-            min_vheap_size: defaults.min_bin_vheap_size() as usize,
-            max_gen_gcs: defaults.max_gen_gcs(),
-            max_heap: defaults.max_heap(),
+            // Only erts_parse_spawn_opts fills these fields for SPO_USE_ARGS.
+            min_heap_size: 0,
+            min_vheap_size: 0,
+            max_gen_gcs: 0,
+            max_heap: MaxHeap::default(),
             priority: Priority::Normal,
             scheduler: 0,
-            off_heap_msgq: None,
-            async_dist: defaults.async_dist(),
+            off_heap_msgq: flags & SPO_OFF_HEAP_MSGQ != 0,
+            async_dist: flags & SPO_ASYNC_DIST != 0,
             system_proc: false,
             r#async: false,
             no_smsg: false,
@@ -139,7 +143,11 @@ pub(crate) fn erts_parse_spawn_opts(
     mut tag: Option<&mut Term>,
     message_opt: bool,
 ) -> ParseResult {
-    *sop = ErlSpawnOpts::new(runtime);
+    *sop = ErlSpawnOpts::new();
+    sop.min_heap_size = H_MIN_SIZE.load(Ordering::Relaxed) as usize;
+    sop.min_vheap_size = BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as usize;
+    sop.max_heap = crate::erl_gc::max_heap_size();
+    sop.max_gen_gcs = ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16;
     if let Some(tag) = tag.as_deref_mut() {
         *tag = sop.tag;
     }
@@ -209,9 +217,9 @@ fn parse_tuple_option(
         }
     } else if arg == atom(atoms::MESSAGE_QUEUE_DATA) {
         if val == atom(atoms::ON_HEAP) {
-            sop.off_heap_msgq = Some(false);
+            sop.off_heap_msgq = false;
         } else if val == atom(atoms::OFF_HEAP) {
-            sop.off_heap_msgq = Some(true);
+            sop.off_heap_msgq = true;
         } else {
             return false;
         }
@@ -222,10 +230,10 @@ fn parse_tuple_option(
             return false;
         }
         sop.min_heap_size =
-            crate::natives::sys::normalize_spawn_heap_minimum(runtime, Some(size as usize), false);
+            crate::erl_gc::process_heap_minimum(size, H_MIN_SIZE.load(Ordering::Relaxed));
     } else if arg == atom(atoms::MAX_HEAP_SIZE) {
         sop.use_args = true;
-        match crate::natives::proc::parse_max_heap_from(val, sop.max_heap) {
+        match crate::natives::proc::parse_max_heap_from(val, crate::erl_gc::max_heap_size()) {
             Ok(limit) => sop.max_heap = limit,
             Err(()) => return false,
         }
@@ -235,14 +243,14 @@ fn parse_tuple_option(
             return false;
         }
         sop.min_vheap_size =
-            crate::natives::sys::normalize_spawn_heap_minimum(runtime, Some(size as usize), true);
+            crate::erl_gc::process_heap_minimum(size, BIN_VH_MIN_SIZE.load(Ordering::Relaxed));
     } else if arg == atom(atoms::FULLSWEEP_AFTER) && val.as_small().is_some() {
         sop.use_args = true;
         let gcs = val.as_small().unwrap_or(-1);
         if gcs < 0 {
             return false;
         }
-        sop.max_gen_gcs = gcs.min(i64::from(u16::MAX)) as u16;
+        sop.max_gen_gcs = gcs as u16;
     } else if arg == atom(atoms::SCHEDULER) && val.as_small().is_some() {
         sop.use_args = true;
         let scheduler = val.as_small().unwrap_or(-1);
@@ -377,10 +385,7 @@ pub(crate) fn erl_create_process(
         )?;
     }
     // Activate the child after releasing its main lock.
-    crate::erts_proc_sched_data(parent, |_, esdp| {
-        crate::erts_schedule_spawned(esdp, spawned)
-    })
-    .ok_or_else(|| VmError::Unsupported("spawn outside a normal scheduler".into()))?;
+    crate::erts_schedule_spawned(spawned);
     Ok(pid_term)
 }
 
@@ -519,7 +524,6 @@ fn create_child(
     let parent_probe = *parent
         .signal_probe()
         .expect("a running process has a signal probe");
-    let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
     // `SPO_USE_ARGS`: the parsed values; otherwise H_MIN_SIZE, BIN_VH_MIN_SIZE, H_MAX_SIZE and
     // erts_max_gen_gcs.
     let (min_heap, min_bin_vheap, fullsweep_after, max_heap, priority, bound) = if so.use_args {
@@ -533,10 +537,10 @@ fn create_child(
         )
     } else {
         (
-            crate::natives::sys::normalize_spawn_heap_minimum(runtime, None, false),
-            defaults.min_bin_vheap_size as usize,
-            defaults.fullsweep_after,
-            defaults.max_heap_size,
+            H_MIN_SIZE.load(Ordering::Relaxed) as usize,
+            BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as usize,
+            ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16,
+            crate::erl_gc::max_heap_size(),
             Priority::Normal,
             None,
         )
@@ -562,7 +566,7 @@ fn create_child(
             .heap
             .set_flag(arinsal_term::pflags::F_ASYNC_DIST, so.async_dist);
         child.set_max_heap(max_heap);
-        if so.off_heap_msgq == Some(true) {
+        if so.off_heap_msgq {
             child.init_off_heap_msgq();
         }
         // Port of erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1.

@@ -541,7 +541,6 @@ pub extern "C" fn beam_jit_load_nif(
     let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
         return BeamJitNifLoadRet::Error;
     };
-    let runtime = process.runtime;
     if !crate::code_ix::try_seize_code_mod_permission(process) {
         // Yield and try again.
         process.heap.abi.current = std::ptr::null();
@@ -551,7 +550,7 @@ pub extern "C" fn beam_jit_load_nif(
     let path = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 0));
     let info = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 1));
     let result = crate::natives::nif::erts_load_nif(c_p.cast(), i, path, info);
-    crate::code_ix::release_code_mod_permission(runtime);
+    crate::code_ix::release_code_mod_permission();
     match result {
         Ok(value) if !value.is_non_value() => {
             crate::raw::beam_common_ffi::write_word(reg, crate::native_hooks::raw(value));

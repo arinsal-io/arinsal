@@ -786,7 +786,7 @@ fn stack_skips_return_addresses_and_catch_markers() {
 #[ignore = "release-mode throughput measurement"]
 fn gc_throughput() {
     arinsal_term::init_global_literals();
-    arinsal_term::set_gc_clock_for_long_gc(true);
+    arinsal_term::erts_system_monitor_long_gc.store(1, Ordering::Relaxed);
     fn measure(label: &str, mut heap: ProcessHeap, root: Term) {
         heap.set_fullsweep_after(0);
         let mut roots = [root];

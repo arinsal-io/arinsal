@@ -5,23 +5,55 @@
 //! system messages (`system_monitor`, `system_profile` and logger events); one dispatcher
 //! thread delivers them in order. `SYS_MSG_TYPE_PROC_MSG` is sent by `erts_send_sys_msg_proc`.
 
-use crate::drv::erl_trace::{SYS_MESSAGE_QUEUE, SysMessageQueue, SysMsgQ};
+use crate::Pid;
 use crate::natives::sys::{printf_t, reset_system_logger};
-use crate::process::{Message, Runtime};
-use crate::{Pid, Scheduler};
+use crate::process::Message;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::io::Write as _;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod raw;
+pub(crate) mod system_monitor;
 
-pub(crate) use crate::drv::erl_trace::SysMsgType;
+use raw::{SYS_MESSAGE_QUEUE, SysMessageQueue};
 
-struct NodeHandle {
-    scheduler: Arc<Scheduler>,
-    runtime: &'static Runtime,
+/// `SYS_MSG_TYPE_*`, used by the system message dispatcher.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum SysMsgType {
+    ProcMsg,
+    Sysmon,
+    Sysprof,
+    Errlgr,
+}
+
+#[repr(C)]
+struct SysMsgQ {
+    ty: SysMsgType,
+    session: Option<crate::trace::raw::SessionRef>,
+    from: Term,
+    to: Term,
+    term: Term,
+    heap: Option<arinsal_term::message::MessageHeap>,
+}
+
+static SYSTEM_LOGGER: AtomicU64 = AtomicU64::new(Term::atom(atoms::LOGGER).word());
+
+/// Read the default error logger destination.
+// Port of erl_trace.c (erts_get_system_logger), OTP-29.1.1.
+pub(crate) fn erts_get_system_logger() -> Term {
+    Term::from_immed_word(SYSTEM_LOGGER.load(Ordering::Relaxed))
+        .expect("system_logger is an atom or pid")
+}
+
+/// Replace the default error logger destination.
+// Port of erl_trace.c (erts_set_system_logger), OTP-29.1.1.
+pub(crate) fn erts_set_system_logger(logger: Term) -> Term {
+    Term::from_immed_word(SYSTEM_LOGGER.swap(logger.word(), Ordering::Relaxed))
+        .expect("system_logger is an atom or pid")
 }
 
 /// `system_seq_tracer` and `system_profile`, protected by `sys_trace_rwmtx`.
@@ -30,52 +62,69 @@ struct SystemTraceGlobals {
     system_profile: Option<OwnedTerm>,
 }
 
-static SYSTEM_TRACE_GLOBALS: RwLock<SystemTraceGlobals> = RwLock::new(SystemTraceGlobals {
-    system_seq_tracer: None,
-    system_profile: None,
-});
+use raw::{with_system_trace_read, with_system_trace_write};
 
 /// Replace the system sequential tracer and return its previous value.
 // Port of erts/emulator/beam/erl_trace.c (`erts_set_system_seq_tracer`), OTP-29.1.1.
 pub(crate) fn set_system_seq_tracer(tracer: Option<Arc<OwnedTerm>>) -> Option<Arc<OwnedTerm>> {
-    let mut globals = SYSTEM_TRACE_GLOBALS.write().unwrap();
-    std::mem::replace(&mut globals.system_seq_tracer, tracer)
+    with_system_trace_write(|globals| std::mem::replace(&mut globals.system_seq_tracer, tracer))
 }
 
 /// Read a reference-counted system sequential tracer.
 // Port of erts/emulator/beam/erl_trace.c (`erts_get_system_seq_tracer`), OTP-29.1.1.
 pub(crate) fn get_system_seq_tracer() -> Option<Arc<OwnedTerm>> {
-    SYSTEM_TRACE_GLOBALS
-        .read()
-        .unwrap()
-        .system_seq_tracer
-        .clone()
+    with_system_trace_read(|globals| globals.system_seq_tracer.clone())
 }
 
 /// Replace the process-wide system profiler destination.
 // Port of erts/emulator/beam/erl_trace.c (`erts_set_system_profile`), OTP-29.1.1.
 pub(crate) fn set_system_profile(profile: Option<OwnedTerm>) {
-    SYSTEM_TRACE_GLOBALS.write().unwrap().system_profile = profile;
+    with_system_trace_write(|globals| globals.system_profile = profile);
 }
 
 /// Read the process-wide system profiler destination.
 // Port of erts/emulator/beam/erl_trace.c (`erts_get_system_profile`), OTP-29.1.1.
 pub(crate) fn get_system_profile() -> Option<OwnedTerm> {
-    SYSTEM_TRACE_GLOBALS.read().unwrap().system_profile.clone()
+    with_system_trace_read(|globals| globals.system_profile.clone())
+}
+
+/// Reset system trace receivers that are exiting and leave cleanup to the dispatcher.
+// Port of erl_trace.c (erts_trace_check_exiting, exiting_reset), OTP-29.1.1.
+pub(crate) fn erts_trace_check_exiting(exiting: Pid) {
+    use crate::natives::erl_bif_trace::{erts_trace_session_0, erts_trace_session_list_lock};
+
+    let exiting = Term::from(exiting);
+    let list = erts_trace_session_list_lock();
+    let head = erts_trace_session_0();
+    let reset = list.read_with(head, |mut sessions| {
+        with_system_trace_read(|_| {
+            sessions.any(|session| session.system_monitor.receiver_unlocked() == exiting)
+        })
+    });
+    if reset {
+        list.write_with(head, |sessions| {
+            with_system_trace_write(|_| {
+                for session in sessions {
+                    if session.system_monitor.receiver_unlocked() == exiting {
+                        session.system_monitor.reset_receiver_unlocked();
+                    }
+                }
+            });
+        });
+    }
 }
 
 /// Port of erl_trace.c `init_sys_msg_dispatcher`, called from `erts_init_trace` at node start.
 /// The queue and its thread are process-wide, as in erts.
-pub(crate) fn init_sys_msg_dispatcher(runtime: &'static Runtime) -> Result<(), crate::VmError> {
-    let node = NodeHandle {
-        scheduler: runtime.scheduler()?.clone(),
-        runtime,
-    };
+pub(crate) fn init_sys_msg_dispatcher() {
+    raw::init_system_trace_lock();
+    crate::natives::erl_bif_trace::erts_bif_trace_init();
+    SYS_MESSAGE_QUEUE.init();
     std::thread::Builder::new()
         .name("erts_smsg_disp".into())
-        .spawn(move || sys_msg_dispatcher_func(&SYS_MESSAGE_QUEUE, node))
+        .spawn(|| sys_msg_dispatcher_func(&SYS_MESSAGE_QUEUE))
         .expect("system message dispatcher thread");
-    Ok(())
+    crate::natives::erl_nif::init_tracer_nif();
 }
 
 /// `msg` and `bp` of an `ErtsSysMsgQ`: the term and the message buffer it was built in.
@@ -83,13 +132,53 @@ pub(crate) type SysMsg = (Term, Option<arinsal_term::message::MessageHeap>);
 
 /// Port of erl_trace.c `enqueue_sys_msg`: append to the queue and wake the dispatcher.
 pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, (term, heap): SysMsg) {
-    crate::drv::erl_trace::enqueue_sys_msg(SysMsgQ {
-        ty,
-        from: from.and_then(Pid::to_term).unwrap_or(Term::NIL),
-        to,
-        term,
-        heap,
-    });
+    SYS_MESSAGE_QUEUE.lock().push(
+        SysMsgQ {
+            ty,
+            session: None,
+            from: from.and_then(Pid::to_term).unwrap_or(Term::NIL),
+            to,
+            term,
+            heap,
+        },
+        None,
+    );
+}
+
+/// Queue a monitor event under the trace-session list read lock.
+// Port of erl_trace.c (monitor_generic, enqueue_sys_msg), OTP-29.1.1.
+pub(crate) fn enqueue_sysmon(
+    from: Term,
+    session: &crate::trace::ErtsTraceSession,
+    (term, heap): SysMsg,
+) {
+    SYS_MESSAGE_QUEUE.lock().push(
+        SysMsgQ {
+            ty: SysMsgType::Sysmon,
+            session: None,
+            from,
+            to: session.system_monitor.receiver_unlocked(),
+            term,
+            heap,
+        },
+        Some(session),
+    );
+}
+
+/// Queue one error logger message with the current destination.
+// Port of erl_trace.c (erts_queue_error_logger_message), OTP-29.1.1.
+pub(crate) fn erts_queue_error_logger_message(from: Term, (term, heap): SysMsg) {
+    SYS_MESSAGE_QUEUE.lock().push(
+        SysMsgQ {
+            ty: SysMsgType::Errlgr,
+            session: None,
+            from,
+            to: erts_get_system_logger(),
+            term,
+            heap,
+        },
+        None,
+    );
 }
 
 /// Port of erl_trace.c `erts_send_sys_msg_proc`: `SYS_MSG_TYPE_PROC_MSG` to a pid, delivered by
@@ -102,7 +191,7 @@ pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: SysMsg) {
 }
 
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
-fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue, node: NodeHandle) {
+fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue) {
     use crate::{
         erts_thr_progress_active, erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
         erts_thr_progress_update,
@@ -110,90 +199,101 @@ fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue, node: NodeHandle) {
 
     raw::register_dispatcher(smq);
     loop {
-        let mut state = smq.state.lock().unwrap();
-        let end_wait = state.queue.is_empty();
+        let mut state = smq.lock();
+        state.free_previous();
+        let end_wait = state.is_empty();
         if end_wait {
-            state.wait = true;
+            state.set_waiting(true);
             drop(state);
             erts_thr_progress_active(false);
             erts_thr_progress_prepare_wait();
-            state = smq.state.lock().unwrap();
+            state = smq.lock();
         }
-        while state.queue.is_empty() {
-            if state.wait {
-                state = smq.cnd.wait(state).unwrap();
+        while state.is_empty() {
+            if state.waiting() {
+                state.wait();
             }
-            if !state.queue.is_empty() {
+            if !state.is_empty() {
                 break;
             }
-            state.wait = true;
+            state.set_waiting(true);
             drop(state);
             erts_thr_progress_finalize_wait();
             erts_thr_progress_prepare_wait();
-            state = smq.state.lock().unwrap();
+            state = smq.lock();
         }
-        let batch = std::mem::take(&mut state.queue);
+        let batch = state.take_batch();
         drop(state);
         if end_wait {
             erts_thr_progress_finalize_wait();
             erts_thr_progress_active(true);
         }
-        for smqp in batch {
+        batch.for_each(|smqp| {
             erts_thr_progress_update();
-            dispatch(smqp, &node);
-        }
+            dispatch(smqp);
+            drop(smqp.heap.take());
+        });
     }
 }
 
 // The per-message body of `sys_msg_dispatcher_func`.
-fn dispatch(smqp: SysMsgQ, node: &NodeHandle) {
+fn dispatch(smqp: &mut SysMsgQ) {
     let mut receiver = smqp.to;
-    let from = Pid::from_term(smqp.from);
     // SYSMON and SYSPROF: `smqp->from == receiver` drops the message.
-    if matches!(smqp.ty, SysMsgType::Sysmon | SysMsgType::Sysprof)
-        && from.is_some()
-        && from == Pid::from_term(receiver)
-    {
+    if matches!(smqp.ty, SysMsgType::Sysmon | SysMsgType::Sysprof) && smqp.from == receiver {
         return;
     }
     if let Some(pid) = Pid::from_term(receiver) {
-        if node.scheduler.lookup(pid) {
-            let msg = Message::from_system_message(smqp.term, smqp.heap);
-            let _ = node.scheduler.send(from.unwrap_or(pid), pid, msg);
+        let queued = crate::erl_process::erts_proc().with_live_managed(pid, |proc| {
+            proc.queue_dispatched_system_message(|| {
+                Message::from_system_message(smqp.term, smqp.heap.take())
+            })
+        });
+        if queued == Some(true) {
             return;
         }
         if smqp.ty != SysMsgType::Errlgr {
-            return disp_failure(&smqp, receiver, node);
+            return disp_failure(smqp, receiver);
         }
         // Bad logger process: reset to the kernel `logger` process and retry.
         reset_system_logger();
         receiver = Term::atom(atoms::LOGGER);
     }
     if receiver == Term::atom(atoms::LOGGER) {
-        let Some(logger) = node.runtime.reg.whereis_proc_str("logger") else {
-            return disp_failure(&smqp, receiver, node);
-        };
-        if from == Some(logger) {
-            return;
+        let queued = crate::register::erts_whereis_process(atoms::LOGGER, |proc| {
+            smqp.from.word() == proc.pid().word()
+                || proc.queue_dispatched_system_message(|| {
+                    Message::from_system_message(smqp.term, smqp.heap.take())
+                })
+        });
+        if queued != Some(true) {
+            disp_failure(smqp, receiver);
         }
-        let msg = Message::from_system_message(smqp.term, smqp.heap);
-        let _ = node.scheduler.send(from.unwrap_or(logger), logger, msg);
-    } else if receiver == Term::atom(atoms::UNDEFINED) {
-        // dropped
-    } else {
-        disp_failure(&smqp, receiver, node);
+    } else if receiver != Term::atom(atoms::UNDEFINED) {
+        disp_failure(smqp, receiver);
     }
 }
 
 // Port of erl_trace.c `sys_msg_disp_failure`.
-fn disp_failure(smqp: &SysMsgQ, receiver: Term, node: &NodeHandle) {
+fn disp_failure(smqp: &SysMsgQ, receiver: Term) {
     match smqp.ty {
         // sys_msg_disp_failure has no PROC_MSG case: a dead receiver drops the message.
         SysMsgType::ProcMsg => {}
         SysMsgType::Sysmon => {
-            if let Some(pid) = Pid::from_term(receiver) {
-                crate::natives::erts_debug::system_monitor_clear_receiver(node.runtime, pid);
+            let session = smqp
+                .session
+                .as_ref()
+                .expect("system monitor queue session")
+                .get();
+            let monitor = &session.system_monitor;
+            if receiver == Term::NIL && !monitor.settings().enabled() {
+                return;
             }
+            arinsal_thr_progress::erts_thr_progress_block();
+            if receiver == monitor.receiver_unlocked() || receiver == Term::NIL {
+                system_monitor::clear(session);
+            }
+            arinsal_thr_progress::erts_thr_progress_unblock();
         }
         SysMsgType::Sysprof => crate::natives::misc::system_profile_clear(),
         SysMsgType::Errlgr => {

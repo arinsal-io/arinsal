@@ -177,14 +177,10 @@ pub(super) fn incoming_link(
             Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
         let not_inserted = dist_half.dist_insert(&mld).err();
         let signal = Signal::DistLink(crate::SharedPayload(Arc::new(DistLinkHalf::new(proc_half))));
-        if runtime
-            .scheduler()?
-            .signal_ordered_node(remote, to, plain_event_node(signal))
-            .is_ok()
-        {
+        if crate::proc_queue_signal(None, remote, to, plain_event_node(signal)).is_ok() {
             if let Some(dist_half) = not_inserted {
                 // Race: connection already down => send link exit.
-                send_link_exit_noconnection(runtime, dist_half);
+                send_link_exit_noconnection(dist_half);
             }
             return Ok(());
         }
@@ -207,19 +203,18 @@ pub(super) fn incoming_link(
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link_exit_noconnection),
 /// OTP-29.1.1: the `noconnection` exit of the local end of `dist_half`, marked with the link's
 /// connection so that it leaves a link made over a newer connection alone.
-pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dist_half: Link) {
+pub(crate) fn send_link_exit_noconnection(dist_half: Link) {
     let dist = dist_half
         .view()
         .external_dist()
         .expect("distributed link connection");
-    queue_link_exit_noconnection(runtime, &dist_half, dist);
+    queue_link_exit_noconnection(&dist_half, dist);
 }
 
 /// Queue the connection-loss exit on the connection that supplied the link.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_SPAWN_REPLY) and
 // erl_proc_sig_queue.c (erts_proc_sig_send_link_exit_noconnection), OTP-29.1.1.
 pub(super) fn queue_link_exit_noconnection(
-    runtime: &crate::process::Runtime,
     dist_half: &Link,
     dist: &crate::monitor_link::MonLnkDist,
 ) {
@@ -228,22 +223,20 @@ pub(super) fn queue_link_exit_noconnection(
     let local = view.external_local().expect("distributed link local pid");
     let from_tag = Term::atom(arinsal_term::Atom(dist.nodename));
     let to = Pid::from_internal(local);
-    if let Ok(scheduler) = runtime.scheduler() {
-        let node = Message::link_exit_signal(
-            from_tag,
-            from,
-            Term::atom(arinsal_term::atoms::NOCONNECTION),
-            Some(dist.connection_id),
-            Term::NIL,
-        );
-        scheduler.proc_queue_signal(from, to, node);
-    }
+    let node = Message::link_exit_signal(
+        from_tag,
+        from,
+        Term::atom(arinsal_term::atoms::NOCONNECTION),
+        Some(dist.connection_id),
+        Term::NIL,
+    );
+    let _ = crate::proc_queue_signal(None, from, to, node);
 }
 
 /// Send the connection-down signal for one detached link.
 // Port of erts/emulator/beam/dist.c (link_connection_down), OTP-29.1.1.
-pub(super) fn link_connection_down(runtime: &crate::process::Runtime, link: Link) -> isize {
-    send_link_exit_noconnection(runtime, link);
+pub(super) fn link_connection_down(link: Link) -> isize {
+    send_link_exit_noconnection(link);
     super::ERTS_MON_LNK_FIRE_REDS
 }
 
@@ -255,7 +248,6 @@ pub(super) fn link_connection_down(runtime: &crate::process::Runtime, link: Link
 // erts_proc_sig_send_dist_exit), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
 pub(super) fn send_dist_exit(
-    scheduler: &crate::Scheduler,
     sysname: arinsal_term::Atom,
     from: Term,
     to: Term,
@@ -287,7 +279,7 @@ pub(super) fn send_dist_exit(
         prio,
     );
     // A dead process takes the signal along (dist.c: "Process not alive").
-    scheduler.proc_queue_signal(from, pid, node);
+    let _ = crate::proc_queue_signal(None, from, pid, node);
 }
 
 /// Incoming `DOP_UNLINK_ID` (`ack == false`) or `DOP_UNLINK_ID_ACK`.
@@ -314,11 +306,8 @@ pub(super) fn incoming_unlink(
     } else {
         Signal::DistUnlink(op)
     };
-    if let Err(error) =
-        runtime
-            .scheduler()?
-            .signal_ordered_node(remote, to, plain_event_node(signal))
-        && let Signal::DistUnlink(op) = error.into_parts().1
+    if let Err(error) = crate::proc_queue_signal(None, remote, to, plain_event_node(signal))
+        && let Signal::DistUnlink(op) = error.into_parts().1.into_value().payload
     {
         reply_dist_unlink_ack(runtime, &op);
     }
@@ -466,7 +455,6 @@ pub(super) fn link_external(
     if dist_half.is_none() && prepared.is_none() && !unlinking {
         return Ok(Term::atom(arinsal_term::atoms::TRUE));
     }
-    let runtime = process.runtime;
     match super::dsig_prepare(process, dep, true, true)? {
         super::DsigPrepare::NotAlive | super::DsigPrepare::NotConnected => {
             let mut dist_half = match (dist_half, prepared) {
@@ -480,7 +468,7 @@ pub(super) fn link_external(
                 (None, None) => unreachable!("an existing link is replaced"),
             };
             dist_half.view_mut().set_dead_dist(dep.sysname.0);
-            send_link_exit_noconnection(runtime, dist_half);
+            send_link_exit_noconnection(dist_half);
         }
         super::DsigPrepare::Connected {
             connection_id, mld, ..
@@ -508,7 +496,7 @@ pub(super) fn link_external(
                 && let Err(dist_half) = dist_half.dist_insert(&mld)
             {
                 // The connection went down after the prepare.
-                send_link_exit_noconnection(runtime, dist_half);
+                send_link_exit_noconnection(dist_half);
             }
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
             let mut ctl = CtlHeap::new();

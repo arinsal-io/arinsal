@@ -8,7 +8,7 @@
 /// Intrusive port-list operations under the scheduler's run-queue lock.
 pub mod raw;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Outcome of [`crate::drv::Port::execute`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,27 +19,26 @@ pub struct PortExecution {
     pub reds: i32,
 }
 
-/// `prt->run_queue`: index of the run queue of a port.
+/// `prt->run_queue`: address of a permanent run queue.
 #[derive(Default)]
 pub struct PortRunQueue {
-    index: AtomicUsize,
+    queue: AtomicPtr<()>,
 }
 
 impl PortRunQueue {
-    /// Port of erts/emulator/beam/erl_port.h:210 (erts_init_runq_port), OTP-29.1.1.
-    pub fn new(ix: usize) -> Self {
-        Self {
-            index: AtomicUsize::new(ix),
-        }
-    }
-
     /// Port of erts/emulator/beam/erl_port.h:226 (erts_get_runq_port), OTP-29.1.1.
-    pub fn get(&self) -> usize {
-        self.index.load(Ordering::Acquire)
+    pub(crate) fn get(&self) -> *mut () {
+        let queue = self.queue.load(Ordering::Relaxed);
+        assert!(!queue.is_null(), "port run queue initialized");
+        queue
     }
 
-    /// Port of erts/emulator/beam/erl_port.h:218 (erts_set_runq_port), OTP-29.1.1.
-    pub fn set(&self, ix: usize) {
-        self.index.store(ix, Ordering::Release);
+    /// Port of erts/emulator/beam/erl_port.h:209-224 (erts_init_runq_port,
+    /// erts_set_runq_port), OTP-29.1.1.
+    pub(crate) fn set(&self, queue: &crate::run_queue::ProcQueues) {
+        self.queue.store(
+            std::ptr::from_ref(queue).cast_mut().cast(),
+            Ordering::Relaxed,
+        );
     }
 }

@@ -10,110 +10,82 @@
 //! runs with `ERTS_SAVE_CALLS_CODE_IX`, whose address of every export is the save_calls
 //! dispatch fragment.
 
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 pub(crate) mod raw;
-use raw::RANGES;
+use raw::{CodePermission, RANGES};
 pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
 
 use crate::Process;
-use crate::process::Runtime;
-use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef, psflg, pxsflg};
+use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, psflg, pxsflg};
 pub(crate) use arinsal_term::code_ix::{erts_active_code_ix, erts_staging_code_ix};
 use arinsal_term::code_ix::{set_active_code_ix, the_staging_code_index};
 
 pub(crate) use arinsal_term::{ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX};
 
-/// One of the independent staging and modification permissions in code_ix.c.
-// Port of erts/emulator/beam/code_ix.c:52-82 (struct code_permission), OTP-29.1.1.
-pub(crate) struct CodePermission {
-    lock: Mutex<CodePermissionState>,
-    handover_flag: u32,
-}
-
-#[derive(Default)]
-struct CodePermissionState {
-    seized: bool,
-    owner: Option<usize>,
-    aux_owner: Option<(ErtsMiscAuxWorkFunction, usize)>,
-    queue: raw::CodePermissionQueue,
-}
-
-enum CodePermissionWaiter {
-    Process(ProcRef),
-    Auxiliary {
-        func: ErtsMiscAuxWorkFunction,
-        arg: usize,
-    },
-}
-
 impl CodePermission {
-    fn new(handover_flag: u32) -> Self {
-        Self {
-            lock: Mutex::default(),
-            handover_flag,
-        }
-    }
-
     // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
-    fn try_seize(&self, c_p: &Process) -> bool {
-        let probe = c_p.signal_probe().expect("code permission has a caller");
-        let xstate = probe.proc_xstate();
-        if xstate.load(Ordering::Relaxed) & self.handover_flag != 0 {
-            xstate.fetch_and(!self.handover_flag, Ordering::Relaxed);
-            return true;
-        }
-        let mut perm = self.lock.lock().unwrap();
-        let owner = c_p as *const Process as usize;
-        if !perm.seized {
-            perm.seized = true;
-            perm.owner = Some(owner);
-            return true;
-        }
-        debug_assert_ne!(perm.owner, Some(owner));
-        let waiter = probe.erts_proc_inc_refc();
-        probe.erts_suspend_self();
-        perm.queue.push(CodePermissionWaiter::Process(waiter));
-        false
-    }
-
-    // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
-    fn try_seize_aux(&self, func: ErtsMiscAuxWorkFunction, arg: usize) -> bool {
-        let mut perm = self.lock.lock().unwrap();
-        if perm.seized {
-            if perm.aux_owner.is_some_and(|(owner, owner_arg)| {
-                std::ptr::fn_addr_eq(owner, func) && owner_arg == arg
-            }) {
+    fn try_seize(
+        &'static self,
+        c_p: Option<&Process>,
+        aux_func: Option<ErtsMiscAuxWorkFunction>,
+        aux_arg: usize,
+    ) -> bool {
+        let probe = c_p.map(|p| p.signal_probe().expect("code permission has a caller"));
+        if let Some(probe) = probe {
+            let xstate = probe.proc_xstate();
+            if xstate.load(Ordering::Relaxed) & self.handover_flag != 0 {
+                xstate.fetch_and(!self.handover_flag, Ordering::Relaxed);
                 return true;
             }
-            perm.queue
-                .push(CodePermissionWaiter::Auxiliary { func, arg });
-            return false;
         }
-        perm.seized = true;
-        perm.aux_owner = Some((func, arg));
-        true
+        self.with_lock(|perm, queue| {
+            let owner = probe.map_or(std::ptr::null_mut(), |probe| probe.process_ptr().into_raw());
+            if !perm.seized {
+                perm.owner = owner;
+                perm.aux_func = aux_func;
+                perm.aux_arg = aux_arg;
+                perm.seized = true;
+                return true;
+            }
+            if let (Some(func), Some(current)) = (aux_func, perm.aux_func)
+                && std::ptr::fn_addr_eq(func, current)
+                && aux_arg == perm.aux_arg
+            {
+                debug_assert!(perm.owner.is_null());
+                return true;
+            }
+            queue.push(
+                || {
+                    probe.map(|probe| {
+                        debug_assert_ne!(perm.owner, owner);
+                        let process = probe.erts_proc_inc_refc();
+                        probe.erts_suspend_self();
+                        process
+                    })
+                },
+                aux_func,
+                aux_arg,
+            );
+            false
+        })
     }
 
     // Port of erts/emulator/beam/code_ix.c:292-360 (release_code_permission), OTP-29.1.1.
-    fn release(&self, runtime: &Runtime) {
-        let mut perm = self.lock.lock().unwrap();
-        debug_assert!(perm.seized);
-        perm.seized = false;
-        perm.owner = None;
-        perm.aux_owner = None;
-        let scheduler = runtime
-            .scheduler()
-            .expect("code permission has a scheduler");
-        while !perm.seized
-            && let Some(waiter) = perm.queue.pop()
-        {
-            match waiter {
-                CodePermissionWaiter::Process(waiter) => {
-                    let mut status = waiter.lock_status();
-                    if waiter.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-                        if waiter
+    fn release(&'static self) {
+        self.with_lock(|perm, queue| {
+            debug_assert!(perm.seized);
+            perm.seized = false;
+            perm.owner = std::ptr::null_mut();
+            perm.aux_func = None;
+            perm.aux_arg = 0;
+            while !perm.seized
+                && let Some(mut waiter) = queue.pop()
+            {
+                if let Some(process) = waiter.take_process() {
+                    let mut status = process.lock_status();
+                    if process.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+                        if process
                             .proc_xstate()
                             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |xstate| {
                                 (xstate & pxsflg::GC == 0).then_some(xstate | self.handover_flag)
@@ -121,59 +93,60 @@ impl CodePermission {
                             .is_ok()
                         {
                             perm.seized = true;
-                            perm.owner =
-                                Some((&*waiter as *const crate::erl_process::Process) as usize);
+                            perm.owner = crate::erl_process::ProcPtr::of(&process).into_raw();
                         }
-                        scheduler.erts_resume_process_locked(&waiter, &mut status);
+                        process.erts_resume_locked(&mut status);
                     }
-                }
-                CodePermissionWaiter::Auxiliary { func, arg } => {
-                    perm.seized = true;
-                    perm.aux_owner = Some((func, arg));
+                } else {
+                    let (func, arg) = waiter.aux_job();
                     let scheduler_id = crate::erts_get_scheduler_data(|esdp| {
                         esdp.scheduler_id()
                             .expect("permission release runs on a normal scheduler")
                     })
                     .expect("permission release runs on a scheduler");
+                    perm.seized = true;
+                    perm.aux_func = Some(func);
+                    perm.aux_arg = arg;
                     raw::schedule_code_mod_aux(scheduler_id, func, arg);
                 }
             }
-        }
+        });
     }
 }
+
+// Port of erts/emulator/beam/code_ix.c (code_mod_permission, code_stage_permission), OTP-29.1.1.
+static CODE_MOD_PERMISSION: CodePermission = CodePermission::new(pxsflg::HANDOVER_CODE_MOD_PERM);
+static CODE_STAGE_PERMISSION: CodePermission =
+    CodePermission::new(pxsflg::HANDOVER_CODE_STAGE_PERM);
 
 /// Seize code modification permission or suspend the caller in its FIFO.
 // Port of erts/emulator/beam/code_ix.c:378 (erts_try_seize_code_mod_permission), OTP-29.1.1.
 pub(crate) fn try_seize_code_mod_permission(c_p: &Process) -> bool {
-    c_p.runtime.code.code_mod_permission.try_seize(c_p)
+    CODE_MOD_PERMISSION.try_seize(Some(c_p), None, 0)
 }
 
 /// Seize code modification permission from an auxiliary job.
 // Port of erts/emulator/beam/code_ix.c:363 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
-pub(crate) fn try_seize_code_mod_permission_aux(
-    runtime: &Runtime,
-    func: ErtsMiscAuxWorkFunction,
-    arg: usize,
-) -> bool {
-    runtime.code.code_mod_permission.try_seize_aux(func, arg)
+pub(crate) fn try_seize_code_mod_permission_aux(func: ErtsMiscAuxWorkFunction, arg: usize) -> bool {
+    CODE_MOD_PERMISSION.try_seize(None, Some(func), arg)
 }
 
 /// Release code modification permission and hand it to the next eligible waiter.
 // Port of erts/emulator/beam/code_ix.c:388 (erts_release_code_mod_permission), OTP-29.1.1.
-pub(crate) fn release_code_mod_permission(runtime: &Runtime) {
-    runtime.code.code_mod_permission.release(runtime);
+pub(crate) fn release_code_mod_permission() {
+    CODE_MOD_PERMISSION.release();
 }
 
 /// Seize code staging permission or suspend the caller in its FIFO.
 // Port of erts/emulator/beam/code_ix.c:393 (erts_try_seize_code_stage_permission), OTP-29.1.1.
 pub(crate) fn try_seize_code_stage_permission(c_p: &mut Process) -> bool {
-    c_p.runtime.code.code_stage_permission.try_seize(c_p)
+    CODE_STAGE_PERMISSION.try_seize(Some(c_p), None, 0)
 }
 
 /// Release code staging permission and hand it to the next eligible waiter.
 // Port of erts/emulator/beam/code_ix.c:403 (erts_release_code_stage_permission), OTP-29.1.1.
-pub(crate) fn release_code_stage_permission(runtime: &Runtime) {
-    runtime.code.code_stage_permission.release(runtime);
+pub(crate) fn release_code_stage_permission() {
+    CODE_STAGE_PERMISSION.release();
 }
 
 /// Seize staging and modification permissions before starting a load.
@@ -185,27 +158,27 @@ pub(crate) fn try_seize_code_load_permission(c_p: &mut Process) -> bool {
     if try_seize_code_mod_permission(c_p) {
         return true;
     }
-    release_code_stage_permission(c_p.runtime);
+    release_code_stage_permission();
     false
 }
 
 /// Release both load permissions after abort or publication.
 // Port of erts/emulator/beam/code_ix.c:425 (erts_release_code_load_permission), OTP-29.1.1.
-pub(crate) fn release_code_load_permission(runtime: &Runtime) {
-    release_code_mod_permission(runtime);
-    release_code_stage_permission(runtime);
+pub(crate) fn release_code_load_permission() {
+    release_code_mod_permission();
+    release_code_stage_permission();
 }
 
 /// Reject a handoff before running GC or exiting. A process already holding a permission
 /// keeps it until its operation finishes.
 // Port of erts/emulator/beam/code_ix.c:430 (erts_reject_code_permissions), OTP-29.1.1.
-pub(crate) fn reject_code_permissions(runtime: &Runtime, xstate: &AtomicU32, flags: u32) {
+pub(crate) fn reject_code_permissions(xstate: &AtomicU32, flags: u32) {
     if flags & pxsflg::HANDOVER_CODE_MOD_PERM != 0 {
-        release_code_mod_permission(runtime);
+        release_code_mod_permission();
         xstate.fetch_and(!pxsflg::HANDOVER_CODE_MOD_PERM, Ordering::Relaxed);
     }
     if flags & pxsflg::HANDOVER_CODE_STAGE_PERM != 0 {
-        release_code_stage_permission(runtime);
+        release_code_stage_permission();
         xstate.fetch_and(!pxsflg::HANDOVER_CODE_STAGE_PERM, Ordering::Relaxed);
     }
 }
@@ -264,114 +237,39 @@ pub(crate) fn erts_blocking_code_barrier() {
     raw::erts_blocking_code_barrier();
 }
 
-/// The node's code index state; the active and staging indexes are the globals
-/// `the_active_code_index` and `the_staging_code_index`, as in code_ix.c.
-pub(crate) struct CodeIndexes {
-    /// The module instances owned by each index (`module.c`).
-    pub(crate) modules: crate::module::ModuleTables,
-    code_mod_permission: CodePermission,
-    code_stage_permission: CodePermission,
-    /// `erts_coverage_mode`: applies to modules loaded after it is set.
-    coverage_mode: Mutex<arinsal_loader::CoverageMode>,
-    /// `committer_state.barrier` of beam_bif_load.c: the later-op node of a staged commit.
-    pub(crate) barrier: ErtsCodeBarrier,
-    /// `committer_state.stager`; owns one process reference until commit.
-    commit_stager: AtomicPtr<()>,
+/// Stage the active code tables under code-loading permission.
+// Port of erts/emulator/beam/code_ix.c:120 (erts_start_staging_code_ix), OTP-29.1.1.
+pub(crate) fn erts_start_staging_code_ix(num_new: usize) -> Staging {
+    crate::beam_catches::beam_catches_start_staging();
+    let active = erts_active_code_ix();
+    let staging = erts_staging_code_ix();
+    if active != staging {
+        crate::erl_fun::table().start_staging(active, staging);
+        crate::export::table().start_staging(active, staging);
+        arinsal_term::record_table::table().start_staging(active, staging);
+    }
+    crate::module::module_start_staging();
+    // Preloaded code creates its array on the first update, before index rotation.
+    if active != staging {
+        RANGES.start_staging(active, staging, num_new);
+    }
+    Staging {
+        ended: false,
+        _owner: std::marker::PhantomData,
+    }
 }
 
-impl CodeIndexes {
-    // Port of erts/emulator/beam/code_ix.c:100-118 (erts_code_ix_init), OTP-29.1.1: preloading
-    // runs with active and staging both zero, and its commit sets things straight.
-    pub(crate) fn new() -> Self {
-        crate::beam_catches::beam_catches_init();
-        Self {
-            modules: crate::module::ModuleTables::new(),
-            code_mod_permission: CodePermission::new(pxsflg::HANDOVER_CODE_MOD_PERM),
-            code_stage_permission: CodePermission::new(pxsflg::HANDOVER_CODE_STAGE_PERM),
-            coverage_mode: Mutex::new(arinsal_loader::CoverageMode::None),
-            barrier: ErtsCodeBarrier::new(),
-            commit_stager: AtomicPtr::new(std::ptr::null_mut()),
-        }
-    }
-
-    /// Prepares the staging range array; active ranges are copied at end-staging.
-    // Port of erts/emulator/beam/beam_ranges.c:118-137 (`erts_start_staging_ranges`), OTP-29.1.1.
-    fn stage_code_ranges(&self, num_new: usize) {
-        let active = self.active();
-        let staging = self.staging();
-        // Preloaded code creates its array on the first update, before index rotation.
-        if active != staging {
-            RANGES.start_staging(active, staging, num_new);
-        }
-    }
-
-    /// Opens the staging area: the active tables are copied to the staging code index, where
-    /// the returned guard's changes stay invisible to running code until it is ended and
-    /// committed. Staging areas do not nest, as in erts.
-    // Port of erts/emulator/beam/code_ix.c:120-129 (erts_start_staging_code_ix), module.c
-    // (module_start_staging) and export.c:277-280 (export_start_staging), OTP-29.1.1.
-    pub(crate) fn start_staging(self: &Arc<Self>, num_new: usize) -> Staging {
-        crate::beam_catches::beam_catches_start_staging();
-        if self.active() != self.staging() {
-            crate::erl_fun::table().start_staging(self.active(), self.staging());
-            crate::export::table().start_staging(self.active(), self.staging());
-            arinsal_term::record_table::table().start_staging(self.active(), self.staging());
-        }
-        let module_entries_at_start = self.modules.start_staging(self.active(), self.staging());
-        self.stage_code_ranges(num_new);
-        Staging {
-            code: Arc::clone(self),
-            module_entries_at_start,
-            ended: false,
-            _owner: std::marker::PhantomData,
-        }
-    }
-
-    /// `erts_commit_staging_code_ix` of the ended staging area, and lets threads stage again.
-    /// Only reached after the stager's code barrier (`commit_code_ix`), with thread progress
-    /// blocked, or before the scheduler threads start.
-    // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix) and 515-519
-    // (staging_epilogue), erl_init.c:2536, OTP-29.1.1.
-    pub(crate) fn commit_ended(&self) {
-        self.commit_indexes();
-        // code_ix.c:169: tracer callbacks resolve again from the new current instance.
-        crate::natives::nif::invalidate_tracer_callbacks();
-    }
-
-    pub(crate) fn coverage_mode(&self) -> arinsal_loader::CoverageMode {
-        *self
-            .coverage_mode
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    pub(crate) fn set_coverage_mode(&self, mode: arinsal_loader::CoverageMode) {
-        *self
-            .coverage_mode
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = mode;
-    }
-
-    /// `erts_active_code_ix`.
-    pub(crate) fn active(&self) -> usize {
-        erts_active_code_ix()
-    }
-
-    /// `erts_staging_code_ix`.
-    pub(crate) fn staging(&self) -> usize {
-        erts_staging_code_ix()
-    }
-
-    /// Makes the staging index active and opens the next one for staging.
-    // Port of erts/emulator/beam/code_ix.c:142-171 (erts_commit_staging_code_ix), OTP-29.1.1.
-    fn commit_indexes(&self) {
-        let _exports = crate::export::table().write_lock();
-        let _funs = crate::erl_fun::table().write_lock();
-        let _records = arinsal_term::record_table::table().write_lock();
-        let ix = self.staging();
-        set_active_code_ix(ix);
-        the_staging_code_index.store(((ix + 1) % ERTS_NUM_CODE_IX) as u32, Ordering::Release);
-    }
+/// Publish the ended staging index after its barrier, with progress blocked, or at boot.
+// Port of erts/emulator/beam/code_ix.c:142 (erts_commit_staging_code_ix), OTP-29.1.1.
+pub(crate) fn erts_commit_staging_code_ix() {
+    let exports = crate::export::table().write_lock();
+    let funs = crate::erl_fun::table().write_lock();
+    let records = arinsal_term::record_table::table().write_lock();
+    let ix = erts_staging_code_ix();
+    set_active_code_ix(ix);
+    the_staging_code_index.store(((ix + 1) % ERTS_NUM_CODE_IX) as u32, Ordering::Release);
+    drop((records, funs, exports));
+    crate::natives::nif::invalidate_tracer_callbacks();
 }
 
 /// The code index a process runs native code with: `ERTS_SAVE_CALLS_CODE_IX` while it saves
@@ -391,25 +289,21 @@ pub(crate) fn process_code_ix(saves_calls: bool) -> usize {
 /// the code modification permission. [`Staging::end`] ends it for a later commit; dropping it
 /// without that aborts it (`erts_abort_staging_code_ix`). Nothing commits implicitly.
 pub(crate) struct Staging {
-    code: Arc<CodeIndexes>,
-    module_entries_at_start: usize,
     ended: bool,
     /// The open stage can only be written by the thread that seized it.
     _owner: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 /// A staging area after `erts_end_staging_code_ix`. The staging code index stays inactive until
-/// [`CodeIndexes::commit_ended`].
+/// [`erts_commit_staging_code_ix`].
 #[must_use = "an ended staging area is committed by `commit` or by `commit_code_ix`"]
-pub(crate) struct EndedStaging {
-    code: Arc<CodeIndexes>,
-}
+pub(crate) struct EndedStaging(());
 
 impl EndedStaging {
     /// `erts_commit_staging_code_ix`, for a stager that has thread progress blocked or runs
     /// before the scheduler threads.
     pub(crate) fn commit(self) {
-        self.code.commit_ended();
+        erts_commit_staging_code_ix();
     }
 }
 
@@ -418,12 +312,12 @@ impl Staging {
     // Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
     pub(crate) fn add_code_range(&self, range: crate::beam_ranges::Range) {
         let index = self.ix();
-        RANGES.push_staging(index, index == self.code.active(), range);
+        RANGES.push_staging(index, index == erts_active_code_ix(), range);
     }
 
     /// The staging code index (`erts_staging_code_ix`).
     pub(crate) fn ix(&self) -> usize {
-        self.code.staging()
+        erts_staging_code_ix()
     }
 
     /// Ends staging without committing (`erts_end_staging_code_ix`): running code keeps the
@@ -432,14 +326,10 @@ impl Staging {
     // Port of erts/emulator/beam/code_ix.c:131-140 (erts_end_staging_code_ix), OTP-29.1.1.
     pub(crate) fn end(mut self) -> EndedStaging {
         crate::beam_catches::beam_catches_end_staging(true);
-        self.code
-            .modules
-            .end_staging(self.ix(), self.module_entries_at_start, true);
-        RANGES.end_staging(self.code.active(), self.ix());
+        crate::module::module_end_staging(true);
+        RANGES.end_staging(erts_active_code_ix(), self.ix());
         self.ended = true;
-        EndedStaging {
-            code: Arc::clone(&self.code),
-        }
+        EndedStaging(())
     }
 
     /// Discards every change of this staging area.
@@ -453,29 +343,26 @@ impl Drop for Staging {
     fn drop(&mut self) {
         if !self.ended {
             crate::beam_catches::beam_catches_end_staging(false);
-            self.code
-                .modules
-                .end_staging(self.ix(), self.module_entries_at_start, false);
+            crate::module::module_end_staging(false);
         }
     }
 }
 
-static CODE_IX: OnceLock<Arc<CodeIndexes>> = OnceLock::new();
-
-/// The process's code indexes. Port of erts/emulator/beam/code_ix.c (the_active_code_index,
-/// the_staging_code_index, and the per-index tables): one set per OS process.
-pub(crate) fn global() -> &'static Arc<CodeIndexes> {
-    CODE_IX.get_or_init(|| {
-        // Export table initialization needs the stubs produced by beamasm_init.
-        crate::beam_jit_main::beamasm_init();
-        crate::export::init_export_table();
-        Arc::new(CodeIndexes::new())
-    })
+/// Initialize code-index tables before preloading with both indexes at zero.
+// Port of erts/emulator/beam/erl_init.c (erl_init) and code_ix.c (erts_code_ix_init), OTP-29.1.1.
+pub(crate) fn erts_code_ix_init() {
+    CODE_MOD_PERMISSION.init();
+    CODE_STAGE_PERMISSION.init();
+    // The Rust export table needs the native stubs produced by beamasm_init.
+    crate::beam_jit_main::beamasm_init();
+    crate::export::init_export_table();
+    crate::beam_catches::beam_catches_init();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::{erts_get_module, erts_put_module};
     use arinsal_term::{Atom, global_atoms};
     use similar_asserts::assert_eq;
 
@@ -483,62 +370,64 @@ mod tests {
         global_atoms().intern(name).unwrap()
     }
 
-    fn initialized_indexes() -> Arc<CodeIndexes> {
-        let code = private_indexes();
-        code.start_staging(0).end().commit();
-        code
+    fn initialized_indexes() {
+        private_indexes();
+        erts_start_staging_code_ix(0).end().commit();
     }
 
     #[test]
     fn commit_rotates_through_the_code_indexes() {
-        let indexes = private_indexes();
-        assert_eq!((indexes.active(), indexes.staging()), (0, 0));
-        indexes.commit_indexes();
-        assert_eq!((indexes.active(), indexes.staging()), (0, 1));
-        indexes.commit_indexes();
-        assert_eq!((indexes.active(), indexes.staging()), (1, 2));
-        indexes.commit_indexes();
-        assert_eq!((indexes.active(), indexes.staging()), (2, 0));
+        private_indexes();
+        assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (0, 0));
+        erts_commit_staging_code_ix();
+        assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (0, 1));
+        erts_commit_staging_code_ix();
+        assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (1, 2));
+        erts_commit_staging_code_ix();
+        assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (2, 0));
         assert_eq!(process_code_ix(false), 2);
         assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
     }
 
     #[test]
     fn save_calls_overrides_the_active_index_the_way_process_main_does() {
-        let indexes = private_indexes();
-        indexes.commit_indexes();
-        similar_asserts::assert_eq!(process_code_ix(false), indexes.active());
+        private_indexes();
+        erts_commit_staging_code_ix();
+        similar_asserts::assert_eq!(process_code_ix(false), erts_active_code_ix());
         similar_asserts::assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
     }
 
-    /// A fresh index set: these tests assert exact index and table state, which the process's
-    /// own indexes (shared with every other test) do not keep.
-    fn private_indexes() -> Arc<CodeIndexes> {
-        arinsal_difftest::start_test_allocators();
-        crate::beam_jit_main::beamasm_init();
-        Arc::new(CodeIndexes::new())
+    /// Initialize the process-wide code and module indexes in this nextest process.
+    fn private_indexes() {
+        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
+        crate::boot::early_init(1, 1).expect("early_init");
+        crate::boot::early_init_thread_topology(1);
+        erts_code_ix_init();
+        crate::module::init_module_table();
+        // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
+        crate::natives::erl_nif::init_tracer_nif();
     }
 
     #[test]
     fn staged_changes_become_active_only_on_commit() {
-        let code = initialized_indexes();
+        initialized_indexes();
         let module = module_atom("staged_mod");
-        let (active, staging_ix) = (code.active(), code.staging());
-        let staging = code.start_staging(0);
+        let (active, staging_ix) = (erts_active_code_ix(), erts_staging_code_ix());
+        let staging = erts_start_staging_code_ix(0);
         assert_eq!(staging.ix(), staging_ix);
-        let staged = code.modules.put(module, staging_ix);
+        let staged = erts_put_module(module);
         // Running code still sees the active index without the change.
-        assert!(code.modules.get(module, active).is_none());
-        assert_eq!(code.active(), active);
+        assert!(erts_get_module(&module, active).is_none());
+        assert_eq!(erts_active_code_ix(), active);
         staging.end().commit();
-        assert_eq!(code.active(), staging_ix);
-        let published = code.modules.get(module, staging_ix).unwrap();
+        assert_eq!(erts_active_code_ix(), staging_ix);
+        let published = erts_get_module(&module, staging_ix).unwrap();
         assert!(std::ptr::eq(published, staged));
         // A reader holding the previous generation keeps its consistent view.
-        assert!(code.modules.get(module, active).is_none());
+        assert!(erts_get_module(&module, active).is_none());
         // The next staging area starts from the new active tables.
-        let next = code.start_staging(0);
-        let next_entry = code.modules.get(module, next.ix()).unwrap();
+        let next = erts_start_staging_code_ix(0);
+        let next_entry = erts_get_module(&module, next.ix()).unwrap();
         assert_eq!(next_entry.module, module);
         assert!(!std::ptr::eq(next_entry, published));
         next.abort();
@@ -546,10 +435,10 @@ mod tests {
 
     #[test]
     fn export_staging_shares_objects_and_keeps_stubs_on_abort() {
-        let code = initialized_indexes();
+        initialized_indexes();
         let mfa = (module_atom("staged_export"), module_atom("call"), 2);
         let template = crate::export::export_template(mfa);
-        let staging = code.start_staging(0);
+        let staging = erts_start_staging_code_ix(0);
         let export = crate::export::export_entry_or_stub(&template);
         assert!(crate::export::active_export_entry(mfa).is_none());
         assert!(std::ptr::eq(
@@ -558,7 +447,7 @@ mod tests {
         ));
         staging.abort();
 
-        let staging = code.start_staging(0);
+        let staging = erts_start_staging_code_ix(0);
         assert!(std::ptr::eq(
             crate::export::export_entry_or_stub(&template),
             export
@@ -569,7 +458,7 @@ mod tests {
             export
         ));
 
-        let staging = code.start_staging(0);
+        let staging = erts_start_staging_code_ix(0);
         assert!(std::ptr::eq(
             crate::export::find_export_entry(&template, staging.ix()).unwrap(),
             export,
@@ -578,7 +467,7 @@ mod tests {
 
     #[test]
     fn repeated_fun_stub_hits_keep_active_tables_published_in_place() {
-        let code = initialized_indexes();
+        initialized_indexes();
         let candidate = arinsal_term::FunEntry {
             dispatch_target: Default::default(),
             pend_purge_address: Default::default(),
@@ -592,53 +481,56 @@ mod tests {
             dispatch: Default::default(),
             dispatch_epoch: Default::default(),
         };
-        let staging = code.start_staging(0);
+        let staging = erts_start_staging_code_ix(0);
         let canonical = crate::erl_fun::table().upsert(&candidate);
         staging.end().commit();
-        let entries = crate::erl_fun::table().len(code.active());
+        let entries = crate::erl_fun::table().len(erts_active_code_ix());
         let bytes = crate::erl_fun::erts_fun_entries_sz();
 
         for _ in 0..100_000 {
             let result = crate::erl_fun::table().upsert(&candidate);
             assert!(std::ptr::eq(canonical, result));
         }
-        assert_eq!(crate::erl_fun::table().len(code.active()), entries);
+        assert_eq!(crate::erl_fun::table().len(erts_active_code_ix()), entries);
         assert_eq!(crate::erl_fun::erts_fun_entries_sz(), bytes);
     }
 
     #[test]
     fn only_a_commit_rotates_the_code_indexes() {
-        let code = initialized_indexes();
+        initialized_indexes();
         let module = module_atom("barrier_mod");
-        let staging = code.start_staging(0);
-        let staged = code.modules.put(module, staging.ix());
+        let staging = erts_start_staging_code_ix(0);
+        let staged = erts_put_module(module);
         let ended = staging.end();
         // Ended but not committed: the code barrier has not passed yet.
-        assert_eq!((code.active(), code.staging()), (0, 1));
-        assert!(code.modules.get(module, code.active()).is_none());
+        assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (0, 1));
+        assert!(erts_get_module(&module, erts_active_code_ix()).is_none());
         ended.commit();
         assert!(std::ptr::eq(
-            code.modules.get(module, code.active()).unwrap(),
+            erts_get_module(&module, erts_active_code_ix()).unwrap(),
             staged
         ));
-        let active = code.active();
-        drop(code.start_staging(0));
-        assert_eq!(code.active(), active);
+        let active = erts_active_code_ix();
+        drop(erts_start_staging_code_ix(0));
+        assert_eq!(erts_active_code_ix(), active);
     }
 
     #[test]
     fn aborted_staging_changes_nothing() {
-        let code = initialized_indexes();
+        initialized_indexes();
         let module = module_atom("aborted_mod");
-        let (active, staging_ix) = (code.active(), code.staging());
-        let staging = code.start_staging(0);
-        code.modules.put(module, staging_ix);
+        let (active, staging_ix) = (erts_active_code_ix(), erts_staging_code_ix());
+        let staging = erts_start_staging_code_ix(0);
+        erts_put_module(module);
         staging.abort();
-        assert_eq!((code.active(), code.staging()), (active, staging_ix));
-        assert!(code.modules.get(module, active).is_none());
+        assert_eq!(
+            (erts_active_code_ix(), erts_staging_code_ix()),
+            (active, staging_ix)
+        );
+        assert!(erts_get_module(&module, active).is_none());
         // A later staging area does not see the aborted change either.
-        let staging = code.start_staging(0);
-        assert!(code.modules.get(module, staging.ix()).is_none());
+        let staging = erts_start_staging_code_ix(0);
+        assert!(erts_get_module(&module, staging.ix()).is_none());
         drop(staging);
     }
 }

@@ -81,8 +81,10 @@ impl ErtsAlcType {
     pub const OLD_HEAP: Self = Self::named("OLD_HEAP");
     /// Process dictionary (`ERTS_ALC_T_PROC_DICT`).
     pub const PROC_DICT: Self = Self::named("PROC_DICT");
-    /// Process registry hash object (`ERTS_ALC_T_REG_PROC`).
+    /// Registered process or port entry (`ERTS_ALC_T_REG_PROC`).
     pub const REG_PROC: Self = Self::named("REG_PROC");
+    /// Registered-name hash bucket array (`ERTS_ALC_T_REG_TABLE`).
+    pub const REG_TABLE: Self = Self::named("REG_TABLE");
     /// Short-lived emulator debugging data (`ERTS_ALC_T_DEBUG`).
     pub const DEBUG: Self = Self::named("DEBUG");
     /// Standard ethread allocations (`ERTS_ALC_T_ETHR_STD`).
@@ -93,6 +95,14 @@ impl ErtsAlcType {
     pub(crate) const ETHR_LL: Self = Self::named("ETHR_LL");
     /// Run queue balance and comparison arrays (`ERTS_ALC_T_RUNQ_BLNS`).
     pub const RUNQ_BLNS: Self = Self::named("RUNQ_BLNS");
+    /// Permanent normal and dirty run queues (`ERTS_ALC_T_RUNQS`).
+    pub const RUNQS: Self = Self::named("RUNQS");
+    /// Permanent scheduler migration-path pool (`ERTS_ALC_T_LL_MPATHS`).
+    pub const LL_MPATHS: Self = Self::named("LL_MPATHS");
+    /// Scheduler migration paths allocated when the pool is empty (`ERTS_ALC_T_SL_MPATHS`).
+    pub const SL_MPATHS: Self = Self::named("SL_MPATHS");
+    /// Short-lived waiters for a code permission (`ERTS_ALC_T_CODE_IX_LOCK_Q`).
+    pub const CODE_IX_LOCK_Q: Self = Self::named("CODE_IX_LOCK_Q");
     /// Heap fragments (`ERTS_ALC_T_HEAP_FRAG`).
     pub const HEAP_FRAG: Self = Self::named("HEAP_FRAG");
     /// Reference counted binaries (`ERTS_ALC_T_BINARY`).
@@ -230,6 +240,8 @@ impl ErtsAlcType {
     pub const CATCHES: Self = Self::named("CATCHES");
     /// Deferred trace messages (`ERTS_ALC_T_TRACE_MSG_QUEUE`), served by sl_alloc.
     pub const TRACE_MSG_QUEUE: Self = Self::named("TRACE_MSG_QUEUE");
+    /// System message dispatcher entries (`ERTS_ALC_T_SYS_MSG_Q`), served by sl_alloc.
+    pub const SYS_MSG_Q: Self = Self::named("SYS_MSG_Q");
     /// Yield markers of an adjust-message-queue signal (`ERTS_ALC_T_SIG_YIELD_DATA`).
     pub const SIG_YIELD_DATA: Self = Self::named("SIG_YIELD_DATA");
     /// Receive marker block (`ERTS_ALC_T_RECV_MARK_BLK`), served by fix_alloc.

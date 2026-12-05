@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{Event, Inner, Local, Pid, Process, Scheduler, mailbox::psflg};
+use super::{Event, Inner, Local, Pid, Process, Scheduler, erts_proc, mailbox::psflg};
 use crate::sig_queue::SignalQueue;
 use arinsal_term::Term;
 
@@ -222,16 +222,12 @@ impl Inner {
         };
         let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
         let nonmsg = messages.has_non_messages();
-        match target.sig_inq().queue_messages(
-            target.proc_state(),
-            &self.progress_domain,
-            from,
-            messages,
-            num_msgs,
-            msgq,
-        ) {
-            Some(state) if nonmsg => self.erts_proc_notify_new_sig(target, state, psflg::ACTIVE),
-            Some(_) => self.erts_proc_notify_new_message(target, 0),
+        match target
+            .sig_inq()
+            .queue_messages(target.proc_state(), from, messages, num_msgs, msgq)
+        {
+            Some(state) if nonmsg => target.erts_proc_notify_new_sig(state, psflg::ACTIVE),
+            Some(_) => target.erts_proc_notify_new_message(0),
             None if nonmsg => {
                 // erl_message.c::queue_messages restores the prepended pending signal
                 // before cleaning up the messages to an exiting receiver.
@@ -264,11 +260,11 @@ impl Inner {
                 true
             };
             if crate::thr_progress::is_managed_thread_of(&self.progress) {
-                self.table
+                erts_proc()
                     .with_live_managed(receiver, queue)
                     .unwrap_or(false)
             } else {
-                self.table.with_live(receiver, queue).unwrap_or(false)
+                erts_proc().with_live(receiver, queue).unwrap_or(false)
             }
         })
     }
@@ -279,7 +275,7 @@ fn flush_dirty_trace_messages(arg: *mut std::ffi::c_void) {
     let pid = Pid::from_pixdata(arg.addr() as u64 >> 4);
     crate::erts_get_scheduler_data(|esdp| {
         let inner = &esdp.run_queue;
-        if let Some(proc) = inner.table.lookup(pid) {
+        if let Some(proc) = erts_proc().lookup(pid) {
             let _main = proc.lock_main();
             if proc.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
                 inner.flush_trace_messages(&proc, None);

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::natives::erl_process_dict::ProcDict;
+use std::sync::atomic::Ordering;
 
 pub(crate) mod raw;
 
@@ -511,13 +512,20 @@ impl Process {
     }
     /// Construct a process of `runtime` with the erts minimum heap size.
     pub(crate) fn new(runtime: &'static crate::process::Runtime) -> Self {
-        Self::with_min_heap(runtime, 233)
+        Self::with_min_heap(
+            runtime,
+            crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize,
+        )
     }
     pub(crate) fn with_spawn_registers(
         runtime: &'static crate::process::Runtime,
         x_registers: usize,
     ) -> Self {
-        Self::with_spawn_registers_heap(runtime, x_registers, Self::initial_heap(233))
+        Self::with_spawn_registers_heap(
+            runtime,
+            x_registers,
+            Self::initial_heap(crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize),
+        )
     }
     /// A spawned process whose initial heap of `heap_words` words holds its copied arguments,
     /// with `min_heap` as its minimum heap size (erl_create_process: `heap_sz` and
@@ -578,10 +586,10 @@ impl Process {
         #[cfg(feature = "pf-mem-counters")]
         let min_heap = heap.min_heap_size_words();
         let mut heap = heap;
-        let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
-        heap.init_bin_vheap_size(defaults.min_bin_vheap_size as u64);
+        heap.init_bin_vheap_size(crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64);
+        heap.set_fullsweep_after(crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16);
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
-        heap.abi.max_heap_size = defaults.max_heap_size.word();
+        heap.abi.max_heap_size = crate::erl_gc::max_heap_size().word();
         // `c_p->fcalls` starts at a full slice; there is no separate counter to refill it.
         heap.abi.fcalls = crate::process::CONTEXT_REDS;
         heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
@@ -739,6 +747,8 @@ pub(crate) struct ExitCont {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitPhase {
     Timers,
+    BlockedMultiScheduling,
+    BlockedNormalMultiScheduling,
     UsingDb,
     CleanSysTasks,
     CleanSysTasksAfter,

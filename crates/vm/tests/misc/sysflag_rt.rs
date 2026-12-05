@@ -118,8 +118,13 @@ online() ->
     Current = erlang:system_info(schedulers_online),
     Previous = erlang:system_flag(schedulers_online, Current),
     Blocked = erlang:system_flag(multi_scheduling, block),
+    BlockedState = erlang:system_info(all_schedulers_state),
+    Before = erlang:system_flag(schedulers_online, 1),
+    Reduced = erlang:system_info(schedulers_state),
+    1 = erlang:system_flag(schedulers_online, Current),
     Enabled = erlang:system_flag(multi_scheduling, unblock),
-    {Current, Previous, erlang:system_info(schedulers_online), Blocked, Enabled}.
+    {Current, Previous, erlang:system_info(schedulers_online),
+     Blocked, BlockedState, Before, Reduced, Enabled}.
 
 heap_defaults() ->
     Full = erlang:system_flag(fullsweep_after, 42),
@@ -314,6 +319,28 @@ fn sysflag_rt_heap_defaults_round_trip_matches_otp() {
 #[test]
 fn sysflag_rt_control_flags_round_trip_matches_otp() {
     compare("control_flags");
+}
+
+#[test]
+fn sysflag_rt_system_flag_request_limit_and_async_pool_match_otp() {
+    let flags = ["+S", "2:2", "+A", "3", "+zosrl", "13"];
+    let Ok(reference) = RefErl::start_with_erl_args(&flags) else {
+        eprintln!("erl unavailable; skipping request limit and async pool differential test");
+        return;
+    };
+    let expr = r#"begin
+        Initial = erlang:system_info(outstanding_system_requests_limit),
+        Previous = erlang:system_flag(outstanding_system_requests_limit, 8),
+        OutOfRange = try erlang:system_flag(outstanding_system_requests_limit, 1 bsl 40)
+                     catch error:Reason -> Reason end,
+        Current = erlang:system_info(outstanding_system_requests_limit),
+        {Initial, Previous, OutOfRange, Current, erlang:system_info(thread_pool_size)}
+    end"#;
+    let expected = reference
+        .eval(expr)
+        .expect("evaluate OTP request limit and async pool");
+    let actual = crate::common::peer_eval(&flags, &[], expr);
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 #[test]

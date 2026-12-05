@@ -146,12 +146,6 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
             u32::try_from(limit).unwrap_or(u32::MAX),
         ));
     }
-    // Port of erts/emulator/beam/erl_init.c:2427 (+Q) and io.c:3016 (erts_ptab_init_table), OTP-29.1.1.
-    if let Some(arinsal_args::Limit::Value(limit)) = launch.emulator.port_limit {
-        arinsal_term::ptab::set_port_table_layout(arinsal_term::ptab::PtabLayout::new(
-            u32::try_from(limit).unwrap_or(u32::MAX),
-        ));
-    }
     if launch.detached && !detached_child {
         // Port of erts/etc/common/erlexec.c:start_emulator, OTP-29.1.1.
         // Re-exec first so setsid runs in a fresh, non-process-leader process.

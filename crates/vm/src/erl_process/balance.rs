@@ -10,12 +10,14 @@
 
 mod raw;
 
+use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
-use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::run_queue::ProcQueues;
+use crate::run_queue::raw::{erts_get_migration_paths, migration_paths, runq_from_ptr};
+use crate::run_queue::{ProcQueues, normal_run_queues, runq};
 use crate::thr_progress::ThreadEvent;
 use raw::{BalanceArray, sort_run_queue_compare};
 
@@ -26,10 +28,28 @@ static RUNQ_SUPERVISION_INTERVAL: AtomicU64 = AtomicU64::new(0);
 static RUNQ_SUPERVISOR_SLEEPING: AtomicBool = AtomicBool::new(false);
 static RUNQ_SUPERVISION_EVENT: OnceLock<ThreadEvent> = OnceLock::new();
 
+// Port of erts/emulator/beam/erl_process.c:3778 (ERTS_NO_*_RUNQS_*), OTP-29.1.1.
+const NO_USED_RUNQS_SHIFT: u32 = 16;
+const NO_RUNQS_MASK: u32 = 0xffff;
+
 /// Port of erts/emulator/beam/erl_process.h (ERTS_RUNQ_IX_IS_DIRTY), OTP-29.1.1.
 #[inline]
 pub(super) fn runq_ix_is_dirty(ix: usize) -> bool {
-    ix >= ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed)
+    ix >= no_run_queues()
+}
+
+/// `erts_no_run_queues` excludes the two dirty queues.
+#[inline]
+pub(super) fn no_run_queues() -> usize {
+    ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed)
+}
+
+/// Initialize the run queue counters before initializing the entries.
+// Port of erts/emulator/beam/erl_process.c (erts_init_scheduling), OTP-29.1.1.
+pub(super) fn init_run_queue_counts(normal: usize, supervision: u64) {
+    NO_EMPTY_RUN_QUEUES.store(0, Ordering::Relaxed);
+    ERTS_NO_RUN_QUEUES.store(normal, Ordering::Relaxed);
+    RUNQ_SUPERVISION_INTERVAL.store(supervision, Ordering::Relaxed);
 }
 
 /// Initialize the supervisor's event before starting its thread.
@@ -503,12 +523,13 @@ impl RunQueueBalance {
 
 /// Migration limits and peer run queue of one priority.
 ///
-/// Port of erts/emulator/beam/erl_process.h:417-428 (`ErtsMigrationPath.prio`), OTP-29.1.1.
+/// Port of erts/emulator/beam/erl_process.h:445-460 (`ErtsMigrationPath.prio`), OTP-29.1.1.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MigrationPrio {
     pub(crate) limit_here: i32,
     pub(crate) limit_other: i32,
-    pub(crate) runq: Option<usize>,
+    pub(crate) runq: Option<NonNull<()>>,
     pub(crate) flags: u32,
 }
 
@@ -521,13 +542,14 @@ impl MigrationPrio {
     };
 }
 
-/// Port of erts/emulator/beam/erl_process.h:417 (`ErtsMigrationPath`), OTP-29.1.1.
+/// Port of erts/emulator/beam/erl_process.h:445 (`ErtsMigrationPath`), OTP-29.1.1.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MigrationPath {
     /// The limits are in ppm when this path was built from scheduler utilization.
     pub(crate) sched_util: i32,
     pub(crate) flags: u32,
-    pub(crate) misc_evac_runq: Option<usize>,
+    pub(crate) misc_evac_runq: Option<NonNull<()>>,
     pub(crate) prio: [MigrationPrio; PRIO_LEVELS],
 }
 
@@ -617,19 +639,13 @@ fn percent(x: i64, y: i64) -> i64 {
 
 /// Run queue balancing state shared by all normal schedulers.
 pub(crate) struct Balance {
-    /// The run queues, each with its balance statistics (`ErtsRunQueue`).
-    pub(crate) rqs: Arc<[ProcQueues]>,
     checking_balance: AtomicBool,
     halftime: AtomicBool,
-    state: Mutex<BalanceState>,
+    state: raw::BalanceUpdate,
     /// Completed balance checks (`balance_info.n`).
     n: AtomicU64,
-    /// Active run queues (`balance_info.no_runqs` active part).
-    no_active_runqs: AtomicUsize,
-    /// Used run queues (`balance_info.no_runqs` used part).
-    no_used_runqs: AtomicUsize,
-    /// Published contiguous migration path block (`erts_migration_paths`).
-    paths: crate::run_queue::raw::MigrationPaths,
+    /// `balance_info.no_runqs` publishes the active and used counts in one word.
+    no_runqs: AtomicU32,
     compact_load: bool,
     /// Utilization balancing requested by `+sub`.
     pub(super) utilization_balancing: bool,
@@ -639,32 +655,17 @@ impl Balance {
     /// Port of erts/emulator/beam/erl_process.c:6201-6207 (run_queue_info/run_queue_compare
     /// preallocation), 6330-6343 (balance_info initialization), and 4797 (init_migration_paths),
     /// OTP-29.1.1.
-    pub(crate) fn new(
-        scheduler_data: &'static [crate::SchedulerSlot],
-        online: usize,
-        compact_load: bool,
-        utilization_balancing: bool,
-        runq_supervision_interval: u64,
-        progress: Arc<crate::thr_progress::ThrProgress>,
-    ) -> Self {
-        let schedulers = scheduler_data.len();
-        // erl_process.c (erts_init_scheduling): initialize the count before the queues.
-        NO_EMPTY_RUN_QUEUES.store(0, Ordering::Relaxed);
-        ERTS_NO_RUN_QUEUES.store(schedulers, Ordering::Relaxed);
-        RUNQ_SUPERVISION_INTERVAL.store(runq_supervision_interval, Ordering::Relaxed);
+    pub(crate) fn new(online: usize, compact_load: bool, utilization_balancing: bool) -> Self {
+        let schedulers = no_run_queues();
         Self {
-            rqs: scheduler_data
-                .iter()
-                .enumerate()
-                .map(|(ix, scheduler)| ProcQueues::new(scheduler, ix, utilization_balancing))
-                .collect(),
             checking_balance: AtomicBool::new(false),
             halftime: AtomicBool::new(true),
-            state: Mutex::new(BalanceState::new(schedulers)),
+            state: raw::BalanceUpdate::new(BalanceState::new(schedulers)),
             n: AtomicU64::new(0),
-            no_active_runqs: AtomicUsize::new(online),
-            no_used_runqs: AtomicUsize::new(online),
-            paths: crate::run_queue::raw::MigrationPaths::new(schedulers, Arc::clone(&progress)),
+            no_runqs: AtomicU32::new(
+                (online as u32 & NO_RUNQS_MASK)
+                    | ((online as u32 & NO_RUNQS_MASK) << NO_USED_RUNQS_SHIFT),
+            ),
             compact_load: compact_load && !utilization_balancing,
             utilization_balancing,
         }
@@ -673,12 +674,12 @@ impl Balance {
     /// Port of erts/emulator/beam/erl_process.c:2977 (empty_runq / empty_runq_aux), OTP-29.1.1:
     /// the scheduler of run queue `ix` declares itself out of work. Returns the old flags.
     pub(crate) fn empty_runq(&self, ix: usize) -> u32 {
-        self.rqs[ix].empty_runq()
+        runq(ix).empty_runq()
     }
 
     /// Port of erts/emulator/beam/erl_process.c:2993 (non_empty_runq), OTP-29.1.1.
     pub(crate) fn non_empty_runq(&self, ix: usize) {
-        self.rqs[ix].non_empty_runq();
+        runq(ix).non_empty_runq();
     }
 
     /// `erts_atomic32_read_acqb(&no_empty_run_queues)`.
@@ -724,102 +725,74 @@ impl Balance {
 
     /// Port of erts/emulator/beam/erl_process.c:3800 (get_no_runqs), OTP-29.1.1.
     pub(crate) fn no_runqs(&self) -> (usize, usize) {
+        let counts = self.no_runqs.load(Ordering::Relaxed);
         (
-            self.no_active_runqs.load(Ordering::Acquire),
-            self.no_used_runqs.load(Ordering::Acquire),
+            (counts & NO_RUNQS_MASK) as usize,
+            (counts >> NO_USED_RUNQS_SHIFT) as usize,
         )
     }
 
     /// Port of erts/emulator/beam/erl_process.c:3842 (try_inc_no_active_runqs), OTP-29.1.1.
     pub(crate) fn try_inc_no_active_runqs(&self, active: usize) -> bool {
-        if self.no_used_runqs.load(Ordering::Acquire) < active {
+        let counts = self.no_runqs.load(Ordering::Relaxed);
+        if (counts >> NO_USED_RUNQS_SHIFT) < active as u32
+            || (counts & NO_RUNQS_MASK) + 1 != active as u32
+        {
             return false;
         }
-        self.no_active_runqs
-            .compare_exchange(active - 1, active, Ordering::AcqRel, Ordering::Acquire)
+        let updated = (counts & !NO_RUNQS_MASK) | (active as u32 & NO_RUNQS_MASK);
+        self.no_runqs
+            .compare_exchange(counts, updated, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     }
 
     /// Path from the block published to this managed scheduler.
     // Port of erts/emulator/beam/erl_process.c:9817-9818 (erts_schedule), OTP-29.1.1.
     pub(crate) fn migration_path(&self, ix: usize) -> Option<&MigrationPath> {
-        Some(&self.paths.erts_get_migration_paths()?[ix])
+        Some(&erts_get_migration_paths()?[ix])
     }
 
     /// Read misc-op evacuation from the active migration path.
     /// Port of erts/emulator/beam/erl_process.c (erts_schedule_misc_op), OTP-29.1.1.
-    pub(crate) fn misc_evac_run_queue(&self, ix: usize) -> Option<usize> {
-        self.paths.erts_get_migration_paths()?[ix].misc_evac_runq
+    pub(crate) fn misc_evac_run_queue(&self, ix: usize) -> Option<&'static ProcQueues> {
+        erts_get_migration_paths()?[ix]
+            .misc_evac_runq
+            .map(|rq| runq_from_ptr(rq.as_ptr()))
     }
 
     /// The run queue that run queue `ix` evacuates its entries of priority level `prio` to
     /// (`mp->prio[prio].runq` of an evacuating path); `None` when it does not evacuate.
     // Port of erts/emulator/beam/erl_process.c:4305-4460 (evacuate_run_queue), OTP-29.1.1.
-    pub(crate) fn evacuation_run_queue(&self, ix: usize, prio: usize) -> Option<usize> {
-        let path = &self.paths.erts_get_migration_paths()?[ix];
+    pub(crate) fn evacuation_run_queue(
+        &self,
+        ix: usize,
+        prio: usize,
+    ) -> Option<&'static ProcQueues> {
+        let path = &erts_get_migration_paths()?[ix];
         (path.flags & flg_evacuate(prio) != 0)
             .then_some(path.prio[prio].runq)
             .flatten()
-    }
-
-    /// Port of erts/emulator/beam/erl_process.h:2486 (erts_check_emigration_need),
-    /// OTP-29.1.1.
-    #[inline]
-    pub(crate) fn check_emigration_need(&self, c_rq: usize, prio: usize) -> Option<usize> {
-        // Port of erl_process.h (erts_check_emigration_need): the flags and path fields are
-        // read from the same ErtsMigrationPaths block, OTP-29.1.1.
-        let path = &self.paths.erts_get_migration_paths()?[c_rq];
-        // `flags = mp->flags` first; `mp->prio[prio]` is read only when emigrating.
-        let flags = path.flags;
-        if flags & flg_emigrate(prio) == 0 {
-            return None;
-        }
-        let migration = &path.prio[prio];
-        if flags & flg_evacuate(prio) != 0 {
-            return migration.runq;
-        }
-        if flags & FLG_INACTIVE != 0
-            && self.rqs[c_rq].flags.load(Ordering::Acquire) & FLG_INACTIVE != 0
-        {
-            return migration.runq;
-        }
-        if path.sched_util != 0 {
-            let rq = migration.runq.expect("utilization migration peer");
-            if self.rqs[rq].flags.load(Ordering::Acquire) & FLG_NONEMPTY == 0
-                && self.rqs[rq].get_sched_util(false, true) < migration.limit_other
-                && self.rqs[c_rq].get_sched_util(false, true) > migration.limit_here
-            {
-                return Some(rq);
-            }
-        } else if self.rqs[c_rq].len(prio) > migration.limit_here
-            && let Some(n_rq) = migration.runq
-            && self.rqs[n_rq].len(prio) < migration.limit_other
-        {
-            return Some(n_rq);
-        }
-        None
+            .map(|rq| runq_from_ptr(rq.as_ptr()))
     }
 
     /// Port of erts/emulator/beam/erl_process.c:4071 (check_immigration_need), OTP-29.1.1.
     pub(crate) fn check_immigration_need(
         &self,
-        c_rq: usize,
+        c_rq: &ProcQueues,
         path: &MigrationPath,
         prio: usize,
-    ) -> Option<usize> {
+    ) -> Option<&'static ProcQueues> {
         let migration = &path.prio[prio];
         debug_assert_ne!(path.flags & flg_immigrate(prio), 0);
-        let f_rq = migration.runq?;
+        let f_rq = runq_from_ptr(migration.runq?.as_ptr());
         if path.sched_util != 0 {
             return None;
         }
-        let flags = self.rqs[f_rq].flags.load(Ordering::Acquire);
+        let flags = f_rq.flags.load(Ordering::Acquire);
         if migration.flags & flg_evacuate(prio) != 0 || flags & FLG_INACTIVE != 0 {
             return Some(f_rq);
         }
-        if self.rqs[c_rq].len(prio) < migration.limit_here
-            && self.rqs[f_rq].len(prio) > migration.limit_other
-        {
+        if c_rq.len(prio) < migration.limit_here && f_rq.len(prio) > migration.limit_other {
             return Some(f_rq);
         }
         None
@@ -827,10 +800,10 @@ impl Balance {
 
     /// Port of erts/emulator/beam/erl_process.c:5476 (change_no_used_runqs), OTP-29.1.1.
     pub(crate) fn change_no_used_runqs(&self, used: usize) {
-        let used = used.clamp(1, self.rqs.len());
-        let mut state = self.state.lock().unwrap();
-        self.no_used_runqs.store(used, Ordering::Release);
-        self.paths.publish_with(|paths, old| {
+        let used = used.clamp(1, no_run_queues());
+        let mut state = self.state.lock();
+        self.set_no_used_runqs(used);
+        migration_paths().publish_with(|paths, old| {
             for (qix, path) in paths.iter_mut().enumerate().take(used) {
                 *path = MigrationPath {
                     flags: old[qix].flags & !MIGRATION_QMASKS,
@@ -839,7 +812,7 @@ impl Balance {
             }
             for (qix, path) in paths.iter_mut().enumerate().skip(used) {
                 *path = MigrationPath::NONE;
-                let to_rq = qix % used;
+                let to_rq = NonNull::from(runq(qix % used)).cast();
                 path.flags = EMIGRATE_QMASK | EVACUATE_QMASK;
                 path.misc_evac_runq = Some(to_rq);
                 for prio in &mut path.prio {
@@ -850,7 +823,7 @@ impl Balance {
         // Make sure that we balance soon...
         state.forced_check_balance = true;
         drop(state);
-        self.rqs[0].check_balance_reds.store(0, Ordering::Release);
+        runq(0).check_balance_reds.store(0, Ordering::Release);
     }
 
     /// Port of erts/emulator/beam/erl_process.c:4894 (check_balance), OTP-29.1.1.
@@ -871,7 +844,7 @@ impl Balance {
         }
         if self.halftime.swap(false, Ordering::AcqRel) {
             self.checking_balance.store(false, Ordering::Release);
-            for rq in self.rqs.iter() {
+            for rq in normal_run_queues() {
                 if rq.waiting.load(Ordering::Acquire) != 0 {
                     rq.flags
                         .fetch_or(FLG_HALFTIME_OUT_OF_WORK, Ordering::AcqRel);
@@ -884,7 +857,7 @@ impl Balance {
             }
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let forced = std::mem::take(&mut state.forced_check_balance);
         let (current_active, blnc_no_rqs) = self.no_runqs();
         if blnc_no_rqs == 1 {
@@ -893,11 +866,11 @@ impl Balance {
             self.checking_balance.store(false, Ordering::Release);
             return;
         }
-        let blnc_no_rqs = blnc_no_rqs.min(self.rqs.len());
+        let rqs = normal_run_queues();
+        let blnc_no_rqs = blnc_no_rqs.min(rqs.len());
         // Read balance information for all run queues.
         let freds_hist_ix = state.advance_full_reds_history_index();
-        for qix in 0..blnc_no_rqs {
-            let rq = &self.rqs[qix];
+        for (qix, rq) in rqs.iter().take(blnc_no_rqs).enumerate() {
             let queue = rq.lock();
             let info = &mut state.run_queue_info[qix];
             info.flags = rq.flags.load(Ordering::Acquire);
@@ -927,13 +900,13 @@ impl Balance {
         self.set_no_active_runqs(active);
         self.halftime.store(true, Ordering::Release);
         let info = &state.run_queue_info[..blnc_no_rqs];
-        self.paths.publish_with(|paths, old| {
+        migration_paths().publish_with(|paths, old| {
             write_migration_paths(info, &mut paths[..blnc_no_rqs], sched_util_balancing);
             // Keep offline run queues as is.
             paths[blnc_no_rqs..].copy_from_slice(&old[blnc_no_rqs..]);
         });
         // Reset balance statistics in all online queues.
-        for (rq, info) in self.rqs.iter().zip(info) {
+        for (rq, info) in rqs.iter().zip(info) {
             let mut queue = rq.lock();
             let mut flags = info.flags;
             if rq.waiting.load(Ordering::Acquire) != 0 {
@@ -962,16 +935,60 @@ impl Balance {
         self.n.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Port of erts/emulator/beam/erl_process.c:3825 (set_no_active_runqs), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:3810 (set_no_used_runqs), OTP-29.1.1.
+    fn set_no_used_runqs(&self, used: usize) {
+        let used = (used as u32 & NO_RUNQS_MASK) << NO_USED_RUNQS_SHIFT;
+        let _ = self
+            .no_runqs
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |counts| {
+                Some(used | (counts & NO_RUNQS_MASK))
+            });
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:3825 (set_no_active_runqs), OTP-29.1.1.
     fn set_no_active_runqs(&self, active: usize) {
-        self.no_active_runqs.store(active, Ordering::Release);
+        let active = active as u32 & NO_RUNQS_MASK;
+        let _ = self
+            .no_runqs
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |counts| {
+                (counts & NO_RUNQS_MASK != active).then_some((counts & !NO_RUNQS_MASK) | active)
+            });
     }
 }
 
-impl Drop for Balance {
-    fn drop(&mut self) {
-        // MigrationPaths releases its fixed pool after scheduler threads have stopped.
+/// Port of erts/emulator/beam/erl_process.h:2486 (erts_check_emigration_need), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_check_emigration_need(
+    current: &ProcQueues,
+    prio: usize,
+) -> Option<&'static ProcQueues> {
+    let path = &erts_get_migration_paths()?[current.ix];
+    let flags = path.flags;
+    if flags & flg_emigrate(prio) == 0 {
+        return None;
     }
+    let migration = &path.prio[prio];
+    if flags & flg_evacuate(prio) != 0 {
+        return migration.runq.map(|rq| runq_from_ptr(rq.as_ptr()));
+    }
+    if flags & FLG_INACTIVE != 0 && current.flags.load(Ordering::Acquire) & FLG_INACTIVE != 0 {
+        return migration.runq.map(|rq| runq_from_ptr(rq.as_ptr()));
+    }
+    if path.sched_util != 0 {
+        let target = runq_from_ptr(migration.runq.expect("utilization migration peer").as_ptr());
+        if target.flags.load(Ordering::Acquire) & FLG_NONEMPTY == 0
+            && target.get_sched_util(false, true) < migration.limit_other
+            && current.get_sched_util(false, true) > migration.limit_here
+        {
+            return Some(target);
+        }
+    } else if current.len(prio) > migration.limit_here
+        && let Some(target) = migration.runq.map(|rq| runq_from_ptr(rq.as_ptr()))
+        && target.len(prio) < migration.limit_other
+    {
+        return Some(target);
+    }
+    None
 }
 
 impl BalanceState {
@@ -1219,7 +1236,7 @@ fn write_migration_paths(info: &[QueueBalance], paths: &mut [MigrationPath], sch
             path.prio[pix] = MigrationPrio {
                 limit_here: queue.prio[pix].migration_limit,
                 limit_other: info[mqix].prio[pix].migration_limit,
-                runq: Some(mqix),
+                runq: Some(NonNull::from(runq(mqix)).cast()),
                 flags: info[mqix].flags,
             };
         }
@@ -1340,14 +1357,14 @@ mod tests {
     use super::*;
     use similar_asserts::assert_eq;
 
-    fn test_progress() -> Arc<crate::thr_progress::ThrProgress> {
-        arinsal_difftest::start_test_allocators();
-        crate::thr_progress::init(0, 0, 0)
-    }
-
-    fn state(schedulers: usize) -> BalanceState {
-        arinsal_difftest::start_test_allocators();
-        BalanceState::new(schedulers)
+    /// The scheduler `erl_init` built through `erts_init_scheduling`, before any scheduler
+    /// thread starts.
+    fn unstarted_scheduler(workers: usize) -> std::sync::Arc<crate::Scheduler> {
+        std::sync::Arc::clone(
+            crate::boot::test_runtime_unstarted(workers)
+                .scheduler()
+                .expect("erl_init installs the scheduler"),
+        )
     }
 
     fn busy(normal_max_len: i32) -> Sample {
@@ -1420,7 +1437,8 @@ mod tests {
 
     #[test]
     fn long_queue_emigrates_to_short_queue() {
-        let mut st = state(2);
+        let _scheduler = unstarted_scheduler(2);
+        let mut st = BalanceState::new(2);
         let (planned, paths) = run_plan(&mut st, &[busy(100), busy(10)], 2, false, true);
         assert_eq!(planned, 2);
         // Average max length 55 at full availability.
@@ -1430,15 +1448,22 @@ mod tests {
         let immigrate = flg_immigrate(PRIORITY_NORMAL);
         assert_eq!(from.flags & emigrate, emigrate);
         assert_eq!(to.flags & immigrate, immigrate);
-        assert_eq!(from.prio[PRIORITY_NORMAL].runq, Some(1));
-        assert_eq!(to.prio[PRIORITY_NORMAL].runq, Some(0));
+        assert_eq!(
+            from.prio[PRIORITY_NORMAL].runq,
+            Some(NonNull::from(runq(1)).cast())
+        );
+        assert_eq!(
+            to.prio[PRIORITY_NORMAL].runq,
+            Some(NonNull::from(runq(0)).cast())
+        );
         assert_eq!(from.prio[PRIORITY_NORMAL].limit_here, 55);
         assert_eq!(to.prio[PRIORITY_NORMAL].limit_here, 55);
     }
 
     #[test]
     fn long_port_queue_emigrates_to_short_queue() {
-        let mut st = state(2);
+        let _scheduler = unstarted_scheduler(2);
+        let mut st = BalanceState::new(2);
         let ports = |max_len: i32| Sample {
             flags: 0,
             max_len: [0, 0, 0, 0, max_len],
@@ -1452,8 +1477,14 @@ mod tests {
         let immigrate = flg_immigrate(PORT_PRIO_LEVEL);
         assert_eq!(from.flags & emigrate, emigrate);
         assert_eq!(to.flags & immigrate, immigrate);
-        assert_eq!(from.prio[PORT_PRIO_LEVEL].runq, Some(1));
-        assert_eq!(to.prio[PORT_PRIO_LEVEL].runq, Some(0));
+        assert_eq!(
+            from.prio[PORT_PRIO_LEVEL].runq,
+            Some(NonNull::from(runq(1)).cast())
+        );
+        assert_eq!(
+            to.prio[PORT_PRIO_LEVEL].runq,
+            Some(NonNull::from(runq(0)).cast())
+        );
         // Ports are always fully available; process levels see no process reductions.
         assert_eq!(from.prio[PORT_PRIO_LEVEL].limit_here, 20);
         assert_eq!(from.flags & flg_emigrate(PRIORITY_NORMAL), 0);
@@ -1461,14 +1492,16 @@ mod tests {
 
     #[test]
     fn balanced_queues_get_no_paths() {
-        let mut st = state(2);
+        let _scheduler = unstarted_scheduler(2);
+        let mut st = BalanceState::new(2);
         let (_, paths) = run_plan(&mut st, &[busy(10), busy(10)], 2, false, true);
         assert!(paths.iter().all(|path| path.flags == 0));
     }
 
     #[test]
     fn scheduler_utilization_balance_uses_ppm_and_ignores_minor_deltas() {
-        let mut state = state(4);
+        let _scheduler = unstarted_scheduler(4);
+        let mut state = BalanceState::new(4);
         for (qix, (queue, sched_util)) in state
             .run_queue_info
             .iter_mut()
@@ -1485,8 +1518,14 @@ mod tests {
         write_migration_paths(&state.run_queue_info, &mut paths, sched_util);
         assert_eq!(active, 4);
         assert!(paths.iter().all(|path| path.sched_util == 1));
-        assert_eq!(paths[0].prio[PRIORITY_NORMAL].runq, Some(3));
-        assert_eq!(paths[3].prio[PRIORITY_NORMAL].runq, Some(0));
+        assert_eq!(
+            paths[0].prio[PRIORITY_NORMAL].runq,
+            Some(NonNull::from(runq(3)).cast())
+        );
+        assert_eq!(
+            paths[3].prio[PRIORITY_NORMAL].runq,
+            Some(NonNull::from(runq(0)).cast())
+        );
         assert_eq!(paths[0].prio[PRIORITY_NORMAL].limit_here, 500_000);
         assert_eq!(paths[3].prio[PRIORITY_NORMAL].limit_here, 500_000);
         assert_eq!(paths[1].flags, 0);
@@ -1495,7 +1534,8 @@ mod tests {
 
     #[test]
     fn compact_load_deactivates_idle_run_queues() {
-        let mut st = state(4);
+        let _scheduler = unstarted_scheduler(4);
+        let mut st = BalanceState::new(4);
         let idle = Sample {
             flags: FLG_OUT_OF_WORK | FLG_HALFTIME_OUT_OF_WORK,
             ..Sample::default()
@@ -1508,27 +1548,25 @@ mod tests {
         assert_eq!(planned, 1);
         for path in &paths[1..] {
             assert_eq!(path.flags & FLG_INACTIVE, FLG_INACTIVE);
-            assert_eq!(path.prio[PRIORITY_NORMAL].runq, Some(0));
+            assert_eq!(
+                path.prio[PRIORITY_NORMAL].runq,
+                Some(NonNull::from(runq(0)).cast())
+            );
         }
         // Without compact load every run queue stays active.
-        let mut st = state(4);
+        let mut st = BalanceState::new(4);
         let (planned, _) = run_plan(&mut st, &[little, idle, idle, idle], 4, false, false);
         assert_eq!(planned, 4);
     }
 
     #[test]
     fn full_reds_history_rotates() {
-        let balance = Balance::new(
-            crate::SchedulerSlot::allocate(2),
-            2,
-            true,
-            false,
-            0,
-            test_progress(),
-        );
-        balance.check_balance(&balance.rqs[0]);
-        balance.check_balance(&balance.rqs[0]);
-        let queue = balance.rqs[0].lock();
+        let scheduler = unstarted_scheduler(2);
+        let balance = &scheduler.inner.balance;
+        let rq = runq(0);
+        balance.check_balance(rq);
+        balance.check_balance(rq);
+        let queue = rq.lock();
         let (history_sum, history_change) = queue.full_reds_history_sample(0);
         assert_eq!(
             history_sum,
@@ -1541,51 +1579,41 @@ mod tests {
             (history_sum, CHECK_BALANCE_REDS_PER_SCHED)
         );
         drop(queue);
-        assert_eq!(balance.state.lock().unwrap().full_reds_history_index, 1);
+        assert_eq!(balance.state.lock().full_reds_history_index, 1);
     }
 
     #[test]
     fn balance_counts_checks_after_halftime() {
-        let balance = Balance::new(
-            crate::SchedulerSlot::allocate(2),
-            2,
-            true,
-            false,
-            0,
-            test_progress(),
-        );
-        balance.check_balance(&balance.rqs[0]);
+        let scheduler = unstarted_scheduler(2);
+        let balance = &scheduler.inner.balance;
+        let rq = runq(0);
+        balance.check_balance(rq);
         assert_eq!(balance.checks(), 0);
-        balance.check_balance(&balance.rqs[0]);
+        balance.check_balance(rq);
         assert_eq!(balance.checks(), 1);
         assert_eq!(
-            balance.rqs[1].check_balance_reds.load(Ordering::Relaxed),
+            runq(1).check_balance_reds.load(Ordering::Relaxed),
             CALL_CHECK_BALANCE_REDS
         );
     }
 
     #[test]
     fn migration_paths_publish_only_after_the_full_pass() {
-        let balance = Balance::new(
-            crate::SchedulerSlot::allocate(2),
-            2,
-            true,
-            false,
-            0,
-            test_progress(),
-        );
-        for (rq, len) in balance.rqs.iter().zip([100, 10]) {
+        let scheduler = unstarted_scheduler(2);
+        let balance = &scheduler.inner.balance;
+        let rqs = normal_run_queues();
+        for (rq, len) in rqs.iter().zip([100, 10]) {
             rq.add_len(PRIORITY_NORMAL, len);
             rq.reductions_executed(PRIORITY_NORMAL, CHECK_BALANCE_REDS_PER_SCHED);
         }
-        let before = balance.paths.snapshot();
+        let before = migration_paths().snapshot();
 
-        balance.check_balance(&balance.rqs[0]);
-        assert_eq!(balance.paths.snapshot(), before);
+        balance.check_balance(&rqs[0]);
+        assert_eq!(migration_paths().snapshot(), before);
         assert_eq!(balance.checks(), 0);
 
-        balance.check_balance(&balance.rqs[0]);
-        let published = balance.paths.snapshot();
+        balance.check_balance(&rqs[0]);
+        let published = migration_paths().snapshot();
         assert_ne!(published, before);
         let emigrate = flg_emigrate(PRIORITY_NORMAL);
         let immigrate = flg_immigrate(PRIORITY_NORMAL);
@@ -1596,19 +1624,16 @@ mod tests {
 
     #[test]
     fn offline_run_queues_evacuate() {
-        let balance = Balance::new(
-            crate::SchedulerSlot::allocate(4),
-            4,
-            true,
-            false,
-            0,
-            test_progress(),
-        );
+        let scheduler = unstarted_scheduler(4);
+        let balance = &scheduler.inner.balance;
         balance.change_no_used_runqs(2);
-        let paths = balance.paths.snapshot();
-        assert_eq!(paths[3].prio[PRIORITY_LOW].runq, Some(1));
+        let paths = migration_paths().snapshot();
+        assert_eq!(
+            paths[3].prio[PRIORITY_LOW].runq,
+            Some(NonNull::from(runq(1)).cast())
+        );
         // erts_get_migration_paths returns null to unmanaged callers.
-        assert_eq!(balance.check_emigration_need(3, 1), None);
-        assert_eq!(balance.check_emigration_need(1, 1), None);
+        assert!(erts_check_emigration_need(runq(3), 1).is_none());
+        assert!(erts_check_emigration_need(runq(1), 1).is_none());
     }
 }

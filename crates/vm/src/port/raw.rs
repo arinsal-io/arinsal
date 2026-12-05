@@ -9,34 +9,44 @@ use std::ffi::{CStr, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::Scheduler;
-use crate::drv::ports::raw::ptab::PortSlot;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use arinsal_term::ptab::PTAB_INVALID_SLOT;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
 
 use super::{Port, PortDataBlock};
 
 // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-pub(super) fn publish_port(slot: &PortSlot, port: crate::drv::PortRef) {
-    // SAFETY: The caller holds the table write lock, and the next line gives
-    // the table the reference that its cleanup later releases.
-    unsafe { slot.publish(&port) };
-    let _ = port.into_raw();
+pub(super) fn publish_port(slot: &AtomicPtr<()>, port: crate::drv::PortRef, legacy: bool) {
+    let reserved = if legacy {
+        PTAB_INVALID_SLOT
+    } else {
+        std::ptr::null_mut()
+    };
+    debug_assert_eq!(slot.load(Ordering::Relaxed), reserved);
+    slot.store(port.into_raw().cast_mut().cast(), Ordering::Release);
 }
 
 // Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
-pub(super) fn with_port_slot<R>(slot: &PortSlot, f: impl FnOnce(Option<&Port>) -> R) -> R {
-    // SAFETY: Callers hold the table lock or delay thread progress.
-    unsafe { slot.with_port(f) }
+pub(super) fn with_port_slot<R>(slot: &AtomicPtr<()>, f: impl FnOnce(Option<&Port>) -> R) -> R {
+    let port = slot.load(Ordering::Acquire);
+    if port == PTAB_INVALID_SLOT {
+        return f(None);
+    }
+    // SAFETY: publish_port transfers a PortRef to the table. The caller delays
+    // thread progress or holds the listing lock, so that reference outlives f.
+    f(unsafe { port.cast::<Port>().as_ref() })
 }
 
 // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_delete_element), OTP-29.1.1.
-pub(super) fn unpublish_port(slot: &PortSlot, port: &Port) {
-    // SAFETY: The caller owns deletion under the table write lock.
-    // begin_port_cleanup hands the table reference to release_port.
-    unsafe { slot.unpublish(port) };
+pub(super) fn unpublish_port(slot: &AtomicPtr<()>, port: &Port) {
+    debug_assert_eq!(
+        slot.load(Ordering::Relaxed).cast::<Port>().cast_const(),
+        std::ptr::from_ref(port)
+    );
+    slot.store(std::ptr::null_mut(), Ordering::Release);
 }
 
 /// `Port.common.u.release`, used after the port has been removed from the table.
@@ -80,10 +90,22 @@ fn release_port(port: *mut ()) {
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
-pub(super) fn enqueue_port(scheduler: &Scheduler, port: &crate::drv::Port) {
+pub(crate) fn erts_port_task_schedule(port: &crate::drv::Port) {
+    let mut queue = crate::run_queue::erts_port_runq(port);
+    if let Some(target) = crate::balance::erts_check_emigration_need(
+        queue.run_queue(),
+        crate::balance::PORT_PRIO_LEVEL,
+    ) {
+        port.run_queue().set(target);
+        drop(queue);
+        queue = crate::run_queue::erts_port_runq(port);
+    }
     // SAFETY: Port::activate claimed IN_RUNQ. sched_free leaves the table's
     // reference live while IN_RUNQ or EXEC is set, even after the slot is cleared.
-    scheduler.enqueue_port(unsafe { crate::drv::ports::raw::PortPtr::scheduled(port) });
+    queue.enqueue_port(unsafe { crate::drv::ports::raw::PortPtr::scheduled(port) });
+    let runq = queue.run_queue();
+    drop(queue);
+    runq.erts_notify_inc_runq();
 }
 
 // Port of erts/emulator/beam/io.c:3784 (terminate_port), OTP-29.1.1.

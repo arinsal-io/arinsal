@@ -3,11 +3,11 @@
 //! Port of erts/emulator/beam/beam_bp.c and beam_bp.h (`GenericBp`, `ErtsCodeInfo.u.gen_bp`),
 //! OTP-29.1.1. Readers (the breakpoint fragments, through `erts_generic_breakpoint`) walk the
 //! chain without a lock and read only the active slot of each `GenericBp`; the holder of the
-//! code modification permission (`BpNode::lock`) is the only writer, changes only the staging
+//! code modification permission is the only writer, changes only the staging
 //! slot and relinks the chain across code barriers, exactly as `set_function_break`,
 //! `erts_install_additional_session_bp`, `consolidate_bp_data` and `erts_free_breakpoints` do.
 
-use super::{BpNode, FastHash, GenericBpData, TimemHash};
+use super::{FastHash, GenericBpData, TimemHash, erts_active_bp_ix, erts_staging_bp_ix};
 use crate::Pid;
 use crate::module::ModuleInstance;
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
@@ -16,13 +16,14 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+// Port of erts/emulator/beam/beam_bp.c (breakpoint_free_list), OTP-29.1.1.
+static BREAKPOINT_FREE_LIST: AtomicPtr<GenericBp> = AtomicPtr::new(std::ptr::null_mut());
+
 /// Port of erts/emulator/beam/beam_bp.h:85-94 (GenericBp), OTP-29.1.1: one per trace session
-/// and function. `runtime` tags the VM instance the function belongs to.
+/// and function.
 pub(super) struct GenericBp {
-    pub(super) runtime: usize,
     pub(super) session: u64,
     /// `orig_instr`: the code a call continues with after the breakpoint (the function's code,
     /// or for an export the address its trampoline saved).
@@ -79,13 +80,9 @@ fn staging_chain(ci: usize) -> impl Iterator<Item = &'static GenericBp> {
     std::iter::successors(first, |g| g.next())
 }
 
-/// `get_staging_bp_session`: the staging session's `GenericBp` of this runtime.
-pub(super) fn staging_session(
-    ci: usize,
-    runtime: usize,
-    session: u64,
-) -> Option<&'static GenericBp> {
-    staging_chain(ci).find(|g| g.runtime == runtime && g.session == session)
+/// `get_staging_bp_session`: the `GenericBp` of the staging session.
+pub(super) fn staging_session(ci: usize, session: u64) -> Option<&'static GenericBp> {
+    staging_chain(ci).find(|g| g.session == session)
 }
 
 /// A `GenericBp` of a session that has none on `ci` yet, with both data slots disabled.
@@ -95,12 +92,10 @@ pub(super) fn staging_session(
 pub(super) fn insert_session(
     ci: usize,
     instance: Option<&ModuleInstance>,
-    runtime: usize,
     session: u64,
     orig_instr: usize,
 ) -> &'static GenericBp {
     let g = Box::into_raw(Box::new(GenericBp {
-        runtime,
         session,
         orig_instr: AtomicUsize::new(orig_instr),
         data: Default::default(),
@@ -165,11 +160,10 @@ impl GenericBp {
         unsafe { &*self.data[ix].get() }
     }
 
-    /// Change the staging slot. `_permission` is the code modification permission.
+    /// Change the staging slot while holding the code modification permission.
     pub(super) fn with_data_mut<R>(
         &self,
         ix: usize,
-        _permission: &MutexGuard<'_, ()>,
         change: impl FnOnce(&mut GenericBpData) -> R,
     ) -> R {
         // SAFETY: the permission serializes writers and `ix` is the staging index, which no
@@ -178,52 +172,40 @@ impl GenericBp {
     }
 }
 
-/// Copy the active data to the staging area for every session of `runtime` and unlink the
-/// sessions that are disabled in the active data into the node's free list.
+/// Copy the active data to the staging area and unlink disabled breakpoints into the free
+/// list while holding the code modification permission.
 // Port of erts/emulator/beam/beam_bp.c:443-560 (consolidate_bp_data, consolidate_bp_data_session),
 // OTP-29.1.1.
-pub(super) fn consolidate(
-    ci: usize,
-    instance: Option<&ModuleInstance>,
-    node: &BpNode,
-    runtime: usize,
-    _permission: &MutexGuard<'_, ()>,
-) {
-    let (active, staging) = (node.active_bp_ix(), node.staging_bp_ix());
+pub(super) fn consolidate(ci: usize, instance: Option<&ModuleInstance>) {
+    let (active, staging) = (erts_active_bp_ix(), erts_staging_bp_ix());
     let mut prev: Option<&'static GenericBp> = None;
     let mut cursor = head(ci);
     while let Some(g) = cursor {
         let next = g.next();
-        if g.runtime == runtime {
-            // SAFETY: the permission is held; the slots differ.
-            unsafe {
-                *g.data[staging].get() = (*g.data[active].get()).clone();
-            }
-            if g.data(active).flags == 0 {
-                let link = next.map_or(std::ptr::null_mut(), |n| std::ptr::from_ref(n).cast_mut());
-                match prev {
-                    Some(p) => p.next.store(link, Ordering::Release),
-                    None => set_head(ci, instance, link as usize),
-                }
-                let free = node
-                    .breakpoint_free_list
-                    .swap(std::ptr::from_ref(g).cast_mut(), Ordering::AcqRel);
-                g.next_to_free.store(free, Ordering::Release);
-                cursor = next;
-                continue;
-            }
+        // SAFETY: the permission is held; the slots differ.
+        unsafe {
+            *g.data[staging].get() = (*g.data[active].get()).clone();
         }
-        prev = Some(g);
+        if g.data(active).flags == 0 {
+            let link = next.map_or(std::ptr::null_mut(), |n| std::ptr::from_ref(n).cast_mut());
+            match prev {
+                Some(p) => p.next.store(link, Ordering::Release),
+                None => set_head(ci, instance, link as usize),
+            }
+            let free = BREAKPOINT_FREE_LIST.load(Ordering::Relaxed);
+            g.next_to_free.store(free, Ordering::Relaxed);
+            BREAKPOINT_FREE_LIST.store(std::ptr::from_ref(g).cast_mut(), Ordering::Relaxed);
+        } else {
+            prev = Some(g);
+        }
         cursor = next;
     }
 }
 
 /// Free the unlinked `GenericBp`s; every scheduler passed a code barrier since the unlinking.
 // Port of erts/emulator/beam/beam_bp.c:430-441 (erts_free_breakpoints), OTP-29.1.1.
-pub(super) fn free_breakpoints(node: &BpNode, _permission: &MutexGuard<'_, ()>) {
-    let mut free = node
-        .breakpoint_free_list
-        .swap(std::ptr::null_mut(), Ordering::AcqRel);
+pub(crate) fn erts_free_breakpoints() {
+    let mut free = BREAKPOINT_FREE_LIST.swap(std::ptr::null_mut(), Ordering::Relaxed);
     while !free.is_null() {
         // SAFETY: every entry is a `Box::into_raw` of `insert_session`, unlinked from its chain
         // and listed once.
@@ -245,28 +227,26 @@ pub(super) struct BpSchedIx<'a> {
 /// `acquire_bp_sched_ix`: a normal scheduler uses its own hash without a lock, a dirty
 /// scheduler takes `erts_dirty_bp_ix_mtx`. Dropping the result is `release_bp_sched_ix`.
 // Port of erts/emulator/beam/beam_bp.c (acquire_bp_sched_ix, release_bp_sched_ix), OTP-29.1.1.
-pub(super) fn acquire_bp_sched_ix(node: &BpNode) -> BpSchedIx<'_> {
+pub(super) fn acquire_bp_sched_ix() -> BpSchedIx<'static> {
     match arinsal_erts_process::current_normal_scheduler() {
         Some(ix) => BpSchedIx {
             normal: Some(ix),
             _dirty: None,
             _not_send: PhantomData,
         },
-        None => acquire_dirty_bp_ix(node),
+        None => acquire_dirty_bp_ix(),
     }
 }
 
-/// `&erts_dirty_bp_ix_mtx`.
-fn dirty_bp_ix_mtx(node: &BpNode) -> Pin<&ErtsMtx> {
-    // SAFETY: `BpNode` lives in an `Arc` and is never moved after creation; structural pinning.
-    unsafe { Pin::new_unchecked(&node.dirty_bp_ix_mtx) }
-}
+/// `erts_dirty_bp_ix_mtx`: serializes the dirty schedulers' shared call time/memory hash.
+// Port of erts/emulator/beam/beam_bp.c:68 (erts_dirty_bp_ix_mtx), OTP-29.1.1.
+static ERTS_DIRTY_BP_IX_MTX: ErtsMtx = ErtsMtx::new();
 
 /// `erts_mtx_lock(&erts_dirty_bp_ix_mtx)` and the dirty hash slot.
-pub(super) fn acquire_dirty_bp_ix(node: &BpNode) -> BpSchedIx<'_> {
+pub(super) fn acquire_dirty_bp_ix() -> BpSchedIx<'static> {
     BpSchedIx {
         normal: None,
-        _dirty: Some(dirty_bp_ix_mtx(node).lock()),
+        _dirty: Some(Pin::static_ref(&ERTS_DIRTY_BP_IX_MTX).lock()),
         _not_send: PhantomData,
     }
 }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use arinsal_term::Term;
 
 use crate::drv::{Driver, ERL_DE_LOAD_ERROR_FAILED_INIT, ErlDrvEntry, dl_close};
-pub(crate) use raw::{DriverLinks, ListCell};
+pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock};
 pub use raw::{DriverListRead, DriverListWrite, driver_list_read, driver_list_write};
 
 /// `ERL_DE_*` (global.h).

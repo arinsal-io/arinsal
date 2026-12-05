@@ -5,7 +5,6 @@ use super::*;
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2629-2670 (erts_proc_sig_send_unlink),
 // OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_unlink(
-    esdp: &ErtsSchedulerData,
     sender: &crate::erl_process::Process,
     uniq: &mut i64,
     to: Pid,
@@ -16,7 +15,6 @@ pub(crate) fn erts_proc_sig_send_unlink(
         false,
     );
     if crate::erts_proc_sig_send_signal_node(
-        esdp,
         sender,
         to,
         op,

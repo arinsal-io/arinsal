@@ -101,17 +101,10 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
     let elapsed = erts_timestamp_millis() as i64 - start_time as i64;
     if elapsed > 0 && elapsed as u64 > erts_system_monitor_long_schedule.load(Ordering::Relaxed) {
         // SAFETY: the generated scheduler holds MAIN for this live process. The event needs
-        // only its current PC, immutable common.id and runtime.
-        let (i, id, runtime) = unsafe {
-            (
-                (*c_p).i as usize,
-                (*c_p).self_pid,
-                (*c_p.cast::<crate::Process>()).runtime,
-            )
-        };
+        // only its current PC and immutable common.id.
+        let (i, id) = unsafe { ((*c_p).i as usize, (*c_p).self_pid) };
         if let Some(pid) = crate::Pid::from_term(crate::native_hooks::from_raw(id)) {
             crate::natives::erts_debug::monitor_long_schedule_proc(
-                runtime,
                 pid,
                 elapsed as u64,
                 [start_time_i, i],

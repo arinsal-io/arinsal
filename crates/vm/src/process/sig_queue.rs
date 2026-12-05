@@ -109,13 +109,10 @@ impl Process {
         let probe = self
             .signal_probe()
             .expect("a running process has a signal queue");
-        crate::erts_get_scheduler_data(|esdp| {
-            probe
-                .process()
-                .queue_self_flush(esdp, from_id, force_flush, slot)
-                .expect("Failed to send flush signal to ourselves");
-        })
-        .expect("signal flushing runs on a scheduler");
+        probe
+            .process()
+            .queue_self_flush(from_id, force_flush, slot)
+            .expect("Failed to send flush signal to ourselves");
         self.set_gc_enabled(false);
         crate::proc_create::raw::fetch_signals(self);
         *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
@@ -261,7 +258,6 @@ impl Process {
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut self.psd,
                 &mut self.inbox,
-                self.runtime,
                 self.heap.abi.self_pid,
             );
             (field, cnt)
@@ -272,7 +268,6 @@ impl Process {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     &mut self.psd,
                     &mut self.inbox,
-                    self.runtime,
                     self.heap.abi.self_pid,
                 );
             }
@@ -302,7 +297,6 @@ impl Process {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     &mut self.psd,
                     &mut self.inbox,
-                    self.runtime,
                     self.heap.abi.self_pid,
                 );
             }
@@ -345,7 +339,6 @@ impl Process {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     &mut self.psd,
                     &mut self.inbox,
-                    self.runtime,
                     self.heap.abi.self_pid,
                 );
                 crate::trace::trace_receive(self, from, term);
@@ -646,7 +639,6 @@ impl Process {
     /// Send the received unlink operation back from a running or exiting process.
     // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK), OTP-29.1.1.
     pub(super) fn reply_unlink(
-        runtime: &'static Runtime,
         psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
         fcalls: &mut i32,
         c_p: &crate::erl_process::Process,
@@ -660,18 +652,14 @@ impl Process {
                 crate::proc_create::OriginMonitor,
                 Event,
             >(sender.into());
-            crate::erts_get_scheduler_data(|esdp| {
-                let _ = crate::erts_proc_sig_send_signal_node(
-                    esdp,
-                    c_p,
-                    Pid::from_internal(from),
-                    ack,
-                    sigtag::OP_UNLINK_ACK,
-                );
-            })
-            .expect("unlink signal handling runs on a scheduler");
+            let _ = crate::erts_proc_sig_send_signal_node(
+                c_p,
+                Pid::from_internal(from),
+                ack,
+                sigtag::OP_UNLINK_ACK,
+            );
         } else {
-            crate::port::unlink_ack(runtime, psd, fcalls, sender, operation);
+            crate::port::unlink_ack(psd, fcalls, sender, operation);
         }
     }
 
@@ -945,9 +933,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     } else {
         Term::atom(arinsal_term::atoms::OK)
     };
-    let sent = crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-        crate::erts_proc_sig_send_signal_node(esdp, sender, to, rpc.into_signal(), sigtag::OP_RPC)
-    });
+    let sent = crate::erts_proc_sig_send_signal_node(sender, to, rpc.into_signal(), sigtag::OP_RPC);
     match sent {
         Ok(()) => {
             crate::signals::elevate_sig_handling_prio(c_p, to, prio);

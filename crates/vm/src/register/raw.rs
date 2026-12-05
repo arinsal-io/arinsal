@@ -1,131 +1,312 @@
-//! Port of erts/emulator/beam/register.c (reg_alloc, reg_free, regtab_rwmtx), OTP-29.1.1.
+//! Port of erts/emulator/beam/register.c and register.h, OTP-29.1.1.
 
-use super::{ProcessReg, RegProc};
+use super::{ErtsProcess, Port, RegId};
+use crate::drv::ports::raw::PortLockGuard;
 use arinsal_alloc::ethread::{
     ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
     EthrRwMutexWriteGuard,
 };
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_term::{Atom, Hash, HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::cell::UnsafeCell;
-use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
-/// A `RegProc` hash object, owned by the registry. A process points directly at it until
-/// `erts_unregister_name` clears the process field under MAIN and erases the entry.
-pub(super) struct RegProcOwner(NonNull<RegProc>);
+// register.c: process_reg and regtab_rwmtx have independent static addresses.
+static PROCESS_REG: OnceLock<RegisterHash> = OnceLock::new();
+static REGTAB_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
 
-// SAFETY: the owner frees the allocation under the registry lock and after clearing the
-// process's pointer under MAIN. The hash bucket links belong exclusively to the registry.
-unsafe impl Send for RegProcOwner {}
-// SAFETY: hash readers share the registry lock, which excludes link mutations by writers.
-unsafe impl Sync for RegProcOwner {}
+struct RegisterHash(UnsafeCell<Hash>);
 
-impl RegProcOwner {
-    pub(super) fn new(entry: RegProc) -> Self {
-        let ty = ErtsAlcType::REG_PROC;
-        let size = std::mem::size_of::<RegProc>();
-        let address = erts_alloc_fnf(ty, size)
-            .unwrap_or_else(|_| erts_alloc_enomem(ty, size))
-            .cast();
-        // SAFETY: the allocator returned aligned storage for this object.
-        unsafe { address.write(entry) };
-        Self(address)
+// SAFETY: all registry access holds REGTAB_RWMTX.
+unsafe impl Sync for RegisterHash {}
+
+/// Initializes the registry's frequent-read lock and chained hash during `erl_init`.
+// Port of erts/emulator/beam/register.c (init_register_table), OTP-29.1.1.
+pub(crate) fn init_register_table() {
+    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+        kind: EthrRwMutexType::FrequentRead,
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+    assert!(REGTAB_RWMTX.set(lock).is_ok());
+    assert!(
+        PROCESS_REG
+            .set(RegisterHash(UnsafeCell::new(Hash::init(
+                ErtsAlcType::REG_TABLE,
+                10
+            ))))
+            .is_ok()
+    );
+}
+
+fn regtab_rwmtx() -> Pin<&'static ErtsRwMtx> {
+    let lock = REGTAB_RWMTX.get().expect("init_register_table has run");
+    // SAFETY: the initialized lock lives at the same address for the emulator lifetime.
+    unsafe { Pin::new_unchecked(lock) }
+}
+
+fn process_reg() -> *mut Hash {
+    PROCESS_REG
+        .get()
+        .expect("init_register_table has run")
+        .0
+        .get()
+}
+
+pub(super) struct RegReadLock(EthrRwMutexReadGuard<'static>);
+pub(super) struct RegWriteLock(EthrRwMutexWriteGuard<'static>);
+
+/// Look up a live registered process for a caller needing no process locks or reference.
+// Port of erts/emulator/beam/register.c (erts_whereis_process, erts_whereis_name), OTP-29.1.1.
+pub(crate) fn erts_whereis_process<R>(
+    name: Atom,
+    use_process: impl FnOnce(&crate::ProcRef) -> R,
+) -> Option<R> {
+    let _delay = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
+    let table = reg_safe_read_lock(None, &mut false);
+    let process = table.get(name)?.process()?;
+    if process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+        return None;
+    }
+    let process = ptr::from_ref(process).cast_mut().cast();
+    drop(table);
+    // SAFETY: exit removes the registry entry before the process table releases its reference
+    // through thread progress. The current thread has not passed that progress point.
+    Some(unsafe { crate::ProcRef::with_borrowed(process, use_process) })
+}
+
+impl RegReadLock {
+    fn hash(&self) -> &Hash {
+        let Self(_held) = self;
+        // SAFETY: a writer cannot access process_reg while this read guard is live.
+        unsafe { &*process_reg() }
     }
 
-    pub(super) fn pointer(&self) -> NonNull<RegProc> {
-        self.0
+    pub(super) fn get(&self, name: Atom) -> Option<&RegProc> {
+        self.hash().get(&RegHashFunctions, &RegTemplate::key(name))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.hash().num_objects()
+    }
+
+    pub(super) fn foreach(&self, visit: impl FnMut(&RegProc)) {
+        self.hash().foreach(visit);
     }
 }
 
-impl Deref for RegProcOwner {
-    type Target = RegProc;
+impl RegWriteLock {
+    fn hash(&self) -> &Hash {
+        let Self(_held) = self;
+        // SAFETY: this guard excludes all other access to process_reg.
+        unsafe { &*process_reg() }
+    }
 
-    fn deref(&self) -> &RegProc {
-        // SAFETY: the guard covering this entry keeps the allocation live.
-        unsafe { self.0.as_ref() }
+    fn hash_mut(&mut self) -> &mut Hash {
+        let Self(_held) = self;
+        // SAFETY: this guard excludes all other access to process_reg.
+        unsafe { &mut *process_reg() }
+    }
+
+    pub(super) fn get(&self, name: Atom) -> Option<&RegProc> {
+        self.hash().get(&RegHashFunctions, &RegTemplate::key(name))
+    }
+
+    pub(super) fn put(&mut self, template: &RegTemplate) -> &RegProc {
+        let entry = self.hash_mut().put(&RegHashFunctions, template) as *const RegProc;
+        // SAFETY: hash_put linked this entry and the write lock prevents its deletion.
+        unsafe { &*entry }
+    }
+
+    pub(super) fn erase(&mut self, name: Atom) {
+        let entry = self.get(name).expect("registered entry");
+        let address = ptr::from_ref(entry) as usize;
+        self.hash_mut().erase(&RegHashFunctions, address);
+    }
+
+    // Port of register.c (erts_unregister_name, port arm), OTP-29.1.1.
+    pub(super) fn unregister_port(
+        mut self,
+        name: Atom,
+        caller: Option<&ErtsProcess>,
+        held_main: &mut bool,
+        caller_port: Option<&Port>,
+        pending: Option<(&Port, PortLockGuard<'_>)>,
+    ) -> Result<(), Term> {
+        let port_ptr = self.get(name).expect("registered port").pt;
+        // SAFETY: the registry lock prevents deletion until the port lock is acquired.
+        // The port lock then keeps the separate port allocation live through hash_erase.
+        let port = unsafe { &*port_ptr };
+        let lock = match pending {
+            Some((locked, guard)) if ptr::eq(locked, port) => Some(guard),
+            other => {
+                drop(other);
+                if caller_port.is_some_and(|locked| ptr::eq(locked, port)) {
+                    None
+                } else if let Some(guard) = port.lock().try_lock() {
+                    Some(guard)
+                } else {
+                    if let Some(caller) = caller.filter(|_| *held_main) {
+                        caller.erts_proc_unlock_main();
+                        *held_main = false;
+                    }
+                    return Err(port.id());
+                }
+            }
+        };
+        port.reg.store(ptr::null_mut(), Ordering::Relaxed);
+        if crate::trace::is_port_handle_traced_fl(port, crate::trace::PORTS) {
+            if let Some(caller) = caller.filter(|_| *held_main) {
+                caller.erts_proc_unlock_main();
+                *held_main = false;
+            }
+            crate::trace::emit_port_event_scoped(
+                port,
+                port.scheduler(),
+                crate::trace::PORTS,
+                "unregister",
+                &[Term::atom(name)],
+            );
+        }
+        self.erase(name);
+        drop(self);
+        drop(lock);
+        Ok(())
     }
 }
 
-impl Drop for RegProcOwner {
-    fn drop(&mut self) {
-        // SAFETY: the registry has unlinked this object and owns its allocation.
-        unsafe { self.0.drop_in_place() };
-        erts_free(ErtsAlcType::REG_PROC, self.0.cast());
+// Port of erts/emulator/beam/register.c (reg_safe_read_lock), OTP-29.1.1.
+pub(super) fn reg_safe_read_lock(
+    caller: Option<&ErtsProcess>,
+    held_main: &mut bool,
+) -> RegReadLock {
+    let lock = regtab_rwmtx();
+    if let Some(caller) = caller.filter(|_| *held_main) {
+        if let Some(guard) = lock.try_read() {
+            return RegReadLock(guard);
+        }
+        caller.erts_proc_unlock_main();
+        *held_main = false;
     }
+    RegReadLock(lock.read())
 }
 
-/// `regtab_rwmtx` and the table it protects, pinned by the runtime allocation.
-pub(crate) struct RegisterTable {
-    lock: ErtsRwMtx,
-    table: UnsafeCell<ProcessReg>,
+// Port of erts/emulator/beam/register.c (reg_safe_write_lock), OTP-29.1.1.
+pub(super) fn reg_safe_write_lock(
+    caller: Option<&ErtsProcess>,
+    held_main: &mut bool,
+) -> RegWriteLock {
+    let lock = regtab_rwmtx();
+    if let Some(caller) = caller.filter(|_| *held_main) {
+        if let Some(guard) = lock.try_write() {
+            return RegWriteLock(guard);
+        }
+        caller.erts_proc_unlock_main();
+        *held_main = false;
+    }
+    RegWriteLock(lock.write())
 }
 
-// SAFETY: the native read/write lock governs access to the register table.
-unsafe impl Sync for RegisterTable {}
+/// An allocated hash entry pointed to by the registered process or port.
+// Port of erts/emulator/beam/register.h (RegProc), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct RegProc {
+    bucket: HashBucket,
+    p: *const ErtsProcess,
+    pt: *const Port,
+    name: Term,
+}
 
-impl RegisterTable {
-    pub(crate) fn new() -> Self {
+impl HashEntry for RegProc {}
+
+pub(super) struct RegTemplate {
+    pub(super) name: Atom,
+    pub(super) p: *const ErtsProcess,
+    pub(super) pt: *const Port,
+}
+
+impl RegTemplate {
+    fn key(name: Atom) -> Self {
         Self {
-            lock: ErtsRwMtx::with_options(EthrRwMutexOptions {
-                kind: EthrRwMutexType::FrequentRead,
-                lived: EthrRwMutexLived::Long,
-                ..EthrRwMutexOptions::default()
-            }),
-            table: UnsafeCell::new(ProcessReg::new()),
+            name,
+            p: ptr::null(),
+            pt: ptr::null(),
+        }
+    }
+}
+
+impl RegProc {
+    pub(super) fn process(&self) -> Option<&ErtsProcess> {
+        // SAFETY: a registered entry cannot outlive its process, which unregisters under
+        // the registry lock before it is deleted from the process table.
+        unsafe { self.p.as_ref() }
+    }
+
+    pub(super) fn port(&self) -> Option<&Port> {
+        // SAFETY: a registered entry cannot outlive its port, which unregisters under the
+        // registry lock before it is deleted from the port table.
+        unsafe { self.pt.as_ref() }
+    }
+
+    pub(super) fn id(&self) -> RegId {
+        match self.process() {
+            Some(p) => RegId::Proc(p.pid()),
+            None => RegId::Port(self.port().expect("registered port").id()),
         }
     }
 
-    fn lock(&self) -> Pin<&ErtsRwMtx> {
-        // SAFETY: the registry is used only after its runtime has its permanent address.
-        unsafe { Pin::new_unchecked(&self.lock) }
-    }
-
-    pub(crate) fn read(&self) -> RegReadGuard<'_> {
-        RegReadGuard(self.lock().read(), &self.table)
-    }
-
-    pub(crate) fn try_read(&self) -> Option<RegReadGuard<'_>> {
-        Some(RegReadGuard(self.lock().try_read()?, &self.table))
-    }
-
-    pub(crate) fn write(&self) -> RegWriteGuard<'_> {
-        RegWriteGuard(self.lock().write(), &self.table)
-    }
-
-    pub(crate) fn try_write(&self) -> Option<RegWriteGuard<'_>> {
-        Some(RegWriteGuard(self.lock().try_write()?, &self.table))
+    pub(super) fn name(&self) -> Atom {
+        self.name.as_atom().expect("registered atom")
     }
 }
 
-pub(crate) struct RegReadGuard<'a>(EthrRwMutexReadGuard<'a>, &'a UnsafeCell<ProcessReg>);
-
-impl Deref for RegReadGuard<'_> {
-    type Target = ProcessReg;
-
-    fn deref(&self) -> &ProcessReg {
-        let Self(_lock, table) = self;
-        // SAFETY: the guard holds a reader reference to the table.
-        unsafe { &*table.get() }
-    }
+/// Read `common.u.alive.reg->name` with the endpoint's lock held.
+pub(crate) unsafe fn registered_atom(reg: *const RegProc) -> Option<Atom> {
+    // SAFETY: only unregister clears and frees a published entry and it needs the endpoint lock.
+    unsafe { reg.as_ref() }.map(RegProc::name)
 }
 
-pub(crate) struct RegWriteGuard<'a>(EthrRwMutexWriteGuard<'a>, &'a UnsafeCell<ProcessReg>);
+struct RegHashFunctions;
 
-impl Deref for RegWriteGuard<'_> {
-    type Target = ProcessReg;
+impl HashFunctions for RegHashFunctions {
+    type Entry = RegProc;
+    type Template<'a> = RegTemplate;
 
-    fn deref(&self) -> &ProcessReg {
-        let Self(_lock, table) = self;
-        // SAFETY: the guard holds the writer lock.
-        unsafe { &*table.get() }
+    fn hash(&self, template: &RegTemplate) -> HashValue {
+        template.name.0.into()
     }
-}
 
-impl DerefMut for RegWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut ProcessReg {
-        let Self(_lock, table) = self;
-        // SAFETY: the writer lock excludes every other reader or writer.
-        unsafe { &mut *table.get() }
+    fn cmp(&self, template: &RegTemplate, entry: &RegProc) -> bool {
+        Term::atom(template.name) == entry.name
+    }
+
+    // Port of erts/emulator/beam/register.c (reg_alloc), OTP-29.1.1.
+    fn alloc(&self, template: &RegTemplate) -> *mut RegProc {
+        let size = size_of::<RegProc>();
+        let entry = erts_alloc_fnf(ErtsAlcType::REG_PROC, size)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::REG_PROC, size))
+            .cast::<RegProc>()
+            .as_ptr();
+        // SAFETY: the allocation is aligned and private until hash_put publishes it.
+        unsafe {
+            entry.write(RegProc {
+                bucket: HashBucket::new(),
+                p: template.p,
+                pt: template.pt,
+                name: Term::atom(template.name),
+            })
+        };
+        entry
+    }
+
+    // Port of erts/emulator/beam/register.c (reg_free), OTP-29.1.1.
+    fn free(&self, address: usize) {
+        erts_free(
+            ErtsAlcType::REG_PROC,
+            NonNull::new(address as *mut u8).expect("registered entry"),
+        );
     }
 }

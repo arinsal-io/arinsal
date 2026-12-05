@@ -14,7 +14,7 @@ use arinsal_term::{HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub(crate) const DFLAG_FRAGMENTS: u64 = 0x0080_0000;
 pub(crate) const DFLAG_EXIT_PAYLOAD: u64 = 0x0040_0000;
@@ -320,10 +320,6 @@ const NODES_MON_DOWN_REASON: i64 = 1 << 2;
 const NODES_MON_INFO_MAP: i64 = 1 << 3;
 const NODES_MON_CONN_ID: i64 = 1 << 4;
 
-// Port of erts/emulator/beam/dist.c:6722 (init_nodes_monitors), OTP-29.1.1.
-static NODES_MONITORS: std::sync::LazyLock<Mutex<crate::proc_create::TargetMonitorList>> =
-    std::sync::LazyLock::new(|| Mutex::new(crate::proc_create::TargetMonitorList::default()));
-
 #[derive(Clone, Debug)]
 pub(crate) struct NodesMonitorEvent {
     pub(crate) pid: Pid,
@@ -390,7 +386,7 @@ pub(crate) fn erts_monitor_nodes(
             .monitors
             .nodes_monitor_lookup_create(pid.into(), key);
         if let Some(target) = target {
-            NODES_MONITORS.lock().unwrap().insert(target);
+            raw::lock_nodes_monitors().insert(target);
         }
         origin.increment_nodes_monitor()
     } else if let Some(origin) = process.monitors.remove(key) {
@@ -407,9 +403,7 @@ pub(crate) fn erts_monitor_nodes(
 /// Remove the target half of an origin node monitor and release both halves.
 // Port of erts/emulator/beam/dist.c (erts_monitor_nodes_delete), OTP-29.1.1.
 pub(crate) fn erts_monitor_nodes_delete(origin: crate::proc_create::ProcessMonitor) {
-    let target = NODES_MONITORS
-        .lock()
-        .unwrap()
+    let target = raw::lock_nodes_monitors()
         .remove_target_of(&origin)
         .expect("node monitor target on the global list");
     crate::proc_create::ProcessMonitor::release_both(origin, target);
@@ -456,19 +450,20 @@ impl Default for NodeTables {
 
 static TABLES: OnceLock<Mutex<NodeTables>> = OnceLock::new();
 static NEXT_ENTRY_REF: AtomicU64 = AtomicU64::new(1);
-/// `erts_dist_table` under `erts_dist_table_rwmtx`; it owns each allocation until `try_delete_dist_entry`.
-static DIST_TABLE: OnceLock<RwLock<arinsal_term::Hash>> = OnceLock::new();
 /// `ERTS_NODE_TAB_DELAY_GC_INFINITY` (erl_node_tables.h): `ERTS_NODE_TAB_DELAY_GC_MAX + 1`.
 pub(crate) const NODE_TAB_DELAY_GC_INFINITY: u64 = 100 * 1000 * 1000 + 1;
 static NEXT_CONN_SEED: AtomicU32 = AtomicU32::new(1);
 
-fn dist_table() -> &'static RwLock<arinsal_term::Hash> {
-    DIST_TABLE.get_or_init(|| {
-        RwLock::new(arinsal_term::Hash::init(
-            arinsal_alloc::typed::ErtsAlcType::DIST_TABLE,
-            11,
-        ))
-    })
+/// Initializes `erts_dist_table`, which owns each allocation until `try_delete_dist_entry`.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
+pub(crate) fn erts_init_node_tables() {
+    raw::init_dist_table();
+}
+
+/// Initializes the global `monitor_nodes` subscription list.
+// Port of erts/emulator/beam/dist.c (init_dist -> init_nodes_monitors), OTP-29.1.1.
+pub(crate) fn init_dist() {
+    raw::init_nodes_monitors();
 }
 
 fn intern_node_atom(sysname: &str) -> Option<arinsal_term::Atom> {
@@ -490,16 +485,12 @@ pub(crate) fn dist_entry_name_text(sysname: arinsal_term::Atom) -> String {
 // Port of erts/emulator/beam/erl_node_tables.c (erts_find_or_insert_dist_entry), OTP-29.1.1.
 pub(crate) fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> DistEntryRef {
     {
-        let table = dist_table()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let table = raw::dist_table_rlock();
         if let Some(dep) = table.get(&DistTableFunctions, &sysname) {
             return DistEntryRef::from_table(dep, 1);
         }
     }
-    let mut table = dist_table()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut table = raw::dist_table_rwlock();
     let addr = table.put(&DistTableFunctions, &sysname);
     let dep = table
         .get(&DistTableFunctions, &sysname)
@@ -510,18 +501,14 @@ pub(crate) fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> Dis
 
 /// `erts_find_dist_entry`: atom lookup with one owned reference for the Rust caller.
 pub(crate) fn find_dist_entry_atom(sysname: arinsal_term::Atom) -> Option<DistEntryRef> {
-    let table = dist_table()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let table = raw::dist_table_rlock();
     table
         .get(&DistTableFunctions, &sysname)
         .map(|dep| DistEntryRef::from_table(dep, 1))
 }
 
 fn dist_table_entries() -> Vec<(arinsal_term::Atom, DistEntryRef)> {
-    let table = dist_table()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let table = raw::dist_table_rlock();
     let mut entries = Vec::new();
     table.foreach::<DistEntry>(|dep| {
         entries.push((dep.sysname, DistEntryRef::from_table(dep, 1)));
@@ -572,9 +559,7 @@ fn try_delete_dist_entry(dep: *mut DistEntry) {
         }
         entry.sysname
     });
-    let mut table = dist_table()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut table = raw::dist_table_rwlock();
     let Some(current) = table.get(&DistTableFunctions, &sysname) else {
         return;
     };
@@ -662,7 +647,7 @@ fn set_node_not_alive(scheduler: &crate::Scheduler) {
             true,
             reason.as_deref().map(OwnedTerm::atom),
         );
-        let _ = crate::dist::send_nodes_monitor_events(scheduler, events);
+        let _ = crate::dist::send_nodes_monitor_events(events);
     });
 }
 
@@ -722,12 +707,8 @@ pub(crate) fn erts_this_dist_entry() -> Option<DistEntryRef> {
     crate::node_tables::raw::dist_entry_ref_from_addr(arinsal_term::this_node_dist_entry_addr())
 }
 
-pub(crate) fn port_dist_entry(
-    runtime: &crate::process::Runtime,
-    port_id: Term,
-) -> Option<DistEntryRef> {
-    runtime
-        .ports
+pub(crate) fn port_dist_entry(port_id: Term) -> Option<DistEntryRef> {
+    crate::port::erts_port()
         .lookup_raw(port_id, |port| port.dist_entry())
         .flatten()
 }
@@ -899,9 +880,7 @@ impl NodeTables {
     ) -> Vec<NodesMonitorEvent> {
         let node_type = if visible { "visible" } else { "hidden" };
         let node_term = OwnedTerm::Atom(node.to_owned());
-        let monitors = NODES_MONITORS
-            .lock()
-            .unwrap()
+        let monitors = raw::lock_nodes_monitors()
             .iter()
             .map(|monitor| {
                 let pid = Pid::from_internal(monitor.other());
@@ -1079,7 +1058,10 @@ mod tests {
     use similar_asserts::assert_eq;
 
     fn setup(milliseconds: i64) {
-        arinsal_difftest::start_test_allocators();
+        // erl_init.c (early_init, then erl_init -> erts_init_node_tables).
+        crate::boot::early_init(1, 1).expect("early_init");
+        crate::boot::early_init_thread_topology(1);
+        super::erts_init_node_tables();
         test_node_tab_delayed_delete(milliseconds);
     }
 

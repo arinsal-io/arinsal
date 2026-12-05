@@ -125,7 +125,7 @@ pub(super) fn dispatch_signal(runtime: &'static Runtime, signum: i32) -> bool {
 // signal dispatcher thread; as the sender is no process, the receiver's own pid is not a self
 // sender (no `ERTS_PXSFLG_MAYBE_SELF_SIGS`).
 fn signal_notify_requested(runtime: &Runtime, signal: &str) {
-    let Some(pid) = runtime.reg.whereis_proc_str("erl_signal_server") else {
+    let Some(pid) = crate::register::whereis_proc_str("erl_signal_server") else {
         return;
     };
     let Ok(scheduler) = runtime.scheduler() else {

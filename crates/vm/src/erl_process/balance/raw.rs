@@ -1,9 +1,12 @@
 //! Port of erts/emulator/beam/erl_process.c (erts_init_scheduling and rqc_len_cmp), OTP-29.1.1.
 
+use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::ptr::NonNull;
 
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
 use super::RunQueueCompare;
@@ -77,4 +80,57 @@ pub(super) fn sort_run_queue_compare(compare: &mut [RunQueueCompare]) {
 extern "C" fn rqc_len_cmp(x: *const c_void, y: *const c_void) -> c_int {
     // SAFETY: qsort passes two initialized, naturally aligned RunQueueCompare records.
     unsafe { (*x.cast::<RunQueueCompare>()).len - (*y.cast::<RunQueueCompare>()).len }
+}
+
+/// `balance_info.update_mtx` and the balance fields it protects.
+// Port of erts/emulator/beam/erl_process.c:310 (balance_info.update_mtx), OTP-29.1.1.
+pub(super) struct BalanceUpdate {
+    update_mtx: ErtsMtx,
+    state: UnsafeCell<super::BalanceState>,
+}
+
+// SAFETY: every access to the balance fields holds `update_mtx`.
+unsafe impl Sync for BalanceUpdate {}
+
+/// The balance fields under `balance_info.update_mtx`.
+pub(super) struct BalanceLocked<'a> {
+    _held: EthrMutexGuard<'a>,
+    state: *mut super::BalanceState,
+}
+
+impl BalanceUpdate {
+    // Port of erts/emulator/beam/erl_process.c (erts_init_scheduling: erts_mtx_init of
+    // balance_info.update_mtx), OTP-29.1.1.
+    pub(super) const fn new(state: super::BalanceState) -> Self {
+        Self {
+            update_mtx: ErtsMtx::new(),
+            state: UnsafeCell::new(state),
+        }
+    }
+
+    /// `erts_mtx_lock(&balance_info.update_mtx)`.
+    pub(super) fn lock(&self) -> BalanceLocked<'_> {
+        // SAFETY: the scheduler creates Balance in an Arc, which never moves it.
+        let update_mtx = unsafe { Pin::new_unchecked(&self.update_mtx) };
+        BalanceLocked {
+            _held: update_mtx.lock(),
+            state: self.state.get(),
+        }
+    }
+}
+
+impl Deref for BalanceLocked<'_> {
+    type Target = super::BalanceState;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `_held` excludes every other access to the balance fields.
+        unsafe { &*self.state }
+    }
+}
+
+impl DerefMut for BalanceLocked<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `_held` and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *self.state }
+    }
 }

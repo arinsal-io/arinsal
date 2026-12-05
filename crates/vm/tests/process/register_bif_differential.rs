@@ -38,6 +38,19 @@ dead() ->
     R = monitor(process, Dead),
     receive {'DOWN', R, process, _, _} -> Dead end.
 
+register_exit() ->
+    {Pid, Ref} = spawn_monitor(fun() -> receive stop -> ok end end),
+    true = register(reg_bif_exiting, Pid),
+    Pid ! stop,
+    receive {'DOWN', Ref, process, Pid, normal} -> whereis(reg_bif_exiting) end.
+
+register_port_exit() ->
+    Port = open_port({spawn, "cat"}, []),
+    true = register(reg_bif_port_exit, Port),
+    Ref = monitor(port, Port),
+    true = port_close(Port),
+    receive {'DOWN', Ref, port, Port, normal} -> whereis(reg_bif_port_exit) end.
+
 run1() ->
     M = erlang,
     Self = self(),
@@ -70,6 +83,8 @@ run1() ->
         {unreg_self, unregister(reg_bif_a)},
         {whereis_after, whereis(reg_bif_a)},
         {reg_after, register(reg_bif_a, Self), unregister(reg_bif_a)},
+        {reg_exit, register_exit()},
+        {reg_port_exit, register_port_exit()},
         {alive_self, is_process_alive(Self)},
         {alive_other, M:is_process_alive(W)},
         {alive_dead, is_process_alive(Dead)},

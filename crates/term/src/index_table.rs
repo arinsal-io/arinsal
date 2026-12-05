@@ -164,6 +164,11 @@ impl Hash {
         Self::slots_for(self.shift)
     }
 
+    /// Number of objects linked into the hash (`Hash.nobjs`).
+    pub fn num_objects(&self) -> usize {
+        self.nobjs as usize
+    }
+
     fn set_thresholds(&mut self) {
         // Port of hash.c:108 (set_thresholds).
         let slots = self.slots() as i32;

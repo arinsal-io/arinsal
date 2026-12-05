@@ -1360,9 +1360,19 @@ fn dist_monitor_node_registrations_belong_to_one_connection() {
         Parent = self(),
         Start = fun() ->
             Controller = spawn(fun() ->
-                _ = erts_internal:new_connection(N),
+                %% dist_util:do_mark_pending/4 gives net_kernel the owner that
+                %% setnode/3 will name in its dist_ctrlr notification.
+                Kernel = whereis(net_kernel),
+                Kernel ! {self(), {accept_pending, node(), N, normal}},
+                receive {Kernel, {accept_pending, ok}} -> ok
+                after 10000 -> exit(no_pending_connection) end,
                 D = erlang:setnode(N, self(), {Flags, 1}),
                 ok = erlang:dist_ctrl_input_handler(D, self()),
+                %% dist_util:mark_nodeup/3 completes the kernel handshake.
+                Address = {net_address, undefined, "localhost", tcp, inet},
+                Kernel ! {self(), {nodeup, N, Address, normal, false}},
+                receive {Kernel, inserted, _} -> ok
+                after 10000 -> exit(no_inserted_connection) end,
                 Parent ! {controller_ready, self()},
                 receive stop -> ok end
             end),

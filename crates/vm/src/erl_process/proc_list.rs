@@ -5,7 +5,7 @@
 // Port of erts/emulator/beam/erl_process.c (`proclist_create`, `erts_resume_processes`) and
 // erl_process.h (`erts_proclist_same`), OTP-29.1.1.
 
-use super::{Pid, ProcRef, Process};
+use super::{Pid, ProcRef, Process, erts_proc};
 pub use arinsal_erts_process::proc_list::{ErtsProcListU, ProcPtr};
 
 /// An `ErtsProcList` whose `u.p` is a counted process reference.
@@ -87,26 +87,26 @@ pub fn erts_proclist_to_port(plp: ErtsProcListEntry) -> PortProcListEntry {
     plp.map_p(|p| ProcPtr::new(std::ptr::NonNull::new(p.into_raw()).expect("process address")))
 }
 
-impl super::Scheduler {
-    /// `proclist_create(p)`: an element naming `p`, by its pid while `p` is in the process
-    /// table and by the process itself once it is FREE. The process table interval is moved
-    /// past `p`'s, so a later incarnation of the same pid never matches the element.
-    // Port of erts/emulator/beam/erl_process.c:1489 (proclist_create), OTP-29.1.1.
-    pub fn erts_proclist_create(&self, p: ProcRef) -> ErtsProcListEntry {
-        let started_interval = p.started_interval();
-        self.inner.table.ensure_later_interval_nob(started_interval);
-        let free = p.proc_state().load(std::sync::atomic::Ordering::Acquire) & super::psflg::FREE;
-        let u = if free != 0 {
-            ErtsProcListU::P(p)
-        } else {
-            ErtsProcListU::Pid(p.pid().data())
-        };
-        arinsal_erts_process::proc_list::ErtsProcListEntry {
-            u,
-            started_interval,
-        }
+/// `proclist_create(p)`: an element naming `p`, by its pid while `p` is in the process
+/// table and by the process itself once it is FREE. The process table interval is moved
+/// past `p`'s, so a later incarnation of the same pid never matches the element.
+// Port of erts/emulator/beam/erl_process.c:1489 (proclist_create), OTP-29.1.1.
+pub fn erts_proclist_create(p: &Process) -> ErtsProcListEntry {
+    let started_interval = p.started_interval();
+    erts_proc().ensure_later_interval_nob(started_interval);
+    let free = p.proc_state().load(std::sync::atomic::Ordering::Acquire) & super::psflg::FREE;
+    let u = if free != 0 {
+        ErtsProcListU::P(super::ProcPtr::of(p).inc_refc())
+    } else {
+        ErtsProcListU::Pid(p.pid().data())
+    };
+    arinsal_erts_process::proc_list::ErtsProcListEntry {
+        u,
+        started_interval,
     }
+}
 
+impl super::Scheduler {
     /// `erts_resume_processes(list)`: release one suspend of every process the list still
     /// names (`resume_process` under its STATUS lock), destroying the elements. Returns how
     /// many were resumed.
@@ -119,14 +119,14 @@ impl super::Scheduler {
         while let Some(plp) = list.fetch_first() {
             let started_interval = plp.started_interval;
             let proc = match plp.u {
-                ErtsProcListU::Pid(pid) => self.inner.table.lookup(Pid::from_data(pid)),
+                ErtsProcListU::Pid(pid) => erts_proc().lookup(Pid::from_data(pid)),
                 ErtsProcListU::P(p) => Some(p.into_proc_ref()),
             };
             if let Some(proc) = proc {
                 let mut status = proc.lock_status();
                 // `erts_proclist_same`: the pid named this incarnation, or `u.p` is `proc`.
                 if started_interval == proc.started_interval() {
-                    self.inner.resume_process_locked(&proc, &mut status);
+                    proc.erts_resume_locked(&mut status);
                     nresumed += 1;
                 }
             }

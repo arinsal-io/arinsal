@@ -9,19 +9,19 @@
 //! separately holds the enqueuer's reference until the dirty scheduler runs
 //! or discards the process.
 
-use std::alloc::{Layout, alloc, dealloc};
 use std::cell::UnsafeCell;
+use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use crate::drv::Port;
 use crate::drv::ports::raw::{PortList, PortPtr};
-use crate::erl_process::{Inner, PROC_QUEUES, Process, psflg, queue_index, try_change_runq_proc};
+use crate::erl_process::{PROC_QUEUES, Process, psflg, queue_index, try_change_runq_proc};
 use crate::proc_ref::ProcPtr;
 use crate::run_queue::ProcQueues;
 use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, fix_alloc_payload_at, fix_free_payload_at,
+    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, fix_alloc_payload_at, fix_free_payload_at,
 };
 use arinsal_term::NativeAbi;
 
@@ -32,59 +32,105 @@ pub(crate) fn port_ref(port: &PortPtr) -> &Port {
     unsafe { port.as_ref() }
 }
 
-/// `esdp->run_queue`: the run queue of one scheduler, a normal run queue (`ERTS_RUNQ_IX(ix)`)
-/// or a dirty pool's, held with the `Inner` it lives in so that the pointer stays valid.
-// Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.run_queue) and erl_process.c
-// (init_scheduler_data: `esdp->run_queue = runq` for every scheduler type), OTP-29.1.1.
-pub(crate) struct EsdpRunQueue {
-    _inner: Arc<Inner>,
-    runq: std::ptr::NonNull<crate::run_queue::ProcQueues>,
+// Port of erts/emulator/beam/erl_process.c (erts_aligned_run_queues), OTP-29.1.1.
+static ERTS_ALIGNED_RUN_QUEUES: OnceLock<AtomicPtr<ProcQueues>> = OnceLock::new();
+
+/// Allocate the permanent normal queues, then the dirty CPU and dirty I/O queues.
+// Port of erts/emulator/beam/erl_process.c (erts_init_scheduling) and erl_alloc.c
+// (erts_alloc_permanent_aligned), OTP-29.1.1.
+pub(crate) fn init_run_queues(normal: usize, utilization_balancing: bool, supervision: u64) {
+    let count = normal + super::ERTS_NUM_DIRTY_RUNQS;
+    let alignment = align_of::<ProcQueues>();
+    let bytes = size_of::<ProcQueues>() * count + alignment - 1;
+    let base = erts_alloc_fnf(ErtsAlcType::RUNQS, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::RUNQS, bytes))
+        .as_ptr();
+    let queues = base
+        .wrapping_add(base.align_offset(alignment))
+        .cast::<ProcQueues>();
+    crate::balance::init_run_queue_counts(normal, supervision);
+    for ix in 0..count {
+        // SAFETY: rounding the base up leaves room for count aligned entries. Each entry is
+        // initialized once before the array is published, and the block is permanent.
+        unsafe {
+            queues
+                .add(ix)
+                .write(ProcQueues::new(ix, utilization_balancing))
+        };
+    }
+    assert!(
+        ERTS_ALIGNED_RUN_QUEUES.set(AtomicPtr::new(queues)).is_ok(),
+        "run queues are initialized once per OS process"
+    );
 }
 
-impl EsdpRunQueue {
-    /// Normal run queue `ix` (`ERTS_RUNQ_IX(ix)`).
-    pub(crate) fn normal(inner: &Arc<Inner>, ix: usize) -> Self {
-        Self {
-            runq: std::ptr::NonNull::from(&inner.balance.rqs[ix]),
-            _inner: Arc::clone(inner),
-        }
-    }
+/// The array indexed by `ERTS_RUNQ_IX`.
+#[inline]
+pub(crate) fn aligned_run_queues() -> &'static [ProcQueues] {
+    let queues = ERTS_ALIGNED_RUN_QUEUES
+        .get()
+        .expect("run queues initialized");
+    let count = crate::balance::no_run_queues() + super::ERTS_NUM_DIRTY_RUNQS;
+    // SAFETY: init_run_queues published count permanent, initialized entries.
+    unsafe { std::slice::from_raw_parts(queues.load(Ordering::Relaxed), count) }
+}
 
-    /// The run queue of dirty pool `pool` (`ERTS_DIRTY_CPU_RUNQ`, `ERTS_DIRTY_IO_RUNQ`).
-    pub(crate) fn dirty(inner: &Arc<Inner>, pool: usize) -> Self {
-        Self {
-            runq: std::ptr::NonNull::from(&inner.dirty[pool].procs),
-            _inner: Arc::clone(inner),
-        }
-    }
-
-    /// `esdp->run_queue`.
-    #[inline(always)]
-    pub(crate) fn get(&self) -> &crate::run_queue::ProcQueues {
-        // SAFETY: `runq` points into the `Inner` this value holds (its normal queue slice or a
-        // dirty pool), which is never mutated or moved after it is shared.
-        unsafe { self.runq.as_ref() }
+impl ProcQueues {
+    /// The normal scheduler or the first dirty scheduler that uses this queue.
+    #[inline]
+    pub(crate) fn scheduler(&self) -> &'static crate::SchedulerSlot {
+        let scheduler = self.scheduler.load(Ordering::Relaxed);
+        debug_assert!(!scheduler.is_null());
+        // SAFETY: init_scheduler_data links the queue to a permanent scheduler slot before
+        // any thread runs or work is added to the run queue.
+        unsafe { &*scheduler }
     }
 }
 
 /// The published contiguous migration path block (`erts_migration_paths`).
 // Port of erts/emulator/beam/erl_process.c (ErtsMigrationPaths), OTP-29.1.1.
 pub(crate) struct MigrationPaths {
-    current: AtomicPtr<MigrationPathBlock>,
     len: usize,
-    progress: std::sync::Arc<crate::thr_progress::ThrProgress>,
     pool: UnsafeCell<MigrationPathPool>,
-    pool_base: *mut u8,
     stride: usize,
+}
+
+// Port of erts/emulator/beam/erl_process.c (erts_migration_paths, mpaths), OTP-29.1.1.
+static ERTS_MIGRATION_PATHS: AtomicPtr<MigrationPathBlock> = AtomicPtr::new(std::ptr::null_mut());
+static MPATHS: OnceLock<MigrationPaths> = OnceLock::new();
+
+pub(crate) fn init_migration_paths() {
+    let (pool, current) = MigrationPaths::new(crate::balance::no_run_queues());
+    assert!(MPATHS.set(pool).is_ok());
+    ERTS_MIGRATION_PATHS.store(current, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn migration_paths() -> &'static MigrationPaths {
+    MPATHS.get().expect("migration path pool initialized")
+}
+
+/// A managed reader reaches the published block directly during its progress interval.
+// Port of erts/emulator/beam/erl_process.h:2470-2483 (erts_get_migration_paths_managed,
+// erts_get_migration_paths), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_get_migration_paths() -> Option<&'static [crate::balance::MigrationPath]> {
+    if !crate::thr_progress::is_managed_thread() {
+        return None;
+    }
+    let block = ERTS_MIGRATION_PATHS.load(Ordering::Acquire);
+    // SAFETY: startup publishes a valid block before managed threads start. Thread progress
+    // prevents reclamation until the reader's next progress point (retire_mpaths).
+    Some(unsafe { std::slice::from_raw_parts(block_paths(block), crate::balance::no_run_queues()) })
 }
 
 // The block header is the intrusive free/retired list node and carries the retirement point,
 // as `ErtsMigrationPaths.next` and `ErtsMigrationPaths.thr_prgr` do in erl_process.c.
 #[repr(C)]
 struct MigrationPathBlock {
+    backing: *mut u8,
     next: *mut MigrationPathBlock,
     retired_at: u64,
-    backing: *mut u8,
 }
 
 struct MigrationPathPool {
@@ -98,43 +144,26 @@ struct MigrationPathPool {
 unsafe impl Send for MigrationPathBlock {}
 // SAFETY: pool links are only accessed while Balance.state is held.
 unsafe impl Send for MigrationPathPool {}
-// SAFETY: MigrationPaths moves with its scheduler-owned Balance and never exposes pool pointers.
+// SAFETY: the initialized pool moves into MPATHS before threads start, and callers take
+// Balance.state before accessing it.
 unsafe impl Send for MigrationPaths {}
 // SAFETY: published blocks are immutable; pool links are serialized by Balance.state.
 unsafe impl Sync for MigrationPaths {}
 
-#[cfg(test)]
-struct MigrationReadDelay<'a> {
-    progress: &'a crate::thr_progress::ThrProgress,
-    handle: Option<crate::thr_progress::DelayHandle>,
-}
-
-#[cfg(test)]
-impl Drop for MigrationReadDelay<'_> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            crate::thr_progress::unmanaged_continue(self.progress, handle);
-        }
-    }
-}
-
 impl MigrationPaths {
     /// Install the initial zeroed migration path block.
-    pub(crate) fn new(
-        len: usize,
-        progress: std::sync::Arc<crate::thr_progress::ThrProgress>,
-    ) -> Self {
+    fn new(len: usize) -> (Self, *mut MigrationPathBlock) {
         let stride = align_up(
             block_paths_offset() + len * std::mem::size_of::<crate::balance::MigrationPath>(),
             64,
         );
-        let layout = Layout::from_size_align(stride * 8, 64).unwrap();
-        // SAFETY: the layout is non-zero and valid; allocation is initialized below.
-        let pool_base = unsafe { alloc(layout) };
-        assert!(
-            !pool_base.is_null(),
-            "migration path pool allocation failed"
-        );
+        // erl_process.c (init_migration_paths): all eight fixed blocks share a permanent,
+        // cache-line aligned allocation.
+        let bytes = stride * 8 + 64;
+        let base = erts_alloc_fnf(ErtsAlcType::LL_MPATHS, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::LL_MPATHS, bytes))
+            .as_ptr();
+        let pool_base = base.wrapping_add(base.align_offset(64));
         let mut free = std::ptr::null_mut();
         let none = crate::balance::MigrationPath::NONE;
         for index in 0..8 {
@@ -164,55 +193,23 @@ impl MigrationPaths {
             free = (*current).next;
             (*current).next = std::ptr::null_mut();
         }
-        Self {
-            current: AtomicPtr::new(current),
+        let pool = Self {
             len,
-            progress,
             pool: UnsafeCell::new(MigrationPathPool {
                 free,
                 retired_first: std::ptr::null_mut(),
                 retired_last: std::ptr::null_mut(),
             }),
-            pool_base,
             stride,
-        }
-    }
-
-    #[cfg(test)]
-    fn delay_read(&self) -> MigrationReadDelay<'_> {
-        let handle = crate::thr_progress::unmanaged_delay(&self.progress);
-        MigrationReadDelay {
-            progress: &self.progress,
-            handle: match handle {
-                crate::thr_progress::DelayHandle::Managed => None,
-                unmanaged => Some(unmanaged),
-            },
-        }
-    }
-
-    /// `erts_get_migration_paths()`: the published paths, one per run queue, or `None` on a
-    /// thread that is not a managed thread of this runtime. The block stays valid until the
-    /// calling managed thread next passes thread progress (it is retired with
-    /// `erts_thr_progress_later`); callers read it within one step, never across a progress
-    /// point.
-    // Port of erts/emulator/beam/erl_process.h:2470-2483 (erts_get_migration_paths_managed:
-    // erts_atomic_read_ddrb(&erts_migration_paths); erts_get_migration_paths), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn erts_get_migration_paths(&self) -> Option<&[crate::balance::MigrationPath]> {
-        if !crate::thr_progress::is_managed_thread_of(&self.progress) {
-            return None;
-        }
-        let block = self.current.load(Ordering::Acquire);
-        // SAFETY: `current` always holds a live published block with `len` trailing paths, and a
-        // managed thread keeps it live until its next thread progress (retire_mpaths).
-        Some(unsafe { std::slice::from_raw_parts(block_paths(block), self.len) })
+        };
+        (pool, current)
     }
 
     /// Copy a block for the serialized balance updater, which excludes other publishers.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<crate::balance::MigrationPath> {
-        let _delay = self.delay_read();
-        let block = self.current.load(Ordering::Acquire);
+        let _delay = crate::thr_progress::erts_thr_progress_unmanaged_delay();
+        let block = ERTS_MIGRATION_PATHS.load(Ordering::Acquire);
         // SAFETY: unmanaged delay prevents retirement while the snapshot is copied.
         unsafe { std::slice::from_raw_parts(block_paths(block), self.len).to_vec() }
     }
@@ -225,7 +222,6 @@ impl MigrationPaths {
         // SAFETY: every caller is a balance publisher holding Balance.state, the lock that
         // serializes OTP's alloc_mpaths and retire_mpaths operations.
         let pool = unsafe { &mut *self.pool.get() };
-        self.sweep(pool);
         let new = if pool.free.is_null() {
             self.allocate_dynamic()
         } else {
@@ -237,7 +233,7 @@ impl MigrationPaths {
             }
             block
         };
-        let old = self.current.load(Ordering::Acquire);
+        let old = ERTS_MIGRATION_PATHS.load(Ordering::Acquire);
         // SAFETY: new is exclusively owned by this publisher; old remains current because
         // Balance.state serializes every writer until publication below.
         unsafe {
@@ -246,12 +242,13 @@ impl MigrationPaths {
                 std::slice::from_raw_parts(block_paths(old), self.len),
             );
         }
-        let old = self.current.swap(new, Ordering::AcqRel);
+        let old = ERTS_MIGRATION_PATHS.swap(new, Ordering::AcqRel);
+        self.sweep(pool);
         // Port of erl_process.c (retire_mpaths): the old block itself carries its progress value
         // and intrusive next link; no closure or per-publication owner is allocated.
         // SAFETY: old was the published block and Balance.state serializes its retirement.
         unsafe {
-            (*old).retired_at = self.progress.later_value();
+            (*old).retired_at = crate::thr_progress::later_value();
             (*old).next = std::ptr::null_mut();
         }
         if pool.retired_last.is_null() {
@@ -266,26 +263,24 @@ impl MigrationPaths {
     }
 
     fn sweep(&self, pool: &mut MigrationPathPool) {
+        let current = crate::thr_progress::current_value();
         while !pool.retired_first.is_null() {
             let block = pool.retired_first;
             // SAFETY: retired list is exclusively held by Balance.state.
             let (next, epoch, backing) =
                 unsafe { ((*block).next, (*block).retired_at, (*block).backing) };
-            if !self.progress.reached(epoch) {
+            if !crate::thr_progress::erts_thr_progress_has_reached_this(current, epoch) {
                 break;
             }
             pool.retired_first = next;
-            if backing.is_null() {
+            if let Some(backing) = NonNull::new(backing) {
+                arinsal_alloc::typed::erts_free(ErtsAlcType::SL_MPATHS, backing);
+            } else {
                 // SAFETY: the preallocated block returns to the intrusive freelist.
                 unsafe {
                     (*block).next = pool.free;
                 }
                 pool.free = block;
-            } else {
-                // SAFETY: dynamically allocated block was allocated with this layout.
-                unsafe {
-                    dealloc(backing, self.block_layout());
-                }
             }
         }
         if pool.retired_first.is_null() {
@@ -293,16 +288,16 @@ impl MigrationPaths {
         }
     }
 
-    fn block_layout(&self) -> Layout {
-        Layout::from_size_align(self.stride, 64).unwrap()
-    }
-
+    // Port of erts/emulator/beam/erl_process.c (alloc_mpaths), OTP-29.1.1.
     fn allocate_dynamic(&self) -> *mut MigrationPathBlock {
-        // SAFETY: layout is valid; allocation is initialized before publication.
-        let backing = unsafe { alloc(self.block_layout()) };
-        assert!(!backing.is_null(), "migration path block allocation failed");
-        let block = backing.cast::<MigrationPathBlock>();
-        // SAFETY: backing is one aligned block allocation with enough trailing path space.
+        let bytes = self.stride + 64;
+        let backing = erts_alloc_fnf(ErtsAlcType::SL_MPATHS, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SL_MPATHS, bytes))
+            .as_ptr();
+        let block = backing
+            .wrapping_add(backing.align_offset(64))
+            .cast::<MigrationPathBlock>();
+        // SAFETY: rounding within backing leaves an aligned block with enough trailing space.
         unsafe {
             block.write(MigrationPathBlock {
                 next: std::ptr::null_mut(),
@@ -333,48 +328,14 @@ unsafe fn block_paths(block: *mut MigrationPathBlock) -> *mut crate::balance::Mi
     unsafe { block.cast::<u8>().add(block_paths_offset()).cast() }
 }
 
-impl Drop for MigrationPaths {
-    fn drop(&mut self) {
-        let current = self.current.load(Ordering::Relaxed);
-        let dynamic_layout = Layout::from_size_align(self.stride, 64).unwrap();
-        let pool_layout = Layout::from_size_align(self.stride * 8, 64).unwrap();
-        let pool = self.pool.get_mut();
-        // SAFETY: Drop runs after scheduler threads stop; all dynamic blocks are on current or
-        // one of the intrusive lists, and the fixed pool is released as one allocation.
-        unsafe {
-            let mut block = pool.free;
-            while !block.is_null() {
-                let next = (*block).next;
-                if !(*block).backing.is_null() {
-                    dealloc((*block).backing, dynamic_layout);
-                }
-                block = next;
-            }
-            block = pool.retired_first;
-            while !block.is_null() {
-                let next = (*block).next;
-                if !(*block).backing.is_null() {
-                    dealloc((*block).backing, dynamic_layout);
-                }
-                block = next;
-            }
-            if !current.is_null() && !(*current).backing.is_null() {
-                dealloc((*current).backing, dynamic_layout);
-            }
-            dealloc(self.pool_base, pool_layout);
-        }
-    }
-}
-
-impl Inner {
-    /// Resolve the normal run queue pointer in `p->run_queue` for one of this runtime's processes.
-    // Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn process_runq(&self, rq: *mut ()) -> &ProcQueues {
-        // SAFETY: binding, spawn, migration and evacuation assign only pointers into this
-        // runtime's stable run queue array. Borrowing Inner keeps that array alive.
-        unsafe { &*rq.cast::<ProcQueues>() }
-    }
+/// Resolve the queue address stored in `p->run_queue` or `prt->run_queue`.
+// Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc) and erl_port.h
+// (erts_get_runq_port), OTP-29.1.1.
+#[inline(always)]
+pub(in crate::erl_process) fn runq_from_ptr(rq: *mut ()) -> &'static ProcQueues {
+    // SAFETY: creation, binding, migration and evacuation publish only addresses of the
+    // process-wide permanent run queues, with the run queue's task type.
+    unsafe { &*rq.cast::<ProcQueues>() }
 }
 
 /// Allocate a Process proxy or reuse the one selected by this call to `erts_schedule`.

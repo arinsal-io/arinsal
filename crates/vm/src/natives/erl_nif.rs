@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::{MsaccState, Pid, Scheduler, SchedulerType, erts_msacc_push_and_set_state};
@@ -52,28 +52,29 @@ const TRACER_FUNCTIONS: &[(&str, u8)] = &[
 type TracerCallbacks = HashMap<(String, u8), NifBinding>;
 type TracerNifCache = HashMap<String, TracerCallbacks>;
 
-static TRACER_CALLBACKS: OnceLock<Mutex<TracerNifCache>> = OnceLock::new();
+/// Initializes `tracer_mtx` and the tracer NIF cache from `erts_init_trace`.
+// Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.
+pub(crate) fn init_tracer_nif() {
+    raw::init_tracer_nif();
+}
 
-fn tracer_callbacks() -> &'static Mutex<TracerNifCache> {
-    TRACER_CALLBACKS.get_or_init(Default::default)
+/// Initializes the NIF call table.
+// Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init), OTP-29.1.1.
+pub(crate) fn erl_nif_init() {
+    raw::nif_call_table_init();
 }
 
 /// Drops cached callback pointers: on NIF unload (erl_nif.c:5345) and on every code index
 /// commit (code_ix.c:169).
 // Port of erts/emulator/beam/erl_trace.c:3553-3596 (erts_tracer_nif_clear), OTP-29.1.1.
 pub(crate) fn invalidate_tracer_callbacks() {
-    tracer_callbacks()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clear();
+    raw::tracer_rwlock().clear();
 }
 
 fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBinding> {
     let key = module_name.to_owned();
     {
-        let cache = tracer_callbacks()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let cache = raw::tracer_rlock();
         if let Some(callbacks) = cache.get(&key) {
             return callbacks.get(&(function.to_owned(), arity)).cloned();
         }
@@ -112,10 +113,7 @@ fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBi
         return None;
     }
     let selected = callbacks.get(&(function.to_owned(), arity)).cloned();
-    tracer_callbacks()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(key, callbacks);
+    raw::tracer_rwlock().insert(key, callbacks);
     selected
 }
 
@@ -135,7 +133,7 @@ pub(crate) struct ModuleNif {
     /// The schedulers that run the aux work closing the library.
     scheduler: Weak<Scheduler>,
     /// `finish` under `load_mtx`: the stubs of a load whose finishers have not all run.
-    finish: Mutex<Option<ErtsNifFinish>>,
+    finish: raw::NifLoadFinish,
     /// `lib->barrier` of erl_nif.c: the later-op node of each load-nif code barrier.
     barrier: crate::code_ix::ErtsCodeBarrier,
 }
@@ -190,14 +188,6 @@ fn close_dynlib(lib: Arc<ModuleNif>) {
     scheduler.erts_schedule_misc_aux_work(sched_ix, move || lib.library.close());
 }
 
-/// `erts_nif_call_tab` with `erts_nif_call_tab_lock`: the stub of every function of a library
-/// being loaded, keyed by its `code_info_ptr`. `erts_call_nif_early` reads it until the
-/// `call_nif` code is in place.
-// Port of erts/emulator/beam/erl_nif.c:4654-4700 (erts_nif_call_tab, nif_call_hash,
-// nif_call_cmp, nif_call_table_init), OTP-29.1.1.
-static ERTS_NIF_CALL_TAB: std::sync::LazyLock<std::sync::RwLock<HashMap<usize, usize>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::with_capacity(100)));
-
 /// One function of a library being loaded: the `ErtsCodeInfo` it replaces and the
 /// `call_nif` code `beamasm_emit_call_nif` built for it.
 // Port of erts/emulator/beam/erl_nif.c:4628-4641 (ErtsNifBeamStub), OTP-29.1.1.
@@ -250,11 +240,7 @@ impl NifBinding {
         // function reached while its library is being published waits until every function of
         // the library is.
         if lib.publishing.load(std::sync::atomic::Ordering::Acquire) {
-            drop(
-                ERTS_NIF_CALL_TAB
-                    .read()
-                    .unwrap_or_else(|poison| poison.into_inner()),
-            );
+            drop(raw::nif_call_tab_rlock());
         }
         if args.len() != self.arity as usize {
             return None;
@@ -475,10 +461,6 @@ pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a
 
 fn runtime() -> Option<&'static crate::process::Runtime> {
     crate::erl_init::erts_runtime()
-}
-
-fn scheduler() -> Option<&'static Arc<Scheduler>> {
-    runtime()?.scheduler().ok()
 }
 
 fn alloc(error: impl std::fmt::Debug) -> VmError {
@@ -1210,9 +1192,7 @@ fn prepare_stubs(
         let function = lib.function(index).expect("validated NIF entry");
         beam_stubv.push(beam_stub(ci, lib, function)?);
     }
-    let mut tab = ERTS_NIF_CALL_TAB
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut tab = raw::nif_call_tab_rwlock();
     if beam_stubv
         .iter()
         .any(|stub| tab.contains_key(&stub.code_info_ptr))
@@ -1223,9 +1203,7 @@ fn prepare_stubs(
         let address = std::ptr::from_ref::<ErtsNifBeamStub>(stub) as usize;
         tab.insert(stub.code_info_ptr, address);
     }
-    *lib.finish
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(ErtsNifFinish {
+    *raw::lock_load_finish(lib) = Some(ErtsNifFinish {
         version,
         beam_stubv,
     });
@@ -1236,16 +1214,10 @@ fn prepare_stubs(
 // and the code barrier to load_nif_1st_finisher), OTP-29.1.1.
 fn publish_nif(instance: &ModuleInstance, lib: &Arc<ModuleNif>) {
     raw::install_on_halt_callback(lib);
-    let publication = ERTS_NIF_CALL_TAB
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let publication = raw::nif_call_tab_rwlock();
     instance.bind_nif(Arc::clone(lib));
     raw::commit_resource_types(lib);
-    if let Some(finish) = &*lib
-        .finish
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-    {
+    if let Some(finish) = &*raw::lock_load_finish(lib) {
         for stub in &finish.beam_stubv {
             finish.version.erts_asm_bp_set_flag(
                 stub.code_info_ptr,
@@ -1337,10 +1309,7 @@ fn erts_schedule_code_barrier(lib: &Arc<ModuleNif>, later_function: fn(*mut ()),
 // Port of erts/emulator/beam/erl_nif.c:5124-5203 (load_nif_1st_finisher), OTP-29.1.1.
 fn load_nif_1st_finisher(data: *mut ()) {
     let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
-    let fin = lib
-        .finish
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let fin = raw::lock_load_finish(&lib);
     if let Some(fin) = &*fin {
         for stub in &fin.beam_stubv {
             fin.version.copy_call_nif(
@@ -1363,10 +1332,7 @@ fn load_nif_1st_finisher(data: *mut ()) {
 // Port of erts/emulator/beam/erl_nif.c:5205-5275 (load_nif_2nd_finisher), OTP-29.1.1.
 fn load_nif_2nd_finisher(data: *mut ()) {
     let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
-    let fin = lib
-        .finish
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let fin = raw::lock_load_finish(&lib);
     if let Some(fin) = &*fin {
         for stub in &fin.beam_stubv {
             fin.version.erts_asm_bp_unset_flag(
@@ -1397,15 +1363,9 @@ fn load_nif_3rd_finisher(data: *mut ()) {
 // Port of erts/emulator/beam/erl_nif.c:5285-5312 (release_beam_stubs, erase_hashed_stubs),
 // OTP-29.1.1.
 fn release_beam_stubs(lib: &ModuleNif) {
-    let fin = lib
-        .finish
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take();
+    let fin = raw::lock_load_finish(lib).take();
     if let Some(fin) = fin {
-        let mut tab = ERTS_NIF_CALL_TAB
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut tab = raw::nif_call_tab_rwlock();
         for stub in &fin.beam_stubv {
             tab.remove(&stub.code_info_ptr);
         }
@@ -1420,9 +1380,7 @@ pub extern "C" fn erts_call_nif_early(
     _c_p: *mut arinsal_beamasm::ProcessHeader,
     ci: *const arinsal_beamasm::common::beam_asm_h::ErtsCodeInfo,
 ) -> usize {
-    let tab = ERTS_NIF_CALL_TAB
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let tab = raw::nif_call_tab_rlock();
     let stub = tab.get(&(ci as usize)).copied();
     drop(tab);
     // erts ASSERTs the stub; the call table holds it until load_nif_3rd_finisher, which runs
@@ -1527,7 +1485,7 @@ fn load_image(
         dynlib_refc: std::sync::atomic::AtomicUsize::new(1),
         publishing: std::sync::atomic::AtomicBool::new(true),
         scheduler,
-        finish: Mutex::new(None),
+        finish: raw::NifLoadFinish::new(),
         barrier: crate::code_ix::ErtsCodeBarrier::new(),
     });
     prepare_stubs(version, &lib, &code_infos)?;
@@ -1628,37 +1586,33 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_monitor(
     target: Term,
     monitor: arinsal_nif::ResourceMonitor,
 ) -> Result<(), arinsal_nif::ResourceMonitor> {
-    let (Some(scheduler), Some(pid)) = (scheduler(), Pid::from_term(target)) else {
+    let Some(pid) = Pid::from_term(target) else {
         return Err(monitor);
     };
-    send_resource_monitor(scheduler, pid, monitor)
+    send_resource_monitor(pid, monitor)
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
 fn send_resource_monitor(
-    scheduler: &Scheduler,
     pid: Pid,
     monitor: arinsal_nif::ResourceMonitor,
 ) -> Result<(), arinsal_nif::ResourceMonitor> {
     // The target half is the signal node, sent with a NULL sender and `am_system`.
-    scheduler
-        .signal_null_sender(
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            pid,
-            crate::Signal::Monitor { half: monitor },
-        )
-        .map_err(|error| {
-            crate::proc_create::ProcessMonitorData::take_signal_half(error.into_node())
-        })
+    crate::erts_proc_sig_send_from(
+        Term::atom(arinsal_term::atoms::SYSTEM),
+        pid,
+        crate::Signal::Monitor { half: monitor },
+    )
+    .map_err(|error| crate::proc_create::ProcessMonitorData::take_signal_half(error.into_node()))
 }
 
 // erl_nif.c: erts_proc_sig_send_demonitor for a resource monitor.
 #[unsafe(no_mangle)]
 pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::ResourceMonitor) {
-    let (Some(scheduler), Some(pid)) = (scheduler(), Pid::from_term(origin.view().other())) else {
+    let Some(pid) = Pid::from_term(origin.view().other()) else {
         return;
     };
-    let _ = scheduler.signal_null_sender(
+    let _ = crate::erts_proc_sig_send_from(
         Term::atom(arinsal_term::atoms::SYSTEM),
         pid,
         crate::Signal::DemonitorOrigin(origin),
@@ -1781,31 +1735,32 @@ pub(super) fn prepare_send_message(
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name
 // is registered for; `enif_get_local_pid`/`enif_get_local_port` check the type.
-fn call_whereis(env: *mut arinsal_nif::ErlNifEnv, name: Term) -> Option<crate::register::RegId> {
+pub(super) fn call_whereis(
+    env: *mut arinsal_nif::ErlNifEnv,
+    name: Term,
+) -> Option<crate::register::RegId> {
     let name = name.as_atom()?;
-    let runtime = runtime()?;
     let proc = raw::env_process(env);
     if let Some(real) = crate::raw::dirty_shadow::shadow_process_link(proc) {
         return (!real.is_exiting())
-            .then(|| runtime.reg.whereis(name))
+            .then(|| crate::register::erts_whereis_name_to_id(None, name))
             .flatten();
     }
     if proc.is_null() {
-        return runtime.reg.whereis(name);
+        return crate::register::erts_whereis_name_to_id(None, name);
     }
+
+    // The registry lock can release MAIN. Publish the NIF's heap cursors before that.
     arinsal_nif::flush_env(env);
     let c_p = crate::proc_create::raw::bif_process_fields(proc.cast());
-    let result = super::register::whereis_from_process(runtime, c_p, name);
+    let id = crate::register::erts_whereis_name_to_id(Some(c_p), name);
     arinsal_nif::cache_env(env);
-    result
+    id
 }
 
 // Port of erts/emulator/beam/erl_nif.c:2340 (enif_is_port_alive).
 pub(super) fn port_alive(port: Term) -> bool {
-    let Some(runtime) = runtime() else {
-        return false;
-    };
-    port.is_port() && crate::port::runtime_port_live(runtime, port)
+    runtime().is_some() && port.is_port() && crate::port::is_live(port)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command).

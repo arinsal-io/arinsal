@@ -226,17 +226,22 @@ pub(crate) fn erts_find_next_code_for_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::code_ix::{erts_code_ix_init, erts_start_staging_code_ix};
 
     #[test]
     fn native_range_becomes_visible_when_its_code_index_commits() {
-        arinsal_difftest::start_test_allocators();
-        let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
+        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
+        crate::boot::early_init(1, 1).expect("early_init");
+        crate::boot::early_init_thread_topology(1);
+        erts_code_ix_init();
+        crate::module::init_module_table();
+        // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
+        crate::natives::erl_nif::init_tracer_nif();
         let start = 0x2000;
 
         // The initial code-index pair is equal during single-threaded startup.
-        indexes.start_staging(0).end().commit();
-        let staging = indexes.start_staging(2);
+        erts_start_staging_code_ix(0).end().commit();
+        let staging = erts_start_staging_code_ix(2);
         staging.add_code_range(Range::new(start + 32, start + 48));
         staging.add_code_range(Range::new(start, start + 16));
         assert!(hdr::RANGES.active().find_range(start).is_none());
@@ -253,12 +258,12 @@ mod tests {
         assert!(ranges.find_range(start + 16).is_none());
 
         let discarded = start + 64;
-        let staging = indexes.start_staging(1);
+        let staging = erts_start_staging_code_ix(1);
         staging.add_code_range(Range::new(discarded, discarded + 16));
         staging.abort();
 
         let staged = start + 24;
-        let staging = indexes.start_staging(1);
+        let staging = erts_start_staging_code_ix(1);
         staging.add_code_range(Range::new(staged, staged + 4));
         staging.end().commit();
         let ranges = hdr::RANGES.active();
@@ -275,16 +280,21 @@ mod tests {
     // live ranges, keeping just the new image at that address.
     #[test]
     fn purge_reload_omits_retired_ranges_at_end_staging() {
-        arinsal_difftest::start_test_allocators();
-        let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
+        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
+        crate::boot::early_init(1, 1).expect("early_init");
+        crate::boot::early_init_thread_topology(1);
+        erts_code_ix_init();
+        crate::module::init_module_table();
+        // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
+        crate::natives::erl_nif::init_tracer_nif();
         let (start, end) = (0x1000, 0x1100);
-        let initial = indexes.start_staging(1);
+        let initial = erts_start_staging_code_ix(1);
         initial.add_code_range(Range::new(start, end));
         initial.end().commit();
 
         for _ in 0..32 {
             // Starting a code load prepares staging; end-staging copies live active ranges.
-            let staging = indexes.start_staging(1);
+            let staging = erts_start_staging_code_ix(1);
             similar_asserts::assert_eq!(
                 hdr::RANGES.active().find_range(start).map(Range::start),
                 Some(start)
