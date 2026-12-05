@@ -383,6 +383,23 @@ pub fn copy_ets_element<H: HeapAlloc + ?Sized>(
     unsafe { copy_ets_element_into(root, size, &mut hpp, dst) }
 }
 
+/// `copy_struct(obj, sz, &hp, off_heap)`: copy `root` into the `size` words at `*hpp` and advance
+/// the cursor past them.
+///
+/// # Safety
+/// `*hpp` must address `size` writable words not aliasing the live source, and `size` must be
+/// `size_object(root)`.
+// Port of erts/emulator/beam/copy.c (copy_struct), OTP-29.1.1.
+#[inline]
+pub unsafe fn copy_struct_at<H: HeapAlloc + ?Sized>(
+    root: Term,
+    size: usize,
+    hpp: &mut *mut u64,
+    off_heap: &mut H,
+) -> Result<Term, TermError> {
+    copy_struct_x(root, hpp, size, off_heap, None)
+}
+
 /// Copy a sized ETS field at the destination cursor, keeping its root at the front.
 ///
 /// # Safety
@@ -490,7 +507,7 @@ pub fn copy_shallow<H: HeapAlloc + ?Sized>(
     dst: &mut H,
 ) -> Result<Term, TermError> {
     let mut hpp = dst.alloc_halloc(block.len());
-    crate::raw::copy_shallow(root, block, &mut hpp, dst)
+    crate::raw::copy_shallow_x(root, block, &mut hpp, dst)
 }
 
 /// Copy a nonempty tuple whose elements are all immediates in one pass, without sizing it first.

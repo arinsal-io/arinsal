@@ -1,3 +1,4 @@
+mod common;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_maps::{from_list, get, iter, put};
 use arinsal_term::{Term, VecHeap, internal_hash};
@@ -47,8 +48,7 @@ fn local_pairs(map: Term) -> O {
 
 #[test]
 fn from_list_colliding_paths_duplicates_lookup_and_put_vs_erl() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     // Concentrate keys in one root bitmap slot so lookup and insertion traverse shared HAMT paths.
     let keys = (1..=200_000_i64)
         .filter(|key| internal_hash(small(*key)) & 15 == 7)

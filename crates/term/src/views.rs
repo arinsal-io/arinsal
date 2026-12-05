@@ -193,6 +193,7 @@ impl Term {
     ///
     /// # Safety
     /// The owning heap must remain live and unmoved while the view exists.
+    #[inline(always)]
     pub unsafe fn flatmap_ref<'a>(self) -> Option<FlatMapRef<'a>> {
         let header = self.header()?;
         if header & 63 != MAP || self.is_hashmap() {

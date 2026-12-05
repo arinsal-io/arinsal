@@ -72,6 +72,8 @@ fn monitor_demonitor_loop_with_msacc_does_not_hang() {
         return;
     }
     arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping sched_profile_hang test");
         return;

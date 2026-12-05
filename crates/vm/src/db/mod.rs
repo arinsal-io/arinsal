@@ -570,6 +570,7 @@ impl StoredTerm {
         )?)
     }
 
+    /// `HAlloc(p, size)` followed by `db_copy_object_from_ets` on the block.
     // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
     fn copy_out<H: HeapAlloc>(
         &self,
@@ -577,10 +578,28 @@ impl StoredTerm {
         offset: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
+        let mut hp = dst.alloc_halloc(self.alloc_words());
+        self.db_copy_object_from_ets(keypos, offset, &mut hp, dst)
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
+    #[inline(always)]
+    fn db_copy_object_from_ets<H: HeapAlloc>(
+        &self,
+        keypos: usize,
+        offset: usize,
+        hpp: &mut *mut u64,
+        dst: &mut H,
+    ) -> Result<Term, EtsError> {
         if self.is_compressed() {
-            return self.copy_from_comp(keypos, offset, dst);
+            return self.copy_from_comp(keypos, offset, hpp, dst);
         }
-        self.copy_uncompressed(dst)
+        Ok(arinsal_term::raw::copy_shallow_x(
+            self.term(),
+            self.words(),
+            hpp,
+            dst,
+        )?)
     }
 
     // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
@@ -588,16 +607,30 @@ impl StoredTerm {
         Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?)
     }
 
-    // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
+    /// One object as a one-element list.
+    // Port of erts/emulator/beam/erl_db_tree.c (db_get_tree_common), OTP-29.1.1.
+    #[inline(always)]
     fn copy_cons<H: HeapAlloc>(
         &self,
         keypos: usize,
         offset: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        let mut heap = HeapReservation::new(dst, self.alloc_words() + 2);
-        let copied = self.copy_out(keypos, offset, &mut heap)?;
-        Ok(TermBuilder::new(&mut heap).cons(copied, Term::NIL))
+        let size = self.alloc_words() + 2;
+        let start = dst.alloc_halloc(size);
+        let hend = start.wrapping_add(size);
+        let mut hp = start;
+        match self.db_copy_object_from_ets(keypos, offset, &mut hp, dst) {
+            Ok(copy) => {
+                let list = arinsal_term::cons_at(hp, copy, Term::NIL);
+                dst.release_halloc_tail(hend, hp.wrapping_add(2));
+                Ok(list)
+            }
+            Err(error) => {
+                dst.release_halloc_tail(hend, start);
+                Err(error)
+            }
+        }
     }
 
     pub(in crate::db) fn refc_binaries<H: HeapAlloc>(

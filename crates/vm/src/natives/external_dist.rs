@@ -191,9 +191,7 @@ mod tests {
 
     #[test]
     fn queued_dist_external_retains_entry_until_decode_or_discard() {
-        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
-        crate::boot::early_init(1, 1).expect("early_init");
-        crate::boot::early_init_thread_topology(1);
+        crate::boot::test_init_atoms();
         crate::node_tables::erts_init_node_tables();
         crate::node_tables::test_node_tab_delayed_delete(0);
         let sysname = arinsal_term::global_atoms()
@@ -226,9 +224,7 @@ mod tests {
 
     #[test]
     fn fragmented_dist_payload_is_joined_after_control_decode() {
-        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
-        crate::boot::early_init(1, 1).expect("early_init");
-        crate::boot::early_init_thread_topology(1);
+        crate::boot::test_init_atoms();
         crate::node_tables::erts_init_node_tables();
         crate::node_tables::test_node_tab_delayed_delete(0);
         let sysname = arinsal_term::global_atoms()
@@ -273,7 +269,7 @@ mod tests {
     /// the term.
     #[test]
     fn atom_cache_ref_translates_through_attab() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         let mut edep = edep(&[104, 2, 82, 0, 97, 1], &[arinsal_term::atoms::OK], None);
         let (term, _hfrag) = decode(&mut edep).expect("decodes");
         let tuple = arinsal_term::to_owned(term).unwrap();
@@ -291,7 +287,7 @@ mod tests {
     /// term do not decode (erts_decode_dist_ext_size / dec_atom errors).
     #[test]
     fn bad_payloads_do_not_decode() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         assert!(decode(&mut edep(&[82, 1], &[arinsal_term::atoms::OK], None)).is_none());
         assert!(decode(&mut edep(&[131, 97, 1], &[], None)).is_none());
         assert!(decode(&mut edep(&[104, 2, 97], &[], None)).is_none());

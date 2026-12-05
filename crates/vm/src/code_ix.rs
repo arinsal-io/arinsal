@@ -399,9 +399,7 @@ mod tests {
 
     /// Initialize the process-wide code and module indexes in this nextest process.
     fn private_indexes() {
-        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
-        crate::boot::early_init(1, 1).expect("early_init");
-        crate::boot::early_init_thread_topology(1);
+        crate::boot::test_init_atoms();
         erts_code_ix_init();
         crate::module::init_module_table();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.

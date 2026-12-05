@@ -10,6 +10,7 @@ use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 pub fn init_runtime() {
     arinsal_alloc::typed::start_test_allocators();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
 }
 
 /// `BeamGlobalAssembler` with `state` at `offsetof(Process, state)`.

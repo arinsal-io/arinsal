@@ -232,7 +232,7 @@ fn normalized(v: OwnedTerm) -> String {
 }
 #[test]
 fn differential_200_000() {
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     if Command::new("escript").arg("-v").output().is_err() {
         eprintln!("skipping differential_200_000: escript missing");
         return;
@@ -304,7 +304,7 @@ fn differential_200_000() {
 
 #[test]
 fn all_base_round_trips() {
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     for base in 2..=36 {
         let base = Term::small(base).unwrap();

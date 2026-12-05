@@ -1709,7 +1709,7 @@ mod tests {
 
     #[test]
     fn atoms_go_through_the_connection_cache() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let ctl = ctl(&mut heap, "dist_enc_test_atom");
         let atom = global_atoms().intern("dist_enc_test_atom").unwrap();
@@ -1746,7 +1746,7 @@ mod tests {
 
     #[test]
     fn internal_pids_are_named_by_this_node() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let pid = Term::pid_from_data((1 << arinsal_term::ptab::PID_NUM_SIZE) | 5);
         let ctl = TermBuilder::new(&mut heap)
@@ -1800,7 +1800,7 @@ mod tests {
 
     #[test]
     fn pending_signals_are_finalized_with_the_connection_flags() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let ctl = ctl(&mut heap, "a");
         let body = [104, 2, 97, 2, 119, 1, b'a'];
@@ -1839,7 +1839,7 @@ mod tests {
 
     #[test]
     fn altact_signals_are_rewritten_for_peers_without_altact_sig() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let me = Term::pid_from_data((1 << arinsal_term::ptab::PID_NUM_SIZE) | 5);
         let to = Term::pid_from_data((2 << arinsal_term::ptab::PID_NUM_SIZE) | 9);
@@ -1921,7 +1921,7 @@ mod tests {
 
     #[test]
     fn pending_signals_are_transcoded_in_place() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         // transcode_dist_obuf rewrites the buffer's own I/O vector: the data elements keep
         // referencing the signal's Binary and the refc binary of the payload, and the
         // payload gets its version magic in the byte the encode left in front of it.
@@ -1952,7 +1952,7 @@ mod tests {
 
     #[test]
     fn unsupported_signals_become_ticks() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let me = Term::pid_from_data((1 << arinsal_term::ptab::PID_NUM_SIZE) | 5);
         let monitor = tuple(&mut heap, &[small(19), me, atom("x"), small(1)]);
@@ -1974,7 +1974,7 @@ mod tests {
 
     #[test]
     fn large_signals_are_fragmented() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         // A binary of two fragments and a bit inside a list: the fragments cut the encoded
         // stream at ERTS_DIST_FRAGMENT_SIZE and concatenate to the plain encoding.
         let mut heap = VecHeap::new();
@@ -2013,7 +2013,7 @@ mod tests {
 
     #[test]
     fn large_binaries_are_referenced_in_the_iovec() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         // A refc binary over ERL_ONHEAP_BITS_LIMIT is referenced by the output buffers, not
         // copied into the signal's buffer; the wire bytes are the plain encoding.
         let mut heap = VecHeap::new();
@@ -2064,7 +2064,7 @@ mod tests {
 
     #[test]
     fn writable_binaries_are_pinned_and_referenced() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         // ERTS_PIN_BITSTRING: a writable binary (a private-append target) is pinned by the
         // encode, then referenced in the I/O vector like any refc binary.
         let mut heap = VecHeap::new();
@@ -2103,7 +2103,7 @@ mod tests {
 
     #[test]
     fn referenced_bitstrings_copy_their_trailing_bits() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let data: Vec<u8> = (0..1001).map(|i| (i * 13) as u8).collect();
         let bits = 1000 * 8 + 3;
@@ -2137,7 +2137,7 @@ mod tests {
 
     #[test]
     fn a_trapping_encode_yields_and_resumes() {
-        arinsal_difftest::start_test_allocators();
+        crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let elems: Vec<Term> = (0..20_000).map(|i| Term::small(i).unwrap()).collect();
         let msg = TermBuilder::new(&mut heap).list_from_slice(&elems).unwrap();

@@ -1,6 +1,13 @@
 //! The `term_to_binary` encoder: size pass, encoding pass, compression and the I/O vector.
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
+
+#[cfg(test)]
+pub(crate) fn init_test_runtime() {
+    arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
+}
 // Port of erts/emulator/beam/external.c (erts_encode_ext_size, encode_size_struct_int,
 // enc_term_int, erts_term_to_binary_int), OTP-29.1.1.
 

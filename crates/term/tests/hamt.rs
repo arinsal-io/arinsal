@@ -85,6 +85,7 @@ fn node_shapes(map: Term) -> Vec<(u64, Vec<u8>)> {
 fn differential_5000_mixed_maps() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let expression = r#"erts_debug:set_internal_state(available_internal_state,true),
         F=fun(I)->case I rem 6 of
           0->I+100000; 1->I+0.5; 2->{I}; 3->[I];
@@ -260,6 +261,7 @@ fn differential_5000_mixed_maps() {
 fn differential_mixed_hamt_comparison_sizes() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let sizes = [
         33, 34, 35, 36, 37, 40, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1500, 2000,
     ];
@@ -358,6 +360,7 @@ fn differential_mixed_hamt_comparison_sizes() {
 fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let expression = r#"
         Base=maps:from_list([{I,I}||I<-lists:seq(1,34)]),
         H=fun(V)->Base#{0=>V} end,
@@ -415,6 +418,7 @@ fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
 fn nested_hamt_key_and_value() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
     let inner_pairs = (1..=40)
@@ -482,6 +486,7 @@ fn nested_hamt_key_and_value() {
 fn gc_boxed_word_counts_cover_all_subtags() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let mut object = [0_u64; 32];
     let ordinary = [
         (0x00, 4), // tuple or collision tuple
@@ -527,6 +532,7 @@ fn gc_boxed_word_counts_cover_all_subtags() {
 fn flatmap_and_hamt_with_identical_entries_compare_equal() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let mut heap = VecHeap::new();
     let pairs = [
         (Term::small(1).unwrap(), Term::small(17).unwrap()),
@@ -555,6 +561,7 @@ fn flatmap_and_hamt_with_identical_entries_compare_equal() {
 fn yielding_builder_matches_straight_line_builder() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     use arinsal_term::{
         HashmapBuild, ProcessHeap, ProcessHeapHandle, hashmap_key_hash, hashmap_leaves_hashed,
     };

@@ -33,6 +33,7 @@ fn sign(order: Ordering) -> i8 {
 fn compound_term_comparison_matches_erts() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let expression = r#"
         BasePairs = [
             {{alpha, 1, {nested, [a, 2]}}, {alpha, 1, {nested, [a, 2]}}},

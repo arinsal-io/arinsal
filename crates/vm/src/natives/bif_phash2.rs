@@ -1,14 +1,20 @@
 //! `erlang:phash2/1,2`.
 //!
-//! Port of erts/emulator/beam/bif.c (`phash2_1`, `phash2_2`) and
-//! erts/emulator/beam/erl_term_hashing.c (`trapping_make_hash2`), OTP-29.1.1. The walk keeps its
-//! hash state and ESTACK in this stack-local run; only a yield moves that state into the magic
-//! binary used by `BIF_TRAP1` / `BIF_TRAP2`.
+//! Port of erts/emulator/beam/bif.c (`phash2_1`, `phash2_2`), OTP-29.1.1.
 
 use crate::Process;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{ErtsMakeHash2Context, Term};
+use arinsal_term::Term;
+
+#[inline(never)]
+fn trapping_make_hash2(process: &mut Process, term: Term, trap_state: &mut Term) -> u32 {
+    let (hash, resumed) = arinsal_term::trapping_make_hash2(term, &mut process.heap, trap_state);
+    if resumed {
+        crate::proc_create::raw::erts_move_delayed_gc_tasks_if_any(process);
+    }
+    hash
+}
 
 /// `erlang:phash2/1`.
 // Port of erts/emulator/beam/bif.c (phash2_1), OTP-29.1.1.
@@ -46,24 +52,6 @@ pub(crate) extern "C" fn phash2_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u6
     }
     let value = if range == 0 { hash } else { hash % range };
     Term::make_small(i64::from(value)).word()
-}
-
-/// `trapping_make_hash2`: resume a magic context or begin a stack-local `make_hash2_helper` walk.
-// Port of erts/emulator/beam/erl_term_hashing.c (trapping_make_hash2, make_hash2_helper) and
-// erts/emulator/beam/bif.c (phash2_1, phash2_2), OTP-29.1.1.
-fn trapping_make_hash2(process: &mut Process, term: Term, trap_state: &mut Term) -> u32 {
-    if let Some(hash) = arinsal_term::hash2_immediate(term) {
-        return hash;
-    }
-
-    if let Some(hash) = term.with_magic_payload_mut::<ErtsMakeHash2Context, _>(|context| {
-        process.set_gc_enabled(true);
-        arinsal_term::resume_make_hash2(term, context, &mut process.heap, trap_state)
-    }) {
-        return hash;
-    }
-
-    arinsal_term::trapping_make_hash2(term, &mut process.heap, trap_state)
 }
 
 fn phash2_range_arg(term: Term) -> Option<u32> {

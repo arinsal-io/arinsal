@@ -1,3 +1,4 @@
+mod common;
 use arinsal_maps::{MapError, from_pairs, get, iter, merge, put, remove, size, update};
 use arinsal_term::{LiteralArea, Term, VecHeap};
 use arinsal_term_test_symbols as _;
@@ -81,8 +82,7 @@ fn map_words(node: Term) -> usize {
 
 #[test]
 fn differential_integer_maps_order_and_size() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut sizes = vec![0, 1, 2, 16, 32, 33, 34, 100, 1000, 2000];
     let mut state = 0x8451_1234_u64;
     for _ in 0..16 {
@@ -110,8 +110,7 @@ fn differential_integer_maps_order_and_size() {
 
 #[test]
 fn mutation_uses_heap_fragments_when_young_heap_is_full() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     let mut map = from_pairs(&pairs(100), &mut heap);
     for i in 1..=100 {
@@ -149,8 +148,7 @@ fn mutation_uses_heap_fragments_when_young_heap_is_full() {
 
 #[test]
 fn empty_merge_preserves_map_identity() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     let map = from_pairs(&pairs(4), &mut heap);
     let empty = from_pairs(&[], &mut heap);
@@ -160,8 +158,7 @@ fn empty_merge_preserves_map_identity() {
 
 #[test]
 fn merge_reuses_a_containing_map_or_its_key_tuple() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     let left = from_pairs(&[(small(1), small(10)), (small(2), small(20))], &mut heap);
     let right_subset = from_pairs(&[(small(2), small(22))], &mut heap);
@@ -183,8 +180,7 @@ fn merge_reuses_a_containing_map_or_its_key_tuple() {
 
 #[test]
 fn equal_key_merge_mutates_the_heap_map_to_use_literal_keys() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let source_pairs = [(small(1), small(10)), (small(2), small(20))];
     let mut source_heap = VecHeap::new();
     let source = from_pairs(&source_pairs, &mut source_heap);
@@ -203,8 +199,7 @@ fn equal_key_merge_mutates_the_heap_map_to_use_literal_keys() {
 
 #[test]
 fn builder_preserves_last_duplicate() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     let mut builder = arinsal_term::TermBuilder::new(&mut heap);
     let map = builder
@@ -263,8 +258,7 @@ fn reference_terms(eval: &str) -> Option<arinsal_etf::OwnedTerm> {
 
 #[test]
 fn differential_aliases_survive_existing_key_replacement() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     for n in [32, 33, 1000] {
         let eval = format!(
@@ -303,8 +297,7 @@ fn differential_aliases_survive_existing_key_replacement() {
 
 #[test]
 fn differential_mixed_flatmap_keys() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     let eval = "Keys=[list_to_atom(\"zzzz_s15c_unique\"),list_to_atom(\"aaaa_s15c_unique\"),1,1.0,0.0,-0.0,{1},[1],<<1>>],M=maps:from_list(lists:zip(Keys,lists:seq(1,length(Keys)))),io:put_chars(binary:encode_hex(term_to_binary(maps:to_list(M)))),halt().";
     let Some(expected) = reference_terms(eval) else {
@@ -349,8 +342,7 @@ fn differential_mixed_flatmap_keys() {
 
 #[test]
 fn differential_mixed_flatmap_keys_via_put() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     let erl_keys = [
         "kcmp_zeta",
@@ -443,8 +435,7 @@ fn differential_mixed_flatmap_keys_via_put() {
 
 #[test]
 fn differential_random_integer_updates() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut state = 0x1234_5678_u64;
     let mut operations = Vec::new();
     for _ in 0..400 {
@@ -502,8 +493,7 @@ fn differential_random_integer_updates() {
 
 #[test]
 fn iterator_protocol() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_maps::{iterator_term, iterator_term_reversed, next_term};
     for n in [0, 2, 32, 33, 100] {
         let mut heap = VecHeap::new();
@@ -554,8 +544,7 @@ fn iterator_protocol() {
 
 #[test]
 fn differential_mixed_hamt_keys() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     let eval = "Keys=lists:seq(1,40)++[1.0,0.0,-0.0,{1},[1],binary:copy(<<1>>)],M=maps:from_list(lists:zip(Keys,lists:seq(1,length(Keys)))),io:put_chars(binary:encode_hex(term_to_binary({maps:to_list(M),erts_debug:flat_size(M)}))),halt().";
     let Some(expected) = reference_terms(eval) else {
@@ -613,8 +602,7 @@ fn differential_mixed_hamt_keys() {
 
 #[test]
 fn differential_map_keys_500_cases() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
 
     let eval = "Results=[begin L=maps:from_list([{J,I*1000+J}||J<-lists:seq(1,40)]),S=#{case_key=>I},M1=maps:put(L,I,#{}),V1=maps:get(L,M1),M2=maps:put(S,I+1,M1),V2=maps:get(S,M2),M3=maps:remove(L,M2),{V1,V2,maps:to_list(M3),maps:is_key(L,M3)} end||I<-lists:seq(1,500)],io:put_chars(binary:encode_hex(term_to_binary(Results))),halt().";
@@ -665,8 +653,7 @@ fn differential_map_keys_500_cases() {
 
 #[test]
 fn predefined_atom_indices_match_otp_hashes() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let eval = "erts_debug:set_internal_state(available_internal_state,true),lists:foreach(fun(A)->io:format(\"~B~n\",[erts_debug:get_internal_state({internal_hash,A})]) end,[false,true,error,undefined]),halt().";
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", eval])
@@ -699,8 +686,7 @@ fn predefined_atom_indices_match_otp_hashes() {
 
 #[test]
 fn differential_error_reasons_and_helpers() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     let eval = "Reasons=[try maps:update(9,1,#{}) catch error:R1->R1 end,try maps:get(1,42) catch error:R2->R2 end],io:put_chars(binary:encode_hex(term_to_binary(Reasons))),halt().";
     let Some(reasons) = reference_terms(eval) else {
@@ -744,8 +730,7 @@ fn differential_error_reasons_and_helpers() {
 
 #[test]
 fn differential_flat_iterator_term_shape() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_maps::{iterator_term, next_term};
     let eval = "M=maps:from_list([{1,10},{2,20}]),I=maps:iterator(M),O=maps:iterator(M,ordered),io:put_chars(binary:encode_hex(term_to_binary({I,maps:next(I),O,maps:next(O)}))),halt().";
     let Some(expected) = reference_terms(eval) else {
@@ -768,8 +753,7 @@ fn differential_flat_iterator_term_shape() {
 
 #[test]
 fn differential_predefined_atoms_and_map_key_in_hamt() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     let eval = "Keys=lists:seq(1,40)++[false,true,error,undefined,#{false=>1}],M=maps:from_list(lists:zip(Keys,lists:seq(1,length(Keys)))),io:put_chars(binary:encode_hex(term_to_binary(maps:to_list(M)))),halt().";
     let Some(expected) = reference_terms(eval) else {
@@ -811,8 +795,7 @@ fn differential_predefined_atoms_and_map_key_in_hamt() {
 
 #[test]
 fn differential_generated_flatmaps() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     use proptest::strategy::{Strategy, ValueTree};
     let mut runner = proptest::test_runner::TestRunner::deterministic();
@@ -869,8 +852,7 @@ fn differential_generated_flatmaps() {
 
 #[test]
 fn differential_generated_hamt_keys() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     use proptest::strategy::{Strategy, ValueTree};
     let mut runner = proptest::test_runner::TestRunner::deterministic();
@@ -940,8 +922,7 @@ fn differential_generated_hamt_keys() {
 
 #[test]
 fn differential_term_to_binary_integer_maps() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     for n in [0, 32, 33, 100] {
         let eval = format!(
@@ -988,8 +969,7 @@ fn differential_term_to_binary_integer_maps() {
 
 #[test]
 fn differential_term_to_binary_mixed_hamt() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     use arinsal_etf::OwnedTerm as O;
     let eval = "Keys=lists:seq(1,40)++[1.0,0.0,-0.0,{1},[1],binary:copy(<<1>>)],M=maps:from_list(lists:zip(Keys,lists:seq(1,length(Keys)))),io:put_chars(binary:encode_hex(term_to_binary(M))),halt().";
     let output = match Command::new("erl")
@@ -1059,8 +1039,7 @@ fn differential_term_to_binary_mixed_hamt() {
 // reuses the key tuple, and a new key costs a key tuple plus a flatmap.
 #[test]
 fn put_and_update_release_unused_words() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = arinsal_term::ProcessHeap::with_words(4096);
     let map = from_pairs(&pairs(4), &mut heap);
     let used = heap.used_words();

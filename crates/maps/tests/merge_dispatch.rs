@@ -1,3 +1,4 @@
+mod common;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_maps::{MapError, from_list, merge};
@@ -6,8 +7,7 @@ use arinsal_term_test_symbols as _;
 
 #[test]
 fn merge_badmap_argument_order_matches_otp() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this differential test");
     let invalid = OwnedTerm::Int(42);
     let empty = OwnedTerm::Map(Vec::new());

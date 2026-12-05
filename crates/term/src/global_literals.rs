@@ -279,7 +279,8 @@ mod tests {
     #[test]
     fn slots_live_in_the_literal_range_and_atom_names_point_into_it() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
-        let _ = global_atoms();
+        init_global_literals();
+        crate::init_atom_table();
         let empty = global_empty_tuple();
         assert!(crate::literal::is_literal_address(
             (empty.bits() & !7) as usize

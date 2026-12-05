@@ -1058,9 +1058,7 @@ mod tests {
     use similar_asserts::assert_eq;
 
     fn setup(milliseconds: i64) {
-        // erl_init.c (early_init, then erl_init -> erts_init_node_tables).
-        crate::boot::early_init(1, 1).expect("early_init");
-        crate::boot::early_init_thread_topology(1);
+        crate::boot::test_init_atoms();
         super::erts_init_node_tables();
         test_node_tab_delayed_delete(milliseconds);
     }

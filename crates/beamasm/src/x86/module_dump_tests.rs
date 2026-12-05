@@ -831,7 +831,7 @@ const MIN_EQUAL_FUNCTIONS: usize = 1658;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     let Some(_) = erts_dump("lists") else {
         eprintln!("skipping: `erl +JDdump true` unavailable");
         return;
@@ -965,7 +965,7 @@ fn boot_modules_match_erts_dump_function_by_function() {
 
 #[test]
 fn extra_stdlib_modules_match_erts_dump_function_by_function() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     let Some(_) = erts_dump("compile") else {
         eprintln!("skipping: `erl +JDdump true` unavailable");
         return;

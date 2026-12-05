@@ -1056,7 +1056,7 @@ mod tests {
 
     #[test]
     fn binary_to_term_producer_undoes_failed_resumed_factory() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_test_runtime();
         let mut bytes = vec![104, 2, 109, 0, 0, 4, 0];
         bytes.extend([7; 1024]);
         bytes.extend([116, 0, 0, 0, 2, 97, 1, 97, 2, 97, 1, 97, 3]);

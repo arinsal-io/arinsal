@@ -678,7 +678,7 @@ impl Process {
 
 #[test]
 fn erlc_module_runs_as_x86_native_code() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     let Some(bytes) = compile() else { return };
     let beam = arinsal_beam::parse(&bytes).unwrap();
     let (ga, _global) = global_assembler();
@@ -816,7 +816,7 @@ fn erlc_module_runs_as_x86_native_code() {
 
 #[test]
 fn requested_module_emitters_match_erts_dump() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     const MODULE: &str = "x86_rec_trace_bif";
     const EXT_MODULE: &str = "x86_rec_trace_bif_ext";
     const EXT_SOURCE: &str = r#"-module(x86_rec_trace_bif_ext).
@@ -972,7 +972,7 @@ guard(X) when is_atom(X), is_function(X,1) -> true; guard(_) -> false.
 
 #[test]
 fn unverified_boot_emitters_match_erts_dumps() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     const MODULES: &[&str] = &[
         "binary",
         "c",
@@ -1049,7 +1049,7 @@ fn unverified_boot_emitters_match_erts_dumps() {
 
 #[test]
 fn unverified_record_and_coverage_emitters_match_erts_dump() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     const EXTERNAL: &str = "-module(x86_native_ext).\n\
 -export_record([external]).\n\
 -record #external{a=1,b=2}.\n";
@@ -1196,7 +1196,7 @@ fn trace_emitters_match_erts_boot_dump() {
 
 #[test]
 fn bif_entry_emitters_match_erts_dump() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     let Some(dump) = super::jdump::erts_dump("atomics") else {
         eprintln!("skipping: no atomics +JDdump");
         return;
@@ -1359,7 +1359,7 @@ fn call_nif_global_fragments_match_erts_dump() {
 /// `beam_load_finish_emit` / `beam_load_finalize_code` do, then read back by running the code.
 #[test]
 fn patches_reach_the_running_code() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_test_runtime();
     let (ga, _global) = global_assembler();
     let mut m =
         BeamModuleAssembler::new_module(&ga, 3, 1, vec![ArgType::ANY], [(0, 2, 0)]).unwrap();

@@ -8,6 +8,12 @@ use arinsal_packet::{
 use arinsal_term::{ProcessHeap, from_owned, to_owned};
 use arinsal_term_test_symbols as _;
 
+fn init_test_runtime() {
+    arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
+}
+
 fn atom(s: &str) -> O {
     O::atom(s)
 }
@@ -189,7 +195,7 @@ fn data(kind: usize, i: usize, seed: &mut u64) -> Vec<u8> {
 
 #[test]
 fn differential_otp_29_generated() {
-    arinsal_difftest::start_test_allocators();
+    init_test_runtime();
     let reference = match RefErl::shared() {
         Ok(value) => value,
         Err(RefError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -247,7 +253,7 @@ fn differential_otp_29_generated() {
 
 #[test]
 fn registry_and_option_validation() {
-    arinsal_difftest::start_test_allocators();
+    init_test_runtime();
     for args in [
         [
             atom("raw"),
@@ -304,7 +310,7 @@ fn http_stream_state() {
 
 #[test]
 fn differential_random_frames() {
-    arinsal_difftest::start_test_allocators();
+    init_test_runtime();
     let reference = match RefErl::shared() {
         Ok(value) => value,
         Err(RefError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
