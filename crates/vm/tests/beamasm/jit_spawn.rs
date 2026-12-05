@@ -3,6 +3,7 @@
 
 #[cfg(target_arch = "aarch64")]
 use arinsal_difftest::child::CommandExt as _;
+#[cfg(target_arch = "aarch64")]
 use arinsal_difftest::{CallResult, RefErl};
 #[cfg(target_arch = "aarch64")]
 use std::process::Command;

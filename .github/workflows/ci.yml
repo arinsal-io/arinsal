@@ -101,7 +101,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - run: cargo nextest run --workspace --exclude arinsal-vm --profile gate
+      # The beamasm byte-test runtime stubs define symbols the VM defines too, so the
+      # JIT crates run apart from the crates that link the VM.
+      - run: cargo nextest run --workspace --exclude arinsal_vm --exclude arinsal_beamasm --exclude arinsal_beamjit --profile gate
+      - run: cargo nextest run -p arinsal_beamasm -p arinsal_beamjit --profile gate
 
   vm:
     name: VM tests (${{ matrix.partition }}/4)
@@ -122,9 +125,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - run: cargo build -p arinsal-cli
-      - run: cargo build --release -p arinsal-cli
+      - run: cargo build -p arinsal_erl_main
+      - run: cargo build --release -p arinsal_erl_main
       - run: >-
-          cargo nextest run -p arinsal-vm --profile gate
+          cargo nextest run -p arinsal_vm --profile gate
           --partition count:${{ matrix.partition }}/4
           -E 'not (test(gen_udp_matches_erts) | test(eight_alias_monitor_replies_wake))'

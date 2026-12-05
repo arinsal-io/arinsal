@@ -2,7 +2,6 @@ use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm::{Atom, Int, Tuple};
 use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 // Linux exposes both epoll registrations through /proc/self/fdinfo.
 #[test]
