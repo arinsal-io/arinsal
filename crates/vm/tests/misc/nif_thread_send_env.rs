@@ -8,6 +8,7 @@
 // A receive match spec `[{['$1','$2','_'],[],[{message,{{'$1','$2'}}}]}]` appends
 // `{undefined, undefined}`. A process-bound env sends as the caller pid.
 
+use arinsal_difftest::child::CommandExt as _;
 use std::path::Path;
 
 use arinsal_difftest::{CallResult, RefErl};
@@ -23,7 +24,7 @@ fn otp_include() -> std::path::PathBuf {
                     "-eval",
                     "io:format(\"~s\",[code:root_dir()]),halt().",
                 ])
-                .output()
+                .output_polled()
                 .ok()?;
             output
                 .status
@@ -58,7 +59,7 @@ fn compile_so(dir: &Path, name: &str, source: &str) -> std::path::PathBuf {
         .arg(&source_path)
         .arg("-o")
         .arg(object.with_extension("so"))
-        .status()
+        .status_polled()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
     object

@@ -1,6 +1,7 @@
 //! `-on_load` on the `eval_scheduled` / `code:load_file` paths, and refc literal
 //! binaries released by purge.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +13,7 @@ fn compile(dir: &Path, module: &str, source: &str) -> PathBuf {
         .arg("-o")
         .arg(dir)
         .arg(&source_path)
-        .output()
+        .output_polled()
         .expect("erlc");
     assert!(
         output.status.success(),
@@ -23,7 +24,7 @@ fn compile(dir: &Path, module: &str, source: &str) -> PathBuf {
 }
 
 fn erl_eval(args: &[&str]) -> String {
-    let output = Command::new("erl").args(args).output().expect("erl");
+    let output = Command::new("erl").args(args).output_polled().expect("erl");
     assert!(
         output.status.success(),
         "erl failed: {}",
@@ -121,7 +122,7 @@ ping() -> persistent_term:get(ol_file, not_loaded).
     );
     let output = Command::new(&arinsal)
         .args(["-noshell", "-eval", &eval])
-        .output()
+        .output_polled()
         .expect("arinsal");
     assert!(
         output.status.success(),

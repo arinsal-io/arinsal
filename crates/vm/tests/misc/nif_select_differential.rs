@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm::{Atom, Int, Tuple};
 use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
@@ -18,20 +19,20 @@ fn nif_select_migrates_read_interest_at_otp_boundary() {
         std::process::id()
     ));
     std::fs::create_dir_all(&tmp).expect("create probe directory");
-    let compiled_nif = Command::new("timeout")
+    let compiled_nif = arinsal_difftest::child::timeout()
         .args(["30", "cc", "-shared", "-fPIC", "-I"])
         .arg(otp.join("usr/include"))
         .arg(fixture.join("nif_select_probe.c"))
         .arg("-o")
         .arg(tmp.join("nif_select_probe.so"))
-        .status()
+        .status_polled()
         .expect("run C compiler");
     assert!(compiled_nif.success(), "compile the pipe NIF");
-    let compiled_beam = Command::new("timeout")
+    let compiled_beam = arinsal_difftest::child::timeout()
         .args(["30", "erlc", "-o"])
         .arg(&tmp)
         .arg(fixture.join("nif_select_probe.erl"))
-        .status()
+        .status_polled()
         .expect("run Erlang compiler");
     assert!(compiled_beam.success(), "compile the NIF select probe");
 

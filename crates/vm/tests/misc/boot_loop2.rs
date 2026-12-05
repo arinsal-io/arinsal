@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 
 #[test]
@@ -147,7 +148,7 @@ fn display_returns_true_like_otp() {
             "-eval",
             "true = erlang:display({boot_loop2,ok}), halt().",
         ])
-        .output()
+        .output_polled()
         .unwrap();
     assert!(output.status.success());
     similar_asserts::assert_eq!(output.stdout, b"{boot_loop2,ok}\r\n");

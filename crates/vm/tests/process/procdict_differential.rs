@@ -1,10 +1,11 @@
+use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_vm::Vm;
 use similar_asserts::assert_eq;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -191,7 +192,7 @@ fn process_dictionary_non_atom_sequences_match_otp() {
 }
 
 fn timed_output(program: &Path, args: &[&str]) -> String {
-    let mut child = Command::new("timeout")
+    let mut child = arinsal_difftest::child::timeout()
         .arg("120")
         .arg(program)
         .args(args)
@@ -221,7 +222,7 @@ fn timed_output(program: &Path, args: &[&str]) -> String {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let status = child.wait().expect("wait for child");
+    let status = child.wait_polled().expect("wait for child");
     let stdout = stdout_reader.join().expect("join stdout reader");
     let stderr = stderr_reader.join().expect("join stderr reader");
     assert!(

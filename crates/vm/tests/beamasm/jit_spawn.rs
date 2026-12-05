@@ -2,6 +2,7 @@
 //! the export's native address); the interpreter is entered only where no native code exists.
 
 #[cfg(target_arch = "aarch64")]
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 #[cfg(target_arch = "aarch64")]
 use std::process::Command;
@@ -74,7 +75,7 @@ fn spawned_processes_start_in_native_code() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["spawned_processes_start_in_native_code", "--nocapture"])
         .env(CHILD, &path)
-        .output()
+        .output_polled()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(

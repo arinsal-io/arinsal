@@ -2,6 +2,7 @@
 //! compared with erl 29.1.1: level, format, argument shape, metadata keys, and a `time` within
 //! a window of `os:system_time(microsecond)`.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use std::sync::{Mutex, MutexGuard};
@@ -199,7 +200,7 @@ fn no_logger_present_stderr_matches_erl() {
             "-eval",
             "io:format(\"~s\", [code:root_dir()]), halt().",
         ])
-        .output()
+        .output_polled()
     else {
         eprintln!("erl unavailable; skipping no-logger test");
         return;
@@ -244,12 +245,12 @@ fn no_logger_present_stderr_matches_erl() {
     for program in programs {
         let erts = std::process::Command::new("erl")
             .args(["-noshell", "-eval", program])
-            .output()
+            .output_polled()
             .expect("erl");
         let arin = std::process::Command::new(&arinsal)
             .env("ERL_ROOTDIR", &root)
             .args(["-noshell", "-eval", program])
-            .output()
+            .output_polled()
             .expect("arinsal");
         let expected = String::from_utf8_lossy(&erts.stderr).to_string();
         let actual = String::from_utf8_lossy(&arin.stderr).to_string();

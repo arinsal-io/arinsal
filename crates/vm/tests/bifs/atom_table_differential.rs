@@ -1,5 +1,6 @@
 //! Atom table observables against OTP 29.1.1: `+t`, encodings, and term order.
 
+use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use similar_asserts::assert_eq;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -42,7 +43,7 @@ fn run_at(program: &Path, args: &[&str], dir: Option<&Path>) -> (bool, String, S
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let output = child.wait_with_output().expect("output");
+                let output = child.wait_with_output_polled().expect("output");
                 return (
                     output.status.success(),
                     String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -51,8 +52,8 @@ fn run_at(program: &Path, args: &[&str], dir: Option<&Path>) -> (bool, String, S
             }
             Ok(None) if started.elapsed() > Duration::from_secs(90) => {
                 let pid = child.id();
-                let _ = Command::new("kill").arg(pid.to_string()).status();
-                let _ = child.wait();
+                let _ = Command::new("kill").arg(pid.to_string()).status_polled();
+                let _ = child.wait_polled();
                 panic!("{} timed out", program.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),

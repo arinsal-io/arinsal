@@ -1,3 +1,4 @@
+use arinsal_difftest::child::ChildExt as _;
 use similar_asserts::assert_eq;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -85,7 +86,7 @@ fn run(args: &[&str], input: &str, path: String, cwd: Option<&Path>) -> Output {
         .write_all(input.as_bytes())
         .expect("write IEx input");
     child
-        .wait_with_output()
+        .wait_with_output_polled()
         .expect("wait for capped IEx launcher")
 }
 
@@ -188,7 +189,7 @@ fn iex_shell_pty_banner_and_prompts_match_otp() {
         read_until(&mut stdout, &mut captured, "iex(2)> ");
         stdin.write_all(b"System.halt(0)\n").unwrap();
         drop(stdin);
-        let status = child.wait().expect("wait for PTY launcher");
+        let status = child.wait_polled().expect("wait for PTY launcher");
         stdout.read_to_end(&mut captured).unwrap();
         let mut stderr = Vec::new();
         child

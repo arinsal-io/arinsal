@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_term_test_symbols as _;
 mod common;
 
@@ -61,7 +62,7 @@ fn chunks(result: O) -> (String, Vec<u8>, Option<O>) {
 }
 
 fn reference(cases: &O, body: &str) -> Option<O> {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("skipping OTP differential: erl missing");
         return None;
     }
@@ -82,7 +83,7 @@ fn reference(cases: &O, body: &str) -> Option<O> {
     );
     let result = Command::new("erl")
         .args(["-noshell", "-eval", &eval])
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         result.status.success(),

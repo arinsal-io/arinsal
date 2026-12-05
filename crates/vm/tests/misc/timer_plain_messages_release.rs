@@ -1,6 +1,7 @@
+use arinsal_difftest::child::CommandExt as _;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SOURCE: &str = r#"
@@ -53,12 +54,12 @@ message_buffer_after_sender_exit() ->
 "#;
 
 fn timed(program: &str, args: &[&str], cwd: &std::path::Path) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .arg("60")
         .arg(program)
         .args(args)
         .current_dir(cwd)
-        .output()
+        .output_polled()
         .unwrap_or_else(|error| panic!("run {program}: {error}"))
 }
 

@@ -1,5 +1,6 @@
 //! The driver API table matches the installed OTP 29.1.1 `erl_driver.h`, and every
 //! `Core` entry is a dynamic symbol of the executable.
+use arinsal_difftest::child::CommandExt as _;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ fn header() -> String {
             "-eval",
             "io:format(\"~s/usr/include\",[code:root_dir()]), halt().",
         ])
-        .output()
+        .output_polled()
         .expect("erl on PATH");
     assert!(output.status.success());
     let dir = PathBuf::from(String::from_utf8(output.stdout).unwrap());

@@ -12,6 +12,7 @@
 //!
 //! The case runs a child `arinsal`; everything binds to 127.0.0.1.
 
+use arinsal_difftest::child::ChildExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -53,12 +54,12 @@ fn pending_select_close_loop_keeps_the_caller_intact_and_flat() {
         }
         if started.elapsed() > deadline {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_polled();
             panic!("the select/close loop did not finish within {deadline:?}");
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let output = child.wait_with_output().expect("output");
+    let output = child.wait_with_output_polled().expect("output");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

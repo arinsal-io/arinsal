@@ -6,6 +6,7 @@
 //! the fail label: Elixir's `OptionParser.next_with_config/2` lost its config argument when the
 //! match context was parked over X1 before `ensure_exactly` failed.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, decode, encode};
 use std::path::PathBuf;
@@ -57,7 +58,7 @@ fn bs_match_test_heap_keeps_registers_live_at_fail_label() {
         .arg("-o")
         .arg(&root)
         .arg(&source)
-        .output()
+        .output_polled()
         .expect("erlc must be on PATH");
     assert!(
         output.status.success(),

@@ -12,6 +12,7 @@
 //! selected descriptor. A child that does not exit within the deadline is signalled and
 //! the test fails without waiting for it.
 
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -254,7 +255,7 @@ fn otp_include() -> PathBuf {
                     "-eval",
                     "io:format(\"~s\",[code:root_dir()]),halt().",
                 ])
-                .output()
+                .output_polled()
                 .ok()?;
             output
                 .status
@@ -288,14 +289,14 @@ fn nif_select_stop_loops_finish() {
         .arg(dir.join("select_close_nif.c"))
         .arg("-o")
         .arg(dir.join("select_close_nif.so"))
-        .status()
+        .status_polled()
         .expect("cc");
     assert!(status.success(), "compile select_close_nif.so");
     let status = Command::new("erlc")
         .arg("-o")
         .arg(&dir)
         .arg(dir.join("select_close_nif.erl"))
-        .status()
+        .status_polled()
         .expect("erlc");
     assert!(status.success(), "compile select_close_nif.erl");
     let so = dir.join("select_close_nif");

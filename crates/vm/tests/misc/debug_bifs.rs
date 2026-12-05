@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 
@@ -454,7 +455,7 @@ fn debug_bifs_hashmap_children_match_one_shot_otp() {
     let expression = "M=#{1=>2,2=>4,3=>6,4=>8,5=>10,6=>12,7=>14,8=>16,9=>18,10=>20,11=>22,12=>24,13=>26,14=>28,15=>30,16=>32,17=>34,18=>36,19=>38,20=>40,21=>42,22=>44,23=>46,24=>48,25=>50,26=>52,27=>54,28=>56,29=>58,30=>60,31=>62,32=>64,33=>66,34=>68,35=>70,36=>72,37=>74,38=>76,39=>78,40=>80}, io:put_chars([case is_map(C) of true->$M; false->$L end || C <- erts_internal:map_hashmap_children(M)]), halt().";
     let output = std::process::Command::new("erl")
         .args(["-noshell", "-eval", expression])
-        .output()
+        .output_polled()
         .expect("run one-shot OTP map child probe");
     assert!(
         output.status.success(),
@@ -669,7 +670,7 @@ fn internal_state_abort_matches_otp_in_child_process() {
         panic!("abort BIF returned");
     }
     use std::os::unix::process::ExitStatusExt;
-    let output = std::process::Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "90",
             &std::env::current_exe().unwrap().display().to_string(),
@@ -677,13 +678,13 @@ fn internal_state_abort_matches_otp_in_child_process() {
             "--nocapture",
         ])
         .env("ARINSAL_INTERNAL_STATE_ABORT_CHILD", "1")
-        .output()
+        .output_polled()
         .expect("run abort child");
     assert_eq!(output.status.signal(), Some(6), "{output:?}");
-    let reference = std::process::Command::new("timeout")
+    let reference = arinsal_difftest::child::timeout()
         .args(["90", "erl", "-noshell", "+S", "1", "-eval",
             "erts_debug:set_internal_state(available_internal_state,true),erts_debug:set_internal_state(abort,why)."])
-        .output()
+        .output_polled()
         .expect("run OTP abort child");
     assert_eq!(reference.status.signal(), Some(6), "{reference:?}");
 }
@@ -700,7 +701,7 @@ fn internal_state_broken_halt_matches_otp_in_child_process() {
         let _ = run_vm(&beam, "internal_state_broken_halt");
         panic!("broken_halt BIF returned");
     }
-    let output = std::process::Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "90",
             &std::env::current_exe().unwrap().display().to_string(),
@@ -708,13 +709,13 @@ fn internal_state_broken_halt_matches_otp_in_child_process() {
             "--nocapture",
         ])
         .env("ARINSAL_INTERNAL_STATE_BROKEN_HALT_CHILD", "1")
-        .output()
+        .output_polled()
         .expect("run broken-halt child");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let reference = std::process::Command::new("timeout")
+    let reference = arinsal_difftest::child::timeout()
         .args(["90", "erl", "-noshell", "+S", "1", "-eval",
             "erts_debug:set_internal_state(available_internal_state,true),erts_debug:set_internal_state(broken_halt,why)."])
-        .output()
+        .output_polled()
         .expect("run OTP broken-halt child");
     assert_eq!(reference.status.code(), Some(1), "{reference:?}");
     assert_eq!(

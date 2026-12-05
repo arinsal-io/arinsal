@@ -1,6 +1,6 @@
+use arinsal_difftest::child::CommandExt as _;
 use similar_asserts::assert_eq;
 use std::path::Path;
-use std::process::Command;
 
 #[allow(dead_code)]
 #[path = "common/mod.rs"]
@@ -10,7 +10,7 @@ fn run(runtime: &Path, node: &str, peer: &str) -> String {
     let eval = format!(
         "{{ok,Peer,Remote}}=peer:start_link(#{{name=>{peer},connection=>standard_io}}), Parent=self(), Ref=make_ref(), ParentPid=self(), _=spawn(Remote,fun()->Parent!{{echo,Ref,ParentPid}} end), Result=receive {{echo,Received,ReceivedPid}}->{{Ref=:=Received,Ref==Received,ParentPid=:=ReceivedPid,Ref=:=binary_to_term(term_to_binary(Ref))}} after 5000->timeout end, io:format(\"result=~p~n\",[Result]), peer:stop(Peer), halt()."
     );
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "60",
             runtime.to_str().expect("runtime path"),
@@ -25,7 +25,7 @@ fn run(runtime: &Path, node: &str, peer: &str) -> String {
             "-eval",
             &eval,
         ])
-        .output()
+        .output_polled()
         .expect("run distribution repro");
     assert!(
         output.status.success(),

@@ -2,6 +2,7 @@
 //! USE_NO_CALLBACK, stealing, stale owners), port timers, driver_async and
 //! erl_drv_consume_timeslice. Fixtures: crates/drv/tests/fixtures/{io_drv.c,drv_io.erl}.
 
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,7 +20,7 @@ fn otp_include() -> PathBuf {
             "-eval",
             "io:format(\"~s/usr/include\",[code:root_dir()]),halt().",
         ])
-        .output()
+        .output_polled()
         .expect("erl on PATH");
     assert!(output.status.success());
     PathBuf::from(String::from_utf8(output.stdout).unwrap())
@@ -40,7 +41,7 @@ fn compile_driver(dir: &Path, name: &str) {
         .arg(fixtures().join("io_drv.c"))
         .arg("-o")
         .arg(dir.join(format!("{name}.so")))
-        .status()
+        .status_polled()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
 }

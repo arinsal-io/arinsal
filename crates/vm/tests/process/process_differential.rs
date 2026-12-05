@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
@@ -719,7 +720,7 @@ int main(void) {
         .arg(&source_path)
         .arg("-o")
         .arg(&helper_path)
-        .status();
+        .status_polled();
     if !matches!(compiled, Ok(status) if status.success()) {
         eprintln!("clang unavailable; skipping inherited port descriptor differential test");
         let _ = std::fs::remove_dir_all(&dir);

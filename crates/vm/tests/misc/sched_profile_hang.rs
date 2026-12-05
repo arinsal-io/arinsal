@@ -5,6 +5,7 @@
 //! on two schedulers under a time limit.
 
 use arinsal_difftest::RefErl;
+use arinsal_difftest::child::ChildExt as _;
 use arinsal_term::{Term, global_atoms};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -108,7 +109,7 @@ fn monitor_demonitor_loop_with_msacc_does_not_hang() {
         if started.elapsed() > LIMIT {
             // A hung child ignores SIGTERM like the hung runtime does: kill it by pid.
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_polled();
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
