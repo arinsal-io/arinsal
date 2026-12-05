@@ -122,13 +122,13 @@ impl Message {
     // Port of erts/emulator/beam/erl_message.c (erts_send_message) and erl_message.h
     // (erts_alloc_message), OTP-29.1.1.
     pub(super) fn node_counted(
-        from: Pid,
+        from: Term,
         term: Term,
         words: usize,
         literals: &arinsal_term::LiteralAreas,
     ) -> MessageNode {
         let mut node = crate::erts_alloc_message(words);
-        node.set_from(from.into());
+        node.set_from(from);
         let copied = match node.heap_fragment() {
             Some(mut fragment) => {
                 arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals)
@@ -345,13 +345,13 @@ impl Message {
     // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
     // in_message_fragment), OTP-29.1.1.
     pub(super) fn node_heap_frag(
-        from: Pid,
+        from: Term,
         term: Term,
         words: usize,
         literals: &arinsal_term::LiteralAreas,
     ) -> MessageNode {
         let mut mp = Self::copy_counted(term, words, literals);
-        mp.set_from(from.into());
+        mp.set_from(from);
         mp
     }
 

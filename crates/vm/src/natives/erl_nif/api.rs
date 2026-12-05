@@ -4,6 +4,7 @@
 use arinsal_term::{Term, size_object};
 use std::ffi::{c_int, c_void};
 use std::hint::black_box;
+use std::sync::atomic::Ordering;
 
 const SELECT_STOP: c_int = 1 << 2;
 const SELECT_CANCEL: c_int = 1 << 3;
@@ -41,9 +42,10 @@ pub extern "C" fn enif_self(env: *mut arinsal_nif::ErlNifEnv, out: *mut Term) ->
     out
 }
 
-/// `enif_send`: resolve the caller and receiver, transfer `msg_env`'s heap fragments when
-/// present, then enqueue the signal.
-// Port of erts/emulator/beam/erl_nif.c:860-1093 (`enif_send`), OTP-29.1.1.
+/// `enif_send`: look the receiver up once, build the message (the heap of `msg_env` becomes
+/// the message, or the term is sized once and copied) and queue it on that receiver.
+// Port of erts/emulator/beam/erl_nif.c:860-1093 (`enif_send`) and :815-840
+// (`erts_create_message_from_nif_env`), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_send(
     env: *mut arinsal_nif::ErlNifEnv,
@@ -51,79 +53,130 @@ pub extern "C" fn enif_send(
     msg_env: *mut arinsal_nif::ErlNifEnv,
     msg: Term,
 ) -> c_int {
-    let Some(target) = crate::natives::raw::nif_term(pid) else {
+    let Some(receiver) = crate::natives::raw::nif_term(pid) else {
         return 0;
     };
     let proc = super::raw::env_process(env);
+    // The body runs with the caller's MAIN held; a dirty NIF takes it first (erts_proc_lock).
+    let send = |c_p: *mut crate::Process| -> c_int {
+        let Some(to) = crate::Pid::from_term(receiver) else {
+            return 0;
+        };
+        let Some(runtime) = super::runtime() else {
+            return 0;
+        };
+        let Ok(scheduler) = runtime.scheduler() else {
+            return 0;
+        };
+        let tracee = arinsal_nif::env_tracee(env);
+        let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
+        let sent = scheduler.with_proc_lookup_raw(to, |rp| {
+            if rp.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+                return false;
+            }
+            let sender =
+                (!c_p.is_null()).then(|| crate::proc_create::raw::bif_process_fields(c_p.cast()));
+            let self_send = sender.is_some_and(|sender| std::ptr::eq(sender, &**rp));
+            let traced = !c_p.is_null()
+                && crate::trace::is_c_p_traced_fl(
+                    crate::proc_create::raw::process_from_header(c_p.cast()),
+                    crate::trace::SEND,
+                );
+            let full_flush_env = || {
+                arinsal_nif::flush_env(env);
+                if proc != c_p {
+                    crate::raw::dirty_shadow::flush_shadow_heap(c_p, proc);
+                }
+            };
+            let full_cache_env = || {
+                if proc != c_p {
+                    crate::raw::dirty_shadow::cache_shadow_heap(c_p, proc);
+                }
+                arinsal_nif::cache_env(env);
+            };
+            // `erts_queue_proc_message(c_p, rp, ...)` or `erts_queue_message(rp, ..., from)`.
+            let queue = |mut mp: crate::MessageNode, main_held: bool| {
+                let locks = if self_send || main_held {
+                    crate::ERTS_PROC_LOCK_MAIN
+                } else {
+                    0
+                };
+                match sender {
+                    Some(sender) => {
+                        crate::erts_get_scheduler_data(|esdp| {
+                            let _ = crate::erts_queue_proc_message(esdp, sender, rp, locks, mp);
+                        });
+                    }
+                    None => {
+                        mp.set_from(undefined);
+                        let _ = scheduler.erts_queue_message(rp, locks, mp);
+                    }
+                }
+            };
+            let mut copy_sz = 0;
+            if !msg_env.is_null() {
+                let mut token = undefined;
+                if !c_p.is_null() {
+                    // `SEQ_TRACE_TOKEN(c_p)`: NIL, or the token after its serial update.
+                    token = crate::seq_trace::on_send(c_p, receiver, msg);
+                    if token != Term::NIL {
+                        copy_sz += size_object(token);
+                        token = arinsal_nif::enif_make_copy(msg_env, token);
+                    }
+                }
+                // `erts_create_message_from_nif_env`: the heap fragments of `msg_env` become
+                // the message and the environment keeps none.
+                let mut mp = crate::process::Message::from_nif_env(
+                    msg,
+                    arinsal_nif::take_message_heap(msg_env),
+                );
+                mp.message_words_mut().set_token(token);
+                if tracee.is_null() {
+                    if traced {
+                        full_flush_env();
+                        crate::trace::trace_send(c_p, receiver, msg);
+                        full_cache_env();
+                    }
+                    queue(mp, false);
+                } else {
+                    let caller = process_id(c_p).and_then(crate::Pid::from_term);
+                    crate::natives::raw::with_nif_tracee(tracee, |tracee| {
+                        scheduler.enif_send_trace(tracee, caller, rp, mp)
+                    });
+                }
+            } else if tracee.is_null() && !c_p.is_null() {
+                full_flush_env();
+                if traced {
+                    crate::trace::trace_send(c_p, receiver, msg);
+                }
+                let current = self_send.then_some(c_p);
+                copy_sz = crate::process::erts_enif_send_copy(rp, current, msg, true, queue);
+                full_cache_env();
+            } else if tracee.is_null() {
+                crate::process::erts_enif_send_copy(rp, None, msg, false, queue);
+            } else {
+                let caller = process_id(c_p).and_then(crate::Pid::from_term);
+                crate::process::erts_enif_send_copy(rp, None, msg, false, |mp, _| {
+                    crate::natives::raw::with_nif_tracee(tracee, |tracee| {
+                        scheduler.enif_send_trace(tracee, caller, rp, mp)
+                    });
+                });
+            }
+            // BUMP_REDS on a normal scheduler (`scheduler > 0`), outside a tracer NIF.
+            if tracee.is_null() && !c_p.is_null() && proc == c_p && copy_sz > 64 {
+                crate::natives::raw::enif_send_bump_reds(c_p, copy_sz);
+            }
+            true
+        });
+        c_int::from(sent == Some(true))
+    };
     if let Some(real) = crate::raw::dirty_shadow::shadow_process_link(proc) {
         if real.is_exiting() {
             return 0;
         }
-        return crate::raw::dirty_shadow::with_main_lock(real, |c_p| {
-            enif_send_locked(c_p, proc, env, target, msg_env, msg)
-        });
+        return crate::raw::dirty_shadow::with_main_lock(real, send);
     }
-    enif_send_locked(proc, proc, env, target, msg_env, msg)
-}
-
-// Port of erts/emulator/beam/erl_nif.c:901-1093 (enif_send with caller MAIN held), OTP-29.1.1.
-fn enif_send_locked(
-    c_p: *mut crate::Process,
-    proc: *mut crate::Process,
-    env: *mut arinsal_nif::ErlNifEnv,
-    target: Term,
-    msg_env: *mut arinsal_nif::ErlNifEnv,
-    msg: Term,
-) -> c_int {
-    let caller = process_id(c_p);
-    let tracee = arinsal_nif::env_tracee(env);
-    let sent = if tracee.is_null() {
-        super::send_message(c_p, proc, caller, target, msg, env, msg_env)
-    } else {
-        let Some(target) = crate::Pid::from_term(target) else {
-            return 0;
-        };
-        crate::natives::raw::with_nif_tracee(tracee, |tracee| {
-            send_trace_message(
-                c_p,
-                tracee,
-                caller.and_then(crate::Pid::from_term),
-                target,
-                msg,
-                msg_env,
-            )
-        })
-    };
-    if !sent {
-        return 0;
-    }
-    if !msg_env.is_null() {
-        arinsal_nif::enif_clear_env(msg_env);
-    } else if tracee.is_null() && !c_p.is_null() && proc == c_p {
-        super::charge_send_copy(c_p, size_object(msg));
-    }
-    1
-}
-
-/// The tracee path of `enif_send`, also used by the built-in tracer.
-// Port of erts/emulator/beam/erl_nif.c:969-1080 (enif_send), OTP-29.1.1.
-pub(crate) fn send_trace_message(
-    c_p: *mut crate::Process,
-    tracee: &crate::erl_process::Process,
-    caller: Option<crate::Pid>,
-    target: crate::Pid,
-    msg: Term,
-    msg_env: *mut arinsal_nif::ErlNifEnv,
-) -> bool {
-    let Some(runtime) = crate::erl_init::erts_runtime() else {
-        return false;
-    };
-    let Ok(scheduler) = runtime.scheduler() else {
-        return false;
-    };
-    scheduler.enif_send_trace(tracee, caller, target, || {
-        super::prepare_send_message(c_p, target, msg, msg_env).ok()
-    })
+    send(proc)
 }
 
 /// Resolve a registered process name in the calling runtime.

@@ -25,7 +25,6 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind};
 
 use crate::module::ModuleInstance;
-use crate::process::Message;
 use crate::{Process, VmError};
 
 const TRACER_FUNCTIONS: &[(&str, u8)] = &[
@@ -1643,96 +1642,6 @@ pub(super) fn is_process_alive(target: Term) -> bool {
         .scheduler_if_started()
         .is_some_and(|scheduler| scheduler.lookup(target))
         && !crate::signals::has_begun_exit(runtime, target)
-}
-
-// Port of erts/emulator/beam/erl_nif.c:815-840, 860-1093
-// (`erts_create_message_from_nif_env`, `enif_send`), OTP-29.1.1.
-//
-// `execution_state(env, &c_p, &scheduler)` resolves the caller: `c_p == NULL` for a `NULL`
-// or process-independent env (an `enif_alloc_env` env has `proc->common.id == ERTS_INVALID_PID`),
-// so `from = c_p ? c_p->common.id : am_undefined`. The receiver is looked up against the
-// process table (`erts_proc_lookup` on a normal scheduler, `erts_pid2proc_opt` elsewhere),
-// not against the caller's scheduler. Arinsal resolves it in the one runtime's process table.
-pub(super) fn send_message(
-    c_p: *mut Process,
-    proc: *mut Process,
-    caller: Option<Term>,
-    target: Term,
-    message: Term,
-    env: *mut arinsal_nif::ErlNifEnv,
-    msg_env: *mut arinsal_nif::ErlNifEnv,
-) -> bool {
-    let Some(pid) = Pid::from_term(target) else {
-        return false;
-    };
-    let sender = caller.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-    let Some(runtime) = runtime() else {
-        return false;
-    };
-    let Ok(scheduler) = runtime.scheduler() else {
-        return false;
-    };
-    let deliverable = scheduler.lookup(pid);
-    if !deliverable {
-        return false;
-    }
-    let Ok(message) = prepare_send_message(c_p, pid, message, msg_env) else {
-        return false;
-    };
-    // erl_nif.c:1000 `if (c_p)`: a NIF called outside a process (a resource `down`
-    // callback, a NIF thread) has no `c_p`.
-    if !c_p.is_null()
-        && crate::trace::is_c_p_traced_fl(
-            crate::proc_create::raw::process_from_header(c_p.cast()),
-            crate::trace::SEND,
-        )
-    {
-        // Port of erts/emulator/beam/erl_nif.c:998-1008 (enif_send), OTP-29.1.1.
-        arinsal_nif::flush_env(env);
-        if proc != c_p {
-            crate::raw::dirty_shadow::flush_shadow_heap(c_p, proc);
-        }
-        crate::trace::trace_send(c_p, target, message.message_words().term);
-        if proc != c_p {
-            crate::raw::dirty_shadow::cache_shadow_heap(c_p, proc);
-        }
-        arinsal_nif::cache_env(env);
-    }
-    scheduler.send(sender, pid, message).is_ok()
-}
-
-/// Charge the message copy against the process that entered `enif_send`.
-pub(super) fn charge_send_copy(c_p: *mut Process, words: usize) {
-    if words > 64 {
-        crate::natives::raw::enif_send_bump_reds(c_p, words);
-    }
-}
-
-/// Build the message and its token before either delivery branch of `enif_send`.
-// Port of erts/emulator/beam/erl_nif.c:904-996 (enif_send), OTP-29.1.1.
-pub(super) fn prepare_send_message(
-    c_p: *mut Process,
-    target: Pid,
-    term: Term,
-    msg_env: *mut arinsal_nif::ErlNifEnv,
-) -> Result<crate::process::MessageNode, VmError> {
-    let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-    let (mut message, token) = if msg_env.is_null() {
-        (Message::copy_from(term)?, undefined)
-    } else {
-        let token = if c_p.is_null() {
-            undefined
-        } else {
-            let token = crate::seq_trace::on_send(c_p, target.into(), term);
-            arinsal_nif::enif_make_copy(msg_env, token)
-        };
-        (
-            Message::from_nif_env(term, arinsal_nif::take_message_heap(msg_env)),
-            token,
-        )
-    };
-    message.message_words_mut().set_token(token);
-    Ok(message)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name

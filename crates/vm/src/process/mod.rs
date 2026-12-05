@@ -32,6 +32,7 @@ mod registers;
 mod runtime;
 pub(crate) mod schedule;
 mod send;
+pub(crate) use self::send::erts_enif_send_copy;
 pub(crate) mod sig_queue;
 pub(crate) use sig_queue::{
     FlushSignals, RpcArg, erts_proc_sig_new_unlink_id, erts_proc_sig_send_rpc_request,

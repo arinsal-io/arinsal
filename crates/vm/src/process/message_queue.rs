@@ -396,7 +396,7 @@ mod tests {
         process.erts_save_message_in_proc(combined);
         assert_eq!(process.heap.abi.msg_frag, Some(combined_node));
         let separate = Message::node_heap_frag(
-            Pid::from_data(0),
+            Pid::from_data(0).into(),
             combined_term,
             arinsal_term::size_object(combined_term),
             &arinsal_term::copy_literal_areas(),
