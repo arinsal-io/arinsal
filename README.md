@@ -19,7 +19,7 @@ asdf install arinsal latest
 Then use it in place of Erlang in `.tool-versions`:
 
 ```text
-arinsal 0.1.0
+arinsal 29.1.1-1
 elixir 1.20.4-otp-29
 ```
 
@@ -27,7 +27,7 @@ Arinsal provides `erl`, `erlc` and `escript`, so Erlang and Elixir tools use it
 as is. To go back to ERTS, replace the `arinsal` line with `erlang 29.1.1`.
 
 Each release has two builds. The default build is for servers. The `-wx` build
-(for example `0.1.0-wx`) also includes wx and observer for desktop use; it needs
+(for example `29.1.1-1-wx`) also includes wx and observer for desktop use; it needs
 the wxWidgets libraries on Linux.
 
 ## Platforms

@@ -1,0 +1,15 @@
+module,load_nif_import,on_load_attribute,declared_nifs,runtime_nifs
+asn1rt_nif,true,true,3,3
+crypto,true,true,70,70
+dyntrace,true,true,22,22
+erl_tracer,true,false,2,2
+gl,true,true,1,1
+prim_buffer,true,false,9,9
+prim_file,true,false,33,33
+prim_net,true,false,0,15
+prim_socket,true,false,40,40
+prim_tty,true,false,20,20
+pubkey_os_cacerts,true,true,1,1
+wxe_util,true,false,20,20
+zlib,true,false,19,19
+zstd,true,true,24,24

@@ -272,13 +272,14 @@ impl TreeRoot {
         stack.top(&self.root).map(|node| &node.data)
     }
 
-    // Port of erts/emulator/beam/erl_db_tree.c (find_node), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_db_tree.c (find_node, cmp_key_eq), OTP-29.1.1.
     pub(super) fn get(&self, counters: &FlxCtr, key: Term, keypos: usize) -> Option<&StoredTerm> {
         let stack = self.get_static_stack(counters);
-        if let Some(node) = stack.as_ref().and_then(|stack| stack.top(&self.root))
-            && cmp(key, node.key(keypos)) == Ordering::Equal
-        {
-            return Some(&node.data);
+        if let Some(node) = stack.as_ref().and_then(|stack| stack.top(&self.root)) {
+            let obj_key = node.key(keypos);
+            if key == obj_key || cmp(key, obj_key) == Ordering::Equal {
+                return Some(&node.data);
+            }
         }
         Node::get(&self.root, key, keypos)
     }
@@ -363,6 +364,7 @@ pub(super) struct Node;
 
 impl Node {
     /// Port of erts/emulator/beam/erl_db_tree.c (find_node), OTP-29.1.1.
+    #[inline(always)]
     pub(super) fn get(root: &Link, key: Term, keypos: usize) -> Option<&StoredTerm> {
         let mut node = root.as_deref();
         while let Some(current) = node {

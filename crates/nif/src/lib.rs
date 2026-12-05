@@ -54,8 +54,9 @@ pub use res_monitor::{
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
     enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
-    enif_release_resource, enif_sizeof_resource, resource_data_for_type, resource_down,
-    resource_magic_orig_size, resource_stop, resource_stop_data, resource_term, resource_type_name,
+    enif_release_resource, enif_sizeof_resource, erts_nif_call_tab_lock, resource_data_for_type,
+    resource_down, resource_magic_orig_size, resource_stop, resource_stop_data, resource_term,
+    resource_type_name,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -275,22 +276,31 @@ impl Default for ErlNifBinary {
         }
     }
 }
+/// `ErlNifResourceDtor`.
+pub type DtorFn = unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void);
+/// `ErlNifResourceStop`.
+pub type StopFn = unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, c_int, c_int);
+/// `ErlNifResourceDown`.
+pub type DownFn = unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void, *mut c_void);
+/// `ErlNifResourceDynCall`.
+pub type DyncallFn = unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void);
+
 /// ABI mirror of OTP's resource callbacks.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ErlNifResourceTypeInit {
-    pub dtor: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void)>,
-    pub stop: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, c_int, c_int)>,
-    pub down: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void, *mut c_void)>,
+    pub dtor: Option<DtorFn>,
+    pub stop: Option<StopFn>,
+    pub down: Option<DownFn>,
     pub members: c_int,
-    pub dyncall: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void)>,
+    pub dyncall: Option<DyncallFn>,
 }
 impl ErlNifResourceTypeInit {
     /// `{dtor, stop, down}` with `members = 3` (`enif_open_resource_type_x`).
     pub const fn with_stop_and_down(
-        dtor: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void)>,
-        stop: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, c_int, c_int)>,
-        down: Option<unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void, *mut c_void, *mut c_void)>,
+        dtor: Option<DtorFn>,
+        stop: Option<StopFn>,
+        down: Option<DownFn>,
     ) -> Self {
         Self {
             dtor,

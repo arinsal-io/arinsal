@@ -83,14 +83,16 @@ impl StoredTerm {
     // Port of erts/emulator/beam/erl_db_util.h (GETKEY), OTP-29.1.1.
     #[inline]
     pub(in crate::db) fn key(&self, keypos: usize) -> Term {
-        let tuple = self.term();
-        // SAFETY: An ETS row owns its live tuple. The arity bounds the read even for
-        // callers using the Rust API, where TableOptions is mutable. Compressed rows
-        // retain the key as a term in that same tuple position.
+        // SAFETY: An ETS row owns its live tuple (`dbterm.tpl` immediately follows the
+        // `StoredTerm` header), and every insert/update validates `keypos <= arity` against
+        // the immutable `DbTableCommon.keypos`. Compressed rows retain the key as a term in
+        // that same tuple position.
         unsafe {
-            let tpl = (tuple.tagged_word() & !7) as *const u64;
-            let arity = (tpl.read() >> 6) as usize;
-            assert!((1..=arity).contains(&keypos), "validated key position");
+            let tpl = std::ptr::from_ref(self).wrapping_add(1).cast::<u64>();
+            debug_assert!(
+                (1..=(tpl.read() >> 6) as usize).contains(&keypos),
+                "validated key position"
+            );
             Term::from_raw_bits(tpl.add(keypos).read())
         }
     }

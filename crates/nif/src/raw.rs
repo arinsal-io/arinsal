@@ -9,6 +9,7 @@ use crate::{
     ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT, EnvOptions, ErlNifEnv, ErtsModuleNif,
     ErtsNifOnHaltData, NifError, NifMessageEnv, StandaloneRefs,
 };
+use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_term::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
@@ -45,9 +46,6 @@ unsafe impl Send for ErtsModuleNif {}
 // SAFETY: flags and the unload callback are immutable after publication. The mutable on-halt
 // node is accessed under ON_HALT_MTX, and the other mutable fields synchronize their access.
 unsafe impl Sync for ErtsModuleNif {}
-
-// SAFETY: TypeOwner's reference count retains the library allocation wherever the type moves.
-unsafe impl Send for crate::resources::TypeOwner {}
 
 // `erl_nif.c` calls these emulator functions through declarations in its headers. The NIF
 // crate uses the same link-time contract for the two process-signal operations it owns.
@@ -89,6 +87,95 @@ pub(crate) fn send_resource_demonitor(origin: ResourceMonitor) {
     unsafe { c_erts_proc_sig_send_demonitor(origin) }
 }
 
+/// The callback a word stored from `type->fn.*` stands for: a C function pointer of type `F`, or
+/// null for a type without it.
+pub(crate) fn callback_from_word<F: Copy>(word: usize) -> Option<F> {
+    const { assert!(size_of::<Option<F>>() == size_of::<usize>()) };
+    // SAFETY: the word is a function pointer of type `F` stored from `ErlNifResourceTypeInit`,
+    // or null; `Option<fn>` is one word with null for `None`.
+    unsafe { std::mem::transmute_copy(&word) }
+}
+
+/// The resource callbacks `resource_*_during_takeover` forward to `fn_real`, called with the
+/// arguments the resource machinery passed. The caller holds the read lock of
+/// `erts_nif_call_tab_lock`, so the callback's library stays loaded for the call.
+pub(crate) fn call_dtor(dtor: crate::DtorFn, env: *mut ErlNifEnv, obj: *mut c_void) {
+    // SAFETY: the callback and its resource are live under the call table lock.
+    unsafe { dtor(env, obj) }
+}
+
+/// See [`call_dtor`].
+pub(crate) fn call_stop(
+    stop: crate::StopFn,
+    env: *mut ErlNifEnv,
+    obj: *mut c_void,
+    event: c_int,
+    is_direct_call: c_int,
+) {
+    // SAFETY: the callback and its resource are live under the call table lock.
+    unsafe { stop(env, obj, event, is_direct_call) }
+}
+
+/// See [`call_dtor`].
+pub(crate) fn call_down(
+    down: crate::DownFn,
+    env: *mut ErlNifEnv,
+    obj: *mut c_void,
+    pid: *mut c_void,
+    mon: *mut c_void,
+) {
+    // SAFETY: the callback and its resource are live under the call table lock.
+    unsafe { down(env, obj, pid, mon) }
+}
+
+/// See [`call_dtor`].
+pub(crate) fn call_dyncall(
+    dyncall: crate::DyncallFn,
+    env: *mut ErlNifEnv,
+    obj: *mut c_void,
+    call_data: *mut c_void,
+) {
+    // SAFETY: the callback and its resource are live under the call table lock.
+    unsafe { dyncall(env, obj, call_data) }
+}
+
+/// The counts `type->owner` stands for, in the type: `lib->refc` and `lib->dynlib_refc`. erts
+/// assigns `type->owner` as a plain field under the load's code modification permission; the
+/// swap is the same store, and a count is released by exactly the one swap that takes it out.
+#[derive(Default)]
+pub(crate) struct OwnerRefs(std::sync::atomic::AtomicPtr<crate::resources::TypeOwner>);
+
+impl OwnerRefs {
+    /// Store `owner` (or nothing) and return the counts it replaces.
+    pub(crate) fn replace(
+        &self,
+        owner: Option<crate::resources::TypeOwner>,
+    ) -> Option<crate::resources::TypeOwner> {
+        let new = owner.map_or(std::ptr::null_mut(), |o| Box::into_raw(Box::new(o)));
+        let old = self.0.swap(new, std::sync::atomic::Ordering::AcqRel);
+        // SAFETY: a non-null pointer was made by `Box::into_raw` above, and the swap hands
+        // it to this caller only.
+        (!old.is_null()).then(|| *unsafe { Box::from_raw(old) })
+    }
+}
+
+impl Drop for OwnerRefs {
+    fn drop(&mut self) {
+        drop(self.replace(None));
+    }
+}
+
+/// `erts_refc_inc(&type->refc, 2)` on the `ErlNifResourceType*` a NIF passes in: the pointer
+/// is the type's address, as `Arc::as_ptr` handed it out when the type was opened.
+pub(crate) fn type_ref<T>(address: *const T) -> Arc<T> {
+    // SAFETY: the NIF holds a type it opened or took over, which the type list or a resource
+    // keeps alive; this adds the reference the new resource holds.
+    unsafe {
+        Arc::increment_strong_count(address);
+        Arc::from_raw(address)
+    }
+}
+
 // SAFETY: the pointer is initialized before the binary is published and the monitor state
 // is protected by its mutex until the last target acknowledgment.
 unsafe impl Send for crate::resources::Resource {}
@@ -117,6 +204,19 @@ pub(crate) fn init_resource_monitors(bin: &MagicBin, data: *mut u8, size: usize)
         monitors.write(ResourceMonitors::new(size));
         resource.monitors.get().write(monitors);
     }
+}
+
+/// `erts_mtx_lock(&rm->lock)`, `visit` on `rm->root` and `rm->refc`, `erts_mtx_unlock`.
+pub(crate) fn with_locked_monitors<T, R>(
+    lock: &ErtsMtx,
+    state: &std::cell::UnsafeCell<T>,
+    visit: impl FnOnce(&mut T) -> R,
+) -> R {
+    // SAFETY: the resource sits at one address inside its magic binary from
+    // `enif_alloc_resource` until it is freed, and the monitors block never moves.
+    let _held = unsafe { std::pin::Pin::new_unchecked(lock) }.lock();
+    // SAFETY: `lock` is held and protects `state`.
+    visit(unsafe { &mut *state.get() })
 }
 
 pub(crate) fn resource_monitors(resource: &Resource) -> Option<&ResourceMonitors> {
@@ -321,16 +421,28 @@ pub(crate) fn pin_mut<'a, T>(p: *mut T) -> std::pin::Pin<&'a mut T> {
 }
 
 impl ErtsModuleNif {
-    /// Make the resource types the load callback opened live; `refs` is this library's
+    /// Link the resource types the load callback opened; `refs` is this library's
     /// `dynlib_refc`.
-    // Port of erts/emulator/beam/erl_nif.c:4997 (prepare_opened_rt, commit_opened_rt and
-    // cleanup_opened_rt in erts_load_nif), OTP-29.1.1.
     ///
     /// # Safety
     /// `refs` retains this library at its current address for the lifetime of those types.
-    pub unsafe fn commit_resource_types(&self, refs: &Arc<dyn crate::LibraryRefs>) {
+    // Port of erts/emulator/beam/erl_nif.c:2807 (prepare_opened_rt), OTP-29.1.1.
+    pub unsafe fn prepare_opened_rt(&self, refs: &Arc<dyn crate::LibraryRefs>) {
+        crate::resources::prepare_opened_rt(&self.opened_rt_list.lock().unwrap(), self, refs);
+    }
+
+    /// Switch taken-over types to the new callbacks. The caller holds the write lock of
+    /// `erts_nif_call_tab_lock`.
+    // Port of erts/emulator/beam/erl_nif.c:2848 (commit_opened_rt), OTP-29.1.1.
+    pub fn commit_opened_rt(&self) {
+        crate::resources::commit_opened_rt(&self.opened_rt_list.lock().unwrap());
+    }
+
+    /// Let callbacks be called directly again and drop the opened list.
+    // Port of erts/emulator/beam/erl_nif.c:2865 (cleanup_opened_rt), OTP-29.1.1.
+    pub fn cleanup_opened_rt(&self) {
         let opened = std::mem::take(&mut *self.opened_rt_list.lock().unwrap());
-        crate::resources::commit_opened(opened, self, refs);
+        crate::resources::cleanup_opened_rt(opened);
     }
 
     /// Set or clear `ERTS_MOD_NIF_FLG_LOADING` around a load or upgrade.
@@ -516,15 +628,19 @@ pub(crate) fn load_standalone(
     result
 }
 
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif: prepare_opened_rt, commit_opened_rt under
+// the call table lock, cleanup_opened_rt), OTP-29.1.1.
 pub(crate) fn commit_standalone_types(lib: &Arc<ErtsModuleNif>) {
+    let refs: Arc<dyn crate::LibraryRefs> = Arc::new(StandaloneRefs {
+        _library: Arc::clone(lib),
+    });
     // SAFETY: the resource types keep a reference to the allocation they borrow.
-    unsafe {
-        lib.commit_resource_types(
-            &(Arc::new(StandaloneRefs {
-                _library: Arc::clone(lib),
-            }) as Arc<_>),
-        )
-    };
+    unsafe { lib.prepare_opened_rt(&refs) };
+    {
+        let _tab = crate::resources::erts_nif_call_tab_lock().write();
+        lib.commit_opened_rt();
+    }
+    lib.cleanup_opened_rt();
 }
 
 pub(crate) fn alloc_message_env() -> *mut ErlNifEnv {
