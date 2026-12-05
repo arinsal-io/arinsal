@@ -202,7 +202,8 @@ unsafe extern "C" {
     #[cfg(target_os = "linux")]
     fn __h_errno_location() -> *mut libc::c_int;
     #[cfg(target_os = "macos")]
-    static mut h_errno: libc::c_int;
+    #[link_name = "h_errno"]
+    static mut c_h_errno: libc::c_int;
 }
 
 pub(crate) fn pipe() -> Result<(RawFd, RawFd), i32> {
@@ -551,7 +552,7 @@ fn h_errno() -> i32 {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: Darwin exposes h_errno as the resolver error slot for this process.
-        unsafe { h_errno }
+        unsafe { c_h_errno }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

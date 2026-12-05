@@ -17,7 +17,9 @@
 use std::mem::{offset_of, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use super::socket_util::{esock_encode_in_addr, esock_encode_in6_addr, esock_encode_sockaddr};
+#[cfg(target_os = "linux")]
+use super::socket_util::esock_encode_sockaddr;
+use super::socket_util::{esock_encode_in_addr, esock_encode_in6_addr};
 use super::*;
 
 /// `ESockCmsgSpec.encode`: the value of `data`, `None` for `FALSE`.

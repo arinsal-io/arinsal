@@ -5,6 +5,7 @@
 
 use super::syncio::{badarg, get_flags, is_ref, recv_ref_ok};
 use super::*;
+#[cfg(target_os = "linux")]
 use arinsal_nif::ErlNifBinary;
 use std::ffi::c_int;
 

@@ -7,7 +7,6 @@ use super::*;
 
 /// `esock_encode_domain`.
 // Port of erts/emulator/nifs/common/socket_util.c (esock_encode_domain), OTP-29.1.1.
-#[cfg(target_os = "linux")]
 pub(in crate::socket) fn esock_encode_domain(env: Env, domain: i32) -> Term {
     match domain {
         libc::AF_INET => atom(A::inet),

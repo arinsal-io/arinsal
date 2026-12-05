@@ -3817,6 +3817,7 @@ fn open_socket_in_netns(domain: i32, ty: i32, proto: i32, path: &[u8]) -> Result
     opened.map_err(io_errno)
 }
 
+#[cfg(target_os = "linux")]
 fn io_errno(error: std::io::Error) -> i32 {
     error.raw_os_error().unwrap_or(libc::EIO)
 }

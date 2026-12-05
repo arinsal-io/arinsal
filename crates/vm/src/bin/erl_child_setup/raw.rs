@@ -88,7 +88,12 @@ fn close_from_dev_fd(min_fd: RawFd, max_files: i32) {
         }
         // SAFETY: `entry` is a live dirent from readdir; d_name is NUL-terminated.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let Ok(fd) = name.to_bytes().parse::<RawFd>() else {
+        // atoi(d_name): "." and ".." give 0, below min_fd, so skipping them is the same.
+        let Some(fd) = name
+            .to_str()
+            .ok()
+            .and_then(|name| name.parse::<RawFd>().ok())
+        else {
             continue;
         };
         if fd >= min_fd && fd != dir_fd {
