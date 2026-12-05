@@ -15,9 +15,9 @@ pub(crate) use self::raw::MESSAGE_TERM_OFFSET;
 #[repr(C)]
 pub(crate) struct MessageQueue {
     /// Handle to `sig_qs.first`/`last`/`save`/`mq_len`/`flags` in the process prefix.
-    pub(crate) entries: arinsal_sched::MessageQueueList<Event<Message>>,
+    pub(crate) entries: crate::MessageQueueList<Event>,
     /// Exclusive borrow of the middle queue at the same process prefix.
-    pub(crate) cont_token: arinsal_sched::SigContToken,
+    pub(crate) cont_token: crate::SigContToken,
 }
 
 /// A message in the message queue: the signal node it arrived in, relinked from the middle
@@ -25,13 +25,12 @@ pub(crate) struct MessageQueue {
 /// signals onto the message queue as they are), or a node allocated for a message the process
 /// built itself.
 /// A `next` field of the message queue.
-pub(crate) type SaveField = arinsal_sched::NextField;
+pub(crate) type SaveField = crate::NextField;
 
-pub(crate) type MessageNode = arinsal_sched::OwnedSignal<Event<Message>>;
+pub(crate) type MessageNode = crate::OwnedSignal<Event>;
 
 /// A message or signal still linked in one of the process queues (`ErtsMessage *`).
-pub(crate) type MessageNodePtr =
-    std::ptr::NonNull<arinsal_term::message::SignalNode<Event<Message>>>;
+pub(crate) type MessageNodePtr = std::ptr::NonNull<arinsal_term::message::SignalNode<Event>>;
 
 /// Convert a prepared signal node taken out of its queue into the message `msg` built in its
 /// inline fragment, in place (erl_proc_sig_queue.c, convert_prepared_sig_to_msg_attached).
@@ -95,7 +94,7 @@ impl Process {
 }
 
 impl MessageQueue {
-    fn middle_queue(&mut self) -> arinsal_sched::SigCont<'_, Event<Message>> {
+    fn middle_queue(&mut self) -> crate::SigCont<'_, Event> {
         self.entries.middle_queue(&mut self.cont_token)
     }
 
@@ -238,7 +237,7 @@ impl MessageQueue {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap),
     // OTP-29.1.1. Attach one fragment to the existing message node.
     pub(crate) fn move_message_off_heap(
-        entries: &mut arinsal_sched::MessageQueueList<Event<Message>>,
+        entries: &mut crate::MessageQueueList<Event>,
         field: SaveField,
     ) -> usize {
         entries.with_message_at(field, |message, _| {

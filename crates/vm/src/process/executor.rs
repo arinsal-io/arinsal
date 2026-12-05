@@ -13,8 +13,8 @@ static PF_MONITOR_DOWN: AtomicU64 = AtomicU64::new(0);
 
 /// VM part of one scheduler's data: `esdp->registers` and the per-scheduler state erts keeps in
 /// `ErtsSchedulerData` (`current_nif`, the allocator index). It
-/// lives inline in [`arinsal_sched::ErtsSchedulerData`] and is
-/// reached through `esdp` ([`arinsal_sched::erts_sched_registers`]) by the slice and the code it
+/// lives inline in [`crate::ErtsSchedulerData`] and is
+/// reached through `esdp` ([`crate::erts_sched_registers`]) by the slice and the code it
 /// calls, by shared reference only: no exclusive borrow of it is held across a call into
 /// generated code.
 ///
@@ -76,8 +76,8 @@ impl SchedulerData {
 // Port of erts/emulator/beam/beam_common.c:215,282 (erts_dirty_process_main: `reg =
 // esdp->registers->x_reg_array.d`, then `erts_call_dirty_bif(esdp, c_p, I, reg)`), OTP-29.1.1.
 pub(crate) fn erts_dirty_sched_x_reg_array<R>(f: impl FnOnce(&mut [Term]) -> R) -> R {
-    arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
-        let data = arinsal_sched::erts_sched_registers(esdp);
+    crate::erts_get_scheduler_data(|esdp| {
+        let data = crate::erts_sched_registers(esdp);
         data.registers.with(|reg| {
             data.registers_addr
                 .set(std::ptr::from_mut(&mut *reg) as usize);

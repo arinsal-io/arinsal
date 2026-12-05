@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use crate::{MsaccState, Pid, Scheduler, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{MsaccState, Pid, Scheduler, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
@@ -133,7 +133,7 @@ pub(crate) struct ModuleNif {
     /// the publication, as `call_nif_early` does.
     publishing: std::sync::atomic::AtomicBool,
     /// The schedulers that run the aux work closing the library.
-    scheduler: Weak<Scheduler<Process>>,
+    scheduler: Weak<Scheduler>,
     /// `finish` under `load_mtx`: the stubs of a load whose finishers have not all run.
     finish: Mutex<Option<ErtsNifFinish>>,
     /// `lib->barrier` of erl_nif.c: the later-op node of each load-nif code barrier.
@@ -321,10 +321,8 @@ fn real_process(proc: *mut Process) -> *mut Process {
 }
 /// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread.
 pub(super) fn current_nif() -> Option<CurrentNif> {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        arinsal_sched::erts_sched_registers(esdp).current_nif.get()
-    })
-    .flatten()
+    crate::erts_get_scheduler_data(|esdp| crate::erts_sched_registers(esdp).current_nif.get())
+        .flatten()
 }
 
 /// Read the state of the process executing the current NIF, following a dirty shadow's
@@ -340,17 +338,15 @@ pub(crate) fn current_process_exiting() -> bool {
 /// Run `call` with `current` as `esdp->current_nif`, restoring the previous value after it
 /// (erts_pre_nif / erts_post_nif, erl_nif.c).
 fn with_current_nif<R>(current: CurrentNif, call: impl FnOnce() -> R) -> R {
-    let saved = arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        arinsal_sched::erts_sched_registers(esdp)
+    let saved = crate::erts_get_scheduler_data(|esdp| {
+        crate::erts_sched_registers(esdp)
             .current_nif
             .replace(Some(current))
     });
     let result = call();
     if let Some(saved) = saved {
-        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-            arinsal_sched::erts_sched_registers(esdp)
-                .current_nif
-                .set(saved);
+        crate::erts_get_scheduler_data(|esdp| {
+            crate::erts_sched_registers(esdp).current_nif.set(saved);
         });
     }
     result
@@ -483,15 +479,15 @@ fn runtime() -> Option<&'static crate::process::Runtime> {
     crate::erl_init::erts_runtime()
 }
 
-fn scheduler() -> Option<&'static Arc<Scheduler<Process>>> {
+fn scheduler() -> Option<&'static Arc<Scheduler>> {
     runtime()?.scheduler().ok()
 }
 
 /// `esdp->current_process` on the calling scheduler thread.
 // Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`), OTP-29.1.1.
 fn current_scheduler_pid() -> Option<Pid> {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        arinsal_sched::erts_get_current_process(esdp, |process| process.pid())
+    crate::erts_get_scheduler_data(|esdp| {
+        crate::erts_get_current_process(esdp, |process| process.pid())
     })
     .flatten()
 }
@@ -929,7 +925,7 @@ extern "C" fn static_schedule_dirty_io_nif(
     argc: std::ffi::c_int,
     argv: *const Term,
 ) -> Term {
-    static_schedule_dirty_nif(env, arinsal_sched::psflg::DIRTY_IO_PROC, argc, argv)
+    static_schedule_dirty_nif(env, crate::psflg::DIRTY_IO_PROC, argc, argv)
 }
 
 extern "C" fn static_schedule_dirty_cpu_nif(
@@ -937,7 +933,7 @@ extern "C" fn static_schedule_dirty_cpu_nif(
     argc: std::ffi::c_int,
     argv: *const Term,
 ) -> Term {
-    static_schedule_dirty_nif(env, arinsal_sched::psflg::DIRTY_CPU_PROC, argc, argv)
+    static_schedule_dirty_nif(env, crate::psflg::DIRTY_CPU_PROC, argc, argv)
 }
 
 /// `MAX_ARG` (erl_vm.h).
@@ -980,9 +976,9 @@ pub extern "C" fn enif_schedule_nif(
         )
     } else if flags & !dirty_bits == 0 {
         let flag = if flags == arinsal_nif::ERL_NIF_DIRTY_JOB_CPU_BOUND {
-            arinsal_sched::psflg::DIRTY_CPU_PROC
+            crate::psflg::DIRTY_CPU_PROC
         } else {
-            arinsal_sched::psflg::DIRTY_IO_PROC
+            crate::psflg::DIRTY_IO_PROC
         };
         schedule(
             env,
@@ -1028,8 +1024,8 @@ impl DirtyNifJob {
         self,
         c_p: &mut crate::process::CP<'_>,
         esdp: &crate::process::SchedulerData,
-    ) -> arinsal_sched::DirtyJob<Process> {
-        use arinsal_sched::psflg;
+    ) -> crate::DirtyJob {
+        use crate::psflg;
         let mut env = raw::erts_pre_nif(c_p.as_ptr(), &self.lib, std::ptr::null());
         let shadow = Box::into_raw(crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(
             esdp, c_p,
@@ -1197,7 +1193,7 @@ pub(crate) fn erts_call_dirty_nif_finish(
 // :3270-3290 (call_enabled_tracer: `erts_nif_call_function(NULL, NULL, ...)`), OTP-29.1.1.
 pub(crate) fn invoke_tracer(
     c_p: Option<std::ptr::NonNull<Process>>,
-    tracee: Option<&crate::erl_process::Process<Process>>,
+    tracee: Option<&crate::erl_process::Process>,
     module: &str,
     function: &str,
     specialized: Option<&str>,
@@ -1761,7 +1757,7 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_monitor(
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
 fn send_resource_monitor(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     pid: Pid,
     monitor: arinsal_nif::ResourceMonitor,
 ) -> Result<(), arinsal_nif::ResourceMonitor> {
@@ -1770,7 +1766,7 @@ fn send_resource_monitor(
         .signal_null_sender(
             Term::atom(arinsal_term::atoms::SYSTEM),
             pid,
-            arinsal_sched::Signal::Monitor { half: monitor },
+            crate::Signal::Monitor { half: monitor },
         )
         .map_err(|error| {
             crate::proc_create::ProcessMonitorData::take_signal_half(error.into_node())
@@ -1786,7 +1782,7 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::Re
     let _ = scheduler.signal_null_sender(
         Term::atom(arinsal_term::atoms::SYSTEM),
         pid,
-        arinsal_sched::Signal::DemonitorOrigin(origin),
+        crate::Signal::DemonitorOrigin(origin),
     );
 }
 
@@ -1794,7 +1790,7 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::Re
 // No scheduler data is `ERL_NIF_THR_UNDEFINED` (0). A dirty job publishes its type on the
 // thread even when that thread also has a normal scheduler id; the type wins, as `esdp->type` does.
 pub(super) fn thread_type() -> std::ffi::c_int {
-    match arinsal_sched::current_scheduler_type() {
+    match crate::current_scheduler_type() {
         SchedulerType::DirtyCpu => return 2,
         SchedulerType::DirtyIo => return 3,
         SchedulerType::Normal => {}

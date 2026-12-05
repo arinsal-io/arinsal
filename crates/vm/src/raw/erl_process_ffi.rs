@@ -33,12 +33,7 @@ pub extern "C" fn erts_schedule(
         unsafe { (*p.cast::<crate::Process>()).scheduler_data.addr() }
     });
     // ProcessHeader is the first repr(C) field of the VM Process: the two addresses are one.
-    arinsal_sched::erts_schedule_c_abi::<crate::proc_create::Process>(
-        p.cast(),
-        scheduler_data,
-        calls,
-    )
-    .cast()
+    crate::erts_schedule_c_abi(p.cast(), scheduler_data, calls).cast()
 }
 
 /// `void *erts_psd_get(Process *p, int ix)`: the process-specific pointer at `ix`, or null.
@@ -114,7 +109,7 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
                 (*c_p.cast::<crate::Process>()).runtime,
             )
         };
-        if let Some(pid) = arinsal_sched::Pid::from_term(crate::native_hooks::from_raw(id)) {
+        if let Some(pid) = crate::Pid::from_term(crate::native_hooks::from_raw(id)) {
             crate::natives::erts_debug::monitor_long_schedule_proc(
                 runtime,
                 pid,

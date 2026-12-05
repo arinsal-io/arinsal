@@ -1,8 +1,8 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler ETS accounting), OTP-29.1.1.
 
-use crate::erl_process::{Scheduler, Task};
+use crate::erl_process::Scheduler;
 
-impl<T: Task> Scheduler<T> {
+impl Scheduler {
     /// Sum the atomic `ets_tables.count` fields of all normal schedulers.
     // Port of erts/emulator/beam/erl_db.c (erts_ets_table_count), OTP-29.1.1.
     pub fn erts_ets_table_count(&self) -> usize {
@@ -13,14 +13,14 @@ impl<T: Task> Scheduler<T> {
                 let esdp = slot.get();
                 // SAFETY: a published esdp remains allocated even when suspended, and
                 // the task accesses only the atomic table count from a foreign scheduler.
-                unsafe { esdp.as_ref() }.map_or(0, |esdp| T::erts_ets_table_count(&esdp.registers))
+                unsafe { esdp.as_ref() }.map_or(0, |esdp| esdp.registers.ets_tables.table_count())
             })
             .sum()
     }
 
     /// Visit normal schedulers to traverse their ETS lists with thread progress blocked.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
-    pub fn erts_db_foreach_scheduler(&self, mut f: impl FnMut(&T::SchedulerData)) {
+    pub fn erts_db_foreach_scheduler(&self, mut f: impl FnMut(&crate::process::SchedulerData)) {
         self.with_thread_progress_blocked(|| {
             for slot in self.inner.scheduler_data {
                 let esdp = slot.get();

@@ -33,12 +33,12 @@ pub(crate) fn erl_sys_init_tty_mode() {
 /// handle it. A second request before the first one is handled ends the node.
 // Port of erts/emulator/sys/unix/sys.c:612 (break_requested), OTP-29.1.1.
 pub(crate) fn break_requested() {
-    if arinsal_sched::erts_break_requested() {
+    if crate::erts_break_requested() {
         // erts_exit(ERTS_INTR_EXIT, ""): erl_init.c:2736 exits with status 0.
         crate::erts_exit(0);
     }
-    arinsal_sched::erts_set_break_requested(true);
-    arinsal_sched::erts_aux_thread_poke();
+    crate::erts_set_break_requested(true);
+    crate::erts_aux_thread_poke();
 }
 
 /// Run the break menu with every other managed thread blocked and the boot tty mode in
@@ -46,7 +46,7 @@ pub(crate) fn break_requested() {
 // Port of erts/emulator/sys/unix/sys.c:887 (erts_do_break_handling), OTP-29.1.1.
 pub(crate) fn erts_do_break_handling() {
     let Some(scheduler) = crate::erl_init::erts_runtime().and_then(|rt| rt.scheduler().ok()) else {
-        arinsal_sched::erts_set_break_requested(false);
+        crate::erts_set_break_requested(false);
         return;
     };
     scheduler.with_thread_progress_blocked(|| {
@@ -61,7 +61,7 @@ pub(crate) fn erts_do_break_handling() {
             None => None,
         };
         do_break();
-        arinsal_sched::erts_set_break_requested(false);
+        crate::erts_set_break_requested(false);
         if let Some(saved) = saved {
             let _ = tcsetattr(&stdin, OptionalActions::Now, &saved);
         }

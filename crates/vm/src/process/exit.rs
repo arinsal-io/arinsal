@@ -43,8 +43,8 @@ impl Process {
     pub(crate) fn exit_ets(
         runtime: &Runtime,
         psd: &std::sync::atomic::AtomicPtr<ErtsPSD>,
-        c_p: &crate::erl_process::Process<crate::Process>,
-        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+        c_p: &crate::erl_process::Process,
+        esdp: &crate::ErtsSchedulerData,
         reds: &mut isize,
         interrupted: &mut Option<crate::db::OwnedTable>,
     ) -> bool {
@@ -75,7 +75,7 @@ impl Process {
             };
             let shared = owned_table.table();
             let table = shared.write();
-            if table.options.owner != owner {
+            if table.owner() != owner {
                 continue;
             }
             let Some(mut table) = crate::natives::ets::give_away_to_heir(esdp, c_p, shared, table)
@@ -275,7 +275,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:13798 (erts_proc_exit_handle_monitor), OTP-29.1.1.
     pub(super) fn erts_proc_exit_handle_monitor(
         runtime: &'static Runtime,
-        c_p: &crate::erl_process::Process<Process>,
+        c_p: &crate::erl_process::Process,
         esdp: &ErtsSchedulerData,
         monitor: crate::proc_create::ProcessMonitor,
         reason: Term,
@@ -365,7 +365,7 @@ impl Process {
 
     // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor), OTP-29.1.1.
     fn erts_proc_exit_resource_monitor(
-        c_p: &crate::erl_process::Process<Process>,
+        c_p: &crate::erl_process::Process,
         target: crate::proc_create::ProcessMonitor,
     ) {
         c_p.erts_proc_unlock_main();
@@ -376,7 +376,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down),
     // OTP-29.1.1.
     fn erts_proc_sig_send_monitor_down(
-        c_p: &crate::erl_process::Process<Process>,
+        c_p: &crate::erl_process::Process,
         esdp: &ErtsSchedulerData,
         target: crate::proc_create::ProcessMonitor,
         reason: Term,
@@ -384,20 +384,15 @@ impl Process {
         let to = Pid::from_internal(target.view().other());
         if reason.is_pointer() {
             let node = Message::monitor_down_signal(&target, c_p.pid().into(), reason);
-            let _ = arinsal_sched::erts_proc_sig_send_signal_node(
-                esdp,
-                c_p,
-                to,
-                node,
-                sigtag::OP_MONITOR_DOWN,
-            );
+            let _ =
+                crate::erts_proc_sig_send_signal_node(esdp, c_p, to, node, sigtag::OP_MONITOR_DOWN);
             drop(target);
         } else {
-            let _ = arinsal_sched::erts_proc_sig_send_signal(
+            let _ = crate::erts_proc_sig_send_signal(
                 esdp,
                 c_p,
                 to,
-                arinsal_sched::Signal::MonitorDownHalf {
+                crate::Signal::MonitorDownHalf {
                     half: target,
                     reason,
                 },
@@ -441,7 +436,7 @@ impl Process {
         let from = Term::from(process.pid());
         let token = crate::proc_create::raw::exit_seq_trace(c_p, pid, reason);
         let signal = Message::link_exit_signal(from, from, reason, None, token);
-        let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+        let _ = crate::erts_proc_sig_send_signal_node(
             esdp,
             process,
             pid,
@@ -487,7 +482,7 @@ impl Process {
     /// (set_self_exiting: change_proc_schedule_state), OTP-29.1.1.
     pub(crate) fn erts_set_self_exiting(&mut self, reason: Term) {
         let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
-        arinsal_sched::erts_proc_sched_data(self, |process, esdp| {
+        crate::erts_proc_sched_data(self, |process, esdp| {
             c_p.set_self_exiting(esdp, reason, || {
                 process.heap.abi.exc.freason =
                     arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
@@ -504,15 +499,13 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c:780-782 (garbage_collect: `state & ERTS_PSFLG_EXITING`),
     // OTP-29.1.1.
     pub(crate) fn erts_c_p_state_exiting(&self) -> bool {
-        self.heap.abi.state.load(Ordering::Relaxed) & arinsal_sched::psflg::EXITING != 0
+        self.heap.abi.state.load(Ordering::Relaxed) & crate::psflg::EXITING != 0
     }
 
     /// `ERTS_PROC_IS_EXITING(c_p)`: EXITING or FREE in `c_p->state`.
     // Port of erts/emulator/beam/erl_process.h (ERTS_PROC_IS_EXITING), OTP-29.1.1.
-    pub(crate) fn erts_proc_is_exiting(c_p: &crate::erl_process::Process<Process>) -> bool {
-        c_p.proc_state().load(Ordering::Acquire)
-            & (arinsal_sched::psflg::EXITING | arinsal_sched::psflg::FREE)
-            != 0
+    pub(crate) fn erts_proc_is_exiting(c_p: &crate::erl_process::Process) -> bool {
+        c_p.proc_state().load(Ordering::Acquire) & (crate::psflg::EXITING | crate::psflg::FREE) != 0
     }
 
     /// Terminate the process: everything up to the owned ETS tables now, the tables a slice of
@@ -541,7 +534,7 @@ impl Process {
         // erl_process.c:14191 (`set_self_exiting(p, reason, NULL, NULL, NULL)`): the process is
         // EXITING from here on, as erts_do_exit_process leaves it for the rest of the exit.
         let c_p = raw::bif_process_fields(std::ptr::from_mut(self).cast());
-        arinsal_sched::erts_proc_sched_data(self, |process, esdp| {
+        crate::erts_proc_sched_data(self, |process, esdp| {
             // erl_process.c:14209 cancels the receive timer before releasing the minor locks.
             c_p.set_self_exiting(esdp, reason, || process.cancel_receive_timer());
             process.exit_stage1(reason);

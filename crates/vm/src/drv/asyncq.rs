@@ -51,6 +51,12 @@ pub fn set_async_threads(threads: usize) {
     CONFIGURED.store(threads, Ordering::Relaxed);
 }
 
+/// `erts_async_max_threads` (`+A`).
+// Port of erts/emulator/beam/erl_async.c (erts_async_max_threads), OTP-29.1.1.
+pub(crate) fn erts_async_max_threads() -> usize {
+    CONFIGURED.load(Ordering::Relaxed)
+}
+
 /// The callback and opaque data in one `ErtsAsync` request.
 struct Invoke {
     invoke: DrvFn1,

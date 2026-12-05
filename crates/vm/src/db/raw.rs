@@ -1,13 +1,15 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
 use crate::db::{
-    Db, DbTable, DbTableCommon, EtsAllCursor, EtsError, OwnedTable, SchedulerTables, SharedTable,
-    StoredTerm, TableOptions, Tid,
+    Db, DbTable, DbTableCommon, EtsAllCursor, EtsError, InsertListInfo, OwnedTable,
+    SchedulerTables, SharedTable, StoredTerm, TableOptions, Tid,
 };
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
-use arinsal_term::Term;
+use arinsal_term::{Atom, MagicBin, Term};
+use std::cell::Cell;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, Ordering, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
 
 mod counter;
 mod fixation;
@@ -17,10 +19,23 @@ mod named_table;
 pub(in crate::db) use counter::update_counter_record;
 pub use fixation::DetachedFixation;
 pub use fixation::ProcessFixations;
-pub(in crate::db) use fixation::{FixationLock, FixingProcs};
+pub(in crate::db) use fixation::{FixingProcs, db_init_fixlock};
 pub(in crate::db) use fixdel::{FixedDeletionState, FixedDeletions};
+pub(crate) use hash_table::erts_ets_hash_sizeof_ext_segtab;
+mod suffix;
+mod table_lock;
 pub use named_table::{RenameNameLocks, init_db, meta_name_tab_lookup};
 pub(in crate::db) use named_table::{insert_named_tab, meta_name_tab_lock, remove_named_tab};
+pub(in crate::db) use suffix::DbTableSuffix;
+pub(super) use table_lock::db_init_rwlock;
+pub use table_lock::{TableReadGuard, TableWriteGuard};
+
+pub(in crate::db) fn load_name(name: &AtomicU64) -> Atom {
+    // SAFETY: ets_new_2 and ets_rename_2 store only tagged atom terms.
+    unsafe { Term::from_raw_bits(name.load(Ordering::Relaxed)) }
+        .as_atom()
+        .expect("common.the_name is an atom")
+}
 
 impl Db {
     /// Create a table with scheduler reference numbers and link it into its owner's list before
@@ -128,7 +143,7 @@ fn schedule_free_dbtable(table: &DbTable) {
     erts_schedule_thr_prgr_later_cleanup_op_from_thread(
         free_dbtable,
         tb.cast(),
-        table.common().release.get(),
+        table.release_suffix(),
         size_of::<DbTable>(),
     );
 }
@@ -136,42 +151,103 @@ fn schedule_free_dbtable(table: &DbTable) {
 /// Release the table allocation, its locks and its `btid` count.
 // Port of erts/emulator/beam/erl_db.c (free_dbtable), OTP-29.1.1.
 fn free_dbtable(data: *mut ()) {
-    // SAFETY: `data` is the `DbTable *` that `db_create_table` allocated with `Box::into_raw`.
+    let pointer = std::ptr::with_exposed_provenance_mut::<DbTable>(data.addr());
+    let table = NonNull::new(pointer).expect("live ETS table allocation");
+    // SAFETY: `data` is the `DbTable *` initialized by `db_alloc_table`.
     // Its refc reached zero, so no list, tid or deletion holds it, and the scheduled thread
     // progress has passed every reader that loaded the pointer before `tid_clear`.
-    drop(unsafe { Box::from_raw(data.cast::<DbTable>()) });
+    unsafe { table.as_ptr().drop_in_place() };
+    erts_free(ErtsAlcType::DB_TABLE, table.cast());
+}
+
+// SAFETY: the trapped process alone takes and supplies local state. Helpers access only
+// continuation_state under the owning table's write lock; the result is atomic.
+unsafe impl Sync for InsertListInfo {}
+
+/// A table's counted pointer to the list-insert magic payload, protected by its rwlock.
+// Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_driver, cancel_trap_continuation), OTP-29.1.1.
+#[repr(transparent)]
+pub(in crate::db) struct InsertListContinuation(Cell<Option<NonNull<InsertListInfo>>>);
+
+impl InsertListContinuation {
+    pub(in crate::db) const fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    pub(in crate::db) fn get(&self) -> Option<&InsertListInfo> {
+        let payload = self.0.get()?;
+        // SAFETY: callers hold the table lock and the table owns a count on the binary.
+        Some(unsafe { payload.as_ref() })
+    }
+
+    pub(in crate::db) fn install(&self, owner: MagicBin) {
+        debug_assert!(self.0.get().is_none());
+        let payload = owner.payload_ptr().expect("list insert magic payload");
+        self.0.set(Some(payload));
+        std::mem::forget(owner);
+    }
+
+    pub(in crate::db) fn clear(&self) {
+        if let Some(payload) = self.0.take() {
+            // SAFETY: install transferred the table's count and this call removed its pointer.
+            drop(unsafe { MagicBin::from_payload_ptr_held(payload) });
+        }
+    }
+}
+
+impl Drop for InsertListContinuation {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// Free a table of a stopped scheduler's list at emulator teardown, when no thread can reach it.
 pub(in crate::db) fn free_stopped_table(table: &DbTable) {
     table.common().refc.store(0, Ordering::Relaxed);
+    table.release_suffix();
     free_dbtable(std::ptr::from_ref(table).cast_mut().cast());
 }
 
-/// Allocate a `DbTable` (`erts_db_alloc(ERTS_ALC_T_DB_TABLE, ...)`); `free_dbtable` frees it.
+/// Allocate a `DbTable` (`erts_db_alloc(ERTS_ALC_T_DB_TABLE, ...)`), write its common part and
+/// let `common.meth->db_create` build the backend member in place; `free_dbtable` frees it.
 // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
-pub(in crate::db) fn db_alloc_table(table: DbTable) -> &'static DbTable {
-    Box::leak(Box::new(table))
-}
-
-// SAFETY: `release` is written once by `schedule_free_dbtable` after the last reference was
-// dropped, when no other thread can reach the table; every other field is atomic or read-only.
-unsafe impl Sync for DbTableCommon {}
-
-impl DbTable {
-    /// `&tb->common.rwlock`, pinned in the table allocation.
-    pub(in crate::db) fn pinned(&self) -> std::pin::Pin<&DbTable> {
-        // SAFETY: `db_alloc_table` allocated the table; it is not moved until `free_dbtable`.
-        unsafe { std::pin::Pin::new_unchecked(self) }
+pub(in crate::db) fn db_alloc_table(
+    common: DbTableCommon,
+    create: &super::DbCreate,
+) -> &'static DbTable {
+    const { assert!(align_of::<DbTable>() <= align_of::<usize>()) };
+    let size = size_of::<DbTable>();
+    let allocation = erts_alloc_fnf(ErtsAlcType::DB_TABLE, size)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_TABLE, size))
+        .cast::<DbTable>();
+    // The later-op and shutdown recover the writable allocation pointer from its address.
+    allocation.as_ptr().expose_provenance();
+    // SAFETY: the allocator returned a word-aligned, unpublished block of the table's size.
+    // The common part is written first; `db_create` initializes the suffix (an `UnsafeCell`,
+    // so the same layout as `MaybeUninit<DbTableSuffix>`) before the table is published. The
+    // table is kept at this address until `free_dbtable` runs after thread progress.
+    unsafe {
+        let table = allocation.as_ptr();
+        std::ptr::addr_of_mut!((*table).common).write(common);
+        let common = &*std::ptr::addr_of!((*table).common);
+        let suffix = &mut *std::ptr::addr_of_mut!((*table).suffix)
+            .cast::<std::mem::MaybeUninit<DbTableSuffix>>();
+        (common.meth.db_create)(suffix, common, create);
+        allocation.as_ref()
     }
 }
+
+// SAFETY: `release` is written after the last reference was dropped. Fixation state is
+// protected by fixlock or the table write lock. The other fields are atomic or immutable.
+unsafe impl Sync for DbTableCommon {}
 
 /// Intrusive `DbTable.common.all` or `DbTable.common.owned` links. The list as a whole holds
 /// one table reference (`save_sched_table`/`save_owned_table`); the links themselves count none.
 // Port of erts/emulator/beam/erl_db_util.h (DbTableList), OTP-29.1.1.
+#[repr(C)]
 pub(in crate::db) struct TableListLinks {
-    prev: AtomicPtr<DbTable>,
     next: AtomicPtr<DbTable>,
+    prev: AtomicPtr<DbTable>,
 }
 
 /// The nullable, non-owning `DbTable *` indirection stored in an ETS tid magic binary.

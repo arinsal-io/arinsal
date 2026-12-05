@@ -4,8 +4,8 @@
 use super::{MessageNode, erts_try_alloc_message_on_heap_fields};
 use crate::Process;
 use crate::proc_create::raw::ErtsPSD;
+use crate::{ErtsThrPrgrLaterOp, Pid, ProcRef, Scheduler, Signal, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_sched::{ErtsThrPrgrLaterOp, Pid, ProcRef, Scheduler, Signal, psflg};
 use arinsal_term::{ProcessHeap, Term};
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicPtr;
 // erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
 #[inline]
 pub(in crate::process) fn erts_alloc_message_heap_state(
-    receiver: &ProcRef<Process>,
+    receiver: &ProcRef,
     current: Option<*mut Process>,
     state: &mut u32,
     words: usize,
@@ -46,7 +46,7 @@ pub(in crate::process) fn erts_alloc_message_heap_state(
     if let Some(c_p) = current {
         try_on_heap(c_p, initial_state)
     } else {
-        arinsal_sched::erts_proc_trylock_main(receiver, |p, state| try_on_heap(p.as_ptr(), state))
+        crate::erts_proc_trylock_main(receiver, |p, state| try_on_heap(p.as_ptr(), state))
             .unwrap_or(false)
     }
 }
@@ -79,7 +79,7 @@ struct ErtsChangeOffHeapMessageQueue {
     lop: ErtsThrPrgrLaterOp,
 }
 
-pub(in crate::process) fn schedule_msgq_off_heap(scheduler: &Scheduler<crate::Process>, pid: Pid) {
+pub(in crate::process) fn schedule_msgq_off_heap(scheduler: &Scheduler, pid: Pid) {
     let data = erts_alloc_fnf(
         ErtsAlcType::MSGQ_CHNG,
         size_of::<ErtsChangeOffHeapMessageQueue>(),

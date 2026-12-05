@@ -143,11 +143,8 @@ pub(crate) fn create_holder<T: arinsal_term::MagicPayload>(
     holder: T,
     c_size: usize,
 ) -> Term {
-    let state: MagicBin = MagicBin::with_erts_payload_size_and_refn(
-        holder,
-        c_size,
-        arinsal_sched::unique::next_ref_words(),
-    );
+    let state: MagicBin =
+        MagicBin::with_erts_payload_size_and_refn(holder, c_size, crate::unique::next_ref_words());
     let mut heap = ProcessHeapHandle(&mut process.heap);
     let mref = TermBuilder::new(&mut heap).magic_ref(state);
     process.set_gc_enabled(false);

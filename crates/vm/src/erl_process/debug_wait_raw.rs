@@ -11,41 +11,41 @@ use std::ptr::{self, NonNull};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
 use super::{
-    DebugWaitLaterOp, ErtsThrPrgrLaterOp, ProcRef, Task, erts_schedule_multi_misc_aux_work,
+    DebugWaitLaterOp, ErtsThrPrgrLaterOp, ProcRef, erts_schedule_multi_misc_aux_work,
     init_thr_debug_wait_completed, setup_thr_debug_wait_completed,
 };
 
 // Port of erts/emulator/beam/erl_process.c:2512 (erts_debug_wait_completed), OTP-29.1.1.
-pub(super) fn schedule_init<T: Task>(schedulers: usize, proc: *mut ()) {
+pub(super) fn schedule_init(schedulers: usize, proc: *mut ()) {
     // SAFETY: erts_debug_wait_completed keeps this process reference for both wait phases.
     unsafe {
         erts_schedule_multi_misc_aux_work(
             false,
             1,
             schedulers,
-            init_thr_debug_wait_completed::<T>,
+            init_thr_debug_wait_completed,
             proc.cast(),
         );
     }
 }
 
 // Port of erts/emulator/beam/erl_process.c:2469 (later_thr_debug_wait_completed), OTP-29.1.1.
-pub(super) fn schedule_setup<T: Task>(threads: usize, proc: *mut ()) {
+pub(super) fn schedule_setup(threads: usize, proc: *mut ()) {
     // SAFETY: only the last participating thread releases the retained process reference.
     unsafe {
         erts_schedule_multi_misc_aux_work(
             false,
             0,
             threads - 1,
-            setup_thr_debug_wait_completed::<T>,
+            setup_thr_debug_wait_completed,
             proc.cast(),
         );
     }
 }
 
 /// Take back the reference retained by `erts_debug_wait_completed`.
-pub(super) fn take_proc<T: Task>(vproc: *mut ()) -> ProcRef<T> {
-    // SAFETY: vproc is the Process<T> reference given to the wait by ProcRef::into_raw.
+pub(super) fn take_proc(vproc: *mut ()) -> ProcRef {
+    // SAFETY: vproc is the Process reference given to the wait by ProcRef::into_raw.
     // Only the last participating thread calls this, after the others finish with vproc.
     unsafe { ProcRef::from_raw(vproc) }
 }

@@ -10,7 +10,7 @@ pub(crate) extern "C" fn dirty_process_handle_signals_1(
     i: u64,
 ) -> u64 {
     crate::natives::bif::bif_process(c_p, reg, i, |process, [target]| {
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::erts_proc_sched_data(process, |process, esdp| {
             crate::signals::dirty_process_handle_signals(process, esdp, target)
         })
         .expect("a dirty signal handler runs on a scheduler")

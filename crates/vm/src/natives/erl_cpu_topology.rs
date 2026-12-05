@@ -195,7 +195,7 @@ impl CpuTopologyState {
     // `erts_sched_notify_check_cpu_bind`), OTP-29.1.1.
     pub(crate) fn erts_init_cpu_topology(
         &self,
-        scheduler: &arinsal_sched::Scheduler<Process>,
+        scheduler: &crate::Scheduler,
     ) -> Result<(), VmError> {
         let data = self.write();
         let reader_groups_map = make_cpu_groups_map(

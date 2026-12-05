@@ -1,7 +1,7 @@
 //! Budgeted traversal of hash tables for `select`, `match`, `match_object` and `select_count`.
 //! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 //!
-//! The VM drives one cycle per call of [`Table::hash_scan`] and keeps what a trapped call
+//! The VM drives one cycle per call of `db_select_hash` and keeps what a trapped call
 //! resumes from: the slot, the count and the results so far.
 
 use super::*;
@@ -97,26 +97,27 @@ pub struct HashScanEnd {
     pub chunk_slot: Option<usize>,
 }
 
-impl Table {
+impl TableReadGuard<'_> {
     /// Whether the table is a hash table (set, bag or duplicate_bag).
     pub fn is_hash(&self) -> bool {
-        matches!(self.storage, Storage::Hash(_))
+        matches!(self.storage(), Storage::Hash(_))
     }
 
     /// How safe a traversal by `caller` is without a fixation.
     // Port of erts/emulator/beam/erl_db.c (ITERATION_SAFETY, ONLY_WRITER), OTP-29.1.1.
     pub fn iteration_safety(&self, caller: Term) -> IterSafety {
-        let only_writer =
-            self.options.protection != Protection::Public && exact_eq(self.options.owner, caller);
+        let only_writer = self.protection() != Protection::Public && exact_eq(self.owner(), caller);
         if !self.is_hash() || only_writer {
             IterSafety::Safe
-        } else if self.options.write_concurrency != WriteConcurrency::Disabled {
+        } else if self.db_table().is_fine_locked() {
             IterSafety::Unsafe
         } else {
             IterSafety::SafeLocked
         }
     }
+}
 
+impl TableWriteGuard<'_> {
     /// Run one bounded write cycle of `match_traverse` on a hash table.
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash,
     // match_traverse, next_slot_w), OTP-29.1.1.
@@ -129,12 +130,15 @@ impl Table {
         scheduler_reductions: u64,
         prior_matches: usize,
     ) -> Result<(HashScanEnd, usize), EtsError> {
-        let Storage::Hash(storage) = &mut self.storage else {
+        let tb = self.db_table();
+        let fixed = &self.common().fix_count;
+        let counters = &self.common().counters;
+        let StorageMut::Hash(storage) = self.storage_mut() else {
             return Err(EtsError::BadArg);
         };
-        Self::db_select_hash_modify(
-            HashTableWrite::Exclusive(storage),
-            (&self.options, &self.fixed, scheduler_reductions),
+        TableReadGuard::db_select_hash_modify(
+            HashTableWrite::Exclusive(storage, counters),
+            (tb, fixed, scheduler_reductions),
             matcher,
             operation,
             from,
@@ -144,7 +148,7 @@ impl Table {
     }
 }
 
-impl crate::db::TableReadGuard<'_, Table> {
+impl crate::db::TableReadGuard<'_> {
     /// Run the write callbacks under hash stripe locks with the table read-locked.
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash,
     // match_traverse, next_slot_w), OTP-29.1.1.
@@ -157,12 +161,16 @@ impl crate::db::TableReadGuard<'_, Table> {
         scheduler_reductions: u64,
         prior_matches: usize,
     ) -> Result<(HashScanEnd, usize), EtsError> {
-        let Storage::Hash(storage) = &self.storage else {
+        let Storage::Hash(storage) = self.storage() else {
             return Err(EtsError::BadArg);
         };
-        Table::db_select_hash_modify(
-            HashTableWrite::FineLocked(storage, self.hash_resize_state()),
-            (&self.options, &self.fixed, scheduler_reductions),
+        Self::db_select_hash_modify(
+            HashTableWrite::FineLocked(storage, &self.common().counters, self.hash_resize_state()),
+            (
+                self.db_table(),
+                &self.common().fix_count,
+                scheduler_reductions,
+            ),
             matcher,
             operation,
             from,
@@ -172,30 +180,23 @@ impl crate::db::TableReadGuard<'_, Table> {
     }
 }
 
-impl Table {
+impl TableReadGuard<'_> {
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash),
     // OTP-29.1.1.
     fn db_select_hash_modify(
         mut storage: HashTableWrite<'_>,
-        (options, fixed, scheduler_reductions): (
-            &TableOptions,
-            &std::sync::atomic::AtomicUsize,
-            u64,
-        ),
+        (tb, fixed, scheduler_reductions): (&DbTable, &std::sync::atomic::AtomicUsize, u64),
         (program, context): (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
         prior_matches: usize,
     ) -> Result<(HashScanEnd, usize), EtsError> {
-        if from.is_none()
-            && operation == SelectModify::Replace
-            && !program.keeps_key(options.keypos)
-        {
+        if from.is_none() && operation == SelectModify::Replace && !program.keeps_key(tb.keypos()) {
             return Err(EtsError::BadArg);
         }
-        let keypos = options.keypos;
-        let compressed = options.compressed;
+        let keypos = tb.keypos();
+        let compressed = tb.is_compressed();
         let fixed_count = || fixed.load(AtomicOrdering::Acquire);
         let slots = if from.is_none() {
             analyze_pattern(storage.as_ref(), keypos, program)
@@ -253,11 +254,11 @@ impl Table {
         full: impl Fn() -> bool,
         visit: impl FnMut(&HashNode) -> Result<(), EtsError>,
     ) -> Result<HashScanEnd, EtsError> {
-        let Storage::Hash(storage) = &self.storage else {
+        let Storage::Hash(storage) = self.storage() else {
             return Err(EtsError::BadArg);
         };
         let slots = if from.is_none() {
-            analyze_pattern(storage, self.options.keypos, program)
+            analyze_pattern(storage, self.keypos(), program)
         } else {
             None
         };
@@ -289,8 +290,8 @@ impl Table {
             return Ok((end, match_list, got));
         }
         let mut runner = program.runner();
-        let compressed = self.options.compressed;
-        let keypos = self.options.keypos;
+        let compressed = self.db_table().is_compressed();
+        let keypos = self.keypos();
         let held = std::cell::Cell::new(got);
         let matches = std::cell::Cell::new(match_list);
         let end = self.hash_scan(
@@ -347,9 +348,9 @@ impl Table {
                     count += usize::from(result == Some(true_atom));
                     Ok(())
                 };
-                if self.options.compressed {
+                if self.db_table().is_compressed() {
                     object.with_term_for_filter(
-                        self.options.keypos,
+                        self.keypos(),
                         crate::db::HASH_DBTERM_OFFSET,
                         |term, _| runner.run_temporary(term, context, on_match),
                     )

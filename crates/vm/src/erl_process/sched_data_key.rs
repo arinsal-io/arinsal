@@ -13,7 +13,7 @@ pub use arinsal_erts_process::erts_get_scheduler_id;
 pub(crate) use raw::SchedulerSlot;
 pub use raw::{ProcSchedData, SchedDataAddr};
 
-use crate::{ErtsSchedulerData, Task};
+use crate::ErtsSchedulerData;
 
 /// The binding of one scheduler thread's data to the thread; dropping it clears the key, as
 /// a scheduler thread's data is torn down with the thread.
@@ -23,7 +23,7 @@ impl SchedDataKey {
     /// `erts_tsd_set(erts_sched_data_key, esdp)`: `esdp` stays bound until the returned
     /// guard drops; the caller keeps `esdp` in place and reaches it only through shared
     /// references for that time.
-    pub(crate) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Self {
+    pub(crate) fn set(esdp: &ErtsSchedulerData) -> Self {
         Self(raw::set(esdp))
     }
 }
@@ -37,19 +37,17 @@ impl Drop for SchedDataKey {
 /// `erts_get_scheduler_data()`: runs `f` on the calling scheduler thread's data, or returns
 /// `None` on a thread that is not a scheduler of a `T` runtime (erts: NULL).
 #[inline]
-pub fn erts_get_scheduler_data<T: Task, R>(
-    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
-) -> Option<R> {
-    raw::with::<T, R>(f)
+pub fn erts_get_scheduler_data<R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R) -> Option<R> {
+    raw::with::<R>(f)
 }
 
-impl<T: Task> Default for ProcSchedData<T> {
+impl Default for ProcSchedData {
     fn default() -> Self {
         Self::null()
     }
 }
 
-impl<T: Task> ProcSchedData<T> {
+impl ProcSchedData {
     /// `c_p->scheduler_data != NULL`: the process is scheduled in on a normal scheduler (erts
     /// sets it for no other type), whose thread is a managed thread; code acting for `c_p`
     /// reads the process table without a thread-progress delay (`erts_proc_lookup_raw`).
@@ -65,15 +63,15 @@ impl<T: Task> ProcSchedData<T> {
     #[inline]
     pub fn erts_proc_sched_data<R>(
         &self,
-        f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+        f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R,
     ) -> Option<R> {
-        raw::with_addr(raw::proc_sched_data(Some(self)), f)
+        raw::with_addr(raw::proc_sched_data(self), f)
     }
 
     /// `p->scheduler_data = esdp` when a normal scheduler selects the process to run, `NULL`
     /// at its schedule-out.
     // Port of erts/emulator/beam/erl_process.c:10232 and :9756 (erts_schedule), OTP-29.1.1.
-    pub(crate) fn set_scheduler(&self, esdp: Option<&ErtsSchedulerData<T>>) {
+    pub(crate) fn set_scheduler(&self, esdp: Option<&ErtsSchedulerData>) {
         debug_assert!(
             esdp.is_none() || !self.is_set(),
             "ASSERT(!p->scheduler_data)"
@@ -88,11 +86,11 @@ impl<T: Task> ProcSchedData<T> {
 /// another process). `None` on a thread that is no scheduler (erts asserts).
 // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
 #[inline]
-pub fn erts_proc_sched_data<T: Task, R>(
-    c_p: &mut T,
-    f: impl for<'a> FnOnce(&mut T, &'a ErtsSchedulerData<T>) -> R,
+pub fn erts_proc_sched_data<R>(
+    c_p: &mut crate::Process,
+    f: impl for<'a> FnOnce(&mut crate::Process, &'a ErtsSchedulerData) -> R,
 ) -> Option<R> {
-    let esdp = raw::proc_sched_data(c_p.scheduler_data());
+    let esdp = raw::proc_sched_data(&c_p.scheduler_data);
     raw::with_addr(esdp, |esdp| f(c_p, esdp))
 }
 
@@ -101,9 +99,9 @@ pub fn erts_proc_sched_data<T: Task, R>(
 // Port of erts/emulator/beam/erl_process.c:9630-9640 (erts_schedule: `esdp =
 // p->scheduler_data` when `p` is non-NULL), OTP-29.1.1.
 #[inline]
-pub fn erts_proc_sched_data_addr<T: Task, R>(
-    esdp: raw::SchedDataAddr<T>,
-    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+pub fn erts_proc_sched_data_addr<R>(
+    esdp: raw::SchedDataAddr,
+    f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R,
 ) -> Option<R> {
     raw::with_addr(esdp, f)
 }
@@ -111,9 +109,9 @@ pub fn erts_proc_sched_data_addr<T: Task, R>(
 /// Runs `f` on the scheduler data reached through `c_p->scheduler_data`, or through the
 /// calling scheduler's data when the process has no normal scheduler pointer.
 #[inline]
-pub fn erts_proc_sched_data_ref<T: Task, R>(
-    c_p: &T,
-    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+pub fn erts_proc_sched_data_ref<R>(
+    c_p: &crate::Process,
+    f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R,
 ) -> Option<R> {
-    raw::with_addr(raw::proc_sched_data(c_p.scheduler_data()), f)
+    raw::with_addr(raw::proc_sched_data(&c_p.scheduler_data), f)
 }

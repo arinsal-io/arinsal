@@ -6,16 +6,16 @@ use super::*;
 // OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_unlink(
     esdp: &ErtsSchedulerData,
-    sender: &crate::erl_process::Process<Process>,
+    sender: &crate::erl_process::Process,
     uniq: &mut i64,
     to: Pid,
 ) -> u64 {
     let id = super::erts_proc_sig_new_unlink_id(uniq);
     let op = crate::monitor_link::UnlinkOp::new(sender.pid().into(), id)
-        .into_signal::<crate::proc_create::MonitorInfo, crate::proc_create::OriginMonitor, Event<Message>>(
-            false,
-        );
-    if arinsal_sched::erts_proc_sig_send_signal_node(
+        .into_signal::<crate::proc_create::MonitorInfo, crate::proc_create::OriginMonitor, Event>(
+        false,
+    );
+    if crate::erts_proc_sig_send_signal_node(
         esdp,
         sender,
         to,
@@ -92,11 +92,11 @@ impl Process {
         let nodedown = Term::atom(arinsal_term::atoms::NODEDOWN);
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let state = self.heap.abi.state.load(Ordering::Relaxed);
-        let mut messages = arinsal_sched::SignalQueue::new_unbound();
+        let mut messages = crate::SignalQueue::new_unbound();
         messages.init();
         for _ in 0..count {
             let message = if super::message::erts_try_alloc_message_on_heap(self, state, 3) {
-                let mut message = arinsal_sched::erts_alloc_message(0);
+                let mut message = crate::erts_alloc_message(0);
                 crate::trace_bp::adjust_memory_break(&mut self.psd, -3);
                 let mut heap = arinsal_term::HeapReservation::new(&mut self.heap, 3);
                 message.message_words_mut().term =
@@ -107,7 +107,7 @@ impl Process {
                 Message::alloc_message_fragment(
                     from,
                     3,
-                    state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
+                    state & crate::psflg::OFF_HEAP_MSGQ != 0,
                     |heap| TermBuilder::new(heap).tuple2(nodedown, node),
                 )
             };
@@ -318,7 +318,7 @@ impl Process {
                 self.heap.link_message_buffer(buffer);
             }
             let mut heap = arinsal_term::HeapReservation::new(&mut self.heap, hsz);
-            let mut mp = arinsal_sched::erts_alloc_message(0);
+            let mut mp = crate::erts_alloc_message(0);
             crate::trace_bp::adjust_memory_break(&mut self.psd, -(hsz as i64));
             let from = arinsal_term::copy_term_infallible(from, &mut heap);
             mp.message_words_mut().term =
@@ -327,7 +327,7 @@ impl Process {
             mp.set_from(sender);
             mp
         } else {
-            let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
+            let off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
             let mut node = Message::alloc_message_fragment(
                 sender,
                 hsz + size_object(reason),

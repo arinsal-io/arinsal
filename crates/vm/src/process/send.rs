@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
-use arinsal_sched::{ERTS_PROC_LOCK_MAIN, ErtsProcLocks};
+use crate::{ERTS_PROC_LOCK_MAIN, ErtsProcLocks};
 use arinsal_term::message::sigtag;
 
 /// A term already measured by `size_object_litopt` against `literals`.
@@ -31,7 +31,7 @@ fn message_on_receiver_heap(
         ..
     } = counted;
     let mut heap = arinsal_term::HeapReservation::new(heap, words + token_words);
-    let mut mp = arinsal_sched::erts_alloc_message(0);
+    let mut mp = crate::erts_alloc_message(0);
     crate::trace_bp::adjust_memory_break(psd, -((words + token_words) as i64));
     let term = if words == 0 {
         value
@@ -100,7 +100,7 @@ impl Process {
     // OTP-29.1.1.
     /// A message envelope in a node of its own.
     fn message_node(from: Pid, term: Term) -> MessageNode {
-        let mut mp = arinsal_sched::erts_alloc_message_term(term);
+        let mut mp = crate::erts_alloc_message_term(term);
         mp.set_from(from.into());
         mp
     }
@@ -110,7 +110,7 @@ impl Process {
     #[cold]
     pub(crate) fn erts_proc_sig_send_altact_msg(
         &mut self,
-        c_p: &crate::erl_process::Process<Process>,
+        c_p: &crate::erl_process::Process,
         to: Term,
         value: Term,
         priority: bool,
@@ -124,8 +124,8 @@ impl Process {
         };
         let alias_words = size_object(alias);
         let sender = c_p.pid();
-        arinsal_sched::erts_proc_sched_data(self, |process, esdp| {
-            arinsal_sched::erts_proc_lookup(esdp, pid, |receiver| {
+        crate::erts_proc_sched_data(self, |process, esdp| {
+            crate::erts_proc_lookup(esdp, pid, |receiver| {
                 let token = if crate::seq_trace::has_token(process) {
                     crate::seq_trace::on_send(&raw mut *process, to, value)
                 } else {
@@ -165,7 +165,7 @@ impl Process {
                         sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
                         info,
                     );
-                    let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+                    let _ = crate::erts_proc_sig_send_signal_node(
                         esdp,
                         c_p,
                         pid,
@@ -174,7 +174,7 @@ impl Process {
                     );
                 };
                 let mut state = receiver.state();
-                let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
+                let off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
                 let current = if std::ptr::eq(c_p, &**receiver.proc_ref()) {
                     Some(std::ptr::from_mut(&mut *process))
                 } else {
@@ -187,7 +187,7 @@ impl Process {
                     hsz + 2,
                     |heap, psd| {
                         let mut heap = arinsal_term::HeapReservation::new(heap, hsz + 2);
-                        let mut node = arinsal_sched::erts_alloc_message(0);
+                        let mut node = crate::erts_alloc_message(0);
                         crate::trace_bp::adjust_memory_break(psd, -((hsz + 2) as i64));
                         node.message_words_mut().term =
                             altact_info(&mut heap, from, counted, alias, token, None);
@@ -204,7 +204,7 @@ impl Process {
                     queue(node, sigtag::TYPE_OFF_HEAP);
                     process.bump_send_reds(hsz);
                 } else {
-                    let mut node = arinsal_sched::erts_alloc_message(0);
+                    let mut node = crate::erts_alloc_message(0);
                     let mut fragment =
                         arinsal_term::message::NodeFragment::new_message_buffer(hsz + 2);
                     let address = fragment.header_address();
@@ -229,9 +229,9 @@ impl Process {
     // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
     pub(crate) fn erts_send_message(
         &mut self,
-        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-        c_p: &crate::erl_process::Process<Process>,
-        receiver: &arinsal_sched::RawProc<'_, crate::Process>,
+        esdp: &crate::ErtsSchedulerData,
+        c_p: &crate::erl_process::Process,
+        receiver: &crate::RawProc<'_>,
         receiver_locks: ErtsProcLocks,
         value: Term,
     ) {
@@ -257,7 +257,7 @@ impl Process {
         let sender = c_p.pid();
         let shares_own_term = receiver_locks & ERTS_PROC_LOCK_MAIN != 0
             && token == Term::NIL
-            && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
+            && state & crate::psflg::OFF_HEAP_MSGQ == 0;
         let (envelope, words) = if shares_own_term {
             let mut node = Self::message_node(sender, value);
             node.message_words_mut().set_token(Term::NIL);
@@ -292,7 +292,7 @@ impl Process {
                 words + token_words,
                 |heap, psd| {
                     let node = message_on_receiver_heap(heap, psd, counted, token);
-                    let _ = arinsal_sched::erts_queue_proc_message(
+                    let _ = crate::erts_queue_proc_message(
                         esdp,
                         c_p,
                         receiver.proc_ref(),
@@ -304,7 +304,7 @@ impl Process {
                 self.bump_send_reds(words);
                 return;
             }
-            let receiver_off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
+            let receiver_off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
             let node = if token_words != 0 {
                 let mut token_copy = Term::NIL;
                 let mut node = Message::alloc_message_fragment(
@@ -338,7 +338,7 @@ impl Process {
             };
             (node, words)
         };
-        let _ = arinsal_sched::erts_queue_proc_message(
+        let _ = crate::erts_queue_proc_message(
             esdp,
             c_p,
             receiver.proc_ref(),
@@ -357,7 +357,7 @@ impl Process {
     // OTP-29.1.1.
     #[inline]
     pub(crate) fn next_ref(&self) -> u64 {
-        arinsal_sched::unique::next_ref_id()
+        crate::unique::next_ref_id()
     }
 
     fn bump_send_reds(&mut self, words: usize) {

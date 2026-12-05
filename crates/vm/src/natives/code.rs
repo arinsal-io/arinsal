@@ -6,6 +6,7 @@
 //! beamfile_chunk, beamfile_module_md5, get_debug_info, literal-area collector),
 //! OTP-29.1.1.
 
+use crate::Pid;
 use crate::code_ix::{
     erts_active_code_ix, release_code_load_permission, release_code_mod_permission,
     release_code_stage_permission, try_seize_code_load_permission, try_seize_code_mod_permission,
@@ -16,11 +17,10 @@ use crate::module::{
     Module, erts_get_module, erts_put_module, erts_rlock_old_code, erts_rwlock_old_code,
 };
 use crate::process::Runtime;
+use crate::psflg;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::Pid;
-use arinsal_sched::psflg;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::sync::atomic::Ordering;
@@ -54,7 +54,7 @@ fn schedule_commit_code_ix(c_p: &mut Process) {
     let stager = c_p
         .signal_probe()
         .expect("a running stager")
-        .erts_proc_inc_refc::<Process>();
+        .erts_proc_inc_refc();
     runtime.code.save_stager(stager);
     crate::code_ix::erts_schedule_code_barrier(
         &runtime.code.barrier,
@@ -551,7 +551,7 @@ fn prepare(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     };
     let binary = *args.get(1).ok_or_else(badarg)?;
     let prepared = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
-        let refn = arinsal_sched::unique::ordinary_ref_words(process.next_ref());
+        let refn = crate::unique::ordinary_ref_words(process.next_ref());
         let magic =
             MagicBin::with_orig_size_and_refn(Prepared::new(), LOADER_STATE_MAGIC_ORIG_SIZE, refn);
         let code = crate::load::erts_prepare_loading(&name, bytes)?;
@@ -1090,7 +1090,7 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
             state.finish(runtime);
             if let Some(area) = literals {
                 process.persistent_terms().retire_module_area(area);
-                arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+                crate::erts_proc_sched_data_ref(process, |esdp| {
                     super::sys::wake_literal_collector(process, esdp);
                 })
                 .expect("purge has scheduler data");
@@ -1211,8 +1211,7 @@ fn check_dirty_process_code_2_body(process: &mut Process, args: &[Term]) -> Resu
     // notsup is raised before argument checks when the caller is not a
     // dirty-process signal handler.
     let caller = process.self_pid().expect("a running signal handler");
-    if arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.is_dirty_signal_handler())
-        != Some(true)
+    if crate::erts_proc_sched_data_ref(process, |esdp| esdp.is_dirty_signal_handler()) != Some(true)
     {
         return Err(notsup());
     }
@@ -1221,8 +1220,8 @@ fn check_dirty_process_code_2_body(process: &mut Process, args: &[Term]) -> Resu
     if pid == caller {
         return Ok(Term::atom(arinsal_term::atoms::NORMAL));
     }
-    let result = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        arinsal_sched::erts_proc_lookup_raw(esdp, pid, |target| {
+    let result = crate::erts_proc_sched_data_ref(process, |esdp| {
+        crate::erts_proc_lookup_raw(esdp, pid, |target| {
             if !target.in_dirty_state() {
                 return (Term::atom(atoms::NORMAL), 0);
             }
@@ -1362,9 +1361,9 @@ fn wakeup_literal_area_collector(runtime: &Runtime) {
         .literal_collector
         .get()
         .expect("the system collector");
-    let message = arinsal_sched::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        let _ = arinsal_sched::erts_queue_system_message(esdp, collector, message);
+    let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
+    crate::erts_get_scheduler_data(|esdp| {
+        let _ = crate::erts_queue_system_message(esdp, collector, message);
     })
     .expect("the collector wakeup runs on a scheduler");
 }
@@ -1399,7 +1398,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
             } else {
                 atoms::FALSE
             });
-            let mut task = Some(arinsal_sched::SysTask::new(
+            let mut task = Some(crate::SysTask::new(
                 crate::signals::RemoteOp::CopyLiteralArea,
                 Term::NIL,
                 requester.into(),
@@ -1407,8 +1406,8 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
                 req_id,
                 [check, Term::NON_VALUE],
             ));
-            let rejected = arinsal_sched::erts_proc_lookup_raw(esdp, target, |target| {
-                arinsal_sched::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
+            let rejected = crate::erts_proc_lookup_raw(esdp, target, |target| {
+                crate::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
             });
             let task = match rejected {
                 Some(Ok(())) => None,

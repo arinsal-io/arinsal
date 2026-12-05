@@ -6,7 +6,7 @@
 //! allocated once and freed once. This module holds the only raw allocation of the crate's
 //! stored objects; everything else reaches the words through the safe slice field.
 
-use super::{EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, TableOptions};
+use super::{DbTable, EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID};
 use crate::db::catree::CATreeDbLock;
 use crate::db::flxctr::FlxCtr;
 use crate::db::match_spec::cmp_partly_bound;
@@ -50,15 +50,15 @@ impl DbUpdateHandle {
     pub(in crate::db) fn read_element(
         &mut self,
         row: &StoredTerm,
-        options: &TableOptions,
+        tb: &DbTable,
         position: usize,
     ) -> Result<Term, EtsError> {
         if let Some(temporary) = &self.temporary {
             return Ok(temporary.dbterm().update_field(position));
         }
         let value = row.update_field(position);
-        if options.compressed && !value.is_immed() {
-            self.expand(row, options)?;
+        if tb.is_compressed() && !value.is_immed() {
+            self.expand(row, tb)?;
             return Ok(self
                 .temporary
                 .as_ref()
@@ -71,12 +71,8 @@ impl DbUpdateHandle {
 
     // Port of erts/emulator/beam/erl_db_util.c (db_alloc_tmp_uncompressed), OTP-29.1.1.
     #[cold]
-    fn expand(&mut self, row: &StoredTerm, options: &TableOptions) -> Result<(), EtsError> {
-        self.temporary = Some(raw::TmpDbTerm::new(
-            row,
-            options.keypos,
-            options.dbterm_offset(),
-        )?);
+    fn expand(&mut self, row: &StoredTerm, tb: &DbTable) -> Result<(), EtsError> {
+        self.temporary = Some(raw::TmpDbTerm::new(row, tb.keypos(), tb.dbterm_offset())?);
         self.must_resize = true;
         Ok(())
     }
@@ -86,7 +82,7 @@ impl DbUpdateHandle {
     pub(in crate::db) fn update_element(
         &mut self,
         row: &mut StoredTerm,
-        options: &TableOptions,
+        tb: &DbTable,
         position: usize,
         value: Term,
     ) -> Result<(), EtsError> {
@@ -103,8 +99,8 @@ impl DbUpdateHandle {
         let mut new_words = None;
         let mut old_words = None;
         if !self.must_resize {
-            if options.compressed {
-                self.expand(row, options)?;
+            if tb.is_compressed() {
+                self.expand(row, tb)?;
                 old = self
                     .temporary
                     .as_ref()
@@ -158,7 +154,7 @@ impl DbUpdateHandle {
     pub(in crate::db) fn finalize_resize<P: Prefix>(
         &mut self,
         row: &mut DbTerm<P>,
-        options: &TableOptions,
+        tb: &DbTable,
     ) -> Result<DbTerm<P>, EtsError> {
         let replacement = if let Some(temporary) = &self.temporary {
             let mut fresh = None;
@@ -166,7 +162,7 @@ impl DbUpdateHandle {
                 None,
                 &mut fresh,
                 temporary.dbterm().term(),
-                options.keypos,
+                tb.keypos(),
                 self.new_size,
             )?;
             fresh.expect("the replacement row was built")
@@ -366,14 +362,7 @@ pub(in crate::db) type HashDbTerm = DbTerm<HashPrefix>;
 pub(in crate::db) type TreeDbTerm = DbTerm<TreePrefix>;
 pub(in crate::db) const HASH_DBTERM_OFFSET: usize = std::mem::offset_of!(Node<HashPrefix>, data);
 pub(in crate::db) const TREE_DBTERM_OFFSET: usize = std::mem::offset_of!(Node<TreePrefix>, data);
-/// A block with no table prefix (`offset` 0).
-pub(in crate::db) struct PlainDbTerm(pub(in crate::db) DbTerm<()>);
-
-impl PlainDbTerm {
-    pub(in crate::db) fn term(&self) -> Term {
-        self.0.tuple_element(0).expect("wrapped stored term")
-    }
-}
+pub(in crate::db) use raw::HeirData;
 /// The block of a tree node as the tree code sees it.
 pub(in crate::db) type TreeNode = Node<TreePrefix>;
 
@@ -601,7 +590,7 @@ pub(in crate::db) struct TreeDbHandle<'a, Base = ()> {
     root: Slot,
     bp: Slot,
     new_object: bool,
-    static_stack: Option<(&'a mut u64, &'a mut DbTreeStack)>,
+    static_stack: Option<&'a mut DbTreeStack>,
     counters: &'a FlxCtr,
     update: DbUpdateHandle,
     base: Base,
@@ -626,15 +615,15 @@ impl<'a> TreeDbHandle<'a> {
         root: &'a mut Link,
         key: Term,
         default: Option<Term>,
-        options: &TableOptions,
+        tb: &DbTable,
         counters: &'a FlxCtr,
-        static_stack: (&'a mut u64, &'a mut DbTreeStack),
+        static_stack: &'a mut DbTreeStack,
         heap: &mut H,
     ) -> Result<Option<Self>, EtsError> {
         match Self::lookup_common(
             (Slot::of(root), ()),
             (key, default),
-            options,
+            tb,
             counters,
             Some(static_stack),
             heap,
@@ -646,12 +635,8 @@ impl<'a> TreeDbHandle<'a> {
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree), OTP-29.1.1.
-    pub(in crate::db) fn db_finalize_dbterm(
-        self,
-        ok: bool,
-        options: &TableOptions,
-    ) -> Result<(), EtsError> {
-        self.finalize_common(ok, options).1
+    pub(in crate::db) fn db_finalize_dbterm(self, ok: bool, tb: &DbTable) -> Result<(), EtsError> {
+        self.finalize_common(ok, tb).1
     }
 }
 
@@ -661,14 +646,14 @@ impl<'a> TreeDbHandle<'a, CATreeDbLock<'a>> {
         mut base: CATreeDbLock<'a>,
         key: Term,
         default: Option<Term>,
-        options: &TableOptions,
+        tb: &DbTable,
         counters: &'a FlxCtr,
         heap: &mut H,
     ) -> Result<Self, (CATreeDbLock<'a>, Option<EtsError>)> {
         // The root link is in the base node's lock-protected allocation. Moving the guard
         // into the handle leaves the root link in place and keeps both slots exclusive.
         let root = Slot::of(&mut base.1);
-        Self::lookup_common((root, base), (key, default), options, counters, None, heap)
+        Self::lookup_common((root, base), (key, default), tb, counters, None, heap)
     }
 }
 
@@ -677,12 +662,12 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
     fn lookup_common<H: HeapAlloc>(
         (root, base): (Slot, Base),
         (key, default): (Term, Option<Term>),
-        options: &TableOptions,
+        tb: &DbTable,
         counters: &'a FlxCtr,
-        mut static_stack: Option<(&'a mut u64, &'a mut DbTreeStack)>,
+        mut static_stack: Option<&'a mut DbTreeStack>,
         heap: &mut H,
     ) -> Result<Self, (Base, Option<EtsError>)> {
-        let keypos = options.keypos;
+        let keypos = tb.keypos();
         let (bp, new_object) = match find_node2(root, key, keypos) {
             Some(bp) => (bp, false),
             None => {
@@ -692,7 +677,7 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 let inserted = super::with_update_default(heap, keypos, key, default, |tuple| {
                     reset_update_stack(&mut static_stack);
                     tree_put(root.link(), key, keypos, true, |_| {
-                        let row = StoredTerm::copy_for_table(tuple, options.compressed, keypos)?;
+                        let row = StoredTerm::copy_for_table(tuple, tb.is_compressed(), keypos)?;
                         counters.add(MEM_COUNTER_ID, row.db_size_words() as isize);
                         Ok(Some(row))
                     })?;
@@ -732,13 +717,13 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
     pub(in crate::db) fn finalize_common(
         mut self,
         ok: bool,
-        options: &TableOptions,
+        tb: &DbTable,
     ) -> (Base, Result<(), EtsError>) {
         let result = if self.new_object && !ok {
-            self.erase_default(options.keypos);
+            self.erase_default(tb.keypos());
             Ok(())
         } else if self.update.must_resize() {
-            match self.update.finalize_resize(node(self.bp.link()), options) {
+            match self.update.finalize_resize(node(self.bp.link()), tb) {
                 Ok(old) => {
                     let words = self.dbterm().db_size_words() as isize;
                     self.counters.add(MEM_COUNTER_ID, words);
@@ -750,7 +735,7 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 }
                 Err(error) => {
                     if self.new_object {
-                        self.erase_default(options.keypos);
+                        self.erase_default(tb.keypos());
                     }
                     Err(error)
                 }
@@ -774,10 +759,9 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (reset_static_stack), OTP-29.1.1.
-fn reset_update_stack(static_stack: &mut Option<(&mut u64, &mut DbTreeStack)>) {
-    if let Some((version, stack)) = static_stack {
-        **version += 1;
-        stack.reset(**version);
+fn reset_update_stack(static_stack: &mut Option<&mut DbTreeStack>) {
+    if let Some(stack) = static_stack {
+        stack.reset();
     }
 }
 
@@ -1289,47 +1273,22 @@ pub(in crate::db) fn split_tree(mut root: TreeDbTerm, keypos: usize) -> (Link, L
 
 /// Storage operations shared by the table stack and the CA-tree call-local stack.
 pub(in crate::db) trait StackStorage {
-    fn clear(&mut self);
     fn push(&mut self, pos: usize, node: NonNull<TreeNode>);
-    fn pop(&mut self, pos: usize) -> Option<NonNull<TreeNode>>;
-    fn top(&self, pos: usize) -> Option<NonNull<TreeNode>>;
+    fn get(&self, index: usize) -> NonNull<TreeNode>;
 }
 
-pub(in crate::db) struct OwnedStackSlots(Vec<NonNull<TreeNode>>);
+#[repr(transparent)]
+pub(in crate::db) struct OwnedStackSlots(Option<NonNull<NonNull<TreeNode>>>);
 
 pub(in crate::db) struct InlineStackSlots<'a>(&'a mut [Option<NonNull<TreeNode>>]);
 
-impl StackStorage for OwnedStackSlots {
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    fn push(&mut self, _pos: usize, node: NonNull<TreeNode>) {
-        self.0.push(node);
-    }
-
-    fn pop(&mut self, _pos: usize) -> Option<NonNull<TreeNode>> {
-        self.0.pop()
-    }
-
-    fn top(&self, pos: usize) -> Option<NonNull<TreeNode>> {
-        self.0.get(pos.checked_sub(1)?).copied()
-    }
-}
-
 impl StackStorage for InlineStackSlots<'_> {
-    fn clear(&mut self) {}
-
     fn push(&mut self, pos: usize, node: NonNull<TreeNode>) {
         self.0[pos] = Some(node);
     }
 
-    fn pop(&mut self, pos: usize) -> Option<NonNull<TreeNode>> {
-        self.0.get(pos).and_then(Option::as_ref).copied()
-    }
-
-    fn top(&self, pos: usize) -> Option<NonNull<TreeNode>> {
-        self.0.get(pos.checked_sub(1)?)?.as_ref().copied()
+    fn get(&self, index: usize) -> NonNull<TreeNode> {
+        self.0[index].expect("the tree stack holds an initialized path")
     }
 }
 
@@ -1337,17 +1296,15 @@ impl StackStorage for InlineStackSlots<'_> {
 ///
 /// Node pointers are dereferenced only while their tree is unchanged. The owner resets the
 /// table stack after mutation; CA-tree next/prev resets the local stack at each base.
+// Port of erts/emulator/beam/erl_db_tree.h (DbTreeStack), OTP-29.1.1.
+#[repr(C)]
 pub(in crate::db) struct DbTreeStack<S = OwnedStackSlots> {
-    entries: S,
     pos: usize,
     slot: usize,
-    /// The tree version the entries were taken from.
-    pub(in crate::db) version: u64,
+    entries: S,
 }
 
-// SAFETY: the entries point into the tree that owns the stack and are only used under the
-// owner's lock with a matching version, like the nodes themselves (`TreeDbTerm` is `Send + Sync`).
-unsafe impl Send for DbTreeStack<OwnedStackSlots> {}
+const _: () = assert!(size_of::<DbTreeStack>() == 3 * size_of::<usize>());
 
 /// What `slot_search` found.
 pub(in crate::db) enum SlotSearch<'a> {
@@ -1356,17 +1313,6 @@ pub(in crate::db) enum SlotSearch<'a> {
     EndOfTable,
     /// The slot is further out.
     Out,
-}
-
-impl DbTreeStack<OwnedStackSlots> {
-    pub(in crate::db) fn new() -> Self {
-        Self {
-            entries: OwnedStackSlots(Vec::new()),
-            pos: 0,
-            slot: 0,
-            version: 0,
-        }
-    }
 }
 
 impl DbTreeStack<OwnedStackSlots> {
@@ -1385,21 +1331,18 @@ impl DbTreeStack<OwnedStackSlots> {
             entries: InlineStackSlots(storage),
             pos: 0,
             slot: 0,
-            version: 0,
         }
     }
 }
 
 impl<S: StackStorage> DbTreeStack<S> {
     /// `reset_stack`.
-    pub(in crate::db) fn reset(&mut self, version: u64) {
+    pub(in crate::db) fn reset(&mut self) {
         self.clear();
         self.slot = 0;
-        self.version = version;
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
         self.pos = 0;
     }
 
@@ -1413,11 +1356,16 @@ impl<S: StackStorage> DbTreeStack<S> {
             return None;
         }
         self.pos -= 1;
-        self.entries.pop(self.pos)
+        Some(self.entries.get(self.pos))
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (TOPN_NODE), OTP-29.1.1.
+    fn top_ptr(&self, depth: usize) -> Option<NonNull<TreeNode>> {
+        Some(self.entries.get(self.pos.checked_sub(depth + 1)?))
     }
 
     pub(in crate::db) fn top<'tree>(&self, _tree: &'tree Link) -> Option<&'tree TreeNode> {
-        let node = self.entries.top(self.pos)?;
+        let node = self.top_ptr(0)?;
         // SAFETY: entries point into the tree borrowed by `_tree` and that has not been
         // changed since they were pushed (see the type's contract).
         Some(unsafe { node.as_ref() })

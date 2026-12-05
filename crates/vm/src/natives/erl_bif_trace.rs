@@ -15,9 +15,9 @@ use crate::natives::proc::{list, make_list, make_tuple, tuple2};
 use crate::process::Runtime;
 use crate::trace::raw::SessionRef;
 use crate::trace_bp::{self, BpFunction, BreakOp, TimemSnapshot};
+use crate::{Pid, ProcRef};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{Pid, ProcRef};
 use arinsal_term::{
     ErtsCodeMfa, ExportEntry, MagicBin, Term, TermBuilder, TermKind, atoms, global_atoms,
 };
@@ -325,7 +325,7 @@ pub(crate) struct FinishBp {
     functions: Vec<BpFunction>,
     exports: Vec<BpFunction>,
     session: SessionRef,
-    stager: Option<ProcRef<Process>>,
+    stager: Option<ProcRef>,
 }
 
 impl FinishBp {
@@ -433,9 +433,9 @@ fn smp_bp_finisher(data: *mut ()) {
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:574-580,2089-2094, OTP-29.1.1.
-fn resume_trace_process(runtime: &Runtime, process: ProcRef<Process>) {
+fn resume_trace_process(runtime: &Runtime, process: ProcRef) {
     let mut status = process.lock_status();
-    if process.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::EXITING == 0 {
+    if process.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING == 0 {
         runtime
             .scheduler()
             .expect("trace finisher has a scheduler")
@@ -497,7 +497,7 @@ pub(crate) fn prepare_clear_all_trace_pattern(runtime: &Runtime, session: Sessio
 // Port of erts/emulator/beam/erl_bif_trace.c:1906 (trace_info_state), OTP-29.1.1.
 pub(crate) struct TraceInfoState {
     phase: u8,
-    p: Option<ProcRef<Process>>,
+    p: Option<ProcRef>,
     session: SessionRef,
     mfa: ErtsCodeMfa,
     code_info: usize,
@@ -549,7 +549,7 @@ fn trace_info_trap(
             is_active: AtomicBool::new(true),
         },
         std::mem::size_of::<TraceInfoTrap>(),
-        arinsal_sched::unique::ordinary_ref_words(process.next_ref()),
+        crate::unique::ordinary_ref_words(process.next_ref()),
     );
     let arg = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .magic_ref(bin.clone());
@@ -745,14 +745,14 @@ pub(crate) extern "C" fn system_profile_2(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_bif_trace.c:3900 (trace_delivered_1), OTP-29.1.1.
 pub(crate) extern "C" fn trace_delivered_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     crate::natives::bif::bif_process(c_p, reg, i, |process, [target]| {
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::erts_proc_sched_data(process, |process, esdp| {
             crate::signals::trace_delivered(process, esdp, target)
         })
         .expect("trace_delivered runs on a scheduler")
     })
 }
 
-fn caller_pid(process: &Process) -> Result<arinsal_sched::Pid, VmError> {
+fn caller_pid(process: &Process) -> Result<crate::Pid, VmError> {
     process.self_pid().ok_or_else(badarg)
 }
 
@@ -973,8 +973,8 @@ fn trace(
             matches
         };
         let matches = if existing {
-            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-                arinsal_sched::erts_trace_existing(
+            crate::erts_proc_sched_data_ref(process, |esdp| {
+                crate::erts_trace_existing(
                     esdp,
                     procs,
                     |tracee, locks, refs| {
@@ -1376,7 +1376,7 @@ fn trace_info_tracee(
     };
     *reds.expect("trace-info RPC counts reductions") = 1;
     let tracee = crate::proc_create::raw::bif_process_fields(c_p.cast());
-    if tracee.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
+    if tracee.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
         return Term::atom(atoms::UNDEFINED);
     }
     let c_p = crate::native_hooks::process_from_header(c_p.cast())

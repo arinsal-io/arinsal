@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arinsal_sched::{Pid, Signal, psflg};
+use crate::{Pid, Signal, psflg};
 
 use arinsal_term::{Term, TermBuilder, size_object};
 
@@ -102,8 +102,8 @@ pub(crate) fn suspend_remote(
                     noproc: false,
                 });
             }
-            Err(arinsal_sched::SignalFreeError::NoProcess) => {}
-            Err(arinsal_sched::SignalFreeError::Busy) => {
+            Err(crate::SignalFreeError::NoProcess) => {}
+            Err(crate::SignalFreeError::Busy) => {
                 let half = target_half.take().expect("new suspend target half");
                 match scheduler.signal_ordered_node(
                     origin.into(),
@@ -150,8 +150,7 @@ pub(crate) fn send_sync_suspend(
     asynchronous: bool,
 ) -> Result<bool, VmError> {
     let tag_words = size_object(tag);
-    let mut node =
-        arinsal_sched::plain_event_node_with_fragment(Signal::SyncSuspend, 3 + tag_words + 3);
+    let mut node = crate::plain_event_node_with_fragment(Signal::SyncSuspend, 3 + tag_words + 3);
     let mut heap = node.heap_fragment().expect("sync suspend fragment");
     let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words).expect("sync suspend tag");
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
@@ -247,7 +246,7 @@ pub(crate) fn suspendee_down(
 /// Send the target half to the suspender when its suspendee exits.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
 pub(crate) fn send_suspend_down(
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     esdp: &crate::process::ErtsSchedulerData,
     target: ProcessMonitor,
 ) {
@@ -255,13 +254,8 @@ pub(crate) fn send_suspend_down(
     let origin = Pid::from_internal(target.view().other());
     let signal =
         ProcessMonitorData::half_down_signal(target, Term::atom(arinsal_term::atoms::UNDEFINED));
-    let _ = arinsal_sched::erts_proc_sig_send_signal_node(
-        esdp,
-        c_p,
-        origin,
-        signal,
-        sigtag::OP_MONITOR_DOWN,
-    );
+    let _ =
+        crate::erts_proc_sig_send_signal_node(esdp, c_p, origin, signal, sigtag::OP_MONITOR_DOWN);
 }
 
 /// `process_info(P, suspending)` rows `{Suspendee, Active, Outstanding}` for this process
@@ -306,7 +300,7 @@ pub(crate) fn resume_self(process: &mut Process) -> bool {
 // Port of erts/emulator/beam/erl_bif_persistent.c:1344-1349 (release_update_permission),
 // erl_debugger.c:306-312 (line_breakpoint_finisher) and beam_debug.c:250-257
 // (debug_bp_finisher), OTP-29.1.1.
-pub(crate) fn erts_resume_kept(runtime: &Runtime, p: arinsal_sched::ProcRef<Process>) {
+pub(crate) fn erts_resume_kept(runtime: &Runtime, p: crate::ProcRef) {
     let mut status = p.lock_status();
     if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
         runtime

@@ -4,9 +4,9 @@
 //! `do_send_to_logger`, `do_send_term_to_logger`, `erts_send_*_to_logger*`) and of
 //! erl_trace.c (`erts_queue_error_logger_message`), OTP-29.1.1.
 
+use crate::Pid;
 use crate::drv::utils::{do_send_logger_message, do_send_to_logger};
 use crate::process::Runtime;
-use arinsal_sched::Pid;
 use arinsal_term::{Term, atoms};
 
 /// Exact equality of two terms. Non-zero means equal.

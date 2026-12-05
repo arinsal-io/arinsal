@@ -13,7 +13,7 @@ use super::elink::{connection_of_handle, exit_payload_flag, send_on_connection};
 use super::{CtlHeap, badarg, local_pid_term};
 use crate::monitor_link::{Monitor, MonitorReference, node_flag, node_type};
 use crate::proc_create::{DistOrigin, DistTarget, MonitorInfo, OriginMonitor, ProcessMonitor};
-use arinsal_sched::{Pid, Signal, plain_event_node};
+use crate::{Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
 
 /// The local process a `DOP_MONITOR_P` names, and the name it was named by: an internal
@@ -114,7 +114,7 @@ pub(super) fn incoming_demonitor(
     if let Some(pid) = watched.as_pid_data() {
         let payload = Signal::DistDemonitor(Term::NON_VALUE);
         let words = arinsal_term::size_object(reference);
-        let mut node = arinsal_sched::plain_event_node_with_fragment(payload, words);
+        let mut node = crate::plain_event_node_with_fragment(payload, words);
         let reference = arinsal_term::copy_struct(
             reference,
             &mut node.heap_fragment().expect("distributed demonitor heap"),
@@ -298,7 +298,7 @@ pub(crate) fn handle_dist_demonitor(
 /// Deliver one detached monitor half as a DOWN or a demonitor signal.
 // Port of erts/emulator/beam/dist.c (monitor_connection_down), OTP-29.1.1.
 pub(super) fn monitor_connection_down(
-    scheduler: &arinsal_sched::Scheduler<crate::Process>,
+    scheduler: &crate::Scheduler,
     monitor: ProcessMonitor,
 ) -> isize {
     if monitor.view().is_target() {
@@ -319,7 +319,7 @@ pub(super) fn monitor_connection_down(
 /// waiting for a spawn result that will not come.
 // Port of erts/emulator/beam/dist.c:326 (dist_pend_spawn_exit_connection_down), OTP-29.1.1.
 pub(super) fn dist_pend_spawn_exit_connection_down(
-    scheduler: &arinsal_sched::Scheduler<crate::Process>,
+    scheduler: &crate::Scheduler,
     monitor: ProcessMonitor,
 ) -> isize {
     if let Some(target) = monitor.view().info().dist_target()
@@ -335,10 +335,7 @@ pub(super) fn dist_pend_spawn_exit_connection_down(
 /// never join it.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down with
 // am_noconnection), OTP-29.1.1.
-pub(crate) fn send_monitor_down_noconnection(
-    scheduler: &arinsal_sched::Scheduler<crate::Process>,
-    half: ProcessMonitor,
-) {
+pub(crate) fn send_monitor_down_noconnection(scheduler: &crate::Scheduler, half: ProcessMonitor) {
     let view = half.view();
     let watcher = Pid::from_internal(view.other());
     let _ = scheduler.signal(

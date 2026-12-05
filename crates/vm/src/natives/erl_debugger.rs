@@ -1,11 +1,11 @@
 //! OTP debugger BIFs and debugger event delivery.
 
+use crate::Pid;
 use crate::code_ix::{ErtsCodeBarrier, erts_active_code_ix};
 use crate::module::ModuleInstance;
 use crate::process::Runtime;
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_sched::Pid;
 use arinsal_term::{Term, TermKind, from_owned, global_atoms, size_object, to_owned};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -367,7 +367,7 @@ fn whereis(process: &Process) -> Result<Term, VmError> {
 /// Port of erts/emulator/beam/erl_debugger.c:256-274 (`finish_line_bp`).
 struct FinishLineBpInner {
     /// `finish_line_bp.process`.
-    process: Option<arinsal_sched::ProcRef<crate::Process>>,
+    process: Option<crate::ProcRef>,
     runtime: Option<&'static Runtime>,
     instance: Option<&'static ModuleInstance>,
     line: u32,
@@ -395,7 +395,7 @@ static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
 /// Port of erts/emulator/beam/beam_debug.c:197-204 (`finish_debug_bp`).
 struct FinishDebugBpInner {
     /// `finish_debug_bp.process`.
-    process: Option<arinsal_sched::ProcRef<crate::Process>>,
+    process: Option<crate::ProcRef>,
     runtime: Option<&'static Runtime>,
     functions: Vec<crate::trace_bp::BpFunction>,
     enabled: bool,
@@ -607,7 +607,7 @@ fn breakpoint(
             process
                 .signal_probe()
                 .expect("a running caller")
-                .erts_proc_inc_refc::<crate::Process>(),
+                .erts_proc_inc_refc(),
         );
         inner.runtime = Some(runtime);
         inner.instance = Some(instance);
@@ -1111,7 +1111,7 @@ fn debug_breakpoint(process: &mut Process, pattern: Term, enable: Term) -> Resul
             process
                 .signal_probe()
                 .expect("a running caller")
-                .erts_proc_inc_refc::<crate::Process>(),
+                .erts_proc_inc_refc(),
         );
         inner.runtime = Some(runtime);
         inner.functions = functions;

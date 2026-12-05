@@ -4,12 +4,12 @@
 //! ptab_list_continue), OTP-29.1.1. Each invocation keeps its table walk in a magic binary and
 //! resumes through the ordinary `erlang:ptab_list_continue/2` bif_table export.
 
+use crate::Scheduler;
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use crate::{ExportTrap, Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::Scheduler;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
 use std::sync::Arc;
@@ -51,7 +51,7 @@ enum PtabListBifState {
 }
 
 enum PtabListTable {
-    Processes(Arc<Scheduler<Process>>),
+    Processes(Arc<Scheduler>),
     Ports {
         runtime: &'static crate::process::Runtime,
         port_zero: Term,
@@ -59,7 +59,7 @@ enum PtabListTable {
 }
 
 enum PtabListSnapshot {
-    Processes(arinsal_sched::PtabListSnapshot<Process>),
+    Processes(crate::PtabListSnapshot),
     Ports(crate::port::PortPtabListSnapshot),
 }
 
@@ -304,7 +304,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
     let state = MagicBin::with_erts_payload_size_and_refn(
         TrapContext::new(PtabListBifData::new(ptab)),
         ERTS_PTAB_LIST_STATE_SIZE,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     let mut accumulator = Term::NIL;
     let done = if reds_left < MIN_START_REDS {

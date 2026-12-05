@@ -2,10 +2,10 @@
 //!
 //! Port of erts/emulator/beam/erl_trace.c, OTP-29.1.1.
 
+use crate::{ErtsProcLocks, ErtsSchedulerData, Pid, ProcRef};
 use crate::{Process, VmError, process::Message};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{ErtsProcLocks, ErtsSchedulerData, Pid, ProcRef};
 use arinsal_term::{Term, TermBuilder, VecHeap, copy_term, from_owned, global_atoms, to_owned};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -16,10 +16,10 @@ use std::sync::{Arc, OnceLock};
 pub(crate) mod raw;
 
 pub(crate) const SEND: u64 = 1 << 4;
-pub(crate) const RECEIVE: u64 = arinsal_sched::F_TRACE_RECEIVE as u64;
+pub(crate) const RECEIVE: u64 = crate::F_TRACE_RECEIVE as u64;
 pub(crate) const SET_ON_SPAWN: u64 = 1 << 6;
 pub(crate) const SET_ON_FIRST_SPAWN: u64 = 1 << 7;
-pub(crate) const SET_ON_LINK: u64 = arinsal_sched::F_TRACE_SOL as u64;
+pub(crate) const SET_ON_LINK: u64 = crate::F_TRACE_SOL as u64;
 pub(crate) const PROCS: u64 = 1 << 11;
 pub(crate) const RUNNING: u64 = 1 << 13;
 pub(crate) const GC: u64 = 1 << 14;
@@ -34,7 +34,7 @@ pub(crate) const RETURN_TO: u64 = 1 << 16;
 pub(crate) const RETURN_TO_MARK: u64 = 1 << 25;
 
 pub(crate) const SILENT: u64 = 1 << 17;
-pub(crate) const FIRST_LINK: u64 = arinsal_sched::F_TRACE_SOL1 as u64;
+pub(crate) const FIRST_LINK: u64 = crate::F_TRACE_SOL1 as u64;
 pub(crate) const GARBAGE_COLLECTION: u64 = 1 << 14;
 pub(crate) const RUNNING_PORTS: u64 = 1 << 20;
 pub(crate) const RUNNING_PROCS: u64 = 1 << 21;
@@ -477,9 +477,9 @@ impl crate::db::match_spec::MatchContext for CallMatchContext {
 }
 
 /// `ErtsTracerRef` of a process or port in this runtime.
-pub(crate) type TracerRef = arinsal_sched::ErtsTracerRef<Tracer, raw::SessionPointer>;
-pub(crate) type TracerRefs = arinsal_sched::ErtsTracee<Tracer, raw::SessionPointer>;
-type TracerRefSnapshot = arinsal_sched::TracerRefSnapshot<Tracer, raw::SessionRef>;
+pub(crate) type TracerRef = crate::ErtsTracerRef<Tracer, raw::SessionPointer>;
+pub(crate) type TracerRefs = crate::ErtsTracee<Tracer, raw::SessionPointer>;
+type TracerRefSnapshot = crate::TracerRefSnapshot<Tracer, raw::SessionRef>;
 
 /// `ERTS_P_ALL_TRACE_FLAGS(p)`: the trace flags summary word of `pid`, read without a lock.
 /// The process itself reads it through its own struct, others through the process table.
@@ -605,7 +605,7 @@ fn enabled_tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
         && process.self_pid() == Some(pid)
         && let Some(probe) = process.signal_probe()
     {
-        probe.erts_change_own_tracee::<Process, _>(F_SENSITIVE, |refs| {
+        probe.erts_change_own_tracee::<_>(F_SENSITIVE, |refs| {
             refs.retain(|reference| {
                 !dead
                     .iter()
@@ -626,7 +626,7 @@ fn change_tracee_locked<R>(
     change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> Option<R> {
     let c_p = process.signal_probe().expect("trace changes hold MAIN");
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+    crate::erts_proc_sched_data_ref(process, |esdp| {
         c_p.erts_change_proc_tracee(esdp, pid, F_SENSITIVE, |_, _, refs| change(refs))
             .ok()
     })
@@ -668,7 +668,7 @@ fn change_port_tracer_refs<R>(
 
 /// `F_SENSITIVE` (`F_TRACE_FLAG(0)`): kept in the trace flags summary word of the process.
 // Port of erts/emulator/beam/erl_process.h (F_SENSITIVE), OTP-29.1.1.
-pub(crate) use arinsal_sched::F_SENSITIVE;
+pub(crate) use crate::F_SENSITIVE;
 
 /// `ERTS_IS_P_TRACED`'s sensitive test (`ERTS_P_ALL_TRACE_FLAGS(p) & F_SENSITIVE`) on `pid`:
 /// its summary word, read without a lock.
@@ -843,7 +843,7 @@ pub(crate) struct ErtsTraceSession {
     ref_count: AtomicUsize,
     destroy_pending: AtomicBool,
     runtime: Option<&'static crate::process::Runtime>,
-    later_op: arinsal_sched::ErtsThrPrgrLaterOp,
+    later_op: crate::ErtsThrPrgrLaterOp,
     state: AtomicU32,
     tracer: std::sync::RwLock<Tracer>,
     name_atom: arinsal_term::Atom,
@@ -876,7 +876,7 @@ impl ErtsTraceSession {
             ref_count: AtomicUsize::new(1),
             destroy_pending: AtomicBool::new(false),
             runtime: Some(runtime),
-            later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            later_op: crate::ErtsThrPrgrLaterOp::new(),
             state: AtomicU32::new(TRACE_SESSION_ALIVE),
             tracer: std::sync::RwLock::new(tracer),
             name_atom,
@@ -897,7 +897,7 @@ impl ErtsTraceSession {
             ref_count: AtomicUsize::new(0),
             destroy_pending: AtomicBool::new(false),
             runtime: None,
-            later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            later_op: crate::ErtsThrPrgrLaterOp::new(),
             state: AtomicU32::new(TRACE_SESSION_ALIVE),
             tracer: std::sync::RwLock::new(Tracer::Default),
             name_atom: global_atoms()
@@ -1029,15 +1029,9 @@ pub(crate) fn handle_trace_clean_rpc(
     if let Some(cleaner) = runtime.reg.whereis_proc_str("erts_trace_cleaner") {
         let pid = Term::from(process.pid());
         crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-            arinsal_sched::erts_proc_lookup(esdp, cleaner, |rp| {
-                let message = arinsal_sched::erts_alloc_message_term(pid);
-                let _ = arinsal_sched::erts_queue_proc_message(
-                    esdp,
-                    process,
-                    rp.proc_ref(),
-                    0,
-                    message,
-                );
+            crate::erts_proc_lookup(esdp, cleaner, |rp| {
+                let message = crate::erts_alloc_message_term(pid);
+                let _ = crate::erts_queue_proc_message(esdp, process, rp.proc_ref(), 0, message);
             });
         });
     }
@@ -1163,7 +1157,7 @@ pub(crate) fn start_trace(
     tracer: &Tracer,
 ) -> Option<bool> {
     let caller = process.signal_probe().expect("trace has a calling process");
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+    crate::erts_proc_sched_data_ref(process, |esdp| {
         caller
             .erts_change_proc_tracee(esdp, pid, F_SENSITIVE, |tracee, locks, refs| {
                 start_tracee(
@@ -1193,11 +1187,7 @@ pub(crate) fn start_tracee(
     how_on: bool,
     flags: u64,
     tracer: &Tracer,
-    process: Option<(
-        &ErtsSchedulerData<Process>,
-        &ProcRef<Process>,
-        ErtsProcLocks,
-    )>,
+    process: Option<(&ErtsSchedulerData, &ProcRef, ErtsProcLocks)>,
 ) -> bool {
     if how_on
         && let Some(reference) = refs
@@ -1211,9 +1201,9 @@ pub(crate) fn start_tracee(
     if how_on
         && flags & RECEIVE != 0
         && let Some((esdp, tracee, locks)) = process
-        && tracee.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::MSG_SIG_IN_Q != 0
+        && tracee.proc_state().load(Ordering::Relaxed) & crate::psflg::MSG_SIG_IN_Q != 0
     {
-        arinsal_sched::erts_proc_notify_new_message(esdp, tracee, locks);
+        crate::erts_proc_notify_new_message(esdp, tracee, locks);
     }
     true
 }
@@ -1395,7 +1385,7 @@ pub(crate) fn emit_port_event(
 /// table while it terminates.
 pub(crate) fn emit_port_event_scoped(
     port_handle: &crate::port::Port,
-    scheduler: &arinsal_sched::Scheduler<Process>,
+    scheduler: &crate::Scheduler,
     class: u64,
     name: &str,
     fields: &[Term],
@@ -1759,10 +1749,7 @@ pub(crate) fn session_flags(process: &Process, session: u64, pid: Pid) -> u64 {
 /// The probe of `process` when `pid` is the process we run as: `c_p` holds MAIN, so its refs are
 /// read without TRACE and without a copy.
 // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref on `&c_p->common`), OTP-29.1.1.
-fn running_probe(
-    process: &Process,
-    pid: Pid,
-) -> Option<arinsal_sched::SignalProbe<crate::process::Message>> {
+fn running_probe(process: &Process, pid: Pid) -> Option<crate::SignalProbe> {
     (process.self_pid() == Some(pid))
         .then(|| process.signal_probe().copied())
         .flatten()
@@ -2007,7 +1994,7 @@ fn match_trace_operation(c_p: &Process, session: u64, name: &str, args: &[Term])
 // Port of erts/emulator/beam/erl_db_util.c:3007-3018 (matchSilent), OTP-29.1.1.
 fn set_session_silent(process: &Process, session: u64, silent: bool) {
     let c_p = process.signal_probe().expect("matchSilent holds MAIN");
-    c_p.erts_change_own_tracee::<Process, _>(F_SENSITIVE, |refs| {
+    c_p.erts_change_own_tracee::<_>(F_SENSITIVE, |refs| {
         if let Some(reference) = refs.find_mut(|reference| reference.session.key() == session) {
             let flags = reference.flags();
             reference.set_flags(if silent {
@@ -2090,7 +2077,7 @@ pub(crate) fn delete_unalive_refs(refs: &mut TracerRefs) {
 
 /// `delete_all_trace_refs` of the exiting process.
 // Port of erts/emulator/beam/erl_trace.c:3774 (delete_all_trace_refs), OTP-29.1.1.
-pub(crate) fn clear(c_p: &crate::erl_process::Process<Process>) {
+pub(crate) fn clear(c_p: &crate::erl_process::Process) {
     c_p.change_own_tracee(F_SENSITIVE, TracerRefs::clear);
 }
 
@@ -3121,7 +3108,7 @@ fn send_return_event(
     fields: &[Term],
 ) {
     let probe = *process.signal_probe().expect("return tracing holds MAIN");
-    let tracee = probe.process::<Process>();
+    let tracee = probe.process();
     let id = tracee.pid().into();
     send_to_tracer_nif_raw(
         Some(NonNull::from(process)),
@@ -3146,7 +3133,7 @@ fn send_return_event(
 // erts_get_new_proc_tracing, new_tracer_ref, get_tracer_ref, erts_tracer_update), OTP-29.1.1.
 pub(crate) fn erl_create_process_tracer_refs(
     process: &Process,
-    spawned: &mut arinsal_sched::SpawnedProcess<<crate::Process as arinsal_sched::Task>::Message>,
+    spawned: &mut crate::SpawnedProcess,
     parent: Pid,
     linked: bool,
 ) {
@@ -3200,7 +3187,7 @@ pub(crate) fn erl_create_process_tracer_refs(
     }
     // The child's refs are written in place, under the locks its creator holds; the parent's
     // trace flags replace a same-session new-process default.
-    spawned.erts_change_tracee::<crate::Process, _>(F_SENSITIVE, |refs| {
+    spawned.erts_change_tracee::<_>(F_SENSITIVE, |refs| {
         if walk_new_procs {
             walk_sessions(runtime, |session| {
                 let (flags, tracer) =
@@ -3231,8 +3218,8 @@ pub(crate) fn erl_create_process_tracer_refs(
 // Port of erts/emulator/beam/erl_process.c:12872-12902 (erl_create_process: trace_proc_spawn),
 // OTP-29.1.1.
 pub(crate) fn spawned(
-    parent: &crate::erl_process::Process<Process>,
-    child: &crate::erl_process::Process<Process>,
+    parent: &crate::erl_process::Process,
+    child: &crate::erl_process::Process,
     mfa: Term,
     linked: bool,
 ) {
@@ -3255,25 +3242,22 @@ pub(crate) fn spawned(
 pub(crate) fn spawn_interested(
     process: &Process,
     parent: Pid,
-    child: &arinsal_sched::SpawnedProcess<<crate::Process as arinsal_sched::Task>::Message>,
+    child: &crate::SpawnedProcess,
 ) -> bool {
-    flags(process, parent) & PROCS != 0
-        || child
-            .erts_trace_flags::<crate::Process>()
-            .is_some_and(|word| is_traced_word(word, PROCS))
+    flags(process, parent) & PROCS != 0 || is_traced_word(child.erts_trace_flags(), PROCS)
 }
 
 /// Apply one ordered `TRACE_CHANGE_STATE` operation to the receiving process.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565 (handle_trace_change_state), OTP-29.1.1.
 pub(crate) fn handle_trace_change_state(
-    c_p: &arinsal_sched::SignalProbe<crate::process::Message>,
+    c_p: &crate::SignalProbe,
     flags_on: u64,
     flags_off: u64,
     tracer: &Tracer,
     session: &raw::SessionRef,
 ) {
     let session = session.get();
-    c_p.erts_change_own_tracee::<Process, _>(F_SENSITIVE, |refs| {
+    c_p.erts_change_own_tracee::<_>(F_SENSITIVE, |refs| {
         if let Some(reference) = refs.find_mut(|reference| same_trace_session(reference, session)) {
             reference.set_flags((reference.flags() | flags_on) & !flags_off);
             if !matches!(tracer, Tracer::Default) {
@@ -3290,7 +3274,7 @@ pub(crate) fn handle_trace_change_state(
 }
 
 /// Emit a schedule event for the process whose MAIN lock the caller holds.
-pub(crate) fn trace_sched(tracee: &crate::erl_process::Process<Process>, flags: u64, name: &str) {
+pub(crate) fn trace_sched(tracee: &crate::erl_process::Process, flags: u64, name: &str) {
     // Port of erts/emulator/beam/erl_trace.c:704 (trace_sched), OTP-29.1.1.
     raw::for_each_tracer_ref(tracee, |reference| {
         reference.flags() & flags != 0 && trace_sched_session(tracee, name, reference)
@@ -3299,11 +3283,7 @@ pub(crate) fn trace_sched(tracee: &crate::erl_process::Process<Process>, flags: 
 
 /// Check a schedule-in ref's status before selecting its event, including call-only refs.
 // Port of erts/emulator/beam/erl_process.c:10521 (trace_schedule_in), OTP-29.1.1.
-pub(crate) fn trace_sched_in(
-    tracee: &crate::erl_process::Process<Process>,
-    flags: u64,
-    name: &str,
-) {
+pub(crate) fn trace_sched_in(tracee: &crate::erl_process::Process, flags: u64, name: &str) {
     raw::for_each_tracer_ref(tracee, |reference| {
         let enabled = tracer_ref_enabled(reference, tracee.pid().into(), 0, "trace_status");
         if enabled == Term::atom(arinsal_term::atoms::TRACE) {
@@ -3316,7 +3296,7 @@ pub(crate) fn trace_sched_in(
 
 // Port of erts/emulator/beam/erl_trace.c:719 (trace_sched_session), OTP-29.1.1.
 fn trace_sched_session(
-    tracee: &crate::erl_process::Process<Process>,
+    tracee: &crate::erl_process::Process,
     name: &str,
     reference: &TracerRef,
 ) -> bool {
@@ -3326,7 +3306,7 @@ fn trace_sched_session(
         return remove_tracer_ref(enabled);
     }
     let current = NonNull::new(tracee.as_ptr()).expect("scheduled process");
-    let mfa = if tracee.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::EXITING == 0 {
+    let mfa = if tracee.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING == 0 {
         raw::running_mfa(current)
     } else {
         None
@@ -3349,11 +3329,7 @@ fn trace_sched_session(
 
 /// Emit a process event to the live tracee refs under MAIN.
 // Port of erts/emulator/beam/erl_trace.c (trace_proc), OTP-29.1.1.
-pub(crate) fn trace_proc(
-    tracee: &crate::erl_process::Process<Process>,
-    name: &str,
-    fields: &[Term],
-) {
+pub(crate) fn trace_proc(tracee: &crate::erl_process::Process, name: &str, fields: &[Term]) {
     if !is_traced_word(tracee.erts_trace_flags(), PROCS) {
         return;
     }
@@ -3392,7 +3368,7 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
     let (node, sender) = arinsal_term::raw::pid_node_name(from)
         .map_or((from, undefined), |node| (Term::atom(node), from));
     let probe = *receiver.signal_probe().expect("receiver holds MAIN");
-    let tracee = probe.process::<Process>();
+    let tracee = probe.process();
     let id = tracee.pid().into();
     raw::with_tracee_refs(probe, |refs| {
         for reference in refs
@@ -3448,7 +3424,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
             .expect("send tracing holds sender MAIN");
         (*sender.signal_probe().expect("live tracee"), sender.runtime)
     };
-    let tracee = probe.process::<Process>();
+    let tracee = probe.process();
     let id = tracee.pid().into();
     raw::for_each_tracer_ref(tracee, |reference| {
         if reference.flags() & SEND == 0 {
@@ -3480,7 +3456,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
                 context.take_message(&mut scratch)
             }
         };
-        let delay = arinsal_sched::erts_thr_progress_unmanaged_delay();
+        let delay = crate::erts_thr_progress_unmanaged_delay();
         let missing = if let Some(pid) = Pid::from_term(to) {
             !runtime
                 .scheduler()
@@ -3726,7 +3702,7 @@ fn emit_filtered_without_ctx(
 // erts/emulator/beam/erl_trace.c:3150-3260 (send_to_tracer_nif), OTP-29.1.1.
 fn deliver(
     process: &mut Process,
-    tracee: Option<&crate::erl_process::Process<Process>>,
+    tracee: Option<&crate::erl_process::Process>,
     tracer: &Tracer,
     event: TraceEvent<'_>,
 ) {
@@ -3752,7 +3728,7 @@ fn deliver(
 
 fn send_to_tracer_nif(
     c_p: Option<NonNull<Process>>,
-    tracee: Option<&crate::erl_process::Process<Process>>,
+    tracee: Option<&crate::erl_process::Process>,
     tracer: &Tracer,
     event: TraceEvent<'_>,
 ) {
@@ -3812,7 +3788,7 @@ fn remove_tracer_ref(action: Term) -> bool {
 // Port of erts/emulator/beam/erl_trace.c:3181 (send_to_tracer_nif_raw), OTP-29.1.1.
 fn send_to_tracer_nif_raw(
     c_p: Option<NonNull<Process>>,
-    tracee: Option<&crate::erl_process::Process<Process>>,
+    tracee: Option<&crate::erl_process::Process>,
     tracer: &Tracer,
     event: TraceEvent<'_>,
 ) {
@@ -3833,7 +3809,7 @@ fn send_to_tracer_nif_raw(
     };
     // Port of erts/emulator/beam/erl_trace.c:3216-3219 (F_TRACE_SCHED_NO option), OTP-29.1.1.
     let scheduler_id = (event.flags & SCHEDULER_ID != 0).then(|| {
-        Term::small(arinsal_sched::erts_get_scheduler_id() as i64).expect("scheduler ID is small")
+        Term::small(crate::erts_get_scheduler_id() as i64).expect("scheduler ID is small")
     });
     let timestamp = if event.flags & TIMESTAMP != 0 {
         Some(Term::atom(arinsal_term::atoms::TIMESTAMP))
@@ -3865,7 +3841,7 @@ fn send_to_tracer_nif_raw(
 /// Send a sequential trace event with no current Erlang process.
 // Port of erts/emulator/beam/erl_trace.c:1023 (seq_trace_output_generic), OTP-29.1.1.
 pub(crate) fn send_seq_trace(
-    tracee: &crate::erl_process::Process<Process>,
+    tracee: &crate::erl_process::Process,
     tracer: &Tracer,
     flags: u64,
     label: Term,
@@ -3965,7 +3941,7 @@ pub(crate) fn session_handle(
     arinsal_term::MagicBin::with_erts_payload_size_and_refn(
         TraceSessionHandle { session },
         248,
-        arinsal_sched::unique::ordinary_ref_words(process.next_ref()),
+        crate::unique::ordinary_ref_words(process.next_ref()),
     )
 }
 

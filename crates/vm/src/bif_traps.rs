@@ -129,7 +129,7 @@ mod export_trap_tests {
     #[test]
     fn export_trap_arguments_survive_a_collection_while_trapped() {
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let tuple = TermBuilder::new(&mut process.heap)
             .tuple(&[Term::small(7).unwrap(), Term::small(8).unwrap()])
             .unwrap();

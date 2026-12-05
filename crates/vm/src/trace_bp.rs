@@ -3,9 +3,9 @@
 //! Port of per-function breakpoint and debugger state from erts/emulator/beam/beam_bp.c,
 //! beam_debug.c, and erl_debugger.c, OTP-29.1.1.
 
+use crate::Pid;
 use crate::Process;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::Pid;
 use arinsal_term::{ErtsCodeMfa, Term};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -1578,7 +1578,7 @@ pub(crate) fn register_debugger(process: &Process, pid: Pid) -> Result<u64, ()> 
     }) {
         return Err(());
     }
-    registration.session = arinsal_sched::erts_sched_local_random(u64::from(registration.session));
+    registration.session = crate::erts_sched_local_random(u64::from(registration.session));
     registration.pid = Some(pid);
     Ok(u64::from(registration.session))
 }

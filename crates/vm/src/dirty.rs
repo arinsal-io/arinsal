@@ -41,7 +41,7 @@ impl Process {
         // erl_nif.c:529 and bif.c:5815: a shadow still flushes when its real process is
         // EXITING, but leaves the exit PC and registers belonging to the normal scheduler.
         let exiting = |c_p: &crate::process::CP<'_>| {
-            c_p.state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0
+            c_p.state().load(Ordering::Acquire) & crate::psflg::EXITING != 0
         };
         let (sproc, env) = match *done {
             DirtyDone::Nif(result, mut env, shadow) => {

@@ -3,14 +3,14 @@
 use super::{ErtsTracee, ErtsTracerRef, F_SENSITIVE};
 
 // Port of erts/emulator/beam/erl_process.c:11752 (erts_schedule_flush_trace_messages), OTP-29.1.1.
-pub(super) fn schedule_flush_dirty_trace_messages<T: super::Task>(pid: super::Pid) {
+pub(super) fn schedule_flush_dirty_trace_messages(pid: super::Pid) {
     let arg = std::ptr::without_provenance_mut(arinsal_term::Term::from(pid).word() as usize);
     // SAFETY: flush_dirty_trace_messages interprets the opaque argument as an immediate PID.
     unsafe {
-        arinsal_sched::erts_schedule_misc_aux_work(1, super::flush_dirty_trace_messages::<T>, arg);
+        crate::erts_schedule_misc_aux_work(1, super::flush_dirty_trace_messages, arg);
     }
 }
-use crate::erl_process::{ErtsTracerRefs, Event, Pid, Process, SignalMessage, Task};
+use crate::erl_process::{ErtsTracerRefs, Event, Pid, Process};
 use crate::sig_queue::{InqField, NodePtr, SignalQueue};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::message::{NODE_HEADER_BYTES, OwnedSignal, sigtag};
@@ -20,49 +20,49 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:161-167 (ErtsSigTraceInfo), OTP-29.1.1.
 #[repr(C)]
-struct ErtsSigTraceInfo<M: SignalMessage> {
+struct ErtsSigTraceInfo {
     common: [usize; NODE_HEADER_BYTES / size_of::<usize>()],
     flags_on: u64,
     flags_off: u64,
-    tracer: M::Tracer,
-    session: M::TraceSessionOwner,
+    tracer: crate::trace::Tracer,
+    session: crate::TraceSessionRef,
 }
 
 /// Ownership of one `ErtsSigTraceInfo`, transferred from the signal queue.
-pub struct TraceInfo<M: SignalMessage>(NonNull<ErtsSigTraceInfo<M>>);
+pub struct TraceInfo(NonNull<ErtsSigTraceInfo>);
 
 // SAFETY: the node has one owner and its tracer and counted session can move across threads.
-unsafe impl<M: SignalMessage> Send for TraceInfo<M> {}
+unsafe impl Send for TraceInfo {}
 
-impl<M: SignalMessage> std::fmt::Debug for TraceInfo<M> {
+impl std::fmt::Debug for TraceInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("ErtsSigTraceInfo").field(&self.0).finish()
     }
 }
 
-impl<M: SignalMessage> PartialEq for TraceInfo<M> {
+impl PartialEq for TraceInfo {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<M: SignalMessage> Eq for TraceInfo<M> {}
+impl Eq for TraceInfo {}
 
-impl<M: SignalMessage> TraceInfo<M> {
+impl TraceInfo {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (sig_enqueue_trace), OTP-29.1.1.
     pub(super) fn into_signal(
         flags_on: u64,
         flags_off: u64,
-        tracer: M::Tracer,
-        session: M::TraceSessionOwner,
-    ) -> OwnedSignal<Event<M>> {
-        let bytes = size_of::<ErtsSigTraceInfo<M>>();
+        tracer: crate::trace::Tracer,
+        session: crate::TraceSessionRef,
+    ) -> OwnedSignal<Event> {
+        let bytes = size_of::<ErtsSigTraceInfo>();
         let block = erts_alloc_fnf(ErtsAlcType::SIG_DATA, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIG_DATA, bytes));
         // SAFETY: the fresh SIG_DATA block is aligned and sized for the signal.
         unsafe {
             block
-                .cast::<ErtsSigTraceInfo<M>>()
+                .cast::<ErtsSigTraceInfo>()
                 .as_ptr()
                 .write(ErtsSigTraceInfo {
                     common: [0; NODE_HEADER_BYTES / size_of::<usize>()],
@@ -96,15 +96,15 @@ impl<M: SignalMessage> TraceInfo<M> {
     /// The header must be a live trace-info node held by the receiver.
     pub unsafe fn with_header<R>(
         header: NonNull<u8>,
-        f: impl FnOnce(u64, u64, &M::Tracer, &M::TraceSessionOwner) -> R,
+        f: impl FnOnce(u64, u64, &crate::trace::Tracer, &crate::TraceSessionRef) -> R,
     ) -> R {
         // SAFETY: the receiver owns the queue node throughout this read.
-        let info = unsafe { header.cast::<ErtsSigTraceInfo<M>>().as_ref() };
+        let info = unsafe { header.cast::<ErtsSigTraceInfo>().as_ref() };
         f(info.flags_on, info.flags_off, &info.tracer, &info.session)
     }
 }
 
-impl<M: SignalMessage> Drop for TraceInfo<M> {
+impl Drop for TraceInfo {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_trace_info), OTP-29.1.1.
     fn drop(&mut self) {
         // SAFETY: this is the only owner of the tracer, session and allocated signal.
@@ -185,7 +185,7 @@ impl<Tr, S> ErtsTracee<Tr, S> {
     }
 }
 
-impl<T: Task> Process<T> {
+impl Process {
     // Port of erts/emulator/beam/erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
     pub(crate) fn publish_trace_flags(&self) {
         // SAFETY: the tracee's MAIN and minor locks keep all refs stable for this read.
@@ -214,19 +214,13 @@ impl<T: Task> Process<T> {
     pub unsafe fn erts_for_each_tracer_ref(
         &self,
         mut remove: impl FnMut(
-            &super::ErtsTracerRef<
-                <T::Message as SignalMessage>::Tracer,
-                <T::Message as SignalMessage>::TraceSession,
-            >,
+            &super::ErtsTracerRef<crate::trace::Tracer, crate::TraceSessionPointer>,
         ) -> bool,
     ) {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned());
         // SAFETY: MAIN excludes all structural writers while the callback runs.
-        let mut next = unsafe {
-            self.tracee()
-                .read(|refs: &ErtsTracerRefs<T::Message>| refs.first_ref)
-        };
+        let mut next = unsafe { self.tracee().read(|refs: &ErtsTracerRefs| refs.first_ref) };
         while let Some(pointer) = next {
             // SAFETY: MAIN keeps this node live until we unlink it below.
             let node = unsafe { pointer.as_ref() };
@@ -241,18 +235,18 @@ impl<T: Task> Process<T> {
 }
 
 // Port of erts/emulator/beam/erl_process.h (ErlTraceMessageQueue), OTP-29.1.1.
-pub(super) struct ErlTraceMessageQueue<M: SignalMessage> {
+pub(super) struct ErlTraceMessageQueue {
     next: Option<NonNull<Self>>,
     receiver: Pid,
     first: UnsafeCell<Option<NodePtr>>,
     last: Cell<InqField>,
-    _messages: std::marker::PhantomData<Event<M>>,
+    _messages: std::marker::PhantomData<Event>,
     len: Cell<usize>,
 }
 
-impl<M: SignalMessage> ErlTraceMessageQueue<M> {
+impl ErlTraceMessageQueue {
     // Port of erts/emulator/beam/erl_nif.c (enif_send), OTP-29.1.1.
-    pub(super) fn push_back_node(&self, message: OwnedSignal<Event<M>>) {
+    pub(super) fn push_back_node(&self, message: OwnedSignal<Event>) {
         let node: NodePtr = message.into_raw().cast();
         // SAFETY: TRACE protects the run. `last` names its final link or the entry's `first`.
         unsafe {
@@ -264,7 +258,7 @@ impl<M: SignalMessage> ErlTraceMessageQueue<M> {
     }
 
     // Port of erts/emulator/beam/erl_nif.c (erts_flush_trace_messages), OTP-29.1.1.
-    fn detach(&self, messages: &mut SignalQueue<Event<M>>) -> usize {
+    fn detach(&self, messages: &mut SignalQueue<Event>) -> usize {
         // SAFETY: TRACE protects the run, or this is the sole owner dropping the entry.
         let first = unsafe { self.first.get().replace(None) };
         let last = self.last.replace(self.first.get());
@@ -277,7 +271,7 @@ impl<M: SignalMessage> ErlTraceMessageQueue<M> {
     }
 }
 
-impl<M: SignalMessage> Drop for ErlTraceMessageQueue<M> {
+impl Drop for ErlTraceMessageQueue {
     fn drop(&mut self) {
         let mut messages = SignalQueue::new_unbound();
         messages.init();
@@ -287,25 +281,20 @@ impl<M: SignalMessage> Drop for ErlTraceMessageQueue<M> {
 
 /// `Process.trace_msg_q`, a linked list of FIFO message chains, one per receiver.
 #[repr(transparent)]
-pub(crate) struct TraceMessageQueues<M: SignalMessage> {
-    first: Option<NonNull<ErlTraceMessageQueue<M>>>,
+#[derive(Default)]
+pub(crate) struct TraceMessageQueues {
+    first: Option<NonNull<ErlTraceMessageQueue>>,
 }
 
 // SAFETY: `TraceMessageQueues` owns the links and messages. TRACE protects access to them.
-unsafe impl<M: SignalMessage> Send for TraceMessageQueues<M> {}
+unsafe impl Send for TraceMessageQueues {}
 
-impl<M: SignalMessage> Default for TraceMessageQueues<M> {
-    fn default() -> Self {
-        Self { first: None }
-    }
-}
-
-impl<M: SignalMessage> TraceMessageQueues<M> {
+impl TraceMessageQueues {
     pub(crate) fn is_empty(&self) -> bool {
         self.first.is_none()
     }
 
-    pub(super) fn for_receiver(&self, receiver: Pid) -> Option<&ErlTraceMessageQueue<M>> {
+    pub(super) fn for_receiver(&self, receiver: Pid) -> Option<&ErlTraceMessageQueue> {
         let mut next = self.first;
         while let Some(pointer) = next {
             // SAFETY: every node is in this list while TRACE is held.
@@ -318,8 +307,8 @@ impl<M: SignalMessage> TraceMessageQueues<M> {
         None
     }
 
-    pub(crate) fn insert(&mut self, receiver: Pid, message: OwnedSignal<Event<M>>) {
-        let size = std::mem::size_of::<ErlTraceMessageQueue<M>>();
+    pub(crate) fn insert(&mut self, receiver: Pid, message: OwnedSignal<Event>) {
+        let size = std::mem::size_of::<ErlTraceMessageQueue>();
         let ty = ErtsAlcType::TRACE_MSG_QUEUE;
         let entry = erts_alloc_fnf(ty, size)
             .unwrap_or_else(|_| erts_alloc_enomem(ty, size))
@@ -354,13 +343,13 @@ impl<M: SignalMessage> TraceMessageQueues<M> {
     }
 }
 
-fn free<M: SignalMessage>(entry: NonNull<ErlTraceMessageQueue<M>>) {
+fn free(entry: NonNull<ErlTraceMessageQueue>) {
     // SAFETY: the caller unlinked this initialized node and no borrower retains it.
     unsafe { entry.drop_in_place() };
     erts_free(ErtsAlcType::TRACE_MSG_QUEUE, entry.cast());
 }
 
-impl<M: SignalMessage> Drop for TraceMessageQueues<M> {
+impl Drop for TraceMessageQueues {
     fn drop(&mut self) {
         while let Some(entry) = self.first.take() {
             // SAFETY: the dying process owns the queue and no sender or flusher can reach it.
@@ -372,9 +361,9 @@ impl<M: SignalMessage> Drop for TraceMessageQueues<M> {
 
 /// `erts_flush_trace_messages`: detach one receiver's messages under TRACE, unlock TRACE
 /// during enqueue, then remove the empty entries. MAIN serializes the flushers.
-pub(crate) fn flush<T: Task>(
-    tracee: &Process<T>,
-    mut enqueue: impl FnMut(Pid, &mut SignalQueue<Event<T::Message>>, usize) -> bool,
+pub(crate) fn flush(
+    tracee: &Process,
+    mut enqueue: impl FnMut(Pid, &mut SignalQueue<Event>, usize) -> bool,
 ) -> i32 {
     #[cfg(debug_assertions)]
     assert!(tracee.cell.is_owned());

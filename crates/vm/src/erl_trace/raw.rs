@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use arinsal_sched::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
+use crate::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
 
 use super::SysMessageQueue;
 

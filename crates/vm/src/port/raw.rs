@@ -11,12 +11,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::Scheduler;
 use crate::drv::ports::raw::ptab::PortSlot;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use arinsal_sched::Scheduler;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
-
-use crate::Process;
 
 use super::{Port, PortDataBlock};
 
@@ -43,7 +41,7 @@ pub(super) fn unpublish_port(slot: &PortSlot, port: &Port) {
 
 /// `Port.common.u.release`, used after the port has been removed from the table.
 #[derive(Default)]
-pub(crate) struct PortRelease(UnsafeCell<arinsal_sched::ErtsThrPrgrLaterOp>);
+pub(crate) struct PortRelease(UnsafeCell<crate::ErtsThrPrgrLaterOp>);
 
 // SAFETY: The port task's exit state gives one caller ownership of its release node.
 unsafe impl Sync for PortRelease {}
@@ -51,14 +49,14 @@ unsafe impl Sync for PortRelease {}
 // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
 pub(super) fn schedule_release_port(port: &Port) {
     let ptr = std::ptr::from_ref(port).cast_mut();
-    if !arinsal_sched::erts_schedule_thr_prgr_later_op_current::<Process>(
+    if !crate::erts_schedule_thr_prgr_later_op_current(
         release_port,
         ptr.cast(),
         port.release.0.get(),
     ) {
         // SAFETY: begin_port_cleanup transferred the port table's reference to this release.
         unsafe {
-            arinsal_sched::erts_schedule_misc_aux_work(1, schedule_release_port_aux, ptr.cast());
+            crate::erts_schedule_misc_aux_work(1, schedule_release_port_aux, ptr.cast());
         }
     }
 }
@@ -67,7 +65,7 @@ pub(super) fn schedule_release_port(port: &Port) {
 unsafe fn schedule_release_port_aux(arg: *mut c_void) {
     // SAFETY: the retained port is live until release_port drops the table reference.
     let port = unsafe { &*arg.cast::<Port>() };
-    let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<Process>(
+    let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
         release_port,
         arg.cast(),
         port.release.0.get(),
@@ -82,7 +80,7 @@ fn release_port(port: *mut ()) {
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
-pub(super) fn enqueue_port(scheduler: &Scheduler<Process>, port: &crate::drv::Port) {
+pub(super) fn enqueue_port(scheduler: &Scheduler, port: &crate::drv::Port) {
     // SAFETY: Port::activate claimed IN_RUNQ. sched_free leaves the table's
     // reference live while IN_RUNQ or EXEC is set, even after the slot is cleared.
     scheduler.enqueue_port(unsafe { crate::drv::ports::raw::PortPtr::scheduled(port) });
@@ -211,17 +209,17 @@ pub(super) fn forker_fork_exec(
     let argv0 = c"erl_child_setup";
     // forker_start holds the CPU topology read lock around fork when called by a bound
     // scheduler; the child restores the inherited affinity before replacing its image.
-    let binding = arinsal_sched::erts_sched_bind_atfork_prepare::<crate::Process>();
+    let binding = crate::erts_sched_bind_atfork_prepare();
     // SAFETY: forker_start forks from the emulator; the child uses only async-signal-safe
     // calls (scheduler unbind, dup2, setsid, execv, _exit) before the image is replaced.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let error = io::Error::last_os_error();
-        arinsal_sched::erts_sched_bind_atfork_parent(binding);
+        crate::erts_sched_bind_atfork_parent(binding);
         return Err(error);
     }
     if pid == 0 {
-        arinsal_sched::erts_sched_bind_atfork_child(&binding);
+        crate::erts_sched_bind_atfork_child(&binding);
         // SAFETY: this is the forked child; only async-signal-safe calls until execv/_exit.
         unsafe {
             if helper_fd != 3 && libc::dup2(helper_fd, 3) < 0 {
@@ -234,7 +232,7 @@ pub(super) fn forker_fork_exec(
             libc::_exit(1);
         }
     }
-    arinsal_sched::erts_sched_bind_atfork_parent(binding);
+    crate::erts_sched_bind_atfork_parent(binding);
     Ok(())
 }
 
@@ -348,7 +346,7 @@ pub(super) fn new_data_word(term: Term, hsize: usize) -> Result<u64, TermError> 
     // SAFETY: the allocation is aligned and large enough for the header and `hsize` trailing words.
     unsafe {
         block.write(PortDataBlock {
-            later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            later_op: crate::ErtsThrPrgrLaterOp::new(),
             term,
             hsize,
             _owners: arinsal_term::message::InlineHeapOwners::new(),
@@ -381,7 +379,7 @@ pub(super) fn new_data_word(term: Term, hsize: usize) -> Result<u64, TermError> 
 /// Release an old heap block after any thread that loaded its `prt->data` word has quiesced.
 // Port of erts/emulator/beam/erl_bif_port.c:626-636 (`cleanup_old_port_data`) and
 // erl_process.c (`erts_schedule_thr_prgr_later_cleanup_op`), OTP-29.1.1.
-pub(super) fn retire_data(word: u64, scheduler: &Scheduler<Process>) {
+pub(super) fn retire_data(word: u64, scheduler: &Scheduler) {
     if word == 0 || word & 3 != 0 {
         return;
     }

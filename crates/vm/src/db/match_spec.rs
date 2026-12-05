@@ -111,7 +111,7 @@ thread_local! {
 impl Drop for MatchRunner<'_> {
     fn drop(&mut self) {
         let mut state = Some(self.state.take().expect("live match pseudo process"));
-        crate::erl_process::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
+        crate::erl_process::erts_get_scheduler_data(|esdp| {
             esdp.match_pseudo_process().set(state.take());
         });
         if let Some(state) = state {
@@ -638,12 +638,13 @@ impl MatchProgram {
     // Port of erts/emulator/beam/erl_db_util.c (get_match_pseudo_process), OTP-29.1.1.
     pub(in crate::db) fn runner(&self) -> MatchRunner<'_> {
         let program = self.data();
-        let mut state = crate::erl_process::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
-            esdp.match_pseudo_process().take()
-        })
-        .flatten()
-        .or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
-        .unwrap_or_else(|| Box::new(pam::PamState::new(program.stack_need, program.num_bindings)));
+        let mut state =
+            crate::erl_process::erts_get_scheduler_data(|esdp| esdp.match_pseudo_process().take())
+                .flatten()
+                .or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
+                .unwrap_or_else(|| {
+                    Box::new(pam::PamState::new(program.stack_need, program.num_bindings))
+                });
         state.prepare(program.stack_need, program.num_bindings);
         let text = self
             .0

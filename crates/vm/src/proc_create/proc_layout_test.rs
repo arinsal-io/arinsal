@@ -7,7 +7,7 @@ use arinsal_term::{ErtsPTabAlive, NativeAbi, ProcessHeap};
 use similar_asserts::assert_eq;
 use std::mem::{align_of, offset_of, size_of};
 
-type Allocation = crate::erl_process::Process<Process>;
+type Allocation = crate::erl_process::Process;
 
 #[test]
 fn process_allocation_layout() {

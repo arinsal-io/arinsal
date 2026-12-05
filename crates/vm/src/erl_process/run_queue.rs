@@ -11,7 +11,7 @@ pub(crate) mod raw;
 
 use std::sync::atomic::Ordering;
 
-use super::{Task, first_process_queue, psflg};
+use super::{first_process_queue, psflg};
 use crate::drv::ports::raw::PortPtr;
 use crate::proc_ref::ProcPtr;
 pub(crate) use raw::{RunPrioQueue, free_proxy_proc, make_proxy_proc};
@@ -24,21 +24,21 @@ pub(crate) const MISC_OPS_PER_PASS: usize = 4;
 // `repr(C)`: the lock leads the cache-line aligned run queue, as `mtx` leads `ErtsRunQueue` in
 // `ErtsAlignedRunQueue` (erl_process.h), with `len`/`flags` behind it.
 #[repr(C)]
-pub(crate) struct ProcQueues<T: Task> {
+pub(crate) struct ProcQueues {
     /// `rq->mtx` as far as the process lists are concerned.
-    lists: raw::RqMutex<raw::Lists<T>>,
+    lists: raw::RqMutex<raw::Lists>,
     /// `rq->len`, `rq->max_len`, `rq->flags` (migration info), `rq->check_balance_reds` and
     /// `rq->waiting`: the rest of `ErtsRunQueue`, reached through `Deref`.
     pub(crate) info: crate::balance::RunQueueBalance,
     /// `rq->scheduler`: its normal scheduler, or scheduler 1 of a dirty run queue.
-    pub(crate) scheduler: &'static crate::SchedulerSlot<T>,
+    pub(crate) scheduler: &'static crate::SchedulerSlot,
     /// `rq->ix`: the two dirty queues follow the normal queues.
     pub(crate) ix: usize,
     /// `rq->sleepers`: only dirty schedulers join this list.
     pub(crate) sleepers: arinsal_erts_process::ssi::ErtsSchedulerSleepList,
 }
 
-impl<T: Task> std::ops::Deref for ProcQueues<T> {
+impl std::ops::Deref for ProcQueues {
     type Target = crate::balance::RunQueueBalance;
 
     #[inline]
@@ -47,10 +47,10 @@ impl<T: Task> std::ops::Deref for ProcQueues<T> {
     }
 }
 
-impl<T: Task> ProcQueues<T> {
+impl ProcQueues {
     /// Initialize the lists and balance state of `ErtsRunQueue`.
     pub(crate) fn new(
-        scheduler: &'static crate::SchedulerSlot<T>,
+        scheduler: &'static crate::SchedulerSlot,
         ix: usize,
         utilization_balancing: bool,
     ) -> Self {
@@ -86,11 +86,6 @@ impl<T: Task> ProcQueues<T> {
         self.info.process_qmask()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.qmask() == 0
-    }
-
     /// Runnable process, port, or misc-op flags in the run queue.
     #[inline]
     pub(crate) fn has_runnable_work(&self) -> bool {
@@ -107,7 +102,7 @@ impl<T: Task> ProcQueues<T> {
 
     /// `erts_runq_lock`.
     #[inline]
-    pub(crate) fn lock(&self) -> LockedRunQueue<'_, T> {
+    pub(crate) fn lock(&self) -> LockedRunQueue<'_> {
         LockedRunQueue {
             owner: self,
             lists: self.lists.lock(),
@@ -116,7 +111,7 @@ impl<T: Task> ProcQueues<T> {
 
     /// `erts_mtx_trylock` on `rq->mtx`: `None` is EBUSY.
     #[inline]
-    pub(crate) fn try_lock(&self) -> Option<LockedRunQueue<'_, T>> {
+    pub(crate) fn try_lock(&self) -> Option<LockedRunQueue<'_>> {
         self.lists
             .try_lock()
             .map(|lists| LockedRunQueue { owner: self, lists })
@@ -126,19 +121,19 @@ impl<T: Task> ProcQueues<T> {
     // Port of erts/emulator/beam/erl_process.c:6868 (add2runq: erts_runq_lock,
     // enqueue_process, erts_runq_unlock), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&self, prio: usize, p: ProcPtr<T>) {
+    pub(crate) fn enqueue_process(&self, prio: usize, p: ProcPtr) {
         self.lock().enqueue_process(prio, p);
     }
 }
 
 /// A run queue whose lock the caller holds: what an erts function that takes `ErtsRunQueue *rq`
 /// documented as locked works on. Dropping it is `erts_runq_unlock`.
-pub(crate) struct LockedRunQueue<'a, T: Task> {
-    owner: &'a ProcQueues<T>,
-    lists: raw::RqGuard<'a, raw::Lists<T>>,
+pub(crate) struct LockedRunQueue<'a> {
+    owner: &'a ProcQueues,
+    lists: raw::RqGuard<'a, raw::Lists>,
 }
 
-impl<T: Task> LockedRunQueue<'_, T> {
+impl LockedRunQueue<'_> {
     /// `erts_schedule`: clear the wakeup counters before the queue goes idle.
     pub(crate) fn reset_wakeup_other(&mut self) {
         self.owner.wakeup_other.store(0, Ordering::Relaxed);
@@ -164,7 +159,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     /// `p`, the process or a proxy of it, at the tail of its priority queue.
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr<T>) {
+    pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr) {
         self.owner.add_len(prio, 1);
         self.lists.enqueue_process(prio, p);
     }
@@ -173,7 +168,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     /// whose head can go to the tail before the scheduler picks again.
     // Port of erts/emulator/beam/erl_process.c:9993-10042 (pick_next_process), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn pick_next_process(&mut self, state: &mut u32) -> Option<ProcPtr<T>> {
+    pub(crate) fn pick_next_process(&mut self, state: &mut u32) -> Option<ProcPtr> {
         loop {
             let (prio_q, _) = first_process_queue(self.owner.qmask())?;
             if prio_q == crate::balance::PRIORITY_NORMAL && self.lists.check_requeue_process(prio_q)
@@ -192,7 +187,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     // Port of erts/emulator/beam/erl_process.c:3990-4036 (unqueue_process and
     // dequeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr<T>> {
+    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr> {
         let p = self.lists.dequeue_process(queue, state)?;
         self.owner.info.sub_len(psflg::prq_prio(*state) as usize, 1);
         Some(p)
@@ -200,7 +195,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
 
     /// Move the first eligible process of the requested priority off the source run queue.
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
-    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues<T>) -> Option<ProcPtr<T>> {
+    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues) -> Option<ProcPtr> {
         let p = self.lists.immigrate(prio, to)?;
         self.owner.info.sub_len(prio, 1);
         Some(p)
@@ -210,8 +205,8 @@ impl<T: Task> LockedRunQueue<'_, T> {
         &mut self,
         queue: usize,
         max: usize,
-        to: &ProcQueues<T>,
-    ) -> raw::ProcessChain<T> {
+        to: &ProcQueues,
+    ) -> raw::ProcessChain {
         let chain = self.lists.take_chain(queue, max, to);
         for (prio, count) in chain.counts().iter().copied().enumerate() {
             if count != 0 {
@@ -222,7 +217,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     }
 
     /// Append a stolen intrusive chain with one `rq->mtx` acquisition.
-    pub(crate) fn append_chain(&mut self, chain: raw::ProcessChain<T>) {
+    pub(crate) fn append_chain(&mut self, chain: raw::ProcessChain) {
         for (prio, count) in chain.counts().iter().copied().enumerate() {
             if count != 0 {
                 self.owner.add_len(prio, count as i32);
@@ -264,20 +259,20 @@ impl<T: Task> LockedRunQueue<'_, T> {
 
 /// A scheduler's hold on its own run queue across `erts_schedule`: the lock is taken after the
 /// previous process is scheduled out and given up wherever erts calls `erts_runq_unlock`.
-pub(crate) struct RqHold<'a, T: Task> {
-    rq: &'a ProcQueues<T>,
-    guard: Option<LockedRunQueue<'a, T>>,
+pub(crate) struct RqHold<'a> {
+    rq: &'a ProcQueues,
+    guard: Option<LockedRunQueue<'a>>,
 }
 
-impl<'a, T: Task> RqHold<'a, T> {
+impl<'a> RqHold<'a> {
     /// A hold on `rq` that starts unlocked.
-    pub(crate) fn new(rq: &'a ProcQueues<T>) -> Self {
+    pub(crate) fn new(rq: &'a ProcQueues) -> Self {
         Self { rq, guard: None }
     }
 
     /// The run queue held (`rq`), locked or not.
     #[inline(always)]
-    pub(crate) fn run_queue(&self) -> &'a ProcQueues<T> {
+    pub(crate) fn run_queue(&self) -> &'a ProcQueues {
         self.rq
     }
 
@@ -295,13 +290,13 @@ impl<'a, T: Task> RqHold<'a, T> {
 
     /// Keep a lock obtained through the port's run-queue pointer.
     // Port of erts/emulator/beam/erl_process.c:4167-4171 (immigrate), OTP-29.1.1.
-    pub(crate) fn set_locked(&mut self, guard: LockedRunQueue<'a, T>) {
+    pub(crate) fn set_locked(&mut self, guard: LockedRunQueue<'a>) {
         assert!(std::ptr::eq(self.rq, guard.owner), "unexpected run queue");
         self.guard = Some(guard);
     }
 
     /// The locked run queue; only valid between `lock` and `unlock`.
-    pub(crate) fn locked(&mut self) -> &mut LockedRunQueue<'a, T> {
+    pub(crate) fn locked(&mut self) -> &mut LockedRunQueue<'a> {
         self.guard.as_mut().expect("run queue is locked")
     }
 }

@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_db_catree.c, OTP-29.1.1.
 
-use super::{EtsError, HeapAlloc, StoredTerm, TableOptions, Term, TreeDbTerm, cmp};
+use super::{DbTable, EtsError, HeapAlloc, StoredTerm, Term, TreeDbTerm, cmp};
 use crate::db::dbterm::{
     DbTreeStack, Link as AvlLink, TreeDbHandle, join_trees, split_tree, tree_insert, tree_linkout,
 };
@@ -137,7 +137,6 @@ pub(in crate::db) struct CATree {
     root: Link,
     force_split: AtomicBool,
     debug_random_split_join: AtomicBool,
-    counters: FlxCtr,
     deletion: bool,
     nr_of_deleted_items: usize,
     nr_of_deleted_items_wb: Option<MagicBin>,
@@ -171,6 +170,8 @@ enum BaseRoot<'a> {
 // Port of erts/emulator/beam/erl_db_catree.h (CATreeRootIterator), OTP-29.1.1.
 struct RootIterator<'a, 'p> {
     tree: &'a CATree,
+    /// `tb->common.counters` of the iterated table.
+    counters: &'a FlxCtr,
     progress: &'a UnmanagedDelay<'p>,
     read_only: bool,
     locked: Option<(FindBaseNode<'a>, BaseRoot<'a>)>,
@@ -180,9 +181,15 @@ struct RootIterator<'a, 'p> {
 
 impl<'a, 'p> RootIterator<'a, 'p> {
     // Port of erl_db_catree.c (init_root_iterator), OTP-29.1.1.
-    fn new(tree: &'a CATree, progress: &'a UnmanagedDelay<'p>, read_only: bool) -> Self {
+    fn new(
+        tree: &'a CATree,
+        counters: &'a FlxCtr,
+        progress: &'a UnmanagedDelay<'p>,
+        read_only: bool,
+    ) -> Self {
         Self {
             tree,
+            counters,
             progress,
             read_only,
             locked: None,
@@ -215,10 +222,11 @@ impl<'a, 'p> RootIterator<'a, 'p> {
             match root {
                 BaseRoot::Read(root) => {
                     drop(root);
-                    self.tree.random_join(found.base, self.progress);
+                    self.tree
+                        .random_join(self.counters, found.base, self.progress);
                 }
                 BaseRoot::Write(root) if found.base.is_valid.load(Relaxed) => {
-                    self.tree.adapt(found, root, self.progress);
+                    self.tree.adapt(self.counters, found, root, self.progress);
                 }
                 BaseRoot::Write(_) => {}
             }
@@ -306,36 +314,26 @@ impl Drop for RootIterator<'_, '_> {
 
 impl CATree {
     // Port of erl_db_catree.c (db_create_catree), OTP-29.1.1.
-    pub(in crate::db) fn new(
-        keypos: usize,
-        frequent_read: bool,
-        decentralized_counters: bool,
-    ) -> Self {
-        let counters = FlxCtr::new(decentralized_counters, 2);
-        let root = Link::base(None, frequent_read, false, &counters);
+    pub(in crate::db) fn new(keypos: usize, frequent_read: bool, counters: &FlxCtr) -> Self {
+        let root = Link::base(None, frequent_read, false, counters);
         Self {
             keypos,
             frequent_read,
             root,
             force_split: AtomicBool::new(false),
             debug_random_split_join: AtomicBool::new(false),
-            counters,
             deletion: false,
             nr_of_deleted_items: 0,
             nr_of_deleted_items_wb: None,
         }
     }
 
-    pub(in crate::db) fn counters(&self) -> &FlxCtr {
-        &self.counters
+    pub(in crate::db) fn object_memory_words(&self, counters: &FlxCtr) -> isize {
+        counters.read_approx(MEM_COUNTER_ID)
     }
 
-    pub(in crate::db) fn object_memory_words(&self) -> isize {
-        self.counters.read_approx(MEM_COUNTER_ID)
-    }
-
-    pub(in crate::db) fn count(&self) -> usize {
-        self.counters.read_approx(NITEMS_COUNTER_ID).max(0) as usize
+    pub(in crate::db) fn count(&self, counters: &FlxCtr) -> usize {
+        counters.read_approx(NITEMS_COUNTER_ID).max(0) as usize
     }
 
     // Port of erl_db_catree.c (find_base_node), OTP-29.1.1.
@@ -384,7 +382,7 @@ impl CATree {
 
     // Port of erl_db_catree.c (find_rlock_valid_base_node / runlock_base_node), OTP-29.1.1.
     #[inline]
-    fn with_read<R>(&self, key: Term, visit: impl FnOnce(&AvlLink) -> R) -> R {
+    fn with_read<R>(&self, counters: &FlxCtr, key: Term, visit: impl FnOnce(&AvlLink) -> R) -> R {
         let progress = erts_thr_progress_unmanaged_delay();
         loop {
             let base = self.find_base_node(key, &progress).base;
@@ -392,36 +390,37 @@ impl CATree {
             if base.is_valid.load(Relaxed) {
                 let result = visit(&root);
                 drop(root);
-                self.random_join(base, &progress);
+                self.random_join(counters, base, &progress);
                 return result;
             }
         }
     }
 
     // Port of erl_db_catree.c (db_put_catree), OTP-29.1.1.
-    pub(in crate::db) fn insert(&self, object: TreeDbTerm) {
-        self.insert_owned(object, false);
+    pub(in crate::db) fn insert(&self, counters: &FlxCtr, object: TreeDbTerm) {
+        self.insert_owned(counters, object, false);
     }
 
     // Port of erl_db_catree.c (db_put_catree), OTP-29.1.1.
-    pub(in crate::db) fn insert_new(&self, object: TreeDbTerm) -> bool {
-        self.insert_owned(object, true)
+    pub(in crate::db) fn insert_new(&self, counters: &FlxCtr, object: TreeDbTerm) -> bool {
+        self.insert_owned(counters, object, true)
     }
 
-    fn insert_owned(&self, object: TreeDbTerm, new_only: bool) -> bool {
+    fn insert_owned(&self, counters: &FlxCtr, object: TreeDbTerm, new_only: bool) -> bool {
         let progress = erts_thr_progress_unmanaged_delay();
         let key = object.key(self.keypos);
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
         let words = object.db_size_words();
         let result = tree_insert(&mut root, object, key, self.keypos, new_only);
-        let inserted = self.account_insert(result, words);
-        self.adapt(found, root, &progress);
+        let inserted = self.account_insert(counters, result, words);
+        self.adapt(counters, found, root, &progress);
         inserted
     }
 
     // Port of erl_db_catree.c (db_put_catree with db_put_tree_common), OTP-29.1.1.
     pub(in crate::db) fn insert_term(
         &self,
+        counters: &FlxCtr,
         term: Term,
         key: Term,
         compressed: bool,
@@ -430,21 +429,20 @@ impl CATree {
         let progress = erts_thr_progress_unmanaged_delay();
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
         let result = put_tree_term(&mut root, term, key, self.keypos, compressed, new_only)
-            .map(|(result, words)| self.account_insert(result, words));
-        self.adapt(found, root, &progress);
+            .map(|(result, words)| self.account_insert(counters, result, words));
+        self.adapt(counters, found, root, &progress);
         result
     }
 
-    fn account_insert(&self, result: InsertResult, words: usize) -> bool {
+    fn account_insert(&self, counters: &FlxCtr, result: InsertResult, words: usize) -> bool {
         match result {
             InsertResult::Inserted => {
-                self.counters.add(NITEMS_COUNTER_ID, 1);
-                self.counters.add(MEM_COUNTER_ID, words as isize);
+                counters.add(NITEMS_COUNTER_ID, 1);
+                counters.add(MEM_COUNTER_ID, words as isize);
                 true
             }
             InsertResult::Replaced(old) => {
-                self.counters
-                    .add(MEM_COUNTER_ID, words as isize - old as isize);
+                counters.add(MEM_COUNTER_ID, words as isize - old as isize);
                 true
             }
             InsertResult::Exists => false,
@@ -454,17 +452,18 @@ impl CATree {
     // Port of erts/emulator/beam/erl_db_catree.c (db_lookup_dbterm_catree), OTP-29.1.1.
     pub(super) fn db_lookup_dbterm<'a, H: HeapAlloc>(
         &'a self,
+        counters: &'a FlxCtr,
         key: Term,
         default: Option<Term>,
-        options: &TableOptions,
+        tb: &DbTable,
         progress: &'a UnmanagedDelay<'_>,
         heap: &mut H,
     ) -> Result<Option<CATreeDbHandle<'a>>, EtsError> {
         let lock = self.find_wlock_valid_base_node(key, progress);
-        match TreeDbHandle::lookup_base(lock, key, default, options, &self.counters, heap) {
+        match TreeDbHandle::lookup_base(lock, key, default, tb, counters, heap) {
             Ok(handle) => Ok(Some(handle)),
             Err(((found, root), error)) => {
-                self.adapt(found, root, progress);
+                self.adapt(counters, found, root, progress);
                 error.map_or(Ok(None), Err)
             }
         }
@@ -473,13 +472,14 @@ impl CATree {
     // Port of erts/emulator/beam/erl_db_catree.c (db_finalize_dbterm_catree), OTP-29.1.1.
     pub(super) fn db_finalize_dbterm(
         &self,
+        counters: &FlxCtr,
         handle: CATreeDbHandle<'_>,
         ok: bool,
-        options: &TableOptions,
+        tb: &DbTable,
         progress: &UnmanagedDelay<'_>,
     ) -> Result<(), EtsError> {
-        let ((found, root), result) = handle.finalize_common(ok, options);
-        self.adapt(found, root, progress);
+        let ((found, root), result) = handle.finalize_common(ok, tb);
+        self.adapt(counters, found, root, progress);
         result
     }
 
@@ -499,19 +499,21 @@ impl CATree {
     // Port of erl_db_catree.c (db_get_catree), OTP-29.1.1.
     pub(in crate::db) fn lookup<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
-        self.lookup_one(key, dst)
+        self.lookup_one(counters, key, dst)
             .map(|object| object.into_iter().collect())
     }
 
     pub(in crate::db) fn lookup_one<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
-        self.with_read(key, |root| {
+        self.with_read(counters, key, |root| {
             Node::get(root, key, self.keypos)
                 .map(|object| object.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst))
                 .transpose()
@@ -520,10 +522,11 @@ impl CATree {
 
     pub(in crate::db) fn lookup_list<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.with_read(key, |root| {
+        self.with_read(counters, key, |root| {
             Node::get(root, key, self.keypos)
                 .map(|object| object.copy_cons(self.keypos, TREE_DBTERM_OFFSET, dst))
                 .transpose()
@@ -532,18 +535,21 @@ impl CATree {
     }
 
     // Port of erl_db_catree.c (db_member_catree), OTP-29.1.1.
-    pub(in crate::db) fn member(&self, key: Term) -> bool {
-        self.with_read(key, |root| Node::get(root, key, self.keypos).is_some())
+    pub(in crate::db) fn member(&self, counters: &FlxCtr, key: Term) -> bool {
+        self.with_read(counters, key, |root| {
+            Node::get(root, key, self.keypos).is_some()
+        })
     }
 
     // Port of erl_db_catree.c (db_get_element_catree), OTP-29.1.1.
     pub(in crate::db) fn lookup_element<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         index: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.with_read(key, |root| {
+        self.with_read(counters, key, |root| {
             Node::get(root, key, self.keypos)
                 .ok_or(EtsError::BadArgCause("badkey"))?
                 .copy_element_out(index, TREE_DBTERM_OFFSET, dst)
@@ -552,41 +558,43 @@ impl CATree {
 
     pub(in crate::db) fn with_matching<R>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         visit: impl FnOnce(Option<&StoredTerm>) -> R,
     ) -> R {
         let progress = erts_thr_progress_unmanaged_delay();
-        let mut iter = RootIterator::new(self, &progress, true);
+        let mut iter = RootIterator::new(self, counters, &progress, true);
         iter.find_root(key);
         visit(Node::get(iter.root(), key, self.keypos))
     }
 
     // Port of erl_db_catree.c (db_erase_catree), OTP-29.1.1.
-    pub(in crate::db) fn delete(&self, key: Term) {
-        self.erase(key, |_| true);
+    pub(in crate::db) fn delete(&self, counters: &FlxCtr, key: Term) {
+        self.erase(counters, key, |_| true);
     }
 
     // Port of erl_db_catree.c (db_erase_object_catree), OTP-29.1.1.
-    pub(in crate::db) fn delete_object(&self, key: Term, object: Term) {
-        self.erase(key, |found| {
+    pub(in crate::db) fn delete_object(&self, counters: &FlxCtr, key: Term, object: Term) {
+        self.erase(counters, key, |found| {
             found.exact_eq_input(object, self.keypos, TREE_DBTERM_OFFSET)
         });
     }
 
-    fn erase(&self, key: Term, mut matches: impl FnMut(&StoredTerm) -> bool) {
+    fn erase(&self, counters: &FlxCtr, key: Term, mut matches: impl FnMut(&StoredTerm) -> bool) {
         let progress = erts_thr_progress_unmanaged_delay();
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
         self.account_delete(
+            counters,
             tree_linkout(&mut root, key, self.keypos, &mut matches)
                 .map(|object| object.db_size_words()),
         );
-        self.adapt(found, root, &progress);
+        self.adapt(counters, found, root, &progress);
     }
 
-    fn account_delete(&self, words: Option<usize>) -> bool {
+    fn account_delete(&self, counters: &FlxCtr, words: Option<usize>) -> bool {
         if let Some(words) = words {
-            self.counters.add(NITEMS_COUNTER_ID, -1);
-            self.counters.add(MEM_COUNTER_ID, -(words as isize));
+            counters.add(NITEMS_COUNTER_ID, -1);
+            counters.add(MEM_COUNTER_ID, -(words as isize));
             true
         } else {
             false
@@ -597,6 +605,7 @@ impl CATree {
     // erl_db_tree.c (traverse_backwards and traverse_update_backwards), OTP-29.1.1.
     pub(in crate::db) fn traverse_modify(
         &self,
+        counters: &FlxCtr,
         operation: SelectModify,
         (bound, after, partial): (Option<Term>, Option<Term>, Option<Term>),
         mut evaluate: impl FnMut(&StoredTerm) -> Result<Option<SelectModifyAction>, EtsError>,
@@ -605,7 +614,7 @@ impl CATree {
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
         let mut end = TreeModifyEnd::new(bound.is_some());
-        let mut iter = RootIterator::new(self, &progress, false);
+        let mut iter = RootIterator::new(self, counters, &progress, false);
         if let Some(key) = bound {
             iter.find_root(key);
         } else if after.is_some() {
@@ -620,10 +629,10 @@ impl CATree {
         let result = loop {
             let resume = iter.search_key.as_ref().map(SavedKey::term).or(after);
             let (root, search) = iter.write_root();
-            stack.reset(0);
+            stack.reset();
             let done = crate::db::dbterm::raw_select::traverse_modify(
                 (root, &mut stack),
-                &self.counters,
+                counters,
                 (self.keypos, operation),
                 (bound, resume, upper),
                 Some(search),
@@ -635,7 +644,7 @@ impl CATree {
                 result => break result,
             }
         };
-        end.free_last_erased(&self.counters);
+        end.free_last_erased(counters);
         result?;
         Ok(end)
     }
@@ -643,6 +652,7 @@ impl CATree {
     // Port of erl_db_catree.c (wunlock_adapt_base_node), OTP-29.1.1.
     fn adapt(
         &self,
+        counters: &FlxCtr,
         found: FindBaseNode<'_>,
         root: BaseWriteGuard<'_>,
         progress: &UnmanagedDelay<'_>,
@@ -661,14 +671,19 @@ impl CATree {
         if (root.is_none() && found.parent.is_some() && !self.force_split.load(Relaxed))
             || stat < LOW_CONTENTION_LIMIT
         {
-            self.join_catree(found, root, progress);
+            self.join_catree(counters, found, root, progress);
         } else if stat > HIGH_CONTENTION_LIMIT && found.level < MAX_ROUTE_NODE_LAYER_HEIGHT {
-            self.split_catree(found, root);
+            self.split_catree(counters, found, root);
         }
     }
 
     // Port of erl_db_catree.c (split_catree), OTP-29.1.1.
-    fn split_catree(&self, found: FindBaseNode<'_>, mut root: BaseWriteGuard<'_>) {
+    fn split_catree(
+        &self,
+        counters: &FlxCtr,
+        found: FindBaseNode<'_>,
+        mut root: BaseWriteGuard<'_>,
+    ) {
         // Port of erl_db_catree.c (less_than_two_elements), OTP-29.1.1.
         if root
             .as_deref()
@@ -681,23 +696,23 @@ impl CATree {
         }
         let (left, right, key) =
             split_tree(root.take().expect("at least two objects"), self.keypos);
-        let left = self.create_base(left);
-        let right = self.create_base(right);
+        let left = self.create_base(counters, left);
+        let right = self.create_base(counters, right);
         let key_words = arinsal_term::size_object(key);
-        let route = Link::route(left, right, key, key_words, &self.counters);
+        let route = Link::route(left, right, key, key_words, counters);
         let replaced = NodeRef::Base(found.base);
         self.link_to(found.parent, replaced).publish(route);
         found.base.is_valid.store(false, Relaxed);
         drop(root);
-        replaced.retire(&self.counters);
+        replaced.retire(counters);
     }
 
-    fn create_base(&self, root: AvlLink) -> Link {
+    fn create_base(&self, counters: &FlxCtr, root: AvlLink) -> Link {
         Link::base(
             root,
             self.frequent_read,
             self.force_split.load(Relaxed),
-            &self.counters,
+            counters,
         )
     }
 
@@ -748,6 +763,7 @@ impl CATree {
     // Port of erl_db_catree.c (join_catree), OTP-29.1.1.
     fn join_catree(
         &self,
+        counters: &FlxCtr,
         found: FindBaseNode<'_>,
         mut root: BaseWriteGuard<'_>,
         progress: &UnmanagedDelay<'_>,
@@ -795,7 +811,7 @@ impl CATree {
         } else {
             (this_tree, other_tree)
         };
-        let replacement = self.create_base(join_trees(left, right));
+        let replacement = self.create_base(counters, join_trees(left, right));
         let (_, neighbor_parent) =
             Self::extreme_base(sibling_link.load(progress), thiz_on_right, progress);
         let neighbor = NodeRef::Base(neighbor);
@@ -803,23 +819,23 @@ impl CATree {
             .publish(replacement);
         drop(root);
         drop(neighbor_root);
-        NodeRef::Route(parent).retire(&self.counters);
-        thiz.retire(&self.counters);
-        neighbor.retire(&self.counters);
+        NodeRef::Route(parent).retire(counters);
+        thiz.retire(counters);
+        neighbor.retire(counters);
     }
 
     // Port of erl_db_catree.c (do_random_join_with_low_probability), OTP-29.1.1.
     #[inline]
-    fn random_join(&self, unlocked: &BaseNode, progress: &UnmanagedDelay<'_>) {
+    fn random_join(&self, counters: &FlxCtr, unlocked: &BaseNode, progress: &UnmanagedDelay<'_>) {
         let random = erts_sched_local_random(std::ptr::from_ref(unlocked) as usize as u64);
         if random & LOCK_GRAVITY_PATTERN == 0 {
-            self.do_random_join(random, progress);
+            self.do_random_join(counters, random, progress);
         }
     }
 
     // Port of erl_db_catree.c (do_random_join), OTP-29.1.1.
     #[cold]
-    fn do_random_join(&self, random: u32, progress: &UnmanagedDelay<'_>) {
+    fn do_random_join(&self, counters: &FlxCtr, random: u32, progress: &UnmanagedDelay<'_>) {
         let mut node = self.root.load(progress);
         let mut parent = None;
         let mut level = 0;
@@ -839,6 +855,7 @@ impl CATree {
             && base.is_valid.load(Relaxed)
         {
             self.adapt(
+                counters,
                 FindBaseNode {
                     base,
                     parent,
@@ -851,9 +868,9 @@ impl CATree {
     }
 
     // Port of erl_db_catree.c (db_catree_force_split), OTP-29.1.1.
-    pub(in crate::db) fn force_split(&self, on: bool) {
+    pub(in crate::db) fn force_split(&self, counters: &FlxCtr, on: bool) {
         let mut first = true;
-        self.with_roots(None, None, false, |base, root| {
+        self.with_roots(counters, None, None, false, |base, root| {
             if first || root.is_some() {
                 base.lock_statistics
                     .store(if on { i64::from(i32::MAX) } else { 0 }, Relaxed);
@@ -870,11 +887,11 @@ impl CATree {
     }
 
     #[cfg(test)]
-    fn adjust_contention(&self, key: Term, amount: i64) {
+    fn adjust_contention(&self, counters: &FlxCtr, key: Term, amount: i64) {
         let progress = erts_thr_progress_unmanaged_delay();
         let (found, root) = self.find_wlock_valid_base_node(key, &progress);
         found.base.adjust_stat(amount);
-        self.adapt(found, root, &progress);
+        self.adapt(counters, found, root, &progress);
     }
 
     // Port of erl_db_catree.c (catree_find_firstlast_root, catree_find_nextprev_root and
@@ -927,13 +944,14 @@ impl CATree {
     // The next boundary stays live through the same thread-progress delay.
     fn with_roots<R>(
         &self,
+        counters: &FlxCtr,
         route_key: Option<Term>,
         partial: Option<Term>,
         reverse: bool,
         visit: impl FnMut(&BaseNode, &AvlLink) -> Option<R>,
     ) -> Option<R> {
         let progress = erts_thr_progress_unmanaged_delay();
-        let mut iter = RootIterator::new(self, &progress, true);
+        let mut iter = RootIterator::new(self, counters, &progress, true);
         iter.seek(route_key, partial, reverse);
         iter.find_map(reverse, visit)
     }
@@ -941,10 +959,11 @@ impl CATree {
     // Port of erl_db_catree.c (db_first_catree_common and db_last_catree_common), OTP-29.1.1.
     pub(in crate::db) fn edge<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         last: bool,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
-        self.with_roots(None, None, last, |_, root| {
+        self.with_roots(counters, None, None, last, |_, root| {
             Node::edge(root, last).map(|obj| {
                 arinsal_term::copy_term(obj.key(self.keypos), dst).map_err(EtsError::Term)
             })
@@ -955,11 +974,12 @@ impl CATree {
     // Port of erl_db_catree.c (db_next_catree_common / db_prev_catree_common), OTP-29.1.1.
     pub(in crate::db) fn next<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         reverse: bool,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
-        self.with_next(key, reverse, |object| {
+        self.with_next(counters, key, reverse, |object| {
             arinsal_term::copy_term(object.key(self.keypos), dst).map_err(EtsError::Term)
         })
         .transpose()
@@ -967,15 +987,16 @@ impl CATree {
 
     fn with_next<R>(
         &self,
+        counters: &FlxCtr,
         key: Term,
         reverse: bool,
         mut visit: impl FnMut(&StoredTerm) -> R,
     ) -> Option<R> {
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
-        self.with_roots(Some(key), None, reverse, |_, root| {
+        self.with_roots(counters, Some(key), None, reverse, |_, root| {
             // Port of erl_db_catree.c (init_tree_stack, db_next_catree_common), OTP-29.1.1.
-            stack.reset(0);
+            stack.reset();
             let node = if reverse {
                 stack.find_prev(root, key, self.keypos)
             } else {
@@ -988,15 +1009,16 @@ impl CATree {
     // Port of erl_db_catree.c (db_slot_catree) and erl_db_tree.c (slot_search), OTP-29.1.1.
     pub(in crate::db) fn nth<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         index: usize,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
         let progress = erts_thr_progress_unmanaged_delay();
-        let mut iter = RootIterator::new(self, &progress, true);
+        let mut iter = RootIterator::new(self, counters, &progress, true);
         iter.seek(None, None, false);
         // db_slot_tree_common: only a centralized item count can resolve a boundary slot.
-        if !self.counters.is_decentralized() {
-            let count = self.count();
+        if !counters.is_decentralized() {
+            let count = self.count(counters);
             if index >= count {
                 return if index == count {
                     Ok(None)
@@ -1044,6 +1066,7 @@ impl CATree {
     // OTP-29.1.1.
     pub(in crate::db) fn scan<F>(
         &self,
+        counters: &FlxCtr,
         reverse: bool,
         (after, partial): (Option<Term>, Option<Term>),
         mut visit: F,
@@ -1054,7 +1077,7 @@ impl CATree {
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
         let progress = erts_thr_progress_unmanaged_delay();
-        let mut iter = RootIterator::new(self, &progress, true);
+        let mut iter = RootIterator::new(self, counters, &progress, true);
         if after.is_some() {
             iter.next_route_key = after;
             if !iter.advance(reverse) {
@@ -1066,7 +1089,7 @@ impl CATree {
         let mut last_key = after;
         let mut partial = partial;
         loop {
-            stack.reset(0);
+            stack.reset();
             if Node::scan_with_stack_using(
                 iter.root(),
                 &mut stack,
@@ -1089,11 +1112,12 @@ impl CATree {
 
     pub(in crate::db) fn walk<H: HeapAlloc>(
         &self,
+        counters: &FlxCtr,
         reverse: bool,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
         let mut objects = Vec::new();
-        self.scan(reverse, (None, None), |obj| {
+        self.scan(counters, reverse, (None, None), |obj| {
             objects.push(obj.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst)?);
             Ok(false)
         })?;
@@ -1113,8 +1137,8 @@ impl CATree {
     }
 
     #[cfg(test)]
-    fn validate(&self) -> bool {
-        self.with_roots(None, None, false, |_, root| {
+    fn validate(&self, counters: &FlxCtr) -> bool {
+        self.with_roots(counters, None, None, false, |_, root| {
             (!Node::validate(root)).then_some(())
         })
         .is_none()
@@ -1136,13 +1160,13 @@ impl CATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
-    pub(in crate::db) fn free_table_continue(&mut self, reds: &mut isize) {
+    pub(in crate::db) fn free_table_continue(&mut self, counters: &FlxCtr, reds: &mut isize) {
         if !self.deletion {
             self.deletion = true;
             self.nr_of_deleted_items = 0;
         }
         self.root
-            .free_table_continue(reds, &self.counters, &mut self.nr_of_deleted_items);
+            .free_table_continue(reds, counters, &mut self.nr_of_deleted_items);
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c
@@ -1169,8 +1193,12 @@ impl CATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_delete_all_objects_catree), OTP-29.1.1.
-    pub(in crate::db) fn delete_all_objects_continue(&mut self, reds: &mut isize) {
-        self.free_table_continue(reds);
+    pub(in crate::db) fn delete_all_objects_continue(
+        &mut self,
+        counters: &FlxCtr,
+        reds: &mut isize,
+    ) {
+        self.free_table_continue(counters, reds);
         if *reds >= 0 {
             if let Some(binary) = self.nr_of_deleted_items_wb.take() {
                 binary
@@ -1179,7 +1207,7 @@ impl CATree {
                     .0
                     .store(self.nr_of_deleted_items, Relaxed);
             }
-            self.root = self.create_base(None);
+            self.root = self.create_base(counters, None);
             self.deletion = false;
             self.force_split.store(false, Relaxed);
             self.debug_random_split_join.store(false, Relaxed);
@@ -1187,10 +1215,12 @@ impl CATree {
     }
 }
 
-impl Drop for CATree {
-    fn drop(&mut self) {
+impl CATree {
+    /// Release what deletion left before the suffix is reused for `release.data`.
+    // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
+    pub(in crate::db) fn free_suffix(&mut self, counters: &FlxCtr) {
         let mut reds = isize::MAX;
-        self.free_table_continue(&mut reds);
+        self.free_table_continue(counters, &mut reds);
     }
 }
 
@@ -1202,31 +1232,33 @@ mod tests {
     #[test]
     fn split_empty_base_uses_tree_shape_not_item_count() {
         let _registration = crate::nif_test_support::register_ets_test_thread();
-        let tree = CATree::new(1, false, false);
+        let counters = FlxCtr::new(false);
+        let tree = CATree::new(1, false, &counters);
         let key = Term::small(0).unwrap();
-        tree.adjust_contention(key, 30_000);
+        tree.adjust_contention(&counters, key, 30_000);
         assert_eq!(tree.stats().0, 1);
-        assert!(tree.validate());
+        assert!(tree.validate(&counters));
     }
 
     #[test]
     fn contention_splits_and_quiet_writes_join_base_trees() {
         let _registration = crate::nif_test_support::register_ets_test_thread();
-        let tree = CATree::new(1, false, false);
+        let counters = FlxCtr::new(false);
+        let tree = CATree::new(1, false, &counters);
         let mut heap = arinsal_term::VecHeap::new();
         for value in 0..3000 {
             let key = Term::small(value).unwrap();
             let row = arinsal_term::TermBuilder::new(&mut heap).tuple2(key, key);
-            assert!(tree.insert_term(row, key, false, false).unwrap());
+            assert!(tree.insert_term(&counters, row, key, false, false).unwrap());
         }
         assert_eq!(tree.stats().0, 1);
         let key = Term::small(0).unwrap();
-        tree.adjust_contention(key, 30_000);
+        tree.adjust_contention(&counters, key, 30_000);
         assert_eq!(tree.stats().0, 2);
-        assert!(tree.validate());
-        tree.adjust_contention(key, -1500);
+        assert!(tree.validate(&counters));
+        tree.adjust_contention(&counters, key, -1500);
         assert_eq!(tree.stats().0, 1);
-        assert!(tree.validate());
-        assert_eq!(tree.count(), 3000);
+        assert!(tree.validate(&counters));
+        assert_eq!(tree.count(&counters), 3000);
     }
 }

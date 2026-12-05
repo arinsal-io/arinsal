@@ -17,7 +17,7 @@ impl Runtime {
         monitor: Option<crate::proc_create::DistOrigin>,
         parent: Term,
         group_leader: Term,
-    ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
+    ) -> Result<crate::SpawnedProcess, VmError> {
         let arity = args.len();
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
             .ok_or_else(|| VmError::Unsupported("spawn: bad module or function name".into()))?;
@@ -84,40 +84,38 @@ impl Runtime {
                     // applies X0..X2 through the export.
                     child.start_at_run_process(module_atom, function_atom, copied_args, arity)
                 },
-                arinsal_sched::Priority::Normal,
+                crate::Priority::Normal,
                 None,
             )
             .map_err(|error| match error {
-                arinsal_sched::SpawnInitError::Init(error) => error,
-                arinsal_sched::SpawnInitError::Table(error) => {
+                crate::SpawnInitError::Init(error) => error,
+                crate::SpawnInitError::Table(error) => {
                     VmError::Unsupported(format!("spawn: {error}"))
                 }
             })?;
         let pid = spawned.pid();
         // Port of erts/emulator/beam/erl_process.c (erl_create_process, remote SPO_LINK),
         // OTP-29.1.1. The child is visible to link-exit delivery and still main-locked.
-        spawned
-            .with_task::<Process, _>(|child| {
-                if let Some(dist) = link_dist {
-                    let (proc_half, dist_half) = crate::monitor_link::Link::create_external(
-                        crate::monitor_link::node_type::LINK_DIST_PROC,
-                        pid.into(),
-                        parent,
-                    );
-                    child.links.insert(proc_half);
-                    if let Err(dist_half) = dist_half.dist_insert(dist) {
-                        crate::dist::send_link_exit_noconnection(self, dist_half);
-                    }
+        spawned.with_task::<_>(|child| {
+            if let Some(dist) = link_dist {
+                let (proc_half, dist_half) = crate::monitor_link::Link::create_external(
+                    crate::monitor_link::node_type::LINK_DIST_PROC,
+                    pid.into(),
+                    parent,
+                );
+                child.links.insert(proc_half);
+                if let Err(dist_half) = dist_half.dist_insert(dist) {
+                    crate::dist::send_link_exit_noconnection(self, dist_half);
                 }
-                // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR with a
-                // remote parent), OTP-29.1.1: the origin half goes into the connection and the target
-                // half into the child's monitor tree, or both are released when the connection is
-                // gone.
-                if let Some(monitor) = monitor {
-                    crate::dist::insert_spawn_child_monitor(child, pid, monitor);
-                }
-            })
-            .expect("the spawned child is a VM process");
+            }
+            // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR with a
+            // remote parent), OTP-29.1.1: the origin half goes into the connection and the target
+            // half into the child's monitor tree, or both are released when the connection is
+            // gone.
+            if let Some(monitor) = monitor {
+                crate::dist::insert_spawn_child_monitor(child, pid, monitor);
+            }
+        });
         Ok(spawned)
     }
 
@@ -125,13 +123,9 @@ impl Runtime {
     /// schedule it (erl_create_process: `erts_proc_unlock(p, locks & ERTS_PROC_LOCK_MAIN)`,
     /// then `schedule_process`).
     // Port of erts/emulator/beam/erl_process.c:13104-13121 (erl_create_process), OTP-29.1.1.
-    pub(crate) fn schedule_spawn(
-        &self,
-        spawned: arinsal_sched::SpawnedProcess<crate::process::Message>,
-    ) -> Result<(), VmError> {
-        self.scheduler()?
-            .schedule_spawned(spawned)
-            .map_err(|error| VmError::Unsupported(format!("spawn schedule: {error}")))
+    pub(crate) fn schedule_spawn(&self, spawned: crate::SpawnedProcess) -> Result<(), VmError> {
+        self.scheduler()?.schedule_spawned(spawned);
+        Ok(())
     }
 }
 
@@ -147,7 +141,7 @@ impl Vm {
         module: &str,
         function: &str,
         args: &[Term],
-        priority: arinsal_sched::Priority,
+        priority: crate::Priority,
     ) -> Result<Pid, VmError> {
         let mut process = Process::with_spawn_registers(runtime, args.len().max(3));
         // erl_create_process: copy_struct of the arguments into the new heap.
@@ -183,8 +177,8 @@ impl Vm {
                 crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC,
             )
             .map_err(|error| match error {
-                arinsal_sched::SpawnInitError::Init(error) => error,
-                arinsal_sched::SpawnInitError::Table(error) => {
+                crate::SpawnInitError::Init(error) => error,
+                crate::SpawnInitError::Table(error) => {
                     VmError::Unsupported(format!("system process {module}: {error}"))
                 }
             })?;
@@ -300,7 +294,7 @@ impl Vm {
             "erl_init",
             "start",
             &[modname, argv],
-            arinsal_sched::Priority::Normal,
+            crate::Priority::Normal,
         )
     }
 
@@ -313,7 +307,7 @@ impl Vm {
         &mut self,
         runtime: &'static Runtime,
     ) -> Result<(), VmError> {
-        use arinsal_sched::Priority;
+        use crate::Priority;
         // erl_system_process_otp(erts_init_process_id, name, off_heap_msgq, prio).
         let scheduler = runtime.scheduler()?;
         let code_purger = self.erl_spawn_system_process(
@@ -414,8 +408,8 @@ impl Runtime {
             code,
             literal_collector: OnceLock::new(),
             code_purger: OnceLock::new(),
-            purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
-            literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            purger_later_op: crate::ErtsThrPrgrLaterOp::new(),
+            literal_area_switch_later_op: crate::ErtsThrPrgrLaterOp::new(),
             scheduler: OnceLock::new(),
             reg: crate::register::RegisterTable::new(),
             next_trace_weak_id: AtomicU64::new(0),
@@ -441,7 +435,7 @@ impl Runtime {
             system_flags: Mutex::new(system_flags),
             gc_defaults: crate::natives::sys::GcDefaults::boot(),
             persistent_terms: arinsal_pterm::init_global_store(schedulers),
-            persistent_term_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
+            persistent_term_later_op: crate::ErtsThrPrgrLaterOp::new(),
             persistent_term_permission: Default::default(),
         }))
     }
@@ -458,7 +452,9 @@ impl Runtime {
             workers,
             // erl_init.c (erl_start): count the system message dispatcher and I/O poll threads.
             additional_managed_threads: 1 + crate::check_io::erts_no_poll_threads(),
-            additional_unmanaged_threads: 0,
+            // erl_init.c:1240-1242 (erts_thr_progress_init): the unmanaged threads are the
+            // async threads and the dirty schedulers.
+            additional_unmanaged_threads: crate::drv::erts_async_max_threads(),
             // Port of erl_process.c:9633-9638 (erts_schedule's selected context_reds),
             // OTP-29.1.1.
             reductions: crate::erl_init::modified_timing_context_reds().unwrap_or(4_000),
@@ -474,13 +470,13 @@ impl Runtime {
             scheduler_bind_type: scheduler_options.bind_type,
             sched_thread_stack_sizes: std::array::from_fn(|index| {
                 scheduler_options.stack_sizes[index]
-                    .unwrap_or(arinsal_sched::ERTS_DEFAULT_SCHED_STACK_SIZES[index])
+                    .unwrap_or(crate::ERTS_DEFAULT_SCHED_STACK_SIZES[index])
             }),
             max_processes: arinsal_term::ptab::process_table_layout().max(),
         };
         // `erts_no_schedulers` is what `system_info(schedulers)` reports; a run with fewer
         // worker threads than that keeps the layout of the reported scheduler count.
-        arinsal_sched::unique::init_unique_scheduler_count(
+        crate::unique::init_unique_scheduler_count(
             config
                 .workers
                 .max(crate::natives::sys::schedulers_total(self)) as u32,

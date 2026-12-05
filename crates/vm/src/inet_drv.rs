@@ -8,13 +8,13 @@
 //! Port of `erts/emulator/drivers/common/inet_drv.c` (`tcp_inet_ctl`,
 //! `tcp_inet_command`, `tcp_message`, `tcp_closed_message`), OTP-29.1.1.
 
+use crate::Pid;
 use crate::drv::{CommandPiece, ControlBytes, ControlReply, NativeDriver, Port};
 use crate::process::{Message, MessageNode, Runtime};
 use arinsal_packet::{
     HttpPacket, HttpUri, Packet, PacketOptions, PacketResult, PacketState, PacketType,
     parse_with_state,
 };
-use arinsal_sched::Pid;
 use arinsal_term::{HeapAlloc, Term, TermBuilder, global_atoms};
 use parking_lot::Mutex;
 use std::collections::VecDeque;

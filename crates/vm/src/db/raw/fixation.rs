@@ -1,7 +1,6 @@
 //! `DbFixation` intrusive table tree and process list.
 // Port of erts/emulator/beam/erl_db.c (fix_table_locked, unfix_table_locked), OTP-29.1.1.
 
-use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::ptr::NonNull;
@@ -10,62 +9,51 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_term::{MagicBin, Term, cmp};
 
-use crate::db::{FixationState, Tid, db_lock_free};
-
-/// `DbTableCommon.fixlock` and the state protected by it during a shared table operation.
-// Port of erts/emulator/beam/erl_db.c (db_init_lock, free_dbtable, fix_table_locked),
-// OTP-29.1.1.
-pub(in crate::db) struct FixationLock {
-    mutex: MaybeUninit<ErtsMtx>,
-    state: UnsafeCell<FixationState>,
-}
-
-// SAFETY: shared table operations serialize fixation state with the initialized mutex, or
-// run on the only normal scheduler when erts_no_schedulers is one.
-unsafe impl Sync for FixationLock {}
+use crate::db::{DbTableCommon, FixationState, TableWriteGuard, Tid, db_lock_free};
 
 pub(in crate::db) struct FixationGuard<'a> {
     state: &'a mut FixationState,
     _lock: Option<EthrMutexGuard<'a>>,
 }
 
-impl FixationLock {
-    pub(in crate::db) fn new(state: FixationState) -> Self {
-        let mutex = if db_lock_free() {
-            MaybeUninit::uninit()
-        } else {
-            MaybeUninit::new(ErtsMtx::new())
-        };
-        Self {
-            mutex,
-            state: UnsafeCell::new(state),
-        }
+// Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.
+pub(in crate::db) fn db_init_fixlock() -> MaybeUninit<ErtsMtx> {
+    if db_lock_free() {
+        MaybeUninit::uninit()
+    } else {
+        MaybeUninit::new(ErtsMtx::new())
     }
+}
 
-    pub(in crate::db) fn lock(&self) -> FixationGuard<'_> {
+impl DbTableCommon {
+    // Port of erts/emulator/beam/erl_db.c (fix_table_locked), OTP-29.1.1.
+    pub(in crate::db) fn lock_fixation(&self) -> FixationGuard<'_> {
         let lock = if db_lock_free() {
             None
         } else {
             // SAFETY: a table's fixation mutex remains in its published allocation until
             // reclamation, and was initialized by db_init_lock for this scheduler count.
-            Some(unsafe { Pin::new_unchecked(self.mutex.assume_init_ref()) }.lock())
+            Some(unsafe { Pin::new_unchecked(self.fixlock.assume_init_ref()) }.lock())
         };
         // SAFETY: the mutex or the single normal scheduler serializes accesses until guard drop.
-        let state = unsafe { &mut *self.state.get() };
+        let state = unsafe { &mut *self.fixation.get() };
         FixationGuard { state, _lock: lock }
     }
 
-    pub(in crate::db) fn get_mut(&mut self) -> &mut FixationState {
-        self.state.get_mut()
+    // Port of erts/emulator/beam/erl_db.c (free_dbtable), OTP-29.1.1.
+    pub(in crate::db) fn destroy_fixlock(&mut self) {
+        if !db_lock_free() {
+            // SAFETY: db_init_lock initialized this mutex for the fixed scheduler count.
+            unsafe { self.fixlock.assume_init_drop() };
+        }
     }
 }
 
-impl Drop for FixationLock {
-    fn drop(&mut self) {
-        if !db_lock_free() {
-            // SAFETY: db_init_lock initialized this mutex for the fixed scheduler count.
-            unsafe { self.mutex.assume_init_drop() };
-        }
+impl TableWriteGuard<'_> {
+    // Port of erts/emulator/beam/erl_db.c (free_fixations_locked), OTP-29.1.1.
+    pub(in crate::db) fn fixation_mut(&mut self) -> &mut FixationState {
+        // SAFETY: this exclusive table lock excludes fixation operations by other threads.
+        unsafe { &mut *self.common().fixation.get() }
     }
 }
 

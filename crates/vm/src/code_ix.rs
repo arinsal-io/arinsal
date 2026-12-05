@@ -19,7 +19,7 @@ pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_mag
 
 use crate::Process;
 use crate::process::Runtime;
-use arinsal_sched::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef, psflg, pxsflg};
+use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef, psflg, pxsflg};
 pub(crate) use arinsal_term::code_ix::{erts_active_code_ix, erts_staging_code_ix};
 use arinsal_term::code_ix::{set_active_code_ix, the_staging_code_index};
 
@@ -41,7 +41,7 @@ struct CodePermissionState {
 }
 
 enum CodePermissionWaiter {
-    Process(ProcRef<Process>),
+    Process(ProcRef),
     Auxiliary {
         func: ErtsMiscAuxWorkFunction,
         arg: usize,
@@ -72,7 +72,7 @@ impl CodePermission {
             return true;
         }
         debug_assert_ne!(perm.owner, Some(owner));
-        let waiter = probe.erts_proc_inc_refc::<Process>();
+        let waiter = probe.erts_proc_inc_refc();
         probe.erts_suspend_self();
         perm.queue.push(CodePermissionWaiter::Process(waiter));
         false
@@ -121,9 +121,8 @@ impl CodePermission {
                             .is_ok()
                         {
                             perm.seized = true;
-                            perm.owner = Some(
-                                (&*waiter as *const crate::erl_process::Process<Process>) as usize,
-                            );
+                            perm.owner =
+                                Some((&*waiter as *const crate::erl_process::Process) as usize);
                         }
                         scheduler.erts_resume_process_locked(&waiter, &mut status);
                     }
@@ -131,12 +130,11 @@ impl CodePermission {
                 CodePermissionWaiter::Auxiliary { func, arg } => {
                     perm.seized = true;
                     perm.aux_owner = Some((func, arg));
-                    let scheduler_id =
-                        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-                            esdp.scheduler_id()
-                                .expect("permission release runs on a normal scheduler")
-                        })
-                        .expect("permission release runs on a scheduler");
+                    let scheduler_id = crate::erts_get_scheduler_data(|esdp| {
+                        esdp.scheduler_id()
+                            .expect("permission release runs on a normal scheduler")
+                    })
+                    .expect("permission release runs on a scheduler");
                     raw::schedule_code_mod_aux(scheduler_id, func, arg);
                 }
             }

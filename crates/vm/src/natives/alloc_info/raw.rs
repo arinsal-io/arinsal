@@ -14,13 +14,7 @@ pub(super) fn request_replies(last_tid: usize, request: ErtsAllocInfoReq) {
     // whose synchronous reply runs after the other requests have been published.
     unsafe {
         if last_tid > 1 {
-            arinsal_sched::erts_schedule_multi_misc_aux_work(
-                true,
-                1,
-                last_tid,
-                reply_alloc_info,
-                arg,
-            );
+            crate::erts_schedule_multi_misc_aux_work(true, 1, last_tid, reply_alloc_info, arg);
         }
         reply_alloc_info(arg);
     }

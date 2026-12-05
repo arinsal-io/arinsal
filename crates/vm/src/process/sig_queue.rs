@@ -109,9 +109,9 @@ impl Process {
         let probe = self
             .signal_probe()
             .expect("a running process has a signal queue");
-        arinsal_sched::erts_get_scheduler_data(|esdp| {
+        crate::erts_get_scheduler_data(|esdp| {
             probe
-                .process::<Process>()
+                .process()
                 .queue_self_flush(esdp, from_id, force_flush, slot)
                 .expect("Failed to send flush signal to ourselves");
         })
@@ -141,7 +141,7 @@ impl Process {
                 .expect("a running process has its signal probe")
                 .maybe_self_sigs()
         {
-            if state & arinsal_sched::psflg::MSG_SIG_IN_Q != 0 {
+            if state & crate::psflg::MSG_SIG_IN_Q != 0 {
                 crate::proc_create::raw::fetch_signals(c_p);
             }
             return Ok(FlushSignals::Done);
@@ -165,7 +165,7 @@ impl Process {
             let max = sreds;
             crate::proc_create::raw::handle_incoming(c_p, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(&mut c_p.heap.abi.fcalls, sreds);
-            if state & arinsal_sched::psflg::EXITING != 0 {
+            if state & crate::psflg::EXITING != 0 {
                 return Ok(FlushSignals::Exiting);
             }
             if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
@@ -215,7 +215,7 @@ impl Process {
             let max = sreds;
             crate::proc_create::raw::handle_incoming(self, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(&mut self.heap.abi.fcalls, sreds);
-            if state & arinsal_sched::psflg::EXITING != 0 {
+            if state & crate::psflg::EXITING != 0 {
                 return Ok(Self::erts_bif_exited(self));
             }
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
@@ -365,8 +365,8 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message),
     // OTP-29.1.1.
     pub(super) fn erts_proc_notify_new_message(state: &std::sync::atomic::AtomicU32) {
-        if state.load(Ordering::Relaxed) & arinsal_sched::psflg::ACTIVE == 0 {
-            state.fetch_or(arinsal_sched::psflg::ACTIVE, Ordering::AcqRel);
+        if state.load(Ordering::Relaxed) & crate::psflg::ACTIVE == 0 {
+            state.fetch_or(crate::psflg::ACTIVE, Ordering::AcqRel);
         }
     }
 
@@ -377,14 +377,14 @@ impl Process {
     fn handle_signal(
         &mut self,
         esdp: &ErtsSchedulerData,
-        signal: Signal<Message>,
+        signal: Signal,
         next: SaveField,
         traced: bool,
     ) -> i32 {
         match signal {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
             // link whose origin is a port.
-            arinsal_sched::Signal::PortLink(id) => {
+            crate::Signal::PortLink(id) => {
                 if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
                 {
                     drop(duplicate);
@@ -394,16 +394,16 @@ impl Process {
                 0
             }
             // Port of erl_bif_info.c:4998-5022 (proc_sig_block), OTP-29.1.1.
-            arinsal_sched::Signal::ProcSigBlock(milliseconds) => {
+            crate::Signal::ProcSigBlock(milliseconds) => {
                 if milliseconds > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64));
                 }
                 0
             }
-            arinsal_sched::Signal::SyncSuspend => {
+            crate::Signal::SyncSuspend => {
                 unreachable!("sync suspend is handled with its owning fragment")
             }
-            arinsal_sched::Signal::Monitor { half } => {
+            crate::Signal::Monitor { half } => {
                 Self::insert_target_process_monitor_half(
                     &mut self.monitors,
                     &mut self.lt_monitors,
@@ -411,10 +411,10 @@ impl Process {
                 );
                 2
             }
-            arinsal_sched::Signal::DistDemonitor(_) => {
+            crate::Signal::DistDemonitor(_) => {
                 unreachable!("distributed demonitor is handled with its owning fragment")
             }
-            arinsal_sched::Signal::DemonitorOrigin(origin) => {
+            crate::Signal::DemonitorOrigin(origin) => {
                 let kind = origin.view().kind();
                 Self::remove_demonitored_target_half(
                     &mut self.monitors,
@@ -423,27 +423,27 @@ impl Process {
                     kind,
                 )
             }
-            arinsal_sched::Signal::MonitorDownHalf { half, .. } => {
+            crate::Signal::MonitorDownHalf { half, .. } => {
                 self.handle_monitor_down_half(next, half, traced)
             }
-            arinsal_sched::Signal::ProcessInfo(request) => {
+            crate::Signal::ProcessInfo(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794
                 // (ERTS_SIG_Q_OP_PROCESS_INFO, handle_process_info at :5312, which costs at
                 // least 8), OTP-29.1.1.
                 crate::natives::proc::handle_process_info(self, esdp, request)
             }
-            arinsal_sched::Signal::GroupLeader(request) => {
+            crate::Signal::GroupLeader(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6778 (ERTS_SIG_Q_OP_GROUP_LEADER).
                 crate::signals::handle_group_leader(self, esdp, request);
                 1
             }
-            arinsal_sched::Signal::PersistentMonitorMessage { .. } => {
+            crate::Signal::PersistentMonitorMessage { .. } => {
                 unreachable!("persistent monitor messages are converted in their queue node")
             }
-            arinsal_sched::Signal::Rpc(_) => {
+            crate::Signal::Rpc(_) => {
                 unreachable!("rpc signals are handled with the loop's cnt and limit")
             }
-            arinsal_sched::Signal::DistLink(shared) => {
+            crate::Signal::DistLink(shared) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK,
                 // ERTS_LNK_TYPE_DIST_PROC), OTP-29.1.1: a duplicate takes its dist half out of
                 // the connection.
@@ -463,7 +463,7 @@ impl Process {
                 }
                 0
             }
-            arinsal_sched::Signal::DistUnlink(op) => {
+            crate::Signal::DistUnlink(op) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK,
                 // ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
                 let mut cnt = 0;
@@ -491,7 +491,7 @@ impl Process {
                 crate::dist::reply_dist_unlink_ack(runtime, &op);
                 cnt + 1
             }
-            arinsal_sched::Signal::DistUnlinkAck(op) => {
+            crate::Signal::DistUnlinkAck(op) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK_ACK,
                 // ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
                 let remote = op.remote.term();
@@ -508,21 +508,19 @@ impl Process {
                     0
                 }
             }
-            arinsal_sched::Signal::Unlink { .. }
-            | arinsal_sched::Signal::UnlinkAckSignal { .. } => {
+            crate::Signal::Unlink { .. } | crate::Signal::UnlinkAckSignal { .. } => {
                 unreachable!("a local unlink operation is handled from its signal node")
             }
-            arinsal_sched::Signal::Link | arinsal_sched::Signal::TraceChangeState(_) => {
+            crate::Signal::Link | crate::Signal::TraceChangeState(_) => {
                 unreachable!("local links and tracer changes are handled from their signal nodes")
             }
-            arinsal_sched::Signal::LiteralAreaCopy(_)
-            | arinsal_sched::Signal::MoveMsgqOffHeap(_) => {
+            crate::Signal::LiteralAreaCopy(_) | crate::Signal::MoveMsgqOffHeap(_) => {
                 unreachable!("queue adjustments are handled from their signal nodes")
             }
-            arinsal_sched::Signal::NifSelect => {
+            crate::Signal::NifSelect => {
                 unreachable!("NIF select signals are converted with their inline fragment")
             }
-            arinsal_sched::Signal::Flush => {
+            crate::Signal::Flush => {
                 unreachable!("FLUSH is handled in handle_incoming before handle_signal")
             }
         }
@@ -651,7 +649,7 @@ impl Process {
         runtime: &'static Runtime,
         psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
         fcalls: &mut i32,
-        c_p: &crate::erl_process::Process<Process>,
+        c_p: &crate::erl_process::Process,
         from: Term,
         operation: crate::monitor_link::UnlinkOp,
     ) {
@@ -660,10 +658,10 @@ impl Process {
             let ack = operation.into_ack_signal::<
                 crate::proc_create::MonitorInfo,
                 crate::proc_create::OriginMonitor,
-                Event<Message>,
+                Event,
             >(sender.into());
-            arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-                let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+            crate::erts_get_scheduler_data(|esdp| {
+                let _ = crate::erts_proc_sig_send_signal_node(
                     esdp,
                     c_p,
                     Pid::from_internal(from),
@@ -699,13 +697,13 @@ impl Process {
 #[derive(Default)]
 pub(crate) struct PendingSuspend {
     mon: Option<std::ptr::NonNull<crate::monitor_link::ProcessSuspendMonitor>>,
-    sync: Option<arinsal_sched::OwnedSignal<Event<Message>>>,
+    sync: Option<crate::OwnedSignal<Event>>,
 }
 
 impl Drop for PendingSuspend {
     fn drop(&mut self) {
         while crate::monitor_link::raw::pop_pending_suspend(&mut self.mon).is_some() {}
-        while arinsal_sched::OwnedSignal::pop_pending(&mut self.sync).is_some() {}
+        while crate::OwnedSignal::pop_pending(&mut self.sync).is_some() {}
     }
 }
 
@@ -718,7 +716,7 @@ impl Process {
     ) {
         use crate::monitor_link::raw;
         use crate::proc_create::raw::{init_pending_suspend, pending_suspend};
-        if self.heap.abi.state.load(Ordering::Relaxed) & arinsal_sched::psflg::DIRTY_RUNNING == 0 {
+        if self.heap.abi.state.load(Ordering::Relaxed) & crate::psflg::DIRTY_RUNNING == 0 {
             crate::suspend::activate(self, raw::suspend_state(monitor));
             *yield_ = true;
         } else {
@@ -903,7 +901,7 @@ pub(crate) enum RpcArg {
     /// `ErtsProcessFlag3Args` of `exec_process_flag_3` (bif.c).
     ProcessFlag3(crate::natives::proc::ProcessFlag3Args),
     /// The `ErtsProcSysTask` of `sched_sig_sys_task` (erl_process.c).
-    SysTask(arinsal_sched::SysTask),
+    SysTask(crate::SysTask),
     /// `ErtsTraceInfoProcReq` of `trace_info_tracee` (erl_bif_trace.c).
     TraceInfo(crate::natives::erl_bif_trace::ErtsTraceInfoProcReq),
 }
@@ -933,7 +931,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     reply: bool,
     func: RpcFunc,
     arg: Option<RpcArg>,
-    prio: Option<arinsal_sched::Priority>,
+    prio: Option<crate::Priority>,
 ) -> Result<Term, Option<RpcArg>> {
     let sender = crate::proc_create::raw::bif_process_fields(c_p.cast());
     let requester = if reply {
@@ -948,20 +946,14 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
         Term::atom(arinsal_term::atoms::OK)
     };
     let sent = crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-        arinsal_sched::erts_proc_sig_send_signal_node(
-            esdp,
-            sender,
-            to,
-            rpc.into_signal(),
-            sigtag::OP_RPC,
-        )
+        crate::erts_proc_sig_send_signal_node(esdp, sender, to, rpc.into_signal(), sigtag::OP_RPC)
     });
     match sent {
         Ok(()) => {
             crate::signals::elevate_sig_handling_prio(c_p, to, prio);
             Ok(res)
         }
-        Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
+        Err(error) if error.error() == crate::Error::NoProcess => {
             let (_, Signal::Rpc(mut rpc)) = error.into_parts() else {
                 unreachable!("the failed signal was an RPC");
             };
@@ -998,7 +990,7 @@ fn handle_rpc(
     if let Some(requester) = rpc.requester() {
         let sender = crate::proc_create::raw::bif_process_fields(c_p.cast());
         crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-            arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
+            crate::erts_proc_lookup(esdp, requester, |rp| {
                 let words = raw::OREF_WORDS;
                 let msg =
                     Message::alloc_message_fragment(sender.pid().into(), 3 + words, true, |hp| {
@@ -1008,7 +1000,7 @@ fn handle_rpc(
                         }
                         msg
                     });
-                let _ = arinsal_sched::erts_queue_proc_message(esdp, sender, rp.proc_ref(), 0, msg);
+                let _ = crate::erts_queue_proc_message(esdp, sender, rp.proc_ref(), 0, msg);
             });
         });
     }

@@ -1,7 +1,7 @@
 //! Budgeted traversal of ordered tables for `select`, `match`, `match_object` and
 //! `select_count`.
 //!
-//! The VM drives one cycle per call of [`Table::tree_scan`] and keeps what a trapped call
+//! The VM drives one cycle per call of `db_select_tree` and keeps what a trapped call
 //! resumes from: the key of the last object visited, the count and the results so far.
 
 use super::*;
@@ -136,12 +136,14 @@ impl TreeModifyEnd {
     }
 }
 
-impl Table {
+impl TableReadGuard<'_> {
     /// Whether the table is an ordered_set, with or without write concurrency.
     pub fn is_ordered(&self) -> bool {
-        matches!(self.storage, Storage::Ordered(_) | Storage::CATree(_))
+        self.table_type() == TableType::OrderedSet
     }
+}
 
+impl TableWriteGuard<'_> {
     /// Run one bounded ordered-table `select_delete` or `select_replace` cycle.
     // Port of erts/emulator/beam/erl_db_tree.c (traverse_backwards,
     // traverse_update_backwards, doit_select_delete, doit_select_replace), OTP-29.1.1.
@@ -151,14 +153,25 @@ impl Table {
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
-        let roots = match &mut self.storage {
-            Storage::Ordered(root) => (Some(root), None),
-            Storage::CATree(tree) => (None, Some(&*tree)),
-            Storage::Hash(_) => return Err(EtsError::BadArg),
+        let tb = self.db_table();
+        let counters = &self.common().counters;
+        let roots = match self.storage_mut() {
+            StorageMut::Ordered(root) => (Some(root), None),
+            StorageMut::CATree(tree) => (None, Some(&*tree)),
+            StorageMut::Hash(_) => return Err(EtsError::BadArg),
         };
-        Self::db_select_modify_tree_common(roots, self.options, matcher, operation, continuation)
+        TableReadGuard::db_select_modify_tree_common(
+            roots,
+            counters,
+            tb,
+            matcher,
+            operation,
+            continuation,
+        )
     }
+}
 
+impl TableReadGuard<'_> {
     /// Run one ordered mutation cycle using CA-tree base write locks under LCK_WRITE_REC.
     // Port of erts/emulator/beam/erl_db_catree.c (db_select_delete_catree,
     // db_select_replace_catree), OTP-29.1.1.
@@ -168,12 +181,13 @@ impl Table {
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
-        let Storage::CATree(tree) = &self.storage else {
+        let Storage::CATree(tree) = self.storage() else {
             return Err(EtsError::BadArg);
         };
         Self::db_select_modify_tree_common(
             (None, Some(tree)),
-            self.options,
+            &self.common().counters,
+            self.db_table(),
             matcher,
             operation,
             continuation,
@@ -184,19 +198,20 @@ impl Table {
     // db_select_replace_tree_common), OTP-29.1.1.
     fn db_select_modify_tree_common(
         (root, catree): (Option<&mut TreeRoot>, Option<&CATree>),
-        options: TableOptions,
+        counters: &flxctr::FlxCtr,
+        tb: &DbTable,
         (program, context): (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
         if continuation.is_none()
             && operation == SelectModify::Replace
-            && !program.keeps_key(options.keypos)
+            && !program.keeps_key(tb.keypos())
         {
             return Err(EtsError::BadArg);
         }
-        let keypos = options.keypos;
-        let compressed = options.compressed;
+        let keypos = tb.keypos();
+        let compressed = tb.is_compressed();
         let keys = if continuation.is_some() {
             TreeKeys::Unbound
         } else {
@@ -243,9 +258,10 @@ impl Table {
             evaluate(object).map(Some)
         };
         let mut end = if let Some(tree) = catree {
-            tree.traverse_modify(operation, (bound_key, after, upper), visit)?
+            tree.traverse_modify(counters, operation, (bound_key, after, upper), visit)?
         } else {
             root.expect("plain ordered table root").traverse_modify(
+                counters,
                 keypos,
                 operation,
                 (bound_key, after, upper),
@@ -277,7 +293,7 @@ impl Table {
         budget: isize,
         mut visit: impl FnMut(&StoredTerm) -> Result<bool, EtsError>,
     ) -> Result<TreeScanEnd, EtsError> {
-        let keypos = self.options.keypos;
+        let keypos = self.keypos();
         let keys = if after.is_some() {
             TreeKeys::Unbound
         } else {
@@ -315,12 +331,24 @@ impl Table {
             }
             Ok(stop)
         };
-        match &self.storage {
+        match self.storage() {
             Storage::Ordered(root) => {
-                Node::scan_with_stack(root, backwards, (after, start), keypos, &mut step)?;
+                Node::scan_with_stack(
+                    root,
+                    &self.common().counters,
+                    backwards,
+                    (after, start),
+                    keypos,
+                    &mut step,
+                )?;
             }
             Storage::CATree(tree) => {
-                tree.scan(backwards, (after, start), &mut step)?;
+                tree.scan(
+                    &self.common().counters,
+                    backwards,
+                    (after, start),
+                    &mut step,
+                )?;
             }
             Storage::Hash(_) => return Err(EtsError::BadArg),
         }
@@ -346,7 +374,7 @@ impl Table {
             TREE_SELECT_ITERATIONS,
             |object| {
                 object.with_term_for_filter(
-                    self.options.keypos,
+                    self.keypos(),
                     crate::db::TREE_DBTERM_OFFSET,
                     |term, stored| {
                         if let Some(result) =
@@ -377,16 +405,12 @@ impl Table {
         let mut runner = program.runner();
         let mut count = 0;
         let end = self.tree_scan(program, true, after, TREE_SELECT_ITERATIONS, |object| {
-            object.with_term_for_filter(
-                self.options.keypos,
-                crate::db::TREE_DBTERM_OFFSET,
-                |term, _| {
-                    runner.run_temporary(term, context, |result| {
-                        count += usize::from(result == Some(true_atom));
-                        Ok(false)
-                    })
-                },
-            )
+            object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term, _| {
+                runner.run_temporary(term, context, |result| {
+                    count += usize::from(result == Some(true_atom));
+                    Ok(false)
+                })
+            })
         })?;
         Ok((end, count))
     }

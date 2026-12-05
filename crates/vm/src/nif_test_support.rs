@@ -1,51 +1,87 @@
-//! Scheduler initialization for standalone NIF tests.
-//! Port of erts/emulator/beam/erl_process.c (erts_init_scheduling, erts_start_schedulers).
-
-use arinsal_sched::{CP, Config, ErtsSchedulerData, Scheduler, Task, UnmanagedRegistration};
-use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+//! The runtime of a standalone NIF or table test: erl_start's `early_init` and `erl_init`, then
+//! `erts_start_schedulers`, without loading a module or starting a first process.
+//! Port of erts/emulator/beam/erl_init.c (erl_start: early_init, erl_init) and
+//! erl_process.c (erts_start_schedulers), OTP-29.1.1.
 
 #[allow(unsafe_code)]
 mod raw;
 
-struct TestProcess(arinsal_term::NativeAbi);
+use std::path::PathBuf;
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
-impl Task for TestProcess {
-    type Message = ();
-    type SchedulerData = ();
-    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(TestProcess, 0);
-
-    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
-        &mut self.0
+/// `code:root_dir()` of the reference release: `ARINSAL_OTP_ROOT`, else the `erl` on `PATH`.
+fn otp_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("ARINSAL_OTP_ROOT").map(PathBuf::from)
+        && root.is_dir()
+    {
+        return root;
     }
-
-    fn run(_: &mut CP<'_, Self>, _: &ErtsSchedulerData<Self>, _: u32, _: &mut u32) {
-        unreachable!("standalone NIF tests start a scheduler without spawning processes");
-    }
+    let output = std::process::Command::new("erl")
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"~s\",[code:root_dir()]),halt().",
+        ])
+        .env("ERL_AFLAGS", "")
+        .env("ERL_FLAGS", "")
+        .env("ERL_ZFLAGS", "")
+        .output()
+        .expect("OTP root: set ARINSAL_OTP_ROOT or put erl on PATH");
+    PathBuf::from(String::from_utf8(output.stdout).expect("code:root_dir() is UTF-8"))
 }
 
-/// Start the real scheduler aux queues before a standalone test loads a NIF library.
+/// `BINDIR`: the build profile directory holding `erl_child_setup`, above the test binary in
+/// `target/<profile>/deps`.
+fn bindir() -> PathBuf {
+    let exe = std::env::current_exe().expect("test binary path");
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("erl_child_setup").is_file())
+        .unwrap_or_else(|| panic!("erl_child_setup is not built above {}", exe.display()))
+        .to_path_buf()
+}
+
+/// The runtime after `erl_init`, before `erts_start_schedulers`: the scheduler data, run queues
+/// and process table exist and no scheduler thread runs. One runtime per OS process, as erts.
+// Port of erts/emulator/beam/erl_init.c (erl_start: early_init, erts_sys_env_init, erl_init),
+// OTP-29.1.1.
+pub(crate) fn erl_init_runtime(workers: usize) -> &'static crate::process::Runtime {
+    static RUNTIME: OnceLock<&'static crate::process::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let root = otp_root();
+        crate::boot::early_init(workers, 1).expect("early_init");
+        crate::erl_osenv::erts_sys_env_init(&[
+            ("ROOTDIR".into(), root.display().to_string()),
+            ("BINDIR".into(), bindir().display().to_string()),
+            ("EMU".into(), "beam".into()),
+            ("PROGNAME".into(), "erl".into()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        ]);
+        crate::port::erts_init_io();
+        let system_flags = crate::natives::sys::SystemFlags::boot();
+        crate::boot::early_init_thread_topology(workers.max(system_flags.schedulers_total()));
+        let (vm, runtime) =
+            crate::erl_init::erl_init(root, workers, system_flags, false, false).expect("erl_init");
+        // The node's tables live as long as the OS process, as erts never frees them.
+        Box::leak(Box::new(vm));
+        runtime
+    })
+}
+
+/// Start the scheduler threads of the test runtime before a standalone test loads a NIF
+/// library or uses a table.
 pub fn start_nif_test_scheduler() {
-    static SCHEDULER: OnceLock<Scheduler<TestProcess>> = OnceLock::new();
-    SCHEDULER.get_or_init(|| {
-        let scheduler = Scheduler::erts_init_scheduling(
-            Config {
-                workers: 1,
-                max_processes: 16,
-                dirty_cpu_schedulers: 1,
-                dirty_io_schedulers: 1,
-                additional_unmanaged_threads: 16,
-                ..Config::default()
-            },
-            1,
-        );
-        scheduler.erts_start_schedulers();
-        scheduler
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        erl_init_runtime(1)
+            .erts_start_schedulers()
+            .expect("erts_start_schedulers");
     });
 }
 
-/// Register an external ETS caller with the real test scheduler's thread progress.
-pub fn register_ets_test_thread() -> UnmanagedRegistration {
+/// Register an external ETS caller with the test runtime's thread progress.
+pub fn register_ets_test_thread() -> crate::UnmanagedRegistration {
     start_nif_test_scheduler();
     raw::register_ets_test_thread()
 }

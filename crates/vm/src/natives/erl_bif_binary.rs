@@ -1266,7 +1266,7 @@ fn binary_find(
     let bin = MagicBin::with_erts_payload_size_and_refn(
         FindHolder::new(Some(search)),
         ERTS_BINARY_FIND_CONTEXT_SIZE,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     let (mref, pat_term) = {
         let mut heap = ProcessHeapHandle(&mut process.heap);

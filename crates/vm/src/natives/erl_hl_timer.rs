@@ -11,12 +11,12 @@
 
 pub(crate) mod raw;
 
+use crate::Pid;
 use crate::natives::bif::{badarg, badarg_ext};
 use crate::process::Message;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::Pid;
 use arinsal_term::{Term, atoms, exc, to_owned};
 
 macro_rules! timer_bif {
@@ -132,10 +132,9 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
     else {
         return Ok(badarg_ext(process, crate::atom_cache::put("time")));
     };
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    crate::erts_proc_sched_data(process, |process, esdp| {
         let c_p = process.signal_probe().copied().ok_or_else(no_scheduler)?;
-        let Some(deadline) = arinsal_sched::erts_parse_bif_timer_timeout(esdp, time, absolute)
-        else {
+        let Some(deadline) = crate::erts_parse_bif_timer_timeout(esdp, time, absolute) else {
             return Ok(badarg_ext(process, crate::atom_cache::put("time")));
         };
         // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
@@ -150,7 +149,7 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
             ref_words
         });
         let setup = |message| {
-            arinsal_sched::erts_setup_bif_timer(&c_p, esdp, receiver, deadline, message, ref_words);
+            crate::erts_setup_bif_timer(&c_p, esdp, receiver, deadline, message, ref_words);
         };
         if wrap {
             raw::with_timeout_tuple(reference, message, setup);
@@ -192,18 +191,16 @@ fn access_bif_timer(
     };
     // The sid and what this scheduler can answer at once: its own wheel, or a timer aimed
     // at the caller.
-    let found = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        let sid = arinsal_sched::unique::erts_get_ref_numbers_thr_id(refn);
+    let found = crate::erts_proc_sched_data_ref(process, |esdp| {
+        let sid = crate::unique::erts_get_ref_numbers_thr_id(refn);
         if !(1..=esdp.scheduler_count()).contains(&sid) {
             return None;
         }
         let time_left = if sid == esdp.no() {
-            Some(arinsal_sched::erts_access_sched_local_btm(
-                esdp, refn, cancel,
-            ))
+            Some(crate::erts_access_sched_local_btm(esdp, refn, cancel))
         } else {
             let c_p = process.signal_probe()?;
-            arinsal_sched::erts_try_access_sched_remote_btm(esdp, c_p, refn, cancel)
+            crate::erts_try_access_sched_remote_btm(esdp, c_p, refn, cancel)
         };
         Some((sid, time_left))
     })
@@ -231,10 +228,9 @@ fn access_bif_timer(
     let result = if asynchronous {
         Ok(Term::atom(atoms::OK))
     } else {
-        request.rrefn = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-            esdp.erts_sched_make_ref_in_array()
-        })
-        .ok_or_else(no_scheduler)?;
+        request.rrefn =
+            crate::erts_proc_sched_data_ref(process, |esdp| esdp.erts_sched_make_ref_in_array())
+                .ok_or_else(no_scheduler)?;
         let rref = Term::local_ref(
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             request.rrefn,
@@ -272,11 +268,11 @@ struct BifTimerRequest {
 // Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_access_request,
 // access_sched_local_btm, send_sync_info, send_async_info), OTP-29.1.1.
 fn bif_timer_access_request(request: BifTimerRequest) {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         let asynchronous = request.flags & BTM_REQ_FLG_ASYNC != 0;
         let cancel = request.flags & BTM_REQ_FLG_CANCEL != 0;
         let info = request.flags & BTM_REQ_FLG_INFO != 0;
-        let time_left = arinsal_sched::erts_access_sched_local_btm(esdp, request.trefn, cancel);
+        let time_left = crate::erts_access_sched_local_btm(esdp, request.trefn, cancel);
         let message = if asynchronous {
             if !info {
                 return;
@@ -292,12 +288,8 @@ fn bif_timer_access_request(request: BifTimerRequest) {
             raw::ref_tuple_message(None, request.rrefn, result)
         };
         // `if (proc)`: a caller that exited gets no answer.
-        let _ = arinsal_sched::erts_send_message(
-            esdp,
-            Term::atom(atoms::CLOCK_SERVICE),
-            request.pid,
-            message,
-        );
+        let _ =
+            crate::erts_send_message(esdp, Term::atom(atoms::CLOCK_SERVICE), request.pid, message);
     })
     .expect("a timer access request runs on a scheduler thread");
 }

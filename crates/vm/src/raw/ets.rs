@@ -3,7 +3,7 @@
 
 use crate::Process;
 use crate::db::flxctr::{ATOMICS_PER_CACHE_LINE, BegunSnapshot};
-use arinsal_sched::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcRef, psflg};
+use crate::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcRef, psflg};
 use arinsal_term::{MagicBin, Term};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub(crate) fn snapshot_result_of(term: Term) -> Option<crate::db::CounterValues>
 // Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_snapshot), OTP-29.1.1.
 pub(crate) fn schedule_snapshot(
     process: &mut Process,
-    esdp: &ErtsSchedulerData<Process>,
+    esdp: &ErtsSchedulerData,
     work: BegunSnapshot,
     structure_words: usize,
 ) -> Term {
@@ -82,7 +82,7 @@ pub(crate) fn schedule_snapshot(
 
 /// Suspend a caller that lost the counter-array exchange until it can try again.
 // Port of erts/emulator/beam/erl_flxctr.c (suspend_until_thr_prg), OTP-29.1.1.
-pub(crate) fn suspend_until_thr_prg(process: &mut Process, esdp: &ErtsSchedulerData<Process>) {
+pub(crate) fn suspend_until_thr_prg(process: &mut Process, esdp: &ErtsSchedulerData) {
     let bin = MagicBin::with_erts_payload_size_and_refn(
         ErtsFlxCtrWakeUpLaterInfo {
             later_op: ErtsThrPrgrLaterOp::new(),
@@ -99,7 +99,7 @@ fn retain_snapshot_requester(process: &Process) -> usize {
     process
         .signal_probe()
         .expect("snapshot caller holds MAIN")
-        .erts_proc_inc_refc::<Process>()
+        .erts_proc_inc_refc()
         .into_raw() as usize
 }
 
@@ -107,7 +107,7 @@ fn retain_snapshot_requester(process: &Process) -> usize {
 // OTP-29.1.1.
 fn schedule_snapshot_later_op(
     process: &mut Process,
-    esdp: &ErtsSchedulerData<Process>,
+    esdp: &ErtsSchedulerData,
     callback: fn(*mut ()),
     bin: &MagicBin,
     later_op: &ErtsThrPrgrLaterOp,
@@ -119,7 +119,7 @@ fn schedule_snapshot_later_op(
     process.heap.abi.fcalls = 0;
     let data = MagicBin::as_ptr(bin) as *mut ();
     std::mem::forget(bin.clone());
-    arinsal_sched::erts_schedule_thr_prgr_later_op(esdp, callback, data, later_op.as_list_node());
+    crate::erts_schedule_thr_prgr_later_op(esdp, callback, data, later_op.as_list_node());
 }
 
 // Port of erts/emulator/beam/erl_flxctr.c (thr_prg_wake_up_and_count), OTP-29.1.1.
@@ -144,11 +144,11 @@ fn thr_prg_wake_up_later(data: *mut ()) {
 // OTP-29.1.1.
 fn resume_snapshot_requester(process: usize, old_array: impl Sized) {
     // SAFETY: the aux callback runs once and consumes the reference retained by its request.
-    let process = unsafe { ProcRef::<Process>::from_raw(process as *mut ()) };
+    let process = unsafe { ProcRef::from_raw(process as *mut ()) };
     let mut status = process.lock_status();
     if process.proc_state().load(Ordering::Relaxed) & (psflg::EXITING | psflg::FREE) == 0 {
-        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-            arinsal_sched::erts_resume_process_locked(esdp, &process, &mut status);
+        crate::erts_get_scheduler_data(|esdp| {
+            crate::erts_resume_process_locked(esdp, &process, &mut status);
         })
         .expect("snapshot aux work runs on a scheduler");
     }
@@ -170,7 +170,7 @@ pub(crate) fn schedule_ets_all_request(schedulers: usize, request: &Arc<EtsAllRe
         for _ in 2..schedulers {
             Arc::increment_strong_count(ptr);
         }
-        arinsal_sched::erts_schedule_multi_misc_aux_work(
+        crate::erts_schedule_multi_misc_aux_work(
             true,
             1,
             schedulers,
@@ -191,7 +191,7 @@ unsafe fn scheduled_ets_all_request(arg: *mut std::ffi::c_void) {
 pub(crate) fn schedule_remove_sched_table(tid: usize, table: crate::db::OwnedTable) {
     // SAFETY: the scheduler's list keeps the table alive until its scheduled removal.
     unsafe {
-        arinsal_sched::erts_schedule_misc_aux_work(
+        crate::erts_schedule_misc_aux_work(
             tid,
             scheduled_remove_sched_table,
             std::ptr::with_exposed_provenance_mut(table.address()),
@@ -209,7 +209,7 @@ unsafe fn scheduled_remove_sched_table(arg: *mut std::ffi::c_void) {
 struct EtsAllRequestLink {
     next: Cell<*const EtsAllRequest>,
     prev: Cell<*const EtsAllRequest>,
-    recipient: Cell<Option<ProcRef<Process>>>,
+    recipient: Cell<Option<ProcRef>>,
 }
 
 // SAFETY: the slot belongs to one scheduler. It alone reads and writes the links and takes
@@ -222,7 +222,7 @@ unsafe impl Send for EtsAllRequestLink {}
 
 impl EtsAllRequest {
     // Port of erts/emulator/beam/erl_db.c (ets_internal_request_all_0), OTP-29.1.1.
-    pub(crate) fn new(recipient: ProcRef<Process>, refn: [u32; 3], schedulers: usize) -> Arc<Self> {
+    pub(crate) fn new(recipient: ProcRef, refn: [u32; 3], schedulers: usize) -> Arc<Self> {
         let mut links = Vec::with_capacity(schedulers);
         for _ in 1..schedulers {
             links.push(EtsAllRequestLink::new(recipient.clone()));
@@ -234,7 +234,7 @@ impl EtsAllRequest {
         })
     }
 
-    pub(crate) fn take_recipient(&self, ix: usize) -> ProcRef<Process> {
+    pub(crate) fn take_recipient(&self, ix: usize) -> ProcRef {
         self.links[ix]
             .recipient
             .take()
@@ -243,7 +243,7 @@ impl EtsAllRequest {
 }
 
 impl EtsAllRequestLink {
-    fn new(recipient: ProcRef<Process>) -> Self {
+    fn new(recipient: ProcRef) -> Self {
         Self {
             next: Cell::new(std::ptr::null()),
             prev: Cell::new(std::ptr::null()),
@@ -338,14 +338,14 @@ impl DbTablePtr {
 // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn tid2tab(term: arinsal_term::Term) -> Result<DbTablePtr, crate::db::EtsError> {
-    debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
+    debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
     crate::db::Tid::term_table(term).map(DbTablePtr)
 }
 
 /// Resolve the magic binary retained by a trapping ETS BIF.
 // Port of erts/emulator/beam/erl_db.c (btid2tab), OTP-29.1.1.
 pub(crate) fn btid2tab(tid: &crate::db::Tid) -> Option<DbTablePtr> {
-    debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
+    debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
     tid.table_pointer().map(DbTablePtr)
 }
 
@@ -378,7 +378,7 @@ pub(crate) fn lock_rename_names(
 // Port of erts/emulator/beam/erl_db.c (meta_name_tab_bucket, db_get_table_aux), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn name_tab_lookup(name: arinsal_term::Atom) -> Option<DbTablePtr> {
-    debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
+    debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
     // SAFETY: ETS BIFs run on a normal scheduler. The bucket vector and the table it names are
     // freed only after this scheduler passes thread progress, after the BIF.
     unsafe { crate::db::raw::meta_name_tab_lookup(name) }.map(DbTablePtr)

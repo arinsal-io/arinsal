@@ -5,29 +5,29 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::{ErtsSchedulerData, ProcRef};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{ErtsSchedulerData, ProcRef};
 
-use crate::{Process, process::Message};
+use crate::process::Message;
 
 struct ErtsSystemCheckReq {
     refc: AtomicUsize,
-    proc: ProcRef<Process>,
+    proc: ProcRef,
     reference: OwnedTerm,
 }
 
-pub(super) fn request_replies(esdp: &ErtsSchedulerData<Process>, reference: OwnedTerm) {
+pub(super) fn request_replies(esdp: &ErtsSchedulerData, reference: OwnedTerm) {
     let schedulers = esdp.scheduler_count();
     let request = Box::into_raw(Box::new(ErtsSystemCheckReq {
         refc: AtomicUsize::new(schedulers),
-        proc: arinsal_sched::erts_current_proc_ref(esdp),
+        proc: crate::erts_current_proc_ref(esdp),
         reference,
     }))
     .cast();
     // SAFETY: each selected scheduler has one reference, including the synchronous requester.
     unsafe {
         if schedulers > 1 {
-            arinsal_sched::erts_schedule_multi_misc_aux_work(
+            crate::erts_schedule_multi_misc_aux_work(
                 true,
                 1,
                 schedulers,
@@ -45,8 +45,8 @@ unsafe fn reply_system_check(arg: *mut c_void) {
     // SAFETY: request_replies gives each recipient one reference to the shared request.
     let request = unsafe { &*ptr };
     let message = Message::from_owned(&request.reference).expect("system check reference fits");
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        let _ = arinsal_sched::erts_queue_system_message(esdp, &request.proc, message);
+    crate::erts_get_scheduler_data(|esdp| {
+        let _ = crate::erts_queue_system_message(esdp, &request.proc, message);
     })
     .expect("system check replies run on normal schedulers");
     if request.refc.fetch_sub(1, Ordering::AcqRel) == 1 {
