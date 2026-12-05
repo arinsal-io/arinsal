@@ -799,11 +799,20 @@ measure(N, Words, Build, Run, Flags) ->
     end, [{{min_heap_size, Words}}, {{min_bin_vheap_size, Words}}]),
     1 = erlang:trace(Pid, true, [{{tracer, Parent}} | Flags]),
     receive ready -> ok after 60000 -> exit(no_ready) end,
+    % `go` must find the process blocked in its receive: a message that is already queued
+    % when the receive runs wakes nothing, and the missing schedule-in changes the count.
+    await_waiting(Pid),
     drain(Pid),
     Pid ! go,
     receive
         {{measured, Reds, Gcs}} -> {{Reds, schedule_ins(Pid, 0), Gcs}}
     after 60000 -> timeout
+    end.
+
+await_waiting(Pid) ->
+    case process_info(Pid, status) of
+        {{status, waiting}} -> ok;
+        _ -> erlang:yield(), await_waiting(Pid)
     end.
 
 baseline(Fun, In) ->

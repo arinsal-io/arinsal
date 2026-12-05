@@ -4,77 +4,8 @@ mod tests {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fallback_nif_stop_calls_back_before_releasing_the_selection() {
-        use crate::drv::NifSelectResource;
-
-        struct Resource {
-            count: AtomicUsize,
-            events: mpsc::Sender<(bool, usize)>,
-        }
-
-        impl NifSelectResource for Resource {
-            fn id(&self) -> usize {
-                std::ptr::from_ref(self) as usize
-            }
-
-            fn type_name(&self) -> String {
-                "check_io_test:fallback".into()
-            }
-
-            fn keep(&self) {
-                self.count.fetch_add(1, Ordering::Relaxed);
-            }
-
-            fn release(&self) {
-                let count = self.count.fetch_sub(1, Ordering::Relaxed) - 1;
-                self.events.send((false, count)).unwrap();
-            }
-
-            fn stop(&self, _fd: i32, direct: bool) {
-                self.events
-                    .send((direct, self.count.load(Ordering::Relaxed)))
-                    .unwrap();
-            }
-
-            fn log_error(&self, text: &str) {
-                panic!("unexpected select error: {text}");
-            }
-        }
-
-        let _node = crate::boot::test_node();
-        // epoll rejects regular files and check-I/O adds the fd to the fallback set.
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let fd = file.as_raw_fd();
-        let (events, received) = mpsc::channel();
-        let resource: Arc<dyn NifSelectResource> = Arc::new(Resource {
-            count: AtomicUsize::new(0),
-            events,
-        });
-        similar_asserts::assert_eq!(
-            crate::drv::nif_select(Arc::clone(&resource), fd, 1, [None, None]),
-            0
-        );
-        similar_asserts::assert_eq!(
-            crate::drv::nif_select(resource, fd, 1 << 2, [None, None]) & 3,
-            2
-        );
-        similar_asserts::assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (false, 1)
-        );
-        similar_asserts::assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (false, 0)
-        );
-        assert!(received.try_recv().is_err());
-    }
 
     #[test]
     fn check_io_deselect_suppresses_delivery() {

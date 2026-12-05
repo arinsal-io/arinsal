@@ -13,7 +13,7 @@ use arinsal_term::raw::pstack::{PStack, SavedPStack};
 use arinsal_term::raw::{HeapSlotPtr, copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
     Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, Node,
-    RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms,
+    ProcessHeap, RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms,
     hashmap_from_unsorted_array_with_random, hashmap_key_hash,
 };
 use smallvec::SmallVec;
@@ -305,30 +305,64 @@ fn dec_pid<H: HeapAlloc + ?Sized>(
     }
 }
 
-/// `dec_term(edep, factory, ep, objp, ctx, flags)`: decode one term into `*objp` (or resume
-/// `ctx`). `Ok(Some(ep))` when done, `Ok(None)` when `ctx` yielded (`ctx->reds = 0`); on an
-/// error the caller undoes the factory (`erts_factory_undo`).
+impl DecCtx<'_> {
+    /// Decode from the context's process heap factory, rolling it back on failure.
+    // Port of erts/emulator/beam/external.c (dec_term, error and error_map_fixup), OTP-29.1.1.
+    #[inline]
+    pub fn dec_term(
+        mut self,
+        heap: &mut ProcessHeap,
+        validated: ValidatedBytes<'_>,
+        flags: &mut DecFlags<'_>,
+    ) -> Result<Option<usize>, TermError> {
+        // `&ctx->u.dc.factory`: the factory stays in the context; only its block is opened.
+        let mut fac = self
+            .dc
+            .factory
+            .as_mut()
+            .expect("initialized decode factory")
+            .open(heap);
+        let mut reds = *self.reds;
+        let result = dec_term_body(
+            &mut fac,
+            validated,
+            self.dc.ep,
+            None,
+            Some(&mut self),
+            flags,
+            &mut reds,
+        );
+        // `factory->hp = hp` on every exit; on `error:` the decoder itself runs
+        // `erts_factory_undo`, so its caller only reports badarg.
+        let factory = self
+            .dc
+            .factory
+            .as_mut()
+            .expect("initialized decode factory");
+        factory.park(fac);
+        if result.is_err() {
+            factory.undo(heap);
+        }
+        if let Ok(Some(ep)) = result {
+            *self.state = B2tState::Done;
+            self.dc.ep = ep;
+        }
+        *self.reds = reds;
+        result
+    }
+}
+
+/// `dec_term(edep, factory, ep, objp, NULL, flags)` on a supplied reservation.
 // Port of erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
 pub fn dec_term<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     validated: ValidatedBytes<'_>,
     ep: usize,
     objp: Option<HeapSlotPtr>,
-    ctx: Option<DecCtx<'_>>,
     flags: &mut DecFlags<'_>,
 ) -> Result<Option<usize>, TermError> {
-    match ctx {
-        Some(mut ctx) => {
-            let mut reds = *ctx.reds;
-            let result = dec_term_body(fac, validated, ep, None, Some(&mut ctx), flags, &mut reds);
-            *ctx.reds = reds;
-            result
-        }
-        None => {
-            let mut reds = i64::MAX;
-            dec_term_body(fac, validated, ep, objp, None, flags, &mut reds)
-        }
-    }
+    let mut reds = i64::MAX;
+    dec_term_body(fac, validated, ep, objp, None, flags, &mut reds)
 }
 
 /// The rare tags of `dec_term`, outlined so the hot loop keeps its cursor, `next` and `reds`
@@ -506,9 +540,6 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     flags: &mut DecFlags<'_>,
     reds: &mut i64,
 ) -> Result<Option<usize>, TermError> {
-    // `reds` lives in a local so it stays in a register; it is stored back where `dec_term`
-    // returns to its caller, as erts keeps `reds` in a local and writes `ctx->reds` on exit.
-    let mut reds_l = *reds;
     let mut r = Reader::new(validated, ep);
     let mut next: Option<HeapSlotPtr>;
     let mut hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
@@ -518,18 +549,18 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
         next = c.dc.next;
         r.set_at(c.dc.ep);
         if *c.state != B2tState::Decode {
-            let mut n_limit = reds_l;
+            let mut n_limit = *reds;
             let mut n = c.dc.remaining_n as i64;
             if *c.state == B2tState::DecodeBinary {
                 n_limit *= B2T_MEMCPY_FACTOR as i64;
-                reds_l -= n / B2T_MEMCPY_FACTOR as i64;
+                *reds -= n / B2T_MEMCPY_FACTOR as i64;
             } else {
-                reds_l -= n;
+                *reds -= n;
             }
             if n > n_limit {
                 c.dc.remaining_n -= n_limit as usize;
                 n = n_limit;
-                reds_l = 0;
+                *reds = 0;
             } else {
                 c.dc.remaining_n = 0;
             }
@@ -570,12 +601,11 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
             if c.dc.remaining_n == 0 {
                 *c.state = B2tState::Decode;
             }
-            if reds_l <= 0 {
+            if *reds <= 0 {
                 fac.set_cursor(hp.as_ptr());
                 c.dc.next = next;
                 c.dc.ep = r.at();
-                reds_l = 0;
-                *reds = reds_l;
+                *reds = 0;
                 return Ok(None);
             }
         }
@@ -635,12 +665,12 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         tuple.store((n as u64) << 6);
                         let mut o = tuple.offset(n as usize);
                         if let Some(c) = ctx.as_deref_mut() {
-                            if reds_l < n {
+                            if *reds < n {
                                 *c.state = B2tState::DecodeTuple;
-                                c.dc.remaining_n = (n - reds_l) as usize;
-                                n = reds_l;
+                                c.dc.remaining_n = (n - *reds) as usize;
+                                n = *reds;
                             }
-                            reds_l -= n;
+                            *reds -= n;
                         }
                         while n > 0 {
                             o.store(link(next));
@@ -665,12 +695,12 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         o = o.back(2);
                         nu -= 1;
                         if let Some(c) = ctx.as_deref_mut() {
-                            if reds_l < nu {
+                            if *reds < nu {
                                 *c.state = B2tState::DecodeList;
-                                c.dc.remaining_n = (nu - reds_l) as usize;
-                                nu = reds_l;
+                                c.dc.remaining_n = (nu - *reds) as usize;
+                                nu = *reds;
                             }
-                            reds_l -= nu;
+                            *reds -= nu;
                         }
                         while nu > 0 {
                             o.store(next_cell.address());
@@ -689,12 +719,12 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                     } else {
                         objp.store(make_list(hp));
                         if let Some(c) = ctx.as_deref_mut() {
-                            if reds_l < n {
+                            if *reds < n {
                                 *c.state = B2tState::DecodeString;
-                                c.dc.remaining_n = (n - reds_l) as usize;
-                                n = reds_l;
+                                c.dc.remaining_n = (n - *reds) as usize;
+                                n = *reds;
                             }
-                            reds_l -= n;
+                            *reds -= n;
                         }
                         r.dec_string(&mut hp, n);
                     }
@@ -728,7 +758,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         if ctx.is_some() {
                             // Count reductions but don't bother trying to trap in the
                             // middle, it's short enough not to matter.
-                            reds_l -= reds_l.min((nu / B2T_MEMCPY_FACTOR) as i64);
+                            *reds -= (*reds).min((nu / B2T_MEMCPY_FACTOR) as i64);
                         }
                         let src = r.take(nu)?;
                         let words = 2 + nu.div_ceil(8);
@@ -745,15 +775,15 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         objp.store(term.word());
                         hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
                         if let Some(c) = ctx.as_deref_mut() {
-                            let n_limit = reds_l.max(0) as usize * B2T_MEMCPY_FACTOR;
+                            let n_limit = (*reds).max(0) as usize * B2T_MEMCPY_FACTOR;
                             if nu > n_limit {
                                 *c.state = B2tState::DecodeBinary;
                                 c.dc.remaining_n = nu - n_limit;
                                 c.dc.remaining_bytes = data_addr + n_limit;
                                 nu = n_limit;
-                                reds_l = 0;
+                                *reds = 0;
                             } else {
-                                reds_l -= (nu / B2T_MEMCPY_FACTOR) as i64;
+                                *reds -= (nu / B2T_MEMCPY_FACTOR) as i64;
                             }
                         }
                         copy_to_binary_payload(data_addr, r.take(nu)?);
@@ -824,20 +854,19 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
             break;
         }
 
-        reds_l -= 1;
-        if reds_l <= 0 {
+        *reds -= 1;
+        if *reds <= 0 {
             if let Some(c) = ctx.as_deref_mut() {
                 if next.is_some() || *c.state != B2tState::Decode {
                     fac.set_cursor(hp.as_ptr());
                     c.dc.ep = r.at();
                     c.dc.next = next;
                     map_array.save(&mut c.dc.map_array);
-                    reds_l = 0;
-                    *reds = reds_l;
+                    *reds = 0;
                     return Ok(None);
                 }
             } else {
-                reds_l = i64::MAX;
+                *reds = i64::MAX;
             }
         }
     }
@@ -882,11 +911,6 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
         top = map_array.pop().copied();
     }
 
-    if let Some(c) = ctx {
-        *c.state = B2tState::Done;
-        c.dc.ep = r.at();
-    }
-    *reds = reds_l;
     Ok(Some(r.at()))
 }
 
@@ -898,8 +922,7 @@ fn dec_sub_term<H: HeapAlloc + ?Sized>(
 ) -> Result<Term, TermError> {
     let mut temp: u64 = 0;
     let slot = HeapSlotPtr::from_ptr(&mut temp).ok_or(TermError::BadArg)?;
-    let at =
-        dec_term(fac, r.validated, r.at(), Some(slot), None, flags)?.ok_or(TermError::BadArg)?;
+    let at = dec_term(fac, r.validated, r.at(), Some(slot), flags)?.ok_or(TermError::BadArg)?;
     r.set_at(at);
     Ok(term_from_bits(temp))
 }
@@ -1025,3 +1048,69 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
 // Port of erts/emulator/beam/erl_node_tables.h / erl_term.h, OTP-29.1.1.
 const MAX_REFERENCE: u32 = 1 << 18;
 const ERTS_MAX_REF_NUMBERS: usize = 5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::external_dec_size::{B2tSizeState, decoded_size};
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn binary_to_term_producer_undoes_failed_resumed_factory() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        let mut bytes = vec![104, 2, 109, 0, 0, 4, 0];
+        bytes.extend([7; 1024]);
+        bytes.extend([116, 0, 0, 0, 2, 97, 1, 97, 2, 97, 1, 97, 3]);
+        let mut size = B2tSizeState::default();
+        let mut size_reds = i64::MAX;
+        let words = decoded_size(&bytes, &mut size, &mut size_reds)
+            .unwrap()
+            .unwrap();
+        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+
+        let mut heap = ProcessHeap::with_words(16);
+        TermBuilder::new(&mut heap).new_binary_from_data(&[3; 1024]);
+        let used_before = heap.used_words();
+        let owners_before = heap.off_heap_count();
+        let fragments_before = heap.fragment_count();
+        let mut dc = B2tDecodeContext {
+            factory: Some(HeapFactory::proc_prealloc_init(&mut heap, words)),
+            ..B2tDecodeContext::default()
+        };
+        dc.next = HeapSlotPtr::from_ptr(&mut dc.res);
+        let mut state = B2tState::Decode;
+        let mut reds = 20;
+        let mut flags = DecFlags {
+            safe: false,
+            internal_nc: false,
+            attab: None,
+            binp: None,
+        };
+        assert_eq!(
+            DecCtx {
+                state: &mut state,
+                reds: &mut reds,
+                dc: &mut dc
+            }
+            .dec_term(&mut heap, validated, &mut flags),
+            Ok(None)
+        );
+        assert_eq!(heap.off_heap_count(), owners_before + 1);
+        assert!(heap.fragment_count() > fragments_before);
+
+        reds = 1024;
+        assert_eq!(
+            DecCtx {
+                state: &mut state,
+                reds: &mut reds,
+                dc: &mut dc
+            }
+            .dec_term(&mut heap, validated, &mut flags),
+            Err(TermError::BadArg)
+        );
+        assert!(reds < 1024);
+        assert_eq!(heap.off_heap_count(), owners_before);
+        assert_eq!(heap.fragment_count(), fragments_before);
+        assert_eq!(heap.used_words(), used_before);
+    }
+}

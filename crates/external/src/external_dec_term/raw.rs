@@ -35,14 +35,7 @@ pub unsafe fn erts_decode_ext_ets<H: HeapAlloc + ?Sized>(
         attab: None,
         binp: None,
     };
-    super::dec_term(
-        heap,
-        ValidatedBytes::ets(bytes),
-        0,
-        Some(slot),
-        None,
-        &mut flags,
-    )?;
+    super::dec_term(heap, ValidatedBytes::ets(bytes), 0, Some(slot), &mut flags)?;
     Ok(arinsal_term::raw::term_from_bits(result))
 }
 

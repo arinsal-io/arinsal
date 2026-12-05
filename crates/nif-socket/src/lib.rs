@@ -3,21 +3,16 @@
 //! `prim_socket` is a static NIF library (`ERL_NIF_INIT(prim_socket, ...)`):
 //! [`prim_socket_nif_init`] is the `erts_static_nif_tab` entry. A socket is a resource:
 //! a magic reference whose payload is the descriptor, and whose destructor runs when the
-//! last reference to it is released. The scheduler supplies a [`Reactor`] and calls
-//! the registered resource callback when a monitored process exits. No socket call waits for readiness on a
-//! scheduler thread.
+//! last reference to it is released. The NIFs call `enif_select_x`, `enif_send` and
+//! `enif_monitor_process` of the emulator with their own environment, as
+//! prim_socket_nif.c does. No socket call waits for readiness on a scheduler thread.
 //!
 //! `prim_net` still binds through the name-matched `lookup` path until its own static
 //! library lands.
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::MagicBin;
 
 mod net;
 pub use net::{servbyname, servbyport};
@@ -26,10 +21,6 @@ pub use socket::prim_socket_nif_init;
 mod net_nif;
 pub use net_nif::prim_net_nif_init;
 mod raw;
-
-/// Serializes the tests that install a process-wide [`Reactor`].
-#[cfg(test)]
-pub(crate) static TEST_REACTOR_LOCK: Mutex<()> = Mutex::new(());
 
 /// `ERL_NIF_SELECT_STOP_CALLED`: the stop callback ran directly.
 pub const SELECT_STOP_CALLED: i32 = 1 << 0;
@@ -43,315 +34,6 @@ pub const SELECT_FAILED: i32 = 1 << 3;
 pub const SELECT_READ_CANCELLED: i32 = 1 << 4;
 /// `ERL_NIF_SELECT_WRITE_CANCELLED`: a pending write selection was cancelled.
 pub const SELECT_WRITE_CANCELLED: i32 = 1 << 5;
-
-/// The scheduler services the socket NIFs use: `enif_self`, `enif_select`,
-/// `enif_send` and `enif_monitor_process`.
-///
-/// Every `enif_select` style method returns the erts result: a negative value
-/// is a failure (`INT_MIN | ERL_NIF_SELECT_*`), otherwise the flag bits.
-pub trait Reactor: Send + Sync {
-    /// The process executing the current NIF call, `enif_self`.
-    fn self_pid(&self) -> Option<O>;
-    /// `enif_select(env, fd, ERL_NIF_SELECT_READ, obj, pid, msg)`: a one-shot
-    /// input selection. The select message goes to `pid`. A selection that is
-    /// still pending for the same fd and mode is replaced.
-    fn register_read(&self, fd: i32, pid: &O, handle: &O, reference: &O) -> i32;
-    /// `enif_select(env, fd, ERL_NIF_SELECT_WRITE, obj, pid, msg)`; see
-    /// [`Reactor::register_read`].
-    fn register_write(&self, fd: i32, pid: &O, handle: &O, reference: &O) -> i32;
-    /// `enif_select(env, fd, ERL_NIF_SELECT_CANCEL | mode, obj, NULL, undefined)`.
-    /// Returns `SELECT_READ_CANCELLED` or `SELECT_WRITE_CANCELLED` when a
-    /// selection was still pending (its message not yet sent), else 0. erts
-    /// cancels by fd and mode, so `reference` is not used to match.
-    fn cancel(&self, fd: i32, read: bool, handle: &O, reference: &O) -> i32;
-    /// `enif_select(env, fd, ERL_NIF_SELECT_STOP, obj, NULL, undefined)`: drop
-    /// every selection of `fd`. Returns `SELECT_STOP_CALLED` or `SELECT_STOP_SCHEDULED`.
-    fn stop(&self, fd: i32, handle: &O) -> i32;
-    /// `enif_send(env, pid, NULL, msg)`. Returns whether the message was sent.
-    fn send(&self, pid: &O, message: &O) -> bool;
-    /// `erts_proc_sig_send_monitor`: deliver the target half or return it to the sender.
-    fn monitor(
-        &self,
-        _pid: &O,
-        target: arinsal_nif::ResourceMonitor,
-    ) -> Result<(), arinsal_nif::ResourceMonitor> {
-        Err(target)
-    }
-    /// Send the removed origin half as the resource demonitor signal.
-    fn demonitor(&self, _origin: arinsal_nif::ResourceMonitor) {}
-}
-
-/// A pending selection of the [`BlockingReactor`].
-struct BlockingSelection {
-    fd: i32,
-    pid: O,
-    reference: O,
-    events: i16,
-}
-
-/// A poll-based reactor for tests and a single-threaded bootstrap VM.
-#[derive(Default)]
-pub struct BlockingReactor {
-    pending: Mutex<Vec<BlockingSelection>>,
-    /// Resource counts held by the simulated descriptor table, through STOP completion.
-    selected: Mutex<Vec<(i32, MagicBin)>>,
-    caller: Mutex<Option<O>>,
-    sent: Mutex<Vec<(O, O)>>,
-    /// Target halves of the monitors taken on each process, as the monitored process's
-    /// monitor tree would hold them.
-    monitors: Mutex<Vec<(u64, O, arinsal_nif::ResourceMonitor)>>,
-    dead: Mutex<Vec<O>>,
-    scheduled_stop: AtomicBool,
-}
-
-impl BlockingReactor {
-    /// Complete a fallback poll deletion, as this reactor's poll loop would do.
-    pub fn complete_stop(&self, fd: i32) {
-        let selected = self
-            .release_selection(fd)
-            .expect("a scheduled STOP owns the resource");
-        let data = resource_data(&selected).expect("a socket resource");
-        arinsal_nif::resource_stop_data(data as usize, fd, false);
-    }
-
-    fn release_selection(&self, fd: i32) -> Option<MagicBin> {
-        let mut selected = self.selected.lock().unwrap();
-        let index = selected.iter().position(|(event, _)| *event == fd)?;
-        Some(selected.swap_remove(index).1)
-    }
-
-    /// Set the process reported by [`Reactor::self_pid`].
-    pub fn set_caller(&self, pid: O) {
-        *self.caller.lock().unwrap() = Some(pid);
-    }
-
-    /// Make [`Reactor::stop`] report a scheduled stop.
-    pub fn set_scheduled_stop(&self, scheduled: bool) {
-        self.scheduled_stop.store(scheduled, Ordering::Relaxed);
-    }
-
-    /// Processes that [`Reactor::monitor`] reports as not alive.
-    pub fn set_dead(&self, pid: O) {
-        self.dead.lock().unwrap().push(pid);
-    }
-
-    /// The processes with an active monitor, with the monitor handles.
-    pub fn monitored(&self) -> Vec<(O, u64)> {
-        self.monitors
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, pid, _)| (pid.clone(), *id))
-            .collect()
-    }
-
-    /// The process `pid` exits, firing each registered resource monitor.
-    pub fn exit(&self, pid: &O) {
-        self.dead.lock().unwrap().push(pid.clone());
-        let fired: Vec<arinsal_nif::ResourceMonitor> = {
-            let mut monitors = self.monitors.lock().unwrap();
-            let (fired, kept) = std::mem::take(&mut *monitors)
-                .into_iter()
-                .partition(|(_, monitored, _)| monitored == pid);
-            *monitors = kept;
-            fired.into_iter().map(|(_, _, monitor)| monitor).collect()
-        };
-        for monitor in fired {
-            arinsal_nif::erts_fire_nif_monitor(monitor);
-        }
-    }
-
-    /// Remove and return the sent messages, as their receivers consuming them would; a
-    /// message naming a socket keeps the socket alive until then.
-    pub fn take_sent(&self) -> Vec<(O, O)> {
-        std::mem::take(&mut *self.sent.lock().unwrap())
-    }
-
-    /// Messages sent through [`Reactor::send`], with their destination.
-    pub fn sent(&self) -> Vec<(O, O)> {
-        self.sent.lock().unwrap().clone()
-    }
-
-    /// Wait until one registered fd is ready, returning its pid and select reference.
-    pub fn wait(&self, timeout: Duration) -> Option<(O, O)> {
-        let mut fds: Vec<libc::pollfd> = {
-            let pending = self.pending.lock().unwrap();
-            pending
-                .iter()
-                .map(|selection| libc::pollfd {
-                    fd: selection.fd,
-                    events: selection.events,
-                    revents: 0,
-                })
-                .collect()
-        };
-        if fds.is_empty() {
-            return None;
-        }
-        let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: fds is writable and its length matches nfds.
-        let ready =
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, milliseconds) };
-        if ready <= 0 {
-            return None;
-        }
-        let index = fds.iter().position(|fd| fd.revents != 0)?;
-        let mut pending = self.pending.lock().unwrap();
-        let index = pending
-            .iter()
-            .position(|selection| selection.fd == fds[index].fd)?;
-        let selection = pending.remove(index);
-        Some((selection.pid, selection.reference))
-    }
-
-    fn select(&self, fd: i32, pid: &O, handle: &O, reference: &O, events: i16) -> i32 {
-        let mut pending = self.pending.lock().unwrap();
-        let mut selected = self.selected.lock().unwrap();
-        if !selected.iter().any(|(event, _)| *event == fd) {
-            selected.push((fd, resource(handle).expect("a socket resource")));
-        }
-        pending.retain(|selection| selection.fd != fd || selection.events != events);
-        pending.push(BlockingSelection {
-            fd,
-            pid: pid.clone(),
-            reference: reference.clone(),
-            events,
-        });
-        0
-    }
-}
-
-impl Reactor for BlockingReactor {
-    fn self_pid(&self) -> Option<O> {
-        self.caller.lock().unwrap().clone()
-    }
-    fn register_read(&self, fd: i32, pid: &O, handle: &O, reference: &O) -> i32 {
-        self.select(fd, pid, handle, reference, libc::POLLIN)
-    }
-    fn register_write(&self, fd: i32, pid: &O, handle: &O, reference: &O) -> i32 {
-        self.select(fd, pid, handle, reference, libc::POLLOUT)
-    }
-    fn cancel(&self, fd: i32, read: bool, _handle: &O, _reference: &O) -> i32 {
-        let events = if read { libc::POLLIN } else { libc::POLLOUT };
-        let mut pending = self.pending.lock().unwrap();
-        let before = pending.len();
-        pending.retain(|selection| selection.fd != fd || selection.events != events);
-        match (pending.len() != before, read) {
-            (false, _) => 0,
-            (true, true) => SELECT_READ_CANCELLED,
-            (true, false) => SELECT_WRITE_CANCELLED,
-        }
-    }
-    fn stop(&self, fd: i32, handle: &O) -> i32 {
-        let mut result = if self.scheduled_stop.load(Ordering::Relaxed) {
-            SELECT_STOP_SCHEDULED
-        } else {
-            SELECT_STOP_CALLED
-        };
-        self.pending.lock().unwrap().retain(|selection| {
-            if selection.fd != fd {
-                return true;
-            }
-            result |= if selection.events == libc::POLLIN {
-                SELECT_READ_CANCELLED
-            } else {
-                SELECT_WRITE_CANCELLED
-            };
-            false
-        });
-        if result & SELECT_STOP_CALLED != 0 {
-            let owner = self
-                .release_selection(fd)
-                .or_else(|| resource(handle))
-                .expect("a socket resource");
-            let data = resource_data(&owner).expect("a socket resource");
-            arinsal_nif::resource_stop_data(data as usize, fd, true);
-        }
-        result
-    }
-    fn send(&self, pid: &O, message: &O) -> bool {
-        self.sent
-            .lock()
-            .unwrap()
-            .push((pid.clone(), message.clone()));
-        true
-    }
-    fn monitor(
-        &self,
-        pid: &O,
-        monitor: arinsal_nif::ResourceMonitor,
-    ) -> Result<(), arinsal_nif::ResourceMonitor> {
-        let dead = self.dead.lock().unwrap();
-        if dead.contains(pid) {
-            return Err(monitor);
-        }
-        self.monitors
-            .lock()
-            .unwrap()
-            .push((monitor.view().reference(), pid.clone(), monitor));
-        Ok(())
-    }
-    fn demonitor(&self, origin: arinsal_nif::ResourceMonitor) {
-        let target = {
-            let mut monitors = self.monitors.lock().unwrap();
-            let id = origin.view().reference();
-            monitors
-                .iter()
-                .position(|(key, _, _)| *key == id)
-                .map(|index| monitors.remove(index).2)
-        };
-        if let Some(target) = target {
-            arinsal_nif::erts_nif_demonitored(origin, target);
-        }
-    }
-}
-
-/// Install the scheduler's reactor. Replacing it also supports isolated tests.
-pub fn set_reactor(reactor: Option<Arc<dyn Reactor>>) {
-    *socket::reactor().lock().unwrap() = reactor;
-}
-
-/// Associate a resource with its controlling process.
-pub fn set_owner(handle: &O, pid: O) -> bool {
-    socket::set_owner(handle, pid).is_ok()
-}
-
-/// The `load_nif` info map: the socket registry process and the global defaults.
-pub fn load_info(info: &O) {
-    socket::load_info(info);
-}
-
-/// The magic reference behind a socket handle term, when the socket is still alive. The
-/// runtime holds it while a selection of the socket is pending (`enif_select` keeps the
-/// resource) and keeps a weak reference for each monitor of the socket.
-pub fn resource(handle: &O) -> Option<MagicBin> {
-    socket::resource(handle)
-}
-
-/// `enif_get_resource` for an already-counted socket binary.
-pub fn resource_data(owner: &MagicBin) -> Option<*mut std::ffi::c_void> {
-    socket::resource_data(owner)
-}
-
-/// Build the OTP readiness message for a reactor notification.
-pub fn select_message(handle: &O, reference: &O) -> O {
-    O::tuple(vec![
-        atom("$socket"),
-        pair(atom("$socket"), handle.clone()),
-        atom("select"),
-        reference.clone(),
-    ])
-}
-
-/// Build the OTP abort message for a canceled selection.
-pub fn abort_message(handle: &O, reference: &O, reason: &O) -> O {
-    O::tuple(vec![
-        atom("$socket"),
-        pair(atom("$socket"), handle.clone()),
-        atom("abort"),
-        pair(reference.clone(), reason.clone()),
-    ])
-}
 
 /// Raise `error:Reason` from a `prim_socket` NIF, like `enif_raise_exception`.
 pub(crate) fn raise(reason: O) -> socket::Fail {
@@ -413,4 +95,33 @@ pub(crate) fn last_error() -> O {
 
 pub(crate) fn notsup() -> socket::Fail {
     socket::Fail::Raise(atom("notsup"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errno_atoms_cover_the_erts_table() {
+        for (code, text) in [
+            (libc::ECONNABORTED, "econnaborted"),
+            (libc::ENETDOWN, "enetdown"),
+            (libc::EHOSTDOWN, "ehostdown"),
+            // Where EOPNOTSUPP equals ENOTSUP (Linux) erl_errno_id names it by the first case.
+            (
+                libc::EOPNOTSUPP,
+                if libc::EOPNOTSUPP == libc::ENOTSUP {
+                    "enotsup"
+                } else {
+                    "eopnotsupp"
+                },
+            ),
+            (libc::EMFILE, "emfile"),
+            (libc::ENOENT, "enoent"),
+            (libc::ECONNREFUSED, "econnrefused"),
+        ] {
+            assert_eq!(errno(code), error(text));
+        }
+        assert_eq!(errno(9999), error("errno_9999"));
+    }
 }

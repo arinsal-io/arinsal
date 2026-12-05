@@ -147,7 +147,6 @@ pub fn erl_start(
     let init_pid = vm.erl_first_process_otp(runtime, Term::atom(init), boot_list)?;
     crate::erl_init::set_erts_init_process_id(init_pid);
     vm.erl_system_processes_otp(runtime)?;
-    crate::natives::nif::init_socket_reactor();
     runtime.erts_start_schedulers()?;
     Ok(vm)
 }

@@ -594,7 +594,7 @@ fn binary_to_term_int(
     b2t_init_reds(process, &mut ctx);
     let exit = b2t_run(process, &mut ctx);
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
-        return b2t_finish(c_p, reg, process, &mut ctx, exit, true);
+        return b2t_finish(c_p, reg, process, &ctx, exit, true);
     }
     // `b2t_export_context` (`ASSERT(ctx->state < B2TDecode)`): the rest of the call runs on the
     // exported context, which stays at its address in the magic binary.
@@ -650,13 +650,12 @@ fn b2t_finish(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     process: &mut Process,
-    ctx: &mut B2tContext,
+    ctx: &B2tContext,
     exit: B2tExit,
     first_call: bool,
 ) -> u64 {
     match exit {
         B2tExit::Fail(error) => {
-            ctx.undo_factory(&mut process.heap);
             if !first_call {
                 gc_enable(process);
             }

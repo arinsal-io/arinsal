@@ -1,10 +1,12 @@
 -module(nif_select_probe).
--export([run/0, migration_boundary/0]).
--nifs([make_pipe/0, select_fd/4, transfer/2, pollsets/1]).
+-export([run/0, migration_boundary/0, fallback_stop/0]).
+-nifs([make_pipe/0, open_file/0, stop_direct/0, select_fd/4, transfer/2, pollsets/1]).
 -on_load(init/0).
 
 init() -> erlang:load_nif(filename:rootname(code:which(?MODULE)), 0).
 make_pipe() -> erlang:nif_error(not_loaded).
+open_file() -> erlang:nif_error(not_loaded).
+stop_direct() -> erlang:nif_error(not_loaded).
 select_fd(_, _, _, _) -> erlang:nif_error(not_loaded).
 transfer(_, _) -> erlang:nif_error(not_loaded).
 pollsets(_) -> erlang:nif_error(not_loaded).
@@ -56,3 +58,19 @@ read_loop(Pipe, Ref, N) ->
     Next = make_ref(),
     0 = select_fd(Pipe, 0, 1, Next),
     read_loop(Pipe, Next, N - 1).
+
+%% A STOP of a descriptor in the fallback poll set is scheduled: the fallback poller calls
+%% the stop callback (is_direct_call = 0) once it left poll(2), while the selection still
+%% keeps the resource.
+fallback_stop() ->
+    File = open_file(),
+    Select = select_fd(File, 0, 1, make_ref()),
+    Stop = select_fd(File, 0, 4, undefined) band 3,
+    {Select, Stop, wait_stop(200)}.
+
+wait_stop(0) -> timeout;
+wait_stop(N) ->
+    case stop_direct() of
+        -1 -> receive after 10 -> wait_stop(N - 1) end;
+        Direct -> Direct
+    end.

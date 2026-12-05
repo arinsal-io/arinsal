@@ -592,13 +592,13 @@ pub(crate) extern "C" fn esock_dtor(_env: *mut ErlNifEnv, obj: *mut c_void) {
 /// `esock_stop`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c:18487 (esock_stop), OTP-29.1.1.
 pub(crate) extern "C" fn esock_stop(
-    _env: *mut ErlNifEnv,
+    env: *mut ErlNifEnv,
     obj: *mut c_void,
     _fd: c_int,
     direct: c_int,
 ) {
     if direct == 0 {
-        with_callback_socket(obj, super::lifecycle::stop_callback);
+        with_callback_socket(obj, |socket| super::lifecycle::stop_callback(env, socket));
     }
 }
 
@@ -664,7 +664,7 @@ pub(crate) fn decode_sockaddr_native(family: i32, bytes: &[u8]) -> Option<SockAd
 /// `esock_down`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c:18639 (esock_down), OTP-29.1.1.
 pub(crate) extern "C" fn esock_down(
-    _env: *mut ErlNifEnv,
+    env: *mut ErlNifEnv,
     obj: *mut c_void,
     pid: *mut c_void,
     mon: *mut c_void,
@@ -677,6 +677,53 @@ pub(crate) extern "C" fn esock_down(
         )
     };
     if let Ok(pid) = to_owned(pid) {
-        with_callback_socket(obj, |socket| super::lifecycle::essio_down(socket, &pid, id));
+        with_callback_socket(obj, |socket| {
+            super::lifecycle::essio_down(env, socket, &pid, id)
+        });
     }
+}
+
+// `prim_socket_nif.c` calls these emulator functions through `erl_nif.h`; they are
+// defined by the VM executable, as `prim_tty` links `enif_select`.
+unsafe extern "C" {
+    #[link_name = "enif_select_x"]
+    fn c_enif_select_x(
+        env: *mut c_void,
+        event: c_int,
+        flags: c_int,
+        obj: *mut c_void,
+        pid: *const Term,
+        msg: Term,
+        msg_env: *mut c_void,
+    ) -> c_int;
+    #[link_name = "enif_send"]
+    fn c_enif_send(env: *mut c_void, pid: *const Term, msg_env: *mut c_void, msg: Term) -> c_int;
+}
+
+/// `enif_select_x(env, fd, mode, descP, pid, msg, NULL)`; `pid` `None` is `NULL`.
+pub(crate) fn enif_select_x(
+    env: *mut ErlNifEnv,
+    event: c_int,
+    flags: c_int,
+    obj: *mut c_void,
+    pid: Option<&Term>,
+    msg: Term,
+) -> c_int {
+    let pid = pid.map_or(ptr::null(), ptr::from_ref);
+    // SAFETY: the VM exports the OTP C ABI symbol; `env` is the caller's environment,
+    // `obj` a live socket resource and `pid` NULL or a live local pid.
+    unsafe { c_enif_select_x(env.cast(), event, flags, obj, pid, msg, ptr::null_mut()) }
+}
+
+/// `enif_send(env, pid, NULL, msg)`.
+pub(crate) fn enif_send(env: *mut ErlNifEnv, pid: &Term, msg: Term) -> bool {
+    // SAFETY: the VM exports the OTP C ABI symbol; `pid` is a live local pid and `msg` was
+    // built in `env`.
+    unsafe { c_enif_send(env.cast(), pid, ptr::null_mut(), msg) != 0 }
+}
+
+/// `sock_getopt(sock, level, opt, NULL, NULL)`.
+pub(crate) fn getsockopt_no_buffer(fd: i32, level: c_int, opt: c_int) -> c_int {
+    // SAFETY: getsockopt accepts NULL optval and optlen; the kernel validates them.
+    unsafe { libc::getsockopt(fd, level, opt, ptr::null_mut(), ptr::null_mut()) }
 }
