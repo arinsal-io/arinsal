@@ -151,7 +151,7 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
     };
     let mut obj: u64 = 0;
     let slot = HeapSlotPtr::from_ptr(&mut obj)?;
-    let ep = dec_term(fac, validated, 0, Some(slot), None, &mut flags)
+    let ep = dec_term(fac, validated, 0, Some(slot), &mut flags)
         .ok()
         .flatten()?;
     Some((term_from_bits(obj), magic + ep))

@@ -18,6 +18,7 @@ mod inet_sched_poll;
 mod inet_sendq;
 mod inet_tcp;
 mod inet_udp;
+mod socket_nif_compat;
 mod socket_select_close_mailbox;
 mod socket_select_close_race;
 mod udp_close_hang;

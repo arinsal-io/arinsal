@@ -123,6 +123,7 @@ body(Parent, N, K, live) ->
     L = lists:seq(1, N),
     erlang:garbage_collect(),
     receive go -> ok end,
+    erlang:yield(),
     spin(K),
     {reductions, R0} = process_info(self(), reductions),
     erlang:garbage_collect(),
@@ -132,6 +133,7 @@ body(Parent, N, K, dead) ->
     L = lists:seq(1, N),
     Len = length(L),
     receive go -> ok end,
+    erlang:yield(),
     spin(K),
     {reductions, R0} = process_info(self(), reductions),
     erlang:garbage_collect(),
@@ -141,7 +143,7 @@ body(Parent, N, K, dead) ->
 case_(N, K, Kind) ->
     Parent = self(),
     P = spawn(fun() -> body(Parent, N, K, Kind) end),
-    receive after 50 -> ok end,
+    wait_waiting(P),
     erlang:trace(P, true, [garbage_collection, monotonic_timestamp]),
     P ! go,
     receive {done, Delta, _} ->
@@ -154,6 +156,17 @@ case_(N, K, Kind) ->
             _ -> -1
         end,
         {N, K, Delta, length(Starts), length(Ends), Dur}
+    end.
+
+%% `go` must find P blocked in `receive`, and P yields once after it: the slice a woken process gets
+%% may already be shortened by a collection run at schedule-in (it depends on how the message
+%% arrived), and near the slice end `min(reds_left, 10)` and the reschedule split change the
+%% reductions of the collection call and break the 4-per-us formula (erl and Arinsal both give
+%% residues 2 and 3 for `spin` counts 3984..3994). After the yield the slice is a full one.
+wait_waiting(P) ->
+    case process_info(P, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_waiting(P)
     end.
 
 flush(Acc) ->

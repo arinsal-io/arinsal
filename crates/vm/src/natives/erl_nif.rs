@@ -22,7 +22,7 @@ use std::time::Duration;
 use crate::{MsaccState, Pid, Scheduler, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
+use arinsal_term::{Term, TermBuilder, TermKind};
 
 use crate::module::ModuleInstance;
 use crate::process::Message;
@@ -421,8 +421,6 @@ pub(crate) fn instance_nif_functions(instance: &ModuleInstance) -> Option<Vec<(S
     )
 }
 
-static SOCKET_REACTOR: OnceLock<Arc<NifSelectReactor>> = OnceLock::new();
-
 // Port of erts/emulator/beam/erl_nif.c:77-79,130 (halt_tse and halt flags), OTP-29.1.1.
 const ERTS_NIF_HALT_INFO_FLAG_BLOCK: u32 = 1 << 0;
 const ERTS_NIF_HALT_INFO_FLAG_HALTING: u32 = 1 << 1;
@@ -481,125 +479,6 @@ fn runtime() -> Option<&'static crate::process::Runtime> {
 
 fn scheduler() -> Option<&'static Arc<Scheduler>> {
     runtime()?.scheduler().ok()
-}
-
-/// `esdp->current_process` on the calling scheduler thread.
-// Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`), OTP-29.1.1.
-fn current_scheduler_pid() -> Option<Pid> {
-    crate::erts_get_scheduler_data(|esdp| {
-        crate::erts_get_current_process(esdp, |process| process.pid())
-    })
-    .flatten()
-}
-
-/// Initialize the one runtime's socket NIF reactor alongside the check-io poller.
-pub(crate) fn init_socket_reactor() {
-    let reactor = SOCKET_REACTOR.get_or_init(|| Arc::new(NifSelectReactor));
-    arinsal_nif_socket::set_reactor(Some(reactor.clone()));
-}
-
-fn owned_local_pid(term: &arinsal_etf::OwnedTerm) -> Option<Pid> {
-    let arinsal_etf::OwnedTerm::Pid {
-        node, id, serial, ..
-    } = term
-    else {
-        return None;
-    };
-    (node == "nonode@nohost").then(|| Pid::new(*id, *serial))
-}
-
-struct NifSelectReactor;
-
-impl arinsal_nif_socket::Reactor for NifSelectReactor {
-    fn self_pid(&self) -> Option<arinsal_etf::OwnedTerm> {
-        let pid = current_scheduler_pid()?;
-        arinsal_term::to_owned(pid.to_term()?).ok()
-    }
-
-    fn register_read(
-        &self,
-        fd: i32,
-        pid: &arinsal_etf::OwnedTerm,
-        handle: &arinsal_etf::OwnedTerm,
-        reference: &arinsal_etf::OwnedTerm,
-    ) -> i32 {
-        api::socket_select(fd, api::SELECT_READ, handle, Some((pid, reference)))
-    }
-
-    fn register_write(
-        &self,
-        fd: i32,
-        pid: &arinsal_etf::OwnedTerm,
-        handle: &arinsal_etf::OwnedTerm,
-        reference: &arinsal_etf::OwnedTerm,
-    ) -> i32 {
-        api::socket_select(fd, api::SELECT_WRITE, handle, Some((pid, reference)))
-    }
-
-    fn cancel(
-        &self,
-        fd: i32,
-        read: bool,
-        handle: &arinsal_etf::OwnedTerm,
-        _reference: &arinsal_etf::OwnedTerm,
-    ) -> i32 {
-        use api::{SELECT_CANCEL, SELECT_READ, SELECT_WRITE, socket_select};
-        socket_select(
-            fd,
-            SELECT_CANCEL | if read { SELECT_READ } else { SELECT_WRITE },
-            handle,
-            None,
-        )
-    }
-
-    fn stop(&self, fd: i32, handle: &arinsal_etf::OwnedTerm) -> i32 {
-        api::socket_select(fd, api::SELECT_STOP, handle, None)
-    }
-
-    fn monitor(
-        &self,
-        pid: &arinsal_etf::OwnedTerm,
-        monitor: arinsal_nif::ResourceMonitor,
-    ) -> Result<(), arinsal_nif::ResourceMonitor> {
-        let (Some(scheduler), Some(target)) = (scheduler(), owned_local_pid(pid)) else {
-            return Err(monitor);
-        };
-        send_resource_monitor(scheduler, target, monitor)
-    }
-
-    fn demonitor(&self, origin: arinsal_nif::ResourceMonitor) {
-        erts_proc_sig_send_demonitor(origin);
-    }
-
-    fn send(&self, pid: &arinsal_etf::OwnedTerm, message: &arinsal_etf::OwnedTerm) -> bool {
-        let arinsal_etf::OwnedTerm::Pid {
-            node, id, serial, ..
-        } = pid
-        else {
-            return false;
-        };
-        if node != "nonode@nohost" {
-            return false;
-        }
-        let pid = Pid::new(*id, *serial);
-        let Some(scheduler) = scheduler() else {
-            return false;
-        };
-        if !scheduler.lookup(pid) {
-            return false;
-        }
-        let mut heap = VecHeap::new();
-        let Ok(term) = from_owned(message, &mut heap) else {
-            return false;
-        };
-        let Ok(envelope) = Message::copy_from(term) else {
-            return false;
-        };
-        let sender = current_scheduler_pid()
-            .and_then(Pid::to_term)
-            .unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-        scheduler.send(sender, pid, envelope).is_ok()
-    }
 }
 
 fn alloc(error: impl std::fmt::Debug) -> VmError {

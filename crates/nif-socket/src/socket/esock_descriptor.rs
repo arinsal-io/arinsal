@@ -6,7 +6,7 @@
 //! prefix) plus the resource head and monitors block.
 
 use super::raw;
-use super::{Kind, Requestor, Sock, state_bits};
+use super::{Env, Kind, Requestor, Sock, state_bits};
 use crate::{atom, pair};
 use arinsal_etf::OwnedTerm as O;
 use std::cell::UnsafeCell;
@@ -493,8 +493,8 @@ impl DescLock<'_> {
         raw::queue_search(self.queue(kind), pid)
     }
     /// `esock_{acceptor,writer,reader}_push`.
-    pub(crate) fn push(&mut self, h: &Sock, kind: Kind, pid: &O, reference: &O) {
-        let mon = super::monitor_process(h, pid);
+    pub(crate) fn push(&mut self, env: Env, h: &Sock, kind: Kind, pid: &O, reference: &O) {
+        let mon = super::monitor_process(env, h, pid);
         raw::queue_push(
             self.queue(kind),
             Requestor {
@@ -513,10 +513,17 @@ impl DescLock<'_> {
         popped
     }
     /// `esock_{acceptor,writer,reader}_unqueue`.
-    pub(crate) fn unqueue(&mut self, h: &Sock, kind: Kind, reference: Option<&O>, pid: &O) -> bool {
+    pub(crate) fn unqueue(
+        &mut self,
+        env: Env,
+        h: &Sock,
+        kind: Kind,
+        reference: Option<&O>,
+        pid: &O,
+    ) -> bool {
         match raw::queue_unqueue(self.queue(kind), pid, reference) {
             Some(req) => {
-                super::demonitor_process(h, &req.pid, req.mon);
+                super::demonitor_process(env, h, &req.pid, req.mon);
                 true
             }
             None => false,

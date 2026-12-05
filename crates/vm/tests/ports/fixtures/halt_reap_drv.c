@@ -31,8 +31,11 @@ static void reap_output(ErlDrvData data, char *buf, ErlDrvSizeT len) {
     ReapPort *state = (ReapPort *)data;
     (void)buf;
     (void)len;
-    if (state->name == 'F')
+    if (state->name == 'F') {
+        /* The port stops inside driver_failure_atom (reap_stop frees `state`). */
         driver_failure_atom(state->port, "shutdown");
+        return;
+    }
     if (state->name == 'P') {
         ReapPort *child = driver_alloc(sizeof(*child));
         if (!child)

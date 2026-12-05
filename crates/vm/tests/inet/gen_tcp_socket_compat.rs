@@ -643,7 +643,7 @@ fn compare(function: &str) {
     let _ = compare_in("gen_tcp_socket_compat", SOURCE, function);
 }
 
-fn compare_in(module: &str, source: &str, function: &str) -> Option<(String, String)> {
+pub(super) fn compare_in(module: &str, source: &str, function: &str) -> Option<(String, String)> {
     let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
     assert!(arinsal.is_file(), "build target/debug/arinsal first");
     let Ok(reference) = RefErl::start() else {

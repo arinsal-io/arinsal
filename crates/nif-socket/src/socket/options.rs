@@ -215,7 +215,7 @@ fn raise_otp_option(opt: i32) -> Fail {
     ))
 }
 
-pub(super) fn option(args: &[O], set: bool) -> Result<O, Fail> {
+pub(super) fn option(env: Env, args: &[O], set: bool) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let native = if set {
         i32::try_from(number(&args[4]).ok_or(Fail::BADARG)?).map_err(|_| Fail::BADARG)?
@@ -235,7 +235,7 @@ pub(super) fn option(args: &[O], set: bool) -> Result<O, Fail> {
             return Err(Fail::BADARG);
         }
         return if set {
-            setopt_otp(&h, opt, &args[3])
+            setopt_otp(env, &h, opt, &args[3])
         } else {
             getopt_otp(&h, opt)
         };
@@ -256,7 +256,7 @@ pub(super) fn option(args: &[O], set: bool) -> Result<O, Fail> {
     }
 }
 
-fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
+fn setopt_otp(env: Env, h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
     let mut st = h.lock_both();
     match opt {
         OTP_OPT_DEBUG | OTP_OPT_IOW => {
@@ -287,7 +287,7 @@ fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
                 None => invalid_value(),
             })
         }
-        OTP_OPT_CTRL_PROC => Ok(setopt_otp_ctrl_proc(h, &mut st, value)),
+        OTP_OPT_CTRL_PROC => Ok(setopt_otp_ctrl_proc(env, h, &mut st, value)),
         OTP_OPT_RCVBUF => Ok(setopt_otp_rcvbuf(&mut st, value)),
         OTP_OPT_RCVCTRLBUF | OTP_OPT_SNDCTRLBUF => {
             let (state, default) = if opt == OTP_OPT_RCVCTRLBUF {
@@ -314,7 +314,7 @@ fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
             if !state_bits::is_open(st.write_state()) {
                 return Ok(error("closed"));
             }
-            let Some(me) = self_pid() else {
+            let Some(me) = self_pid(env) else {
                 return Err(Fail::BADARG);
             };
             if st.ctrl_pid().as_ref() != Some(&me) {
@@ -333,7 +333,7 @@ fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
             if !st.use_reg() {
                 st.set_use_reg(true);
                 drop(st);
-                send_reg_msg("add", h);
+                send_reg_msg(env, "add", h);
             }
             Ok(atom("ok"))
         }
@@ -343,11 +343,11 @@ fn setopt_otp(h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
 
 /// `esock_setopt_otp_ctrl_proc`: the owner hands the socket to a new controlling
 /// process and the controlling process monitor moves with it.
-fn setopt_otp_ctrl_proc(h: &Sock, st: &mut State, value: &O) -> O {
+fn setopt_otp_ctrl_proc(env: Env, h: &Sock, st: &mut State, value: &O) -> O {
     if !state_bits::is_open(st.write_state()) {
         return error("closed");
     }
-    let Some(me) = self_pid() else {
+    let Some(me) = self_pid(env) else {
         return error("closed");
     };
     if st.ctrl_pid().as_ref() != Some(&me) {
@@ -359,13 +359,13 @@ fn setopt_otp_ctrl_proc(h: &Sock, st: &mut State, value: &O) -> O {
     if node != "nonode@nohost" {
         return invalid_value();
     }
-    demonitor_process(h, &me, st.take_ctrl_mon());
+    demonitor_process(env, h, &me, st.take_ctrl_mon());
     st.set_ctrl_pid(Some(value));
-    match monitor_process(h, value) {
+    match monitor_process(env, h, value) {
         Some(monitor) => st.set_ctrl_mon(Some(monitor)),
         None => {
             st.set_ctrl_pid(None);
-            lifecycle::down_ctrl(h, st);
+            lifecycle::down_ctrl(env, h, st);
             st.or_read_state(state_bits::CLOSING);
             st.or_write_state(state_bits::CLOSING);
         }
@@ -448,7 +448,12 @@ fn setsockopt_bytes(fd: i32, level: i32, opt: i32, bytes: &[u8]) -> O {
 
 /// `getsockopt(2)` into a buffer of `size` bytes: the bytes the system wrote.
 fn getsockopt_bytes(fd: i32, level: i32, opt: i32, size: usize) -> Result<Vec<u8>, O> {
-    let mut bytes = vec![0u8; size];
+    getsockopt_buffer(fd, level, opt, vec![0u8; size])
+}
+
+/// `sock_getopt(sock, level, opt, val.data, &vsz)` on a buffer with its input contents;
+/// the result is cut to the length the kernel returned.
+fn getsockopt_buffer(fd: i32, level: i32, opt: i32, mut bytes: Vec<u8>) -> Result<Vec<u8>, O> {
     let mut len = bytes.len() as libc::socklen_t;
     // SAFETY: bytes is writable for len bytes and len starts at its capacity.
     let status = unsafe { libc::getsockopt(fd, level, opt, bytes.as_mut_ptr().cast(), &mut len) };
@@ -525,6 +530,56 @@ fn encode_linger(onoff: i32, linger: i32) -> Vec<u8> {
     bytes
 }
 
+/// `esock_getopt_native`: `ValueSpec` says how to decode the value. An integer is the
+/// buffer size (`esock_getopt_size_opt`), `integer` and `boolean` read an int
+/// (`esock_getopt_int_opt`, `esock_getopt_bool_opt`), a binary is the input buffer
+/// (`esock_getopt_bin_opt`).
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_native), OTP-29.1.1.
+fn getopt_native(fd: i32, level: i32, opt: i32, value_spec: &O) -> O {
+    match value_spec {
+        // GET_INT, then `(SOCKOPTLEN_T) sz`: the cast round-trips for every int.
+        O::Int(sz) if i32::try_from(*sz).is_ok() => getopt_size_opt(fd, level, opt, *sz as u32),
+        O::Atom(spec) if spec == "integer" => match getsockopt_int(fd, level, opt) {
+            Ok(value) => ok(O::Int(value.into())),
+            Err(error) => error,
+        },
+        O::Atom(spec) if spec == "boolean" => match getsockopt_int(fd, level, opt) {
+            Ok(value) => ok(bool_atom(value != 0)),
+            Err(error) => error,
+        },
+        O::Binary(bin) => match getsockopt_buffer(fd, level, opt, bin.clone()) {
+            Ok(bytes) => ok(O::Binary(bytes)),
+            Err(error) => error,
+        },
+        _ => invalid_value(),
+    }
+}
+
+/// `esock_getopt_size_opt`: size 0 calls getsockopt without a buffer.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_size_opt), OTP-29.1.1.
+fn getopt_size_opt(fd: i32, level: i32, opt: i32, size: u32) -> O {
+    if size == 0 {
+        return if raw::getsockopt_no_buffer(fd, level, opt) != 0 {
+            last_error()
+        } else {
+            atom("ok")
+        };
+    }
+    match getsockopt_buffer(fd, level, opt, vec![0u8; size as usize]) {
+        Ok(bytes) => ok(O::Binary(bytes)),
+        Err(error) => error,
+    }
+}
+
+/// `esock_getopt_int`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_int), OTP-29.1.1.
+fn getsockopt_int(fd: i32, level: i32, opt: i32) -> Result<i32, O> {
+    let bytes = getsockopt_buffer(fd, level, opt, vec![0u8; 4])?;
+    let mut value = [0u8; 4];
+    value[..bytes.len().min(4)].copy_from_slice(&bytes[..bytes.len().min(4)]);
+    Ok(i32::from_ne_bytes(value))
+}
+
 /// `args` is the rest of the getopt arguments: nothing, or the kind and its value.
 fn getopt(h: &Handle, level: i32, opt: i32, args: &[O]) -> Result<O, Fail> {
     let st = h.lock_read();
@@ -532,15 +587,7 @@ fn getopt(h: &Handle, level: i32, opt: i32, args: &[O]) -> Result<O, Fail> {
         return Ok(error("closed"));
     };
     if args.len() == 2 && name(&args[0]) == Some("native") {
-        let size = match &args[1] {
-            O::Int(n) if *n > 0 && *n <= 65536 => *n as usize,
-            O::Binary(value) if !value.is_empty() && value.len() <= 65536 => value.len(),
-            _ => return Ok(invalid_value()),
-        };
-        return Ok(match getsockopt_bytes(fd, level, opt, size) {
-            Ok(bytes) => ok(O::Binary(bytes)),
-            Err(error) => error,
-        });
+        return Ok(getopt_native(fd, level, opt, &args[1]));
     }
     if args.len() == 2 && name(&args[0]) != Some("value") {
         return Ok(invalid_value());

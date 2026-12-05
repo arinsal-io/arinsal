@@ -891,7 +891,7 @@ extern "C" fn nif_sendfile(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) 
             {
                 owned[4] = O::Int(fd.into());
             }
-            finish(env, dispatch("nif_sendfile", &owned))
+            finish(env, dispatch(env, "nif_sendfile", &owned))
         }
         Err(_) => arinsal_nif::enif_make_badarg(env),
     };
@@ -947,7 +947,7 @@ extern "C" fn nif_finalize_close(env: *mut ErlNifEnv, argc: c_int, argv: *const 
 fn call(env: *mut ErlNifEnv, argc: c_int, argv: *const Term, name: &str) -> Term {
     let mark = super::created_mark();
     let result = match decode(raw::args(argc, argv)) {
-        Ok(owned) => finish(env, dispatch(name, &owned)),
+        Ok(owned) => finish(env, dispatch(env, name, &owned)),
         Err(_) => arinsal_nif::enif_make_badarg(env),
     };
     super::release_created(mark);
@@ -971,7 +971,7 @@ fn finish(env: *mut ErlNifEnv, outcome: Result<O, Fail>) -> Term {
     }
 }
 
-fn make(env: *mut ErlNifEnv, value: &O) -> Term {
+pub(super) fn make(env: *mut ErlNifEnv, value: &O) -> Term {
     match value {
         O::Atom(name) => arinsal_nif::enif_make_atom_len(env, name.as_ptr().cast(), name.len()),
         O::Int(n) => arinsal_nif::enif_make_int64(env, *n),

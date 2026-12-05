@@ -47,6 +47,22 @@ impl Term {
         self.local_ref_parts().map(|(numbers, _)| numbers)
     }
 
+    /// Ref numbers of an internal reference, ordinary or magic, read in place.
+    // Port of erts/emulator/beam/erl_term.h (internal_ref_numbers), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn internal_ref_numbers(self) -> [u32; 3] {
+        let header = self.header().unwrap();
+        // SAFETY: an internal ref's header bounds its three words.
+        let (one, two) = unsafe {
+            let p = self.raw_ptr();
+            (*p.add(1), *p.add(2))
+        };
+        if crate::is_magic_ref_thing_with_hdr(header, one) {
+            return self.magic_ref_numbers().unwrap();
+        }
+        [(one >> 32) as u32, two as u32, (two >> 32) as u32]
+    }
+
     fn local_ref_parts(self) -> Option<([u32; 3], Option<u64>)> {
         let header = self.header()?;
         if header & 63 != REF {

@@ -93,53 +93,62 @@ fn ets_table_id_binary_memory_matches_erts() {
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
+/// Loads a beam file already held by the caller and tells whether `memory(binary)` grew by at
+/// least the literal's 200000 bytes. The file is read before the first reading, so the beam binary
+/// itself is counted on both sides; deallocations are awaited as in `table_id/0`. (erl grows by
+/// 200704, Arinsal by 201224: the per-binary overhead differs.)
+const LITERAL_PROBE_SOURCE: &str = r#"
+-module(bin_accounting_literal_probe).
+-export([run/1]).
+
+run(Path) ->
+    File = binary_to_list(Path),
+    _ = erts_debug:set_internal_state(available_internal_state, true),
+    {ok, Beam} = file:read_file(File),
+    _ = erlang:garbage_collect(),
+    _ = erts_debug:set_internal_state(wait, deallocations),
+    Before = erlang:memory(binary),
+    {module, bin_accounting_literal} = code:load_binary(bin_accounting_literal, File, Beam),
+    After = erlang:memory(binary),
+    After - Before >= 200000.
+"#;
+
 #[test]
 fn module_literal_binary_memory_matches_erts() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping module literal binary differential test");
         return;
     };
-    let source = r#"
--module(bin_accounting_literal).
--export([value/0]).
-value() -> {literal, <<16#5a:1600000>>}.
-"#;
-    let beam = reference
-        .compile_named("bin_accounting_literal", source, &[])
-        .unwrap();
-    // compile:forms on the RefErl server can leave compiler binaries in binary_alloc.
-    // Measure only the load, after GC, matching erts_memory around code:load_binary.
-    let _ = reference.eval("erlang:garbage_collect()");
-    let reference_before = reference.eval("erlang:memory(binary)").unwrap();
-    reference.load("bin_accounting_literal", &beam).unwrap();
-    let reference_after = reference.eval("erlang:memory(binary)").unwrap();
-
-    let mut vm = crate::common::node();
-    let binary = arinsal_term::Term::atom(arinsal_term::atoms::BINARY);
-    let before = vm.eval_scheduled("erlang", "memory", &[binary], 1).unwrap();
-    crate::common::load_fresh(&mut vm, &beam);
-    let expected_value = reference.call("bin_accounting_literal", "value", &[]);
-    let actual_value = vm
-        .eval_scheduled("bin_accounting_literal", "value", &[], 1)
-        .unwrap();
-    let canonical_value = decode(&encode(&actual_value.term, EncodeOptions::default())).unwrap();
-    similar_asserts::assert_eq!(expected_value, CallResult::Ok(canonical_value));
-    let after = vm.eval_scheduled("erlang", "memory", &[binary], 1).unwrap();
-    let increased = |before: &arinsal_etf::OwnedTerm, after: &arinsal_etf::OwnedTerm| {
-        let (arinsal_etf::OwnedTerm::Int(before), arinsal_etf::OwnedTerm::Int(after)) =
-            (before, after)
-        else {
-            panic!("memory(binary) must return integers: {before:?} {after:?}");
-        };
-        after > before
-    };
-    similar_asserts::assert_eq!(
-        increased(&reference_before, &reference_after),
-        increased(&before.term, &after.term),
-        "erl {reference_before:?} -> {reference_after:?}, arinsal {:?} -> {:?}",
-        before.term,
-        after.term
+    // A string-literal binary: the compiler keeps it in the module's literal chunk. A
+    // `<<16#5a:1600000>>` expression is built at run time by `bs_create_bin`, so loading that
+    // module allocates no binary and memory(binary) only moves with unrelated frees.
+    let source = format!(
+        "-module(bin_accounting_literal).\n-export([value/0]).\nvalue() -> {{literal, <<\"{}\">>}}.\n",
+        "Z".repeat(200_000)
     );
+    let literal = reference
+        .compile_named("bin_accounting_literal", &source, &[])
+        .unwrap();
+    let probe = reference
+        .compile_named("bin_accounting_literal_probe", LITERAL_PROBE_SOURCE, &[])
+        .unwrap();
+    reference
+        .load("bin_accounting_literal_probe", &probe)
+        .unwrap();
+    let dir = arinsal_difftest::ScratchDir::new("bin-accounting-literal");
+    let file = dir.path().join("bin_accounting_literal.beam");
+    std::fs::write(&file, &literal).unwrap();
+    let file_term = arinsal_etf::OwnedTerm::Binary(file.to_str().unwrap().as_bytes().to_vec());
+    let expected = reference.call("bin_accounting_literal_probe", "run", &[file_term]);
+    let actual = crate::common::peer_eval(
+        &[],
+        &[&probe],
+        &format!(
+            "bin_accounting_literal_probe:run(<<\"{}\">>)",
+            file.to_str().unwrap()
+        ),
+    );
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
 const CROSS_SCHEDULER_SOURCE: &str = r#"

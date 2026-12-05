@@ -35,7 +35,8 @@ fn nif_select_migrates_read_interest_at_otp_boundary() {
         .expect("run Erlang compiler");
     assert!(compiled_beam.success(), "compile the NIF select probe");
 
-    let probe = "{nif_select_probe:run(), nif_select_probe:migration_boundary()}";
+    let probe = "{nif_select_probe:run(), nif_select_probe:migration_boundary(), \
+                 nif_select_probe:fallback_stop()}";
     for (polling, migrated) in [("true", 2), ("false", 1)] {
         let flags = ["+S", "1:1", "+IOs", polling];
         let expected = crate::common::eval_once(Path::new("erl"), &flags, &tmp, probe)
@@ -56,6 +57,9 @@ fn nif_select_migrates_read_interest_at_otp_boundary() {
                 ]),
             ]),
             Tuple(vec![Int(1), Int(migrated)]),
+            // epoll rejects /dev/null: STOP is scheduled and the fallback poller calls
+            // the stop callback (is_direct_call = 0).
+            Tuple(vec![Int(0), Int(2), Int(0)]),
         ]);
         assert_eq!(expected, result, "OTP +IOs {polling}");
         assert_eq!(actual, expected, "Arinsal +IOs {polling}");

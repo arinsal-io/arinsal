@@ -12,8 +12,7 @@
 //! of a descriptor under its lock, and the poller hands readiness
 //! back through [`poll_event`] while it holds the same lock, so there is no second table.
 
-use std::ffi::c_int;
-use std::sync::Arc;
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::drv::check_io::with_sel;
@@ -47,48 +46,140 @@ struct Dir {
     task: ErtsPortTaskHandle,
 }
 
-/// A message `enif_select` prepared for one direction (`struct erts_nif_select_event`).
-pub trait NifSelectMessage: Send {
-    /// Queue the message to its recipient (`send_select_msg`); dropping it discards it
-    /// (`clear_select_event`).
-    fn deliver(self: Box<Self>);
-    /// `erts_nif_select_event.pid`.
-    fn pid(&self) -> Term;
-    /// Text of the recipient for the steal report.
-    fn recipient(&self) -> String;
+/// `ErtsResource *` of `state->driver.stop.resource`: the data pointer of the resource that
+/// selected the descriptor, kept with `enif_keep_resource` while the selection holds it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ErtsResource(usize);
+
+impl ErtsResource {
+    /// `DATA_TO_RESOURCE(obj)`.
+    pub(crate) fn from_data(obj: *mut c_void) -> Self {
+        Self(obj as usize)
+    }
+
+    fn data(self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+
+    /// `rt->module:rt->name`.
+    fn type_name(self) -> String {
+        arinsal_nif::resource_type_name(self.0)
+    }
+
+    fn keep(self) {
+        arinsal_nif::enif_keep_resource(self.data());
+    }
+
+    pub(crate) fn release(self) {
+        arinsal_nif::enif_release_resource(self.data());
+    }
+
+    /// `erts_resource_stop(resource, fd, is_direct_call)`.
+    pub(crate) fn stop(self, fd: i32, direct: bool) {
+        arinsal_nif::resource_stop_data(self.0, fd, direct);
+    }
 }
 
-/// The resource behind an `enif_select` (`state->driver.stop.resource`).
-pub trait NifSelectResource: Send + Sync {
-    /// Identity of the resource (its data address).
-    fn id(&self) -> usize;
-    /// `Module:Name` of the resource type.
-    fn type_name(&self) -> String;
-    /// `enif_keep_resource`.
-    fn keep(&self);
-    /// `enif_release_resource`.
-    fn release(&self);
-    /// `erts_resource_stop`.
-    fn stop(&self, fd: i32, direct: bool);
-    /// `erts_send_error_to_logger_nogl`.
-    fn log_error(&self, text: &str);
+/// `erts_send_error_to_logger_nogl` for the NIF select paths.
+fn nif_log_error(text: &str) {
+    if let Some(runtime) = crate::erl_init::erts_runtime() {
+        crate::port::log_error_for(runtime, text);
+    }
 }
 
-/// `ErtsDrvEventState` of type `ERTS_EV_TYPE_NIF`: the selecting resource and the
-/// messages waiting for READ (0) and WRITE (1).
+/// `struct erts_nif_select_event`: the recipient and the message prepared for one direction.
+/// `pid == NIL` (`None`) is an empty event.
+#[derive(Default)]
+pub(crate) struct ErtsNifSelectEvent {
+    pid: Option<crate::Pid>,
+    mp: Option<crate::process::MessageNode>,
+}
+
+impl ErtsNifSelectEvent {
+    pub(crate) fn is_not_nil(&self) -> bool {
+        self.pid.is_some()
+    }
+
+    /// `clear_select_event`: discard the unsent message.
+    fn clear(&mut self) {
+        self.pid = None;
+        self.mp = None;
+    }
+}
+
+/// `prepare_select_msg`: build the message of `mode` for `recipient` in place in `e`.
+// Port of erts/emulator/sys/common/erl_check_io.c (prepare_select_msg), OTP-29.1.1.
+fn prepare_select_msg(
+    e: &mut ErtsNifSelectEvent,
+    fd: i32,
+    mode: c_int,
+    recipient: Term,
+    resource: ErtsResource,
+    msg: Term,
+    event_atom: &str,
+) {
+    const CUSTOM_MSG: c_int = 1 << 4;
+    e.clear();
+    let custom = mode & CUSTOM_MSG != 0;
+    let words = arinsal_term::size_object(msg) + if custom { 0 } else { 3 + 5 };
+    let select_fd = (mode & READ != 0).then_some(fd);
+    let mp = crate::process::Message::nif_select_node(select_fd, words, |heap| {
+        if custom {
+            return arinsal_term::copy_term(msg, heap).ok();
+        }
+        let resource = arinsal_nif::resource_term(resource.data(), heap)?;
+        let reference = arinsal_term::copy_term(msg, heap).ok()?;
+        let atoms = arinsal_term::global_atoms();
+        let tag = Term::atom(atoms.intern("select").ok()?);
+        let event = Term::atom(atoms.intern(event_atom).ok()?);
+        arinsal_term::TermBuilder::new(heap)
+            .tuple(&[tag, resource, reference, event])
+            .ok()
+    })
+    .expect("enif_select_x: the resource and the message fit the reserved fragment");
+    // The caller checked that an `on` recipient is a pid.
+    e.pid = crate::Pid::from_term(recipient);
+    e.mp = Some(mp);
+}
+
+/// `send_select_msg`: queue a prepared event to its recipient; a signal the scheduler poll
+/// set made is sent as a NIF select signal.
+// Port of erts/emulator/sys/common/erl_check_io.c:835 (send_select_msg), OTP-29.1.1.
+pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
+    let (Some(pid), Some(mp)) = (e.pid, e.mp) else {
+        return;
+    };
+    let scheduler = crate::erl_init::erts_runtime()
+        .and_then(crate::process::Runtime::scheduler_if_started)
+        .expect("readiness delivery follows scheduler initialization");
+    // `ERL_MESSAGE_TERM(e->mp) == THE_NON_VALUE`, word 2 of the node, tells a select
+    // signal from a message.
+    if !mp.is_message() {
+        if let Err(undelivered) = scheduler.erts_proc_sig_send_nif_select(pid, mp) {
+            let (_, fd) = crate::process::nif_select_signal_data(&undelivered);
+            crate::check_io::erts_io_clear_nif_select(fd);
+            drop(undelivered);
+        }
+    } else {
+        let _ = scheduler.send_node(pid, mp);
+    }
+}
+
+/// `ErtsNifSelectDataState` with the selecting resource (`state->driver.stop.resource`) while
+/// the type is `ERTS_EV_TYPE_NIF`: the events of READ (0) and WRITE (1).
 struct NifSel {
-    resource: Arc<dyn NifSelectResource>,
-    messages: [Option<Box<dyn NifSelectMessage>>; 2],
+    resource: ErtsResource,
+    events: [ErtsNifSelectEvent; 2],
 }
 
 /// `ErtsDrvEventState` of type `ERTS_EV_TYPE_DRV_SEL` or `ERTS_EV_TYPE_NIF`.
 #[derive(Default)]
 pub struct FdSel {
-    /// `state->driver.nif` while the type is `ERTS_EV_TYPE_NIF`; a pointer, as erts keeps it in
-    /// the union of the descriptor state.
-    nif: Option<Box<NifSel>>,
+    /// `state->driver.nif` while the type is `ERTS_EV_TYPE_NIF`. It lives in the descriptor's
+    /// state allocation, which is made with the selection and freed by `check_fd_cleanup`.
+    nif: Option<NifSel>,
     /// `state->driver.stop.resource` while the type is `ERTS_EV_TYPE_STOP_NIF`.
-    stop_nif: Option<Arc<dyn NifSelectResource>>,
+    stop_nif: Option<ErtsResource>,
     /// `state->events`: `READ | WRITE`.
     events: c_int,
     /// `ERTS_EV_FLAG_USED`: `ERL_DRV_USE` was given when the events were set.
@@ -112,7 +203,7 @@ pub fn nif_stop_pending(slot: &SelSlot) -> bool {
 
 /// Finish `ERTS_EV_TYPE_STOP_NIF` after the fallback pollset reports its deletion.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
-pub fn finish_nif_stop(slot: &mut SelSlot) -> Option<Arc<dyn NifSelectResource>> {
+pub(crate) fn finish_nif_stop(slot: &mut SelSlot) -> Option<ErtsResource> {
     let resource = slot.as_mut()?.stop_nif.take()?;
     *slot = None;
     Some(resource)
@@ -212,8 +303,8 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
     } else {
         format!("Bad fd in erts_poll()! fd={fd}\n")
     };
-    if let Some(nif) = &state.nif {
-        nif.resource.log_error(&text);
+    if state.nif.is_some() {
+        nif_log_error(&text);
     } else if let Some(port) = inport.as_ref().or(outport.as_ref()) {
         crate::port::io::log_error(port, &text);
     }
@@ -477,7 +568,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mode: c_int, on: bool) -> c_in
     if fd < 0 {
         return -1;
     }
-    type Outcome = (Option<bool>, Option<Arc<dyn NifSelectResource>>, bool);
+    type Outcome = (Option<bool>, Option<ErtsResource>, bool);
     let select = |table: &mut Table, _| -> Outcome {
         let mut mode = mode;
         if !on {
@@ -606,7 +697,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mode: c_int, on: bool) -> c_in
 /// Port of erl_check_io.c:878 (deselect) for `ERTS_EV_TYPE_NIF` with mode 0: drop the
 /// events and pending messages and hand back the resource the selection kept; the
 /// caller releases it once the table is unlocked.
-fn deselect_nif(table: &mut Table) -> Option<Arc<dyn NifSelectResource>> {
+fn deselect_nif(table: &mut Table) -> Option<ErtsResource> {
     let state = table.get_mut()?;
     for dir in 0..2 {
         disarm(state, dir);
@@ -626,9 +717,9 @@ fn nif_victim_text(state: &FdSel) -> String {
     };
     let mut text = format!("resource {}", nif.resource.type_name());
     let mut with = "with";
-    for (message, label) in nif.messages.iter().zip(["in-pid", "out-pid"]) {
-        if let Some(message) = message {
-            text.push_str(&format!(" {with} {label} {}", message.recipient()));
+    for (event, label) in nif.events.iter().zip(["in-pid", "out-pid"]) {
+        if let Some(pid) = event.pid {
+            text.push_str(&format!(" {with} {label} {pid:?}"));
             with = "and";
         }
     }
@@ -643,7 +734,7 @@ fn steal_from_nif(
     port: &Port,
     mode: c_int,
     on: bool,
-) -> Option<Arc<dyn NifSelectResource>> {
+) -> Option<ErtsResource> {
     let victim = nif_victim_text(table.get()?);
     let text = format!(
         "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> stealing control of fd={fd} from {victim}",
@@ -666,22 +757,22 @@ enum NifPass {
         on: bool,
         mode: c_int,
         stop_mode: bool,
-        released: Option<Arc<dyn NifSelectResource>>,
+        released: Option<ErtsResource>,
         ret: c_int,
         old_events: c_int,
         ctl: c_int,
-        prev: [Option<Box<dyn NifSelectMessage>>; 2],
     },
 }
 
-/// Port of erl_check_io.c:1236 (enif_select_x). `mode` holds `ErlNifSelectFlags`;
-/// `messages` are the READ and WRITE messages prepared for an `on` selection. Failures
-/// carry `INT_MIN`, like erts.
-pub fn nif_select(
-    resource: Arc<dyn NifSelectResource>,
+/// Port of erl_check_io.c:1236 (enif_select_x). `mode` holds `ErlNifSelectFlags`; an `on`
+/// selection prepares the message of each selected direction for `recipient` in place in the
+/// descriptor state, under its lock. Failures carry `INT_MIN`, like erts.
+pub(crate) fn nif_select(
+    resource: ErtsResource,
     fd: i32,
     mode: c_int,
-    messages: [Option<Box<dyn NifSelectMessage>>; 2],
+    recipient: Term,
+    msg: Term,
 ) -> c_int {
     const STOP: c_int = 1 << 2;
     const CANCEL: c_int = 1 << 3;
@@ -700,10 +791,12 @@ pub fn nif_select(
     if mode & STOP == 0 && mode & ERROR != 0 {
         return i32::MIN | NOTSUP;
     }
-    let mut messages = Some(messages);
+    // The events an `on` call replaced, put back when the poller rejects the new directions.
+    let mut prev: [ErtsNifSelectEvent; 2] = Default::default();
     let result = with_sel(fd, false, |io_state, lazy_delete| {
         let table = &mut Table(&mut io_state.sel);
         let known = table.contains();
+        let flags = mode;
         let (on, mode) = if mode & STOP != 0 {
             if !known {
                 // Fast track to the stop callback.
@@ -717,12 +810,12 @@ pub fn nif_select(
         // Stealing: another resource, or a driver holding one of the selected directions.
         let mut released = None;
         if let Some(state) = table.get_mut()
-            && let Some(previous) = &state.stop_nif
+            && let Some(previous) = state.stop_nif
         {
-            if on || (stop_mode && previous.id() != resource.id()) {
+            if on || (stop_mode && previous != resource) {
                 released = state.stop_nif.take();
                 table.remove();
-                resource.log_error("enif_select called before stop was called for NIF resource\n");
+                nif_log_error("enif_select called before stop was called for NIF resource\n");
                 return NifPass::Ran {
                     on,
                     mode,
@@ -731,18 +824,13 @@ pub fn nif_select(
                     ret: STOP_SCHEDULED,
                     old_events: 0,
                     ctl: 0,
-                    prev: [None, None],
                 };
             }
-            resource.log_error("enif_select ignored repeated call\n");
+            nif_log_error("enif_select ignored repeated call\n");
             return NifPass::Pending;
         }
-        if table.get().is_some_and(|s| s.nif.is_some()) {
-            let other = table
-                .get()
-                .and_then(|s| s.nif.as_ref())
-                .is_some_and(|nif| nif.resource.id() != resource.id());
-            if other {
+        if let Some(nif) = table.get().and_then(|s| s.nif.as_ref()) {
+            if nif.resource != resource {
                 // Port of erl_check_io.c:1722 (nif_select_steal).
                 let text = format!(
                     "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from {}",
@@ -751,7 +839,7 @@ pub fn nif_select(
                     table.get().map(nif_victim_text).unwrap_or_default()
                 );
                 released = deselect_nif(table);
-                resource.log_error(&text);
+                nif_log_error(&text);
             }
         } else if table.contains() && need_to_steal(table, mode & (READ | WRITE)) {
             let mut text = format!(
@@ -783,7 +871,7 @@ pub fn nif_select(
             if deselect_mode != 0 {
                 deselect(table, deselect_mode);
             }
-            resource.log_error(&text);
+            nif_log_error(&text);
         }
         let already_nif = table.get().is_some_and(|state| state.nif.is_some());
         if released.is_some() {
@@ -795,10 +883,6 @@ pub fn nif_select(
         if !on {
             io_state.clear_nif_select();
         } else if already_nif && mode & READ != 0 {
-            let recipient = messages
-                .as_ref()
-                .and_then(|events| events[0].as_ref())
-                .map_or(Term::NIL, |message| message.pid());
             match io_state.nif_read_reselect(fd, recipient) {
                 Ok(result) => migrated = result,
                 Err(_) => {
@@ -810,7 +894,6 @@ pub fn nif_select(
                         ret: i32::MIN | FAILED,
                         old_events: 0,
                         ctl: 0,
-                        prev: [None, None],
                     };
                 }
             }
@@ -824,28 +907,34 @@ pub fn nif_select(
         let old_events = state.events;
         let mut ctl = mode & (READ | WRITE);
         let mut ret = 0;
-        let mut prev: [Option<Box<dyn NifSelectMessage>>; 2] = [None, None];
         if on {
             ctl &= !old_events;
             state.events |= ctl;
-            if state.nif.is_none() && ctl != 0 {
-                state.nif = Some(Box::new(NifSel {
-                    resource: Arc::clone(&resource),
-                    messages: [None, None],
-                }));
-                resource.keep();
-            }
             for (dir, bit) in DIRS.iter().enumerate() {
                 if ctl & bit != 0 {
                     arm_dir(state, dir);
                 }
             }
-            if let Some(nif) = state.nif.as_mut() {
-                let messages = messages.take().expect("messages are consumed once");
-                for (dir, message) in messages.into_iter().enumerate() {
-                    if mode & DIRS[dir] != 0 {
-                        prev[dir] = std::mem::replace(&mut nif.messages[dir], message);
-                    }
+            // `alloc_nif_select_data` and `state->driver.stop.resource = resource`.
+            let nif = state.nif.get_or_insert_with(|| {
+                resource.keep();
+                NifSel {
+                    resource,
+                    events: Default::default(),
+                }
+            });
+            for (dir, name) in [(0, "ready_input"), (1, "ready_output")] {
+                if mode & DIRS[dir] != 0 {
+                    prev[dir] = std::mem::take(&mut nif.events[dir]);
+                    prepare_select_msg(
+                        &mut nif.events[dir],
+                        fd,
+                        flags,
+                        recipient,
+                        resource,
+                        msg,
+                        name,
+                    );
                 }
             }
         } else {
@@ -857,11 +946,11 @@ pub fn nif_select(
                 }
             }
             if let Some(nif) = state.nif.as_mut() {
-                if mode & READ != 0 && nif.messages[0].take().is_some() {
-                    ret |= READ_CANCELLED;
-                }
-                if mode & WRITE != 0 && nif.messages[1].take().is_some() {
-                    ret |= WRITE_CANCELLED;
+                for (dir, cancelled) in [(0, READ_CANCELLED), (1, WRITE_CANCELLED)] {
+                    if mode & DIRS[dir] != 0 && nif.events[dir].is_not_nil() {
+                        nif.events[dir].clear();
+                        ret |= cancelled;
+                    }
                 }
             }
             if stop_mode {
@@ -871,7 +960,7 @@ pub fn nif_select(
                     state.stop_nif = Some(had_nif.map_or_else(
                         || {
                             resource.keep();
-                            Arc::clone(&resource)
+                            resource
                         },
                         |nif| nif.resource,
                     ));
@@ -897,7 +986,6 @@ pub fn nif_select(
             ret,
             old_events,
             ctl,
-            prev,
         }
     });
     let (pass, rejected_mask) = match result {
@@ -905,7 +993,7 @@ pub fn nif_select(
         Err(error) => {
             // Port of erl_check_io.c (nif_select_large_fd_error), OTP-29.1.1.
             if fd > 0 {
-                resource.log_error(&format!(
+                nif_log_error(&format!(
                     "enif_select(_, {fd},{}, {}) failed: {error}\n",
                     nif_mode_text(mode),
                     resource.type_name(),
@@ -922,7 +1010,6 @@ pub fn nif_select(
         mut ret,
         old_events,
         ctl,
-        mut prev,
     } = pass
     else {
         return match pass {
@@ -954,7 +1041,7 @@ pub fn nif_select(
                 } else if let Some(nif) = state.nif.as_mut() {
                     for dir in 0..2 {
                         if mode & DIRS[dir] != 0 {
-                            nif.messages[dir] = prev[dir].take();
+                            nif.events[dir] = std::mem::take(&mut prev[dir]);
                         }
                     }
                 }
@@ -970,6 +1057,8 @@ pub fn nif_select(
         extra = undone;
         ret = i32::MIN | FAILED;
     }
+    // The replaced events are discarded once the descriptor lock is released.
+    drop(prev);
     if stop_mode && ret & STOP_CALLED != 0 {
         resource.stop(fd, true);
     }
@@ -1005,8 +1094,8 @@ pub(crate) fn poll_event(
     writable: bool,
     error: bool,
     in_scheduler: bool,
-) -> [Option<Box<dyn NifSelectMessage>>; 2] {
-    let mut messages = [None, None];
+) -> [ErtsNifSelectEvent; 2] {
+    let mut messages: [ErtsNifSelectEvent; 2] = Default::default();
     for (dir, message) in messages.iter_mut().enumerate() {
         let Some(state) = slot.as_deref_mut() else {
             break;
@@ -1024,7 +1113,7 @@ pub(crate) fn poll_event(
             // one-shot; the prepared message goes to its recipient.
             state.dirs[dir].reg = None;
             state.events &= !DIRS[dir];
-            *message = nif.messages[dir].take();
+            *message = std::mem::take(&mut nif.events[dir]);
             continue;
         }
         let Some(owner) = state.dirs[dir].owner.clone() else {

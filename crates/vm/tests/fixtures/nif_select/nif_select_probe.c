@@ -12,6 +12,7 @@ typedef struct {
 } Pipe;
 
 static ErlNifResourceType *pipe_type;
+static volatile int last_stop_direct = -1;
 
 static void destroy(ErlNifEnv *env, void *obj) {
     Pipe *pipe = obj;
@@ -22,6 +23,7 @@ static void destroy(ErlNifEnv *env, void *obj) {
 static void on_stop(ErlNifEnv *env, void *obj, ErlNifEvent event, int direct) {
     Pipe *pipe = obj;
     int fd = (int)(long)event;
+    last_stop_direct = direct;
     close(fd);
     if (pipe->read_fd == fd) pipe->read_fd = -1;
     if (pipe->write_fd == fd) pipe->write_fd = -1;
@@ -42,6 +44,23 @@ static ERL_NIF_TERM make_pipe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
     ERL_NIF_TERM term = enif_make_resource(env, pipe);
     enif_release_resource(pipe);
     return term;
+}
+
+/* A regular file: epoll rejects it, so check-io keeps it in the fallback poll set. */
+static ERL_NIF_TERM open_file(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return enif_make_badarg(env);
+    Pipe *pipe = enif_alloc_resource(pipe_type, sizeof(Pipe));
+    pipe->read_fd = fd;
+    pipe->write_fd = -1;
+    last_stop_direct = -1;
+    ERL_NIF_TERM term = enif_make_resource(env, pipe);
+    enif_release_resource(pipe);
+    return term;
+}
+
+static ERL_NIF_TERM stop_direct(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return enif_make_int(env, last_stop_direct);
 }
 
 static ERL_NIF_TERM select_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -93,6 +112,8 @@ static ERL_NIF_TERM pollsets(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
 
 static ErlNifFunc funcs[] = {
     {"make_pipe", 0, make_pipe},
+    {"open_file", 0, open_file},
+    {"stop_direct", 0, stop_direct},
     {"select_fd", 4, select_fd},
     {"transfer", 2, transfer},
     {"pollsets", 1, pollsets}

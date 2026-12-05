@@ -7,10 +7,15 @@
 //! slot and relinks the chain across code barriers, exactly as `set_function_break`,
 //! `erts_install_additional_session_bp`, `consolidate_bp_data` and `erts_free_breakpoints` do.
 
-use super::{BpNode, GenericBpData};
+use super::{BpNode, FastHash, GenericBpData, TimemHash};
+use crate::Pid;
 use crate::module::ModuleInstance;
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_term::ErtsCodeInfo;
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -224,5 +229,84 @@ pub(super) fn free_breakpoints(node: &BpNode, _permission: &MutexGuard<'_, ()>) 
         // and listed once.
         let g = unsafe { Box::from_raw(free) };
         free = g.next_to_free.load(Ordering::Acquire);
+    }
+}
+
+/// The per-scheduler hash slot of the running thread: its normal scheduler's own, or the dirty
+/// one with `erts_dirty_bp_ix_mtx` held. Only `acquire_bp_sched_ix` creates one, and it stays
+/// on the thread that acquired it.
+pub(super) struct BpSchedIx<'a> {
+    /// `None` is the dirty hash, the last of `TimemThreads`.
+    normal: Option<usize>,
+    _dirty: Option<EthrMutexGuard<'a>>,
+    _not_send: PhantomData<*const ()>,
+}
+
+/// `acquire_bp_sched_ix`: a normal scheduler uses its own hash without a lock, a dirty
+/// scheduler takes `erts_dirty_bp_ix_mtx`. Dropping the result is `release_bp_sched_ix`.
+// Port of erts/emulator/beam/beam_bp.c (acquire_bp_sched_ix, release_bp_sched_ix), OTP-29.1.1.
+pub(super) fn acquire_bp_sched_ix(node: &BpNode) -> BpSchedIx<'_> {
+    match arinsal_erts_process::current_normal_scheduler() {
+        Some(ix) => BpSchedIx {
+            normal: Some(ix),
+            _dirty: None,
+            _not_send: PhantomData,
+        },
+        None => acquire_dirty_bp_ix(node),
+    }
+}
+
+/// `&erts_dirty_bp_ix_mtx`.
+fn dirty_bp_ix_mtx(node: &BpNode) -> Pin<&ErtsMtx> {
+    // SAFETY: `BpNode` lives in an `Arc` and is never moved after creation; structural pinning.
+    unsafe { Pin::new_unchecked(&node.dirty_bp_ix_mtx) }
+}
+
+/// `erts_mtx_lock(&erts_dirty_bp_ix_mtx)` and the dirty hash slot.
+pub(super) fn acquire_dirty_bp_ix(node: &BpNode) -> BpSchedIx<'_> {
+    BpSchedIx {
+        normal: None,
+        _dirty: Some(dirty_bp_ix_mtx(node).lock()),
+        _not_send: PhantomData,
+    }
+}
+
+/// Port of erts/emulator/beam/beam_bp.h (`BpTimemTrace::threads`), OTP-29.1.1: one bucket hash
+/// per normal scheduler and a last one for the dirty schedulers, each allocated on first use.
+pub(super) struct TimemThreads {
+    threads: Box<[UnsafeCell<Option<Box<TimemHash>>>]>,
+}
+
+// SAFETY: hash `i < len - 1` is touched only by the thread of normal scheduler `i`, the last
+// only with `erts_dirty_bp_ix_mtx` held (both through a `BpSchedIx`); `merge_into` reads every
+// hash only behind the thread progress barrier after which no scheduler accumulates, as
+// `collect_timem_info` does.
+unsafe impl Sync for TimemThreads {}
+
+impl TimemThreads {
+    pub(super) fn new(count: usize) -> Self {
+        Self {
+            threads: (0..count).map(|_| UnsafeCell::new(None)).collect(),
+        }
+    }
+
+    /// `bp_hash_accum(&bdt->threads[six], &sitem)`.
+    // Port of erts/emulator/beam/beam_bp.c (bp_hash_accum), OTP-29.1.1.
+    pub(super) fn accum(&self, six: &BpSchedIx<'_>, pid: Pid, count: i64, accumulator: i64) {
+        let cell = &self.threads[six.normal.unwrap_or(self.threads.len() - 1)];
+        // SAFETY: `six` proves the calling thread owns this hash (see the `Sync` impl), and no
+        // reference into it outlives this call.
+        let hash = unsafe { &mut *cell.get() };
+        hash.get_or_insert_with(|| Box::new(TimemHash::new(32)))
+            .accum(pid, count, accumulator);
+    }
+
+    pub(super) fn merge_into(&self, merged: &mut HashMap<Pid, (i64, i64), FastHash>) {
+        for cell in &self.threads {
+            // SAFETY: see the `Sync` impl: behind the barrier nothing writes the hashes.
+            if let Some(hash) = unsafe { &*cell.get() } {
+                hash.merge_into(merged);
+            }
+        }
     }
 }
