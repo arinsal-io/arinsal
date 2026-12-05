@@ -22,7 +22,7 @@ fn remote_name_send_with_noconnect_reports_noconnect_without_connecting() {
     let expected = reference.call(MODULE, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
 
     let expected_value = OwnedTerm::tuple(vec![

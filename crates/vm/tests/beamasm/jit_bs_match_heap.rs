@@ -18,10 +18,10 @@ fn run_both(reference: &RefErl, module: &str, beam: &[u8]) {
     reference.load(module, beam).unwrap();
     let expected = reference.call(module, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 2).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-    assert_eq!(
+    similar_asserts::assert_eq!(
         expected,
         CallResult::Ok(canonical),
         "{module}:run/0 differs from erl"
@@ -67,4 +67,25 @@ fn bs_match_test_heap_keeps_registers_live_at_fail_label() {
     );
     let beam = std::fs::read(root.join("jit_bs_match_heap_asm.beam")).unwrap();
     run_both(&reference, "jit_bs_match_heap_asm", &beam);
+}
+
+#[test]
+fn module_string_table_matches_erl() {
+    let reference = RefErl::start().expect("reference erl");
+    let beam = reference
+        .compile_named(
+            "jit_string_table",
+            r#"
+                -module(jit_string_table).
+                -export([run/0]).
+                run() ->
+                    {match(<<"alpha:123">>), match(<<"beta:456">>), match(<<"other">>)}.
+                match(<<"alpha:", Rest/binary>>) -> <<"first:", Rest/binary, "!">>;
+                match(<<"beta:", Rest/binary>>) -> <<"second:", Rest/binary, "?">>;
+                match(_) -> no_match.
+            "#,
+            &[],
+        )
+        .unwrap();
+    run_both(&reference, "jit_string_table", &beam);
 }

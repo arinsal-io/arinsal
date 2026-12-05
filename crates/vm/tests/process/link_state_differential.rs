@@ -104,7 +104,7 @@ fn link_state_matches_erts() {
     let expected = reference.call("link_state_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load link state differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load link state differential");
     let actual = vm
         .eval_scheduled("link_state_diff", "run", &[], 2)
         .expect("run link state differential")

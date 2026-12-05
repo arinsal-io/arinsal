@@ -41,7 +41,7 @@ run() ->
         .expect("load improper error fixture in OTP");
     let expected = reference.call("vm_triage_improper_error", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load improper error fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load improper error fixture");
     let actual = vm
         .eval_scheduled("vm_triage_improper_error", "run", &[], 1)
         .unwrap_or_else(|error| panic!("format improper error args: {error}"));
@@ -72,7 +72,7 @@ run(Options) ->
         .load("vm_triage_dist_spawn", &beam)
         .expect("load dist spawn fixture in OTP");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load dist spawn fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load dist spawn fixture");
     for (options, label) in [
         (OwnedTerm::Nil, "without monitor"),
         (

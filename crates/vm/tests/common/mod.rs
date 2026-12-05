@@ -270,7 +270,7 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
 
 /// Load `beam` as the current code of its module the way a CT suite reloads a same-name module:
 /// `erts_code_purger:purge/1` and `erlang:delete_module/1` (what code_server runs for
-/// `code:purge/1` and `code:delete/1`), then `load_bytes`.
+/// `code:purge/1` and `code:delete/1`), then `erlang:load_module/2`.
 #[allow(dead_code)]
 pub(crate) fn load_fresh(vm: &mut arinsal_vm::Vm, beam: &[u8]) {
     use arinsal_term::{Term, global_atoms};
@@ -285,7 +285,7 @@ pub(crate) fn load_fresh(vm: &mut arinsal_vm::Vm, beam: &[u8]) {
         vm.eval_scheduled(m, function, &[atom], 1)
             .unwrap_or_else(|error| panic!("{m}:{function}({module}): {error:?}"));
     }
-    vm.load_bytes(beam).expect("load module");
+    crate::common::load_fixture(vm, beam).expect("load module");
 }
 
 /// Run `expr` in a separate `arinsal` OS process, as an erts test runs a peer node: `flags` are
@@ -339,3 +339,5 @@ pub(crate) fn peer_eval_dir(
         arinsal_binary().expect("arinsal CLI not built; run `cargo build -p arinsal_erl_main`");
     eval_once(&cli, flags, dir, expr).unwrap_or_else(|| panic!("arinsal peer failed for {expr}"))
 }
+mod fixture_code;
+pub(crate) use fixture_code::load as load_fixture;

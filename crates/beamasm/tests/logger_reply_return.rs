@@ -10,12 +10,14 @@ use arinsal_beamasm::{
     rt::{read_heap_word, term_bits},
 };
 use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
+use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> u64 {
     Term::atom(global_atoms().intern(name).unwrap()).tagged_word()
 }
 
 fn reply_return(idle: bool) -> (u64, u64, u64) {
+    common::init_runtime();
     let mut heap = ProcessHeap::with_words(128);
     let idle_atom = global_atoms().intern("idle").unwrap();
     let idle_value = Term::atom(

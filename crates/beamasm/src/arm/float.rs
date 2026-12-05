@@ -17,7 +17,7 @@ const MAX_FINITE_BITS: u64 = 0x7fefffffffffffff;
 
 /// `int big_to_double(Eterm x, double *resp)` (big.h): 0 and `*resp` set, or -1 when the
 /// bignum does not fit a double.
-pub type BigToFloat = extern "C" fn(u64, *mut f64) -> i32;
+pub use crate::raw::BigToFloat;
 
 /// Selects an operation emitted by [`BeamModuleAssembler::emit_float_instr`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

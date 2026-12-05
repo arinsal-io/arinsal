@@ -56,7 +56,7 @@ fn phash_values_and_ranges_match_otp() {
     };
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled_reductions(MODULE, "hashes", &[], 1, 4_000)
         .unwrap();

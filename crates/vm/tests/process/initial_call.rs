@@ -52,7 +52,7 @@ fn run(reference: &RefErl, function: &str) -> (CallResult, OwnedTerm) {
         .expect("load reference");
     let expected = reference.call("initial_call_diff", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled("initial_call_diff", function, &[], 1)
         .unwrap_or_else(|error| panic!("{function}: {error}"));

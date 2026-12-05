@@ -101,6 +101,8 @@ fn ets_yield_matches_otp_29() {
         .compile_named("ets_yield_diff", SOURCE, &[])
         .unwrap();
     reference.load("ets_yield_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "delete_trap",
         "delete_all_trap",
@@ -108,11 +110,9 @@ fn ets_yield_matches_otp_29() {
         "results_survive",
     ] {
         let expected = reference.call("ets_yield_diff", function, &[]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled("ets_yield_diff", function, &[], 2)
             .unwrap_or_else(|error| panic!("{function}: {error}"));
-        assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
     }
 }

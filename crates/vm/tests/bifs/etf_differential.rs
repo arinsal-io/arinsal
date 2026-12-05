@@ -406,7 +406,7 @@ fn vm_etf_term_to_iovec_references_like_otp() {
         .expect("compile ETF fixture");
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call(MODULE, "iovec_shape", &[]);
     assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
     assert_eq!(run_vm(&mut vm, "iovec_shape", &[]), expected);
@@ -420,7 +420,7 @@ fn vm_etf_encode_decode_iovec_and_size_match_otp() {
         .expect("compile ETF fixture");
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     assert_eq!(
         reference.call(MODULE, "fun_identity", &[O::Int(1)]),
         CallResult::Ok(O::Int(2)),
@@ -698,7 +698,7 @@ fn vm_etf_20_000_term_property_corpus_matches_otp() {
         .expect("compile ETF fixture");
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let CallResult::Ok(local_fun) = reference.call(MODULE, "local_fun", &[]) else {
         panic!("reference local_fun/0 failed");
     };
@@ -792,7 +792,7 @@ fn vm_etf_million_deep_lists_and_tuples_match_otp() {
         .expect("compile ETF fixture");
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for kind in ["list", "tuple"] {
         let arg = O::atom(kind);
         let expected = reference.call(MODULE, "stress", std::slice::from_ref(&arg));

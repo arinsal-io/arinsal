@@ -116,7 +116,7 @@ fn binary_copy_reductions_and_slices_match_otp() {
     }
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "copy_4k",
         "copy_64k",

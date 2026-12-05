@@ -52,7 +52,7 @@ fn binary_search_results_and_error_info_match_otp() {
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for function in ["results", "badargs"] {
         let expected = reference.call(MODULE, function, &[]);
@@ -70,7 +70,7 @@ fn binary_search_large_subject_matches_otp_across_traps() {
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, "large", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled_reductions(MODULE, "large", &[], 1, 4_000)
         .unwrap_or_else(|error| panic!("large binary search: {error}"));

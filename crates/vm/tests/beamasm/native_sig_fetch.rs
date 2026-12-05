@@ -156,11 +156,11 @@ fn compare(function: &str) {
     reference.load("native_sig_fetch", &beam).unwrap();
     let expected = reference.call("native_sig_fetch", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("native_sig_fetch", function, &[], 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
 }
 
 #[test]

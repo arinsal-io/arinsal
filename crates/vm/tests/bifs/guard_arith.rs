@@ -19,13 +19,13 @@ fn bad_arithmetic_in_guard_uses_the_failure_label() {
     let expected = reference.call("guard_arith_regression", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("guard_arith_regression", "run", &[], 1)
         .unwrap();
 
-    assert_eq!(expected, CallResult::Ok(actual.term.clone()));
-    assert_eq!(
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term.clone()));
+    similar_asserts::assert_eq!(
         actual.term,
         OwnedTerm::tuple(vec![
             OwnedTerm::Int(10),
@@ -61,10 +61,10 @@ fn float_register_conversion_rejects_bignum_overflow_like_otp() {
     let expected = reference.call("float_conversion_regression", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("float_conversion_regression", "run", &[], 1)
         .unwrap();
 
-    assert_eq!(expected, CallResult::Ok(actual.term.clone()));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term.clone()));
 }

@@ -55,7 +55,7 @@ fn spawn_opt_priority_is_visible_through_spawn_proc_lib_and_gen_server() {
     let expected = reference.call(MODULE, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
 
     let high = OwnedTerm::Tuple(vec![OwnedTerm::atom("priority"), OwnedTerm::atom("high")]);
@@ -74,7 +74,7 @@ fn run_queue_pick_matches_erts_for_max_high_normal_and_low() {
     let expected = reference.call(MODULE, "run_queue_pick", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run_queue_pick", &[], 1).unwrap();
 
     similar_asserts::assert_eq!(

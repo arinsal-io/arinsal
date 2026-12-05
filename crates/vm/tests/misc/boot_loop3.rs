@@ -45,12 +45,12 @@ fn full_width_integer_operands_match_erts() {
     reference.load("boot_loop3_integer", &beam).unwrap();
     let expected = reference.call("boot_loop3_integer", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop3_integer", "run", &[], 1)
         .unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-    assert_eq!(expected, CallResult::Ok(canonical));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(canonical));
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn rand_seed_and_uniform_match_erts_for_each_algorithm() {
         .unwrap();
     reference.load("boot_loop3_rand", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for algorithm in [
         "exs64",
         "exsplus",
@@ -93,7 +93,7 @@ fn rand_seed_and_uniform_match_erts_for_each_algorithm() {
             .eval_scheduled("boot_loop3_rand", "sample", &[term], 1)
             .unwrap();
         let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-        assert_eq!(expected, CallResult::Ok(canonical), "{algorithm}");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(canonical), "{algorithm}");
     }
 }
 
@@ -120,11 +120,11 @@ fn system_logger_flag_matches_erts() {
     reference.load("boot_loop3_logger", &beam).unwrap();
     let expected = reference.call("boot_loop3_logger", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop3_logger", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -147,9 +147,9 @@ fn scheduler_wall_time_toggle_matches_erts() {
     reference.load("boot_loop3_wall", &beam).unwrap();
     let expected = reference.call("boot_loop3_wall", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("boot_loop3_wall", "run", &[], 1).unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -184,11 +184,11 @@ fn asynchronous_timer_queries_match_erts() {
     reference.load("boot_loop3_timer", &beam).unwrap();
     let expected = reference.call("boot_loop3_timer", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop3_timer", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -213,9 +213,9 @@ fn dtrace_tag_bifs_match_erts_without_probes() {
     reference.load("boot_loop3_dt", &beam).unwrap();
     let expected = reference.call("boot_loop3_dt", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("boot_loop3_dt", "run", &[], 1).unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -236,9 +236,9 @@ fn local_unicode_io_flag_matches_erts() {
     reference.load("boot_loop3_unicode", &beam).unwrap();
     let expected = reference.call("boot_loop3_unicode", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop3_unicode", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

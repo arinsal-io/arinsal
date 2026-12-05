@@ -358,6 +358,8 @@ fn proc_sched_matches_otp_29() {
     reference
         .load("proc_sched", &beam)
         .expect("load proc_sched");
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load");
     let functions = [
         "hibernate",
         "hibernate_heap_size",
@@ -399,8 +401,6 @@ fn proc_sched_matches_otp_29() {
         let actual = if function == "gc_trace_tags" {
             crate::common::peer_eval(&[], &[&beam], "proc_sched:gc_trace_tags()")
         } else {
-            let mut vm = crate::common::node();
-            vm.load_bytes(&beam).expect("load");
             vm.eval_scheduled("proc_sched", function, &[], 1)
                 .unwrap_or_else(|error| panic!("{function}: {error}"))
                 .term

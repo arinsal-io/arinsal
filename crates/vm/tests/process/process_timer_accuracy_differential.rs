@@ -42,8 +42,7 @@ fn relative_timer_deadlines_do_not_fire_early() {
     let expected = reference.call("proc_timer_accuracy_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load timer accuracy differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load timer accuracy differential");
     let actual = vm
         .eval_scheduled("proc_timer_accuracy_diff", "run", &[], 2)
         .expect("run timer accuracy differential")
@@ -72,8 +71,7 @@ fn absolute_timer_deadlines_follow_erts_monotonic_milliseconds() {
     let expected = reference.call("proc_timer_accuracy_diff", "absolute", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load absolute timer differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load absolute timer differential");
     let actual = vm
         .eval_scheduled("proc_timer_accuracy_diff", "absolute", &[], 2)
         .expect("run absolute timer differential")

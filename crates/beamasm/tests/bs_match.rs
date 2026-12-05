@@ -36,6 +36,7 @@ fn run_native(
     emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), arinsal_beamasm::module::ModuleError>,
     bit_offset: usize,
 ) -> (u64, u64) {
+    common::init_runtime();
     let mut heap = ProcessHeap::with_words(4096);
     let mut builder = TermBuilder::new(&mut heap);
     let binary = builder.binary(&[0x5a; 1000]).unwrap();

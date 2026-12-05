@@ -49,12 +49,12 @@ fn moved_bif_cases_match_otp() {
         panic!("OTP cases/0 did not return a list");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "cases", &[], 1).unwrap().term;
     let OwnedTerm::List { elems: got, .. } = &actual else {
         panic!("cases/0 returned {actual:?}");
     };
-    assert_eq!(want.len(), got.len());
+    similar_asserts::assert_eq!(want.len(), got.len());
     let mismatches: Vec<String> = want
         .iter()
         .zip(got)

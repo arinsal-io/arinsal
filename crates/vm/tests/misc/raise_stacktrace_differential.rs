@@ -149,7 +149,7 @@ fn legacy_raise_frames_and_depth_match_otp() {
         .load("raise_stacktrace_differential", &beam)
         .expect("load raise_stacktrace_differential");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load test module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load test module");
 
     for function in [
         "explicit",
@@ -200,7 +200,7 @@ fn error_three_argument_frames_match_otp() {
         .load("raise_stacktrace_differential", &beam)
         .expect("load raise_stacktrace_differential");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load test module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load test module");
     let args = [OwnedTerm::Int(11), OwnedTerm::Int(22)];
 
     for function in ["error3_none", "error3_list", "error3_empty"] {
@@ -226,7 +226,7 @@ fn raise_to_catch_state_matches_otp() {
     assert!(matches!(expected, CallResult::Ok(OwnedTerm::List { .. })));
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load test module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load test module");
     let actual = vm_call(&mut vm, "raise_catch_state", &[]);
     similar_asserts::assert_eq!(actual, expected);
 }

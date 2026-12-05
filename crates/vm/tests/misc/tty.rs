@@ -148,7 +148,7 @@ fn scheduled(function: &str) -> OwnedTerm {
     // erlc runs before the node boots: the node ignores SIGCHLD (erts sys.c).
     let beam = beam();
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     vm.eval_scheduled("tty_diff", function, &[], 1)
         .unwrap_or_else(|error| panic!("{function}: {error}"))
         .term

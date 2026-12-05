@@ -11,6 +11,7 @@ use arinsal_beamasm::{
     module::{ArgVal, BeamModuleAssembler, FinalizedModule, ModuleError},
 };
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
+use similar_asserts::assert_eq;
 
 fn bits(term: Term) -> u64 {
     arinsal_beamasm::rt::term_bits(term)
@@ -74,6 +75,7 @@ fn run(
 }
 
 fn flatmap() -> (ProcessHeap, Term, Term) {
+    common::init_runtime();
     let mut heap = ProcessHeap::with_words(256);
     let a = Term::small(7).unwrap();
     let b = Term::small(42).unwrap();
@@ -129,6 +131,7 @@ fn native_dynamic_key_uses_runtime_lookup() {
 #[test]
 fn native_hashmap_get() {
     // OTP's map representation changes to a HAMT after 32 entries.
+    common::init_runtime();
     let mut heap = ProcessHeap::with_words(4096);
     let pairs = (0..40)
         .map(|n| (Term::small(n).unwrap(), Term::small(n + 100).unwrap()))
@@ -157,6 +160,7 @@ fn native_hashmap_get() {
 
 #[test]
 fn native_get_elements() {
+    common::init_runtime();
     let mut heap = ProcessHeap::with_words(256);
     let key7 = Term::small(7).unwrap();
     let key8 = Term::small(8).unwrap();

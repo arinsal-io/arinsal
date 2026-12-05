@@ -80,8 +80,7 @@ fn compare(function: &str, erl_args: &[&str], schedulers: usize) {
     let expected = reference.call("exit_lm_diff", function, &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load exit links/monitors differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load exit links/monitors differential");
     let actual = vm
         .eval_scheduled("exit_lm_diff", function, &[], schedulers)
         .expect("run exit links/monitors differential")

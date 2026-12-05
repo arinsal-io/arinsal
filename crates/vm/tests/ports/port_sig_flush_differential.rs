@@ -70,7 +70,7 @@ fn port_sig_flush_matches_otp() {
         )
         .collect();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     for (case, want) in &expected {
         let arg = Term::atom(global_atoms().intern(case).unwrap());
         let actual = vm

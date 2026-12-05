@@ -65,7 +65,7 @@ fn tuple_bifs_use_halloc_and_match_otp_after_gc() {
         .expect("load reference module");
     let expected = reference.call(MODULE, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load tuple BIF module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load tuple BIF module");
     let actual = vm
         .eval_scheduled(MODULE, "run", &[], 1)
         .expect("run tuple BIF differential module");

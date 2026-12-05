@@ -38,7 +38,7 @@ fn check(function: &str) {
     reference.load("sig_exit_inf_diff", &beam).unwrap();
     let expected = reference.call("sig_exit_inf_diff", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load");
+    crate::common::load_fixture(&mut vm, &beam).expect("load");
     let actual = vm
         .eval_scheduled("sig_exit_inf_diff", function, &[], 2)
         .expect("run")

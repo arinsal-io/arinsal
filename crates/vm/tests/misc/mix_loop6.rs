@@ -12,7 +12,7 @@ fn render(
     let mut heap = VecHeap::new();
     let arg = from_owned(input, &mut heap).unwrap();
     let actual = vm.eval_scheduled("mix_loop6", function, &[arg], 1).unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term.clone()), "{input:?}");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term.clone()), "{input:?}");
     actual.term
 }
 
@@ -43,7 +43,7 @@ fn ref_port_fun_to_list_match_otp_29() {
     let beam = reference.compile_named("mix_loop6", source, &[]).unwrap();
     reference.load("mix_loop6", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let reference_term = OwnedTerm::Ref {
         node: "nonode@nohost".into(),
@@ -69,6 +69,6 @@ fn ref_port_fun_to_list_match_otp_29() {
     for function in ["local", "export", "wide"] {
         let expected = reference.call("mix_loop6", function, &[]);
         let actual = vm.eval_scheduled("mix_loop6", function, &[], 1).unwrap();
-        assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
     }
 }

@@ -22,9 +22,9 @@ fn caught_exit_does_not_replace_later_link_reason() {
     reference.load("boot_loop2_exit", &beam).unwrap();
     let expected = reference.call("boot_loop2_exit", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("boot_loop2_exit", "run", &[], 1).unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -48,11 +48,11 @@ fn boot_term_printing_matches_otp() {
     reference.load("boot_loop2_print", &beam).unwrap();
     let expected = reference.call("boot_loop2_print", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop2_print", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -71,11 +71,11 @@ fn process_info_dictionary_lookup_matches_otp() {
     reference.load("boot_loop2_dictionary", &beam).unwrap();
     let expected = reference.call("boot_loop2_dictionary", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop2_dictionary", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -107,11 +107,11 @@ fn flatmap_updates_share_the_key_tuple_like_otp() {
     reference.load("boot_loop2_map_keys", &beam).unwrap();
     let expected = reference.call("boot_loop2_map_keys", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop2_map_keys", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -128,11 +128,11 @@ fn local_erts_debug_copy_shared_export_uses_its_native_body() {
     reference.load("boot_loop2_copy_shared", &beam).unwrap();
     let expected = reference.call("boot_loop2_copy_shared", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop2_copy_shared", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -150,18 +150,18 @@ fn display_returns_true_like_otp() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"{boot_loop2,ok}\r\n");
+    similar_asserts::assert_eq!(output.stdout, b"{boot_loop2,ok}\r\n");
     let source = "-module(boot_loop2_display). -export([run/0]).
         run() -> erlang:display({boot_loop2, ok}).";
     let beam = reference
         .compile_named("boot_loop2_display", source, &[])
         .unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop2_display", "run", &[], 1)
         .unwrap();
-    assert_eq!(actual.term, arinsal_etf::OwnedTerm::Atom("true".into()));
+    similar_asserts::assert_eq!(actual.term, arinsal_etf::OwnedTerm::Atom("true".into()));
 }
 
 #[test]
@@ -192,9 +192,9 @@ fn term_printer_funs_and_sub_bitstrings_match_otp() {
     reference.load("boot_loop2_print_more", &beam).unwrap();
     let expected = reference.call("boot_loop2_print_more", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("boot_loop2_print_more", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

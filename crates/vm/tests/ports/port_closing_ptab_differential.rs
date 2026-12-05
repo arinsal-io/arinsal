@@ -65,7 +65,7 @@ fn port_closing_ptab_matches_otp() {
     ]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for (function, result) in [
         ("exit_signal", closing.clone()),
         (

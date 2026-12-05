@@ -54,7 +54,7 @@ run() ->
     reference.load("binary_misc_differential", &beam).unwrap();
     let expected = reference.call("binary_misc_differential", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("binary_misc_differential", "run", &[], 1)
         .unwrap();

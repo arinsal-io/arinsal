@@ -100,7 +100,7 @@ fn maps_iterator_operations_match_otp_for_flatmaps_and_hamts() {
         .unwrap();
     reference.load("vm_map_iter_diff", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for size in [0, 1, 8, 32, 33, 1_000, 20_000] {
         let input = map(size);

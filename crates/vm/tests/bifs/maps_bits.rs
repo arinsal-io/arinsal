@@ -12,7 +12,9 @@ fn compare_call(vm: &mut Vm, reference: &RefErl, name: &str, arg: i64) {
         .eval_exported("vm_maps_bits_diff", name, &[term])
         .map(|outcome| to_owned(outcome.term).unwrap());
     match (expected, actual) {
-        (CallResult::Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "{name}({arg})"),
+        (CallResult::Ok(expected), Ok(actual)) => {
+            similar_asserts::assert_eq!(actual, expected, "{name}({arg})")
+        }
         (expected, actual) => panic!("{name}({arg}): reference {expected:?}, VM {actual:?}"),
     }
 }
@@ -76,7 +78,7 @@ fn five_hundred_generated_map_and_bit_syntax_snippets() {
         .unwrap();
     reference.load("vm_maps_bits_diff", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for (n, name) in names.iter().enumerate() {
         compare_call(&mut vm, &reference, name, n as i64 + 1);
     }
@@ -98,12 +100,12 @@ fn one_hundred_thousand_binary_appends_match_otp() {
     reference.load("vm_maps_bits_loop", &beam).unwrap();
     let expected = reference.call("vm_maps_bits_loop", "run", &[OwnedTerm::Int(100_000)]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_exported("vm_maps_bits_loop", "run", &[Term::small(100_000).unwrap()])
         .map(|outcome| to_owned(outcome.term).unwrap());
     match (expected, actual) {
-        (CallResult::Ok(expected), Ok(actual)) => assert_eq!(actual, expected),
+        (CallResult::Ok(expected), Ok(actual)) => similar_asserts::assert_eq!(actual, expected),
         (expected, actual) => panic!("reference {expected:?}, VM {actual:?}"),
     }
 }
@@ -123,7 +125,7 @@ fn map_and_bit_error_reasons_match_otp_for_immediate_terms() {
         .unwrap();
     reference.load("vm_maps_bits_errors", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for (name, input, expected_reason) in [
         (
             "badmap",
@@ -153,7 +155,7 @@ fn map_and_bit_error_reasons_match_otp_for_immediate_terms() {
         let VmError::Raised(raised) = error else {
             panic!("expected a raised exception: {error:?}");
         };
-        assert_eq!(raised.reason, expected_reason, "{name}");
+        similar_asserts::assert_eq!(raised.reason, expected_reason, "{name}");
     }
     let expected = reference.call("vm_maps_bits_errors", "bad_size", &[OwnedTerm::Int(-1)]);
     assert!(
@@ -170,5 +172,5 @@ fn map_and_bit_error_reasons_match_otp_for_immediate_terms() {
     let VmError::Raised(raised) = error else {
         panic!("expected a raised exception: {error:?}");
     };
-    assert_eq!(raised.reason, OwnedTerm::Atom("badarg".into()));
+    similar_asserts::assert_eq!(raised.reason, OwnedTerm::Atom("badarg".into()));
 }

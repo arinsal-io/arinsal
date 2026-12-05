@@ -120,7 +120,7 @@ fn register_bifs_match_otp() {
         .expect("load reference module");
     let expected = reference.call("register_bif", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     let actual = match vm.eval_scheduled("register_bif", "run", &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
         Err(VmError::Raised(raised)) => CallResult::Exception {

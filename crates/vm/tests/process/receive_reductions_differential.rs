@@ -166,7 +166,7 @@ fn receive_and_signal_reductions_match_otp() {
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let mut mismatches = Vec::new();
     for function in CASES {

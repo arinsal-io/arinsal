@@ -308,7 +308,7 @@ fn assert_scenario(reference: &RefErl, scenario: i64) {
     reference.load("sig_bifs", &beam).expect("load into erl");
     let expected = reference.call("sig_bifs", "run", &[OwnedTerm::Int(scenario)]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
     let actual = vm
         .eval_scheduled("sig_bifs", "run", &[Term::small(scenario).unwrap()], 1)
         .unwrap_or_else(|error| panic!("scenario {scenario}: {error}"));

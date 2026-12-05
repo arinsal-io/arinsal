@@ -24,7 +24,7 @@ run() ->
     reference.load("small_iolist_fill", &beam).unwrap();
     let expected = reference.call("small_iolist_fill", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("small_iolist_fill", "run", &[], 1)
         .unwrap();
@@ -59,7 +59,7 @@ copy(Bs, Source, Target, Count) ->
     reference.load("iolist_bit_boundaries", &beam).unwrap();
     let expected = reference.call("iolist_bit_boundaries", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("iolist_bit_boundaries", "run", &[], 1)
         .unwrap();
@@ -94,7 +94,7 @@ run() ->
     let expected = reference.call("binary_iolist_differential", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("binary_iolist_differential", "run", &[], 1)
         .unwrap_or_else(|error| panic!("large iolist conversion: {error}"));
@@ -138,7 +138,7 @@ substrings() ->
     let expected = reference.call("binary_iolist_differential", "substrings", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("binary_iolist_differential", "substrings", &[], 1)
         .unwrap_or_else(|error| panic!("binary substring/conversion differential: {error}"));
@@ -168,7 +168,7 @@ search() ->
     let expected = reference.call("binary_iolist_differential", "search", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("binary_iolist_differential", "search", &[], 1)
         .unwrap_or_else(|error| panic!("overlapping binary search: {error}"));
@@ -211,7 +211,7 @@ after_both_binary_conversions() ->
         .unwrap();
     reference.load("binary_iolist_differential", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "flat_bitstring",
         "after_list_to_binary",

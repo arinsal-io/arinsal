@@ -32,7 +32,7 @@ fn bit_sized_binary_construct_errors_match_otp() {
             .parse()
             .expect("integer bit size");
         let mut vm = crate::common::node();
-        vm.load_bytes(&std::fs::read(beam_path).expect("test BEAM"))
+        crate::common::load_fixture(&mut vm, &std::fs::read(beam_path).expect("test BEAM"))
             .expect("load test module");
         let actual = vm
             .eval_scheduled(

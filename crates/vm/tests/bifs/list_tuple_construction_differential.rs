@@ -87,9 +87,8 @@ fn tuple_construction_bifs_match_otp() {
         .load("list_tuple_construction_differential", &beam)
         .expect("load reference wrapper");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load test wrapper");
-    vm.load_bytes(&server_frame)
-        .expect("load test caller frame");
+    crate::common::load_fixture(&mut vm, &beam).expect("load test wrapper");
+    crate::common::load_fixture(&mut vm, &server_frame).expect("load test caller frame");
 
     for (function, args) in [
         ("tuple_to_list", vec![O::Tuple(Vec::new())]),

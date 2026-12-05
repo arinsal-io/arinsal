@@ -96,7 +96,7 @@ mod tests {
         let mut body_count = 0;
         let mut missing = Vec::new();
         for bif in arinsal_spec::BIFS {
-            let body = crate::bif_table::function(i32::from(bif.index));
+            let body = crate::bif_table::BIF_TABLE[usize::from(bif.index)].f as usize;
             if body != 0 {
                 body_count += 1;
             } else {
@@ -138,7 +138,7 @@ mod tests {
             let mfa = (bif.module, bif.name, bif.arity);
             if former_executor.contains(&mfa) {
                 found += 1;
-                let body = crate::bif_table::function(i32::from(bif.index));
+                let body = crate::bif_table::BIF_TABLE[usize::from(bif.index)].f as usize;
                 assert!(crate::bif_table::is_body(body), "{mfa:?}");
             }
         }

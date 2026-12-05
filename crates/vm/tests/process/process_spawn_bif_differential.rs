@@ -31,7 +31,7 @@ fn spawned_process_bif_receives_its_mfa_arguments() {
     let expected = reference.call("proc_spawn_bif_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load spawned BIF differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load spawned BIF differential");
     let actual = vm
         .eval_scheduled("proc_spawn_bif_diff", "run", &[], 2)
         .expect("run spawned BIF differential")

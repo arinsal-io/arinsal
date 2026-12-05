@@ -50,6 +50,11 @@ mod erl_trace;
 mod exceptions;
 mod export;
 mod load;
+#[cfg(test)]
+extern crate self as arinsal_vm;
+#[cfg(test)]
+#[path = "../tests/common/fixture_code.rs"]
+mod fixture_code;
 mod module;
 mod native_bridge;
 #[doc(hidden)]
@@ -105,7 +110,7 @@ use arinsal_loader::Module;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{GcStats, ProcessHeap, Term};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) use erl_gc::gc_stress_enabled;
@@ -159,7 +164,12 @@ mod boot_loop1_shared_tests {
             )
             .unwrap();
         let mut vm = crate::boot::test_node();
-        let id = vm.load_bytes(&beam).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("boot_loop1_shared-{}.beam", std::process::id()));
+        std::fs::write(&path, beam).unwrap();
+        let loaded = vm.load_file(&path);
+        std::fs::remove_file(path).unwrap();
+        let id = loaded.unwrap();
         let ix = crate::code_ix::erts_active_code_ix();
         let entry = crate::module::erts_get_module("boot_loop1_shared", ix).unwrap();
         let code = entry.curr().unwrap().code();
@@ -304,11 +314,5 @@ impl Vm {
     /// before it is published in the process table.
     pub fn new_process(&self) -> Process {
         Process::new(erl_init::erts_runtime().expect("a node handle exists after erl_init"))
-    }
-
-    /// Parse and load every BEAM file beneath a directory, reporting errors.
-    pub fn load_file(&mut self, path: &Path) -> Result<usize, VmError> {
-        let bytes = std::fs::read(path).map_err(|e| VmError::Load(e.to_string()))?;
-        self.load_bytes(&bytes)
     }
 }

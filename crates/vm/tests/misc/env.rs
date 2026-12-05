@@ -81,7 +81,7 @@ signal() ->
 fn compare_call(reference: &RefErl, beam: &[u8], function: &str, args: &[OwnedTerm]) {
     let expected = reference.call("env_diff", function, args);
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fresh(&mut vm, beam);
     let args = args
         .iter()
         .map(|arg| {
@@ -128,7 +128,7 @@ fn getenv_environment_and_signal_bifs_match_otp() {
         &[OwnedTerm::atom("sigusr1"), OwnedTerm::atom("handle")],
     );
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fresh(&mut vm, &beam);
     let actual = vm.eval_scheduled("env_diff", "signal", &[], 1).unwrap();
     similar_asserts::assert_eq!(signal_expected, CallResult::Ok(actual.term));
 }

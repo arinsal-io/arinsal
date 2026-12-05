@@ -43,7 +43,7 @@ valid(_, _, _) -> true.
     reference.load("binary_find_differential", &beam).unwrap();
     let expected = reference.call("binary_find_differential", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("binary_find_differential", "run", &[], 1)
         .unwrap();
@@ -85,7 +85,7 @@ run() ->
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }

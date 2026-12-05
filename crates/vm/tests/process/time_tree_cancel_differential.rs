@@ -50,8 +50,7 @@ fn same_deadline_high_level_timers_cancel_like_erts() {
     let expected = reference.call("time_tree_cancel_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load high-level timer-tree differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load high-level timer-tree differential");
     let actual = vm
         .eval_scheduled("time_tree_cancel_diff", "run", &[], 2)
         .expect("run high-level timer-tree differential")
@@ -86,8 +85,7 @@ fn bif_timer_reference_lookup_and_remote_reply_preserve_all_words() {
     let expected = reference.call("time_tree_cancel_diff", "reference_words", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load timer reference differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load timer reference differential");
     let actual = vm
         .eval_scheduled("time_tree_cancel_diff", "reference_words", &[], 2)
         .expect("run timer reference differential")

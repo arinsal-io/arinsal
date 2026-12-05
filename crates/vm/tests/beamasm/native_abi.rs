@@ -16,7 +16,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
     const MODULE: &str = "native_no_line_info_test";
     if let Some(path) = std::env::var_os(CHILD) {
         let mut vm = crate::common::node();
-        vm.load_bytes(&std::fs::read(path).unwrap()).unwrap();
+        crate::common::load_fixture(&mut vm, &std::fs::read(path).unwrap()).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -90,7 +90,7 @@ fn native_try_end_keeps_success_value_for_fun_call() {
     const MODULE: &str = "native_try_end_test";
     if let Some(path) = std::env::var_os(CHILD) {
         let mut vm = crate::common::node();
-        vm.load_bytes(&std::fs::read(path).unwrap()).unwrap();
+        crate::common::load_fixture(&mut vm, &std::fs::read(path).unwrap()).unwrap();
         let mut input_heap = vm.new_process();
         let input = TermBuilder::new(&mut input_heap.heap)
             .binary(&[1, 2, 3])
@@ -202,8 +202,8 @@ fn native_external_return_preserves_tuple_for_native_guards() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&target_beam).unwrap();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &target_beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut input_heap = vm.new_process();
     let input = TermBuilder::new(&mut input_heap.heap)
         .tuple(&[
@@ -248,8 +248,11 @@ fn native_tail_export_transitions_preserve_cp_only_frames() {
             "native_cp_transition_native",
             MODULE,
         ] {
-            vm.load_bytes(&std::fs::read(path.join(format!("{name}.beam"))).unwrap())
-                .unwrap();
+            crate::common::load_fixture(
+                &mut vm,
+                &std::fs::read(path.join(format!("{name}.beam"))).unwrap(),
+            )
+            .unwrap();
         }
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
@@ -349,7 +352,8 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
     "#;
     if let Some(dir) = std::env::var_os(CHILD) {
         let mut vm = crate::common::node();
-        vm.load_bytes(
+        crate::common::load_fixture(
+            &mut vm,
             &std::fs::read(std::path::Path::new(&dir).join(format!("{MODULE}.beam"))).unwrap(),
         )
         .unwrap();
@@ -429,7 +433,7 @@ fn binary_string_table_construction_and_matching_matches_otp() {
     assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(CallResult::Ok(canonical), expected);
@@ -495,7 +499,7 @@ fn forced_jit_gc_large_append_keeps_native_stack() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(
             "beamasm_gc_append_vm_test",
@@ -554,7 +558,7 @@ fn native_vm_bif_trap_returns_into_continuation() {
     let expected = reference.call(module, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));
@@ -568,7 +572,7 @@ fn native_boolean_bifs_keep_tagged_comparison_results() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -636,9 +640,9 @@ fn inet_udp_open_trace_matches_otp_with_native_open() {
         let inet = read_beam("inet.beam");
         let wrapper = read_beam("wrapper.beam");
         let mut vm = crate::common::node();
-        vm.load_bytes(&inet_udp).unwrap();
-        vm.load_bytes(&inet).unwrap();
-        vm.load_bytes(&wrapper).unwrap();
+        crate::common::load_fixture(&mut vm, &inet_udp).unwrap();
+        crate::common::load_fixture(&mut vm, &inet).unwrap();
+        crate::common::load_fixture(&mut vm, &wrapper).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -719,7 +723,7 @@ fn unaligned_binary_order_matches_otp() {
     if let Some(path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let result = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         assert_eq!(result.term, OwnedTerm::Atom("ok".into()));
         println!("RESULT:ok");
@@ -829,7 +833,7 @@ fn malformed_etf_trap_does_not_leak_into_following_bifs() {
         ]))
     );
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(
@@ -861,7 +865,7 @@ fn compressed_etf_decode_resumes_across_output_chunks() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::Int(300000));
 }
@@ -885,7 +889,7 @@ fn large_nested_list_etf_decode_resumes_with_one_reduction() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     similar_asserts::assert_eq!(actual.term, OwnedTerm::atom("true"));
 }
@@ -965,7 +969,7 @@ fn nested_map_etf_decode_resumes_after_low_reductions() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(
         actual.term,
@@ -1023,7 +1027,7 @@ fn code_mod_permission_waiter_yields_to_the_lock_owner() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::atom("released_after_yield"));
 }
@@ -1052,7 +1056,7 @@ fn apply_yield_keeps_completed_bif_result_in_x0() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::atom("true"));
 }
@@ -1091,7 +1095,7 @@ fn deferred_gc_after_applied_binary_to_term_keeps_caller_roots() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::atom("ok"));
 }
@@ -1140,7 +1144,7 @@ fn traced_apply_resumes_trap_without_caller_import() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::atom("true"));
 }
@@ -1184,7 +1188,7 @@ fn deterministic_etf_map_order_survives_bif_yields() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(
         actual.term,
@@ -1229,7 +1233,7 @@ fn list_to_binary_error_after_yield_keeps_original_bif_frame() {
     ));
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::atom("ok"));
 }
@@ -1255,7 +1259,7 @@ fn ordinary_bif_errors_use_the_callers_export_and_arguments() {
     };
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
 }
@@ -1289,7 +1293,7 @@ fn malformed_large_etf_trap_keeps_original_binary_to_term_frame() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(actual.term, OwnedTerm::atom("badarg"));
 }
@@ -1312,7 +1316,7 @@ fn binary_search_bifs_resume_after_budget_exhaustion() {
     let expected = reference.call(MODULE, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));
@@ -1326,7 +1330,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -1413,7 +1417,7 @@ fn native_node_instruction_matches_otp() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -1475,7 +1479,7 @@ fn native_build_stacktrace_matches_otp() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -1540,7 +1544,7 @@ fn native_spawn_entry_catch_preserves_arguments_after_throw() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);
@@ -1611,7 +1615,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled(MODULE, "run", &[Term::small(10_000).unwrap()], 1)
             .unwrap();
@@ -1690,7 +1694,7 @@ fn native_large_bif_result_keeps_the_heap_redzone_before_a_fun_call() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 0).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);

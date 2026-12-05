@@ -102,12 +102,12 @@ fn tail_bif_waits_to_erts_internal_and_matches_erl() {
         .collect();
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
     for (case, want) in &expected {
         let arg = Term::atom(global_atoms().intern(case).unwrap());
         let actual = vm
             .eval_scheduled(MODULE, "run", &[arg], 2)
             .expect("scheduled run");
-        assert_eq!(actual.term, *want, "{MODULE}:run({case})");
+        similar_asserts::assert_eq!(actual.term, *want, "{MODULE}:run({case})");
     }
 }

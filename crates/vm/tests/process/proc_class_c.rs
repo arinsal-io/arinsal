@@ -50,10 +50,10 @@ fn removed_process_wrappers_match_otp_29() {
         .compile_named("proc_class_c", SOURCE, &[])
         .unwrap();
     reference.load("proc_class_c", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for scenario in 0..31 {
         let expected = reference.call("proc_class_c", "scenario", &[OwnedTerm::Int(scenario)]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled(
                 "proc_class_c",

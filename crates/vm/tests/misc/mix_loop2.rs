@@ -23,7 +23,7 @@ fn spawn_opt_monitor_tag_matches_otp() {
         .unwrap();
     reference.load("mix_loop2_monitor_tag", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call("mix_loop2_monitor_tag", "run", &[]);
     let actual = vm
         .eval_scheduled("mix_loop2_monitor_tag", "run", &[], 2)
@@ -57,7 +57,7 @@ fn spawn_opt_monitor_tag_survives_immediate_exit() {
         .unwrap();
     reference.load("mix_loop2_monitor_race", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call("mix_loop2_monitor_race", "run", &[]);
     let actual = vm
         .eval_scheduled("mix_loop2_monitor_race", "run", &[], 4)
@@ -128,7 +128,7 @@ fn receive_sees_message_that_arrives_on_the_wait_instruction() {
         .unwrap();
     reference.load("mix_loop2_wait_yield", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call("mix_loop2_wait_yield", "run", &[]);
     let actual = vm
         .eval_scheduled_reductions("mix_loop2_wait_yield", "run", &[], 4, 2)

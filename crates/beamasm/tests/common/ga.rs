@@ -5,8 +5,16 @@
 
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 
+/// Starts the allocators and literal storage before creating fixture terms or native code.
+// Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
+pub fn init_runtime() {
+    arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+}
+
 /// `BeamGlobalAssembler` with `state` at `offsetof(Process, state)`.
 pub fn global_assembler(state: u32) -> BeamGlobalAssembler {
+    init_runtime();
     BeamGlobalAssembler::new(ProcessOffsets {
         state,
         sig_qs_save: 0,

@@ -138,7 +138,7 @@ fn run_kinds(kinds: &[(i64, &str)]) {
         .expect("compile self send probe");
     reference.load(MODULE, &beam).expect("load self send probe");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load probe into Arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load probe into Arinsal");
 
     // The first use of seq_trace in the reference node loads code and allocates on the
     // calling heap, so its GC counts are only deterministic after a warm-up run. Both sides

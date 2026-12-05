@@ -1,35 +1,22 @@
-// The arm module assembler driver: AArch64 code run through its ModuleEnv hooks.
+// The ARM module assembler driver: execution of compiled Erlang functions.
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+#[path = "native/raw.rs"]
+mod raw;
+
 use arinsal_a64::enc::Gpr;
-use arinsal_beam::BeamFile;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters,
     beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
     module::BeamModuleAssembler,
     rt::read_heap_word,
 };
-use arinsal_beamjit::{ModuleEnv, compile_module_with_env};
+use arinsal_beamjit::compile_module;
 use similar_asserts::assert_eq;
 use std::{fs, process::Command, sync::OnceLock, time::Instant};
 
 static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
-
-extern "C" fn build_stacktrace_for_compile(_header: *mut ProcessHeader, _trace: u64) -> u64 {
-    0
-}
-
-extern "C" fn raw_raise_for_compile(
-    _header: *mut ProcessHeader,
-    _trace: u64,
-    _class: u64,
-    _value: u64,
-) -> u64 {
-    1
-}
-
-struct TestEnv;
 
 /// The process native code runs on: the native prefix at `c_p` and the `ERTS_PSFLG_*` word
 /// at `offsetof(Process, state)`, as the VM's process struct lays them out.
@@ -49,6 +36,10 @@ impl TestProcess {
 /// of [`TestProcess`].
 fn global_assembler() -> &'static BeamGlobalAssembler {
     GLOBAL_ASSEMBLER.get_or_init(|| {
+        arinsal_difftest::start_test_allocators();
+        arinsal_term::init_global_literals();
+        arinsal_loader::beamfile_init();
+        raw::init_bif_exports();
         BeamGlobalAssembler::new(ProcessOffsets {
             state: std::mem::offset_of!(TestProcess, state) as u32,
             sig_qs_save: 0,
@@ -57,74 +48,6 @@ fn global_assembler() -> &'static BeamGlobalAssembler {
         })
         .unwrap()
     })
-}
-
-impl ModuleEnv for TestEnv {
-    fn catch_end_shared(&self) -> usize {
-        global_assembler().catch_end_shared()
-    }
-
-    fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
-        global_assembler().yield_entries()
-    }
-
-    fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
-        let fragments = global_assembler();
-        Some((
-            fragments.map_get_badmap(),
-            fragments.map_get_badkey(),
-            fragments.map_size_error(),
-        ))
-    }
-
-    fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
-        global_assembler().bif_fragments()
-    }
-
-    fn raw_raise_helper(&self) -> usize {
-        raw_raise_for_compile as *const () as usize
-    }
-
-    fn erts_this_node(&self) -> usize {
-        1
-    }
-
-    fn sys_perf_counter(&self) -> usize {
-        1
-    }
-
-    fn build_stacktrace_helper(&self) -> Option<arinsal_beamasm::catch::BuildStacktraceHook> {
-        Some(build_stacktrace_for_compile)
-    }
-
-    fn atom(&self, _beam: &BeamFile, index: u32) -> Result<u64, String> {
-        Ok((u64::from(index) << 6) | 0x0b)
-    }
-
-    fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
-        beam.imports
-            .get(index as usize)
-            .map(|_| index)
-            .ok_or_else(|| format!("import index {index} is out of range"))
-    }
-
-    fn send_export_entry(&self) -> usize {
-        // Like the import exports: compiled, never run.
-        0x0F00
-    }
-
-    fn call_bif_shared_fragment(&self) -> usize {
-        // Like the import exports: compiled, never run.
-        0x0E00
-    }
-
-    fn bif_function(&self, _bif_number: i32) -> Result<u64, String> {
-        Ok(0x0D00)
-    }
-
-    fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
-        Ok(0)
-    }
 }
 
 /// `erts_garbage_collect_nobump` of these cases: the heap always has room.
@@ -179,7 +102,7 @@ fn erlc_add_function_runs_through_native_bridge() {
         String::from_utf8_lossy(&output.stderr)
     );
     let bytes = fs::read(root.join("native_add.beam")).unwrap();
-    let module = compile_module_with_env(&bytes, &TestEnv).unwrap();
+    let module = compile_module(&bytes, global_assembler()).unwrap();
     let function = module
         .functions
         .iter()
@@ -237,7 +160,7 @@ fn erlc_list_tuple_guards_run_natively() {
         String::from_utf8_lossy(&output.stderr)
     );
     let bytes = fs::read(root.join("native_collections.beam")).unwrap();
-    let module = compile_module_with_env(&bytes, &TestEnv).unwrap();
+    let module = compile_module(&bytes, global_assembler()).unwrap();
     let tuple_list = module
         .functions
         .iter()
@@ -321,7 +244,7 @@ fn recursive_sum_and_fib_run_natively() {
         String::from_utf8_lossy(&output.stderr)
     );
     let beam = fs::read(root.join("native_recursive.beam")).unwrap();
-    let module = compile_module_with_env(&beam, &TestEnv).unwrap();
+    let module = compile_module(&beam, global_assembler()).unwrap();
     let sum = module
         .functions
         .iter()
@@ -437,7 +360,7 @@ fn otp_logger_reply_return_returns_the_reply_map() {
         let index = arinsal_beamops::global_atom_index(name).unwrap();
         (u64::from(index) << 6) | 0x0b
     };
-    let module = compile_module_with_env(&bytes, &TestEnv).unwrap();
+    let module = compile_module(&bytes, global_assembler()).unwrap();
     let function = module
         .functions
         .iter()
@@ -545,6 +468,9 @@ fn extended_x_ops(bytes: &[u8]) -> std::collections::BTreeSet<String> {
 /// `vm/tests/jit_xmem.rs`) keep operands above the register cache in every op family listed.
 #[test]
 fn extended_x_fixtures_cover_op_families() {
+    arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_loader::beamfile_init();
     for (file, required) in [
         (
             "jit_xmem.erl",
@@ -598,7 +524,7 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
         return;
     }
     let bytes = erlc_fixture("emit_facts.erl");
-    let compiled = compile_module_with_env(&bytes, &TestEnv).unwrap();
+    let compiled = compile_module(&bytes, global_assembler()).unwrap();
     let beam = arinsal_beam::parse(&bytes).unwrap();
     let mut expected: Vec<(String, u32, u32, bool)> = Vec::new();
     let mut on_load = None;

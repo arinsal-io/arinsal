@@ -52,7 +52,7 @@ fn child() -> bool {
         return false;
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&std::fs::read(beam_path).unwrap()).unwrap();
+    crate::common::load_fixture(&mut vm, &std::fs::read(beam_path).unwrap()).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 2).unwrap();
     println!("RESULT:{}", actual.text());
     arinsal_vm::erts_exit(0)
@@ -93,6 +93,6 @@ fn spawned_processes_start_in_native_code() {
         CallResult::Ok(term) => format!("{term}"),
         other => panic!("OTP call failed: {other:?}"),
     };
-    assert_eq!(field("RESULT:"), expected);
+    similar_asserts::assert_eq!(field("RESULT:"), expected);
     let _ = std::fs::remove_dir_all(dir);
 }

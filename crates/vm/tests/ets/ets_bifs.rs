@@ -178,7 +178,7 @@ request_all_yield() ->
 fn run(function: &str, reference: &RefErl, beam: &[u8]) {
     let expected = reference.call("ets_bifs_diff", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     let actual = vm
         .eval_scheduled("ets_bifs_diff", function, &[], 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));

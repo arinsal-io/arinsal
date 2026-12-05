@@ -84,7 +84,7 @@ fn self_counters_and_group_leader_match_otp() {
     reference.load("light_bif_self", &beam).unwrap();
     let expected = reference.call("light_bif_self", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("light_bif_self", "run", &[], 2)
         .unwrap_or_else(|error| panic!("run: {error}"));
@@ -103,7 +103,7 @@ fn bif_timers_match_otp() {
     reference.load("light_bif_self", &beam).unwrap();
     let expected = reference.call("light_bif_self", "timers", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("light_bif_self", "timers", &[], 2)
         .unwrap_or_else(|error| panic!("timers: {error}"));
@@ -122,7 +122,7 @@ fn statistics_and_code_queries_match_otp() {
     reference.load("light_bif_self", &beam).unwrap();
     let expected = reference.call("light_bif_self", "info", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("light_bif_self", "info", &[], 2)
         .unwrap_or_else(|error| panic!("info: {error}"));
@@ -145,7 +145,7 @@ fn fun_info_arity_repeated_calls_match_otp() {
         &[arinsal_etf::OwnedTerm::Int(2000)],
     );
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(
             "light_bif_self",

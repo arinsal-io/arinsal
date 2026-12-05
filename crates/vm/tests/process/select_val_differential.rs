@@ -111,7 +111,7 @@ fn select_val_dispatches_every_value_like_erts() {
     let expected = reference.call("select_val_probe", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("select_val_probe", "run", &[], 1)
         .unwrap();

@@ -83,7 +83,7 @@ fn term_to_binary_family_matches_otp_on_big_terms() {
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for index in 1..=15i64 {
         let CallResult::Ok(expected) = reference.call(MODULE, "run", &[OwnedTerm::Int(index)])
         else {
@@ -109,7 +109,7 @@ fn repeated_small_term_to_binary_matches_otp() {
         panic!("OTP failed repeated small encodings");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "repeated_small", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
 }

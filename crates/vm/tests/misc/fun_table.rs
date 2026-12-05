@@ -45,7 +45,7 @@ fn fun_info_and_export_literals_match_otp() {
     let beam = reference.compile_named(module, source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for (function, args) in [
         ("local", vec![OwnedTerm::Int(11)]),
@@ -95,7 +95,7 @@ fn fun_info_items_match_otp() {
     let beam = reference.compile_named(module, source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let expected = reference.call(module, "run", &[OwnedTerm::Int(11), OwnedTerm::Int(23)]);
     let actual = call_vm(
@@ -140,7 +140,7 @@ fn concurrent_export_fun_lookup_matches_otp() {
     let expected = reference.call(module, "compare", &[first_reference, second_reference]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let target_module = arinsal_term::global_atoms().intern(target_module).unwrap();
     let target_function = arinsal_term::global_atoms()
         .intern(target_function)
@@ -184,7 +184,7 @@ fn local_funs_survive_same_code_reload_and_keep_equality_hash() {
     };
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let old_vm = vm
         .eval_exported(module, "make", &[Term::small(17).unwrap()])
         .unwrap();
@@ -269,13 +269,13 @@ fn local_fun_from_purged_old_code_raises_badfun() {
         .unwrap_or_else(|error| panic!("reference purge setup: {error}"));
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&old_beam).unwrap();
+    crate::common::load_fixture(&mut vm, &old_beam).unwrap();
     let old_vm = vm.eval_exported(module, "make", &[]).unwrap();
     let mut input_heap = VecHeap::new();
     let encoded = from_owned(&old_external, &mut input_heap).unwrap();
     let decoded_vm = vm.eval_exported(module, "decode", &[encoded]).unwrap();
     reload(&mut vm, module, &new_beam);
-    vm.load_bytes(&purge_beam).unwrap();
+    crate::common::load_fixture(&mut vm, &purge_beam).unwrap();
     let purge_actual = call_vm(&mut vm, purge_module, "run", &[]);
     compare(&purge_expected, &purge_actual, CompareMode::Exact)
         .unwrap_or_else(|error| panic!("VM purge setup: {error}"));

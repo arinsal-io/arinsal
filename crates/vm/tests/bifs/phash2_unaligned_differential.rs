@@ -20,7 +20,7 @@ fn unaligned_sub_binary_phash2_matches_otp_while_trapping() {
     reference.load(MODULE, &beam).unwrap();
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let CallResult::Ok(expected) = reference.call(MODULE, "hash", &[]) else {
         panic!("OTP phash2 failed");
@@ -60,7 +60,7 @@ fn unaligned_phash2_short_last_window_matches_otp() {
     reference.load(TAIL_MODULE, &beam).unwrap();
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let CallResult::Ok(expected) = reference.call(TAIL_MODULE, "hash", &[]) else {
         panic!("OTP phash2 failed");

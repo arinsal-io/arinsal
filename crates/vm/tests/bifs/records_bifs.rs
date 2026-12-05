@@ -62,7 +62,7 @@ fn run(function: &str) {
         ))
     } else {
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
         match vm.eval_scheduled("vm_records_bifs", function, &[], 1) {
             Ok(outcome) => CallResult::Ok(outcome.term),
             Err(VmError::Raised(raised)) => CallResult::Exception {

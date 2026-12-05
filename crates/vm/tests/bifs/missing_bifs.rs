@@ -178,7 +178,7 @@ fn missing_bifs_match_otp_29() {
         .unwrap();
     reference.load("missing_bifs", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for scenario in 0..13 {
         let expected = reference.call("missing_bifs", "run", &[OwnedTerm::Int(scenario)]);
         let actual = if scenario == 6 || scenario == 7 || scenario == 12 {
@@ -209,7 +209,7 @@ fn request_sys_task_3_4_matches_otp_29() {
     reference.load("missing_bifs", &beam).unwrap();
     let expected = reference.call("missing_bifs", "run", &[OwnedTerm::Int(9)]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("missing_bifs", "run", &[Term::small(9).unwrap()], 1)
         .map(|outcome| CallResult::Ok(outcome.term))

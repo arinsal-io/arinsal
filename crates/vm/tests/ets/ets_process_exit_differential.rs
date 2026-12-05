@@ -107,7 +107,7 @@ fn named_table_name_is_released_and_new_tid_allocated_after_owner_exit() {
     let expected = reference.call(MODULE, "named_table_recreated_after_owner_exit", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "named_table_recreated_after_owner_exit", &[], 2)
         .unwrap_or_else(|error| panic!("ETS owner exit: {error}"));
@@ -123,7 +123,7 @@ fn exiting_owner_transfers_tables_in_erts_owned_list_order() {
     let expected = reference.call(MODULE, "heir_transfer_order_is_newest_first", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "heir_transfer_order_is_newest_first", &[], 2)
         .unwrap_or_else(|error| panic!("ETS heir transfer order: {error}"));
@@ -140,7 +140,7 @@ fn owner_exit_resumes_yielding_delete_for_plain_and_named_tables() {
     assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "owner_exits_during_delete", &[], 2)
         .unwrap_or_else(|error| panic!("ETS owner exit while deleting: {error}"));
@@ -157,7 +157,7 @@ fn yielding_delete_all_counts_freed_rows_and_recreates_each_backend() {
     assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "delete_all_count", &[], 2)
         .unwrap_or_else(|error| panic!("yielding ETS delete all: {error}"));

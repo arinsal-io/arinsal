@@ -13,7 +13,7 @@ fn select_matches_bignums_created_at_runtime() {
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
 
     assert_eq!(CallResult::Ok(actual), expected);
@@ -48,7 +48,7 @@ fn select_splits_small_integers_from_bignums_at_the_immediate_boundary() {
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
 
     assert_eq!(CallResult::Ok(actual), expected);

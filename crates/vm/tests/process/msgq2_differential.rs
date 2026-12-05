@@ -74,9 +74,9 @@ fn msgq2_cases_match_erl() {
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, "all", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "all", &[] as &[Term], 4)
         .unwrap_or_else(|error| panic!("{MODULE}:all: {error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
