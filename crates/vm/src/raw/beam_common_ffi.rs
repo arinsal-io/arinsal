@@ -279,7 +279,7 @@ mod saved_register_abi_tests {
     #[test]
     fn native_register_copy_uses_inline_then_grown_storage() {
         let mut process = crate::Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let c_p = (&raw mut process).cast::<ProcessHeader>();
         let source: [u64; 12] =
             std::array::from_fn(|i| Term::small(i as i64).unwrap().tagged_word());

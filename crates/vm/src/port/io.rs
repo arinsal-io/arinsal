@@ -43,12 +43,12 @@ pub(crate) fn task_done(port: &crate::drv::Port, op: &str, elapsed_ns: u64) {
 // Port of erts/emulator/beam/io.c:3388,3522,5878 (receiver lookup in deliver_read_message,
 // deliver_vec_message and driver_deliver_term), OTP-29.1.1.
 fn with_port_receiver<R>(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     to: Pid,
-    deliver: impl FnOnce(&arinsal_sched::ProcRef<Process>) -> R,
+    deliver: impl FnOnce(&crate::ProcRef) -> R,
 ) -> Option<R> {
-    let live = |receiver: &arinsal_sched::ProcRef<Process>| {
-        (receiver.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING == 0)
+    let live = |receiver: &crate::ProcRef| {
+        (receiver.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING == 0)
             .then(|| deliver(receiver))
     };
     if arinsal_erts_process::erts_get_scheduler_id() != 0 {
@@ -363,7 +363,7 @@ pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -
     let sent = port.scheduler().signal(
         port.owner_pid(),
         target,
-        arinsal_sched::Signal::Monitor { half: target_half },
+        crate::Signal::Monitor { half: target_half },
     );
     if sent.is_err() {
         // erts_monitor_release_both
@@ -388,7 +388,7 @@ pub(crate) fn demonitor_process(port: &crate::drv::Port, monitor: u64) -> bool {
     let _ = port.scheduler().signal(
         port.owner_pid(),
         pid,
-        arinsal_sched::Signal::DemonitorOrigin(origin),
+        crate::Signal::DemonitorOrigin(origin),
     );
     true
 }
@@ -491,7 +491,7 @@ pub(crate) fn create_port(
         // io.c (driver_create_port): a failed link still releases the port's
         // driver reference through the normal erts_port_free path.
         if scheduler
-            .signal(owner, owner, arinsal_sched::Signal::PortLink(port_id))
+            .signal(owner, owner, crate::Signal::PortLink(port_id))
             .is_err()
         {
             crate::ddll::port_closed(&driver);

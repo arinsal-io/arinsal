@@ -1,9 +1,9 @@
 //! Port of erts/emulator/beam/erl_gc.c, OTP-29.1.1: the collection entry points BeamAsm
 //! generated code and the BIF return path call by symbol.
 
+use crate::{ErtsSchedulerData, ProcRef};
 use crate::{Process, process::Message};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{ErtsSchedulerData, ProcRef};
 use arinsal_term::{
     HeapAlloc, MAX_SMALL, ProcessHeapHandle, THE_NON_VALUE, Term, TermBuilder, atoms, exc,
 };
@@ -14,23 +14,20 @@ mod raw;
 // Port of erts/emulator/beam/erl_gc.c (ErtsGCInfoReq), OTP-29.1.1.
 struct ErtsGcInfoReq {
     refc: AtomicUsize,
-    proc: ProcRef<Process>,
+    proc: ProcRef,
     reference: [u32; 3],
     req_sched: usize,
 }
 
 /// Request the local GC totals of each normal scheduler.
 // Port of erts/emulator/beam/erl_gc.c:3617-3646 (erts_gc_info_request), OTP-29.1.1.
-pub(crate) fn erts_gc_info_request(
-    process: &mut Process,
-    esdp: &ErtsSchedulerData<Process>,
-) -> Term {
+pub(crate) fn erts_gc_info_request(process: &mut Process, esdp: &ErtsSchedulerData) -> Term {
     let reference = esdp.erts_sched_make_ref_in_array();
     let term = Term::local_ref(&mut ProcessHeapHandle(&mut process.heap), reference);
     let schedulers = esdp.scheduler_count();
     let request = ErtsGcInfoReq {
         refc: AtomicUsize::new(schedulers),
-        proc: arinsal_sched::erts_current_proc_ref(esdp),
+        proc: crate::erts_current_proc_ref(esdp),
         reference,
         req_sched: esdp.no(),
     };
@@ -40,7 +37,7 @@ pub(crate) fn erts_gc_info_request(
 
 // Port of erts/emulator/beam/erl_gc.c:3547-3614 (reply_gc_info), OTP-29.1.1.
 fn reply_gc_info(
-    esdp: &ErtsSchedulerData<Process>,
+    esdp: &ErtsSchedulerData,
     request: &ErtsGcInfoReq,
     requester: Option<&mut Process>,
 ) {
@@ -59,7 +56,7 @@ fn reply_gc_info(
         words,
         |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
         |node, locks| {
-            let _ = arinsal_sched::erts_queue_message(esdp, receiver, locks, node);
+            let _ = crate::erts_queue_message(esdp, receiver, locks, node);
         },
     );
 }

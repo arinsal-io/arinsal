@@ -1,14 +1,13 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
-use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, SignalProbe, TaskCell};
+use super::{CP, ProcPtr, ProcRef, SignalProbe, TaskCell};
 use crate::erl_process::{
     ErtsTracerRefOwners, ErtsTracerRefs, Event, Incoming, ProcBtm, ProcStatus, Process,
-    SignalMessage, Task, TraceMessageQueues,
+    TraceMessageQueues,
 };
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 use arinsal_term::{ErtsCodeMfa, NativeAbi};
-use std::any::TypeId;
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -16,7 +15,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-impl<T: Task> Process<T> {
+impl Process {
     // Port of erts/emulator/beam/erl_process.c:13485 (set_self_exiting), OTP-29.1.1.
     pub(crate) fn set_exit_reason(&self, reason: arinsal_term::Term) {
         // SAFETY: set_self_exiting holds all process locks and owns this exception field.
@@ -44,7 +43,7 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.refc), OTP-29.1.1.
     #[inline(always)]
     pub(super) fn refc(&self) -> &AtomicUsize {
-        // SAFETY: a `Process<T>` reference exists only after its prefix was written; the count
+        // SAFETY: a `Process` reference exists only after its prefix was written; the count
         // is atomic and the prefix is `!Unpin`, so no `&mut` to the process excludes this read.
         unsafe { &(*self.native_abi_ptr()).refc }
     }
@@ -96,15 +95,15 @@ impl<T: Task> Process<T> {
     pub(super) fn native_abi_ptr(&self) -> *const NativeAbi {
         const { assert!(Self::TASK_OFFSET == 0) };
         std::ptr::from_ref(self)
-            .wrapping_byte_add(T::COMMON_ID_OFFSET)
+            .wrapping_byte_add(crate::Process::COMMON_ID_OFFSET)
             .cast()
     }
 
     /// `p->sig_inq` and the adjacent buffer and lock fields.
     #[inline(always)]
-    pub fn sig_inq(&self) -> &Incoming<Event<T::Message>> {
+    pub fn sig_inq(&self) -> &Incoming<Event> {
         // SAFETY: alloc_process initialized the queue and locks before publication.
-        unsafe { &*sig_inq_at::<T::Message>(self.native_abi_ptr()) }
+        unsafe { &*sig_inq_at(self.native_abi_ptr()) }
     }
 
     /// The process state word (`c_p->state`, [`crate::psflg`]).
@@ -171,7 +170,7 @@ pub(crate) fn init_ptab_interval(abi: &mut NativeAbi, interval: u64) {
     unsafe { *(*abi.ptab_data.get().cast::<AtomicU64>()).get_mut() = interval };
 }
 
-impl Process<crate::Process> {
+impl Process {
     /// `p->common.u.alive.reg->name` under MAIN.
     // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux), OTP-29.1.1.
     pub(crate) fn registered_name(&self) -> Option<arinsal_term::Atom> {
@@ -199,7 +198,7 @@ impl Process<crate::Process> {
     }
 }
 
-impl<M: SignalMessage> SignalProbe<M> {
+impl SignalProbe {
     /// `p->rcount` of the probed process under the STATUS lock whose guarded data is `status`.
     // Port of erts/emulator/beam/erl_process.h (`Process.rcount`, ERTS_PROC_LOCK_STATUS),
     // OTP-29.1.1.
@@ -262,36 +261,36 @@ fn rcount_mut(native: *const NativeAbi, _status: &mut ProcStatus) -> &mut u32 {
 
 // SAFETY: `release` is written only by the scheduler after the process table entry is
 // removed. Only the scheduler's later-op list reads it, before dropping the table reference.
-unsafe impl<T: Task> Sync for Process<T>
+unsafe impl Sync for Process
 where
-    ProcLock<TaskCell<T>>: Sync,
-    ProcLock<ProcBtm<T>>: Sync,
+    ProcLock<TaskCell>: Sync,
+    ProcLock<ProcBtm>: Sync,
 {
 }
 
-// SAFETY: the count is atomic and shared access goes through `&Process<T>`.
-unsafe impl<T: Task> Send for ProcRef<T> where Process<T>: Send + Sync {}
-// SAFETY: as for `Send`, shared access goes through `&Process<T>`.
-unsafe impl<T: Task> Sync for ProcRef<T> where Process<T>: Send + Sync {}
-// SAFETY: as for `ProcRef`, shared access goes through `&Process<T>`.
-unsafe impl<T: Task> Send for ProcPtr<T> where Process<T>: Send + Sync {}
+// SAFETY: the count is atomic and shared access goes through `&Process`.
+unsafe impl Send for ProcRef where Process: Send + Sync {}
+// SAFETY: as for `Send`, shared access goes through `&Process`.
+unsafe impl Sync for ProcRef where Process: Send + Sync {}
+// SAFETY: as for `ProcRef`, shared access goes through `&Process`.
+unsafe impl Send for ProcPtr where Process: Send + Sync {}
 // SAFETY: as for `Send`.
-unsafe impl<T: Task> Sync for ProcPtr<T> where Process<T>: Send + Sync {}
+unsafe impl Sync for ProcPtr where Process: Send + Sync {}
 
-impl<T: Task> ProcRef<T> {
+impl ProcRef {
     /// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
     /// Allocate the process before reserving its table entry. The new process has one reference.
     pub(crate) fn new_with<C, R>(
         alloc_ix: Option<usize>,
         prepare: impl FnOnce() -> Option<C>,
-        build: impl FnOnce(&C) -> Process<T>,
-        init: impl FnOnce(&mut Process<T>, &C) -> R,
+        build: impl FnOnce(&C) -> Process,
+        init: impl FnOnce(&mut Process, &C) -> R,
     ) -> Option<(Self, R, C)> {
-        const { assert!(std::mem::align_of::<Process<T>>() <= std::mem::align_of::<u64>()) };
-        let size = Process::<T>::ALLOCATION_SIZE;
+        const { assert!(std::mem::align_of::<Process>() <= std::mem::align_of::<u64>()) };
+        let size = Process::ALLOCATION_SIZE;
         let ix = alloc_ix.unwrap_or_else(arinsal_alloc::thread_alloc_ix);
         let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, size).ok()?;
-        let process = NonNull::new(payload.cast::<Process<T>>())?;
+        let process = NonNull::new(payload.cast::<Process>())?;
         let Some(context) = prepare() else {
             let _ = fix_free_payload_at(ErtsAlcType::PROC, payload);
             return None;
@@ -309,7 +308,7 @@ impl<T: Task> ProcRef<T> {
     ///
     /// # Safety
     ///
-    /// `raw` came from `ProcRef::<T>::into_raw` and its reference was not taken back before.
+    /// `raw` came from `ProcRef::into_raw` and its reference was not taken back before.
     pub unsafe fn from_raw(raw: *mut ()) -> Self {
         Self {
             // SAFETY: `into_raw` returned a non-null process address.
@@ -332,72 +331,59 @@ impl<T: Task> ProcRef<T> {
     }
 }
 
-impl<T: Task> std::ops::Deref for ProcRef<T> {
-    type Target = Process<T>;
+impl std::ops::Deref for ProcRef {
+    type Target = Process;
 
-    fn deref(&self) -> &Process<T> {
+    fn deref(&self) -> &Process {
         // SAFETY: this reference is counted or borrowed from a live process.
         unsafe { self.process.as_ref() }
     }
 }
 
-impl<T: Task> std::ops::Deref for ProcPtr<T> {
-    type Target = ProcRef<T>;
+impl std::ops::Deref for ProcPtr {
+    type Target = ProcRef;
 
     #[inline(always)]
-    fn deref(&self) -> &ProcRef<T> {
+    fn deref(&self) -> &ProcRef {
         // SAFETY: both types are transparent over the same process pointer. The borrowed
         // `ProcRef` is never dropped. The `ProcPtr` contract keeps the process alive.
-        unsafe { &*std::ptr::from_ref(self).cast::<ProcRef<T>>() }
+        unsafe { &*std::ptr::from_ref(self).cast::<ProcRef>() }
     }
 }
 
-impl<T: Task> ProcPtr<T> {
+impl ProcPtr {
     /// The process address that BeamAsm holds as `c_p`.
     // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn task_ptr(self) -> *mut T {
-        const { assert!(Process::<T>::TASK_OFFSET == 0) };
+    pub(crate) fn task_ptr(self) -> *mut crate::Process {
+        const { assert!(Process::TASK_OFFSET == 0) };
         self.process.as_ptr().cast()
     }
 }
 
-impl<T: Task> CP<'_, T> {
+impl CP<'_> {
     /// The live process address under the main lock.
     // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
     #[inline(always)]
-    pub fn as_ptr(&self) -> *mut T {
+    pub fn as_ptr(&self) -> *mut crate::Process {
         ProcPtr::of(self.p).task_ptr()
     }
 
     /// Exclusive access to the task part of the process.
     #[inline(always)]
-    pub fn task(&mut self) -> &mut T {
+    pub fn task(&mut self) -> &mut crate::Process {
         // SAFETY: the live cell is reached through its UnsafeCell. The main lock is held and
         // its guard is mutably borrowed, so no other borrow of MAIN data overlaps this one.
         unsafe { (*self.p.cell.data_ptr()).task_mut() }
     }
 }
 
-impl ErasedProcPtr {
-    /// The pointer as a `ProcPtr<T>`, if the process type is `T`.
-    pub(crate) fn downcast<T: Task>(&self) -> Option<ProcPtr<T>> {
-        if self.type_id != TypeId::of::<T>() {
-            return None;
-        }
-        Some(ProcPtr {
-            // SAFETY: `of` stored a non-null process address of this type.
-            process: unsafe { NonNull::new_unchecked(self.raw.cast()) },
-        })
-    }
-}
-
-impl<T: Task> Process<T> {
+impl Process {
     /// Queue the task on this live process under STATUS, after testing its failure mask.
     // Port of erts/emulator/beam/erl_process.c:7221 (schedule_process_sys_task), OTP-29.1.1.
     pub fn schedule_process_sys_task(
         &self,
-        esdp: &crate::ErtsSchedulerData<T>,
+        esdp: &crate::ErtsSchedulerData,
         prio: crate::Priority,
         task: crate::SysTask,
         fail_state: u32,
@@ -415,7 +401,7 @@ impl<T: Task> Process<T> {
 
     /// Flush postponed trace messages with MAIN held.
     // Port of erts/emulator/beam/erl_trace.c (erts_flush_trace_messages), OTP-29.1.1.
-    pub fn erts_flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData<T>) -> i32 {
+    pub fn erts_flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
         let process = std::ptr::from_ref(self).cast_mut().cast();
         // SAFETY: the process stays live and MAIN is held by the caller.
         unsafe {
@@ -428,7 +414,7 @@ impl<T: Task> Process<T> {
 
 /// Port of erts/emulator/beam/erl_process.c:12143 (erts_free_proc), OTP-29.1.1.
 /// The final reference releases a dirty-exited process's heap and then its allocation.
-pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
+pub(super) fn erts_free_proc(reference: &mut ProcRef) {
     let process = reference.process.as_ptr();
     // SAFETY: ProcRef::drop decremented the last reference and acquired the preceding writes.
     // No thread holds a reference or process lock now, and this path destroys the process once.
@@ -438,11 +424,8 @@ pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
                 (*process).cell.get_mut().task_mut().delete_process();
             }
             let abi = (*process).cell.get_mut().task_mut().native_abi_mut();
-            abi.first_ref
-                .get()
-                .cast::<ErtsTracerRefs<T::Message>>()
-                .drop_in_place();
-            let input = sig_inq_at::<T::Message>(abi);
+            abi.first_ref.get().cast::<ErtsTracerRefs>().drop_in_place();
+            let input = sig_inq_at(abi);
             trace_msg_q_at(input).cast_mut().drop_in_place();
             input.cast_mut().drop_in_place();
             abi.sys_task_qs.get().cast::<ProcStatus>().drop_in_place();
@@ -453,8 +436,8 @@ pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
 }
 
 /// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
-fn init_sig_inq<M: SignalMessage>(abi: &mut NativeAbi, pid_data: u64) {
-    let input = sig_inq_at::<M>(abi).cast_mut();
+fn init_sig_inq(abi: &mut NativeAbi, pid_data: u64) {
+    let input = sig_inq_at(abi).cast_mut();
     // SAFETY: the task was constructed at its final address and is unpublished.
     // The block is uninitialized and matches Incoming's size and alignment.
     unsafe {
@@ -464,10 +447,10 @@ fn init_sig_inq<M: SignalMessage>(abi: &mut NativeAbi, pid_data: u64) {
 }
 
 #[inline(always)]
-fn sig_inq_at<M: SignalMessage>(native: *const NativeAbi) -> *const Incoming<Event<M>> {
+fn sig_inq_at(native: *const NativeAbi) -> *const Incoming<Event> {
     const {
-        assert!(Incoming::<Event<M>>::NATIVE_SIZE == 112);
-        assert!(std::mem::align_of::<Incoming<Event<M>>>() == 8);
+        assert!(Incoming::<Event>::NATIVE_SIZE == 112);
+        assert!(std::mem::align_of::<Incoming<Event>>() == 8);
     }
     native
         .wrapping_byte_add(std::mem::offset_of!(NativeAbi, sig_inq_and_lock))
@@ -477,23 +460,25 @@ fn sig_inq_at<M: SignalMessage>(native: *const NativeAbi) -> *const Incoming<Eve
 /// Read `p->flags` while MAIN is held or when the last reference owns the allocation.
 // Port of erts/emulator/beam/erl_process.h (`Process.flags`), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn p_flags<T: Task>(p: ProcPtr<T>) -> u32 {
-    T::P_FLAGS_OFFSET.map_or(0, |offset| {
-        let word = p.task_ptr().cast::<u8>().wrapping_add(offset).cast::<u32>();
-        // SAFETY: the task declares its aligned flags word, and the calling scheduler
-        // holds MAIN or owns the allocation after its final reference.
-        unsafe { word.read() }
-    })
+pub(crate) fn p_flags(p: ProcPtr) -> u32 {
+    let word = p
+        .task_ptr()
+        .cast::<u8>()
+        .wrapping_add(crate::Process::P_FLAGS_OFFSET)
+        .cast::<u32>();
+    // SAFETY: `p->flags` is an aligned word of the process struct, and the calling scheduler
+    // holds MAIN or owns the allocation after its final reference.
+    unsafe { word.read() }
 }
 
 // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.
 /// Index the process table directly, test the slot, and compare `common.id` before borrowing.
 #[inline(always)]
-pub(crate) fn with_slot_managed_word<T: Task, R>(
+pub(crate) fn with_slot_managed_word<R>(
     base: usize,
     pix: usize,
     id: u64,
-    f: impl FnOnce(&ProcRef<T>) -> R,
+    f: impl FnOnce(&ProcRef) -> R,
 ) -> Option<R> {
     let slot = (base as *const u8)
         .wrapping_add(pix * std::mem::size_of::<AtomicPtr<()>>())
@@ -508,7 +493,7 @@ pub(crate) fn with_slot_managed_word<T: Task, R>(
     // SAFETY: a managed scheduler lookup is inside the thread-progress interval that retains
     // the slot's process reference until after this call.
     unsafe {
-        ProcRef::<T>::with_borrowed(raw, |process| {
+        ProcRef::with_borrowed(raw, |process| {
             if process.id() != id {
                 return None;
             }
@@ -524,15 +509,18 @@ pub(crate) fn with_slot_managed_word<T: Task, R>(
 ///
 /// `task` is the address of the initialized task at offset zero of a live process block. The
 /// caller holds no main lock for it, and the process block remains allocated until `f` returns.
-pub unsafe fn with_task_main_lock<T: Task, R>(task: *mut T, f: impl FnOnce(*mut T) -> R) -> R {
-    const { assert!(Process::<T>::TASK_OFFSET == 0) };
+pub unsafe fn with_task_main_lock<R>(
+    task: *mut crate::Process,
+    f: impl FnOnce(*mut crate::Process) -> R,
+) -> R {
+    const { assert!(Process::TASK_OFFSET == 0) };
     // SAFETY: the caller guarantees the task is the first member of a live process block.
-    let process = unsafe { &*task.cast::<Process<T>>() };
+    let process = unsafe { &*task.cast::<Process>() };
     let _main = process.lock_main();
     f(task)
 }
 
-impl<T: Task> TaskCell<T> {
+impl TaskCell {
     // Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
     /// Let a raw constructor initialize the task in the cell's final process block.
     ///
@@ -542,14 +530,14 @@ impl<T: Task> TaskCell<T> {
     pub(crate) fn init_in_place(
         &mut self,
         pid: crate::Pid,
-        init: impl for<'a> FnOnce(&'a mut MaybeUninit<T>) -> &'a mut T,
+        init: impl for<'a> FnOnce(&'a mut MaybeUninit<crate::Process>) -> &'a mut crate::Process,
     ) {
         assert!(!self.initialized, "a task is written once");
         let slot = self.task.as_mut_ptr();
         let task = init(&mut self.task);
         assert!(std::ptr::eq(slot, task));
         early_init_process_struct(task, pid);
-        task.init_in_place(pid);
+        task.init_in_place();
         self.initialized = true;
     }
 }
@@ -558,79 +546,80 @@ impl<T: Task> TaskCell<T> {
 ///
 /// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element: `ptab_el->id = ...` before
 /// the init callback runs), OTP-29.1.1.
-pub(crate) fn early_init_process_struct<T: Task>(task: &mut T, pid: crate::Pid) {
+pub(crate) fn early_init_process_struct(task: &mut crate::Process, pid: crate::Pid) {
     let base = std::ptr::from_mut(task).cast::<u8>();
     let abi = task.native_abi_mut();
-    // The scheduler reads the prefix at `T::COMMON_ID_OFFSET`.
+    // The scheduler reads the prefix at `Process::COMMON_ID_OFFSET`.
     assert!(std::ptr::eq(
         std::ptr::from_mut(abi).cast::<u8>(),
-        base.wrapping_add(T::COMMON_ID_OFFSET)
+        base.wrapping_add(crate::Process::COMMON_ID_OFFSET)
     ));
     abi.self_pid = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
     // Port of erts/emulator/beam/erl_process.c (early_init_process_struct), OTP-29.1.1.
     *abi.xstate.get_mut() = 0;
-    init_sig_inq::<T::Message>(abi, pid.data());
+    init_sig_inq(abi, pid.data());
 }
 
-/// `p->common.id`: the tagged pid word at `T::COMMON_ID_OFFSET` from `c_p`, which is the
+/// `p->common.id`: the tagged pid word at `Process::COMMON_ID_OFFSET` from `c_p`, which is the
 /// start of the process struct.
 ///
 /// Port of erts/emulator/beam/erl_ptab.h (`ErtsPTabElementCommon.id`, read by
 /// erts_ptab_pix2intptr_* lookups without the process lock), OTP-29.1.1.
-pub(crate) fn common_id<T: Task>(process: &Process<T>) -> u64 {
-    const { assert!(Process::<T>::TASK_OFFSET == 0) };
+pub(crate) fn common_id(process: &Process) -> u64 {
+    const { assert!(Process::TASK_OFFSET == 0) };
     let id = std::ptr::from_ref(process)
         .cast::<u8>()
-        .wrapping_add(T::COMMON_ID_OFFSET)
+        .wrapping_add(crate::Process::COMMON_ID_OFFSET)
         .cast::<u64>();
     // SAFETY: the task is the first member of the process struct (asserted above) and was
-    // written before the process became reachable (a `Process<T>` reference exists only for
+    // written before the process became reachable (a `Process` reference exists only for
     // a published or an initializing block); `early_init_process_struct` checked that the task's `u64`
     // field sits at `COMMON_ID_OFFSET` and wrote it once before publication, after which no
     // one writes it, so this read races with no write.
     unsafe { id.read() }
 }
 
-/// `p->current` and `p->i`: the task's two code-location words at `T::CURRENT_OFFSET` and
-/// `T::CODE_I_OFFSET` from `c_p`, read by another thread without the main lock. A task without
+/// `p->current` and `p->i`: the task's two code-location words at `Process::CURRENT_OFFSET` and
+/// `Process::CODE_I_OFFSET` from `c_p`, read by another thread without the main lock. A task without
 /// either word reads zero.
 ///
 /// Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc: "We possibly don't have
 /// the MAIN_LOCK for the process p here. We assume that we can read from p->current and p->i
 /// atomically"), OTP-29.1.1.
-pub(crate) fn code_location<T: Task>(process: &Process<T>) -> (usize, usize) {
-    const { assert!(Process::<T>::TASK_OFFSET == 0) };
-    let read = |offset: Option<usize>| {
-        offset.map_or(0, |offset| {
-            let word = std::ptr::from_ref(process)
-                .cast::<u8>()
-                .wrapping_add(offset)
-                .cast::<usize>()
-                .cast_mut();
-            // SAFETY: the task is the first member of the process struct (asserted above) and its
-            // implementation declares a pointer-sized, pointer-aligned word at the offset, written
-            // in place before publication. The running thread rewrites it with plain stores, the
-            // way erts' `p->current` and `p->i` are; the read is one aligned word, so it sees an
-            // old or a new value, which is what erts assumes.
-            unsafe {
-                std::sync::atomic::AtomicUsize::from_ptr(word)
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            }
-        })
+pub(crate) fn code_location(process: &Process) -> (usize, usize) {
+    const { assert!(Process::TASK_OFFSET == 0) };
+    let read = |offset: usize| {
+        let word = std::ptr::from_ref(process)
+            .cast::<u8>()
+            .wrapping_add(offset)
+            .cast::<usize>()
+            .cast_mut();
+        // SAFETY: the task is the first member of the process struct (asserted above) and its
+        // implementation declares a pointer-sized, pointer-aligned word at the offset, written
+        // in place before publication. The running thread rewrites it with plain stores, the
+        // way erts' `p->current` and `p->i` are; the read is one aligned word, so it sees an
+        // old or a new value, which is what erts assumes.
+        unsafe {
+            std::sync::atomic::AtomicUsize::from_ptr(word)
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
     };
-    (read(T::CURRENT_OFFSET), read(T::CODE_I_OFFSET))
+    (
+        read(crate::Process::CURRENT_OFFSET),
+        read(crate::Process::CODE_I_OFFSET),
+    )
 }
 
-/// `p->psd`: the task's `AtomicPtr<ErtsPSD>` field at `T::PSD_OFFSET` from `c_p`, reached
+/// `p->psd`: the task's `AtomicPtr<ErtsPSD>` field at `Process::PSD_OFFSET` from `c_p`, reached
 /// without the main lock (erts reads `p->psd` with `erts_atomic_read_nob` under whatever lock
 /// the slot needs).
 ///
 /// Port of erts/emulator/beam/erl_process.h:2307-2325 (erts_psd_get: `p->psd`), OTP-29.1.1.
-pub(crate) fn psd<T: Task>(
-    process: &Process<T>,
+pub(crate) fn psd(
+    process: &Process,
 ) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
-    const { assert!(Process::<T>::TASK_OFFSET == 0) };
-    let offset = T::PSD_OFFSET?;
+    const { assert!(Process::TASK_OFFSET == 0) };
+    let offset = crate::Process::PSD_OFFSET;
     let psd = std::ptr::from_ref(process)
         .cast::<u8>()
         .wrapping_add(offset)
@@ -692,17 +681,15 @@ impl<C> TraceeCell<C> {
     }
 }
 
-fn tracee_at<M: SignalMessage>(native: *const NativeAbi) -> *const TraceeCell<ErtsTracerRefs<M>> {
+fn tracee_at(native: *const NativeAbi) -> *const TraceeCell<ErtsTracerRefs> {
     // SAFETY: the live ABI slot holds a nullable tracer-list head. `ErtsTracerRefs` and
     // `TraceeCell` are transparent over that pointer and preserve its layout.
     unsafe { &raw const (*native).first_ref }.cast()
 }
 
-fn trace_msg_q_at<M: SignalMessage>(
-    input: *const Incoming<Event<M>>,
-) -> *const ProcLock<TraceMessageQueues<M>> {
+fn trace_msg_q_at(input: *const Incoming<Event>) -> *const ProcLock<TraceMessageQueues> {
     input
-        .wrapping_byte_add(std::mem::offset_of!(Incoming<Event<M>>, trace_msg_q))
+        .wrapping_byte_add(std::mem::offset_of!(Incoming<Event>, trace_msg_q))
         .cast()
 }
 
@@ -712,22 +699,18 @@ fn status_at(native: *const NativeAbi) -> *const ProcLock<ProcStatus> {
         .cast()
 }
 
-fn snapshot_tracee<M: SignalMessage>(
-    tracee: &TraceeCell<ErtsTracerRefs<M>>,
-) -> ErtsTracerRefOwners<M> {
+fn snapshot_tracee(tracee: &TraceeCell<ErtsTracerRefs>) -> ErtsTracerRefOwners {
     // SAFETY: callers hold TRACE, which excludes structural writers. Snapshots own their data.
     unsafe {
         tracee.read(|refs| {
             refs.iter()
-                .filter_map(|reference| {
-                    Some(reference.snapshot(M::trace_session_owner(&reference.session)?))
-                })
+                .filter_map(|reference| Some(reference.snapshot(reference.session.reference()?)))
                 .collect()
         })
     }
 }
 
-impl<T: Task> Process<T> {
+impl Process {
     /// `p->sys_task_qs` is the nullable pointer protected by STATUS.
     pub(crate) fn status(&self) -> &ProcLock<ProcStatus> {
         // SAFETY: ProcStatus is transparent over the nullable queue-set pointer.
@@ -743,37 +726,37 @@ impl<T: Task> Process<T> {
     }
 
     /// `p->common.tracee.first_ref` as the list owned by this process.
-    pub(crate) fn tracee(&self) -> &TraceeCell<ErtsTracerRefs<T::Message>> {
+    pub(crate) fn tracee(&self) -> &TraceeCell<ErtsTracerRefs> {
         // SAFETY: this process owns the ABI slot and keeps it alive for the borrow.
-        unsafe { &*tracee_at::<T::Message>(self.native_abi_ptr()) }
+        unsafe { &*tracee_at(self.native_abi_ptr()) }
     }
 
     /// `p->trace_msg_q` at its offset in the native prefix.
-    pub(crate) fn trace_msg_q(&self) -> &ProcLock<TraceMessageQueues<T::Message>> {
+    pub(crate) fn trace_msg_q(&self) -> &ProcLock<TraceMessageQueues> {
         // SAFETY: this process owns the ABI slot and keeps it alive for the borrow.
-        unsafe { &*trace_msg_q_at::<T::Message>(self.sig_inq()) }
+        unsafe { &*trace_msg_q_at(self.sig_inq()) }
     }
 
     /// `erts_proc_lock(p, ERTS_PROC_LOCK_TRACE)` for `p->trace_msg_q`.
-    pub(crate) fn lock_trace(&self) -> ProcLockGuard<'_, TraceMessageQueues<T::Message>> {
+    pub(crate) fn lock_trace(&self) -> ProcLockGuard<'_, TraceMessageQueues> {
         self.trace_msg_q().lock(
             self.sig_inq().proc_lock(),
             crate::process_lock::ERTS_PROC_LOCK_TRACE,
         )
     }
 
-    pub(crate) fn snapshot_tracee(&self) -> ErtsTracerRefOwners<T::Message> {
+    pub(crate) fn snapshot_tracee(&self) -> ErtsTracerRefOwners {
         let _trace = self.lock_trace();
-        snapshot_tracee::<T::Message>(self.tracee())
+        snapshot_tracee(self.tracee())
     }
 }
 
-impl<M: crate::SignalMessage> crate::SignalProbe<M> {
+impl crate::SignalProbe {
     /// The process's outer signal queue.
     #[inline(always)]
-    pub fn input(&self) -> &Incoming<Event<M>> {
+    pub fn input(&self) -> &Incoming<Event> {
         // SAFETY: this probe belongs to the process containing the in-queue.
-        unsafe { &*sig_inq_at::<M>(self.native) }
+        unsafe { &*sig_inq_at(self.native) }
     }
 
     pub(crate) fn lock_status(&self) -> ProcLockGuard<'_, ProcStatus> {
@@ -785,14 +768,14 @@ impl<M: crate::SignalMessage> crate::SignalProbe<M> {
     }
 
     /// Copy the process's refs while holding TRACE, for a reader without MAIN.
-    pub fn erts_tracee(&self) -> crate::ErtsTracerRefOwners<M> {
+    pub fn erts_tracee(&self) -> crate::ErtsTracerRefOwners {
         // SAFETY: the probe is owned by the live process that contains both fields.
         unsafe {
-            let _trace = (*trace_msg_q_at::<M>(self.input())).lock(
+            let _trace = (*trace_msg_q_at(self.input())).lock(
                 self.input().proc_lock(),
                 crate::process_lock::ERTS_PROC_LOCK_TRACE,
             );
-            snapshot_tracee::<M>(&*tracee_at::<M>(self.native))
+            snapshot_tracee(&*tracee_at(self.native))
         }
     }
 
@@ -801,26 +784,23 @@ impl<M: crate::SignalMessage> crate::SignalProbe<M> {
     /// # Safety
     /// The probe's process must hold MAIN on this thread. `read` must keep it held and
     /// must not change the tracee list or take a mutable reference to any of its refs.
-    pub unsafe fn erts_read_tracee<R>(
-        &self,
-        read: impl FnOnce(&crate::ErtsTracerRefs<M>) -> R,
-    ) -> R {
+    pub unsafe fn erts_read_tracee<R>(&self, read: impl FnOnce(&crate::ErtsTracerRefs) -> R) -> R {
         // SAFETY: MAIN remains held and the callback only reads the list.
-        unsafe { (*tracee_at::<M>(self.native)).read(read) }
+        unsafe { (*tracee_at(self.native)).read(read) }
     }
 }
 
-impl<T: Task> Process<T> {
+impl Process {
     /// The native address of this process. Access to the returned pointer obeys the field locks.
     // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
-    pub fn as_ptr(&self) -> *mut T {
-        const { assert!(TaskCell::<T>::TASK_OFFSET == 0) };
+    pub fn as_ptr(&self) -> *mut crate::Process {
+        const { assert!(TaskCell::TASK_OFFSET == 0) };
         self.cell.data_ptr().cast()
     }
 
     // Port of erts/emulator/beam/erl_process.c:9726-9735 (erts_schedule), OTP-29.1.1.
     #[inline]
-    pub(crate) fn schedule_out_locks(&self, esdp: &crate::ErtsSchedulerData<T>) {
+    pub(crate) fn schedule_out_locks(&self, esdp: &crate::ErtsSchedulerData) {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
         let lck = self.sig_inq().proc_lock();
         flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
@@ -839,7 +819,7 @@ impl<T: Task> Process<T> {
 
     // Port of erts/emulator/beam/erl_process.c:9756 (erts_schedule), OTP-29.1.1.
     #[inline]
-    pub(crate) fn unlock_schedule_out(&self, main: ProcLockGuard<'_, super::TaskCell<T>>) {
+    pub(crate) fn unlock_schedule_out(&self, main: ProcLockGuard<'_, super::TaskCell>) {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
         #[cfg(debug_assertions)]
         {
@@ -854,7 +834,7 @@ impl<T: Task> Process<T> {
     pub(crate) fn change_tracee_locked<R>(
         &self,
         sensitive: u32,
-        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs) -> R,
     ) -> R {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned() && self.trace_msg_q().is_owned());
@@ -1050,12 +1030,12 @@ impl<C> ProcLockGuard<'_, C> {
     }
 }
 
-impl ProcLockGuard<'_, TaskCell<crate::Process>> {
+impl ProcLockGuard<'_, TaskCell> {
     /// Read the middle queue head while MAIN is held.
     // Port of erts/emulator/beam/erl_process.c:14836 (erts_try_lock_sig_free_proc), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn sig_qs_cont_is_empty(&self) -> bool {
-        const { assert!(TaskCell::<crate::Process>::TASK_OFFSET == 0) };
+        const { assert!(TaskCell::TASK_OFFSET == 0) };
         let process = self.data_ptr().cast::<crate::Process>();
         // SAFETY: this guard holds MAIN on the published process, which protects sig_qs.cont.
         unsafe { (*process).heap.abi.sig_qs.cont == 0 }
@@ -1130,10 +1110,10 @@ impl<C> Drop for ProcLockGuard<'_, C> {
 /// `Process *` from one call to the next). Asserts that `p` is that process.
 // Port of erts/emulator/beam/erl_process.c:9667 (erts_schedule: `ASSERT(esdp->current_process
 // == p)` with ERTS_PROC_LOCK_MAIN held), OTP-29.1.1.
-pub(crate) fn current_process_held<T: Task>(
-    esdp: &crate::ErtsSchedulerData<T>,
-    p: *mut T,
-) -> (crate::ProcPtr<T>, HeldMainLock) {
+pub(crate) fn current_process_held(
+    esdp: &crate::ErtsSchedulerData,
+    p: *mut crate::Process,
+) -> (crate::ProcPtr, HeldMainLock) {
     debug_assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
     let current = esdp
         .current_process
@@ -1159,11 +1139,11 @@ pub(crate) fn current_process_held<T: Task>(
 /// Port of erts/emulator/beam/erl_process.c:14762-14766 (erts_continue_exit_process:
 /// `erts_schedule_thr_prgr_later_cleanup_op(erts_proc_dec_refc, &p->common, ...)`),
 /// OTP-29.1.1.
-pub(crate) fn release_process<T: crate::Task>(data: *mut ()) {
+pub(crate) fn release_process(data: *mut ()) {
     // SAFETY: `data` is the process address of the table slot's reference, which the ptab
     // delete left with the process and erts_proc_exit_free hands over once; this later op
     // runs once, after every managed thread passed a progress point.
-    drop(unsafe { super::ProcRef::<T>::from_raw(data) });
+    drop(unsafe { super::ProcRef::from_raw(data) });
 }
 
 #[cfg(all(test, debug_assertions))]

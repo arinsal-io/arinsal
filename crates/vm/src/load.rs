@@ -143,7 +143,7 @@ impl Vm {
     /// `lib/*/ebin`.
     pub(crate) fn new_with_otp_root(otp: PathBuf) -> Self {
         #[cfg(target_os = "linux")]
-        arinsal_sched::sys_time::initialize();
+        crate::sys_time::initialize();
         Self::for_node(otp)
     }
 

@@ -6,6 +6,7 @@
 //! erts_port_link, erts_port_unlink, erts_port_control), OTP-29.1.1.
 
 use super::*;
+use crate::ProcRef;
 use crate::drv::port_task::{
     ErtsPortTaskHandle, INVALID_CALLER, ImmFail, PT_FLG_ASYNC_NOSUSPEND, PT_FLG_NOSUSPEND,
     PT_FLG_WAIT_BUSY, PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM, PTS_FLGS_BUSY,
@@ -14,7 +15,6 @@ use crate::drv::port_task::{
 };
 use crate::drv::{ControlReply, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use crate::natives::external_dec::{erts_decode_ext, erts_decode_ext_size};
-use arinsal_sched::ProcRef;
 use arinsal_term::{Atom, HeapReservation, atoms, message::NodeFragment};
 use std::cell::Cell;
 
@@ -164,11 +164,11 @@ impl ProcSigData {
 /// The reference term of a reply on the caller's heap.
 pub(crate) fn reference_term(process: &mut Process, reference: u64) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap).local_ref(arinsal_sched::unique::ordinary_ref_words(reference))
+    TermBuilder::new(&mut heap).local_ref(crate::unique::ordinary_ref_words(reference))
 }
 
 // Port of erts/emulator/beam/io.c (port_sched_op_reply), OTP-29.1.1.
-fn port_reply_source(port: Option<&Port>) -> (&'static Scheduler<Process>, Term) {
+fn port_reply_source(port: Option<&Port>) -> (&'static Scheduler, Term) {
     if let Some(port) = port {
         (port.scheduler(), port.id())
     } else {
@@ -176,7 +176,7 @@ fn port_reply_source(port: Option<&Port>) -> (&'static Scheduler<Process>, Term)
     }
 }
 
-fn port_signal_scheduler() -> &'static Scheduler<Process> {
+fn port_signal_scheduler() -> &'static Scheduler {
     crate::erl_init::erts_runtime()
         .expect("port signals run after runtime startup")
         .scheduler()
@@ -185,7 +185,7 @@ fn port_signal_scheduler() -> &'static Scheduler<Process> {
 
 // Port of erts/emulator/beam/io.c:1132 (port_sched_op_reply), OTP-29.1.1.
 pub(super) fn port_sched_op_reply(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     to: Pid,
     from: Term,
     reference: u64,
@@ -209,8 +209,8 @@ pub(super) fn port_sched_op_reply(
 
 // Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
 fn queue_port_sched_op_reply(
-    scheduler: &Scheduler<Process>,
-    receiver: &ProcRef<Process>,
+    scheduler: &Scheduler,
+    receiver: &ProcRef,
     from: Term,
     reference: u64,
     words: usize,
@@ -230,7 +230,7 @@ fn queue_port_sched_op_reply(
 // Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
 fn wrap_port_reply(heap: &mut MessageHeapBuilder<'_>, reference: u64, value: Term) -> Term {
     let mut builder = TermBuilder::new(heap);
-    let reference = builder.local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
+    let reference = builder.local_ref(crate::unique::ordinary_ref_words(reference));
     builder.tuple2(reference, value)
 }
 
@@ -1495,7 +1495,7 @@ fn port_sig_monitor(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDa
         let _ = port_reply_source(port).0.signal(
             *port_id,
             caller,
-            arinsal_sched::Signal::MonitorDownHalf {
+            crate::Signal::MonitorDownHalf {
                 half: target,
                 reason: Term::atom(atoms::NOPROC),
             },

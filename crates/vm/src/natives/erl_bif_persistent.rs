@@ -3,9 +3,9 @@ mod raw;
 
 use super::{bif, sys};
 use crate::{ExportTrap, Process, VmError, process::Runtime};
+use crate::{ProcRef, psflg};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::{CopyBudget, EraseContext, PutContext, TableUpdate};
-use arinsal_sched::{ProcRef, psflg};
 use arinsal_term::{
     ExportEntry, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError, atoms,
     exc,
@@ -58,13 +58,13 @@ impl UpdatePermission {
     fn try_seize(&self, process: &Process) -> bool {
         let mut state = self.0.lock().unwrap();
         let probe = process.signal_probe().expect("persistent-term BIF process");
-        let owner = raw::Updater::new(probe.process_ptr::<Process>().into_raw());
+        let owner = raw::Updater::new(probe.process_ptr().into_raw());
         if state.updater.is_none() {
             state.updater = Some(owner);
             return true;
         }
         debug_assert_ne!(state.updater, Some(owner));
-        let waiter = probe.erts_proc_inc_refc::<Process>();
+        let waiter = probe.erts_proc_inc_refc();
         state.queue = Some(raw::UpdateQueueItem::new(waiter, state.queue.take()));
         probe.erts_suspend_self();
         false
@@ -73,7 +73,7 @@ impl UpdatePermission {
     // Port of erl_bif_persistent.c (suspend_updater).
     fn suspend_updater(&self, process: &Process) {
         let probe = process.signal_probe().expect("persistent-term updater");
-        let updater = raw::Updater::new(probe.erts_proc_inc_refc::<Process>().into_raw());
+        let updater = raw::Updater::new(probe.erts_proc_inc_refc().into_raw());
         debug_assert_eq!(self.0.lock().unwrap().updater, Some(updater));
         probe.erts_suspend_self();
     }
@@ -82,7 +82,7 @@ impl UpdatePermission {
     fn release(&self, runtime: &Runtime, release_updater: bool) {
         let mut state = self.0.lock().unwrap();
         debug_assert!(state.updater.is_some());
-        let resume = |process: &ProcRef<Process>| {
+        let resume = |process: &ProcRef| {
             let mut status = process.lock_status();
             if process.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
                 let scheduler = runtime.scheduler().expect("persistent-term scheduler");
@@ -584,7 +584,7 @@ fn publish(
 ) -> Result<Term, VmError> {
     let runtime = process.runtime;
     let data = raw::update_data(update);
-    let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<Process>(
+    let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
         table_updater,
         data,
         runtime.persistent_term_later_op.as_list_node(),
@@ -611,15 +611,14 @@ fn table_updater(data: *mut ()) {
 fn scheduled_deleter(data: *mut ()) {
     let literals = raw::delete_ready(data);
     if literals != 0 {
-        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        crate::erts_get_scheduler_data(|esdp| {
             let runtime = crate::erl_init::erts_runtime().expect("persistent-term runtime");
             let Some(collector) = runtime.literal_collector.get() else {
                 return;
             };
             for _ in 0..literals {
-                let message =
-                    arinsal_sched::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
-                let _ = arinsal_sched::erts_queue_system_message(esdp, collector, message);
+                let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
+                let _ = crate::erts_queue_system_message(esdp, collector, message);
             }
         })
         .expect("persistent-term delete op runs on a scheduler");

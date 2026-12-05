@@ -6,19 +6,19 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::{ErtsSchedulerData, ProcRef};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{ErtsSchedulerData, ProcRef};
 
-use crate::{Process, process::Message};
+use crate::process::Message;
 
 struct ErtsTraceDeliveredAll {
-    proc: ProcRef<Process>,
+    proc: ProcRef,
     reply: OwnedTerm,
     refc: AtomicUsize,
 }
 
-pub(super) fn schedule(esdp: &ErtsSchedulerData<Process>, reply: OwnedTerm) {
+pub(super) fn schedule(esdp: &ErtsSchedulerData, reply: OwnedTerm) {
     let bytes = size_of::<ErtsTraceDeliveredAll>();
     let block = erts_alloc_fnf(ErtsAlcType::MISC_AUX_WORK, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MISC_AUX_WORK, bytes));
@@ -27,11 +27,11 @@ pub(super) fn schedule(esdp: &ErtsSchedulerData<Process>, reply: OwnedTerm) {
     // SAFETY: the aligned block holds one request, with one acknowledgement per scheduler.
     unsafe {
         ptr.write(ErtsTraceDeliveredAll {
-            proc: arinsal_sched::erts_current_proc_ref(esdp),
+            proc: crate::erts_current_proc_ref(esdp),
             reply,
             refc: AtomicUsize::new(schedulers),
         });
-        arinsal_sched::erts_schedule_multi_misc_aux_work(
+        crate::erts_schedule_multi_misc_aux_work(
             false,
             1,
             schedulers,

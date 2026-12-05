@@ -11,11 +11,11 @@ use arinsal_term::message::sigtag;
 use super::{
     InqField, NodePtr, OwnedSignal, RecvMarker, Sig, SigCont, SigContToken, SignalHost, SignalNode,
 };
-use crate::{Event, ProcSigRpc, ProcessInfoRequest, Signal, SignalMessage, TraceInfo};
+use crate::{Event, ProcSigRpc, ProcessInfoRequest, Signal, TraceInfo};
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming and
 // erts_proc_sig_destroy switch on ERTS_PROC_SIG_OP(tag) and read the host structure), OTP-29.1.1.
-impl<M: SignalMessage> SignalHost for Event<M> {
+impl SignalHost for Event {
     const MESSAGE_REF: bool = true;
 
     unsafe fn take_host(tag: usize, header: NonNull<u8>) -> Self {
@@ -29,7 +29,7 @@ impl<M: SignalMessage> SignalHost for Event<M> {
                     Signal::TraceChangeState(TraceInfo::take_host(header))
                 }
                 sigtag::OP_RPC => Signal::Rpc(ProcSigRpc::take_host(header)),
-                _ => M::take_host(tag, header),
+                _ => crate::process::Message::take_host(tag, header),
             }
         };
         Self { payload }

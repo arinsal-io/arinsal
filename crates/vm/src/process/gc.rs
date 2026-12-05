@@ -47,7 +47,7 @@ impl Process {
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
     /// Port of erts/emulator/beam/erl_trace.c:1439 (`trace_gc`), OTP-29.1.1.
-    pub(super) fn trace_gc(&mut self, pid: arinsal_sched::Pid, tag: &str, size: usize) {
+    pub(super) fn trace_gc(&mut self, pid: crate::Pid, tag: &str, size: usize) {
         // `erts_alloc(ERTS_ALC_T_TMP, (sz + 3 + 2) * sizeof(Eterm))`: the info list and the
         // `{wordsize, Size}` row it is consed onto. The block returns to the temp allocator
         // when `temp` drops, after the tracer message was copied, and stays readable: the
@@ -97,7 +97,7 @@ impl Process {
     ) -> arinsal_term::GcStats {
         let stats = self.collect_roots(live_hf_end, objv, extra, min_free, false, fcalls);
         if stats.collections != 0 {
-            arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+            crate::erts_proc_sched_data_ref(self, |esdp| {
                 esdp.record_garbage_collection(stats.words_reclaimed);
             });
             self.set_hibernated(false);

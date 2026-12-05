@@ -33,13 +33,28 @@ pub(in crate::db) fn uncompressed_dbterm_tuple(row: &HashNode) -> Term {
 #[repr(C)]
 struct ExtSegtab {
     later_op: ErtsThrPrgrLaterOp,
-    prev: *mut ExtSegtab,
+    /// The segment table to restore when the table shrinks below this one.
+    prev_segtab: *mut *mut Segment,
     prev_nsegs: usize,
     nsegs: usize,
+    segtab: [*mut Segment; 0],
+}
+
+/// `ErtsContainerStruct(segtab, struct ext_segtab, segtab)`.
+fn ext_segtab_of(segtab: *mut *mut Segment) -> *mut ExtSegtab {
+    segtab
+        .wrapping_byte_sub(std::mem::offset_of!(ExtSegtab, segtab))
+        .cast()
 }
 
 fn ext_segtab_words(nsegs: usize) -> usize {
-    size_of::<ExtSegtab>() / size_of::<u64>() + nsegs
+    erts_ets_hash_sizeof_ext_segtab() + nsegs
+}
+
+/// Words in the extended hash segment directory header before its pointer array.
+// Port of erts/emulator/beam/erl_db_hash.c (erts_ets_hash_sizeof_ext_segtab), OTP-29.1.1.
+pub(crate) const fn erts_ets_hash_sizeof_ext_segtab() -> usize {
+    std::mem::offset_of!(ExtSegtab, segtab).div_ceil(size_of::<usize>())
 }
 
 fn segment_index(slot: usize) -> usize {
@@ -92,10 +107,15 @@ fn dealloc_ext_segtab(data: *mut ()) {
     }
 }
 
-/// The inline first segment pointer and the published extended segment table.
+/// `DbTableHash.segtab`, `first_segtab` and `nsegs`: `segtab` points at `first_segtab` or at the
+/// array of the current `ext_segtab`.
+// Port of erts/emulator/beam/erl_db_hash.h (DbTableHash), OTP-29.1.1.
+#[repr(C)]
 pub(in crate::db) struct Segtab {
+    segtab: AtomicPtr<*mut Segment>,
     first_segtab: [*mut Segment; NSEG_1],
-    ext_segtab: AtomicPtr<ExtSegtab>,
+    /// Protected by `is_resizing` or the table write lock.
+    nsegs: AtomicUsize,
 }
 
 // SAFETY: the table owns all its segments and moving their pointers leaves the buckets live.
@@ -105,44 +125,49 @@ unsafe impl Send for Segtab {}
 unsafe impl Sync for Segtab {}
 
 impl Segtab {
-    /// The directory initially contains the one mandatory segment.
+    /// The directory initially contains the one mandatory segment. `segtab` is set by
+    /// `init_in_place` once the table is at its final address.
     pub(in crate::db) fn new() -> Self {
         Self {
+            segtab: AtomicPtr::new(ptr::null_mut()),
             first_segtab: [allocate_segment(FIRST_SEGSZ)],
-            ext_segtab: AtomicPtr::new(ptr::null_mut()),
+            nsegs: AtomicUsize::new(NSEG_1),
         }
+    }
+
+    /// `SET_SEGTAB(tb, tb->first_segtab)` in the allocated table; the table never moves again.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_create_hash), OTP-29.1.1.
+    pub(in crate::db) fn init_in_place(&mut self) {
+        let first = self.first_segtab.as_mut_ptr();
+        *self.segtab.get_mut() = first;
     }
 
     /// The words of every extended segment table kept on the `prev_segtab` chain.
     pub(in crate::db) fn ext_segtab_words(&self) -> usize {
-        let mut entry = self.ext_segtab.load(Ordering::Acquire);
+        let mut segtab = self.segtab.load(Ordering::Acquire);
+        let mut nsegs = self.nsegs.load(Ordering::Relaxed);
         let mut words = 0;
-        while !entry.is_null() {
+        while nsegs > NSEG_1 {
+            let est = ext_segtab_of(segtab);
             // SAFETY: the published directory and its predecessors remain live until thread
             // progress, or for the duration of the caller's exclusive table borrow.
-            let (count, previous) = unsafe { ((*entry).nsegs, (*entry).prev) };
+            let (count, previous, previous_count) =
+                unsafe { ((*est).nsegs, (*est).prev_segtab, (*est).prev_nsegs) };
             words += ext_segtab_words(count);
-            entry = previous;
+            segtab = previous;
+            nsegs = previous_count;
         }
         words
-    }
-
-    fn entries(&self, ext: *mut ExtSegtab) -> *const *mut Segment {
-        if ext.is_null() {
-            self.first_segtab.as_ptr()
-        } else {
-            ext.wrapping_add(1).cast()
-        }
     }
 
     // Port of erl_db_hash.c (SEGTAB, SLOT_IX_TO_SEG_IX, BUCKET), OTP-29.1.1.
     #[inline(always)]
     fn bucket_ptr(&self, slot: usize) -> *mut HashBucket {
-        let entries = self.entries(self.ext_segtab.load(Ordering::Acquire));
+        let segtab = self.segtab.load(Ordering::Acquire);
         // SAFETY: callers access an allocated slot under its lock. An old extended directory
         // remains allocated until every managed thread using that directory reaches progress.
         unsafe {
-            (*entries.add(segment_index(slot)))
+            (*segtab.add(segment_index(slot)))
                 .add(slot & (EXT_SEGSZ - 1))
                 .cast()
         }
@@ -224,47 +249,39 @@ impl Segtab {
     // Port of erl_db_hash.c (alloc_ext_segtab, alloc_seg), OTP-29.1.1.
     unsafe fn alloc_seg_raw(&self, nslots: usize) {
         let index = segment_index(nslots);
-        let mut ext = self.ext_segtab.load(Ordering::Relaxed);
-        let nsegs = if ext.is_null() {
-            NSEG_1
-        } else {
-            // SAFETY: the current directory is live throughout a resize.
-            unsafe { (*ext).nsegs }
-        };
+        let mut segtab = self.segtab.load(Ordering::Relaxed);
+        let nsegs = self.nsegs.load(Ordering::Relaxed);
         if index == nsegs {
             let count = if nsegs == NSEG_1 {
                 NSEG_2
             } else {
                 nsegs + NSEG_INC
             };
-            let new = allocate(ext_segtab_words(count))
+            let est = allocate(ext_segtab_words(count))
                 .into_raw()
                 .cast::<ExtSegtab>()
                 .as_ptr();
             // SAFETY: the allocation holds a header plus count pointer words. The old directory
-            // remains available to readers under prev while this directory is published.
+            // remains available to readers under prev_segtab while this directory is published.
             unsafe {
-                new.write(ExtSegtab {
+                est.write(ExtSegtab {
                     later_op: ErtsThrPrgrLaterOp::new(),
-                    prev: ext,
+                    prev_segtab: segtab,
                     prev_nsegs: nsegs,
                     nsegs: count,
+                    segtab: [],
                 });
-                let entries = self.entries(new).cast_mut();
-                ptr::copy_nonoverlapping(self.entries(ext), entries, nsegs);
+                let entries = ptr::addr_of_mut!((*est).segtab).cast::<*mut Segment>();
+                ptr::copy_nonoverlapping(segtab, entries, nsegs);
                 entries.add(nsegs).write_bytes(0, count - nsegs);
+                segtab = entries;
             }
-            self.ext_segtab.store(new, Ordering::Release);
-            ext = new;
+            self.segtab.store(segtab, Ordering::Release);
+            self.nsegs.store(count, Ordering::Relaxed);
         }
-        // SAFETY: index is now within the live extended directory. The new bucket range is
-        // invisible to readers until nactive includes it.
-        unsafe {
-            self.entries(ext)
-                .cast_mut()
-                .add(index)
-                .write(allocate_segment(EXT_SEGSZ))
-        };
+        // SAFETY: index is now within the live directory. The new bucket range is invisible to
+        // readers until nactive includes it.
+        unsafe { segtab.add(index).write(allocate_segment(EXT_SEGSZ)) };
     }
 
     /// Unlink the top segment with the table write lock held.
@@ -333,16 +350,18 @@ impl Segtab {
     // Port of erl_db_hash.c (remove_seg), OTP-29.1.1.
     unsafe fn remove_seg_raw(&self, nslots: usize) -> RemovedSegment {
         let index = segment_index(nslots) - 1;
-        let ext = self.ext_segtab.load(Ordering::Relaxed);
+        let segtab = self.segtab.load(Ordering::Relaxed);
         // SAFETY: this is the allocated top segment in the current directory.
-        let segment = unsafe { self.entries(ext).add(index).read() };
+        let segment = unsafe { segtab.add(index).read() };
         let mut retired = ptr::null_mut();
-        if !ext.is_null() {
+        if self.nsegs.load(Ordering::Relaxed) > NSEG_1 {
+            let est = ext_segtab_of(segtab);
             // SAFETY: the active extended directory header is live while resizing.
-            let (previous, count) = unsafe { ((*ext).prev, (*ext).prev_nsegs) };
+            let (previous, count) = unsafe { ((*est).prev_segtab, (*est).prev_nsegs) };
             if index == count {
-                self.ext_segtab.store(previous, Ordering::Release);
-                retired = ext;
+                self.segtab.store(previous, Ordering::Release);
+                self.nsegs.store(count, Ordering::Relaxed);
+                retired = est;
             }
         }
         RemovedSegment { segment, retired }
@@ -351,7 +370,7 @@ impl Segtab {
 
 impl Drop for Segtab {
     fn drop(&mut self) {
-        debug_assert!(self.ext_segtab.get_mut().is_null());
+        debug_assert_eq!(*self.nsegs.get_mut(), NSEG_1);
         if !self.first_segtab[0].is_null() {
             free_segment(self.first_segtab[0], FIRST_SEGSZ);
         }

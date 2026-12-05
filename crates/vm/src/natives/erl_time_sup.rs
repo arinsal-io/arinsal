@@ -159,7 +159,7 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
     let Some(process) = process(c_p) else {
         return 0;
     };
-    let value = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+    let value = crate::erts_proc_sched_data_ref(process, |esdp| {
         i128::from(erl_time_sup::erts_get_monotonic_time(esdp))
             + i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
     })
@@ -177,7 +177,7 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
 pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        let raw = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        let raw = crate::erts_proc_sched_data_ref(process, |esdp| {
             erl_time_sup::erts_get_monotonic_time(esdp)
         })
         .expect("monotonic_time runs on a scheduler");
@@ -207,7 +207,7 @@ pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0, system_time_1, timestamp_0),
 // OTP-29.1.1: get_time, get_time_offset, then update_last_mtime.
 fn get_system_time(c_p: &Process) -> Result<i128, VmError> {
-    arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
+    crate::erts_proc_sched_data_ref(c_p, |esdp| {
         let mtime = erl_time_sup::monotonic_time_raw_nanos();
         let offset = raw_time_offset_nanos()?;
         erl_time_sup::update_last_mtime(esdp, mtime as u64);
@@ -237,7 +237,7 @@ pub(crate) extern "C" fn os_perf_counter_0(c_p: *mut ProcessHeader, _reg: *mut u
     call(c_p, i, |process| {
         Ok(integer(
             process,
-            i128::from(arinsal_sched::sys_time::erts_sys_perf_counter()),
+            i128::from(crate::sys_time::erts_sys_perf_counter()),
         ))
     })
 }
@@ -258,7 +258,7 @@ pub(crate) extern "C" fn perf_counter_unit_0(
     call(c_p, i, |process| {
         Ok(integer(
             process,
-            i128::from(arinsal_sched::sys_time::erts_sys_perf_counter_unit()),
+            i128::from(crate::sys_time::erts_sys_perf_counter_unit()),
         ))
     })
 }

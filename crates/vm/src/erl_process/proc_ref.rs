@@ -6,11 +6,10 @@
 //! erts_continue_exit_process schedules the table's reference for later release) and
 //! erl_process_lock.h (erts_proc_inc_refc and erts_proc_dec_refc on `common.refc`), OTP-29.1.1.
 
-use super::{Pid, Process, SignalMessage, Task};
+use super::{Pid, Process};
 use crate::ptab_slot::Progress;
 use arinsal_term::NativeAbi;
 use raw::ProcLockGuard;
-use std::any::TypeId;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
@@ -21,14 +20,14 @@ pub(crate) mod raw;
 /// A counted reference to a process (erts `Process *` with a reference taken by
 /// erts_proc_inc_refc).
 #[repr(transparent)]
-pub struct ProcRef<T: Task> {
-    process: NonNull<Process<T>>,
+pub struct ProcRef {
+    process: NonNull<Process>,
 }
 
-impl<T: Task> ProcRef<T> {
+impl ProcRef {
     // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_dec_refc_free_func) and
     // erl_process.c:9782 (unlock_lock_rq), OTP-29.1.1.
-    pub(crate) fn dec_refc_free_func(self, rq: &mut crate::run_queue::RqHold<'_, T>) {
+    pub(crate) fn dec_refc_free_func(self, rq: &mut crate::run_queue::RqHold<'_>) {
         let mut this = ManuallyDrop::new(self);
         if this.dec_refc() {
             rq.unlock();
@@ -74,7 +73,7 @@ impl<T: Task> ProcRef<T> {
         id: u64,
         f: impl FnOnce(&Self) -> R,
     ) -> Option<R> {
-        raw::with_slot_managed_word::<T, R>(base, pix, id, f)
+        raw::with_slot_managed_word::<R>(base, pix, id, f)
     }
 }
 
@@ -90,22 +89,22 @@ impl<T: Task> ProcRef<T> {
 /// erts_proc_inc_refc only for a dirty run queue) and erl_process.h (`esdp->current_process`),
 /// OTP-29.1.1.
 #[repr(transparent)]
-pub(crate) struct ProcPtr<T: Task> {
-    pub(super) process: NonNull<Process<T>>,
+pub(crate) struct ProcPtr {
+    pub(super) process: NonNull<Process>,
 }
 
-impl<T: Task> Clone for ProcPtr<T> {
+impl Clone for ProcPtr {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T: Task> Copy for ProcPtr<T> {}
+impl Copy for ProcPtr {}
 
-impl<T: Task> ProcPtr<T> {
+impl ProcPtr {
     /// The bare pointer of `process`; no reference is taken.
     #[inline(always)]
-    pub(crate) fn of(process: &Process<T>) -> Self {
+    pub(crate) fn of(process: &Process) -> Self {
         Self {
             process: NonNull::from(process),
         }
@@ -113,7 +112,7 @@ impl<T: Task> ProcPtr<T> {
 
     /// `erts_proc_inc_refc`: a counted reference of its own.
     #[inline]
-    pub(crate) fn inc_refc(self) -> ProcRef<T> {
+    pub(crate) fn inc_refc(self) -> ProcRef {
         (*self).clone()
     }
 
@@ -127,7 +126,7 @@ impl<T: Task> ProcPtr<T> {
     /// finds the entry free and inactive owns it (erl_process.c:10154 erts_proc_dec_refc).
     /// Only that dequeue calls this, once per such reference: the `IN_RUNQ` bit the exit saw
     /// is cleared by exactly that dequeue.
-    pub(crate) fn adopt_exit_refc(self) -> ProcRef<T> {
+    pub(crate) fn adopt_exit_refc(self) -> ProcRef {
         ProcRef {
             process: self.process,
         }
@@ -138,21 +137,21 @@ impl<T: Task> ProcPtr<T> {
     /// after the job (`dec_refc` of schedule_out_process, :9782) or at once for a stale entry
     /// (:10164 `if (!is_normal_sched) erts_proc_dec_refc(p)`). Only that dequeue calls this,
     /// once per entry.
-    pub(crate) fn adopt_dirty_runq_refc(self) -> ProcRef<T> {
+    pub(crate) fn adopt_dirty_runq_refc(self) -> ProcRef {
         ProcRef {
             process: self.process,
         }
     }
 
     /// Take back the reference from `make_proxy_proc` when freeing or reusing its proxy.
-    pub(crate) fn adopt_proxy_refc(self) -> ProcRef<T> {
+    pub(crate) fn adopt_proxy_refc(self) -> ProcRef {
         ProcRef {
             process: self.process,
         }
     }
 }
 
-impl<T: Task> Clone for ProcRef<T> {
+impl Clone for ProcRef {
     /// Port of erts/emulator/beam/erl_process_lock.h (erts_proc_inc_refc), OTP-29.1.1.
     fn clone(&self) -> Self {
         self.refc().fetch_add(1, Ordering::Relaxed);
@@ -162,47 +161,13 @@ impl<T: Task> Clone for ProcRef<T> {
     }
 }
 
-impl<T: Task> Drop for ProcRef<T> {
+impl Drop for ProcRef {
     /// Port of erts/emulator/beam/erl_process_lock.h (erts_proc_dec_refc frees the struct with
     /// erts_free_proc when the count reaches zero), OTP-29.1.1.
     fn drop(&mut self) {
         if self.dec_refc() {
             raw::erts_free_proc(self);
         }
-    }
-}
-
-/// A [`ProcPtr`] whose process type is not named: the `Process *` an unscheduled child's
-/// creator holds, with no reference of its own.
-pub(crate) struct ErasedProcPtr {
-    raw: *mut (),
-    type_id: TypeId,
-}
-
-// SAFETY: it is a bare `Process<T>` address with `Process<T>: Send + Sync` (see `ProcPtr`);
-// it is only turned back into a `ProcPtr<T>` of the same type.
-unsafe impl Send for ErasedProcPtr {}
-// SAFETY: shared access exposes nothing of the process.
-unsafe impl Sync for ErasedProcPtr {}
-
-impl ErasedProcPtr {
-    /// Erase the type of `process`; no reference is taken or given.
-    pub(crate) fn of<T: Task>(process: ProcPtr<T>) -> Self {
-        Self {
-            raw: process.into_raw(),
-            type_id: TypeId::of::<T>(),
-        }
-    }
-
-    /// Run `f` on the process if its type is `T`. The creator holds the child's main lock, so
-    /// the child has not exited and the process table's reference keeps the block alive.
-    pub(crate) fn with_typed<T: Task, R>(&self, f: impl FnOnce(&ProcRef<T>) -> R) -> Option<R> {
-        if self.type_id != TypeId::of::<T>() {
-            return None;
-        }
-        // SAFETY: the type matches, and the table's reference outlives the creator's use (the
-        // child cannot exit while the creator holds its main lock, or before it schedules it).
-        Some(unsafe { ProcRef::with_borrowed(self.raw, f) })
     }
 }
 
@@ -215,20 +180,17 @@ impl ErasedProcPtr {
 /// as erts code reaches `c_p->sig_inq` through `c_p` without a reference count. The progress
 /// domain is the runtime's, which outlives its processes. Copying it copies those pointers,
 /// the same way erts copies a `Process *`.
-pub struct SignalProbe<M: SignalMessage> {
+pub struct SignalProbe {
     /// The process prefix containing `p->common.timer`, `p->state` and `p->xstate`.
     native: *const NativeAbi,
     /// The thread progress domain the process's signal buffers are read through.
     progress: NonNull<Progress>,
-    /// `c_p`: the process struct, whose task prefix holds `p->common.id`, and the type of
-    /// its task, checked when the struct is named again ([`SignalProbe::process`]).
-    process: NonNull<()>,
-    type_id: TypeId,
-    message: PhantomData<fn() -> M>,
+    /// `c_p`: the process struct, whose prefix holds `p->common.id`.
+    process: NonNull<Process>,
 }
 
-impl<M: SignalMessage> Copy for SignalProbe<M> {}
-impl<M: SignalMessage> Clone for SignalProbe<M> {
+impl Copy for SignalProbe {}
+impl Clone for SignalProbe {
     fn clone(&self) -> Self {
         *self
     }
@@ -237,33 +199,30 @@ impl<M: SignalMessage> Clone for SignalProbe<M> {
 // SAFETY: the probe only gives shared access to the queue, flags and timer of its own process
 // and to the runtime's progress domain; all are shared between threads already (`Incoming` is
 // the cross-thread signal queue).
-unsafe impl<M: SignalMessage> Send for SignalProbe<M> {}
+unsafe impl Send for SignalProbe {}
 // SAFETY: as for `Send`: every access is through `&`.
-unsafe impl<M: SignalMessage> Sync for SignalProbe<M> {}
+unsafe impl Sync for SignalProbe {}
 
-impl<M: SignalMessage> SignalProbe<M> {
+impl SignalProbe {
     /// The probe of `process`, whose runtime's progress domain is `progress`.
-    pub(crate) fn of<T: Task<Message = M>>(process: &ProcRef<T>, progress: &Progress) -> Self {
+    pub(crate) fn of(process: &ProcRef, progress: &Progress) -> Self {
         Self {
             native: process.native_abi_ptr(),
             progress: NonNull::from(progress),
-            process: process.process.cast(),
-            type_id: TypeId::of::<T>(),
-            message: PhantomData,
+            process: process.process,
         }
     }
 
-    /// The process struct (`c_p`) this probe points into; its task type is `T`.
-    pub fn process<T: Task<Message = M>>(&self) -> &Process<T> {
-        self.field(self.process_ptr::<T>().process)
+    /// The process struct (`c_p`) this probe points into.
+    pub fn process(&self) -> &Process {
+        self.field(self.process_ptr().process)
     }
 
     /// The process named by this probe, borrowed without taking a reference.
     #[inline(always)]
-    pub(crate) fn process_ptr<T: Task<Message = M>>(&self) -> ProcPtr<T> {
-        assert_eq!(self.type_id, TypeId::of::<T>());
+    pub(crate) fn process_ptr(&self) -> ProcPtr {
         ProcPtr {
-            process: self.process.cast(),
+            process: self.process,
         }
     }
 
@@ -287,18 +246,15 @@ impl<M: SignalMessage> SignalProbe<M> {
 /// has no state of its own.
 // Port of erts/emulator/beam/erl_process.c:9607 (erts_schedule returns the `Process *` that
 // process_main runs, with ERTS_PROC_LOCK_MAIN held), OTP-29.1.1.
-pub struct CP<'a, T: Task> {
-    p: &'a ProcRef<T>,
+pub struct CP<'a> {
+    p: &'a ProcRef,
     /// The slice holds the main lock: the task is reached only through this handle for `'a`.
-    _locked: PhantomData<&'a mut TaskCell<T>>,
+    _locked: PhantomData<&'a mut TaskCell>,
 }
 
-impl<'a, T: Task> CP<'a, T> {
+impl<'a> CP<'a> {
     /// `c_p` of `process`, whose main lock the caller holds in `locked` for `'a`.
-    pub(crate) fn new(
-        process: &'a ProcRef<T>,
-        locked: &'a mut ProcLockGuard<'_, TaskCell<T>>,
-    ) -> Self {
+    pub(crate) fn new(process: &'a ProcRef, locked: &'a mut ProcLockGuard<'_, TaskCell>) -> Self {
         debug_assert!(std::ptr::eq(locked.data_ptr(), process.cell.data_ptr()));
         Self {
             p: process,
@@ -309,7 +265,7 @@ impl<'a, T: Task> CP<'a, T> {
     /// The complete process allocation (`esdp->current_process` at schedule-in).
     // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.current_process), OTP-29.1.1.
     #[inline(always)]
-    pub fn process(&self) -> &'a Process<T> {
+    pub fn process(&self) -> &'a Process {
         self.p
     }
 
@@ -336,15 +292,15 @@ impl<'a, T: Task> CP<'a, T> {
 /// The task of a process, written in place into the process struct after the struct is
 /// allocated (erts alloc_process takes the struct, then the fields are set in place).
 #[repr(C)]
-pub(crate) struct TaskCell<T: Task> {
+pub(crate) struct TaskCell {
     /// First, so the task is at the start of the process struct (`c_p`).
-    task: MaybeUninit<T>,
+    task: MaybeUninit<crate::Process>,
     initialized: bool,
 }
 
-impl<T: Task> TaskCell<T> {
+impl TaskCell {
     /// Offset of the task within the cell (zero: the task is first).
-    pub(crate) const TASK_OFFSET: usize = std::mem::offset_of!(TaskCell<T>, task);
+    pub(crate) const TASK_OFFSET: usize = std::mem::offset_of!(TaskCell, task);
 
     #[cfg(all(test, target_arch = "x86_64"))]
     pub(super) const INITIALIZED_OFFSET: usize = std::mem::offset_of!(Self, initialized);
@@ -362,17 +318,17 @@ impl<T: Task> TaskCell<T> {
     pub(crate) fn init_with<E>(
         &mut self,
         pid: crate::Pid,
-        init: impl FnOnce() -> Result<T, E>,
+        init: impl FnOnce() -> Result<crate::Process, E>,
     ) -> Result<(), E> {
         assert!(!self.initialized, "a task is written once");
         let task = self.task.write(init()?);
         raw::early_init_process_struct(task, pid);
-        task.init_in_place(pid);
+        task.init_in_place();
         self.initialized = true;
         Ok(())
     }
 
-    pub(crate) fn task(&self) -> &T {
+    pub(crate) fn task(&self) -> &crate::Process {
         assert!(
             self.initialized,
             "a task is written before its process is reachable"
@@ -382,7 +338,7 @@ impl<T: Task> TaskCell<T> {
         unsafe { self.task.assume_init_ref() }
     }
 
-    pub(crate) fn task_mut(&mut self) -> &mut T {
+    pub(crate) fn task_mut(&mut self) -> &mut crate::Process {
         assert!(
             self.initialized,
             "a task is written before its process is reachable"
@@ -392,7 +348,7 @@ impl<T: Task> TaskCell<T> {
     }
 }
 
-impl<T: Task> Drop for TaskCell<T> {
+impl Drop for TaskCell {
     fn drop(&mut self) {
         if self.initialized {
             // SAFETY: the task was written (see `init_with`) and is dropped once, here.

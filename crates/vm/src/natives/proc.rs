@@ -2,8 +2,8 @@
 //! Port of erts/emulator/beam/erl_bif_info.c and erl_process.c, OTP-29.1.1.
 
 use crate::process::ErtsSchedulerData;
+use crate::{Pid, Priority, Signal};
 use crate::{Process, VmError};
-use arinsal_sched::{Pid, Priority, Signal};
 use arinsal_term::{
     HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder, TermError,
     TermKind, global_atoms,
@@ -631,7 +631,7 @@ pub(crate) fn user_priority(process: &Process) -> Priority {
         .abi
         .state
         .load(std::sync::atomic::Ordering::Relaxed);
-    Priority::from_index(arinsal_sched::psflg::usr_prio(state) as u8)
+    Priority::from_index(crate::psflg::usr_prio(state) as u8)
 }
 
 /// The `am_*` result for a process's user priority.
@@ -821,7 +821,7 @@ fn process_info_extra(
 #[derive(Clone, Copy)]
 enum InfoSource<'a> {
     Caller,
-    CallerForOther(&'a crate::erl_process::Process<Process>),
+    CallerForOther(&'a crate::erl_process::Process),
     Other(&'a Process),
 }
 
@@ -2082,7 +2082,7 @@ fn backtrace_text(process: &mut Process) -> Result<Vec<u8>, VmError> {
 /// Format the stack dump from its live heap and code fields.
 // Port of erts/emulator/beam/erl_process.c (erts_stack_dump), OTP-29.1.1.
 pub(crate) fn backtrace_with(process: &Process) -> Vec<u8> {
-    use arinsal_sched::psflg;
+    use crate::psflg;
     use std::io::Write as _;
     use std::sync::atomic::Ordering;
 
@@ -2242,10 +2242,10 @@ pub(crate) fn process_info_call(
             .abi
             .state
             .load(std::sync::atomic::Ordering::Acquire);
-        if state & (arinsal_sched::psflg::EXITING | arinsal_sched::psflg::FREE) == 0 {
+        if state & (crate::psflg::EXITING | crate::psflg::FREE) == 0 {
             return Ok(result);
         }
-        if state & arinsal_sched::psflg::FREE != 0 {
+        if state & crate::psflg::FREE != 0 {
             return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
         }
     }
@@ -2256,11 +2256,9 @@ pub(crate) fn process_info_call(
     if readable {
         let runtime = process.runtime;
         let scheduler = runtime.scheduler()?;
-        let read = scheduler.erts_try_lock_sig_free_proc(
-            pid,
-            arinsal_sched::psflg::RUNNING,
-            |target, state| {
-                if state & arinsal_sched::psflg::EXITING != 0 {
+        let read =
+            scheduler.erts_try_lock_sig_free_proc(pid, crate::psflg::RUNNING, |target, state| {
+                if state & crate::psflg::EXITING != 0 {
                     return None;
                 }
                 Some(process_info(
@@ -2274,8 +2272,7 @@ pub(crate) fn process_info_call(
                     reserve_size,
                     true,
                 ))
-            },
-        );
+            });
         match read {
             Ok(Some(result)) => {
                 let term = result?;
@@ -2291,8 +2288,8 @@ pub(crate) fn process_info_call(
                 }
                 return Ok(term);
             }
-            Ok(None) | Err(arinsal_sched::SignalFreeError::Busy) => {}
-            Err(arinsal_sched::SignalFreeError::NoProcess) => {
+            Ok(None) | Err(crate::SignalFreeError::Busy) => {}
+            Err(crate::SignalFreeError::NoProcess) => {
                 return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
             }
         }
@@ -2305,7 +2302,7 @@ pub(crate) fn process_info_call(
     process.msgq_set_save_end();
     let requester = process.self_pid().expect("running process");
     let signal = process_info_raw::with_pi_args(item_ix, item_extra, len, |items, extras| {
-        Signal::ProcessInfo(arinsal_sched::ProcessInfoRequest::new(
+        Signal::ProcessInfo(crate::ProcessInfoRequest::new(
             requester,
             reference,
             items,
@@ -2314,18 +2311,13 @@ pub(crate) fn process_info_call(
             reserve_size,
         ))
     });
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    crate::erts_proc_sched_data(process, |process, esdp| {
         let probe = process
             .signal_probe()
             .copied()
             .expect("a running process has its signal probe");
         {
-            match arinsal_sched::erts_proc_sig_send_signal(
-                esdp,
-                probe.process::<Process>(),
-                pid,
-                signal,
-            ) {
+            match crate::erts_proc_sig_send_signal(esdp, probe.process(), pid, signal) {
                 Ok(()) => {
                     crate::signals::elevate_sig_handling_prio(process, pid, None);
                     Err(VmError::TrapExport(crate::ExportTrap::new(
@@ -2336,10 +2328,8 @@ pub(crate) fn process_info_call(
                 Err(error) => {
                     process.msgq_set_save_first();
                     match error.error() {
-                        arinsal_sched::Error::NoProcess => {
-                            Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
-                        }
-                        arinsal_sched::Error::Capacity => {
+                        crate::Error::NoProcess => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                        crate::Error::Capacity => {
                             Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                         }
                     }
@@ -2355,13 +2345,13 @@ pub(crate) fn process_info_call(
 pub(crate) fn handle_process_info(
     process: &mut Process,
     esdp: &ErtsSchedulerData,
-    request: arinsal_sched::ProcessInfoRequest,
+    request: crate::ProcessInfoRequest,
 ) -> i32 {
     let mut reds = 0;
     let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
-    arinsal_sched::erts_proc_lookup(esdp, request.requester(), |recipient| {
+    crate::erts_proc_lookup(esdp, request.requester(), |recipient| {
         // `mp = erts_alloc_message(0, NULL)`.
-        let mut node = arinsal_sched::erts_alloc_message(0);
+        let mut node = crate::erts_alloc_message(0);
         let reserve_size = 6 + request.reserve_size();
         let mut factory = HeapFactory::selfcontained_message_init(reserve_size);
         let items = request.items();
@@ -2391,14 +2381,14 @@ pub(crate) fn handle_process_info(
         let message = node.message_words_mut();
         message.term = reply;
         message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
-        let _ = arinsal_sched::erts_queue_proc_message(esdp, c_p, recipient.proc_ref(), 0, node);
+        let _ = crate::erts_queue_proc_message(esdp, c_p, recipient.proc_ref(), 0, node);
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:1658-1686 (ERTS_PI_IX_STATUS), OTP-29.1.1.
-fn request_status(c_p: &crate::erl_process::Process<Process>) -> Term {
-    use arinsal_sched::psflg;
+fn request_status(c_p: &crate::erl_process::Process) -> Term {
+    use crate::psflg;
     use arinsal_term::atoms;
 
     let state = c_p.proc_state().load(std::sync::atomic::Ordering::Relaxed);
@@ -2420,7 +2410,7 @@ fn request_status(c_p: &crate::erl_process::Process<Process>) -> Term {
 }
 
 // Port of erts/emulator/beam/erl_process.c:7169 (erts_have_non_prio_elev_sys_tasks), OTP-29.1.1.
-fn erts_have_non_prio_elev_sys_tasks(process: &crate::erl_process::Process<Process>) -> bool {
+fn erts_have_non_prio_elev_sys_tasks(process: &crate::erl_process::Process) -> bool {
     let tasks = process.lock_status();
     tasks.sys_task_qs.as_ref().is_some_and(|queues| {
         let mut qmask = queues.qmask();
@@ -2522,7 +2512,7 @@ fn proc_is_exiting(c_p: *mut Process) -> bool {
     crate::proc_create::raw::bif_process_fields(c_p.cast())
         .proc_state()
         .load(std::sync::atomic::Ordering::Acquire)
-        & arinsal_sched::psflg::EXITING
+        & crate::psflg::EXITING
         != 0
 }
 
@@ -2620,7 +2610,7 @@ fn suspend_core(
         atoms::FALSE
     });
     let reference = if outcome.sync {
-        let id = arinsal_sched::unique::next_ref_id();
+        let id = crate::unique::next_ref_id();
         let reference = crate::signals::reference(process, id);
         crate::proc_create::raw::fetch_signals(process);
         process.msgq_set_save_end();
@@ -3146,7 +3136,7 @@ process_info_looper(Parent) ->
     #[test]
     fn suspend_process_self_and_non_pid_return_badarg_atom() {
         let mut process = crate::Process::new(crate::boot::test_runtime());
-        let me = arinsal_sched::Pid::new(1, 0);
+        let me = crate::Pid::new(1, 0);
         let self_pid = me.to_term().expect("self pid");
         let (self_bad, _) =
             super::suspend_core(&mut process, me, self_pid, arinsal_term::Term::NIL)

@@ -13,13 +13,13 @@
 //! `open_port({spawn_driver, "sctp_inet"}, …)` is `badarg` and `prim_inet`
 //! turns that into `{error, eprotonosupport}`.
 
+use crate::Pid;
 use crate::drv::{ControlReply, NativeDriver, Port};
 use crate::inet_drv::{
     self, err_bytes, errno_name, last_errno, ok_bytes, set_nonblock, set_nosigpipe, split_caller,
     zeroed,
 };
 use crate::process::Message;
-use arinsal_sched::Pid;
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -11,7 +11,7 @@
     "beamops": 0,
     "bits": 2,
     "difftest": 5,
-    "drv": 92,
+    "drv": 71,
     "erl_main": 0,
     "erts_etc": 244,
     "erts_process": 103,
@@ -30,12 +30,11 @@
     "packet": 0,
     "pterm": 52,
     "re": 18,
-    "sched": 6,
     "spec": 0,
-    "term": 646,
+    "term": 649,
     "term_test_symbols": 7,
     "thr_progress": 82,
-    "vm": 1779,
+    "vm": 1791,
     "x64": 15,
     "zlib-sys": 3
   }

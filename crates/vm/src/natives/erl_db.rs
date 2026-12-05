@@ -5,8 +5,7 @@
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
 use crate::bif_table::bif_args;
-use crate::bif_traps::TrapContext;
-use crate::db::{EtsError, Heir, Protection};
+use crate::db::{EtsError, Heir, InsertListInfo, Protection};
 use crate::natives::ets;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
@@ -171,24 +170,13 @@ fn db_bif_fail_trap(
 // Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data), OTP-29.1.1.
 #[inline(always)]
 fn scheduler_reader_group(process: &mut Process) -> usize {
-    arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+    crate::erts_proc_sched_data(process, |_, esdp| {
         esdp.scheduler_id()
             .expect("ETS BIF executes on a normal scheduler")
             - 1
     })
     .expect("ETS BIF executes in its process scheduler slice")
 }
-
-/// `ets_insert_2_list_info` in the magic binary a trapped list insert keeps: the slice state and
-/// the list argument the failure names.
-struct ListInfo {
-    state: ets::ListInsertState,
-    list: Term,
-}
-
-type ListState = TrapContext<Option<ListInfo>>;
-
-arinsal_term::magic_payload!(ListState => ets_insert_2_list_yield_dtor,);
 
 /// `ets_insert_2_list_driver`: start a list insert, or continue the one its state binary holds,
 /// and trap to the BIF itself with `(tid, state_mref)` until it has finished.
@@ -202,25 +190,25 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     group: usize,
 ) -> u64 {
     let [tid, list] = x;
-    let mut state_mref = None;
-    let (state, objects) = if list.is_magic_ref() {
+    let state = list.magic_bin();
+    let objects = if list.is_magic_ref() {
         // `ERTS_MAGIC_BIN_DESTRUCTOR(state_bin) != ets_insert_2_list_yield_dtor`: BADARG.
-        match list.with_magic_payload_mut::<ListState, _>(|holder| holder.0.take()) {
-            Some(Some(info)) => {
-                // erts_set_gc_state(p, 1)
-                process.set_gc_enabled(true);
-                state_mref = Some(list);
-                (Some(info.state), info.list)
-            }
-            _ => return crate::natives::bif::bif_badarg(c_p),
-        }
+        let Some(info) = state
+            .as_ref()
+            .and_then(|owner| owner.downcast_ref::<InsertListInfo>())
+        else {
+            return crate::natives::bif::bif_badarg(c_p);
+        };
+        // erts_set_gc_state(p, 1)
+        process.set_gc_enabled(true);
+        info.list
     } else {
-        (None, list)
+        list
     };
-    match ets::insert_list(process, NEW, tid, objects, state, group) {
+    match ets::insert_list(process, NEW, tid, objects, state.as_ref(), group) {
         Ok(ets::ListInsert::Value(value)) => crate::native_hooks::raw(value),
-        Ok(ets::ListInsert::Trap(state)) => {
-            trap_list(c_p, reg, i, process, NEW, tid, objects, state, state_mref)
+        Ok(ets::ListInsert::Trap(owner)) => {
+            trap_list(c_p, i, process, NEW, tid, owner, state.map(|_| list))
         }
         Err(error) => {
             // `ERTS_BIF_ERROR_TRAPPED2(p, freason, BIF_TRAP_EXPORT(bix), ctx->tid, ctx->list)`.
@@ -240,34 +228,19 @@ fn ets_insert_2_list_driver<const NEW: bool>(
 /// `erts_set_gc_state(p, 0)` and `BIF_TRAP2(BIF_TRAP_EXPORT(bix), p, tid, state_mref)`.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn trap_list(
     c_p: *mut ProcessHeader,
-    _reg: *mut u64,
     i: u64,
     process: &mut Process,
     insert_new: bool,
     tid: Term,
-    list: Term,
-    state: ets::ListInsertState,
+    owner: MagicBin,
     state_mref: Option<Term>,
 ) -> u64 {
-    let info = ListInfo { state, list };
-    let state_mref = match state_mref {
-        Some(mref) => {
-            mref.with_magic_payload_mut::<ListState, _>(|holder| holder.0 = Some(info));
-            mref
-        }
-        None => {
-            let owner = MagicBin::with_erts_payload_size_and_refn(
-                TrapContext::new(Some(info)),
-                ERTS_LIST_STATE_SIZE,
-                arinsal_sched::unique::next_ref_words(),
-            );
-            let mut heap = ProcessHeapHandle(&mut process.heap);
-            TermBuilder::new(&mut heap).magic_ref(owner)
-        }
-    };
+    let state_mref = state_mref.unwrap_or_else(|| {
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        TermBuilder::new(&mut heap).magic_ref(owner)
+    });
     process.set_gc_enabled(false);
     // The slice is spent: BUMP_REDS to the end.
     ets::bump_direct(process, isize::MAX);
@@ -277,9 +250,6 @@ fn trap_list(
     ));
     crate::natives::bif::bif_ret(c_p, i, Err(trap))
 }
-
-/// `sizeof(ets_insert_2_list_info)`: the payload size the magic binary reports.
-const ERTS_LIST_STATE_SIZE: usize = 88;
 
 const fn insert_bif_number(insert_new: bool) -> usize {
     if insert_new {
@@ -444,7 +414,7 @@ pub(crate) extern "C" fn ets_new_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
         return arinsal_term::THE_NON_VALUE;
     };
     let [name, options] = bif_args::<2>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         ets::ets_new_2(process, esdp, name, options)
     })
     .expect("ets:new runs on a normal scheduler");
@@ -458,11 +428,9 @@ pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, i:
         return arinsal_term::THE_NON_VALUE;
     };
     let [target] = bif_args::<1>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::erts_get_current_process(esdp, |c_p| {
-            ets::ets_delete_1(process, c_p, esdp, target)
-        })
-        .expect("a table is deleted by the current process")
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
+        crate::erts_get_current_process(esdp, |c_p| ets::ets_delete_1(process, c_p, esdp, target))
+            .expect("a table is deleted by the current process")
     })
     .expect("ets:delete runs on a normal scheduler");
     finish(
@@ -767,8 +735,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
             let old_name = if let Some(name) = x[0].as_atom() {
                 Some(name)
             } else {
-                crate::raw::ets::tid2tab(x[0])?
-                    .with(|table| table.options().named_table.then(|| table.name()))
+                crate::raw::ets::tid2tab(x[0])?.with(|table| table.is_named().then(|| table.name()))
             };
             let names = crate::raw::ets::lock_rename_names(old_name, new_name);
             let named = ets::db_get_table(
@@ -777,7 +744,9 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
                 group,
                 true,
                 |table| ets::TableGuard::Write(table.write()),
-                |shared, table, _| shared.rename_locked(table, old_name, new_name, &names),
+                |shared, table, _| {
+                    shared.rename_locked(table.write_guard(), old_name, new_name, &names)
+                },
             )?;
             if let Some(named) = named {
                 return Ok(if named { x[1] } else { x[0] });
@@ -804,7 +773,7 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         Ok(ets::info_counters(process, esdp, &x)?.expect("ets:info/1 always reads counters"))
     })
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
@@ -836,7 +805,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
             ))),
         );
     }
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         if let Some(value) = ets::info_counters(process, esdp, &x)? {
             return Ok(value);
         }
@@ -907,7 +876,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
                     {
                         heir = Some(None);
                     } else if (2..=3).contains(&tuple.arity()) {
-                        let pid = arinsal_sched::Pid::from_term(value).ok_or(EtsError::BadArg)?;
+                        let pid = crate::Pid::from_term(value).ok_or(EtsError::BadArg)?;
                         heir = Some(Some((pid, value, tuple.get(2))));
                     } else {
                         return Err(EtsError::BadArg);
@@ -916,7 +885,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
                     return Err(EtsError::BadArg);
                 }
             }
-            if tail != Term::NIL || ets::direct_caller(process) != Some(table.options.owner) {
+            if tail != Term::NIL || ets::direct_caller(process) != Some(table.owner()) {
                 return Err(EtsError::BadArg);
             }
             let heir = heir.map(|heir| {
@@ -934,7 +903,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
                         })
                 })
             });
-            table.set_access_options(protection, heir)?;
+            table.write_guard().set_access_options(protection, heir)?;
             Ok(Term::atom(atoms::TRUE))
         },
     )
@@ -1158,8 +1127,8 @@ pub(crate) extern "C" fn ets_give_away_3(c_p: *mut ProcessHeader, reg: *mut u64,
     };
     let esdp = process.scheduler_data.addr();
     let [target, recipient, gift] = bif_args::<3>(reg);
-    let result = arinsal_sched::erts_proc_sched_data_addr(esdp, |esdp| {
-        arinsal_sched::erts_get_current_process(esdp, |caller| {
+    let result = crate::erts_proc_sched_data_addr(esdp, |esdp| {
+        crate::erts_get_current_process(esdp, |caller| {
             ets::ets_give_away(c_p, caller, esdp, target, recipient, gift)
         })
         .expect("ets:give_away runs on the current process")
@@ -1388,11 +1357,11 @@ const ETS_ALL_TB_YCNT_START: usize = 10;
 
 // Port of erts/emulator/beam/erl_db.c (ets_all_reply), OTP-29.1.1.
 fn ets_all_reply(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    esdp: &crate::ErtsSchedulerData,
     state: &mut EtsAllYieldData,
     yield_count: &mut usize,
 ) -> bool {
-    let tables = &arinsal_sched::erts_sched_registers(esdp).ets_tables;
+    let tables = &crate::erts_sched_registers(esdp).ets_tables;
     let (mut heap, mut list) = if let Some(heap) = state.hfrag.take() {
         let list = heap.yielded_term();
         (heap, list)
@@ -1418,7 +1387,7 @@ fn ets_all_reply(
         .expect("ETS all reply tuple fits the message fragment");
     heap.resize_to_used(&mut reply);
     let recipient = request.take_recipient(esdp.no() - 1);
-    let _ = arinsal_sched::erts_queue_system_message(
+    let _ = crate::erts_queue_system_message(
         esdp,
         &recipient,
         crate::process::Message::from_heap_block(reply, heap),
@@ -1429,12 +1398,10 @@ fn ets_all_reply(
 
 // Port of erts/emulator/beam/erl_db.c (handle_ets_all_request), OTP-29.1.1.
 fn handle_ets_all_request(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    esdp: &crate::ErtsSchedulerData,
     request: std::sync::Arc<crate::raw::ets::EtsAllRequest>,
 ) {
-    let mut state = arinsal_sched::erts_sched_registers(esdp)
-        .ets_all
-        .borrow_mut();
+    let mut state = crate::erts_sched_registers(esdp).ets_all.borrow_mut();
     if state.ongoing.is_none() && state.queue.is_empty() {
         state.ongoing = Some(request);
         let mut yield_count = ETS_ALL_TB_YCNT;
@@ -1448,18 +1415,14 @@ fn handle_ets_all_request(
 
 // Port of erts/emulator/beam/erl_db.c (handle_ets_all_request), OTP-29.1.1.
 pub(crate) fn scheduled_ets_all_request(request: std::sync::Arc<crate::raw::ets::EtsAllRequest>) {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        handle_ets_all_request(esdp, request)
-    })
-    .expect("ETS all request runs on a normal scheduler");
+    crate::erts_get_scheduler_data(|esdp| handle_ets_all_request(esdp, request))
+        .expect("ETS all request runs on a normal scheduler");
 }
 
 /// Continue yielded ETS listing requests within this scheduler's auxiliary work budget.
 // Port of erts/emulator/beam/erl_db.c (erts_handle_yielded_ets_all_request), OTP-29.1.1.
-pub(crate) fn erts_handle_yielded_ets_all_request(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
-) -> bool {
-    let data = arinsal_sched::erts_sched_registers(esdp);
+pub(crate) fn erts_handle_yielded_ets_all_request(esdp: &crate::ErtsSchedulerData) -> bool {
+    let data = crate::erts_sched_registers(esdp);
     let mut state = data.ets_all.borrow_mut();
     let mut yield_count = ETS_ALL_TB_YCNT;
     loop {
@@ -1488,11 +1451,11 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return arinsal_term::THE_NON_VALUE;
     };
-    let reference = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let reference = crate::erts_proc_sched_data(process, |process, esdp| {
         let refn = esdp.erts_sched_make_ref_in_array();
         let reference = Term::local_ref(&mut ProcessHeapHandle(&mut process.heap), refn);
         let request = crate::raw::ets::EtsAllRequest::new(
-            arinsal_sched::erts_current_proc_ref(esdp),
+            crate::erts_current_proc_ref(esdp),
             refn,
             esdp.scheduler_count(),
         );
@@ -1508,8 +1471,8 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
 
 // Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
 pub(crate) fn scheduled_remove_sched_table(table: crate::db::OwnedTable) {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        let data = arinsal_sched::erts_sched_registers(esdp);
+    crate::erts_get_scheduler_data(|esdp| {
+        let data = crate::erts_sched_registers(esdp);
         data.ets_tables
             .remove_sched_table(table.table(), &mut data.ets_all.borrow_mut().tab);
     })
@@ -1518,15 +1481,12 @@ pub(crate) fn scheduled_remove_sched_table(table: crate::db::OwnedTable) {
 
 /// Clear the tid and unlink the table from its creating scheduler once.
 // Port of erts/emulator/beam/erl_db.c (tid_clear, delete_sched_table), OTP-29.1.1.
-pub(crate) fn tid_clear(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
-    table: &crate::db::DbTable,
-) {
+pub(crate) fn tid_clear(esdp: &crate::ErtsSchedulerData, table: &crate::db::DbTable) {
     let Some((sid, table)) = table.tid_clear() else {
         return;
     };
     if sid == esdp.no() {
-        let data = arinsal_sched::erts_sched_registers(esdp);
+        let data = crate::erts_sched_registers(esdp);
         data.ets_tables
             .remove_sched_table(table.table(), &mut data.ets_all.borrow_mut().tab);
     } else {
@@ -1572,7 +1532,7 @@ pub(crate) extern "C" fn ets_internal_select_delete_2(
         return arinsal_term::THE_NON_VALUE;
     };
     let [table, spec] = bif_args::<2>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         ets::ets_select_modify(
             process,
             esdp,
@@ -1597,7 +1557,7 @@ pub(crate) extern "C" fn ets_select_replace_2(
         return arinsal_term::THE_NON_VALUE;
     };
     let [table, spec] = bif_args::<2>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         ets::ets_select_modify(
             process,
             esdp,
@@ -1622,7 +1582,7 @@ pub(crate) extern "C" fn ets_select_delete_trap_1(
         return arinsal_term::THE_NON_VALUE;
     };
     let [continuation] = bif_args::<1>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         ets::ets_select_modify(
             process,
             esdp,
@@ -1642,7 +1602,7 @@ pub(crate) extern "C" fn ets_replace_trap_1(c_p: *mut ProcessHeader, reg: *mut u
         return arinsal_term::THE_NON_VALUE;
     };
     let [continuation] = bif_args::<1>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         ets::ets_select_modify(
             process,
             esdp,
@@ -1706,8 +1666,8 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
     let initial = process.heap.abi.fcalls.max(0) as isize;
     let mut reds = initial;
     let deleting = crate::raw::ets::delete_trap_table(state);
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        arinsal_sched::erts_get_current_process(esdp, |owner| {
+    crate::erts_proc_sched_data_ref(process, |esdp| {
+        crate::erts_get_current_process(esdp, |owner| {
             ets::free_table_continue(owner, &deleting, &mut reds);
         })
         .expect("ets_delete_trap runs for the table owner");

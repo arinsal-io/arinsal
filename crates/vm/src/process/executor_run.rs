@@ -24,12 +24,9 @@ pub(crate) const XREG_POISON: Term = Term::catch(u64::MAX >> 6);
 /// Run the collection and answer the pending dirty system tasks with MAIN held.
 // Port of erts/emulator/beam/erl_process.c:11094-11238 (erts_execute_dirty_system_task),
 // OTP-29.1.1.
-pub(super) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
-    use arinsal_sched::psflg;
-    debug_assert_eq!(
-        esdp.scheduler_type(),
-        arinsal_sched::SchedulerType::DirtyCpu
-    );
+pub(crate) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
+    use crate::psflg;
+    debug_assert_eq!(esdp.scheduler_type(), crate::SchedulerType::DirtyCpu);
     debug_assert_ne!(
         c_p.process().proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS,
         0
@@ -39,11 +36,11 @@ pub(super) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedu
 
 /// Prepare the native call on the scheduler's dirty shadow while the real process holds MAIN.
 // Port of erts/emulator/beam/beam_common.c:214-285 (erts_dirty_process_main), OTP-29.1.1.
-pub(super) fn take_dirty_job(
+pub(crate) fn take_dirty_job(
     c_p: &mut CP<'_>,
-    _kind: arinsal_sched::DirtyKind,
+    _kind: crate::DirtyKind,
     esdp: &SchedulerData,
-) -> arinsal_sched::DirtyJob<Process> {
+) -> crate::DirtyJob {
     use crate::{erl_nfunc_sched as nfunc, proc_create::raw};
     raw::verify_dirty_gc_roots(
         c_p.as_ptr(),
@@ -69,9 +66,9 @@ pub(super) fn schedule_in_native(
     esdp: &ErtsSchedulerData,
     reg: &mut SchedulerRegisters,
     arity: u8,
-    psd: &std::sync::atomic::AtomicPtr<arinsal_sched::erl_process_psd::ErtsPSD>,
+    psd: &std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>,
 ) {
-    let data = arinsal_sched::erts_sched_registers(esdp);
+    let data = crate::erts_sched_registers(esdp);
     // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
     data.registers_addr
         .set(std::ptr::from_mut(&mut *reg) as usize);
@@ -97,7 +94,7 @@ pub(super) fn schedule_in_running_sys(
     reds: &mut i32,
 ) -> bool {
     use crate::proc_create::raw;
-    use arinsal_sched::psflg;
+    use crate::psflg;
     if *state & psflg::RUNNING_SYS != 0 {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
         if *state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
@@ -140,7 +137,7 @@ pub(super) fn schedule_in_running_sys(
 // Port of erts/emulator/beam/erl_process.c:10319-10350 (erts_schedule:
 // erts_proc_sig_handle_incoming with `sig_reds`, then `reds -= sig_reds`), OTP-29.1.1.
 fn schedule_in_signals(c_p: &mut CP<'_>, state: &mut u32, reds: i32) -> i32 {
-    use arinsal_sched::psflg;
+    use crate::psflg;
     // `sig_reds = reds`, limited to ERTS_SIG_HANDLE_REDS_MAX_PREFERED when the process has
     // Erlang work (`ERTS_PSFLG_ACTIVE`) and no dirty work, unless a BIF is flushing signals.
     // Port of erl_process.c:10334-10344, OTP-29.1.1.

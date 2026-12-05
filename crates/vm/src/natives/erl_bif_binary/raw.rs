@@ -270,7 +270,7 @@ fn allocate<T: arinsal_term::MagicPayload>(
         trailing,
         8,
         orig_size,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     let data = bin.trailing_ptr::<T>(8).expect("search pattern allocation");
     // SAFETY: both headers are naturally 8-byte aligned and end at the start of the

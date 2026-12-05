@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_thr_progress.c (unmanaged registration), OTP-29.1.1.
 
-use arinsal_sched::{
+use crate::{
     ErtsThrPrgrCallbacks, UnmanagedRegistration, erts_thr_progress_register_unmanaged_thread,
 };
 use std::ptr;

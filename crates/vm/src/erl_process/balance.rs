@@ -15,7 +15,6 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::Task;
 use crate::run_queue::ProcQueues;
 use crate::thr_progress::ThreadEvent;
 use raw::{BalanceArray, sort_run_queue_compare};
@@ -233,7 +232,7 @@ fn calc_sched_worktime(
     worktime
 }
 
-impl<T: Task> ProcQueues<T> {
+impl ProcQueues {
     // Port of erts/emulator/beam/erl_process.c:955 (erts_get_sched_util), OTP-29.1.1.
     fn get_sched_util(&self, initially_locked: bool, short_interval: bool) -> i32 {
         let util = &self.sched_util;
@@ -296,7 +295,7 @@ impl RunQueueBalance {
     }
 }
 
-impl<T: Task> ProcQueues<T> {
+impl ProcQueues {
     /// `erts_add_runq_len`, with `rq->mtx` held: the lengths change by plain loads and stores
     /// (the lock orders the writers); the run queue's first entry marks it non-empty
     /// (`erts_non_empty_runq`), the first entry of a priority sets its `rq->flags` bit.
@@ -617,9 +616,9 @@ fn percent(x: i64, y: i64) -> i64 {
 }
 
 /// Run queue balancing state shared by all normal schedulers.
-pub(crate) struct Balance<T: Task> {
+pub(crate) struct Balance {
     /// The run queues, each with its balance statistics (`ErtsRunQueue`).
-    pub(crate) rqs: Arc<[ProcQueues<T>]>,
+    pub(crate) rqs: Arc<[ProcQueues]>,
     checking_balance: AtomicBool,
     halftime: AtomicBool,
     state: Mutex<BalanceState>,
@@ -636,12 +635,12 @@ pub(crate) struct Balance<T: Task> {
     pub(super) utilization_balancing: bool,
 }
 
-impl<T: Task> Balance<T> {
+impl Balance {
     /// Port of erts/emulator/beam/erl_process.c:6201-6207 (run_queue_info/run_queue_compare
     /// preallocation), 6330-6343 (balance_info initialization), and 4797 (init_migration_paths),
     /// OTP-29.1.1.
     pub(crate) fn new(
-        scheduler_data: &'static [crate::SchedulerSlot<T>],
+        scheduler_data: &'static [crate::SchedulerSlot],
         online: usize,
         compact_load: bool,
         utilization_balancing: bool,
@@ -859,7 +858,7 @@ impl<T: Task> Balance<T> {
     /// `c_rq` is the run queue whose scheduler ran out of balance reductions.
     // Out of line, as check_balance is in erts: erts_schedule's loop keeps only its own state live.
     #[inline(never)]
-    pub(crate) fn check_balance(&self, c_rq: &ProcQueues<T>) {
+    pub(crate) fn check_balance(&self, c_rq: &ProcQueues) {
         if self.checking_balance.swap(true, Ordering::AcqRel) {
             c_rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
             return;
@@ -969,7 +968,7 @@ impl<T: Task> Balance<T> {
     }
 }
 
-impl<T: Task> Drop for Balance<T> {
+impl Drop for Balance {
     fn drop(&mut self) {
         // MigrationPaths releases its fixed pool after scheduler threads have stopped.
     }
@@ -1346,31 +1345,6 @@ mod tests {
         crate::thr_progress::init(0, 0, 0)
     }
 
-    /// A task type for the run queues the balance tests create.
-    struct IdleTask {
-        abi: arinsal_term::NativeAbi,
-    }
-
-    impl Task for IdleTask {
-        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
-        fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
-            &mut self.abi
-        }
-        type Message = ();
-        type SchedulerData = ();
-
-        fn run(
-            c_p: &mut crate::CP<'_, Self>,
-            _esdp: &crate::ErtsSchedulerData<Self>,
-            _budget: u32,
-            _calls: &mut u32,
-        ) {
-            {
-                let _ = c_p.clear_active_unless_queued();
-            }
-        }
-    }
-
     fn state(schedulers: usize) -> BalanceState {
         arinsal_difftest::start_test_allocators();
         BalanceState::new(schedulers)
@@ -1544,7 +1518,7 @@ mod tests {
 
     #[test]
     fn full_reds_history_rotates() {
-        let balance = Balance::<IdleTask>::new(
+        let balance = Balance::new(
             crate::SchedulerSlot::allocate(2),
             2,
             true,
@@ -1572,7 +1546,7 @@ mod tests {
 
     #[test]
     fn balance_counts_checks_after_halftime() {
-        let balance = Balance::<IdleTask>::new(
+        let balance = Balance::new(
             crate::SchedulerSlot::allocate(2),
             2,
             true,
@@ -1592,7 +1566,7 @@ mod tests {
 
     #[test]
     fn migration_paths_publish_only_after_the_full_pass() {
-        let balance = Balance::<IdleTask>::new(
+        let balance = Balance::new(
             crate::SchedulerSlot::allocate(2),
             2,
             true,
@@ -1622,7 +1596,7 @@ mod tests {
 
     #[test]
     fn offline_run_queues_evacuate() {
-        let balance = Balance::<IdleTask>::new(
+        let balance = Balance::new(
             crate::SchedulerSlot::allocate(4),
             4,
             true,

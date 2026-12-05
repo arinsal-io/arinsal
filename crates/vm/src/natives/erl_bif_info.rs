@@ -8,11 +8,11 @@
 //! process_info_2), OTP-29.1.1.
 //! Each BIF is `bif_table[].f` with `(c_p, reg, I)`.
 
+use crate::Pid;
 use crate::natives::bif::bif_badarg;
 use crate::natives::bif::{badarg, bif_ret};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::Pid;
 use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, atoms, global_atoms};
 
 /// Build the global `ERTS_GLOBAL_LIT_OS_TYPE` and `ERTS_GLOBAL_LIT_OS_VERSION` terms.
@@ -81,7 +81,7 @@ fn os_version_number(rest: &mut &str) -> i64 {
 // Port of erts/emulator/beam/erl_bif_info.c:4160 (statistics_1), OTP-29.1.1.
 pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     crate::natives::bif::bif_process(c_p, reg, i, |process, [selector]| {
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::erts_proc_sched_data(process, |process, esdp| {
             if selector == Term::atom(atoms::GARBAGE_COLLECTION) {
                 // Port of erl_bif_info.c:4235-4239 (statistics_1), OTP-29.1.1.
                 let reference = crate::erl_gc::erts_gc_info_request(process, esdp);
@@ -189,10 +189,9 @@ pub(crate) extern "C" fn is_process_alive_1(c_p: *mut ProcessHeader, reg: *mut u
         }
         // erts_proc_lookup_raw, then `rp->state`: an exiting process or one with signals in
         // its queue traps to `is_process_alive_trap`, which orders the answer after them.
-        let found = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-            esdp.is_quiet_word(arg.tagged_word())
-        })
-        .flatten();
+        let found =
+            crate::erts_proc_sched_data_ref(process, |esdp| esdp.is_quiet_word(arg.tagged_word()))
+                .flatten();
         let result = match found {
             None => atoms::FALSE,
             Some(true) => atoms::TRUE,
@@ -207,7 +206,7 @@ pub(crate) extern "C" fn is_process_alive_1(c_p: *mut ProcessHeader, reg: *mut u
             .abi
             .state
             .load(std::sync::atomic::Ordering::Acquire)
-            & (arinsal_sched::psflg::SIG_Q | arinsal_sched::psflg::SIG_IN_Q)
+            & (crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q)
             != 0;
         if incoming {
             return handle_alive_signals_return(c_p, i, process, arg, Term::atom(result));
@@ -303,7 +302,7 @@ pub(crate) fn system_info_body(process: &mut Process, selector: Term) -> Result<
         // Port of erts/emulator/beam/erl_bif_info.c:2784-2786 (`erts_proc_sched_data(BIF_P)->no`).
         Some("scheduler_id") => {
             let scheduler_id =
-                arinsal_sched::erts_proc_sched_data(process, |_, esdp| esdp.no()).unwrap_or(0);
+                crate::erts_proc_sched_data(process, |_, esdp| esdp.no()).unwrap_or(0);
             Term::small(scheduler_id as i64)
                 .filter(|_| scheduler_id != 0)
                 .ok_or_else(badarg)
@@ -876,7 +875,7 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         crate::signals::is_process_alive_2(process, esdp, pid, reference)
     })
     .expect("is_process_alive runs on a scheduler");
@@ -979,7 +978,7 @@ fn erts_system_check_request(process: &mut Process) -> Result<Term, VmError> {
     let id = process.next_ref();
     let reference = crate::signals::reference(process, id);
     let owned = arinsal_term::to_owned(reference).map_err(|_| system_limit())?;
-    arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+    crate::erts_proc_sched_data(process, |_, esdp| {
         system_check_raw::request_replies(esdp, owned);
     })
     .expect("system check runs on a scheduler");
@@ -1056,7 +1055,7 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
         return 0;
     };
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         crate::natives::erts_debug::internal_state_get(process, esdp, selector)
     })
     .expect("get_internal_state runs on a scheduler");
@@ -1074,7 +1073,7 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
         return 0;
     };
     let [selector, value] = crate::bif_table::bif_args::<2>(reg);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         crate::natives::erts_debug::internal_state_set(process, esdp, selector, value)
     })
     .expect("set_internal_state runs on a scheduler");

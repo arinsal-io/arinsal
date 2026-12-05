@@ -6,7 +6,7 @@
 //! (`ERTS_RWMTX_TYPE_FREQUENT_READ`). `whereis`, `register`, `unregister`,
 //! `registered` and send-to-name are one lookup.
 
-use arinsal_sched::Pid;
+use crate::Pid;
 use arinsal_term::{Atom, Term, global_atoms};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -43,7 +43,7 @@ pub(crate) struct RegProc {
 }
 
 pub(crate) enum Kind {
-    Proc(crate::ProcPtr<crate::Process>),
+    Proc(crate::ProcPtr),
     Port { id: Term, word: Arc<AtomicU32> },
 }
 
@@ -160,7 +160,7 @@ impl ProcessReg {
     pub(crate) fn insert_proc(
         &mut self,
         name: Atom,
-        process: &crate::erl_process::Process<crate::Process>,
+        process: &crate::erl_process::Process,
     ) -> Option<NonNull<RegProc>> {
         self.insert(name, Kind::Proc(crate::ProcPtr::of(process)))
     }

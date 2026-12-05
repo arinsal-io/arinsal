@@ -1,19 +1,19 @@
 // Port of erts/emulator/beam/erl_bif_persistent.c (active table and later ops), OTP-29.1.1.
 
+use crate::ProcRef;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_pterm::{
     EraseContext, PutContext, PutNewConflict, TableRef, TableUpdate, global_store,
 };
-use arinsal_sched::ProcRef;
 use arinsal_term::Term;
 use std::ptr::NonNull;
 
-use super::{Process, scheduled_deleter};
+use super::scheduled_deleter;
 
 // Port of erl_bif_persistent.c (struct update_queue_item).
 #[repr(C)]
 struct Waiter {
-    process: ProcRef<Process>,
+    process: ProcRef,
     next: Option<UpdateQueueItem>,
 }
 
@@ -24,7 +24,7 @@ pub(super) struct UpdateQueueItem(NonNull<Waiter>);
 unsafe impl Send for UpdateQueueItem {}
 
 impl UpdateQueueItem {
-    pub(super) fn new(process: ProcRef<Process>, next: Option<Self>) -> Self {
+    pub(super) fn new(process: ProcRef, next: Option<Self>) -> Self {
         let bytes = std::mem::size_of::<Waiter>();
         let ty = ErtsAlcType::PERSISTENT_LOCK_Q;
         let node = erts_alloc_fnf(ty, bytes)
@@ -35,7 +35,7 @@ impl UpdateQueueItem {
         Self(node)
     }
 
-    pub(super) fn take(&mut self) -> (ProcRef<Process>, Option<Self>) {
+    pub(super) fn take(&mut self) -> (ProcRef, Option<Self>) {
         // SAFETY: the detached node owns these fields and is unlinked under the permission mutex.
         let Waiter { process, next } = unsafe { self.0.as_ptr().read() };
         (process, next)
@@ -58,7 +58,7 @@ impl Updater {
         Self(NonNull::new(address).expect("updater process"))
     }
 
-    pub(super) fn take_suspended(self) -> ProcRef<Process> {
+    pub(super) fn take_suspended(self) -> ProcRef {
         // SAFETY: suspend_updater saved a counted reference in this updater pointer.
         unsafe { ProcRef::from_raw(self.0.as_ptr()) }
     }
@@ -98,18 +98,14 @@ pub(super) fn table_updater(data: *mut ()) {
     let delete = unsafe { global_store().table_updater(data) };
     if let Some((data, later_op, bytes)) = delete {
         let scheduled = if let Some(bytes) = bytes {
-            arinsal_sched::erts_schedule_thr_prgr_later_cleanup_op_current::<Process>(
+            crate::erts_schedule_thr_prgr_later_cleanup_op_current(
                 scheduled_deleter,
                 data,
                 later_op,
                 bytes,
             )
         } else {
-            arinsal_sched::erts_schedule_thr_prgr_later_op_current::<Process>(
-                scheduled_deleter,
-                data,
-                later_op,
-            )
+            crate::erts_schedule_thr_prgr_later_op_current(scheduled_deleter, data, later_op)
         };
         assert!(scheduled, "persistent-term delete op runs on a scheduler");
     }

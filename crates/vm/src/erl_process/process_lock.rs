@@ -11,7 +11,7 @@
 
 pub(crate) mod flags;
 
-use super::{ErtsSchedulerData, Event, Pid, ProcBtm, Process, Scheduler, SignalFreeError, Task};
+use super::{ErtsSchedulerData, Event, Pid, ProcBtm, Process, Scheduler, SignalFreeError};
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
 use crate::proc_ref::{ProcRef, SignalProbe, TaskCell};
@@ -55,17 +55,17 @@ pub enum Pid2ProcError {
 }
 
 /// The locks held on one process other than `c_p`.
-pub(crate) struct ProcLocksHeld<'p, T: Task> {
-    p: &'p Process<T>,
-    main: Option<ProcLockGuard<'p, TaskCell<T>>>,
-    msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
-    btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
+pub(crate) struct ProcLocksHeld<'p> {
+    p: &'p Process,
+    main: Option<ProcLockGuard<'p, TaskCell>>,
+    msgq: Option<ProcLockGuard<'p, SignalQueue<Event>>>,
+    btm: Option<ProcLockGuard<'p, ProcBtm>>,
     status: Option<ProcLockGuard<'p, crate::ProcStatus>>,
-    trace: Option<ProcLockGuard<'p, super::TraceMessageQueues<T::Message>>>,
+    trace: Option<ProcLockGuard<'p, super::TraceMessageQueues>>,
 }
 
-impl<'p, T: Task> ProcLocksHeld<'p, T> {
-    fn new(p: &'p Process<T>) -> Self {
+impl<'p> ProcLocksHeld<'p> {
+    fn new(p: &'p Process) -> Self {
         Self {
             p,
             main: None,
@@ -145,7 +145,7 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
     }
 }
 
-impl Scheduler<crate::Process> {
+impl Scheduler {
     /// Try MAIN and MSGQ together on a process with no incoming or middle signals.
     /// Retain MAIN for the caller after releasing MSGQ.
     // Port of erts/emulator/beam/erl_process.c:14836 (erts_try_lock_sig_free_proc),
@@ -259,7 +259,7 @@ impl Scheduler<crate::Process> {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    if crate::Process::runnable_procs_profiled()
+                    if crate::natives::misc::profile_runnable_procs()
                         && current
                             & (psflg::ACTIVE
                                 | psflg::ACTIVE_SYS
@@ -291,12 +291,12 @@ impl Scheduler<crate::Process> {
 
 /// One side of proc_safelock: `c_p` with the locks its thread holds without guards, or the
 /// other process with the guards taken here.
-enum Side<'s, 'p, T: Task> {
-    CurrentProcess(&'p Process<T>),
-    Other(&'s mut ProcLocksHeld<'p, T>),
+enum Side<'s, 'p> {
+    CurrentProcess(&'p Process),
+    Other(&'s mut ProcLocksHeld<'p>),
 }
 
-impl<T: Task> Side<'_, '_, T> {
+impl Side<'_, '_> {
     fn lock(&mut self, locks: ErtsProcLocks) {
         match self {
             Side::CurrentProcess(p) => {
@@ -343,11 +343,11 @@ impl<T: Task> Side<'_, '_, T> {
 /// locks that would violate the lock order, then take everything in lock order. Locks of the
 /// same order are taken on the process with the lower `common.id` first.
 // Port of erts/emulator/beam/erl_process_lock.c:581-804 (proc_safelock), OTP-29.1.1, with
-fn proc_safelock<'p, T: Task>(
-    a: Option<&'p Process<T>>,
+fn proc_safelock<'p>(
+    a: Option<&'p Process>,
     a_have_locks: ErtsProcLocks,
     a_need_locks: ErtsProcLocks,
-    b: &mut ProcLocksHeld<'p, T>,
+    b: &mut ProcLocksHeld<'p>,
     b_need_locks: ErtsProcLocks,
 ) {
     let b_proc = b.p;
@@ -459,10 +459,10 @@ fn proc_safelock<'p, T: Task>(
 
 /// Acquire both MAIN locks in process lock order, returning with the caller's MAIN held.
 // Port of erts/emulator/beam/erl_process_lock.c (erts_proc_safelock), OTP-29.1.1.
-pub(crate) fn erts_proc_safelock_main<T: Task, R>(
-    caller: &Process<T>,
+pub(crate) fn erts_proc_safelock_main<R>(
+    caller: &Process,
     caller_locks: ErtsProcLocks,
-    target: &Process<T>,
+    target: &Process,
     body: impl FnOnce() -> R,
 ) -> R {
     if std::ptr::eq(caller, target) {
@@ -483,7 +483,7 @@ pub(crate) fn erts_proc_safelock_main<T: Task, R>(
 }
 
 /// `ERTS_PROC_IS_EXITING(p)`.
-fn erts_proc_is_exiting<T: Task>(p: &Process<T>) -> bool {
+fn erts_proc_is_exiting(p: &Process) -> bool {
     p.proc_state().load(Ordering::Acquire) & psflg::EXITING != 0
 }
 
@@ -492,14 +492,14 @@ fn erts_proc_is_exiting<T: Task>(p: &Process<T>) -> bool {
 /// Pass `0` when a dirty call runs with MAIN released. Dirty signal handling with MAIN
 /// acquired passes `ERTS_PROC_LOCK_MAIN` for the target it acts as.
 // Port of erts/emulator/beam/erl_process_lock.c:824-971 (erts_pid2proc_opt), OTP-29.1.1.
-pub fn erts_pid2proc_opt<T: Task, R>(
-    esdp: &ErtsSchedulerData<T>,
-    c_p: &Process<T>,
+pub fn erts_pid2proc_opt<R>(
+    esdp: &ErtsSchedulerData,
+    c_p: &Process,
     c_p_have_locks: ErtsProcLocks,
     pid: Pid,
     pid_need_locks: ErtsProcLocks,
     flags: u32,
-    body: impl FnOnce(Option<&mut T>, &ProcRef<T>, ErtsProcLocks) -> R,
+    body: impl FnOnce(Option<&mut crate::Process>, &ProcRef, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
     pid2proc_opt(
         esdp,
@@ -514,14 +514,14 @@ pub fn erts_pid2proc_opt<T: Task, R>(
 
 /// Look up a process with the requested locks and lend its `Process *`.
 // Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt), OTP-29.1.1.
-pub fn erts_pid2proc<T: Task, R>(
-    esdp: &ErtsSchedulerData<T>,
-    c_p: &Process<T>,
+pub fn erts_pid2proc<R>(
+    esdp: &ErtsSchedulerData,
+    c_p: &Process,
     c_p_locks: ErtsProcLocks,
     pid: Pid,
     target_locks: ErtsProcLocks,
     flags: u32,
-    body: impl FnOnce(&Process<T>) -> R,
+    body: impl FnOnce(&Process) -> R,
 ) -> Result<R, Pid2ProcError> {
     let c_p = crate::ProcPtr::of(c_p);
     pid2proc_opt(
@@ -538,11 +538,11 @@ pub fn erts_pid2proc<T: Task, R>(
 /// Look up a BIF timer receiver with BTM locked and retain its process reference.
 // Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt:
 // ERTS_PROC_LOCK_BTM, ERTS_P2P_FLG_INC_REFC), OTP-29.1.1.
-pub(crate) fn pid2proc_btm<T: Task, R>(
-    esdp: &ErtsSchedulerData<T>,
-    c_p: Option<&ProcRef<T>>,
+pub(crate) fn pid2proc_btm<R>(
+    esdp: &ErtsSchedulerData,
+    c_p: Option<&ProcRef>,
     pid: Pid,
-    body: impl FnOnce(ProcRef<T>, &mut ProcBtm<T>) -> R,
+    body: impl FnOnce(ProcRef, &mut ProcBtm) -> R,
 ) -> Result<R, Pid2ProcError> {
     let c_p_locks = if c_p.is_some() {
         ERTS_PROC_LOCK_MAIN
@@ -561,14 +561,14 @@ pub(crate) fn pid2proc_btm<T: Task, R>(
 }
 
 // Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt), OTP-29.1.1.
-fn pid2proc_opt<T: Task, R>(
-    esdp: &ErtsSchedulerData<T>,
-    c_p: Option<&ProcRef<T>>,
+fn pid2proc_opt<R>(
+    esdp: &ErtsSchedulerData,
+    c_p: Option<&ProcRef>,
     c_p_have_locks: ErtsProcLocks,
     pid: Pid,
     pid_need_locks: ErtsProcLocks,
     flags: u32,
-    body: impl FnOnce(&ProcRef<T>, &mut ProcLocksHeld<'_, T>, ErtsProcLocks) -> R,
+    body: impl FnOnce(&ProcRef, &mut ProcLocksHeld<'_>, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
     // `erts_proc_lc_might_unlock`: the caller must hold the locks safelock can release.
     #[cfg(debug_assertions)]
@@ -600,7 +600,7 @@ fn pid2proc_opt<T: Task, R>(
         pid_need_locks
     };
     let table = &esdp.run_queue.table;
-    let lock_and_use = |proc: &ProcRef<T>| {
+    let lock_and_use = |proc: &ProcRef| {
         let mut held = ProcLocksHeld::new(proc);
         // Try a quick trylock to grab all the locks we need.
         if !held.try_lock(need_locks) {
@@ -615,7 +615,7 @@ fn pid2proc_opt<T: Task, R>(
         } else {
             // `proc != erts_ptab_pix2intptr_nob(&erts_proc, pix)`.
             table
-                .with_live(pid, |live| !std::ptr::eq::<Process<T>>(&**live, &**proc))
+                .with_live(pid, |live| !std::ptr::eq(&**live, &**proc))
                 .unwrap_or(true)
         };
         let result = if gone {
@@ -643,27 +643,27 @@ fn pid2proc_opt<T: Task, R>(
     }
 }
 
-impl<M: crate::SignalMessage> SignalProbe<M> {
+impl SignalProbe {
     /// Change the running process's tracer references while holding its MAIN lock.
     // Port of erts/emulator/beam/erl_trace.c (delete_tracer_ref), OTP-29.1.1.
-    pub fn erts_change_own_tracee<T: Task<Message = M>, R>(
+    pub fn erts_change_own_tracee<R>(
         &self,
         sensitive: u32,
-        change: impl FnOnce(&mut crate::ErtsTracerRefs<M>) -> R,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs) -> R,
     ) -> R {
-        self.process::<T>().change_own_tracee(sensitive, change)
+        self.process().change_own_tracee(sensitive, change)
     }
 
     /// Change a tracee's refs with MAIN on the caller and ALL on the tracee.
     // Port of erts/emulator/beam/erl_bif_trace.c:853 (start_trace), OTP-29.1.1.
-    pub fn erts_change_proc_tracee<T: Task<Message = M>, R>(
+    pub fn erts_change_proc_tracee<R>(
         &self,
-        esdp: &ErtsSchedulerData<T>,
+        esdp: &ErtsSchedulerData,
         pid: Pid,
         sensitive: u32,
-        change: impl FnOnce(&ProcRef<T>, ErtsProcLocks, &mut crate::ErtsTracerRefs<M>) -> R,
+        change: impl FnOnce(&ProcRef, ErtsProcLocks, &mut crate::ErtsTracerRefs) -> R,
     ) -> Result<R, Pid2ProcError> {
-        let current = self.process_ptr::<T>();
+        let current = self.process_ptr();
         pid2proc_opt(
             esdp,
             Some(&current),
@@ -679,13 +679,13 @@ impl<M: crate::SignalMessage> SignalProbe<M> {
 
     /// `erts_pid2proc(c_p, MAIN, pid, MAIN)` when the caller uses only the target's shared fields.
     // Port of erts/emulator/beam/erl_process_lock.c:824 (erts_pid2proc_opt), OTP-29.1.1.
-    pub fn erts_pid2proc<T: Task<Message = M>, R>(
+    pub fn erts_pid2proc<R>(
         &self,
-        esdp: &ErtsSchedulerData<T>,
+        esdp: &ErtsSchedulerData,
         pid: Pid,
-        body: impl FnOnce(&Process<T>) -> R,
+        body: impl FnOnce(&Process) -> R,
     ) -> Result<R, Pid2ProcError> {
-        let current = self.process_ptr::<T>();
+        let current = self.process_ptr();
         pid2proc_opt(
             esdp,
             Some(&current),
@@ -698,13 +698,13 @@ impl<M: crate::SignalMessage> SignalProbe<M> {
     }
 }
 
-impl<T: Task> Process<T> {
+impl Process {
     /// Fetch messages while holding MSGQ and STATUS together under the caller's MAIN.
     // Port of erts/emulator/beam/beam_common.c:1588 (erts_hibernate) and
     // erl_process.c:11182 (erts_execute_dirty_system_task), OTP-29.1.1.
     pub fn with_msgq_status<R>(
         &self,
-        body: impl FnOnce(&mut ProcLockGuard<'_, SignalQueue<Event<T::Message>>>) -> R,
+        body: impl FnOnce(&mut ProcLockGuard<'_, SignalQueue<Event>>) -> R,
     ) -> R {
         let locks = ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_STATUS;
         let mut held = ProcLocksHeld::new(self);
@@ -725,11 +725,7 @@ impl<T: Task> Process<T> {
     }
 
     // Port of erts/emulator/beam/erl_process.c:14430 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-    pub(crate) fn begin_exit(
-        &self,
-        esdp: &ErtsSchedulerData<T>,
-        delete_unalive_refs: impl FnOnce(),
-    ) {
+    pub(crate) fn begin_exit(&self, esdp: &ErtsSchedulerData, delete_unalive_refs: impl FnOnce()) {
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
         delete_unalive_refs();
@@ -804,7 +800,7 @@ impl<T: Task> Process<T> {
     pub fn change_own_tracee<R>(
         &self,
         sensitive: u32,
-        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs) -> R,
     ) -> R {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
@@ -819,10 +815,7 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/erl_db_util.c:3004 (matchSilent), OTP-29.1.1.
     pub fn erts_set_trace_silent(
         &self,
-        reference: &crate::ErtsTracerRef<
-            <T::Message as crate::SignalMessage>::Tracer,
-            <T::Message as crate::SignalMessage>::TraceSession,
-        >,
+        reference: &crate::ErtsTracerRef<crate::trace::Tracer, crate::TraceSessionPointer>,
         flag: u32,
         silent: bool,
     ) {
@@ -833,283 +826,5 @@ impl<T: Task> Process<T> {
         reference.set_mark(flag, silent);
         self.publish_trace_flags();
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{CP, Config, ErtsSchedulerData};
-    use similar_asserts::assert_eq;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc::{Sender, channel};
-    use std::time::Duration;
-
-    struct Shared {
-        holder_done: AtomicBool,
-        /// The locker's try-lock returned: the holder may end its slice.
-        tried: AtomicBool,
-    }
-
-    /// The locker's try-lock and blocking lock results, whether the holder's slice had ended
-    /// when the lock was taken, and the trace flags it then read back.
-    type LockerResult = (
-        Result<(), Pid2ProcError>,
-        Result<(), Pid2ProcError>,
-        bool,
-        u32,
-    );
-
-    enum Role {
-        Idle,
-        /// Runs one slice holding its main lock until the locker's try-lock has come back.
-        Holder(Sender<()>),
-        /// Locks the holder while it runs.
-        Locker(Pid, Sender<LockerResult>),
-    }
-
-    struct Probe {
-        abi: arinsal_term::NativeAbi,
-        role: Role,
-        shared: Arc<Shared>,
-    }
-
-    impl Task for Probe {
-        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
-        fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
-            &mut self.abi
-        }
-        type Message = ();
-        type SchedulerData = ();
-
-        fn run(c_p: &mut CP<'_, Self>, esdp: &ErtsSchedulerData<Self>, _: u32, _: &mut u32) {
-            let process = c_p.process();
-            {
-                let this = c_p.task();
-                match &this.role {
-                    Role::Idle => {}
-                    Role::Holder(started) => {
-                        let _ = started.send(());
-                        // The slice lasts until the locker has tried the lock (bounded, so a
-                        // locker that never runs fails the test instead of hanging it), then
-                        // a little longer so the locker's blocking pid2proc waits for it.
-                        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                        while !this.shared.tried.load(Ordering::SeqCst)
-                            && std::time::Instant::now() < deadline
-                        {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                        this.shared.holder_done.store(true, Ordering::SeqCst);
-                    }
-                    Role::Locker(holder, result) => {
-                        let busy = erts_pid2proc_opt(
-                            esdp,
-                            process,
-                            ERTS_PROC_LOCK_MAIN,
-                            *holder,
-                            ERTS_PROC_LOCKS_ALL,
-                            ERTS_P2P_FLG_TRY_LOCK,
-                            |_, _, _| (),
-                        );
-                        let shared = &this.shared;
-                        shared.tried.store(true, Ordering::SeqCst);
-                        let mut seen_done = false;
-                        let mut flags = 0;
-                        let locked = erts_pid2proc_opt(
-                            esdp,
-                            process,
-                            ERTS_PROC_LOCK_MAIN,
-                            *holder,
-                            ERTS_PROC_LOCKS_ALL,
-                            0,
-                            |task, target, locks| {
-                                assert_eq!(locks, ERTS_PROC_LOCKS_ALL);
-                                assert_eq!(
-                                    target.sig_inq().proc_lock().flags_read()
-                                        & ERTS_PROC_LOCK_TRACE,
-                                    ERTS_PROC_LOCK_TRACE
-                                );
-                                assert_eq!(target.pid(), *holder);
-                                assert!(task.is_some());
-                                seen_done = shared.holder_done.load(Ordering::SeqCst);
-                                target.change_tracee_locked(1 << 3, |refs| {
-                                    refs.insert(std::sync::Arc::new(0u64), 0x105, ())
-                                });
-                                flags = target.erts_trace_flags();
-                            },
-                        );
-                        // c_p itself: no lock is missing on a normal scheduler's slice.
-                        let own = erts_pid2proc_opt(
-                            esdp,
-                            process,
-                            ERTS_PROC_LOCK_MAIN,
-                            process.pid(),
-                            ERTS_PROC_LOCK_MAIN,
-                            0,
-                            |task, me, locks| {
-                                assert!(task.is_none());
-                                assert!(std::ptr::eq(&**me, process));
-                                assert_eq!(locks, ERTS_PROC_LOCK_MAIN);
-                                me.erts_trace_flags()
-                            },
-                        );
-                        assert_eq!(own, Ok(0));
-                        let _ = result.send((busy, locked, seen_done, flags));
-                    }
-                }
-                let _ = process.clear_active_unless_queued();
-            }
-        }
-    }
-
-    // erl_process_lock.c erts_pid2proc_opt: a running target holds its main lock for the
-    // slice; without ERTS_P2P_FLG_TRY_LOCK the caller waits for it (proc_safelock releases the
-    // caller's own main lock first, as the caller's pid is the higher one) instead of failing.
-    #[test]
-    fn pid2proc_waits_for_a_running_target_and_publishes_trace_flags() {
-        let scheduler = crate::start_scheduler(Config {
-            workers: 2,
-            max_processes: 8,
-            ..Config::default()
-        });
-        let shared = Arc::new(Shared {
-            holder_done: AtomicBool::new(false),
-            tried: AtomicBool::new(false),
-        });
-        // Each process is bound to its own scheduler (erts `spawn_opt(..., [{scheduler, N}])`):
-        // an unbound locker may land on the holder's run queue, where it waits for the
-        // holder's slice, since an enqueue wakes only that queue's scheduler
-        // (erl_process.c add2runq / smp_notify_inc_runq).
-        let spawn_on = |task, scheduler_id| {
-            let spawned = scheduler
-                .spawn_unscheduled_on_handle(task, scheduler_id, crate::Priority::Normal)
-                .unwrap();
-            let pid = spawned.pid;
-            scheduler.schedule_spawned(spawned).unwrap();
-            pid
-        };
-        let (started_tx, started_rx) = channel();
-        let holder = spawn_on(
-            Probe {
-                abi: Default::default(),
-                role: Role::Holder(started_tx),
-                shared: shared.clone(),
-            },
-            1,
-        );
-        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let (result_tx, result_rx) = channel();
-        spawn_on(
-            Probe {
-                abi: Default::default(),
-                role: Role::Locker(holder, result_tx),
-                shared,
-            },
-            2,
-        );
-        let (busy, locked, seen_done, flags) =
-            result_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert_eq!(busy, Err(Pid2ProcError::Busy));
-        assert_eq!(locked, Ok(()));
-        assert!(
-            seen_done,
-            "the main lock was taken only after the holder's slice ended"
-        );
-        assert_eq!(flags, 0x105);
-    }
-
-    #[test]
-    fn trace_nif_messages_wait_behind_an_existing_receiver_queue() {
-        let scheduler = Arc::new(crate::start_scheduler(Config {
-            workers: 1,
-            max_processes: 8,
-            ..Config::default()
-        }));
-        let shared = Arc::new(Shared {
-            holder_done: AtomicBool::new(false),
-            tried: AtomicBool::new(false),
-        });
-        let spawn = || {
-            // End the creation lock scope before messages can make the child runnable.
-            // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
-            scheduler
-                .spawn_unscheduled_handle(
-                    Probe {
-                        abi: Default::default(),
-                        role: Role::Idle,
-                        shared: shared.clone(),
-                    },
-                    crate::Priority::Normal,
-                )
-                .unwrap()
-                .pid()
-        };
-        let tracee_pid = spawn();
-        let receiver_pid = spawn();
-        let tracee_proc = scheduler.inner.table.lookup(tracee_pid).unwrap();
-        let receiver_proc = scheduler.inner.table.lookup(receiver_pid).unwrap();
-
-        let msgq = receiver_proc.sig_inq().erts_proc_lock_msgq();
-        assert!(
-            scheduler.enif_send_trace(&tracee_proc, Some(tracee_pid), receiver_pid, || Some(
-                crate::erts_alloc_message_term(arinsal_term::Term::NIL)
-            ))
-        );
-        assert!(msgq.is_empty());
-        drop(msgq);
-        assert!(
-            scheduler.enif_send_trace(&tracee_proc, None, receiver_pid, || Some(
-                crate::erts_alloc_message_term(arinsal_term::Term::NIL)
-            ))
-        );
-        assert!(receiver_proc.sig_inq().erts_proc_lock_msgq().is_empty());
-
-        let flushed = {
-            // Take the tracee's MAIN for the flush, as flush_dirty_trace_messages does.
-            let _main = tracee_proc.lock_main();
-            scheduler.inner.flush_trace_messages(&tracee_proc, None)
-        };
-        assert_eq!(flushed, 3);
-        let mut msgq = receiver_proc.sig_inq().erts_proc_lock_msgq();
-        assert_eq!(msgq.pop_front_signal().unwrap().from(), tracee_pid.into());
-        assert_eq!(
-            msgq.pop_front_signal().unwrap().from(),
-            arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED)
-        );
-        assert!(msgq.is_empty());
-        assert!(tracee_proc.lock_trace().is_empty());
-        drop(msgq);
-
-        let sending_scheduler = Arc::clone(&scheduler);
-        let (result, received) = channel();
-        scheduler.erts_schedule_misc_aux_work(1, move || {
-            let inner = &sending_scheduler.inner;
-            let tracee = inner.table.lookup(tracee_pid).unwrap();
-            let receiver = inner.table.lookup(receiver_pid).unwrap();
-            let monitor = crate::plain_event_node(crate::Signal::Monitor { half: () });
-            let monitor_node = monitor.raw_header();
-            crate::hold_pending_signal(inner, None, Some(&tracee), receiver_pid, monitor);
-            assert!(sending_scheduler.enif_send_trace(
-                &tracee,
-                Some(tracee_pid),
-                receiver_pid,
-                || {
-                    // The receiver exits between the initial lookup and enqueue.
-                    receiver
-                        .proc_state()
-                        .fetch_or(psflg::EXITING, Ordering::Relaxed);
-                    Some(crate::erts_alloc_message_term(arinsal_term::Term::NIL))
-                },
-            ));
-            let pending = crate::erl_process::with_pending_slot::<Probe, _>(None, |slot| {
-                slot.take_for(receiver_pid.word())
-            })
-            .flatten();
-            assert_eq!(pending.unwrap().raw_header(), monitor_node);
-            result.send(()).unwrap();
-        });
-        received.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 }

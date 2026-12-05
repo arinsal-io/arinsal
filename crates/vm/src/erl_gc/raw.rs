@@ -9,7 +9,7 @@ use super::{ErtsGcInfoReq, Process, reply_gc_info};
 
 // Port of erts/emulator/beam/erl_gc.c:3638 (erts_gc_info_request), OTP-29.1.1.
 pub(super) fn request_replies(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    esdp: &crate::ErtsSchedulerData,
     request: ErtsGcInfoReq,
     process: &mut Process,
 ) {
@@ -18,7 +18,7 @@ pub(super) fn request_replies(
     if schedulers > 1 {
         // SAFETY: the request's initial reference count covers all normal schedulers.
         unsafe {
-            arinsal_sched::erts_schedule_multi_misc_aux_work(
+            crate::erts_schedule_multi_misc_aux_work(
                 true,
                 1,
                 schedulers,
@@ -33,7 +33,7 @@ pub(super) fn request_replies(
 
 // Port of erts/emulator/beam/erl_gc.c:3547 (reply_gc_info), OTP-29.1.1.
 unsafe fn reply_gc_info_aux(arg: *mut c_void) {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         // SAFETY: request_replies gives this invocation one reference.
         unsafe { reply(esdp, arg.cast(), None) };
     })
@@ -41,7 +41,7 @@ unsafe fn reply_gc_info_aux(arg: *mut c_void) {
 }
 
 unsafe fn reply(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    esdp: &crate::ErtsSchedulerData,
     ptr: *mut ErtsGcInfoReq,
     requester: Option<&mut Process>,
 ) {

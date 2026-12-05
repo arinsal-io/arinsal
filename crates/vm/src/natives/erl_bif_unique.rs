@@ -50,18 +50,17 @@ fn option_flags(options: Term) -> Option<(bool, bool)> {
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_bif), OTP-29.1.1.
 #[inline(always)]
 fn unique_integer_bif(process: &mut Process, positive: bool) -> Term {
-    let value =
-        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.next_unique_integer(positive))
-            .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
+    let value = crate::erts_proc_sched_data_ref(process, |esdp| esdp.next_unique_integer(positive))
+        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value)
 }
 
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_monotonic_integer_bif), OTP-29.1.1.
 fn unique_monotonic_integer_bif(process: &mut Process, positive: bool) -> Term {
     let value = if positive {
-        arinsal_sched::unique::next_unique_monotonic_positive()
+        crate::unique::next_unique_monotonic_positive()
     } else {
-        arinsal_sched::unique::next_unique_monotonic()
+        crate::unique::next_unique_monotonic()
     };
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value)
 }

@@ -41,6 +41,7 @@ mod task;
 mod timer;
 pub mod utils;
 
+pub(crate) use asyncq::erts_async_max_threads;
 pub use asyncq::{
     AsyncReadyClean, erts_async_ready_clean, erts_check_async_ready, erts_init_async,
     set_async_threads,
@@ -791,7 +792,7 @@ pub(crate) struct PortCold {
     linebuf: Option<Box<LineBuf>>,
     /// `prt->async_open_port`: the `open_port` reference id and opener waiting for
     /// `erl_drv_init_ack`.
-    pub(crate) async_open: Option<(u64, arinsal_sched::Pid)>,
+    pub(crate) async_open: Option<(u64, crate::Pid)>,
     /// `port->common.u.alive.reg->name`, shared with the register table entry.
     pub(crate) reg_word: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
@@ -862,7 +863,7 @@ impl Port {
         driver: Arc<Driver>,
         id: arinsal_term::Term,
         name: Box<str>,
-        owner: arinsal_sched::Pid,
+        owner: crate::Pid,
         linked: bool,
     ) -> Self {
         // io.c:381-390 (create_port): a driver lock is shared, else the port gets its own.

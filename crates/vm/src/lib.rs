@@ -1,5 +1,4 @@
 //! Single-process BEAM interpreter for OTP 29 generic bytecode.
-extern crate self as arinsal_sched;
 
 mod atom_cache;
 mod beam_catches;
@@ -126,7 +125,7 @@ mod boot_loop1_shared_tests {
     fn collection_roots_only_the_live_registers() {
         let _node = crate::boot::test_node();
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         // `reg`, the register array the caller holds.
         let mut reg = [Term::NIL; 2];
         process.ensure_objv(2, &mut reg[..0]);

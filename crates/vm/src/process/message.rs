@@ -53,7 +53,7 @@ impl Message {
     /// known here.
     pub fn copy_from(term: Term) -> Result<MessageNode, VmError> {
         if !term.is_pointer() {
-            return Ok(arinsal_sched::erts_alloc_message_term(term));
+            return Ok(crate::erts_alloc_message_term(term));
         }
         // Port of erts/emulator/beam/erl_message.c:824 (erts_send_message),
         // OTP-29.1.1. Exact sizing keeps unused words out of long-lived
@@ -73,7 +73,7 @@ impl Message {
         term: Term,
         heap_frag: Option<arinsal_term::message::NodeFragment>,
     ) -> MessageNode {
-        let mut mp = arinsal_sched::erts_alloc_message_term(term);
+        let mut mp = crate::erts_alloc_message_term(term);
         mp.message_words_mut().data = heap_frag.map(MessageData::heap_frag);
         mp
     }
@@ -101,7 +101,7 @@ impl Message {
         words: usize,
         literals: &arinsal_term::LiteralAreas,
     ) -> MessageNode {
-        let mut mp = arinsal_sched::erts_alloc_message_term(term);
+        let mut mp = crate::erts_alloc_message_term(term);
         if words != 0 {
             let message = mp.message_words_mut();
             let mut heap_frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
@@ -127,7 +127,7 @@ impl Message {
         words: usize,
         literals: &arinsal_term::LiteralAreas,
     ) -> MessageNode {
-        let mut node = arinsal_sched::erts_alloc_message(words);
+        let mut node = crate::erts_alloc_message(words);
         node.set_from(from.into());
         let copied = match node.heap_fragment() {
             Some(mut fragment) => {
@@ -150,8 +150,8 @@ impl Message {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         // prepare_select_msg reserves two extra words for ErtsNifSelectSignalData.
         let mut node = match fd {
-            Some(_) => arinsal_sched::plain_event_node_with_fragment(Signal::NifSelect, words + 2),
-            None => arinsal_sched::erts_alloc_message(words + 2),
+            Some(_) => crate::plain_event_node_with_fragment(Signal::NifSelect, words + 2),
+            None => crate::erts_alloc_message(words + 2),
         };
         node.set_from(from);
         let mut fragment = node
@@ -364,7 +364,7 @@ impl Message {
         words: usize,
         build: impl FnOnce(&mut arinsal_term::message::FragmentMut<'_>) -> Option<(Pid, Term)>,
     ) -> Option<(Pid, MessageNode)> {
-        let mut node = arinsal_sched::erts_alloc_message(words);
+        let mut node = crate::erts_alloc_message(words);
         let (to, term) = build(&mut node.heap_fragment()?)?;
         node.set_from(to.into());
         node.message_words_mut().term = term;
@@ -375,15 +375,15 @@ impl Message {
     // Port of erts/emulator/beam/erl_process.h (erts_alloc_message_heap) and
     // erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
     pub(crate) fn alloc_message_heap(
-        receiver: &arinsal_sched::ProcRef<Process>,
+        receiver: &crate::ProcRef,
         current: Option<*mut Process>,
         from: Term,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Term,
-        queue: impl FnOnce(MessageNode, arinsal_sched::ErtsProcLocks),
+        queue: impl FnOnce(MessageNode, crate::ErtsProcLocks),
     ) {
         let receiver_locks = if current.is_some() {
-            arinsal_sched::ERTS_PROC_LOCK_MAIN
+            crate::ERTS_PROC_LOCK_MAIN
         } else {
             0
         };
@@ -392,20 +392,20 @@ impl Message {
         erts_alloc_message_heap_state(receiver, current, &mut state, words, |heap, psd| {
             let (build, queue) = build_and_queue.take().expect("one message allocation");
             let mp = MessageHeapBuilder::with_process_heap(heap, words, |hp| {
-                let mut mp = arinsal_sched::erts_alloc_message(0);
+                let mut mp = crate::erts_alloc_message(0);
                 crate::trace_bp::adjust_memory_break(psd, -(words as i64));
                 mp.message_words_mut().term = build(hp);
                 mp.set_from(from);
                 mp
             });
-            queue(mp, arinsal_sched::ERTS_PROC_LOCK_MAIN);
+            queue(mp, crate::ERTS_PROC_LOCK_MAIN);
         });
         if let Some((build, queue)) = build_and_queue {
             queue(
                 Self::alloc_message_fragment(
                     from,
                     words,
-                    state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
+                    state & crate::psflg::OFF_HEAP_MSGQ != 0,
                     |fragment| fragment.build_message_heap(build),
                 ),
                 receiver_locks,
@@ -418,13 +418,13 @@ impl Message {
     // Port of erts/emulator/beam/erl_message.c (erts_factory_message_create,
     // erts_factory_undo, erts_factory_trim_and_close), OTP-29.1.1.
     pub(crate) fn factory_message_create(
-        receiver: Option<&arinsal_sched::ProcRef<Process>>,
+        receiver: Option<&crate::ProcRef>,
         from: Term,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
-        queue: impl FnOnce(MessageNode, arinsal_sched::ErtsProcLocks),
+        queue: impl FnOnce(MessageNode, crate::ErtsProcLocks),
     ) -> bool {
-        let mut state = receiver.map_or(arinsal_sched::psflg::OFF_HEAP_MSGQ, |receiver| {
+        let mut state = receiver.map_or(crate::psflg::OFF_HEAP_MSGQ, |receiver| {
             receiver.proc_state().load(Ordering::Relaxed)
         });
         let mut build_and_queue = Some((build, queue));
@@ -434,7 +434,7 @@ impl Message {
                 let (build, queue) = build_and_queue.take().expect("one message allocation");
                 let mark = heap.factory_mark();
                 let mp = MessageHeapBuilder::with_process_factory(heap, words, |hp| {
-                    let mut mp = arinsal_sched::erts_alloc_message(0);
+                    let mut mp = crate::erts_alloc_message(0);
                     crate::trace_bp::adjust_memory_break(psd, -(words as i64));
                     mp.message_words_mut().term = build(hp)?;
                     mp.set_from(from);
@@ -444,15 +444,15 @@ impl Message {
                     heap.factory_undo(mark);
                     return;
                 };
-                queue(mp, arinsal_sched::ERTS_PROC_LOCK_MAIN);
+                queue(mp, crate::ERTS_PROC_LOCK_MAIN);
                 built = true;
             });
         }
         if let Some((build, queue)) = build_and_queue {
-            let mut node = if state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0 {
-                arinsal_sched::erts_alloc_message(words)
+            let mut node = if state & crate::psflg::OFF_HEAP_MSGQ != 0 {
+                crate::erts_alloc_message(words)
             } else {
-                let mut node = arinsal_sched::erts_alloc_message(0);
+                let mut node = crate::erts_alloc_message(0);
                 if words != 0 {
                     let fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
                     node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
@@ -480,7 +480,7 @@ impl Message {
         build: impl FnOnce(&mut FragmentMut<'_>) -> Term,
     ) -> MessageNode {
         if off_heap {
-            let mut node = arinsal_sched::erts_alloc_message(words);
+            let mut node = crate::erts_alloc_message(words);
             node.set_from(from);
             let term = build(&mut node.heap_fragment().expect("inline heap fragment"));
             node.message_words_mut().term = term;
@@ -488,7 +488,7 @@ impl Message {
         } else {
             // in_message_fragment: `erts_alloc_message(0, NULL)`, then
             // `mp->data.heap_frag = new_message_buffer(sz)`.
-            let mut node = arinsal_sched::erts_alloc_message(0);
+            let mut node = crate::erts_alloc_message(0);
             node.set_from(from);
             let message = node.message_words_mut();
             let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
@@ -527,7 +527,7 @@ impl Message {
     ) -> MessageNode {
         if heap.is_empty() {
             // Nothing was built: an immediate or literal term (`data.attached == NULL`).
-            return arinsal_sched::erts_alloc_message_term(term);
+            return crate::erts_alloc_message_term(term);
         }
         Self::from_message_buffer(term, heap.into_fragment())
     }
@@ -570,36 +570,20 @@ impl Message {
             Some(arinsal_term::message::MessageHeap::Node(node)) => {
                 Self::from_nif_env(term, Some(node))
             }
-            None => arinsal_sched::erts_alloc_message_term(term),
+            None => crate::erts_alloc_message_term(term),
         }
     }
 }
 
-impl arinsal_sched::SignalMessage for Message {
-    type MonitorData = crate::proc_create::ProcessMonitorData;
-    type Tracer = crate::trace::Tracer;
-    type TraceSession = crate::TraceSessionPointer;
-    type TraceSessionOwner = crate::TraceSessionRef;
-    type MonitorHalf = crate::proc_create::ProcessMonitor;
-    fn monitor_reference(half: &Self::MonitorHalf) -> u64 {
-        half.view().reference()
-    }
-
-    fn trace_session_owner(session: &Self::TraceSession) -> Option<Self::TraceSessionOwner> {
-        session.reference()
-    }
-
-    fn erts_ref_trace_session(session: &Self::TraceSession) -> Self::TraceSessionOwner {
-        session.erts_ref_trace_session()
-    }
+impl Message {
     /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
     /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
     /// unlink or its acknowledgement an unlink operation.
-    unsafe fn take_host(tag: usize, header: std::ptr::NonNull<u8>) -> arinsal_sched::Signal<Self> {
+    pub(crate) unsafe fn take_host(tag: usize, header: std::ptr::NonNull<u8>) -> crate::Signal {
         use arinsal_term::message::sigtag;
         type Half = crate::proc_create::ProcessMonitorData;
-        // SAFETY: the contract of `SignalMessage::take_host`, passed on to the host's owner.
-        let event: Event<Message> = unsafe {
+        // SAFETY: the contract of `Message::take_host`, passed on to the host's owner.
+        let event: Event = unsafe {
             match sigtag::op(tag) {
                 sigtag::OP_MONITOR
                 | sigtag::OP_DEMONITOR
@@ -609,13 +593,13 @@ impl arinsal_sched::SignalMessage for Message {
                     crate::monitor_link::UnlinkOp::take_host::<
                         crate::proc_create::MonitorInfo,
                         crate::proc_create::OriginMonitor,
-                        Event<Message>,
+                        Event,
                     >(tag, header)
                 }
                 sigtag::OP_GROUP_LEADER => {
-                    return arinsal_sched::Signal::GroupLeader(
-                        arinsal_sched::GroupLeaderRequest::take_host(header),
-                    );
+                    return crate::Signal::GroupLeader(crate::GroupLeaderRequest::take_host(
+                        header,
+                    ));
                 }
                 op => unreachable!("signal op {op} is not host-overlaid"),
             }
@@ -626,55 +610,52 @@ impl arinsal_sched::SignalMessage for Message {
     /// The monitor and demonitor signals are the monitor halves' own nodes, in the data both
     /// halves share (erl_proc_sig_queue.c, erts_proc_sig_send_monitor and
     /// erts_proc_sig_send_demonitor queue the `ErtsMonitor` itself), so they allocate nothing.
-    fn signal_node(
-        from_term: Term,
-        signal: arinsal_sched::Signal<Self>,
-    ) -> arinsal_sched::OwnedSignal<Event<Self>> {
+    pub(crate) fn signal_node(from_term: Term, signal: crate::Signal) -> crate::OwnedSignal<Event> {
         use crate::proc_create::ProcessMonitorData;
         let signal = match signal {
-            arinsal_sched::Signal::ProcessInfo(request) => return request.into_signal(),
+            crate::Signal::ProcessInfo(request) => return request.into_signal(),
             // Port of erts/emulator/beam/erl_proc_sig_queue.c
             // (erts_proc_sig_send_rpc_request_prio), OTP-29.1.1.
-            arinsal_sched::Signal::Rpc(rpc) => return rpc.into_signal(),
-            arinsal_sched::Signal::MonitorDownHalf { half, reason } => {
+            crate::Signal::Rpc(rpc) => return rpc.into_signal(),
+            crate::Signal::MonitorDownHalf { half, reason } => {
                 return ProcessMonitorData::half_down_signal(half, reason);
             }
             signal => signal,
         };
-        if let arinsal_sched::Signal::Unlink { from, id } = signal {
+        if let crate::Signal::Unlink { from, id } = signal {
             return crate::monitor_link::UnlinkOp::new(from, id).into_signal::<
                 crate::proc_create::MonitorInfo,
                 crate::proc_create::OriginMonitor,
-                Event<Message>,
+                Event,
             >(false);
         }
-        if let arinsal_sched::Signal::UnlinkAckSignal { from, id } = signal {
+        if let crate::Signal::UnlinkAckSignal { from, id } = signal {
             return crate::monitor_link::UnlinkOp::new(from, id).into_signal::<
                 crate::proc_create::MonitorInfo,
                 crate::proc_create::OriginMonitor,
-                Event<Message>,
+                Event,
             >(true);
         }
         use crate::monitor_link::node_type::MONITOR_RESOURCE;
         match signal {
-            arinsal_sched::Signal::Monitor { half }
+            crate::Signal::Monitor { half }
                 if (from_term.is_pid() || half.view().kind() == MONITOR_RESOURCE)
                     && half.view().is_target()
                     && half.origin_id() == from_term =>
             {
                 ProcessMonitorData::half_signal(half)
             }
-            arinsal_sched::Signal::DemonitorOrigin(half)
+            crate::Signal::DemonitorOrigin(half)
                 if (from_term.is_pid() || half.view().kind() == MONITOR_RESOURCE)
                     && !half.view().is_target() =>
             {
                 ProcessMonitorData::half_signal(half)
             }
-            signal => arinsal_sched::plain_event_node(signal),
+            signal => crate::plain_event_node(signal),
         }
     }
 
-    fn monitor_signal_origin(signal: &arinsal_sched::OwnedSignal<Event<Self>>) -> Term {
+    pub(crate) fn monitor_signal_origin(signal: &crate::OwnedSignal<Event>) -> Term {
         if signal.is_host() {
             return crate::monitor_link::queued_monitor_origin(signal.raw_header());
         }
@@ -713,7 +694,7 @@ fn erts_try_alloc_message_on_heap_fields(
     state: u32,
     sz: usize,
 ) -> bool {
-    use arinsal_sched::psflg;
+    use crate::psflg;
     state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
         && heap.gc_enabled()
         && heap.halloc_words_left().is_some_and(|left| left > sz)
@@ -724,7 +705,7 @@ fn erts_try_alloc_message_on_heap_fields(
 /// the message (`erts_proc_sig_decode_dist`).
 // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
 pub(crate) fn erts_queue_dist_message(
-    sched: &arinsal_sched::Scheduler<Process>,
+    sched: &crate::Scheduler,
     rcvr: Pid,
     dist_ext: crate::dist::DistInput<'_>,
     token: Term,

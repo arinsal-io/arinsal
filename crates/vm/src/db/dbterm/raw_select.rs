@@ -36,8 +36,8 @@ fn find_ptr<'tree, S: StackStorage>(
     stack: &DbTreeStack<S>,
     current: NonNull<TreeNode>,
 ) -> &'tree mut Link {
-    debug_assert_eq!(stack.entries.top(stack.pos), Some(current));
-    let Some(parent) = stack.entries.top(stack.pos - 1) else {
+    debug_assert_eq!(stack.top_ptr(0), Some(current));
+    let Some(parent) = stack.top_ptr(1) else {
         return root;
     };
     // SAFETY: the stack contains owner pointers from this unchanged tree. The exclusive root
@@ -76,7 +76,7 @@ pub(in crate::db) fn traverse_modify<S: StackStorage>(
 ) -> Result<bool, EtsError> {
     let prev = |stack: &mut DbTreeStack<S>, root: &Link, key| {
         stack.find_prev(root, key, keypos)?;
-        stack.entries.top(stack.pos)
+        stack.top_ptr(0)
     };
     // find_next_from_pb_key positions the stack at the first key above the upper
     // bound. traverse_backwards then starts at the predecessor of that key.
@@ -89,7 +89,7 @@ pub(in crate::db) fn traverse_modify<S: StackStorage>(
         prev(stack, root, key)
     } else {
         stack.push_right_spine(root);
-        stack.entries.top(stack.pos)
+        stack.top_ptr(0)
     };
     let mut last_key = last;
     while let Some(current) = next {

@@ -30,7 +30,7 @@ impl Process {
     ) -> arinsal_term::GcStats {
         // Port of erts/emulator/beam/erl_gc.c:1022-1023 (garbage_collect_hibernate),
         // OTP-29.1.1: a dirty hibernation subsumes the pending collections.
-        let dirty = arinsal_sched::current_scheduler_type().is_dirty();
+        let dirty = crate::current_scheduler_type().is_dirty();
         if hibernate && dirty {
             self.heap.set_flag(
                 F_DIRTY_GC_HIBERNATE | F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC,
@@ -90,7 +90,7 @@ impl Process {
         }
         // Port of erts/emulator/beam/erl_gc.c:800-937 (garbage_collect switches to GC before
         // collection setup and restores the saved state after the collection), OTP-29.1.1.
-        let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Gc);
+        let _msacc = crate::erts_msacc_push_and_set_state(crate::MsaccState::Gc);
         crate::proc_create::raw::set_proc_state_gc(self, true);
         // Port of erl_gc.c:2616 (`setup_rootset` with no dictionary and an empty message
         // queue): the stack is scanned in place and `extra` is rooted directly, as in
@@ -125,8 +125,7 @@ impl Process {
         {
             // Port of erts/emulator/beam/erl_gc.c:800-937 (garbage_collect enters GC before
             // minor_collection / major_collection and restores the saved state), OTP-29.1.1.
-            let _msacc =
-                arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Gc);
+            let _msacc = crate::erts_msacc_push_and_set_state(crate::MsaccState::Gc);
             let stats = self
                 .heap
                 .collect_live_hf_end(objv, extra, min_free, live_hf_end);
@@ -308,7 +307,7 @@ impl Process {
     // (check_for_possibly_long_gc) and 500-603 (delay_garbage_collection), OTP-29.1.1.
     fn delay_for_dirty_gc(&mut self, need: usize, fcalls: i32) -> Option<u32> {
         // A dirty scheduler collects in place.
-        if arinsal_sched::current_scheduler_type().is_dirty() {
+        if crate::current_scheduler_type().is_dirty() {
             return None;
         }
         let process = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
@@ -350,7 +349,7 @@ impl Process {
 
     // Port of erts/emulator/beam/erl_gc.c:688 (check_for_possibly_long_gc), OTP-29.1.1.
     pub(crate) fn check_for_possibly_long_gc(
-        process: &crate::erl_process::Process<Self>,
+        process: &crate::erl_process::Process,
         heap: &mut ProcessHeap,
         young_words: usize,
         major: bool,
@@ -373,8 +372,7 @@ impl Process {
             if heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ == 0 {
                 return false;
             }
-            let sig_cont =
-                arinsal_sched::SigContRef::<arinsal_sched::Event<Message>>::new(&heap.abi.sig_qs);
+            let sig_cont = crate::SigContRef::<crate::Event>::new(&heap.abi.sig_qs);
             if let Some(len) = sig_cont.private_queue_len(limit - size, ERTS_LONG_GC_MAX_NMSIGS)
                 && size + len < limit
             {

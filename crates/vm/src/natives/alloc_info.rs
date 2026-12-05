@@ -4,9 +4,9 @@
 //! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info), OTP-29.1.1.
 
 use super::{MemorySources, Process, VmError, badarg};
+use crate::{ProcRef, Scheduler};
 use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats, Strategy};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{ProcRef, Scheduler};
 use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
 use arinsal_term::{Term, global_atoms};
 use std::sync::Arc;
@@ -68,14 +68,14 @@ pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Resul
 // Port of erts/emulator/beam/erl_alloc.c (ErtsAllocInfoReq), OTP-29.1.1.
 struct ErtsAllocInfoReq {
     refc: AtomicUsize,
-    proc: ProcRef<Process>,
+    proc: ProcRef,
     reference: OwnedTerm,
     allocators: Vec<(&'static str, Option<super::AllocatorSystemInfo>)>,
     sources: Option<MemorySources>,
     requester: usize,
     only_sizes: bool,
     internal: bool,
-    scheduler: Arc<Scheduler<Process>>,
+    scheduler: Arc<Scheduler>,
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
@@ -108,10 +108,9 @@ fn erts_request_alloc_info(
         .map(|name| (name, super::allocator_reply_spec(name, &configured)))
         .collect::<Vec<_>>();
     let scheduler = process.runtime.scheduler()?;
-    let (proc, requester) = arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        (arinsal_sched::erts_current_proc_ref(esdp), esdp.no())
-    })
-    .expect("allocator info BIF runs on a normal scheduler");
+    let (proc, requester) =
+        crate::erts_get_scheduler_data(|esdp| (crate::erts_current_proc_ref(esdp), esdp.no()))
+            .expect("allocator info BIF runs on a normal scheduler");
     let aux_threads = arinsal_erts_process::ssi::erts_no_aux_work_threads() as usize;
     let request = ErtsAllocInfoReq {
         refc: AtomicUsize::new(aux_threads - 1),

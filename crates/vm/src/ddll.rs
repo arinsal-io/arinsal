@@ -15,8 +15,8 @@ use crate::drv::io::{
     Awaiting, DeHandle, DriverListWrite, HandleState, ProcEntry, Status, driver_list_read,
     driver_list_write, driver_name_atom,
 };
+use crate::{Pid, Scheduler};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::{
     HeapReservation, Term, TermBuilder, from_owned, global_atoms, pflags, to_owned,
 };
@@ -110,7 +110,7 @@ fn filename(term: Term) -> Option<String> {
 }
 
 // Port of erts/emulator/beam/erl_bif_ddll.c (erts_ddll_dereference_driver), OTP-29.1.1.
-fn dereference_driver(scheduler: &Scheduler<Process>, handle: &Arc<DeHandle>) {
+fn dereference_driver(scheduler: &Scheduler, handle: &Arc<DeHandle>) {
     if handle.dereference() {
         raw::schedule_no_more_references(scheduler, handle);
     }
@@ -118,7 +118,7 @@ fn dereference_driver(scheduler: &Scheduler<Process>, handle: &Arc<DeHandle>) {
 
 // Port of erl_bif_ddll.c (dereference_all_processes), OTP-29.1.1.
 fn dereference_all_processes(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     handle: &Arc<DeHandle>,
     state: &mut HandleState,
 ) {
@@ -193,7 +193,7 @@ fn add_proc(state: &mut HandleState, pid: Term, awaiting: Awaiting, dereferenced
     let reference = if awaiting == Awaiting::Loaded {
         0
     } else {
-        arinsal_sched::unique::next_ref_id()
+        crate::unique::next_ref_id()
     };
     state.procs = Some(Box::new(ProcEntry {
         pid,
@@ -220,7 +220,7 @@ fn retain_procs(state: &mut HandleState, mut retain: impl FnMut(&ProcEntry) -> b
 
 /// Port of erl_bif_ddll.c (notify_all), OTP-29.1.1.
 fn notify_all(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     state: &mut HandleState,
     name: &[u8],
     awaiting: Awaiting,
@@ -372,7 +372,7 @@ fn load_error_atom(code: i32) -> Option<&'static str> {
 
 /// Port of erl_bif_ddll.c (notify_proc), OTP-29.1.1.
 fn notify_proc(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     to: Pid,
     reference: u64,
     name: Term,
@@ -397,8 +397,7 @@ fn notify_proc(
                 let name = arinsal_term::copy_struct(name, heap, name_words)
                     .expect("driver name heap size");
                 let mut builder = TermBuilder::new(heap);
-                let reference =
-                    builder.local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
+                let reference = builder.local_ref(crate::unique::ordinary_ref_words(reference));
                 let tag = if let Some((code, atom)) = error {
                     let error = atom.unwrap_or_else(|| {
                         builder.tuple2(
@@ -537,7 +536,7 @@ pub(crate) fn try_load(
 // Port of erl_bif_ddll.c (erl_ddll_try_load_3), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn try_load_locked(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     list: &mut DriverListWrite,
     pid: Term,
     path: &[u8],
@@ -953,7 +952,7 @@ pub(crate) fn monitor(
             }
         }
     };
-    let id = arinsal_sched::unique::next_ref_id();
+    let id = crate::unique::next_ref_id();
     let reference = crate::signals::reference(process, id);
     c_p.erts_proc_unlock_main();
     notify_proc(scheduler, pid, id, name_term, kind, tag, None);
@@ -970,7 +969,7 @@ pub(crate) fn demonitor(process: &mut Process, reference: Term) -> Result<Term, 
             .then_some(Term::atom(arinsal_term::atoms::TRUE))
             .ok_or_else(badarg);
     };
-    let id = arinsal_sched::unique::ordinary_ref_key(numbers);
+    let id = crate::unique::ordinary_ref_key(numbers);
     if process.heap.has_flag(pflags::F_USING_DDLL) {
         let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
         let pid = c_p.pid().into();
@@ -1044,8 +1043,8 @@ pub(crate) fn format_error(process: &mut Process, code: Term) -> Result<Term, Vm
 /// Port of erl_bif_ddll.c:958 (erts_ddll_proc_dead).
 pub(crate) fn proc_dead(
     runtime: &crate::process::Runtime,
-    scheduler: &Scheduler<Process>,
-    c_p: &crate::erl_process::Process<Process>,
+    scheduler: &Scheduler,
+    c_p: &crate::erl_process::Process,
 ) {
     let pid = c_p.pid().into();
     c_p.erts_proc_unlock_main();
@@ -1109,7 +1108,7 @@ pub(crate) fn reference_referenced(driver: &Driver) {
 
 /// Port of erl_bif_ddll.c:1103 (erts_ddll_dereference_driver): the reference of
 /// [`reference_referenced`] ends, which may complete a pending unload.
-pub(crate) fn dereference_referenced(scheduler: &Scheduler<Process>, driver: &Driver) {
+pub(crate) fn dereference_referenced(scheduler: &Scheduler, driver: &Driver) {
     port_freed(scheduler, driver);
 }
 
@@ -1124,7 +1123,7 @@ pub(crate) fn port_closed(driver: &Driver) {
 
 /// Port of io.c:489 (erts_port_free, erts_ddll_dereference_driver): the freed port's
 /// reference to the driver handle ends.
-pub(crate) fn port_freed(scheduler: &Scheduler<Process>, driver: &Driver) {
+pub(crate) fn port_freed(scheduler: &Scheduler, driver: &Driver) {
     if let Some(handle) = driver.handle() {
         dereference_driver(scheduler, handle);
     }
@@ -1133,7 +1132,7 @@ pub(crate) fn port_freed(scheduler: &Scheduler<Process>, driver: &Driver) {
 /// Port of erts/emulator/beam/io.c:7318 (driver_lock_driver) and
 /// erl_bif_ddll.c:1022 (erts_ddll_lock_driver): the driver becomes permanent.
 /// `false` for a driver that is not dynamically loaded.
-pub(crate) fn lock_driver(scheduler: &Scheduler<Process>, driver: &Driver) -> bool {
+pub(crate) fn lock_driver(scheduler: &Scheduler, driver: &Driver) -> bool {
     let mut list = driver_list_write();
     let Some(handle) = driver.handle() else {
         return false;

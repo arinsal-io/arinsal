@@ -5,12 +5,11 @@
 //! system messages (`system_monitor`, `system_profile` and logger events); one dispatcher
 //! thread delivers them in order. `SYS_MSG_TYPE_PROC_MSG` is sent by `erts_send_sys_msg_proc`.
 
-use crate::Process;
 use crate::drv::erl_trace::{SYS_MESSAGE_QUEUE, SysMessageQueue, SysMsgQ};
 use crate::natives::sys::{printf_t, reset_system_logger};
 use crate::process::{Message, Runtime};
+use crate::{Pid, Scheduler};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::io::Write as _;
@@ -21,7 +20,7 @@ mod raw;
 pub(crate) use crate::drv::erl_trace::SysMsgType;
 
 struct NodeHandle {
-    scheduler: Arc<Scheduler<Process>>,
+    scheduler: Arc<Scheduler>,
     runtime: &'static Runtime,
 }
 
@@ -104,7 +103,7 @@ pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: SysMsg) {
 
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
 fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue, node: NodeHandle) {
-    use arinsal_sched::{
+    use crate::{
         erts_thr_progress_active, erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
         erts_thr_progress_update,
     };

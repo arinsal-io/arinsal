@@ -18,10 +18,8 @@ use raw::{
 // Port of erts/emulator/beam/bif.h:343-434 (ERTS_BIF_PREP_TRAP1..4, BIF_TRAP1..4: `Eterm* reg =
 // erts_proc_sched_data((p))->registers->x_reg_array.d`), OTP-29.1.1.
 pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
-    let registers = arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
-        arinsal_sched::erts_sched_registers(esdp)
-            .registers_addr
-            .get()
+    let registers = crate::erts_proc_sched_data_ref(c_p, |esdp| {
+        crate::erts_sched_registers(esdp).registers_addr.get()
     })
     .unwrap_or(0);
     &mut crate::native_hooks::registers_at(registers as *mut arinsal_beamasm::SchedulerRegisters)
@@ -559,7 +557,7 @@ mod tests {
         };
 
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| Term::small(value).unwrap();

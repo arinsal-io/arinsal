@@ -8,10 +8,10 @@
 
 use crate::Process;
 use crate::natives::bif::{bif_badarg, bif_badarg_with_cause};
+use crate::process_lock::{ERTS_PROC_LOCK_MAIN, ErtsProcLocks, erts_proc_safelock_main};
 use crate::register::{Kind, ProcessReg, RegId, RegReadGuard, RegWriteGuard, RegisterTable};
+use crate::{Pid, erts_get_scheduler_data, erts_pid2proc};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::process_lock::{ERTS_PROC_LOCK_MAIN, ErtsProcLocks, erts_proc_safelock_main};
-use arinsal_sched::{Pid, erts_get_scheduler_data, erts_pid2proc};
 use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms};
 
 /// `register/2`: `erts_register_name`; a failure is `BADARG | EXF_HAS_EXT_INFO` with the
@@ -48,7 +48,7 @@ fn erts_register_name(process: &mut Process, name: Term, id: Term) -> Result<(),
             0
         };
         let mut table = reg_safe_write_lock(&rt.reg, c_p, &mut caller_locks);
-        let register = |table: &mut ProcessReg, target: &crate::erl_process::Process<Process>| {
+        let register = |table: &mut ProcessReg, target: &crate::erl_process::Process| {
             if target.registered_name().is_some() {
                 return Err(registered_name());
             }
@@ -63,7 +63,7 @@ fn erts_register_name(process: &mut Process, name: Term, id: Term) -> Result<(),
             }
             register(&mut table, c_p)
         } else {
-            let result = erts_get_scheduler_data::<Process, _>(|esdp| {
+            let result = erts_get_scheduler_data(|esdp| {
                 erts_pid2proc(esdp, c_p, 0, pid, ERTS_PROC_LOCK_MAIN, 0, |target| {
                     let result = register(&mut table, target);
                     drop(table);
@@ -119,7 +119,7 @@ fn registered_name() -> Atom {
 // Port of erts/emulator/beam/register.c (reg_safe_write_lock), OTP-29.1.1.
 fn reg_safe_write_lock<'a>(
     registry: &'a RegisterTable,
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     caller_locks: &mut ErtsProcLocks,
 ) -> RegWriteGuard<'a> {
     if *caller_locks != 0 {
@@ -135,7 +135,7 @@ fn reg_safe_write_lock<'a>(
 // Port of erts/emulator/beam/register.c (reg_safe_read_lock, erts_whereis_name_to_id), OTP-29.1.1.
 fn reg_read_lock<'a>(
     registry: &'a RegisterTable,
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
 ) -> RegReadGuard<'a> {
     if let Some(table) = registry.try_read() {
         return table;
@@ -154,7 +154,7 @@ pub(crate) fn whereis(process: &Process, name: Atom) -> Option<RegId> {
 
 pub(crate) fn whereis_from_process(
     runtime: &crate::process::Runtime,
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     name: Atom,
 ) -> Option<RegId> {
     reg_read_lock(&runtime.reg, c_p).fetch(name)
@@ -162,7 +162,7 @@ pub(crate) fn whereis_from_process(
 
 /// Retain a live `rp->p` before releasing the registry lock.
 // Port of erts/emulator/beam/register.c (erts_whereis_process, ERTS_P2P_FLG_INC_REFC), OTP-29.1.1.
-pub(crate) fn whereis_process(process: &Process, name: Atom) -> Option<crate::ProcRef<Process>> {
+pub(crate) fn whereis_process(process: &Process, name: Atom) -> Option<crate::ProcRef> {
     let c_p =
         crate::proc_create::raw::bif_process_fields(std::ptr::from_ref(process).cast_mut().cast());
     let table = reg_read_lock(&process.runtime.reg, c_p);
@@ -172,7 +172,7 @@ pub(crate) fn whereis_process(process: &Process, name: Atom) -> Option<crate::Pr
     (target
         .proc_state()
         .load(std::sync::atomic::Ordering::Acquire)
-        & arinsal_sched::psflg::EXITING
+        & crate::psflg::EXITING
         == 0)
         .then(|| target.inc_refc())
 }
@@ -198,7 +198,7 @@ pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
 // Port of erts/emulator/beam/register.c (erts_unregister_name), OTP-29.1.1.
 pub(crate) fn erts_unregister_name(
     rt: &crate::process::Runtime,
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     name: Option<Atom>,
 ) -> bool {
     let mut caller_locks = ERTS_PROC_LOCK_MAIN;

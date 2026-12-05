@@ -1,13 +1,13 @@
 //! Raw thread-specific slot of `erts_sched_data_key`.
 // Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_data), OTP-29.1.1.
 
-use crate::{ErtsSchedulerData, Task};
+use crate::ErtsSchedulerData;
 use arinsal_erts_process::sched_data_key;
 use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) use arinsal_erts_process::sched_data_key::Previous;
 
@@ -15,30 +15,24 @@ pub(super) use arinsal_erts_process::sched_data_key::Previous;
 // Port of erts/emulator/beam/erl_process.c (erts_aligned_scheduler_data,
 // erts_init_scheduling), OTP-29.1.1.
 #[repr(C, align(64))]
-pub(crate) struct SchedulerSlot<T: Task> {
-    data: UnsafeCell<MaybeUninit<ErtsSchedulerData<T>>>,
+pub(crate) struct SchedulerSlot {
+    data: UnsafeCell<MaybeUninit<ErtsSchedulerData>>,
     initialized: AtomicBool,
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_aligned_scheduler_data), OTP-29.1.1.
-static ALIGNED_SCHEDULER_DATA: OnceLock<(TypeId, AtomicPtr<()>, usize)> = OnceLock::new();
+static ALIGNED_SCHEDULER_DATA: OnceLock<&'static [SchedulerSlot]> = OnceLock::new();
 
 // SAFETY: the slot has permanent storage and is initialized once at boot. Cross-thread
 // reads use the immutable SSI pointer, atomics or thread-progress-protected fields.
-unsafe impl<T: Task> Sync for SchedulerSlot<T> {}
+unsafe impl Sync for SchedulerSlot {}
 
-impl<T: Task> SchedulerSlot<T> {
+impl SchedulerSlot {
     /// Publish the permanent array allocated for the normal schedulers.
     pub(crate) fn init_normal(count: usize) -> &'static [Self] {
         let slots = Self::allocate(count);
         assert!(
-            ALIGNED_SCHEDULER_DATA
-                .set((
-                    TypeId::of::<T>(),
-                    AtomicPtr::new(slots.as_ptr().cast_mut().cast()),
-                    count,
-                ))
-                .is_ok(),
+            ALIGNED_SCHEDULER_DATA.set(slots).is_ok(),
             "normal scheduler data is initialized once per OS process"
         );
         slots
@@ -46,13 +40,9 @@ impl<T: Task> SchedulerSlot<T> {
 
     /// The process-wide array used by `ERTS_SCHEDULER_IX`.
     pub(crate) fn normal_schedulers() -> &'static [Self] {
-        let (task, data, count) = ALIGNED_SCHEDULER_DATA
+        ALIGNED_SCHEDULER_DATA
             .get()
-            .expect("normal scheduler data is initialized");
-        assert_eq!(*task, TypeId::of::<T>());
-        // SAFETY: init_normal published count slots of the checked task type. The array
-        // has process lifetime and each slot synchronizes access to its scheduler data.
-        unsafe { std::slice::from_raw_parts(data.load(Ordering::Relaxed).cast::<Self>(), *count) }
+            .expect("normal scheduler data is initialized")
     }
 
     pub(crate) fn allocate(count: usize) -> &'static [Self] {
@@ -66,9 +56,9 @@ impl<T: Task> SchedulerSlot<T> {
         )
     }
 
-    pub(crate) fn init(&'static self, data: ErtsSchedulerData<T>) -> &'static ErtsSchedulerData<T> {
+    pub(crate) fn init(&'static self, data: ErtsSchedulerData) -> &'static ErtsSchedulerData {
         debug_assert!(!self.initialized.load(Ordering::Relaxed));
-        let ptr = self.data.get().cast::<ErtsSchedulerData<T>>();
+        let ptr = self.data.get().cast::<ErtsSchedulerData>();
         // SAFETY: erts_init_scheduling initializes each slot once before any scheduler starts.
         let esdp = unsafe {
             ptr.write(data);
@@ -78,7 +68,7 @@ impl<T: Task> SchedulerSlot<T> {
         esdp
     }
 
-    pub(crate) fn get(&self) -> *const ErtsSchedulerData<T> {
+    pub(crate) fn get(&self) -> *const ErtsSchedulerData {
         if self.initialized.load(Ordering::Acquire) {
             self.data.get().cast()
         } else {
@@ -125,18 +115,23 @@ impl<T: Task> SchedulerSlot<T> {
         crate::erl_process::dirty_scheduler_loop(self.data().expect("initialized scheduler data"));
     }
 
-    pub(crate) fn data(&self) -> Option<&ErtsSchedulerData<T>> {
+    pub(crate) fn data(&self) -> Option<&ErtsSchedulerData> {
         // SAFETY: get acquired publication of this permanent slot. Cross-thread methods only
         // read immutable or atomic fields. `run` is called once, by the owning scheduler.
         unsafe { self.get().as_ref() }
     }
 }
 
-pub(super) fn set<T: Task>(esdp: &ErtsSchedulerData<T>) -> Previous {
-    debug_assert_eq!(std::mem::offset_of!(ErtsSchedulerData<T>, common), 0);
+pub(super) fn set(esdp: &ErtsSchedulerData) -> Previous {
+    debug_assert_eq!(std::mem::offset_of!(ErtsSchedulerData, common), 0);
     // SAFETY: common is the first field of the repr(C) scheduler data, which stays
     // at this address until its thread drops the binding.
-    unsafe { sched_data_key::set(std::ptr::from_ref(esdp).cast(), TypeId::of::<T>()) }
+    unsafe {
+        sched_data_key::set(
+            std::ptr::from_ref(esdp).cast(),
+            TypeId::of::<crate::Process>(),
+        )
+    }
 }
 
 pub(super) fn restore(previous: &Previous) {
@@ -145,25 +140,25 @@ pub(super) fn restore(previous: &Previous) {
 }
 
 #[inline]
-pub(super) fn with<T: Task, R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R) -> Option<R> {
-    let data = sched_data_key::typed_data(TypeId::of::<T>());
-    // SAFETY: `SchedDataKey::set` stored the address of an `ErtsSchedulerData<T>` (the type
+pub(super) fn with<R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R) -> Option<R> {
+    let data = sched_data_key::typed_data(TypeId::of::<crate::Process>());
+    // SAFETY: `SchedDataKey::set` stored the address of an `ErtsSchedulerData` (the type
     // id matches) that its scheduler thread keeps in place, reached only by shared reference,
     // until the guard's drop clears this slot; the slot is thread-local, so the data belongs
     // to the calling thread. The reference cannot outlive `f`.
-    unsafe { data.cast::<ErtsSchedulerData<T>>().as_ref() }.map(f)
+    unsafe { data.cast::<ErtsSchedulerData>().as_ref() }.map(f)
 }
 
 /// `p->scheduler_data`: the address of the scheduler data of the normal scheduler running
 /// the process, or null.
-pub struct ProcSchedData<T: Task>(Cell<*const ErtsSchedulerData<T>>);
+pub struct ProcSchedData(Cell<*const ErtsSchedulerData>);
 
-impl<T: Task> ProcSchedData<T> {
+impl ProcSchedData {
     pub(super) const fn null() -> Self {
         Self(Cell::new(std::ptr::null()))
     }
 
-    pub(super) fn set(&self, esdp: Option<&ErtsSchedulerData<T>>) {
+    pub(super) fn set(&self, esdp: Option<&ErtsSchedulerData>) {
         self.0
             .set(esdp.map_or(std::ptr::null(), std::ptr::from_ref));
     }
@@ -174,27 +169,27 @@ impl<T: Task> ProcSchedData<T> {
 
     /// The value of `p->scheduler_data`, to reach the scheduler data after the borrow of the
     /// process ends (the C caller of `erts_schedule` holds only `Process *`).
-    pub fn addr(&self) -> SchedDataAddr<T> {
+    pub fn addr(&self) -> SchedDataAddr {
         SchedDataAddr(self.0.get())
     }
 }
 
 /// The address of a scheduler's data (possibly null).
-pub struct SchedDataAddr<T: Task>(*const ErtsSchedulerData<T>);
+pub struct SchedDataAddr(*const ErtsSchedulerData);
 
-impl<T: Task> Clone for SchedDataAddr<T> {
+impl Clone for SchedDataAddr {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T: Task> Copy for SchedDataAddr<T> {}
+impl Copy for SchedDataAddr {}
 
 /// Runs `f` on the scheduler data at `data`, or returns `None` when it is null.
 #[inline]
-pub(super) fn with_addr<T: Task, R>(
-    data: SchedDataAddr<T>,
-    f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+pub(super) fn with_addr<R>(
+    data: SchedDataAddr,
+    f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R,
 ) -> Option<R> {
     if data.0.is_null() {
         return None;
@@ -208,10 +203,10 @@ pub(super) fn with_addr<T: Task, R>(
 /// Select the scheduler of a running process before entering the caller's operation.
 // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
 #[inline]
-pub(super) fn proc_sched_data<T: Task>(field: Option<&ProcSchedData<T>>) -> SchedDataAddr<T> {
-    let data = field.map_or(SchedDataAddr(std::ptr::null()), ProcSchedData::addr);
+pub(super) fn proc_sched_data(field: &ProcSchedData) -> SchedDataAddr {
+    let data = field.addr();
     if data.0.is_null() {
-        SchedDataAddr(sched_data_key::typed_data(TypeId::of::<T>()).cast())
+        SchedDataAddr(sched_data_key::typed_data(TypeId::of::<crate::Process>()).cast())
     } else {
         data
     }

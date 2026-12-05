@@ -101,12 +101,16 @@ impl ErtsAlcType {
     pub const DB_TABLE: Self = Self::named("DB_TABLE");
     /// ETS stored terms (`ERTS_ALC_T_DB_TERM`).
     pub const DB_TERM: Self = Self::named("DB_TERM");
+    /// Boxed ETS heir data (`ERTS_ALC_T_DB_HEIR_DATA`).
+    pub const DB_HEIR_DATA: Self = Self::named("DB_HEIR_DATA");
     /// ETS segments (`ERTS_ALC_T_DB_SEG`).
     pub const DB_SEG: Self = Self::named("DB_SEG");
     /// ETS hash fixed-deletion records (`ERTS_ALC_T_DB_FIX_DEL`).
     pub const DB_FIX_DEL: Self = Self::named("DB_FIX_DEL");
     /// ETS stacks (`ERTS_ALC_T_DB_STK`).
     pub const DB_STK: Self = Self::named("DB_STK");
+    /// ETS decentralized counter arrays (`ERTS_ALC_T_ETS_CTRS`).
+    pub const ETS_CTRS: Self = Self::named("ETS_CTRS");
     /// Message queue references (`ERTS_ALC_T_MSG_REF`).
     pub const MSG_REF: Self = Self::named("MSG_REF");
     /// Message payloads (`ERTS_ALC_T_MSG`).

@@ -3,8 +3,8 @@
 use super::{Marker, ReceiveMarkers};
 use crate::Process;
 use crate::process::{MessageNode, MessageNodePtr};
+use crate::{NodePtr, OwnedSignal};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_sched::{NodePtr, OwnedSignal};
 use arinsal_term::GcRootSet;
 use arinsal_term::message::ErtsMessageRef;
 use std::ffi::c_void;

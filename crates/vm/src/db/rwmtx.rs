@@ -992,12 +992,10 @@ impl RwMtx {
     }
 }
 
-mod raw;
-pub use raw::{RwMtxLock, RwMtxReadGuard, RwMtxWriteGuard};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
     use std::pin::Pin;
 
     macro_rules! lock_tests {
@@ -1006,30 +1004,36 @@ mod tests {
                 use super::*;
                 use similar_asserts::assert_eq;
 
-                fn make<T>(value: T) -> Pin<Arc<RwMtxLock<T>>> {
+                fn make() -> Pin<Arc<ErtsRwMtx>> {
                     arinsal_alloc::ethread::erts_thr_init();
                     arinsal_alloc::typed::start_test_allocators();
                     arinsal_alloc::ethread::erts_thr_late_init(2, 4);
-                    Arc::pin(RwMtxLock::with_header(value, (), $frequent))
+                    let mut options = EthrRwMutexOptions::default();
+                    if $frequent {
+                        options.kind = EthrRwMutexType::FrequentRead;
+                    }
+                    Arc::pin(ErtsRwMtx::with_options(options))
                 }
 
                 #[test]
                 fn writers_exclude_each_other_and_readers() {
-                    let lock = make(0_u64);
+                    let lock = make();
+                    let value = Arc::new(AtomicUsize::new(0));
                     let readers_ok = Arc::new(AtomicUsize::new(0));
                     let mut threads = Vec::new();
                     for id in 0..8 {
                         let lock = lock.clone();
+                        let value = value.clone();
                         let readers_ok = Arc::clone(&readers_ok);
                         threads.push(std::thread::spawn(move || {
                             for round in 0..20_000 {
                                 if (round + id) % 4 == 0 {
-                                    let mut guard = lock.as_ref().rwlock();
-                                    let before = *guard;
-                                    *guard = before + 1;
+                                    let _guard = lock.as_ref().write();
+                                    let before = value.load(Ordering::Relaxed);
+                                    value.store(before + 1, Ordering::Relaxed);
                                 } else {
-                                    let guard = lock.as_ref().rlock();
-                                    let seen = *guard;
+                                    let _guard = lock.as_ref().read();
+                                    let seen = value.load(Ordering::Relaxed);
                                     assert!(seen <= 8 * 20_000);
                                     readers_ok.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -1039,33 +1043,35 @@ mod tests {
                     for thread in threads {
                         thread.join().unwrap();
                     }
-                    assert_eq!(*lock.as_ref().rlock(), 8 * 5_000);
+                    let _guard = lock.as_ref().read();
+                    assert_eq!(value.load(Ordering::Relaxed), 8 * 5_000);
                     assert!(readers_ok.load(Ordering::Relaxed) > 0);
                 }
 
                 #[test]
                 fn readers_never_see_a_torn_write() {
-                    struct Pair {
-                        a: u64,
-                        b: u64,
-                    }
-                    let lock = make(Pair { a: 0, b: 0 });
+                    let lock = make();
+                    let pair = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
                     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let mut threads = Vec::new();
                     for _ in 0..6 {
                         let lock = lock.clone();
+                        let pair = pair.clone();
                         let stop = Arc::clone(&stop);
                         threads.push(std::thread::spawn(move || {
                             while !stop.load(Ordering::Relaxed) {
-                                let guard = lock.as_ref().rlock();
-                                assert_eq!(guard.a, guard.b);
+                                let _guard = lock.as_ref().read();
+                                assert_eq!(
+                                    pair[0].load(Ordering::Relaxed),
+                                    pair[1].load(Ordering::Relaxed)
+                                );
                             }
                         }));
                     }
                     for round in 1..=3_000 {
-                        let mut guard = lock.as_ref().rwlock();
-                        guard.a = round;
-                        guard.b = round;
+                        let _guard = lock.as_ref().write();
+                        pair[0].store(round, Ordering::Relaxed);
+                        pair[1].store(round, Ordering::Relaxed);
                     }
                     stop.store(true, Ordering::Relaxed);
                     for thread in threads {
@@ -1130,15 +1136,13 @@ mod tests {
 
                 #[test]
                 fn mixed_blocking_and_try_operations_keep_the_lock_consistent() {
-                    struct Pair {
-                        a: u64,
-                        b: u64,
-                    }
-                    let lock = make(Pair { a: 0, b: 0 });
+                    let lock = make();
+                    let pair = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
                     let writes = Arc::new(AtomicUsize::new(0));
                     let mut threads = Vec::new();
                     for id in 0..12_usize {
                         let lock = lock.clone();
+                        let pair = pair.clone();
                         let writes = Arc::clone(&writes);
                         threads.push(std::thread::spawn(move || {
                             let mut state = (id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1148,26 +1152,40 @@ mod tests {
                                 state ^= state << 17;
                                 match state % 8 {
                                     0 => {
-                                        let mut guard = lock.as_ref().rwlock();
-                                        guard.a += 1;
-                                        guard.b += 1;
+                                        let _guard = lock.as_ref().write();
+                                        for value in &*pair {
+                                            value.store(
+                                                value.load(Ordering::Relaxed) + 1,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
                                         writes.fetch_add(1, Ordering::Relaxed);
                                     }
                                     1 => {
-                                        if let Some(mut guard) = lock.as_ref().try_rwlock() {
-                                            guard.a += 1;
-                                            guard.b += 1;
+                                        if let Some(_guard) = lock.as_ref().try_write() {
+                                            for value in &*pair {
+                                                value.store(
+                                                    value.load(Ordering::Relaxed) + 1,
+                                                    Ordering::Relaxed,
+                                                );
+                                            }
                                             writes.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                     2 => {
-                                        if let Some(guard) = lock.as_ref().try_rlock() {
-                                            assert_eq!(guard.a, guard.b);
+                                        if let Some(_guard) = lock.as_ref().try_read() {
+                                            assert_eq!(
+                                                pair[0].load(Ordering::Relaxed),
+                                                pair[1].load(Ordering::Relaxed)
+                                            );
                                         }
                                     }
                                     _ => {
-                                        let guard = lock.as_ref().rlock();
-                                        assert_eq!(guard.a, guard.b);
+                                        let _guard = lock.as_ref().read();
+                                        assert_eq!(
+                                            pair[0].load(Ordering::Relaxed),
+                                            pair[1].load(Ordering::Relaxed)
+                                        );
                                     }
                                 }
                             }
@@ -1176,24 +1194,30 @@ mod tests {
                     for thread in threads {
                         thread.join().unwrap();
                     }
-                    let guard = lock.as_ref().rwlock();
-                    assert_eq!(guard.a as usize, writes.load(Ordering::Relaxed));
-                    assert_eq!(guard.a, guard.b);
+                    let _guard = lock.as_ref().write();
+                    assert_eq!(
+                        pair[0].load(Ordering::Relaxed),
+                        writes.load(Ordering::Relaxed)
+                    );
+                    assert_eq!(
+                        pair[0].load(Ordering::Relaxed),
+                        pair[1].load(Ordering::Relaxed)
+                    );
                 }
 
                 #[test]
                 fn try_locks_report_a_busy_lock() {
-                    let this = make(0_u32);
+                    let this = make();
                     let lock = this.as_ref();
                     {
-                        let _read = lock.try_rlock().expect("free lock");
-                        assert!(lock.try_rwlock().is_none());
+                        let _read = lock.try_read().expect("free lock");
+                        assert!(lock.try_write().is_none());
                     }
-                    let write = lock.try_rwlock().expect("free lock");
-                    assert!(lock.try_rlock().is_none());
-                    assert!(lock.try_rwlock().is_none());
+                    let write = lock.try_write().expect("free lock");
+                    assert!(lock.try_read().is_none());
+                    assert!(lock.try_write().is_none());
                     drop(write);
-                    assert!(lock.try_rlock().is_some());
+                    assert!(lock.try_read().is_some());
                 }
             }
         };

@@ -30,7 +30,6 @@ members = [
     "crates/drv",
     "crates/loader",
     "crates/vm",
-    "crates/sched",
     "crates/thr_progress",
     "crates/pterm",
     "crates/erl_main",
@@ -69,7 +68,6 @@ arinsal_nif = { path = "crates/nif" }
 arinsal_drv = { path = "crates/drv" }
 arinsal_loader = { path = "crates/loader" }
 arinsal_vm = { path = "crates/vm" }
-arinsal_sched = { path = "crates/sched" }
 arinsal_thr_progress = { path = "crates/thr_progress" }
 arinsal_args = { path = "crates/args" }
 arinsal_pterm = { path = "crates/pterm" }

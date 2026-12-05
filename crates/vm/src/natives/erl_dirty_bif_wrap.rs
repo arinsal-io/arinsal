@@ -4,8 +4,8 @@
 //! erl_dirty_bif.tab), OTP-29.1.1. Each wrapper is `erts_reschedule_bif` of the body with
 //! `&BIF_TRAP_EXPORT(i)->info.mfa` and the dirty scheduler class from the tab.
 
+use crate::SchedulerType;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::SchedulerType;
 
 use crate::bif_table::{
     BIF_DISPLAY_STRING_2, BIF_ERTS_DEBUG_DIRTY_CPU_2, BIF_ERTS_DEBUG_DIRTY_IO_2,

@@ -1,7 +1,7 @@
 // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
 
 use crate::db::{
-    DbTerm, DbUpdateHandle, EtsError, Prefix, TableOptions, db_add_counter, integer_is_negative,
+    DbTable, DbTerm, DbUpdateHandle, EtsError, Prefix, db_add_counter, integer_is_negative,
 };
 use arinsal_arith::big;
 use arinsal_term::raw::{Cons, Tuple};
@@ -70,17 +70,17 @@ impl CounterOps {
 #[inline(always)]
 pub(in crate::db) fn update_counter_record<P: Prefix, H: HeapAlloc>(
     (object, handle): (&mut DbTerm<P>, &mut DbUpdateHandle),
-    options: &TableOptions,
+    tb: &DbTable,
     operations: Term,
     return_list: bool,
     heap: &mut H,
 ) -> Result<Term, EtsError> {
     let operations = CounterOps::verify(
         operations,
-        options.keypos,
+        tb.keypos(),
         object.arity(),
         #[inline(always)]
-        |position| handle.read_element(object, options, position),
+        |position| handle.read_element(object, tb, position),
     )?;
 
     let result = {
@@ -96,7 +96,7 @@ pub(in crate::db) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         for operation in operations {
             let position = operation.position;
             let increment = operation.increment;
-            let old = handle.read_element(object, options, position)?;
+            let old = handle.read_element(object, tb, position)?;
             result = db_add_counter(old, increment, &mut result_heap)?;
             if let Some((threshold, reset)) = operation.threshold {
                 let order = big::compare(result, threshold).expect("verified integer operands");
@@ -109,7 +109,7 @@ pub(in crate::db) fn update_counter_record<P: Prefix, H: HeapAlloc>(
                     result = reset;
                 }
             }
-            handle.update_element(object, options, position, result)?;
+            handle.update_element(object, tb, position, result)?;
 
             if let Some(results) = &mut results {
                 results.append(result)?;
