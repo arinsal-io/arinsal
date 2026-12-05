@@ -25,6 +25,9 @@ run(MinHeap) ->
     1 = erlang:trace(Worker, true, [garbage_collection, {tracer, Tracer}]),
     Worker ! go,
     Size = receive {done, Worker, S} -> S end,
+    %% trace messages are asynchronous to other senders; trace_delivered/1 is the barrier.
+    TD = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, TD} -> ok end,
     Tracer ! {dump, self()},
     Events = receive {events, L} -> L end,
     prim_file:delete(File),
@@ -128,6 +131,9 @@ run(MinHeap, Op, N) ->
     1 = erlang:trace(Worker, true, [garbage_collection, {tracer, Tracer}]),
     Worker ! go,
     Samples = receive {done, Worker, S} -> S end,
+    %% trace messages are asynchronous to other senders; trace_delivered/1 is the barrier.
+    TD = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, TD} -> ok end,
     Tracer ! {dump, self()},
     Events = receive {events, L} -> L end,
     prim_file:delete(File),

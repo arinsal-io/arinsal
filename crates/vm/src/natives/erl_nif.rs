@@ -998,28 +998,27 @@ pub(crate) fn erts_call_dirty_nif_finish(
     result: Term,
     reg: &mut [Term],
 ) {
-    let atom = |name: &str| {
-        Term::atom(
-            arinsal_term::global_atoms()
-                .intern(name)
-                .expect("dirty NIF atom"),
-        )
-    };
     let freason = env.process_heap().abi.exc.freason;
     if !env.exception_thrown() && result.is_non_value() && freason != arinsal_term::exc::TRAP {
-        arinsal_nif::enif_raise_exception(env, atom("badreturn"));
+        // ERTS_DECL_AM(badreturn): an atom put at the call, as erts does.
+        let badreturn = Term::atom(
+            arinsal_term::global_atoms()
+                .intern("badreturn")
+                .expect("badreturn atom"),
+        );
+        arinsal_nif::enif_raise_exception(env, badreturn);
     }
     let shadow = &mut crate::natives::raw::shadow_heap(shadow).abi;
     let (fp, name, value) = if env.exception_thrown() {
         (
             dirty_nif_exception as *const () as usize,
-            "dirty_nif_exception",
+            arinsal_term::atoms::DIRTY_NIF_EXCEPTION,
             crate::native_hooks::from_raw(shadow.exc.fvalue),
         )
     } else if !result.is_non_value() {
         (
             dirty_nif_finalizer as *const () as usize,
-            "dirty_nif_finalizer",
+            arinsal_term::atoms::DIRTY_NIF_FINALIZER,
             result,
         )
     } else {
@@ -1042,7 +1041,10 @@ pub(crate) fn erts_call_dirty_nif_finish(
         },
         (reg.as_mut_ptr(), reg.len()),
         (arinsal_term::OP_CALL_NIF_WWW, fp, 0),
-        (atom("erts_internal"), atom(name)),
+        (
+            Term::atom(arinsal_term::atoms::ERTS_INTERNAL),
+            Term::atom(name),
+        ),
         (&value as *const Term, 1),
     );
     crate::raw::dirty_shadow::dirty_continuation(c_p, shadow.i, shadow.arity);

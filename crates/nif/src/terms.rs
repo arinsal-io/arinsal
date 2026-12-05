@@ -874,11 +874,7 @@ pub extern "C" fn enif_set_pid_undefined(out: *mut Term) {
 }
 /// `am_undefined`, the value of an undefined `ErlNifPid` (erl_nif.c:1223).
 fn undefined_pid() -> Term {
-    Term::atom(
-        global_atoms()
-            .get("undefined")
-            .expect("preloaded undefined"),
-    )
+    Term::atom(arinsal_term::atoms::UNDEFINED)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_is_pid_undefined(pid: *const Term) -> c_int {

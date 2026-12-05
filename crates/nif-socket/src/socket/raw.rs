@@ -18,7 +18,6 @@ use std::ffi::{c_int, c_void};
 use std::mem::size_of;
 use std::os::fd::BorrowedFd;
 use std::ptr;
-use std::sync::Mutex;
 
 // SAFETY: `readMtx`/`writeMtx` serialize every field access of an `ESockDescriptor` the same
 // way erts `ErlNifMutex` does.
@@ -74,30 +73,86 @@ fn with_callback_socket(data: *mut c_void, visit: impl FnOnce(&super::Sock)) {
     }
 }
 
-/// `MCREATE` for `descP->readMtx` / `writeMtx`.
-pub(crate) fn create_mutex() -> *mut Mutex<()> {
-    Box::into_raw(Box::new(Mutex::new(())))
+/// Opaque `ErlNifMutex` (`enif_mutex_*` → `erl_drv_mutex_*`).
+// Port of erts/emulator/beam/erl_nif.c (enif_mutex_create), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErlNifMutex {
+    _opaque: [u8; 0],
 }
 
-/// The mutex `mtx` belongs to `owner` for the duration of that borrow.
-pub(crate) fn mutex_ref(mtx: *mut Mutex<()>, owner: &ESockDescriptor) -> &Mutex<()> {
-    let _ = owner;
-    // SAFETY: `mtx` is a live mutex allocated in `esock_alloc_descriptor` and destroyed only
-    // after `esock_dtor` has exclusive access to the payload, which outlives `owner`.
-    unsafe { &*mtx }
+unsafe extern "C" {
+    fn enif_mutex_create(name: *mut std::ffi::c_char) -> *mut ErlNifMutex;
+    fn enif_mutex_destroy(mtx: *mut ErlNifMutex);
+    fn enif_mutex_lock(mtx: *mut ErlNifMutex);
+    fn enif_mutex_unlock(mtx: *mut ErlNifMutex);
 }
 
-/// `MDESTROY` for both descriptor mutexes.
-pub(crate) fn destroy_mutexes(desc: &mut ESockDescriptor) {
-    if !desc.write_mtx.is_null() {
-        // SAFETY: destructor owns the payload; no other thread holds this mutex.
-        drop(unsafe { Box::from_raw(desc.write_mtx) });
-        desc.write_mtx = ptr::null_mut();
+/// `MCREATE(N)` = `enif_mutex_create(N)`.
+pub(crate) fn mcreate(name: &std::ffi::CStr) -> *mut ErlNifMutex {
+    // SAFETY: `enif_mutex_create` copies `name` and returns a heap mutex.
+    unsafe { enif_mutex_create(name.as_ptr().cast_mut()) }
+}
+
+/// `MLOCK(M)` = `enif_mutex_lock(M)`.
+pub(crate) fn mlock(mtx: *mut ErlNifMutex) {
+    // SAFETY: `mtx` is a live mutex from `mcreate`: a descriptor mutex lives until `esock_dtor`,
+    // which runs with exclusive access, and the global mutexes are never destroyed.
+    unsafe { enif_mutex_lock(mtx) }
+}
+
+/// `MUNLOCK(M)` = `enif_mutex_unlock(M)`.
+pub(crate) fn munlock(mtx: *mut ErlNifMutex) {
+    // SAFETY: the calling thread holds `mtx`, locked by `mlock`.
+    unsafe { enif_mutex_unlock(mtx) }
+}
+
+/// `sysconf(_SC_IOV_MAX)`, `data.iov_max`.
+pub(crate) fn sysconf_iov_max() -> i32 {
+    // SAFETY: `sysconf` reads a configuration value and has no memory preconditions.
+    unsafe { libc::sysconf(libc::_SC_IOV_MAX) as i32 }
+}
+
+unsafe extern "C" {
+    fn setprotoent(stayopen: c_int);
+    fn getprotoent() -> *mut libc::protoent;
+    fn endprotoent();
+}
+
+/// `setprotoent(TRUE)`, the `getprotoent()` loop and `endprotoent()` of
+/// `esock_supports_protocols`; the caller holds `data.protocolsMtx`, which serializes the
+/// libc protocol database cursor. `visit` gets the name, the aliases and the number.
+pub(crate) fn each_protoent(mut visit: impl FnMut(&[u8], &[&[u8]], c_int)) {
+    // SAFETY: `data.protocolsMtx` is held, so no other thread moves the database cursor;
+    // each entry `getprotoent` returns stays valid until the next call, and `p_aliases` is a
+    // null-terminated array of C strings.
+    unsafe {
+        setprotoent(1);
+        loop {
+            let pe = getprotoent();
+            if pe.is_null() {
+                break;
+            }
+            let mut aliases = Vec::new();
+            let mut alias = (*pe).p_aliases;
+            while !(*alias).is_null() {
+                aliases.push(std::ffi::CStr::from_ptr(*alias).to_bytes());
+                alias = alias.add(1);
+            }
+            let name = std::ffi::CStr::from_ptr((*pe).p_name).to_bytes();
+            visit(name, &aliases, (*pe).p_proto);
+        }
+        endprotoent();
     }
-    if !desc.read_mtx.is_null() {
-        // SAFETY: destructor owns the payload; no other thread holds this mutex.
-        drop(unsafe { Box::from_raw(desc.read_mtx) });
-        desc.read_mtx = ptr::null_mut();
+}
+
+/// `MDESTROY` of both descriptor mutexes, `esock_dtor`.
+pub(crate) fn destroy_mutexes(desc: &mut ESockDescriptor) {
+    for mtx in [&mut desc.write_mtx, &mut desc.read_mtx] {
+        if !mtx.is_null() {
+            // SAFETY: the destructor owns the payload; no other thread holds this mutex.
+            unsafe { enif_mutex_destroy(*mtx) };
+            *mtx = ptr::null_mut();
+        }
     }
 }
 
@@ -177,7 +232,7 @@ pub(crate) fn pid_undefined() -> ErlNifPid {
 
 /// `esock_atom_undefined`.
 pub(crate) fn atom_undefined() -> Term {
-    arinsal_nif::enif_make_atom_len(ptr::null_mut(), c"undefined".as_ptr(), "undefined".len())
+    super::atom(super::A::undefined)
 }
 
 pub(crate) fn store_pid(slot: &UnsafeCell<ErlNifPid>, pid: Option<&ErlNifPid>) {
@@ -483,25 +538,30 @@ pub(crate) fn recv_buf_ptr(buf: &UnsafeCell<ErlNifBinary>) -> (*mut u8, usize) {
 /// `recv_create_bin` from `descP->buf`; the caller holds `readMtx`.
 // Port of erts/emulator/nifs/unix/unix_socket_syncio.c (recv_create_bin), OTP-29.1.1.
 pub(crate) fn recv_create_bin(buf: &UnsafeCell<ErlNifBinary>, size: usize) -> Option<ErlNifBinary> {
-    update(buf, |buf| {
-        let mut bin = ErlNifBinary::default();
-        if size >= buf.size {
-            std::mem::swap(&mut bin, buf);
-            buf.size = bin.size;
-            Some(bin)
-        } else if size >= (buf.size & !4095) || size >= (buf.size >> 1) + (buf.size >> 2) {
-            std::mem::swap(&mut bin, buf);
-            buf.size = bin.size;
-            (arinsal_nif::enif_realloc_binary(&mut bin, size) != 0).then_some(bin)
-        } else {
-            if arinsal_nif::enif_alloc_binary(size, &mut bin) == 0 {
-                return None;
-            }
-            // SAFETY: both binaries hold at least `size` bytes and are distinct allocations.
-            unsafe { ptr::copy_nonoverlapping(buf.data, bin.data, size) };
-            Some(bin)
+    update(buf, |buf| recv_create_bin_from(buf, size))
+}
+
+/// `recv_create_bin(bufP, size, &bin)`: hand the buffer over as the result (shrunk when
+/// the shrink is small), or copy into a new binary and keep the buffer.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (recv_create_bin), OTP-29.1.1.
+pub(crate) fn recv_create_bin_from(buf: &mut ErlNifBinary, size: usize) -> Option<ErlNifBinary> {
+    let mut bin = ErlNifBinary::default();
+    if size >= buf.size {
+        std::mem::swap(&mut bin, buf);
+        buf.size = bin.size;
+        Some(bin)
+    } else if size >= (buf.size & !4095) || size >= (buf.size >> 1) + (buf.size >> 2) {
+        std::mem::swap(&mut bin, buf);
+        buf.size = bin.size;
+        (arinsal_nif::enif_realloc_binary(&mut bin, size) != 0).then_some(bin)
+    } else {
+        if arinsal_nif::enif_alloc_binary(size, &mut bin) == 0 {
+            return None;
         }
-    })
+        // SAFETY: both binaries hold at least `size` bytes and are distinct allocations.
+        unsafe { ptr::copy_nonoverlapping(buf.data, bin.data, size) };
+        Some(bin)
+    }
 }
 
 fn free_buf(buf: &mut ErlNifBinary) {
@@ -509,6 +569,16 @@ fn free_buf(buf: &mut ErlNifBinary) {
         arinsal_nif::enif_release_binary(buf);
         buf.data = ptr::null_mut();
     }
+}
+
+/// The writable bytes of a binary allocated by `enif_alloc_binary`.
+pub(crate) fn binary_bytes_mut(bin: &mut ErlNifBinary) -> &mut [u8] {
+    if bin.data.is_null() || bin.size == 0 {
+        return &mut [];
+    }
+    // SAFETY: `enif_alloc_binary` filled `bin` with `bin.size` writable bytes at `bin.data`,
+    // owned by this binary until it is released or made a term.
+    unsafe { std::slice::from_raw_parts_mut(bin.data, bin.size) }
 }
 
 /// The bytes of an inspected or allocated `ErlNifBinary`.
@@ -879,6 +949,29 @@ pub(crate) fn getsockopt_no_buffer(fd: i32, level: c_int, opt: c_int) -> c_int {
     unsafe { libc::getsockopt(fd, level, opt, ptr::null_mut(), ptr::null_mut()) }
 }
 
+/// `sock_setopt(sock, level, opt, &val, sizeof(val))` of a plain C option value.
+pub(crate) fn sock_setopt_val<T: Copy>(fd: i32, level: c_int, opt: c_int, val: &T) -> c_int {
+    // SAFETY: `val` is a live plain C value of `size_of::<T>()` bytes for the call.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            ptr::from_ref(val).cast(),
+            size_of::<T>() as libc::socklen_t,
+        )
+    }
+}
+
+/// `sock_getopt(sock, level, opt, &val, &valSz)` with `valSz = sizeof(val)`, for a plain C
+/// value (int, `struct linger`, `struct in_addr`) every bit pattern of which is valid.
+pub(crate) fn sock_getopt_val<T: Copy>(fd: i32, level: c_int, opt: c_int, val: &mut T) -> c_int {
+    let mut len = size_of::<T>() as libc::socklen_t;
+    // SAFETY: `val` is writable for `len` bytes and any bytes the kernel writes form a valid
+    // `T` (callers only use integer and integer-only structs).
+    unsafe { libc::getsockopt(fd, level, opt, ptr::from_mut(val).cast(), &mut len) }
+}
+
 /// `sock_setopt(sock, level, opt, val, sizeof(val))`.
 pub(crate) fn sock_setopt(fd: i32, level: c_int, opt: c_int, val: &[u8]) -> c_int {
     // SAFETY: `val` is live for the call and its length is the option length.
@@ -930,11 +1023,13 @@ pub(crate) fn sock_sendv(fd: i32, iov: *mut arinsal_nif::ErlNifIOVec) -> isize {
     unsafe { libc::writev(fd, (*iov).iov.cast::<libc::iovec>(), (*iov).iovcnt) }
 }
 
-/// `sock_sendmsg` with `msg_name` = `addr`, `msg_iov` = the iovec and no control data.
+/// `sock_sendmsg` with `msg_name` = `addr`, `msg_iov` = the iovec and `msg_control` = the
+/// `decode_cmsghdrs` output (`NULL` when empty).
 pub(crate) fn sock_sendmsg(
     fd: i32,
     addr: Option<&SockAddr>,
     iov: *mut arinsal_nif::ErlNifIOVec,
+    ctrl: &[u8],
     flags: c_int,
 ) -> isize {
     // SAFETY: zeroed msghdr is valid; every pointer set below outlives the call.
@@ -946,7 +1041,159 @@ pub(crate) fn sock_sendmsg(
         }
         hdr.msg_iov = (*iov).iov.cast::<libc::iovec>();
         hdr.msg_iovlen = (*iov).iovcnt as _;
+        if !ctrl.is_empty() {
+            hdr.msg_control = ctrl.as_ptr().cast_mut().cast();
+            hdr.msg_controllen = ctrl.len() as _;
+        }
         libc::sendmsg(fd, &hdr, flags)
+    }
+}
+
+/// One message of `sock_sendmmsg`: the address, the inspected I/O vector and the encoded
+/// control messages.
+#[cfg(target_os = "linux")]
+pub(crate) struct SendMMsg<'a> {
+    pub addr: Option<&'a SockAddr>,
+    pub iov: *mut arinsal_nif::ErlNifIOVec,
+    pub ctrl: &'a [u8],
+}
+
+/// `sock_sendmmsg(descP->sock, sendMmsghdrs, msgCount, flags)` over `mmsghdr`s built from
+/// `msgs`; the result and each header's `msg_len`.
+#[cfg(target_os = "linux")]
+pub(crate) fn sock_sendmmsg(fd: i32, msgs: &[SendMMsg<'_>], flags: c_int) -> (c_int, Vec<u32>) {
+    // SAFETY: zeroed mmsghdrs are valid; every address, iovec array and control buffer they
+    // point to is borrowed from `msgs` and outlives the call.
+    unsafe {
+        let mut hdrs: Vec<libc::mmsghdr> = msgs
+            .iter()
+            .map(|msg| {
+                let mut hdr: libc::mmsghdr = std::mem::zeroed();
+                if let Some(addr) = msg.addr {
+                    hdr.msg_hdr.msg_name = addr.as_ptr().cast_mut().cast();
+                    hdr.msg_hdr.msg_namelen = addr.len();
+                }
+                hdr.msg_hdr.msg_iov = (*msg.iov).iov.cast::<libc::iovec>();
+                hdr.msg_hdr.msg_iovlen = (*msg.iov).iovcnt as _;
+                if !msg.ctrl.is_empty() {
+                    hdr.msg_hdr.msg_control = msg.ctrl.as_ptr().cast_mut().cast();
+                    hdr.msg_hdr.msg_controllen = msg.ctrl.len() as _;
+                }
+                hdr
+            })
+            .collect();
+        let result = libc::sendmmsg(fd, hdrs.as_mut_ptr(), hdrs.len() as _, flags as _);
+        (result, hdrs.iter().map(|hdr| hdr.msg_len).collect())
+    }
+}
+
+/// What `recvmmsg` reports for one message: `msg_len`, `msg_namelen`, `msg_flags` and
+/// `msg_controllen`.
+#[cfg(target_os = "linux")]
+pub(crate) struct RecvMMsg {
+    pub msg_len: usize,
+    pub namelen: libc::socklen_t,
+    pub flags: c_int,
+    pub controllen: usize,
+}
+
+/// `sock_recvmmsg(descP->sock, recvMmsghdrs, vlen, flags, NULL)`: message `i` goes to
+/// `bufs[i * buf_sz..]`, `ctrls[i * ctrl_sz..]` and `addrs[i]`.
+#[cfg(target_os = "linux")]
+pub(crate) fn sock_recvmmsg(
+    fd: i32,
+    bufs: &mut [u8],
+    buf_sz: usize,
+    ctrls: &mut [u8],
+    ctrl_sz: usize,
+    addrs: &mut [libc::sockaddr_storage],
+    flags: c_int,
+) -> (c_int, Vec<RecvMMsg>) {
+    let vlen = addrs.len();
+    assert!(bufs.len() >= vlen * buf_sz && ctrls.len() >= vlen * ctrl_sz);
+    // SAFETY: zeroed mmsghdrs are valid; message `i` points at disjoint, writable slices of
+    // `bufs`, `ctrls` and `addrs` with the lengths set below, all outliving the call.
+    unsafe {
+        let mut iovecs: Vec<libc::iovec> = (0..vlen)
+            .map(|i| libc::iovec {
+                iov_base: bufs.as_mut_ptr().add(i * buf_sz).cast(),
+                iov_len: buf_sz,
+            })
+            .collect();
+        let mut hdrs: Vec<libc::mmsghdr> = (0..vlen)
+            .map(|i| {
+                let mut hdr: libc::mmsghdr = std::mem::zeroed();
+                hdr.msg_hdr.msg_name = addrs.as_mut_ptr().add(i).cast();
+                hdr.msg_hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
+                hdr.msg_hdr.msg_iov = iovecs.as_mut_ptr().add(i);
+                hdr.msg_hdr.msg_iovlen = 1;
+                hdr.msg_hdr.msg_control = ctrls.as_mut_ptr().add(i * ctrl_sz).cast();
+                hdr.msg_hdr.msg_controllen = ctrl_sz as _;
+                hdr
+            })
+            .collect();
+        let result = libc::recvmmsg(
+            fd,
+            hdrs.as_mut_ptr(),
+            vlen as _,
+            flags as _,
+            ptr::null_mut(),
+        );
+        let msgs = hdrs
+            .iter()
+            .map(|hdr| RecvMMsg {
+                msg_len: hdr.msg_len as usize,
+                namelen: hdr.msg_hdr.msg_namelen,
+                flags: hdr.msg_hdr.msg_flags,
+                controllen: hdr.msg_hdr.msg_controllen,
+            })
+            .collect();
+        (result, msgs)
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "enif_thread_type"]
+    fn c_enif_thread_type() -> c_int;
+    #[link_name = "enif_schedule_nif"]
+    fn c_enif_schedule_nif(
+        env: *mut c_void,
+        fun_name: *const std::ffi::c_char,
+        flags: c_int,
+        fp: arinsal_nif::NifFn,
+        argc: c_int,
+        argv: *const Term,
+    ) -> Term;
+}
+
+/// `ERL_NIF_THR_NORMAL_SCHEDULER`.
+pub(crate) const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
+
+/// `enif_thread_type()`.
+pub(crate) fn enif_thread_type() -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol; it reads the calling thread's type.
+    unsafe { c_enif_thread_type() }
+}
+
+/// `enif_schedule_nif(env, name, flags, fp, argc, argv)`.
+pub(crate) fn enif_schedule_nif(
+    env: *mut ErlNifEnv,
+    fun_name: &std::ffi::CStr,
+    flags: c_int,
+    fp: arinsal_nif::NifFn,
+    args: &[Term],
+) -> Term {
+    // SAFETY: the VM exports the OTP C ABI symbol; `env` is the calling NIF's environment and
+    // `args` its live argument array.
+    unsafe {
+        c_enif_schedule_nif(
+            env.cast(),
+            fun_name.as_ptr(),
+            flags,
+            fp,
+            args.len() as c_int,
+            args.as_ptr(),
+        )
     }
 }
 

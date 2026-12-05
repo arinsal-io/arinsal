@@ -1649,9 +1649,15 @@ live() ->
         // A reply that waits for a poll tick delays every sample by the tick; OS
         // preemption of the scheduler thread delays only the samples it hits. The
         // fastest sample therefore measures the runtime, not the machine load.
+        //
+        // The limit is CPU-bound: with `+S 1` the waiter never sleeps in a round (qemu-user
+        // strace of the run phase: only timeout-0 `epoll_pwait` from check_io, no futex wait,
+        // sleep or yield), so the time is instructions, and it stretches with the emulation
+        // factor under qemu-user (~4000 us per round against ~140 us natively in a debug build).
+        let limit = 1_000 * arinsal_difftest::timeout_scale() as i64;
         assert!(
-            micros < 1_000,
-            "eight alias monitor replies took {micros} us at best, expected under 1000 us"
+            micros < limit,
+            "eight alias monitor replies took {micros} us at best, expected under {limit} us"
         );
     }
 
