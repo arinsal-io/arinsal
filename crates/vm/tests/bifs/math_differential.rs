@@ -110,7 +110,7 @@ fn math_bifs_match_otp_29_values_and_error_info() {
     assert_eq!(expected.len(), cases.len());
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut heap = VecHeap::new();
     for ((function, arguments), expected) in cases.iter().zip(expected) {
         let vm_arguments = [

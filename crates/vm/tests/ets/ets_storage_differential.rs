@@ -41,7 +41,7 @@ fn fixture(module: &str, schedulers: usize) -> RefErl {
     let erl = RefErl::start_with_erl_args(&["+S", &count]).expect("OTP 29 reference runtime");
     let beam = erl.compile_named(module, source, &[]).unwrap();
     erl.load(module, &beam).unwrap();
-    crate::common::node().load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut crate::common::node(), &beam).unwrap();
     erl
 }
 

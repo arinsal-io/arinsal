@@ -44,11 +44,11 @@ fn high_arity_arguments_survive_reduction_yield() {
     let expected = reference.call("xreg_small", "go", &[OwnedTerm::Int(20_000)]);
     let args = [Term::small(20_000).unwrap()];
     let mut vm = crate::common::node();
-    vm.load_bytes(&small).unwrap();
-    vm.load_bytes(&big).unwrap();
+    crate::common::load_fixture(&mut vm, &small).unwrap();
+    crate::common::load_fixture(&mut vm, &big).unwrap();
     let actual = vm
         .eval_scheduled("xreg_small", "go", &args, 1)
         .map(|result| result.term)
         .unwrap_or_else(|error| panic!("VM error {error:?}"));
-    assert_eq!(expected, CallResult::Ok(actual));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

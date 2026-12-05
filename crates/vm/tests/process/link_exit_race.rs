@@ -94,6 +94,8 @@ fn link_to_exiting_process_matches_otp_29() {
     reference
         .load("link_exit_race", &beam)
         .expect("load link_exit_race");
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load");
     for function in [
         "reply_then_exit",
         "dead_link",
@@ -102,8 +104,6 @@ fn link_to_exiting_process_matches_otp_29() {
         "process_info_at_exit",
     ] {
         let expected = reference.call("link_exit_race", function, &[]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).expect("load");
         let actual = vm
             .eval_scheduled("link_exit_race", function, &[], 4)
             .unwrap_or_else(|error| panic!("{function}: {error}"));

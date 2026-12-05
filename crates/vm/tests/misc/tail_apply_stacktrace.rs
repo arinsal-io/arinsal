@@ -54,7 +54,7 @@ thrower(_) -> erlang:error(oops).
 
 fn run_here(beam: &[u8], function: &str) -> String {
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, function, &[], 2).unwrap();
     format!("{:?}", actual.term)
 }

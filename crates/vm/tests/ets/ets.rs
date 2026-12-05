@@ -120,6 +120,8 @@ fn ets_process_semantics_match_otp_29() {
     };
     let beam = reference.compile_named("ets_vm_diff", SOURCE, &[]).unwrap();
     reference.load("ets_vm_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "basic",
         "private_access",
@@ -139,8 +141,6 @@ fn ets_process_semantics_match_otp_29() {
         "concurrent_ordered_binary_info",
     ] {
         let expected = reference.call("ets_vm_diff", function, &[]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled(function_module(), function, &[], 2)
             .unwrap_or_else(|error| panic!("{function}: {error}"));
@@ -213,7 +213,7 @@ fn ets_lookup_traversal_matches_otp_29() {
     reference.load("ets_lookup_diff", &beam).unwrap();
     let expected = reference.call("ets_lookup_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("ets_lookup_diff", "run", &[], 4)
         .unwrap_or_else(|error| panic!("{error}"));

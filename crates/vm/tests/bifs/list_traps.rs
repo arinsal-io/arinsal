@@ -113,7 +113,7 @@ fn long_list_bifs_match_erts() {
     let beam = reference.compile_named("list_traps", SOURCE, &[]).unwrap();
     reference.load("list_traps", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let expected = reference.call("list_traps", "values", &[]);
     let actual = vm
@@ -165,7 +165,7 @@ fn keyfind_short_hits_bench() {
     reference.load("list_traps", &beam).unwrap();
     let expected = reference.call("list_traps", "bench", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled_reductions("list_traps", "bench", &[], 1, 4_000)
         .unwrap_or_else(|error| panic!("{error}"));

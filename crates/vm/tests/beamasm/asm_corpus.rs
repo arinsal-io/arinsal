@@ -1,13 +1,5 @@
-use arinsal_beam::BeamFile;
-use arinsal_beamasm::{
-    ProcessHeader,
-    beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
-};
-use arinsal_beamjit::{
-    BifImport, ModuleEnv, compile_parsed_module_with_options, declared_bif_imports,
-};
-use arinsal_term::{Term, global_atoms};
-use std::num::NonZeroUsize;
+use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
+use arinsal_beamjit::compile_module;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -21,118 +13,6 @@ use std::alloc::System;
 #[cfg(feature = "bench-alloc-count")]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
-
-struct CorpusEnv;
-
-extern "C" fn build_stacktrace_for_compile(
-    _header: *mut arinsal_beamasm::ProcessHeader,
-    _trace: u64,
-) -> u64 {
-    0
-}
-
-fn bif_imports(beam: &BeamFile, module: &arinsal_loader::Module) -> Vec<Option<BifImport>> {
-    let mut imports = declared_bif_imports(beam);
-    for (index, (bif, import)) in imports.iter_mut().zip(&module.imports).enumerate() {
-        if let Some(bif) = bif
-            && arinsal_vm::bif_table_has_function(import.module, import.function, import.arity)
-        {
-            // The corpus compiles the calls without entering them.
-            bif.function = NonZeroUsize::new(index + 1);
-        }
-    }
-    imports
-}
-
-extern "C" fn raw_raise_for_compile(
-    _header: *mut ProcessHeader,
-    _trace: u64,
-    _class: u64,
-    _value: u64,
-) -> u64 {
-    1
-}
-
-impl ModuleEnv for CorpusEnv {
-    fn catch_end_shared(&self) -> usize {
-        global_assembler().catch_end_shared()
-    }
-
-    fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
-        global_assembler().yield_entries()
-    }
-
-    fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
-        let fragments = global_assembler();
-        Some((
-            fragments.map_get_badmap(),
-            fragments.map_get_badkey(),
-            fragments.map_size_error(),
-        ))
-    }
-
-    fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
-        global_assembler().bif_fragments()
-    }
-
-    fn sort_map_keys(&self, keys: &[u64]) -> Result<Vec<usize>, String> {
-        Ok((0..keys.len()).collect())
-    }
-
-    fn atom(&self, _beam: &BeamFile, index: u32) -> Result<u64, String> {
-        let atom = arinsal_term::Atom(index);
-        global_atoms()
-            .text(atom)
-            .ok_or_else(|| format!("atom index {index} is out of range"))?;
-        Ok(Term::atom(atom).tagged_word())
-    }
-
-    fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
-        beam.imports
-            .get(index as usize)
-            .map(|_| index)
-            .ok_or_else(|| format!("import index {index} is out of range"))
-    }
-
-    fn send_export_entry(&self) -> usize {
-        // Compilation only: an opaque entry, like the import exports above.
-        usize::MAX - 7
-    }
-
-    fn raw_raise_helper(&self) -> usize {
-        raw_raise_for_compile as *const () as usize
-    }
-
-    fn erts_this_node(&self) -> usize {
-        1
-    }
-
-    fn sys_perf_counter(&self) -> usize {
-        1
-    }
-
-    fn build_stacktrace_helper(&self) -> Option<arinsal_beamasm::catch::BuildStacktraceHook> {
-        Some(build_stacktrace_for_compile)
-    }
-
-    fn export_trampoline(&self) -> usize {
-        1
-    }
-    fn light_bif_fragment(&self) -> usize {
-        1
-    }
-
-    fn call_bif_shared_fragment(&self) -> usize {
-        // Compiled, never run.
-        0x0E00
-    }
-    fn bif_function(&self, _bif_number: i32) -> Result<u64, String> {
-        Ok(0x0D00)
-    }
-    fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
-        Ok(0)
-    }
-}
 
 fn collect_beams(root: &Path, output: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -164,9 +44,7 @@ fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
 
 #[test]
 fn otp_and_elixir_corpus_compiles_with_beamasm() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    arinsal_loader::beamfile_init();
+    let _node = crate::common::node();
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)
@@ -208,10 +86,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
             std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let beam = arinsal_beam::parse(&bytes)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let (module, _) = arinsal_loader::load_native(&beam)
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let imports = bif_imports(&beam, &module);
-        match compile_parsed_module_with_options(&beam, &CorpusEnv, imports, false) {
+        match compile_module(&bytes, global_assembler()) {
             Ok(compiled) => {
                 native_count += compiled.functions.len();
             }
@@ -253,9 +128,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
 /// fixtures keep X6+ operands in most op families; `jit_xmem.rs` runs them against `erl`.
 #[test]
 fn extended_x_fixtures_compile_with_beamasm() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    arinsal_loader::beamfile_init();
+    let _node = crate::common::node();
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("asm_corpus_xmem");
     std::fs::create_dir_all(&root).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beamjit/tests/fixtures");
@@ -276,11 +149,7 @@ fn extended_x_fixtures_compile_with_beamasm() {
             String::from_utf8_lossy(&output.stderr)
         );
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
-        let beam = arinsal_beam::parse(&bytes).unwrap();
-        let (loaded, _) = arinsal_loader::load_native(&beam).unwrap();
-        let imports = bif_imports(&beam, &loaded);
-        let compiled =
-            compile_parsed_module_with_options(&beam, &CorpusEnv, imports, false).unwrap();
+        let compiled = compile_module(&bytes, global_assembler()).unwrap();
         assert!(
             !compiled.functions.is_empty(),
             "{file}: no native functions"
@@ -292,9 +161,7 @@ fn extended_x_fixtures_compile_with_beamasm() {
 #[test]
 #[ignore = "benchmark"]
 fn beamasm_compile_time_per_module() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    arinsal_loader::beamfile_init();
+    let _node = crate::common::node();
     let dir = std::env::var_os("ARINSAL_BENCH_BEAMS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -325,17 +192,15 @@ fn beamasm_compile_time_per_module() {
     for path in files.iter().cycle().take(files.len() * repeat) {
         let bytes = std::fs::read(path).unwrap();
         total_bytes += bytes.len();
-        let beam = arinsal_beam::parse(&bytes).unwrap();
         #[cfg(feature = "bench-alloc-count")]
         {
+            let beam = arinsal_beam::parse(&bytes).unwrap();
             total_raw_ops += beam.code.instructions.len();
         }
-        let (loaded, _) = arinsal_loader::load_native(&beam).unwrap();
-        let imports = bif_imports(&beam, &loaded);
         #[cfg(feature = "bench-alloc-count")]
         let allocation_region = Region::new(GLOBAL_ALLOCATOR);
         let start = std::time::Instant::now();
-        let compiled = compile_parsed_module_with_options(&beam, &CorpusEnv, imports, false);
+        let compiled = compile_module(&bytes, global_assembler());
         samples.push(start.elapsed().as_secs_f64() * 1000.0);
         #[cfg(feature = "bench-alloc-count")]
         {

@@ -7,13 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-test-runtime-stubs = []
+test-runtime-stubs = ["dep:arinsal_alloc"]
 
 [lints]
 workspace = true
 
 [dependencies]
 arinsal_a64 = { path = "../a64" }
+arinsal_alloc = { path = "../alloc", optional = true }
 arinsal_term = { path = "../term" }
 arinsal_beamops = { path = "../beamops" }
 arinsal_x64 = { path = "../x64" }

@@ -99,7 +99,7 @@ fn remaining_pure_bifs_match_otp_29_at_vm_level() {
     let expected = reference.call(MODULE, "cases", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "cases", &[], 1)
         .unwrap_or_else(|error| panic!("remaining pure BIF cases: {error}"));

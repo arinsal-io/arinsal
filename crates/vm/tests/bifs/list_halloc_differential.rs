@@ -73,10 +73,10 @@ fn integer_to_list_gc_events_match_otp() {
         other => panic!("reference probe failed: {other:?}"),
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load probe into Arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load probe into Arinsal");
     let actual = vm
         .eval_scheduled(MODULE, "probe", &[], 1)
         .unwrap_or_else(|error| panic!("Arinsal probe failed: {error:?}"))
         .term;
-    assert_eq!(render(&actual), render(&expected));
+    similar_asserts::assert_eq!(render(&actual), render(&expected));
 }

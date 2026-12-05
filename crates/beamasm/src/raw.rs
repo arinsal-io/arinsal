@@ -5,6 +5,12 @@
 use crate::{ProcessHeader, SchedulerRegisters};
 use core::ffi::c_void;
 
+/// ABI of `build_stacktrace` in beam_common.c.
+pub type BuildStacktraceHook = unsafe extern "C" fn(*mut ProcessHeader, u64) -> u64;
+
+/// ABI of `big_to_double` in big.c.
+pub type BigToFloat = unsafe extern "C" fn(u64, *mut f64) -> i32;
+
 /// Code address of an erts runtime symbol for BeamAsm `runtime_call`.
 ///
 /// `f` is an `extern "C"` function item coerced to `*const ()` at the call site. This does

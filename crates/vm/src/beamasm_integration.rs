@@ -42,59 +42,6 @@ pub(crate) fn line_breakpoint_export() -> Option<&'static arinsal_term::ExportEn
 /// the import's export in the active export table, zero when it has no BIF number. The
 /// prepare only reads the table; the imports' exports are made by the finalize
 /// (`erts_export_put` of [`publish_module`]).
-// Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit: `bif_imports`
-// from `erts_active_export_entry(...)->bif_number`), OTP-29.1.1.
-fn bif_imports(beam: &arinsal_beam::BeamFile) -> Vec<Option<arinsal_beamjit::BifImport>> {
-    let atoms = arinsal_loader::file_atoms(beam).expect("parsed BEAM atom table");
-    beam.imports
-        .iter()
-        .map(|import| {
-            let mfa = (
-                arinsal_term::Atom(*atoms.get(import.module_atom.checked_sub(1)? as usize)?),
-                arinsal_term::Atom(*atoms.get(import.function_atom.checked_sub(1)? as usize)?),
-                import.arity,
-            );
-            let number = crate::export::active_export_entry(mfa)?.bif_number();
-            Some(arinsal_beamjit::BifImport {
-                number: u16::try_from(number).ok()?,
-                function: std::num::NonZeroUsize::new(crate::bif_table::function(number)),
-            })
-        })
-        .collect()
-}
-
-/// `bif_table[bif_number].f`; the index is the number installed on the export for this BIF.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 and
-// erts/emulator/beam/jit/x86/instr_bif.cpp:912, OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn bif_function(bif_number: i32) -> Result<u64, String> {
-    let function = crate::bif_table::function(bif_number);
-    (function != 0)
-        .then_some(function as u64)
-        .ok_or_else(|| format!("no BIF function at index {bif_number}"))
-}
-
-/// `Export.bif_number` from the active export for the MFA used by `call_bif_mfa`.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 and
-// erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (`emit_call_bif_mfa`), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn bif_export_number(module: u32, function: u32, arity: u32) -> Result<i32, String> {
-    let mfa = (
-        arinsal_term::Atom(module),
-        arinsal_term::Atom(function),
-        arity,
-    );
-    let export = crate::export::active_export_entry(mfa)
-        .ok_or_else(|| format!("no active export for {module}:{function}/{arity}"))?;
-    let bif_number = export.bif_number();
-    if bif_number == -1 {
-        return Err(format!(
-            "active export for {module}:{function}/{arity} has no BIF number"
-        ));
-    }
-    Ok(bif_number)
-}
-
 // Port of erts/emulator/beam/erl_fun.c:270-296 (erts_fun_entry_put), OTP-29.1.1.
 fn put_lambda(
     module: arinsal_term::Atom,

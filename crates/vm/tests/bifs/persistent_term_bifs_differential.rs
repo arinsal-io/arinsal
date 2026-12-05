@@ -183,7 +183,7 @@ fn persistent_term_bifs_match_erts() {
         .expect("load reference");
     let expected = reference.call("persistent_term_bifs_differential", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled("persistent_term_bifs_differential", "run", &[], 1)
         .unwrap_or_else(|error| panic!("run: {error}"));
@@ -214,7 +214,7 @@ fn persistent_term_contended_updates_and_scan_traps_match_erts() {
         "reference contention result: {expected:?}",
     );
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     similar_asserts::assert_eq!(local(&mut vm, "contended_scans", &[]), expected);
 }
 
@@ -233,7 +233,7 @@ fn persistent_term_large_table_traps_and_charges_reductions_like_erts() {
     };
     arinsal_vm::Vm::request_eval_plus_s(1);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled(module, "trapping_updates", &[], 1)
         .expect("run traps")
@@ -272,7 +272,7 @@ fn persistent_term_random_sequences_and_memory_match_erts() {
         .load("persistent_term_bifs_differential", &beam)
         .expect("load reference");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
 
     let ref_info = reference.call("persistent_term_bifs_differential", "info", &[]);
     let local_info = local(&mut vm, "info", &[]);

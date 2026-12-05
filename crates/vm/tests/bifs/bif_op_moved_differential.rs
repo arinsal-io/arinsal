@@ -275,7 +275,7 @@ fn moved_bif_op_bodies_match_otp_through_vm() {
     reference.load(MODULE, &beam).unwrap();
     let cases = cases();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     // One chunk per BIF keeps a mismatch report readable.
     for (chunk, &(f, arity)) in cases.chunks(1000).zip(BIFS) {
         let input = O::list(chunk.to_vec());

@@ -215,7 +215,7 @@ fn apply_bif_reductions_slices_and_gc_match_otp() {
     let beam = reference.compile_named(MODULE, &source(), &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut expected_all = Vec::new();
     let mut actual_all = Vec::new();
     for name in CASES.iter().map(|case| case.name) {

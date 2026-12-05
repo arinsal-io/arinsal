@@ -94,6 +94,8 @@ fn run_scenarios() {
         .compile_named("ets_rest_diff", SOURCE, &[])
         .unwrap();
     reference.load("ets_rest_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "access_causes",
         "partly_bound",
@@ -102,11 +104,9 @@ fn run_scenarios() {
         "nesting_lint",
     ] {
         let expected = reference.call("ets_rest_diff", function, &[]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled("ets_rest_diff", function, &[], 2)
             .unwrap_or_else(|error| panic!("{function}: {error}"));
-        assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
     }
 }

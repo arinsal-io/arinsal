@@ -32,7 +32,7 @@ loop(F, X, N) -> F(X), loop(F, X, N - 1).
     reference.load("iolist_reductions", &beam).unwrap();
     let expected = reference.call("iolist_reductions", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("iolist_reductions", "run", &[], 1)
         .unwrap();

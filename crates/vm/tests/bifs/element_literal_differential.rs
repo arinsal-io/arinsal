@@ -54,7 +54,7 @@ fn element_literal_and_setelement_match_otp() {
     let input = O::Nil;
     let expected = reference.call(MODULE, "run", std::slice::from_ref(&input));
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut heap = arinsal_term::ProcessHeap::with_words(200_000);
     let input = arinsal_term::from_owned(&input, &mut heap).expect("allocate input");
     let actual = vm

@@ -151,7 +151,7 @@ fn lists_module_info_matches_erts_export_order() {
     let unique_beam = compile_export_mod(&reference, unique);
     reference.load(unique, &unique_beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&unique_beam)
+    crate::common::load_fixture(&mut vm, &unique_beam)
         .unwrap_or_else(|error| panic!("load {unique}: {error}"));
 
     let probe = reference
@@ -232,8 +232,7 @@ fn loaded_0_explicit_modules_match_erts_creation_order() {
 
     let mut vm = crate::common::node();
     for beam in &beams {
-        vm.load_bytes(beam)
-            .unwrap_or_else(|error| panic!("load: {error}"));
+        crate::common::load_fixture(&mut vm, beam).unwrap_or_else(|error| panic!("load: {error}"));
     }
     let actual = vm
         .eval_scheduled("erlang", "loaded", &[], 1)
@@ -242,7 +241,7 @@ fn loaded_0_explicit_modules_match_erts_creation_order() {
 
     // Reload of the first name keeps its IndexTable slot (erts_put_module).
     reference.load(names[0], &beams[0]).unwrap();
-    vm.load_bytes(&beams[0]).unwrap();
+    crate::common::load_fixture(&mut vm, &beams[0]).unwrap();
     let after_reload = relative_loaded(&erlang_loaded(&reference), &names);
     similar_asserts::assert_eq!(
         after_reload,
@@ -376,7 +375,7 @@ fn purged_module_versions_stay_bounded() {
         similar_asserts::assert_eq!(expected, CallResult::Ok(OwnedTerm::atom("ok")));
     }
     let mut vm = crate::common::node();
-    vm.load_bytes(&probe).unwrap();
+    crate::common::load_fixture(&mut vm, &probe).unwrap();
     let baseline_live = vm.module_storage_count();
     let baseline_table = vm.module_table_len();
     let mut heap = VecHeap::new();

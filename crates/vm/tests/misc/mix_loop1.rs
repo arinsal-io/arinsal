@@ -24,7 +24,7 @@ fn try_after_reraise_keeps_class() {
         .unwrap();
     reference.load("mix_loop1_reraise", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for kind in ["error", "exit", "throw"] {
         let input = OwnedTerm::Atom(kind.into());
         let expected = reference.call("mix_loop1_reraise", "run", std::slice::from_ref(&input));
@@ -33,7 +33,7 @@ fn try_after_reraise_keeps_class() {
         let actual = vm
             .eval_scheduled("mix_loop1_reraise", "run", &[arg], 1)
             .unwrap();
-        assert_eq!(expected, CallResult::Ok(actual.term), "{kind}");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{kind}");
     }
 }
 
@@ -60,12 +60,12 @@ fn ets_insert_keeps_appended_binary() {
         .unwrap();
     reference.load("mix_loop1_ets_bin", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call("mix_loop1_ets_bin", "run", &[]);
     let actual = vm
         .eval_scheduled("mix_loop1_ets_bin", "run", &[], 0)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 /// `os:env/0` is `{Name, Value}` pairs. `os:getenv/0` is `"Name=Value"` strings.
@@ -86,12 +86,12 @@ fn os_env_pairs_match_otp() {
         .unwrap();
     reference.load("mix_loop1_os_env", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call("mix_loop1_os_env", "run", &[]);
     let actual = vm
         .eval_scheduled("mix_loop1_os_env", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 /// A module added with `code:add_pathz/1` after boot is visible to the code
@@ -151,6 +151,6 @@ fn code_path_autoload_matches_otp() {
     assert!(status.success(), "arinsal autoload");
     let actual = std::fs::read(dir.join("out")).expect("arinsal output");
     let expected = std::fs::read(&expected_out).expect("erl output");
-    assert_eq!(actual, expected);
+    similar_asserts::assert_eq!(actual, expected);
     let _ = std::fs::remove_dir_all(&dir);
 }

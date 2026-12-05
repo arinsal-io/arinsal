@@ -39,7 +39,7 @@ fn missing_error_handler_keeps_original_undefined_call_arguments() {
     let expected = reference.call(MODULE, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }

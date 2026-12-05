@@ -80,6 +80,8 @@ fn crashes_match_otp() {
     };
     let beam = reference.compile_named("crash_reg", SOURCE, &[]).unwrap();
     reference.load("crash_reg", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "limit_catch",
         "limit_try",
@@ -89,8 +91,6 @@ fn crashes_match_otp() {
         "bad_node_terms",
     ] {
         let expected = reference.call("crash_reg", function, &[]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled("crash_reg", function, &[], 1)
             .map(|result| result.term)

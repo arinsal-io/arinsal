@@ -146,6 +146,8 @@ fn ets_flxctr_matches_otp_29() {
         .compile_named("ets_flxctr_diff", SOURCE, &[])
         .unwrap();
     reference.load("ets_flxctr_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "quiet",
         "concurrent",
@@ -168,8 +170,6 @@ fn ets_flxctr_matches_otp_29() {
                 },
             )
             .result;
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled("ets_flxctr_diff", function, &[], 4)
             .unwrap_or_else(|error| panic!("{function}: {error}"));

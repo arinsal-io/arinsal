@@ -36,7 +36,7 @@ fn binary_to_list_one_megabyte_matches_otp_and_charges_reductions() {
     let beam = reference.compile_named(MODULE, source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let expected_values = reference.call(MODULE, "values", &[]);
     let actual_values = vm
@@ -156,7 +156,7 @@ fn binary_to_list_delayed_gc_reductions_cover_gc_time() {
     let beam = reference.compile_named(MODULE, source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let baseline = vm.eval_scheduled(MODULE, "baseline", &[], 1).unwrap();
     let dirty = vm.eval_scheduled(MODULE, "dirty", &[], 1).unwrap();
@@ -228,7 +228,7 @@ fn binary_to_list_yield_before_allocation_survives_collection() {
     let beam = reference.compile_named(MODULE, source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call(MODULE, "run", &[]);
     for slice in [1_900u32, 2_500, 3_100, 4_000] {
         let actual = vm
@@ -276,7 +276,7 @@ fn trap_families_survive_switch_out_collections() {
     let beam = reference.compile_named(MODULE, source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call(MODULE, "run", &[]);
     for slice in [1_900u32, 2_700, 4_000] {
         let actual = vm

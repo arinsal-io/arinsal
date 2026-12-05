@@ -43,7 +43,7 @@ fn processes_snapshot_under_spawn_churn_matches_otp() {
     let expected = reference.call("vm_processes_churn", "result", &args);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut heap = VecHeap::new();
     let terms: Vec<_> = args
         .iter()

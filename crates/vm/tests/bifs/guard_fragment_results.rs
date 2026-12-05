@@ -32,7 +32,7 @@ fn allocating_guard_bifs_match_erts_without_young_heap_updates() {
     let expected = reference.call("guard_fragment_results", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("guard_fragment_results", "run", &[], 1)
         .unwrap();

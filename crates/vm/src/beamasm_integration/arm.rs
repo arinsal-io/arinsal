@@ -1,12 +1,11 @@
-//! The arm side of the VM's BeamAsm load: the module environment of the arm emitters,
-//! their fragment sets and the compiled version they produce.
+//! The arm side of the VM's BeamAsm load: the global assembler and compiled code instances.
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_asm_module.cpp, OTP-29.1.1.
 
 use super::*;
 use arinsal_beam::BeamFile;
-use arinsal_beamasm::{beam_asm_global::BeamGlobalAssembler, guard::CompareShared};
-use arinsal_beamjit::{ModuleEnv, emit_parsed_module};
+use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
+use arinsal_beamjit::emit_parsed_module;
 use arinsal_term::{Term, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -618,237 +617,6 @@ impl CompiledVersion {
     }
 }
 
-struct VmModuleEnv {
-    export_trampoline: usize,
-    light_bif_fragment: usize,
-    breakpoint_fragment: usize,
-    line_breakpoint_fragment: usize,
-    /// `BIF_TRAP_EXPORT(BIF_send_2)`: the `erlang:send/2` export of the module's code.
-    send_export: usize,
-    functions: Vec<(String, u8)>,
-    coverage: Option<arinsal_loader::Coverage>,
-    executable_line_indices: Vec<usize>,
-    next_executable_line_index: std::cell::Cell<usize>,
-}
-
-impl VmModuleEnv {
-    fn new(
-        beam: &BeamFile,
-        module: &arinsal_loader::Module,
-        send_export: usize,
-        fragments: &BeamGlobalAssembler,
-    ) -> Self {
-        Self {
-            export_trampoline: fragments.export_trampoline(),
-            light_bif_fragment: fragments.call_light_bif(),
-            breakpoint_fragment: fragments.breakpoint(),
-            line_breakpoint_fragment: fragments.line_breakpoint(),
-            send_export,
-            functions: if module.awaits_native_functions() {
-                // A module without the interpreter form: its functions in code order, the
-                // indices of its function coverage slots (asm_load.c:757-769).
-                beam.code
-                    .instructions
-                    .iter()
-                    .filter(|instruction| instruction.op == arinsal_spec::Opcode::FuncInfo)
-                    .filter_map(|instruction| {
-                        let name = match instruction.args.get(1)? {
-                            arinsal_beam::Operand::Atom(index) => beam.atom(*index)?,
-                            _ => return None,
-                        };
-                        let arity = match instruction.args.get(2)? {
-                            arinsal_beam::Operand::U(arity) => u8::try_from(*arity).ok()?,
-                            _ => return None,
-                        };
-                        Some((name.to_owned(), arity))
-                    })
-                    .collect()
-            } else {
-                module
-                    .functions
-                    .iter()
-                    .map(|(_, function, arity)| ((*function).to_owned(), *arity))
-                    .collect()
-            },
-            coverage: module.coverage.clone(),
-            executable_line_indices: module
-                .coverage_load_state
-                .as_ref()
-                .map_or_else(Vec::new, |state| state.executable_line_indices.to_vec()),
-            next_executable_line_index: std::cell::Cell::new(0),
-        }
-    }
-}
-
-impl ModuleEnv for VmModuleEnv {
-    fn function_coverage_probe(
-        &self,
-        function: &str,
-        arity: u8,
-    ) -> Option<arinsal_beamjit::CoverageProbe> {
-        let coverage = self.coverage.as_ref()?;
-        if !matches!(
-            coverage.mode,
-            arinsal_loader::CoverageMode::Function | arinsal_loader::CoverageMode::FunctionCounters
-        ) {
-            return None;
-        }
-        let owner = self
-            .functions
-            .iter()
-            .position(|(name, found_arity)| name == function && *found_arity == arity)?;
-        Some(arinsal_beamjit::CoverageProbe {
-            address: coverage.probe_address(owner)?,
-            flags: coverage.stores_flags(),
-        })
-    }
-
-    fn line_coverage_probe(
-        &self,
-        _location: u32,
-        _cover_id: u32,
-    ) -> Option<arinsal_beamjit::CoverageProbe> {
-        let coverage = self.coverage.as_ref()?;
-        if !matches!(
-            coverage.mode,
-            arinsal_loader::CoverageMode::Line | arinsal_loader::CoverageMode::LineCounters
-        ) {
-            return None;
-        }
-        let probe_index = self.next_executable_line_index.get();
-        let index = *self.executable_line_indices.get(probe_index)?;
-        let address = coverage.probe_address(index)?;
-        self.next_executable_line_index.set(probe_index + 1);
-        Some(arinsal_beamjit::CoverageProbe {
-            address,
-            flags: coverage.stores_flags(),
-        })
-    }
-
-    fn sort_map_keys(&self, keys: &[u64]) -> Result<Vec<usize>, String> {
-        let terms = keys
-            .iter()
-            .map(|word| crate::native_hooks::from_raw(*word))
-            .collect::<Vec<_>>();
-        let mut order = (0..terms.len()).collect::<Vec<_>>();
-        order.sort_by(|&a, &b| arinsal_maps::flatmap_key_cmp(terms[a], terms[b]));
-        Ok(order)
-    }
-
-    fn atom(&self, _beam: &BeamFile, index: u32) -> Result<u64, String> {
-        // The atoms of the transformed code are global atom indexes.
-        let atom = arinsal_term::Atom(index);
-        global_atoms()
-            .text(atom)
-            .ok_or_else(|| format!("atom index {index} is out of range"))?;
-        Ok(raw_word(Term::atom(atom)))
-    }
-
-    fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
-        let import = beam
-            .imports
-            .get(index as usize)
-            .ok_or_else(|| format!("import index {index} is out of range"))?;
-        beam.atom(import.module_atom)
-            .ok_or_else(|| format!("import module atom {} is missing", import.module_atom))?;
-        beam.atom(import.function_atom)
-            .ok_or_else(|| format!("import function atom {} is missing", import.function_atom))?;
-        // Preserve the BEAM import slot; OTP patches this slot after export publication
-        // in `jit/asm_load.c:532-547` (OTP-29.1.1).
-        Ok(index)
-    }
-
-    fn raw_raise_helper(&self) -> usize {
-        crate::exceptions::raw_raise as *const () as usize
-    }
-
-    fn sys_perf_counter(&self) -> usize {
-        crate::sys_time::erts_sys_perf_counter as *const () as usize
-    }
-
-    fn erts_this_node(&self) -> usize {
-        arinsal_term::erts_this_node_addr()
-    }
-
-    fn build_stacktrace_helper(&self) -> Option<arinsal_beamasm::catch::BuildStacktraceHook> {
-        Some(crate::exceptions::build_stacktrace)
-    }
-
-    fn process_dictionary_get_helper(&self) -> usize {
-        crate::natives::erl_process_dict::erts_pd_hash_get as *const () as usize
-    }
-
-    fn export_trampoline(&self) -> usize {
-        self.export_trampoline
-    }
-
-    fn light_bif_fragment(&self) -> usize {
-        self.light_bif_fragment
-    }
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the BIF pointer
-    // of `send/2` passed in ARG8), OTP-29.1.1.
-    fn send_bif_func(&self) -> usize {
-        crate::natives::bif::send_2 as *const () as usize
-    }
-    fn breakpoint_fragment(&self) -> usize {
-        self.breakpoint_fragment
-    }
-    fn line_breakpoint_fragment(&self) -> usize {
-        self.line_breakpoint_fragment
-    }
-    fn yield_fragments(&self) -> arinsal_beamasm::beam_asm_global::YieldEntries {
-        global_assembler()
-            .expect("VM global assembler is initialized")
-            .yield_entries()
-    }
-
-    fn map_error_fragments(&self) -> Option<(usize, usize, usize)> {
-        global_assembler().map(|fragments| {
-            (
-                fragments.map_get_badmap(),
-                fragments.map_get_badkey(),
-                fragments.map_size_error(),
-            )
-        })
-    }
-    fn send_export_entry(&self) -> usize {
-        self.send_export
-    }
-
-    fn bif_fragments(&self) -> arinsal_beamasm::raise_frag::BifFragments {
-        global_assembler()
-            .expect("VM global assembler is initialized")
-            .bif_fragments()
-    }
-    fn compare_shared(&self) -> CompareShared {
-        global_assembler().map_or(CompareShared::default(), |fragments| CompareShared {
-            eq_exact: fragments.bif_is_eq_exact_shared(),
-            ne_exact: fragments.bif_is_ne_exact_shared(),
-            arith: fragments.arith_compare_shared(),
-            element_guard: fragments.bif_element_guard_shared(),
-            eq_exact_list: fragments.is_eq_exact_list_shared(),
-        })
-    }
-    fn call_bif_shared_fragment(&self) -> usize {
-        global_assembler().map_or(0, BeamGlobalAssembler::call_bif_shared)
-    }
-
-    fn bif_function(&self, bif_number: i32) -> Result<u64, String> {
-        super::bif_function(bif_number)
-    }
-    fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
-        super::bif_export_number(module, function, arity)
-    }
-    fn catch_end_shared(&self) -> usize {
-        global_assembler()
-            .expect("global fragments are initialized")
-            .catch_end_shared()
-    }
-    fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
-        crate::big::big_to_double
-    }
-}
-
 /// Compile a module and retain both its executable mapping and embedded literals.
 // Port of erts/emulator/beam/beam_load.c:125-230 and jit/asm_load.c:947-1155, OTP-29.1.1.
 pub(crate) fn compile(
@@ -856,7 +624,7 @@ pub(crate) fn compile(
     module: &mut arinsal_loader::Module,
     literals: arinsal_beamjit::BeamFileLiterals,
     line_breakpoints: bool,
-    _code_ix: &crate::code_ix::CodeIndexes,
+    code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
 ) -> Option<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner)> {
     if lifetime_trace_enabled() {
@@ -866,14 +634,7 @@ pub(crate) fn compile(
         );
     }
     let fragments = global_assembler()?;
-    arinsal_loader::file_atoms(beam).ok()?;
-    let bif_imports = bif_imports(beam);
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the `send/2`
-    // hidden trap export is the one `send` calls), OTP-29.1.1.
-    let send_export = std::ptr::from_ref(crate::bif_table::trap_export(
-        crate::bif_table::BIF_ERLANG_SEND_2,
-    )) as usize;
-    let env = VmModuleEnv::new(beam, module, send_export, fragments);
+    let bif_imports = arinsal_beamjit::bif_imports(beam);
     let trace = crate::calls::trace_boot_enabled();
     if trace {
         eprintln!("arinsal boot: beamasm compiling {}", beam.module);
@@ -893,7 +654,7 @@ pub(crate) fn compile(
             return None;
         }
     };
-    let mut compiled = match emit_parsed_module(&mut state, &env) {
+    let mut compiled = match emit_parsed_module(&mut state, fragments, code_ix.coverage_mode()) {
         Ok(compiled) => compiled,
         Err(error) => {
             *failure = Some(error);
@@ -947,8 +708,11 @@ pub(crate) fn compile(
     }
     // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code): transfer the
     // allocations named by the code header and discard their loader-only probe mapping.
-    let coverage_owner = module.coverage.take();
-    let coverage_load_state = module.coverage_load_state.take();
+    let (coverage_owner, coverage_load_state) = compiled
+        .coverage
+        .take()
+        .map(|(coverage, state)| (Some(coverage), Some(state)))
+        .unwrap_or_default();
     let module = &*module;
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (beam_load_finalize_code), OTP-29.1.1:
     // every function of the module, a static NIF's call-NIF body included, is native code the

@@ -49,7 +49,7 @@ fn hello_entry_point_preserves_unaligned_binary_match_tail() {
     let expected = reference.call(MODULE, "test", std::slice::from_ref(&boot_args));
 
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     let mut argument_heap = ProcessHeap::with_words(128);
     let boot_args_term = from_owned(&boot_args, &mut argument_heap).unwrap();
     let actual = vm

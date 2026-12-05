@@ -41,7 +41,7 @@ fn native_coverage_modes_match_otp() {
             .unwrap();
 
         let mut vm = crate::common::node();
-        vm.load_bytes(&driver).unwrap();
+        crate::common::load_fresh(&mut vm, &driver);
         let mode_term = Term::atom(global_atoms().intern(mode).unwrap());
         vm.eval_scheduled(DRIVER, "set_mode", &[mode_term], 1)
             .unwrap();
@@ -93,7 +93,7 @@ fn native_line_header_function_and_line_coverage_match_otp() {
         .unwrap();
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&driver).unwrap();
+    crate::common::load_fixture(&mut vm, &driver).unwrap();
     vm.eval_scheduled(
         DRIVER,
         "set_mode",

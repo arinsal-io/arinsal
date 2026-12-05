@@ -55,7 +55,7 @@ fn catch_try_and_raise_instructions_match_erts() {
         panic!("reference run failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("jit_catch", "run", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
 }
@@ -66,7 +66,7 @@ fn catches_survive_table_growth_and_code_index_rotation() {
     let small = reference.compile_named("jit_catch", SOURCE, &[]).unwrap();
     reference.load("jit_catch", &small).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&small).unwrap();
+    crate::common::load_fixture(&mut vm, &small).unwrap();
 
     let mut source =
         String::from("-module(jit_catch_growth).\n-compile(nowarn_deprecated_catch).\n");
@@ -82,14 +82,14 @@ fn catches_survive_table_growth_and_code_index_rotation() {
         .compile_named("jit_catch_growth", &source, &[])
         .unwrap();
     reference.load("jit_catch_growth", &large).unwrap();
-    vm.load_bytes(&large).unwrap();
+    crate::common::load_fixture(&mut vm, &large).unwrap();
 
     // Publish more generations so the indexes that still hold the earlier table are reused.
     for module in ["jit_catch_index_one", "jit_catch_index_two"] {
         let source = format!("-module({module}).\n-export([ready/0]).\nready() -> ok.\n");
         let beam = reference.compile_named(module, &source, &[]).unwrap();
         reference.load(module, &beam).unwrap();
-        vm.load_bytes(&beam).unwrap();
+        crate::common::load_fixture(&mut vm, &beam).unwrap();
     }
 
     for (module, function) in [

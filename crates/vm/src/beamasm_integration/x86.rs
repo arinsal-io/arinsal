@@ -631,7 +631,7 @@ pub(crate) fn compile(
     let mut state = match arinsal_beamjit::LoaderState::prepare_emit(
         beam,
         literals,
-        bif_imports(beam),
+        arinsal_beamjit::bif_imports(beam),
         line_breakpoints,
     ) {
         Ok(state) => state,

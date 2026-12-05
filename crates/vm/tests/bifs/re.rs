@@ -34,7 +34,7 @@ fn eval(
     values: &[O],
 ) -> Result<arinsal_vm::ScheduledResult, arinsal_vm::VmError> {
     let mut vm = crate::common::node();
-    vm.load_bytes(beam)?;
+    crate::common::load_fixture(&mut vm, beam)?;
     let mut heap = ProcessHeap::with_words(1024);
     let terms = args_to_terms(values, &mut heap);
     vm.eval_scheduled("re_vm_diff", function, &terms, 1)

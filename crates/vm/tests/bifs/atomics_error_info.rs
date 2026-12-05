@@ -26,7 +26,7 @@ fn atomics_error_three_preserves_error_info_in_stacktrace() {
     reference.load("atomics_error_info_diff", &beam).unwrap();
     let expected = reference.call("atomics_error_info_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("atomics_error_info_diff", "run", &[], 1)
         .unwrap()
@@ -40,7 +40,7 @@ fn atomics_error_three_preserves_error_info_in_stacktrace() {
     let OwnedTerm::Tuple(actual) = &actual else {
         panic!("Arinsal returned a non-tuple: {actual:?}");
     };
-    assert_eq!(&actual[..2], &expected[..2]);
+    similar_asserts::assert_eq!(&actual[..2], &expected[..2]);
     let mut formatted = Vec::new();
     flatten_iodata(&actual[2], &mut formatted);
     let formatted = String::from_utf8(formatted).unwrap();

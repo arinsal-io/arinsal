@@ -120,7 +120,7 @@ fn otp_case_roots_match_otp_29_1_1() {
         .expect("compile differential scenarios");
     reference.load(MODULE, &beam).expect("load into erl");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into Arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into Arinsal");
 
     for case in [
         "named_port",

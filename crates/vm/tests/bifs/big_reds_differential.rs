@@ -190,7 +190,7 @@ fn bignum_instruction_guard_and_bif_reductions_match_otp() {
     };
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "run", &[], 1)
         .expect("run bignum reduction fixture");

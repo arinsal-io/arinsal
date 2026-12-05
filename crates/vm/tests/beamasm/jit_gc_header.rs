@@ -66,7 +66,7 @@ fn run_case(reference: &RefErl, vm: &mut arinsal_vm::Vm, case_name: &str) {
     let actual = vm
         .eval_scheduled("jit_gc_header", "run", &[arg], 4)
         .unwrap_or_else(|error| panic!("{case_name}: {error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term), "{case_name}");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{case_name}");
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn binary_construction_with_collections_matches_erts() {
         .load("jit_gc_header", &beam)
         .expect("load reference module");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load arinsal module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load arinsal module");
     for case in ["concat", "codec", "nested"] {
         run_case(&reference, &mut vm, case);
     }

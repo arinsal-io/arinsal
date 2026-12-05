@@ -15,7 +15,7 @@ fn pid_to_list_matches_otp_29() {
         .unwrap();
     reference.load("elixir_loop1_pid", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for input in [
         OwnedTerm::Pid {
             node: "nonode@nohost".into(),
@@ -37,7 +37,7 @@ fn pid_to_list_matches_otp_29() {
         let actual = vm
             .eval_scheduled("elixir_loop1_pid", "render", &[arg], 1)
             .unwrap();
-        assert_eq!(expected, CallResult::Ok(actual.term), "{input:?}");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{input:?}");
     }
 }
 
@@ -64,11 +64,11 @@ fn hibernate_zero_waits_and_resumes_at_the_call_site() {
     reference.load("elixir_loop1_hibernate", &beam).unwrap();
     let expected = reference.call("elixir_loop1_hibernate", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("elixir_loop1_hibernate", "run", &[], 2)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -89,11 +89,11 @@ fn fun_info_mfa_matches_otp_29() {
     reference.load("elixir_loop1_fun", &beam).unwrap();
     let expected = reference.call("elixir_loop1_fun", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("elixir_loop1_fun", "run", &[], 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     let args = [
         OwnedTerm::Atom("erlang".into()),
         OwnedTerm::Atom("fun_info_mfa".into()),
@@ -107,7 +107,7 @@ fn fun_info_mfa_matches_otp_29() {
     let actual = vm
         .eval_scheduled("elixir_loop1_fun", "dynamic", &terms, 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn dynamic_apply_of_re_import_matches_otp_29() {
     ];
     let expected = reference.call("elixir_loop1_re", "run", &args);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut heap = VecHeap::new();
     let terms: Vec<_> = args
         .iter()
@@ -140,5 +140,5 @@ fn dynamic_apply_of_re_import_matches_otp_29() {
     let actual = vm
         .eval_scheduled("elixir_loop1_re", "run", &terms, 1)
         .unwrap();
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

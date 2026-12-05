@@ -370,7 +370,7 @@ fn run_child_case() -> bool {
     };
     let module = std::env::var(CHILD_MODULE).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&std::fs::read(beam_path).unwrap()).unwrap();
+    crate::common::load_fixture(&mut vm, &std::fs::read(beam_path).unwrap()).unwrap();
     let actual = vm.eval_scheduled(&module, "run", &[], 1).unwrap();
     println!("RESULT:{}", actual.text());
     arinsal_vm::erts_exit(0)

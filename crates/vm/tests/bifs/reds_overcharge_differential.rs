@@ -1103,7 +1103,7 @@ size() ->
         .unwrap();
     reference.load("reds_l2b_values", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in ["small", "odd", "large", "tail", "bad_unit", "size"] {
         let expected = reference.call("reds_l2b_values", function, &[]);
         let actual = vm

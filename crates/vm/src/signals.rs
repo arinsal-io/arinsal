@@ -1526,7 +1526,7 @@ run() ->
             panic!("erts RPC/system-task probe failed");
         };
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(module, "run", &[], 2).unwrap().term;
         similar_asserts::assert_eq!(actual, expected);
     }
@@ -1562,7 +1562,7 @@ live() ->
         reference.load("info_exit_reply_diff", &beam).unwrap();
         crate::Vm::request_eval_plus_s(1);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let expected = reference.call("info_exit_reply_diff", "live", &[]);
         similar_asserts::assert_eq!(
             expected,
@@ -1654,8 +1654,7 @@ live() ->
         // honours its worker count only before the node starts, so request it first.
         crate::Vm::request_eval_plus_s(1);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam)
-            .expect("load alias monitor latency probe");
+        crate::fixture_code::load(&mut vm, &beam).expect("load alias monitor latency probe");
         let elapsed = vm
             .eval_scheduled("task_latency_probe", "run", &[], 1)
             .expect("run alias monitor latency probe")
@@ -1710,8 +1709,7 @@ suspend_busy() ->
             .expect("compile monitor/suspend priority probe");
         reference.load("sig_prio_mon_probe", &beam).unwrap();
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam)
-            .expect("load monitor/suspend priority probe");
+        crate::fixture_code::load(&mut vm, &beam).expect("load monitor/suspend priority probe");
 
         for function in ["monitor_busy", "suspend_busy"] {
             let expected = match reference.call("sig_prio_mon_probe", function, &[]) {
@@ -1752,7 +1750,7 @@ run() ->
             value => panic!("expected scheduler count, got {value:?}"),
         };
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("spawn_scheduler_probe", "run", &[], workers)
             .unwrap()
@@ -1793,7 +1791,7 @@ catch_error(F) -> try F() catch error:R -> R end.
         reference.load("light_spawn_probe", &beam).unwrap();
         let expected = reference.call("light_spawn_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("light_spawn_probe", "run", &[], 2)
             .unwrap()
@@ -1814,7 +1812,7 @@ catch_error(F) -> try F() catch error:R -> R end.
         reference.load("absolute_timer_probe", &beam).unwrap();
         let expected = reference.call("absolute_timer_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("absolute_timer_probe", "run", &[], 2)
             .unwrap_or_else(|error| panic!("absolute timer VM error: {error:?}"));
@@ -1859,7 +1857,7 @@ probe() ->
             expected
         );
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("queued_timeout_cancel_probe", "run", &[], 2)
             .unwrap_or_else(|error| panic!("queued-timeout cancellation VM error: {error:?}"));
@@ -1888,7 +1886,7 @@ probe() ->
         reference.load("dead_pid_timer_probe", &beam).unwrap();
         let expected = reference.call("dead_pid_timer_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("dead_pid_timer_probe", "run", &[], 2)
             .unwrap_or_else(|error| panic!("dead-pid timer VM error: {error:?}"));
@@ -1913,7 +1911,7 @@ probe() ->
         reference.load("wide_timer_probe", &beam).unwrap();
         let expected = reference.call("wide_timer_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("wide_timer_probe", "run", &[], 2)
             .unwrap_or_else(|error| panic!("wide timer VM error: {error:?}"));
@@ -1953,7 +1951,7 @@ probe() ->
         reference.load("cross_timer_probe", &beam).unwrap();
         let expected = reference.call("cross_timer_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("cross_timer_probe", "run", &[], 2)
             .unwrap_or_else(|error| panic!("cross-scheduler timer VM error: {error:?}"));
@@ -1981,7 +1979,7 @@ probe() ->
         reference.load("registered_timer_probe", &beam).unwrap();
         let expected = reference.call("registered_timer_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("registered_timer_probe", "run", &[], 2)
             .unwrap_or_else(|error| panic!("registered-name timer VM error: {error:?}"));

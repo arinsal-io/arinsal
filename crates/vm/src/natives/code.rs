@@ -1891,7 +1891,7 @@ load(A,B) ->
             .unwrap();
         reference.load("arinsal_hot_info", &bytes).unwrap();
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&bytes).unwrap();
+        crate::fixture_code::load(&mut vm, &bytes).unwrap();
         let lists = Term::atom(arinsal_term::global_atoms().intern("lists").unwrap());
         similar_asserts::assert_eq!(
             vm.eval_scheduled("code", "ensure_loaded", &[lists], 1)
@@ -2010,8 +2010,8 @@ load(A,B) ->
             &[OwnedTerm::Binary(v2.clone())],
         );
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&v1).unwrap();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &v1).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let binary = from_owned(&OwnedTerm::Binary(v2), &mut heap).unwrap();
         let result = vm
@@ -2064,9 +2064,9 @@ load(A,B) ->
         );
 
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&wait).unwrap();
-        vm.load_bytes(&old).unwrap();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &wait).unwrap();
+        crate::fixture_code::load(&mut vm, &old).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let binary = from_owned(&OwnedTerm::Binary(new), &mut heap).unwrap();
         let result = vm
@@ -2106,8 +2106,8 @@ load(A,B) ->
         );
 
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&old).unwrap();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &old).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let binary = from_owned(&OwnedTerm::Binary(old), &mut heap).unwrap();
         let result = vm
@@ -2135,7 +2135,7 @@ load(A,B) ->
             ],
         );
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let args = [ok, bad].map(|bytes| from_owned(&OwnedTerm::Binary(bytes), &mut heap).unwrap());
         let result = vm
@@ -2191,7 +2191,7 @@ finish(Refs) ->
         let expected = reference.call(control_module, "run", &[OwnedTerm::Binary(beam.clone())]);
         assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let binary = from_owned(&OwnedTerm::Binary(beam), &mut heap).unwrap();
         let result = vm
@@ -2238,7 +2238,7 @@ finish(Refs) ->
         );
 
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let binary = from_owned(&OwnedTerm::Binary(beam), &mut heap).unwrap();
         let result = vm
@@ -2262,7 +2262,7 @@ finish(Refs) ->
         let expected = reference.call("arinsal_wide_bs_match", "run", std::slice::from_ref(&input));
 
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let input = from_owned(&input, &mut heap).unwrap();
         let result = vm
@@ -2302,8 +2302,8 @@ finish(Refs) ->
             &[OwnedTerm::Binary(v2.clone())],
         );
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&v1).unwrap();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &v1).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let binary = from_owned(&OwnedTerm::Binary(v2), &mut heap).unwrap();
         let result = vm
@@ -2330,8 +2330,8 @@ finish(Refs) ->
         reference.load("arinsal_delete_control", &control).unwrap();
         let expected = reference.call("arinsal_delete_control", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&target).unwrap();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &target).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let result = vm
             .eval_scheduled("arinsal_delete_control", "run", &[], 1)
             .unwrap();
@@ -2348,7 +2348,7 @@ finish(Refs) ->
         reference.load("arinsal_code_errors", &control).unwrap();
         let expected = reference.call("arinsal_code_errors", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let result = vm
             .eval_scheduled("arinsal_code_errors", "run", &[], 1)
             .unwrap();
@@ -2429,7 +2429,7 @@ run(A,B) ->
             .unwrap();
         let expected = reference.call("boot_loop1_batch_control", "run", &args);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&control).unwrap();
+        crate::fixture_code::load(&mut vm, &control).unwrap();
         let mut process = Process::new(crate::boot::test_runtime());
         let args = args.map(|arg| from_owned(&arg, &mut process.heap).unwrap());
         let actual = vm

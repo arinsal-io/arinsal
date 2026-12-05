@@ -26,7 +26,7 @@ fn phash2_mixed_terms_and_trapped_tuple_match_otp() {
     };
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "hashes", &[], 1).unwrap();
     assert_eq!(expected, actual.term);
 }

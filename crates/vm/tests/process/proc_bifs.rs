@@ -115,10 +115,10 @@ fn process_bif_scenarios_match_otp_29() {
     };
     let beam = reference.compile_named("proc_bifs", SOURCE, &[]).unwrap();
     reference.load("proc_bifs", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for scenario in 0..65 {
         let expected = reference.call("proc_bifs", "scenario", &[OwnedTerm::Int(scenario)]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(
             "proc_bifs",
             "scenario",
@@ -165,7 +165,7 @@ collect(Count, Values) -> receive Value -> collect(Count - 1, [Value | Values]) 
     let expected = reference.call("proc_bifs_backtrace_depth", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("proc_bifs_backtrace_depth", "run", &[], 8)
         .unwrap();

@@ -27,13 +27,13 @@ fn system_architecture_names_the_same_target_as_erts() {
         .expect("load reference module");
     let expected = reference.call("system_architecture_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load arinsal module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load arinsal module");
     let actual = vm
         .eval_scheduled("system_architecture_diff", "run", &[], 1)
         .unwrap_or_else(|error| panic!("system_architecture_diff:run/0: {error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term.clone()));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term.clone()));
     let OwnedTerm::Tuple(ref fields) = actual.term else {
         panic!("expected a tuple");
     };
-    assert_eq!(fields[0], OwnedTerm::Atom("true".into()));
+    similar_asserts::assert_eq!(fields[0], OwnedTerm::Atom("true".into()));
 }

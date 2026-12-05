@@ -42,15 +42,16 @@ fn child() -> bool {
     let beam = std::fs::read(&beam_path).unwrap();
     let progress = std::path::Path::new(&beam_path).with_file_name("progress");
     let t0 = Instant::now();
+    std::fs::write(&progress, "boot\n").unwrap();
+    arinsal_vm::Vm::request_eval_plus_s(2);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for run in 0..RUNS {
         std::fs::write(
             &progress,
             format!("start {run} {}\n", t0.elapsed().as_millis()),
         )
         .unwrap();
-        arinsal_vm::Vm::request_eval_plus_s(2);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let arg = Term::small(OPS).unwrap();
         vm.eval_scheduled(MODULE, "run", &[arg], 2)
             .expect("scheduled run");

@@ -183,7 +183,7 @@ fn process_dictionary_non_atom_sequences_match_otp() {
         .load(MODULE, &beam)
         .expect("load reference module");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     for function in ["run_ints", "run_nonatoms"] {
         let (expected, actual) = run(&reference, &mut vm, function);
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
@@ -346,7 +346,7 @@ fn process_dictionary_release_operation_timings() {
     let started = Instant::now();
     let actual = {
         let mut vm = crate::common::node();
-        vm.load_bytes(&beam).expect("load VM benchmark");
+        crate::common::load_fixture(&mut vm, &beam).expect("load VM benchmark");
         vm.eval_scheduled(MODULE, "bench", &[], 1)
             .expect("run VM benchmark")
             .term

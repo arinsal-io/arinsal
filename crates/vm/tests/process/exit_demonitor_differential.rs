@@ -47,9 +47,9 @@ fn exiting_watcher_demonitors_its_target_like_otp() {
         .load("exit_demonitor", &beam)
         .expect("load reference module");
     let expected = reference.call("exit_demonitor", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     for workers in [1, 4] {
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).expect("load VM module");
         let actual = match vm.eval_scheduled("exit_demonitor", "run", &[], workers) {
             Ok(outcome) => CallResult::Ok(outcome.term),
             Err(VmError::Raised(raised)) => CallResult::Exception {

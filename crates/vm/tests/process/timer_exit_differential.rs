@@ -72,8 +72,7 @@ fn process_exit_cancels_targeted_bif_timers() {
     let expected = reference.call("timer_exit_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load process-exit timer differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load process-exit timer differential");
     let actual = vm
         .eval_scheduled("timer_exit_diff", "run", &[], 2)
         .expect("run process-exit timer differential")
@@ -99,8 +98,7 @@ fn remote_scheduler_exit_cancels_timer_owned_by_another_scheduler() {
     let expected = reference.call("timer_exit_diff", "remote_cancel", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load remote-scheduler timer differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load remote-scheduler timer differential");
     let actual = vm
         .eval_scheduled("timer_exit_diff", "remote_cancel", &[], 2)
         .expect("run remote-scheduler timer differential")
@@ -136,7 +134,7 @@ fn process_exit_destroys_paused_bif_timers() {
     let expected = reference.call("timer_exit_diff", "exit_paused", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
+    crate::common::load_fixture(&mut vm, &beam)
         .expect("load paused process-exit timer differential");
     let actual = vm
         .eval_scheduled("timer_exit_diff", "exit_paused", &[], 2)
@@ -164,8 +162,7 @@ fn dirty_suspend_queues_bif_timer_cancellation() {
     let expected = reference.call("timer_exit_diff", "dirty_suspend", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load dirty suspend timer differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load dirty suspend timer differential");
     let actual = vm
         .eval_scheduled("timer_exit_diff", "dirty_suspend", &[], 2)
         .expect("run dirty suspend timer differential")
@@ -213,8 +210,7 @@ fn resumed_bif_timer_is_not_reached_by_its_first_reference() {
     let expected = reference.call("timer_resume_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load resumed timer differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load resumed timer differential");
     let actual = vm
         .eval_scheduled("timer_resume_diff", "run", &[], 2)
         .expect("run resumed timer differential")

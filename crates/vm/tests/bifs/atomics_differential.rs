@@ -179,7 +179,7 @@ fn vm_call(beam: &[u8], function: &str, args: &[O]) -> O {
         .iter()
         .map(|arg| from_owned(arg, &mut heap).unwrap())
         .collect::<Vec<_>>();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fresh(&mut vm, beam);
     let result = vm
         .eval_scheduled(MODULE, function, &args, 1)
         .unwrap_or_else(|error| panic!("VM {function} failed: {error:?}"));

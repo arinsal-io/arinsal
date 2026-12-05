@@ -394,7 +394,7 @@ fn trapped_named_insert_keeps_the_original_table_identity() {
     reference.load("ets_direct_diff", &beam).unwrap();
     let expected = reference.call("ets_direct_diff", "named_insert_continuation", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("ets_direct_diff", "named_insert_continuation", &[], 1)
         .unwrap();
@@ -469,7 +469,7 @@ fn assert_same_with_reference(function: &str, reference: &RefErl) {
     reference.load("ets_direct_diff", &beam).unwrap();
     let expected = reference.call("ets_direct_diff", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let schedulers = arinsal_alloc::cpuinfo::default_schedulers().0.max(1);
     let actual = vm
         .eval_scheduled("ets_direct_diff", function, &[], schedulers)

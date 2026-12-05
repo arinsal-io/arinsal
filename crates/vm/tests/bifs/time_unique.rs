@@ -123,7 +123,7 @@ fn run(reference: &RefErl, function: &str) -> OwnedTerm {
         panic!("OTP {MODULE}:{function}/0 failed: {expected:?}");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, function, &[], 1)
         .unwrap_or_else(|error| panic!("Arinsal {MODULE}:{function}/0 failed: {error}"));
@@ -213,7 +213,7 @@ fn time_bifs_match_otp_values_and_clock_relations() {
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let expected = reference.call(MODULE, "clock_values", &[]);
     let CallResult::Ok(expected) = expected else {
         panic!("OTP clock snapshot failed: {expected:?}");
@@ -273,7 +273,7 @@ fn time_bif_traps_resume_and_calendar_conversions_match_otp() {
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, "calendar_values", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "calendar_values", &[], 1)
         .unwrap()
@@ -355,7 +355,7 @@ fn unique_bifs_match_otp_and_remain_unique_across_schedulers() {
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, "concurrent_identities", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "concurrent_identities", &[], 4)
         .unwrap()

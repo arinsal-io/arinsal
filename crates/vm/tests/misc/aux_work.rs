@@ -36,7 +36,7 @@ fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
     reference.load("aux_work_debug_wait", &beam).unwrap();
     let expected = reference.call("aux_work_debug_wait", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("aux_work_debug_wait", "run", &[], 2)
         .unwrap();
@@ -77,7 +77,7 @@ fn aux_work_allocator_replies_match_erts_shapes() {
     reference.load("aux_work_allocator", &beam).unwrap();
     let expected = reference.call("aux_work_allocator", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("aux_work_allocator", "run", &[], 2)
         .unwrap();
@@ -252,7 +252,7 @@ fn alloc_info_differential(function: &str, erl_args: &[OwnedTerm], args: &[arins
 
     arinsal_vm::Vm::request_eval_plus_s(2);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, function, args, 2).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));
@@ -293,7 +293,7 @@ fn aux_work_async_timer_cancel_reply_matches_erts() {
         .unwrap();
     let expected = reference.call("aux_work_async_timer_cancel", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("aux_work_async_timer_cancel", "run", &[], 2)
         .unwrap();
@@ -331,7 +331,7 @@ fn aux_work_bulk_cross_scheduler_timer_cancellation_matches_erts() {
     reference.load("aux_work_bulk_timer_cancel", &beam).unwrap();
     let expected = reference.call("aux_work_bulk_timer_cancel", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("aux_work_bulk_timer_cancel", "run", &[], 2)
         .unwrap();
@@ -459,7 +459,7 @@ fn aux_work_short_bif_timers_are_outside_fix_alloc() {
     reference.load("aux_work_short_timers", &beam).unwrap();
     let expected = reference.call("aux_work_short_timers", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("aux_work_short_timers", "run", &[], 2)
         .unwrap();
@@ -556,7 +556,7 @@ fn aux_work_process_exit_cancels_owned_timer_memory() {
         )
         .result;
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("aux_work_timer_memory", "run", &[], 2)
         .unwrap();
@@ -580,7 +580,7 @@ fn no_aux_work_threads_is_schedulers_plus_one_without_mdai() {
     reference.load("no_aux_default", &beam).unwrap();
     let expected = reference.call("no_aux_default", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("no_aux_default", "run", &[], 1).unwrap();
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

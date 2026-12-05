@@ -27,7 +27,7 @@ fn invalid_run_options_preserve_badopt_error_info_like_otp() {
     reference.load("re_error_info_diff", &beam).unwrap();
     let expected = reference.call("re_error_info_diff", "bad_options", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("re_error_info_diff", "bad_options", &[], 1)
         .unwrap_or_else(|error| panic!("Arinsal re:run/3 error_info: {error}"));

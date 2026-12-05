@@ -145,7 +145,7 @@ fn constant_and_typed_integer_arithmetic_matches_erts() {
     let expected = reference.call("jit_const_arith", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("jit_const_arith", "run", &[], 1).unwrap();
     let CallResult::Ok(expected) = expected else {
         panic!("reference run failed: {expected:?}");
@@ -227,7 +227,7 @@ fn mul_add_fused_div_rem_and_typed_shift_match_erts() {
     reference.load("jit_mul_fuse", &beam).unwrap();
     let expected = reference.call("jit_mul_fuse", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("jit_mul_fuse", "run", &[], 1).unwrap();
     let CallResult::Ok(expected) = expected else {
         panic!("reference run failed: {expected:?}");

@@ -30,8 +30,7 @@ fn erl_debugger_supported_matches_otp_without_debug_flag() {
         .expect("load OTP fixture");
     let expected = reference.call("erl_debugger_supported_fixture", "run", &[]);
     let mut vm = crate::common::node();
-    let actual = vm
-        .load_bytes(&beam)
+    let actual = crate::common::load_fixture(&mut vm, &beam)
         .and_then(|_| vm.eval_scheduled("erl_debugger_supported_fixture", "run", &[], 1))
         .unwrap_or_else(|error| panic!("erl_debugger:supported/0: {error}"));
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
@@ -127,7 +126,7 @@ fn erl_debugger_line_metadata_loads_from_beam_debug_info() {
         "run",
         &[arinsal_etf::OwnedTerm::Atom("sample".into())],
     );
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled(
             "erl_debugger_line_fixture",
