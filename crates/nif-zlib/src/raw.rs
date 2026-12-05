@@ -334,6 +334,7 @@ pub(crate) fn supports_inflate_get_dictionary() -> bool {
             let version = if ptr.is_null() {
                 ""
             } else {
+                // SAFETY: `ptr` is non-null and points to zlib's static NUL-terminated version string.
                 unsafe { std::ffi::CStr::from_ptr(ptr) }
                     .to_str()
                     .unwrap_or("")

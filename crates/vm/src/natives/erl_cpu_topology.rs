@@ -9,7 +9,9 @@ use std::collections::HashSet;
 
 #[path = "erl_cpu_topology/raw.rs"]
 mod raw;
-pub(crate) use raw::{TopologyReadGuard, read_topology, write_topology};
+#[cfg(target_os = "linux")]
+pub(crate) use raw::TopologyReadGuard;
+pub(crate) use raw::{read_topology, write_topology};
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
 pub(crate) fn max_main_threads(no_schedulers: usize) -> usize {
@@ -161,6 +163,7 @@ impl CpuBindOrder {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn from_system_flag(value: &str) -> Option<Self> {
         match value {
             "unbound" => Some(Self::None),

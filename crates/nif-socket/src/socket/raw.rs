@@ -571,7 +571,9 @@ fn free_buf(buf: &mut ErlNifBinary) {
     }
 }
 
-/// The writable bytes of a binary allocated by `enif_alloc_binary`.
+/// The writable bytes of a binary allocated by `enif_alloc_binary`. Used by `recvmmsg` and
+/// the `IP_PKTOPTIONS`/`IPV6_PKTOPTIONS` getopt, which are Linux-only.
+#[cfg(target_os = "linux")]
 pub(crate) fn binary_bytes_mut(bin: &mut ErlNifBinary) -> &mut [u8] {
     if bin.data.is_null() || bin.size == 0 {
         return &mut [];

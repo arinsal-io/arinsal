@@ -379,7 +379,8 @@ impl DescLock<'_> {
     pub(crate) fn sock_fd(&self) -> i32 {
         raw::read_i32(&self.desc.sock)
     }
-    /// `descP->domain`.
+    /// `descP->domain`. Read only by the `SO_PROTOCOL` getopt, which is Linux-only.
+    #[cfg(target_os = "linux")]
     pub(crate) fn domain(&self) -> i32 {
         self.desc.domain
     }
