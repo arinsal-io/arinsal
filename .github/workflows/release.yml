@@ -28,6 +28,11 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: true
+
+      - name: Configure OTP submodule for build mode
+        run: ./tools/otp_sources.sh build
 
       - name: Validate release tag
         id: tag
@@ -39,42 +44,44 @@ jobs:
             exit 1
           fi
           version=${GITHUB_REF_NAME#v}
+          otp=${version%-*}
+          expected_otp=$(./tools/otp_version.sh --otp)
+          if [ "$otp" != "$expected_otp" ]; then
+            echo "Release tag OTP '$otp' does not match third_party/otp/OTP_VERSION '$expected_otp'" >&2
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "otp=${version%-*}" >> "$GITHUB_OUTPUT"
+          echo "otp=$otp" >> "$GITHUB_OUTPUT"
 
-      - name: Install OTP build dependencies (Linux)
+      - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q build-essential autoconf libncurses-dev libssl-dev unixodbc-dev \
-            libwxgtk3.2-dev libwxgtk-webview3.2-dev libgl1-mesa-dev libglu1-mesa-dev libpng-dev
+          pkgs=(build-essential libssl-dev pkg-config)
+          if [ "${{ matrix.wx }}" = "1" ]; then
+            pkgs+=(libwxgtk3.2-dev libwxgtk-webview3.2-dev libgl1-mesa-dev libglu1-mesa-dev libpng-dev)
+          fi
+          sudo apt-get install -y -q "${pkgs[@]}"
 
-      - name: Install OTP build dependencies (macOS)
+      - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install wxwidgets@3.2 unixodbc openssl@3 autoconf
-
-      - name: Restore OTP 29.1.1 build
-        id: otp-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/arinsal/otp-29.1.1-wx
-          key: otp-29.1.1-wx-${{ matrix.target }}-v2
-
-      - name: Build OTP 29.1.1 with wx
-        if: steps.otp-cache.outputs.cache-hit != 'true'
-        run: tools/release/build_otp_wx.sh
+        run: |
+          pkgs=(openssl@3 pkg-config)
+          if [ "${{ matrix.wx }}" = "1" ]; then
+            pkgs+=(wxwidgets@3.2)
+          fi
+          brew install "${pkgs[@]}"
+          if [ "${{ matrix.wx }}" = "1" ]; then
+            mkdir -p "$HOME/.local/bin"
+            ln -sf "$(ls "$(brew --prefix wxwidgets@3.2)"/bin/wx-config* | head -1)" "$HOME/.local/bin/wx-config"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
 
       - name: Add llvm-tools for PGO
         run: rustup component add llvm-tools
-
-      - name: Set bundled OTP root
-        shell: bash
-        run: |
-          echo "ARINSAL_OTP_ROOT=$HOME/.cache/arinsal/otp-29.1.1-wx/lib/erlang" >> "$GITHUB_ENV"
-          echo "$HOME/.cache/arinsal/otp-29.1.1-wx/bin" >> "$GITHUB_PATH"
 
       - name: Package release
         env:

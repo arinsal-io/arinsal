@@ -61,7 +61,7 @@ fn main() {
         }
     }
     let mut out = String::from(
-        "// The operation names declared in OTP-29.1.1 ops.tab.\n/// All operation names declared in the target's JIT ops table.\npub static SPECIFIC_OP_NAMES: &[&str] = &[\n",
+        "// The operation names declared in ops.tab.\n/// All operation names declared in the target's JIT ops table.\npub static SPECIFIC_OP_NAMES: &[&str] = &[\n",
     );
     for name in &names {
         out.push_str(&format!("{name:?},\n"));
@@ -117,7 +117,7 @@ fn generate_erts_tables() {
     // Both JIT architectures' `opc[]`, for build scripts that run on the host but generate
     // code for the target (beamjit's arm dispatch): when this crate is a build-dependency,
     // `CARGO_CFG_TARGET_ARCH` above is the host's.
-    let mut generics = String::from("// Generated from the OTP-29.1.1 tables by build.rs.\n");
+    let mut generics = String::from("// Generated from the OTP tables by build.rs.\n");
     for (jit, ident) in [("arm", "OPC_GENERICS_ARM"), ("x86", "OPC_GENERICS_X86")] {
         let names = [
             "genop.tab".to_owned(),

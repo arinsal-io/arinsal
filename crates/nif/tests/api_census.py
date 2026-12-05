@@ -9,7 +9,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[3]
-HEADER = ROOT / "spec/otp-29.1.1/erl_nif_api_funcs.h"
+HEADER = ROOT / "third_party/otp/erts/emulator/beam/erl_nif_api_funcs.h"
 parser = argparse.ArgumentParser()
 parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/debug/arinsal")
 args = parser.parse_args()

@@ -7,7 +7,15 @@ use similar_asserts::assert_eq;
 fn environment() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("ROOTDIR".into(), "/otp/from-wrapper".into()),
-        ("BINDIR".into(), "/otp/from-wrapper/erts-17.1/bin".into()),
+        (
+            "BINDIR".into(),
+            concat!(
+                "/otp/from-wrapper/erts-",
+                env!("ARINSAL_ERTS_VERSION"),
+                "/bin"
+            )
+            .into(),
+        ),
         ("PROGNAME".into(), "erl".into()),
         ("HOME".into(), "/tmp/arinsal-test-home".into()),
     ])
@@ -292,7 +300,10 @@ fn erlexec_root_override_and_optional_time_correction() {
     env.insert("ERL_ROOTDIR".into(), "/otp/override".into());
     let launch = parse(&["erl", "+c", "-flag", "value"], &env).unwrap();
     assert_eq!(launch.root_dir, "/otp/override");
-    assert_eq!(launch.bin_dir, "/otp/override/erts-17.1/bin");
+    assert_eq!(
+        launch.bin_dir,
+        concat!("/otp/override/erts-", env!("ARINSAL_ERTS_VERSION"), "/bin")
+    );
     assert_eq!(launch.emulator.time_correction, Some(false));
     assert_eq!(
         launch.init.get_argument("flag").unwrap()[0],

@@ -397,8 +397,8 @@ void enif_system_info(ErlNifSysInfo *info, size_t size) {
     ErlNifSysInfo full = {0};
     full.driver_major_version = 3;
     full.driver_minor_version = 4;
-    full.erts_version = "17.1";
-    full.otp_release = "29";
+    full.erts_version = ARINSAL_ERTS_VERSION;
+    full.otp_release = ARINSAL_OTP_RELEASE;
     full.thread_support = 1;
     full.smp_support = 1;
     full.async_threads = 1;

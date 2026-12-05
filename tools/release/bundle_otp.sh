@@ -14,14 +14,17 @@ prefix=$2
 mkdir -p "$prefix"
 prefix=$(cd "$prefix" && pwd -P)
 
-version_file="$otp_root/releases/29/OTP_VERSION"
-if [ ! -f "$version_file" ] || [ "$(cat "$version_file")" != "29.1.1" ] || \
-    [ ! -d "$otp_root/erts-17.1" ] || [ ! -d "$otp_root/lib/erts-17.1/ebin" ]; then
-    echo "bundle_otp.sh: expected an installed Erlang/OTP 29.1.1 tree: $otp_root" >&2
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+eval "$("$repo/tools/otp_version.sh")"
+
+version_file="$otp_root/releases/${OTP_MAJOR}/OTP_VERSION"
+if [ ! -f "$version_file" ] || [ "$(cat "$version_file")" != "$OTP_VERSION" ] || \
+    [ ! -d "$otp_root/erts-${ERTS_VERSION}" ] || [ ! -d "$otp_root/lib/erts-${ERTS_VERSION}/ebin" ]; then
+    echo "bundle_otp.sh: expected an installed Erlang/OTP ${OTP_VERSION} tree: $otp_root" >&2
     exit 1
 fi
 
-release_boots="$otp_root/releases/29"
+release_boots="$otp_root/releases/${OTP_MAJOR}"
 if [ ! -f "$release_boots/start.boot" ] || [ ! -f "$otp_root/releases/start_erl.data" ]; then
     echo "bundle_otp.sh: required OTP boot files are missing from $otp_root" >&2
     exit 1
@@ -50,28 +53,28 @@ while IFS= read -r -d '' app_root; do
     done
 done < <(find "$otp_root/lib" -mindepth 1 -maxdepth 1 -type d -print0)
 
-# Arinsal loads the generated preloaded BEAMs from lib/erts-17.1/ebin.
-# The installed tree has no erts-17.1/preloaded directory; its C runtime is replaced.
-mkdir -p "$staging/erts-17.1" "$staging/usr"
-if [ -d "$otp_root/erts-17.1/include" ]; then
-    cp -R "$otp_root/erts-17.1/include" "$staging/erts-17.1/"
+# Arinsal loads the generated preloaded BEAMs from lib/erts-<vsn>/ebin.
+# The installed tree has no erts-<vsn>/preloaded directory; its C runtime is replaced.
+mkdir -p "$staging/erts-${ERTS_VERSION}" "$staging/usr"
+if [ -d "$otp_root/erts-${ERTS_VERSION}/include" ]; then
+    cp -R "$otp_root/erts-${ERTS_VERSION}/include" "$staging/erts-${ERTS_VERSION}/"
 fi
 for helper in inet_gethost; do
-    source="$otp_root/erts-17.1/bin/$helper"
+    source="$otp_root/erts-${ERTS_VERSION}/bin/$helper"
     if [ ! -x "$source" ]; then
         echo "bundle_otp.sh: required OTP helper is missing: $source" >&2
         exit 1
     fi
-    mkdir -p "$staging/erts-17.1/bin"
-    cp -p "$source" "$staging/erts-17.1/bin/"
+    mkdir -p "$staging/erts-${ERTS_VERSION}/bin"
+    cp -p "$source" "$staging/erts-${ERTS_VERSION}/bin/"
 done
 if [ -d "$otp_root/usr/include" ]; then
     cp -R "$otp_root/usr/include" "$staging/usr/"
 fi
 
-mkdir -p "$staging/releases/29"
+mkdir -p "$staging/releases/${OTP_MAJOR}"
 for boot in "$release_boots"/*.boot; do
-    [ -f "$boot" ] && cp "$boot" "$staging/releases/29/"
+    [ -f "$boot" ] && cp "$boot" "$staging/releases/${OTP_MAJOR}/"
 done
 cp "$otp_root/releases/start_erl.data" "$staging/releases/"
 if [ -f "$otp_root/bin/start.boot" ]; then
@@ -80,5 +83,5 @@ if [ -f "$otp_root/bin/start.boot" ]; then
 fi
 
 mv "$staging" "$bundle"
-echo "Bundled OTP 29.1.1 at $bundle"
+echo "Bundled OTP ${OTP_VERSION} at $bundle"
 du -sh "$bundle"

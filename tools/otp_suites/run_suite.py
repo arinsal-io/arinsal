@@ -17,7 +17,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "tools/otp_suites"
-OTP = ROOT / "tests/otp"
+OTP = ROOT / "third_party/otp"
 HELPERS = OTP / "lib/common_test/test_server"
 RESULTS = TOOLS / "RESULTS.md"
 RESULTS_BEAMASM = TOOLS / "RESULTS_BEAMASM.md"
@@ -37,6 +37,10 @@ def run(cmd: list[str], timeout: int, **kwargs: object) -> subprocess.CompletedP
 
 
 def compile_helpers(build: pathlib.Path) -> None:
+    if not (OTP / "erts/emulator/test").is_dir() or not HELPERS.is_dir():
+        raise RuntimeError(
+            f"OTP test suites missing under {OTP}; run ./tools/otp_sources.sh dev"
+        )
     srcs = sorted(HELPERS.glob("*.erl")) + [TOOLS / "arinsal_case_timeout_cth.erl"]
     cp = run(["erlc", "-W0", "-I", str(HELPERS), "-o", str(build), *map(str, srcs)], 120)
     if cp.returncode:

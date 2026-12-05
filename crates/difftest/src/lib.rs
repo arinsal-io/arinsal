@@ -1,4 +1,4 @@
-//! Differential tests against an isolated OTP 29.1.1 reference node.
+//! Differential tests against an isolated reference OTP node.
 
 #![deny(unsafe_code)]
 
@@ -16,6 +16,13 @@ pub mod reference;
 mod scratch;
 pub mod suites;
 pub use scratch::{ScratchDir, test_bindir};
+
+/// OTP version read from `third_party/otp/OTP_VERSION` at build time.
+pub const OTP_VERSION: &str = env!("ARINSAL_OTP_VERSION");
+/// OTP major release read from `third_party/otp/OTP_VERSION` at build time.
+pub const OTP_RELEASE: &str = env!("ARINSAL_OTP_RELEASE");
+/// ERTS version read from `third_party/otp/erts/vsn.mk` at build time.
+pub const ERTS_VERSION: &str = env!("ARINSAL_ERTS_VERSION");
 
 use arinsal_etf::OwnedTerm;
 use child::ChildExt as _;
@@ -133,8 +140,10 @@ impl RefErl {
         // Read OTP_VERSION from the install tree. A child `erl -eval` + waitpid fails with
         // ECHILD once the in-process runtime has `sys_signal(SIGCHLD, SIG_IGN)`.
         let (release, exact) = otp_release_and_version()?;
-        if release != "29" {
-            return Err(Error::Protocol(format!("OTP 29 required, found {exact}")));
+        if release != OTP_RELEASE {
+            return Err(Error::Protocol(format!(
+                "OTP {OTP_RELEASE} required, found {exact}"
+            )));
         }
         static COMPILE_LOCK: Mutex<()> = Mutex::new(());
         let _compile_guard = COMPILE_LOCK.lock().unwrap();
@@ -471,7 +480,7 @@ fn read_otp_version() -> Result<(String, String), Error> {
     let release = start
         .split_whitespace()
         .nth(1)
-        .unwrap_or("29")
+        .unwrap_or(OTP_RELEASE)
         .trim()
         .to_owned();
     let exact = std::fs::read_to_string(root.join(format!("releases/{release}/OTP_VERSION")))?

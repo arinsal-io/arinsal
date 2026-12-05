@@ -1,0 +1,4 @@
+[submodule "third_party/otp"]
+	path = third_party/otp
+	url = https://github.com/erlang/otp.git
+	shallow = true

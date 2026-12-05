@@ -1443,7 +1443,8 @@ fn erl_tracer_enabled_and_trace_match_erts() {
 
 /// OTP's `tracer_SUITE` tracer NIF (`tracer_test.c` and `tracer_test.erl`).
 fn otp_tracer_test(erl: &RefErl, dir: &Path) {
-    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/otp/erts/emulator/test");
+    let suite =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/otp/erts/emulator/test");
     let source = std::fs::read_to_string(suite.join("tracer_SUITE_data/tracer_test.c"))
         .expect("tracer_test.c");
     compile_so(dir, "tracer_test", &source);

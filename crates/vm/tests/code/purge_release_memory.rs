@@ -350,8 +350,11 @@ fn one_thousand_large_literal_purges_match_erts_memory_growth() {
 #[test]
 fn literal_binaries_held_by_processes_are_released_after_purge() {
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
-    let target_source =
-        include_str!("../../../../tests/otp/erts/emulator/test/code_SUITE_data/literals.erl");
+    let target_source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../third_party/otp/erts/emulator/test/code_SUITE_data/literals.erl"),
+    )
+    .expect("OTP test suite missing under third_party/otp; run ./tools/otp_sources.sh dev");
     let source_path =
         std::env::temp_dir().join(format!("arinsal-purge-literals-{}.erl", std::process::id()));
     std::fs::write(&source_path, target_source).expect("write literal module source");
@@ -413,8 +416,11 @@ fn literal_binaries_held_by_processes_are_released_after_purge() {
 #[test]
 fn literal_yield_branch_matches_erts_purge_results_and_messages() {
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
-    let target_source =
-        include_str!("../../../../tests/otp/erts/emulator/test/code_SUITE_data/literals.erl");
+    let target_source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../third_party/otp/erts/emulator/test/code_SUITE_data/literals.erl"),
+    )
+    .expect("OTP test suite missing under third_party/otp; run ./tools/otp_sources.sh dev");
     let source_path =
         std::env::temp_dir().join(format!("arinsal-purge-yield-{}.erl", std::process::id()));
     std::fs::write(&source_path, target_source).expect("write literal module source");

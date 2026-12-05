@@ -43,8 +43,10 @@ fn main() {
     arinsal_vm::ensure_nif_exports();
     match args.first().map(String::as_str) {
         Some("--version") => println!(
-            "arinsal {} (OTP 29.1.1, ERTS 17.1)",
-            option_env!("ARINSAL_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+            "arinsal {} (OTP {}, ERTS {})",
+            option_env!("ARINSAL_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            env!("ARINSAL_OTP_VERSION"),
+            env!("ARINSAL_ERTS_VERSION"),
         ),
         Some("beam-info") => {
             let code = args.iter().any(|arg| arg == "--code");

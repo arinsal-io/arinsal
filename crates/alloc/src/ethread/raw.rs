@@ -1876,19 +1876,38 @@ mod tests {
             "erl: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let expected_otp_version =
+            std::fs::read_to_string(crate_dir.join("../../third_party/otp/OTP_VERSION"))
+                .unwrap()
+                .trim()
+                .to_owned();
+        let expected_otp_major = expected_otp_version.split('.').next().unwrap();
+        let expected_erts_vsn =
+            std::fs::read_to_string(crate_dir.join("../../third_party/otp/erts/vsn.mk"))
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once('=')?;
+                    (k.trim() == "VSN").then(|| v.trim().to_owned())
+                })
+                .unwrap();
         let otp_dir = String::from_utf8(output.stdout).unwrap();
         let host_otp = Path::new(otp_dir.trim());
         let version = host_otp.file_name().unwrap();
-        assert_eq!(version, "erts-17.1");
+        assert_eq!(version, format!("erts-{expected_erts_vsn}").as_str());
         let otp_dir = std::env::var_os("ARINSAL_OTP_ROOT").map_or_else(
             || host_otp.to_path_buf(),
             |root| Path::new(&root).join(version),
         );
-        let otp_version =
-            std::fs::read_to_string(otp_dir.parent().unwrap().join("releases/29/OTP_VERSION"))
-                .unwrap();
-        assert_eq!(otp_version.trim(), "29.1.1");
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let otp_version = std::fs::read_to_string(
+            otp_dir
+                .parent()
+                .unwrap()
+                .join(format!("releases/{expected_otp_major}/OTP_VERSION")),
+        )
+        .unwrap();
+        assert_eq!(otp_version.trim(), expected_otp_version);
         let scratch = crate_dir.join("../../tmp");
         std::fs::create_dir_all(&scratch).unwrap();
         let probe = scratch.join(format!("ethread-probe-{}", std::process::id()));

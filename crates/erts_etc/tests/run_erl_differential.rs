@@ -582,7 +582,7 @@ fn otp_program(name: &str) -> PathBuf {
     let root = arinsal_difftest::reference::otp_root()
         .expect("reference OTP is required; set ARINSAL_OTP_ROOT or put erl on PATH");
     let path = root
-        .join("erts-17.1/bin")
+        .join(format!("erts-{}/bin", arinsal_difftest::ERTS_VERSION))
         .join(arinsal_difftest::reference::program(name));
     assert!(
         path.is_file(),

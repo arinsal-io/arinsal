@@ -127,7 +127,7 @@ fn otp_compiler_beams_match_erl_byte_for_byte() {
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let sources = [
         repository.join("crates/erl_main/tests/fixtures/compiler_byte_identity/t1.erl"),
-        repository.join("tests/otp/erts/emulator/test/hello_SUITE_data/hello.erl"),
+        repository.join("third_party/otp/erts/emulator/test/hello_SUITE_data/hello.erl"),
         stdlib.join("lists.erl"),
         stdlib.join("maps.erl"),
         stdlib.join("sets.erl"),

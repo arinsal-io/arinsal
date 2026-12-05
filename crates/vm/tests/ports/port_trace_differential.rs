@@ -36,7 +36,7 @@ fn otp_include() -> PathBuf {
 
 fn compile_driver(dir: &Path) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/otp/erts/emulator/test/port_trace_SUITE_data/echo_drv.c");
+        .join("../../third_party/otp/erts/emulator/test/port_trace_SUITE_data/echo_drv.c");
     let status = Command::new("cc")
         .args([
             "-shared",

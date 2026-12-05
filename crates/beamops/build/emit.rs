@@ -105,7 +105,7 @@ impl Makeops {
             }
         }
         let mut out = String::from(
-            "// Generated from the OTP-29.1.1 tables by build.rs (port of beam_makeops emulator_output).\n",
+            "// Generated from the OTP tables by build.rs (port of beam_makeops emulator_output).\n",
         );
         out.push_str(&format!(
             "pub(crate) const MAX_GENERIC_OPCODE: usize = {};\npub(crate) const NUM_GENERIC_OPS: usize = {};\npub(crate) const NUM_SPECIFIC_OPS: usize = {};\n",
@@ -210,7 +210,7 @@ impl Makeops {
             protos.insert(&def.name, (def.args.len(), def.varargs));
         }
         let mut out = String::from(
-            "// Generated from the OTP-29.1.1 tables by build.rs (port of beam_makeops, -jit yes).\n\n",
+            "// Generated from the OTP tables by build.rs (port of beam_makeops, -jit yes).\n\n",
         );
         out.push_str("/// `beamasm_emit.h`: calls the emitter of specific instruction `$op` with its operands.\n");
         out.push_str("#[macro_export]\nmacro_rules! beamasm_emit {\n    ($asm:expr, $op:expr, $args:expr) => {\n        match $op {\n");

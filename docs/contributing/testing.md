@@ -6,7 +6,7 @@
 |---|---|---|
 | Rust | from `rust-toolchain.toml` (installed by `rustup` on first use) | building |
 | C compiler | Xcode Command Line Tools on macOS, GCC or Clang on Linux | bundled C libraries (zlib, PCRE, erl_interface) |
-| Erlang/OTP | the `erlang` version in `.tool-versions` | build scripts and reference results in tests |
+| Erlang/OTP | the `erlang` version in `.tool-versions` | reference results in differential tests (not required to build) |
 | Elixir | the `elixir` version in `.tool-versions` | Elixir tests |
 | cargo-nextest | latest | running tests |
 
@@ -73,8 +73,10 @@ With `-p`, cargo does not build the binaries other crates' tests start
 
 ## Erlang/OTP test suites
 
-Cases from the Erlang/OTP test suites run on Arinsal with
-`tools/otp_suites/run.sh`. Run single cases or groups rather than whole suites:
+OTP test suites live in the `third_party/otp` git submodule and require the
+full `dev` checkout (`./tools/otp_sources.sh dev`). Cases from the Erlang/OTP
+test suites run on Arinsal with `tools/otp_suites/run.sh`. Run single cases or
+groups rather than whole suites:
 
 ```sh
 tools/otp_suites/run.sh lists_SUITE --case sort_1

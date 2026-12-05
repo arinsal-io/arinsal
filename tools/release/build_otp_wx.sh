@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Builds OTP 29.1.1 with wx into ~/.cache/arinsal/otp-29.1.1-wx for the -wx release variant.
+# Builds OTP from third_party/otp with wx into ~/.cache/arinsal/otp-<vsn>-wx for the -wx release variant.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-prefix=${HOME}/.cache/arinsal/otp-29.1.1-wx
-otp_source="$repo/ref/otp-29"
-tarball_url=https://github.com/erlang/otp/releases/download/OTP-29.1.1/otp_src_29.1.1.tar.gz
+eval "$("$repo/tools/otp_version.sh")"
+prefix=${HOME}/.cache/arinsal/otp-${OTP_VERSION}-wx
+otp_source="$repo/third_party/otp"
 
 case "$(uname -s)" in
     Darwin)
-        # OTP 29 wx needs wxWidgets 3.2 (3.3 from brew lacks --enable-compat30).
+        # OTP wx needs wxWidgets 3.2 (3.3 from brew lacks --enable-compat30).
         if ! brew list wxwidgets@3.2 >/dev/null 2>&1; then
             echo "build_otp_wx.sh: wxWidgets 3.2 is missing; install it with: brew install wxwidgets@3.2" >&2
             exit 1
@@ -38,14 +38,14 @@ if [ -z "$wx_config" ] || [ ! -x "$wx_config" ]; then
 fi
 
 mkdir -p "$repo/tmp"
-build=$(mktemp -d "$repo/tmp/otp-29.1.1-wx-build.XXXXXX")
+build=$(mktemp -d "$repo/tmp/otp-${OTP_VERSION}-wx-build.XXXXXX")
 trap 'rm -rf "$build"' EXIT HUP INT TERM
 mkdir -p "$build/source"
-if [ -d "$otp_source/.git" ] || [ -f "$otp_source/.git" ]; then
-    git -C "$otp_source" archive OTP-29.1.1 | tar -x -C "$build/source"
-else
-    curl -fsSL "$tarball_url" | tar -xz -C "$build/source" --strip-components=1
+if [ ! -e "$otp_source/.git" ]; then
+    echo "build_otp_wx.sh: OTP submodule missing at $otp_source; run ./tools/otp_sources.sh dev" >&2
+    exit 1
 fi
+git -C "$otp_source" archive HEAD | tar -x -C "$build/source"
 cd "$build/source"
 
 ./configure \
@@ -57,9 +57,9 @@ make install
 
 otp_root="$prefix/lib/erlang"
 if [ ! -x "$prefix/bin/erl" ] || \
-    [ ! -f "$otp_root/lib/wx-2.7/priv/wxe_driver.so" ] || \
-    [ ! -d "$otp_root/lib/observer-2.19/ebin" ]; then
+    ! find "$otp_root/lib" -mindepth 3 -maxdepth 3 -path "$otp_root/lib/wx-*/priv/wxe_driver.so" -type f -print -quit | grep -q . || \
+    ! find "$otp_root/lib" -mindepth 2 -maxdepth 2 -path "$otp_root/lib/observer-*/ebin" -type d -print -quit | grep -q .; then
     echo "build_otp_wx.sh: installed OTP tree is missing wx or observer: $otp_root" >&2
     exit 1
 fi
-printf 'Installed wx-enabled OTP 29.1.1 at %s\n' "$otp_root"
+printf 'Installed wx-enabled OTP %s at %s\n' "$OTP_VERSION" "$otp_root"

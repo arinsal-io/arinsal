@@ -121,7 +121,7 @@ fn otp_root() -> PathBuf {
 
 fn otp_epmd() -> PathBuf {
     let path = otp_root()
-        .join("erts-17.1/bin")
+        .join(format!("erts-{}/bin", arinsal_difftest::ERTS_VERSION))
         .join(arinsal_difftest::reference::program("epmd"));
     assert!(path.is_file(), "OTP epmd is missing at {}", path.display());
     path

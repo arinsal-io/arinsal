@@ -125,7 +125,9 @@ fn do_break() {
             b'c' => return,
             b'v' => {
                 let line = format!(
-                    "Erlang/OTP 29 [erts-17.1] [arinsal {}]\n",
+                    "Erlang/OTP {} [erts-{}] [arinsal {}]\n",
+                    env!("ARINSAL_OTP_RELEASE"),
+                    env!("ARINSAL_ERTS_VERSION"),
                     crate::ARINSAL_VERSION
                 );
                 tty_write(1, line.as_bytes());

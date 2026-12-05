@@ -86,8 +86,10 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
     let rejection = timed(reject_wrong_version, "30");
     assert!(!rejection.status.success());
     assert!(
-        String::from_utf8_lossy(&rejection.stderr)
-            .contains("expected an installed Erlang/OTP 29.1.1 tree"),
+        String::from_utf8_lossy(&rejection.stderr).contains(&format!(
+            "expected an installed Erlang/OTP {} tree",
+            env!("ARINSAL_OTP_VERSION")
+        )),
         "{}",
         String::from_utf8_lossy(&rejection.stderr)
     );
@@ -105,7 +107,8 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         String::from_utf8_lossy(&package.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&package.stdout).contains("Bundled OTP 29.1.1"),
+        String::from_utf8_lossy(&package.stdout)
+            .contains(&format!("Bundled OTP {}", env!("ARINSAL_OTP_VERSION"))),
         "{}",
         String::from_utf8_lossy(&package.stdout)
     );
@@ -130,7 +133,11 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
     fs::copy(&helper, bin_dir.join("erl_child_setup")).unwrap();
     std::os::unix::fs::symlink(
         "../../../../../bin/erl_child_setup",
-        prefix.join("lib/arinsal/otp/erts-17.1/bin/erl_child_setup"),
+        prefix.join(concat!(
+            "lib/arinsal/otp/erts-",
+            env!("ARINSAL_ERTS_VERSION"),
+            "/bin/erl_child_setup"
+        )),
     )
     .unwrap();
     let expression = format!(
@@ -158,7 +165,11 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         .env("ROOTDIR", temp.0.join("deliberately-wrong-root"))
         .env(
             "BINDIR",
-            temp.0.join("deliberately-wrong-root/erts-17.1/bin"),
+            temp.0.join(concat!(
+                "deliberately-wrong-root/erts-",
+                env!("ARINSAL_ERTS_VERSION"),
+                "/bin"
+            )),
         )
         .env_remove("ARINSAL_OTP_ROOT")
         .env_remove("ERL_FLAGS")

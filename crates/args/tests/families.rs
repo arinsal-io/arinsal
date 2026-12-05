@@ -20,7 +20,10 @@ fn setup_env() -> BTreeMap<String, String> {
         .into_owned();
     BTreeMap::from([
         ("ROOTDIR".into(), root.clone()),
-        ("BINDIR".into(), format!("{root}/erts-17.1/bin")),
+        (
+            "BINDIR".into(),
+            format!("{root}/erts-{}/bin", env!("ARINSAL_ERTS_VERSION")),
+        ),
         ("PROGNAME".into(), "erl".into()),
         ("HOME".into(), std::env::var("HOME").unwrap_or_default()),
     ])

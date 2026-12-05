@@ -506,7 +506,11 @@ fn build_utf8_multibyte_list_does_not_segfault() {
 #[test]
 fn utf_segments_match_otp_for_boundaries_invalid_data_offsets_subbinaries_and_builds() {
     let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
-    assert!(reference.otp_version().starts_with("29.1.1"));
+    assert!(
+        reference
+            .otp_version()
+            .starts_with(env!("ARINSAL_OTP_VERSION"))
+    );
     let beam = reference
         .compile_named(MODULE, SOURCE, &[])
         .expect("compile UTF segment differential module");

@@ -217,7 +217,7 @@ fn reference_root() -> PathBuf {
 
 fn reference_binary(name: &str) -> PathBuf {
     reference_root()
-        .join("erts-17.1/bin")
+        .join(format!("erts-{}/bin", arinsal_difftest::ERTS_VERSION))
         .join(arinsal_difftest::reference::program(name))
 }
 
