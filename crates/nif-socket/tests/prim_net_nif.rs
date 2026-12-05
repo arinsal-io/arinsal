@@ -391,7 +391,12 @@ fn resolver_and_interface_shapes_match_otp(reference: &RefErl) {
         CallResult::Ok(value) => value,
         result => panic!("prim_net:getifaddrs returned {result:?}"),
     };
-    similar_asserts::assert_eq!(actual, expected);
+    // Without HAVE_SETNS (Darwin) erts ignores netns and returns the interfaces, so the
+    // maps are compared after normalizing like the calls above.
+    similar_asserts::assert_eq!(
+        normalize(&actual, &protocols),
+        normalize(&expected, &protocols)
+    );
 }
 
 fn debug_command_matches_otp(reference: &RefErl) {

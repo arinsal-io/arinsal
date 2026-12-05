@@ -334,16 +334,22 @@ fn run_session_configured(
         run_pid,
     );
     if exercise_rotation {
-        let rotated_payload = vec![b'x'; 2048];
-        let rotated_output_start = output.len();
-        input.write_all(&rotated_payload).unwrap();
-        input.write_all(b"\n").unwrap();
-        input.flush().unwrap();
-        wait_for_output_length(
-            &receiver,
-            &mut output,
-            rotated_output_start + rotated_payload.len() * 2 + 4,
-        );
+        // 2048 bytes as lines of 512, each sent after the previous one came back: Darwin's
+        // terminal input queue holds about 1024 bytes (MAX_CANON, TTYHOG) and drops the rest
+        // of a larger burst. Each line comes back twice, as the PTY echo and as cat's output,
+        // each ending "\r\n".
+        let rotated_line = vec![b'x'; 512];
+        for _ in 0..4 {
+            let line_output_start = output.len();
+            input.write_all(&rotated_line).unwrap();
+            input.write_all(b"\n").unwrap();
+            input.flush().unwrap();
+            wait_for_output_length(
+                &receiver,
+                &mut output,
+                line_output_start + rotated_line.len() * 2 + 4,
+            );
+        }
     }
     input.write_all(b"\x03").unwrap();
     input.flush().unwrap();
