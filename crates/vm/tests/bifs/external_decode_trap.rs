@@ -199,8 +199,41 @@ fn collections_requested_between_binary_to_term_slices_are_delayed() {
 const BAD_MODULE: &str = "external_decode_bounds_test";
 
 const BAD_SOURCE: &str = r#"-module(external_decode_bounds_test).
--export([cases/0]).
+-export([cases/0, failed_heap/1]).
 r(F) -> try F() catch C:R -> {C, R} end.
+bad_input(malformed) -> <<131, 255>>;
+bad_input(truncated) -> <<131, 109, 9:32, 1, 2>>;
+bad_input(oversized) -> <<131, 111, 16#ffffffff:32, 0, 1>>;
+bad_input(Kind) ->
+    %% The size pass accepts the layout. The nonfinite float or duplicate map keys fail
+    %% after the refc binary allocation. The large tuple traps before map fixup.
+    Bin = <<109, 1024:32, (binary:copy(<<7>>, 1024))/binary>>,
+    Map = <<116, 2:32, 97, 1, 97, 2, 97, 1, 97, 3>>,
+    case Kind of
+        nonfinite -> <<131, 104, 2, Bin/binary, 70, 16#7ff0000000000000:64>>;
+        direct -> <<131, 104, 2, Bin/binary, Map/binary>>;
+        trapped ->
+            Prefix = binary:copy(<<97, 0>>, 300000),
+            <<131, 105, 300002:32, Bin/binary, Prefix/binary, Map/binary>>
+    end.
+heap_snapshot() ->
+    {heap_size, Heap} = process_info(self(), heap_size),
+    {binary, Bins} = process_info(self(), binary),
+    {Heap, length(Bins)}.
+failed_heap(Kind) ->
+    Bin = bad_input(Kind),
+    Parent = self(),
+    %% Keep the input live and leave room for the decode before comparing heap sizes.
+    Pid = spawn_opt(fun() ->
+        Before = heap_snapshot(),
+        Result = case Kind of
+            direct -> r(fun() -> binary_to_term(Bin) end);
+            _ -> r(fun() -> binary_to_term(Bin, [used]) end)
+        end,
+        After = heap_snapshot(),
+        Parent ! {self(), Result, Before =:= After, Bin}
+    end, [{min_heap_size, 400000}]),
+    receive {Pid, Result, SameHeap, Bin} -> {Result, SameHeap} after 60000 -> timeout end.
 cases() ->
     Rec = term_to_binary(records:create(external_decode_bounds_test, point,
                                         [{x, 1}, {y, [2, 3]}], #{is_exported => true})),
@@ -251,4 +284,40 @@ fn malformed_and_record_inputs_match_otp() {
         .expect("Arinsal cases")
         .term;
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn binary_to_term_failure_restores_heap_like_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference
+        .compile_named(BAD_MODULE, BAD_SOURCE, &[])
+        .unwrap();
+    reference.load(BAD_MODULE, &beam).unwrap();
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let badarg = OwnedTerm::Tuple(vec![
+        OwnedTerm::Tuple(vec![OwnedTerm::atom("error"), OwnedTerm::atom("badarg")]),
+        OwnedTerm::atom("true"),
+    ]);
+    for kind in [
+        "malformed",
+        "truncated",
+        "oversized",
+        "nonfinite",
+        "direct",
+        "trapped",
+    ] {
+        let CallResult::Ok(expected) =
+            reference.call(BAD_MODULE, "failed_heap", &[OwnedTerm::atom(kind)])
+        else {
+            panic!("OTP failed {kind}");
+        };
+        let arg = Term::atom(arinsal_term::global_atoms().intern(kind).unwrap());
+        let actual = vm
+            .eval_scheduled(BAD_MODULE, "failed_heap", &[arg], 1)
+            .unwrap_or_else(|error| panic!("Arinsal failed {kind}: {error:?}"))
+            .term;
+        assert_eq!(expected, badarg, "OTP {kind}");
+        assert_eq!(actual, expected, "Arinsal {kind}");
+    }
 }

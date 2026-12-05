@@ -9,7 +9,7 @@ use arinsal_term::Term;
 
 const SOURCE: &str = r##"
 -module(send_gc_after_bif_differential).
--export([run/1, body/3, deep/3, t/3]).
+-export([run/1, body/4, deep/3, t/3]).
 
 run(K) ->
     [one(Kind, K) || Kind <- [send, send_name, bif]].
@@ -19,15 +19,30 @@ one(Kind, K) ->
     catch unregister(send_gc_target),
     true = register(send_gc_target, Me),
     Tracer = spawn(fun() -> collect([]) end),
-    P = spawn(send_gc_after_bif_differential, body, [Kind, 10, K]),
+    {P, Mon} = spawn_monitor(send_gc_after_bif_differential, body, [Me, Kind, 10, K]),
+    receive {ready, P} -> ok end,
+    wait_waiting(P),
     1 = erlang:trace(P, true, [garbage_collection, {tracer, Tracer}]),
     P ! {go, Me},
     receive done -> ok end,
+    %% P enqueues its trace messages to the tracer before it exits; `done` alone is sent before
+    %% the collection that follows the send, so the dump could overtake that event.
+    receive {'DOWN', Mon, process, P, normal} -> ok end,
     Tracer ! {dump, self()},
     receive {events, L} -> {Kind, [event(E) || {trace, _, gc_minor_start, _} = E <- L]} end.
 
-body(Kind, D, K) ->
+%% Tracing starts only once P is blocked in `receive {go, _}` (it announces `ready` right before
+%% it; a bare status check could catch the receive inside `ensure_loaded`), so the collections
+%% traced are those of `deep`/`send` and not of P's start-up.
+wait_waiting(P) ->
+    case process_info(P, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_waiting(P)
+    end.
+
+body(Parent, Kind, D, K) ->
     code:ensure_loaded(send_gc_after_bif_differential),
+    Parent ! {ready, self()},
     receive {go, Me} -> ok end,
     send_gc_after_bif_differential:deep(Kind, D, K),
     case Kind of

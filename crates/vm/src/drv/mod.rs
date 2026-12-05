@@ -93,7 +93,7 @@ pub use binary::ErlDrvBinary;
 pub use ext::{BUSY_MSGQ_DISABLED, ErlDrvMonitor, InitAck};
 use linebuf::LineBuf;
 pub use native::{NativeDriver, SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE};
-pub use select::{NifSelectMessage, NifSelectResource, nif_select};
+pub(crate) use select::{ErtsResource, nif_select};
 pub(crate) use threads::PdlRef;
 
 // Port of erts/emulator/beam/global.h:172-181 (ERL_DE_* load error codes), OTP-29.1.1.

@@ -1,58 +1,13 @@
 // Port of erts/emulator/beam/erl_nif.c and erts/emulator/sys/common/erl_check_io.c.
 //! NIF entry points that call directly into emulator process, port, and poll structures.
 
-use arinsal_term::{Term, TermBuilder, VecHeap, copy_term, size_object};
+use arinsal_term::{Term, size_object};
 use std::ffi::{c_int, c_void};
 use std::hint::black_box;
-use std::sync::Arc;
 
-pub(super) const SELECT_READ: c_int = 1;
-pub(super) const SELECT_WRITE: c_int = 1 << 1;
-pub(super) const SELECT_STOP: c_int = 1 << 2;
-pub(super) const SELECT_CANCEL: c_int = 1 << 3;
-const SELECT_CUSTOM_MSG: c_int = 1 << 4;
+const SELECT_STOP: c_int = 1 << 2;
+const SELECT_CANCEL: c_int = 1 << 3;
 
-// Port of nifs/unix/unix_socket_syncio.c (esock_select_read/esock_select_write), OTP-29.1.1.
-pub(super) fn socket_select(
-    fd: c_int,
-    flags: c_int,
-    handle: &arinsal_etf::OwnedTerm,
-    ready: Option<(&arinsal_etf::OwnedTerm, &arinsal_etf::OwnedTerm)>,
-) -> c_int {
-    let Some(owner) = arinsal_nif_socket::resource(handle) else {
-        return i32::MIN | SELECT_FAILED;
-    };
-    let data = arinsal_nif_socket::resource_data(&owner).expect("a socket resource");
-    if let Some((pid, reference)) = ready {
-        let mut heap = VecHeap::new();
-        let message = arinsal_nif_socket::select_message(handle, reference);
-        let (Ok(pid), Ok(message)) = (
-            arinsal_term::from_owned(pid, &mut heap),
-            arinsal_term::from_owned(&message, &mut heap),
-        ) else {
-            return i32::MIN | SELECT_FAILED;
-        };
-        enif_select_x(
-            std::ptr::null_mut(),
-            fd,
-            flags | SELECT_CUSTOM_MSG,
-            data,
-            &pid,
-            message,
-            std::ptr::null_mut(),
-        )
-    } else {
-        enif_select_x(
-            std::ptr::null_mut(),
-            fd,
-            flags,
-            data,
-            std::ptr::null(),
-            Term::NIL,
-            std::ptr::null_mut(),
-        )
-    }
-}
 const SELECT_FAILED: c_int = 1 << 3;
 
 /// Keep the VM's NIF entry points in the executable symbol table for `dlopen` resolution.
@@ -263,102 +218,10 @@ pub extern "C" fn enif_port_command(
     ))
 }
 
-/// Build the event message owned by one check-io selection.
-// Port of erts/emulator/sys/common/erl_check_io.c (prepare_select_msg), OTP-29.1.1.
-fn prepare_select_msg(
-    fd: c_int,
-    flags: c_int,
-    resource: *mut c_void,
-    msg: Term,
-    event: &str,
-) -> Option<crate::process::MessageNode> {
-    let custom = flags & SELECT_CUSTOM_MSG != 0;
-    let words = size_object(msg) + if custom { 0 } else { 3 + 5 };
-    let select_fd = (flags & SELECT_READ != 0).then_some(fd);
-    crate::process::Message::nif_select_node(select_fd, words, |heap| {
-        if custom {
-            return copy_term(msg, heap).ok();
-        }
-        let resource = arinsal_nif::resource_term(resource, heap)?;
-        let reference = copy_term(msg, heap).ok()?;
-        let atoms = arinsal_term::global_atoms();
-        let tag = Term::atom(atoms.intern("select").ok()?);
-        let event = Term::atom(atoms.intern(event).ok()?);
-        TermBuilder::new(heap)
-            .tuple(&[tag, resource, reference, event])
-            .ok()
-    })
-}
-
-/// A resource retained by the shared descriptor table for an `enif_select_x` registration.
-struct SelectedResource {
-    data: usize,
-    runtime: &'static crate::process::Runtime,
-}
-
-impl crate::drv::NifSelectResource for SelectedResource {
-    fn id(&self) -> usize {
-        self.data
-    }
-
-    fn type_name(&self) -> String {
-        arinsal_nif::resource_type_name(self.data)
-    }
-
-    fn keep(&self) {
-        arinsal_nif::enif_keep_resource(self.data as *mut c_void);
-    }
-
-    fn release(&self) {
-        arinsal_nif::enif_release_resource(self.data as *mut c_void);
-    }
-
-    fn stop(&self, fd: i32, direct: bool) {
-        arinsal_nif::resource_stop_data(self.data, fd, direct);
-    }
-
-    fn log_error(&self, text: &str) {
-        crate::port::log_error_for(self.runtime, text);
-    }
-}
-
-/// Deliver a selected event through the target process's message queue.
-struct SelectEvent {
-    recipient: crate::Pid,
-    message: crate::process::MessageNode,
-}
-
-// Port of erts/emulator/sys/common/erl_check_io.c:835 (send_select_msg), OTP-29.1.1.
-impl crate::drv::NifSelectMessage for SelectEvent {
-    fn deliver(self: Box<Self>) {
-        let scheduler = crate::erl_init::erts_runtime()
-            .and_then(crate::process::Runtime::scheduler_if_started)
-            .expect("readiness delivery follows scheduler initialization");
-        let SelectEvent { recipient, message } = *self;
-        // erl_check_io.c (send_select_msg): `ERL_MESSAGE_TERM(e->mp) == THE_NON_VALUE`, word
-        // 2 of the node, tells a select signal from a message.
-        if !message.is_message() {
-            if let Err(undelivered) = scheduler.erts_proc_sig_send_nif_select(recipient, message) {
-                let (_, fd) = crate::process::nif_select_signal_data(&undelivered);
-                crate::check_io::erts_io_clear_nif_select(fd);
-                drop(undelivered);
-            }
-        } else {
-            let _ = scheduler.send_node(recipient, message);
-        }
-    }
-
-    fn pid(&self) -> Term {
-        self.recipient.into()
-    }
-
-    fn recipient(&self) -> String {
-        format!("{:?}", self.recipient)
-    }
-}
-
-/// Select an event in the shared check-io table.
-// Port of erts/emulator/sys/common/erl_check_io.c (enif_select_x), OTP-29.1.1.
+/// Select an event in the descriptor's check-io state.
+// Port of erts/emulator/sys/common/erl_check_io.c (enif_select_x), OTP-29.1.1:
+// `recipient = pid ? pid->pid : env->proc->common.id`; the rest runs under the fd lock in
+// `drv::nif_select`, which builds the messages in place.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_select_x(
     env: *mut arinsal_nif::ErlNifEnv,
@@ -369,36 +232,22 @@ pub extern "C" fn enif_select_x(
     msg: Term,
     _msg_env: *mut arinsal_nif::ErlNifEnv,
 ) -> c_int {
-    let Some(runtime) = crate::erl_init::erts_runtime() else {
-        return i32::MIN | 8;
+    let recipient = if pid.is_null() {
+        process_id(super::raw::env_process(env))
+    } else {
+        crate::natives::raw::nif_term(pid)
     };
-    let mut messages: [Option<Box<dyn crate::drv::NifSelectMessage>>; 2] = [None, None];
-    if flags & (SELECT_STOP | SELECT_CANCEL) == 0 {
-        let recipient = if pid.is_null() {
-            process_id(super::raw::env_process(env))
-        } else {
-            crate::natives::raw::nif_term(pid)
-        };
-        let Some(recipient) = recipient.and_then(crate::Pid::from_term) else {
-            return i32::MIN | SELECT_FAILED;
-        };
-        for (slot, (bit, name)) in messages
-            .iter_mut()
-            .zip([(SELECT_READ, "ready_input"), (SELECT_WRITE, "ready_output")])
-        {
-            if flags & bit != 0 {
-                let Some(message) = prepare_select_msg(event, flags, obj, msg, name) else {
-                    return i32::MIN | SELECT_FAILED;
-                };
-                *slot = Some(Box::new(SelectEvent { recipient, message }));
-            }
-        }
+    let recipient = recipient.unwrap_or(Term::NIL);
+    if flags & (SELECT_STOP | SELECT_CANCEL) == 0 && crate::Pid::from_term(recipient).is_none() {
+        return i32::MIN | SELECT_FAILED;
     }
-    let resource = Arc::new(SelectedResource {
-        data: obj as usize,
-        runtime,
-    });
-    crate::drv::nif_select(resource, event, flags, messages)
+    crate::drv::nif_select(
+        crate::drv::ErtsResource::from_data(obj),
+        event,
+        flags,
+        recipient,
+        msg,
+    )
 }
 
 /// Select an event without an independent message environment.

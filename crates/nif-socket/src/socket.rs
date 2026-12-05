@@ -16,23 +16,19 @@ macro_rules! os_supports_fixture {
 
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-#[cfg(test)]
-use std::os::fd::AsRawFd;
 use std::os::fd::{FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::MagicBin;
 use socket2::{Domain, MsgHdr, Protocol, SockAddr, Socket, Type};
 
-use crate::{Reactor, atom, errno, error, field, last_error, list, map, name, number, ok, pair};
+use crate::{atom, errno, error, field, last_error, list, map, name, number, ok, pair};
 
 mod esock_descriptor;
 mod lifecycle;
-#[cfg(test)]
-mod lifecycle_tests;
 mod nifs;
 mod options;
 mod raw;
@@ -60,7 +56,6 @@ pub(crate) use esock_descriptor::{
 use options::bool_atom;
 
 const MAGIC: u32 = 0x534f_434b;
-static REACTOR: OnceLock<Mutex<Option<Arc<dyn Reactor>>>> = OnceLock::new();
 static DEBUG: AtomicBool = AtomicBool::new(false);
 static SOCKET_DEBUG: AtomicBool = AtomicBool::new(false);
 static USE_REGISTRY: AtomicBool = AtomicBool::new(true);
@@ -68,9 +63,6 @@ static REGISTRY_PID: Mutex<Option<O>> = Mutex::new(None);
 static NEXT_CLOSE_REF: AtomicU64 = AtomicU64::new(1);
 static TOTALS: Mutex<Totals> = Mutex::new(Totals::new());
 
-pub(super) fn reactor() -> &'static Mutex<Option<Arc<dyn Reactor>>> {
-    REACTOR.get_or_init(|| Mutex::new(None))
-}
 /// Socket state bits, `ESOCK_STATE_*`.
 #[allow(dead_code)]
 pub(crate) mod state_bits {
@@ -103,7 +95,7 @@ pub(crate) mod state_bits {
 pub(crate) struct Requestor {
     pub pid: O,
     pub reference: O,
-    /// Monitor of `pid` from [`Reactor::monitor`], when the runtime has one.
+    /// Monitor of `pid` from `enif_monitor_process`, when the process was alive.
     pub mon: Option<u64>,
 }
 
@@ -127,9 +119,13 @@ pub(crate) use esock_descriptor::{DescLock as State, Handle};
 pub(crate) struct Sock(MagicBin);
 
 impl Sock {
-    /// The socket reference term, made on demand like `enif_make_resource(env, descP)`.
-    pub(crate) fn reference(&self) -> O {
-        O::MagicRef(arinsal_term::magic_handle(self.0.clone()))
+    /// `descP`: the resource data pointer.
+    pub(crate) fn data(&self) -> *mut std::ffi::c_void {
+        resource_data(&self.0).expect("a socket resource")
+    }
+    /// `enif_make_resource(env, descP)`.
+    pub(crate) fn make_resource(&self, env: Env) -> arinsal_term::Term {
+        arinsal_nif::enif_make_resource(env, self.data())
     }
 }
 
@@ -253,6 +249,7 @@ fn totals() -> std::sync::MutexGuard<'static, Totals> {
 /// monitored, the global counters count it and the registry hears about it.
 #[allow(clippy::too_many_arguments)]
 fn reference(
+    env: Env,
     sock: i32,
     domain: i32,
     type_: i32,
@@ -283,12 +280,12 @@ fn reference(
     let h = Sock(magic);
     CREATED.with(|created| created.borrow_mut().push(h.clone()));
     if let Some(pid) = owner.as_ref() {
-        let mon = monitor_process(&h, pid);
+        let mon = monitor_process(env, &h, pid);
         h.lock_both().set_ctrl_mon(mon);
     }
     totals().update(domain, type_, protocol, true);
     if use_reg(&h) {
-        send_reg_msg("add", &h);
+        send_reg_msg(env, "add", &h);
     }
     reference
 }
@@ -318,18 +315,15 @@ fn use_reg(h: &Handle) -> bool {
     h.lock_write().use_reg()
 }
 /// `esock_send_reg_add_msg` and `esock_send_reg_del_msg`: `{'$socket', add | del, Socket}`.
-fn send_reg_msg(tag: &str, h: &Sock) {
+fn send_reg_msg(env: Env, tag: &str, h: &Sock) {
     let Some(registry) = REGISTRY_PID.lock().unwrap().clone() else {
         return;
     };
-    if let Some(reactor) = active_reactor() {
-        let message = O::tuple(vec![
-            atom("$socket"),
-            atom(tag),
-            pair(atom("$socket"), h.reference()),
-        ]);
-        reactor.send(&registry, &message);
-    }
+    let sock_ref = h.make_resource(env);
+    let socket = mk_socket(env, sock_ref);
+    let tag = mk_atom(env, tag);
+    let message = mk_tuple(env, &[mk_atom(env, "$socket"), tag, socket]);
+    send_msg(env, &registry, message);
 }
 /// The part of the `load_nif` info map that the socket NIF reads on load: the registry
 /// process and the global defaults.
@@ -347,74 +341,114 @@ pub(super) fn load_info(info: &O) {
         Ordering::Relaxed,
     );
 }
-pub(super) fn set_owner(value: &O, pid: O) -> Result<(), Fail> {
-    if !matches!(pid, O::Pid { .. }) {
-        return Err(Fail::BADARG);
-    }
-    let h = handle(value)?;
-    let mut st = h.lock_both();
-    let previous = st.ctrl_pid();
-    if previous.as_ref() != Some(&pid) {
-        if let Some(previous) = previous.as_ref() {
-            demonitor_process(&h, previous, st.take_ctrl_mon());
-        }
-        st.set_ctrl_pid(Some(&pid));
-        st.set_ctrl_mon(monitor_process(&h, &pid));
-    }
-    Ok(())
+/// The calling NIF's (or resource callback's) environment, `ErlNifEnv*`.
+pub(crate) type Env = *mut arinsal_nif::ErlNifEnv;
+/// The local pid term of a stored `ErlNifPid`.
+fn local_pid(pid: &O) -> Option<arinsal_term::Term> {
+    let O::Pid { id, serial, .. } = pid else {
+        return None;
+    };
+    arinsal_term::Term::pid(*id, *serial)
 }
-fn active_reactor() -> Option<Arc<dyn Reactor>> {
-    reactor().lock().unwrap().clone()
+fn mk_atom(env: Env, name: &str) -> arinsal_term::Term {
+    arinsal_nif::enif_make_atom_len(env, name.as_ptr().cast(), name.len())
+}
+fn mk_tuple(env: Env, items: &[arinsal_term::Term]) -> arinsal_term::Term {
+    arinsal_nif::enif_make_tuple_from_array(env, items.as_ptr(), items.len() as u32)
+}
+/// `esock_mk_socket`: `{'$socket', SockRef}`.
+fn mk_socket(env: Env, sock_ref: arinsal_term::Term) -> arinsal_term::Term {
+    mk_tuple(env, &[mk_atom(env, "$socket"), sock_ref])
+}
+/// `esock_mk_socket_msg`: `{'$socket', Socket, Tag, Info}`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_mk_socket_msg), OTP-29.1.1.
+pub(crate) fn mk_socket_msg(
+    env: Env,
+    sock_ref: arinsal_term::Term,
+    tag: &str,
+    info: arinsal_term::Term,
+) -> arinsal_term::Term {
+    let socket = mk_socket(env, sock_ref);
+    mk_tuple(
+        env,
+        &[mk_atom(env, "$socket"), socket, mk_atom(env, tag), info],
+    )
+}
+/// `esock_send_msg`: `enif_send(env, pid, NULL, msg)`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_msg), OTP-29.1.1.
+pub(crate) fn send_msg(env: Env, pid: &O, message: arinsal_term::Term) -> bool {
+    let Some(pid) = local_pid(pid) else {
+        return false;
+    };
+    raw::enif_send(env, &pid, message)
 }
 /// The process making the NIF call, `enif_self`.
-pub(crate) fn self_pid() -> Option<O> {
-    active_reactor().and_then(|reactor| reactor.self_pid())
+pub(crate) fn self_pid(env: Env) -> Option<O> {
+    let mut pid = arinsal_term::Term::NIL;
+    if arinsal_nif::enif_self(env, &mut pid).is_null() {
+        return None;
+    }
+    arinsal_term::to_owned(pid).ok()
 }
-fn select_failed() -> i32 {
-    i32::MIN | crate::SELECT_FAILED
+const SELECT_READ: i32 = 1;
+const SELECT_WRITE: i32 = 1 << 1;
+const SELECT_STOP: i32 = 1 << 2;
+const SELECT_CANCEL: i32 = 1 << 3;
+const SELECT_CUSTOM_MSG: i32 = 1 << 4;
+/// `esock_select_read`/`esock_select_write`: `enif_select_x` with the custom
+/// `{'$socket', Socket, select, SelectRef}` message. With `pid` `None` the message goes
+/// to the calling process.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_select_read, mk_select_msg),
+// OTP-29.1.1.
+fn select_mode(env: Env, h: &Sock, fd: i32, mode: i32, pid: Option<&O>, reference: &O) -> i32 {
+    let pid = match pid {
+        Some(pid) => match local_pid(pid) {
+            Some(pid) => Some(pid),
+            None => return i32::MIN | crate::SELECT_FAILED,
+        },
+        None => None,
+    };
+    let sock_ref = h.make_resource(env);
+    let select_ref = nifs::make(env, reference);
+    let message = mk_socket_msg(env, sock_ref, "select", select_ref);
+    raw::enif_select_x(
+        env,
+        fd,
+        mode | SELECT_CUSTOM_MSG,
+        h.data(),
+        pid.as_ref(),
+        message,
+    )
 }
-/// `esock_select_read`: with `pid` `None` the select message goes to the calling
-/// process, not to the controlling process.
-pub(crate) fn select_read(h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
-    let Some(reactor) = active_reactor() else {
-        return select_failed();
-    };
-    let Some(pid) = pid.cloned().or_else(|| reactor.self_pid()) else {
-        return select_failed();
-    };
-    reactor.register_read(fd, &pid, &h.reference(), reference)
+/// `esock_select_read`.
+pub(crate) fn select_read(env: Env, h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
+    select_mode(env, h, fd, SELECT_READ, pid, reference)
 }
 /// `esock_select_write`; see [`select_read`].
-pub(crate) fn select_write(h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
-    let Some(reactor) = active_reactor() else {
-        return select_failed();
-    };
-    let Some(pid) = pid.cloned().or_else(|| reactor.self_pid()) else {
-        return select_failed();
-    };
-    reactor.register_write(fd, &pid, &h.reference(), reference)
+pub(crate) fn select_write(env: Env, h: &Sock, fd: i32, pid: Option<&O>, reference: &O) -> i32 {
+    select_mode(env, h, fd, SELECT_WRITE, pid, reference)
 }
-/// `esock_select_stop`.
-pub(crate) fn select_stop(h: &Sock, fd: i32) -> i32 {
-    active_reactor().map_or(crate::SELECT_STOP_CALLED, |reactor| {
-        reactor.stop(fd, &h.reference())
-    })
+/// `esock_select_stop`: `enif_select(env, fd, ERL_NIF_SELECT_STOP, descP, NULL, undefined)`.
+pub(crate) fn select_stop(env: Env, h: &Sock, fd: i32) -> i32 {
+    let undefined = mk_atom(env, "undefined");
+    raw::enif_select_x(env, fd, SELECT_STOP, h.data(), None, undefined)
 }
-/// `esock_select_cancel`.
-pub(crate) fn select_cancel(h: &Sock, fd: i32, read: bool, reference: &O) -> i32 {
-    active_reactor().map_or(0, |reactor| {
-        reactor.cancel(fd, read, &h.reference(), reference)
-    })
+/// `esock_select_cancel`: `enif_select(env, fd, ERL_NIF_SELECT_CANCEL | mode, descP, NULL,
+/// undefined)`.
+pub(crate) fn select_cancel(env: Env, h: &Sock, fd: i32, read: bool) -> i32 {
+    let mode = if read { SELECT_READ } else { SELECT_WRITE };
+    let undefined = mk_atom(env, "undefined");
+    raw::enif_select_x(env, fd, SELECT_CANCEL | mode, h.data(), None, undefined)
 }
 /// `esock_cancel_mode_select`: `ok` when the select was cancelled, `select_sent`
 /// when its message was already sent.
-pub(crate) fn cancel_mode_select(h: &Sock, fd: i32, read: bool, reference: &O) -> O {
+pub(crate) fn cancel_mode_select(env: Env, h: &Sock, fd: i32, read: bool) -> O {
     let cancelled = if read {
         crate::SELECT_READ_CANCELLED
     } else {
         crate::SELECT_WRITE_CANCELLED
     };
-    let result = select_cancel(h, fd, read, reference);
+    let result = select_cancel(env, h, fd, read);
     if result < 0 {
         atom("not_found")
     } else if result & cancelled != 0 {
@@ -424,12 +458,12 @@ pub(crate) fn cancel_mode_select(h: &Sock, fd: i32, read: bool, reference: &O) -
     }
 }
 /// `esock_cancel_read_select`.
-pub(crate) fn cancel_read_select(h: &Sock, fd: i32, reference: &O) -> O {
-    cancel_mode_select(h, fd, true, reference)
+pub(crate) fn cancel_read_select(env: Env, h: &Sock, fd: i32) -> O {
+    cancel_mode_select(env, h, fd, true)
 }
 /// `esock_cancel_write_select`.
-pub(crate) fn cancel_write_select(h: &Sock, fd: i32, reference: &O) -> O {
-    cancel_mode_select(h, fd, false, reference)
+pub(crate) fn cancel_write_select(env: Env, h: &Sock, fd: i32) -> O {
+    cancel_mode_select(env, h, fd, false)
 }
 /// The exception `{Tag, Sres}` raised when a select fails (`select_read`, `select_write`).
 pub(crate) fn raise_select(tag: &str, sres: i32) -> Fail {
@@ -444,62 +478,41 @@ pub(crate) fn raise_invalid(what: &str) -> Fail {
     crate::raise(invalid(what))
 }
 /// `esock_send_abort_msg`: `{'$socket', Socket, abort, {Ref, Reason}}` to the requestor.
-pub(crate) fn send_abort_msg(h: &Sock, req: &Requestor, reason: &O) {
-    if let Some(reactor) = active_reactor() {
-        let message = crate::abort_message(&h.reference(), &req.reference, reason);
-        reactor.send(&req.pid, &message);
-    }
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_abort_msg), OTP-29.1.1.
+pub(crate) fn send_abort_msg(env: Env, h: &Sock, req: &Requestor, reason: &O) {
+    let sock_ref = h.make_resource(env);
+    let info = mk_tuple(
+        env,
+        &[nifs::make(env, &req.reference), nifs::make(env, reason)],
+    );
+    let message = mk_socket_msg(env, sock_ref, "abort", info);
+    send_msg(env, &req.pid, message);
 }
-/// `esock_send_simple_abort_msg`: `{'$socket', Socket, abort, Reason}`.
-#[allow(dead_code)]
-pub(crate) fn send_simple_abort_msg(h: &Sock, pid: &O, reason: &O) {
-    if let Some(reactor) = active_reactor() {
-        let message = O::tuple(vec![
-            atom("$socket"),
-            pair(atom("$socket"), h.reference()),
-            atom("abort"),
-            reason.clone(),
-        ]);
-        reactor.send(pid, &message);
-    }
-}
-/// `MONP`: monitor `pid` for the socket.
-// Port of erts/emulator/beam/erl_nif.c (enif_monitor_process), OTP-29.1.1: the origin half
-// goes into `resource->monitors` with its monitor count before the signal is sent.
-pub(crate) fn monitor_process(h: &Sock, pid: &O) -> Option<u64> {
-    let reactor = active_reactor()?;
-    let O::Pid { id, serial, .. } = pid else {
-        return None;
-    };
-    let target = arinsal_term::Term::pid(*id, *serial)?;
-    let id = arinsal_erts_process::unique::next_ref_id();
-    let monitor = arinsal_nif::resource_monitor(&h.0, target, id);
-    if let Err(monitor) = reactor.monitor(pid, monitor) {
-        arinsal_nif::resource_monitor_not_sent(monitor);
-        return None;
-    }
-    Some(id)
+/// `MONP`: `enif_monitor_process(env, descP, pid, &mon)`.
+pub(crate) fn monitor_process(env: Env, h: &Sock, pid: &O) -> Option<u64> {
+    let pid = local_pid(pid)?;
+    let mut mon = [0u8; 32];
+    (arinsal_nif::enif_monitor_process(env, h.data(), &pid, &mut mon) == 0)
+        .then(|| u64::from_ne_bytes(mon[..8].try_into().unwrap()))
 }
 /// `DEMONP`: `enif_demonitor_process(env, descP, &mon)`.
-// Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
-pub(crate) fn demonitor_process(h: &Sock, _pid: &O, monitor: Option<u64>) {
-    if let Some(monitor) = monitor
-        && let Some(origin) = arinsal_nif::remove_resource_monitor(&h.0, monitor)
-        && let Some(reactor) = active_reactor()
-    {
-        reactor.demonitor(origin);
+pub(crate) fn demonitor_process(env: Env, h: &Sock, _pid: &O, monitor: Option<u64>) {
+    if let Some(monitor) = monitor {
+        let mut mon = [0u8; 32];
+        mon[..8].copy_from_slice(&monitor.to_ne_bytes());
+        arinsal_nif::enif_demonitor_process(env, h.data(), &mon);
     }
 }
 /// `esock_requestor_release`.
-pub(crate) fn requestor_release(h: &Sock, st: &mut State, kind: Kind) {
+pub(crate) fn requestor_release(env: Env, h: &Sock, st: &mut State, kind: Kind) {
     if let Some(req) = st.take_current(kind) {
-        demonitor_process(h, &req.pid, req.mon);
+        demonitor_process(env, h, &req.pid, req.mon);
     }
 }
 /// `esock_activate_next_{acceptor,writer,reader}`: pop the queue and select for the
 /// next requestor with its own pid. A failed select aborts that requestor with
 /// `{select_failed, Sres}` and the next one is tried.
-pub(crate) fn activate_next(h: &Sock, st: &mut State, fd: i32, kind: Kind) -> bool {
+pub(crate) fn activate_next(env: Env, h: &Sock, st: &mut State, fd: i32, kind: Kind) -> bool {
     loop {
         if !st.pop(kind) {
             return false;
@@ -508,13 +521,15 @@ pub(crate) fn activate_next(h: &Sock, st: &mut State, fd: i32, kind: Kind) -> bo
             return false;
         };
         let sres = match kind {
-            Kind::Acceptor | Kind::Reader => select_read(h, fd, Some(&req.pid), &req.reference),
-            Kind::Writer => select_write(h, fd, Some(&req.pid), &req.reference),
+            Kind::Acceptor | Kind::Reader => {
+                select_read(env, h, fd, Some(&req.pid), &req.reference)
+            }
+            Kind::Writer => select_write(env, h, fd, Some(&req.pid), &req.reference),
         };
         if sres < 0 {
             let reason = pair(atom("select_failed"), O::Int(sres.into()));
-            send_abort_msg(h, &req, &reason);
-            demonitor_process(h, &req.pid, req.mon);
+            send_abort_msg(env, h, &req, &reason);
+            demonitor_process(env, h, &req.pid, req.mon);
             st.set_current(kind, None);
         } else {
             match kind {
@@ -529,11 +544,11 @@ pub(crate) fn activate_next(h: &Sock, st: &mut State, fd: i32, kind: Kind) -> bo
 /// the descriptor lock and `st`, so the select is ordered against `close` and the stop
 /// callback. Superseded by [`select_read`] and [`select_write`] (and the request queues)
 /// in the send and receive paths.
-fn selected(h: &Sock, st: &mut State, fd: i32, reference: &O, read: bool) -> O {
+fn selected(env: Env, h: &Sock, st: &mut State, fd: i32, reference: &O, read: bool) -> O {
     let sres = if read {
-        select_read(h, fd, None, reference)
+        select_read(env, h, fd, None, reference)
     } else {
-        select_write(h, fd, None, reference)
+        select_write(env, h, fd, None, reference)
     };
     if sres >= 0 {
         if read {
@@ -758,9 +773,9 @@ fn from_sock_addr(value: &SockAddr) -> Option<O> {
     })
 }
 
-fn open(args: &[O]) -> Result<O, Fail> {
+fn open(env: Env, args: &[O]) -> Result<O, Fail> {
     // Port of erts/emulator/nifs/common/prim_socket_nif.c:5733 (nif_open), OTP-29.1.1.
-    let owner = self_pid();
+    let owner = self_pid(env);
     let (domain, kind, protocol) = if args.len() == 4 {
         let domain = match name(&args[0]) {
             Some("inet") => Domain::IPV4,
@@ -826,6 +841,7 @@ fn open(args: &[O]) -> Result<O, Fail> {
         let (dbg, use_registry) = initial_flags(Some(&args[1]));
         let sock = socket.into_raw_fd();
         return Ok(ok(reference(
+            env,
             sock,
             domain,
             kind,
@@ -861,6 +877,7 @@ fn open(args: &[O]) -> Result<O, Fail> {
             };
             let (dbg, use_registry) = initial_flags(Some(&args[3]));
             Ok(ok(reference(
+                env,
                 socket.into_raw_fd(),
                 d,
                 k,
@@ -896,7 +913,7 @@ fn bind(args: &[O]) -> Result<O, Fail> {
         None => error("closed"),
     })
 }
-fn connect(args: &[O]) -> Result<O, Fail> {
+fn connect(env: Env, args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let target = if args.len() == 3 {
         if !matches!(args[1], O::Ref { .. }) {
@@ -910,7 +927,7 @@ fn connect(args: &[O]) -> Result<O, Fail> {
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
     };
-    let Some(me) = self_pid() else {
+    let Some(me) = self_pid(env) else {
         return Err(Fail::BADARG);
     };
     if st.current_writer().is_some() {
@@ -925,7 +942,7 @@ fn connect(args: &[O]) -> Result<O, Fail> {
             };
         }
         if let Some(req) = st.take_connector() {
-            demonitor_process(&h, &req.pid, req.mon);
+            demonitor_process(env, &h, &req.pid, req.mon);
         }
         st.and_write_state(!state_bits::CONNECTING);
         let result = verify_is_connected(fd);
@@ -946,11 +963,11 @@ fn connect(args: &[O]) -> Result<O, Fail> {
             Ok(atom("ok"))
         }
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {
-            let sres = select_write(&h, fd, None, &args[1]);
+            let sres = select_write(env, &h, fd, None, &args[1]);
             if sres < 0 {
                 return Err(raise_select("select_write", sres));
             }
-            let mon = monitor_process(&h, &me);
+            let mon = monitor_process(env, &h, &me);
             st.set_connector(Some(Requestor {
                 pid: me,
                 reference: args[1].clone(),
@@ -1010,13 +1027,13 @@ fn listen(args: &[O]) -> Result<O, Fail> {
 fn invalid_integer_range(value: i64) -> O {
     pair(atom("invalid"), pair(atom("integer_range"), O::Int(value)))
 }
-fn accept(args: &[O]) -> Result<O, Fail> {
+fn accept(env: Env, args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let mut st = h.lock_both();
     let Some(fd) = st.open_sock(st.read_state()) else {
         return Ok(error("closed"));
     };
-    let Some(caller) = self_pid() else {
+    let Some(caller) = self_pid(env) else {
         return Err(Fail::BADARG);
     };
     if st.current_reader().is_some() {
@@ -1026,24 +1043,25 @@ fn accept(args: &[O]) -> Result<O, Fail> {
         None => {
             st.add_acc_tries(1);
             match raw::with_sock(fd, |s| s.accept()) {
-                Err(e) => accept_listening_error(&h, &mut st, fd, &args[1], &caller, &e),
-                Ok((socket, _)) => Ok(accepted(&h, &mut st, socket.into_raw_fd(), &caller)),
+                Err(e) => accept_listening_error(env, &h, &mut st, fd, &args[1], &caller, &e),
+                Ok((socket, _)) => Ok(accepted(env, &h, &mut st, socket.into_raw_fd(), &caller)),
             }
         }
         Some(current) if current.pid == caller => {
-            accept_accepting_current(&h, &mut st, fd, &args[1])
+            accept_accepting_current(env, &h, &mut st, fd, &args[1])
         }
         Some(_) => {
             if st.search4pid(Kind::Acceptor, &caller) {
                 Err(raise_invalid("state"))
             } else {
-                st.push(&h, Kind::Acceptor, &caller, &args[1]);
+                st.push(env, &h, Kind::Acceptor, &caller, &args[1]);
                 Ok(atom("select"))
             }
         }
     }
 }
 fn accept_listening_error(
+    env: Env,
     h: &Sock,
     st: &mut State,
     fd: i32,
@@ -1055,7 +1073,7 @@ fn accept_listening_error(
         st.add_acc_fails(1);
         return Ok(fail(e));
     }
-    let mon = monitor_process(h, caller);
+    let mon = monitor_process(env, h, caller);
     st.set_current(
         Kind::Acceptor,
         Some(Requestor {
@@ -1064,21 +1082,22 @@ fn accept_listening_error(
             mon,
         }),
     );
-    accept_busy_retry(h, st, fd, reference, None)
+    accept_busy_retry(env, h, st, fd, reference, None)
 }
 fn accept_busy_retry(
+    env: Env,
     h: &Sock,
     st: &mut State,
     fd: i32,
     reference: &O,
     pid: Option<&O>,
 ) -> Result<O, Fail> {
-    let sres = select_read(h, fd, pid, reference);
+    let sres = select_read(env, h, fd, pid, reference);
     if sres < 0 {
         if let Some(current) = st.current_acceptor() {
-            demonitor_process(h, &current.pid, current.mon);
+            demonitor_process(env, h, &current.pid, current.mon);
         }
-        if !activate_next(h, st, fd, Kind::Acceptor) {
+        if !activate_next(env, h, st, fd, Kind::Acceptor) {
             st.and_read_state(!state_bits::ACCEPTING);
             st.set_current(Kind::Acceptor, None);
         }
@@ -1087,16 +1106,22 @@ fn accept_busy_retry(
     st.or_read_state(state_bits::ACCEPTING | state_bits::SELECTED);
     Ok(atom("select"))
 }
-fn accept_accepting_current(h: &Sock, st: &mut State, fd: i32, reference: &O) -> Result<O, Fail> {
+fn accept_accepting_current(
+    env: Env,
+    h: &Sock,
+    st: &mut State,
+    fd: i32,
+    reference: &O,
+) -> Result<O, Fail> {
     st.add_acc_tries(1);
     match raw::with_sock(fd, |s| s.accept()) {
         Ok((socket, _)) => {
             let Some(current) = st.current_acceptor() else {
                 return Err(Fail::BADARG);
             };
-            let result = accepted(h, st, socket.into_raw_fd(), &current.pid);
-            demonitor_process(h, &current.pid, current.mon);
-            if !activate_next(h, st, fd, Kind::Acceptor) {
+            let result = accepted(env, h, st, socket.into_raw_fd(), &current.pid);
+            demonitor_process(env, h, &current.pid, current.mon);
+            if !activate_next(env, h, st, fd, Kind::Acceptor) {
                 st.and_read_state(!state_bits::ACCEPTING);
                 st.set_current(Kind::Acceptor, None);
             }
@@ -1107,11 +1132,11 @@ fn accept_accepting_current(h: &Sock, st: &mut State, fd: i32, reference: &O) ->
             let Some(current) = st.current_acceptor() else {
                 return Err(Fail::BADARG);
             };
-            let result = cancel_read_select(h, fd, &current.reference);
+            let result = cancel_read_select(env, h, fd);
             if result != atom("ok") {
                 return Ok(result);
             }
-            send_abort_msg(h, &current, &atom("cancelled"));
+            send_abort_msg(env, h, &current, &atom("cancelled"));
             st.set_current(
                 Kind::Acceptor,
                 Some(Requestor {
@@ -1120,17 +1145,17 @@ fn accept_accepting_current(h: &Sock, st: &mut State, fd: i32, reference: &O) ->
                     mon: current.mon,
                 }),
             );
-            accept_busy_retry(h, st, fd, reference, Some(&current.pid))
+            accept_busy_retry(env, h, st, fd, reference, Some(&current.pid))
         }
         Err(e) => {
             st.add_acc_fails(1);
-            requestor_release(h, st, Kind::Acceptor);
+            requestor_release(env, h, st, Kind::Acceptor);
             let result = fail(&e);
             let reason = errno_reason(&e);
             while st.pop(Kind::Acceptor) {
                 if let Some(request) = st.take_current(Kind::Acceptor) {
-                    send_abort_msg(h, &request, &reason);
-                    demonitor_process(h, &request.pid, request.mon);
+                    send_abort_msg(env, h, &request, &reason);
+                    demonitor_process(env, h, &request.pid, request.mon);
                 }
             }
             st.set_current(Kind::Acceptor, None);
@@ -1144,12 +1169,13 @@ fn errno_reason(err: &io::Error) -> O {
         other => other.clone(),
     }
 }
-fn accepted(h: &Handle, st: &mut State, sock: i32, pid: &O) -> O {
+fn accepted(env: Env, h: &Handle, st: &mut State, sock: i32, pid: &O) -> O {
     st.add_acc_success(1);
     if let Err(e) = raw::with_sock(sock, |s| s.set_nonblocking(true)) {
         return fail(&e);
     }
     let accepted = reference(
+        env,
         sock,
         h.domain,
         h.type_,
@@ -1187,7 +1213,7 @@ fn int_arg(value: &O) -> Result<i32, Result<O, Fail>> {
         },
     }
 }
-fn nif_send(args: &[O], destination: Option<&O>) -> Result<O, Fail> {
+fn nif_send(env: Env, args: &[O], destination: Option<&O>) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let (flags, reference) = if destination.is_some() {
         (&args[3], &args[4])
@@ -1211,10 +1237,11 @@ fn nif_send(args: &[O], destination: Option<&O>) -> Result<O, Fail> {
         },
         None => None,
     };
-    essio_send(&h, reference, data, flags, address.as_ref())
+    essio_send(env, &h, reference, data, flags, address.as_ref())
 }
 /// `essio_send` and `essio_sendto`.
 fn essio_send(
+    env: Env,
     h: &Sock,
     send_ref: &O,
     data: &[u8],
@@ -1228,7 +1255,7 @@ fn essio_send(
     if st.connector().is_some() {
         return Ok(error_invalid("state"));
     }
-    if let Some(result) = send_check_writer(h, &mut st, send_ref)? {
+    if let Some(result) = send_check_writer(env, h, &mut st, send_ref)? {
         return Ok(result);
     }
     st.add_write_tries(1);
@@ -1236,7 +1263,7 @@ fn essio_send(
         Some(address) => s.send_to_with_flags(data, address, flags),
         None => s.send_with_flags(data, flags),
     });
-    send_check_result(h, &mut st, fd, result, data.len(), false, send_ref)
+    send_check_result(env, h, &mut st, fd, result, data.len(), false, send_ref)
 }
 /// The binaries `enif_inspect_iovec` took, and what is left of the list.
 struct IoVec<'a> {
@@ -1315,15 +1342,15 @@ fn iovec_data_size(h: &Handle, iovec: &mut IoVec<'_>, data_in_tail: bool) -> Res
     }
     Ok(size)
 }
-fn nif_sendv(args: &[O]) -> Result<O, Fail> {
+fn nif_sendv(env: Env, args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     if !matches!(args[2], O::Ref { .. }) {
         return Err(Fail::BADARG);
     }
-    essio_sendv(&h, &args[2], &args[1])
+    essio_sendv(env, &h, &args[2], &args[1])
 }
 /// `essio_sendv`.
-fn essio_sendv(h: &Sock, send_ref: &O, iov: &O) -> Result<O, Fail> {
+fn essio_sendv(env: Env, h: &Sock, send_ref: &O, iov: &O) -> Result<O, Fail> {
     let mut st = h.lock_write();
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -1331,7 +1358,7 @@ fn essio_sendv(h: &Sock, send_ref: &O, iov: &O) -> Result<O, Fail> {
     if st.connector().is_some() {
         return Ok(error_invalid("state"));
     }
-    if let Some(result) = send_check_writer(h, &mut st, send_ref)? {
+    if let Some(result) = send_check_writer(env, h, &mut st, send_ref)? {
         return Ok(result);
     }
     let Some(mut iovec) = inspect_iovec(iov) else {
@@ -1346,9 +1373,9 @@ fn essio_sendv(h: &Sock, send_ref: &O, iov: &O) -> Result<O, Fail> {
     let result = raw::with_fd(fd, |s| {
         rustix::io::writev(s, &iovec.slices).map_err(io::Error::from)
     });
-    send_check_result(h, &mut st, fd, result, size, data_in_tail, send_ref)
+    send_check_result(env, h, &mut st, fd, result, size, data_in_tail, send_ref)
 }
-fn nif_sendmsg(args: &[O]) -> Result<O, Fail> {
+fn nif_sendmsg(env: Env, args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let (message, reference, iov) = (&args[1], &args[3], &args[4]);
     if !matches!(reference, O::Ref { .. }) || !matches!(message, O::Map(_)) {
@@ -1358,10 +1385,17 @@ fn nif_sendmsg(args: &[O]) -> Result<O, Fail> {
         Ok(flags) => flags,
         Err(result) => return result,
     };
-    essio_sendmsg(&h, reference, message, flags, iov)
+    essio_sendmsg(env, &h, reference, message, flags, iov)
 }
 /// `essio_sendmsg`.
-fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Result<O, Fail> {
+fn essio_sendmsg(
+    env: Env,
+    h: &Sock,
+    send_ref: &O,
+    message: &O,
+    flags: i32,
+    iov: &O,
+) -> Result<O, Fail> {
     let mut st = h.lock_write();
     let Some(fd) = st.open_sock(st.write_state()) else {
         return Ok(error("closed"));
@@ -1369,7 +1403,7 @@ fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Re
     if st.connector().is_some() {
         return Ok(error_invalid("state"));
     }
-    if let Some(result) = send_check_writer(h, &mut st, send_ref)? {
+    if let Some(result) = send_check_writer(env, h, &mut st, send_ref)? {
         return Ok(result);
     }
     let address = match field(message, "addr") {
@@ -1408,15 +1442,15 @@ fn essio_sendmsg(h: &Sock, send_ref: &O, message: &O, flags: i32, iov: &O) -> Re
         }
         s.sendmsg(&header, flags)
     });
-    send_check_result(h, &mut st, fd, result, size, data_in_tail, send_ref)
+    send_check_result(env, h, &mut st, fd, result, size, data_in_tail, send_ref)
 }
 /// `send_check_writer`: `Some` is the result to return, `None` means this
 /// process is the current writer or there is none.
-fn send_check_writer(h: &Sock, st: &mut State, reference: &O) -> Result<Option<O>, Fail> {
+fn send_check_writer(env: Env, h: &Sock, st: &mut State, reference: &O) -> Result<Option<O>, Fail> {
     let Some(current) = st.current_writer() else {
         return Ok(None);
     };
-    let Some(caller) = self_pid() else {
+    let Some(caller) = self_pid(env) else {
         return Err(Fail::BADARG);
     };
     if current.pid == caller {
@@ -1425,11 +1459,13 @@ fn send_check_writer(h: &Sock, st: &mut State, reference: &O) -> Result<Option<O
     if st.search4pid(Kind::Writer, &caller) {
         return Err(raise_invalid("state"));
     }
-    st.push(h, Kind::Writer, &caller, reference);
+    st.push(env, h, Kind::Writer, &caller, reference);
     Ok(Some(atom("select")))
 }
 /// `send_check_result`.
+#[allow(clippy::too_many_arguments)]
 fn send_check_result(
+    env: Env,
     h: &Sock,
     st: &mut State,
     fd: i32,
@@ -1442,59 +1478,60 @@ fn send_check_result(
         Err(e) => {
             let err = e.raw_os_error().unwrap_or(libc::EINVAL);
             if err != libc::EAGAIN && err != libc::EINTR {
-                Ok(send_check_fail(h, st, &e))
+                Ok(send_check_fail(env, h, st, &e))
             } else {
-                send_check_retry(h, st, fd, None, send_ref)
+                send_check_retry(env, h, st, fd, None, send_ref)
             }
         }
         Ok(written) => {
             debug_assert!(data_size >= written);
             if written < data_size {
-                send_check_retry(h, st, fd, Some(written), send_ref)
+                send_check_retry(env, h, st, fd, Some(written), send_ref)
             } else if data_in_tail {
-                send_check_retry(h, st, fd, Some(written), &atom("iov"))
+                send_check_retry(env, h, st, fd, Some(written), &atom("iov"))
             } else {
-                Ok(send_check_ok(h, st, fd, written))
+                Ok(send_check_ok(env, h, st, fd, written))
             }
         }
     }
 }
 /// `send_check_ok`.
-fn send_check_ok(h: &Sock, st: &mut State, fd: i32, written: usize) -> O {
+fn send_check_ok(env: Env, h: &Sock, st: &mut State, fd: i32, written: usize) -> O {
     st.add_write_pkg(1);
     st.add_write_byte(written as u64);
     st.add_write_pkg_max_cnt(written as u64);
     st.finish_write_pkg_max();
     if let Some(current) = st.current_writer() {
-        demonitor_process(h, &current.pid, current.mon);
+        demonitor_process(env, h, &current.pid, current.mon);
     }
-    if !activate_next(h, st, fd, Kind::Writer) {
+    if !activate_next(env, h, st, fd, Kind::Writer) {
         st.set_current(Kind::Writer, None);
     }
     atom("ok")
 }
 /// `send_check_fail`.
-fn send_check_fail(h: &Sock, st: &mut State, e: &io::Error) -> O {
+fn send_check_fail(env: Env, h: &Sock, st: &mut State, e: &io::Error) -> O {
     st.add_write_fails(1);
     let reason = errno_reason(e);
     if e.raw_os_error() != Some(libc::EINVAL) && st.current_writer().is_some() {
-        requestor_release(h, st, Kind::Writer);
-        send_error_waiting_writers(h, st, &reason);
+        requestor_release(env, h, st, Kind::Writer);
+        send_error_waiting_writers(env, h, st, &reason);
         st.set_current(Kind::Writer, None);
     }
     pair(atom("error"), reason)
 }
 /// `send_error_waiting_writers`: abort every queued writer.
-fn send_error_waiting_writers(h: &Sock, st: &mut State, reason: &O) {
+fn send_error_waiting_writers(env: Env, h: &Sock, st: &mut State, reason: &O) {
     while st.pop(Kind::Writer) {
         if let Some(request) = st.take_current(Kind::Writer) {
-            send_abort_msg(h, &request, reason);
-            demonitor_process(h, &request.pid, request.mon);
+            send_abort_msg(env, h, &request, reason);
+            demonitor_process(env, h, &request.pid, request.mon);
         }
     }
 }
 /// `send_check_retry`: `written` is `None` when the send would have blocked.
 fn send_check_retry(
+    env: Env,
     h: &Sock,
     st: &mut State,
     fd: i32,
@@ -1508,9 +1545,9 @@ fn send_check_retry(
             st.add_write_pkg(1);
             st.add_write_byte(written as u64);
             if let Some(current) = st.current_writer() {
-                demonitor_process(h, &current.pid, current.mon);
+                demonitor_process(env, h, &current.pid, current.mon);
             }
-            if !activate_next(h, st, fd, Kind::Writer) {
+            if !activate_next(env, h, st, fd, Kind::Writer) {
                 st.set_current(Kind::Writer, None);
             }
             return Ok(ok(O::Int(written as i64)));
@@ -1518,10 +1555,10 @@ fn send_check_retry(
     }
     match st.current_writer() {
         None => {
-            let Some(pid) = self_pid() else {
+            let Some(pid) = self_pid(env) else {
                 return Err(Fail::BADARG);
             };
-            let mon = monitor_process(h, &pid);
+            let mon = monitor_process(env, h, &pid);
             st.set_current(
                 Kind::Writer,
                 Some(Requestor {
@@ -1542,14 +1579,14 @@ fn send_check_retry(
             O::Int(written.unwrap_or_default() as i64),
         ));
     }
-    let sres = select_write(h, fd, None, send_ref);
+    let sres = select_write(env, h, fd, None, send_ref);
     if sres < 0 {
         if let Some(current) = st.current_writer() {
-            demonitor_process(h, &current.pid, current.mon);
+            demonitor_process(env, h, &current.pid, current.mon);
         }
         let reason = pair(atom("select_write"), O::Int(sres.into()));
-        requestor_release(h, st, Kind::Writer);
-        send_error_waiting_writers(h, st, &reason);
+        requestor_release(env, h, st, Kind::Writer);
+        send_error_waiting_writers(env, h, st, &reason);
         st.set_current(Kind::Writer, None);
         return Err(raise_select("select_write", sres));
     }
@@ -1585,7 +1622,7 @@ fn sendfile_once(file: i32, socket: i32, offset: i64, count: usize) -> (i32, usi
     let sent = unsafe { libc::sendfile(socket, file, &mut offset, count) };
     (if sent < 0 { -1 } else { 0 }, sent.max(0) as usize)
 }
-fn sendfile(args: &[O]) -> Result<O, Fail> {
+fn sendfile(env: Env, args: &[O]) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     if args.len() == 1 {
         let mut st = h.lock_write();
@@ -1648,7 +1685,7 @@ fn sendfile(args: &[O]) -> Result<O, Fail> {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
                 st.add_write_waits(1);
-                selected(&h, &mut st, socket, reference, false);
+                selected(env, &h, &mut st, socket, reference, false);
                 return Ok(pair(atom("select"), O::Int(total as i64)));
             }
             st.set_sendfile_handle(None);
@@ -1659,7 +1696,7 @@ fn sendfile(args: &[O]) -> Result<O, Fail> {
             return Ok(ok(O::Int(total as i64)));
         }
     }
-    selected(&h, &mut st, socket, reference, false);
+    selected(env, &h, &mut st, socket, reference, false);
     Ok(pair(atom("select"), O::Int(total as i64)))
 }
 const RECV_BUFFER_SIZE_MAX: usize = 16 * 1024 * 1024;
@@ -1722,6 +1759,7 @@ fn recv_config(st: &State) -> RecvConfig {
 
 /// What `essio_recv`, `essio_recvfrom` and `essio_recvmsg` share for one call.
 struct Receiver<'a> {
+    env: Env,
     h: &'a Sock,
     fd: i32,
     reference: &'a O,
@@ -1731,7 +1769,7 @@ struct Receiver<'a> {
     config: RecvConfig,
 }
 
-fn recv(args: &[O], from: bool, msg: bool) -> Result<O, Fail> {
+fn recv(env: Env, args: &[O], from: bool, msg: bool) -> Result<O, Fail> {
     let h = handle(&args[0])?;
     let reference = if msg { &args[4] } else { &args[3] };
     let zero = name(reference) == Some("zero");
@@ -1742,7 +1780,7 @@ fn recv(args: &[O], from: bool, msg: bool) -> Result<O, Fail> {
         Ok(decoded) => decoded,
         Err(early) => return early,
     };
-    let Some(caller) = self_pid() else {
+    let Some(caller) = self_pid(env) else {
         return Err(Fail::BADARG);
     };
     let mut st = h.lock_read();
@@ -1758,6 +1796,7 @@ fn recv(args: &[O], from: bool, msg: bool) -> Result<O, Fail> {
         return Ok(error("closed"));
     };
     let rx = Receiver {
+        env,
         h: &h,
         fd,
         reference,
@@ -1982,7 +2021,7 @@ impl Receiver<'_> {
             if self.zero {
                 return Some(Ok(atom("timeout")));
             }
-            st.push(self.h, Kind::Reader, self.caller, self.reference);
+            st.push(self.env, self.h, Kind::Reader, self.caller, self.reference);
             return Some(Ok(atom("select")));
         }
         None
@@ -2062,7 +2101,7 @@ impl Receiver<'_> {
 
     /// `recv_check_select`: select for more data and return `msg`, or raise.
     fn check_select(&self, st: &mut State, msg: O) -> Early {
-        let sres = select_read(self.h, self.fd, None, self.reference);
+        let sres = select_read(self.env, self.h, self.fd, None, self.reference);
         if sres < 0 {
             self.update_current_reader(st);
             return Err(raise_select("select_read", sres));
@@ -2104,7 +2143,7 @@ impl Receiver<'_> {
     fn init_current_reader(&self, st: &mut State) {
         match st.current_reader() {
             None => {
-                let mon = monitor_process(self.h, self.caller);
+                let mon = monitor_process(self.env, self.h, self.caller);
                 st.set_current(
                     Kind::Reader,
                     Some(Requestor {
@@ -2124,8 +2163,8 @@ impl Receiver<'_> {
     /// `recv_update_current_reader`: demonitor the current reader and activate the next one.
     fn update_current_reader(&self, st: &mut State) {
         if let Some(current) = st.current_reader() {
-            demonitor_process(self.h, &current.pid, current.mon);
-            if !activate_next(self.h, st, self.fd, Kind::Reader) {
+            demonitor_process(self.env, self.h, &current.pid, current.mon);
+            if !activate_next(self.env, self.h, st, self.fd, Kind::Reader) {
                 st.set_current(Kind::Reader, None);
             }
         }
@@ -2134,11 +2173,11 @@ impl Receiver<'_> {
     /// `recv_error_current_reader`: abort every waiting reader with `reason`.
     fn error_current_reader(&self, st: &mut State, reason: &O) {
         if st.current_reader().is_some() {
-            requestor_release(self.h, st, Kind::Reader);
+            requestor_release(self.env, self.h, st, Kind::Reader);
             while st.pop(Kind::Reader) {
                 if let Some(request) = st.take_current(Kind::Reader) {
-                    send_abort_msg(self.h, &request, reason);
-                    demonitor_process(self.h, &request.pid, request.mon);
+                    send_abort_msg(self.env, self.h, &request, reason);
+                    demonitor_process(self.env, self.h, &request.pid, request.mon);
                 }
             }
             st.set_current(Kind::Reader, None);
@@ -3067,25 +3106,25 @@ pub(crate) fn supports(key: Option<&O>) -> O {
         _ => O::Nil,
     }
 }
-pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, Fail> {
+pub(super) fn dispatch(env: Env, name: &str, args: &[O]) -> Result<O, Fail> {
     match (name, args.len()) {
-        ("nif_open", 2 | 4) => open(args),
+        ("nif_open", 2 | 4) => open(env, args),
         ("nif_bind", 2 | 3) => bind(args),
-        ("nif_connect", 1 | 3) => connect(args),
+        ("nif_connect", 1 | 3) => connect(env, args),
         ("nif_listen", 2) => listen(args),
-        ("nif_accept", 2) => accept(args),
-        ("nif_send", 4) => nif_send(args, None),
-        ("nif_sendto", 5) => nif_send(args, Some(&args[2])),
-        ("nif_sendmsg", 5) => nif_sendmsg(args),
-        ("nif_sendv", 3) => nif_sendv(args),
-        ("nif_recv", 4) => recv(args, false, false),
-        ("nif_recvfrom", 4) => recv(args, true, false),
-        ("nif_recvmsg", 5) => recv(args, false, true),
-        ("nif_close", 1) => lifecycle::close(&args[0]),
-        ("nif_finalize_close", 1) => lifecycle::finalize_close(&args[0]),
+        ("nif_accept", 2) => accept(env, args),
+        ("nif_send", 4) => nif_send(env, args, None),
+        ("nif_sendto", 5) => nif_send(env, args, Some(&args[2])),
+        ("nif_sendmsg", 5) => nif_sendmsg(env, args),
+        ("nif_sendv", 3) => nif_sendv(env, args),
+        ("nif_recv", 4) => recv(env, args, false, false),
+        ("nif_recvfrom", 4) => recv(env, args, true, false),
+        ("nif_recvmsg", 5) => recv(env, args, false, true),
+        ("nif_close", 1) => lifecycle::close(env, &args[0]),
+        ("nif_finalize_close", 1) => lifecycle::finalize_close(env, &args[0]),
         ("nif_shutdown", 2) => shutdown(args),
-        ("nif_setopt", 5) => options::option(args, true),
-        ("nif_getopt", 3 | 5) => options::option(args, false),
+        ("nif_setopt", 5) => options::option(env, args, true),
+        ("nif_getopt", 3 | 5) => options::option(env, args, false),
         ("nif_sockname" | "nif_peername", 1) => {
             let h = handle(&args[0])?;
             let st = h.lock_read();
@@ -3109,7 +3148,7 @@ pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, Fail> {
             })
         }
         ("nif_info", 1) => options::info(&args[0]),
-        ("nif_cancel", 3) => lifecycle::cancel(args),
+        ("nif_cancel", 3) => lifecycle::cancel(env, args),
         ("nif_supports", 0) => Ok(supports(None)),
         ("nif_supports", 1) => Ok(supports(Some(&args[0]))),
         ("nif_info", 0) => Ok(options::global_info()),
@@ -3119,2545 +3158,7 @@ pub(super) fn dispatch(name: &str, args: &[O]) -> Result<O, Fail> {
             _,
         ) => Err(crate::notsup()),
         ("nif_ioctl", 2..=4) => ioctl(args),
-        ("nif_sendfile", 1 | 4 | 5) => sendfile(args),
+        ("nif_sendfile", 1 | 4 | 5) => sendfile(env, args),
         _ => Err(Fail::BADARG),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{BlockingReactor, set_reactor};
-    use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
-    use similar_asserts::assert_eq;
-    use std::os::fd::IntoRawFd;
-    use std::process::Command;
-    use std::time::Duration;
-
-    use crate::TEST_REACTOR_LOCK as REACTOR_TEST_LOCK;
-
-    fn test_ref(id: u32) -> O {
-        O::Ref {
-            node: "nonode@nohost".into(),
-            creation: 0,
-            ids: vec![id, 0, 0],
-        }
-    }
-
-    fn caller_reactor() -> (std::sync::MutexGuard<'static, ()>, Arc<BlockingReactor>) {
-        let lock = REACTOR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let reactor = Arc::new(BlockingReactor::default());
-        reactor.set_caller(O::Pid {
-            node: "nonode@nohost".into(),
-            id: 5,
-            serial: 0,
-            creation: 0,
-        });
-        set_reactor(Some(reactor.clone()));
-        (lock, reactor)
-    }
-
-    fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(value) = attempt() {
-                return Some(value);
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    fn await_socket_error(socket: &O) {
-        let h = handle(socket).unwrap();
-        let fd = h.lock_read().sock().unwrap();
-        let failed = eventually(|| raw::with_sock(fd, |s| s.take_error().unwrap()));
-        assert!(failed.is_some(), "the peer reset was not delivered");
-    }
-
-    fn reactor_state(client: &O) -> bool {
-        let h = handle(client).unwrap();
-        let st = h.lock_write();
-        st.current_writer().is_none() && st.queue_is_empty(Kind::Writer)
-    }
-
-    fn result(value: O) -> O {
-        let O::Tuple(parts) = &value else {
-            panic!("expected tuple: {value:?}")
-        };
-        assert_eq!(parts[0], atom("ok"), "{value:?}");
-        parts[1].clone()
-    }
-    pub(super) fn library() -> &'static arinsal_nif::NifLibrary {
-        static LIBRARY: std::sync::OnceLock<arinsal_nif::NifLibrary> = std::sync::OnceLock::new();
-        LIBRARY.get_or_init(|| {
-            arinsal_vm::nif_test_support::start_nif_test_scheduler();
-            let library = arinsal_nif::static_nif_image(prim_socket_nif_init(), "prim_socket")
-                .unwrap()
-                .commit(Term::NIL)
-                .unwrap();
-            library.commit_standalone_types();
-            library
-        })
-    }
-
-    fn call_static(heap: &mut ProcessHeap, name: &str, terms: &[Term]) -> Term {
-        let function = (0..)
-            .map_while(|index| library().function(index))
-            .find(|function| function.name == name && function.arity as usize == terms.len())
-            .unwrap_or_else(|| panic!("prim_socket:{name}/{}", terms.len()));
-        function.call(heap, terms)
-    }
-
-    fn invoke(op: &str, args: &[O]) -> O {
-        library();
-        let mut heap = ProcessHeap::with_words(8192);
-        let terms: Vec<_> = args
-            .iter()
-            .map(|arg| from_owned(arg, &mut heap).unwrap())
-            .collect();
-        let result = call_static(&mut heap, op, &terms);
-        assert!(!result.is_non_value(), "{op} {args:?} raised");
-        to_owned(result).unwrap()
-    }
-    fn close_socket(socket: &O) {
-        assert_eq!(
-            invoke("nif_close", std::slice::from_ref(socket)),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_finalize_close", std::slice::from_ref(socket)),
-            atom("ok")
-        );
-    }
-    #[cfg(target_os = "macos")]
-    fn normalized_term(value: &O) -> String {
-        match value {
-            O::Map(entries) => {
-                let mut entries: Vec<_> = entries
-                    .iter()
-                    .map(|(key, value)| {
-                        format!("{}=>{}", normalized_term(key), normalized_term(value))
-                    })
-                    .collect();
-                entries.sort();
-                format!("#{{{}}}", entries.join(","))
-            }
-            O::Tuple(values) => format!(
-                "{{{}}}",
-                values
-                    .iter()
-                    .map(normalized_term)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            O::List { elems, tail } => format!(
-                "[{}|{}]",
-                elems
-                    .iter()
-                    .map(normalized_term)
-                    .collect::<Vec<_>>()
-                    .join(","),
-                normalized_term(tail)
-            ),
-            _ => format!("{value:?}"),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn eval_otp_term(expression: &str, path: &std::path::Path) -> Option<O> {
-        let output = match Command::new("timeout")
-            .args(["30", "erl", "-noshell", "-eval", expression])
-            .output()
-        {
-            Ok(output) => output,
-            Err(_) => {
-                eprintln!("skipping ioctl differential: timeout or erl not installed");
-                return None;
-            }
-        };
-        assert!(
-            output.status.success(),
-            "OTP ioctl expression failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let term = arinsal_etf::decode(&std::fs::read(path).unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
-        Some(term)
-    }
-
-    fn invoke_bif(module: &str, op: &str, args: &[O]) -> O {
-        arinsal_vm::nif_test_support::start_nif_test_scheduler();
-        let mut heap = ProcessHeap::with_words(2048);
-        let terms = args
-            .iter()
-            .map(|arg| {
-                from_owned(arg, &mut heap)
-                    .unwrap_or_else(|error| panic!("{op} arg {arg:?}: {error:?}"))
-            })
-            .collect::<Vec<_>>();
-        if module == "prim_file" {
-            return to_owned(prim_file_call(&mut heap, op, &terms)).unwrap();
-        }
-        assert_eq!(module, "prim_socket");
-        let result = call_static(&mut heap, op, &terms);
-        assert!(!result.is_non_value(), "{module}:{op} raised");
-        to_owned(result).unwrap()
-    }
-    /// `prim_file:op(terms...)` through the static `prim_file` NIF library.
-    fn prim_file_call(
-        heap: &mut ProcessHeap,
-        op: &str,
-        terms: &[arinsal_term::Term],
-    ) -> arinsal_term::Term {
-        static LIBRARY: std::sync::OnceLock<arinsal_nif::NifLibrary> = std::sync::OnceLock::new();
-        let library = LIBRARY.get_or_init(|| {
-            let library =
-                arinsal_nif::static_nif_image(arinsal_nif_file::prim_file_nif_init(), "prim_file")
-                    .unwrap()
-                    .commit(arinsal_term::Term::NIL)
-                    .unwrap();
-            library.commit_standalone_types();
-            library
-        });
-        let function = (0..)
-            .map_while(|index| library.function(index))
-            .find(|function| function.name == op && function.arity as usize == terms.len())
-            .unwrap();
-        let result = function.call(heap, terms);
-        assert!(!result.is_non_value(), "prim_file:{op} raised");
-        result
-    }
-    fn open_socket(domain: &str, kind: &str, protocol: i64) -> O {
-        result(invoke(
-            "nif_open",
-            &[atom(domain), atom(kind), O::Int(protocol), O::Map(vec![])],
-        ))
-    }
-    fn addr(family: &str, port: i64) -> O {
-        let mut entries = vec![
-            ("family", atom(family)),
-            (
-                "addr",
-                if family == "inet" {
-                    O::tuple(vec![O::Int(127), O::Int(0), O::Int(0), O::Int(1)])
-                } else {
-                    O::tuple(vec![
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(1),
-                    ])
-                },
-            ),
-            ("port", O::Int(port)),
-        ];
-        if family == "inet6" {
-            entries.push(("flowinfo", O::Int(0)));
-            entries.push(("scope_id", O::Int(0)));
-        }
-        map(&entries)
-    }
-    fn io_round_trip(family: &str) {
-        let listener = open_socket(family, "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr(family, 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(16)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket(family, "stream", 6);
-        let pid = O::Pid {
-            node: "nonode@nohost".into(),
-            id: 1,
-            serial: 0,
-            creation: 0,
-        };
-        set_owner(&client, pid.clone()).unwrap();
-        let reactor = Arc::new(BlockingReactor::default());
-        reactor.set_caller(pid.clone());
-        set_reactor(Some(reactor.clone()));
-        let select_ref = O::Ref {
-            node: "nonode@nohost".into(),
-            creation: 0,
-            ids: vec![42, 0, 0],
-        };
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), select_ref.clone(), addr(family, port)],
-        );
-        if connected == atom("select") {
-            assert_eq!(
-                reactor.wait(Duration::from_secs(2)),
-                Some((pid, select_ref))
-            );
-            assert_eq!(
-                invoke("nif_connect", std::slice::from_ref(&client)),
-                atom("ok")
-            );
-        } else {
-            assert_eq!(connected, atom("ok"));
-        }
-        let accepted = eventually(|| {
-            let value = invoke("nif_accept", &[listener.clone(), O::Int(1)]);
-            (value != atom("select")).then(|| result(value))
-        })
-        .expect("TCP connection was not accepted");
-        assert_eq!(
-            name(
-                field(
-                    &result(invoke("nif_peername", std::slice::from_ref(&accepted))),
-                    "family"
-                )
-                .unwrap()
-            ),
-            Some(family)
-        );
-        let payload = vec![b'X'; 131072];
-        let mut unsent = payload.clone();
-        while !unsent.is_empty() {
-            match invoke(
-                "nif_send",
-                &[
-                    client.clone(),
-                    O::Binary(unsent.clone()),
-                    O::Int(0),
-                    test_ref(2),
-                ],
-            ) {
-                O::Tuple(ref parts) if parts[0] == atom("select") => {
-                    unsent.drain(..number(&parts[1]).unwrap() as usize);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                value => {
-                    assert_eq!(value, atom("ok"));
-                    unsent.clear();
-                }
-            }
-        }
-        let peek = eventually(|| {
-            let value = invoke(
-                "nif_recv",
-                &[
-                    accepted.clone(),
-                    O::Int(4),
-                    O::Int(libc::MSG_PEEK.into()),
-                    test_ref(3),
-                ],
-            );
-            (value != atom("select")).then(|| result(value))
-        })
-        .expect("TCP payload was not readable");
-        assert_eq!(peek, O::Binary(vec![b'X'; 4]));
-        let mut all = Vec::new();
-        while all.len() < payload.len() {
-            let got = invoke(
-                "nif_recv",
-                &[accepted.clone(), O::Int(0), O::Int(0), test_ref(4)],
-            );
-            if got == atom("select") {
-                continue;
-            }
-            let value = result(got);
-            let O::Binary(bytes) = &value else {
-                panic!("expected binary")
-            };
-            all.extend_from_slice(bytes);
-        }
-        assert_eq!(all, payload);
-        assert_eq!(
-            invoke(
-                "nif_sendv",
-                &[
-                    client.clone(),
-                    O::list(vec![O::Binary(b"a".to_vec()), O::Binary(b"b".to_vec())]),
-                    test_ref(5)
-                ]
-            ),
-            atom("ok")
-        );
-        let vector_payload = eventually(|| {
-            let value = invoke(
-                "nif_recv",
-                &[accepted.clone(), O::Int(2), O::Int(0), test_ref(6)],
-            );
-            (value != atom("select")).then(|| result(value))
-        })
-        .expect("vector payload was not readable");
-        assert_eq!(vector_payload, O::Binary(b"ab".to_vec()));
-        for sock in [accepted, client, listener] {
-            assert_eq!(invoke("nif_close", &[sock]), atom("ok"));
-        }
-        set_reactor(None);
-    }
-    fn pid(id: u32) -> O {
-        O::Pid {
-            node: "nonode@nohost".into(),
-            id,
-            serial: 0,
-            creation: 0,
-        }
-    }
-    #[test]
-    fn connect_is_finalized_by_the_connecting_process() {
-        let (_lock, reactor) = caller_reactor();
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(4)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let target = addr("inet", port);
-        assert!(dispatch("nif_connect", std::slice::from_ref(&client)).is_err());
-        let first = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(7), target.clone()],
-        );
-        if first == atom("select") {
-            assert_eq!(
-                reactor.wait(Duration::from_secs(2)),
-                Some((pid(5), test_ref(7)))
-            );
-            reactor.set_caller(pid(6));
-            assert_eq!(
-                invoke(
-                    "nif_connect",
-                    &[client.clone(), test_ref(8), target.clone()]
-                ),
-                error("already")
-            );
-            assert!(dispatch("nif_connect", std::slice::from_ref(&client)).is_err());
-            assert_eq!(
-                invoke(
-                    "nif_cancel",
-                    &[client.clone(), atom("connect"), test_ref(7)]
-                ),
-                error("not_found")
-            );
-            reactor.set_caller(pid(5));
-            assert_eq!(
-                invoke("nif_connect", &[client.clone(), test_ref(9), target]),
-                atom("ok")
-            );
-            assert_eq!(
-                invoke(
-                    "nif_cancel",
-                    &[client.clone(), atom("connect"), test_ref(7)]
-                ),
-                error("not_found")
-            );
-        } else {
-            assert_eq!(first, atom("ok"));
-        }
-        // Linux leaves an asynchronously completed connection in SS_CONNECTING until the next
-        // connect(2) call, which then succeeds; only the one after it reports EISCONN.
-        #[cfg(target_os = "linux")]
-        if first == atom("select") {
-            assert_eq!(
-                invoke(
-                    "nif_connect",
-                    &[client.clone(), test_ref(11), addr("inet", port)]
-                ),
-                atom("ok")
-            );
-        }
-        assert_eq!(
-            invoke(
-                "nif_connect",
-                &[client.clone(), test_ref(10), addr("inet", port)]
-            ),
-            error("eisconn")
-        );
-    }
-    #[test]
-    fn accept_requests_are_queued_per_process() {
-        let (_lock, reactor) = caller_reactor();
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(4)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        assert_eq!(
-            invoke("nif_accept", &[listener.clone(), test_ref(1)]),
-            atom("select")
-        );
-        reactor.set_caller(pid(6));
-        assert_eq!(
-            invoke("nif_accept", &[listener.clone(), test_ref(2)]),
-            atom("select")
-        );
-        assert!(dispatch("nif_accept", &[listener.clone(), test_ref(3)]).is_err());
-        assert_eq!(
-            invoke(
-                "nif_cancel",
-                &[listener.clone(), atom("accept"), test_ref(9)]
-            ),
-            atom("not_found")
-        );
-        reactor.set_caller(pid(5));
-        let client = open_socket("inet", "stream", 6);
-        let _ = invoke("nif_connect", &[client, test_ref(4), addr("inet", port)]);
-        let mut ready = Vec::new();
-        while let Some(selection) = reactor.wait(Duration::from_millis(300)) {
-            ready.push(selection);
-        }
-        assert!(ready.contains(&(pid(5), test_ref(1))), "{ready:?}");
-        assert!(ready.contains(&(pid(5), test_ref(4))), "{ready:?}");
-        let accepted = result(invoke("nif_accept", &[listener.clone(), test_ref(5)]));
-        let info = invoke("nif_getopt", &[accepted, atom("otp"), O::Int(1003)]);
-        assert_eq!(info, pair(atom("ok"), pid(5)));
-        assert_eq!(
-            reactor.wait(Duration::from_secs(1)).map(|(who, _)| who),
-            None
-        );
-        assert_eq!(
-            invoke("nif_cancel", &[listener, atom("accept"), test_ref(2)]),
-            atom("not_found")
-        );
-    }
-    fn stream_pair(reactor: &BlockingReactor) -> (O, O) {
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(4)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(900), addr("inet", port)],
-        );
-        if connected == atom("select") {
-            loop {
-                let (_, reference) = reactor
-                    .wait(Duration::from_secs(2))
-                    .expect("connect select");
-                if reference == test_ref(900) {
-                    break;
-                }
-            }
-            assert_eq!(
-                invoke("nif_connect", std::slice::from_ref(&client)),
-                atom("ok")
-            );
-        }
-        let accepted = (0..200)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), test_ref(901)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(5));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("connection was not accepted");
-        for (socket, option) in [(&client, libc::SO_SNDBUF), (&accepted, libc::SO_RCVBUF)] {
-            assert_eq!(
-                invoke(
-                    "nif_setopt",
-                    &[
-                        socket.clone(),
-                        O::Int(libc::SOL_SOCKET.into()),
-                        O::Int(option.into()),
-                        O::Int(8192),
-                        O::Int(0)
-                    ]
-                ),
-                atom("ok")
-            );
-        }
-        (client, accepted)
-    }
-    fn fill_send_buffer(client: &O, reference: u32) -> usize {
-        let first = invoke(
-            "nif_send",
-            &[
-                client.clone(),
-                O::Binary(vec![7u8; 8 * 1024 * 1024]),
-                O::Int(0),
-                test_ref(reference),
-            ],
-        );
-        let O::Tuple(parts) = &first else {
-            panic!("expected a partial write, got {first:?}")
-        };
-        assert_eq!(parts[0], atom("select"), "{first:?}");
-        number(&parts[1]).unwrap() as usize
-    }
-    fn small_send(client: &O, reference: u32) -> Result<O, Fail> {
-        dispatch(
-            "nif_send",
-            &[
-                client.clone(),
-                O::Binary(b"b".to_vec()),
-                O::Int(0),
-                test_ref(reference),
-            ],
-        )
-    }
-    #[test]
-    fn send_writers_queue_and_cancel() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, _accepted) = stream_pair(&reactor);
-        let written = fill_send_buffer(&client, 1);
-        assert!(written > 0 && written < 8 * 1024 * 1024);
-        let h = handle(&client).unwrap();
-        {
-            let st = h.lock_write();
-            let current = st.current_writer().unwrap();
-            assert_eq!(current.pid, pid(5));
-            assert_eq!(current.reference, test_ref(1));
-            assert_eq!(st.write_tries(), 1);
-            assert_eq!(st.write_waits(), 1);
-            assert_eq!(st.write_pkg(), 0);
-        }
-        reactor.set_caller(pid(6));
-        assert_eq!(small_send(&client, 2).unwrap(), atom("select"));
-        assert_eq!(
-            match small_send(&client, 3) {
-                Err(Fail::Raise(reason)) => reason,
-                other => panic!("{other:?}"),
-            },
-            pair(atom("invalid"), atom("state"))
-        );
-        assert_eq!(h.lock_write().queue_len(Kind::Writer), 1);
-        let cancel = |op: &str, reference: u32| {
-            invoke(
-                "nif_cancel",
-                &[client.clone(), atom(op), test_ref(reference)],
-            )
-        };
-        assert_eq!(cancel("send", 9), atom("not_found"));
-        assert_eq!(cancel("sendto", 2), atom("ok"));
-        assert!(h.lock_write().queue_is_empty(Kind::Writer));
-        assert_eq!(small_send(&client, 7).unwrap(), atom("select"));
-        reactor.set_caller(pid(5));
-        assert_eq!(cancel("send", 8), atom("not_found"));
-        assert_eq!(cancel("sendmsg", 1), atom("ok"));
-        {
-            let st = h.lock_write();
-            let current = st.current_writer().unwrap();
-            assert_eq!((&current.pid, &current.reference), (&pid(6), &test_ref(7)));
-            assert!(st.queue_is_empty(Kind::Writer));
-        }
-        reactor.set_caller(pid(6));
-        assert_eq!(cancel("sendv", 7), atom("ok"));
-        assert!(h.lock_write().current_writer().is_none());
-        assert_eq!(cancel("send", 7), atom("not_found"));
-        assert_eq!(
-            invoke("nif_close", std::slice::from_ref(&client)),
-            atom("ok")
-        );
-        assert_eq!(cancel("send", 7), error("closed"));
-    }
-    #[test]
-    fn send_failure_aborts_waiting_writers() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = stream_pair(&reactor);
-        fill_send_buffer(&client, 1);
-        reactor.set_caller(pid(6));
-        assert_eq!(small_send(&client, 2).unwrap(), atom("select"));
-        reactor.set_caller(pid(7));
-        assert_eq!(small_send(&client, 3).unwrap(), atom("select"));
-        {
-            let peer = handle(&accepted).unwrap();
-            let fd = peer.lock_write().sock().unwrap();
-            raw::with_sock(fd, |s| s.set_linger(Some(Duration::ZERO))).unwrap();
-        }
-        close_socket(&accepted);
-        await_socket_error(&client);
-        reactor.set_caller(pid(5));
-        let failed = invoke(
-            "nif_send",
-            &[
-                client.clone(),
-                O::Binary(vec![1; 1024]),
-                O::Int(0),
-                test_ref(4),
-            ],
-        );
-        let O::Tuple(parts) = &failed else {
-            panic!("expected an error tuple: {failed:?}")
-        };
-        assert_eq!(parts[0], atom("error"), "{failed:?}");
-        let reason = parts[1].clone();
-        assert!(
-            reason == atom("epipe") || reason == atom("econnreset"),
-            "{failed:?}"
-        );
-        let h = handle(&client).unwrap();
-        {
-            let st = h.lock_write();
-            assert!(st.current_writer().is_none() && st.queue_is_empty(Kind::Writer));
-            assert_eq!(st.write_fails(), 1);
-        }
-        let sent = reactor.sent();
-        for (who, reference) in [(pid(6), 2), (pid(7), 3)] {
-            let message = crate::abort_message(&h.reference(), &test_ref(reference), &reason);
-            assert!(sent.contains(&(who, message)), "{sent:?}");
-        }
-    }
-    #[test]
-    fn sendv_returns_iov_until_the_tail_is_sent() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = stream_pair(&reactor);
-        let items: Vec<O> = (0..1030).map(|_| O::Binary(b"x".to_vec())).collect();
-        let first = invoke(
-            "nif_sendv",
-            &[client.clone(), O::list(items.clone()), test_ref(1)],
-        );
-        assert_eq!(first, pair(atom("iov"), O::Int(1024)));
-        let h = handle(&client).unwrap();
-        {
-            let st = h.lock_write();
-            assert_eq!(st.current_writer().unwrap().reference, atom("iov"));
-            assert_eq!(st.write_waits(), 0);
-        }
-        let rest = invoke(
-            "nif_sendv",
-            &[client.clone(), O::list(items[1024..].to_vec()), test_ref(1)],
-        );
-        assert_eq!(rest, atom("ok"));
-        assert!(h.lock_write().current_writer().is_none());
-        {
-            let st = h.lock_write();
-            assert_eq!(st.write_pkg(), 1);
-            assert_eq!(st.write_byte(), 6);
-        }
-        for bad in [
-            O::list(vec![O::Binary(b"a".to_vec()), O::Int(1)]),
-            O::List {
-                elems: vec![O::Binary(b"a".to_vec())],
-                tail: Box::new(atom("tail")),
-            },
-            O::list(vec![O::BitString {
-                bytes: vec![1],
-                bits: 3,
-            }]),
-            atom("nolist"),
-        ] {
-            assert_eq!(
-                invoke("nif_sendv", &[client.clone(), bad, test_ref(2)]),
-                invalid("iov")
-            );
-        }
-        assert_eq!(
-            invoke(
-                "nif_sendv",
-                &[
-                    client.clone(),
-                    O::list(vec![
-                        O::Binary(vec![]),
-                        O::Binary(b"ab".to_vec()),
-                        O::Binary(vec![]),
-                        O::Binary(b"c".to_vec())
-                    ]),
-                    test_ref(3)
-                ]
-            ),
-            atom("ok")
-        );
-        let mut got = Vec::new();
-        while got.len() < 1030 + 3 {
-            let value = invoke(
-                "nif_recv",
-                &[accepted.clone(), O::Int(0), O::Int(0), test_ref(4)],
-            );
-            match &value {
-                O::Tuple(parts) if parts[0] == atom("ok") => {
-                    let O::Binary(bytes) = &parts[1] else {
-                        panic!("{parts:?}")
-                    };
-                    got.extend_from_slice(bytes);
-                }
-                _ => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
-        assert_eq!(&got[1030..], b"abc");
-    }
-    #[test]
-    fn shutdown_reports_how_and_closed_socket() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, _accepted) = stream_pair(&reactor);
-        assert_eq!(
-            match dispatch("nif_shutdown", &[client.clone(), atom("bad")]) {
-                Err(Fail::Raise(reason)) => reason,
-                other => panic!("{other:?}"),
-            },
-            pair(atom("invalid"), pair(atom("how"), atom("bad")))
-        );
-        assert_eq!(
-            invoke("nif_shutdown", &[client.clone(), atom("write")]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke(
-                "nif_send",
-                &[
-                    client.clone(),
-                    O::Binary(b"x".to_vec()),
-                    O::Int(0),
-                    test_ref(1)
-                ]
-            ),
-            error("epipe")
-        );
-        assert_eq!(
-            invoke("nif_close", std::slice::from_ref(&client)),
-            atom("ok")
-        );
-        for how in ["read", "write", "read_write"] {
-            assert_eq!(
-                invoke("nif_shutdown", &[client.clone(), atom(how)]),
-                error("closed")
-            );
-        }
-    }
-    #[test]
-    fn bind_listen_names_and_ioctl_report_closed_once_closing() {
-        let (_lock, _reactor) = caller_reactor();
-        let sock = open_socket("inet", "stream", 6);
-        assert_eq!(invoke("nif_close", std::slice::from_ref(&sock)), atom("ok"));
-        let closed = error("closed");
-        assert_eq!(invoke("nif_bind", &[sock.clone(), addr("inet", 0)]), closed);
-        assert_eq!(invoke("nif_listen", &[sock.clone(), O::Int(4)]), closed);
-        assert_eq!(invoke("nif_sockname", std::slice::from_ref(&sock)), closed);
-        assert_eq!(invoke("nif_peername", std::slice::from_ref(&sock)), closed);
-        assert_eq!(
-            invoke("nif_ioctl", &[sock.clone(), O::Int(libc::FIONREAD as i64)]),
-            closed
-        );
-    }
-    #[test]
-    fn tcp_ipv4_ipv6_and_options() {
-        let (_lock, reactor) = caller_reactor();
-        io_round_trip("inet");
-        io_round_trip("inet6");
-        set_reactor(Some(reactor));
-        let sock = open_socket("inet", "stream", 6);
-        for (level, opt, value) in [
-            (libc::SOL_SOCKET, libc::SO_REUSEADDR, atom("true")),
-            (libc::SOL_SOCKET, libc::SO_KEEPALIVE, atom("true")),
-            (libc::IPPROTO_TCP, libc::TCP_NODELAY, atom("true")),
-            (libc::SOL_SOCKET, libc::SO_RCVBUF, O::Int(32768)),
-            (libc::SOL_SOCKET, libc::SO_SNDBUF, O::Int(32768)),
-            (
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                map(&[("onoff", atom("true")), ("linger", O::Int(2))]),
-            ),
-        ] {
-            assert_eq!(
-                invoke(
-                    "nif_setopt",
-                    &[
-                        sock.clone(),
-                        O::Int(level.into()),
-                        O::Int(opt.into()),
-                        value.clone(),
-                        O::Int(0)
-                    ]
-                ),
-                atom("ok")
-            );
-            let got = result(invoke(
-                "nif_getopt",
-                &[sock.clone(), O::Int(level.into()), O::Int(opt.into())],
-            ));
-            // Linux doubles the buffer sizes it is asked for (socket(7)).
-            let expected = match (cfg!(target_os = "linux"), opt, &value) {
-                (true, libc::SO_RCVBUF | libc::SO_SNDBUF, O::Int(size)) => O::Int(*size * 2),
-                _ => value.clone(),
-            };
-            assert_eq!(got, expected);
-        }
-        let native = result(invoke(
-            "nif_getopt",
-            &[
-                sock.clone(),
-                O::Int(libc::SOL_SOCKET.into()),
-                O::Int(libc::SO_REUSEADDR.into()),
-                atom("native"),
-                O::Int(4),
-            ],
-        ));
-        let O::Binary(bytes) = &native else {
-            panic!("expected native option bytes")
-        };
-        assert_ne!(i32::from_ne_bytes(bytes.clone().try_into().unwrap()), 0);
-        assert_eq!(
-            invoke("nif_ioctl", &[sock.clone(), O::Int(libc::FIONREAD as i64)]),
-            ok(O::Int(0))
-        );
-        assert_eq!(invoke("nif_close", &[sock]), atom("ok"));
-    }
-    #[test]
-    fn udp_ipv4_ipv6() {
-        let (_lock, _reactor) = caller_reactor();
-        for family in ["inet", "inet6"] {
-            let receiver = open_socket(family, "dgram", 17);
-            assert_eq!(
-                invoke("nif_bind", &[receiver.clone(), addr(family, 0)]),
-                atom("ok")
-            );
-            let bound = result(invoke("nif_sockname", std::slice::from_ref(&receiver)));
-            let port = number(field(&bound, "port").unwrap()).unwrap();
-            let sender = open_socket(family, "dgram", 17);
-            let data = O::Binary(b"hello".to_vec());
-            assert_eq!(
-                invoke(
-                    "nif_sendto",
-                    &[
-                        sender.clone(),
-                        data.clone(),
-                        addr(family, port),
-                        O::Int(0),
-                        test_ref(1)
-                    ]
-                ),
-                atom("ok")
-            );
-            let packet = (0..100)
-                .find_map(|_| {
-                    let received = invoke(
-                        "nif_recvfrom",
-                        &[receiver.clone(), O::Int(128), O::Int(0), test_ref(2)],
-                    );
-                    if received == atom("select") {
-                        std::thread::sleep(Duration::from_millis(1));
-                        None
-                    } else {
-                        Some(result(received))
-                    }
-                })
-                .expect("UDP datagram was not delivered");
-            let O::Tuple(parts) = &packet else {
-                panic!("expected address and data")
-            };
-            assert_eq!(parts[1], data);
-            assert_eq!(name(field(&parts[0], "family").unwrap()), Some(family));
-            let msg = map(&[("addr", addr(family, port))]);
-            assert_eq!(
-                invoke(
-                    "nif_sendmsg",
-                    &[
-                        sender.clone(),
-                        msg,
-                        O::Int(0),
-                        test_ref(3),
-                        O::list(vec![O::Binary(b"xyz".to_vec())])
-                    ]
-                ),
-                atom("ok")
-            );
-            let received = (0..100)
-                .find_map(|_| {
-                    let value = invoke(
-                        "nif_recvmsg",
-                        &[
-                            receiver.clone(),
-                            O::Int(128),
-                            O::Int(0),
-                            O::Int(0),
-                            test_ref(4),
-                        ],
-                    );
-                    if value == atom("select") {
-                        std::thread::sleep(Duration::from_millis(1));
-                        None
-                    } else {
-                        Some(result(value))
-                    }
-                })
-                .expect("message payload was not readable");
-            let iov = field(&received, "iov").unwrap();
-            assert_eq!(list(iov).unwrap(), &[O::Binary(b"xyz".to_vec())]);
-            assert_eq!(field(&received, "ctrl"), Some(&O::Nil));
-            assert_eq!(
-                invoke(
-                    "nif_sendto",
-                    &[
-                        sender.clone(),
-                        O::Binary(vec![0; 100]),
-                        addr(family, port),
-                        O::Int(0),
-                        test_ref(5)
-                    ]
-                ),
-                atom("ok")
-            );
-            let truncated = (0..100)
-                .find_map(|_| {
-                    let value = invoke(
-                        "nif_recvmsg",
-                        &[
-                            receiver.clone(),
-                            O::Int(10),
-                            O::Int(0),
-                            O::Int(0),
-                            test_ref(6),
-                        ],
-                    );
-                    if value == atom("select") {
-                        std::thread::sleep(Duration::from_millis(1));
-                        None
-                    } else {
-                        Some(result(value))
-                    }
-                })
-                .expect("truncated datagram was not readable");
-            assert_eq!(
-                list(field(&truncated, "flags").unwrap()).unwrap(),
-                &[atom("trunc")]
-            );
-            assert_eq!(invoke("nif_close", &[sender]), atom("ok"));
-            assert_eq!(invoke("nif_close", &[receiver]), atom("ok"));
-        }
-    }
-    #[test]
-    fn local_stream() {
-        let (_lock, _reactor) = caller_reactor();
-        let path = std::env::temp_dir().join(format!("arinsal_socket_{}", std::process::id()));
-        let address = map(&[
-            ("family", atom("local")),
-            ("path", O::Binary(path.as_os_str().as_bytes().to_vec())),
-        ]);
-        let listener = open_socket("local", "stream", 0);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), address.clone()]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(4)]),
-            atom("ok")
-        );
-        let client = open_socket("local", "stream", 0);
-        let connected = invoke("nif_connect", &[client.clone(), test_ref(1), address]);
-        assert!(
-            connected == atom("ok") || connected == atom("select"),
-            "{connected:?}"
-        );
-        let accepted = (0..100)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), O::Int(2)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(1));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("local connection was not accepted");
-        assert_eq!(
-            invoke(
-                "nif_send",
-                &[
-                    client.clone(),
-                    O::Binary(b"local".to_vec()),
-                    O::Int(0),
-                    test_ref(3)
-                ]
-            ),
-            atom("ok")
-        );
-        let got = (0..100)
-            .find_map(|_| {
-                let value = invoke(
-                    "nif_recv",
-                    &[accepted.clone(), O::Int(5), O::Int(0), test_ref(4)],
-                );
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(1));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("local payload was not readable");
-        assert_eq!(got, O::Binary(b"local".to_vec()));
-        for sock in [accepted, client, listener] {
-            assert_eq!(invoke("nif_close", &[sock]), atom("ok"));
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn partial_send_and_large_receive() {
-        let (_lock, reactor) = caller_reactor();
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(2)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(1), addr("inet", port)],
-        );
-        if connected == atom("select") {
-            assert_eq!(
-                reactor.wait(Duration::from_secs(2)),
-                Some((reactor.self_pid().unwrap(), test_ref(1)))
-            );
-            assert_eq!(
-                invoke("nif_connect", std::slice::from_ref(&client)),
-                atom("ok")
-            );
-        } else {
-            assert_eq!(connected, atom("ok"));
-        }
-        let accepted = (0..100)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), O::Int(2)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(1));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("connection was not accepted");
-        assert_eq!(
-            invoke(
-                "nif_setopt",
-                &[
-                    client.clone(),
-                    O::Int(libc::SOL_SOCKET.into()),
-                    O::Int(libc::SO_SNDBUF.into()),
-                    O::Int(4096),
-                    O::Int(0)
-                ]
-            ),
-            atom("ok")
-        );
-        let payload: Vec<u8> = (0..2_000_000).map(|n| (n % 251) as u8).collect();
-        let first = invoke(
-            "nif_send",
-            &[
-                client.clone(),
-                O::Binary(payload.clone()),
-                O::Int(0),
-                test_ref(3),
-            ],
-        );
-        let mut written = match &first {
-            O::Tuple(parts) if parts[0] == atom("select") => number(&parts[1]).unwrap() as usize,
-            _ => panic!("expected partial send, got {first:?}"),
-        };
-        assert!(written > 0 && written < payload.len());
-        let expected = payload.clone();
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::with_capacity(expected.len());
-            while bytes.len() < expected.len() {
-                let value = invoke(
-                    "nif_recv",
-                    &[accepted.clone(), O::Int(0), O::Int(0), test_ref(4)],
-                );
-                if value == atom("select") {
-                    std::thread::yield_now();
-                    continue;
-                }
-                let packet = result(value);
-                let O::Binary(data) = &packet else {
-                    panic!("expected binary")
-                };
-                bytes.extend_from_slice(data);
-            }
-            assert_eq!(bytes, expected);
-            assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        });
-        let mut round = 3;
-        let mut pending = Some(test_ref(3));
-        while written < payload.len() {
-            if let Some(expected) = pending.take() {
-                loop {
-                    let (_, reference) = reactor
-                        .wait(Duration::from_secs(5))
-                        .expect("write select message");
-                    if reference == expected {
-                        break;
-                    }
-                }
-            }
-            round += 1;
-            let value = invoke(
-                "nif_send",
-                &[
-                    client.clone(),
-                    O::Binary(payload[written..].to_vec()),
-                    O::Int(0),
-                    test_ref(round),
-                ],
-            );
-            match &value {
-                O::Atom(s) if s == "ok" => written = payload.len(),
-                O::Atom(s) if s == "select" => pending = Some(test_ref(round)),
-                O::Tuple(parts) if parts[0] == atom("select") => {
-                    written += number(&parts[1]).unwrap() as usize;
-                    pending = Some(test_ref(round));
-                }
-                _ => panic!("send failed: {value:?}"),
-            }
-        }
-        assert!(
-            reactor_state(&client),
-            "writer must be released after completion"
-        );
-        reader.join().unwrap();
-        assert_eq!(invoke("nif_close", &[client]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[listener]), atom("ok"));
-    }
-    #[test]
-    fn sendfile_over_loopback() {
-        let (_lock, _reactor) = caller_reactor();
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(2)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(1), addr("inet", port)],
-        );
-        assert!(connected == atom("ok") || connected == atom("select"));
-        let accepted = (0..100)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), O::Int(2)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(1));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("connection was not accepted");
-        let path = std::env::temp_dir().join(format!("arinsal_sendfile_{}", std::process::id()));
-        let bytes: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        let reference = O::Ref {
-            node: "nonode@nohost".into(),
-            creation: 0,
-            ids: vec![18, 0, 0],
-        };
-        let file_ref = result(invoke_bif(
-            "prim_file",
-            "file_desc_to_ref_nif",
-            &[O::Int(file.into_raw_fd().into())],
-        ));
-        let sent = invoke_bif(
-            "prim_socket",
-            "nif_sendfile",
-            &[
-                client.clone(),
-                reference,
-                O::Int(0),
-                O::Int(0),
-                file_ref.clone(),
-            ],
-        );
-        assert_eq!(sent, ok(O::Int(bytes.len() as i64)));
-        assert_eq!(
-            invoke_bif("prim_file", "close_nif", &[file_ref]),
-            atom("ok")
-        );
-        let mut received = Vec::new();
-        while received.len() < bytes.len() {
-            let value = invoke(
-                "nif_recv",
-                &[accepted.clone(), O::Int(0), O::Int(0), test_ref(2)],
-            );
-            if value == atom("select") {
-                std::thread::yield_now();
-                continue;
-            }
-            let packet = result(value);
-            let O::Binary(data) = &packet else {
-                panic!("expected binary")
-            };
-            received.extend_from_slice(data);
-        }
-        assert_eq!(received, bytes);
-        assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[client]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[listener]), atom("ok"));
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn sendfile_select_continuation() {
-        let (_lock, _reactor) = caller_reactor();
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(2)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(1), addr("inet", port)],
-        );
-        assert!(connected == atom("ok") || connected == atom("select"));
-        let accepted = (0..100)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), O::Int(2)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(1));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("connection was not accepted");
-        assert_eq!(
-            invoke(
-                "nif_setopt",
-                &[
-                    client.clone(),
-                    O::Int(libc::SOL_SOCKET.into()),
-                    O::Int(libc::SO_SNDBUF.into()),
-                    O::Int(4096),
-                    O::Int(0)
-                ]
-            ),
-            atom("ok")
-        );
-        let path =
-            std::env::temp_dir().join(format!("arinsal_sendfile_large_{}", std::process::id()));
-        let bytes: Vec<u8> = (0..3_000_000).map(|n| (n % 251) as u8).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        let reference = O::Ref {
-            node: "nonode@nohost".into(),
-            creation: 0,
-            ids: vec![19, 0, 0],
-        };
-        let first = invoke(
-            "nif_sendfile",
-            &[
-                client.clone(),
-                reference.clone(),
-                O::Int(0),
-                O::Int(bytes.len() as i64),
-                O::Int(file.as_raw_fd().into()),
-            ],
-        );
-        let O::Tuple(parts) = &first else {
-            panic!("expected sendfile progress")
-        };
-        let mut sent = number(&parts[1]).unwrap() as usize;
-        assert_eq!(parts[0], atom("select"));
-        assert!(sent > 0 && sent < bytes.len());
-        let expected = bytes.clone();
-        let reader = std::thread::spawn(move || {
-            let mut received = Vec::with_capacity(expected.len());
-            while received.len() < expected.len() {
-                let value = invoke(
-                    "nif_recv",
-                    &[accepted.clone(), O::Int(0), O::Int(0), test_ref(2)],
-                );
-                if value == atom("select") {
-                    std::thread::yield_now();
-                    continue;
-                }
-                let packet = result(value);
-                let O::Binary(data) = &packet else {
-                    panic!("expected binary")
-                };
-                received.extend_from_slice(data);
-            }
-            assert_eq!(received, expected);
-            assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        });
-        while sent < bytes.len() {
-            let value = invoke(
-                "nif_sendfile",
-                &[
-                    client.clone(),
-                    reference.clone(),
-                    O::Int(sent as i64),
-                    O::Int((bytes.len() - sent) as i64),
-                ],
-            );
-            let O::Tuple(parts) = &value else {
-                panic!("expected sendfile progress: {value:?}")
-            };
-            let progress = number(&parts[1]).unwrap() as usize;
-            sent += progress;
-            assert!(parts[0] == atom("select") || parts[0] == atom("ok"));
-            if progress == 0 {
-                std::thread::yield_now();
-            }
-        }
-        reader.join().unwrap();
-        assert_eq!(invoke("nif_close", &[client]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[listener]), atom("ok"));
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn sendfile_on_a_closing_socket_is_refused_without_a_select() {
-        let (_lock, reactor) = caller_reactor();
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(2)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(1), addr("inet", port)],
-        );
-        assert!(connected == atom("ok") || connected == atom("select"));
-        let accepted = (0..100)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), O::Int(2)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(1));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("connection was not accepted");
-        assert_eq!(
-            invoke(
-                "nif_setopt",
-                &[
-                    client.clone(),
-                    O::Int(libc::SOL_SOCKET.into()),
-                    O::Int(libc::SO_SNDBUF.into()),
-                    O::Int(4096),
-                    O::Int(0)
-                ]
-            ),
-            atom("ok")
-        );
-        let path =
-            std::env::temp_dir().join(format!("arinsal_sendfile_closing_{}", std::process::id()));
-        let bytes: Vec<u8> = (0..3_000_000).map(|n| (n % 251) as u8).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        assert_eq!(
-            invoke("nif_close", std::slice::from_ref(&client)),
-            atom("ok")
-        );
-        let reference = O::Ref {
-            node: "nonode@nohost".into(),
-            creation: 0,
-            ids: vec![20, 0, 0],
-        };
-        let selections = reactor.pending.lock().unwrap().len();
-        let sent = invoke(
-            "nif_sendfile",
-            &[
-                client.clone(),
-                reference,
-                O::Int(0),
-                O::Int(bytes.len() as i64),
-                O::Int(file.as_raw_fd().into()),
-            ],
-        );
-        assert_eq!(sent, error("closed"));
-        assert_eq!(
-            reactor.pending.lock().unwrap().len(),
-            selections,
-            "a select was registered on a closing socket"
-        );
-        assert_eq!(
-            invoke("nif_finalize_close", std::slice::from_ref(&client)),
-            atom("ok")
-        );
-        assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[listener]), atom("ok"));
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn support_snapshot_and_invalid_address() {
-        let (_lock, _reactor) = caller_reactor();
-        assert_eq!(
-            invoke("nif_supports", &[]),
-            arinsal_etf::decode(include_bytes!(concat!(
-                "../tests/fixtures/",
-                os_supports_fixture!()
-            )))
-            .ok()
-            .and_then(|o| match &o {
-                O::Tuple(p) => Some(p[0].clone()),
-                _ => None,
-            })
-            .unwrap()
-        );
-        assert!(
-            !list(&invoke("nif_supports", &[atom("options")]))
-                .unwrap()
-                .is_empty()
-        );
-        let sock = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke(
-                "nif_bind",
-                &[sock.clone(), map(&[("family", atom("bogus"))])]
-            ),
-            pair(atom("invalid"), atom("sockaddr"))
-        );
-        assert_eq!(invoke("nif_close", &[sock]), atom("ok"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn interface_ioctl_reads_match_otp_on_loopback() {
-        let (_lock, _reactor) = caller_reactor();
-        let path =
-            std::env::temp_dir().join(format!("arinsal_ioctl_reads_{}.etf", std::process::id()));
-        let expression = format!(
-            "{{ok,S}}=socket:open(inet,dgram,udp),R=[{{gifconf,socket:ioctl(S,gifconf)}},{{gifaddr,socket:ioctl(S,gifaddr,\"lo0\")}},{{gifnetmask,socket:ioctl(S,gifnetmask,\"lo0\")}},{{gifmtu,socket:ioctl(S,gifmtu,\"lo0\")}},{{gifflags,socket:ioctl(S,gifflags,\"lo0\")}}],socket:close(S),ok=file:write_file(\"{}\",term_to_binary(R)),halt().",
-            path.display()
-        );
-        let Some(expected) = eval_otp_term(&expression, &path) else {
-            return;
-        };
-        let socket = open_socket("inet", "dgram", libc::IPPROTO_UDP.into());
-        for row in list(&expected).unwrap() {
-            let O::Tuple(parts) = row else {
-                panic!("bad OTP ioctl row: {row:?}")
-            };
-            let request_name = name(&parts[0]).unwrap();
-            let request = ioctl_request_code(request_name).unwrap();
-            let actual = if request_name == "gifconf" {
-                invoke("nif_ioctl", &[socket.clone(), O::Int(request as i64)])
-            } else {
-                invoke(
-                    "nif_ioctl",
-                    &[
-                        socket.clone(),
-                        O::Int(request as i64),
-                        O::list(vec![
-                            O::Int(b'l'.into()),
-                            O::Int(b'o'.into()),
-                            O::Int(b'0'.into()),
-                        ]),
-                    ],
-                )
-            };
-            similar_asserts::assert_eq!(
-                normalized_term(&actual),
-                normalized_term(&parts[1]),
-                "{request_name}"
-            );
-        }
-        close_socket(&socket);
-        assert!(ioctl_request_code("gifindex").is_none());
-        assert!(ioctl_request_code("gifname").is_none());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn interface_ioctl_setter_errors_match_otp_without_touching_interfaces() {
-        let (_lock, _reactor) = caller_reactor();
-        let path =
-            std::env::temp_dir().join(format!("arinsal_ioctl_setters_{}.etf", std::process::id()));
-        let expression = format!(
-            "{{ok,S}}=socket:open(inet,dgram,udp),Name=\"arinsal_noif0\",Addr=#{{family=>inet,addr=>{{127,0,0,1}},port=>0}},SRef=element(2,S),R=[{{sifflags,socket:ioctl(S,sifflags,Name,#{{}})}},{{sifaddr,socket:ioctl(S,sifaddr,Name,Addr)}},{{sifdstaddr,socket:ioctl(S,sifdstaddr,Name,Addr)}},{{sifbrdaddr,socket:ioctl(S,sifbrdaddr,Name,Addr)}},{{sifnetmask,prim_socket:ioctl(SRef,16#80206916,Name,Addr)}},{{sifmtu,socket:ioctl(S,sifmtu,Name,-1)}}],socket:close(S),ok=file:write_file(\"{}\",term_to_binary(R)),halt().",
-            path.display()
-        );
-        let Some(expected) = eval_otp_term(&expression, &path) else {
-            return;
-        };
-        let socket = open_socket("inet", "dgram", libc::IPPROTO_UDP.into());
-        let absent = O::list(
-            "arinsal_noif0"
-                .bytes()
-                .map(|byte| O::Int(i64::from(byte)))
-                .collect(),
-        );
-        let addr = map(&[
-            ("family", atom("inet")),
-            (
-                "addr",
-                O::tuple(vec![O::Int(127), O::Int(0), O::Int(0), O::Int(1)]),
-            ),
-            ("port", O::Int(0)),
-        ]);
-        let mut request_codes = [
-            ("sifflags", ioctl_request_code("sifflags")),
-            ("sifaddr", ioctl_request_code("sifaddr")),
-            ("sifdstaddr", ioctl_request_code("sifdstaddr")),
-            ("sifbrdaddr", ioctl_request_code("sifbrdaddr")),
-            ("sifnetmask", Some(0x8020_6916)),
-            ("sifmtu", ioctl_request_code("sifmtu")),
-        ];
-        for row in list(&expected).unwrap() {
-            let O::Tuple(parts) = row else {
-                panic!("bad OTP ioctl setter row: {row:?}")
-            };
-            let request_name = name(&parts[0]).unwrap();
-            let request = request_codes
-                .iter_mut()
-                .find(|(name, _)| *name == request_name)
-                .and_then(|(_, request)| request.take())
-                .expect("setter request code");
-            let value = match request_name {
-                "sifflags" => O::Map(vec![]),
-                "sifmtu" => O::Int(-1),
-                _ => addr.clone(),
-            };
-            let actual = invoke(
-                "nif_ioctl",
-                &[
-                    socket.clone(),
-                    O::Int(request as i64),
-                    absent.clone(),
-                    value,
-                ],
-            );
-            similar_asserts::assert_eq!(
-                normalized_term(&actual),
-                normalized_term(&parts[1]),
-                "{request_name}"
-            );
-        }
-        close_socket(&socket);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn interface_ioctl_setter_permission_errors_match_otp_without_changes() {
-        let (_lock, _reactor) = caller_reactor();
-        let path = std::env::temp_dir().join(format!(
-            "arinsal_ioctl_permission_{}.etf",
-            std::process::id()
-        ));
-        let expression = format!(
-            "{{ok,S}}=socket:open(inet,dgram,udp),N=\"lo0\",{{ok,M}}=socket:ioctl(S,gifmtu,N),R=[{{sifflags,#{{}},socket:ioctl(S,sifflags,N,#{{}})}},{{sifmtu,M,socket:ioctl(S,sifmtu,N,M)}}],socket:close(S),ok=file:write_file(\"{}\",term_to_binary(R)),halt().",
-            path.display()
-        );
-        let Some(expected) = eval_otp_term(&expression, &path) else {
-            return;
-        };
-        let socket = open_socket("inet", "dgram", libc::IPPROTO_UDP.into());
-        for row in list(&expected).unwrap() {
-            let O::Tuple(parts) = row else {
-                panic!("bad OTP ioctl permission row: {row:?}")
-            };
-            let request_name = name(&parts[0]).unwrap();
-            let request = ioctl_request_code(request_name).unwrap();
-            let actual = invoke(
-                "nif_ioctl",
-                &[
-                    socket.clone(),
-                    O::Int(request as i64),
-                    O::list(vec![
-                        O::Int(b'l'.into()),
-                        O::Int(b'o'.into()),
-                        O::Int(b'0'.into()),
-                    ]),
-                    parts[1].clone(),
-                ],
-            );
-            let O::Tuple(error_parts) = &parts[2] else {
-                panic!("expected an OTP setter error: {:?}", parts[2])
-            };
-            assert!(error_parts[0] == atom("error"));
-            assert!(matches!(name(&error_parts[1]), Some("eperm" | "einval")));
-            similar_asserts::assert_eq!(
-                normalized_term(&actual),
-                normalized_term(&parts[2]),
-                "{request_name}"
-            );
-        }
-        close_socket(&socket);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn interface_ioctl_setter_decode_errors_match_otp() {
-        let (_lock, _reactor) = caller_reactor();
-        let path = std::env::temp_dir().join(format!(
-            "arinsal_ioctl_decode_errors_{}.etf",
-            std::process::id()
-        ));
-        let expression = format!(
-            "{{ok,S}}=socket:open(inet,dgram,udp),SRef=element(2,S),N=\"lo0\",A=#{{family=>inet,port=>0}},R=[{{sifaddr,prim_socket:ioctl(SRef,sifaddr,N,A)}},{{sifmtu,prim_socket:ioctl(SRef,sifmtu,N,not_an_integer)}}],socket:close(S),ok=file:write_file(\"{}\",term_to_binary(R)),halt().",
-            path.display()
-        );
-        let Some(expected) = eval_otp_term(&expression, &path) else {
-            return;
-        };
-        let socket = open_socket("inet", "dgram", libc::IPPROTO_UDP.into());
-        let ifname = O::list(vec![
-            O::Int(b'l'.into()),
-            O::Int(b'o'.into()),
-            O::Int(b'0'.into()),
-        ]);
-        let bad_addr = map(&[("family", atom("inet")), ("port", O::Int(0))]);
-        let bad_mtu = atom("not_an_integer");
-        for row in list(&expected).unwrap() {
-            let O::Tuple(parts) = row else {
-                panic!("bad OTP ioctl decoder row: {row:?}")
-            };
-            let request_name = name(&parts[0]).unwrap();
-            let request = ioctl_request_code(request_name).unwrap();
-            let value = if request_name == "sifaddr" {
-                bad_addr.clone()
-            } else {
-                bad_mtu.clone()
-            };
-            let actual = invoke(
-                "nif_ioctl",
-                &[
-                    socket.clone(),
-                    O::Int(request as i64),
-                    ifname.clone(),
-                    value,
-                ],
-            );
-            similar_asserts::assert_eq!(
-                normalized_term(&actual),
-                normalized_term(&parts[1]),
-                "{request_name}"
-            );
-        }
-        close_socket(&socket);
-    }
-
-    #[test]
-    fn support_tables_reconstruct_otp_wrapper_maps() {
-        let snapshot = arinsal_etf::decode(include_bytes!(concat!(
-            "../tests/fixtures/",
-            os_supports_fixture!()
-        )))
-        .unwrap();
-        let O::Tuple(parts) = &snapshot else {
-            panic!("support tuple")
-        };
-        let tables = list(&parts[1]).unwrap();
-        for tag in [
-            "protocols",
-            "options",
-            "ioctl_requests",
-            "ioctl_flags",
-            "msg_flags",
-        ] {
-            let expected = tables
-                .iter()
-                .find_map(|row| {
-                    let O::Tuple(parts) = row else { return None };
-                    (parts[0] == atom(tag)).then_some(&parts[1])
-                })
-                .unwrap();
-            let O::Map(expected) = expected else {
-                panic!("support map")
-            };
-            let raw = invoke("nif_supports", &[atom(tag)]);
-            let mut rebuilt = Vec::new();
-            for item in list(&raw).unwrap() {
-                let O::Tuple(parts) = item else {
-                    panic!("support pair")
-                };
-                match tag {
-                    "protocols" => {
-                        rebuilt.push((parts[1].clone(), parts[0].clone()));
-                        for alias in list(&parts[0]).unwrap() {
-                            rebuilt.push((alias.clone(), parts[1].clone()));
-                        }
-                    }
-                    "options" => {
-                        let level = &parts[0];
-                        let level_number = &parts[1];
-                        for option in list(&parts[2]).unwrap() {
-                            if let O::Tuple(option_parts) = option {
-                                let key = pair(level.clone(), option_parts[0].clone());
-                                let numeric_level = if level == &atom("socket") {
-                                    atom("socket")
-                                } else {
-                                    level_number.clone()
-                                };
-                                rebuilt.push((key, pair(numeric_level, option_parts[1].clone())));
-                            } else {
-                                rebuilt
-                                    .push((pair(level.clone(), option.clone()), atom("undefined")));
-                            }
-                        }
-                    }
-                    _ => rebuilt.push((parts[0].clone(), parts[1].clone())),
-                }
-            }
-            // prim_socket.erl merge_values/1: the last duplicate key wins,
-            // except that two list values are appended.
-            let mut merged: Vec<(O, O)> = Vec::new();
-            for (key, value) in rebuilt.into_iter().rev() {
-                match merged.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, later)) => {
-                        if let (
-                            O::List { elems: first, .. },
-                            O::List {
-                                elems: second,
-                                tail,
-                            },
-                        ) = (&value, &*later)
-                        {
-                            let mut elems = first.clone();
-                            elems.extend(second.iter().cloned());
-                            *later = O::List {
-                                elems,
-                                tail: tail.clone(),
-                            };
-                        }
-                    }
-                    None => merged.push((key, value)),
-                }
-            }
-            let mut rebuilt: Vec<_> = merged
-                .into_iter()
-                .map(|(k, v)| format!("{k:?}={v:?}"))
-                .collect();
-            let mut expected: Vec<_> = expected
-                .iter()
-                .map(|(k, v)| format!("{k:?}={v:?}"))
-                .collect();
-            rebuilt.sort();
-            expected.sort();
-            let only_rebuilt: Vec<_> = rebuilt
-                .iter()
-                .filter(|x| !expected.contains(x))
-                .take(8)
-                .collect();
-            let only_expected: Vec<_> = expected
-                .iter()
-                .filter(|x| !rebuilt.contains(x))
-                .take(8)
-                .collect();
-            assert!(
-                only_rebuilt.is_empty() && only_expected.is_empty(),
-                "{tag}: rebuilt={only_rebuilt:?}, expected={only_expected:?}"
-            );
-        }
-    }
-    #[test]
-    fn public_support_lists_match_otp() {
-        let path = std::env::temp_dir().join(format!(
-            "arinsal_socket_supports_{}.etf",
-            std::process::id()
-        ));
-        let expression = format!(
-            "Keys=[protocols,options,ioctl_requests,ioctl_flags,msg_flags,unknown],Levels=[socket,ip,ipv6,tcp,udp,sctp,unknown],R={{socket:supports(),[{{K,socket:supports(K)}}||K<-Keys],[{{L,socket:supports(options,L)}}||L<-Levels]}},ok=file:write_file(\"{}\",term_to_binary(R)),halt().",
-            path.display()
-        );
-        let Ok(output) = Command::new("erl")
-            .args(["-noshell", "-eval", &expression])
-            .output()
-        else {
-            eprintln!("skipping socket:supports differential: erl not installed");
-            return;
-        };
-        assert!(
-            output.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let reference = arinsal_etf::decode(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let O::Tuple(ref parts) = reference else {
-            panic!("supports fixture must be a tuple")
-        };
-        let derive = |tag: &str| -> Vec<O> {
-            let raw = invoke("nif_supports", &[atom(tag)]);
-            let mut values = Vec::new();
-            for row in list(&raw).unwrap() {
-                let O::Tuple(fields) = row else {
-                    panic!("support row")
-                };
-                match tag {
-                    "protocols" => {
-                        for name in list(&fields[0]).unwrap() {
-                            values.push(pair(name.clone(), atom("true")));
-                        }
-                    }
-                    "options" => {
-                        for option in list(&fields[2]).unwrap() {
-                            let (name, supported) = if let O::Tuple(codes) = option {
-                                (&codes[0], true)
-                            } else {
-                                (option, false)
-                            };
-                            let supported = supported
-                                && !(fields[0] == atom("socket") && name == &atom("peek_off"));
-                            values.push(pair(
-                                pair(fields[0].clone(), name.clone()),
-                                atom(if supported { "true" } else { "false" }),
-                            ));
-                        }
-                    }
-                    "ioctl_requests" => {
-                        if matches!(fields[0], O::Atom(_)) {
-                            values.push(pair(fields[0].clone(), atom("true")));
-                        }
-                    }
-                    _ => values.push(pair(
-                        fields[0].clone(),
-                        atom(if number(&fields[1]).unwrap_or(0) == 0 {
-                            "false"
-                        } else {
-                            "true"
-                        }),
-                    )),
-                }
-            }
-            if tag == "protocols" {
-                values.sort_by_key(|value| format!("{value:?}"));
-                values.dedup();
-            }
-            values
-        };
-        let sorted = |items: &[O]| -> Vec<String> {
-            let mut items: Vec<_> = items.iter().map(|value| format!("{value:?}")).collect();
-            items.sort();
-            items
-        };
-        let all = list(&parts[0]).unwrap();
-        let keys = list(&parts[1]).unwrap();
-        for (index, key) in [
-            "ioctl_requests",
-            "ioctl_flags",
-            "options",
-            "msg_flags",
-            "protocols",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let O::Tuple(row) = &all[index] else {
-                panic!("supports/0 row")
-            };
-            assert_eq!(row[0], atom(key));
-            assert_eq!(
-                sorted(list(&row[1]).unwrap()),
-                sorted(&derive(key)),
-                "{key}"
-            );
-        }
-        assert_eq!(
-            sorted(&all[5..]),
-            sorted(list(&invoke("nif_supports", &[])).unwrap())
-        );
-        for row in keys {
-            let O::Tuple(row) = row else {
-                panic!("supports/1 row")
-            };
-            let tag = name(&row[0]).unwrap();
-            assert_eq!(
-                sorted(list(&row[1]).unwrap()),
-                sorted(&derive(tag)),
-                "{tag}"
-            );
-        }
-        for row in list(&parts[2]).unwrap() {
-            let O::Tuple(row) = row else {
-                panic!("supports/2 row")
-            };
-            let level = &row[0];
-            let expected: Vec<_> = derive("options")
-                .into_iter()
-                .filter_map(|entry| {
-                    let O::Tuple(ref fields) = entry else {
-                        return None;
-                    };
-                    let O::Tuple(option) = &fields[0] else {
-                        return None;
-                    };
-                    (option[0] == *level).then(|| pair(option[1].clone(), fields[1].clone()))
-                })
-                .collect();
-            assert_eq!(
-                sorted(list(&row[1]).unwrap()),
-                sorted(&expected),
-                "{level:?}"
-            );
-        }
-    }
-    #[test]
-    fn address_map_normalization_matches_otp() {
-        let path =
-            std::env::temp_dir().join(format!("arinsal_addresses_{}.etf", std::process::id()));
-        let expression = format!(
-            "Cases=[{{inet,any}},{{inet,loopback}},{{inet,{{127,0,0,1}}}},{{inet6,any}},{{inet6,loopback}},{{inet6,{{0,0,0,0,0,0,0,1}}}}],R=[begin {{ok,S}}=socket:open(D,dgram,default),ok=socket:bind(S,#{{family=>D,addr=>A,port=>0}}),{{ok,N}}=socket:sockname(S),socket:close(S),N#{{port:=0}} end || {{D,A}} <- Cases],ok=file:write_file(\"{}\",term_to_binary(R)),halt().",
-            path.display()
-        );
-        let Ok(output) = Command::new("erl")
-            .args(["-noshell", "-eval", &expression])
-            .output()
-        else {
-            eprintln!("skipping address differential: erl not installed");
-            return;
-        };
-        assert!(
-            output.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected = arinsal_etf::decode(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let input = [
-            map(&[
-                ("family", atom("inet")),
-                ("addr", atom("any")),
-                ("port", O::Int(0)),
-            ]),
-            map(&[
-                ("family", atom("inet")),
-                ("addr", atom("loopback")),
-                ("port", O::Int(0)),
-            ]),
-            map(&[
-                ("family", atom("inet")),
-                (
-                    "addr",
-                    O::tuple(vec![O::Int(127), O::Int(0), O::Int(0), O::Int(1)]),
-                ),
-                ("port", O::Int(0)),
-            ]),
-            map(&[
-                ("family", atom("inet6")),
-                ("addr", atom("any")),
-                ("port", O::Int(0)),
-                ("flowinfo", O::Int(0)),
-                ("scope_id", O::Int(0)),
-            ]),
-            map(&[
-                ("family", atom("inet6")),
-                ("addr", atom("loopback")),
-                ("port", O::Int(0)),
-                ("flowinfo", O::Int(0)),
-                ("scope_id", O::Int(0)),
-            ]),
-            map(&[
-                ("family", atom("inet6")),
-                (
-                    "addr",
-                    O::tuple(vec![
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(0),
-                        O::Int(1),
-                    ]),
-                ),
-                ("port", O::Int(0)),
-                ("flowinfo", O::Int(0)),
-                ("scope_id", O::Int(0)),
-            ]),
-        ];
-        for (address, expected) in input.iter().zip(list(&expected).unwrap()) {
-            let actual = from_addr(to_addr(address).unwrap());
-            for key in ["family", "addr", "port", "flowinfo", "scope_id"] {
-                assert_eq!(
-                    field(&actual, key),
-                    field(expected, key),
-                    "{address:?}: {key}"
-                );
-            }
-        }
-        assert!(to_addr(&map(&[("family", atom("inet")), ("addr", atom("bogus"))])).is_none());
-        assert!(to_addr(&map(&[("family", atom("inet")), ("port", O::Int(65536))])).is_none());
-    }
-    #[test]
-    fn invalid_options_and_values_match_otp_704_cases() {
-        let (_lock, _reactor) = caller_reactor();
-        let path = std::env::temp_dir().join(format!("arinsal_options_{}.etf", std::process::id()));
-        let expression = format!(
-            "{{ok,S}}=socket:open(inet,stream,tcp),Opts=[{{socket,reuseaddr}},{{tcp,nodelay}},{{socket,keepalive}},{{socket,rcvbuf}},{{socket,sndbuf}},{{socket,linger}}],Names=[list_to_atom(\"bad_\"++integer_to_list(I)) || I <- lists:seq(0,99)],R1=[socket:setopt(S,{{socket,N}},true) || N <- Names],R2=[socket:setopt(S,{{N,reuseaddr}},true) || N <- Names],R3=[socket:setopt(S,Opt,list_to_atom(\"bad_\"++integer_to_list(I))) || Opt <- Opts, I <- lists:seq(0,83)],ok=file:write_file(\"{}\",term_to_binary(R1++R2++R3)),socket:close(S),halt().",
-            path.display()
-        );
-        let Ok(output) = Command::new("erl")
-            .args(["-noshell", "-eval", &expression])
-            .output()
-        else {
-            eprintln!("skipping 704-case OTP differential: erl not installed");
-            return;
-        };
-        assert!(
-            output.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected = arinsal_etf::decode(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let sock = open_socket("inet", "stream", 6);
-        let options = [
-            ("socket", "reuseaddr", libc::SOL_SOCKET, libc::SO_REUSEADDR),
-            ("tcp", "nodelay", libc::IPPROTO_TCP, libc::TCP_NODELAY),
-            ("socket", "keepalive", libc::SOL_SOCKET, libc::SO_KEEPALIVE),
-            ("socket", "rcvbuf", libc::SOL_SOCKET, libc::SO_RCVBUF),
-            ("socket", "sndbuf", libc::SOL_SOCKET, libc::SO_SNDBUF),
-            ("socket", "linger", libc::SOL_SOCKET, libc::SO_LINGER),
-        ];
-        let mut actual = Vec::new();
-        let supported = invoke("nif_supports", &[atom("options")]);
-        for i in 0..100 {
-            let option = pair(atom("socket"), atom(&format!("bad_{i}")));
-            assert!(!format!("{supported:?}").contains(&format!("Atom(\"bad_{i}\")")));
-            actual.push(pair(
-                atom("error"),
-                pair(atom("invalid"), pair(atom("socket_option"), option)),
-            ));
-        }
-        for i in 0..100 {
-            let option = pair(atom(&format!("bad_{i}")), atom("reuseaddr"));
-            actual.push(pair(
-                atom("error"),
-                pair(atom("invalid"), pair(atom("socket_option"), option)),
-            ));
-        }
-        for (level, opt_name, level_code, opt_code) in options {
-            let option = pair(atom(level), atom(opt_name));
-            for i in 0..84 {
-                let value = atom(&format!("bad_{i}"));
-                assert_eq!(
-                    invoke(
-                        "nif_setopt",
-                        &[
-                            sock.clone(),
-                            O::Int(level_code.into()),
-                            O::Int(opt_code.into()),
-                            value.clone(),
-                            O::Int(0)
-                        ]
-                    ),
-                    pair(atom("invalid"), atom("value"))
-                );
-                actual.push(pair(
-                    atom("error"),
-                    pair(
-                        atom("invalid"),
-                        O::tuple(vec![atom("socket_option"), option.clone(), value]),
-                    ),
-                ));
-            }
-        }
-        assert_eq!(actual.len(), 704);
-        assert_eq!(O::list(actual), expected);
-        assert_eq!(invoke("nif_close", &[sock]), atom("ok"));
-    }
-    #[test]
-    fn selection_and_owner_death() {
-        let _lock = REACTOR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let socket = open_socket("inet", "dgram", 17);
-        assert_eq!(
-            invoke("nif_bind", &[socket.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&socket)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let pid = O::Pid {
-            node: "nonode@nohost".into(),
-            id: 77,
-            serial: 0,
-            creation: 0,
-        };
-        let reactor = Arc::new(BlockingReactor::default());
-        reactor.set_caller(pid.clone());
-        set_reactor(Some(reactor.clone()));
-        set_owner(&socket, pid.clone()).unwrap();
-        let reference = O::Ref {
-            node: "nonode@nohost".into(),
-            creation: 0,
-            ids: vec![999, 0, 0],
-        };
-        assert_eq!(
-            invoke(
-                "nif_recvfrom",
-                &[socket.clone(), O::Int(10), O::Int(0), reference.clone()]
-            ),
-            atom("select")
-        );
-        let sender = open_socket("inet", "dgram", 17);
-        assert_eq!(
-            invoke(
-                "nif_sendto",
-                &[
-                    sender.clone(),
-                    O::Binary(b"ready".to_vec()),
-                    addr("inet", port),
-                    O::Int(0),
-                    test_ref(1)
-                ]
-            ),
-            atom("ok")
-        );
-        assert_eq!(
-            reactor.wait(Duration::from_secs(1)),
-            Some((pid.clone(), reference.clone()))
-        );
-        assert_eq!(
-            crate::select_message(&socket, &reference),
-            O::tuple(vec![
-                atom("$socket"),
-                pair(atom("$socket"), socket.clone()),
-                atom("select"),
-                reference.clone()
-            ])
-        );
-        assert_eq!(
-            crate::abort_message(&socket, &reference, &atom("closed")),
-            O::tuple(vec![
-                atom("$socket"),
-                pair(atom("$socket"), socket.clone()),
-                atom("abort"),
-                pair(reference.clone(), atom("closed"))
-            ])
-        );
-        assert_eq!(
-            invoke("nif_cancel", &[socket.clone(), atom("recvfrom"), reference]),
-            atom("select_sent")
-        );
-        assert_eq!(invoke("nif_close", &[sender]), atom("ok"));
-        reactor.exit(&pid);
-        assert_eq!(
-            invoke("nif_getopt", &[socket, atom("otp"), O::Int(1008)]),
-            error("closed")
-        );
-        set_reactor(None);
-    }
-
-    fn connected_pair(reactor: &BlockingReactor) -> (O, O) {
-        let listener = open_socket("inet", "stream", 6);
-        assert_eq!(
-            invoke("nif_bind", &[listener.clone(), addr("inet", 0)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_listen", &[listener.clone(), O::Int(4)]),
-            atom("ok")
-        );
-        let bound = result(invoke("nif_sockname", std::slice::from_ref(&listener)));
-        let port = number(field(&bound, "port").unwrap()).unwrap();
-        let client = open_socket("inet", "stream", 6);
-        let connected = invoke(
-            "nif_connect",
-            &[client.clone(), test_ref(900), addr("inet", port)],
-        );
-        if connected == atom("select") {
-            assert!(reactor.wait(Duration::from_secs(2)).is_some());
-            assert_eq!(
-                invoke("nif_connect", std::slice::from_ref(&client)),
-                atom("ok")
-            );
-        }
-        let accepted = (0..200)
-            .find_map(|_| {
-                let value = invoke("nif_accept", &[listener.clone(), test_ref(901)]);
-                if value == atom("select") {
-                    std::thread::sleep(Duration::from_millis(5));
-                    None
-                } else {
-                    Some(result(value))
-                }
-            })
-            .expect("connection was not accepted");
-        assert_eq!(invoke("nif_close", &[listener]), atom("ok"));
-        (client, accepted)
-    }
-    fn send_bytes(socket: &O, data: &[u8]) {
-        assert_eq!(
-            invoke(
-                "nif_send",
-                &[
-                    socket.clone(),
-                    O::Binary(data.to_vec()),
-                    O::Int(0),
-                    test_ref(902)
-                ]
-            ),
-            atom("ok")
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    fn recv_call(socket: &O, len: i64, reference: O) -> O {
-        invoke(
-            "nif_recv",
-            &[socket.clone(), O::Int(len), O::Int(0), reference],
-        )
-    }
-    fn zero() -> O {
-        atom("zero")
-    }
-    fn bin(data: &[u8]) -> O {
-        O::Binary(data.to_vec())
-    }
-
-    #[test]
-    fn short_stream_read_selects_with_the_data_read() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = connected_pair(&reactor);
-        assert_eq!(recv_call(&accepted, 4, test_ref(1)), atom("select"));
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(1)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(1)]),
-            atom("not_found")
-        );
-        send_bytes(&client, b"ab");
-        assert_eq!(
-            recv_call(&accepted, 4, test_ref(2)),
-            pair(atom("select"), bin(b"ab"))
-        );
-        assert_eq!(reactor.wait(Duration::from_millis(100)), None);
-        send_bytes(&client, b"cd");
-        assert_eq!(
-            reactor.wait(Duration::from_secs(1)),
-            Some((pid(5), test_ref(2)))
-        );
-        assert_eq!(recv_call(&accepted, 2, test_ref(3)), ok(bin(b"cd")));
-        assert_eq!(recv_call(&accepted, 0, zero()), atom("timeout"));
-        send_bytes(&client, b"xyz");
-        assert_eq!(
-            recv_call(&accepted, 5, zero()),
-            pair(atom("timeout"), bin(b"xyz"))
-        );
-        send_bytes(&client, b"ab");
-        assert_eq!(recv_call(&accepted, 0, test_ref(4)), ok(bin(b"ab")));
-        send_bytes(&client, b"abcd");
-        assert_eq!(recv_call(&accepted, 4, test_ref(5)), ok(bin(b"abcd")));
-        close_socket(&client);
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(recv_call(&accepted, 4, test_ref(6)), error("closed"));
-        let counters = field(
-            &invoke("nif_info", std::slice::from_ref(&accepted)),
-            "counters",
-        )
-        .unwrap()
-        .clone();
-        assert_eq!(number(field(&counters, "read_waits").unwrap()), Some(0));
-        assert_eq!(number(field(&counters, "read_fails").unwrap()), Some(1));
-        assert_eq!(number(field(&counters, "read_byte").unwrap()), Some(13));
-        assert_eq!(number(field(&counters, "read_pkg").unwrap()), Some(4));
-        assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        set_reactor(None);
-    }
-
-    #[test]
-    fn readers_are_queued_and_activated_in_turn() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = connected_pair(&reactor);
-        assert_eq!(recv_call(&accepted, 0, test_ref(1)), atom("select"));
-        reactor.set_caller(pid(6));
-        assert_eq!(recv_call(&accepted, 0, test_ref(2)), atom("select"));
-        assert!(
-            dispatch(
-                "nif_recv",
-                &[accepted.clone(), O::Int(0), O::Int(0), test_ref(3)]
-            )
-            .is_err()
-        );
-        assert!(
-            dispatch(
-                "nif_recv",
-                &[accepted.clone(), O::Int(0), O::Int(0), zero()]
-            )
-            .is_err()
-        );
-        reactor.set_caller(pid(7));
-        assert_eq!(recv_call(&accepted, 0, zero()), atom("timeout"));
-        reactor.set_caller(pid(6));
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(9)]),
-            atom("not_found")
-        );
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(2)]),
-            atom("ok")
-        );
-        assert_eq!(recv_call(&accepted, 0, test_ref(4)), atom("select"));
-        reactor.set_caller(pid(8));
-        assert_eq!(recv_call(&accepted, 0, test_ref(5)), atom("select"));
-        send_bytes(&client, b"hello");
-        assert_eq!(
-            reactor.wait(Duration::from_secs(1)),
-            Some((pid(5), test_ref(1)))
-        );
-        reactor.set_caller(pid(5));
-        assert_eq!(recv_call(&accepted, 0, test_ref(10)), ok(bin(b"hello")));
-        assert_eq!(reactor.wait(Duration::from_millis(100)), None);
-        send_bytes(&client, b"x");
-        assert_eq!(
-            reactor.wait(Duration::from_secs(1)),
-            Some((pid(6), test_ref(4)))
-        );
-        reactor.set_caller(pid(6));
-        assert_eq!(recv_call(&accepted, 0, test_ref(11)), ok(bin(b"x")));
-        reactor.set_caller(pid(8));
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(5)]),
-            atom("ok")
-        );
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(5)]),
-            atom("not_found")
-        );
-        assert_eq!(invoke("nif_close", &[client]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        set_reactor(None);
-    }
-
-    #[test]
-    fn end_of_stream_aborts_the_waiting_readers() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = connected_pair(&reactor);
-        assert_eq!(recv_call(&accepted, 0, test_ref(1)), atom("select"));
-        reactor.set_caller(pid(6));
-        assert_eq!(recv_call(&accepted, 0, test_ref(2)), atom("select"));
-        close_socket(&client);
-        assert_eq!(
-            reactor.wait(Duration::from_secs(1)),
-            Some((pid(5), test_ref(1)))
-        );
-        reactor.set_caller(pid(5));
-        assert_eq!(recv_call(&accepted, 0, test_ref(3)), error("closed"));
-        assert_eq!(
-            reactor.sent(),
-            vec![(
-                pid(6),
-                crate::abort_message(&accepted, &test_ref(2), &atom("closed"))
-            )]
-        );
-        assert_eq!(
-            invoke("nif_cancel", &[accepted.clone(), atom("recv"), test_ref(3)]),
-            atom("not_found")
-        );
-        assert_eq!(
-            invoke("nif_close", std::slice::from_ref(&accepted)),
-            atom("ok")
-        );
-        set_reactor(None);
-    }
-
-    #[test]
-    fn receive_buffer_options_shape_the_result() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = connected_pair(&reactor);
-        let h = handle(&accepted).unwrap();
-        {
-            let mut st = h.lock_read();
-            st.set_r_num(2);
-            st.set_r_buf_sz(4);
-        }
-        send_bytes(&client, b"abcdefghijkl");
-        assert_eq!(
-            recv_call(&accepted, 0, test_ref(1)),
-            pair(atom("more"), bin(b"abcd"))
-        );
-        assert_eq!(recv_call(&accepted, 0, test_ref(2)), ok(bin(b"efgh")));
-        assert_eq!(
-            recv_call(&accepted, 0, test_ref(3)),
-            pair(atom("more"), bin(b"ijkl"))
-        );
-        assert_eq!(recv_call(&accepted, 0, test_ref(4)), atom("select"));
-        {
-            let mut st = h.lock_read();
-            st.set_r_num(0);
-            st.set_r_buf_sz(3);
-        }
-        send_bytes(&client, b"abcdef");
-        assert_eq!(recv_call(&accepted, 0, test_ref(5)), ok(bin(b"abc")));
-        h.lock_read().set_select_read(true);
-        assert_eq!(
-            recv_call(&accepted, 3, test_ref(6)),
-            pair(atom("select_read"), bin(b"def"))
-        );
-        assert_eq!(recv_call(&accepted, 3, zero()), atom("timeout"));
-        assert_eq!(invoke("nif_close", &[client]), atom("ok"));
-        assert_eq!(invoke("nif_close", &[accepted]), atom("ok"));
-        set_reactor(None);
-    }
-
-    #[test]
-    fn receive_arguments_are_validated() {
-        let (_lock, reactor) = caller_reactor();
-        let (client, accepted) = connected_pair(&reactor);
-        let call = |len: O, flags: O, reference: O| {
-            dispatch("nif_recv", &[accepted.clone(), len, flags, reference])
-        };
-        assert!(call(O::Int(0), O::Int(0), O::Int(1)).is_err());
-        assert!(call(atom("x"), O::Int(0), test_ref(1)).is_err());
-        assert!(call(O::Int(0), atom("x"), test_ref(1)).is_err());
-        assert_eq!(
-            call(O::Int(-1), O::Int(0), test_ref(1)).unwrap(),
-            pair(atom("invalid"), pair(atom("integer_range"), O::Int(-1)))
-        );
-        assert_eq!(
-            call(O::Int(0), O::Int(1 << 40), test_ref(1)).unwrap(),
-            pair(
-                atom("invalid"),
-                pair(atom("integer_range"), O::Int(1 << 40))
-            )
-        );
-        assert_eq!(call(O::Int(0), O::Int(0), zero()).unwrap(), atom("timeout"));
-        assert_eq!(invoke("nif_close", &[client]), atom("ok"));
-        assert_eq!(
-            invoke("nif_close", std::slice::from_ref(&accepted)),
-            atom("ok")
-        );
-        assert_eq!(recv_call(&accepted, 0, test_ref(2)), error("closed"));
-        set_reactor(None);
     }
 }

@@ -1890,32 +1890,23 @@ fn exact_number_eq(a: Term, b: Term) -> bool {
     }
 }
 fn exact_ref_eq(a: Term, b: Term) -> bool {
-    // Port of erts/emulator/beam/utils.c:1325-1355 (reference equality), OTP-29.1.1.
-    fn fields(term: Term) -> (Option<usize>, [u32; 5], usize) {
-        let header = term.header().unwrap();
-        let mut ids = [0; 5];
-        let (node, len) = match header & 63 {
-            crate::REF => {
-                // Ordinary and magic refs share the header; internal_ref_numbers picks the
-                // ErtsORefThing numbers or the magic binary's refn.
-                let numbers = term
-                    .local_ref_numbers()
-                    .or_else(|| term.magic_ref_numbers())
-                    .unwrap();
-                ids[..3].copy_from_slice(&numbers);
-                (None, 3)
-            }
-            crate::EXTERNAL_REF => {
-                let (node, numbers, count) = crate::raw::external_ref_identity(term).unwrap();
-                ids = numbers;
-                (Some(node), count)
-            }
-            _ => unreachable!(),
-        };
-        (node, ids, len)
+    // Port of erts/emulator/beam/utils.c:1325-1405 (eq, REF_SUBTAG / EXTERNAL_REF_SUBTAG),
+    // OTP-29.1.1. Refs compare by ref numbers, not data words; an internal and an external
+    // ref are never equal.
+    let (ah, bh) = (a.header().unwrap(), b.header().unwrap());
+    if ah & 63 == crate::REF {
+        if bh & 63 != crate::REF {
+            return false;
+        }
+        // Local refs have three numbers: `alen == 3 && blen == 3` compares them directly.
+        return a.internal_ref_numbers() == b.internal_ref_numbers();
     }
-    let (an, ai, mut al) = fields(a);
-    let (bn, bi, mut bl) = fields(b);
+    if bh & 63 != crate::EXTERNAL_REF {
+        return false;
+    }
+    let (an, ai, mut al) = crate::raw::external_ref_identity(a).unwrap();
+    let (bn, bi, mut bl) = crate::raw::external_ref_identity(b).unwrap();
+    // `common_len` compare, then the longer ref's tail must be zero.
     while al > 1 && ai[al - 1] == 0 {
         al -= 1;
     }

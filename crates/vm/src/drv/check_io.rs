@@ -701,8 +701,8 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
         let in_scheduler = state.in_scheduler();
         let fired = select::poll_event(&mut state.sel, fd, true, true, true, in_scheduler);
         for (message, fired) in messages.iter_mut().zip(fired) {
-            if fired.is_some() {
-                debug_assert!(message.is_none(), "a selected direction fires once");
+            if fired.is_not_nil() {
+                debug_assert!(!message.is_not_nil(), "a selected direction fires once");
                 *message = fired;
             }
         }
@@ -733,7 +733,7 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
         }));
     }
     // Port of erl_check_io.c:2158-2165 (erts_check_io), OTP-29.1.1.
-    if messages[0].is_some() && erts_sched_poll_enabled() {
+    if messages[0].is_not_nil() && erts_sched_poll_enabled() {
         state.flags |= ERTS_EV_FLAG_NIF_SELECT;
         erts_port_task_inc_outstanding_io_tasks();
     }
@@ -742,8 +742,8 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
     for (callback, watch_ready) in callbacks {
         callback(fd, watch_ready);
     }
-    for message in messages.into_iter().flatten() {
-        message.deliver();
+    for message in messages {
+        select::send_select_msg(message);
     }
 }
 

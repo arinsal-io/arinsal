@@ -438,13 +438,19 @@ mod tests {
         drop(Node::new(name, 2));
         assert!(node_table_entries().contains(&(name, 2)));
 
+        // The entry is looked up again while its delete timer is pending: the timer's
+        // `try_delete_node` releases one count and finds the entry still referenced.
         let again = Node::new(name, 2);
-        std::thread::sleep(std::time::Duration::from_millis(DELAY_MS * 2));
+        crate::test_support::erts_test_advance_timers(DELAY_MS - 1);
+        assert_eq!(again.refc(), 2);
+        crate::test_support::erts_test_advance_timers(1);
         assert_eq!(again.refc(), 1);
         assert!(node_table_entries().contains(&(name, 2)));
 
         drop(again);
-        std::thread::sleep(std::time::Duration::from_millis(DELAY_MS * 2));
+        crate::test_support::erts_test_advance_timers(DELAY_MS - 1);
+        assert!(node_table_entries().contains(&(name, 2)));
+        crate::test_support::erts_test_advance_timers(1);
         assert!(!node_table_entries().contains(&(name, 2)));
         set_node_tab_delete_delay(0);
     }

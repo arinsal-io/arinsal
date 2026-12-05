@@ -11,11 +11,9 @@ mod raw;
 
 use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
 pub(crate) use arinsal_external::external_dec_term::B2tState;
-use arinsal_external::external_dec_term::{
-    B2tDecodeContext, DecCtx, DecFlags, dec_term, map_term_build_error,
-};
+use arinsal_external::external_dec_term::{B2tDecodeContext, DecCtx, DecFlags, dec_term};
 use arinsal_term::dist_ext::B2tValidation;
-use arinsal_term::{HeapFactory, ProcessHeap, Term, TermBuilder, TermError, atoms};
+use arinsal_term::{HeapFactory, MAX_SMALL, ProcessHeap, Term, TermError, atoms};
 use flate2::{Decompress, FlushDecompress, Status};
 use raw::ExtTermData;
 
@@ -43,7 +41,7 @@ pub(crate) fn erts_decode_ext<H: arinsal_term::HeapAlloc + ?Sized>(
         attab: None,
         binp: None,
     };
-    dec_term(heap, body, 0, Some(slot), None, &mut flags).ok()??;
+    dec_term(heap, body, 0, Some(slot), &mut flags).ok()??;
     Some(arinsal_term::raw::term_from_bits(result))
 }
 
@@ -338,17 +336,6 @@ impl B2tContext {
         self.heap_words = Some(words);
     }
 
-    /// Undo what the decode built, as `erts_factory_undo` does when `binary_to_term_int`
-    /// fails; a no-op before `B2TDecodeInit`.
-    // Port of erts/emulator/beam/external.c (dec_term error path), OTP-29.1.1.
-    pub fn undo_factory(&mut self, heap: &mut ProcessHeap) {
-        if let B2tPhase::Decode(dc, _) = &mut self.phase
-            && let Some(mut factory) = dc.factory.take()
-        {
-            factory.undo(heap);
-        }
-    }
-
     /// `B2TDecodeInit` after the export decision: `u.dc.ep`, `res`, `next = &res` and
     /// `erts_factory_proc_prealloc_init(&ctx->u.dc.factory, p, ctx->heap_size)`. The context
     /// must stay at its address until the decode ends (on the stack of a call that will not
@@ -380,64 +367,40 @@ impl B2tContext {
         let B2tPhase::Decode(dc, validation) = &mut self.phase else {
             unreachable!("B2TDecode requires the decode context");
         };
-        let validated = ValidatedBytes::of(Some(*validation), bytes).ok_or(TermError::BadArg)?;
-        let mut factory = dc.factory.take().expect("initialized decode factory");
-        let mut fac = factory.open(heap);
+        let validated =
+            ValidatedBytes::of(Some(*validation), bytes).expect("input accepted by the size pass");
         let mut flags = DecFlags {
             safe: self.safe,
             internal_nc: self.internal_nc,
             attab: None,
             binp: None,
         };
-        let ep = dc.ep;
-        let result = dec_term(
-            &mut fac,
-            validated,
-            ep,
-            None,
-            Some(DecCtx {
-                state: &mut self.state,
-                reds: &mut self.reds,
-                dc,
-            }),
-            &mut flags,
-        );
-        self.internal_nc = flags.internal_nc;
-        match result {
-            Ok(None) => {
-                factory.park(fac);
-                dc.factory = Some(factory);
-                Ok(None)
-            }
-            Ok(Some(checked)) => {
-                let res = arinsal_term::raw::term_from_bits(dc.res);
-                let value = if self.used {
-                    let used = if self.plain.is_some() {
-                        self.used_prefix
-                    } else {
-                        self.used_prefix + checked
-                    };
-                    let mut builder = TermBuilder::new(&mut fac);
-                    let size = builder.int_from_u64(used as u64);
-                    builder.tuple(&[res, size]).map_err(map_term_build_error)
-                } else {
-                    Ok(res)
-                };
-                drop(fac);
-                match value {
-                    Ok(value) => Ok(Some(value)),
-                    Err(error) => {
-                        dc.factory = Some(factory);
-                        Err(error)
-                    }
-                }
-            }
-            Err(error) => {
-                drop(fac);
-                dc.factory = Some(factory);
-                Err(error)
-            }
+        let result = DecCtx {
+            state: &mut self.state,
+            reds: &mut self.reds,
+            dc,
         }
+        .dec_term(heap, validated, &mut flags);
+        self.internal_nc = flags.internal_nc;
+        let Some(checked) = result? else {
+            return Ok(None);
+        };
+        let factory = dc.factory.as_mut().expect("completed decode factory");
+        let mut res = arinsal_term::raw::term_from_bits(dc.res);
+        if self.used {
+            let used = if self.plain.is_some() {
+                self.used_prefix
+            } else {
+                self.used_prefix + checked
+            } as u64;
+            let words = if used <= MAX_SMALL as u64 { 3 } else { 5 };
+            res = factory.produce(heap, words, 0, |builder| {
+                let size = builder.int_from_u64(used);
+                builder.tuple2(res, size)
+            });
+        }
+        factory.close(heap);
+        Ok(Some(res))
     }
 }
 

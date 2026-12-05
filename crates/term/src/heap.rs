@@ -1242,13 +1242,17 @@ impl HeapFactory {
         }
     }
 
-    /// `erts_factory_undo`: release the tail, then drop the off-heap entries and fragments
-    /// allocated since `proc_prealloc_init` and restore the heap top.
+    /// `erts_factory_undo`: drop the off-heap entries and fragments allocated since
+    /// `proc_prealloc_init` and restore the heap top. The unused `hp`/`hp_end` tail is not
+    /// released first: the rollback of `HEAP_TOP` discards it, and the words between the
+    /// block cursor and the decoder's `hp` may still hold off-heap headers the undo unlinks.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_undo), OTP-29.1.1.
     pub fn undo(&mut self, heap: &mut ProcessHeap) {
-        let HeapFactoryMode::Halloc { mark, .. } = self.mode else {
+        let HeapFactoryMode::Halloc { mark, .. } =
+            std::mem::replace(&mut self.mode, HeapFactoryMode::Closed)
+        else {
             panic!("expected a process heap factory");
         };
-        self.close(heap);
         heap.factory_undo(mark);
     }
 }
