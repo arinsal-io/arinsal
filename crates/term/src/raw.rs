@@ -1624,7 +1624,7 @@ impl<'h> BinRef<'h> {
 /// `bytes` is the address of the first byte of the extracted range (`base` after
 /// `BYTE_OFFSET`). When `bitoffs != 0` the caller must keep `bytes[size]` readable.
 /// `hp` is the address of `2 * size` heap words.
-#[inline(always)]
+#[inline(never)]
 pub fn erts_bin_bytes_to_list(
     mut previous: Term,
     hp: usize,
@@ -1640,7 +1640,9 @@ pub fn erts_bin_bytes_to_list(
         if bitoffs == 0 {
             while size != 0 {
                 size -= 1;
-                previous = cons_at(hp, Term::make_small(i64::from(*bytes.add(size))), previous);
+                hp.write(Term::make_small(i64::from(*bytes.add(size))).bits());
+                hp.add(1).write(previous.bits());
+                previous = Term::from_ptr(hp, 1);
                 hp = hp.add(2);
             }
         } else {
@@ -1651,7 +1653,9 @@ pub fn erts_bin_bytes_to_list(
                 next = *bytes.add(size);
                 let byte =
                     ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
-                previous = cons_at(hp, Term::make_small(i64::from(byte)), previous);
+                hp.write(Term::make_small(i64::from(byte)).bits());
+                hp.add(1).write(previous.bits());
+                previous = Term::from_ptr(hp, 1);
                 hp = hp.add(2);
             }
         }

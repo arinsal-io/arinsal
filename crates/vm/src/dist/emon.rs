@@ -12,7 +12,7 @@
 use super::elink::{connection_of_handle, exit_payload_flag, send_on_connection};
 use super::{CtlHeap, badarg, local_pid_term};
 use crate::monitor_link::{Monitor, MonitorReference, node_flag, node_type};
-use crate::proc_create::{DistOrigin, DistTarget, MonitorInfo, OriginMonitor, ProcessMonitor};
+use crate::proc_create::{DistOrigin, ProcessMonitor};
 use crate::{Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
 
@@ -20,19 +20,15 @@ use arinsal_term::{Term, global_atoms};
 /// pid, a registered name (`erts_whereis_name_to_id`; a port or nobody resolves to no
 /// process), or an old incarnation of this node (no process). `Err` for anything else.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_MONITOR_P: `watched`), OTP-29.1.1.
-fn watched_process(watched: Term) -> Result<(Option<Pid>, Option<String>), crate::VmError> {
+fn watched_process(watched: Term) -> Result<(Option<Pid>, Term), crate::VmError> {
     if let Some(pid) = watched.as_pid_data() {
-        return Ok((Some(Pid::from_data(pid)), None));
+        return Ok((Some(Pid::from_data(pid)), Term::NIL));
     }
     if let Some(name) = watched.as_atom() {
-        let text = arinsal_term::global_atoms()
-            .text(name)
-            .ok_or_else(badarg)?
-            .to_owned();
-        return Ok((crate::register::whereis_proc(None, name), Some(text)));
+        return Ok((crate::register::whereis_proc(None, name), watched));
     }
     if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {
-        return Ok((None, None));
+        return Ok((None, Term::NIL));
     }
     Err(badarg())
 }
@@ -51,17 +47,15 @@ pub(super) fn incoming_monitor(
     let (pid, name) = watched_process(watched)?;
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     if let Some(pid) = pid {
-        let flags = if name.is_some() { node_flag::NAME } else { 0 };
-        let info = MonitorInfo::dist_origin(DistOrigin::new(remote, reference, mld.clone()), name);
         let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
             node_type::MONITOR_DIST_PROC,
             MonitorReference::ordinary(reference),
-            Term::NIL,
+            remote,
             pid.into(),
-            flags,
-            info,
-            OriginMonitor::Distributed,
+            name,
+            None,
         );
+        origin.set_dist(mld.clone());
         if let Err(origin) = mld.monitor_insert(origin) {
             // Race: connection down => do nothing.
             ProcessMonitor::release_both(origin, target);
@@ -352,22 +346,19 @@ pub(crate) fn create_origin(
     ix: Option<usize>,
     reference: crate::monitor_link::MonitorReference,
     watcher: Pid,
-    info: crate::proc_create::MonitorInfo,
-    target: DistTarget,
+    (target, name, tag): (Term, Term, Option<Term>),
+    dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 ) -> (ProcessMonitor, Option<ProcessMonitor>) {
-    let dist = target.dist.clone();
-    let named = info.name().is_some();
-    let info = info.with_dist_target(target);
     let (origin, target) = Monitor::create_at(
         ix,
         node_type::MONITOR_DIST_PROC,
         reference,
         watcher.into(),
-        Term::NIL,
-        if named { node_flag::NAME } else { 0 },
-        info,
-        OriginMonitor::Distributed,
+        target,
+        name,
+        tag,
     );
+    origin.set_dist(dist.clone());
     (origin, dist.monitor_insert(target).err())
 }
 
@@ -377,10 +368,10 @@ pub(crate) fn create_origin_or_down(
     ix: Option<usize>,
     reference: crate::monitor_link::MonitorReference,
     watcher: Pid,
-    info: crate::proc_create::MonitorInfo,
-    target: DistTarget,
+    target: (Term, Term, Option<Term>),
+    dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 ) -> ProcessMonitor {
-    let (origin, rejected) = create_origin(ix, reference, watcher, info, target);
+    let (origin, rejected) = create_origin(ix, reference, watcher, target, dist);
     if let Some(target) = rejected {
         send_monitor_down_noconnection(target);
     }
@@ -506,12 +497,12 @@ pub(crate) fn insert_spawn_child_monitor(child: &mut crate::Process, pid: Pid, o
     let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
         node_type::MONITOR_DIST_PROC,
         MonitorReference::ordinary(reference),
-        Term::NIL,
+        origin.watcher,
         pid.into(),
-        0,
-        MonitorInfo::dist_origin(origin, None),
-        OriginMonitor::Distributed,
+        Term::NIL,
+        None,
     );
+    origin.set_dist(dist.clone());
     match dist.monitor_insert(origin) {
         Ok(()) => child.monitors.insert(target),
         Err(origin) => ProcessMonitor::release_both(origin, target),

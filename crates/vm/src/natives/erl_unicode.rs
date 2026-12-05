@@ -829,9 +829,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
     let latin1 = if arg2 == Term::atom(atoms::LATIN1) {
         true
@@ -886,9 +884,7 @@ pub(crate) extern "C" fn characters_to_utf8_trap(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin, pos_term, rest, encoding] = crate::bif_table::bif_args::<4>(reg);
     let pos = crate::natives::erl_bif_binary::term_to_uint(pos_term).expect("trap byte offset");
     let latin1 = encoding == Term::atom(atoms::LATIN1);
@@ -1237,9 +1233,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
     let latin1 = if arg2 == Term::atom(atoms::LATIN1) {
         true
@@ -1397,9 +1391,7 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [mref, rest, encoding] = crate::bif_table::bif_args::<3>(reg);
     let latin1 = encoding == Term::atom(atoms::LATIN1);
     let taken = mref.with_magic_payload_mut::<RestartHolder, _>(|holder| {
@@ -1436,9 +1428,7 @@ pub(crate) extern "C" fn characters_to_list_trap_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [mref, rest, tail] = crate::bif_table::bif_args::<3>(reg);
     let taken = mref.with_magic_payload_mut::<RestartHolder, _>(|holder| {
         let rc = &mut holder.0;
@@ -1466,9 +1456,7 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin, analyzed, chars] = crate::bif_table::bif_args::<3>(reg);
     let (Some(analyzed), Some(chars)) = (
         analyzed.as_small().and_then(|n| usize::try_from(n).ok()),
@@ -1496,9 +1484,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [state_tuple] = crate::bif_table::bif_args::<1>(reg);
     let element = |index: usize| arinsal_term::erl_term::tuple_element(state_tuple, index);
     let (
@@ -1643,9 +1629,7 @@ pub(crate) extern "C" fn prim_file_internal_name2native_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let data = if is_bitstring(name) {
         match aligned_bytes(name) {
@@ -1671,9 +1655,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
         return bif_badarg(c_p);
@@ -1714,9 +1696,7 @@ pub(crate) extern "C" fn prim_file_internal_normalize_utf8_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
         return bif_badarg(c_p);

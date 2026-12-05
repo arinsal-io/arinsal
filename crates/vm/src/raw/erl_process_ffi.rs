@@ -58,8 +58,7 @@ pub extern "C" fn erts_psd_get(p: *mut ProcessHeader, ix: i32) -> *mut core::ffi
 // Port of erts/emulator/beam/erl_process.c:14171 (erts_do_exit_process), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: u64) {
-    let process = crate::native_hooks::process_from_header(c_p)
-        .expect("erts_do_exit_process: c_p is the running process");
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let reason = crate::native_hooks::from_raw(reason);
     process.erts_do_exit_process(reason);
 }

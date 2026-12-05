@@ -104,9 +104,7 @@ fn one_chunk_of(process: &crate::Process, size: usize) -> (usize, bool, bool) {
 /// `erlang:binary_to_list/1`.
 // Port of erts/emulator/beam/binary.c (binary_to_list_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
@@ -152,9 +150,7 @@ pub(crate) extern "C" fn binary_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64
 /// `erlang:binary_to_list/3`.
 // Port of erts/emulator/beam/binary.c (binary_to_list_3), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_list_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin, start_arg, stop_arg] = crate::bif_table::bif_args::<3>(reg);
     let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
@@ -211,9 +207,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
@@ -265,9 +259,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
 /// `erlang:split_binary/2`.
 // Port of erts/emulator/beam/binary.c (split_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin, at] = crate::bif_table::bif_args::<2>(reg);
     let (Ok(view), Some(split_at)) = (
         BinRef::try_from(bin),
@@ -342,9 +334,7 @@ pub(crate) extern "C" fn binary_to_list_continue_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     let reds_left = bif_reds_left(process);
     binary_to_list_chunk(c_p, i, process, mref, reds_left, true)

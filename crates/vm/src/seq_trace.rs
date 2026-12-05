@@ -106,8 +106,7 @@ fn system_tracer() -> Option<crate::trace::Tracer> {
 // Port of erts/emulator/beam/erl_trace.c:918-940 (seq_trace_update_serial), OTP-29.1.1.
 pub(crate) fn update_serial(c_p: *mut Process) {
     let pid = {
-        let process = crate::native_hooks::process_from_header(c_p.cast())
-            .expect("sequential tracing holds process MAIN");
+        let process = crate::proc_create::raw::process_from_header(c_p.cast());
         if !has_token(process) {
             return;
         }
@@ -119,8 +118,7 @@ pub(crate) fn update_serial(c_p: *mut Process) {
     }) {
         return;
     }
-    let process = crate::native_hooks::process_from_header(c_p.cast())
-        .expect("sequential tracing holds process MAIN");
+    let process = crate::proc_create::raw::process_from_header(c_p.cast());
     let token = t_tuple(token_of(process));
     token.set(T_SENDER, pid);
     process.heap.abi.seq_trace_clock += 1;
@@ -210,8 +208,7 @@ pub(crate) fn get_token_term(process: &mut Process, _pid: Pid) -> Result<Term, V
 // Port of erts/emulator/beam/erl_message.c:739-757 (erts_send_message, seq trace), OTP-29.1.1.
 pub(crate) fn on_send(c_p: *mut Process, receiver: Term, message: Term) -> Term {
     let (probe, token) = {
-        let process = crate::native_hooks::process_from_header(c_p.cast())
-            .expect("sequential send tracing holds sender MAIN");
+        let process = crate::proc_create::raw::process_from_header(c_p.cast());
         if !has_token(process) {
             return Term::NIL;
         }

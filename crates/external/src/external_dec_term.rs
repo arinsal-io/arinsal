@@ -875,8 +875,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     // Iterate through all the maps bottom-up: hash the keys and build the inner HAMT nodes of
     // hashmaps, check for duplicate keys and sort the keys of flatmaps. From here the factory
     // may produce heap fragments.
-    let mut top = map_array.top_mut().copied();
-    while let Some(map) = top {
+    while let Some(map) = map_array.top_mut().copied() {
         match map.objp {
             Some(objp) => {
                 let mut hxns = Vec::with_capacity(map.size);
@@ -908,7 +907,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 }
             }
         }
-        top = map_array.pop().copied();
+        map_array.pop();
     }
 
     Ok(Some(r.at()))

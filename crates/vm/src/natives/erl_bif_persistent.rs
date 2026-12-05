@@ -239,9 +239,7 @@ pub(crate) extern "C" fn persistent_term_get_1(
     _i: u64,
 ) -> u64 {
     let [key] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     match process.persistent_terms().get(key) {
         Some(value) => crate::native_hooks::raw(value),
         None => bif::bif_badarg(c_p),
@@ -256,9 +254,7 @@ pub(crate) extern "C" fn persistent_term_get_2(
     _i: u64,
 ) -> u64 {
     let [key, default] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     crate::native_hooks::raw(process.persistent_terms().get(key).unwrap_or(default))
 }
 
@@ -315,14 +311,13 @@ fn do_info(process: &mut Process, mref: Term) -> Result<Term, VmError> {
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let count = TermBuilder::new(&mut heap).int_from_i128(count as i128);
         let memory = TermBuilder::new(&mut heap).int_from_i128(memory as i128);
-        arinsal_maps::from_list(
+        Ok(arinsal_maps::from_list(
             &[
                 (crate::atom_cache::put("count"), count),
                 (crate::atom_cache::put("memory"), memory),
             ],
             &mut heap,
-        )
-        .map_err(|_| VmError::Freason(exc::EXC_SYSTEM_LIMIT))
+        ))
     })
     .expect("info_trap has its TrapData magic reference")
 }

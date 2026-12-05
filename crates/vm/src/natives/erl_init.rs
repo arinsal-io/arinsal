@@ -15,9 +15,7 @@ pub(crate) extern "C" fn erts_internal_spawn_system_process_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
     let mut so = ErlSpawnOpts::new();
     so.system_proc = true;

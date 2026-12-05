@@ -156,9 +156,7 @@ pub extern "C" fn erts_garbage_collect_nobump(
     nobj: i32,
     fcalls: i32,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let nobj = usize::try_from(nobj).expect("erts_garbage_collect_nobump: nobj >= 0");
     crate::raw::beam_common_ffi::with_mut_terms(objv, nobj, |roots| {
         process.garbage_collect_nobump(roots, need, fcalls)

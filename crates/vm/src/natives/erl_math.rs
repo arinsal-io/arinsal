@@ -89,9 +89,7 @@ macro_rules! unary_bifs {
                 reg: *mut u64,
                 _i: u64,
             ) -> u64 {
-                let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-                    return 0;
-                };
+                let process = crate::proc_create::raw::process_from_header(c_p);
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
                 math_call_1(process, $function, argument).word()
             }
@@ -134,9 +132,7 @@ macro_rules! unary_errno_bifs {
                 reg: *mut u64,
                 _i: u64,
             ) -> u64 {
-                let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-                    return 0;
-                };
+                let process = crate::proc_create::raw::process_from_header(c_p);
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
                 math_call_errno_1(process, $function, argument).word()
             }
@@ -162,9 +158,7 @@ macro_rules! binary_bifs {
                 reg: *mut u64,
                 _i: u64,
             ) -> u64 {
-                let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-                    return 0;
-                };
+                let process = crate::proc_create::raw::process_from_header(c_p);
                 let [first, second] = crate::bif_table::bif_args::<2>(reg);
                 math_call_2(process, $function, first, second).word()
             }

@@ -10,9 +10,7 @@ use arinsal_term::{ErtsCodeMfa, Term, atoms};
 // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u64) -> usize {
-    let Some(process) = crate::native_hooks::process_from_header(header) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let ix = crate::code_ix::erts_active_code_ix();
     let address = crate::native_hooks::from_raw(module_raw)
         .as_atom()

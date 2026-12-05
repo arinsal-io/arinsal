@@ -92,9 +92,7 @@ fn is_integer(term: Term) -> bool {
 // Port of erts/emulator/beam/erl_arith.c:358-570 (erts_mixed_plus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_plus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -106,9 +104,7 @@ pub extern "C" fn erts_mixed_plus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64)
 // Port of erts/emulator/beam/erl_arith.c:571-715 (erts_mixed_minus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_minus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -122,9 +118,7 @@ pub extern "C" fn erts_mixed_minus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
 // Port of erts/emulator/beam/erl_arith.c:716-918 (erts_mixed_times), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -150,9 +144,7 @@ pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
 // Port of erts/emulator/beam/erl_arith.c:1015-1170 (erts_mixed_div), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_div(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -172,9 +164,7 @@ pub extern "C" fn erts_int_div_rem(
     quotient: *mut u64,
     remainder: *mut u64,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     if quotient.is_null() || remainder.is_null() {
         process.heap.abi.exc.freason = exc::EXC_BADARITH;
         return 0;
@@ -208,9 +198,7 @@ pub extern "C" fn erts_int_div_rem(
 // Port of erts/emulator/beam/erl_arith.c:1252-1278 (erts_band), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_band(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -224,9 +212,7 @@ pub extern "C" fn erts_band(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u6
 // Port of erts/emulator/beam/erl_arith.c:1280-1306 (erts_bor), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -240,9 +226,7 @@ pub extern "C" fn erts_bor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
 // Port of erts/emulator/beam/erl_arith.c:1308-1337 (erts_bxor), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bxor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -256,9 +240,7 @@ pub extern "C" fn erts_bxor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u6
 // Port of erts/emulator/beam/erl_arith.c:1339-1355 (erts_bnot), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bnot(c_p: *mut ProcessHeader, arg: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let arg = crate::native_hooks::from_raw(arg);
     arithmetic(process, "bnot", &[arg], |heap| {
         arinsal_arith::bnot(arg, heap)
@@ -269,9 +251,7 @@ pub extern "C" fn erts_bnot(c_p: *mut ProcessHeader, arg: u64) -> u64 {
 // Port of erts/emulator/beam/erl_arith.c:311-313 (erts_bsl), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bsl(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -285,9 +265,7 @@ pub extern "C" fn erts_bsl(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
 // Port of erts/emulator/beam/erl_arith.c:315-317 (erts_bsr), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bsr(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
@@ -301,9 +279,7 @@ pub extern "C" fn erts_bsr(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
 // Port of erts/emulator/beam/erl_arith.c:318-338 (erts_unary_minus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_unary_minus(c_p: *mut ProcessHeader, arg: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let arg = crate::native_hooks::from_raw(arg);
     arithmetic(process, "-", &[arg], |heap| arinsal_arith::neg(arg, heap))
 }
@@ -318,9 +294,7 @@ pub extern "C" fn erts_mul_add(
     arg3: u64,
     product_out: *mut u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (arg1, arg2, arg3) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),

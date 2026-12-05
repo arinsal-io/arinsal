@@ -98,9 +98,7 @@ type TtbHolder = TrapContext<TtbContext>;
 /// `erlang:term_to_binary/1`.
 // Port of erts/emulator/beam/external.c (term_to_binary_1), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
     let storage = match TtbContextStorage::initialize(&mut uninit, term, None, false) {
@@ -144,9 +142,7 @@ pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64
 /// `erlang:term_to_binary/2`.
 // Port of erts/emulator/beam/external.c (term_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
     let storage = match TtbContextStorage::initialize(&mut uninit, term, Some(opts), false) {
@@ -184,9 +180,7 @@ pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
 /// `erlang:term_to_iovec/1`.
 // Port of erts/emulator/beam/external.c (term_to_iovec_1), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
     let storage = match TtbContextStorage::initialize(&mut uninit, term, None, true) {
@@ -230,9 +224,7 @@ pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64,
 /// `erlang:term_to_iovec/2`.
 // Port of erts/emulator/beam/external.c (term_to_iovec_2), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
     let storage = match TtbContextStorage::initialize(&mut uninit, term, Some(opts), true) {
@@ -314,9 +306,7 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [state] = crate::bif_table::bif_args::<1>(reg);
     let term = arinsal_term::erl_term::tuple_element(state, 0).expect("TTB trap term");
     let opts = arinsal_term::erl_term::tuple_element(state, 1).expect("TTB trap options");
@@ -437,9 +427,7 @@ pub(crate) extern "C" fn external_size_2(c_p: *mut ProcessHeader, reg: *mut u64,
 // Port of erts/emulator/beam/external.c (external_size_1, external_size_2,
 // erts_encode_ext_size_2), OTP-29.1.1.
 fn external_size(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
     let result = (|| {
         let size = arinsal_external::erts_encode_ext_size(&args[..arity]).map_err(encode_error)?;
@@ -536,9 +524,7 @@ fn b2t_error(
 /// `binary_to_term_1/2`: the context on the stack, then `binary_to_term_int`.
 // Port of erts/emulator/beam/external.c (binary_to_term_1, binary_to_term_2), OTP-29.1.1.
 fn binary_to_term_start<const ARITY: usize>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_args::<ARITY>(reg);
     let bif_number = match ARITY {
         1 => BINARY_TO_TERM_BIF_1,
@@ -559,9 +545,7 @@ pub(crate) extern "C" fn binary_to_term_trap_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
         let ctx = holder.0.as_mut()?;
@@ -786,9 +770,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [cache, bitstring] = crate::bif_table::bif_args::<2>(reg);
     let Some(arity) = arinsal_term::erl_term::tuple_arity(cache) else {
         return bif_badarg(c_p);

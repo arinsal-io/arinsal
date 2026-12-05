@@ -33,7 +33,7 @@ fn merge_badmap_argument_order_matches_otp() {
         );
 
         let mut heap = VecHeap::new();
-        let rust_empty = from_list(&[], &mut heap).expect("empty flatmap");
+        let rust_empty = from_list(&[], &mut heap);
         let rust_invalid = Term::small(expected_badmap).expect("small integer");
         let (rust_left, rust_right) = match (left, right) {
             (OwnedTerm::Int(_), OwnedTerm::Map(_)) => (rust_invalid, rust_empty),

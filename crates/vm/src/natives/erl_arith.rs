@@ -57,9 +57,7 @@ macro_rules! arithmetic_bif {
         #[doc = concat!("`erlang:", $function, "/", stringify!($arity), "`.")]
         #[doc = concat!("Port of erts/emulator/beam/erl_arith.c (", $source, "), OTP-29.1.1.")]
         pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-            let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-                return 0;
-            };
+            let process = crate::proc_create::raw::process_from_header(c_p);
             let args = crate::bif_table::bif_args::<$arity>(reg);
             run_arith(process, $operation, &args).word()
         }
@@ -104,9 +102,7 @@ fn integer_to_list(
 /// `erlang:integer_to_list/1`.
 // Port of erts/emulator/beam/bif.c (integer_to_list_1), OTP-29.1.1.
 pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [num] = crate::bif_table::bif_args::<1>(reg);
     let result =
         arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(&mut process.heap));
@@ -116,9 +112,7 @@ pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u6
 /// `erlang:integer_to_list/2`.
 // Port of erts/emulator/beam/bif.c (integer_to_list_2), OTP-29.1.1.
 pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let result =
         arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(&mut process.heap));
@@ -128,9 +122,7 @@ pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u6
 /// `erts_internal:list_to_integer/2`.
 // Port of erts/emulator/beam/big.c:4258 (erts_internal_list_to_integer_2), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [mut list, base] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
         return Term::atom(atoms::NO_INTEGER).word();

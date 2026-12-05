@@ -23,9 +23,7 @@ pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) 
 /// `erlang:nodes/0`: `nodes(visible)`.
 // Port of erts/emulator/beam/dist.c:6240 (nodes_0), OTP-29.1.1.
 pub(crate) extern "C" fn nodes_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     crate::natives::bif::bif_ret(
         c_p,
         i,
@@ -37,9 +35,7 @@ pub(crate) extern "C" fn nodes_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64
 // Port of erts/emulator/beam/dist.c (nodes_2), OTP-29.1.1.
 pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [types, options] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     crate::natives::bif::bif_ret(c_p, i, nodes(process, types, Some(options)))
 }
 
@@ -383,9 +379,7 @@ pub(crate) extern "C" fn nodes_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
 // Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
 pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [name, creation] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = crate::erts_proc_sched_data(process, |process, esdp| {
         setnode(process, esdp, name, creation)
     })

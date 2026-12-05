@@ -99,9 +99,7 @@ fn new_magic_ref<T: arinsal_term::MagicPayload>(
 /// `erts_internal:atomics_new/2`.
 // Port of erts/emulator/beam/erl_bif_atomics.c (erts_internal_atomics_new_2), OTP-29.1.1.
 pub(crate) extern "C" fn atomics_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [count, opts] = crate::bif_table::bif_args::<2>(reg);
     let count = match term_to_uword(count) {
         Ok(count) => count,
@@ -304,7 +302,6 @@ fn atomics_info(process: &mut Process, x: &[Term]) -> Term {
                 ],
                 &mut heap,
             )
-            .expect("four distinct atom keys form a map")
         })
         .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
@@ -506,7 +503,6 @@ fn counters_info(process: &mut Process, x: &[Term]) -> Term {
                 ],
                 &mut heap,
             )
-            .expect("two distinct atom keys form a map")
         })
         .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
@@ -534,9 +530,7 @@ macro_rules! native_bif {
         /// Native BIF body.
         // Port of erts/emulator/beam/erl_bif_atomics.c / erl_bif_counters.c, OTP-29.1.1.
         pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-            let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-                return 0;
-            };
+            let process = crate::proc_create::raw::process_from_header(c_p);
             let x = crate::bif_table::bif_args::<$arity>(reg);
             $body(process, &x).word()
         }

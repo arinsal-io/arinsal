@@ -25,9 +25,7 @@ pub(crate) extern "C" fn call_on_load_function_1(
 /// `erlang:loaded/0`: every module with current or old code, consed in `module_code(i)` order.
 // Port of erts/emulator/beam/beam_bif_load.c (loaded_0), OTP-29.1.1.
 pub(crate) extern "C" fn loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let code_ix = erts_active_code_ix();
     let modules = (0..crate::module::module_code_size(code_ix))
         .filter_map(|i| crate::module::module_code(i, code_ix))
@@ -50,9 +48,7 @@ pub(crate) extern "C" fn loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u
 // Port of erts/emulator/beam/erl_init.c (erts_preloaded) called from bif.c (pre_loaded_0),
 // OTP-29.1.1.
 pub(crate) extern "C" fn pre_loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     const PRELOADED: [&str; 22] = [
         "persistent_term",
         "counters",

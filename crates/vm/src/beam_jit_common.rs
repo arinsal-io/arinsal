@@ -20,9 +20,6 @@ pub extern "C" fn beam_jit_call_bif(
     vbf: ErtsBifFunc,
     arity: usize,
 ) -> u64 {
-    if c_p.is_null() {
-        return arinsal_term::THE_NON_VALUE;
-    }
     let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
 
     let result = vbf(c_p, reg, instruction as u64);
@@ -66,9 +63,7 @@ pub extern "C" fn beam_jit_build_argument_list(
     regs: *const u64,
     arity: i32,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return Term::NIL.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::raw::jit_ffi::reg_words(regs, arity as usize);
     let args: smallvec::SmallVec<[Term; 8]> = args
         .iter()
@@ -93,9 +88,8 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
     fun_thing: u64,
     code_ix: u32,
 ) -> usize {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let fun = crate::native_hooks::from_raw(fun_thing);
     let Some(arinsal_term::FunRef::Local { entry, .. }) = crate::native_hooks::fun_view(fun) else {
         return 0;
@@ -238,9 +232,7 @@ pub extern "C" fn beam_jit_remove_message(
     e: *mut u64,
     active_code_ix: u32,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return fcalls;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1087-1089 (beam_jit_remove_message),
     // OTP-29.1.1.
     if active_code_ix as usize == crate::code_ix::ERTS_SAVE_CALLS_CODE_IX {
@@ -307,8 +299,7 @@ pub extern "C" fn beam_jit_wait_timeout(
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1208-1222
     // (beam_jit_wait_timeout), OTP-29.1.1: timeout setup updates process wait state but does
     // not access the process heap or stack cursors.
-    let process = crate::native_hooks::enter_runtime(header)
-        .expect("the wait instruction runs on its own process");
+    let process = crate::proc_create::raw::process_from_header(header);
     use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 
     if process.heap.abi.flags & (F_INSLPQUEUE | F_TIMO) == 0 {
@@ -345,21 +336,20 @@ pub extern "C" fn beam_jit_wait_timeout(
 pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1242-1251
     // (beam_jit_timeout), OTP-29.1.1: timeout cleanup does not access heap or stack cursors.
-    if let Some(process) = crate::native_hooks::process_from_header(header) {
-        process.timeout();
-        // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1246-1248 (beam_jit_timeout),
-        // OTP-29.1.1.
-        if crate::trace::saves_calls(&process.psd) {
-            crate::trace::save_call(process, crate::trace::SavedCall::Timeout);
-        }
-        // `trace_receive(c_p, am_clock_service, am_timeout)` reports the timeout here.
-        if crate::trace::is_self_traced_fl(process, crate::trace::RECEIVE) {
-            crate::trace::trace_receive(
-                process,
-                Term::atom(arinsal_term::atoms::CLOCK_SERVICE),
-                Term::atom(arinsal_term::atoms::TIMEOUT),
-            );
-        }
+    let process = crate::proc_create::raw::process_from_header(header);
+    process.timeout();
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1246-1248 (beam_jit_timeout),
+    // OTP-29.1.1.
+    if crate::trace::saves_calls(&process.psd) {
+        crate::trace::save_call(process, crate::trace::SavedCall::Timeout);
+    }
+    // `trace_receive(c_p, am_clock_service, am_timeout)` reports the timeout here.
+    if crate::trace::is_self_traced_fl(process, crate::trace::RECEIVE) {
+        crate::trace::trace_receive(
+            process,
+            Term::atom(arinsal_term::atoms::CLOCK_SERVICE),
+            Term::atom(arinsal_term::atoms::TIMEOUT),
+        );
     }
 }
 
@@ -490,9 +480,6 @@ pub extern "C" fn beam_jit_call_nif(
     fp: usize,
     nif_mod: usize,
 ) -> u64 {
-    if c_p.is_null() || reg.is_null() {
-        return arinsal_term::THE_NON_VALUE;
-    }
     // erts_code_to_codemfa(I); `current` is set to please handle_error.
     let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
     crate::natives::raw::set_nif_current(c_p, codemfa as *const arinsal_term::ErtsCodeMfa);
@@ -535,12 +522,7 @@ pub extern "C" fn beam_jit_load_nif(
     i: usize,
     reg: *mut u64,
 ) -> BeamJitNifLoadRet {
-    if reg.is_null() {
-        return BeamJitNifLoadRet::Error;
-    }
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return BeamJitNifLoadRet::Error;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     if !crate::code_ix::try_seize_code_mod_permission(process) {
         // Yield and try again.
         process.heap.abi.current = std::ptr::null();
@@ -557,9 +539,8 @@ pub extern "C" fn beam_jit_load_nif(
             BeamJitNifLoadRet::Success
         }
         _ => {
-            crate::raw::beam_common_ffi::exception_fields(c_p)
-                .expect("load_nif received a running process")
-                .freason = arinsal_term::exc::EXC_BADARG;
+            crate::raw::beam_common_ffi::exception_fields(c_p).freason =
+                arinsal_term::exc::EXC_BADARG;
             BeamJitNifLoadRet::Error
         }
     }
@@ -575,9 +556,7 @@ pub extern "C" fn beam_jit_decode_dist(
     c_p: *mut ProcessHeader,
     msgp: *mut arinsal_beamasm::ErtsMessage,
 ) -> *mut arinsal_beamasm::ErtsMessage {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return std::ptr::null_mut();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     debug_assert_eq!(
         process
             .inbox
@@ -611,9 +590,7 @@ pub extern "C" fn beam_jit_int128_to_big(
     low: u64,
     high: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let digits = [low, high];
     // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
     // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.

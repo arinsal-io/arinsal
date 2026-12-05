@@ -48,9 +48,7 @@ pub extern "C" fn erts_maps_update(
 // Port of erts/emulator/beam/erl_map.c:2105-2232 (erts_maps_put), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_maps_put(c_p: *mut ProcessHeader, key: u64, value: u64, map: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     // HAlloc: the young heap, else a heap fragment; erts_maps_put never fails to allocate.
     let mut heap = crate::ProcessHeapHandle(&mut process.heap);
     match arinsal_maps::put(term(map), term(key), term(value), &mut heap) {

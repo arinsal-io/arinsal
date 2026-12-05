@@ -208,7 +208,7 @@ fn from_list_dups_vs_erl() {
         ),
     ];
     let mut heap = VecHeap::new();
-    let map = from_list(&pairs, &mut heap).unwrap();
+    let map = from_list(&pairs, &mut heap);
     let actual = O::tuple(vec![arinsal_term::to_owned(map).unwrap(), local_pairs(map)]);
     assert_eq!(actual, expected);
 }

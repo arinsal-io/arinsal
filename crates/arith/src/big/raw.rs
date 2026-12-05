@@ -124,20 +124,20 @@ fn integer_size(term: Term) -> Option<usize> {
 
 /// Writes a small integer into the end of the buffer and returns the initialized digits.
 // Port of erts/emulator/beam/utils.c:2995-3031 (Sint_to_buf), OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn sint_to_buf(mut value: i64, base: u32, buf: &mut [MaybeUninit<u8>; 128]) -> &[u8] {
     debug_assert!((2..=36).contains(&base));
     debug_assert!((arinsal_term::MIN_SMALL..=MAX_SMALL).contains(&value));
-    let mut cursor = buf.as_mut_ptr().cast::<u8>().wrapping_add(buf.len());
-    let mut len = 0;
+    let end = buf.as_mut_ptr().cast::<u8>().wrapping_add(buf.len());
+    let mut cursor = end;
     let mut negative = false;
 
     // SAFETY: a small needs at most 60 binary digits and a sign. Every step writes one byte
-    // within the buffer, so precisely the final `len` bytes are initialized.
+    // within the buffer, so precisely the bytes in `cursor..end` are initialized.
     unsafe {
         if value == 0 {
             cursor = cursor.sub(1);
             cursor.write(b'0');
-            len += 1;
         } else if value < 0 {
             negative = true;
             value = -value;
@@ -145,46 +145,48 @@ pub(crate) fn sint_to_buf(mut value: i64, base: u32, buf: &mut [MaybeUninit<u8>;
 
         let base = i64::from(base);
         while value != 0 {
-            let digit = (value % base) as u8;
+            let digit = (value % base) as u32;
             cursor = cursor.sub(1);
-            cursor.write(if digit < 10 {
-                b'0' + digit
+            let ch = if digit < 10 {
+                u32::from(b'0') + digit
             } else {
-                b'A' + (digit - 10)
-            });
-            len += 1;
+                u32::from(b'A') + (digit - 10)
+            };
+            cursor.write(ch as u8);
             value /= base;
         }
 
         if negative {
             cursor = cursor.sub(1);
             cursor.write(b'-');
-            len += 1;
         }
-        std::slice::from_raw_parts(cursor, len)
+        std::slice::from_raw_parts(cursor, end.offset_from(cursor) as usize)
     }
 }
 
 // Port of erts/emulator/beam/utils.c (buf_to_intlist) and big.c (write_list), OTP-29.1.1.
+#[inline(always)]
 pub(super) fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
     let words = bytes.len().checked_mul(2).ok_or(ArithError::SystemLimit)?;
     if words == 0 {
         return Ok(Term::NIL);
     }
-    let start = heap.alloc_halloc(words);
-    let mut head = Term::NIL;
-    for (index, byte) in bytes.iter().rev().copied().enumerate() {
-        // SAFETY: each index is below `bytes.len()` and the allocation has two words per byte.
-        let cell = unsafe { start.add(index * 2) };
-        // SAFETY: HAlloc reserved two initialized words per input character.
-        unsafe {
-            cell.write(Term::make_small(i64::from(byte)).tagged_word());
-            cell.add(1).write(head.tagged_word());
+    let mut hp = heap.alloc_halloc(words);
+    let mut tail = Term::NIL;
+    let mut index = bytes.len();
+    // SAFETY: `alloc_halloc(2 * bytes.len())` reserved two words per input byte, and `index`
+    // steps strictly within `0..bytes.len()`.
+    unsafe {
+        while index != 0 {
+            index -= 1;
+            let byte = *bytes.get_unchecked(index);
+            hp.write(Term::make_small(i64::from(byte)).tagged_word());
+            hp.add(1).write(tail.tagged_word());
+            tail = Term::from_raw_bits((hp as usize as u64).wrapping_add(1));
+            hp = hp.add(2);
         }
-        // SAFETY: `cell` is the live cons-cell allocation just initialized above.
-        head = unsafe { Term::from_raw_bits(cell as usize as u64 | 1) };
     }
-    Ok(head)
+    Ok(tail)
 }
 
 fn with_integer<R>(term: Term, body: impl FnOnce(&[u64], bool) -> R) -> Option<R> {

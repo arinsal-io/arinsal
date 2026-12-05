@@ -214,9 +214,7 @@ pub struct Process {
 unsafe impl Send for Process {}
 const _: () = assert!(std::mem::offset_of!(Process, heap) == 0);
 
-pub use crate::monitor_link::{
-    AliasMode, DistOrigin, DistTarget, MonitorInfo, OriginHalf, OriginMonitor,
-};
+pub use crate::monitor_link::{AliasMode, DistOrigin, MonitorInfo, OriginMonitor};
 
 /// One half of a monitor this process holds: an origin entry in `ERTS_P_MONITORS` or a target
 /// entry in `ERTS_P_LT_MONITORS` (or, for a remote origin, in `ERTS_P_MONITORS`).
@@ -229,74 +227,6 @@ pub type ProcessMonitorData = crate::monitor_link::MonitorData<MonitorInfo, Orig
 pub(crate) type MonitorTree = crate::monitor_link::MonLnkTree<ProcessMonitor>;
 /// `ERTS_P_LT_MONITORS`: target halves of local monitors.
 pub(crate) type TargetMonitorList = crate::monitor_link::MonitorList<MonitorInfo, OriginMonitor>;
-
-/// Both halves of a new monitor of `target` by `origin` (erts `erts_monitor_create`): the
-/// origin half's `other` is the target, the target half's the origin.
-pub(crate) fn create_monitor(
-    reference: arinsal_term::Term,
-    origin: arinsal_term::Term,
-    target: arinsal_term::Term,
-    info: MonitorInfo,
-    state: OriginMonitor,
-) -> (ProcessMonitor, ProcessMonitor) {
-    create_monitor_at(None, reference, origin, target, info, state)
-}
-
-/// [`create_monitor`] on the creating scheduler's allocator index `ix` when the caller has it.
-pub(crate) fn create_monitor_at(
-    ix: Option<usize>,
-    reference: arinsal_term::Term,
-    origin: arinsal_term::Term,
-    target: arinsal_term::Term,
-    info: MonitorInfo,
-    state: OriginMonitor,
-) -> (ProcessMonitor, ProcessMonitor) {
-    create_monitor_with_reference_at(
-        ix,
-        crate::monitor_link::MonitorReference::ordinary(reference),
-        origin,
-        target,
-        info,
-        state,
-    )
-}
-
-pub(crate) fn create_monitor_with_reference_at(
-    ix: Option<usize>,
-    reference: crate::monitor_link::MonitorReference,
-    origin: arinsal_term::Term,
-    target: arinsal_term::Term,
-    info: MonitorInfo,
-    state: OriginMonitor,
-) -> (ProcessMonitor, ProcessMonitor) {
-    let kind = state.kind();
-    crate::monitor_link::Monitor::create_at(ix, kind, reference, origin, target, 0, info, state)
-}
-
-pub(crate) fn origin_monitor_with_reference(
-    reference: crate::monitor_link::MonitorReference,
-    creator: arinsal_term::Term,
-    target: arinsal_term::Term,
-    state: OriginMonitor,
-) -> ProcessMonitor {
-    if matches!(state, OriginMonitor::Alias) {
-        return ProcessMonitor::create_alias(reference, creator);
-    }
-    let (origin, _target) = crate::monitor_link::Monitor::create(
-        state.kind(),
-        reference,
-        if reference.is_pid_ref() {
-            creator
-        } else {
-            arinsal_term::Term::NIL
-        },
-        target,
-        0,
-        MonitorInfo::default(),
-        state,
-    );
-    origin
-}
 
 /// The reference flags of a new monitor or alias: `alias_priority` is `ERTS_ML_FLG_PRIO_ALIAS`
 /// (`alias([priority])` only); a priority monitor adds `with_prio_ml` itself.

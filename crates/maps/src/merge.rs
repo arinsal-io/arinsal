@@ -4,11 +4,11 @@
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
 use super::{LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, key_cmp, term};
-use crate::raw::{HamtCursor, HashmapMergeFrame, merge_collision_node};
+use crate::raw::{ConsCursor, HamtCursor, HashmapMergeFrame, merge_collision_node, top_frame};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::HxNodeArray;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
-use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, WStack, exact_eq};
+use arinsal_term::{HeapAlloc, Term, WStack, exact_eq};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
@@ -139,13 +139,6 @@ fn hashmap_subtree_size(node: Term) -> usize {
     }
 }
 
-/// Map a fallible heap construction to the public map error type. Runtime BIFs
-/// use `ProcessHeapHandle`, so heap exhaustion is only possible for callers that
-/// deliberately supply a finite standalone heap.
-pub(crate) fn allocation_result<T>(result: Result<T, TermError>) -> MapResult<T> {
-    result.map_err(|_| MapError::Allocation)
-}
-
 /// Build a flatmap from key/value arrays already in flatmap key order.
 pub(crate) fn flatmap_from_sorted<H: HeapAlloc + ?Sized>(
     ks: &[Term],
@@ -221,40 +214,34 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
 fn hashmap_from_pairs<H: HeapAlloc + ?Sized>(
     pairs: impl ExactSizeIterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     // Port of the leaf/hxnode loops in `erts_hashmap_from_ks_and_vs_extra`,
     // `flatmap_merge`, and `map_merge_mixed`, erl_map.c:716-755 and :1387-1465,
     // OTP-29.1.1.
     // erts hashes each pair while it fills the heap leaf and hxnode array;
     // do not stage a second Vec of `(hash, key, value)` tuples first.
     let size = pairs.len();
-    let mut leaves = TermBuilder::new(heap).reserve_cons_list(size)?;
+    let mut leaves = ConsCursor::halloc(heap, size);
     let mut hxns = Vec::with_capacity(size);
-    leaves.fill_cons_cells_with(size, pairs, |index, key, _, leaf| {
+    for (index, (key, value)) in pairs.enumerate() {
+        let leaf = leaves.cell(key, value);
         hxns.push(arinsal_term::HxNode::new(key, leaf, index));
-    })?;
-    leaves.finish_cells()?;
+    }
     let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-    Ok(
-        arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)
-            .expect("duplicates accepted"),
-    )
+    arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)
+        .expect("duplicates accepted")
 }
 
 // Port of erts/emulator/beam/erl_map.c:1286-1423 (flatmap_merge), OTP-29.1.1.
-pub fn flatmap_merge<H: HeapAlloc + ?Sized>(
-    map1: Term,
-    map2: Term,
-    heap: &mut H,
-) -> Result<Term, TermError> {
+pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H) -> Term {
     let (ks1, vs1, keys1) = flatmap_kv(map1);
     let (ks2, vs2, keys2) = flatmap_kv(map2);
     let (n1, n2) = (ks1.len(), ks2.len());
     if n1 == 0 {
-        return Ok(map2);
+        return map2;
     }
     if n2 == 0 {
-        return Ok(map1);
+        return map1;
     }
     let capacity = n1 + n2;
     let words_needed = 4 + 2 * capacity;
@@ -328,7 +315,7 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(
                 output[0].write(heap_filler_header(words_needed));
             }
             heap.release(end, output_ptr);
-            return Ok(map2);
+            return map2;
         } else if n == n1 {
             output[2].write(bits(keys1));
             let release_from = values_start + n;
@@ -338,7 +325,7 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(
                 output[release_from].write(heap_filler_header(words_needed - release_from));
             }
             heap.release(end, start);
-            return Ok(boxed(output_ptr));
+            return boxed(output_ptr);
         } else {
             output[values_start + n].write(heap_filler_header(unused_size));
             let release_from = keys_start + n;
@@ -361,7 +348,7 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(
             heap,
         );
     }
-    Ok(merged)
+    merged
 }
 
 /// Saved state of a yielding HAMT merge (`HashmapMergeContext`).
@@ -389,15 +376,8 @@ impl Default for HashmapMergeContext {
     }
 }
 
-impl HashmapMergeContext {
-    /// `PSTACK_SAVE` at the merge's trap label, after the process has disabled GC.
-    pub fn save_stack(&mut self, stack: HashmapMergePStack<'_>) {
-        stack.save(&mut self.pstack);
-    }
-}
-
 /// `PSTACK_DECLARE(s, 4)` for the two-HAMT merge.
-pub type HashmapMergePStack<'a> = PStack<'a, HashmapMergeFrame, 4>;
+type HashmapMergePStack<'a> = PStack<'a, HashmapMergeFrame, 4>;
 
 impl std::fmt::Debug for HashmapMergeContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -504,8 +484,10 @@ fn merge_recurse(
     Term::NON_VALUE
 }
 
-/// Run a HAMT merge slice on a standalone heap and save its stack when it yields.
+/// Run a HAMT merge slice and `PSTACK_SAVE` its stack into `ctx` when it yields; the caller
+/// then creates the magic reference and disables GC, as the `trap:` label does.
 // Port of erts/emulator/beam/erl_map.c:1558-1850 (hashmap_merge), OTP-29.1.1.
+#[inline(never)]
 pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
     maps: [Term; 2],
     swap_args: bool,
@@ -518,15 +500,15 @@ pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
     stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
     let result = hashmap_merge_walk(maps, swap_args, ctx, reds, &mut stack, heap);
     if result.is_none() {
-        ctx.save_stack(stack);
+        stack.save(&mut ctx.pstack);
     }
     result
 }
 
-/// Walk both HAMTs until done or out of reductions. On a yield, the BIF saves the live PSTACK
-/// after creating the magic reference and disabling collection.
+/// Walk both HAMTs until done or out of reductions, leaving the live PSTACK in `stack`.
 // Port of erts/emulator/beam/erl_map.c:1558-1804 (hashmap_merge), OTP-29.1.1.
-pub fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
+#[inline(always)]
+fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
     [map_a, map_b]: [Term; 2],
     swap_args: bool,
     ctx: &mut HashmapMergeContext,
@@ -540,7 +522,7 @@ pub fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
     let mut loop_reds = *reds;
     let result = 'walk: {
         let mut sp = if stack.restore(&mut ctx.pstack) {
-            stack.top_mut().expect("saved merge frame")
+            top_frame(stack)
         } else {
             let (src_a, src_b) = if swap_args {
                 (&root_b, &root_a)
@@ -607,7 +589,8 @@ pub fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
                     }
                     ctx.lvl -= 1;
                     let child_mix = sp.mix;
-                    sp = stack.pop().expect("parent merge frame");
+                    stack.pop();
+                    sp = top_frame(stack);
                     sp.append_child(bits(res));
                     sp.mix |= child_mix;
                     if sp.pending() != 0 {
@@ -655,16 +638,13 @@ pub fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
 /// `None` for an empty flatmap (erts returns the tree itself then). The caller continues with
 /// `hashmap_merge` on the result and the tree.
 // Port of erts/emulator/beam/erl_map.c:1428-1465 (map_merge_mixed), OTP-29.1.1.
-pub fn map_merge_mixed_hashmap<H: HeapAlloc + ?Sized>(
-    flat: Term,
-    heap: &mut H,
-) -> Result<Option<Term>, TermError> {
+pub fn map_merge_mixed_hashmap<H: HeapAlloc + ?Sized>(flat: Term, heap: &mut H) -> Option<Term> {
     let (ks, vs, _) = flatmap_kv(flat);
     if ks.is_empty() {
-        return Ok(None);
+        return None;
     }
     let pairs = ks.iter().zip(vs).map(|(&k, &v)| (term(k), term(v)));
-    hashmap_from_pairs(pairs, heap).map(Some)
+    Some(hashmap_from_pairs(pairs, heap))
 }
 
 /// `maps:merge/2` without yielding; right values win. The library form of `maps_merge_2`
@@ -685,13 +665,13 @@ pub fn merge<H: HeapAlloc + ?Sized>(left: Term, right: Term, heap: &mut H) -> Ma
     }
     let (left_hashmap, right_hashmap) = (kind(left)?, kind(right)?);
     let (a, b, swap) = match (left_hashmap, right_hashmap) {
-        (false, false) => return allocation_result(flatmap_merge(left, right, heap)),
+        (false, false) => return Ok(flatmap_merge(left, right, heap)),
         (true, true) => (left, right, false),
-        (false, true) => match allocation_result(map_merge_mixed_hashmap(left, heap))? {
+        (false, true) => match map_merge_mixed_hashmap(left, heap) {
             Some(map) => (map, right, false),
             None => return Ok(right),
         },
-        (true, false) => match allocation_result(map_merge_mixed_hashmap(right, heap))? {
+        (true, false) => match map_merge_mixed_hashmap(right, heap) {
             Some(map) => (map, left, true),
             None => return Ok(left),
         },
@@ -709,7 +689,7 @@ fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     allocated: usize,
     pairs: impl Iterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     super::raw::flatmap_from_validated_list(allocated, pairs, heap)
 }
 
@@ -717,9 +697,9 @@ fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
 fn hashmap_from_validated_list<H: HeapAlloc + ?Sized>(
     pairs: impl ExactSizeIterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> Result<Term, TermError> {
-    let res = hashmap_from_pairs(pairs, heap)?;
-    Ok(flatmap_if_small(res, heap))
+) -> Term {
+    let res = hashmap_from_pairs(pairs, heap);
+    flatmap_if_small(res, heap)
 }
 
 /// Duplicates may have shrunk a built HAMT to a flatmap's size (erts_validate_and_sort_flatmap).
@@ -767,7 +747,7 @@ pub fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term 
 ///
 /// Port of erts/emulator/beam/erl_map.c:482-591 as transformed by YCF, OTP-29.1.1.
 pub struct HashmapFromPairs {
-    leaves: arinsal_term::ConsListBuilder,
+    leaves: ConsCursor,
     entries: HxNodeArray,
 }
 
@@ -776,25 +756,19 @@ impl HashmapFromPairs {
     /// Port of `HAlloc(2 * size)` and the `hxnode_t` allocation in
     /// `erts/emulator/beam/erl_map.c:508-512`, OTP-29.1.1.
     #[inline(always)]
-    pub fn new<H: HeapAlloc + ?Sized>(size: usize, heap: &mut H) -> MapResult<Self> {
-        let leaves = arinsal_term::TermBuilder::new(heap)
-            .reserve_cons_list(size)
-            .map_err(|_| MapError::Allocation)?;
-        Ok(Self {
-            leaves,
+    pub fn new<H: HeapAlloc + ?Sized>(size: usize, heap: &mut H) -> Self {
+        Self {
+            leaves: ConsCursor::halloc(heap, size),
             entries: HxNodeArray::new(size, ErtsAlcType::MAP_TRAP),
-        })
+        }
     }
 
     /// Hash one validated pair and fill its leaf in the reserved heap block.
     /// Port of `hashmap_restore_hash` and leaf setup in `erl_map.c:513-531`, OTP-29.1.1.
     #[inline(always)]
-    pub fn push(&mut self, key: Term, value: Term) -> MapResult<()> {
+    pub fn push(&mut self, key: Term, value: Term) {
         let hx = arinsal_term::hashmap_key_hash(key);
-        let val = self
-            .leaves
-            .cons_cell(key, value)
-            .map_err(|_| MapError::Allocation)?;
+        let val = self.leaves.cell(key, value);
         let index = self.entries.len();
         self.entries.push(arinsal_term::HxNode {
             hx,
@@ -802,15 +776,11 @@ impl HashmapFromPairs {
             i: index,
             val,
         });
-        Ok(())
     }
 
     /// Finish leaf setup and begin the structural HAMT build.
     #[inline(always)]
     pub fn finish_leaves(self, heap: &mut arinsal_term::ProcessHeap) -> arinsal_term::HashmapBuild {
-        self.leaves
-            .finish_cells()
-            .expect("all reserved hashmap leaves were filled");
         arinsal_term::HashmapBuild::new(self.entries, heap)
     }
 }
@@ -818,12 +788,12 @@ impl HashmapFromPairs {
 /// `maps:from_list/1` over validated pairs; later duplicates win.
 ///
 /// Port of erts/emulator/beam/erl_map.c:317-366 (maps_from_list_1_helper), OTP-29.1.1.
-pub fn from_list<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> MapResult<Term> {
-    allocation_result(if pairs.len() > LIMIT {
+pub fn from_list<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
+    if pairs.len() > LIMIT {
         hashmap_from_validated_list(pairs.iter().copied(), heap)
     } else {
         flatmap_from_validated_list(pairs.len(), pairs.iter().copied(), heap)
-    })
+    }
 }
 
 /// The flatmap branch of `maps:from_list/1` and `maps:from_keys/2` over at most
@@ -837,24 +807,18 @@ pub fn from_small_pairs<H: HeapAlloc + ?Sized>(
     size: usize,
     pairs: impl Iterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> MapResult<Term> {
-    allocation_result(flatmap_from_validated_list(size, pairs, heap))
+) -> Term {
+    flatmap_from_validated_list(size, pairs, heap)
 }
 
 /// `maps:from_keys/2`.
 ///
 /// Port of erts/emulator/beam/erl_map.c:278-309 (maps_from_keys_2_helper), OTP-29.1.1.
-pub fn from_keys<H: HeapAlloc + ?Sized>(
-    keys: &[Term],
-    value: Term,
-    heap: &mut H,
-) -> MapResult<Term> {
-    allocation_result({
-        let pairs = keys.iter().map(|&key| (key, value));
-        if keys.len() > LIMIT {
-            hashmap_from_validated_list(pairs, heap)
-        } else {
-            flatmap_from_validated_list(keys.len(), pairs, heap)
-        }
-    })
+pub fn from_keys<H: HeapAlloc + ?Sized>(keys: &[Term], value: Term, heap: &mut H) -> Term {
+    let pairs = keys.iter().map(|&key| (key, value));
+    if keys.len() > LIMIT {
+        hashmap_from_validated_list(pairs, heap)
+    } else {
+        flatmap_from_validated_list(keys.len(), pairs, heap)
+    }
 }

@@ -103,9 +103,7 @@ pub(crate) extern "C" fn re_run_trap_3(c_p: *mut ProcessHeader, reg: *mut u64, i
 /// Runs the PCRE2 slice and reports its BIF result through the ordinary native ABI.
 // Port of erts/emulator/beam/erl_bif_re.c (re_run), OTP-29.1.1.
 fn run(c_p: *mut ProcessHeader, i: u64, name: &str, args: &[Term], restart: Option<Term>) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let reds_initial = process.heap.abi.fcalls.clamp(1, CONTEXT_REDS);
     let loop_limit = arinsal_re::loop_limit_for_reductions(reds_initial);
     let result = {
@@ -181,9 +179,7 @@ fn term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
 /// `re:version/0`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_version_0), OTP-29.1.1.
 pub(crate) extern "C" fn re_version_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match arinsal_re::version(&mut heap) {
         Ok(value) => crate::native_hooks::raw(value),
@@ -208,9 +204,7 @@ pub(crate) extern "C" fn re_compile_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
 /// `re:inspect/2`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_inspect_2), OTP-29.1.1.
 pub(crate) extern "C" fn re_inspect_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = bif_args::<2>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match arinsal_re::inspect(&mut heap, &args) {
@@ -222,9 +216,7 @@ pub(crate) extern "C" fn re_inspect_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `re:import/1`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_import_1), OTP-29.1.1.
 pub(crate) extern "C" fn re_import_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = bif_args::<1>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match arinsal_re::import(&mut heap, &args) {
@@ -234,9 +226,7 @@ pub(crate) extern "C" fn re_import_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 }
 
 fn compile(c_p: *mut ProcessHeader, i: u64, pattern: Term, options: Term) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let parsed_options = match arinsal_re::parse_options_term(options) {
         Ok(parsed_options) => parsed_options,
         Err(TermError::SystemLimit) => return bif_system_limit(c_p),

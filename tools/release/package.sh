@@ -14,9 +14,9 @@ if [[ "$target" == */* || "$version" == */* || -z "$target" || -z "$version" ]];
 fi
 
 case "$target" in
-    aarch64-apple-darwin|aarch64-unknown-linux-gnu) ;;
+    aarch64-apple-darwin|aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu) ;;
     *)
-        echo "package.sh: unsupported target: $target (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu)" >&2
+        echo "package.sh: unsupported target: $target (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)" >&2
         exit 1
         ;;
 esac
@@ -40,7 +40,13 @@ if [ ! -d "$otp_root/lib/wx-2.7/ebin" ] || \
     exit 1
 fi
 
-ARINSAL_RELEASE_VERSION="$version" cargo build --release -p arinsal-cli -p arinsal-vm --bin erl_child_setup --target "$target"
+if [ "${ARINSAL_PGO:-1}" = "0" ]; then
+    ARINSAL_RELEASE_VERSION="$version" cargo build --release -p arinsal_erl_main --bin arinsal --target "$target"
+else
+    ARINSAL_RELEASE_VERSION="$version" ARINSAL_OTP_ROOT="$otp_root" \
+        "$repo/tools/release/build_pgo.sh" --target "$target"
+fi
+ARINSAL_RELEASE_VERSION="$version" cargo build --release -p arinsal_vm --bin erl_child_setup --target "$target"
 build_root=${CARGO_TARGET_DIR:-"$repo/target"}
 case "$build_root" in
     /*) ;;

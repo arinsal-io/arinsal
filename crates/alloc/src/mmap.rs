@@ -78,6 +78,10 @@ pub struct MemMapper {
 
 static DEFAULT_MAPPER: MemMapper = MemMapper::new();
 static LITERAL_MAPPER: MemMapper = MemMapper::new();
+// Port of erts/emulator/sys/common/erl_mmap.c:408 (`erts_literals_start`, `erts_literals_size`),
+// OTP-29.1.1.
+static ERTS_LITERALS_START: AtomicUsize = AtomicUsize::new(0);
+static ERTS_LITERALS_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// `erts_dflt_mmapper`, shared by the mseg allocator instances.
 pub fn default_mapper() -> &'static MemMapper {
@@ -87,6 +91,17 @@ pub fn default_mapper() -> &'static MemMapper {
 /// `erts_literal_mmapper`, used only by `literal_alloc`.
 pub fn literal_mapper() -> &'static MemMapper {
     &LITERAL_MAPPER
+}
+
+/// `(erts_literals_start, erts_literals_size)` for `erts_is_in_literal_range` without touching
+/// the mapper's `OnceLock`.
+// Port of erts/emulator/beam/erl_alloc.h:346-348 (`erts_is_in_literal_range`), OTP-29.1.1.
+#[inline(always)]
+pub fn literals_range() -> (usize, usize) {
+    (
+        ERTS_LITERALS_START.load(Relaxed),
+        ERTS_LITERALS_SIZE.load(Relaxed),
+    )
 }
 
 // Port of erl_alloc.c (handle_args) and erl_mseg.c (erts_mseg_init), OTP-29.1.1.
@@ -111,7 +126,12 @@ pub(crate) fn erts_mmap_init(flags: &[(&str, Option<&str>)]) {
     for (mapper, init) in [(default_mapper(), default), (literal_mapper(), literal)] {
         if init.scs != 0 {
             let supercarrier = Supercarrier::init(init).expect("failed to create supercarrier");
+            let (start, size) = (supercarrier.start, supercarrier.end - supercarrier.start);
             assert!(mapper.supercarrier.set(supercarrier).is_ok());
+            if std::ptr::eq(mapper, literal_mapper()) {
+                ERTS_LITERALS_START.store(start, Relaxed);
+                ERTS_LITERALS_SIZE.store(size, Relaxed);
+            }
         }
     }
 }

@@ -948,9 +948,8 @@ pub extern "C" fn erts_generic_breakpoint(
     let function_pc = raw::head(ci)
         .expect("a breakpoint fragment is entered only for a function with a GenericBp")
         .orig_instr();
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return function_pc;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let mfa = &crate::natives::raw::code_info(ci).mfa;
     let atom = |word: u64| {
         crate::native_hooks::from_raw(word)

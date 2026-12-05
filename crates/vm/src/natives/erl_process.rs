@@ -607,16 +607,17 @@ fn create_child(
         if let Some(monitor) = so.monitor.as_ref() {
             // Port of erts/emulator/beam/erl_process.c:12932-12942 (erl_create_process):
             // the child has a pid and remains locked while both monitor halves are installed.
-            let (origin, target) = crate::proc_create::create_monitor_with_reference_at(
+            let (origin, target) = crate::proc_create::ProcessMonitor::create_at(
                 parent.heap.alloc_ix(),
+                crate::monitor_link::node_type::MONITOR_PROC,
                 crate::natives::bif::prio_ml(
                     crate::proc_create::monitor_reference(spawn_ref, monitor.alias, false),
                     monitor.priority,
                 ),
                 parent_pid.into(),
                 child_pid.into(),
-                crate::proc_create::MonitorInfo::new(monitor.tag, None),
-                crate::proc_create::OriginMonitor::Process(crate::proc_create::OriginHalf),
+                arinsal_term::Term::NIL,
+                monitor.tag,
             );
             parent.monitors.insert(origin);
             child.lt_monitors.insert(target);
@@ -709,9 +710,7 @@ pub(crate) extern "C" fn erts_internal_suspend_process_2(
 /// `erlang:resume_process/1`.
 // Port of erts/emulator/beam/erl_process.c:9181 (resume_process_1), OTP-29.1.1.
 pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, resume_process(process, target))
 }
@@ -735,9 +734,7 @@ pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, is_process_executing_dirty(process, pid))
 }
@@ -762,9 +759,7 @@ pub(crate) extern "C" fn erts_internal_no_aux_work_threads_0(
     _reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     // Port of erts/emulator/beam/erl_process.c:9234-9236: `BIF_RET(make_small(erts_no_aux_work_threads))`.
     let n = u64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
     bif_ret(c_p, i, crate::natives::sys::non_neg(process, n))

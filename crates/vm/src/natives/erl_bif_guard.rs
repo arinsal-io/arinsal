@@ -35,9 +35,7 @@ fn erlang_length_trap_export() -> &'static arinsal_term::ExportEntry {
 /// `erlang:length/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (length_1), OTP-29.1.1.
 pub(crate) extern "C" fn length_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     // args[0] = BIF_ARG_1; args[1] = make_small(0); args[2] = BIF_ARG_1 (kept for the error).
     let [list] = crate::bif_table::bif_args::<1>(reg);
     length_run(c_p, reg, i, process, list, 0, list)
@@ -46,9 +44,7 @@ pub(crate) extern "C" fn length_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 /// `erlang:length/3`, the hidden trap target of `length_1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (erlang_length_trap), OTP-29.1.1.
 pub(crate) extern "C" fn erlang_length_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [list, acc, original] = crate::bif_table::bif_args::<3>(reg);
     let Some(acc) = acc.as_small().and_then(|acc| usize::try_from(acc).ok()) else {
         return bif_badarg(c_p);
@@ -139,9 +135,7 @@ fn length_run(
 // Port of erts/emulator/beam/erl_bif_guard.c:270-312 (erts_trapping_length_1), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_trapping_length_1(header: *mut ProcessHeader, raw_args: *mut u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return crate::native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let outcome = crate::raw::runtime_ffi::with_runtime_terms(raw_args, 2, |args| {
         trapping_length(process, args)
     });
@@ -188,9 +182,7 @@ pub(crate) extern "C" fn max_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
 /// `size/1`: tuple arity or the byte size of a bitstring.
 // Port of erts/emulator/beam/erl_bif_guard.c (size_1), OTP-29.1.1.
 pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let size = match term.classify() {
         TermKind::Tuple | TermKind::Record => arinsal_term::raw::Tuple::try_from(term)
@@ -236,9 +228,7 @@ fn number_bif(
     reg: *mut u64,
     body: fn(Term, &mut dyn arinsal_term::HeapAlloc) -> arinsal_arith::ArithResult,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let mut heap = FragmentOnlyHeap(&mut process.heap);
     match body(arg, &mut heap) {
@@ -300,9 +290,7 @@ fn bitstring_size(
     reg: *mut u64,
     size: impl FnOnce(usize) -> usize,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some(bits) = arinsal_term::erl_bits::bitstring_bit_len(bin) else {
         // erl_bif_guard.c (bit_size_1, byte_size_1): BIF_ERROR(BIF_P, BADARG).

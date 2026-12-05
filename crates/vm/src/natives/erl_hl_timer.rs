@@ -23,9 +23,7 @@ macro_rules! timer_bif {
     ($name:ident, $arity:literal, $body:expr) => {
         #[doc = concat!("`", stringify!($name), "`.")]
         pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-            let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-                return 0;
-            };
+            let process = crate::proc_create::raw::process_from_header(c_p);
             let args = crate::bif_table::bif_args::<$arity>(reg);
             let body: fn(&mut Process, &[Term]) -> Result<Term, VmError> = $body;
             let result = body(process, &args);

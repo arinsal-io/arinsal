@@ -6,7 +6,7 @@
 //! key/value operands in the scheduler X register array, sorted by field name like the loader's
 //! `map_key_sort`, and these helpers merge them with the definition's keys in atom-index order.
 
-use crate::{Process, native_hooks, native_hooks::enter_runtime};
+use crate::{Process, native_hooks};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Atom, Term, TermBuilder, exc, global_atoms, term_sequence};
 
@@ -235,9 +235,8 @@ pub extern "C" fn erl_get_record_elements(
     count: usize,
     elements: *const u64,
 ) -> bool {
-    let Some((process, registers)) = native_hooks::enter_runtime_reg(header, reg) else {
-        return false;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let Some(operands) = crate::raw::runtime_ffi::RuntimeOperandArray::from_raw(elements, count)
     else {
         return false;
@@ -306,9 +305,8 @@ fn create_native_record(
     elements: *const u64,
     external: bool,
 ) -> u64 {
-    let Some((process, registers)) = native_hooks::enter_runtime_reg(header, reg) else {
-        return native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let Ok(live) = usize::try_from(live) else {
         return native_hooks::raw(Term::NON_VALUE);
     };
@@ -350,9 +348,8 @@ pub extern "C" fn erl_update_native_record(
     count: usize,
     elements: *const u64,
 ) -> u64 {
-    let Some((process, registers)) = native_hooks::enter_runtime_reg(header, reg) else {
-        return native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let Ok(live) = usize::try_from(live) else {
         return native_hooks::raw(Term::NON_VALUE);
     };
@@ -408,9 +405,7 @@ pub extern "C" fn erl_get_record_field(
 /// Port of erts/emulator/beam/erl_record.c:470-578 (erl_get_local_record_field,
 /// erl_get_record_field), OTP-29.1.1.
 fn get_field(header: *mut ProcessHeader, source: u64, id: u64, field: u64, local: bool) -> u64 {
-    let Some(process) = enter_runtime(header) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let source = native_hooks::from_raw(source);
     let id = native_hooks::from_raw(id);
     let Some(field) = native_hooks::from_raw(field).as_atom() else {

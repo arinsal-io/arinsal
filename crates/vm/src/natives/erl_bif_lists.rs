@@ -113,9 +113,7 @@ pub(crate) extern "C" fn append_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 // Port of erts/emulator/beam/erl_bif_lists.c (append), OTP-29.1.1.
 #[inline(always)]
 fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if lhs == Term::NIL {
         return crate::native_hooks::raw(rhs);
@@ -699,9 +697,7 @@ fn subtract_term_eq(left: Term, right: Term) -> bool {
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract, subtract_start), OTP-29.1.1.
 #[inline(always)]
 fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if (is_list(lhs) || lhs == Term::NIL) && (is_list(rhs) || rhs == Term::NIL) {
         // The context starts on the stack in the hope that the call does not trap.
@@ -788,9 +784,7 @@ fn subtract_trap(
 /// `lists:member/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_member_2), OTP-29.1.1.
 pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, list] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
@@ -829,9 +823,7 @@ pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `lists:reverse/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_2), OTP-29.1.1.
 pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [list, tail] = crate::bif_table::bif_args::<2>(reg);
     // Handle legal and illegal non-lists quickly.
     if list == Term::NIL {

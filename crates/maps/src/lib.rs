@@ -12,20 +12,17 @@
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
-use arinsal_term::{
-    HeapAlloc, Term, TermBuilder, TermKind, atoms, cmp_exact, exact_eq, internal_hash,
-};
+use arinsal_term::{HeapAlloc, Term, TermKind, atoms, cmp_exact, exact_eq, internal_hash};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 
 mod merge;
 mod raw;
 pub use merge::{
-    HashmapFromPairs, HashmapMergeContext, HashmapMergePStack, MAP_MERGE_LOOP_FACTOR,
-    flatmap_if_small, flatmap_merge, from_keys, from_list, from_small_pairs, hashmap_merge,
-    hashmap_merge_walk, map_merge_mixed_hashmap, merge,
+    HashmapFromPairs, HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, flatmap_if_small, flatmap_merge,
+    from_keys, from_list, from_small_pairs, hashmap_merge, map_merge_mixed_hashmap, merge,
 };
-pub use raw::{beam_jit_get_map_elements, erts_hashmap_insert, update};
+pub use raw::{ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, update};
 
 const MAP: u64 = 0x2c;
 /// Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
@@ -41,8 +38,6 @@ pub enum MapError {
     Badkey(Term),
     /// Invalid iterator term or path.
     Badarg(Term),
-    /// A fallible heap allocator could not reserve storage for a map object.
-    Allocation,
 }
 
 /// Map operation result.
@@ -1429,15 +1424,14 @@ pub fn flatmap_projection_list<H: HeapAlloc + ?Sized>(
     map: CheckedFlatMap,
     keys: bool,
     heap: &mut H,
-) -> MapResult<Term> {
+) -> Term {
     let (key_words, value_words, _) = merge::flatmap_kv_with_size(map.term(), map.size());
     let words = if keys { key_words } else { value_words };
-    let output = TermBuilder::new(heap)
-        .reserve_cons_list(words.len())
-        .map_err(|_| MapError::Allocation)?;
-    output
-        .prepend_exact_words_with_tail(words, Term::NIL)
-        .map_err(|_| MapError::Allocation)
+    let mut output = ConsCursor::halloc(heap, words.len());
+    for &word in words.iter().rev() {
+        output.cons(term(word));
+    }
+    output.res()
 }
 
 /// Lookup several keys; absent keys return `None`.
@@ -1697,6 +1691,7 @@ pub fn next_term<H: HeapAlloc + ?Sized>(iterator: Term, heap: &mut H) -> MapResu
 #[cfg(test)]
 mod key_order_tests {
     use super::*;
+    use arinsal_term::TermBuilder;
     use std::process::Command;
 
     #[test]

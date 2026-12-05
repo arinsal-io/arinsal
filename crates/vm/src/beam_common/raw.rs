@@ -48,8 +48,10 @@ pub extern "C" fn erts_gc_new_map(
     n: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = crate::native_hooks::enter_runtime_reg(c_p, reg)
-        .expect("generated new_map has live process and registers");
+    let (process, registers) = (
+        crate::proc_create::raw::process_from_header(c_p),
+        crate::proc_create::raw::registers_at(reg),
+    );
     new_map(process, registers, reg, live as usize, n as usize, data)
 }
 
@@ -129,8 +131,10 @@ pub extern "C" fn erts_gc_new_small_map_lit(
     live: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = crate::native_hooks::enter_runtime_reg(c_p, reg)
-        .expect("generated new_small_map_lit has live process and registers");
+    let (process, registers) = (
+        crate::proc_create::raw::process_from_header(c_p),
+        crate::proc_create::raw::registers_at(reg),
+    );
     let n = Tuple::try_from(term(keys_literal))
         .expect("loader supplied a literal key tuple")
         .arity();
@@ -162,8 +166,10 @@ pub extern "C" fn erts_gc_update_map_assoc(
     n: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = crate::native_hooks::enter_runtime_reg(c_p, reg)
-        .expect("generated update_map_assoc has live process and registers");
+    let (process, registers) = (
+        crate::proc_create::raw::process_from_header(c_p),
+        crate::proc_create::raw::registers_at(reg),
+    );
     let live = live as usize;
     let n = n as usize;
     let num_updates = n / 2;
@@ -322,8 +328,10 @@ pub extern "C" fn erts_gc_update_map_exact(
     n: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = crate::native_hooks::enter_runtime_reg(c_p, reg)
-        .expect("generated update_map_exact has live process and registers");
+    let (process, registers) = (
+        crate::proc_create::raw::process_from_header(c_p),
+        crate::proc_create::raw::registers_at(reg),
+    );
     let live = live as usize;
     let mut left = n as usize / 2;
     let mut map = registers.x_reg_array[live];

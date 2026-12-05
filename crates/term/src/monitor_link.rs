@@ -1135,54 +1135,12 @@ const _: () = {
 pub trait MonitorDataPart {}
 
 impl<T: Copy> MonitorDataPart for T {}
-/// Optional arguments of `erts_monitor_create`.
+/// The shared-data type of process monitors (`ErtsMonitorData` as processes, ports and
+/// connections hold it); `erts_monitor_create` takes its fields as arguments.
 #[derive(Debug, Default)]
-pub struct MonitorInfo {
-    pub tag: Option<Term>,
-    pub name: Option<String>,
-    pub dist_origin: Option<DistOrigin>,
-    pub dist_target: Option<DistTarget>,
-    pub port_name: Option<arinsal_term::Atom>,
-}
+pub struct MonitorInfo;
 
 impl crate::monitor_link::MonitorDataPart for MonitorInfo {}
-
-/// The remote target of an `ERTS_MON_TYPE_DIST_PROC` monitor a local process holds, as
-/// `ErtsMonitorDataExtended` keeps it: the origin half's `other.item` (the external pid, or
-/// the node of a monitor by name, whose name is the monitor's `name`), and the connection the
-/// target half was inserted in, or the dead-dist record of a monitor made while not
-/// connected (`dist`).
-#[derive(Debug)]
-pub struct DistTarget {
-    pub target: Term,
-    pub dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    pub reply_tag: Option<Term>,
-}
-
-impl DistTarget {
-    /// The target copied into the monitor's heap (erts_monitor_create).
-    pub fn new(target: Term, dist: std::sync::Arc<crate::monitor_link::MonLnkDist>) -> Self {
-        Self {
-            target,
-            dist,
-            reply_tag: None,
-        }
-    }
-
-    /// The target of a pending spawn request: `other.item` is `am_pending` and the reply tag
-    /// is copied into the monitor's heap with the reference (dist.c
-    /// erts_internal_dist_spawn_request_4: erts_monitor_create(.., am_pending, tag, ..)).
-    pub fn spawn_pending(
-        reply_tag: Term,
-        dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    ) -> Self {
-        Self {
-            target: Term::atom(arinsal_term::atoms::PENDING),
-            dist,
-            reply_tag: Some(reply_tag),
-        }
-    }
-}
 
 /// The external watcher of an `ERTS_MON_TYPE_DIST_PROC` monitor of a local process, as
 /// `ErtsMonitorDataExtended` keeps it: the watcher pid (`md.u.target.other.item`), the
@@ -1212,51 +1170,6 @@ impl DistOrigin {
     /// `md.ref`.
     pub fn reference(&self) -> Term {
         self.reference
-    }
-}
-
-impl MonitorInfo {
-    /// `tag`: the DOWN tag, copied into the monitor's tag heap so a tuple tag such as
-    /// `{'ON_LOAD_DOWN', Mod}` survives GC of the caller, `None` for the default `DOWN`.
-    /// `name`: the registered name of a monitor created by name; its DOWN object is
-    /// `{Name, Node}`.
-    pub fn new(tag: Option<Term>, name: Option<String>) -> Self {
-        Self {
-            tag,
-            name,
-            ..Self::default()
-        }
-    }
-
-    /// This monitor info for a monitor of the remote `target`.
-    pub fn with_dist_target(mut self, target: DistTarget) -> Self {
-        self.dist_target = Some(target);
-        self
-    }
-
-    /// The shared data of a monitor of a local process by the external `origin`, created by
-    /// the name `name` when it has one.
-    pub fn dist_origin(origin: DistOrigin, name: Option<String>) -> Self {
-        Self {
-            name,
-            dist_origin: Some(origin),
-            ..Self::default()
-        }
-    }
-
-    /// The shared part of a port monitor: its DOWN tag (`None` for `'DOWN'`) and the registered
-    /// name it was created with, as `erts_monitor_create(ERTS_MON_TYPE_PORT, .., name, tag)`
-    /// keeps both in `ErtsMonitorDataExtended`.
-    pub fn with_port_name(tag: Option<Term>, name: Option<arinsal_term::Atom>) -> Self {
-        Self {
-            tag,
-            port_name: name,
-            ..Self::default()
-        }
-    }
-
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
     }
 }
 
@@ -1348,9 +1261,10 @@ struct UnlinkOpData {
     id: u64,
 }
 
-/// Unique owner of a `SIG_DATA` unlink operation while it is outside a signal queue.
+/// Unique owner of a `SIG_DATA` unlink operation while it is outside a signal queue: the
+/// `ErtsSigUnlinkOp *` itself, freed with `erts_free(ERTS_ALC_T_SIG_DATA, sulnk)`.
 pub struct UnlinkOp {
-    block: arinsal_alloc::typed::AllocBlock,
+    op: NonNull<UnlinkOpData>,
 }
 
 const UNLINK_OP_WORDS: usize =
@@ -1362,13 +1276,9 @@ impl UnlinkOp {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c
     // (erts_proc_sig_make_unlink_op), OTP-29.1.1.
     pub fn new(from: Term, id: u64) -> Self {
-        let mut block = arinsal_alloc::typed::AllocBlock::new(
-            arinsal_alloc::typed::ErtsAlcType::SIG_DATA,
-            UNLINK_OP_WORDS,
-        )
-        .expect("short-lived unlink signal allocation");
-        raw::init_unlink_op(&mut block, from, id);
-        Self { block }
+        Self {
+            op: raw::make_unlink_op(from, id),
+        }
     }
 
     /// Take an unlink operation from its popped queue node and its decoded tag.
@@ -1381,9 +1291,8 @@ impl UnlinkOp {
             sigtag::OP_UNLINK_ACK if sigtag::is_host(tag) => true,
             _ => return None,
         };
-        let header = signal.into_raw().cast::<u8>();
         let op = Self {
-            block: raw::take_unlink_block(header),
+            op: signal.into_raw().cast(),
         };
         let (from, id) = op.fields();
         Some((op, from, id, ack))
@@ -1408,7 +1317,8 @@ impl UnlinkOp {
         S: HalfSignal<I, O>,
     {
         let (from, _) = self.fields();
-        let header = self.block.into_raw();
+        let header = self.op.cast::<u8>();
+        std::mem::forget(self);
         let op = if ack {
             sigtag::OP_UNLINK_ACK
         } else {
@@ -1436,9 +1346,7 @@ impl UnlinkOp {
     where
         S: HalfSignal<I, O>,
     {
-        let op = Self {
-            block: raw::take_unlink_block(header),
-        };
+        let op = Self { op: header.cast() };
         let (from, id) = op.fields();
         drop(op);
         S::from_unlink_signal(from, id, sigtag::op(tag) == sigtag::OP_UNLINK_ACK)
@@ -1446,12 +1354,24 @@ impl UnlinkOp {
 
     /// Sending endpoint and id of the unlink operation.
     pub fn fields(&self) -> (Term, u64) {
-        raw::unlink_fields(self.block.as_ptr().cast())
+        raw::unlink_fields(self.op)
     }
 
     /// Set the sending endpoint when forwarding the operation as an acknowledgment.
     pub fn set_from(&mut self, from: Term) {
-        self.block.as_mut_slice()[UNLINK_OP_WORDS - 2] = from.word();
+        raw::set_unlink_from(self.op, from);
+    }
+}
+
+impl Drop for UnlinkOp {
+    /// `erts_proc_sig_destroy_unlink_op(sulnk)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_destroy_unlink_op),
+    // OTP-29.1.1.
+    fn drop(&mut self) {
+        arinsal_alloc::typed::erts_free(
+            arinsal_alloc::typed::ErtsAlcType::SIG_DATA,
+            self.op.cast(),
+        );
     }
 }
 
@@ -1660,42 +1580,32 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> NodeHandle for Monitor<I, O, S> 
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
-    /// `erts_monitor_create`: both halves of a new monitor. The origin half's `other` is the
-    /// target, the target half's `other` the origin.
+    /// `erts_monitor_create(type, ref, orgn, trgt, name, tag)`: both halves of a new monitor.
+    /// The origin half's `other` is `target`, the target half's `other` is `origin`. `name` is
+    /// `NIL` unless the monitor is by name (or holds a pending spawn's reply tag); `tag` is
+    /// `None` for `THE_NON_VALUE`.
     pub fn create(
         kind: u32,
         reference: MonitorReference,
         origin: Term,
         target: Term,
-        flags: u32,
-        info: MonitorInfo,
-        origin_state: OriginMonitor,
+        name: Term,
+        tag: Option<Term>,
     ) -> (Self, Self) {
-        Self::create_at(
-            None,
-            kind,
-            reference,
-            origin,
-            target,
-            flags,
-            info,
-            origin_state,
-        )
+        Self::create_at(None, kind, reference, origin, target, name, tag)
     }
 
     /// [`Monitor::create`] allocating on the creating scheduler's allocator index `ix`
     /// (`esdp->no`) when the caller has it, else on the thread's.
-    // Port of erts/emulator/beam/erl_monitor_link.c:856 (`erts_monitor_create`), OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)] // `erts_monitor_create` takes the same set.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
     pub fn create_at(
         ix: Option<usize>,
         kind: u32,
         reference: MonitorReference,
         origin: Term,
         target: Term,
-        flags: u32,
-        info: MonitorInfo,
-        origin_state: OriginMonitor,
+        name: Term,
+        tag: Option<Term>,
     ) -> (Self, Self) {
         assert_ne!(
             kind,
@@ -1708,65 +1618,24 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
             reference,
             MonitorOther { item: origin },
             target,
-            flags,
-            info,
-            origin_state,
+            name,
+            tag,
         )
     }
 
-    #[allow(clippy::too_many_arguments)] // The same arguments as erts_monitor_create.
     fn create_with_origin(
         ix: Option<usize>,
         kind: u32,
         reference: MonitorReference,
         origin: MonitorOther,
         target: Term,
-        flags: u32,
-        info: MonitorInfo,
-        origin_state: OriginMonitor,
+        name: Term,
+        tag: Option<Term>,
     ) -> (Self, Self) {
-        debug_assert!(kind <= node_type::MONITOR_ALIAS);
-        debug_assert_eq!(flags & node_flag::RESERVED, 0);
-        let mut data_flags = flags;
-        if info.tag.is_some() {
-            data_flags |= node_flag::TAG;
-        }
-        if info.name.is_some() || info.port_name.is_some() {
-            data_flags |= node_flag::NAME;
-        }
-        if matches!(
-            kind,
-            node_type::MONITOR_DIST_PROC
-                | node_type::MONITOR_DIST_PORT
-                | node_type::MONITOR_RESOURCE
-                | node_type::MONITOR_NODE
-                | node_type::MONITOR_NODES
-                | node_type::MONITOR_SUSPEND
-        ) || (matches!(kind, node_type::MONITOR_PROC | node_type::MONITOR_PORT)
-            && data_flags & node_flag::NAME != 0)
-        {
-            data_flags |= node_flag::EXTENDED;
-        }
-        let mut origin_flags = data_flags | reference.flags;
-        if info
-            .dist_target
-            .as_ref()
-            .is_some_and(|target| target.reply_tag.is_some())
-        {
-            origin_flags |= node_flag::SPAWN_PENDING;
-        }
-        let target_flags = data_flags | (reference.flags & node_flag::PID_REF);
+        debug_assert!(kind < node_type::MONITOR_ALIAS);
         let owner_ix = ix.unwrap_or_else(arinsal_alloc::instances::thread_alloc_ix);
-        let (origin, target) = raw::create_monitor::<I, O, S>(
-            owner_ix,
-            reference,
-            origin,
-            target,
-            kind | origin_flags,
-            kind | target_flags | node_flag::TARGET,
-            info,
-            origin_state,
-        );
+        let (origin, target) =
+            raw::create_monitor::<I, O, S>(owner_ix, kind, reference, origin, target, name, tag);
         (
             Self {
                 node: origin,
@@ -1779,18 +1648,23 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         )
     }
 
+    /// `mdep->dist = dist` on a just created extended monitor (dist.c, bif.c after
+    /// `erts_monitor_create`).
+    pub fn set_dist(&self, dist: std::sync::Arc<MonLnkDist>) {
+        debug_assert!(node_flags(self.node) & node_flag::EXTENDED != 0);
+        raw::set_monitor_dist::<I, O, S>(self.node, dist);
+    }
+
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create, ERTS_MON_TYPE_ALIAS).
     pub fn create_alias(reference: MonitorReference, creator: Term) -> Self {
-        let flags = node_type::MONITOR_ALIAS | reference.flags;
         let (node, _) = raw::create_monitor::<I, O, S>(
             arinsal_alloc::instances::thread_alloc_ix(),
+            node_type::MONITOR_ALIAS,
             reference,
             MonitorOther { item: creator },
             Term::NIL,
-            flags,
-            0,
-            MonitorInfo::default(),
-            OriginMonitor::Alias,
+            Term::NIL,
+            None,
         );
         Self {
             node,
@@ -2156,15 +2030,16 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
     // Port of erts/emulator/beam/dist.c (monitor_node, am_true), OTP-29.1.1.
     pub fn monitor_node(&mut self, pid: Term, node: Term, dist: &std::sync::Arc<MonLnkDist>) {
         let create = || {
-            Monitor::create(
+            let (origin, target) = Monitor::create(
                 node_type::MONITOR_NODE,
                 MonitorReference::ordinary(Term::NIL),
                 pid,
                 node,
-                0,
-                MonitorInfo::default().with_dist_target(DistTarget::new(node, dist.clone())),
-                OriginMonitor::Node,
-            )
+                Term::NIL,
+                None,
+            );
+            origin.set_dist(dist.clone());
+            (origin, target)
         };
         let mut target = None;
         let (mut current, _) = self.lookup_create_node(node, || {
@@ -2284,9 +2159,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
                 MonitorReference::ordinary(Term::NIL),
                 origin,
                 key,
-                0,
-                MonitorInfo::default(),
-                OriginMonitor::Nodes,
+                Term::NIL,
+                None,
             );
             target_half = Some(target);
             origin
@@ -2326,9 +2200,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
                 MonitorReference::ordinary(Term::NIL),
                 origin,
                 target,
-                0,
-                MonitorInfo::default(),
-                OriginMonitor::Suspend,
+                Term::NIL,
+                None,
             );
             target_half = Some(target);
             origin
@@ -2373,29 +2246,47 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         })
     }
 
-    /// Look up, check the demonitor flags, and delete the found origin half as `bif.c` does.
-    // Port of erts/emulator/beam/bif.c:437 (`demonitor`) and erl_monitor_link.c
-    // (`erts_monitor_tree_lookup`, `erts_monitor_tree_delete`), OTP-29.1.1.
-    pub fn remove_for_demonitor(
+    /// The monitor-tree part of bif.c `demonitor`: look up `ref`, refuse a target half
+    /// (`am_badarg`), an alias or a pending spawn (`am_false`), then delete the origin, or
+    /// replace it with an alias of the same reference when its alias state is
+    /// `ERTS_ML_STATE_ALIAS_UNALIAS` (the state and `ERTS_ML_FLG_PRIO_ALIAS` move to the alias).
+    // Port of erts/emulator/beam/bif.c (demonitor), OTP-29.1.1.
+    pub fn demonitor_delete(
         &mut self,
         reference: Term,
-    ) -> Result<Option<Monitor<I, O, S>>, u32> {
+        creator: Term,
+    ) -> Result<Monitor<I, O, S>, Term> {
         let Some(node) = self.lookup_node(reference) else {
-            return Ok(None);
+            return Err(Term::atom(arinsal_term::atoms::FALSE));
         };
         let flags = node_flags(node);
-        if flags & node_flag::TYPE_MASK == node_type::MONITOR_ALIAS {
-            return Err(flags);
+        if flags & node_flag::TARGET != 0 {
+            return Err(Term::atom(arinsal_term::atoms::BADARG));
         }
-        if flags & node_flag::SPAWN_PENDING != 0 {
-            return Ok(None);
+        if flags & node_flag::TYPE_MASK == node_type::MONITOR_ALIAS
+            || flags & node_flag::SPAWN_PENDING != 0
+        {
+            return Err(Term::atom(arinsal_term::atoms::FALSE));
         }
         self.delete_node(node);
-        set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
-        Ok(Some(Monitor::from_node(ContainedNode {
+        if flags & node_flag::STATE_ALIAS_MASK == node_flag::STATE_ALIAS_UNALIAS {
+            let add_flags = flags & (node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS);
+            let alias = Monitor::create_alias(
+                MonitorReference {
+                    term: reference,
+                    flags: add_flags | (flags & node_flag::PID_REF),
+                },
+                creator,
+            );
+            set_node_flags(node, flags & !(add_flags | node_flag::IN_TABLE));
+            self.insert(alias);
+        } else {
+            set_node_flags(node, flags & !node_flag::IN_TABLE);
+        }
+        Ok(Monitor::from_node(ContainedNode {
             node,
             _handle: PhantomData,
-        })))
+        }))
     }
 
     /// Take the target half of `origin`'s monitor out of this tree, if it is here: the
@@ -3728,20 +3619,15 @@ mod tests {
         start_test_allocators();
         let mld = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
         let mut targets = Vec::new();
-        for (reference, flags) in [
-            (1_u64, 0),
-            (2, node_flag::NAME),
-            (3, 0),
-            (4, node_flag::NAME),
-        ] {
+        let named = Term::atom(arinsal_term::atoms::UNDEFINED);
+        for (reference, name) in [(1_u64, Term::NIL), (2, named), (3, Term::NIL), (4, named)] {
             let (origin, target) = TestMonitor::create(
                 node_type::MONITOR_DIST_PROC,
                 MonitorReference::ordinary(InlineReference::ordinary(reference).term()),
                 Term::NIL,
                 pid(11),
-                flags,
-                MonitorInfo::default(),
-                OriginMonitor::Distributed,
+                name,
+                None,
             );
             assert!(mld.monitor_insert(origin).is_ok());
             targets.push(target);
@@ -3788,9 +3674,8 @@ mod tests {
             MonitorReference::ordinary(InlineReference::ordinary(5).term()),
             Term::NIL,
             pid(11),
-            0,
-            MonitorInfo::default(),
-            OriginMonitor::Distributed,
+            Term::NIL,
+            None,
         );
         assert!(mld.monitor_insert(origin).is_err());
         drop(taken);
@@ -3809,9 +3694,8 @@ mod tests {
                 reference,
                 Term::NIL,
                 pid(11),
-                node_flag::NAME,
-                MonitorInfo::default(),
-                OriginMonitor::Distributed,
+                Term::atom(arinsal_term::atoms::UNDEFINED),
+                None,
             );
             assert!(dist.monitor_insert(origin).is_ok());
             live_halves.push(target);
@@ -3820,9 +3704,8 @@ mod tests {
                 reference,
                 pid(11),
                 Term::atom(arinsal_term::atoms::PENDING),
-                0,
-                MonitorInfo::default(),
-                OriginMonitor::Distributed,
+                Term::NIL,
+                None,
             );
             dist.with_pend_spawn_exit(|tree| tree.insert(target))
                 .unwrap();
@@ -3916,9 +3799,8 @@ mod tests {
             MonitorReference::ordinary(InlineReference::ordinary(77).term()),
             pid(1),
             pid(2),
-            node_flag::TAG,
-            MonitorInfo::new(Term::small(9), None),
-            OriginMonitor::Process(OriginHalf),
+            Term::NIL,
+            Term::small(9),
         );
         assert!(origin.is_other_half_of(&target));
         assert_eq!(origin.view().other(), pid(2));
@@ -3951,9 +3833,8 @@ mod tests {
                 ),
                 pid(1),
                 pid(2),
-                0,
-                MonitorInfo::new(Term::small(reference as i64), None),
-                OriginMonitor::Process(OriginHalf),
+                Term::NIL,
+                Term::small(reference as i64),
             );
             origins.insert(origin);
             targets.insert(target);
@@ -3992,9 +3873,8 @@ mod tests {
             MonitorReference::ordinary(InlineReference::ordinary(5).term()),
             pid(1),
             pid(2),
-            0,
-            MonitorInfo::new(Term::small(7), None),
-            OriginMonitor::Distributed,
+            Term::NIL,
+            Term::small(7),
         );
         let signal = MonitorData::half_signal::<Half>(target);
         similar_asserts::assert_eq!(sigtag::ty(signal.tag()), node_type::MONITOR_DIST_PROC);
@@ -4018,9 +3898,8 @@ mod tests {
             MonitorReference::ordinary(InlineReference::ordinary(1).term()),
             pid(1),
             pid(2),
-            0,
-            MonitorInfo::default(),
-            OriginMonitor::Process(OriginHalf),
+            Term::NIL,
+            None,
         );
         first.insert(target);
         assert!(first.remove_target_of(&origin).is_some());
@@ -4051,9 +3930,8 @@ mod tests {
             MonitorReference::pid_ref(alias),
             pid(1),
             pid(2),
-            0,
-            MonitorInfo::default(),
-            OriginMonitor::Process(OriginHalf),
+            Term::NIL,
+            None,
         );
         let mut monitors = MonLnkTree::default();
         monitors.insert(origin);

@@ -5,7 +5,7 @@
 //! the area currently being purged and supplies a local view to each copy.
 // Port of erts/emulator/beam/global.h:1568 (erts_is_literal) and
 // global.h:1116 (INITIALIZE_LITERAL_PURGE_AREA), OTP-29.1.1.
-use arinsal_alloc::mmap::literal_mapper;
+use arinsal_alloc::mmap::literals_range;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
@@ -176,18 +176,21 @@ fn initialize_chunk(base: NonNull<u8>, words: usize, bytes: usize) -> LiteralChu
 /// The reserved literal range as `(start, end)`, or `(0, 0)` before any literal exists.
 // Mirrors `erts_literals_start` and `erts_literals_size` in erl_alloc.h (OTP-29.1.1): a
 // collection reads the globals once and tests every pointer against them.
-#[inline]
+#[inline(always)]
 pub(crate) fn literal_area() -> (usize, usize) {
-    literal_mapper().range()
+    let (start, size) = literals_range();
+    (start, start + size)
 }
 
+#[inline(always)]
 fn precise(address: usize) -> bool {
     // Port of erts/emulator/beam/erl_alloc.h:337-348 (`ErtsInArea`), OTP-29.1.1.
-    let (start, end) = literal_area();
-    address.wrapping_sub(start) < end - start
+    let (start, size) = literals_range();
+    address.wrapping_sub(start) < size
 }
 
 /// Whether `ptr` lies in the reserved literal range.
+#[inline(always)]
 pub(crate) fn is_literal_pointer(ptr: *const u64) -> bool {
     is_literal_address(ptr as usize)
 }
@@ -195,7 +198,7 @@ pub(crate) fn is_literal_pointer(ptr: *const u64) -> bool {
 /// `erts_is_literal` for an address: one range comparison (the empty tuple lives in the range).
 // Port of erts/emulator/beam/erl_alloc.h:337 (`erts_is_in_literal_range`) and
 // global.h:1572 (`erts_is_literal`), OTP-29.1.1.
-#[inline]
+#[inline(always)]
 pub(crate) fn is_literal_address(address: usize) -> bool {
     precise(address)
 }

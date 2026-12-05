@@ -24,9 +24,7 @@ pub(crate) extern "C" fn erts_debug_copy_shared_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, flag] = crate::bif_table::bif_args::<2>(reg);
     let copy_literals = if flag == Term::atom(atoms::TRUE) {
         true
@@ -53,9 +51,7 @@ pub(crate) extern "C" fn erts_debug_size_shared_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::raw(
         TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
@@ -70,9 +66,7 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bitstring, offset] = crate::bif_table::bif_args::<2>(reg);
     let Ok(view) = BinRef::try_from(bitstring) else {
         return badarg(c_p);
@@ -117,9 +111,7 @@ pub(crate) extern "C" fn erts_debug_instructions_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     let mut builder = TermBuilder::new(&mut heap);
     let mut names = Vec::new();

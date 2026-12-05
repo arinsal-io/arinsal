@@ -28,9 +28,7 @@ pub(crate) extern "C" fn erl_debugger_supported_0(
     _reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(_process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let _process = crate::proc_create::raw::process_from_header(c_p);
     let result = Ok(Term::atom(if crate::trace_bp::debugger_supported() {
         arinsal_term::atoms::TRUE
     } else {
@@ -49,9 +47,7 @@ pub(crate) extern "C" fn erl_debugger_instrumentations_0(
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = instrumentation_map(process);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -67,9 +63,7 @@ pub(crate) extern "C" fn erl_debugger_toggle_instrumentations_1(
         return result;
     }
     let [toggles] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = toggle_instrumentations(process, toggles);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -85,9 +79,7 @@ pub(crate) extern "C" fn erl_debugger_register_1(
         return result;
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = register(process, pid);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -103,9 +95,7 @@ pub(crate) extern "C" fn erl_debugger_unregister_2(
         return result;
     }
     let [pid, session] = crate::bif_table::bif_args::<2>(reg);
-    let Some(_process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let _process = crate::proc_create::raw::process_from_header(c_p);
     let result = unregister(pid, session);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -120,9 +110,7 @@ pub(crate) extern "C" fn erl_debugger_whereis_0(
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = whereis(process);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -153,9 +141,7 @@ pub(crate) extern "C" fn erl_debugger_breakpoints_1(
         return result;
     }
     let [module] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = breakpoints(process, module, None);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -171,9 +157,7 @@ pub(crate) extern "C" fn erl_debugger_breakpoints_3(
         return result;
     }
     let [module, function, arity] = crate::bif_table::bif_args::<3>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = breakpoints(process, module, Some((function, arity)));
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -189,9 +173,7 @@ pub(crate) extern "C" fn erl_debugger_stack_frames_2(
         return result;
     }
     let [pid, max_size] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = stack_frames(process, pid, max_size);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -207,9 +189,7 @@ pub(crate) extern "C" fn erl_debugger_peek_stack_frame_slot_4(
         return result;
     }
     let args = crate::bif_table::bif_args::<4>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = peek_stack_frame_slot(process, args[0], args[1], args[2], args[3]);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -225,9 +205,7 @@ pub(crate) extern "C" fn erl_debugger_xregs_count_1(
         return result;
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = xregs_count(process, pid);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
@@ -243,9 +221,7 @@ pub(crate) extern "C" fn erl_debugger_peek_xreg_3(
         return result;
     }
     let [pid, register, max_size] = crate::bif_table::bif_args::<3>(reg);
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = peek_xreg(process, pid, register, max_size);
     crate::natives::bif::bif_ret(c_p, i, result)
 }

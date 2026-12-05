@@ -14,9 +14,7 @@ const BS_GET_INTEGER_EXIT_SENTINEL: u64 = 1;
 // (erts_bs_init_writable), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_init_writable(header: *mut ProcessHeader, size: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let size = crate::native_hooks::from_raw(size).as_small();
     process.ensure_objv(8, &mut []);
     let result = arinsal_bits::init_writable_with_size(size, &mut process.heap);
@@ -49,9 +47,7 @@ pub extern "C" fn erts_bs_get_integer_2(
             .map(crate::native_hooks::raw)
             .unwrap_or_else(|| crate::native_hooks::raw(Term::NON_VALUE));
     }
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return crate::native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     get_integer_inner(process, context, num_bits, flags)
 }
 
@@ -63,9 +59,7 @@ pub extern "C" fn erts_bs_get_binary_2(
     num_bits: u64,
     sub_bits: *mut u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return crate::native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
@@ -88,9 +82,7 @@ pub extern "C" fn erts_bs_get_float_2(
     flags: u32,
     sub_bits: *mut u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return crate::native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
@@ -173,9 +165,8 @@ pub extern "C" fn beam_jit_bs_get_integer(
 ) -> u64 {
     const SMALL_BITS: usize = 60;
 
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(header, reg) else {
-        return crate::native_hooks::raw(Term::NON_VALUE);
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let (Ok(size), Ok(live)) = (usize::try_from(size), usize::try_from(live)) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };

@@ -202,7 +202,7 @@ pub(crate) fn unregister_native_module(code_hdr: usize) {
 /// # Safety
 /// `header` must point to the active process header for the current native frame.
 pub unsafe extern "C" fn arinsal_native_raise(header: *mut ProcessHeader, class: u64, reason: u64) {
-    if header.is_null() || !(1..=3).contains(&class) {
+    if !(1..=3).contains(&class) {
         return;
     }
     // SAFETY: Native code passes the active ProcessHeader in x21 for this hook.

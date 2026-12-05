@@ -282,18 +282,16 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, VmEr
             oflags |= flag;
         }
     }
-    let info = crate::proc_create::MonitorInfo::new(monitor_tag, None).with_dist_target(
-        crate::proc_create::DistTarget::spawn_pending(tag, mld.clone()),
-    );
-    let (mut origin, target) = crate::monitor_link::Monitor::create(
+    // erts_monitor_create(ERTS_MON_TYPE_DIST_PROC, ref, self, am_pending, tag, mon_tag).
+    let (mut origin, target) = crate::proc_create::ProcessMonitor::create(
         crate::monitor_link::node_type::MONITOR_DIST_PROC,
         crate::monitor_link::MonitorReference::ordinary(reference),
         me.into(),
         arinsal_term::Term::atom(arinsal_term::atoms::PENDING),
-        0,
-        info,
-        crate::proc_create::OriginMonitor::Distributed,
+        tag,
+        monitor_tag,
     );
+    origin.set_dist(mld.clone());
     origin.add_flags(oflags);
     process.monitors.insert(origin);
     if let Err(target) = mld.monitor_insert(target) {
@@ -350,9 +348,7 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, VmEr
 
 // Port of erts/emulator/beam/dist.c:5762 (spawn_request_yield_3), OTP-29.1.1.
 extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return Term::NON_VALUE.word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [state, result, tag] = crate::bif_table::bif_args::<3>(reg);
     let sender = process
         .self_pid()

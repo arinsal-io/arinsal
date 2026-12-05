@@ -13,9 +13,7 @@ use arinsal_term::{ErtsMakeHash2Context, Term};
 /// `erlang:phash2/1`.
 // Port of erts/emulator/beam/bif.c (phash2_1), OTP-29.1.1.
 pub(crate) extern "C" fn phash2_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut trap_state = Term::NON_VALUE;
     let hash = trapping_make_hash2(process, term, &mut trap_state);
@@ -36,9 +34,7 @@ pub(crate) extern "C" fn phash2_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u6
     let Some(range) = phash2_range_arg(range_term) else {
         return bif_badarg(c_p);
     };
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let mut trap_state = Term::NON_VALUE;
     let hash = trapping_make_hash2(process, term, &mut trap_state);
     if trap_state != Term::NON_VALUE {
