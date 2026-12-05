@@ -1,3 +1,4 @@
+mod common;
 use arinsal_beam::parse;
 use arinsal_beamops::{
     BeamOpArg, SPECIFIC_OP_NAMES, SpecificOp, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q,
@@ -11,7 +12,7 @@ fn otp29_jit_specific_op_names_and_argument_types() {
     if std::env::var_os("BEAMOPS_DIFF").is_none() {
         return;
     }
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     let all_modules = [
         "lists",
         "maps",

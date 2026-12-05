@@ -1400,6 +1400,17 @@ pub(crate) fn erts_set_gc_state_enable(c_p: *mut Process) -> bool {
     false
 }
 
+// Port of erts/emulator/beam/erl_process.c (erts_set_gc_state, delayed-task move), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub(crate) fn erts_move_delayed_gc_tasks_if_any(c_p: *mut Process) {
+    // SAFETY: MAIN covers the process's delayed-GC slot; `F_DISABLE_GC` was already updated.
+    let delayed = unsafe { erts_psd_set_delayed_gc_task_qs(&mut (*c_p).psd, None) };
+    if let Some(delayed) = delayed {
+        bif_process_fields(c_p.cast()).move_delayed_gc_tasks(delayed);
+    }
+}
+
 // Port of erts/emulator/beam/erl_process.c:14398,14487 (exit calls to cleanup_sys_tasks).
 fn exit_cleanup_sys_tasks(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) -> bool {
     let state = bif_process_fields(c_p.cast())

@@ -236,6 +236,10 @@ pub(crate) fn erl_init(
     // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
     init_modified_timing(arinsal_args::active_emulator_flags().modified_timing_level);
     crate::erl_process::init_default_spo_flags(&arinsal_args::active_emulator_flags());
+    // Port of erts/emulator/beam/erl_init.c:260, 285 (init_global_literals, init_atom_table),
+    // OTP-29.1.1.
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     // The atoms the C initialisers create, in erl_init call order, so that they get the
     // indices erts gives them (flatmap key order, HAMT hash of atom keys).
     crate::boot::erl_init_atoms()?;

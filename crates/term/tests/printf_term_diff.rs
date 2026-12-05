@@ -147,6 +147,7 @@ const CASES: &[(&str, &str)] = &[
 fn printer_matches_erts_term_to_string() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let cases = CASES
         .iter()
         .map(|(name, expression)| format!("{{\"{name}\", fun() -> {expression} end}}"))

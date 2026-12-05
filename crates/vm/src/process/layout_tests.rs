@@ -177,7 +177,7 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
 
 #[test]
 fn trace_frame_kinds_round_trip_through_their_return_addresses() {
-    arinsal_difftest::start_test_allocators();
+    crate::boot::test_init_atoms();
     crate::beam_jit_main::beamasm_init();
     use crate::trace::TraceFrameKind;
     for kind in [

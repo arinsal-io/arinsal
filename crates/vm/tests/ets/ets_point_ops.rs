@@ -4,7 +4,7 @@ use similar_asserts::assert_eq;
 const SOURCE: &str = r#"
 -module(ets_point_ops_diff).
 -export([set_ops/0, ordered_ops/0, shared_ordered_ops/0, shared_set_ops/0, overflow/0, errors/0,
-         resize_list/0, compressed_key/0, fixed_default_rollback/0, default_tuple/0,
+         resize_list/0, compressed_key/0, compressed_lookup/0, fixed_default_rollback/0, default_tuple/0,
          large_hash_directory/0, tree_update_handle/0]).
 
 set_ops() ->
@@ -96,6 +96,19 @@ compressed_key() ->
          Counter = ets:update_counter(T, Key, 2),
          {Counter, ets:lookup_element(T, Key, 3), ets:lookup(T, Key)}
      end || Type <- [set, ordered_set]].
+
+compressed_lookup() ->
+    Big = 1 bsl 100,
+    Bin = binary:copy(<<"refc binary payload">>, 8),
+    Rows = [{{k, [Big]}, #{a => Bin}, [1, 2 | {t, 3.5}], Bin},
+            {plain, 1, [], <<>>},
+            {{k, Big}, make_ref(), self(), fun() -> ok end}],
+    [begin
+         T = ets:new(compressed_lookup, [Type, compressed, public]),
+         [true = ets:insert(T, Row) || Row <- Rows],
+         Found = [ets:lookup(T, element(1, Row)) =:= [Row] || Row <- Rows],
+         {Found, ets:lookup(T, missing), ets:lookup(T, {k, [Big]}) =:= [hd(Rows)]}
+     end || Type <- [set, ordered_set, bag]].
 
 fixed_default_rollback() ->
     [begin
@@ -252,6 +265,16 @@ fn ets_counter_updates_compressed_rows_with_boxed_keys_like_otp() {
         .unwrap();
     reference.load("ets_point_ops_diff", &beam).unwrap();
     run("compressed_key", &reference, &beam);
+}
+
+#[test]
+fn ets_lookup_copies_compressed_rows_with_nested_fields_like_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_point_ops_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_point_ops_diff", &beam).unwrap();
+    run("compressed_lookup", &reference, &beam);
 }
 
 #[test]

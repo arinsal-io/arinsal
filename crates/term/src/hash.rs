@@ -6,7 +6,6 @@ use crate::raw::{self, Cons, WStackDefault, WordStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, MAP,
     MagicBin, NEG_BIG, POS_BIG, ProcessHeap, RECORD, REF, SUB_BITS, Term, TermBuilder,
-    global_atoms,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 
@@ -30,6 +29,65 @@ fn mix(mut a: u32, mut b: u32, mut c: u32) -> u32 {
 fn combine(hash: &mut u32, a: u32, b: u32, constant: u32) {
     *hash = mix(constant.wrapping_add(a), constant.wrapping_add(b), *hash);
 }
+#[inline(always)]
+fn add_tail_bytes(a: &mut u32, b: &mut u32, c: &mut u32, tail: &[u8]) {
+    // Port of `switch (len)` fallthrough in `block_hash_final_bytes`,
+    // erts/emulator/beam/erl_term_hashing.c:483-498, OTP-29.1.1.
+    match tail.len() {
+        0 => {}
+        1 => {
+            *a = a.wrapping_add(u32::from(tail[0]));
+        }
+        2 => {
+            *a = a.wrapping_add(u32::from(u16::from_le_bytes([tail[0], tail[1]])));
+        }
+        3 => {
+            *a = a.wrapping_add(
+                u32::from(u16::from_le_bytes([tail[0], tail[1]])) | (u32::from(tail[2]) << 16),
+            );
+        }
+        4 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        }
+        5 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(u32::from(tail[4]));
+        }
+        6 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(u32::from(u16::from_le_bytes([tail[4], tail[5]])));
+        }
+        7 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(
+                u32::from(u16::from_le_bytes([tail[4], tail[5]])) | (u32::from(tail[6]) << 16),
+            );
+        }
+        8 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]));
+        }
+        9 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]));
+            *c = c.wrapping_add(u32::from(tail[8]) << 8);
+        }
+        10 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]));
+            *c = c.wrapping_add(u32::from(u16::from_le_bytes([tail[8], tail[9]])) << 8);
+        }
+        11 => {
+            *a = a.wrapping_add(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            *b = b.wrapping_add(u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]));
+            *c = c.wrapping_add(
+                (u32::from(u16::from_le_bytes([tail[8], tail[9]])) << 8)
+                    | (u32::from(tail[10]) << 24),
+            );
+        }
+        _ => {}
+    }
+}
 fn block_hash(bytes: &[u8], initial: u32) -> u32 {
     // Port of erts/emulator/beam/erl_term_hashing.c:454-515, OTP-29.1.1.
     let mut a = H;
@@ -44,14 +102,7 @@ fn block_hash(bytes: &[u8], initial: u32) -> u32 {
         (a, b, c) = result;
     }
     c = c.wrapping_add(bytes.len() as u32);
-    for (i, byte) in remaining.iter().enumerate() {
-        match i {
-            0..=3 => a = a.wrapping_add((*byte as u32) << (8 * i)),
-            4..=7 => b = b.wrapping_add((*byte as u32) << (8 * (i - 4))),
-            // Jenkins reserves the low byte of `c` for the total length.
-            _ => c = c.wrapping_add((*byte as u32) << (8 * (i - 7))),
-        }
-    }
+    add_tail_bytes(&mut a, &mut b, &mut c, remaining);
     mix(a, b, c)
 }
 fn mix_state(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
@@ -101,8 +152,9 @@ enum TrapLocation {
 struct BinaryJob {
     processed: usize,
     state: (u32, u32, u32),
-    /// `buf` and `done`, used only when the binary starts inside a byte.
-    copy: Option<(Vec<u8>, bool)>,
+    /// `buf` and `done`, used only when the binary starts inside a byte (`EMPTY` when byte-aligned).
+    buf: raw::Phash2TrapBuf,
+    done: bool,
 }
 
 /// What one call of the trapping binary case produced: the hash, or the trap location.
@@ -138,21 +190,35 @@ pub struct ErtsMakeHash2Context {
 /// `sizeof(ErtsMakeHash2Context)` on a 64-bit build.
 const ERTS_HASH2_CONTEXT_SIZE: usize = 136;
 
+// Port of erts/emulator/beam/erl_term_hashing.c:807 (make_hash2_ctx_bin_dtor), OTP-29.1.1.
+impl Drop for ErtsMakeHash2Context {
+    fn drop(&mut self) {
+        if let TrapLocation::Binary(job) = &mut self.trap_location {
+            job.buf.free_if_allocated();
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_term_hashing.c:817 (hash2_save_trap_state), OTP-29.1.1.
 #[cold]
 #[inline(never)]
 fn hash2_save_trap_state(
     p: &mut ProcessHeap,
     state_mref: Term,
-    context: Option<&mut ErtsMakeHash2Context>,
     s: ErtsEStack<'_, Term, 16>,
-    state: ErtsMakeHash2Context,
+    trap_location: TrapLocation,
+    term: Term,
+    hash: u32,
+    hash_xor_pairs: u32,
 ) -> Term {
-    let mref = if let Some(context) = context {
-        *context = state;
-        s.save(&mut context.stack);
-        state_mref
-    } else {
+    let state = ErtsMakeHash2Context {
+        trap_location,
+        term,
+        hash,
+        hash_xor_pairs,
+        stack: ErtsSavedEStack::new(),
+    };
+    let mref = if state_mref == Term::NON_VALUE {
         let bin = MagicBin::with_erts_payload_size_and_refn(
             state,
             ERTS_HASH2_CONTEXT_SIZE,
@@ -164,6 +230,14 @@ fn hash2_save_trap_state(
         })
         .expect("hash2 context was just allocated");
         mref
+    } else {
+        state_mref
+            .with_magic_payload_mut::<ErtsMakeHash2Context, _>(|context| {
+                *context = state;
+                s.save(&mut context.stack);
+            })
+            .expect("existing hash2 context");
+        state_mref
     };
     p.set_gc_enabled(false);
     p.abi.fcalls = 0;
@@ -192,32 +266,11 @@ fn small_hash_into(hash: &mut u32, n: i64) {
     }
 }
 
+#[inline(always)]
 fn small_hash(n: i64) -> u32 {
     let mut hash = 0;
     small_hash_into(&mut hash, n);
     hash
-}
-
-/// `make_hash2` of an atom or small integer, the cases erts handles before creating its ESTACK.
-// Port of erts/emulator/beam/erl_term_hashing.c (make_hash2_helper, the immediate cases),
-// OTP-29.1.1.
-#[inline(always)]
-pub fn hash2_immediate(term: Term) -> Option<u32> {
-    simple_hash(term)
-}
-
-#[inline]
-fn simple_hash(term: Term) -> Option<u32> {
-    let word = term.word();
-    match word & 15 {
-        11 if word & 63 == 11 => Some(
-            global_atoms()
-                .hash(crate::Atom((word >> 6) as u32))
-                .unwrap(),
-        ),
-        15 => Some(small_hash((word as i64) >> 4)),
-        _ => None,
-    }
 }
 
 #[inline(always)]
@@ -273,20 +326,20 @@ fn block_hash_buffer(state: &mut (u32, u32, u32), bytes: &[u8]) {
 fn block_hash_final_bytes(state: (u32, u32, u32), remaining: &[u8], full_length: usize) -> u32 {
     let (mut a, mut b, mut c) = state;
     c = c.wrapping_add(full_length as u32);
-    for (i, byte) in remaining.iter().enumerate() {
-        match i {
-            0..=3 => a = a.wrapping_add((*byte as u32) << (8 * i)),
-            4..=7 => b = b.wrapping_add((*byte as u32) << (8 * (i - 4))),
-            _ => c = c.wrapping_add((*byte as u32) << (8 * (i - 7))),
-        }
-    }
+    add_tail_bytes(&mut a, &mut b, &mut c, remaining);
     mix(a, b, c)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_tag_exit(kind: &str, word: u64) -> ! {
+    panic!("unsupported {kind} tag in make_hash2(0x{word:X})")
 }
 
 /// `atom_tab(atom_val(term))->slot.bucket.hvalue` as a `Uint32`.
 #[inline(always)]
 fn atom_hvalue(atom: crate::Atom) -> u32 {
-    global_atoms().hash(atom).unwrap()
+    crate::atom::global_atom_hvalue(atom)
 }
 
 /// `fun_val` of a live fun.
@@ -330,17 +383,27 @@ fn push_map_child(s: &mut ErtsEStack<'_, Term, 16>, child: Term) {
     }
 }
 
-/// Hash `term_param` or resume `context`. Write the continuation only on a trap.
+/// Hash `term_param` or resume a trapped magic context. Write the continuation only on a trap.
 // Port of erts/emulator/beam/erl_term_hashing.c:858 (make_hash2_helper), OTP-29.1.1. The simple
-// cases before the estack are `hash2_immediate`. The hash, the term, the iteration count and the
-// ESTACK pointers are locals; a trap copies them into the context.
+// cases before the estack handle atoms and small integers without initializing the ESTACK.
 #[inline(always)]
 fn make_hash2_helper<const CAN_TRAP: bool>(
     term_param: Term,
-    mut context: Option<&mut ErtsMakeHash2Context>,
     mut p: Option<&mut ProcessHeap>,
     trap_state: Option<&mut Term>,
-) -> u32 {
+) -> (u32, bool) {
+    // Port of erts/emulator/beam/erl_term_hashing.c:973-996 (simple cases before estack),
+    // OTP-29.1.1.
+    let param_word = term_param.word();
+    if param_word & 3 == 3 {
+        if param_word & 15 == 15 {
+            return (small_hash((param_word as i64) >> 4), false);
+        }
+        if param_word & 63 == 11 {
+            return (atom_hvalue(crate::Atom((param_word >> 6) as u32)), false);
+        }
+    }
+
     let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
     let mut s = ErtsEStack::new(&mut default);
     // Port of erts/emulator/beam/erl_term_hashing.c:1004 (make_hash2_helper), OTP-29.1.1.
@@ -351,6 +414,8 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
         0
     };
     let mut left = max_iterations;
+    let mut state_mref = Term::NON_VALUE;
+    let mut resumed = false;
     let mut term = term_param;
     let mut hash = 0;
     let mut hash_xor_pairs = 0;
@@ -359,18 +424,14 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
         ($location:expr) => {{
             *trap_state.unwrap() = hash2_save_trap_state(
                 p.unwrap(),
-                term_param,
-                context,
+                state_mref,
                 s,
-                ErtsMakeHash2Context {
-                    trap_location: $location,
-                    term,
-                    hash,
-                    hash_xor_pairs,
-                    stack: ErtsSavedEStack::new(),
-                },
+                $location,
+                term,
+                hash,
+                hash_xor_pairs,
             );
-            return 0;
+            return (0, resumed);
         }};
     }
     macro_rules! trap_location {
@@ -394,7 +455,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         let fcalls = &mut p.as_deref_mut().unwrap().abi.fcalls;
                         *fcalls = (*fcalls - reds).max(0);
                     }
-                    return hash;
+                    return (hash, resumed);
                 }
                 term = s.pop();
                 if term == HASH_MAP_TAIL {
@@ -445,6 +506,18 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                 s.push(cell.tail());
                 term = head;
             }
+        }};
+    }
+    macro_rules! tuple_elements {
+        ($term:expr, $i:expr) => {{
+            let elems = raw::hash_boxed_array($term);
+            let mut i: usize = $i;
+            while i > 1 {
+                i -= 1;
+                s.push(raw::hash_array_term(elems + (i * size_of::<u64>()) as u64));
+                trap_location!(TrapLocation::Arityval { i });
+            }
+            term = raw::hash_array_term(elems);
         }};
     }
     macro_rules! elements {
@@ -528,14 +601,24 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
         }};
     }
     // Each arm goes on behind the trap location it names, and leaves the next term in `term`.
-    if let Some(context) = context.as_deref_mut() {
-        s.restore(&mut context.stack);
-        hash = context.hash;
-        hash_xor_pairs = context.hash_xor_pairs;
-        term = context.term;
-        let location = std::mem::replace(&mut context.trap_location, TrapLocation::Common);
+    let mut resume_location = TrapLocation::Common;
+    if CAN_TRAP
+        && term_param
+            .with_magic_payload_mut::<ErtsMakeHash2Context, _>(|context| {
+                state_mref = term_param;
+                s.restore(&mut context.stack);
+                hash = context.hash;
+                hash_xor_pairs = context.hash_xor_pairs;
+                term = context.term;
+                resume_location =
+                    std::mem::replace(&mut context.trap_location, TrapLocation::Common);
+                p.as_deref_mut().unwrap().set_gc_enabled(true);
+                resumed = true;
+            })
+            .is_some()
+    {
         'resumed: {
-            match location {
+            match resume_location {
                 TrapLocation::Common3 => break 'resumed,
                 TrapLocation::Common => hash2_common!(),
                 TrapLocation::List { ptr, sh, c } => {
@@ -545,7 +628,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                     record_fields!(term, i);
                 }
                 TrapLocation::Arityval { i } => {
-                    elements!(crate::raw::tuple_elements(term, i), i, Arityval::i);
+                    tuple_elements!(term, i);
                 }
                 TrapLocation::Fun { num_free } => {
                     let crate::FunRef::Local { free_vars, .. } = fun_of(term) else {
@@ -576,204 +659,219 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
     'walk: loop {
         'common: {
             let word = term.word();
-            match word & 3 {
-                1 => {
-                    list!(Cons::list_val(term).expect("a list"), 0, 0);
-                    trap_location!(TrapLocation::Common3);
-                    continue 'walk;
-                }
-                2 => {
-                    let header = term.header().unwrap();
-                    match header & 63 {
-                        ARITY => {
-                            let arity = (header >> 6) as usize;
-                            combine(&mut hash, arity as u32, 0, H.wrapping_mul(9));
-                            if arity == 0 {
-                                break 'common;
-                            }
-                            elements!(crate::raw::tuple_elements(term, arity), arity, Arityval::i);
-                        }
-                        RECORD => {
-                            // RECORD_INST_FIELD_COUNT and RECORD_DEF_P in
-                            // erts/emulator/beam/erl_record.h, OTP-29.1.1.
-                            let fields = (header >> 6) as usize - 1;
-                            let definition = raw::hash_array_term(raw::hash_boxed_array(term));
-                            let def_hash = raw::hash_array_term(
-                                raw::hash_boxed_array(definition) + size_of::<u64>() as u64,
-                            )
-                            .as_small()
-                            .unwrap() as u32;
-                            combine(&mut hash, fields as u32, def_hash, H.wrapping_mul(23));
-                            if fields == 0 {
-                                break 'common;
-                            }
-                            record_fields!(term, fields);
-                        }
-                        FUN => match fun_of(term) {
-                            crate::FunRef::Local { entry, free_vars } => {
-                                combine(
-                                    &mut hash,
-                                    free_vars.len() as u32,
-                                    atom_hvalue(entry.module),
-                                    H,
-                                );
-                                combine(&mut hash, entry.index, entry.old_uniq, H);
-                                if free_vars.is_empty() {
-                                    break 'common;
-                                }
-                                elements!(free_vars, free_vars.len(), Fun::num_free);
-                            }
-                            crate::FunRef::Export { entry } => {
-                                combine(&mut hash, entry.arity(), atom_hvalue(entry.module()), H);
-                                combine(
-                                    &mut hash,
-                                    atom_hvalue(entry.function()),
-                                    0,
-                                    H.wrapping_mul(14),
-                                );
-                                break 'common;
-                            }
-                        },
-                        POS_BIG | NEG_BIG => {
-                            big_digits!(term, 0);
+            let tag = word & 3;
+            if tag == 2 {
+                let header = term.header().unwrap();
+                match header & 63 {
+                    ARITY => {
+                        let arity = (header >> 6) as usize;
+                        combine(&mut hash, arity as u32, 0, H.wrapping_mul(9));
+                        if arity == 0 {
                             break 'common;
                         }
-                        FLOAT => {
-                            let mut bits = crate::raw::float_value(term).unwrap().to_bits();
-                            if f64::from_bits(bits) == 0.0 {
-                                bits = 0;
-                            }
+                        tuple_elements!(term, arity);
+                    }
+                    RECORD => {
+                        // RECORD_INST_FIELD_COUNT and RECORD_DEF_P in
+                        // erts/emulator/beam/erl_record.h, OTP-29.1.1.
+                        let fields = (header >> 6) as usize - 1;
+                        let definition = raw::hash_array_term(raw::hash_boxed_array(term));
+                        let def_hash = raw::hash_array_term(
+                            raw::hash_boxed_array(definition) + size_of::<u64>() as u64,
+                        )
+                        .as_small()
+                        .unwrap() as u32;
+                        combine(&mut hash, fields as u32, def_hash, H.wrapping_mul(23));
+                        if fields == 0 {
+                            break 'common;
+                        }
+                        record_fields!(term, fields);
+                    }
+                    FUN => match fun_of(term) {
+                        crate::FunRef::Local { entry, free_vars } => {
                             combine(
                                 &mut hash,
-                                (bits >> 32) as u32,
-                                bits as u32,
-                                H.wrapping_mul(12),
+                                free_vars.len() as u32,
+                                atom_hvalue(entry.module),
+                                H,
                             );
-                            break 'common;
+                            combine(&mut hash, entry.index, entry.old_uniq, H);
+                            if free_vars.is_empty() {
+                                break 'common;
+                            }
+                            elements!(free_vars, free_vars.len(), Fun::num_free);
                         }
-                        REF => {
+                        crate::FunRef::Export { entry } => {
+                            combine(&mut hash, entry.arity(), atom_hvalue(entry.module()), H);
                             combine(
                                 &mut hash,
-                                raw::internal_ref_number(term),
+                                atom_hvalue(entry.function()),
                                 0,
-                                H.wrapping_mul(7),
+                                H.wrapping_mul(14),
                             );
                             break 'common;
                         }
-                        EXTERNAL_REF => {
-                            let number = (raw::external_thing_data(term) >> 32) as u32;
-                            combine(&mut hash, number, 0, H.wrapping_mul(7));
-                            break 'common;
-                        }
-                        EXTERNAL_PID => {
-                            let number = raw::external_thing_data(term) as u32;
-                            combine(&mut hash, number, 0, H.wrapping_mul(5));
-                            break 'common;
-                        }
-                        EXTERNAL_PORT => {
-                            let number = raw::external_thing_data(term);
-                            combine(
-                                &mut hash,
-                                number as u32,
-                                (number >> 32) as u32,
-                                H.wrapping_mul(6),
-                            );
-                            break 'common;
-                        }
-                        MAP => {
-                            let header = term.header().unwrap();
-                            let subtag = (header >> 6) & 3;
-                            // HAMT_SUBTAG_NODE_BITMAP has no size word.
-                            if subtag != 1 {
-                                let size = crate::hamt::len(term);
-                                combine(&mut hash, size as u32, 0, H.wrapping_mul(16));
-                                if size == 0 {
-                                    break 'common;
-                                }
-                                s.push(Term(u64::from(hash_xor_pairs)));
-                                s.push(Term(u64::from(hash)));
-                                s.push(HASH_MAP_TAIL);
-                                hash = 0;
-                                hash_xor_pairs = 0;
-                            }
-                            if subtag == 0 {
-                                flatmap_pairs!(term, None);
-                            } else {
-                                map_children!(term, 0);
-                            }
-                            break 'common;
-                        }
-                        BIN_REF | HEAP_BITS | SUB_BITS => {
-                            let view = bitstring_of(term);
-                            let bit_len = view.bit_len();
-                            let size = (bit_len / 8) & 0xFFFF_FFFF;
-                            let bitsize = bit_len % 8;
-                            let iters_for_bin = ((size / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
-                            let con = H.wrapping_mul(13).wrapping_add(hash);
-                            if size == 0 && bitsize == 0 {
-                                hash = con;
-                            } else if view.start_bit().is_multiple_of(8)
-                                && (!CAN_TRAP || left - iters_for_bin > 0)
-                            {
-                                if CAN_TRAP {
-                                    left -= iters_for_bin;
-                                }
-                                let data = aligned_binary(&view, size, bitsize);
-                                hash = block_hash(&data[..size], con);
-                                if bitsize > 0 {
-                                    hash = binary_tail_byte(hash, data[size], bitsize);
-                                }
-                            } else if !CAN_TRAP || left - iters_for_bin > 0 {
-                                if CAN_TRAP {
-                                    left -= iters_for_bin;
-                                }
-                                hash = copied_binary_hash(&view, size, bitsize, con);
-                            } else {
-                                binary_step!(trapping_binary(hash, term, None, left));
-                            }
-                            break 'common;
-                        }
-                        _ => panic!("unsupported boxed tag in make_hash2"),
+                    },
+                    POS_BIG | NEG_BIG => {
+                        big_digits!(term, 0);
+                        break 'common;
                     }
-                }
-                3 => {
-                    match word & 15 {
-                        3 => match term.identity().unwrap() {
-                            crate::Identity::Pid { index, .. } => {
-                                combine(&mut hash, index, 0, H.wrapping_mul(5))
-                            }
-                            _ => unreachable!(),
-                        },
-                        7 => match term.identity().unwrap() {
-                            crate::Identity::Port { id, .. } => {
-                                combine(&mut hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6))
-                            }
-                            _ => unreachable!(),
-                        },
-                        11 => match word & 63 {
-                            11 => {
-                                let value = atom_hvalue(crate::Atom((word >> 6) as u32));
-                                if hash == 0 {
-                                    hash = value;
-                                } else {
-                                    combine(&mut hash, value, 0, H.wrapping_mul(3));
-                                }
-                            }
-                            59 => {
-                                if hash == 0 {
-                                    hash = 3_468_870_702;
-                                } else {
-                                    combine(&mut hash, 2, 0, H.wrapping_mul(2));
-                                }
-                            }
-                            _ => panic!("unsupported immediate2 tag in make_hash2"),
-                        },
-                        15 => small_hash_into(&mut hash, (word as i64) >> 4),
-                        _ => panic!("unsupported immediate tag in make_hash2"),
+                    FLOAT => {
+                        let mut bits = crate::raw::float_value(term).unwrap().to_bits();
+                        if f64::from_bits(bits) == 0.0 {
+                            bits = 0;
+                        }
+                        combine(
+                            &mut hash,
+                            (bits >> 32) as u32,
+                            bits as u32,
+                            H.wrapping_mul(12),
+                        );
+                        break 'common;
                     }
-                    break 'common;
+                    REF => {
+                        combine(
+                            &mut hash,
+                            raw::internal_ref_number(term),
+                            0,
+                            H.wrapping_mul(7),
+                        );
+                        break 'common;
+                    }
+                    EXTERNAL_REF => {
+                        let number = (raw::external_thing_data(term) >> 32) as u32;
+                        combine(&mut hash, number, 0, H.wrapping_mul(7));
+                        break 'common;
+                    }
+                    EXTERNAL_PID => {
+                        let number = raw::external_thing_data(term) as u32;
+                        combine(&mut hash, number, 0, H.wrapping_mul(5));
+                        break 'common;
+                    }
+                    EXTERNAL_PORT => {
+                        let number = raw::external_thing_data(term);
+                        combine(
+                            &mut hash,
+                            number as u32,
+                            (number >> 32) as u32,
+                            H.wrapping_mul(6),
+                        );
+                        break 'common;
+                    }
+                    MAP => {
+                        let header = term.header().unwrap();
+                        let subtag = (header >> 6) & 3;
+                        // HAMT_SUBTAG_NODE_BITMAP has no size word.
+                        if subtag != 1 {
+                            let size = crate::hamt::len(term);
+                            combine(&mut hash, size as u32, 0, H.wrapping_mul(16));
+                            if size == 0 {
+                                break 'common;
+                            }
+                            s.push(Term(u64::from(hash_xor_pairs)));
+                            s.push(Term(u64::from(hash)));
+                            s.push(HASH_MAP_TAIL);
+                            hash = 0;
+                            hash_xor_pairs = 0;
+                        }
+                        if subtag == 0 {
+                            flatmap_pairs!(term, None);
+                        } else {
+                            map_children!(term, 0);
+                        }
+                        break 'common;
+                    }
+                    BIN_REF | HEAP_BITS | SUB_BITS => {
+                        enum BitstringFast {
+                            Done(u32, i64),
+                            Trap,
+                        }
+                        let res =
+                            raw::with_bitstring_hash_bytes(term, move |bytes, bitoffs, bit_len| {
+                                let size = (bit_len / 8) & 0xFFFF_FFFF;
+                                let bitsize = bit_len % 8;
+                                let iters_for_bin =
+                                    ((size / BLOCK_HASH_BYTES_PER_ITER) as i64).max(1);
+                                let con = H.wrapping_mul(13).wrapping_add(hash);
+                                let mut next_left = left;
+                                if size == 0 && bitsize == 0 {
+                                    BitstringFast::Done(con, next_left)
+                                } else if bitoffs == 0
+                                    && (!CAN_TRAP || next_left - iters_for_bin > 0)
+                                {
+                                    if CAN_TRAP {
+                                        next_left -= iters_for_bin;
+                                    }
+                                    let mut h = block_hash(&bytes[..size], con);
+                                    if bitsize > 0 {
+                                        h = binary_tail_byte(h, bytes[size], bitsize);
+                                    }
+                                    BitstringFast::Done(h, next_left)
+                                } else if !CAN_TRAP || next_left - iters_for_bin > 0 {
+                                    if CAN_TRAP {
+                                        next_left -= iters_for_bin;
+                                    }
+                                    let h = copied_binary_hash(bytes, bitoffs, size, bitsize, con);
+                                    BitstringFast::Done(h, next_left)
+                                } else {
+                                    BitstringFast::Trap
+                                }
+                            });
+                        match res {
+                            BitstringFast::Done(h, l) => {
+                                hash = h;
+                                left = l;
+                            }
+                            BitstringFast::Trap => match trapping_binary(hash, term, None, left) {
+                                BinaryStep::Done { hash: h, left: l } => {
+                                    hash = h;
+                                    left = l;
+                                }
+                                BinaryStep::Trap(job) => {
+                                    save_trap!(TrapLocation::Binary(job));
+                                }
+                            },
+                        }
+                        break 'common;
+                    }
+                    _ => invalid_tag_exit("boxed", header),
                 }
-                _ => panic!("unsupported primary tag in make_hash2"),
+            } else if tag == 3 {
+                let imm2 = word & 63;
+                if imm2 == 11 {
+                    let value = atom_hvalue(crate::Atom((word >> 6) as u32));
+                    if hash == 0 {
+                        hash = value;
+                    } else {
+                        combine(&mut hash, value, 0, H.wrapping_mul(3));
+                    }
+                } else if word & 15 == 15 {
+                    small_hash_into(&mut hash, (word as i64) >> 4);
+                } else if imm2 == 59 {
+                    if hash == 0 {
+                        hash = 3_468_870_702;
+                    } else {
+                        combine(&mut hash, 2, 0, H.wrapping_mul(2));
+                    }
+                } else if word & 15 == 3 {
+                    combine(&mut hash, term.as_pid().unwrap().0, 0, H.wrapping_mul(5));
+                } else if word & 15 == 7 {
+                    let id = term.as_port().unwrap();
+                    combine(&mut hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6));
+                } else {
+                    invalid_tag_exit("immediate", word);
+                }
+                break 'common;
+            } else if let Some(cell) = Cons::list_val(term) {
+                if word & 1 == 0 {
+                    std::hint::cold_path();
+                    invalid_tag_exit("primary", word);
+                }
+                list!(cell, 0, 0);
+                trap_location!(TrapLocation::Common3);
+                continue 'walk;
+            } else {
+                unreachable!("word & 3 == 2 handled above");
             }
             // A compound case: its first part is the next term.
             trap_location!(TrapLocation::Common3);
@@ -787,14 +885,11 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
 /// The bit-offset binary that needs no trap: copied whole, then hashed.
 // Port of the third binary branch of make_hash2_helper (ERTS_ALC_T_TMP buffer),
 // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
-fn copied_binary_hash(view: &crate::BinaryRef<'_>, size: usize, bitsize: usize, con: u32) -> u32 {
+#[cold]
+#[inline(never)]
+fn copied_binary_hash(bytes: &[u8], bitoffs: usize, size: usize, bitsize: usize, con: u32) -> u32 {
     let mut scratch = vec![0; size + usize::from(bitsize != 0)];
-    copy_bit_range(
-        view.bytes(),
-        view.start_bit(),
-        &mut scratch,
-        size * 8 + bitsize,
-    );
+    copy_bit_range(bytes, bitoffs, &mut scratch, size * 8 + bitsize);
     let hash = block_hash(&scratch[..size], con);
     if bitsize > 0 {
         binary_tail_byte(hash, scratch[size], bitsize)
@@ -837,7 +932,8 @@ fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: 
                     return BinaryStep::Trap(BinaryJob {
                         processed,
                         state,
-                        copy: None,
+                        buf: raw::Phash2TrapBuf::EMPTY,
+                        done: false,
                     });
                 }
                 if size - processed < BLOCK_HASH_BYTES_PER_ITER {
@@ -854,18 +950,12 @@ fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: 
 
     let nr_bytes = size + usize::from(bitsize != 0);
     let nr_bits = size * 8 + bitsize;
-    let (mut processed, mut state, mut buffer, mut done) = match resumed {
-        Some(job) => {
-            let (buffer, done) = job.copy.expect("a bit-offset binary keeps its copy buffer");
-            (job.processed, job.state, buffer, done)
-        }
-        None => (
-            0,
-            (H, H, con),
-            vec![0; nr_bytes.min(BINARY_BUFFER_SIZE)],
-            false,
-        ),
+    let buf_len = nr_bytes.min(BINARY_BUFFER_SIZE);
+    let (mut processed, mut state, mut buf, mut done) = match resumed {
+        Some(job) => (job.processed, job.state, job.buf, job.done),
+        None => (0, (H, H, con), raw::Phash2TrapBuf::alloc(buf_len), false),
     };
+    let buffer = buf.as_mut_slice();
     // The last window, which leaves the tail in `buffer`, is always copied: `while (!ctx.done)`.
     while !done {
         let bytes_left = size - processed;
@@ -877,7 +967,7 @@ fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: 
         copy_bit_range(
             view.bytes(),
             view.start_bit() + processed * 8,
-            &mut buffer,
+            buffer,
             bits_to_copy,
         );
         block_hash_buffer(&mut state, &buffer[..to_process]);
@@ -887,7 +977,8 @@ fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: 
             return BinaryStep::Trap(BinaryJob {
                 processed,
                 state,
-                copy: Some((buffer, done)),
+                buf,
+                done,
             });
         }
     }
@@ -902,6 +993,7 @@ fn trapping_binary(hash: u32, term: Term, resumed: Option<BinaryJob>, mut left: 
     if bitsize > 0 {
         hash = binary_tail_byte(hash, buffer[nr_bytes - last_buffer_start - 1], bitsize);
     }
+    buf.free_if_allocated();
     BinaryStep::Done { hash, left }
 }
 
@@ -916,30 +1008,17 @@ fn binary_tail_byte(mut hash: u32, byte: u8, bitsize: usize) -> u32 {
     hash
 }
 
-/// Start `make_hash2_helper` on a term, after `hash2_immediate` did not decide it.
+/// Port of erts/emulator/beam/erl_term_hashing.c:1604 (`trapping_make_hash2`), OTP-29.1.1.
+/// Returns `(hash, resumed_from_magic_context)`.
 #[inline(always)]
-pub fn trapping_make_hash2(term: Term, p: &mut ProcessHeap, trap_state: &mut Term) -> u32 {
-    make_hash2_helper::<true>(term, None, Some(p), Some(trap_state))
-}
-
-/// Go on with the state a trap saved.
-#[inline(never)]
-pub fn resume_make_hash2(
-    state_mref: Term,
-    context: &mut ErtsMakeHash2Context,
-    p: &mut ProcessHeap,
-    trap_state: &mut Term,
-) -> u32 {
-    make_hash2_helper::<true>(state_mref, Some(context), Some(p), Some(trap_state))
+pub fn trapping_make_hash2(term: Term, p: &mut ProcessHeap, trap_state: &mut Term) -> (u32, bool) {
+    make_hash2_helper::<true>(term, Some(p), Some(trap_state))
 }
 
 /// Compute OTP's `make_hash2` for supported term kinds.
-/// Port of `erts/emulator/beam/erl_term_hashing.c:858` (`make_hash2_helper`), OTP-29.1.1.
+/// Port of `erts/emulator/beam/erl_term_hashing.c:1598` (`make_hash2`), OTP-29.1.1.
 pub fn make_hash2(term: Term) -> u32 {
-    if let Some(hash) = simple_hash(term) {
-        return hash;
-    }
-    make_hash2_helper::<false>(term, None, None, None)
+    make_hash2_helper::<false>(term, None, None).0
 }
 /// OTP `phash2/1`, using its fixed 27-bit range.
 pub fn phash2(term: Term) -> u32 {

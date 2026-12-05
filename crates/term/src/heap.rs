@@ -954,6 +954,28 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
             end,
         }
     }
+    /// A static factory over the caller's `[hp, end)` block: nothing is allocated.
+    ///
+    /// Port of `erts_factory_static_init` in erts/emulator/beam/erl_message.c, OTP-29.1.1.
+    #[inline(always)]
+    pub fn static_init(heap: &'a mut H, hp: *mut u64, end: *mut u64) -> Self {
+        Self {
+            heap,
+            start: hp,
+            cur: hp,
+            end,
+        }
+    }
+    /// Close a static factory and return its cursor; the block stays the caller's.
+    ///
+    /// Port of `erts_factory_close` for `FACTORY_STATIC` in erts/emulator/beam/erl_message.c,
+    /// OTP-29.1.1: no `HRelease`, no filler.
+    #[inline(always)]
+    pub fn close_static(self) -> *mut u64 {
+        let cur = self.cur;
+        std::mem::forget(self);
+        cur
+    }
     /// Reattach a reservation suspended by [`Self::suspend`].
     pub fn resume(heap: &'a mut H, state: HeapReservationState) -> Self {
         assert_eq!(heap.allocator_identity(), state.allocator);

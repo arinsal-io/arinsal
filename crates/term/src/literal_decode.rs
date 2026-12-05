@@ -569,6 +569,7 @@ mod tests {
     fn matches_the_general_decoder() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
+        crate::init_atom_table();
         let samples = vec![
             OwnedTerm::Int(0),
             OwnedTerm::Int(255),
@@ -720,6 +721,7 @@ mod tests {
     fn malformed_input_is_an_error() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
+        crate::init_atom_table();
         let mut heap = VecHeap::new_literal();
         let mut bad =
             |bytes: &[u8]| assert!(decode_literal(bytes, &mut heap).is_none(), "{bytes:?}");

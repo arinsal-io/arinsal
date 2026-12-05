@@ -4384,7 +4384,7 @@ run() ->
 
     #[test]
     fn dist_output_encodes_distribution_header_and_send_control() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         let mut state = DistState::new(11, Pid::new(1, 2), node_tables::DFLAG_DIST_DEFAULT);
         let mut heap = arinsal_term::VecHeap::new();
         let control_owned = OwnedTerm::tuple(vec![
@@ -4415,7 +4415,7 @@ run() ->
 
     #[test]
     fn dist_output_without_header_flags_is_pass_through() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         let mut state = DistState::new(11, Pid::new(1, 2), 0);
         let mut heap = arinsal_term::VecHeap::new();
         let control = heap_term(
@@ -4433,7 +4433,7 @@ run() ->
 
     #[test]
     fn dist_pending_signal_is_finalized_with_the_connection_flags() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         let mut heap = arinsal_term::VecHeap::new();
         let control = heap_term(
             &mut heap,
@@ -4457,7 +4457,7 @@ run() ->
 
     #[test]
     fn dist_queue_accounts_for_pending_bytes() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         let mut state = DistState::new(12, Pid::new(1, 0), 0);
         let mut heap = arinsal_term::VecHeap::new();
         let control = heap_term(&mut heap, &OwnedTerm::tuple(vec![OwnedTerm::Int(2)]));
@@ -4470,7 +4470,7 @@ run() ->
 
     #[test]
     fn dist_get_size_option_accepts_only_booleans() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         assert_eq!(
             boolean_value(Term::atom(arinsal_term::atoms::TRUE)),
             Some(true)
@@ -4484,7 +4484,7 @@ run() ->
 
     #[test]
     fn dist_cached_round_trip_costs_by_payload_size() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         use std::time::Instant;
 
         for size in [0_usize, 32, 128, 1024] {

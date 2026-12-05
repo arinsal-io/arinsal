@@ -26,6 +26,13 @@ mod transform_helpers;
 
 #[cfg(test)]
 mod transform_helpers_tests;
+
+#[cfg(test)]
+pub(crate) fn init_test_runtime() {
+    arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
+}
 use arinsal_beam::BeamFile;
 
 /// The opcode tables of the erts build, as text (for comparison with a real erts's tables).

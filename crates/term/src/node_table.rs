@@ -397,6 +397,8 @@ mod tests {
     #[test]
     fn one_entry_per_sysname_and_creation() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_global_literals();
+        crate::init_atom_table();
         set_node_tab_delete_delay(0);
         let name = atom("node_table_unit_a@127.0.0.1");
         let a = Node::new(name, 7);
@@ -420,6 +422,8 @@ mod tests {
     #[test]
     fn deleted_entry_is_recreated() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_global_literals();
+        crate::init_atom_table();
         set_node_tab_delete_delay(0);
         let name = atom("node_table_unit_b@127.0.0.1");
         drop(Node::new(name, 1));
@@ -432,6 +436,8 @@ mod tests {
     #[test]
     fn delayed_delete_rechecks_the_reference_count() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_global_literals();
+        crate::init_atom_table();
         const DELAY_MS: u64 = 40;
         set_node_tab_delete_delay(DELAY_MS as i64);
         let name = atom("node_table_unit_delayed@127.0.0.1");

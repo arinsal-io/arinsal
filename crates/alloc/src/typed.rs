@@ -175,6 +175,9 @@ impl ErtsAlcType {
     pub const TMP: Self = Self::named("TMP");
     /// Map BIF work arrays and continuation state (`ERTS_ALC_T_MAP_TRAP`).
     pub const MAP_TRAP: Self = Self::named("MAP_TRAP");
+    /// `phash2` trapping unaligned binary scratch buffers (`ERTS_ALC_T_PHASH2_TRAP`).
+    // Port of erts/emulator/beam/erl_alloc.types, OTP-29.1.1.
+    pub const PHASH2_TRAP: Self = Self::named("PHASH2_TRAP");
     /// List BIF trap work arrays (`ERTS_ALC_T_LIST_TRAP`), served by sl_alloc.
     // Port of erts/emulator/beam/erl_alloc.types:289, OTP-29.1.1.
     pub const LIST_TRAP: Self = Self::named("LIST_TRAP");

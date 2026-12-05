@@ -5,8 +5,7 @@
 //! frequent-read side of `ERTS_ATOM_TABLE_LOCK`; insertion takes the write side.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::Term;
 use crate::heap::TermBuilder;
@@ -724,9 +723,7 @@ fn analyze_utf8(source: &[u8], max_chars: usize) -> Utf8Scan {
     }
 }
 
-static GLOBAL: OnceLock<AtomTable> = OnceLock::new();
-static ATOM_TABLE_LIMIT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(DEFAULT_ATOM_TABLE_LIMIT);
+static ATOM_TABLE_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_ATOM_TABLE_LIMIT);
 
 /// Set `+t` before the process-wide table is created.
 ///
@@ -737,13 +734,35 @@ pub fn set_atom_table_limit(limit: usize) {
     ATOM_TABLE_LIMIT.store(limit, Ordering::Relaxed);
 }
 
+/// Initialise the process-wide atom table (`erts_atom_table`), after `init_global_literals`.
+// Port of erts/emulator/beam/atom.c (init_atom_table), OTP-29.1.1.
+pub fn init_atom_table() {
+    crate::raw::atom_table::init(|| AtomTable::new(ATOM_TABLE_LIMIT.load(Ordering::Relaxed)));
+}
+
 /// The process-wide atom table. The default limit is 1,048,576 entries.
+///
+/// # Panics (debug builds)
+/// Panics if [`init_atom_table`] has not been called first.
+#[inline(always)]
 pub fn global_atoms() -> &'static AtomTable {
-    GLOBAL.get_or_init(|| {
-        // Port of erl_init.c:260/285: init_global_literals runs before init_atom_table.
-        crate::init_global_literals();
-        AtomTable::new(ATOM_TABLE_LIMIT.load(Ordering::Relaxed))
-    })
+    crate::raw::atom_table::get()
+}
+
+/// Low 32 bits of the atom's bucket hash (`atom_tab(atom_val(term))->slot.bucket.hvalue`).
+///
+/// Unlike [`AtomTable::hash`], callers pass an `Atom` from a live term whose index was already
+/// published into the global atom table, matching `erts_index_lookup` without `entries` bounds
+/// checks on every lookup.
+// Port of erts/emulator/beam/atom.h (`atom_tab`) and index.h:79 (`erts_index_lookup`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn global_atom_hvalue(atom: Atom) -> u32 {
+    crate::raw::index_lookup_published::<crate::index_table::IndexSlot>(
+        global_atoms().index.seg_table_ptr(),
+        atom.0 as usize,
+        crate::index_table::INDEX_PAGE_SHIFT,
+    )
+    .hvalue() as u32
 }
 
 #[cfg(test)]

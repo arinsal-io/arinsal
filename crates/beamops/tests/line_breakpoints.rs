@@ -1,3 +1,4 @@
+mod common;
 use arinsal_beam::parse;
 use arinsal_beamops::{transform_module, transform_module_with_line_breakpoints};
 use arinsal_term_test_symbols as _;
@@ -5,7 +6,7 @@ use std::{fs, process::Command};
 
 #[test]
 fn debugger_line_breakpoint_rewrite_obeys_load_flag() {
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     let dir = std::env::temp_dir().join(format!(
         "arinsal-beamops-line-breakpoints-{}",
         std::process::id()

@@ -163,6 +163,7 @@ fn scheduler() -> &'static (
         // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
         arinsal_alloc::typed::start_test_allocators();
         arinsal_term::init_global_literals();
+        arinsal_term::init_atom_table();
         let ga = BeamGlobalAssembler::new(super::beam_asm_global::ProcessOffsets {
             state: 0,
             sig_qs_save: 0,

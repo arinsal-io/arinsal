@@ -779,8 +779,7 @@ mod tests {
 
     #[test]
     fn binary_select_orders_atoms_by_raw_term_word() {
-        arinsal_alloc::typed::start_test_allocators();
-        arinsal_term::init_global_literals();
+        crate::init_test_runtime();
         let atoms = global_atoms();
         let zzz = Term::atom(atoms.intern("zzx2a_select_crash").unwrap());
         let aaa = Term::atom(atoms.intern("aax2a_select_crash").unwrap());

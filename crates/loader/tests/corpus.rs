@@ -20,6 +20,7 @@ fn beams(root: &Path, files: &mut Vec<PathBuf>) {
 fn otp_and_elixir_corpus_loads() {
     arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     arinsal_loader::beamfile_init();
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")

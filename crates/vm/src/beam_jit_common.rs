@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn printable_return_address_skips_a_trace_frame() {
-        arinsal_difftest::start_test_allocators();
+        crate::boot::test_init_atoms();
         crate::beam_jit_main::beamasm_init();
         let continuation = 0x1234_5678_u64;
         for kind in [

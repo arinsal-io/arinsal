@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn map_and_node_bifs_match_erts_dump() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_test_runtime();
         let dump = erts_dump("sets").expect("OTP 29.1.1 jdump for sets");
         let map_key = complete_blocks(&dump, "bif_is_map_key_bjssd")
             .into_iter()

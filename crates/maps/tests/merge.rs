@@ -1,6 +1,7 @@
 //! Differential tests of `maps:merge/2`, `maps:from_list/1` and `maps:from_keys/2`
 //! against `erl`: iteration order, flat size and structural sharing
 //! (`erts_debug:size/1` of the inputs and the result together).
+mod common;
 use arinsal_term_test_symbols as _;
 
 use arinsal_maps::{
@@ -128,8 +129,7 @@ const CASES: &[(i64, i64, i64)] = &[
 
 #[test]
 fn differential_merge_order_and_sharing() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let eval = format!(
         "lists:foreach(fun({{A,B,Off}}) -> \
            L = maps:from_list([{{K,K}} || K <- lists:seq(1,A)]), \
@@ -168,8 +168,7 @@ fn erl_cases() -> String {
 
 #[test]
 fn merge_deep_hash_prefix_matches_otp() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     // OTP map_SUITE's maps:merge/2 case uses these two keys for a deep collision.
     let left_key = 764_492_191;
     let right_key = 2_361_333_849;
@@ -199,8 +198,7 @@ fn merge_deep_hash_prefix_matches_otp() {
 
 #[test]
 fn yielding_merge_collision_tuples_matches_otp_values() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let Some(expected) = erl_lines(
         "A=[{1,10},{3,30},{5,50}], B=[{2,20},{3,300},{4,40}], C=[{3,3000}], \
          lists:foreach(fun({L,R}) -> M=maps:merge(maps:from_list(L),maps:from_list(R)), \
@@ -244,8 +242,7 @@ fn yielding_merge_collision_tuples_matches_otp_values() {
 
 #[test]
 fn yielding_merge_matches_unbounded_merge() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     let left = int_map(&mut heap, 1..=5000, 0);
     let right = int_map(&mut heap, 2500..=7500, 7);
@@ -267,8 +264,7 @@ fn yielding_merge_matches_unbounded_merge() {
 
 #[test]
 fn merge_reuses_shared_hamt_subtrees_like_erts() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let expected = erl_lines(
         "A=maps:from_list([{K,K}||K<-lists:seq(1,1000)]),B=maps:put(2000,2000,A),M=maps:merge(A,B),io:format(\"~p~n\",[erts_debug:same(M,B)]),halt().",
     );
@@ -287,8 +283,7 @@ type Attempt<'a> = dyn Fn(&mut ProcessHeap) -> Result<Term, MapError> + 'a;
 
 #[test]
 fn small_young_heap_spills_map_results_into_heap_fragments() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let mut heap = VecHeap::new();
     let left = int_map(&mut heap, 1..=200, 0);
     let right = int_map(&mut heap, 150..=400, 3);
@@ -320,8 +315,7 @@ fn small_young_heap_spills_map_results_into_heap_fragments() {
 
 #[test]
 fn differential_from_list_and_from_keys() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
+    common::init_test_runtime();
     let cases: &[(i64, i64)] = &[
         (0, 1),
         (1, 1),

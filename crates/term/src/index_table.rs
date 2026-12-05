@@ -480,6 +480,13 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         self.name
     }
 
+    /// Base pointer of the two-level index segment array (`t->seg_table`).
+    // Port of erts/emulator/beam/index.h:48 (`IndexTable.seg_table`), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn seg_table_ptr(&self) -> *const AtomicUsize {
+        self.seg_table as *const AtomicUsize
+    }
+
     fn seg_word(&self, seg: usize) -> Option<&AtomicUsize> {
         if seg >= self.seg_len {
             return None;

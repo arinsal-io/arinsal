@@ -3259,7 +3259,11 @@ mod tests {
 
     fn start_test_allocators() {
         static START: std::sync::Once = std::sync::Once::new();
-        START.call_once(|| arinsal_alloc::typed::configure(1, 0).unwrap());
+        START.call_once(|| {
+            arinsal_alloc::typed::configure(1, 0).unwrap();
+            arinsal_term::init_global_literals();
+            arinsal_term::init_atom_table();
+        });
     }
 
     /// The signal value of the monitor tests: a half in transit becomes a handle again.

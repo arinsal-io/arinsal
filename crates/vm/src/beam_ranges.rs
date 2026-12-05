@@ -230,9 +230,7 @@ mod tests {
 
     #[test]
     fn native_range_becomes_visible_when_its_code_index_commits() {
-        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
-        crate::boot::early_init(1, 1).expect("early_init");
-        crate::boot::early_init_thread_topology(1);
+        crate::boot::test_init_atoms();
         erts_code_ix_init();
         crate::module::init_module_table();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
@@ -280,9 +278,7 @@ mod tests {
     // live ranges, keeping just the new image at that address.
     #[test]
     fn purge_reload_omits_retired_ranges_at_end_staging() {
-        // erl_init.c (early_init): erts_thr_late_init precedes every table lock.
-        crate::boot::early_init(1, 1).expect("early_init");
-        crate::boot::early_init_thread_topology(1);
+        crate::boot::test_init_atoms();
         erts_code_ix_init();
         crate::module::init_module_table();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.

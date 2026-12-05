@@ -53,7 +53,7 @@ pub use arinsal_alloc::raw::OwnedBinaryRef;
 pub use arinsal_erts_process::sched_random::erts_sched_local_random_no_scheduler;
 pub use atom::{
     Atom, AtomEncoding, AtomEntryRef, AtomError, AtomMemory, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
-    HashInfo, IndexInfo, atoms, global_atoms, set_atom_table_limit,
+    HashInfo, IndexInfo, atoms, global_atoms, init_atom_table, set_atom_table_limit,
 };
 pub use bits::{
     BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
@@ -97,8 +97,8 @@ pub use hamt::{
 };
 pub use hamt_yield::{HashmapBuild, MapNodeChildren, MapReverseIter, hashmap_leaf_pair};
 pub use hash::{
-    ErtsMakeHash2Context, HASH2_ITERATIONS_PER_RED, hash2_immediate, make_hash, make_hash2, phash,
-    phash2, phash2_range, resume_make_hash2, trapping_make_hash2,
+    ErtsMakeHash2Context, HASH2_ITERATIONS_PER_RED, make_hash, make_hash2, phash, phash2,
+    phash2_range, trapping_make_hash2,
 };
 pub use heap::{
     BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap,

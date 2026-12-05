@@ -251,3 +251,10 @@ const _: () = {
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time_i) == 16512);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time) == 16520);
 };
+
+#[cfg(test)]
+pub(crate) fn init_test_runtime() {
+    arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
+}

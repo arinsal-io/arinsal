@@ -5,6 +5,7 @@
 //!
 //! `BEAMOPS_GOLDEN_WRITE=1 cargo test --release -p arinsal_beamops --test golden` rewrites the
 //! fixtures from the current engine.
+mod common;
 use arinsal_term_test_symbols as _;
 
 use arinsal_beam::parse;
@@ -179,13 +180,13 @@ fn check(fixture_name: &str, hashes: &BTreeMap<String, (u64, u64)>) {
 /// keys by atom, so the output depends on the order of the atoms, and the digests with it.
 #[test]
 fn modules_transform_as_recorded() {
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     otp_modules_transform_as_recorded();
     elixir_modules_transform_as_recorded();
 }
 
 fn otp_modules_transform_as_recorded() {
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     let Some(dirs) = erl_output(
         "io:format(\"~s\", [string:join([P || P <- code:get_path(), P =/= \".\"], \"\\n\")]), halt().",
     ) else {
@@ -201,7 +202,7 @@ fn otp_modules_transform_as_recorded() {
 }
 
 fn elixir_modules_transform_as_recorded() {
-    arinsal_difftest::start_test_allocators();
+    common::init_test_runtime();
     let Some(dir) = erl_output("io:format(\"~s\", [filename:dirname(code:which(lists))]), halt().")
         .and_then(|_| {
             std::process::Command::new("elixir")

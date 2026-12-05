@@ -9,7 +9,9 @@ use crate::db::flxctr::FlxCtr;
 use crate::db::tree::TreeRoot;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{EncodeError, erts_encode_ext_ets, erts_encode_ext_size_ets};
-use arinsal_term::raw::{Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into};
+use arinsal_term::raw::{
+    Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
+};
 use arinsal_term::{HeapAlloc, HeapReservation, copy_term, size_object};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -125,7 +127,8 @@ impl TmpDbTerm {
             std::slice::from_raw_parts_mut(dest.words_mut_ptr().cast::<MaybeUninit<u64>>(), size)
         };
         let mut factory = BlockHeap::over_uninit(words);
-        row.copy_from_comp(keypos, offset, &mut factory)?;
+        let mut hp = dest.words_mut_ptr();
+        row.copy_from_comp(keypos, offset, &mut hp, &mut factory)?;
         dest.first_oh = factory.into_off_heap();
         Ok(temporary)
     }
@@ -448,32 +451,38 @@ impl StoredTerm {
         &self,
         keypos: usize,
         offset: usize,
+        hpp: &mut *mut u64,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
         let arity = self.arity();
-        let tuple_words = arity + 1;
-        let tuple = dst.alloc_halloc(tuple_words);
-        let key = self.key(keypos);
-        let copied_key = copy_term(key, dst)?;
-        let mut factory =
-            HeapReservation::new(dst, self.term_size_words() - tuple_words - size_object(key));
-        // SAFETY: this fresh tuple has a word for its header and each decoded field.
+        let hp = *hpp;
+        // SAFETY: the caller's block holds this row's decoded size; `hp[0]` is the tuple header.
         unsafe {
-            tuple.write((arity as u64) << 6);
-            tuple.add(keypos).write(copied_key.word());
-            for position in (1..=arity).rev() {
-                if position != keypos {
-                    let value = self.update_field(position);
-                    let value = if value.is_immed() {
-                        value
-                    } else {
-                        self.decode_element(position - 1, offset, &mut factory)?
-                    };
-                    tuple.add(position).write(value.word());
-                }
-            }
-            Ok(Term::from_raw_bits(tuple as u64 | 2))
+            hp.write((arity as u64) << 6);
         }
+        *hpp = hp.wrapping_add(arity + 1);
+        let key = self.key(keypos);
+        // SAFETY: the block has `size_object(key)` words after the tuple fields.
+        let copied_key = unsafe { copy_struct_at(key, size_object(key), hpp, dst)? };
+        // SAFETY: the key slot lies inside the tuple.
+        unsafe { hp.add(keypos).write(copied_key.word()) };
+        let end = hpp.wrapping_add(self.term_size_words() - (arity + 1));
+        let mut factory = HeapReservation::static_init(dst, *hpp, end);
+        for position in (1..=arity).rev() {
+            if position != keypos {
+                let value = self.update_field(position);
+                let value = if value.is_immed() {
+                    value
+                } else {
+                    self.decode_element(position - 1, offset, &mut factory)?
+                };
+                // SAFETY: each non-key field has its slot in the tuple.
+                unsafe { hp.add(position).write(value.word()) };
+            }
+        }
+        *hpp = factory.close_static();
+        // SAFETY: `hp` is the tuple header just written.
+        Ok(unsafe { Term::from_raw_bits(hp as u64 | 2) })
     }
 
     // Port of erl_db_util.c (db_free_term, db_store_term), OTP-29.1.1.

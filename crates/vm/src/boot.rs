@@ -390,6 +390,21 @@ fn find_erl_child_setup() -> std::path::PathBuf {
     );
 }
 
+/// Initialise the early-boot allocator, thread topology, global literals and atom table for a
+/// unit test that uses atoms/terms without booting a full runtime.
+// Port of erts/emulator/beam/erl_init.c (early_init, init_global_literals, init_atom_table),
+// OTP-29.1.1.
+#[cfg(test)]
+pub(crate) fn test_init_atoms() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        early_init(1, 1).expect("early_init");
+        early_init_thread_topology(1);
+        arinsal_term::init_global_literals();
+        arinsal_term::init_atom_table();
+    });
+}
+
 /// The runtime of this test process's node ([`test_node`]), booted on first use: every
 /// process belongs to a runtime, so a unit test that builds one needs the node first.
 /// The runtime of this test process after `erl_init`, before `erts_start_schedulers`: a
