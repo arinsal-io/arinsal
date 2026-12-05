@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.svg" alt="Arinsal" width="160"></p>
+<p align="center"><img src="assets/banner.svg" alt="Arinsal" width="100%"></p>
 
 # Arinsal
 
