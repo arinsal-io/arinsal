@@ -1,5 +1,12 @@
 //! Single-process BEAM interpreter for OTP 29 generic bytecode.
 
+/// The Arinsal release version shown by `erlang:system_info(system_version)`: the
+/// packaged version when `tools/release/package.sh` builds, else the crate version.
+pub(crate) const ARINSAL_VERSION: &str = match option_env!("ARINSAL_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 mod atom_cache;
 mod beam_catches;
 mod beam_jit_common;

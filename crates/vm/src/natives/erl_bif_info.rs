@@ -416,7 +416,7 @@ fn system_info_result(process: &mut Process, key: &str) -> Result<Term, VmError>
             "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{total}:{online}] [ds:{dirty_cpu}:{dirty_online}:{dirty_io}] [async-threads:{async_threads}] [{jit}]\n",
             env!("ARINSAL_OTP_RELEASE"),
             env!("ARINSAL_ERTS_VERSION"),
-            env!("CARGO_PKG_VERSION"),
+            crate::ARINSAL_VERSION,
             std::mem::size_of::<usize>() * 8,
             jit = system_version_jit_tag()
         );
