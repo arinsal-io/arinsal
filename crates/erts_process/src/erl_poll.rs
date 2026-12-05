@@ -6,7 +6,7 @@
 
 mod raw;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use rustix::buffer::spare_capacity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::event::Timespec;
@@ -18,8 +18,6 @@ use rustix::event::kqueue;
 use rustix::fd::OwnedFd;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::io::{Errno, read as read_fd, write as write_fd};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use rustix::pipe::{PipeFlags, pipe_with};
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
@@ -253,7 +251,10 @@ pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
     #[cfg(target_os = "macos")]
     let kqueue = kqueue::kqueue()?;
     let (wake_read, wake_write, wakeup_state) = if id < 0 {
-        let (read, write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        // Port of erl_poll.c create_wakeup_pipe: pipe() then SET_NONBLOCKING on both ends.
+        let (read, write) = rustix::pipe::pipe()?;
+        raw::set_nonblocking(read.as_raw_fd())?;
+        raw::set_nonblocking(write.as_raw_fd())?;
         (Some(read), Some(write), ERTS_POLL_NOT_WOKEN)
     } else {
         (None, None, ERTS_POLL_WOKEN)
@@ -647,8 +648,7 @@ mod fallback {
         // before publishing `wake_fds` / `internal_fd_limit`, otherwise poll_control
         // treats the pipe as an internal fd and returns NVAL.
         let mut set = FallbackSet::new();
-        let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-            .expect("fallback wakeup pipe");
+        let (read, write) = rustix::pipe::pipe().expect("fallback wakeup pipe");
         let read = read.into_raw_fd();
         let write = write.into_raw_fd();
         raw::set_nonblocking(read).expect("wakeup pipe nonblocking");
