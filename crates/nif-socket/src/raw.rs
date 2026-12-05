@@ -127,11 +127,21 @@ fn decode_sockaddr(address: *const libc::sockaddr, length: Option<usize>) -> Opt
     }
     // SAFETY: the caller supplies a live OS sockaddr returned by a networking API.
     let family = unsafe { (*address).sa_family as i32 };
+    decode_sockaddr_as(address, family, length)
+}
+
+/// `decode_sockaddr` with the family given rather than read from `sa_family`.
+fn decode_sockaddr_as(
+    address: *const libc::sockaddr,
+    family: i32,
+    length: Option<usize>,
+) -> Option<SockAddr> {
     let length = length.unwrap_or_else(|| infer_sockaddr_length(address, family));
     let data_offset = std::mem::offset_of!(libc::sockaddr, sa_data);
     match family {
         libc::AF_INET => {
-            // SAFETY: AF_INET identifies a sockaddr_in.
+            // SAFETY: AF_INET identifies a sockaddr_in, or an AF_UNSPEC getifaddrs netmask or
+            // destination that prim_net_nif.c (encode_ifaddrs) reads as one.
             let value = unsafe { &*address.cast::<libc::sockaddr_in>() };
             let minimum =
                 std::mem::size_of::<libc::sockaddr_in>() - std::mem::size_of_val(&value.sin_zero);
@@ -456,12 +466,35 @@ pub(crate) fn interfaces(netns: Option<&CStr>) -> io::Result<Vec<IfAddr>> {
             let broadcast = value.ifa_ifu;
             #[cfg(not(target_os = "linux"))]
             let broadcast = value.ifa_dstaddr;
+            let address = decode_sockaddr(value.ifa_addr, None);
+            let mut netmask = decode_sockaddr(value.ifa_netmask, None);
+            let mut broadcast_or_destination = decode_sockaddr(broadcast, None);
+            // prim_net_nif.c (encode_ifaddrs), unconditional in erts: an AF_UNSPEC netmask of
+            // an AF_INET address, and an AF_UNSPEC point-to-point destination, are encoded as
+            // AF_INET. Darwin reports utun destinations so.
+            let unspec = |value: &Option<SockAddr>| {
+                matches!(
+                    value,
+                    Some(SockAddr::Native {
+                        family: libc::AF_UNSPEC,
+                        ..
+                    })
+                )
+            };
+            if matches!(address, Some(SockAddr::Inet4 { .. })) && unspec(&netmask) {
+                netmask = decode_sockaddr_as(value.ifa_netmask, libc::AF_INET, None);
+            }
+            if value.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0
+                && unspec(&broadcast_or_destination)
+            {
+                broadcast_or_destination = decode_sockaddr_as(broadcast, libc::AF_INET, None);
+            }
             rows.push(IfAddr {
                 name,
                 flags: value.ifa_flags,
-                address: decode_sockaddr(value.ifa_addr, None),
-                netmask: decode_sockaddr(value.ifa_netmask, None),
-                broadcast_or_destination: decode_sockaddr(broadcast, None),
+                address,
+                netmask,
+                broadcast_or_destination,
             });
             current = value.ifa_next;
         }
