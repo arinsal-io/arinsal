@@ -1,4 +1,4 @@
-# Versions
+# Versioning
 
 An Arinsal version is the Erlang/OTP version it runs, then the Arinsal revision:
 
