@@ -10,7 +10,6 @@ use rustix::event::Timespec;
 use rustix::event::kqueue;
 #[cfg(target_os = "macos")]
 use rustix::fd::AsFd;
-#[cfg(target_os = "linux")]
 use rustix::io::Errno;
 #[cfg(target_os = "macos")]
 use rustix::io::Errno as KqueueErrno;
@@ -398,10 +397,107 @@ pub(super) fn mutex_unlock(mtx: *mut libc::pthread_mutex_t) {
     assert_eq!(rc, 0, "pthread_mutex_unlock");
 }
 
+/// Wait on the fallback set's `pollfd` array: `poll(2)`, the `ERTS_USE_POLL` fallback.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn poll(fds: *mut libc::pollfd, nfds: libc::nfds_t, timeout: i32) -> i32 {
     // SAFETY: `fds` is the live `poll_fds` array of length `nfds`, not mutated by other
     // threads while the waiter is in `poll` (updates only enqueue and write the wake pipe).
     unsafe { libc::poll(fds, nfds, timeout) }
+}
+
+/// Wait on the fallback set's `pollfd` array with `select(2)`. erts builds the Darwin fallback
+/// with `ERTS_POLL_USE_SELECT`: its configure finds Darwin's poll(2) broken for devices, which
+/// it reports as POLLNVAL (`/dev/null` as stdin under `-noshell`, ttys). The requested events
+/// go into fd sets and the result comes back as `revents`, so the rest of the set is shared.
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait and check_fd_events, select),
+// OTP-29.1.1.
+#[cfg(target_os = "macos")]
+pub(super) fn select_poll(fds: &mut [libc::pollfd], timeout: i32) -> i32 {
+    let timeout = (timeout >= 0).then(|| Timespec {
+        tv_sec: (timeout / 1000).into(),
+        tv_nsec: ((timeout % 1000) * 1_000_000).into(),
+    });
+    for pollfd in fds.iter_mut() {
+        pollfd.revents = 0;
+    }
+    let wanted = |pollfd: &libc::pollfd| pollfd.fd >= 0 && pollfd.events != 0;
+    match select_pollfds(fds.iter().filter(|pollfd| wanted(pollfd)), timeout.as_ref()) {
+        Ok(ready) => {
+            for pollfd in fds.iter_mut() {
+                pollfd.revents = ready_events(&ready, pollfd);
+            }
+        }
+        // check_fd_events with `ebadf`: a descriptor closed under the set. Select each one on
+        // its own without waiting; the ones that still fail are reported invalid.
+        Err(Errno::BADF) => {
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            for pollfd in fds.iter_mut().filter(|pollfd| wanted(pollfd)) {
+                pollfd.revents = match select_pollfds(std::iter::once(&*pollfd), Some(&zero)) {
+                    Ok(ready) => ready_events(&ready, pollfd),
+                    Err(_) => libc::POLLNVAL,
+                };
+            }
+        }
+        Err(_) => return -1,
+    }
+    fds.iter().filter(|pollfd| pollfd.revents != 0).count() as i32
+}
+
+/// The descriptors `select` found readable and writable.
+#[cfg(target_os = "macos")]
+struct SelectReady {
+    readable: Vec<RawFd>,
+    writable: Vec<RawFd>,
+}
+
+/// `revents` of one `pollfd` from a `select` result, as `pollev2ev` reads them.
+#[cfg(target_os = "macos")]
+fn ready_events(ready: &SelectReady, pollfd: &libc::pollfd) -> i16 {
+    let mut revents = 0;
+    if ready.readable.binary_search(&pollfd.fd).is_ok() {
+        revents |= libc::POLLIN;
+    }
+    if ready.writable.binary_search(&pollfd.fd).is_ok() {
+        revents |= libc::POLLOUT;
+    }
+    revents
+}
+
+/// One `select` over the read and write interest of `pollfds`; EINTR is the caller's.
+#[cfg(target_os = "macos")]
+fn select_pollfds<'a>(
+    pollfds: impl Iterator<Item = &'a libc::pollfd> + Clone,
+    timeout: Option<&Timespec>,
+) -> Result<SelectReady, Errno> {
+    use rustix::event::{FdSetElement, FdSetIter, fd_set_insert, fd_set_num_elements};
+
+    let nfds = pollfds
+        .clone()
+        .map(|pollfd| pollfd.fd + 1)
+        .max()
+        .unwrap_or(0);
+    let len = fd_set_num_elements(pollfds.clone().count(), nfds);
+    let mut read = vec![FdSetElement::default(); len];
+    let mut write = vec![FdSetElement::default(); len];
+    for pollfd in pollfds {
+        if pollfd.events & (libc::POLLIN | libc::POLLRDNORM) != 0 {
+            fd_set_insert(&mut read, pollfd.fd);
+        }
+        if pollfd.events & libc::POLLOUT != 0 {
+            fd_set_insert(&mut write, pollfd.fd);
+        }
+    }
+    // SAFETY: the sets hold only descriptors registered with the fallback set and have
+    // `fd_set_num_elements` entries for them. A descriptor closed meanwhile makes select fail
+    // with EBADF, which the caller handles as erl_poll.c does.
+    unsafe { rustix::event::select(nfds, Some(&mut read), Some(&mut write), None, timeout) }?;
+    Ok(SelectReady {
+        readable: FdSetIter::new(&read).collect(),
+        writable: FdSetIter::new(&write).collect(),
+    })
 }
 
 pub(super) fn wake_write(fd: RawFd) {

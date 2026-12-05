@@ -1027,8 +1027,13 @@ mod fallback {
             handle_update_requests(set, &mut ready);
         }
         let pollset = ps(set);
+        #[cfg(not(target_os = "macos"))]
         let fds = pollset.poll_fds;
         let nfds = pollset.no_poll_fds.max(0) as libc::nfds_t;
+        // The used prefix of `poll_fds`, taken under the lock; as for poll(2) below, only this
+        // waiter changes the array, in `handle_update_requests` under the lock.
+        #[cfg(target_os = "macos")]
+        let fds = &mut poll_fds(set)[..nfds as usize];
         unlock(set);
         // do_wait of erts_poll_wait: a zero timeout, or readiness already found while handling
         // the update requests, never sleeps.
@@ -1046,7 +1051,10 @@ mod fallback {
             arinsal_thr_progress::erts_thr_progress_prepare_wait();
             crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
         }
+        #[cfg(not(target_os = "macos"))]
         let polled = raw::poll(fds, nfds, timeout);
+        #[cfg(target_os = "macos")]
+        let polled = raw::select_poll(fds, timeout);
         if do_wait {
             arinsal_thr_progress::erts_thr_progress_finalize_wait();
             crate::msacc::erts_msacc_set_state(crate::MsaccState::CheckIo);
