@@ -124,7 +124,8 @@ unsafe extern "C" {
 pub(crate) fn each_protoent(mut visit: impl FnMut(&[u8], &[&[u8]], c_int)) {
     // SAFETY: `data.protocolsMtx` is held, so no other thread moves the database cursor;
     // each entry `getprotoent` returns stays valid until the next call, and `p_aliases` is a
-    // null-terminated array of C strings.
+    // null-terminated array of C strings. Darwin's libinfo packs that array without pointer
+    // alignment, so its entries are read unaligned.
     unsafe {
         setprotoent(1);
         loop {
@@ -134,8 +135,12 @@ pub(crate) fn each_protoent(mut visit: impl FnMut(&[u8], &[&[u8]], c_int)) {
             }
             let mut aliases = Vec::new();
             let mut alias = (*pe).p_aliases;
-            while !(*alias).is_null() {
-                aliases.push(std::ffi::CStr::from_ptr(*alias).to_bytes());
+            loop {
+                let name = alias.read_unaligned();
+                if name.is_null() {
+                    break;
+                }
+                aliases.push(std::ffi::CStr::from_ptr(name).to_bytes());
                 alias = alias.add(1);
             }
             let name = std::ffi::CStr::from_ptr((*pe).p_name).to_bytes();
