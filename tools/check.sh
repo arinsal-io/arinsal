@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local gate before every commit (no CI yet): unsafe census, fmt, clippy, tests.
+# Local checks before a commit: unsafe census, fmt, clippy, tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,5 +10,6 @@ cargo fmt --all -- --check
 # multiple_unsafe_ops_per_block is warn until those blocks are split.
 # -D warnings would promote it, so keep that one lint at warn.
 cargo clippy --workspace --all-targets -q -- -D warnings -A clippy::multiple_unsafe_ops_per_block
-cargo test --workspace -q
+# One OS process per test: the runtime is process-wide, as in ERTS.
+cargo nextest run --workspace
 echo "check.sh: OK"
