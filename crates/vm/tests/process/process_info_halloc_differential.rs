@@ -65,6 +65,9 @@ one(Mode, K) ->
     erlang:trace(P, true, [garbage_collection, {tracer, Tr}]),
     P ! go,
     receive {P, done, Info} -> ok end,
+    %% trace messages are asynchronous to other senders; trace_delivered/1 is the barrier.
+    TD = erlang:trace_delivered(P),
+    receive {trace_delivered, P, TD} -> ok end,
     Tr ! {dump, self()},
     receive {ev, L} ->
         {[f(E) || {trace, _, gc_minor_start, _} = E <- L],

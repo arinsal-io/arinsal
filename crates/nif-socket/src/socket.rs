@@ -2,17 +2,21 @@
 
 use std::io;
 use std::os::fd::IntoRawFd;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 use arinsal_term::{MagicBin, Term};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+mod atoms;
+use atoms::{A, atom};
+mod cmsg;
 mod connection;
 mod esock_descriptor;
 mod ioctl;
 mod lifecycle;
+mod mmsg;
 mod nifs;
+mod opt_tables;
 mod options;
 mod raw;
 mod sendfile;
@@ -24,20 +28,36 @@ pub use nifs::prim_socket_nif_init;
 
 use esock_descriptor::INVALID_SOCKET;
 pub(crate) use esock_descriptor::{
-    RECV_BUFFER_SIZE_DEFAULT, RECV_CTRL_BUFFER_SIZE_DEFAULT, SEND_CTRL_BUFFER_SIZE_DEFAULT,
+    RECV_BUFFER_SIZE_DEFAULT, RECV_BUFFER_SIZE_MIN, RECV_CTRL_BUFFER_SIZE_DEFAULT,
+    SEND_CTRL_BUFFER_SIZE_DEFAULT,
 };
 
-/// The global socket data, `ESockData data`. erts reads and writes `dbg`, `useReg`,
-/// `sockDbg` and `regPid` without a lock (`regPid` is set once by `on_load`); relaxed
-/// atomics are the Rust form of those plain fields. The counters are under `cntMtx`.
+/// The global socket data, `ESockData data`. erts reads and writes the plain fields
+/// (`dbg`, `useReg`, `eei`, `iow`, `sockDbg`, the counters) as plain C ints; relaxed atomics
+/// are the Rust form of those fields. The counters and `sockDbg`/`useReg` writes are under
+/// `cntMtx`; `regPid` and `iov_max` are set once by `on_load`.
 // Port of erts/emulator/nifs/common/prim_socket_int.h (ESockData), OTP-29.1.1.
 pub(crate) struct ESockData {
     pub(crate) dbg: AtomicBool,
     pub(crate) use_reg: AtomicBool,
+    pub(crate) eei: AtomicBool,
     /// `regPid` as `serial << 32 | number` of the local pid.
     reg_pid: AtomicU64,
-    /// `cntMtx` and the counters it locks.
-    cnt: Mutex<Totals>,
+    pub(crate) iov_max: AtomicI32,
+    pub(crate) iow: AtomicBool,
+    pub(crate) protocols_mtx: AtomicPtr<raw::ErlNifMutex>,
+    cnt_mtx: AtomicPtr<raw::ErlNifMutex>,
+    pub(crate) num_sockets: AtomicU64,
+    pub(crate) num_type_streams: AtomicU64,
+    pub(crate) num_type_dgrams: AtomicU64,
+    pub(crate) num_type_seq_pkgs: AtomicU64,
+    pub(crate) num_domain_inet: AtomicU64,
+    pub(crate) num_domain_inet6: AtomicU64,
+    pub(crate) num_domain_local: AtomicU64,
+    pub(crate) num_proto_ip: AtomicU64,
+    pub(crate) num_proto_tcp: AtomicU64,
+    pub(crate) num_proto_udp: AtomicU64,
+    pub(crate) num_proto_sctp: AtomicU64,
     pub(crate) sock_dbg: AtomicBool,
 }
 
@@ -56,14 +76,44 @@ impl ESockData {
         let pid = Term::pid(word as u32, (word >> 32) as u32).expect("regPid is a local pid");
         ErlNifPid { pid }
     }
+    /// `MLOCK(data.cntMtx)`; the guard's drop is `MUNLOCK(data.cntMtx)`.
+    pub(crate) fn lock_cnt(&self) -> CntLock {
+        let mtx = self.cnt_mtx.load(Ordering::Relaxed);
+        raw::mlock(mtx);
+        CntLock(mtx)
+    }
+}
+
+/// A held `data.cntMtx`.
+pub(crate) struct CntLock(*mut raw::ErlNifMutex);
+
+impl Drop for CntLock {
+    fn drop(&mut self) {
+        raw::munlock(self.0);
+    }
 }
 
 /// `data`.
 pub(crate) static DATA: ESockData = ESockData {
     dbg: AtomicBool::new(false),
     use_reg: AtomicBool::new(true),
+    eei: AtomicBool::new(false),
     reg_pid: AtomicU64::new(0),
-    cnt: Mutex::new(Totals::new()),
+    iov_max: AtomicI32::new(0),
+    iow: AtomicBool::new(false),
+    protocols_mtx: AtomicPtr::new(std::ptr::null_mut()),
+    cnt_mtx: AtomicPtr::new(std::ptr::null_mut()),
+    num_sockets: AtomicU64::new(0),
+    num_type_streams: AtomicU64::new(0),
+    num_type_dgrams: AtomicU64::new(0),
+    num_type_seq_pkgs: AtomicU64::new(0),
+    num_domain_inet: AtomicU64::new(0),
+    num_domain_inet6: AtomicU64::new(0),
+    num_domain_local: AtomicU64::new(0),
+    num_proto_ip: AtomicU64::new(0),
+    num_proto_tcp: AtomicU64::new(0),
+    num_proto_udp: AtomicU64::new(0),
+    num_proto_sctp: AtomicU64::new(0),
     sock_dbg: AtomicBool::new(false),
 };
 
@@ -181,81 +231,74 @@ fn is_stream(h: &Handle) -> bool {
     h.type_ == libc::SOCK_STREAM
 }
 
-/// The global socket counters of `ESockData`.
-struct Totals {
-    sockets: u64,
-    dgrams: u64,
-    streams: u64,
-    seqpkgs: u64,
-    dom_local: u64,
-    dom_inet: u64,
-    dom_inet6: u64,
-    proto_ip: u64,
-    proto_tcp: u64,
-    proto_udp: u64,
-    proto_sctp: u64,
-}
-impl Totals {
-    const fn new() -> Self {
-        Self {
-            sockets: 0,
-            dgrams: 0,
-            streams: 0,
-            seqpkgs: 0,
-            dom_local: 0,
-            dom_inet: 0,
-            dom_inet6: 0,
-            proto_ip: 0,
-            proto_tcp: 0,
-            proto_udp: 0,
-            proto_sctp: 0,
-        }
-    }
-    /// `esock_inc_socket` and `esock_dec_socket`: erts counts `local` sockets in the
-    /// `inet6` domain counter, and so does this.
-    fn update(&mut self, domain: i32, type_: i32, protocol: i32, add: bool) {
-        let step = |counter: &mut u64| {
-            *counter = if add {
-                *counter + 1
-            } else {
-                counter.saturating_sub(1)
-            }
-        };
-        step(&mut self.sockets);
-        match domain {
-            libc::AF_INET => step(&mut self.dom_inet),
-            libc::AF_INET6 | libc::AF_UNIX => step(&mut self.dom_inet6),
-            _ => {}
-        }
-        match type_ {
-            libc::SOCK_STREAM => step(&mut self.streams),
-            libc::SOCK_DGRAM => step(&mut self.dgrams),
-            libc::SOCK_SEQPACKET => step(&mut self.seqpkgs),
-            _ => {}
-        }
-        match protocol {
-            libc::IPPROTO_IP => step(&mut self.proto_ip),
-            libc::IPPROTO_TCP => step(&mut self.proto_tcp),
-            libc::IPPROTO_UDP => step(&mut self.proto_udp),
-            _ => {}
-        }
+/// `ESOCK_COUNTER_MAX`: `ESockCounter` is 64 bits.
+const ESOCK_COUNTER_MAX: u64 = u64::MAX;
+
+/// `esock_cnt_inc`: add `inc`, wrapping past `ESOCK_COUNTER_MAX`; true when it wrapped.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_cnt_inc), OTP-29.1.1.
+pub(crate) fn esock_cnt_inc(cnt: &AtomicU64, inc: u64) -> bool {
+    let current = cnt.load(Ordering::Relaxed);
+    if ESOCK_COUNTER_MAX - inc >= current {
+        cnt.store(current + inc, Ordering::Relaxed);
+        false
+    } else {
+        cnt.store(inc - (ESOCK_COUNTER_MAX - current) - 1, Ordering::Relaxed);
+        true
     }
 }
-/// `MLOCK(data.cntMtx)`.
-fn totals() -> std::sync::MutexGuard<'static, Totals> {
-    DATA.cnt
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+
+/// `esock_cnt_dec`: subtract `dec`, stopping at 0.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_cnt_dec), OTP-29.1.1.
+pub(crate) fn esock_cnt_dec(cnt: &AtomicU64, dec: u64) {
+    let current = cnt.load(Ordering::Relaxed);
+    cnt.store(current.saturating_sub(dec), Ordering::Relaxed);
 }
-/// `esock_inc_socket`.
+
+/// The `data` counters `esock_inc_socket`/`esock_dec_socket` step for a socket: erts counts
+/// `local` sockets in the `inet6` domain counter.
+fn socket_counters(domain: i32, type_: i32, protocol: i32) -> [Option<&'static AtomicU64>; 4] {
+    let domain = match domain {
+        libc::AF_INET => Some(&DATA.num_domain_inet),
+        libc::AF_INET6 | libc::AF_UNIX => Some(&DATA.num_domain_inet6),
+        _ => None,
+    };
+    let type_ = match type_ {
+        libc::SOCK_STREAM => Some(&DATA.num_type_streams),
+        libc::SOCK_DGRAM => Some(&DATA.num_type_dgrams),
+        libc::SOCK_SEQPACKET => Some(&DATA.num_type_seq_pkgs),
+        _ => None,
+    };
+    let protocol = match protocol {
+        libc::IPPROTO_IP => Some(&DATA.num_proto_ip),
+        #[cfg(target_os = "linux")]
+        libc::IPPROTO_MPTCP => Some(&DATA.num_proto_tcp),
+        libc::IPPROTO_TCP => Some(&DATA.num_proto_tcp),
+        libc::IPPROTO_UDP => Some(&DATA.num_proto_udp),
+        _ => None,
+    };
+    [Some(&DATA.num_sockets), domain, type_, protocol]
+}
+/// `esock_inc_socket`: the caller holds `data.cntMtx` (`nif_open`), or no lock (accept), as
+/// in erts.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_inc_socket), OTP-29.1.1.
 pub(crate) fn esock_inc_socket(domain: i32, type_: i32, protocol: i32) {
-    totals().update(domain, type_, protocol, true);
+    for cnt in socket_counters(domain, type_, protocol)
+        .into_iter()
+        .flatten()
+    {
+        esock_cnt_inc(cnt, 1);
+    }
 }
 /// `esock_dec_socket`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_dec_socket), OTP-29.1.1.
 pub(crate) fn esock_dec_socket(domain: i32, type_: i32, protocol: i32) {
-    totals().update(domain, type_, protocol, false);
+    let _cnt = DATA.lock_cnt();
+    for cnt in socket_counters(domain, type_, protocol)
+        .into_iter()
+        .flatten()
+    {
+        esock_cnt_dec(cnt, 1);
+    }
 }
 /// `esock_alloc_descriptor` with `descP->ctrlPid = self` and the rest of the fields the
 /// open functions set before `enif_make_resource`.
@@ -290,68 +333,110 @@ fn alloc_descriptor(
     ))
 }
 /// The tail of `essio_open_plain` / `essio_open_with_fd` after `enif_make_resource`:
-/// `MONP` of the controlling process, `esock_inc_socket` and the registry `add` message.
-// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_plain), OTP-29.1.1.
+/// `MONP` of the controlling process into `descP->ctrlMon`, `esock_inc_socket` and the
+/// registry `add` message. The descriptor is not yet returned to Erlang, so erts writes it
+/// without `readMtx`/`writeMtx`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_plain,
+// essio_open_with_fd), OTP-29.1.1.
 fn open_descriptor(env: Env, h: &Handle, sock_ref: Term) {
-    let mut st = h.lock_both();
-    if let Some(owner) = st.ctrl_pid() {
-        let mon = monitor_process(env, h, &owner);
-        st.set_ctrl_mon(mon);
-    }
-    let registered = st.use_reg();
-    drop(st);
+    let owner = h.open_ctrl_pid().expect("open sets descP->ctrlPid");
+    let mon = monitor_process(env, h, &owner);
+    assert!(mon.is_some(), "MONP esock_open -> ctrl");
+    h.open_set_ctrl_mon(mon);
     esock_inc_socket(h.domain, h.type_, h.protocol);
-    if registered {
+    if h.open_use_reg() {
         send_reg_add_msg(env, sock_ref);
     }
 }
 /// `mk_reg_msg`: `{'$socket', add | del, Socket}`.
-fn mk_reg_msg(env: Env, tag: &str, sock_ref: Term) -> Term {
+fn mk_reg_msg(env: Env, tag: A, sock_ref: Term) -> Term {
     let socket = mk_socket(env, sock_ref);
-    let tag = mk_atom(env, tag);
-    mk_tuple(env, &[mk_atom(env, "$socket"), tag, socket])
+    let tag = atom(tag);
+    mk_tuple(env, &[atom(A::dollar_socket), tag, socket])
 }
 /// `esock_send_reg_add_msg` and `esock_send_reg_del_msg` to `data.regPid`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_reg_add_msg,
 // esock_send_reg_del_msg), OTP-29.1.1.
-fn send_reg_msg(env: Env, tag: &str, sock_ref: Term) {
+fn send_reg_msg(env: Env, tag: A, sock_ref: Term) {
     let message = mk_reg_msg(env, tag, sock_ref);
     send_msg(env, &DATA.reg_pid(), message, std::ptr::null_mut());
 }
 pub(crate) fn send_reg_add_msg(env: Env, sock_ref: Term) {
-    send_reg_msg(env, "add", sock_ref);
+    send_reg_msg(env, A::add, sock_ref);
 }
 pub(crate) fn send_reg_del_msg(env: Env, sock_ref: Term) {
-    send_reg_msg(env, "del", sock_ref);
+    send_reg_msg(env, A::del, sock_ref);
 }
-/// The part of `on_load` that reads the `load_nif` info map: `data.regPid` (the load
-/// fails without it), `data.useReg`, `data.dbg` and `data.sockDbg`.
+/// `esock_send_sendfile_deferred_close_msg`: the registry closes `sendfileHandle` through
+/// `nif_sendfile(Socket)`; a failed send would leak the file descriptor, so it asserts.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c
+// (esock_send_sendfile_deferred_close_msg), OTP-29.1.1.
+pub(crate) fn send_sendfile_deferred_close_msg(env: Env, h: &Handle) {
+    let sock_ref = h.make_resource(env);
+    let message = mk_reg_msg(env, A::sendfile_deferred_close, sock_ref);
+    assert!(
+        send_msg(env, &DATA.reg_pid(), message, std::ptr::null_mut()),
+        "esock_send_sendfile_deferred_close_msg"
+    );
+}
+/// The `data` part of `on_load`: `data.regPid` from the `load_nif` info map (the load fails
+/// without it), `data.useReg`, `data.iow`, `data.eei`, `data.dbg`, `data.sockDbg`, the
+/// protocols and counters mutexes, and `data.iov_max`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (on_load, esock_extract_pid_from_map),
 // OTP-29.1.1.
 pub(super) fn esock_load_info(env: Env, load_info: Term) -> bool {
     let mut pid = Term::NIL;
-    let found = map_value(env, load_info, "registry")
+    let found = map_value(env, load_info, A::registry)
         .is_some_and(|epid| arinsal_nif::enif_get_local_pid(env, epid, &mut pid) != 0);
     if !found {
         return false;
     }
     DATA.set_reg_pid(ErlNifPid { pid });
     DATA.use_reg.store(
-        esock_get_bool_from_map(env, load_info, "use_registry", true),
+        esock_get_bool_from_map(env, load_info, A::use_registry, true),
         Ordering::Relaxed,
     );
+    // ESOCK_NIF_IOW_DEFAULT
+    DATA.iow.store(
+        esock_get_bool_from_map(env, load_info, A::iow, false),
+        Ordering::Relaxed,
+    );
+    // ESOCK_USE_EXTENDED_ERROR_INFO is defined in the reference build.
+    DATA.eei.store(true, Ordering::Relaxed);
     DATA.dbg.store(
-        esock_get_bool_from_map(env, load_info, "debug", false),
+        esock_get_bool_from_map(env, load_info, A::debug, false),
         Ordering::Relaxed,
     );
     DATA.sock_dbg.store(
-        esock_get_bool_from_map(env, load_info, "socket_debug", false),
+        esock_get_bool_from_map(env, load_info, A::socket_debug, false),
         Ordering::Relaxed,
     );
+    DATA.protocols_mtx
+        .store(raw::mcreate(c"esock.protocols"), Ordering::Relaxed);
+    DATA.cnt_mtx
+        .store(raw::mcreate(c"esock.gcnt"), Ordering::Relaxed);
+    for cnt in [
+        &DATA.num_sockets,
+        &DATA.num_type_dgrams,
+        &DATA.num_type_streams,
+        &DATA.num_type_seq_pkgs,
+        &DATA.num_domain_local,
+        &DATA.num_domain_inet,
+        &DATA.num_domain_inet6,
+        &DATA.num_proto_ip,
+        &DATA.num_proto_tcp,
+        &DATA.num_proto_udp,
+        &DATA.num_proto_sctp,
+    ] {
+        cnt.store(0, Ordering::Relaxed);
+    }
+    DATA.iov_max
+        .store(raw::sysconf_iov_max(), Ordering::Relaxed);
     true
 }
 /// The calling NIF's (or resource callback's) environment, `ErlNifEnv*`.
 pub(crate) type Env = *mut arinsal_nif::ErlNifEnv;
+/// `MKA(env, name)`: an atom erts makes at the call site, not in `on_load`.
 fn mk_atom(env: Env, name: &str) -> arinsal_term::Term {
     arinsal_nif::enif_make_atom_len(env, name.as_ptr().cast(), name.len())
 }
@@ -360,21 +445,18 @@ fn mk_tuple(env: Env, items: &[arinsal_term::Term]) -> arinsal_term::Term {
 }
 /// `esock_mk_socket`: `{'$socket', SockRef}`.
 fn mk_socket(env: Env, sock_ref: arinsal_term::Term) -> arinsal_term::Term {
-    mk_tuple(env, &[mk_atom(env, "$socket"), sock_ref])
+    mk_tuple(env, &[atom(A::dollar_socket), sock_ref])
 }
 /// `esock_mk_socket_msg`: `{'$socket', Socket, Tag, Info}`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_mk_socket_msg), OTP-29.1.1.
 pub(crate) fn mk_socket_msg(
     env: Env,
     sock_ref: arinsal_term::Term,
-    tag: &str,
+    tag: A,
     info: arinsal_term::Term,
 ) -> arinsal_term::Term {
     let socket = mk_socket(env, sock_ref);
-    mk_tuple(
-        env,
-        &[mk_atom(env, "$socket"), socket, mk_atom(env, tag), info],
-    )
+    mk_tuple(env, &[atom(A::dollar_socket), socket, atom(tag), info])
 }
 /// `esock_send_msg`: `enif_send(env, pid, msgEnv, msg)`, then `esock_free_env(msgEnv)`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_send_msg), OTP-29.1.1.
@@ -407,10 +489,10 @@ fn select_mode(
     fd: i32,
     mode: i32,
     pid: Option<&ErlNifPid>,
+    sock_ref: Term,
     select_ref: Term,
 ) -> i32 {
-    let sock_ref = h.make_resource(env);
-    let message = mk_socket_msg(env, sock_ref, "select", select_ref);
+    let message = mk_socket_msg(env, sock_ref, A::select, select_ref);
     raw::enif_select_x(
         env,
         fd,
@@ -426,9 +508,10 @@ pub(crate) fn select_read(
     h: &Handle,
     fd: i32,
     pid: Option<&ErlNifPid>,
+    sock_ref: Term,
     select_ref: Term,
 ) -> i32 {
-    select_mode(env, h, fd, SELECT_READ, pid, select_ref)
+    select_mode(env, h, fd, SELECT_READ, pid, sock_ref, select_ref)
 }
 /// `esock_select_write`; see [`select_read`].
 pub(crate) fn select_write(
@@ -436,20 +519,21 @@ pub(crate) fn select_write(
     h: &Handle,
     fd: i32,
     pid: Option<&ErlNifPid>,
+    sock_ref: Term,
     select_ref: Term,
 ) -> i32 {
-    select_mode(env, h, fd, SELECT_WRITE, pid, select_ref)
+    select_mode(env, h, fd, SELECT_WRITE, pid, sock_ref, select_ref)
 }
 /// `esock_select_stop`: `enif_select(env, fd, ERL_NIF_SELECT_STOP, descP, NULL, undefined)`.
 pub(crate) fn select_stop(env: Env, h: &Handle, fd: i32) -> i32 {
-    let undefined = mk_atom(env, "undefined");
+    let undefined = atom(A::undefined);
     raw::enif_select_x(env, fd, SELECT_STOP, h.data(), None, undefined)
 }
 /// `esock_select_cancel`: `enif_select(env, fd, ERL_NIF_SELECT_CANCEL | mode, descP, NULL,
 /// undefined)`.
 pub(crate) fn select_cancel(env: Env, h: &Handle, fd: i32, read: bool) -> i32 {
     let mode = if read { SELECT_READ } else { SELECT_WRITE };
-    let undefined = mk_atom(env, "undefined");
+    let undefined = atom(A::undefined);
     raw::enif_select_x(env, fd, SELECT_CANCEL | mode, h.data(), None, undefined)
 }
 /// `esock_cancel_mode_select`: `ok` when the select was cancelled, `select_sent`
@@ -464,37 +548,37 @@ pub(crate) fn esock_cancel_mode_select(env: Env, h: &Handle, fd: i32, read: bool
     };
     let result = select_cancel(env, h, fd, read);
     if result < 0 {
-        mk_atom(env, "not_found")
+        atom(A::not_found)
     } else if result & cancelled != 0 {
-        mk_atom(env, "ok")
+        atom(A::ok)
     } else {
-        mk_atom(env, "select_sent")
+        atom(A::select_sent)
     }
 }
 /// `esock_make_ok2`: `{ok, Any}`.
 // Port of erts/emulator/nifs/common/socket_util.c (esock_make_ok2, esock_make_error,
 // esock_make_error_closed, esock_make_error_errno, esock_raise_invalid), OTP-29.1.1.
 pub(crate) fn esock_make_ok2(env: Env, any: Term) -> Term {
-    mk_tuple(env, &[mk_atom(env, "ok"), any])
+    mk_tuple(env, &[atom(A::ok), any])
 }
 /// `esock_make_error`: `{error, Reason}`.
 pub(crate) fn esock_make_error(env: Env, reason: Term) -> Term {
-    mk_tuple(env, &[mk_atom(env, "error"), reason])
+    mk_tuple(env, &[atom(A::error), reason])
 }
 /// `esock_make_error_closed`: `{error, closed}`.
 pub(crate) fn esock_make_error_closed(env: Env) -> Term {
-    esock_make_error(env, mk_atom(env, "closed"))
+    esock_make_error(env, atom(A::closed))
 }
 /// `esock_make_error_errno`: `{error, erl_errno_id(Errno)}`.
 pub(crate) fn esock_make_error_errno(env: Env, err: i32) -> Term {
     esock_make_error(env, mk_atom(env, &arinsal_drv::errno_id(err)))
 }
 /// `esock_make_invalid`: `{invalid, What}`.
-pub(crate) fn esock_make_invalid(env: Env, what: &str) -> Term {
-    mk_tuple(env, &[mk_atom(env, "invalid"), mk_atom(env, what)])
+pub(crate) fn esock_make_invalid(env: Env, what: A) -> Term {
+    mk_tuple(env, &[atom(A::invalid), atom(what)])
 }
 /// `esock_raise_invalid`: raise `{invalid, What}`.
-pub(crate) fn esock_raise_invalid(env: Env, what: &str) -> Term {
+pub(crate) fn esock_raise_invalid(env: Env, what: A) -> Term {
     let reason = esock_make_invalid(env, what);
     arinsal_nif::enif_raise_exception(env, reason)
 }
@@ -507,7 +591,7 @@ pub(crate) fn send_abort_msg(env: Env, sock_ref: Term, req: &mut Requestor, reas
     let sock_ref = arinsal_nif::enif_make_copy(msg_env, sock_ref);
     let reason = arinsal_nif::enif_make_copy(msg_env, reason);
     let info = mk_tuple(msg_env, &[req.r#ref, reason]);
-    let message = mk_socket_msg(msg_env, sock_ref, "abort", info);
+    let message = mk_socket_msg(msg_env, sock_ref, A::abort, info);
     send_msg(env, &req.pid, message, msg_env);
     req.env = std::ptr::null_mut();
 }
@@ -534,7 +618,14 @@ pub(crate) fn requestor_release(env: Env, h: &Handle, st: &mut State, kind: Kind
 /// `esock_activate_next_{acceptor,writer,reader}`: pop the queue and select for the
 /// next requestor with its own pid. A failed select aborts that requestor with
 /// `{select_failed, Sres}` and the next one is tried.
-pub(crate) fn activate_next(env: Env, h: &Handle, st: &mut State, fd: i32, kind: Kind) -> bool {
+pub(crate) fn activate_next(
+    env: Env,
+    h: &Handle,
+    st: &mut State,
+    fd: i32,
+    kind: Kind,
+    sock_ref: Term,
+) -> bool {
     loop {
         if !st.pop(kind) {
             return false;
@@ -543,19 +634,21 @@ pub(crate) fn activate_next(env: Env, h: &Handle, st: &mut State, fd: i32, kind:
             return false;
         };
         let sres = match kind {
-            Kind::Acceptor | Kind::Reader => select_read(env, h, fd, Some(&req.pid), req.r#ref),
-            Kind::Writer => select_write(env, h, fd, Some(&req.pid), req.r#ref),
+            Kind::Acceptor | Kind::Reader => {
+                select_read(env, h, fd, Some(&req.pid), sock_ref, req.r#ref)
+            }
+            Kind::Writer => select_write(env, h, fd, Some(&req.pid), sock_ref, req.r#ref),
         };
         if sres < 0 {
             let reason = mk_tuple(
                 env,
                 &[
-                    mk_atom(env, "select_failed"),
+                    atom(A::select_failed),
                     arinsal_nif::enif_make_int(env, sres),
                 ],
             );
             if let Some(mut req) = st.take_current(kind) {
-                send_abort_msg(env, h.make_resource(env), &mut req, reason);
+                send_abort_msg(env, sock_ref, &mut req, reason);
                 demonitor_process(env, h, req.mon);
             }
         } else {
@@ -581,35 +674,35 @@ fn get_int_term(env: Env, t: Term) -> Option<i32> {
 // Port of erts/emulator/nifs/common/socket_util.c (esock_make_error_integer_range),
 // OTP-29.1.1.
 fn esock_make_error_integer_range(env: Env, i: Term) -> Term {
-    let range = mk_tuple(env, &[mk_atom(env, "integer_range"), i]);
-    mk_tuple(env, &[mk_atom(env, "invalid"), range])
+    let range = mk_tuple(env, &[atom(A::integer_range), i]);
+    mk_tuple(env, &[atom(A::invalid), range])
 }
 /// `GET_MAP_VAL(env, map, atom, &value)`.
-fn map_value(env: Env, map: Term, key: &str) -> Option<Term> {
+fn map_value(env: Env, map: Term, key: A) -> Option<Term> {
     let mut value = Term::NIL;
-    (arinsal_nif::enif_get_map_value(env, map, mk_atom(env, key), &mut value) != 0).then_some(value)
+    (arinsal_nif::enif_get_map_value(env, map, atom(key), &mut value) != 0).then_some(value)
 }
 /// `esock_get_bool_from_map`.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_get_bool_from_map),
 // OTP-29.1.1.
-fn esock_get_bool_from_map(env: Env, map: Term, key: &str, def: bool) -> bool {
+fn esock_get_bool_from_map(env: Env, map: Term, key: A, def: bool) -> bool {
     match map_value(env, map, key) {
-        Some(value) if arinsal_nif::enif_is_identical(value, mk_atom(env, "true")) != 0 => true,
-        Some(value) if arinsal_nif::enif_is_identical(value, mk_atom(env, "false")) != 0 => false,
+        Some(value) if arinsal_nif::enif_is_identical(value, atom(A::r#true)) != 0 => true,
+        Some(value) if arinsal_nif::enif_is_identical(value, atom(A::r#false)) != 0 => false,
         _ => def,
     }
 }
 /// `esock_decode_domain`: 1 for a domain atom, -1 for an integer, 0 otherwise.
 // Port of erts/emulator/nifs/common/socket_util.c (esock_decode_domain), OTP-29.1.1.
 fn esock_decode_domain(env: Env, edomain: Term, domain: &mut i32) -> i32 {
-    let is = |name: &str| arinsal_nif::enif_is_identical(edomain, mk_atom(env, name)) != 0;
-    *domain = if is("inet") {
+    let is = |a: A| arinsal_nif::enif_is_identical(edomain, atom(a)) != 0;
+    *domain = if is(A::inet) {
         libc::AF_INET
-    } else if is("inet6") {
+    } else if is(A::inet6) {
         libc::AF_INET6
-    } else if is("local") {
+    } else if is(A::local) {
         libc::AF_UNIX
-    } else if is("unspec") {
+    } else if is(A::unspec) {
         libc::AF_UNSPEC
     } else {
         return match get_int_term(env, edomain) {
@@ -625,14 +718,14 @@ fn esock_decode_domain(env: Env, edomain: Term, domain: &mut i32) -> i32 {
 /// `esock_decode_type`.
 // Port of erts/emulator/nifs/common/socket_util.c (esock_decode_type), OTP-29.1.1.
 fn esock_decode_type(env: Env, etype: Term) -> Option<i32> {
-    let is = |name: &str| arinsal_nif::enif_is_identical(etype, mk_atom(env, name)) != 0;
-    if is("stream") {
+    let is = |a: A| arinsal_nif::enif_is_identical(etype, atom(a)) != 0;
+    if is(A::stream) {
         Some(libc::SOCK_STREAM)
-    } else if is("seqpacket") {
+    } else if is(A::seqpacket) {
         Some(libc::SOCK_SEQPACKET)
-    } else if is("dgram") {
+    } else if is(A::dgram) {
         Some(libc::SOCK_DGRAM)
-    } else if is("raw") {
+    } else if is(A::raw) {
         Some(libc::SOCK_RAW)
     } else {
         get_int_term(env, etype)
@@ -652,6 +745,7 @@ pub(super) fn nif_open(env: Env, argv: &[Term]) -> Term {
         if arinsal_nif::enif_is_map(env, argv[1]) == 0 {
             return arinsal_nif::enif_make_badarg(env);
         }
+        let _cnt = DATA.lock_cnt();
         essio_open_with_fd(env, fd, argv[1])
     } else {
         let Some(proto) = get_int_term(env, argv[2]) else {
@@ -666,11 +760,12 @@ pub(super) fn nif_open(env: Env, argv: &[Term]) -> Term {
         }
         let mut domain = 0;
         if esock_decode_domain(env, argv[0], &mut domain) == 0 {
-            return esock_make_invalid(env, "domain");
+            return esock_make_invalid(env, A::domain);
         }
         let Some(type_) = esock_decode_type(env, argv[1]) else {
-            return esock_make_invalid(env, "type");
+            return esock_make_invalid(env, A::r#type);
         };
+        let _cnt = DATA.lock_cnt();
         essio_open_plain(env, domain, type_, proto, argv[3])
     }
 }
@@ -711,11 +806,11 @@ fn open_resource(env: Env, h: Sock) -> Term {
 /// `essio_open_with_fd`.
 // Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_with_fd), OTP-29.1.1.
 fn essio_open_with_fd(env: Env, fd: i32, eopts: Term) -> Term {
-    let dbg = esock_get_bool_from_map(env, eopts, "debug", DATA.sock_dbg.load(Ordering::Relaxed));
+    let dbg = esock_get_bool_from_map(env, eopts, A::debug, DATA.sock_dbg.load(Ordering::Relaxed));
     let use_reg = esock_get_bool_from_map(
         env,
         eopts,
-        "use_registry",
+        A::use_registry,
         DATA.use_reg.load(Ordering::Relaxed),
     );
     let Some(me) = self_pid(env) else {
@@ -725,23 +820,23 @@ fn essio_open_with_fd(env: Env, fd: i32, eopts: Term) -> Term {
         Some(domain) => domain,
         None => {
             let mut domain = 0;
-            match map_value(env, eopts, "domain") {
+            match map_value(env, eopts, A::domain) {
                 Some(edomain) if esock_decode_domain(env, edomain, &mut domain) != 0 => domain,
-                _ => return esock_make_invalid(env, "domain"),
+                _ => return esock_make_invalid(env, A::domain),
             }
         }
     };
     let type_ = match options::esock_getopt_int(fd, libc::SOL_SOCKET, libc::SO_TYPE).ok() {
         Some(type_) => type_,
-        None => match map_value(env, eopts, "type").and_then(|t| esock_decode_type(env, t)) {
+        None => match map_value(env, eopts, A::r#type).and_then(|t| esock_decode_type(env, t)) {
             Some(type_) => type_,
-            None => return esock_make_invalid(env, "type"),
+            None => return esock_make_invalid(env, A::r#type),
         },
     };
     let protocol = esock_open_which_protocol(fd)
-        .or_else(|| map_value(env, eopts, "protocol").and_then(|p| get_int_term(env, p)))
+        .or_else(|| map_value(env, eopts, A::protocol).and_then(|p| get_int_term(env, p)))
         .unwrap_or(0);
-    let (sock, close_on_close) = if esock_get_bool_from_map(env, eopts, "dup", true) {
+    let (sock, close_on_close) = if esock_get_bool_from_map(env, eopts, A::dup, true) {
         let sock = raw::dup(fd);
         if sock < 0 {
             return esock_make_error_errno(
@@ -768,18 +863,18 @@ fn essio_open_with_fd(env: Env, fd: i32, eopts: Term) -> Term {
         close_on_close,
     );
     if raw::with_sock(sock, |s| s.peer_addr()).is_ok() {
-        h.lock_both().or_write_state(state_bits::CONNECTED);
+        h.open_set_connected();
     }
     open_resource(env, h)
 }
 /// `essio_open_plain`.
 // Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_open_plain), OTP-29.1.1.
 fn essio_open_plain(env: Env, domain: i32, type_: i32, protocol: i32, eopts: Term) -> Term {
-    let dbg = esock_get_bool_from_map(env, eopts, "debug", DATA.sock_dbg.load(Ordering::Relaxed));
+    let dbg = esock_get_bool_from_map(env, eopts, A::debug, DATA.sock_dbg.load(Ordering::Relaxed));
     let use_reg = esock_get_bool_from_map(
         env,
         eopts,
-        "use_registry",
+        A::use_registry,
         DATA.use_reg.load(Ordering::Relaxed),
     );
     let Some(me) = self_pid(env) else {
@@ -809,7 +904,8 @@ fn essio_open_plain(env: Env, domain: i32, type_: i32, protocol: i32, eopts: Ter
         dbg,
         use_reg,
         INVALID_SOCKET,
-        false,
+        // `esock_alloc_descriptor`: `closeOnClose = TRUE`; only open-with-fd changes it.
+        true,
     );
     open_resource(env, h)
 }

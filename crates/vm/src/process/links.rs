@@ -298,17 +298,21 @@ impl Process {
             arinsal_term::atoms::PROCESS
         };
         let from_type = Term::atom(from_type);
-        let mut named = [0; 3];
-        let from = if let Some(name) = origin.port_name() {
+        // `from` is the registered name `{Name, Node}` or the monitored pid or port.
+        let named = origin.port_name().map(|name| {
             let node = origin.dist_target().map_or_else(
                 || crate::atom_cache::put(crate::node_tables::this_node().0),
                 |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename)),
             );
-            arinsal_term::tuple2_at(named.as_mut_ptr(), Term::atom(name), node)
-        } else {
-            origin.other()
-        };
-        let hsz = 6 + size_object(reference) + size_object(from);
+            (Term::atom(name), node)
+        });
+        let other = origin.other();
+        let hsz =
+            6 + if named.is_some() {
+                3
+            } else {
+                arinsal_term::nc_heap_size(other)
+            } + arinsal_term::nc_heap_size(reference);
         let (tag, buffer) = origin.info().take_down_tag();
         let node = if super::message::erts_try_alloc_message_on_heap(self, state, hsz) {
             if let Some(buffer) = buffer {
@@ -318,9 +322,8 @@ impl Process {
             let mut heap = arinsal_term::HeapReservation::new(&mut self.heap, hsz);
             let mut mp = crate::erts_alloc_message(0);
             crate::trace_bp::adjust_memory_break(&mut self.psd, -(hsz as i64));
-            let from = arinsal_term::copy_term_infallible(from, &mut heap);
             mp.message_words_mut().term =
-                down_tuple(&mut heap, tag, reference, from_type, from, reason);
+                down_tuple(&mut heap, tag, reference, from_type, (named, other), reason);
             drop(heap);
             mp.set_from(sender);
             mp
@@ -331,9 +334,8 @@ impl Process {
                 hsz + size_object(reason),
                 off_heap,
                 |heap| {
-                    let from = arinsal_term::copy_term_infallible(from, heap);
                     let reason = arinsal_term::copy_term_infallible(reason, heap);
-                    down_tuple(heap, tag, reference, from_type, from, reason)
+                    down_tuple(heap, tag, reference, from_type, (named, other), reason)
                 },
             );
             if let Some(mut buffer) = buffer {
@@ -356,17 +358,22 @@ impl Process {
     }
 }
 
-/// `{Tag, Ref, Type, From, Reason}` built in `heap`; the tag fragment is already owned.
+/// `{Tag, Ref, Type, From, Reason}` built in `heap`; the tag fragment is already owned and
+/// `from` is the registered `{Name, Node}` or the monitored pid or port.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:4838 (convert_to_down_message: STORE_NC,
-// save_heap_frag_eterm, TUPLE5), OTP-29.1.1.
+// save_heap_frag_eterm, TUPLE2, TUPLE5), OTP-29.1.1.
 fn down_tuple<H: arinsal_term::HeapAlloc + ?Sized>(
     heap: &mut H,
     tag: Term,
     reference: Term,
     from_type: Term,
-    from: Term,
+    from: (Option<(Term, Term)>, Term),
     reason: Term,
 ) -> Term {
-    let reference = arinsal_term::copy_term_infallible(reference, heap);
+    let reference = arinsal_term::store_nc(reference, heap);
+    let from = match from {
+        (Some((name, node)), _) => arinsal_term::tuple2_at(heap.alloc_halloc(3), name, node),
+        (None, other) => arinsal_term::store_nc(other, heap),
+    };
     TermBuilder::new(heap).tuple5(tag, reference, from_type, from, reason)
 }

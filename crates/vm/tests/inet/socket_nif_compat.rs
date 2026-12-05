@@ -216,3 +216,23 @@ fn socket_recv_buffer_options_matches_erts() {
 fn socket_recv_arguments_matches_erts() {
     compare("recv_arguments");
 }
+
+#[test]
+fn socket_mmsg_matches_erts() {
+    compare("mmsg");
+}
+
+#[test]
+fn socket_option_table_matches_erts() {
+    compare("option_table");
+}
+
+#[test]
+fn socket_cmsg_matches_erts() {
+    compare("cmsg");
+}
+
+#[test]
+fn socket_fromfd_close_matches_erts() {
+    compare("fromfd_close");
+}

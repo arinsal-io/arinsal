@@ -305,6 +305,55 @@ pub fn copy_term_infallible<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> T
     copy_term(root, dst).expect("a live term has a valid copy layout")
 }
 
+/// `NC_HEAP_SIZE(nc)`: heap words `store_nc` needs for a node container (pid, port or reference);
+/// an immediate (`IS_CONST`) needs none.
+// Port of erts/emulator/beam/global.h (NC_HEAP_SIZE), OTP-29.1.1.
+#[inline]
+pub fn nc_heap_size(nc: Term) -> usize {
+    if nc.is_immed() {
+        return 0;
+    }
+    // SAFETY: a boxed node container points at its live thing header.
+    let header = unsafe { *nc.raw_ptr() };
+    (header >> 6) as usize + 1
+}
+
+/// `STORE_NC(&hp, ohp, nc)`: the node container copied thing-wise into `dst`, linking an
+/// external thing's node or a magic reference's binary into the off-heap list; no object graph
+/// is walked, as no node container has children.
+// Port of erts/emulator/beam/utils.c (store_external_or_ref_) and global.h (STORE_NC),
+// OTP-29.1.1.
+pub fn store_nc<H: HeapAlloc + ?Sized>(nc: Term, dst: &mut H) -> Term {
+    if nc.is_immed() {
+        return nc;
+    }
+    // SAFETY: a boxed node container points at its live thing, `words` long.
+    let (objp, hdr, word1) = unsafe {
+        let objp = nc.raw_ptr();
+        (objp, *objp, *objp.add(1))
+    };
+    let words = (hdr >> 6) as usize + 1;
+    let thing = dst.alloc_halloc(words);
+    let mut htop = thing;
+    let mut res = 0u64;
+    match hdr & 63 {
+        EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
+            copy_off_heap_thing(objp, hdr, &mut res, &mut htop, dst, false);
+        }
+        REF if crate::is_magic_ref_thing_with_hdr(hdr, word1) => {
+            let owner = crate::MagicBin::thing_owner(word1, true);
+            copy_off_heap_thing(objp, hdr, &mut res, &mut htop, dst, true);
+            dst.link_magic_ref(thing, owner);
+        }
+        _ => {
+            // SAFETY: `thing` has `words` free words and does not overlap the source.
+            unsafe { std::ptr::copy_nonoverlapping(objp, thing, words) };
+            res = Term::from_ptr(thing, 2).0;
+        }
+    }
+    Term(res)
+}
+
 /// `copy_struct` into `dst` using a size already returned by [`crate::size_object`] for `root`.
 /// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
 pub fn copy_struct<H: HeapAlloc + ?Sized>(

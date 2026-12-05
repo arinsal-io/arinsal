@@ -108,8 +108,8 @@ fn mk_int(env: Env, value: i64) -> Term {
     arinsal_nif::enif_make_int64(env, value)
 }
 
-fn mk_bool(env: Env, value: bool) -> Term {
-    mk_atom(env, if value { "true" } else { "false" })
+fn mk_bool(value: bool) -> Term {
+    atom(if value { A::r#true } else { A::r#false })
 }
 
 /// `{error, erl_errno_id(errno)}` of the last failed `ioctl`.
@@ -121,7 +121,7 @@ fn last_error(env: Env) -> Term {
 }
 
 fn enotsup(env: Env) -> Term {
-    esock_make_error(env, mk_atom(env, "enotsup"))
+    esock_make_error(env, atom(A::enotsup))
 }
 
 /// `ioctl(descP->sock, req, arg)` into `arg`.
@@ -146,7 +146,7 @@ pub(super) fn nif_ioctl(env: Env, argv: &[Term]) -> Term {
         2 => essio_ioctl2(env, fd, req),
         3 => essio_ioctl3(env, fd, req, argv[2]),
         4 => essio_ioctl4(env, fd, req, argv[2], argv[3]),
-        _ => esock_make_error(env, mk_atom(env, "einval")),
+        _ => esock_make_error(env, atom(A::einval)),
     }
 }
 
@@ -163,7 +163,7 @@ fn essio_ioctl2(env: Env, fd: i32, req: u64) -> Term {
                 return last_error(env);
             }
             let value = if name == "atmark" {
-                mk_bool(env, value != 0)
+                mk_bool(value != 0)
             } else {
                 mk_int(env, value.into())
             };
@@ -264,7 +264,14 @@ fn essio_ioctl4(env: Env, fd: i32, req: u64, ename: Term, evalue: Term) -> Term 
     } else if matches!(request, "sifmtu" | "siftxqlen") {
         let mut value = 0;
         if arinsal_nif::enif_get_int(env, evalue, &mut value) == 0 {
-            return esock_make_invalid(env, if request == "sifmtu" { "mtu" } else { "txqlen" });
+            return esock_make_invalid(
+                env,
+                if request == "sifmtu" {
+                    A::mtu
+                } else {
+                    A::txqlen
+                },
+            );
         }
         ifreq.set_int(value);
     } else {
@@ -280,9 +287,9 @@ fn essio_ioctl4(env: Env, fd: i32, req: u64, ename: Term, evalue: Term) -> Term 
             return esock_make_invalid(
                 env,
                 if request == "sifhwaddr" {
-                    "hwaddr"
+                    A::hwaddr
                 } else {
-                    "sockaddr"
+                    A::sockaddr
                 },
             );
         };
@@ -292,7 +299,7 @@ fn essio_ioctl4(env: Env, fd: i32, req: u64, ename: Term, evalue: Term) -> Term 
     if !sock_ioctl(fd, req, &mut ifreq) {
         return last_error(env);
     }
-    mk_atom(env, "ok")
+    atom(A::ok)
 }
 
 /// `esock_decode_string` of an interface name into `ifr_name`: at most `IFNAMSIZ - 1`
@@ -420,7 +427,7 @@ fn decode_ioctl_flags(env: Env, eflags: Term, current: i16) -> Option<i16> {
             ok = false;
             break;
         }
-        if arinsal_nif::enif_is_identical(value, mk_atom(env, "true")) != 0 {
+        if arinsal_nif::enif_is_identical(value, atom(A::r#true)) != 0 {
             flags |= flag;
         } else {
             flags &= !flag;
@@ -453,19 +460,19 @@ fn encode_ioctl_hwaddr(env: Env, data: &[u8]) -> Term {
         |(name, _)| mk_atom(env, name),
     );
     let addr = esock_make_new_binary(env, &data[2..16]);
-    socket_util::mk_map(env, &["family", "addr"], &[e_family, addr])
+    socket_util::mk_map(env, &[A::family, A::addr], &[e_family, addr])
 }
 
 /// `decode_ioctl_hwaddr`: `esock_decode_hwsockaddr` into `ifr_hwaddr`.
 // Port of erts/emulator/nifs/common/socket_util.c (esock_decode_hwsockaddr), OTP-29.1.1.
 fn decode_ioctl_hwaddr(env: Env, value: Term) -> Option<Vec<u8>> {
-    let e_family = map_value(env, value, "family")?;
+    let e_family = map_value(env, value, A::family)?;
     let family = HW_FAMILIES
         .iter()
         .find(|(name, _)| arinsal_nif::enif_is_identical(e_family, mk_atom(env, name)) != 0)
         .map(|(_, f)| *f)?;
     let mut bin = arinsal_nif::ErlNifBinary::default();
-    if arinsal_nif::enif_inspect_binary(env, map_value(env, value, "addr")?, &mut bin) == 0 {
+    if arinsal_nif::enif_inspect_binary(env, map_value(env, value, A::addr)?, &mut bin) == 0 {
         return None;
     }
     let address = raw::binary_bytes(&bin);
@@ -486,7 +493,14 @@ fn encode_ioctl_ifrmap(env: Env, data: &[u8]) -> Term {
     let base_addr = u16::from_ne_bytes(data[2 * word..2 * word + 2].try_into().unwrap());
     socket_util::mk_map(
         env,
-        &["mem_start", "mem_end", "base_addr", "irq", "dma", "port"],
+        &[
+            A::mem_start,
+            A::mem_end,
+            A::base_addr,
+            A::irq,
+            A::dma,
+            A::port,
+        ],
         &[
             mk_int(env, mem_start as i64),
             mk_int(env, mem_end as i64),
@@ -545,7 +559,7 @@ fn essio_ioctl_gifconf(env: Env, fd: i32, req: u64) -> Term {
                 let e_addr = encode_ioctl_ifraddr(env, &entry[IFNAMSIZ..]);
                 entries.push(socket_util::mk_map(
                     env,
-                    &["name", "addr"],
+                    &[A::name, A::addr],
                     &[e_name, e_addr],
                 ));
                 offset += stride;

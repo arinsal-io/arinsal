@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use arinsal_term::Term;
 use socket2::SockAddr;
 
-use super::{Env, esock_decode_domain, get_int_term, map_value, mk_atom, mk_tuple, raw};
+use super::{A, Env, atom, esock_decode_domain, get_int_term, map_value, mk_tuple, raw};
 
 pub(crate) fn get_uint(env: Env, t: Term) -> Option<u32> {
     let mut value = 0;
@@ -33,16 +33,14 @@ pub(crate) fn get_bin(env: Env, t: Term) -> Option<arinsal_nif::ErlNifBinary> {
     (arinsal_nif::enif_inspect_binary(env, t, &mut bin) != 0).then_some(bin)
 }
 
-fn is(env: Env, t: Term, name: &str) -> bool {
-    arinsal_nif::enif_is_identical(t, mk_atom(env, name)) != 0
-}
+use super::syncio::is;
 
 /// `esock_decode_sockaddr`.
 pub(crate) fn esock_decode_sockaddr(env: Env, e_sock_addr: Term) -> Option<SockAddr> {
     if arinsal_nif::enif_is_map(env, e_sock_addr) == 0 {
         return None;
     }
-    let efam = map_value(env, e_sock_addr, "family")?;
+    let efam = map_value(env, e_sock_addr, A::family)?;
     let mut fam = 0;
     let decode = esock_decode_domain(env, efam, &mut fam);
     if decode <= 0 {
@@ -62,17 +60,17 @@ pub(crate) fn esock_decode_sockaddr(env: Env, e_sock_addr: Term) -> Option<SockA
 
 /// `esock_decode_sockaddr_in`: `port` is `GET_INT` then `htons` (truncates to u16).
 fn esock_decode_sockaddr_in(env: Env, e_sock_addr: Term) -> Option<SockAddr> {
-    let port = get_int_term(env, map_value(env, e_sock_addr, "port")?)? as u16;
-    let addr = esock_decode_in_addr(env, map_value(env, e_sock_addr, "addr")?)?;
+    let port = get_int_term(env, map_value(env, e_sock_addr, A::port)?)? as u16;
+    let addr = esock_decode_in_addr(env, map_value(env, e_sock_addr, A::addr)?)?;
     Some(SockAddr::from(SocketAddrV4::new(addr, port)))
 }
 
 /// `esock_decode_sockaddr_in6`.
 fn esock_decode_sockaddr_in6(env: Env, e_sock_addr: Term) -> Option<SockAddr> {
-    let port = get_int_term(env, map_value(env, e_sock_addr, "port")?)? as u16;
-    let flowinfo = get_uint(env, map_value(env, e_sock_addr, "flowinfo")?)?;
-    let scope_id = get_uint(env, map_value(env, e_sock_addr, "scope_id")?)?;
-    let addr = esock_decode_in6_addr(env, map_value(env, e_sock_addr, "addr")?)?;
+    let port = get_int_term(env, map_value(env, e_sock_addr, A::port)?)? as u16;
+    let flowinfo = get_uint(env, map_value(env, e_sock_addr, A::flowinfo)?)?;
+    let scope_id = get_uint(env, map_value(env, e_sock_addr, A::scope_id)?)?;
+    let addr = esock_decode_in6_addr(env, map_value(env, e_sock_addr, A::addr)?)?;
     Some(SockAddr::from(SocketAddrV6::new(
         addr, port, flowinfo, scope_id,
     )))
@@ -80,24 +78,24 @@ fn esock_decode_sockaddr_in6(env: Env, e_sock_addr: Term) -> Option<SockAddr> {
 
 /// `esock_decode_sockaddr_un`.
 fn esock_decode_sockaddr_un(env: Env, e_sock_addr: Term) -> Option<SockAddr> {
-    let path = get_bin(env, map_value(env, e_sock_addr, "path")?)?;
+    let path = get_bin(env, map_value(env, e_sock_addr, A::path)?)?;
     raw::decode_sockaddr_un(raw::binary_bytes(&path))
 }
 
 /// `esock_decode_sockaddr_native`.
 fn esock_decode_sockaddr_native(env: Env, e_sock_addr: Term, family: i32) -> Option<SockAddr> {
-    let addr = get_bin(env, map_value(env, e_sock_addr, "addr")?)?;
+    let addr = get_bin(env, map_value(env, e_sock_addr, A::addr)?)?;
     raw::decode_sockaddr_native(family, raw::binary_bytes(&addr))
 }
 
 /// `esock_decode_in_addr`.
 pub(crate) fn esock_decode_in_addr(env: Env, e_addr: Term) -> Option<Ipv4Addr> {
     if arinsal_nif::enif_is_atom(env, e_addr) != 0 {
-        return if is(env, e_addr, "loopback") {
+        return if is(e_addr, A::loopback) {
             Some(Ipv4Addr::LOCALHOST)
-        } else if is(env, e_addr, "any") {
+        } else if is(e_addr, A::any) {
             Some(Ipv4Addr::UNSPECIFIED)
-        } else if is(env, e_addr, "broadcast") {
+        } else if is(e_addr, A::broadcast) {
             Some(Ipv4Addr::BROADCAST)
         } else {
             None
@@ -118,9 +116,9 @@ pub(crate) fn esock_decode_in_addr(env: Env, e_addr: Term) -> Option<Ipv4Addr> {
 /// `esock_decode_in6_addr`.
 pub(crate) fn esock_decode_in6_addr(env: Env, e_addr: Term) -> Option<Ipv6Addr> {
     if arinsal_nif::enif_is_atom(env, e_addr) != 0 {
-        return if is(env, e_addr, "loopback") {
+        return if is(e_addr, A::loopback) {
             Some(Ipv6Addr::LOCALHOST)
-        } else if is(env, e_addr, "any") {
+        } else if is(e_addr, A::any) {
             Some(Ipv6Addr::UNSPECIFIED)
         } else {
             None
@@ -138,8 +136,8 @@ pub(crate) fn esock_decode_in6_addr(env: Env, e_addr: Term) -> Option<Ipv6Addr> 
     Some(Ipv6Addr::from(seg))
 }
 
-pub(crate) fn mk_map(env: Env, keys: &[&str], vals: &[Term]) -> Term {
-    let keys: Vec<Term> = keys.iter().map(|k| mk_atom(env, k)).collect();
+pub(crate) fn mk_map(env: Env, keys: &[A], vals: &[Term]) -> Term {
+    let keys: Vec<Term> = keys.iter().map(|&k| atom(k)).collect();
     let mut out = Term::NIL;
     let made = arinsal_nif::enif_make_map_from_arrays(
         env,
@@ -189,7 +187,7 @@ pub(crate) fn esock_encode_sockaddr(env: Env, storage: &[u8], addr_len: usize) -
         }
         libc::AF_UNSPEC => {
             let len = salen(addr_len, 0);
-            esock_encode_sockaddr_native(env, storage, len, mk_atom(env, "unspec"))
+            esock_encode_sockaddr_native(env, storage, len, atom(A::unspec))
         }
         #[cfg(target_os = "macos")]
         libc::AF_LINK => {
@@ -228,7 +226,7 @@ fn sa_local_length(addr_len: usize, storage: &[u8]) -> usize {
 fn esock_encode_sockaddr_in(env: Env, storage: &[u8], addr_len: usize) -> Term {
     let min_sz = size_of::<libc::sockaddr_in>() - 8;
     if addr_len < min_sz {
-        return esock_encode_sockaddr_native(env, storage, addr_len, mk_atom(env, "inet"));
+        return esock_encode_sockaddr_native(env, storage, addr_len, atom(A::inet));
     }
     let port_off = offset_of!(libc::sockaddr_in, sin_port);
     let addr_off = offset_of!(libc::sockaddr_in, sin_addr);
@@ -245,7 +243,7 @@ fn esock_encode_sockaddr_in(env: Env, storage: &[u8], addr_len: usize) -> Term {
 /// `esock_encode_sockaddr_in6`.
 fn esock_encode_sockaddr_in6(env: Env, storage: &[u8], addr_len: usize) -> Term {
     if addr_len < size_of::<libc::sockaddr_in6>() {
-        return esock_encode_sockaddr_native(env, storage, addr_len, mk_atom(env, "inet6"));
+        return esock_encode_sockaddr_native(env, storage, addr_len, atom(A::inet6));
     }
     let port_off = offset_of!(libc::sockaddr_in6, sin6_port);
     let flow_off = offset_of!(libc::sockaddr_in6, sin6_flowinfo);
@@ -269,11 +267,11 @@ fn esock_encode_sockaddr_in6(env: Env, storage: &[u8], addr_len: usize) -> Term 
 fn esock_encode_sockaddr_un(env: Env, storage: &[u8], addr_len: usize) -> Term {
     let n = offset_of!(libc::sockaddr_un, sun_path);
     if addr_len < n {
-        return esock_encode_sockaddr_native(env, storage, addr_len, mk_atom(env, "local"));
+        return esock_encode_sockaddr_native(env, storage, addr_len, atom(A::local));
     }
     let n = addr_len - n;
     if n > 255 {
-        return mk_atom(env, "bad_data");
+        return atom(A::bad_data);
     }
     let path = &storage[offset_of!(libc::sockaddr_un, sun_path)..][..n];
     let m = path.iter().position(|c| *c == 0).unwrap_or(n);
@@ -284,7 +282,7 @@ fn esock_encode_sockaddr_un(env: Env, storage: &[u8], addr_len: usize) -> Term {
         m
     };
     let e_path = esock_make_new_binary(env, &path[..m]);
-    mk_map(env, &["family", "path"], &[mk_atom(env, "local"), e_path])
+    mk_map(env, &[A::family, A::path], &[atom(A::local), e_path])
 }
 
 /// `esock_encode_sockaddr_dl`: `#{family => link, index, type, nlen, alen, slen, data}`, or
@@ -295,29 +293,37 @@ fn esock_encode_sockaddr_dl(env: Env, storage: &[u8], addr_len: usize) -> Term {
     let data_offset = offset_of!(libc::sockaddr_dl, sdl_data);
     let length = addr_len.min(storage.len());
     if length < data_offset {
-        return esock_encode_sockaddr_native(env, storage, length, mk_atom(env, "link"));
+        return esock_encode_sockaddr_native(env, storage, length, atom(A::link));
     }
     let e_type = match storage[4] {
-        1 => mk_atom(env, "other"),
-        3 => mk_atom(env, "hdh1822"),
-        4 => mk_atom(env, "x25ddn"),
-        5 => mk_atom(env, "x25"),
-        6 => mk_atom(env, "ether"),
-        23 => mk_atom(env, "ppp"),
-        24 => mk_atom(env, "loop"),
-        55 => mk_atom(env, "gif"),
-        56 => mk_atom(env, "faith"),
-        57 => mk_atom(env, "stf"),
-        209 => mk_atom(env, "bridge"),
-        255 => mk_atom(env, "cellular"),
+        1 => atom(A::other),
+        3 => atom(A::hdh1822),
+        4 => atom(A::x25ddn),
+        5 => atom(A::x25),
+        6 => atom(A::ether),
+        23 => atom(A::ppp),
+        24 => atom(A::r#loop),
+        55 => atom(A::gif),
+        56 => atom(A::faith),
+        57 => atom(A::stf),
+        209 => atom(A::bridge),
+        255 => atom(A::cellular),
         value => mki(env, value.into()),
     };
     let data = esock_make_new_binary(env, &storage[data_offset..length]);
     mk_map(
         env,
-        &["family", "index", "type", "nlen", "alen", "slen", "data"],
         &[
-            mk_atom(env, "link"),
+            A::family,
+            A::index,
+            A::r#type,
+            A::nlen,
+            A::alen,
+            A::slen,
+            A::data,
+        ],
+        &[
+            atom(A::link),
             mki(env, u16::from_ne_bytes([storage[2], storage[3]]).into()),
             e_type,
             mki(env, storage[5].into()),
@@ -337,7 +343,7 @@ fn esock_encode_sockaddr_native(env: Env, storage: &[u8], len: usize, e_family: 
         &[][..]
     };
     let e_data = esock_make_new_binary(env, data);
-    mk_map(env, &["family", "addr"], &[e_family, e_data])
+    mk_map(env, &[A::family, A::addr], &[e_family, e_data])
 }
 
 /// `esock_encode_sockaddr_broken`: the whole address as a binary.
@@ -350,8 +356,8 @@ fn make_sockaddr_in(env: Env, a: SocketAddrV4) -> Term {
     let e_addr = esock_encode_in_addr(env, *a.ip());
     mk_map(
         env,
-        &["family", "port", "addr"],
-        &[mk_atom(env, "inet"), mki(env, a.port().into()), e_addr],
+        &[A::family, A::port, A::addr],
+        &[atom(A::inet), mki(env, a.port().into()), e_addr],
     )
 }
 
@@ -360,9 +366,9 @@ fn make_sockaddr_in6(env: Env, a: SocketAddrV6) -> Term {
     let e_addr = esock_encode_in6_addr(env, *a.ip());
     mk_map(
         env,
-        &["family", "port", "addr", "flowinfo", "scope_id"],
+        &[A::family, A::port, A::addr, A::flowinfo, A::scope_id],
         &[
-            mk_atom(env, "inet6"),
+            atom(A::inet6),
             mki(env, a.port().into()),
             e_addr,
             mki(env, a.flowinfo().into()),
@@ -372,7 +378,7 @@ fn make_sockaddr_in6(env: Env, a: SocketAddrV6) -> Term {
 }
 
 /// `esock_encode_in_addr`.
-fn esock_encode_in_addr(env: Env, addr: Ipv4Addr) -> Term {
+pub(crate) fn esock_encode_in_addr(env: Env, addr: Ipv4Addr) -> Term {
     let at: Vec<Term> = addr
         .octets()
         .iter()
@@ -382,11 +388,21 @@ fn esock_encode_in_addr(env: Env, addr: Ipv4Addr) -> Term {
 }
 
 /// `esock_encode_in6_addr`.
-fn esock_encode_in6_addr(env: Env, addr: Ipv6Addr) -> Term {
+pub(crate) fn esock_encode_in6_addr(env: Env, addr: Ipv6Addr) -> Term {
     let at: Vec<Term> = addr
         .segments()
         .iter()
         .map(|a| mki(env, (*a).into()))
         .collect();
     mk_tuple(env, &at)
+}
+
+/// `esock_encode_level`: `socket` for `SOL_SOCKET`, else the protocol number.
+// Port of erts/emulator/nifs/common/socket_util.c (esock_encode_level), OTP-29.1.1.
+pub(crate) fn esock_encode_level(env: Env, level: i32) -> Term {
+    if level == libc::SOL_SOCKET {
+        atom(A::socket)
+    } else {
+        mki(env, level.into())
+    }
 }

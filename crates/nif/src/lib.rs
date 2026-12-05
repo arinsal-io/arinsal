@@ -16,18 +16,18 @@ mod resources;
 mod terms;
 pub use terms::{
     enif_alloc, enif_alloc_binary, enif_compare, enif_consume_timeslice, enif_free, enif_get_int,
-    enif_get_int64, enif_get_list_cell, enif_get_local_pid, enif_get_local_port, enif_get_map_size,
-    enif_get_map_value, enif_get_string, enif_get_string_length, enif_get_tuple, enif_get_uint,
-    enif_get_uint64, enif_has_pending_exception, enif_inspect_binary,
-    enif_inspect_iolist_as_binary, enif_is_atom, enif_is_binary, enif_is_empty_list,
-    enif_is_exception, enif_is_identical, enif_is_list, enif_is_map, enif_is_number,
-    enif_is_pid_undefined, enif_is_ref, enif_make_atom, enif_make_atom_len, enif_make_badarg,
-    enif_make_binary, enif_make_copy, enif_make_double, enif_make_existing_atom, enif_make_int,
-    enif_make_int64, enif_make_list_cell, enif_make_list_from_array, enif_make_map_from_arrays,
-    enif_make_map_put, enif_make_new_binary, enif_make_ref, enif_make_string_len,
-    enif_make_sub_binary, enif_make_tuple_from_array, enif_make_uint, enif_make_uint64,
-    enif_make_ulong, enif_raise_exception, enif_realloc_binary, enif_release_binary,
-    enif_set_pid_undefined,
+    enif_get_int64, enif_get_list_cell, enif_get_list_length, enif_get_local_pid,
+    enif_get_local_port, enif_get_map_size, enif_get_map_value, enif_get_string,
+    enif_get_string_length, enif_get_tuple, enif_get_uint, enif_get_uint64,
+    enif_has_pending_exception, enif_inspect_binary, enif_inspect_iolist_as_binary, enif_is_atom,
+    enif_is_binary, enif_is_empty_list, enif_is_exception, enif_is_identical, enif_is_list,
+    enif_is_map, enif_is_number, enif_is_pid_undefined, enif_is_ref, enif_make_atom,
+    enif_make_atom_len, enif_make_badarg, enif_make_binary, enif_make_copy, enif_make_double,
+    enif_make_existing_atom, enif_make_int, enif_make_int64, enif_make_list_cell,
+    enif_make_list_from_array, enif_make_map_from_arrays, enif_make_map_put, enif_make_new_binary,
+    enif_make_ref, enif_make_string_len, enif_make_sub_binary, enif_make_tuple_from_array,
+    enif_make_uint, enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
+    enif_release_binary, enif_set_pid_undefined,
 };
 
 pub use extras::{
@@ -766,6 +766,8 @@ pub const ERL_NIF_SELECT_READ: c_int = 1;
 pub const ERL_NIF_SELECT_WRITE: c_int = 1 << 1;
 /// `ERL_NIF_SELECT_STOP` from erl_nif.h.
 pub const ERL_NIF_SELECT_STOP: c_int = 1 << 2;
+/// `ERL_NIF_LATIN1` (`ErlNifCharEncoding`) from erl_nif.h.
+pub const ERL_NIF_LATIN1: c_int = 1;
 /// `ERL_NIF_RT_CREATE` from erl_nif.h.
 pub const ERL_NIF_RT_CREATE: c_int = 1;
 /// `ERL_NIF_RT_TAKEOVER` from erl_nif.h.
