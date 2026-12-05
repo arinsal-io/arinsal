@@ -58,11 +58,6 @@ impl BaseNode {
         }
     }
 
-    // Port of erl_db_catree.c (sizeof_base_node) and erl_threads.h (erts_rwmtx_size), OTP-29.1.1.
-    fn allocated_bytes(&self) -> usize {
-        size_of::<Self>() + self.lock.reader_array_size()
-    }
-
     // Port of erl_db_catree.c (wlock_base_node), OTP-29.1.1.
     fn write(&self) -> BaseWriteGuard<'_> {
         if let Some(root) = self.try_write_root() {
