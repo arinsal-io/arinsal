@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, VecHeap};
 use similar_asserts::assert_eq;
@@ -13,7 +14,7 @@ fn benchmark_nif_callbacks() {
             "-eval",
             "io:format(\"~s/usr/include\",[code:root_dir()]), halt().",
         ])
-        .output()
+        .output_polled()
     else {
         eprintln!("skipping: erl missing");
         return;
@@ -33,7 +34,7 @@ fn benchmark_nif_callbacks() {
         .arg(root.join("crates/vm/tests/fixtures/nif/nb.c"))
         .arg("-o")
         .arg(&output)
-        .status()
+        .status_polled()
         .unwrap();
     assert!(status.success());
     arinsal_vm::nif_test_support::start_nif_test_scheduler();

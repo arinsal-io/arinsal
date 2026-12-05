@@ -1,18 +1,19 @@
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn handler_dir() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = std::env::temp_dir().join(format!("arinsal-os-signals-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = root.join("crates/vm/tests/process/signal_test_handler.erl");
-    let status = Command::new("timeout")
+    let status = arinsal_difftest::child::timeout()
         .args(["60", "erlc", "-o"])
         .arg(&dir)
         .arg(source)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .status()
+        .status_polled()
         .expect("run timeout erlc");
     assert!(status.success(), "erlc failed: {status}");
     dir
@@ -48,7 +49,7 @@ fn run_node(
         ),
         _ => unreachable!(),
     };
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command
         .args(["--preserve-status", "-k", "2", "300"])
         .arg(binary)
@@ -60,7 +61,7 @@ fn run_node(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    command.status().expect("run timeout node").code()
+    command.status_polled().expect("run timeout node").code()
 }
 
 #[test]

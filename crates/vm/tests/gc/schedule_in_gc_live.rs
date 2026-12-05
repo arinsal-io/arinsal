@@ -7,6 +7,7 @@
 //! Port of erts/emulator/beam/erl_process.c:10415-10418 (erts_schedule: `scheduler_gc_proc`),
 //! OTP-29.1.1.
 
+use arinsal_difftest::child::ChildExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -80,12 +81,12 @@ fn run_cli(dir: &std::path::Path) -> String {
     while child.try_wait().expect("wait arinsal").is_none() {
         if started.elapsed() > Duration::from_secs(120) {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_polled();
             panic!("sol_stale_x:run did not finish");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let output = child.wait_with_output().expect("arinsal output");
+    let output = child.wait_with_output_polled().expect("arinsal output");
     assert!(
         output.status.success(),
         "arinsal failed ({:?}): {}",

@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_term::Term;
 use std::process::Command;
 use std::time::Instant;
@@ -12,7 +13,7 @@ fn beam_asm_kernels_match_erts() {
         .arg("-o")
         .arg(&dir)
         .arg(source)
-        .output()
+        .output_polled()
         .expect("erlc must be available");
     assert!(
         compiled.status.success(),
@@ -37,7 +38,7 @@ fn beam_asm_kernels_match_erts() {
             .arg("-pa")
             .arg(&dir)
             .args(["-noshell", "-eval", &expr])
-            .output()
+            .output_polled()
             .expect("erl must be available");
         let erts_ns = started.elapsed().as_nanos();
         assert!(

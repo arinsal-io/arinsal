@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use similar_asserts::assert_eq;
@@ -601,7 +602,6 @@ fn no_aux_work_threads_counts_dirty_alloc_instances() {
 
 fn no_aux_probe(runtime: &str, flags: &[&str]) -> Option<String> {
     use std::path::Path;
-    use std::process::Command;
     let mut command = if runtime == "erl" {
         arinsal_difftest::reference::erl()?
     } else {
@@ -609,7 +609,7 @@ fn no_aux_probe(runtime: &str, flags: &[&str]) -> Option<String> {
         if !bin.is_file() {
             return None;
         }
-        let mut command = Command::new("timeout");
+        let mut command = arinsal_difftest::child::timeout();
         command.arg("30").arg(bin);
         command
     };
@@ -625,7 +625,7 @@ fn no_aux_probe(runtime: &str, flags: &[&str]) -> Option<String> {
         .env("ERL_ZFLAGS", "")
         .env("ERL_OTP29_FLAGS", "")
         .env("ERL_CRASH_DUMP", "/dev/null")
-        .output()
+        .output_polled()
         .ok()?;
     if !output.status.success() {
         eprintln!(

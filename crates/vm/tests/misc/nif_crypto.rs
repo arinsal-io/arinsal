@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, VecHeap, global_atoms, to_owned};
@@ -13,7 +14,7 @@ fn otp_crypto_callbacks_match_erl() {
             "-eval",
             "io:format(\"~s\",[code:lib_dir(crypto)]),halt().",
         ])
-        .output()
+        .output_polled()
     else {
         eprintln!("skipping: erl missing");
         return;
@@ -32,7 +33,7 @@ fn otp_crypto_callbacks_match_erl() {
     let result = Command::new("erl")
         .args(["-noshell", "-eval", eval])
         .env("OUT", &expected_path)
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         result.status.success(),

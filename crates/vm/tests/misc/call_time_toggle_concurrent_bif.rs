@@ -3,6 +3,7 @@
 //! kind (`call_light_bif_shared` passes the call site entry), never by the previous call's.
 
 use arinsal_difftest::RefErl;
+use arinsal_difftest::child::ChildExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -53,11 +54,11 @@ fn run_arinsal(directory: &Path) -> std::process::Output {
     let started = Instant::now();
     loop {
         if child.try_wait().expect("wait for child").is_some() {
-            return child.wait_with_output().expect("read child output");
+            return child.wait_with_output_polled().expect("read child output");
         }
         if started.elapsed() >= Duration::from_secs(120) {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_polled();
             panic!("arinsal did not finish within 120 seconds");
         }
         std::thread::sleep(Duration::from_millis(50));

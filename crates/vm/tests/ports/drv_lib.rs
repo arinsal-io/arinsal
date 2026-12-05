@@ -3,6 +3,7 @@
 //! driver entries, busy ports, driver_create_port and erl_drv_init_ack.
 //! Fixtures: crates/drv/tests/fixtures/{lib_drv.c,drv_lib.erl}.
 
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,7 +21,7 @@ fn otp_include() -> PathBuf {
             "-eval",
             "io:format(\"~s/usr/include\",[code:root_dir()]),halt().",
         ])
-        .output()
+        .output_polled()
         .expect("erl on PATH");
     assert!(output.status.success());
     PathBuf::from(String::from_utf8(output.stdout).unwrap())
@@ -43,7 +44,7 @@ fn compile_driver(dir: &Path, name: &str, defines: &[&str]) {
         .arg(fixtures().join("lib_drv.c"))
         .arg("-o")
         .arg(dir.join(format!("{name}.so")))
-        .status()
+        .status_polled()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
 }

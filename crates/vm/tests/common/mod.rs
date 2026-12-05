@@ -1,3 +1,4 @@
+use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
@@ -16,7 +17,7 @@ pub(crate) fn isolate_dyld_environment(test_name: &str) -> bool {
         return true;
     }
 
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command
         .arg("120")
         .arg(std::env::current_exe().expect("current test executable"))
@@ -25,7 +26,9 @@ pub(crate) fn isolate_dyld_environment(test_name: &str) -> bool {
     for key in dyld_vars {
         command.env_remove(key);
     }
-    let output = command.output().expect("start isolated test process");
+    let output = command
+        .output_polled()
+        .expect("start isolated test process");
     assert!(
         output.status.success(),
         "isolated {test_name} exited {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -51,7 +54,7 @@ pub(crate) fn eval_once(
         "io:format(\"~s~s~n\", [\"{RESULT_MARKER}\", binary:encode_hex(term_to_binary(({expr})))]), halt()."
     );
     // Keep one-shot evaluations independent of the test runner's terminal and input descriptors.
-    let mut child = Command::new("timeout")
+    let mut child = arinsal_difftest::child::timeout()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -79,7 +82,7 @@ pub(crate) fn eval_once(
     // Once the test's in-process node has booted, SIGCHLD is ignored as in erts (sys.c
     // erts_sys_unix_later_init), so the kernel reaps the child and waitpid fails with ECHILD:
     // the exit status is gone and the marked result line alone tells success.
-    match child.wait() {
+    match child.wait_polled() {
         Ok(status) if !status.success() => {
             eprintln!(
                 "{} exited {status:?}: {}{}",
@@ -119,7 +122,7 @@ pub(crate) fn erl_once(module: &str, source: &str, expr: &str) -> Option<arinsal
         .arg("-o")
         .arg(&dir)
         .arg(&file)
-        .output()
+        .output_polled()
         .ok()?;
     let result = if compiled.status.success() {
         eval_once(std::path::Path::new("erl"), &[], &dir, expr)
@@ -182,7 +185,7 @@ pub(crate) fn erl_beam(module: &str, source: &str) -> Option<Vec<u8>> {
         .arg("-o")
         .arg(&dir)
         .arg(&file)
-        .output()
+        .output_polled()
         .ok()?;
     let beam = if compiled.status.success() {
         std::fs::read(dir.join(format!("{module}.beam"))).ok()

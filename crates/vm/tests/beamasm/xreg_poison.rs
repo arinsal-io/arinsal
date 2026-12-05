@@ -8,6 +8,7 @@
 
 #![cfg(debug_assertions)]
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
 use std::process::Command;
@@ -23,7 +24,7 @@ fn compile() -> Vec<u8> {
         .arg("-o")
         .arg(&root)
         .arg(&source)
-        .output()
+        .output_polled()
         .expect("erlc must be on PATH");
     assert!(
         output.status.success(),
@@ -75,7 +76,7 @@ fn dead_x_register_holds_poison_with_the_knob() {
             ])
             .env("ARINSAL_XREG_POISON", "1")
             .env(CHILD_MARKER, "1")
-            .output()
+            .output_polled()
             .expect("re-exec of the test binary");
         assert!(
             output.status.success(),

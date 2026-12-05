@@ -1,5 +1,6 @@
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 use arinsal_beamjit::compile_module;
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -35,7 +36,7 @@ fn collect_beams(root: &Path, output: &mut Vec<PathBuf>) {
 fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
     let output = std::process::Command::new(program)
         .args(args)
-        .output()
+        .output_polled()
         .ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
     let text = text.trim();
@@ -141,7 +142,7 @@ fn extended_x_fixtures_compile_with_beamasm() {
             .arg("-o")
             .arg(&root)
             .arg(fixtures.join(file))
-            .output()
+            .output_polled()
             .expect("erlc must be on PATH");
         assert!(
             output.status.success(),

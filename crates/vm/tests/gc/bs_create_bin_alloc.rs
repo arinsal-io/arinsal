@@ -5,6 +5,7 @@
 //! The native cursor validation catches a store past the heap end; the result is compared with
 //! erl. The cases run in a child because the validation flag is read once per process.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use std::process::Command;
 
@@ -97,7 +98,7 @@ fn bs_create_bin_helpers_reserve_the_alloc_words() {
         ])
         .env(CHILD, &path)
         .env("ARINSAL_BEAMASM_VALIDATE", "1")
-        .output()
+        .output_polled()
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

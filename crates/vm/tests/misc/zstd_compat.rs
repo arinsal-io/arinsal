@@ -1,6 +1,7 @@
 //! The `zstd` module (`lib/stdlib/src/zstd.erl`) loads its built-in NIF library and behaves like
 //! erl 29.1.1 (`erts/emulator/nifs/common/zstd_nif.c`).
 
+use arinsal_difftest::child::ChildExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -450,7 +451,7 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> Run {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let output = child.wait_with_output().expect("output");
+                let output = child.wait_with_output_polled().expect("output");
                 return (
                     output.status.success(),
                     String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -459,7 +460,7 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> Run {
             }
             Ok(None) if started.elapsed() > Duration::from_secs(120) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.wait_polled();
                 panic!("{} timed out", program.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),

@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_term_test_symbols as _;
 use std::sync::OnceLock;
 
@@ -6,7 +7,6 @@ use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::NifLibrary;
 use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
 use similar_asserts::assert_eq;
-use std::process::Command;
 
 fn library() -> &'static NifLibrary {
     arinsal_vm::ensure_nif_exports();
@@ -183,7 +183,7 @@ fn debug_enable_matches_one_shot_otp() {
     ])];
     similar_asserts::assert_eq!(call("nif_command", &args), atom("ok"));
 
-    let output = match Command::new("timeout")
+    let output = match arinsal_difftest::child::timeout()
         .args([
             "15",
             "erl",
@@ -191,7 +191,7 @@ fn debug_enable_matches_one_shot_otp() {
             "-eval",
             "Result=net:debug(true), io:format(\"PRIM_NET_DEBUG_RESULT=~p~n\", [Result]), halt().",
         ])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

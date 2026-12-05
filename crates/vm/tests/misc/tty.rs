@@ -1,9 +1,10 @@
 //! Public `prim_tty` API checks against OTP 29.1.1.
 
+use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -127,13 +128,13 @@ fn beam() -> &'static [u8] {
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("tty_diff.erl");
         fs::write(&source, SOURCE).unwrap();
-        let output = Command::new("timeout")
+        let output = arinsal_difftest::child::timeout()
             .arg("30")
             .arg("erlc")
             .arg("-o")
             .arg(&dir)
             .arg(&source)
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             output.status.success(),
@@ -211,7 +212,7 @@ fn erl_term(stdin: &[u8], body: &str) -> OwnedTerm {
         "R = ({body}), ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
         path.display()
     );
-    let mut child = Command::new("timeout")
+    let mut child = arinsal_difftest::child::timeout()
         .args(["30", "erl", "-noshell", "-noinput", "-eval", &eval])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -219,7 +220,7 @@ fn erl_term(stdin: &[u8], body: &str) -> OwnedTerm {
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = child.wait_with_output_polled().unwrap();
     let bytes = fs::read(&path).unwrap_or_default();
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file("erl_crash.dump");
@@ -233,7 +234,7 @@ fn erl_term(stdin: &[u8], body: &str) -> OwnedTerm {
 }
 
 fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
-    let mut child = Command::new("timeout")
+    let mut child = arinsal_difftest::child::timeout()
         .args(["30", "erl", "-noshell", "-noinput", "-eval", body])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -241,7 +242,7 @@ fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = child.wait_with_output_polled().unwrap();
     let _ = fs::remove_file("erl_crash.dump");
     assert!(
         output.status.success(),
@@ -330,12 +331,12 @@ fn isatty_on_pipes_matches_erl() {
         "R = begin ok = prim_tty:load(), {{prim_tty:isatty(stdin), prim_tty:isatty(stdout), prim_tty:isatty(stderr)}} end, ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
         path.display()
     );
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["30", "erl", "-noshell", "-noinput", "-eval", &eval])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .output_polled()
         .unwrap();
     let _ = fs::remove_file("erl_crash.dump");
     assert!(
@@ -519,13 +520,13 @@ fn termcap_wrappers_match_erl() {
         "R = begin ok = prim_tty:load(), register(tty_parent, self()), _ = prim_tty:init(#{{input => disabled, output => raw}}), Nums = [prim_tty:tigetnum(C) || C <- [\"co\",\"li\",\"zz\"]], Flags = [prim_tty:tigetflag(C) || C <- [\"am\",\"xn\",\"zz\"]], Strs = [prim_tty:tigetstr(C) || C <- [\"clear\",\"cup\"]], Puts = prim_tty:tputs(\"\\e[H\", []), Info = prim_tty:tinfo(), {{Nums, Flags, Strs, Puts, Info}} end, ok = file:write_file(\"{}\", term_to_binary(R)), halt().",
         path.display()
     );
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["30", "erl", "-noshell", "-noinput", "-eval", &eval])
         .env("TERM", term)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .output_polled()
         .unwrap();
     let _ = fs::remove_file("erl_crash.dump");
     assert!(

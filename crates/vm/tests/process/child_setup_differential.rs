@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 
 const SOURCE: &str = r#"
@@ -194,10 +195,10 @@ fn erl_child_setup_rejects_missing_max_files_like_otp() {
     }
     let ours = std::path::Path::new(env!("CARGO_BIN_EXE_erl_child_setup"));
     let expected = std::process::Command::new(&reference)
-        .output()
+        .output_polled()
         .expect("OTP helper");
     let actual = std::process::Command::new(ours)
-        .output()
+        .output_polled()
         .expect("arinsal erl_child_setup");
     similar_asserts::assert_eq!(expected.status.code(), actual.status.code());
     let expected_err = String::from_utf8_lossy(&expected.stderr);

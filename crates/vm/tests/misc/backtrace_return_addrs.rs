@@ -4,6 +4,7 @@
 //! The backtrace of a waiting or runnable process has no `arity = N` line and no register
 //! lines: the target prints it while it handles the signal, so it is a running process.
 
+use arinsal_difftest::child::ChildExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -61,12 +62,12 @@ fn run_eval(program: &std::path::Path, dir: &std::path::Path, eval: &str) -> Str
     while child.try_wait().expect("wait").is_none() {
         if started.elapsed() > Duration::from_secs(60) {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_polled();
             panic!("{} did not finish", program.display());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let output = child.wait_with_output().expect("output");
+    let output = child.wait_with_output_polled().expect("output");
     assert!(
         output.status.success(),
         "{} failed ({:?}): {}",

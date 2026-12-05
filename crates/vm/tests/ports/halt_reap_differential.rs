@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
@@ -35,12 +36,12 @@ const EVAL_WITHOUT_FLUSH: &str = r#"
 "#;
 
 fn run_halt(program: &OsStr, dir: &Path, eval: &str) {
-    let child = Command::new("timeout")
+    let child = arinsal_difftest::child::timeout()
         .args(["120"])
         .arg(program)
         .args(["+S", "4:2", "+n", "a", "-noshell", "-eval", eval])
         .current_dir(dir)
-        .output()
+        .output_polled()
         .expect("start halt probe");
     assert_eq!(
         child.status.code(),
@@ -52,7 +53,7 @@ fn run_halt(program: &OsStr, dir: &Path, eval: &str) {
 }
 
 fn compile_reap_driver(dir: &Path) {
-    let otp = Command::new("timeout")
+    let otp = arinsal_difftest::child::timeout()
         .args([
             "60",
             "erl",
@@ -60,7 +61,7 @@ fn compile_reap_driver(dir: &Path) {
             "-eval",
             "io:put_chars(code:root_dir()), halt().",
         ])
-        .output()
+        .output_polled()
         .expect("locate OTP headers");
     assert!(otp.status.success());
     let root = String::from_utf8(otp.stdout).unwrap();
@@ -78,7 +79,7 @@ fn compile_reap_driver(dir: &Path) {
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ports/fixtures/halt_reap_drv.c"))
         .arg("-o")
         .arg(dir.join("halt_reap_drv.so"))
-        .status()
+        .status_polled()
         .expect("compile halt probe driver");
     assert!(compiled.success());
 }

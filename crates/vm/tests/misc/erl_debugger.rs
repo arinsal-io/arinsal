@@ -1,6 +1,6 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Mutex;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -39,7 +39,7 @@ fn erl_debugger_supported_matches_otp_without_debug_flag() {
 #[test]
 fn erl_debugger_plus_d_enables_otp_support() {
     let _serial = serial_test();
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "30",
             "erl",
@@ -50,7 +50,7 @@ fn erl_debugger_plus_d_enables_otp_support() {
             "-eval",
             "io:format(\"~p|~p\", [erl_debugger:supported(), erl_debugger:instrumentations()]), halt().",
         ])
-        .output()
+        .output_polled()
         .expect("run one-shot OTP debugger flag probe");
     assert!(
         output.status.success(),
@@ -143,7 +143,7 @@ fn erl_debugger_line_metadata_loads_from_beam_debug_info() {
 #[test]
 fn erl_debugger_default_instrumentation_toggle_accepts_empty_map_in_otp() {
     let _serial = serial_test();
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "30",
             "erl",
@@ -152,7 +152,7 @@ fn erl_debugger_default_instrumentation_toggle_accepts_empty_map_in_otp() {
             "-eval",
             "ok = erl_debugger:toggle_instrumentations(#{}), io:format(\"~p\", [erl_debugger:instrumentations()]), halt().",
         ])
-        .output()
+        .output_polled()
         .expect("run one-shot OTP debugger instrumentation probe");
     assert!(output.status.success());
     similar_asserts::assert_eq!(

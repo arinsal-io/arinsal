@@ -1,13 +1,14 @@
 //! `net_kernel:start/stop/start` returns the node to `nonode@nohost` as erts does
 //! (dist.c setnode_2, set_node_not_alive). The same script runs on `erl` and on Arinsal and the
 //! outputs must be equal.
+use arinsal_difftest::child::CommandExt as _;
 use similar_asserts::assert_eq;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn otp_root() -> std::ffi::OsString {
     std::env::var_os("ARINSAL_OTP_ROOT").unwrap_or_else(|| {
-        let output = Command::new("timeout")
+        let output = arinsal_difftest::child::timeout()
             .args([
                 "30",
                 "erl",
@@ -15,14 +16,14 @@ fn otp_root() -> std::ffi::OsString {
                 "-eval",
                 "io:format(\"~s\",[code:root_dir()]),halt().",
             ])
-            .output()
+            .output_polled()
             .expect("OTP 29.1.1 root: set ARINSAL_OTP_ROOT or put erl on PATH");
         String::from_utf8_lossy(&output.stdout).trim().into()
     })
 }
 
 fn run(binary: &std::path::Path, expression: &str) -> String {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .env("ARINSAL_OTP_ROOT", otp_root())
         .args(["--kill-after=3", "120"])
         .arg(binary)
@@ -35,7 +36,7 @@ fn run(binary: &std::path::Path, expression: &str) -> String {
             expression,
         ])
         .stdin(Stdio::null())
-        .output()
+        .output_polled()
         .expect("run node");
     assert!(
         output.status.success(),
@@ -85,9 +86,9 @@ fn script(tag: &str) -> String {
 
 #[test]
 fn net_kernel_start_stop_start_matches_erl() {
-    let erl = Command::new("timeout")
+    let erl = arinsal_difftest::child::timeout()
         .args(["30", "erl", "-noshell", "-eval", "halt()."])
-        .status();
+        .status_polled();
     if erl.is_err() {
         eprintln!("skipped: erl is not on PATH");
         return;

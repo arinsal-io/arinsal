@@ -1,5 +1,6 @@
 //! Dirty NIFs and dirty `enif_schedule_nif` continuations against erl 29.1.1.
 
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -310,7 +311,7 @@ fn otp_include() -> PathBuf {
             "-eval",
             "io:format(\"~s\",[code:root_dir()]),halt().",
         ])
-        .output()
+        .output_polled()
         .expect("erl on PATH");
     PathBuf::from(String::from_utf8(output.stdout).unwrap()).join("usr/include")
 }
@@ -333,7 +334,7 @@ fn compile_so(dir: &Path, name: &str, source: &str) -> PathBuf {
         .arg(&source_path)
         .arg("-o")
         .arg(object.with_extension("so"))
-        .status()
+        .status_polled()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
     object

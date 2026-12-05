@@ -1,5 +1,6 @@
 //! Differential regressions for BeamAsm code paths: native results must match OTP 29.1.1.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use similar_asserts::assert_eq;
 use std::process::Command;
@@ -396,7 +397,7 @@ fn assert_native_matches(test: &str, module: &str, source: &str, env: &[(&str, &
             .env(CHILD, &beam_path)
             .env(CHILD_MODULE, module)
             .envs(env.iter().copied())
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             output.status.success(),

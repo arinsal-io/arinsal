@@ -7,6 +7,7 @@
 //! atoms created after boot. erts itself prepares the kernel modules of the
 //! boot script in parallel, so atoms first created there differ between runs.
 
+use arinsal_difftest::child::ChildExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -63,12 +64,12 @@ fn run(program: &std::path::Path, dir: &std::path::Path) -> String {
     while child.try_wait().expect("wait").is_none() {
         if started.elapsed() > Duration::from_secs(120) {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_polled();
             panic!("{} did not finish", program.display());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let output = child.wait_with_output().expect("output");
+    let output = child.wait_with_output_polled().expect("output");
     assert!(
         output.status.success(),
         "{} failed ({:?}): {}",

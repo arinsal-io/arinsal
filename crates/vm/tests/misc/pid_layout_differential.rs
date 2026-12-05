@@ -1,6 +1,7 @@
 //! Local pid identifiers against erl 29.1.1: process-table layout, printing,
 //! ordering, hashing, external format and `next_pid` wrap.
 
+use arinsal_difftest::child::CommandExt as _;
 use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,7 +120,7 @@ fn compile(dir: &Path) -> bool {
         .arg("-o")
         .arg(dir)
         .arg(&source)
-        .status()
+        .status_polled()
     {
         Ok(status) => status.success(),
         Err(_) => false,
@@ -132,7 +133,7 @@ fn run(program: &Path, flags: &[&str], dir: &Path) -> String {
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", "pid_layout_diff:main(), halt()."])
-        .output()
+        .output_polled()
         .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
@@ -166,7 +167,7 @@ fn check(flags: &[&str], name: &str) {
 }
 
 fn run_peer_parent(program: &Path, dir: &Path) -> String {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .arg("45")
         .arg(program)
         .args([
@@ -182,7 +183,7 @@ fn run_peer_parent(program: &Path, dir: &Path) -> String {
         ])
         .arg(dir)
         .args(["-eval", "pid_layout_diff:peer_start(), halt()."])
-        .output()
+        .output_polled()
         .expect("run peer parent regression");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
@@ -229,14 +230,14 @@ fn check_named_roundtrip(function: &str, name: &str) {
     ];
     let eval = format!("io:format(\"RF ~w~n\", [pid_layout_diff:{function}()]), halt().");
     let run = |program: &Path| {
-        let output = Command::new("timeout")
+        let output = arinsal_difftest::child::timeout()
             .arg("120")
             .arg(program)
             .args(flags)
             .arg(&dir)
             .arg("-eval")
             .arg(&eval)
-            .output()
+            .output_polled()
             .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(

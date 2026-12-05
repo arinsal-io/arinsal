@@ -2,6 +2,8 @@
 //! consolidation deletes the current beam and the next call autoloads whatever
 //! is now first on the code path.
 
+use arinsal_difftest::child::CommandExt as _;
+
 #[test]
 fn deleted_module_autoloads_replacement() {
     let root = std::env::temp_dir().join(format!("mix_loop3_reload_{}", std::process::id()));
@@ -19,7 +21,7 @@ fn deleted_module_autoloads_replacement() {
             .arg("-o")
             .arg(dir)
             .arg(dir.join("mix_loop3_reload.erl"))
-            .status()
+            .status_polled()
             .expect("erlc");
         assert!(compiled.success(), "erlc {dir:?}");
     }
@@ -33,7 +35,7 @@ fn deleted_module_autoloads_replacement() {
         .arg("-o")
         .arg(&first)
         .arg(&loader_source)
-        .status()
+        .status_polled()
         .expect("erlc native_code_load");
     assert!(loader_compiled.success(), "erlc {loader_source:?}");
     let loader2_source = first.join("native_code_load2.erl");
@@ -46,7 +48,7 @@ fn deleted_module_autoloads_replacement() {
         .arg("-o")
         .arg(&first)
         .arg(&loader2_source)
-        .status()
+        .status_polled()
         .expect("erlc native_code_load2");
     assert!(loader2_compiled.success(), "erlc {loader2_source:?}");
     let expr = |out: &std::path::Path| {
@@ -63,7 +65,7 @@ fn deleted_module_autoloads_replacement() {
     let actual_out = root.join("actual");
     let erl = std::process::Command::new("erl")
         .args(["-noshell", "-eval", &expr(&expected_out)])
-        .status()
+        .status_polled()
         .expect("erl");
     assert!(erl.success(), "erl reload");
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");

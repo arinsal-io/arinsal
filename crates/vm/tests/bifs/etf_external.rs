@@ -1,8 +1,8 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use similar_asserts::assert_eq;
 use std::path::Path;
-use std::process::Command;
 
 const SOURCE: &str = r#"
 -module(etf_external_error_info_diff).
@@ -164,11 +164,11 @@ fn external_size_local_identities_match_term_to_binary_on_named_node() {
         eval,
     ];
     let run = |program: &Path| {
-        let output = Command::new("timeout")
+        let output = arinsal_difftest::child::timeout()
             .args(["--kill-after=3", "90"])
             .arg(program)
             .args(flags)
-            .output()
+            .output_polled()
             .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
         assert!(
             output.status.success(),

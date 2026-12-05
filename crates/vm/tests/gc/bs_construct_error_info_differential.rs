@@ -1,5 +1,6 @@
 //! `bs_create_bin` error frames keep their saved error_info terms on the process heap.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
@@ -67,7 +68,7 @@ fn bit_sized_binary_construct_errors_match_otp() {
             .args(["bit_sized_binary_construct_errors_match_otp", "--nocapture"])
             .env(CHILD, &beam_path)
             .env("ARINSAL_BS_ERROR_INFO_BITS", bits.to_string())
-            .output()
+            .output_polled()
             .expect("run BeamAsm child");
         assert!(
             output.status.success(),
@@ -128,7 +129,7 @@ fn binary_construct_with_three_hundred_segments_matches_otp() {
             "--nocapture",
         ])
         .env(CHILD, &beam_path)
-        .output()
+        .output_polled()
         .expect("run BeamAsm child");
     assert!(
         output.status.success(),
