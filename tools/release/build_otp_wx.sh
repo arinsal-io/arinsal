@@ -1,34 +1,53 @@
 #!/usr/bin/env bash
+# Builds OTP 29.1.1 with wx into ~/.cache/arinsal/otp-29.1.1-wx for the -wx release variant.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 prefix=${HOME}/.cache/arinsal/otp-29.1.1-wx
 otp_source="$repo/ref/otp-29"
+tarball_url=https://github.com/erlang/otp/releases/download/OTP-29.1.1/otp_src_29.1.1.tar.gz
 
-if ! brew list wxwidgets >/dev/null 2>&1; then
-    echo "build_otp_wx.sh: wxWidgets is missing; install it with: brew install wxwidgets" >&2
+case "$(uname -s)" in
+    Darwin)
+        if ! brew list wxwidgets >/dev/null 2>&1; then
+            echo "build_otp_wx.sh: wxWidgets is missing; install it with: brew install wxwidgets" >&2
+            exit 1
+        fi
+        wx_config="$(brew --prefix wxwidgets)/bin/wx-config"
+        configure_args=(--with-odbc="$(brew --prefix unixodbc)" --with-ssl="$(brew --prefix openssl@3)" --enable-darwin-64bit)
+        jobs=$(sysctl -n hw.ncpu)
+        ;;
+    Linux)
+        wx_config=$(command -v wx-config || true)
+        configure_args=()
+        jobs=$(nproc)
+        ;;
+    *)
+        echo "build_otp_wx.sh: unsupported host $(uname -s)" >&2
+        exit 1
+        ;;
+esac
+if [ -z "$wx_config" ] || [ ! -x "$wx_config" ]; then
+    echo "build_otp_wx.sh: wx-config is missing (macOS: brew install wxwidgets; Linux: libwxgtk3.2-dev)" >&2
     exit 1
 fi
 
-wx_config="$(brew --prefix wxwidgets)/bin/wx-config"
-if [ ! -x "$wx_config" ]; then
-    echo "build_otp_wx.sh: wx-config is missing: $wx_config" >&2
-    exit 1
-fi
-
-build=$(mktemp -d /private/tmp/otp-29.1.1-wx-build.XXXXXX)
+mkdir -p "$repo/tmp"
+build=$(mktemp -d "$repo/tmp/otp-29.1.1-wx-build.XXXXXX")
 trap 'rm -rf "$build"' EXIT HUP INT TERM
 mkdir -p "$build/source"
-git -C "$otp_source" archive OTP-29.1.1 | tar -x -C "$build/source"
+if [ -d "$otp_source/.git" ] || [ -f "$otp_source/.git" ]; then
+    git -C "$otp_source" archive OTP-29.1.1 | tar -x -C "$build/source"
+else
+    curl -fsSL "$tarball_url" | tar -xz -C "$build/source" --strip-components=1
+fi
 cd "$build/source"
 
 ./configure \
     --prefix="$prefix" \
     --with-wx-config="$wx_config" \
-    --with-odbc="$(brew --prefix unixodbc)" \
-    --with-ssl="$(brew --prefix openssl@3)" \
-    --enable-darwin-64bit
-make -j"$(sysctl -n hw.ncpu)"
+    "${configure_args[@]}"
+make -j"$jobs"
 make install
 
 otp_root="$prefix/lib/erlang"

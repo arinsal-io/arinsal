@@ -31,13 +31,22 @@ if [ "$host" != "$target" ]; then
     exit 1
 fi
 
-otp_root=${ARINSAL_OTP_ROOT:-${HOME}/.cache/arinsal/otp-29.1.1-wx/lib/erlang}
-if [ ! -d "$otp_root/lib/wx-2.7/ebin" ] || \
-    [ ! -f "$otp_root/lib/wx-2.7/priv/wxe_driver.so" ] || \
-    ! find "$otp_root/lib" -mindepth 1 -maxdepth 1 -type d -name 'observer-*' -print -quit | grep -q .; then
-    echo "package.sh: wx-enabled OTP 29.1.1 is required at $otp_root" >&2
-    echo "package.sh: build it with tools/release/build_otp_wx.sh or set ARINSAL_OTP_ROOT to the OTP root" >&2
+otp_root=${ARINSAL_OTP_ROOT:-$(erl -noshell -eval 'io:format("~s", [code:root_dir()]), halt().')}
+if [ "$(cat "$otp_root/releases/29/OTP_VERSION" 2>/dev/null)" != "29.1.1" ]; then
+    echo "package.sh: OTP 29.1.1 is required at $otp_root (set ARINSAL_OTP_ROOT)" >&2
     exit 1
+fi
+
+# ARINSAL_WX=1 builds the desktop variant: the OTP root must be built with wx, and the
+# archive gets a -wx suffix. The default variant is for servers and needs no wx.
+variant=""
+if [ "${ARINSAL_WX:-0}" = "1" ]; then
+    if [ ! -f "$otp_root/lib/wx-2.7/priv/wxe_driver.so" ] || \
+        ! find "$otp_root/lib" -mindepth 1 -maxdepth 1 -type d -name 'observer-*' -print -quit | grep -q .; then
+        echo "package.sh: ARINSAL_WX=1 needs a wx-enabled OTP 29.1.1 at $otp_root (tools/release/build_otp_wx.sh)" >&2
+        exit 1
+    fi
+    variant="-wx"
 fi
 
 if [ "${ARINSAL_PGO:-1}" = "0" ]; then
@@ -74,10 +83,9 @@ cp "$helper" "$prefix/bin/erl_child_setup"
 
 "$repo/tools/release/bundle_otp.sh" "$otp_root" "$prefix"
 bundle="$prefix/lib/arinsal/otp"
-if [ ! -f "$bundle/lib/wx-2.7/priv/wxe_driver.so" ] || \
-    ! find "$bundle/lib" -mindepth 1 -maxdepth 1 -type d -name 'observer-*' -print -quit | grep -q .; then
-    echo "package.sh: wx/observer files are missing from the OTP bundle" >&2
-    exit 1
+if [ -z "$variant" ]; then
+    # The server variant has no wx driver, as an OTP built without wx.
+    rm -rf "$bundle"/lib/wx-*/priv
 fi
 unstripped_binary_bytes=$(wc -c < "$prefix/bin/arinsal" | tr -d '[:space:]')
 
@@ -184,8 +192,8 @@ cp "$repo/LICENSE" "$repo/NOTICE" "$prefix/"
     esac
 done > SHA256SUMS)
 
-archive="arinsal-${version}-${target}.tar.gz"
-debug_archive="arinsal-${version}-otp-29.1.1-${target}.debug.tar.gz"
+archive="arinsal-${version}-${target}${variant}.tar.gz"
+debug_archive="arinsal-${version}-otp-29.1.1-${target}${variant}.debug.tar.gz"
 tar -czf "$dist/$archive" -C "$prefix" bin lib LICENSE NOTICE SHA256SUMS
 tar -czf "$dist/$debug_archive" -C "$stage" "${debug_item##*/}"
 (

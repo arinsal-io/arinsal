@@ -10,17 +10,21 @@ permissions:
 
 jobs:
   package:
-    name: Package ${{ matrix.target }}
+    name: Package ${{ matrix.target }}${{ matrix.wx == '1' && ' wx' || '' }}
     strategy:
       fail-fast: false
       matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        wx: ["0", "1"]
         include:
-          - runner: macos-14
-            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -35,33 +39,62 @@ jobs:
           fi
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Erlang/OTP
-        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+      - name: Install OTP build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential autoconf libncurses-dev libssl-dev unixodbc-dev \
+            libwxgtk3.2-dev libwxgtk-webview3.2-dev libgl1-mesa-dev libglu1-mesa-dev libpng-dev
+
+      - name: Install OTP build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install wxwidgets unixodbc openssl@3 autoconf
+
+      - name: Restore OTP 29.1.1 build
+        id: otp-cache
+        uses: actions/cache@v4
         with:
-          otp-version: "29.1.1"
-          version-type: strict
+          path: ~/.cache/arinsal/otp-29.1.1-wx
+          key: otp-29.1.1-wx-${{ matrix.target }}-v1
+
+      - name: Build OTP 29.1.1 with wx
+        if: steps.otp-cache.outputs.cache-hit != 'true'
+        run: tools/release/build_otp_wx.sh
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
 
+      - name: Add llvm-tools for PGO
+        run: rustup component add llvm-tools
+
       - name: Set bundled OTP root
         shell: bash
         run: |
-          echo "ARINSAL_OTP_ROOT=$(erl -noshell -eval 'io:format(\"~s\",[code:root_dir()]),halt().')" >> "$GITHUB_ENV"
+          echo "ARINSAL_OTP_ROOT=$HOME/.cache/arinsal/otp-29.1.1-wx/lib/erlang" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/arinsal/otp-29.1.1-wx/bin" >> "$GITHUB_PATH"
 
       - name: Package release
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.tag.outputs.version }}
+          ARINSAL_WX: ${{ matrix.wx }}
         run: tools/release/package.sh "$TARGET" "$VERSION"
+
+      - name: Smoke test the package
+        shell: bash
+        run: |
+          mkdir -p smoke
+          tar -xzf dist/arinsal-*-${{ matrix.target }}${{ matrix.wx == '1' && '-wx' || '' }}.tar.gz -C smoke
+          ./smoke/bin/erl -noshell -eval 'io:format("~p~n", [lists:sum(lists:seq(1, 100))]), halt().' | grep -qx 5050
+          ./smoke/bin/erl -noshell -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), halt().' 
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.target }}-wx${{ matrix.wx }}
           path: |
-            dist/arinsal-*-${{ matrix.target }}.tar.gz
-            dist/arinsal-*-${{ matrix.target }}.tar.gz.sha256
+            dist/arinsal-*-${{ matrix.target }}${{ matrix.wx == '1' && '-wx' || '' }}.tar.gz
+            dist/arinsal-*-${{ matrix.target }}${{ matrix.wx == '1' && '-wx' || '' }}.tar.gz.sha256
           if-no-files-found: error
 
   publish:
@@ -93,6 +126,7 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: Arinsal ${{ steps.tag.outputs.version }} (OTP 29.1.1)
-          body: Arinsal ${{ steps.tag.outputs.version }} bundles Erlang/OTP 29.1.1 (ERTS 17.1).
+          body: Arinsal ${{ steps.tag.outputs.version }} bundles the Erlang/OTP 29.1.1 libraries. Files with -wx include wx and observer for desktop use.
           files: release-assets/*
           fail_on_unmatched_files: true
+          draft: true
