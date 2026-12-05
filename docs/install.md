@@ -87,11 +87,13 @@ Erlang/OTP 29 [erts-17.1] [arinsal 29.1.1-1] [64-bit] ...
 ## Elixir and Mix
 
 Elixir runs on Arinsal without changes. With asdf or mise, install Elixir for
-the same OTP major version (`elixir 1.20.4-otp-29`) next to Arinsal; `mix`,
+the same OTP major version as the Arinsal release next to it (for
+`arinsal 29.1.1-1`, an `elixir <version>-otp-29` build); `mix`,
 `iex` and `elixir` then use Arinsal's `erl`.
 
 ## Go back to ERTS
 
-Replace the `arinsal` line in `.tool-versions` with `erlang 29.1.1`, or remove
-Arinsal's `bin` directory from `PATH`. Arinsal and Erlang/OTP 29.1.1 read the
+Replace the `arinsal` line in `.tool-versions` with the Erlang/OTP version of
+the Arinsal release (`arinsal 29.1.1-1` → `erlang 29.1.1`), or remove
+Arinsal's `bin` directory from `PATH`. Arinsal and that Erlang/OTP release read the
 same `.beam` files, so compiled code does not need to be rebuilt.
