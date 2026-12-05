@@ -6,7 +6,7 @@ use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::BinaryBlock;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_bits::{SegFlags, SegSize, SegType, Segment, SegmentValue};
-use arinsal_term::{HeapAlloc, Term, TermBuilder};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, map3_at, tuple4_at};
 
 const ERTS_ON_HEAP_BITS_LIMIT: usize = 64 * 8;
 const ERTS_HEAP_BITS_TAG: u64 = 0x20;
@@ -954,47 +954,27 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
     arg3: u64,
     arg1: u64,
 ) {
+    use arinsal_term::atoms;
     let process = crate::proc_create::raw::process_from_header(c_p);
     let segment = (packed >> 10) as i64;
-    let operation = match (packed >> 7) & 7 {
-        1 => "float",
-        2 => "integer",
-        3 => "utf8",
-        4 => "utf16",
-        5 => "utf32",
-        _ => "binary",
+    let op = match (packed >> 7) & 7 {
+        1 => atoms::FLOAT,
+        2 => atoms::INTEGER,
+        3 => atoms::UTF8,
+        4 => atoms::UTF16,
+        5 => atoms::UTF32,
+        _ => atoms::BINARY,
     };
     let value = match (packed >> 2) & 3 {
         0 => crate::native_hooks::from_raw(arg1),
         1 => crate::native_hooks::from_raw(arg3),
         _ => crate::native_hooks::from_raw(process.heap.abi.exc.fvalue),
     };
-    let info = match (packed >> 4) & 7 {
-        0 => arinsal_term::to_owned(crate::native_hooks::from_raw(process.heap.abi.exc.fvalue)),
-        1 => Ok(arinsal_etf::OwnedTerm::atom("type")),
-        2 => Ok(arinsal_etf::OwnedTerm::atom("size")),
-        3 => Ok(arinsal_etf::OwnedTerm::atom("unit")),
-        4 => Ok(arinsal_etf::OwnedTerm::atom(
-            if arinsal_bits::bit_size(value).is_some() {
-                "short"
-            } else {
-                "type"
-            },
-        )),
-        _ => Err(arinsal_term::TermError::BadArg),
-    };
-    let (Ok(value), Ok(info)) = (arinsal_term::to_owned(value), info) else {
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_BADARG;
-        return;
-    };
-    let freason = match packed & 3 {
+    let reason = match packed & 3 {
         1 => arinsal_beamasm::exc::EXC_SYSTEM_LIMIT,
         2 => {
-            let nonnegative = match &value {
-                arinsal_etf::OwnedTerm::Int(number) => *number >= 0,
-                arinsal_etf::OwnedTerm::BigInt(number) => !number.is_negative(),
-                _ => false,
-            };
+            let nonnegative = value.as_small().is_some_and(|value| value >= 0)
+                || (value.bignum_digit_count().is_some() && !value.is_negative_bignum());
             if nonnegative {
                 arinsal_beamasm::exc::EXC_SYSTEM_LIMIT
             } else {
@@ -1003,24 +983,39 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
         }
         _ => arinsal_beamasm::exc::EXC_BADARG,
     };
-    let error_info = arinsal_etf::OwnedTerm::Map(vec![
-        (
-            arinsal_etf::OwnedTerm::atom("cause"),
-            arinsal_etf::OwnedTerm::Tuple(vec![
-                arinsal_etf::OwnedTerm::Int(segment),
-                arinsal_etf::OwnedTerm::atom(operation),
-                info,
-                value,
-            ]),
-        ),
-        (
-            arinsal_etf::OwnedTerm::atom("function"),
-            arinsal_etf::OwnedTerm::atom("format_bs_fail"),
-        ),
-        (
-            arinsal_etf::OwnedTerm::atom("module"),
-            arinsal_etf::OwnedTerm::atom("erl_erts_errors"),
-        ),
-    ]);
-    crate::native_helpers::set_native_error_info(process, freason, error_info);
+    let info = match (packed >> 4) & 7 {
+        0 => crate::native_hooks::from_raw(process.heap.abi.exc.fvalue),
+        1 => Term::atom(atoms::TYPE),
+        2 => Term::atom(atoms::SIZE),
+        3 => Term::atom(atoms::UNIT),
+        _ => Term::atom(if arinsal_bits::bit_size(value).is_some() {
+            atoms::SHORT
+        } else {
+            atoms::TYPE
+        }),
+    };
+    // HAlloc(c_p, MAP3_SZ + 5): the cause tuple and the three-key flatmap.
+    let hp = process.heap.alloc_halloc(10 + 5);
+    let cause = tuple4_at(
+        hp,
+        Term::small(segment).expect("a bit-syntax segment index is a small"),
+        Term::atom(op),
+        info,
+        value,
+    );
+    let error_info = map3_at(
+        hp.wrapping_add(5),
+        [
+            Term::atom(atoms::CAUSE),
+            Term::atom(atoms::FUNCTION),
+            Term::atom(atoms::MODULE),
+        ],
+        [
+            cause,
+            Term::atom(atoms::FORMAT_BS_FAIL),
+            Term::atom(atoms::ERL_ERTS_ERRORS),
+        ],
+    );
+    process.heap.abi.exc.fvalue = crate::native_hooks::raw(error_info);
+    process.heap.abi.exc.freason = reason | arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
 }

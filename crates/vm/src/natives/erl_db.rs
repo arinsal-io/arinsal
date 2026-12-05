@@ -732,7 +732,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             return Ok(value);
         }
         ets::db_get_info_table(process, x[0], esdp.no() - 1, |table, process| {
-            let key = ets::info_item_name(x[1]).ok_or_else(ets::badarg)?;
+            let key = x[1].as_atom().ok_or_else(ets::badarg)?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
             table
                 .info_item(table.common(), key, Term::atom(atoms::NONAME), &mut heap)
@@ -777,7 +777,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
                     .and_then(Term::as_atom)
                     .ok_or(EtsError::BadArg)?;
                 let value = tuple.get(1).ok_or(EtsError::BadArg)?;
-                if Some(name) == ets::ETS_ATOMS.get("protection").copied() {
+                if Some(name) == Some(arinsal_term::atoms::PROTECTION) {
                     if tuple.arity() != 2 || protection.is_some() {
                         return Err(EtsError::BadArg);
                     }
@@ -787,12 +787,11 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
                         Some(atoms::PUBLIC) => Protection::Public,
                         _ => return Err(EtsError::BadArg),
                     });
-                } else if Some(name) == ets::ETS_ATOMS.get("heir").copied() {
+                } else if Some(name) == Some(arinsal_term::atoms::HEIR) {
                     if heir.is_some() {
                         return Err(EtsError::BadArg);
                     }
-                    if tuple.arity() == 2 && value.as_atom() == ets::ETS_ATOMS.get("none").copied()
-                    {
+                    if tuple.arity() == 2 && value.as_atom() == Some(arinsal_term::atoms::NONE) {
                         heir = Some(None);
                     } else if (2..=3).contains(&tuple.arity()) {
                         let pid = crate::Pid::from_term(value).ok_or(EtsError::BadArg)?;

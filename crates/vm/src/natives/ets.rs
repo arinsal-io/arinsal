@@ -11,12 +11,8 @@ use crate::db::{
 use crate::proc_create::EtsInsert;
 use crate::process::Message;
 use crate::{ERTS_PROC_LOCK_MAIN, ErtsSchedulerData, Pid};
-use arinsal_term::{
-    HeapAlloc, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, copy_term, global_atoms,
-};
-use std::collections::HashMap;
+use arinsal_term::{HeapAlloc, MagicBin, ProcessHeap, Term, TermBuilder, TermKind, copy_term};
 use std::ops::ControlFlow;
-use std::sync::LazyLock;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 static ETS_REVERSE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
@@ -39,63 +35,6 @@ pub(crate) fn ets_reverse_export() -> &'static arinsal_term::ExportEntry {
         .get()
         .expect("ets reverse trap initialized")
 }
-
-// Only atoms of the static erts table: interning others here would give them
-// indices erts does not (erts creates e.g. `safe_fixed` only when it is used).
-pub(crate) static ETS_ATOMS: LazyLock<HashMap<&'static str, arinsal_term::Atom>> =
-    LazyLock::new(|| {
-        [
-            "badarg",
-            "system_limit",
-            "function_clause",
-            "named_table",
-            "access",
-            "already_exists",
-            "badkey",
-            "default",
-            "not_owner",
-            "owner",
-            "keypos",
-            "position",
-            "set",
-            "ordered_set",
-            "bag",
-            "duplicate_bag",
-            "private",
-            "protected",
-            "public",
-            "compressed",
-            "binary",
-            "keypos",
-            "read_concurrency",
-            "write_concurrency",
-            "debug_hash_fixed_number_of_locks",
-            "auto",
-            "heir",
-            "none",
-            "decentralized_counters",
-            "undefined",
-            "nonode@nohost",
-            "ok",
-            "table",
-            "trace",
-            "$end_of_table",
-            "ETS-TRANSFER",
-            "id",
-            "name",
-            "type",
-            "table_type",
-            "protection",
-            "size",
-            "memory",
-            "node",
-            "true",
-            "false",
-        ]
-        .into_iter()
-        .map(|name| (name, global_atoms().intern(name).expect("built-in atom")))
-        .collect()
-    });
 
 /// `p->flags & F_ETS_SUPER_USER` of the calling process (db_get_table_aux).
 #[inline(always)]
@@ -156,16 +95,18 @@ pub(crate) fn ets_new_2(
             _ => {
                 let pair = tuple_items(option).ok_or_else(badarg)?;
                 match pair.as_slice() {
-                    [key, value] if key.as_atom() == ETS_ATOMS.get("keypos").copied() => {
+                    [key, value] if key.as_atom() == Some(arinsal_term::atoms::KEYPOS) => {
                         opts.keypos = position(*value)
                             .filter(|position| *position > 0)
                             .ok_or_else(badarg)?;
                     }
-                    [key, value] if key.as_atom() == ETS_ATOMS.get("read_concurrency").copied() => {
+                    [key, value]
+                        if key.as_atom() == Some(arinsal_term::atoms::READ_CONCURRENCY) =>
+                    {
                         opts.read_concurrency = boolean(*value)?;
                     }
                     [key, value]
-                        if key.as_atom() == ETS_ATOMS.get("write_concurrency").copied() =>
+                        if key.as_atom() == Some(arinsal_term::atoms::WRITE_CONCURRENCY) =>
                     {
                         opts.write_concurrency = match value.as_atom() {
                             Some(atoms::TRUE) => {
@@ -175,7 +116,7 @@ pub(crate) fn ets_new_2(
                                 WriteConcurrency::Enabled
                             }
                             Some(atoms::FALSE) => WriteConcurrency::Disabled,
-                            Some(atom) if Some(atom) == ETS_ATOMS.get("auto").copied() => {
+                            Some(atom) if Some(atom) == Some(arinsal_term::atoms::AUTO) => {
                                 opts.decentralized_counters = true;
                                 WriteConcurrency::Auto
                             }
@@ -185,7 +126,7 @@ pub(crate) fn ets_new_2(
                                     return Err(badarg());
                                 };
                                 if option.as_atom()
-                                    != ETS_ATOMS.get("debug_hash_fixed_number_of_locks").copied()
+                                    != Some(arinsal_term::atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS)
                                 {
                                     return Err(badarg());
                                 }
@@ -202,14 +143,14 @@ pub(crate) fn ets_new_2(
                             }
                         };
                     }
-                    [key, value] if key.as_atom() == ETS_ATOMS.get("heir").copied() => {
+                    [key, value] if key.as_atom() == Some(arinsal_term::atoms::HEIR) => {
                         heir = if *value == Term::atom(atoms::NONE) {
                             None
                         } else {
                             Some((Pid::from_term(*value).ok_or_else(badarg)?, *value, None))
                         };
                     }
-                    [key, value, gift] if key.as_atom() == ETS_ATOMS.get("heir").copied() => {
+                    [key, value, gift] if key.as_atom() == Some(arinsal_term::atoms::HEIR) => {
                         heir = Some((
                             Pid::from_term(*value).ok_or_else(badarg)?,
                             *value,
@@ -217,7 +158,7 @@ pub(crate) fn ets_new_2(
                         ));
                     }
                     [key, value]
-                        if key.as_atom() == ETS_ATOMS.get("decentralized_counters").copied() =>
+                        if key.as_atom() == Some(arinsal_term::atoms::DECENTRALIZED_COUNTERS) =>
                     {
                         decentralized_counters = Some(boolean(*value)?);
                     }
@@ -269,7 +210,7 @@ pub(crate) fn ets_new_2(
     })
     .expect("ets:new runs in the process scheduler slice")
     .map_err(|error| match error {
-        EtsError::NameTaken => badarg_cause(&mut process.heap, "already_exists"),
+        EtsError::NameTaken => badarg_cause(&mut process.heap, arinsal_term::atoms::ALREADY_EXISTS),
         error => err(&mut process.heap, error),
     })?;
     process
@@ -306,10 +247,10 @@ pub(crate) fn ets_give_away(
             access?;
             let recipient = recipient.ok_or(EtsError::BadArg)?;
             if table.owner() != caller {
-                return Err(EtsError::BadArgCause("not_owner"));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::NOT_OWNER));
             }
             if new_owner == caller {
-                return Err(EtsError::BadArgCause("owner"));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::OWNER));
             }
             transfer_owned_table_locked(c_p, recipient, shared, &mut table, new_owner);
             drop(table);
@@ -375,8 +316,7 @@ pub(crate) fn badarg() -> u64 {
 /// `p->fvalue = EXI_*` of `db_get_table_aux` / `handle_lacking_permission`; the local
 /// `freason__` is `BADARG | EXF_HAS_EXT_INFO`, which `db_bif_fail` stores in `p->freason`.
 // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
-pub(crate) fn badarg_cause(heap: &mut ProcessHeap, cause: &'static str) -> u64 {
-    let cause = *ETS_ATOMS.get(cause).expect("ETS error cause atom");
+pub(crate) fn badarg_cause(heap: &mut ProcessHeap, cause: arinsal_term::Atom) -> u64 {
     heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(cause));
     arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO
 }
@@ -395,35 +335,8 @@ pub(crate) fn list_next(term: Term) -> Option<(Term, Term)> {
     // SAFETY: every caller keeps the source list on the active process heap while traversing it.
     unsafe { term.cons_ref() }
 }
-pub(crate) fn info_item_name(term: Term) -> Option<&'static str> {
-    let atom = term.as_atom()?;
-    [
-        "id",
-        "name",
-        "type",
-        "keypos",
-        "protection",
-        "owner",
-        "heir",
-        "size",
-        "memory",
-        "stats",
-        "node",
-        "named_table",
-        "read_concurrency",
-        "write_concurrency",
-        "decentralized_counters",
-        "compressed",
-        "binary",
-        "fixed",
-        "safe_fixed",
-        "safe_fixed_monotonic_time",
-    ]
-    .into_iter()
-    .find(|name| global_atoms().text(atom) == Some(*name))
-}
 pub(crate) fn end_of_table(term: Term) -> bool {
-    term.as_atom() == ETS_ATOMS.get("$end_of_table").copied()
+    term.as_atom() == Some(arinsal_term::atoms::EOT)
 }
 fn boolean(term: Term) -> Result<bool, u64> {
     match term.as_atom() {
@@ -434,7 +347,7 @@ fn boolean(term: Term) -> Result<bool, u64> {
 }
 pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> u64 {
     match error {
-        EtsError::NoTable => badarg_cause(heap, "id"),
+        EtsError::NoTable => badarg_cause(heap, arinsal_term::atoms::ID),
         EtsError::BadArgCause(cause) => badarg_cause(heap, cause),
         EtsError::BadArg | EtsError::NameTaken => badarg(),
         EtsError::Unsupported(_) => badarg(),
@@ -849,7 +762,7 @@ fn handle_lacking_permission(
     }
     let caller = direct_caller(process).ok_or(EtsError::BadArg)?;
     if caller != table.owner() && !ets_super_user(process) {
-        return Err(EtsError::BadArgCause("access"));
+        return Err(EtsError::BadArgCause(arinsal_term::atoms::ACCESS));
     }
     Ok(())
 }
@@ -892,7 +805,7 @@ fn default_object(
     };
     match arinsal_term::erl_term::tuple_arity(default) {
         Some(arity) if arity >= table.keypos() => Ok(Some(default)),
-        _ => Err(EtsError::BadArgCause("default")),
+        _ => Err(EtsError::BadArgCause(arinsal_term::atoms::DEFAULT)),
     }
 }
 
@@ -981,7 +894,7 @@ pub(crate) fn ets_lookup_element_4(
     group: usize,
 ) -> Result<Term, u64> {
     match lookup_element_result(process, target, key, position, group) {
-        Err(EtsError::BadArgCause("badkey")) => Ok(default),
+        Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY)) => Ok(default),
         result => result.map_err(|error| err(&mut process.heap, error)),
     }
 }
@@ -1198,7 +1111,7 @@ pub(crate) fn insert_list(
             // A helper may have completed the insert before the table was deleted.
             let result = info.return_value.load(AtomicOrdering::Acquire);
             if result == Term::NON_VALUE.tagged_word() {
-                return Err(badarg_cause(&mut process.heap, "id"));
+                return Err(badarg_cause(&mut process.heap, arinsal_term::atoms::ID));
             }
             return Ok(ListInsert::Value(boolean_term(
                 result == boolean_term(true).tagged_word(),
@@ -1474,8 +1387,8 @@ pub(crate) fn match_spec_test(
     dialect: Term,
 ) -> Result<Term, u64> {
     let dialect = match dialect.as_atom() {
-        Some(value) if Some(value) == ETS_ATOMS.get("table").copied() => MatchDialect::Table,
-        Some(value) if Some(value) == ETS_ATOMS.get("trace").copied() => MatchDialect::Trace,
+        Some(value) if Some(value) == Some(arinsal_term::atoms::TABLE) => MatchDialect::Table,
+        Some(value) if Some(value) == Some(arinsal_term::atoms::TRACE) => MatchDialect::Trace,
         _ => return Err(badarg()),
     };
     let caller_pid = process.self_pid().ok_or_else(badarg)?;
@@ -2075,7 +1988,10 @@ pub(crate) fn ets_select_modify(
         |table, process| {
             Ok((|| {
                 if operation == SelectModify::Replace && table.table_type() == TableType::Bag {
-                    return Err(badarg_cause(&mut process.heap, "table_type"));
+                    return Err(badarg_cause(
+                        &mut process.heap,
+                        arinsal_term::atoms::TABLE_TYPE,
+                    ));
                 }
 
                 let hash = table.is_hash();
@@ -2349,7 +2265,7 @@ pub(crate) fn info_counters(
     args: &[Term],
 ) -> Result<Option<Term>, u64> {
     use crate::raw::ets::{schedule_snapshot, snapshot_result_of, suspend_until_thr_prg};
-    let am_memory = ETS_ATOMS.get("memory").copied();
+    let am_memory = Some(arinsal_term::atoms::MEMORY);
     let key = match args {
         [snapshot, key] => {
             if let Some(counters) = snapshot_result_of(*snapshot) {
@@ -2362,8 +2278,10 @@ pub(crate) fn info_counters(
                 let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
                 return Ok(Some(TermBuilder::new(&mut heap).int_from_i128(value)));
             }
-            match info_item_name(*key) {
-                Some(name @ ("size" | "memory")) => Some(name),
+            match key.as_atom() {
+                Some(name @ (arinsal_term::atoms::SIZE | arinsal_term::atoms::MEMORY)) => {
+                    Some(name)
+                }
                 _ => return Ok(None),
             }
         }

@@ -43,24 +43,6 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
     }
 }
 
-/// Store a bit-syntax error and its extended map in the process failure words.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:911-1010 (`beam_jit_bs_construct_fail_info`), OTP-29.1.1.
-pub(crate) fn set_native_error_info(
-    process: &mut crate::Process,
-    freason: u64,
-    info: arinsal_etf::OwnedTerm,
-) {
-    let Ok(info) = arinsal_term::from_owned(
-        &info,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    ) else {
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-        return;
-    };
-    process.heap.abi.exc.freason = freason | arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
-    process.heap.abi.exc.fvalue = crate::native_hooks::raw(info);
-}
-
 /// `exception_tag[GET_EXC_CLASS(freason)]`: the class of any raised `freason`.
 // Port of erts/emulator/beam/error.h (GET_EXC_CLASS) and beam_common.c (handle_error:
 // `exception_tag[GET_EXC_CLASS(c_p->freason)]`), OTP-29.1.1.

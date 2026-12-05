@@ -158,7 +158,7 @@ impl MatchContext for () {}
 pub(in crate::db) struct EmptyContext;
 impl MatchContext for EmptyContext {
     fn node_name(&self) -> Option<Term> {
-        Some(Term::atom(global_atoms().intern("nonode@nohost").ok()?))
+        Some(Term::atom(arinsal_term::atoms::NONAME))
     }
 }
 
@@ -197,9 +197,7 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
             match name {
                 "message" => Ok(arguments[0]),
                 "set_seq_token" => Ok(truth(true)),
-                "caller" | "caller_line" => {
-                    Ok(Term::atom(global_atoms().intern("undefined").unwrap()))
-                }
+                "caller" | "caller_line" => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
                 "return_trace" => {
                     self.flags.set(self.flags.get() | 1);
                     Ok(truth(true))
@@ -217,12 +215,10 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
         fn trace_flags(&self) -> Vec<Term> {
             let mut flags = self.inner.trace_flags();
             if self.flags.get() & 1 != 0 {
-                flags.push(Term::atom(global_atoms().intern("return_trace").unwrap()));
+                flags.push(Term::atom(arinsal_term::atoms::RETURN_TRACE));
             }
             if self.flags.get() & 2 != 0 {
-                flags.push(Term::atom(
-                    global_atoms().intern("exception_trace").unwrap(),
-                ));
+                flags.push(Term::atom(arinsal_term::atoms::EXCEPTION_TRACE));
             }
             flags
         }
@@ -237,10 +233,9 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
     let program = match MatchProgram::compile_with_flags(specification, cflags) {
         Ok(program) => program,
         Err(_) => {
-            return Ok(TermBuilder::new(dst).tuple(&[
-                Term::atom(global_atoms().intern("error").unwrap()),
-                lint_res,
-            ])?);
+            return Ok(
+                TermBuilder::new(dst).tuple(&[Term::atom(arinsal_term::atoms::ERROR), lint_res])?
+            );
         }
     };
     let test_context = TestContext {
@@ -257,7 +252,7 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
         .collect::<Result<Vec<_>, _>>()?;
     let flags = TermBuilder::new(dst).list_from_iter(flags)?;
     Ok(TermBuilder::new(dst).tuple(&[
-        Term::atom(global_atoms().intern("ok").unwrap()),
+        Term::atom(arinsal_term::atoms::OK),
         result,
         flags,
         lint_res,

@@ -12,9 +12,7 @@ use std::io::Write;
 
 use crate::node_tables;
 
-/// `EXC_NOTALIVE` (error.h:158): exit code 14 (`notalive`).
-// Port of erts/emulator/beam/error.h:158 (EXC_NOTALIVE), OTP-29.1.1.
-const EXC_NOTALIVE: u64 = (14 << exc::EXC_OFFSET) | exc::EXC_ERROR;
+use arinsal_term::exc::EXC_NOTALIVE;
 
 /// `erlang:halt/2`.
 // Port of erts/emulator/beam/bif.c:4309 (halt_2), OTP-29.1.1.

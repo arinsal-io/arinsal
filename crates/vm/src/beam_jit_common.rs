@@ -313,10 +313,7 @@ pub extern "C" fn beam_jit_wait_timeout(
             // Port of erts/emulator/beam/erl_hl_timer.c:2786-2806 (erts_set_proc_timer_term).
             let Some(ms) = value.as_small().and_then(|ms| u32::try_from(ms).ok()) else {
                 receive_probe(process).release_receive_lock();
-                // Port of erts/emulator/beam/error.h:154 (`EXC_TIMEOUT_VALUE`), OTP-29.1.1.
-                const EXC_TIMEOUT_VALUE: u64 =
-                    (12 << arinsal_term::exc::EXC_OFFSET) | arinsal_term::exc::EXC_ERROR;
-                process.heap.abi.exc.freason = EXC_TIMEOUT_VALUE;
+                process.heap.abi.exc.freason = arinsal_term::exc::EXC_TIMEOUT_VALUE;
                 process.msgq_set_save_first();
                 return 2; // RET_badarg
             };

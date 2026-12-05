@@ -151,7 +151,7 @@ impl Tid {
         term.with_magic_payload::<TableReference, _>(|reference| {
             reference.table.pointer().ok_or(EtsError::NoTable)
         })
-        .unwrap_or(Err(EtsError::BadArgCause("type")))
+        .unwrap_or(Err(EtsError::BadArgCause(arinsal_term::atoms::TYPE)))
     }
 
     /// Whether a magic reference has the table tid destructor, including after deletion.
@@ -364,7 +364,7 @@ pub enum EtsError {
     BadArg,
     /// `badarg` with extended error information: the `cause` erts stores in
     /// `p->fvalue` (`EXI_*` in erts/emulator/beam/erl_db.c, OTP-29.1.1).
-    BadArgCause(&'static str),
+    BadArgCause(arinsal_term::Atom),
     /// No table has this identity.
     NoTable,
     /// The name is already registered.
@@ -686,7 +686,7 @@ fn with_update_default<H: HeapAlloc, R>(
     let tuple = arinsal_term::raw::Tuple::try_from(default)
         .ok()
         .filter(|tuple| tuple.arity() >= keypos)
-        .ok_or(EtsError::BadArgCause("default"))?;
+        .ok_or(EtsError::BadArgCause(arinsal_term::atoms::DEFAULT))?;
     tuple.with_element_on_heap(heap, keypos - 1, key, copy_to_table)
 }
 
@@ -718,10 +718,10 @@ fn update_element_record<P: Prefix>(
             .and_then(Term::as_small)
             .ok_or(EtsError::BadArg)?;
         if position as usize == tb.keypos() {
-            return Err(EtsError::BadArgCause("keypos"));
+            return Err(EtsError::BadArgCause(arinsal_term::atoms::KEYPOS));
         }
         if position < 1 || position as usize > arity {
-            return Err(EtsError::BadArgCause("position"));
+            return Err(EtsError::BadArgCause(arinsal_term::atoms::POSITION));
         }
         iter = cons.tail();
     }
@@ -776,7 +776,7 @@ fn update_counter_catree<H: HeapAlloc>(
     let progress = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
     let mut handle = tree
         .db_lookup_dbterm(counters, key, default, tb, &progress, heap)?
-        .ok_or(EtsError::BadArgCause("badkey"))?;
+        .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?;
     let result = update_counter_record(handle.record(), tb, operations, return_list, heap);
     tree.db_finalize_dbterm(counters, handle, result.is_ok(), tb, &progress)
         .and(result)
@@ -803,7 +803,7 @@ fn db_element_size(
 }
 
 fn global_true() -> Atom {
-    global_atoms().intern("true").unwrap()
+    arinsal_term::atoms::TRUE
 }
 
 #[cfg(any())]
@@ -1376,7 +1376,7 @@ impl TableReadGuard<'_> {
     pub fn info_item<H: HeapAlloc>(
         &self,
         common: &DbTableCommon,
-        key: &str,
+        key: Atom,
         node: Term,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
@@ -1388,13 +1388,13 @@ impl TableReadGuard<'_> {
     pub fn info_item_with_counters<H: HeapAlloc>(
         &self,
         common: &DbTableCommon,
-        key: &str,
+        key: Atom,
         node: Term,
         dst: &mut H,
         counters: Option<CounterValues>,
     ) -> Result<Term, EtsError> {
-        let atom = |name: &str| -> Term { Term::atom(global_atoms().intern(name).unwrap()) };
-        let bool_term = |value: bool| atom(if value { "true" } else { "false" });
+        use arinsal_term::atoms;
+        let bool_term = |value: bool| Term::atom(if value { atoms::TRUE } else { atoms::FALSE });
         let int_term = |value: usize, dst: &mut H| -> Result<Term, EtsError> {
             // Port of erts/emulator/beam/big.c (erts_make_integer), OTP-29.1.1.
             if let Ok(value) = i64::try_from(value)
@@ -1405,58 +1405,64 @@ impl TableReadGuard<'_> {
             Ok(TermBuilder::new(dst).int_from_i128(value as i128))
         };
         match key {
-            "id" => Ok(common.tid_term(dst)),
-            "name" => Ok(Term::atom(common.the_name())),
-            "type" => Ok(atom(match self.table_type() {
-                TableType::Set => "set",
-                TableType::OrderedSet => "ordered_set",
-                TableType::Bag => "bag",
-                TableType::DuplicateBag => "duplicate_bag",
+            atoms::ID => Ok(common.tid_term(dst)),
+            atoms::NAME => Ok(Term::atom(common.the_name())),
+            atoms::TYPE => Ok(Term::atom(match self.table_type() {
+                TableType::Set => atoms::SET,
+                TableType::OrderedSet => atoms::ORDERED_SET,
+                TableType::Bag => atoms::BAG,
+                TableType::DuplicateBag => atoms::DUPLICATE_BAG,
             })),
-            "keypos" => Ok(Term::make_small(i64::from(common.keypos))),
-            "protection" => Ok(atom(match self.protection() {
-                Protection::Private => "private",
-                Protection::Protected => "protected",
-                Protection::Public => "public",
+            atoms::KEYPOS => Ok(Term::make_small(i64::from(common.keypos))),
+            atoms::PROTECTION => Ok(Term::atom(match self.protection() {
+                Protection::Private => atoms::PRIVATE,
+                Protection::Protected => atoms::PROTECTED,
+                Protection::Public => atoms::PUBLIC,
             })),
-            "owner" => Ok(self.owner()),
+            atoms::OWNER => Ok(self.owner()),
             // Port of erts/emulator/beam/erl_db.c (table_info), OTP-29.1.1.
-            "heir" => match self.heir() {
+            atoms::HEIR => match self.heir() {
                 Some(heir) => Ok(copy_term(heir.pid, dst)?),
-                None => Ok(atom("none")),
+                None => Ok(Term::atom(atoms::NONE)),
             },
-            "size" => match counters {
+            atoms::SIZE => match counters {
                 Some(counters) => int_term(counters.size as usize, dst),
                 None => int_term(self.len(), dst),
             },
-            "memory" => match counters {
+            atoms::MEMORY => match counters {
                 Some(counters) => {
                     int_term(memory_words_of(counters.memory_bytes).max(0) as usize, dst)
                 }
                 None => int_term(self.memory_words(), dst),
             },
-            "node" => Ok(copy_term(node, dst)?),
-            "named_table" => Ok(bool_term(self.db_table().is_named())),
-            "read_concurrency" => Ok(bool_term(self.read_concurrency())),
-            "write_concurrency" if self.protection() == Protection::Private => Ok(atom("false")),
-            "write_concurrency" => Ok(match self.write_concurrency() {
-                WriteConcurrency::Disabled => atom("false"),
-                WriteConcurrency::Enabled => atom("true"),
-                WriteConcurrency::Auto => atom("auto"),
+            atoms::NODE => Ok(copy_term(node, dst)?),
+            atoms::NAMED_TABLE => Ok(bool_term(self.db_table().is_named())),
+            atoms::READ_CONCURRENCY => Ok(bool_term(self.read_concurrency())),
+            atoms::WRITE_CONCURRENCY if self.protection() == Protection::Private => {
+                Ok(Term::atom(atoms::FALSE))
+            }
+            atoms::WRITE_CONCURRENCY => Ok(match self.write_concurrency() {
+                WriteConcurrency::Disabled => Term::atom(atoms::FALSE),
+                WriteConcurrency::Enabled => Term::atom(atoms::TRUE),
+                WriteConcurrency::Auto => Term::atom(atoms::AUTO),
                 WriteConcurrency::Fixed(count) => {
                     let count = int_term(count, dst)?;
                     TermBuilder::new(dst)
-                        .tuple(&[atom("debug_hash_fixed_number_of_locks"), count])?
+                        .tuple(&[Term::atom(atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS), count])?
                 }
             }),
-            "decentralized_counters" => Ok(bool_term(self.counters().is_decentralized())),
-            "compressed" => Ok(bool_term(self.db_table().is_compressed())),
-            "fixed" => Ok(bool_term(self.is_fixed())),
-            "safe_fixed" => Ok(self.fixation_info(common, false, dst)),
-            "safe_fixed_monotonic_time" => Ok(self.fixation_info(common, true, dst)),
-            "stats" => self.stats_term(dst),
-            "data" => Err(EtsError::Unsupported("ets:info data print side effect")),
-            _ => Err(EtsError::BadArg),
+            atoms::DECENTRALIZED_COUNTERS => Ok(bool_term(self.counters().is_decentralized())),
+            atoms::COMPRESSED => Ok(bool_term(self.db_table().is_compressed())),
+            atoms::DATA => Err(EtsError::Unsupported("ets:info data print side effect")),
+            // `ERTS_IS_ATOM_STR("fixed", What)` and friends: erts has no `am_*` for the
+            // debug items and compares the atom text.
+            _ => match global_atoms().text(key) {
+                Some("fixed") => Ok(bool_term(self.is_fixed())),
+                Some("safe_fixed") => Ok(self.fixation_info(common, false, dst)),
+                Some("safe_fixed_monotonic_time") => Ok(self.fixation_info(common, true, dst)),
+                Some("stats") => self.stats_term(dst),
+                _ => Err(EtsError::BadArg),
+            },
         }
     }
 
@@ -1517,35 +1523,35 @@ impl TableReadGuard<'_> {
         dst: &mut H,
         counters: Option<CounterValues>,
     ) -> Result<Term, EtsError> {
+        use arinsal_term::atoms;
         let names = [
-            "id",
-            "decentralized_counters",
-            "read_concurrency",
-            "write_concurrency",
-            "compressed",
-            "memory",
-            "owner",
-            "heir",
-            "name",
-            "size",
-            "node",
-            "named_table",
-            "type",
-            "keypos",
-            "protection",
+            atoms::ID,
+            atoms::DECENTRALIZED_COUNTERS,
+            atoms::READ_CONCURRENCY,
+            atoms::WRITE_CONCURRENCY,
+            atoms::COMPRESSED,
+            atoms::MEMORY,
+            atoms::OWNER,
+            atoms::HEIR,
+            atoms::NAME,
+            atoms::SIZE,
+            atoms::NODE,
+            atoms::NAMED_TABLE,
+            atoms::TYPE,
+            atoms::KEYPOS,
+            atoms::PROTECTION,
         ];
         let mut items = Vec::with_capacity(names.len());
         for name in names {
-            let key = Term::atom(global_atoms().intern(name).unwrap());
             let value = self.info_item_with_counters(common, name, node, dst, counters)?;
-            items.push(TermBuilder::new(dst).tuple(&[key, value])?);
+            items.push(TermBuilder::new(dst).tuple(&[Term::atom(name), value])?);
         }
         Ok(TermBuilder::new(dst).list_from_iter(items)?)
     }
 
     fn stats_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
         match self.storage() {
-            Storage::Ordered(_) => Ok(Term::atom(global_atoms().intern("false").unwrap())),
+            Storage::Ordered(_) => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             Storage::CATree(tree) => {
                 let (bases, depth) = tree.stats();
                 let routes = Term::small((bases - 1) as i64).ok_or(EtsError::BadArg)?;
@@ -1800,7 +1806,7 @@ impl TableReadGuard<'_> {
             );
         }
         if self.table_type() != TableType::Set {
-            return Err(EtsError::BadArgCause("table_type"));
+            return Err(EtsError::BadArgCause(arinsal_term::atoms::TABLE_TYPE));
         }
         let Storage::Hash(storage) = self.storage() else {
             unreachable!("a set uses hash storage");
@@ -1818,7 +1824,7 @@ impl TableReadGuard<'_> {
                 dst,
             )?
             else {
-                return Err(EtsError::BadArgCause("badkey"));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY));
             };
             let result = update_counter_record(handle.record(), tb, operations, return_list, dst);
             let (status, finalized) = handle.finalize(result.is_ok(), tb);
@@ -2495,7 +2501,7 @@ impl TableReadGuard<'_> {
         })?;
         if count == 0 {
             // Port of erts/emulator/beam/erl_db.c (DB_ERROR_BADKEY), OTP-29.1.1.
-            return Err(EtsError::BadArgCause("badkey"));
+            return Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY));
         }
         // Hash buckets are traversed newest-first; `lookup/2` reverses that
         // order before returning bag entries, and `lookup_element/3` must do
@@ -2552,7 +2558,7 @@ impl TableReadGuard<'_> {
             Ok(list)
         } else {
             // Port of erts/emulator/beam/erl_db.c (DB_ERROR_BADKEY), OTP-29.1.1.
-            Err(EtsError::BadArgCause("badkey"))
+            Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))
         }
     }
 
@@ -2588,13 +2594,13 @@ impl TableReadGuard<'_> {
                             object.prefix.hvalue() == hash
                                 && exact_eq(object.key(self.keypos()), key)
                         })
-                        .ok_or(EtsError::BadArgCause("badkey"))?
+                        .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?
                         .copy_element_out(position - 1, HASH_DBTERM_OFFSET, dst)
                 })
             }
             Storage::Ordered(root) => root
                 .get(&self.common().counters, key, self.keypos())
-                .ok_or(EtsError::BadArgCause("badkey"))?
+                .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?
                 .copy_element_out(position - 1, TREE_DBTERM_OFFSET, dst),
             Storage::CATree(tree) => {
                 tree.lookup_element(&self.common().counters, key, position - 1, dst)
@@ -3436,7 +3442,7 @@ impl TableWriteGuard<'_> {
         let counters = &self.common().counters;
         let tb = self.db_table();
         if !matches!(tb.table_type(), TableType::Set | TableType::OrderedSet) {
-            return Err(EtsError::BadArgCause("table_type"));
+            return Err(EtsError::BadArgCause(arinsal_term::atoms::TABLE_TYPE));
         }
         let fixed = &self.common().fix_count;
         match self.storage_mut() {
@@ -3445,7 +3451,7 @@ impl TableWriteGuard<'_> {
                     let Some(mut handle) =
                         storage.db_lookup_dbterm(counters, key, default, tb, fixed, dst)?
                     else {
-                        return Err(EtsError::BadArgCause("badkey"));
+                        return Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY));
                     };
                     let result =
                         update_counter_record(handle.record(), tb, operations, return_list, dst);
@@ -3458,7 +3464,7 @@ impl TableWriteGuard<'_> {
             StorageMut::Ordered(root) => {
                 let mut handle = root
                     .db_lookup_dbterm(counters, key, default, tb, dst)?
-                    .ok_or(EtsError::BadArgCause("badkey"))?;
+                    .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?;
                 let result =
                     update_counter_record(handle.record(), tb, operations, return_list, dst);
                 handle.db_finalize_dbterm(result.is_ok(), tb).and(result)

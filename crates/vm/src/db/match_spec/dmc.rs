@@ -126,16 +126,7 @@ impl DmcErrInfo {
                 .map(|&byte| Term::small(i64::from(byte)).ok_or(EtsError::BadArg))
                 .collect::<Result<Vec<_>, _>>()?;
             let text = builder.list_from_iter(chars)?;
-            entries.push(
-                builder.tuple(&[
-                    Term::atom(
-                        global_atoms()
-                            .intern("error")
-                            .map_err(|_| EtsError::BadArg)?,
-                    ),
-                    text,
-                ])?,
-            );
+            entries.push(builder.tuple(&[Term::atom(arinsal_term::atoms::ERROR), text])?);
         }
         for entry in entries.into_iter().rev() {
             list = builder.cons(entry, list);
