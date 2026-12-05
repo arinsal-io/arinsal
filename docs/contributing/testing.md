@@ -51,6 +51,26 @@ version in `.tool-versions`) must be on `PATH`.
 
 Tests that open sockets use only the loopback interface (`127.0.0.1`, `::1`).
 
+Tests start `erl`, `erlc` and the `arinsal` CLI from temporary directories,
+outside the repository. With asdf, the version there is the global one, so
+when it is not the `.tool-versions` release, export it for the test run:
+`ASDF_ERLANG_VERSION=<version> cargo nextest run ...`.
+
+With `-p`, cargo does not build the binaries other crates' tests start
+(`erl_child_setup`, the `arinsal` CLI). Build them first with
+`cargo build --workspace --bins`; `--workspace` runs build them.
+
+### macOS
+
+- `cargo install` puts `cargo-nextest` in `~/.cargo/bin`, which a Homebrew
+  `cargo` does not put on `PATH`.
+- Tests that run a command under coreutils `timeout` use
+  `arinsal_difftest::child::timeout()`, which runs a `perl` port of it on macOS.
+- After the in-process node boots, wait for child processes with
+  `arinsal_difftest::child` (`output_polled`, `wait_polled`, ...), not
+  `std::process`: the node ignores SIGCHLD as erts does, and Darwin then does
+  not wake a blocking `waitpid`.
+
 ## Erlang/OTP test suites
 
 Cases from the Erlang/OTP test suites run on Arinsal with
