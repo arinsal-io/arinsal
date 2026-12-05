@@ -14,7 +14,11 @@ case "$(uname -s)" in
             echo "build_otp_wx.sh: wxWidgets 3.2 is missing; install it with: brew install wxwidgets@3.2" >&2
             exit 1
         fi
-        wx_config=$(ls "$(brew --prefix wxwidgets@3.2)"/bin/wx-config* | head -1)
+        # The keg ships wx-config-3.2 only; OTP's configure looks for the name wx-config.
+        wx_bin=$(mktemp -d)
+        ln -s "$(ls "$(brew --prefix wxwidgets@3.2)"/bin/wx-config* | head -1)" "$wx_bin/wx-config"
+        export PATH="$wx_bin:$PATH"
+        wx_config="$wx_bin/wx-config"
         configure_args=(--with-odbc="$(brew --prefix unixodbc)" --with-ssl="$(brew --prefix openssl@3)" --enable-darwin-64bit)
         jobs=$(sysctl -n hw.ncpu)
         ;;
