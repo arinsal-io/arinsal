@@ -1,18 +1,9 @@
 //! Runtime callbacks used by BeamAsm slow paths.
 // Ports of erts/emulator/beam/utils.c and beam_common.c, OTP-29.1.1.
 
-use crate::Process;
 use arinsal_arith::ArithError;
 use arinsal_term::{Term, cmp, cmp_compound};
 use std::cmp::Ordering;
-
-pub(crate) fn set_error(process: &mut Process, name: &str) {
-    // `am_badarg` and the other built-in error atoms. Interning the reason on
-    // every `persistent_term:get/1` miss took the atom-table lock.
-    let term = crate::atom_cache::put(name);
-    process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-    process.heap.abi.exc.fvalue = term.tagged_word();
-}
 
 pub(crate) fn raw(term: Term) -> u64 {
     // SAFETY: Every value crossing this hook ABI is a tagged BEAM term.

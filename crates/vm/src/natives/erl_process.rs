@@ -12,7 +12,7 @@
 
 use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MIN_SIZE};
 use crate::erl_process::{ERTS_DEFAULT_SPO_FLAGS, SPO_ASYNC_DIST, SPO_OFF_HEAP_MSGQ};
-use crate::natives::bif::{badarg, bif_ret};
+use crate::natives::bif::{bif_badarg, bif_error};
 use crate::proc_create::AliasMode;
 use crate::process::{MaxHeap, Message, Runtime};
 use crate::{Pid, Priority};
@@ -70,28 +70,24 @@ pub(crate) struct SpawnMonitor {
 pub(crate) enum CreateError {
     Badarg,
     SystemLimit,
-    Vm(VmError),
+    Init,
 }
 
 impl CreateError {
     /// `BIF_ERROR(c_p, so.error_code)`.
-    pub(crate) fn into_bif_error(self) -> VmError {
+    pub(crate) fn into_freason(self) -> u64 {
         match self {
-            CreateError::Badarg => badarg(),
-            CreateError::SystemLimit => system_limit(),
-            CreateError::Vm(error) => error,
+            CreateError::Badarg => arinsal_term::exc::EXC_BADARG,
+            CreateError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
+            CreateError::Init => arinsal_term::exc::EXC_UNDEF,
         }
     }
 }
 
 impl From<VmError> for CreateError {
-    fn from(error: VmError) -> Self {
-        CreateError::Vm(error)
+    fn from(_error: VmError) -> Self {
+        CreateError::Init
     }
-}
-
-pub(crate) fn system_limit() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 impl ErlSpawnOpts {
@@ -326,7 +322,7 @@ pub(crate) fn erl_create_process(
     // The reference is made before the arguments are checked, as erts does.
     let spawn_ref = if alias.is_some() {
         let id = parent.next_ref();
-        crate::signals::pid_reference(parent, id, parent_pid)?
+        crate::signals::pid_reference(parent, id, parent_pid)
     } else if so.monitor.is_some() || so.r#async {
         let id = parent.next_ref();
         crate::signals::reference(parent, id)
@@ -664,7 +660,7 @@ fn create_child(
     );
     let mut spawned = match spawned {
         Ok(spawned) => spawned,
-        Err(crate::SpawnInitError::Init(error)) => return Err(CreateError::Vm(error)),
+        Err(crate::SpawnInitError::Init(_)) => return Err(CreateError::Init),
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1:
         // alloc_process logs this before setting SYSTEM_LIMIT when the process table is full.
         Err(crate::SpawnInitError::Table(_)) => {
@@ -700,29 +696,27 @@ fn create_child(
 pub(crate) extern "C" fn erts_internal_suspend_process_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process(c_p, reg, i, |process, [pid, options]| {
-        crate::natives::proc::suspend_process(process, pid, options)
-    })
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let [pid, options] = crate::bif_table::bif_args::<2>(reg);
+    crate::natives::proc::suspend_process(process, pid, options).word()
 }
 
 /// `erlang:resume_process/1`.
 // Port of erts/emulator/beam/erl_process.c:9181 (resume_process_1), OTP-29.1.1.
-pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
-    bif_ret(c_p, i, resume_process(process, target))
-}
-
-fn resume_process(process: &mut Process, target: Term) -> Result<Term, VmError> {
-    let me = process.self_pid().ok_or_else(badarg)?;
+    let Some(me) = process.self_pid() else {
+        return bif_badarg(c_p);
+    };
     let Some(target_pid) = Pid::from_term(target).filter(|pid| *pid != me) else {
-        return Err(badarg());
+        return bif_badarg(c_p);
     };
     match crate::suspend::resume_remote(process, me, target_pid) {
-        None => Err(badarg()),
-        Some(()) => Ok(Term::atom(atoms::TRUE)),
+        None => bif_badarg(c_p),
+        Some(()) => Term::atom(atoms::TRUE).word(),
     }
 }
 
@@ -732,37 +726,30 @@ fn resume_process(process: &mut Process, target: Term) -> Result<Term, VmError> 
 pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
-    bif_ret(c_p, i, is_process_executing_dirty(process, pid))
-}
-
-/// Whether the target is currently running on a dirty scheduler.
-// Port of erts/emulator/beam/erl_process.c:9216 (erts_internal_is_process_executing_dirty_1), OTP-29.1.1.
-fn is_process_executing_dirty(process: &mut Process, pid: Term) -> Result<Term, VmError> {
     let Some(pid) = Pid::from_term(pid) else {
-        return Err(badarg());
+        return bif_badarg(c_p);
     };
     let dirty = crate::erts_proc_sched_data(process, |_, esdp| {
         crate::erts_internal_is_process_executing_dirty_1(esdp, pid)
     })
     .expect("dirty execution query runs on a scheduler");
-    Ok(Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }))
+    Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }).word()
 }
 
 /// `erts_internal:no_aux_work_threads/0`.
 // Port of erts/emulator/beam/erl_process.c:9234 (erts_internal_no_aux_work_threads_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_no_aux_work_threads_0(
-    c_p: *mut ProcessHeader,
+    _c_p: *mut ProcessHeader,
     _reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
     // Port of erts/emulator/beam/erl_process.c:9234-9236: `BIF_RET(make_small(erts_no_aux_work_threads))`.
-    let n = u64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
-    bif_ret(c_p, i, crate::natives::sys::non_neg(process, n))
+    let n = i64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
+    Term::make_small(n).word()
 }
 
 /// `erts_internal:request_system_task/3`.
@@ -770,17 +757,16 @@ pub(crate) extern "C" fn erts_internal_no_aux_work_threads_0(
 pub(crate) extern "C" fn erts_internal_request_system_task_3(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [target, priority, operation] = crate::bif_table::bif_args::<3>(reg);
     let requester = crate::proc_create::raw::bif_process_fields(c_p)
         .pid()
         .into();
-    bif_ret(
-        c_p,
-        i,
-        request_system_task(c_p.cast(), requester, target, priority, operation),
-    )
+    match request_system_task(c_p.cast(), requester, target, priority, operation) {
+        Ok(term) => term.word(),
+        Err(freason) => bif_error(c_p, freason),
+    }
 }
 
 /// `erts_internal:request_system_task/4`.
@@ -788,14 +774,13 @@ pub(crate) extern "C" fn erts_internal_request_system_task_3(
 pub(crate) extern "C" fn erts_internal_request_system_task_4(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [requester, target, priority, operation] = crate::bif_table::bif_args::<4>(reg);
-    bif_ret(
-        c_p,
-        i,
-        request_system_task(c_p.cast(), requester, target, priority, operation),
-    )
+    match request_system_task(c_p.cast(), requester, target, priority, operation) {
+        Ok(term) => term.word(),
+        Err(freason) => bif_error(c_p, freason),
+    }
 }
 
 /// Queue one `ErtsProcSysTask` request and send its result to `requester`.
@@ -806,7 +791,8 @@ fn request_system_task(
     target: Term,
     priority: Term,
     operation: Term,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
+    let badarg = || arinsal_term::exc::EXC_BADARG;
     let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
     let target_pid = Pid::from_term(target);
     if target_pid.is_none()

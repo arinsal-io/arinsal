@@ -146,8 +146,15 @@ impl Emitter {
         self.logger.as_mut().map(Logger::take_text)
     }
 
+    /// Returns whether a text logger is attached to this emitter.
+    #[inline(always)]
+    pub(crate) fn has_logger(&self) -> bool {
+        self.logger.is_some()
+    }
+
     /// Emits one instruction and records it only after successful encoding.
     // Port of `x86::Assembler::_emit` logging in `x86/x86assembler.cpp`, OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn emit_logged<const N: usize>(
         &mut self,
         prefix: &str,
@@ -157,12 +164,12 @@ impl Emitter {
     ) -> Result<(), EncodeError> {
         encode(self)?;
         if let Some(logger) = &mut self.logger {
-            let operands = operands();
-            append_logged_instruction(logger, prefix, mnemonic, &operands);
+            append_logged_instruction(logger, prefix, mnemonic, &operands());
         }
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn log_instruction(
         &mut self,
         prefix: &str,
@@ -175,24 +182,31 @@ impl Emitter {
     }
 
     /// Emits a BEAM comment in AsmJit's `# ...` form when logging is enabled.
+    #[inline(always)]
     pub fn comment(&mut self, comment: &str) {
         if let Some(logger) = &mut self.logger {
             logger.comment(comment);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_label(&mut self, id: u32) {
         if let Some(logger) = &mut self.logger {
             logger.label(id);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_named_label(&mut self, name: &str) {
         if let Some(logger) = &mut self.logger {
             logger.named_label(name);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_branch(
         &mut self,
         prefix: &str,
@@ -205,24 +219,32 @@ impl Emitter {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_align(&mut self, alignment: usize) {
         if let Some(logger) = &mut self.logger {
             logger.align(alignment);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_data(&mut self, directive: &str, data: &[u8]) {
         if let Some(logger) = &mut self.logger {
             logger.data(directive, data);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_data_expression(&mut self, directive: &str, expression: &str) {
         if let Some(logger) = &mut self.logger {
             logger.data_expression(directive, expression);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_data_label(&mut self, directive: &str, label: u32, name: Option<&str>) {
         if let Some(logger) = &mut self.logger {
             if let Some(name) = name {
@@ -234,6 +256,8 @@ impl Emitter {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn append_logged_instruction(
     logger: &mut Logger,
     prefix: &str,

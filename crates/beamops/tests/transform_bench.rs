@@ -3,7 +3,7 @@
 //! --ignored --nocapture`.
 use arinsal_term_test_symbols as _;
 
-use arinsal_beamops::{LoaderState, OpSink, SpecificOperand, TransformArena, load_code};
+use arinsal_beamops::{BeamOpArg, LoaderState, OpSink, TransformArena, load_code};
 use std::time::Instant;
 
 /// Takes the operations and drops them: what the transform costs without an assembler.
@@ -15,7 +15,7 @@ impl OpSink for Null {
         _state: &mut LoaderState<'_>,
         _op: u16,
         _specific: u16,
-        _operands: &[SpecificOperand],
+        _operands: &[BeamOpArg],
     ) -> Result<(), String> {
         Ok(())
     }
@@ -78,7 +78,7 @@ fn transform_modules() {
     let started = Instant::now();
     for _ in 0..rounds {
         for beam in &beams {
-            load_code(beam, false, true, &mut arena, &mut Null).unwrap();
+            load_code(beam, false, &mut arena, &mut Null).unwrap();
         }
     }
     let elapsed = started.elapsed();

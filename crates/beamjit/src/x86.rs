@@ -25,7 +25,7 @@ use arinsal_beamops::beam_opcodes::{
     op_func_line_I, op_i_debug_line_IIt, op_i_func_info_IaaI, op_i_test_yield, op_int_code_end,
     op_line_I, op_nif_start, op_send,
 };
-use arinsal_beamops::{self as beamops, OpSink, SpecificOperand};
+use arinsal_beamops::{self as beamops, BeamOpArg, OpSink};
 pub use arinsal_x64::exec::CodeMemory;
 
 /// erts' process-wide JIT state after `beamasm_init`: the global assembler `bga`, whose
@@ -499,9 +499,9 @@ pub fn beam_load_prepare_emit<'a>(
     Ok(PreparedCode {
         beam,
         ba,
-        args: Vec::new(),
+        args: Vec::with_capacity(16),
         function_number: 0,
-        functions: Vec::new(),
+        functions: Vec::with_capacity(beam.code.function_count as usize),
         function: 0,
         arity: 0,
         current_li: 0,
@@ -524,30 +524,44 @@ fn arg_value(arg: ArgVal) -> u64 {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn emit_err(message: String) -> Box<str> {
+    message.into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn format_op_error(name: &str, error: Box<str>) -> String {
+    format!("{name}: {error}")
+}
+
+#[cold]
+#[inline(never)]
+fn format_specific_error(name: &str, op: u16, error: Box<str>) -> String {
+    format!("{name} ({}): {error}", beamops::generic_op_name(op))
+}
+
 impl PreparedCode<'_> {
     /// `add_line_entry(stp, item, insert_duplicates)`: records the code offset of a line
     /// instruction, skipping a repeat of the previous location unless asked not to.
     // Port of erts/emulator/beam/jit/asm_load.c:318-355 (add_line_entry), OTP-29.1.1.
-    fn add_line_entry(&mut self, item: u64, insert_duplicates: bool) -> Result<(), String> {
-        let item_count = line_item_count(self.beam);
-        if item_count == 0 {
+    fn add_line_entry(&mut self, item: u64, insert_duplicates: bool) -> Result<(), Box<str>> {
+        let Some(lines) = self.beam.lines.as_ref() else {
             return Ok(());
-        }
+        };
+        let item_count = lines.items.len() as u32 + 1;
         if item >= u64::from(item_count) {
-            return Err(format!(
+            return Err(emit_err(format!(
                 "line instruction index overflow ({item}/{item_count})"
-            ));
+            )));
         }
-        let instruction_count = self
-            .beam
-            .lines
-            .as_ref()
-            .map_or(0, |lines| lines.instruction_count);
+        let instruction_count = lines.instruction_count;
         let li = self.current_li;
         if li >= instruction_count {
-            return Err(format!(
+            return Err(emit_err(format!(
                 "line instruction table overflow ({li}/{instruction_count})"
-            ));
+            )));
         }
         let pos = beamasm_get_offset(&self.ba);
         let line_instr = self.line_instr.get_or_insert_with(Vec::new);
@@ -567,15 +581,16 @@ impl PreparedCode<'_> {
     /// `beamasm_emit_coverage(stp->ba, stp->coverage, index, size)`.
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp:534-541 (beamasm_emit_coverage),
     // OTP-29.1.1.
-    fn emit_coverage(&mut self, index: u64, size: u64) -> Result<(), String> {
+    #[cold]
+    fn emit_coverage(&mut self, index: u64, size: u64) -> Result<(), Box<str>> {
         let coverage = self
             .coverage
             .as_ref()
-            .ok_or("coverage table missing")?
+            .ok_or_else(|| emit_err("coverage table missing".into()))?
             .as_ptr() as usize;
         self.ba
             .emit_coverage(coverage, index, size)
-            .map_err(|error| format!("coverage: {error:?}"))
+            .map_err(|error| emit_err(format!("coverage: {error:?}")))
     }
 
     /// `beam_load_emit_op` from the massaged operands on: the function count and context, the
@@ -585,27 +600,18 @@ impl PreparedCode<'_> {
     // operand massaging), OTP-29.1.1.
     fn emit_specific(
         &mut self,
+        state: &mut beamops::LoaderState<'_>,
         specific: u16,
-        operands: &[SpecificOperand],
-        file: &beamops::BeamFileLiterals,
-    ) -> Result<(), String> {
-        let function_count = self.beam.code.function_count;
+        operands: &[BeamOpArg],
+    ) -> Result<(), Box<str>> {
         match specific {
             op_i_func_info_IaaI => {
-                if self.function_number >= function_count {
-                    return Err(format!(
-                        "too many functions in module (header said {function_count})"
-                    ));
-                }
-                self.function_number += 1;
-                let (Some(SpecificOperand::Atom(atom)), Some(SpecificOperand::Unsigned(arity))) =
-                    (operands.get(2), operands.get(3))
-                else {
-                    return Err("i_func_info operands".into());
-                };
+                self.function_number = state.enter_function()? as u32;
+                let atom = operands[2].val as u32;
+                let arity = operands[3].val as u8;
                 self.functions.push(EmittedFunction {
-                    atom: *atom,
-                    arity: *arity as u8,
+                    atom,
+                    arity,
                     entry_label: 0,
                     nif_stub: false,
                 });
@@ -613,7 +619,7 @@ impl PreparedCode<'_> {
                 self.function = arg_value(self.args[2]);
                 self.arity = arg_value(self.args[3]);
                 if self.arity > MAX_ARG {
-                    return Err(format!("too many arguments: {}", self.arity));
+                    return Err(emit_err(format!("too many arguments: {}", self.arity)));
                 }
             }
             // The first line instruction of a function, preceding the func_info instruction.
@@ -636,29 +642,21 @@ impl PreparedCode<'_> {
             op_nif_start => {
                 let n = self.function_number as usize;
                 if n == 0 {
-                    return Err("nif_start outside a function".into());
+                    return Err(emit_err("nif_start outside a function".into()));
                 }
                 if let Some(function) = self.functions.last_mut() {
                     function.nif_stub = true;
                 }
-                self.are_nifs
-                    .get_or_insert_with(|| vec![0; function_count as usize])[n - 1] = 1;
+                let function_count = self.beam.code.function_count as usize;
+                self.are_nifs.get_or_insert_with(|| vec![0; function_count])[n - 1] = 1;
             }
-            _ => {}
-        }
-
-        match specific {
             op_call_bif_mfa_aaI => {
-                let [
-                    SpecificOperand::Atom(module),
-                    SpecificOperand::Atom(function),
-                    SpecificOperand::Unsigned(arity),
-                ] = operands
-                else {
-                    return Err("call_bif_mfa operands".into());
-                };
-                let arity = u8::try_from(*arity).map_err(|_| "call_bif_mfa arity")?;
-                let function = crate::raw::bif_mfa(*module, *function, u32::from(arity))?;
+                let module = operands[0].val as u32;
+                let function = operands[1].val as u32;
+                let arity = u8::try_from(operands[2].val)
+                    .map_err(|_| emit_err("call_bif_mfa arity".into()))?;
+                let function =
+                    crate::raw::bif_mfa(module, function, u32::from(arity)).map_err(emit_err)?;
                 self.ba.set_call_bif_mfa_function(function);
             }
             op_send => {
@@ -668,14 +666,11 @@ impl PreparedCode<'_> {
             _ => {}
         }
 
-        crate::raw::emit_with_file(&mut self.ba, file, |ba| {
+        crate::raw::emit_with_file(&mut self.ba, &state.literals, |ba| {
             beamasm_emit(ba, usize::from(specific), &self.args)
         })
-        .map_err(|error| format!("failed to emit asm for {specific}: {error:?}"))?;
+        .map_err(|error| emit_err(format!("failed to emit asm for {specific}: {error:?}")))?;
 
-        let coverage_mode = self.load_hdr.coverage_mode;
-        let line = coverage_mode == CoverageMode::Line as u64;
-        let line_counters = coverage_mode == CoverageMode::LineCounters as u64;
         match specific {
             // The beginning of a new function: insert the line entry even if it repeats the
             // previous one.
@@ -683,9 +678,10 @@ impl PreparedCode<'_> {
             op_line_I => self.add_line_entry(arg_value(self.args[0]), false)?,
             op_executable_line_II => {
                 self.add_line_entry(arg_value(self.args[0]), false)?;
-                let coverage_size = if line {
+                let coverage_mode = self.load_hdr.coverage_mode;
+                let coverage_size = if coverage_mode == CoverageMode::Line as u64 {
                     1
-                } else if line_counters {
+                } else if coverage_mode == CoverageMode::LineCounters as u64 {
                     8
                 } else {
                     0
@@ -706,9 +702,9 @@ impl PreparedCode<'_> {
                 let index = arg_value(self.args[1]).wrapping_sub(1) as usize;
                 let item_count = self.debug_location_index.len();
                 if index >= item_count {
-                    return Err(format!(
+                    return Err(emit_err(format!(
                         "debug_line index {index} out of range (only {item_count} entries)"
-                    ));
+                    )));
                 }
                 // Each i_debug_line is a distinct instrumentation point and none may be
                 // missed (so they all can be selected): keep duplicates.
@@ -717,23 +713,23 @@ impl PreparedCode<'_> {
                 self.debug_location_index[index] = Some(self.current_li - 1);
             }
             op_int_code_end => {
-                if self.function_number != function_count {
-                    return Err(format!(
-                        "too few functions ({}) in module (header said {function_count})",
-                        self.function_number
-                    ));
-                }
+                state.check_function_count()?;
                 // `stp->function = THE_NON_VALUE` (0).
                 self.function = 0;
-                if line || line_counters {
+                let coverage_mode = self.load_hdr.coverage_mode;
+                if coverage_mode == CoverageMode::Line as u64
+                    || coverage_mode == CoverageMode::LineCounters as u64
+                {
                     self.load_hdr.line_coverage_len = u64::from(self.current_li);
                 }
             }
             op_i_test_yield => {
-                let index = u64::from(self.function_number.saturating_sub(1));
+                let coverage_mode = self.load_hdr.coverage_mode;
                 if coverage_mode == CoverageMode::Function as u64 {
+                    let index = u64::from(self.function_number.saturating_sub(1));
                     self.emit_coverage(index, 1)?;
                 } else if coverage_mode == CoverageMode::FunctionCounters as u64 {
+                    let index = u64::from(self.function_number.saturating_sub(1));
                     self.emit_coverage(index, 8)?;
                 }
             }
@@ -750,14 +746,18 @@ impl OpSink for PreparedCode<'_> {
         state: &mut beamops::LoaderState<'_>,
         op: u16,
         specific: u16,
-        operands: &[SpecificOperand],
+        operands: &[BeamOpArg],
     ) -> Result<(), String> {
-        let (name, sign) = beamops::specific_op(specific)
-            .ok_or_else(|| format!("no specific instruction {specific}"))?;
-        beam_load_emit_op(state, sign, operands, &mut self.args)
-            .map_err(|error| format!("{name}: {error}"))?;
-        self.emit_specific(specific, operands, &state.literals)
-            .map_err(|error| format!("{name} ({}): {error}", beamops::generic_op_name(op)))
+        let Some((name, sign)) = beamops::specific_op(specific) else {
+            return Err(format!("no specific instruction {specific}"));
+        };
+        if let Err(error) = beam_load_emit_op(state, sign, operands, &mut self.args) {
+            return Err(format_op_error(name, error));
+        }
+        if let Err(error) = self.emit_specific(state, specific, operands) {
+            return Err(format_specific_error(name, op, error));
+        }
+        Ok(())
     }
 }
 
@@ -771,6 +771,6 @@ pub fn load_code(
     state: &mut beamops::LoaderState<'_>,
 ) -> Result<(), CompileError> {
     let beam = stp.beam;
-    with_transform_arena(|arena| beamops::load_prepared_code(state, true, arena, stp))
+    with_transform_arena(|arena| beamops::load_prepared_code(state, arena, stp))
         .map_err(|error| CompileError::Assemble(format!("{}: {error}", beam.module)))
 }

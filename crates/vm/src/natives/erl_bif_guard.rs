@@ -8,7 +8,7 @@
 //! `erts_init_trap_export`) with `(List, Length, OriginalList)`.
 
 use crate::erl_arith::FragmentOnlyHeap;
-use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
+use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
 use arinsal_term::{Term, TermBuilder, TermKind, atoms};
@@ -104,7 +104,7 @@ fn trapping_length(process: &mut crate::Process, args: &mut [Term]) -> LengthOut
 fn length_run(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
     process: &mut crate::Process,
     list: Term,
     acc: usize,
@@ -116,13 +116,11 @@ fn length_run(
     let mut args = [list, accumulator];
     match trapping_length(process, &mut args) {
         LengthOutcome::Complete(value) => crate::native_hooks::raw(value),
-        LengthOutcome::Trap => {
-            let trap = crate::natives::erl_bif_lists::bif_trap(
-                erlang_length_trap_export(),
-                vec![args[0], args[1], original],
-            );
-            bif_ret(c_p, i, Err(trap))
-        }
+        LengthOutcome::Trap => bif_trap_export(
+            process,
+            erlang_length_trap_export(),
+            &[args[0], args[1], original],
+        ),
         LengthOutcome::BadArg => {
             crate::bif_table::set_bif_arg(reg, 0, original);
             bif_badarg(c_p)

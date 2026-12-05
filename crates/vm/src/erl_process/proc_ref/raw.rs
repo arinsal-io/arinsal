@@ -403,9 +403,21 @@ pub(super) fn erts_free_proc(reference: &mut ProcRef) {
             input.cast_mut().drop_in_place();
             abi.sys_task_qs.get().cast::<ProcStatus>().drop_in_place();
         }
-        std::ptr::drop_in_place(process);
     }
+    // `erts_free(ERTS_ALC_T_PROC, p)`: delete_process released everything the process owned,
+    // so the struct is freed as it is.
     let _ = fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
+}
+
+/// Free a process whose initialization failed before it was published. It never ran, so
+/// no delete_process released what the initialization built: the struct drops it.
+// Port of erts/emulator/beam/erl_process.c (alloc_process: `erts_free(ERTS_ALC_T_PROC, p)`
+// when erts_ptab_new_element fails), OTP-29.1.1.
+pub(super) fn free_unpublished(reference: &mut ProcRef) {
+    let process = reference.process.as_ptr();
+    // SAFETY: the creator is the only holder of the unpublished process.
+    unsafe { std::ptr::drop_in_place(process) };
+    erts_free_proc(reference);
 }
 
 /// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.

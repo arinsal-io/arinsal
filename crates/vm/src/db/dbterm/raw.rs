@@ -4,7 +4,8 @@ use super::{
     BlockHeap, COMPRESSED_BIT, DbTerm, DbTreeStack, EtsError, OwnedStackSlots, Prefix, STACK_NEED,
     StackStorage, StoredTerm, Term, TreeNode,
 };
-use crate::db::MEM_COUNTER_ID;
+use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_free};
+use crate::db::flxctr::FlxCtr;
 use crate::db::tree::TreeRoot;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{EncodeError, erts_encode_ext_ets, erts_encode_ext_size_ets};
@@ -20,16 +21,14 @@ pub(in crate::db) struct HeirData(Term);
 
 impl HeirData {
     // Port of erts/emulator/beam/erl_db.c (set_heir), OTP-29.1.1.
-    pub(in crate::db) fn new(term: Term) -> Result<Self, EtsError> {
+    pub(in crate::db) fn new(counters: &FlxCtr, term: Term) -> Result<Self, EtsError> {
         if term.is_non_value() || term.is_immed() {
             return Ok(Self(term));
         }
         let term_words = size_object(term);
         let size = term_words + 2;
         let bytes = size_of::<StoredTerm>() + size * size_of::<u64>();
-        let ptr = erts_alloc_fnf(ErtsAlcType::DB_HEIR_DATA, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_HEIR_DATA, bytes))
-            .cast::<StoredTerm>();
+        let ptr = erts_db_alloc(ErtsAlcType::DB_HEIR_DATA, counters, bytes).cast::<StoredTerm>();
         // SAFETY: this is a fresh allocation for the DbTerm and one wrapped term.
         let (data, words, boxed) = unsafe {
             ptr.write(StoredTerm {
@@ -43,9 +42,19 @@ impl HeirData {
         };
         let owner = Self(boxed);
         let mut copy = BlockHeap::over_uninit(words);
-        copy_ets_tuple(&mut copy, 1, std::iter::once((term, term_words)))?;
+        if let Err(error) = copy_ets_tuple(&mut copy, 1, std::iter::once((term, term_words))) {
+            owner.free(counters);
+            return Err(error);
+        }
         data.first_oh = copy.into_off_heap();
         Ok(owner)
+    }
+
+    /// `erts_db_free(ERTS_ALC_T_DB_HEIR_DATA, tb, p, ERTS_SIZEOF_DBTERM(p->size))`.
+    // Port of erts/emulator/beam/erl_db.c (free_heir_data), OTP-29.1.1.
+    pub(in crate::db) fn free(self, counters: &FlxCtr) {
+        erts_db_alc_mem_update(counters, self.size_bytes(), 0);
+        drop(self);
     }
 
     fn dbterm(&self) -> Option<NonNull<StoredTerm>> {
@@ -67,10 +76,11 @@ impl HeirData {
         })
     }
 
-    pub(in crate::db) fn words(&self) -> isize {
+    /// `ERTS_SIZEOF_DBTERM(p->size)` of the boxed block, zero for an immediate.
+    fn size_bytes(&self) -> usize {
         self.dbterm().map_or(0, |ptr| {
             // SAFETY: the owner holds the header for the life of this borrow.
-            (unsafe { ptr.as_ref() }.term_size_words() + size_of::<StoredTerm>() / 8) as isize
+            size_of::<StoredTerm>() + unsafe { ptr.as_ref() }.term_size_words() * size_of::<u64>()
         })
     }
 }
@@ -207,11 +217,6 @@ pub(in crate::db) fn overwrite_self_contained(old: Term, new: Term, words: usize
 const STACK_ARRAY_BYTES: usize = STACK_NEED * size_of::<NonNull<TreeNode>>();
 const DYNAMIC_STACK_BYTES: usize = size_of::<DbTreeStack>() + STACK_ARRAY_BYTES;
 
-fn alloc_stack(bytes: usize) -> NonNull<u8> {
-    erts_alloc_fnf(ErtsAlcType::DB_STK, bytes)
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_STK, bytes))
-}
-
 // SAFETY: the array owns unshared storage; the tree lock and its stack flag protect all uses.
 unsafe impl Send for OwnedStackSlots {}
 
@@ -233,9 +238,8 @@ impl StackStorage for OwnedStackSlots {
 
 impl DbTreeStack {
     // Port of erts/emulator/beam/erl_db_tree.c (db_create_tree), OTP-29.1.1.
-    pub(in crate::db) fn create_static(counters: &crate::db::flxctr::FlxCtr) -> Self {
-        let array = alloc_stack(STACK_ARRAY_BYTES).cast();
-        counters.add(MEM_COUNTER_ID, STACK_NEED as isize);
+    pub(in crate::db) fn create_static(counters: &FlxCtr) -> Self {
+        let array = erts_db_alloc(ErtsAlcType::DB_STK, counters, STACK_ARRAY_BYTES).cast();
         Self {
             pos: 0,
             slot: 0,
@@ -244,10 +248,14 @@ impl DbTreeStack {
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
-    pub(in crate::db) fn free_static(&mut self, counters: &crate::db::flxctr::FlxCtr) {
+    pub(in crate::db) fn free_static(&mut self, counters: &FlxCtr) {
         let array = self.entries.0.take().expect("allocated static stack");
-        erts_free(ErtsAlcType::DB_STK, array.cast());
-        counters.add(MEM_COUNTER_ID, -(STACK_NEED as isize));
+        erts_db_free(
+            ErtsAlcType::DB_STK,
+            counters,
+            array.cast(),
+            STACK_ARRAY_BYTES,
+        );
     }
 
     pub(in crate::db) fn has_array(&self) -> bool {
@@ -260,7 +268,7 @@ impl DbTreeStack {
         &mut self,
         root: &mut super::Link,
         deletion: &mut usize,
-        counters: &crate::db::flxctr::FlxCtr,
+        counters: &FlxCtr,
         reds: &mut isize,
     ) {
         if *deletion == 0 {
@@ -278,8 +286,7 @@ impl DbTreeStack {
                     self.push_owned(node);
                     node = child;
                 } else {
-                    counters.add(crate::db::MEM_COUNTER_ID, -(node.db_size_words() as isize));
-                    drop(node);
+                    super::db_free_term(counters, node);
                     *reds -= 1;
                     if *reds < 0 {
                         return;
@@ -332,7 +339,8 @@ impl TreeRoot {
         if let Some(stack) = self.get_static_stack(counters) {
             return stack;
         }
-        let stack = alloc_stack(DYNAMIC_STACK_BYTES).cast::<DbTreeStack>();
+        let stack =
+            erts_db_alloc(ErtsAlcType::DB_STK, counters, DYNAMIC_STACK_BYTES).cast::<DbTreeStack>();
         let array = stack.as_ptr().wrapping_add(1).cast();
         // SAFETY: the unpublished allocation has a word-aligned stack header and array.
         unsafe {
@@ -342,10 +350,6 @@ impl TreeRoot {
                 entries: OwnedStackSlots(NonNull::new(array)),
             });
         }
-        counters.add(
-            MEM_COUNTER_ID,
-            (DYNAMIC_STACK_BYTES / size_of::<usize>()) as isize,
-        );
         DbTreeStackGuard {
             table: self,
             counters,
@@ -376,10 +380,11 @@ impl Drop for DbTreeStackGuard<'_> {
         if self.stack.as_ptr() == self.table.static_stack.get() {
             self.table.is_stack_busy.store(0, Ordering::Release);
         } else {
-            erts_free(ErtsAlcType::DB_STK, self.stack.cast());
-            self.counters.add(
-                MEM_COUNTER_ID,
-                -((DYNAMIC_STACK_BYTES / size_of::<usize>()) as isize),
+            erts_db_free(
+                ErtsAlcType::DB_STK,
+                self.counters,
+                self.stack.cast(),
+                DYNAMIC_STACK_BYTES,
             );
         }
     }
@@ -506,6 +511,7 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
     term: Term,
     keypos: usize,
     expanded_words: usize,
+    counters: Option<&FlxCtr>,
 ) -> Result<(), EtsError> {
     let tuple = Tuple::try_from(term).map_err(|_| EtsError::BadArg)?;
     let arity = tuple.arity();
@@ -529,10 +535,10 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
         let old_payload_words =
             old.compressed_allocation_bytes() / size_of::<u64>() - DbTerm::<P>::HEAD_WORDS;
         old.clear_payload();
-        old.resize(old_payload_words, payload_words);
+        old.resize(counters, old_payload_words, payload_words);
         old
     } else {
-        fresh.insert(super::new_block(payload_words))
+        fresh.insert(super::new_block(counters, payload_words))
     };
     let tpl = row.tpl_ptr();
     let mut top = tpl.wrapping_add(inline_words).cast::<u8>();
@@ -579,7 +585,8 @@ pub(in crate::db) fn store_term<P: Prefix>(
     old: Option<&mut DbTerm<P>>,
     fresh: &mut Option<DbTerm<P>>,
     term: Term,
-) -> Result<isize, EtsError> {
+    counters: Option<&FlxCtr>,
+) -> Result<(), EtsError> {
     let tuple = Tuple::try_from(term).map_err(|_| EtsError::BadArg)?;
     let arity = tuple.arity();
     let source = (tuple.term().tagged_word() & !7) as *const u64;
@@ -606,17 +613,17 @@ pub(in crate::db) fn store_term<P: Prefix>(
         }
     }
 
-    let (block, old_size) = if let Some(old) = old {
+    let block = if let Some(old) = old {
         debug_assert_eq!(old.data.meta & COMPRESSED_BIT, 0);
         let head = std::mem::take(&mut old.data.first_oh);
         // SAFETY: the exclusive table or base-node lock protects the old payload
         // and its owned off-heap chain until this call finishes.
         unsafe { cleanup_off_heap(head) };
         let old_size = old.data.term_size_words();
-        old.resize(old_size, size);
-        (old, old_size)
+        old.resize(counters, old_size, size);
+        old
     } else {
-        (fresh.insert(super::new_block(size)), 0)
+        fresh.insert(super::new_block(counters, size))
     };
 
     let result = (|| {
@@ -641,7 +648,7 @@ pub(in crate::db) fn store_term<P: Prefix>(
             debug_assert_eq!(hpp, block.tpl_ptr().add(size));
             block.data.first_oh = off_heap.into_off_heap();
         }
-        Ok(size as isize - old_size as isize)
+        Ok(())
     })();
 
     if sizes != default {

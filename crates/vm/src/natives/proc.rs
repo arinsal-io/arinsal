@@ -1,9 +1,11 @@
 //! Process configuration and introspection BIFs.
 //! Port of erts/emulator/beam/erl_bif_info.c and erl_process.c, OTP-29.1.1.
 
+use crate::natives::bif::{
+    bif_error, erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_yield_ret,
+};
 use crate::process::ErtsSchedulerData;
-use crate::{Pid, Priority, Signal};
-use crate::{Process, VmError};
+use crate::{Pid, Priority, Process, Signal};
 use arinsal_term::{
     HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder, TermError,
     TermKind, global_atoms,
@@ -16,8 +18,8 @@ use arinsal_alloc::typed::AllocBlock;
 
 /// The BIF body returns `THE_NON_VALUE` with `freason = BADARG`.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-fn badarg() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_BADARG)
+fn badarg() -> u64 {
+    arinsal_term::exc::EXC_BADARG
 }
 
 pub(crate) fn list(term: Term) -> Option<Vec<Term>> {
@@ -50,18 +52,18 @@ fn for_each_list_item(term: Term, mut visit: impl FnMut(Term) -> bool) -> bool {
 pub(crate) fn make_list(
     process: &mut Process,
     values: impl IntoIterator<Item = Term>,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .list_from_iter(values)
-        .map_err(|error| VmError::Unsupported(format!("process list allocation: {error:?}")))
+        .map_err(|_| arinsal_term::exc::EXC_UNDEF)
 }
 
-pub(crate) fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
+pub(crate) fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, u64> {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(values)
-        .map_err(|error| VmError::Unsupported(format!("process tuple allocation: {error:?}")))
+        .map_err(|_| arinsal_term::exc::EXC_UNDEF)
 }
 
 /// One `erts_produce_heap(hfact, words, extra)` of `process_info`: a block of exactly `words`
@@ -80,8 +82,8 @@ fn info_produce<R>(
     factory.produce(&mut process.heap, words, extra, build)
 }
 
-fn process_info_term_error(error: TermError) -> VmError {
-    VmError::Unsupported(format!("process info allocation: {error:?}"))
+fn process_info_term_error(_error: TermError) -> u64 {
+    arinsal_term::exc::EXC_UNDEF
 }
 
 // Port of erts_bld_uint sizing/building used by process_info_aux, OTP-29.1.1.
@@ -467,7 +469,7 @@ fn process_info_setup(
     reserve_size: &mut usize,
     item_block: &mut Option<AllocBlock>,
     extra_block: &mut Option<AllocBlock>,
-) -> Result<(), VmError> {
+) -> Result<(), u64> {
     let def_item_ix = def_items;
     let def_item_extra = def_extras;
     *item_ix = def_item_ix;
@@ -668,7 +670,7 @@ fn process_info(
     locks: u8,
     reserve_size: usize,
     charge: bool,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let mut factory = HeapFactory::proc_init(&mut process.heap);
     let mut reds = 0;
     let result = process_info_with_factory(
@@ -707,7 +709,7 @@ fn process_info_with_factory(
     locks: u8,
     reserve_size: usize,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let mut msgq_len = -1;
     let mut reserve = reserve_size;
     if flags & ERTS_PI_FLAG_SINGELTON != 0 {
@@ -808,7 +810,7 @@ fn process_info_extra(
     index: usize,
     flags: i32,
     reserve: &mut usize,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let extra = process_info_raw::pi_extra(item_extra, index);
     if flags & ERTS_PI_FLAG_REQUEST_FOR_OTHER != 0 && extra.is_pointer() {
         let words = arinsal_term::size_object(extra);
@@ -874,7 +876,7 @@ fn process_info_aux(
     flags: i32,
     reserve: &mut usize,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     // `(*reds)++`.
     *info_reds = info_reds.wrapping_add(1);
     // Port of the `ERTS_PI_UNRESERVE(reserve_size, pi_ix2rsz(item_ix))` that starts `process_info_aux`
@@ -1181,7 +1183,7 @@ fn process_info_item_messages(
     flags: i32,
     reserve: &mut usize,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let sensitive = process
         .self_pid()
         .is_some_and(|pid| crate::trace::is_sensitive(process, pid));
@@ -1221,7 +1223,7 @@ fn process_info_item_dictionary(
     process: &mut Process,
     reserve: usize,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let sensitive = process
         .self_pid()
         .is_some_and(|pid| crate::trace::is_sensitive(process, pid));
@@ -1255,7 +1257,7 @@ fn process_info_item_links(
     process: &mut Process,
     reserve: &mut usize,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     // Port of MonitorInfoCollection and collect_one_link in
     // erts/emulator/beam/erl_bif_info.c:528-590, OTP-29.1.1. The link arm uses the same 32-byte
     // records and grows its scratch array by MI_INC (50) only when the first eligible link arrives.
@@ -1320,7 +1322,7 @@ fn process_info_item_monitors(
     reserve: &mut usize,
     _pid: Pid,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     enum Object {
         Term(Term),
         Remote(crate::dist::RemoteObject),
@@ -1405,7 +1407,7 @@ fn process_info_item_monitored_by(
     reserve: &mut usize,
     _pid: Pid,
     info_reds: &mut i32,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     enum Item {
         Term(Term),
         ExternalPid(Term),
@@ -1470,7 +1472,7 @@ fn process_info_item_backtrace(
     factory: &mut HeapFactory,
     process: &mut Process,
     reserve: usize,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let text = backtrace_text(process)?;
     let words = if text.len() <= 64 {
         2 + text.len().div_ceil(8)
@@ -1504,7 +1506,7 @@ fn process_info_item_initial_call(
     src: InfoSource<'_>,
     process: &mut Process,
     reserve: usize,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     // Port of erts/emulator/beam/erl_bif_info.c:1649-1654 (`ERTS_PI_IX_INITIAL_CALL`): read
     // `rp->u.initial` as words and preserve the stored terms as-is.
     let initial = src.read(process).initial_mfa().ok_or_else(badarg)?;
@@ -1524,7 +1526,7 @@ fn process_info_item_current_function(
     process: &mut Process,
     reserve: &mut usize,
     src: InfoSource<'_>,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     current_function(factory, process, reserve, src, false)
 }
 
@@ -1534,7 +1536,7 @@ fn process_info_item_current_location(
     process: &mut Process,
     reserve: &mut usize,
     src: InfoSource<'_>,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     current_function(factory, process, reserve, src, true)
 }
 
@@ -1551,7 +1553,7 @@ fn current_function(
     reserve: &mut usize,
     src: InfoSource<'_>,
     full_info: bool,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let (mut current, i) = {
         let rp = src.read(process);
         (
@@ -1650,7 +1652,7 @@ fn process_info_item_garbage_collection(
     src: InfoSource<'_>,
     process: &mut Process,
     reserve: usize,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let rp = src.read(process);
     let stored = rp.max_heap();
     let min_bin_vheap_size = rp.heap.min_bin_vheap_size();
@@ -1850,7 +1852,7 @@ fn process_info_item_label(
     process: &mut Process,
     flags: i32,
     reserve: usize,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let label_key = Term::atom(arinsal_term::atoms::DOLLARPROCESSLABEL);
     let label = process
         .dictionary
@@ -1873,7 +1875,7 @@ fn process_info_item_label(
 }
 
 #[inline(never)]
-fn process_info_item_priority_messages(process: &Process) -> Result<Term, VmError> {
+fn process_info_item_priority_messages(process: &Process) -> Result<Term, u64> {
     // Port of erts/emulator/beam/erl_bif_info.c:2320 (ERTS_PI_IX_PRIORITY_MESSAGES), OTP-29.1.1.
     Ok(Term::atom(
         if process.inbox.flags() & crate::receive::FS_PRIO_MQ != 0 {
@@ -1886,13 +1888,13 @@ fn process_info_item_priority_messages(process: &Process) -> Result<Term, VmErro
 
 /// `term2list_dsprintf`: the term printed with `%T` into a list of bytes.
 // Port of erts/emulator/beam/bif.c (term2list_dsprintf), OTP-29.1.1.
-pub(crate) fn term2list_dsprintf(process: &mut Process, term: Term) -> Result<Term, VmError> {
+pub(crate) fn term2list_dsprintf(process: &mut Process, term: Term) -> Result<Term, u64> {
     let bytes = super::sys::printf_t(term, -1)
         .into_iter()
         .map(|byte| Term::small(i64::from(byte)).unwrap());
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .list_from_iter(bytes)
-        .map_err(|error| VmError::Unsupported(format!("term2list_dsprintf allocation: {error:?}")))
+        .map_err(|_| arinsal_term::exc::EXC_UNDEF)
 }
 
 /// Latin-1 integer list to bytes; `None` when longer than `max` or not a proper list.
@@ -1930,7 +1932,7 @@ fn parse_uint(bytes: &[u8], i: &mut usize) -> Option<u64> {
 }
 
 // Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
-pub(crate) fn list_to_pid(_process: &mut Process, chars: Term) -> Result<Term, VmError> {
+pub(crate) fn list_to_pid(_process: &mut Process, chars: Term) -> Result<Term, u64> {
     let buf = intlist_to_buf(chars, 64).ok_or_else(badarg)?;
     let mut i = 0;
     if buf.get(i) != Some(&b'<') {
@@ -1962,7 +1964,7 @@ pub(crate) fn list_to_pid(_process: &mut Process, chars: Term) -> Result<Term, V
 }
 
 // Port of erts/emulator/beam/bif.c:4608 (list_to_port_1), OTP-29.1.1.
-pub(crate) fn list_to_port(chars: Term) -> Result<Term, VmError> {
+pub(crate) fn list_to_port(chars: Term) -> Result<Term, u64> {
     let buf = intlist_to_buf(chars, 6 + 11 + 21 + 1).ok_or_else(badarg)?;
     if !buf.starts_with(b"#Port<") {
         return Err(badarg());
@@ -1987,7 +1989,7 @@ pub(crate) fn list_to_port(chars: Term) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/bif.c:4705 (list_to_ref_1), OTP-29.1.1.
-pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, VmError> {
+pub(crate) fn list_to_ref(process: &mut Process, chars: Term) -> Result<Term, u64> {
     // `#Ref<` + up to 4×(10 digits + `.`) + `\0` bound from OTP.
     let buf = intlist_to_buf(chars, 5 + 4 * 11 + 1).ok_or_else(badarg)?;
     if !buf.starts_with(b"#Ref<") {
@@ -2089,7 +2091,7 @@ fn native_position(process: &Process) -> Option<usize> {
 /// The text of `process_info(Pid, backtrace)`: program counter and the stack, innermost first.
 // Port of erts/emulator/beam/erl_process.c:14896 (erts_stack_dump), :14911
 // (erts_program_counter_info), :14970 (stack_element_dump), OTP-29.1.1.
-fn backtrace_text(process: &mut Process) -> Result<Vec<u8>, VmError> {
+fn backtrace_text(process: &mut Process) -> Result<Vec<u8>, u64> {
     if process
         .self_pid()
         .is_some_and(|pid| crate::trace::is_sensitive(process, pid))
@@ -2189,11 +2191,7 @@ fn charge_info_reductions(process: &mut Process, info_reds: i32) {
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:1555 (process_info_2), OTP-29.1.1.
-pub(crate) fn process_info_call(
-    process: &mut Process,
-    target: Term,
-    item: Option<Term>,
-) -> Result<Term, VmError> {
+pub(crate) fn process_info_call(process: &mut Process, target: Term, item: Option<Term>) -> Term {
     let mut def_items_storage = MaybeUninit::<[i32; PROCESS_INFO_INLINE]>::uninit();
     let mut def_extras_storage = MaybeUninit::<[Term; PROCESS_INFO_INLINE]>::uninit();
     let def_items = def_items_storage.as_mut_ptr().cast::<i32>();
@@ -2206,7 +2204,7 @@ pub(crate) fn process_info_call(
     let mut flags = 0;
     let mut locks = 0;
     let mut reserve_size = 0;
-    process_info_setup(
+    if let Err(freason) = process_info_setup(
         item,
         def_items,
         def_extras,
@@ -2218,32 +2216,30 @@ pub(crate) fn process_info_call(
         &mut reserve_size,
         &mut item_block,
         &mut extra_block,
-    )?;
+    ) {
+        return erts_bif_prep_error(process, freason);
+    }
     // Port of erts/emulator/beam/erl_bif_info.c:1355 (`c_p->common.id == pid`), OTP-29.1.1.
     // The BIF process is `c_p`, not `esdp->current_process`.
     let caller_is_target = target.tagged_word() == process.heap.abi.self_pid;
     if caller_is_target {
-        match Process::pi_maybe_flush_signals(process)? {
+        match Process::pi_maybe_flush_signals(process) {
             crate::process::FlushSignals::Done => {}
             crate::process::FlushSignals::Yield => {
                 use crate::bif_table::{BIF_ERLANG_PROCESS_INFO_1, BIF_ERLANG_PROCESS_INFO_2};
-                return Err(match item {
-                    None => {
-                        super::bif::erts_bif_yield(process, BIF_ERLANG_PROCESS_INFO_1, &[target])
+                return match item {
+                    None => erts_bif_yield_ret(process, BIF_ERLANG_PROCESS_INFO_1, &[target]),
+                    Some(item) => {
+                        erts_bif_yield_ret(process, BIF_ERLANG_PROCESS_INFO_2, &[target, item])
                     }
-                    Some(item) => super::bif::erts_bif_yield(
-                        process,
-                        BIF_ERLANG_PROCESS_INFO_2,
-                        &[target, item],
-                    ),
-                });
+                };
             }
             crate::process::FlushSignals::Exiting => {
-                return Ok(Process::erts_bif_exited(process));
+                return Process::erts_bif_exited(process);
             }
         }
         locks |= ERTS_PROC_LOCK_MAIN;
-        let result = process_info(
+        let result = match process_info(
             InfoSource::Caller,
             process,
             item_ix,
@@ -2253,7 +2249,10 @@ pub(crate) fn process_info_call(
             locks,
             reserve_size,
             true,
-        )?;
+        ) {
+            Ok(term) => term,
+            Err(freason) => return erts_bif_prep_error(process, freason),
+        };
         // Port of erl_bif_info.c:1426-1437 (process_info_bif): read the process word after
         // closing the factory and charging reductions. Wait for an exiting process through
         // the signal path below.
@@ -2263,19 +2262,23 @@ pub(crate) fn process_info_call(
             .state
             .load(std::sync::atomic::Ordering::Acquire);
         if state & (crate::psflg::EXITING | crate::psflg::FREE) == 0 {
-            return Ok(result);
+            return result;
         }
         if state & crate::psflg::FREE != 0 {
-            return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+            return Term::atom(arinsal_term::atoms::UNDEFINED);
         }
     }
     let readable = !caller_is_target && flags & ERTS_PI_FLAG_FORCE_SIG_SEND == 0;
-    let pid = Pid::from_term(target).ok_or_else(badarg)?;
+    let Some(pid) = Pid::from_term(target) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     // erts publishes no pending signal before the sig-free try-lock
     // (erl_bif_info.c:1381-1417); a held monitor goes out with the next signal to its target.
     if readable {
         let runtime = process.runtime;
-        let scheduler = runtime.scheduler()?;
+        let Ok(scheduler) = runtime.scheduler() else {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_UNDEF);
+        };
         let read =
             scheduler.erts_try_lock_sig_free_proc(pid, crate::psflg::RUNNING, |target, state| {
                 if state & crate::psflg::EXITING != 0 {
@@ -2295,22 +2298,23 @@ pub(crate) fn process_info_call(
             });
         match read {
             Ok(Some(result)) => {
-                let term = result?;
+                let term = match result {
+                    Ok(term) => term,
+                    Err(freason) => return erts_bif_prep_error(process, freason),
+                };
                 // Port of erl_bif_info.c:1439-1443: a result about another process is returned
                 // through `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN` when we have incoming signals.
                 if process
                     .signal_probe()
                     .is_some_and(|probe| probe.has_incoming_signals())
                 {
-                    return Err(crate::natives::sys::handle_signals_from_return(
-                        process, target, term,
-                    ));
+                    return crate::natives::sys::handle_signals_from_return(process, target, term);
                 }
-                return Ok(term);
+                return term;
             }
             Ok(None) | Err(crate::SignalFreeError::Busy) => {}
             Err(crate::SignalFreeError::NoProcess) => {
-                return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+                return Term::atom(arinsal_term::atoms::UNDEFINED);
             }
         }
     }
@@ -2338,17 +2342,18 @@ pub(crate) fn process_info_call(
     match crate::erts_proc_sig_send_signal(probe.process(), pid, signal) {
         Ok(()) => {
             crate::signals::elevate_sig_handling_prio(process, pid, None);
-            Err(VmError::TrapExport(crate::ExportTrap::new(
+            erts_bif_prep_trap_ret(
+                process,
                 crate::natives::sys::await_result_export(),
-                vec![reference],
-            )))
+                &[reference],
+            )
         }
         Err(error) => {
             process.msgq_set_save_first();
             match error.error() {
-                crate::Error::NoProcess => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                crate::Error::NoProcess => Term::atom(arinsal_term::atoms::UNDEFINED),
                 crate::Error::Capacity => {
-                    Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+                    erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT)
                 }
             }
         }
@@ -2445,18 +2450,13 @@ fn erts_have_non_prio_elev_sys_tasks(process: &crate::erl_process::Process) -> b
 
 /// `erts_internal:process_flag/3`.
 // Port of erts/emulator/beam/bif.c:2262 (erts_internal_process_flag_3), OTP-29.1.1.
-pub(crate) fn process_flag_3(
-    c_p: *mut Process,
-    target: Term,
-    flag: Term,
-    value: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn process_flag_3(c_p: *mut Process, target: Term, flag: Term, value: Term) -> Term {
     if Pid::from_term(target) == Some(crate::proc_create::raw::bif_process_fields(c_p.cast()).pid())
     {
-        return Ok(process_flag_aux(c_p, None, flag, value));
+        return process_flag_aux(c_p, None, flag, value);
     }
     let Some(pid) = Pid::from_term(target) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADTYPE));
+        return Term::atom(arinsal_term::atoms::BADTYPE);
     };
     // `pf3a->flag` and `pf3a->value`, copied into `pf3a->heap`.
     let ([flag, value], heap) = crate::process::copy_struct_own_heap([flag, value]);
@@ -2468,8 +2468,8 @@ pub(crate) fn process_flag_3(
         exec_process_flag_3,
         Some(crate::process::RpcArg::ProcessFlag3(args)),
     ) {
-        Some(res) => Ok(res),
-        None => Ok(Term::atom(arinsal_term::atoms::BADTYPE)),
+        Some(res) => res,
+        None => Term::atom(arinsal_term::atoms::BADTYPE),
     }
 }
 
@@ -2570,20 +2570,16 @@ fn exec_process_flag_3(
 
 // Port of erts/emulator/beam/erl_process.c:9013
 // (`erts_internal_suspend_process_2`), OTP-29.1.1.
-pub(crate) fn suspend_process(
-    process: &mut Process,
-    target: Term,
-    options: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn suspend_process(process: &mut Process, target: Term, options: Term) -> Term {
     let caller = process.self_pid().expect("suspend_process has a pid");
-    let (result, requested) = suspend_core(process, caller, target, options)?;
+    let (result, requested) = suspend_core(process, caller, target, options);
     if let Some(target_pid) = requested {
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:3192-3233
         // (`erts_proc_sig_send_sync_suspend`), OTP-29.1.1: prioritize the target after queuing
         // the synchronous or tagged suspend reply request.
         crate::signals::elevate_sig_handling_prio(process, target_pid, None);
     }
-    Ok(result)
+    result
 }
 
 /// The body of `erts_internal_suspend_process_2` for the running process `me`. The pid is set
@@ -2594,16 +2590,16 @@ fn suspend_core(
     me: Pid,
     target: Term,
     options: Term,
-) -> Result<(Term, Option<Pid>), VmError> {
+) -> (Term, Option<Pid>) {
     use arinsal_term::atoms;
     if Pid::from_term(target) == Some(me) {
-        return Ok((Term::atom(atoms::BADARG), None));
+        return (Term::atom(atoms::BADARG), None);
     }
     let Some(target_pid) = Pid::from_term(target) else {
-        return Ok((Term::atom(atoms::BADARG), None));
+        return (Term::atom(atoms::BADARG), None);
     };
     let parsed = match parse_suspend_options(options) {
-        None => return Ok((Term::atom(atoms::BADOPT), None)),
+        None => return (Term::atom(atoms::BADOPT), None),
         Some(parsed) => parsed,
     };
     let outcome = match crate::suspend::suspend_remote(
@@ -2613,7 +2609,7 @@ fn suspend_core(
         parsed.unless_suspending,
         parsed.asynchronous,
     ) {
-        Err(()) => return Ok((Term::atom(atoms::SYSTEM_LIMIT), None)),
+        Err(()) => return (Term::atom(atoms::SYSTEM_LIMIT), None),
         Ok(outcome) => outcome,
     };
     // Port of erts/emulator/beam/erl_process.c:9061-9163, OTP-29.1.1: a synchronous suspend on a
@@ -2647,14 +2643,14 @@ fn suspend_core(
             tag,
             default,
             reference.is_none(),
-        )? {
+        ) {
             requested = Some(target_pid);
         }
     }
     if outcome.noproc && !parsed.asynchronous {
-        return Ok((Term::atom(atoms::BADARG), requested));
+        return (Term::atom(atoms::BADARG), requested);
     }
-    Ok((reference.unwrap_or(result), requested))
+    (reference.unwrap_or(result), requested)
 }
 
 struct SuspendOptions {
@@ -2709,36 +2705,33 @@ pub(crate) fn tuple2(term: Term) -> Option<(Term, Term)> {
 
 // Port of erts/emulator/beam/erl_gc.c:3824 (`erts_max_heap_size`) and
 // erl_gc.c:3807 (`erts_max_heap_size_map`), OTP-29.1.1.
-pub(crate) fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
+pub(crate) fn max_heap_flag(process: &mut Process, value: Term) -> Term {
     let defaults = crate::erl_gc::max_heap_size();
     let Ok(limit) = parse_max_heap_from(value, defaults) else {
-        return Ok(crate::natives::bif::erts_bif_prep_error(
-            process,
-            arinsal_term::exc::EXC_BADARG,
-        ));
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     };
     // The floor is the process's own min_heap_size (erts p->min_heap_size).
     let floor = process.heap.min_heap_size_words() as u64;
     if limit.size != 0 && limit.size < floor {
-        return Ok(crate::natives::bif::erts_bif_prep_error(
-            process,
-            arinsal_term::exc::EXC_BADARG,
-        ));
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     }
     let previous = process.max_heap();
     let mut factory = HeapFactory::proc_init(&mut process.heap);
     let previous = max_heap_map_factory(&mut factory, process, previous);
     factory.close(&mut process.heap);
-    let previous = previous?;
+    let previous = match previous {
+        Ok(term) => term,
+        Err(freason) => return erts_bif_prep_error(process, freason),
+    };
     process.set_max_heap(limit);
-    Ok(previous)
+    previous
 }
 
 fn max_heap_map_factory(
     factory: &mut HeapFactory,
     process: &mut Process,
     limit: crate::process::MaxHeap,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let (keys, values) = max_heap_map_terms(limit)?;
     info_produce(factory, process, 0, MAX_HEAP_SIZE_MAP_WORDS, |block| {
         block.flatmap_from_arrays(&keys, &values)
@@ -2746,7 +2739,7 @@ fn max_heap_map_factory(
     .map_err(process_info_term_error)
 }
 
-fn max_heap_map_terms(limit: crate::process::MaxHeap) -> Result<([Term; 4], [Term; 4]), VmError> {
+fn max_heap_map_terms(limit: crate::process::MaxHeap) -> Result<([Term; 4], [Term; 4]), u64> {
     let size = Term::small(i64::try_from(limit.size).map_err(|_| badarg())?).ok_or_else(badarg)?;
     // Port of erts/emulator/beam/erl_gc.c:3807 (`erts_max_heap_size_map`), OTP-29.1.1.
     // Its fixed C arrays are already in flatmap atom order; the key tuple and map share one
@@ -2824,7 +2817,7 @@ fn suspending_term(
     factory: &mut HeapFactory,
     process: &mut Process,
     reserve: &mut usize,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     let rows = crate::suspend::suspending_of(process);
     let extra = rows.len().checked_mul(6).ok_or_else(badarg)?;
     *reserve = reserve.checked_add(extra).ok_or_else(badarg)?;
@@ -2849,15 +2842,17 @@ fn suspending_term(
 pub(crate) extern "C" fn processes_next_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [cursor] = crate::bif_table::bif_args::<1>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = processes_next(process, cursor);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    match processes_next(process, cursor) {
+        Ok(term) => term.word(),
+        Err(freason) => bif_error(c_p, freason),
+    }
 }
 
-fn processes_next(process: &mut Process, cursor: Term) -> Result<Term, VmError> {
+fn processes_next(process: &mut Process, cursor: Term) -> Result<Term, u64> {
     let index = u32::try_from(cursor.as_small().ok_or_else(badarg)?).map_err(|_| badarg())?;
     let reds_left = u32::try_from(process.heap.abi.fcalls.max(1)).unwrap_or(1);
     let max_pids = reds_left;
@@ -2871,7 +2866,9 @@ fn processes_next(process: &mut Process, cursor: Term) -> Result<Term, VmError> 
         return Err(badarg());
     }
     let runtime = process.runtime;
-    let scheduler = runtime.scheduler()?;
+    let scheduler = runtime
+        .scheduler()
+        .map_err(|_| arinsal_term::exc::EXC_UNDEF)?;
     let (pids, scan_end) = scheduler.pids_in_table_range(index, limit, max_pids as usize);
     let pid_terms = pids
         .iter()
@@ -2889,7 +2886,7 @@ fn processes_next(process: &mut Process, cursor: Term) -> Result<Term, VmError> 
 /// `{process_dump}` trace match specification action.
 // Port of erts/emulator/beam/break.c:236-420 (print_process_info) and
 // erts/emulator/beam/erl_db_util.c:2756-2765 (matchProcessDump), OTP-29.1.1.
-pub(crate) fn process_dump(process: &mut Process) -> Result<Vec<u8>, VmError> {
+pub(crate) fn process_dump(process: &mut Process) -> Result<Vec<u8>, u64> {
     use arinsal_term::raw::{Cons, Tuple};
     use std::io::Write as _;
     let names = [
@@ -3152,8 +3149,7 @@ process_info_looper(Parent) ->
         let me = crate::Pid::new(1, 0);
         let self_pid = me.to_term().expect("self pid");
         let (self_bad, _) =
-            super::suspend_core(&mut process, me, self_pid, arinsal_term::Term::NIL)
-                .expect("self suspend");
+            super::suspend_core(&mut process, me, self_pid, arinsal_term::Term::NIL);
         similar_asserts::assert_eq!(
             self_bad,
             arinsal_term::Term::atom(arinsal_term::atoms::BADARG)
@@ -3163,8 +3159,7 @@ process_info_looper(Parent) ->
             me,
             arinsal_term::Term::atom(arinsal_term::atoms::TRUE),
             arinsal_term::Term::NIL,
-        )
-        .expect("atom suspend");
+        );
         similar_asserts::assert_eq!(
             not_pid,
             arinsal_term::Term::atom(arinsal_term::atoms::BADARG)

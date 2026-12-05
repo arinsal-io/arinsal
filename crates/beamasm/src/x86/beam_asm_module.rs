@@ -5,6 +5,34 @@
 //! resolve_beam_label), OTP-29.1.1.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic pointer hasher matching C++ `std::hash<void *>` for
+/// `BeamModuleAssembler::_dispatchTable` (Fibonacci-mixed so hashbrown's high-bit H2 tag gets
+/// full entropy from aligned fragment addresses).
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl Hasher for PtrHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (value as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type DispatchTable = HashMap<usize, Label, BuildHasherDefault<PtrHasher>>;
 
 use arinsal_term::Atom;
 use arinsal_x64::buf::{Label, Section};
@@ -269,8 +297,8 @@ impl super::beam_asm_global::BeamGlobalAssembler {
 pub struct BeamModuleAssembler {
     /// The `BeamAssembler` base.
     pub asm: BeamAssembler,
-    /// `rawLabels`: the asmjit label of every BEAM label `1..num_labels`.
-    raw_labels: HashMap<u32, Label>,
+    /// `rawLabels`: the asmjit label of every BEAM label `1..num_labels`, indexed by `label - 1`.
+    raw_labels: Vec<Label>,
     /// `imports[index].patches`.
     pub imports: HashMap<u32, Vec<Patch>>,
     /// `lambdas[index].patches` and `lambdas[index].trampoline`.
@@ -288,7 +316,7 @@ pub struct BeamModuleAssembler {
     reg_cache: RegisterCache<20, Mem, Gp>,
     /// `_dispatchTable`: the module-local label of every global fragment called, bound to a
     /// thunk jumping to the fragment.
-    dispatch_table: HashMap<usize, Label>,
+    dispatch_table: DispatchTable,
     /// `last_error_offset`: the last code offset that may raise.
     pub last_error_offset: usize,
     /// `ga`: the address of every global fragment (`ga->get_<fragment>()`), indexed by
@@ -424,20 +452,21 @@ impl BeamModuleAssembler {
         named_labels: Option<&HashMap<u32, String>>,
     ) -> Self {
         let mut asm = BeamAssembler::new();
-        let raw_labels = (1..num_labels)
-            .map(|i| {
-                let label = if logger_enabled {
-                    let name = named_labels
-                        .and_then(|names| names.get(&i))
-                        .cloned()
-                        .unwrap_or_else(|| format!("label_{i}"));
-                    asm.a.new_named_label(name)
-                } else {
-                    asm.new_label()
-                };
-                (i, label)
-            })
-            .collect();
+        let count = num_labels.saturating_sub(1) as usize;
+        let mut raw_labels = Vec::with_capacity(count);
+        if logger_enabled {
+            for i in 1..num_labels {
+                let name = named_labels
+                    .and_then(|names| names.get(&i))
+                    .cloned()
+                    .unwrap_or_else(|| format!("label_{i}"));
+                raw_labels.push(asm.a.new_named_label(name));
+            }
+        } else {
+            for _ in 1..num_labels {
+                raw_labels.push(asm.new_label());
+            }
+        }
         Self {
             asm,
             raw_labels,
@@ -452,7 +481,7 @@ impl BeamModuleAssembler {
                 E,
                 &[TMP1, TMP2, ARG3, ARG4, ARG5, ARG6, ARG1, RET],
             ),
-            dispatch_table: HashMap::new(),
+            dispatch_table: DispatchTable::default(),
             last_error_offset: 0,
             ga: Vec::new(),
             #[cfg(test)]
@@ -544,8 +573,7 @@ impl BeamModuleAssembler {
             let trampoline = if num_free > 0 {
                 m.asm.new_label()
             } else {
-                *m.raw_labels
-                    .get(&label)
+                m.resolve_beam_label(label)
                     .ok_or(AsmError::Operand("lambda body label"))?
             };
             m.lambdas.insert(
@@ -1110,11 +1138,14 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// `resolve_beam_label(Lbl)`: `rawLabels.at(Lbl)`.
+    /// `resolve_beam_label(Lbl)`: `rawLabels[Lbl - 1]`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1529-1531 (resolve_beam_label),
     // OTP-29.1.1.
+    #[inline(always)]
     pub fn resolve_beam_label(&self, label: u32) -> Option<Label> {
-        self.raw_labels.get(&label).copied()
+        label
+            .checked_sub(1)
+            .and_then(|i| self.raw_labels.get(i as usize).copied())
     }
 
     /// `make_move_patch(to, patches, offset)`: a `mov to, imm64` whose 8-byte payload is

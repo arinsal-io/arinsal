@@ -11,8 +11,7 @@
 
 use crate::Process;
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
-use crate::natives::erl_bif_lists::bif_trap;
+use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_system_limit, bif_trap_export};
 use crate::natives::erl_iolist::{charge, gc_enable};
 use crate::natives::external_dec::{B2tContext, B2tState};
 use crate::natives::external_dist::{
@@ -97,7 +96,7 @@ type TtbHolder = TrapContext<TtbContext>;
 
 /// `erlang:term_to_binary/1`.
 // Port of erts/emulator/beam/external.c (term_to_binary_1), OTP-29.1.1.
-pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
@@ -130,18 +129,14 @@ pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64
                 Term::atom(atoms::UNDEFINED),
                 TTB_BIF_INDEXES[0],
             );
-            bif_ret(
-                c_p,
-                i,
-                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-            )
+            bif_trap_export(process, term_to_binary_trap_export(), &[state])
         }
     }
 }
 
 /// `erlang:term_to_binary/2`.
 // Port of erts/emulator/beam/external.c (term_to_binary_2), OTP-29.1.1.
-pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
@@ -168,18 +163,14 @@ pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
         }
         TtbStep::Yield => {
             let state = export_ttb_context(process, storage.take(), term, opts, TTB_BIF_INDEXES[1]);
-            bif_ret(
-                c_p,
-                i,
-                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-            )
+            bif_trap_export(process, term_to_binary_trap_export(), &[state])
         }
     }
 }
 
 /// `erlang:term_to_iovec/1`.
 // Port of erts/emulator/beam/external.c (term_to_iovec_1), OTP-29.1.1.
-pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
@@ -212,18 +203,14 @@ pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64,
                 Term::atom(atoms::UNDEFINED),
                 TTB_BIF_INDEXES[2],
             );
-            bif_ret(
-                c_p,
-                i,
-                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-            )
+            bif_trap_export(process, term_to_binary_trap_export(), &[state])
         }
     }
 }
 
 /// `erlang:term_to_iovec/2`.
 // Port of erts/emulator/beam/external.c (term_to_iovec_2), OTP-29.1.1.
-pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, opts] = crate::bif_table::bif_args::<2>(reg);
     let mut uninit = std::mem::MaybeUninit::uninit();
@@ -250,11 +237,7 @@ pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64,
         }
         TtbStep::Yield => {
             let state = export_ttb_context(process, storage.take(), term, opts, TTB_BIF_INDEXES[3]);
-            bif_ret(
-                c_p,
-                i,
-                Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-            )
+            bif_trap_export(process, term_to_binary_trap_export(), &[state])
         }
     }
 }
@@ -304,7 +287,7 @@ fn return_ttb_state(
 pub(crate) extern "C" fn term_to_binary_trap_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [state] = crate::bif_table::bif_args::<1>(reg);
@@ -350,11 +333,11 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                 if gc_enable(process) || process.heap.bin_vheap_gc_due() {
                     crate::bif_traps::vbump_all_reds(process);
                     let undefined = Term::atom(atoms::UNDEFINED);
-                    let trap = bif_trap(
+                    bif_trap_export(
+                        process,
                         crate::natives::sys::bif_return_trap_export(),
-                        vec![value, undefined],
-                    );
-                    bif_ret(c_p, i, Err(trap))
+                        &[value, undefined],
+                    )
                 } else {
                     crate::native_hooks::raw(value)
                 }
@@ -364,11 +347,7 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                     .magic_owner()
                     .expect("the TTB context has a magic reference");
                 let state = return_ttb_state(process, context, term, opts, bif_ix);
-                bif_ret(
-                    c_p,
-                    i,
-                    Err(bif_trap(term_to_binary_trap_export(), vec![state])),
-                )
+                bif_trap_export(process, term_to_binary_trap_export(), &[state])
             }
         }
     });
@@ -607,7 +586,7 @@ fn binary_to_term_int(
 fn b2t_exit_exported(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
     process: &mut Process,
     holder: &mut B2tHolder,
     exit: B2tExit,
@@ -625,8 +604,7 @@ fn b2t_exit_exported(
         process.set_gc_enabled(false);
     }
     process.heap.abi.fcalls = 0;
-    let trap = bif_trap(binary_to_term_trap_export(), vec![mref]);
-    bif_ret(c_p, i, Err(trap))
+    bif_trap_export(process, binary_to_term_trap_export(), &[mref])
 }
 
 /// `B2TDone` / `B2TDecodeFail` of `binary_to_term_int`: the result or the BADARG.

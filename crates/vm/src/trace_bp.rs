@@ -967,7 +967,7 @@ pub extern "C" fn erts_generic_breakpoint(
         function_pc,
     )
     .unwrap_or_else(|_| {
-        crate::native_hooks::set_error(process, "system_limit");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
         false
     });
     if debug {

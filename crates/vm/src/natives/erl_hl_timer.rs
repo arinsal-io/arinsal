@@ -11,10 +11,9 @@
 
 pub(crate) mod raw;
 
-use crate::Pid;
-use crate::natives::bif::{badarg, badarg_ext};
+use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
 use crate::process::Message;
-use crate::{Process, VmError};
+use crate::{Pid, Process};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, atoms, exc, to_owned};
@@ -22,12 +21,11 @@ use arinsal_term::{Term, atoms, exc, to_owned};
 macro_rules! timer_bif {
     ($name:ident, $arity:literal, $body:expr) => {
         #[doc = concat!("`", stringify!($name), "`.")]
-        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
             let process = crate::proc_create::raw::process_from_header(c_p);
             let args = crate::bif_table::bif_args::<$arity>(reg);
-            let body: fn(&mut Process, &[Term]) -> Result<Term, VmError> = $body;
-            let result = body(process, &args);
-            crate::natives::bif::bif_ret(c_p, i, result)
+            let body: fn(&mut Process, &[Term]) -> Term = $body;
+            body(process, &args).word()
         }
     };
 }
@@ -47,8 +45,7 @@ timer_bif!(cancel_timer_1, 1, |p, a| access_bif_timer(
 // Port of erts/emulator/beam/erl_hl_timer.c (cancel_timer_2), OTP-29.1.1.
 timer_bif!(cancel_timer_2, 2, |p, a| {
     let Some(options) = parse_bif_timer_options(a[1], true, true, false) else {
-        p.heap.abi.exc.freason = exc::EXC_BADARG;
-        return Ok(Term::NON_VALUE);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     access_bif_timer(p, a[0], true, options.asynchronous, options.info)
 });
@@ -59,8 +56,7 @@ timer_bif!(read_timer_1, 1, |p, a| access_bif_timer(
 // Port of erts/emulator/beam/erl_hl_timer.c (read_timer_2), OTP-29.1.1.
 timer_bif!(read_timer_2, 2, |p, a| {
     let Some(options) = parse_bif_timer_options(a[1], true, false, false) else {
-        p.heap.abi.exc.freason = exc::EXC_BADARG;
-        return Ok(Term::NON_VALUE);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     access_bif_timer(p, a[0], false, options.asynchronous, true)
 });
@@ -113,12 +109,12 @@ fn parse_bif_timer_options(
 /// `setup_bif_timer` on the calling scheduler's wheel.
 // Port of erts/emulator/beam/erl_hl_timer.c (send_after_4, start_timer_4, parse_timeout_pos,
 // setup_bif_timer), OTP-29.1.1.
-fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, VmError> {
+fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Term {
     let (time, receiver, message) = (args[0], args[1], args[2]);
     let absolute = match args.get(3) {
         Some(options) => {
             let Some(options) = parse_bif_timer_options(*options, false, false, true) else {
-                return Ok(badarg_ext(process, Term::atom(atoms::BADOPT)));
+                return badarg_ext(process, Term::atom(atoms::BADOPT));
             };
             options.absolute
         }
@@ -128,17 +124,18 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
         .as_small()
         .or_else(|| crate::natives::raw::integer(time)?.to_i64())
     else {
-        return Ok(badarg_ext(process, crate::atom_cache::put("time")));
+        return badarg_ext(process, crate::atom_cache::put("time"));
     };
     crate::erts_proc_sched_data(process, |process, esdp| {
-        let c_p = process.signal_probe().copied().ok_or_else(no_scheduler)?;
+        let c_p = *process
+            .signal_probe()
+            .expect("BIF timer runs on a normal scheduler");
         let Some(deadline) = crate::erts_parse_bif_timer_timeout(esdp, time, absolute) else {
-            return Ok(badarg_ext(process, crate::atom_cache::put("time")));
+            return badarg_ext(process, crate::atom_cache::put("time"));
         };
         // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
         if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
-            process.heap.abi.exc.freason = exc::EXC_BADARG;
-            return Ok(Term::NON_VALUE);
+            return erts_bif_prep_error(process, exc::EXC_BADARG);
         }
         // erts_sched_make_ref_in_buffer(esdp, hp): allocate, then advance esdp->ref.
         let mut ref_words = [0; 3];
@@ -154,14 +151,9 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
         } else {
             setup(message);
         }
-        Ok(reference)
+        reference
     })
-    .ok_or_else(no_scheduler)?
-}
-
-/// A process runs on a normal scheduler, whose data it reaches; any other thread has none.
-fn no_scheduler() -> VmError {
-    VmError::Unsupported("BIF timer outside a normal scheduler".into())
+    .expect("BIF timer runs on a normal scheduler")
 }
 
 /// `access_bif_timer`: the timer on the caller's own wheel answers at once, as does one
@@ -176,14 +168,13 @@ fn access_bif_timer(
     cancel: bool,
     asynchronous: bool,
     info: bool,
-) -> Result<Term, VmError> {
+) -> Term {
     // `is_not_internal_ref(tref)`: a ref of another node names no timer, whatever its
     // numbers.
     let Some(refn) = tref.local_ref_numbers() else {
         // `is_not_ref(tref)` is badarg.
         if !matches!(to_owned(tref), Ok(OwnedTerm::Ref { .. })) {
-            process.heap.abi.exc.freason = exc::EXC_BADARG;
-            return Ok(Term::NON_VALUE);
+            return erts_bif_prep_error(process, exc::EXC_BADARG);
         }
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };
@@ -202,21 +193,24 @@ fn access_bif_timer(
         };
         Some((sid, time_left))
     })
-    .ok_or_else(no_scheduler)?;
+    .expect("BIF timer runs on a normal scheduler");
     let Some((sid, time_left)) = found else {
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };
     if let Some(time_left) = time_left {
         if !info {
-            return Ok(Term::atom(atoms::OK));
+            return Term::atom(atoms::OK);
         }
         if asynchronous {
             return send_async_info(process, tref, cancel, time_left);
         }
-        return Ok(return_info(time_left));
+        return return_info(time_left);
     }
+    let Some(pid) = process.self_pid() else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let mut request = BifTimerRequest {
-        pid: process.self_pid().ok_or_else(badarg)?,
+        pid,
         trefn: refn,
         rrefn: [0; 3],
         flags: (u32::from(asynchronous) * BTM_REQ_FLG_ASYNC)
@@ -224,21 +218,18 @@ fn access_bif_timer(
             | (u32::from(info) * BTM_REQ_FLG_INFO),
     };
     let result = if asynchronous {
-        Ok(Term::atom(atoms::OK))
+        Term::atom(atoms::OK)
     } else {
         request.rrefn =
             crate::erts_proc_sched_data_ref(process, |esdp| esdp.erts_sched_make_ref_in_array())
-                .ok_or_else(no_scheduler)?;
+                .expect("BIF timer runs on a normal scheduler");
         let rref = Term::local_ref(
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             request.rrefn,
         );
         // erts_msgq_set_save_end: no message with `rref` can be in the queue yet.
         process.msgq_set_save_end();
-        Err(VmError::TrapExport(crate::ExportTrap::new(
-            crate::natives::sys::await_result_export(),
-            vec![rref],
-        )))
+        erts_bif_prep_trap_ret(process, crate::natives::sys::await_result_export(), &[rref])
     };
     crate::misc_aux_work::schedule_owned(sid, move || bif_timer_access_request(request));
     result
@@ -301,12 +292,12 @@ fn no_timer_result(
     cancel: bool,
     asynchronous: bool,
     info: bool,
-) -> Result<Term, VmError> {
+) -> Term {
     if !asynchronous {
-        return Ok(Term::atom(atoms::FALSE));
+        return Term::atom(atoms::FALSE);
     }
     if !info {
-        return Ok(Term::atom(atoms::OK));
+        return Term::atom(atoms::OK);
     }
     send_async_info(process, tref, cancel, None)
 }
@@ -318,18 +309,23 @@ fn send_async_info(
     tref: Term,
     cancel: bool,
     time_left: Option<u64>,
-) -> Result<Term, VmError> {
+) -> Term {
     let tag = crate::atom_cache::put(if cancel { "cancel_timer" } else { "read_timer" });
-    let message = process.tuple(&[tag, tref, return_info(time_left)])?;
+    let message =
+        arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+            .tuple3(tag, tref, return_info(time_left));
     // `erts_queue_message(c_p, .., am_clock_service)`: through the caller's own signal
     // in-queue, so the answer lands behind a receive marker reserved before the call.
-    let me = process.self_pid().ok_or_else(badarg)?;
-    process
+    let Some(me) = process.self_pid() else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
+    let scheduler = process
         .runtime
-        .scheduler()?
-        .send(me, me, Message::copy_from(message)?)
-        .map_err(|error| VmError::Unsupported(format!("timer answer: {error}")))?;
-    Ok(Term::atom(atoms::OK))
+        .scheduler()
+        .expect("BIF timer runs on a scheduler");
+    let envelope = Message::copy_from(message).expect("timer answer copies");
+    let _ = scheduler.send(me, me, envelope);
+    Term::atom(atoms::OK)
 }
 
 /// `return_info`: `false` for no timer, else the milliseconds left.

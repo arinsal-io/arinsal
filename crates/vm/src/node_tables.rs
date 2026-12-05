@@ -333,9 +333,9 @@ pub(crate) fn erts_monitor_nodes(
     process: &mut crate::Process,
     on: Term,
     options: Term,
-) -> Result<Term, crate::VmError> {
+) -> Result<Term, u64> {
     use arinsal_term::atoms;
-    let badarg = crate::natives::sys::badarg;
+    let badarg = || arinsal_term::exc::EXC_BADARG;
     let enabled = match on.as_atom() {
         Some(atoms::TRUE) => true,
         Some(atoms::FALSE) => false,

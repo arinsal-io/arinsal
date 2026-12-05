@@ -1,5 +1,8 @@
 use arinsal_beam::parse;
-use arinsal_beamops::{SPECIFIC_OP_NAMES, SpecificOp, SpecificOperand, transform_module};
+use arinsal_beamops::{
+    BeamOpArg, SPECIFIC_OP_NAMES, SpecificOp, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q,
+    TAG_U, TAG_V, TAG_X, TAG_Y, transform_module,
+};
 use arinsal_term_test_symbols as _;
 use std::{collections::HashMap, fs, process::Command, sync::OnceLock};
 
@@ -245,7 +248,7 @@ fn specific_signature(op: &SpecificOp) -> String {
         .unwrap_or_default()
 }
 
-fn signature_for(types: &[&str], operands: &[SpecificOperand]) -> Option<String> {
+fn signature_for(types: &[&str], operands: &[BeamOpArg]) -> Option<String> {
     let variable = types.contains(&"*");
     let fixed = types.iter().filter(|ty| **ty != "*").count();
     if fixed > operands.len() || (!variable && fixed != operands.len()) {
@@ -260,19 +263,10 @@ fn signature_for(types: &[&str], operands: &[SpecificOperand]) -> Option<String>
             ty.chars().next()?
         } else {
             let operand = &operands[operand_index];
-            let actual = operand_type(operand);
-            let actual = if matches!(
-                operand,
-                SpecificOperand::SmallInt(_) | SpecificOperand::Unsigned(_)
-            ) && ty.contains('F')
-            {
+            let actual = operand_type(*operand);
+            let actual = if matches!(operand.ty, TAG_I | TAG_U) && ty.contains('F') {
                 'F'
-            } else if ty.contains('S')
-                && !matches!(
-                    operand,
-                    SpecificOperand::Literal(_) | SpecificOperand::FloatRegister(_)
-                )
-            {
+            } else if ty.contains('S') && !matches!(operand.ty, TAG_Q | TAG_L) {
                 'S'
             } else {
                 actual
@@ -288,20 +282,20 @@ fn signature_for(types: &[&str], operands: &[SpecificOperand]) -> Option<String>
     Some(suffix)
 }
 
-fn operand_type(operand: &SpecificOperand) -> char {
-    match operand {
-        SpecificOperand::X(_) | SpecificOperand::TypedX { .. } => 'x',
-        SpecificOperand::Y(_) | SpecificOperand::TypedY { .. } => 'y',
-        SpecificOperand::FloatRegister(_) => 'l',
-        SpecificOperand::Label(0) => 'p',
-        SpecificOperand::Label(_) => 'f',
-        SpecificOperand::Atom(_) => 'a',
-        SpecificOperand::Export(_) => 'e',
-        SpecificOperand::Literal(_) => 'q',
-        SpecificOperand::SmallInt(_) => 'i',
-        SpecificOperand::Unsigned(_) => 'u',
-        SpecificOperand::ArityVal(_) => 'v',
-        SpecificOperand::Nil => 'n',
+fn operand_type(operand: BeamOpArg) -> char {
+    match operand.ty {
+        TAG_X => 'x',
+        TAG_Y => 'y',
+        TAG_L => 'l',
+        TAG_P => 'p',
+        TAG_F => 'f',
+        TAG_A => 'a',
+        TAG_Q => 'q',
+        TAG_I => 'i',
+        TAG_U => 'u',
+        TAG_V => 'v',
+        TAG_N => 'n',
+        _ => '?',
     }
 }
 

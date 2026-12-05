@@ -4,10 +4,10 @@
 //! ptab_list_continue), OTP-29.1.1. Each invocation keeps its table walk in a magic binary and
 //! resumes through the ordinary `erlang:ptab_list_continue/2` bif_table export.
 
+use crate::Process;
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
-use crate::{ExportTrap, Process, VmError};
+use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
@@ -225,7 +225,7 @@ pub(crate) extern "C" fn ports_0(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
 pub(crate) extern "C" fn ptab_list_continue_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [mut accumulator, mut magic_ref] = bif_args::<2>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
@@ -256,11 +256,14 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     }
 
     crate::bif_traps::vbump_all_reds(process);
-    let trap = ExportTrap::new(ptab_list_continue_export(), vec![accumulator, magic_ref]);
-    bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
+    bif_trap_export(
+        process,
+        ptab_list_continue_export(),
+        &[accumulator, magic_ref],
+    )
 }
 
-fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) -> u64 {
+fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, processes: bool) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
 
@@ -291,8 +294,11 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
         .magic_ref(MagicBin::clone(&state));
     crate::bif_traps::vbump_all_reds(process);
     set_bif_arg(reg, 0, accumulator);
-    let trap = ExportTrap::new(ptab_list_continue_export(), vec![accumulator, magic_ref]);
-    bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
+    bif_trap_export(
+        process,
+        ptab_list_continue_export(),
+        &[accumulator, magic_ref],
+    )
 }
 
 fn run_state(

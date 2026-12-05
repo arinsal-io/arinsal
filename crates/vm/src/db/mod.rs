@@ -1,15 +1,21 @@
 //! ETS storage, the table methods and match specifications.
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
-/// The counters of an `ets:info` snapshot: `ERTS_DB_TABLE_NITEMS_COUNTER_ID` and the memory of
-/// the table in words (`ERTS_DB_TABLE_MEM_COUNTER_ID` includes rows and table-owned miscellaneous
-/// allocations; the fixed table structure is added from its layout).
+/// The counters of an `ets:info` snapshot: `ERTS_DB_TABLE_NITEMS_COUNTER_ID` and
+/// `ERTS_DB_TABLE_MEM_COUNTER_ID`, the bytes of everything the table allocated through
+/// `erts_db_alloc`.
 #[derive(Clone, Copy, Debug)]
 pub struct CounterValues {
     /// Number of objects.
     pub size: isize,
-    /// Words of memory.
-    pub memory_words: usize,
+    /// Bytes of memory.
+    pub memory_bytes: isize,
+}
+
+/// `ets:info(T, memory)` is the byte counter rounded up to words.
+// Port of erts/emulator/beam/erl_db.c (table_info, ets_info_1, ets_info_2), OTP-29.1.1.
+pub fn memory_words_of(bytes: isize) -> isize {
+    (bytes + size_of::<isize>() as isize - 1) / size_of::<isize>() as isize
 }
 
 /// `ERTS_DB_TABLE_NITEMS_COUNTER_ID` (erl_db_util.h).
@@ -19,8 +25,6 @@ pub const NITEMS_COUNTER_ID: usize = 0;
 pub const DB_TABLE_WORDS: usize = size_of::<DbTable>() / size_of::<u64>();
 /// `ERTS_DB_TABLE_MEM_COUNTER_ID` (erl_db_util.h).
 pub const MEM_COUNTER_ID: usize = 1;
-/// Machine words in one `DbFixation` allocation on the supported 64-bit targets.
-const FIXATION_SIZE_WORDS: isize = 9;
 
 // Port of erts/emulator/beam/erl_db.c (erts_ets_misc_mem_size), OTP-29.1.1.
 static ETS_MISC_MEM_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -48,6 +52,7 @@ fn db_lock_free() -> bool {
 
 mod catree;
 mod db_alloc;
+use db_alloc::erts_db_alc_mem_update;
 mod dbterm;
 pub mod flxctr;
 mod hash;
@@ -71,6 +76,7 @@ pub(in crate::db) use dbterm::{
     DbTerm, DbUpdateHandle, HashDbTerm, HashPrefix, Prefix, StoredTerm, TreeDbTerm,
 };
 use dbterm::{HASH_DBTERM_OFFSET, TREE_DBTERM_OFFSET};
+use flxctr::FlxCtr;
 use tree::{InsertResult, Node, TreeRoot};
 pub use tree_select::{
     SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeModifyEnd, TreeScanEnd, past_end_condition,
@@ -448,46 +454,64 @@ fn db_add_counter<H: HeapAlloc>(
     }
 }
 
+/// Release the block of a `db_store_term` that failed after it was allocated.
+#[cold]
+#[inline(never)]
+fn free_failed_store<P>(counters: Option<&FlxCtr>, fresh: &mut Option<DbTerm<P>>) {
+    if let (Some(counters), Some(block)) = (counters, fresh.take()) {
+        dbterm::db_free_term(counters, block);
+    }
+}
+
 impl StoredTerm {
+    /// `db_store_term` of a new term: charged to `counters` as `erts_db_alloc(DB_TERM, tb, ..)`,
+    /// or not at all (`tb == NULL`) when the caller adds the size at the put.
     fn copy_for_table<P: Prefix>(
+        counters: Option<&FlxCtr>,
         term: Term,
         compressed: bool,
         keypos: usize,
     ) -> Result<DbTerm<P>, EtsError> {
         let mut fresh = None;
-        Self::store_term(None, &mut fresh, term, compressed, keypos)?;
+        Self::store_term(counters, None, &mut fresh, term, compressed, keypos)?;
         Ok(fresh.expect("new DbTerm"))
     }
 
+    /// `db_store_term(tb, old, ..)`: the old block is reallocated in place and the table counter
+    /// follows by `erts_db_realloc`.
     fn replace_from_input<P: Prefix>(
+        counters: &FlxCtr,
         old: &mut DbTerm<P>,
         term: Term,
         compressed: bool,
         keypos: usize,
-    ) -> Result<isize, EtsError> {
-        Self::store_term(Some(old), &mut None, term, compressed, keypos)
+    ) -> Result<(), EtsError> {
+        Self::store_term(
+            Some(counters),
+            Some(old),
+            &mut None,
+            term,
+            compressed,
+            keypos,
+        )
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_store_term, db_store_term_comp), OTP-29.1.1.
     fn store_term<P: Prefix>(
+        counters: Option<&FlxCtr>,
         old: Option<&mut DbTerm<P>>,
         fresh: &mut Option<DbTerm<P>>,
         term: Term,
         compressed: bool,
         keypos: usize,
-    ) -> Result<isize, EtsError> {
-        if !compressed {
-            return dbterm::store_term(old, fresh, term);
-        }
-        let expanded_words = arinsal_term::size_object(term);
-        if let Some(old) = old {
-            let old_words = old.db_size_words();
-            dbterm::store_term_comp(Some(old), fresh, term, keypos, expanded_words)?;
-            Ok(old.db_size_words() as isize - old_words as isize)
+    ) -> Result<(), EtsError> {
+        let result = if compressed {
+            let expanded_words = arinsal_term::size_object(term);
+            dbterm::store_term_comp(old, fresh, term, keypos, expanded_words, counters)
         } else {
-            dbterm::store_term_comp(None, fresh, term, keypos, expanded_words)?;
-            Ok(0)
-        }
+            dbterm::store_term(old, fresh, term, counters)
+        };
+        result.inspect_err(|_| free_failed_store(counters, fresh))
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_eq_comp), OTP-29.1.1.
@@ -1066,7 +1090,8 @@ pub(in crate::db) enum StoredObject {
 }
 
 impl StoredObject {
-    /// Copy `term` for a table with these options (`new_dbterm`).
+    /// Copy `term` for a table with these options (`new_dbterm_hash_no_tab`,
+    /// `new_dbterm_tree_no_tab`): the table counter is charged when the object is put.
     fn make(
         table_type: TableType,
         compressed: bool,
@@ -1074,9 +1099,9 @@ impl StoredObject {
         term: Term,
     ) -> Result<Self, EtsError> {
         Ok(if table_type == TableType::OrderedSet {
-            Self::Tree(StoredTerm::copy_for_table(term, compressed, keypos)?)
+            Self::Tree(StoredTerm::copy_for_table(None, term, compressed, keypos)?)
         } else {
-            Self::Hash(StoredTerm::copy_for_table(term, compressed, keypos)?)
+            Self::Hash(StoredTerm::copy_for_table(None, term, compressed, keypos)?)
         })
     }
 
@@ -1308,63 +1333,10 @@ impl TableReadGuard<'_> {
         &self.common().counters
     }
 
-    /// Heap and table allocations, reported in machine words.
+    /// `ets:info(T, memory)`: the table's byte counter in words.
+    // Port of erts/emulator/beam/erl_db.c (table_info: am_memory), OTP-29.1.1.
     pub fn memory_words(&self) -> usize {
-        self.memory_words_for_schedulers(1)
-    }
-
-    /// Return the OTP table header, segment, and lock words excluding stored row blocks.
-    pub fn structure_memory_words_for_schedulers(&self, schedulers: usize) -> usize {
-        // Port of erl_db_hash.c and erl_db_tree.c, OTP-29.1.1.
-        // OTP's frequent-read rwlocks reserve one cache line per reader group plus
-        // two bookkeeping lines.
-        let schedulers = schedulers.max(1);
-        let concurrent = schedulers > 1 && self.protection() != Protection::Private;
-        let rwlock_words = 8 * (schedulers + 2);
-        // `sizeof(DbTable)` and the decentralized counter array are in the table counter
-        // (`ets_new_common`, as erl_db.c ets_new_2); an ordered table's other blocks charge
-        // themselves through `erts_db_alloc`, so nothing is added here.
-        match self.storage() {
-            Storage::Ordered(_) | Storage::CATree(_) => 0,
-            Storage::Hash(storage) => {
-                // The empty hash table reports 312 words on OTP 29.1.1/M1;
-                // its initial segment is included in that allocation total.
-                // Port of erl_db_hash.c: an extended segment uses
-                // 2048 bucket words. The first extension table has 256
-                // pointers; later tables grow by 128 pointers at a time.
-                let lock_count = storage.lock_count();
-                let fine_locks = if !concurrent || lock_count == 1 {
-                    0
-                } else {
-                    // Port of erl_db_hash.c and erl_db_hash.h:54-69,
-                    // OTP-29.1.1. The cache-line padded lock slots and the
-                    // runtime-sized reader arrays are included in the ETS counter.
-                    16 * lock_count
-                        + if storage.lock_array_is_frequent_read() {
-                            lock_count * rwlock_words
-                        } else {
-                            0
-                        }
-                };
-                raw::hash_table::FIRST_SEGSZ + storage.extended_segment_words() + fine_locks
-            }
-        }
-    }
-
-    /// Return the OTP table allocation total for the runtime's scheduler count.
-    pub fn memory_words_for_schedulers(&self, schedulers: usize) -> usize {
-        let object_words = match self.storage() {
-            Storage::Ordered(root) => {
-                root.object_memory_words(&self.common().counters).max(0) as usize
-            }
-            Storage::CATree(tree) => {
-                tree.object_memory_words(&self.common().counters).max(0) as usize
-            }
-            Storage::Hash(storage) => {
-                storage.object_memory_words(&self.common().counters).max(0) as usize
-            }
-        };
-        self.structure_memory_words_for_schedulers(schedulers) + object_words
+        memory_words_of(self.counters().read_approx(MEM_COUNTER_ID)).max(0) as usize
     }
 
     /// Return one `ets:info/2` value. `node` comes from the owning VM.
@@ -1375,7 +1347,7 @@ impl TableReadGuard<'_> {
         node: Term,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.info_item_with_counters(common, key, node, dst, 1, None)
+        self.info_item_with_counters(common, key, node, dst, None)
     }
 
     /// `table_info` of `erl_db.c`, with `size` and `memory` taken from a counter snapshot
@@ -1386,7 +1358,6 @@ impl TableReadGuard<'_> {
         key: &str,
         node: Term,
         dst: &mut H,
-        schedulers: usize,
         counters: Option<CounterValues>,
     ) -> Result<Term, EtsError> {
         let atom = |name: &str| -> Term { Term::atom(global_atoms().intern(name).unwrap()) };
@@ -1426,8 +1397,10 @@ impl TableReadGuard<'_> {
                 None => int_term(self.len(), dst),
             },
             "memory" => match counters {
-                Some(counters) => int_term(counters.memory_words, dst),
-                None => int_term(self.memory_words_for_schedulers(schedulers), dst),
+                Some(counters) => {
+                    int_term(memory_words_of(counters.memory_bytes).max(0) as usize, dst)
+                }
+                None => int_term(self.memory_words(), dst),
             },
             "node" => Ok(copy_term(node, dst)?),
             "named_table" => Ok(bool_term(self.db_table().is_named())),
@@ -1509,7 +1482,6 @@ impl TableReadGuard<'_> {
         common: &DbTableCommon,
         node: Term,
         dst: &mut H,
-        schedulers: usize,
         counters: Option<CounterValues>,
     ) -> Result<Term, EtsError> {
         let names = [
@@ -1532,8 +1504,7 @@ impl TableReadGuard<'_> {
         let mut items = Vec::with_capacity(names.len());
         for name in names {
             let key = Term::atom(global_atoms().intern(name).unwrap());
-            let value =
-                self.info_item_with_counters(common, name, node, dst, schedulers, counters)?;
+            let value = self.info_item_with_counters(common, name, node, dst, counters)?;
             items.push(TermBuilder::new(dst).tuple(&[key, value])?);
         }
         Ok(TermBuilder::new(dst).list_from_iter(items)?)
@@ -1678,8 +1649,7 @@ impl TableWriteGuard<'_> {
                 storage.insert_term_exclusive(counters, object, key, ets_hash(key), options, fixed)
             }
             StorageMut::Ordered(root) => {
-                let (result, _) =
-                    root.put_term(counters, object, key, keypos, compressed, new_only)?;
+                let result = root.put_term(counters, object, key, keypos, compressed, new_only)?;
                 Ok(!matches!(result, InsertResult::Exists))
             }
             StorageMut::CATree(tree) => {
@@ -2626,7 +2596,9 @@ impl TableWriteGuard<'_> {
         let fixed = self.is_fixed();
         let keypos = self.keypos();
         match self.storage_mut() {
-            StorageMut::Ordered(root) => drop(root.linkout(counters, key, keypos)),
+            StorageMut::Ordered(root) => {
+                root.remove_matching(counters, key, keypos, |_| true);
+            }
             StorageMut::CATree(tree) => tree.delete(counters, key),
             StorageMut::Hash(storage) => {
                 storage.delete_key_exclusive(counters, key, ets_hash(key), keypos, fixed)
@@ -2729,16 +2701,16 @@ impl TableWriteGuard<'_> {
             let data = heir
                 .filter(|heir| heir.transfer)
                 .map_or(Term::NON_VALUE, |heir| heir.data);
-            let data = dbterm::HeirData::new(data)?;
-            let difference = data.words() - self.heir_data().words();
-            common.heir_data.set(data);
+            // `free_heir_data` then `set_heir`, which allocates the wrapped data with
+            // `erts_db_alloc(ERTS_ALC_T_DB_HEIR_DATA, tb, ..)`.
+            let data = dbterm::HeirData::new(self.counters(), data)?;
+            common.heir_data.replace(data).free(self.counters());
             common
                 .heir
                 .set(heir.map_or(Term::NON_VALUE, |heir| heir.pid));
             common
                 .heir_started_interval
                 .set(heir.map_or(0, |heir| heir.started_interval));
-            self.counters().add(MEM_COUNTER_ID, difference);
         }
         if let Some(protection) = protection {
             common
@@ -3053,10 +3025,7 @@ impl TableReadGuard<'_> {
         }
         let node = state
             .fixing_procs
-            .fix(pid, raw::TableBtid::new(&common.btid));
-        if node.is_some() {
-            self.counters().add(MEM_COUNTER_ID, FIXATION_SIZE_WORDS);
-        }
+            .fix(pid, raw::TableBtid::new(&common.btid), self.counters());
         drop(state);
         if let Some(node) = node {
             process.insert(node);
@@ -3173,7 +3142,7 @@ impl TableReadGuard<'_> {
         drop(state);
         if let Some(node) = node {
             process.unfix(node);
-            self.counters().add(MEM_COUNTER_ID, -FIXATION_SIZE_WORDS);
+            erts_db_alc_mem_update(self.counters(), raw::SIZEOF_DB_FIXATION, 0);
         }
         Ok(!self.is_fixed())
     }
@@ -3183,11 +3152,12 @@ impl TableWriteGuard<'_> {
     /// Drop the inheritance data before deletion clears the table's identity.
     // Port of erts/emulator/beam/erl_db.c (free_heir_data), OTP-29.1.1.
     pub fn free_heir_data(&mut self) {
-        self.counters()
-            .add(MEM_COUNTER_ID, -self.heir_data().words());
+        let immediate =
+            dbterm::HeirData::new(self.counters(), Term::NON_VALUE).expect("immediate heir data");
         self.common()
             .heir_data
-            .set(dbterm::HeirData::new(Term::NON_VALUE).expect("immediate heir data"));
+            .replace(immediate)
+            .free(self.counters());
         self.common().heir.set(Term::NON_VALUE);
     }
 
@@ -3199,7 +3169,7 @@ impl TableWriteGuard<'_> {
         let fixed = &self.common().fix_count;
         let mut count = 0;
         fixations.foreach_destroy(fixed, |fixation| {
-            counters.add(MEM_COUNTER_ID, -FIXATION_SIZE_WORDS);
+            erts_db_alc_mem_update(counters, raw::SIZEOF_DB_FIXATION, 0);
             visit(fixation);
             count += 1;
         });
@@ -3221,7 +3191,7 @@ impl TableWriteGuard<'_> {
             let fixed_count = &common.fix_count;
             storage.unfix(counters, || fixed_count.load(AtomicOrdering::Acquire) != 0);
         }
-        self.counters().add(MEM_COUNTER_ID, -FIXATION_SIZE_WORDS);
+        erts_db_alc_mem_update(self.counters(), raw::SIZEOF_DB_FIXATION, 0);
         raw::FixingProcs::free_detached(address);
         1
     }
@@ -3630,6 +3600,27 @@ fn db_free_table_continue_hash(tb: &mut TableWriteGuard<'_>, reds: &mut isize) {
         unreachable!("db_hash method on a hash table")
     };
     storage.free_table_continue(counters, reds);
+    if *reds >= 0 {
+        debug_assert_table_memory(tb, &[0]);
+    }
+}
+
+/// A table that is completely freed costs what it did before anything was stored in it.
+// Port of the ASSERT in erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash) and
+// erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1; the tree variant also allows one
+// `DbFixation` left for a process that exits.
+fn debug_assert_table_memory(tb: &TableWriteGuard<'_>, extra: &[usize]) {
+    let counters = tb.counters();
+    if counters.is_snapshot_ongoing() {
+        return;
+    }
+    let base =
+        size_of::<DbTable>() + tb.common().reader_array_size() + counters.nr_of_allocated_bytes();
+    let memory = counters.read_approx(MEM_COUNTER_ID);
+    debug_assert!(
+        extra.iter().any(|extra| memory == (base + extra) as isize),
+        "freed table memory {memory} is not {base} (+ one of {extra:?})"
+    );
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
@@ -3639,6 +3630,9 @@ fn db_free_table_continue_tree(tb: &mut TableWriteGuard<'_>, reds: &mut isize) {
         unreachable!("db_tree method on a tree table")
     };
     root.free_table_continue(counters, reds);
+    if *reds >= 0 {
+        debug_assert_table_memory(tb, &[0, raw::SIZEOF_DB_FIXATION]);
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
@@ -3886,13 +3880,19 @@ impl DbTable {
         btid: MagicBin,
     ) -> Result<(DbTableCommon, DbCreate), EtsError> {
         let status = creation.status_bits();
+        // Port of erts/emulator/beam/erl_db.c (ets_new_2: erts_flxctr_init with
+        // `status & DB_FINE_LOCKED && is_decentralized_counters`), OTP-29.1.1.
+        let counters = flxctr::FlxCtr::new(
+            creation.decentralized_counters
+                && creation.write_concurrency != WriteConcurrency::Disabled,
+        );
         let heir_data = dbterm::HeirData::new(
+            &counters,
             creation
                 .heir
                 .filter(|heir| heir.transfer)
                 .map_or(Term::NON_VALUE, |heir| heir.data),
         )?;
-        let heir_words = heir_data.words();
         let common = DbTableCommon {
             // Port of erts/emulator/beam/erl_db.c (make_btid: erts_refc_init(&refc, 2)).
             refc: std::sync::atomic::AtomicIsize::new(2),
@@ -3916,12 +3916,7 @@ impl DbTable {
             } else {
                 &DB_HASH
             },
-            // Port of erts/emulator/beam/erl_db.c (ets_new_2: erts_flxctr_init with
-            // `status & DB_FINE_LOCKED && is_decentralized_counters`), OTP-29.1.1.
-            counters: flxctr::FlxCtr::new(
-                creation.decentralized_counters
-                    && creation.write_concurrency != WriteConcurrency::Disabled,
-            ),
+            counters,
             fixation: UnsafeCell::new(FixationState {
                 time: FixationTime {
                     monotonic: 0,
@@ -3935,13 +3930,14 @@ impl DbTable {
             continuation_ctx: raw::InsertListContinuation::new(),
         };
         // Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.
-        let reader_words = (common.reader_array_size() / size_of::<usize>()) as isize;
+        erts_db_alc_mem_update(&common.counters, 0, common.reader_array_size());
         // Port of erts/emulator/beam/erl_db.c (ets_new_2): the counter starts with `sizeof(DbTable)`
-        // and the allocation of the decentralized counter array (`erts_flxctr_nr_of_allocated_bytes`).
-        let counter_words = (common.counters.nr_of_allocated_bytes() / size_of::<usize>()) as isize;
-        common.counters.add(
-            MEM_COUNTER_ID,
-            DB_TABLE_WORDS as isize + counter_words + reader_words + heir_words,
+        // (`erts_db_alloc(ERTS_ALC_T_DB_TABLE, &init_tb, sizeof(DbTable))`) and the allocation of the
+        // decentralized counter array (`erts_flxctr_nr_of_allocated_bytes`).
+        erts_db_alc_mem_update(
+            &common.counters,
+            0,
+            size_of::<DbTable>() + common.counters.nr_of_allocated_bytes(),
         );
         Ok((
             common,
@@ -3986,7 +3982,10 @@ impl DbTable {
             self.common().r#type & DB_FREQ_READ != 0,
         );
         drop(table);
-        drop(old);
+        if let Some(old) = old {
+            // `erts_db_free` of the old lock array after the table lock is released.
+            old.free(&self.common().counters);
+        }
     }
 }
 
@@ -4177,7 +4176,7 @@ mod stored_size_tests {
                 Term::small(1).unwrap(),
             ])
             .unwrap();
-        let stored = StoredTerm::copy_for_table::<()>(object, true, 2).unwrap();
+        let stored = StoredTerm::copy_for_table::<()>(None, object, true, 2).unwrap();
         let mut out = VecHeap::new();
         let copy = stored.copy_out(2, 0, &mut out).unwrap();
         assert_eq!(out.used_words(), arinsal_term::size_object(copy));
@@ -4197,10 +4196,10 @@ mod stored_size_tests {
         let object = TermBuilder::new(&mut source)
             .tuple(&[Term::small(1).unwrap(), list])
             .unwrap();
-        let mut stored = StoredTerm::copy_for_table::<()>(object, false, 1).unwrap();
+        let mut stored = StoredTerm::copy_for_table::<()>(None, object, false, 1).unwrap();
         let expected = arinsal_term::size_object(object);
         let own = stored.term();
-        let replacement = StoredTerm::copy_for_table(own, false, 1).unwrap();
+        let replacement = StoredTerm::copy_for_table(None, own, false, 1).unwrap();
         stored.replace_row(replacement);
         let mut out = VecHeap::new();
         let copy = stored.copy_out(1, 0, &mut out).unwrap();
@@ -4276,7 +4275,7 @@ mod stored_size_tests {
             b.export_fun(Arc::new(ExportEntry::new(module, function, 1)))
         });
         for (name, object, shallow) in cases {
-            let stored = StoredTerm::copy_for_table::<()>(object, false, 1).unwrap();
+            let stored = StoredTerm::copy_for_table::<()>(None, object, false, 1).unwrap();
             similar_asserts::assert_eq!(
                 arinsal_term::shallow_copyable(stored.term(), stored.words()),
                 shallow,
@@ -4335,9 +4334,9 @@ mod stored_size_tests {
                 .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
                 .unwrap();
             let before = arinsal_alloc::typed::ets_allocation_bytes();
-            let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1).unwrap();
+            let hash_row = StoredTerm::copy_for_table::<HashPrefix>(None, pair, false, 1).unwrap();
             let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
-            let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1).unwrap();
+            let tree_row = StoredTerm::copy_for_table::<TreePrefix>(None, pair, false, 1).unwrap();
             let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
             drop((hash_row, tree_row));
             let after_drop = arinsal_alloc::typed::ets_allocation_bytes();

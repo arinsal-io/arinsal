@@ -11,6 +11,10 @@ use arinsal_term_test_symbols as _;
 mod beam_file;
 mod beam_op;
 pub use beam_file::{BeamFileLiterals, file_atoms};
+pub use beam_op::{
+    BeamOpArg, MAX_REG, REG_TYPE_SHIFT, TAG_A, TAG_F, TAG_H, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P,
+    TAG_Q, TAG_R, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X, TAG_Y, TAG_Z,
+};
 #[doc(hidden)]
 pub mod erts_tables;
 pub use erts_tables::beam_opcodes;
@@ -30,59 +34,15 @@ pub fn erts_tables_dump() -> String {
     erts_tables::dump()
 }
 
-/// An operand of a specific operation: what `beam_load_emit_op` leaves in the operand array
-/// that `beamasm_emit` takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecificOperand {
-    /// X register index.
-    X(u32),
-    /// Y stack slot index.
-    Y(u32),
-    /// Float register index.
-    FloatRegister(u32),
-    /// Label index.
-    Label(u32),
-    /// Global atom index, as erts atoms are (the atom table of the node, not of the module).
-    Atom(u32),
-    /// Export-table entry index.
-    Export(u32),
-    /// Literal table index, complemented for an entry in the dynamic table.
-    Literal(i64),
-    /// Small signed immediate.
-    SmallInt(i64),
-    /// Unsigned immediate.
-    Unsigned(u64),
-    /// A tuple arity header (`make_arityval(Arity)`): `TAG_v` of `select_tuple_arity`, which
-    /// asm_load.c passes to the assembler as an `'I'` immediate with the header word as is.
-    ArityVal(u64),
-    /// Nil operand.
-    Nil,
-    /// An X register with the compiler's `Type` chunk entry (`{tr, Reg, Type}`); only produced
-    /// by the typed transform, for operations that use operand types.
-    TypedX {
-        /// The register index.
-        index: u32,
-        /// Index into the module's `Type` chunk.
-        type_index: u32,
-    },
-    /// A Y register with the compiler's `Type` chunk entry.
-    TypedY {
-        /// The register index.
-        index: u32,
-        /// Index into the module's `Type` chunk.
-        type_index: u32,
-    },
-}
-
-/// What the loader hands the module assembler: the receiver of `beamasm_emit`.
+/// What the loader hands the module assembler: the receiver of `beam_load_emit_op`.
 pub trait OpSink {
-    /// `beamasm_emit`: one selected specific operation and its generic operation number.
+    /// `beam_load_emit_op`: one selected specific operation with its `BeamOp` arguments.
     fn emit(
         &mut self,
         state: &mut LoaderState<'_>,
         op: u16,
         specific: u16,
-        operands: &[SpecificOperand],
+        operands: &[BeamOpArg],
     ) -> Result<(), String>;
 }
 
@@ -160,7 +120,7 @@ pub const NUM_GENERIC_OPS: usize = erts_tables::NUM_GENERIC_OPS;
 pub struct SpecificOp {
     op: u16,
     specific: u16,
-    operands: Vec<SpecificOperand>,
+    operands: Vec<BeamOpArg>,
 }
 
 impl SpecificOp {
@@ -180,7 +140,7 @@ impl SpecificOp {
     }
 
     /// The operands.
-    pub fn operands(&self) -> &[SpecificOperand] {
+    pub fn operands(&self) -> &[BeamOpArg] {
         &self.operands
     }
 }
@@ -191,8 +151,6 @@ impl SpecificOp {
 pub struct TransformArena {
     /// The operation allocator of the loader (`op_allocator`).
     beam_ops: beam_op::BeamOpAllocator,
-    /// The operand array of the operation being emitted.
-    operands: Vec<SpecificOperand>,
 }
 
 impl TransformArena {
@@ -213,7 +171,6 @@ include!(concat!(env!("OUT_DIR"), "/beamasm_emit.rs"));
 pub fn load_code<S: OpSink>(
     beam: &BeamFile,
     instrument_line_breakpoints: bool,
-    typed: bool,
     arena: &mut TransformArena,
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
@@ -231,17 +188,16 @@ pub fn load_code<S: OpSink>(
         .literals
         .read_records(beam, module)
         .map_err(|error| LoadCodeError(format!("record definition: {error:?}")))?;
-    load_prepared_code(&mut state, typed, arena, sink)
+    load_prepared_code(&mut state, arena, sink)
 }
 
 /// `load_code` after `beam_load_prepare_emit` has bound imports through the active code index.
 pub fn load_prepared_code<S: OpSink>(
     state: &mut LoaderState<'_>,
-    typed: bool,
     arena: &mut TransformArena,
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
-    load_code::load_code(state, typed, arena, sink)
+    load_code::load_code(state, arena, sink)
 }
 
 // The standalone opcode dump only needs BIF identities. Native loading passes the entries
@@ -272,12 +228,18 @@ struct Collect {
 impl OpSink for Collect {
     fn emit(
         &mut self,
-        _state: &mut LoaderState<'_>,
+        state: &mut LoaderState<'_>,
         op: u16,
         specific: u16,
-        operands: &[SpecificOperand],
+        operands: &[BeamOpArg],
     ) -> Result<(), String> {
-        if i32::from(op) == erts_tables::GENOP_I_FUNC_LABEL_1
+        let id = i32::from(op);
+        if id == erts_tables::GENOP_I_FUNC_INFO_4 {
+            state.enter_function().map_err(String::from)?;
+        } else if id == erts_tables::GENOP_INT_CODE_END_0 {
+            state.check_function_count().map_err(String::from)?;
+        }
+        if id == erts_tables::GENOP_I_FUNC_LABEL_1
             && self.functions.last().is_some_and(|range| !range.is_empty())
         {
             self.functions.push(Vec::new());
@@ -306,34 +268,11 @@ pub fn transform_module_with_line_breakpoints(
     beam: &BeamFile,
     instrument_line_breakpoints: bool,
 ) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
-    collect_module(beam, instrument_line_breakpoints, false)
-}
-
-/// Like [`transform_module_with_line_breakpoints`], but arithmetic operations keep the `Type`
-/// chunk entry of their register operands as [`SpecificOperand::TypedX`] and `TypedY`.
-pub fn transform_module_typed(
-    beam: &BeamFile,
-    instrument_line_breakpoints: bool,
-) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
-    collect_module(beam, instrument_line_breakpoints, true)
-}
-
-fn collect_module(
-    beam: &BeamFile,
-    instrument_line_breakpoints: bool,
-    typed: bool,
-) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
     let mut arena = TransformArena::new();
     let mut sink = Collect {
         functions: vec![Vec::new()],
     };
-    load_code(
-        beam,
-        instrument_line_breakpoints,
-        typed,
-        &mut arena,
-        &mut sink,
-    )?;
+    load_code(beam, instrument_line_breakpoints, &mut arena, &mut sink)?;
     sink.functions.retain(|range| !range.is_empty());
     Ok(sink.functions)
 }
@@ -344,7 +283,7 @@ pub fn erts_programs_dump() -> &'static str {
     include_str!(concat!(env!("OUT_DIR"), "/erts_programs.txt"))
 }
 
-/// The text of a global atom, as [`SpecificOperand::Atom`] names one.
+/// The text of a global atom, as a `TAG_A` [`BeamOpArg`] names one.
 pub fn atom_name(index: u32) -> Option<&'static str> {
     arinsal_term::global_atoms().text(arinsal_term::Atom(index))
 }

@@ -188,69 +188,20 @@ mod boot_loop1_shared_tests {
 /// A VM limitation, Erlang exception, or module loading failure.
 #[derive(Debug)]
 pub enum VmError {
-    /// The current BIF exhausted its scheduler slice and must resume later.
-    Yield,
     /// Instruction or external service not implemented yet.
     Unsupported(String),
-    /// `BIF_ERROR(p, freason)` of a BIF body's helper: the erts `freason` the body stores in
-    /// `p->freason` before it returns THE_NON_VALUE (erl_db.c's local `freason__`). A reason
-    /// that needs `p->fvalue` (an `EXF_HAS_EXT_INFO` cause, `BADMAP`, ...) wrote it on the
-    /// process at the failing site.
-    /// Port of erts/emulator/beam/bif.h (BIF_ERROR) and erl_db.c (DB_GET_TABLE: `freason__`,
-    /// db_bif_fail), OTP-29.1.1.
-    Freason(u64),
     /// Uncaught Erlang exception with a symbolic stack trace.
     Raised(Box<exceptions::Raised>),
     /// Invalid or missing module.
     Load(String),
-    /// The BIF traps to an Erlang export: the caller makes this call and its result is the BIF's.
-    /// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*: `c_p->i` is the export, the arguments
-    /// are its X registers, freason TRAP), OTP-29.1.1.
-    TrapExport(ExportTrap),
 }
 
-/// An Erlang export a BIF traps to, with the arguments it is called with.
-#[derive(Debug)]
-pub struct ExportTrap {
-    /// The export entry selected by the BIF's `BIF_TRAP` call site.
-    pub entry: &'static arinsal_term::ExportEntry,
-    /// Arguments, X0 onwards.
-    pub args: Vec<Term>,
-    /// `erts_set_gc_state(c_p, 0)` before the trap: the continuation state holds process-heap
-    /// terms, so the process is not collected while it is parked.
-    pub(crate) gc_disabled: bool,
-}
-
-impl ExportTrap {
-    /// Builds a BIF export trap from its initialized export.
-    // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP* names the Export*), OTP-29.1.1.
-    pub(crate) fn new(entry: &'static arinsal_term::ExportEntry, args: Vec<Term>) -> Self {
-        Self {
-            entry,
-            args,
-            gc_disabled: false,
-        }
-    }
-}
 impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Yield => f.write_str("scheduler yield"),
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
-            Self::Freason(freason) => write!(f, "BIF error (freason {freason:#x})"),
             Self::Raised(raised) => raised.fmt(f),
             Self::Load(s) => write!(f, "{s}"),
-            Self::TrapExport(trap) => write!(
-                f,
-                "trap to {}:{}/{}",
-                arinsal_term::global_atoms()
-                    .text(trap.entry.module())
-                    .unwrap_or("?"),
-                arinsal_term::global_atoms()
-                    .text(trap.entry.function())
-                    .unwrap_or("?"),
-                trap.entry.arity()
-            ),
         }
     }
 }

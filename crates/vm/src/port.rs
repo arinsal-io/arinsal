@@ -318,27 +318,27 @@ impl PortTable {
 
     /// Assign and publish the identifier under the same listing read lock.
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-    fn insert(&self, handle: crate::drv::PortRef) -> Result<Term, VmError> {
+    fn insert(&self, handle: crate::drv::PortRef) -> Option<Term> {
         const ERTS_PTAB_NEW_MAX_RESERVE_FAIL: u32 = 1000;
         let list = self.list.read();
         if !self.ids.reserve_count() {
-            return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
+            return None;
         }
         let started = self.interval.load(Ordering::Relaxed);
         if !self.ids.is_legacy() {
-            return Ok(self.publish(handle, self.ids.next_free_id(), started));
+            return Some(self.publish(handle, self.ids.next_free_id(), started));
         }
         if let Some(data) = self
             .ids
             .reserve_legacy_slot(Some(ERTS_PTAB_NEW_MAX_RESERVE_FAIL))
         {
-            return Ok(self.publish(handle, data, started));
+            return Some(self.publish(handle, data, started));
         }
         drop(list);
         let _list = self.list.write();
         let started = self.interval.load(Ordering::Relaxed);
         let data = self.ids.reserve_legacy_slot(None).unwrap();
-        Ok(self.publish(handle, data, started))
+        Some(self.publish(handle, data, started))
     }
 
     // Port of erts/emulator/beam/io.c (insert_port_struct), OTP-29.1.1.
@@ -593,9 +593,6 @@ impl Port {
 
 fn atom_dyn(s: &str) -> Term {
     Term::atom(global_atoms().intern(s).expect("built-in atom"))
-}
-fn badarg() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 fn list(t: Term) -> Option<Vec<Term>> {
     let mut out = Vec::new();
@@ -1140,12 +1137,15 @@ fn trace_port_send(
     }
 }
 
-pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Term, VmError> {
+pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Term {
+    let badarg = Term::atom(arinsal_term::atoms::BADARG);
     let parsed_opts = match options(opts) {
         Some(opts) => opts,
-        None => return Ok(Term::atom(arinsal_term::atoms::BADOPT)),
+        None => return Term::atom(arinsal_term::atoms::BADOPT),
     };
-    let spec = tuple(spec).ok_or_else(badarg)?;
+    let Some(spec) = tuple(spec) else {
+        return badarg;
+    };
     // Port of erts/emulator/beam/erl_bif_port.c:1086-1091, OTP-29.1.1.
     // An argv vector is valid only for an explicit spawn_executable port.
     if (parsed_opts.args_set || parsed_opts.arg0.is_some())
@@ -1153,15 +1153,19 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
             .first()
             .is_some_and(|kind| *kind == Term::atom(arinsal_term::atoms::SPAWN_EXECUTABLE))
     {
-        return Err(badarg());
+        return badarg;
     }
     if let [kind, input, output] = spec.as_slice() {
         if *kind != Term::atom(arinsal_term::atoms::FD) {
-            return Err(badarg());
+            return badarg;
         }
-        let input = input.as_small().filter(|fd| *fd >= 0).ok_or_else(badarg)? as RawFd;
-        let output = output.as_small().filter(|fd| *fd >= 0).ok_or_else(badarg)? as RawFd;
-        return start_fd(process, input, output, &parsed_opts);
+        let Some(input) = input.as_small().filter(|fd| *fd >= 0) else {
+            return badarg;
+        };
+        let Some(output) = output.as_small().filter(|fd| *fd >= 0) else {
+            return badarg;
+        };
+        return start_fd(process, input as RawFd, output as RawFd, &parsed_opts);
     }
     let PortOptions {
         binary,
@@ -1187,11 +1191,21 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
     {
         // erts_convert_filename_to_encoding also takes an atom name.
         let name = match cmd.as_atom() {
-            Some(name) => global_atoms()
-                .text(name)
-                .map(|text| text.to_string())
-                .ok_or_else(badarg)?,
-            None => String::from_utf8(bytes(*cmd).ok_or_else(badarg)?).map_err(|_| badarg())?,
+            Some(name) => {
+                let Some(text) = global_atoms().text(name) else {
+                    return badarg;
+                };
+                text.to_string()
+            }
+            None => {
+                let Some(raw) = bytes(*cmd) else {
+                    return badarg;
+                };
+                let Ok(text) = String::from_utf8(raw) else {
+                    return badarg;
+                };
+                text
+            }
         };
         // Port of erts/emulator/beam/io.c:579-620 (erts_open_driver): the first word of
         // the command names the driver; `spawn` falls back to the spawn driver.
@@ -1203,7 +1217,7 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
                 || port_watermarks_set
                 || (msgq_watermarks_set && no_busy_msgq && limits.msgq_enabled)
             {
-                return Err(badarg());
+                return badarg;
             }
             if let Some(handle) = driver.handle() {
                 handle.increment_port_count();
@@ -1225,12 +1239,14 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
             );
         }
         if *kind == Term::atom(arinsal_term::atoms::SPAWN_DRIVER) {
-            return Err(badarg());
+            return badarg;
         }
     }
     let (name, executable, child_program, child_args) = match spec.as_slice() {
         [kind, path] if *kind == Term::atom(arinsal_term::atoms::SPAWN_EXECUTABLE) => {
-            let path = filename_bytes(*path, false, true).ok_or_else(badarg)?;
+            let Some(path) = filename_bytes(*path, false, true) else {
+                return badarg;
+            };
             let name = String::from_utf8_lossy(&path).into_owned();
             let args = args.into_iter().map(OsString::from_vec).collect::<Vec<_>>();
             let executable_path = if path.contains(&b'/') {
@@ -1243,8 +1259,12 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
             (name, true, executable_path, args)
         }
         [kind, cmd] if *kind == Term::atom(arinsal_term::atoms::SPAWN) => {
-            let cmd = bytes(*cmd).ok_or_else(badarg)?;
-            let name = String::from_utf8(cmd).map_err(|_| badarg())?;
+            let Some(cmd) = bytes(*cmd) else {
+                return badarg;
+            };
+            let Ok(name) = String::from_utf8(cmd) else {
+                return badarg;
+            };
             (
                 name.clone(),
                 false,
@@ -1252,7 +1272,7 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
                 vec![OsString::from("-c"), OsString::from(name)],
             )
         }
-        _ => return Err(badarg()),
+        _ => return badarg,
     };
     let child_arg0 = if executable {
         arg0.map(OsString::from_vec)
@@ -1274,7 +1294,7 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
             child_env.put(b"PATH", path.as_os_str().as_bytes());
         }
     }
-    let setup = child_setup_payload(
+    let Ok(setup) = child_setup_payload(
         executable,
         &name,
         &child_program,
@@ -1285,8 +1305,9 @@ pub(crate) fn start(process: &mut Process, spec: Term, opts: Term) -> Result<Ter
         use_stdio,
         rw,
         want_status,
-    )
-    .map_err(|_| badarg())?;
+    ) else {
+        return badarg;
+    };
     open_driver_port(
         process,
         crate::spawn_drv::driver(),
@@ -1365,7 +1386,7 @@ fn start_dyn_driver(
     driver: Arc<crate::drv::Driver>,
     name: String,
     io: DriverIoFlags,
-) -> Result<Term, VmError> {
+) -> Term {
     open_driver_port(process, driver, name, io, || Ok(None))
 }
 
@@ -1391,7 +1412,9 @@ pub(crate) fn open_sys_driver_port(
     // io.c:352 (create_port): the new port is locked until erts_open_driver returns.
     drv_port.serialized(|| {
         drv_port.set_parallelism(parallelism);
-        let port_id = erts_port().insert(handle.clone())?;
+        let port_id = erts_port()
+            .insert(handle.clone())
+            .ok_or_else(|| VmError::Load(format!("cannot open the {name} port: system_limit")))?;
         crate::trace::port_opened(drv_port);
         let started = start(drv_port).and_then(|()| {
             drv_port
@@ -1412,7 +1435,7 @@ fn open_driver_port(
     name: String,
     io: DriverIoFlags,
     start: impl FnOnce() -> Result<Option<crate::spawn_drv::SysStart>, crate::drv::StartError>,
-) -> Result<Term, VmError> {
+) -> Term {
     let runtime = process.runtime;
     let caller = process.self_pid().expect("a port opener has a pid");
     let handle = make_driver_handle(caller, true, name, Arc::clone(&driver));
@@ -1433,9 +1456,10 @@ fn open_driver_port(
     // `async_open_port` is set and the opener's save pointer is at the end of its queue. No
     // port task runs in between, so the init-ack reply is never queued behind the save pointer.
     drv_port.serialized(|| {
-        let port_id = erts_port().insert(handle.clone()).inspect_err(|_| {
+        let Some(port_id) = erts_port().insert(handle.clone()) else {
             crate::ddll::port_closed(&driver);
-        })?;
+            return Term::atom(arinsal_term::atoms::SYSTEM_LIMIT);
+        };
         crate::trace::port_opened(drv_port);
         // Port of io.c (erts_open_driver): the open trace follows publication and precedes start.
         if crate::trace::port_trace_enabled(port_id, crate::trace::PORTS)
@@ -1479,11 +1503,11 @@ fn open_driver_port(
                 release_port_name(&handle);
                 kill_port(&handle);
                 // Port of erts/emulator/beam/erl_bif_port.c:69-89 (open_port error atoms).
-                return Ok(match error {
+                return match error {
                     crate::drv::StartError::General => Term::atom(arinsal_term::atoms::EINVAL),
                     crate::drv::StartError::Errno(errno) => atom_dyn(&arinsal_drv::errno_id(errno)),
                     crate::drv::StartError::Badarg => Term::atom(arinsal_term::atoms::BADARG),
-                });
+                };
             }
         };
         link_opener(process, port_id);
@@ -1516,11 +1540,10 @@ fn open_driver_port(
             // Port of erts/emulator/beam/erl_bif_port.c:102: the opener gets a
             // reference and the port, or the error, in `{Ref, Result}` from `erl_drv_init_ack`.
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            return Ok(
-                TermBuilder::new(&mut heap).local_ref(crate::unique::ordinary_ref_words(reference))
-            );
+            return TermBuilder::new(&mut heap)
+                .local_ref(crate::unique::ordinary_ref_words(reference));
         }
-        Ok(port_id)
+        port_id
     })
 }
 
@@ -1765,12 +1788,7 @@ fn make_driver_handle(
     crate::drv::PortRef::new(Arc::new(port))
 }
 
-fn start_fd(
-    process: &mut Process,
-    input_fd: RawFd,
-    output_fd: RawFd,
-    opts: &PortOptions,
-) -> Result<Term, VmError> {
+fn start_fd(process: &mut Process, input_fd: RawFd, output_fd: RawFd, opts: &PortOptions) -> Term {
     let do_read = opts.rw & 1 != 0;
     let do_write = opts.rw & 2 != 0;
     let limits = opts.limits;
@@ -1990,32 +2008,22 @@ pub(crate) fn port_set_data(process: &mut Process, port: Term, data: Term) -> Te
 
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3), OTP-29.1.1.
 // Non-inet ports still return the atom `badarg`. `tcp_inet` returns a byte list.
-pub(crate) fn port_control(
-    process: &mut Process,
-    port: Term,
-    op: Term,
-    data: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn port_control(process: &mut Process, port: Term, op: Term, data: Term) -> Term {
     let caller = process.self_pid().expect("a port caller has a pid");
     let Some(id) = port_id(process, port) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
+        return Term::atom(arinsal_term::atoms::BADARG);
     };
     erts_port()
         .lookup_raw(id, |handle| {
             driver_control(process, caller, handle, op, data)
         })
-        .unwrap_or(Ok(Term::atom(arinsal_term::atoms::BADARG)))
+        .unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:263 (erts_internal_port_call_3), OTP-29.1.1.
-pub(crate) fn port_call(
-    process: &mut Process,
-    port: Term,
-    op: Term,
-    data: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn port_call(process: &mut Process, port: Term, op: Term, data: Term) -> Term {
     let Some(id) = port_id(process, port) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
+        return Term::atom(arinsal_term::atoms::BADARG);
     };
     let result = erts_port()
         .lookup_raw(id, |handle| {
@@ -2024,7 +2032,7 @@ pub(crate) fn port_call(
             Some(drv_sig::call(process, handle, drv, op, data))
         })
         .flatten();
-    Ok(result.unwrap_or(Term::atom(arinsal_term::atoms::BADARG)))
+    result.unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG))
 }
 
 const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
@@ -2037,14 +2045,14 @@ fn driver_control(
     drv_port: &crate::drv::Port,
     op: Term,
     data: Term,
-) -> Result<Term, VmError> {
+) -> Term {
     let Some(opcode) = op.as_small().and_then(|n| u32::try_from(n).ok()) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
+        return Term::atom(arinsal_term::atoms::BADARG);
     };
     // Port of erts/emulator/beam/io.c:4268 (erts_port_control): the iolist is flattened into one
     // buffer sized by erts_iolist_size.
     let Some(bytes) = control_input(data) else {
-        return Ok(Term::atom(arinsal_term::atoms::BADARG));
+        return Term::atom(arinsal_term::atoms::BADARG);
     };
     drv_sig::control(process, caller, drv_port, opcode, bytes)
 }
@@ -2056,27 +2064,22 @@ fn driver_control(
 // and bif.h (ERTS_BIF_YIELD3), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn port_command_yield(process: &mut Process, args: &[Term]) -> VmError {
-    crate::bif_traps::vbump_all_reds(process);
-    VmError::TrapExport(crate::ExportTrap::new(
-        crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_INTERNAL_PORT_COMMAND_3),
-        args.to_vec(),
-    ))
+fn port_command_yield(process: &mut Process, args: &[Term]) -> Term {
+    crate::natives::bif::erts_bif_yield_ret(
+        process,
+        crate::bif_table::BIF_ERTS_INTERNAL_PORT_COMMAND_3,
+        args,
+    )
 }
 
-pub(crate) fn port_command(
-    process: &mut Process,
-    port: Term,
-    data: Term,
-    args: &[Term],
-) -> Result<Term, VmError> {
+pub(crate) fn port_command(process: &mut Process, port: Term, data: Term, args: &[Term]) -> Term {
     // Port of erts/emulator/beam/erl_bif_port.c:168 (erts_internal_port_command_3), OTP-29.1.1.
     let mut nosuspend = false;
     let mut force = false;
     if args.len() == 3 {
         // `BIF_RET(am_badopt)` before lookup: no HANDLE_SIGNALS tail.
         let Some(options) = list(args[2]) else {
-            return Ok(Term::atom(arinsal_term::atoms::BADOPT));
+            return Term::atom(arinsal_term::atoms::BADOPT);
         };
         for option in options {
             if option == Term::atom(arinsal_term::atoms::NOSUSPEND) {
@@ -2084,7 +2087,7 @@ pub(crate) fn port_command(
             } else if option == Term::atom(arinsal_term::atoms::FORCE) {
                 force = true;
             } else {
-                return Ok(Term::atom(arinsal_term::atoms::BADOPT));
+                return Term::atom(arinsal_term::atoms::BADOPT);
             }
         }
     }
@@ -2132,28 +2135,28 @@ pub(crate) fn port_command(
             loop {
                 let pid = process.self_pid().expect("a port caller has a pid");
                 match drv_sig::output(process, pid, handle, handle, pid, data, flags, true) {
-                    drv_sig::PortOp::Done => break Ok(Term::atom(arinsal_term::atoms::TRUE)),
+                    drv_sig::PortOp::Done => break Term::atom(arinsal_term::atoms::TRUE),
                     drv_sig::PortOp::Dropped | drv_sig::PortOp::Badarg => {
-                        break Ok(Term::atom(arinsal_term::atoms::BADARG));
+                        break Term::atom(arinsal_term::atoms::BADARG);
                     }
                     drv_sig::PortOp::Busy if nosuspend => {
-                        break Ok(Term::atom(arinsal_term::atoms::FALSE));
+                        break Term::atom(arinsal_term::atoms::FALSE);
                     }
                     drv_sig::PortOp::Busy => {
                         if suspend_on_busy(process, handle, handle) {
-                            return Err(port_command_yield(process, args));
+                            return port_command_yield(process, args);
                         }
                     }
                     drv_sig::PortOp::BusyScheduled(reference)
                     | drv_sig::PortOp::Scheduled(reference) => {
                         break match reference {
-                            Some(reference) => Ok(drv_sig::reference_term(process, reference)),
-                            None => Ok(Term::atom(arinsal_term::atoms::TRUE)),
+                            Some(reference) => drv_sig::reference_term(process, reference),
+                            None => Term::atom(arinsal_term::atoms::TRUE),
                         };
                     }
                 }
             }
-        }?;
+        };
         crate::natives::erl_bif_port::after_port_return(
             process,
             port,
@@ -2374,7 +2377,7 @@ pub(crate) fn erts_deliver_port_exit(
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:233 (erts_internal_port_close_1), OTP-29.1.1.
-pub(crate) fn port_close(process: &mut Process, caller: Pid, port: Term) -> Result<Term, VmError> {
+pub(crate) fn port_close(process: &mut Process, caller: Pid, port: Term) -> Term {
     let result = port_id(process, port).and_then(|id| {
         erts_port().lookup_raw(id, |handle| {
             let drv = handle;
@@ -2382,52 +2385,55 @@ pub(crate) fn port_close(process: &mut Process, caller: Pid, port: Term) -> Resu
             // (drv_sig::exit, io.c:2196 call_deliver_port_exit).
             let normal = Term::atom(arinsal_term::atoms::NORMAL);
             match drv_sig::exit(process, caller, handle, drv, false, caller, normal, true) {
-                PortOp::Scheduled(Some(reference)) => {
-                    Ok(drv_sig::reference_term(process, reference))
-                }
-                PortOp::Done => Ok(Term::atom(arinsal_term::atoms::TRUE)),
+                PortOp::Scheduled(Some(reference)) => drv_sig::reference_term(process, reference),
+                PortOp::Done => Term::atom(arinsal_term::atoms::TRUE),
                 // erl_bif_port.c:405: a dropped close answers `badarg`.
-                PortOp::Dropped | PortOp::Badarg => Ok(Term::atom(arinsal_term::atoms::BADARG)),
+                PortOp::Dropped | PortOp::Badarg => Term::atom(arinsal_term::atoms::BADARG),
                 _ => {
                     unreachable!("port exit cannot be busy or schedule without a reference")
                 }
             }
         })
     });
-    result.unwrap_or(Ok(Term::atom(arinsal_term::atoms::BADARG)))
+    result.unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG))
 }
 
 /// Apply an exit signal to a port and deliver its reason to linked processes.
-pub(crate) fn exit_port(process: &mut Process, port: Term, reason: Term) -> Result<(), VmError> {
-    let id = port.is_port().then_some(port).ok_or_else(badarg)?;
+pub(crate) fn exit_port(process: &mut Process, port: Term, reason: Term) -> bool {
+    if !port.is_port() {
+        return false;
+    }
     // `kill` reaches links as `killed` in erts_deliver_port_exit (io.c:3854).
-    erts_port_lookup(id, |handle| {
-        let caller = process.self_pid().ok_or_else(badarg)?;
+    erts_port_lookup(port, |handle| {
+        let Some(caller) = process.self_pid() else {
+            return false;
+        };
         // An exit signal to a port that is gone is dropped (bif.c:1794).
         let _ = drv_sig::exit(
             process, caller, handle, handle, false, caller, reason, false,
         );
-        Ok(())
+        true
     })
-    .unwrap_or(Ok(()))
+    .unwrap_or(true)
 }
 
-pub(crate) fn connect(process: &mut Process, port: Term, pid: Term) -> Result<Term, VmError> {
-    let id = port_id(process, port).ok_or_else(badarg)?;
+pub(crate) fn connect(process: &mut Process, port: Term, pid: Term) -> Term {
+    let badarg = Term::atom(arinsal_term::atoms::BADARG);
+    let Some(id) = port_id(process, port) else {
+        return badarg;
+    };
     let from = process.self_pid().expect("a port caller has a pid");
     let to = Pid::from_term(pid);
     erts_port()
         .lookup_raw(id, |handle| {
             let drv = handle;
             match drv_sig::connect(process, handle, drv, false, from, to, true) {
-                PortOp::Done => Ok(Term::atom(arinsal_term::atoms::TRUE)),
-                PortOp::Scheduled(Some(reference)) => {
-                    Ok(drv_sig::reference_term(process, reference))
-                }
-                _ => Err(badarg()),
+                PortOp::Done => Term::atom(arinsal_term::atoms::TRUE),
+                PortOp::Scheduled(Some(reference)) => drv_sig::reference_term(process, reference),
+                _ => badarg,
             }
         })
-        .ok_or_else(badarg)?
+        .unwrap_or(badarg)
 }
 
 // Port of erts/emulator/beam/io.c:2324 (set_port_connected), OTP-29.1.1.
@@ -2527,13 +2533,11 @@ pub(crate) fn link(id: Term, pid: Pid) -> bool {
 
 /// Start a process-originated port unlink and keep its id in the process link.
 // Port of erts/emulator/beam/bif.c (unlink_1, internal port), OTP-29.1.1.
-pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) -> Result<Option<Term>, VmError> {
+pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) -> Option<Term> {
     erts_port().with_lookup(port, |handle| {
-        let Some(mut link) = process.links.get_mut(port) else {
-            return Ok(None);
-        };
+        let mut link = process.links.get_mut(port)?;
         if link.view().unlinking() != 0 {
-            return Ok(None);
+            return None;
         }
         if link.view().is_priority() {
             link.set_priority(false);
@@ -2546,7 +2550,7 @@ pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) -> Result<Opti
         }
         let Some(handle) = handle.filter(|handle| handle.live()) else {
             process.links.remove(port);
-            return Ok(None);
+            return None;
         };
         let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
         let operation = UnlinkOp::new(pid.into(), id);
@@ -2731,24 +2735,20 @@ pub(crate) fn erts_port_command(
     drv_sig::bad_port_signal(process, handle, drv, true, false, want_ref)
 }
 
-pub(crate) fn port_info(
-    process: &mut Process,
-    port: Term,
-    item: Option<Term>,
-) -> Result<Term, VmError> {
+pub(crate) fn port_info(process: &mut Process, port: Term, item: Option<Term>) -> Term {
     let id = match (port.is_port(), port.as_atom()) {
         (true, _) => port,
         (false, Some(name)) => {
             let Some(id) = port_id(process, Term::atom(name)) else {
-                return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+                return Term::atom(arinsal_term::atoms::UNDEFINED);
             };
             id
         }
-        (false, None) => return Err(badarg()),
+        (false, None) => return Term::atom(arinsal_term::atoms::BADARG),
     };
     erts_port()
         .lookup_raw(id, |handle| drv_sig::info(process, handle, item))
-        .unwrap_or(Ok(Term::atom(arinsal_term::atoms::UNDEFINED)))
+        .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED))
 }
 
 // Port of erts/emulator/beam/io.c:4768 (make_port_info_term), OTP-29.1.1.
@@ -2758,11 +2758,9 @@ fn make_port_info_term<H: HeapAlloc + ?Sized>(
     handle: &Port,
     item: Option<Term>,
     registered_name: Option<arinsal_term::Atom>,
-) -> Result<Term, VmError> {
+) -> Option<Term> {
     if let Some(item) = item {
-        let key = global_atoms()
-            .text(item.as_atom().ok_or_else(badarg)?)
-            .ok_or_else(badarg)?;
+        let key = global_atoms().text(item.as_atom()?)?;
         return bld_port_info(heap, words, handle, key, registered_name);
     }
     // erl_port.h (ERTS_PORT_INFO_1_ITEMS): registered_name must come first.
@@ -2784,10 +2782,10 @@ fn make_port_info_term<H: HeapAlloc + ?Sized>(
     if let Some(heap) = heap {
         TermBuilder::new(heap)
             .list_from_slice(&values[start..])
-            .map_err(|_| badarg())
+            .ok()
     } else {
         *words += 2 * (ITEMS.len() - start);
-        Ok(Term::NIL)
+        Some(Term::NIL)
     }
 }
 
@@ -2798,7 +2796,7 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
     handle: &Port,
     key: &str,
     registered_name: Option<arinsal_term::Atom>,
-) -> Result<Term, VmError> {
+) -> Option<Term> {
     use arinsal_term::atoms;
 
     let drv = handle;
@@ -2831,7 +2829,7 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
             if let Some(heap) = heap.as_deref_mut() {
                 TermBuilder::new(heap)
                     .bytes_to_list(drv.command_name().as_bytes())
-                    .map_err(|_| badarg())?
+                    .ok()?
             } else {
                 *words += 2 * drv.command_name().len();
                 Term::NIL
@@ -2846,7 +2844,7 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
         },
         "registered_name" => match registered_name {
             Some(name) => Term::atom(name),
-            None => return Ok(Term::NIL),
+            None => return Some(Term::NIL),
         },
         "memory" => {
             // link_size and monitor_size assign the size of the last element visited.
@@ -2891,13 +2889,13 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
                 atoms::FALSE
             },
         ),
-        _ => return Err(badarg()),
+        _ => return None,
     };
     if let Some(heap) = heap {
-        Ok(TermBuilder::new(heap).tuple2(crate::atom_cache::put(key), value))
+        Some(TermBuilder::new(heap).tuple2(crate::atom_cache::put(key), value))
     } else {
         *words += 3;
-        Ok(Term::NIL)
+        Some(Term::NIL)
     }
 }
 
@@ -2907,7 +2905,7 @@ fn bld_port_info_list<H: HeapAlloc + ?Sized>(
     words: &mut usize,
     entries: impl Iterator<Item = Term>,
     origin_monitor: bool,
-) -> Result<Term, VmError> {
+) -> Option<Term> {
     let mut list = Term::NIL;
     if let Some(heap) = heap {
         for entry in entries {
@@ -2915,7 +2913,7 @@ fn bld_port_info_list<H: HeapAlloc + ?Sized>(
                 TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::PROCESS), entry)
             } else {
                 let size = arinsal_term::size_object(entry);
-                arinsal_term::copy_struct(entry, heap, size).map_err(|_| badarg())?
+                arinsal_term::copy_struct(entry, heap, size).ok()?
             };
             list = TermBuilder::new(heap).cons(entry, list);
         }
@@ -2928,7 +2926,7 @@ fn bld_port_info_list<H: HeapAlloc + ?Sized>(
             };
         }
     }
-    Ok(list)
+    Some(list)
 }
 
 // Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.

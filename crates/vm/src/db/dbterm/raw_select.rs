@@ -4,9 +4,7 @@
 use super::{DbTreeStack, Link, StackStorage, TreeNode, tree_linkout};
 use crate::db::catree::SelectModifyAction;
 use crate::db::flxctr::FlxCtr;
-use crate::db::{
-    EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, SavedKey, SelectModify, StoredTerm, TreeModifyEnd,
-};
+use crate::db::{EtsError, NITEMS_COUNTER_ID, SavedKey, SelectModify, StoredTerm, TreeModifyEnd};
 use arinsal_term::{Term, cmp};
 use std::cmp::Ordering;
 use std::ptr::NonNull;
@@ -123,12 +121,11 @@ pub(in crate::db) fn traverse_modify<S: StackStorage>(
                 replacement.prefix.left = old.prefix.left.take();
                 replacement.prefix.right = old.prefix.right.take();
                 replacement.prefix.balance = old.prefix.balance;
-                let delta = replacement.db_size_words() as isize - old.db_size_words() as isize;
                 key = replacement.key(keypos);
                 stack.pop();
                 stack.push(&replacement);
                 *slot = Some(replacement);
-                counters.add(MEM_COUNTER_ID, delta);
+                super::db_free_term(counters, old);
                 end.changed += 1;
             }
         }

@@ -12,6 +12,7 @@ mod ets_direct;
 mod ets_error_info;
 mod ets_flxctr;
 mod ets_gaps;
+mod ets_memctr;
 mod ets_point_ops;
 mod ets_process_exit_differential;
 mod ets_rest;

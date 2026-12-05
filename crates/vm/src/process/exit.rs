@@ -5,13 +5,6 @@ use crate::proc_create::raw::{self, ErtsPSD};
 use arinsal_term::message::sigtag;
 
 impl Process {
-    pub(crate) fn tuple(&mut self, elements: &[Term]) -> Result<Term, VmError> {
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut self.heap);
-        TermBuilder::new(&mut heap)
-            .tuple(elements)
-            .map_err(|error| VmError::Unsupported(format!("signal tuple: {error:?}")))
-    }
-
     /// Process exit up to the release of owned ETS tables.
     ///
     /// Port of erts/emulator/beam/erl_process.c:14290-14430 (`erts_continue_exit_process`),

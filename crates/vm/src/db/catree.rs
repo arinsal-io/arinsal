@@ -1,13 +1,15 @@
 //! Port of erts/emulator/beam/erl_db_catree.c, OTP-29.1.1.
 
 use super::{DbTable, EtsError, HeapAlloc, StoredTerm, Term, TreeDbTerm, cmp};
+use crate::db::dbterm::db_free_term;
 use crate::db::dbterm::{
-    DbTreeStack, Link as AvlLink, TreeDbHandle, join_trees, split_tree, tree_insert, tree_linkout,
+    DbTreeStack, Link as AvlLink, TreeDbHandle, join_trees, put_dbterm_tree, split_tree,
+    tree_linkout,
 };
 use crate::db::flxctr::FlxCtr;
 use crate::db::match_spec::cmp_partly_bound;
 use crate::db::tree::{InsertResult, Node, put_tree_term};
-use crate::db::{MEM_COUNTER_ID, NITEMS_COUNTER_ID, SavedKey, SelectModify, TreeModifyEnd};
+use crate::db::{NITEMS_COUNTER_ID, SavedKey, SelectModify, TreeModifyEnd};
 use arinsal_alloc::ethread::{ErtsMtx, ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
 use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::{MagicBin, TermBuilder};
@@ -323,10 +325,6 @@ impl CATree {
         }
     }
 
-    pub(in crate::db) fn object_memory_words(&self, counters: &FlxCtr) -> isize {
-        counters.read_approx(MEM_COUNTER_ID)
-    }
-
     pub(in crate::db) fn count(&self, counters: &FlxCtr) -> usize {
         counters.read_approx(NITEMS_COUNTER_ID).max(0) as usize
     }
@@ -405,9 +403,8 @@ impl CATree {
         let progress = erts_thr_progress_unmanaged_delay();
         let key = object.key(self.keypos);
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
-        let words = object.db_size_words();
-        let result = tree_insert(&mut root, object, key, self.keypos, new_only);
-        let inserted = self.account_insert(counters, result, words);
+        let result = put_dbterm_tree(counters, &mut root, object, key, self.keypos, new_only);
+        let inserted = self.account_insert(counters, result);
         self.adapt(counters, found, root, &progress);
         inserted
     }
@@ -423,23 +420,27 @@ impl CATree {
     ) -> Result<bool, EtsError> {
         let progress = erts_thr_progress_unmanaged_delay();
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
-        let result = put_tree_term(&mut root, term, key, self.keypos, compressed, new_only)
-            .map(|(result, words)| self.account_insert(counters, result, words));
+        let result = put_tree_term(
+            counters,
+            &mut root,
+            term,
+            key,
+            self.keypos,
+            compressed,
+            new_only,
+        )
+        .map(|result| self.account_insert(counters, result));
         self.adapt(counters, found, root, &progress);
         result
     }
 
-    fn account_insert(&self, counters: &FlxCtr, result: InsertResult, words: usize) -> bool {
+    fn account_insert(&self, counters: &FlxCtr, result: InsertResult) -> bool {
         match result {
             InsertResult::Inserted => {
                 counters.add(NITEMS_COUNTER_ID, 1);
-                counters.add(MEM_COUNTER_ID, words as isize);
                 true
             }
-            InsertResult::Replaced(old) => {
-                counters.add(MEM_COUNTER_ID, words as isize - old as isize);
-                true
-            }
+            InsertResult::Replaced => true,
             InsertResult::Exists => false,
         }
     }
@@ -580,16 +581,15 @@ impl CATree {
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
         self.account_delete(
             counters,
-            tree_linkout(&mut root, key, self.keypos, &mut matches)
-                .map(|object| object.db_size_words()),
+            tree_linkout(&mut root, key, self.keypos, &mut matches),
         );
         self.adapt(counters, found, root, &progress);
     }
 
-    fn account_delete(&self, counters: &FlxCtr, words: Option<usize>) -> bool {
-        if let Some(words) = words {
+    fn account_delete(&self, counters: &FlxCtr, removed: Option<TreeDbTerm>) -> bool {
+        if let Some(removed) = removed {
             counters.add(NITEMS_COUNTER_ID, -1);
-            counters.add(MEM_COUNTER_ID, -(words as isize));
+            db_free_term(counters, removed);
             true
         } else {
             false

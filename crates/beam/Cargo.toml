@@ -13,5 +13,4 @@ workspace = true
 arinsal_spec.workspace = true
 arinsal_etf.workspace = true
 flate2.workspace = true
-md-5 = "0.10.6"
 thiserror.workspace = true

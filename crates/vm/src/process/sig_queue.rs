@@ -121,14 +121,14 @@ impl Process {
     /// Flush signals the caller may have sent to itself before gathering `process_info`.
     // Port of erts/emulator/beam/erl_bif_info.c:1198-1271 (`pi_maybe_flush_signals`),
     // OTP-29.1.1.
-    pub(crate) fn pi_maybe_flush_signals(c_p: &mut Process) -> Result<FlushSignals, VmError> {
+    pub(crate) fn pi_maybe_flush_signals(c_p: &mut Process) -> FlushSignals {
         use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
         let flags = c_p.heap.abi.sig_qs.flags;
         if flags & FS_FLUSHED_SIGS != 0 {
             debug_assert!(flags & FS_FLUSHING_SIGS != 0);
             c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
             c_p.set_gc_enabled(true);
-            return Ok(FlushSignals::Done);
+            return FlushSignals::Done;
         }
         let state = c_p.heap.abi.state.load(Ordering::Relaxed);
         let start_flush = flags & FS_FLUSHING_SIGS == 0;
@@ -141,7 +141,7 @@ impl Process {
             if state & crate::psflg::MSG_SIG_IN_Q != 0 {
                 crate::proc_create::raw::fetch_signals(c_p);
             }
-            return Ok(FlushSignals::Done);
+            return FlushSignals::Done;
         }
         let mut state = state;
         if start_flush {
@@ -152,7 +152,7 @@ impl Process {
             if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
                 c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 c_p.set_gc_enabled(true);
-                return Ok(FlushSignals::Done);
+                return FlushSignals::Done;
             }
         }
         debug_assert!(c_p.heap.abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
@@ -163,33 +163,29 @@ impl Process {
             crate::proc_create::raw::handle_incoming(c_p, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(&mut c_p.heap.abi.fcalls, sreds);
             if state & crate::psflg::EXITING != 0 {
-                return Ok(FlushSignals::Exiting);
+                return FlushSignals::Exiting;
             }
             if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
                 c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 c_p.set_gc_enabled(true);
-                return Ok(FlushSignals::Done);
+                return FlushSignals::Done;
             }
             reds_left -= sreds;
             if reds_left <= 0 {
-                return Ok(FlushSignals::Yield);
+                return FlushSignals::Yield;
             }
         }
     }
 
     /// `bif_handle_signals_return/2`: flush signals from `from` then return `value`.
     // Port of erts/emulator/beam/bif.c:5452-5498 (`bif_handle_signals_return`), OTP-29.1.1.
-    pub(crate) fn bif_handle_signals_return(
-        &mut self,
-        from: Term,
-        value: Term,
-    ) -> Result<Term, VmError> {
+    pub(crate) fn bif_handle_signals_return(&mut self, from: Term, value: Term) -> Term {
         use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
         if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
             debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
             *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
             self.set_gc_enabled(true);
-            return Ok(value);
+            return value;
         }
         if *self.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
             let flags = if from.is_pid() || from.is_port() {
@@ -201,7 +197,7 @@ impl Process {
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
                 *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
-                return Ok(value);
+                return value;
             }
         }
         debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
@@ -213,20 +209,17 @@ impl Process {
             crate::proc_create::raw::handle_incoming(self, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(&mut self.heap.abi.fcalls, sreds);
             if state & crate::psflg::EXITING != 0 {
-                return Ok(Self::erts_bif_exited(self));
+                return Self::erts_bif_exited(self);
             }
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
                 *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
-                return Ok(value);
+                return value;
             }
             reds_left -= sreds;
         }
         crate::bif_traps::vbump_all_reds(self);
-        Err(VmError::TrapExport(crate::ExportTrap::new(
-            crate::natives::sys::bif_handle_signals_return_export(),
-            vec![from, value],
-        )))
+        crate::natives::sys::handle_signals_from_return(self, from, value)
     }
 
     /// `ERTS_BIF_EXITED(c_p)`: leave the exit value installed by `erts_set_self_exiting`.

@@ -1,14 +1,17 @@
-//! The target-independent loader side of BeamAsm: the operand massaging of
-//! erts/emulator/beam/jit/asm_load.c (`beam_load_emit_op`) that turns the operands of a
-//! specific instruction into the `ArgVal`s `beamasm_emit` hands the module assembler, the
-//! literals the load adds (`beamfile_add_literal`), and the coverage and error types of
+//! The target-independent loader side of BeamAsm: the operand verification and massaging of
+//! erts/emulator/beam/jit/asm_load.c (`beam_load_emit_op`) that turns the `BeamOpArg`s of a
+//! specific instruction straight into the `ArgVal`s `beamasm_emit` hands the module assembler,
+//! the literals the load adds (`beamfile_add_literal`), and the coverage and error types of
 //! erts/emulator/beam/jit/beam_jit_main.cpp, OTP-29.1.1. The module assembler driver itself is
 //! per target (`arm`, `x86`), as erts builds jit/ with exactly one of jit/arm or jit/x86.
 
 use arinsal_beam::BeamFile;
-use arinsal_beamasm::common::args::{ArgVal, REG_MASK};
+use arinsal_beamasm::common::args::ArgVal;
 pub use arinsal_beamops::{BeamFileLiterals, BifImport, LoaderState};
-use arinsal_beamops::{SpecificOperand, TransformArena};
+use arinsal_beamops::{
+    BeamOpArg, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X,
+    TAG_Y, TransformArena,
+};
 use arinsal_term::{Atom, Term};
 use std::cell::RefCell;
 
@@ -55,145 +58,229 @@ pub enum CompileError {
 const NIL: u64 = 0x3b;
 
 /// `make_small(value)`.
+#[inline(always)]
 fn make_small(value: i64) -> u64 {
     ((value as u64) << 4) | 0xf
 }
 
 /// `make_arityval(arity)` (`make_arityval_zero()` for zero).
+#[inline(always)]
 fn make_arityval(arity: u64) -> u64 {
     arity << 6
 }
 
-/// A word operand (`TAG_u`, `BeamLoadVerifyTag(stp, tag, TAG_u)`).
-fn word(operand: &SpecificOperand, sign: char) -> Result<u64, String> {
-    match operand {
-        SpecificOperand::Unsigned(value) => Ok(*value),
-        other => Err(format!("bad tag {other:?} for '{sign}'; expected u")),
+#[inline(always)]
+fn tag_letter(tag: u8) -> char {
+    TAG_TO_LETTER.get(usize::from(tag)).copied().unwrap_or('?')
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_operand(letter: u8) -> Box<str> {
+    format!("operand '{}' missing", char::from(letter)).into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_expected_tag(tag: u8, wanted: u8, slot: u8) -> Box<str> {
+    format!(
+        "bad tag {} for operand '{}'; expected {}",
+        tag_letter(tag),
+        char::from(slot),
+        tag_letter(wanted)
+    )
+    .into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_bad_tag(tag: u8, slot: u8) -> Box<str> {
+    match slot {
+        b'c' => format!("bad tag {} for tagged constant", tag_letter(tag)),
+        b's' => format!("bad tag {} for general source", tag_letter(tag)),
+        b'd' | b'S' => format!("bad tag {} for destination", tag_letter(tag)),
+        b'j' => format!(
+            "bad tag {}; expected {} or {}",
+            tag_letter(tag),
+            tag_letter(TAG_F),
+            tag_letter(TAG_P)
+        ),
+        other => format!("bad tag {} for '{}'", tag_letter(tag), char::from(other)),
+    }
+    .into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_import(index: u64) -> Box<str> {
+    format!("invalid import table index {index}").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_bad_sign(letter: u8) -> Box<str> {
+    format!("bad argument tag: {}", char::from(letter)).into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_bad_primitive(tag: u8) -> Box<str> {
+    format!("unsupported primitive type '{}'", tag_letter(tag)).into_boxed_str()
+}
+
+#[inline(always)]
+fn verify_tag(tag: u8, wanted: u8, slot: u8) -> Result<(), Box<str>> {
+    if tag == wanted {
+        Ok(())
+    } else {
+        Err(err_expected_tag(tag, wanted, slot))
     }
 }
 
-/// A `TAG_x` / `TAG_y` operand as `ArgVal`: the register number with the type index of a
-/// typed register (`{tr, Reg, Type}`) packed above `REG_MASK`, as the reader of the code
-/// chunk does; without a type table (stripped after compilation) a typed register is an
-/// ordinary one.
-// Port of erts/emulator/beam/beam_file.c:2415-2438 (read_code, register with type hint),
-// OTP-29.1.1.
-fn register(beam: &BeamFile, operand: &SpecificOperand) -> Result<ArgVal, String> {
-    let (index, type_index) = match *operand {
-        SpecificOperand::X(index) | SpecificOperand::Y(index) => (index, 0),
-        SpecificOperand::TypedX { index, type_index }
-        | SpecificOperand::TypedY { index, type_index } => {
-            let type_index = match beam.types.as_ref() {
-                Some(types) if (type_index as usize) < types.entries.len() => type_index,
-                Some(types) => {
-                    return Err(format!(
-                        "type index {type_index} out of range ({} entries)",
-                        types.entries.len()
-                    ));
-                }
-                None => 0,
-            };
-            (index, type_index)
-        }
-        _ => return Err(format!("{operand:?} is not a register")),
-    };
-    if index > REG_MASK {
-        return Err(format!("register {index} out of range"));
-    }
-    Ok(match operand {
-        SpecificOperand::X(_) | SpecificOperand::TypedX { .. } => {
-            ArgVal::typed_x(index, type_index)
-        }
-        _ => ArgVal::typed_y(index, type_index),
-    })
-}
-
-/// The operands of the specific instruction `specific` as `beamasm_emit` hands them to the
-/// module assembler: each operand verified and massaged according to the instruction's
-/// signature (`opc[specific_op].sign`), then the variable argument list by its primitive
-/// tags. `args` is cleared first.
-// Port of erts/emulator/beam/jit/asm_load.c:357-640 (beam_load_emit_op), OTP-29.1.1.
-pub fn beam_load_emit_op(
-    state: &LoaderState<'_>,
+/// `beam_load_emit_op`: single-pass verification and operand massaging directly from `BeamOp`
+/// arguments into `ArgVal`s, returning an 8-byte `Box<str>` error so the common `Ok(())` path
+/// needs no 24-byte `String` return slot on the stack.
+// Port of erts/emulator/beam/jit/asm_load.c:357-620 (beam_load_emit_op), OTP-29.1.1.
+pub(crate) fn beam_load_emit_op(
+    state: &mut LoaderState<'_>,
     sign: &str,
-    operands: &[SpecificOperand],
+    operands: &[BeamOpArg],
     args: &mut Vec<ArgVal>,
-) -> Result<(), String> {
-    let beam = state.beam();
+) -> Result<(), Box<str>> {
+    let imports_len = state.beam().imports.len() as u64;
     args.clear();
-    let mut rest = operands.iter();
-    for letter in sign.chars() {
-        let curr = rest
-            .next()
-            .ok_or_else(|| format!("operand '{letter}' missing"))?;
-        let arg = match (letter, curr) {
-            ('n', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('x' | 'd' | 'S' | 's', SpecificOperand::X(_) | SpecificOperand::TypedX { .. })
-            | ('y' | 'd' | 'S' | 's', SpecificOperand::Y(_) | SpecificOperand::TypedY { .. }) => {
-                register(beam, curr)?
+    if args.capacity() < operands.len() {
+        args.reserve(operands.len());
+    }
+    let sign_bytes = sign.as_bytes();
+    if operands.len() < sign_bytes.len() {
+        return Err(err_missing_operand(sign_bytes[operands.len()]));
+    }
+    for (&letter, &curr) in sign_bytes.iter().zip(operands.iter()) {
+        let tag = curr.ty;
+        let val = curr.val;
+        let arg = match letter {
+            b'n' => {
+                verify_tag(tag, TAG_N, b'n')?;
+                ArgVal::Immediate(NIL)
             }
-            ('a' | 'c' | 's', SpecificOperand::Atom(index)) => {
-                ArgVal::Immediate(Term::atom(Atom(*index)).tagged_word())
+            // `beamcodereader_read_next` already validated register & type indices and packed
+            // `reg | (type_index << 10)` into `curr.val`, matching `ArgVal::X`/`Y`.
+            b'x' => {
+                verify_tag(tag, TAG_X, b'x')?;
+                ArgVal::X(val as u32)
             }
-            ('c' | 's', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(make_small(*value)),
-            ('c' | 's', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('c' | 's' | 'q', SpecificOperand::Literal(index)) => ArgVal::Literal(*index),
-            ('t' | 'I' | 'W', operand) => ArgVal::Word(word(operand, letter)?),
-            ('A', operand) => ArgVal::Word(make_arityval(word(operand, letter)?)),
-            ('f' | 'j', SpecificOperand::Label(label)) => ArgVal::Label(*label),
-            // `BeamLoadVerifyTag(stp, tag, TAG_u)`, then `curr->type = TAG_f`.
-            ('L', operand) => ArgVal::Label(
-                u32::try_from(word(operand, letter)?).map_err(|_| "label number overflow")?,
-            ),
-            ('e', operand) => {
-                let index = word(operand, letter)?;
-                if index >= beam.imports.len() as u64 {
-                    return Err(format!("invalid import table index {index}"));
+            b'y' => {
+                verify_tag(tag, TAG_Y, b'y')?;
+                ArgVal::Y(val as u32)
+            }
+            b'a' => {
+                verify_tag(tag, TAG_A, b'a')?;
+                ArgVal::Immediate(Term::atom(Atom(val as u32)).tagged_word())
+            }
+            b'c' => match tag {
+                TAG_I => ArgVal::Immediate(make_small(val as i64)),
+                TAG_A => ArgVal::Immediate(Term::atom(Atom(val as u32)).tagged_word()),
+                TAG_N => ArgVal::Immediate(NIL),
+                TAG_Q => ArgVal::Literal(val as i64),
+                _ => return Err(err_bad_tag(tag, b'c')),
+            },
+            b's' => match tag {
+                TAG_X => ArgVal::X(val as u32),
+                TAG_Y => ArgVal::Y(val as u32),
+                TAG_I => ArgVal::Immediate(make_small(val as i64)),
+                TAG_A => ArgVal::Immediate(Term::atom(Atom(val as u32)).tagged_word()),
+                TAG_N => ArgVal::Immediate(NIL),
+                TAG_Q => ArgVal::Literal(val as i64),
+                _ => return Err(err_bad_tag(tag, b's')),
+            },
+            b'd' | b'S' => match tag {
+                TAG_X => ArgVal::X(val as u32),
+                TAG_Y => ArgVal::Y(val as u32),
+                _ => return Err(err_bad_tag(tag, letter)),
+            },
+            b't' | b'I' | b'W' => {
+                verify_tag(tag, TAG_U, letter)?;
+                ArgVal::Word(val)
+            }
+            b'A' => {
+                verify_tag(tag, TAG_U, b'A')?;
+                ArgVal::Word(make_arityval(val))
+            }
+            b'f' => {
+                verify_tag(tag, TAG_F, b'f')?;
+                ArgVal::Label(val as u32)
+            }
+            b'j' => match tag {
+                TAG_P => ArgVal::Label(0),
+                TAG_F => ArgVal::Label(val as u32),
+                _ => return Err(err_bad_tag(tag, b'j')),
+            },
+            // `BeamLoadVerifyTag(stp, tag, TAG_u)`, define label, `curr->type = TAG_f`.
+            b'L' => {
+                verify_tag(tag, TAG_U, b'L')?;
+                ArgVal::Label(state.define_label(val)?)
+            }
+            b'e' => {
+                verify_tag(tag, TAG_U, b'e')?;
+                if val >= imports_len {
+                    return Err(err_invalid_import(val));
                 }
-                ArgVal::Export(index as u32)
+                ArgVal::Export(val as u32)
             }
-            ('b', operand) => {
-                let index = word(operand, letter)?;
-                if index >= beam.imports.len() as u64 {
-                    return Err(format!("invalid import table index {index}"));
+            b'b' => {
+                verify_tag(tag, TAG_U, b'b')?;
+                if val >= imports_len {
+                    return Err(err_invalid_import(val));
                 }
-                ArgVal::Word(state.bif_function(index as usize)? as u64)
+                ArgVal::Word(state.bif_function(val as usize)? as u64)
             }
-            ('P', operand) => ArgVal::Word((word(operand, letter)? + 1) * 8),
-            ('l', SpecificOperand::FloatRegister(index)) => ArgVal::FReg(index * 8),
-            ('F', operand) => ArgVal::FunEntry(
-                u32::try_from(word(operand, letter)?).map_err(|_| "lambda index overflow")?,
-            ),
-            ('H', SpecificOperand::Label(label)) => ArgVal::Catch(*label),
-            ('M', operand) => ArgVal::BytePtr(word(operand, letter)?),
-            // `curr->type = 'I'` with the value as it is.
-            ('i', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(*value as u64),
-            ('i', SpecificOperand::Unsigned(value)) => ArgVal::Immediate(*value),
-            ('i', SpecificOperand::Atom(index)) => {
-                ArgVal::Immediate(Term::atom(Atom(*index)).tagged_word())
+            b'P' => {
+                verify_tag(tag, TAG_U, b'P')?;
+                ArgVal::Word((val + 1) * 8)
             }
-            (letter, other) => return Err(format!("bad tag {other:?} for '{letter}'")),
+            b'l' => {
+                verify_tag(tag, TAG_L, b'l')?;
+                ArgVal::FReg((val as u32) * 8)
+            }
+            b'q' => {
+                verify_tag(tag, TAG_Q, b'q')?;
+                ArgVal::Literal(val as i64)
+            }
+            b'F' => {
+                verify_tag(tag, TAG_U, b'F')?;
+                ArgVal::FunEntry(val as u32)
+            }
+            b'H' => {
+                verify_tag(tag, TAG_F, b'H')?;
+                ArgVal::Catch(val as u32)
+            }
+            b'M' => ArgVal::BytePtr(val),
+            // `curr->type = 'I'` with the value as it is (global atoms carry untagged index in
+            // `TAG_A`, so tag them here).
+            b'i' => match tag {
+                TAG_A => ArgVal::Immediate(Term::atom(Atom(val as u32)).tagged_word()),
+                _ => ArgVal::Immediate(val),
+            },
+            other => return Err(err_bad_sign(other)),
         };
         args.push(arg);
     }
-    // The variable argument list, by its primitive tags.
-    for curr in rest {
-        let arg = match curr {
-            SpecificOperand::SmallInt(value) => ArgVal::Immediate(make_small(*value)),
-            SpecificOperand::Nil => ArgVal::Immediate(NIL),
-            SpecificOperand::Atom(index) => {
-                ArgVal::Immediate(Term::atom(Atom(*index)).tagged_word())
-            }
-            SpecificOperand::Unsigned(value) => ArgVal::Word(*value),
+    // The variable argument list, by its primitive tags (asm_load.c:593-620).
+    for &curr in &operands[sign_bytes.len()..] {
+        let val = curr.val;
+        let arg = match curr.ty {
+            TAG_I => ArgVal::Immediate(make_small(val as i64)),
+            TAG_N => ArgVal::Immediate(NIL),
+            TAG_A => ArgVal::Immediate(Term::atom(Atom(val as u32)).tagged_word()),
             // asm_load.c:604-607: `TAG_v` is `'I'` with the arity header as is.
-            SpecificOperand::ArityVal(header) => ArgVal::Immediate(*header),
-            SpecificOperand::Label(label) => ArgVal::Label(*label),
-            SpecificOperand::X(_)
-            | SpecificOperand::TypedX { .. }
-            | SpecificOperand::Y(_)
-            | SpecificOperand::TypedY { .. } => register(beam, curr)?,
-            SpecificOperand::Literal(index) => ArgVal::Literal(*index),
-            other => return Err(format!("unsupported primitive type {other:?}")),
+            TAG_V => ArgVal::Immediate(val),
+            TAG_U => ArgVal::Word(val),
+            TAG_F => ArgVal::Label(val as u32),
+            TAG_X => ArgVal::X(val as u32),
+            TAG_Y => ArgVal::Y(val as u32),
+            TAG_Q => ArgVal::Literal(val as i64),
+            other => return Err(err_bad_primitive(other)),
         };
         args.push(arg);
     }

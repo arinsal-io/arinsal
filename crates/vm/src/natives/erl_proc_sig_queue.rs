@@ -7,12 +7,13 @@ use arinsal_beamasm::ProcessHeader;
 pub(crate) extern "C" fn dirty_process_handle_signals_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process(c_p, reg, i, |process, [target]| {
-        crate::erts_proc_sched_data(process, |process, esdp| {
-            crate::signals::dirty_process_handle_signals(process, esdp, target)
-        })
-        .expect("a dirty signal handler runs on a scheduler")
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let [target] = crate::bif_table::bif_args::<1>(reg);
+    crate::erts_proc_sched_data(process, |process, esdp| {
+        crate::signals::dirty_process_handle_signals(process, esdp, target)
     })
+    .expect("a dirty signal handler runs on a scheduler")
+    .word()
 }

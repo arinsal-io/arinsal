@@ -23,14 +23,6 @@ const MARKER_PASS_MAX: i8 = 4;
 
 type Marker = RecvMarker;
 
-/// Decode the small or bignum integer held in `ErtsRecvMarkerBlock.ref`.
-// Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
-fn marker_id(term: Term) -> Option<i64> {
-    term.as_small().or_else(|| {
-        arinsal_term::raw::bignum_to_i128(term).and_then(|value| i64::try_from(value).ok())
-    })
-}
-
 /// `ErtsRecvMarkerBlock`: the receive markers of a process, allocated when the first is.
 // Port of erts/emulator/beam/erl_message.h:324-332 (ErtsRecvMarkerBlock), OTP-29.1.1.
 #[repr(C)]
@@ -82,7 +74,7 @@ impl ReceiveMarkers {
     fn find(&self, id: Term) -> Option<usize> {
         self.refs
             .iter()
-            .position(|&term| arinsal_term::exact_eq(term, id))
+            .position(|&term| arinsal_term::raw::eq_recv_mark_id(term, id))
     }
 
     /// `ERTS_PROC_SIG_RECV_MARK_CLEAR_PENDING_SET_SAVE__`.
@@ -857,13 +849,13 @@ impl Process {
     /// `erts_msgq_recv_marker_bind`: a non-reference leaves the marker unused.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2238, OTP-29.1.1.
     pub(crate) fn bind_receive_marker(&mut self, marker: Term, reference: Term) {
-        if marker_id(marker).is_some()
+        if (marker.as_small().is_some() || marker.is_big())
             && let Some(blk) = self.recv_marker_block_mut()
             && let Some(ix) = blk.find(marker)
         {
-            match crate::signals::ref_id(reference) {
-                Some(_) => blk.refs[ix] = reference,
-                None => {
+            match reference.is_internal_ref() {
+                true => blk.refs[ix] = reference,
+                false => {
                     blk.unused += 1;
                     blk.refs[ix] = Term::atom(arinsal_term::atoms::UNDEFINED);
                     blk.marker[ix].pass = MARKER_PASS_MAX;
@@ -875,7 +867,7 @@ impl Process {
     /// `erts_msgq_recv_marker_clear`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2203, OTP-29.1.1.
     pub(crate) fn clear_receive_marker(&mut self, term: Term) {
-        if marker_id(term).is_none() && crate::signals::ref_id(term).is_none() {
+        if term.as_small().is_none() && !term.is_big() && !term.is_internal_ref() {
             return;
         }
         if let Some(blk) = self.recv_marker_block_mut()
@@ -927,7 +919,7 @@ impl Process {
     /// `reference`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2281, OTP-29.1.1.
     pub(crate) fn use_receive_marker(&mut self, term: Term) {
-        if crate::signals::ref_id(term).is_none() {
+        if !term.is_internal_ref() {
             return;
         }
         if let Some(ix) = self.recv_marker_block().and_then(|blk| blk.find(term)) {
@@ -981,7 +973,7 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
     match process.reserve_receive_marker() {
         Ok(marker) => crate::native_hooks::raw(marker),
         Err(_) => {
-            crate::native_hooks::set_error(process, "system_limit");
+            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
             0
         }
     }
@@ -1101,6 +1093,36 @@ mod tests {
         similar_asserts::assert_eq!(
             process.heap.abi.uniq,
             arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 2
+        );
+    }
+
+    #[test]
+    fn a_marker_bound_to_a_ref_is_found_by_a_copy_of_the_ref() {
+        // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__): a ref
+        // matches the marker's ref by its words, wherever the copy lives.
+        let mut process = Process::new(crate::boot::test_runtime());
+        process.init_in_place();
+        process.inbox.push_back(Term::small(1).unwrap());
+        let marker = process.reserve_receive_marker().unwrap();
+        let reference = crate::signals::reference(&mut process, 7);
+        let other = crate::signals::reference(&mut process, 8);
+        let copy = {
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+            arinsal_term::copy_struct(reference, &mut heap, arinsal_term::size_object(reference))
+                .unwrap()
+        };
+        assert_ne!(copy, reference);
+        process.bind_receive_marker(marker, reference);
+        let blk = process.recv_marker_block().unwrap();
+        assert!(blk.find(copy).is_some());
+        assert!(blk.find(other).is_none());
+        process.clear_receive_marker(copy);
+        assert!(
+            process
+                .recv_marker_block()
+                .unwrap()
+                .find(reference)
+                .is_none()
         );
     }
 

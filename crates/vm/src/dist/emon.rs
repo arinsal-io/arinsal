@@ -20,7 +20,7 @@ use arinsal_term::{Term, global_atoms};
 /// pid, a registered name (`erts_whereis_name_to_id`; a port or nobody resolves to no
 /// process), or an old incarnation of this node (no process). `Err` for anything else.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_MONITOR_P: `watched`), OTP-29.1.1.
-fn watched_process(watched: Term) -> Result<(Option<Pid>, Term), crate::VmError> {
+fn watched_process(watched: Term) -> Result<(Option<Pid>, Term), u64> {
     if let Some(pid) = watched.as_pid_data() {
         return Ok((Some(Pid::from_data(pid)), Term::NIL));
     }
@@ -43,7 +43,7 @@ pub(super) fn incoming_monitor(
     remote: Term,
     watched: Term,
     reference: Term,
-) -> Result<(), crate::VmError> {
+) -> Result<(), u64> {
     let (pid, name) = watched_process(watched)?;
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     if let Some(pid) = pid {
@@ -95,7 +95,7 @@ pub(super) fn incoming_demonitor(
     remote: Term,
     watched: Term,
     reference: Term,
-) -> Result<(), crate::VmError> {
+) -> Result<(), u64> {
     let (_node, _connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     if let Some(pid) = watched.as_pid_data() {
         let payload = Signal::DistDemonitor(Term::NON_VALUE);

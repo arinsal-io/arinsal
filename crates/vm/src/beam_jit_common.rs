@@ -148,13 +148,13 @@ fn unloaded_fun_error_handler(
     .and_then(Term::as_atom)
     .unwrap_or(arinsal_term::atoms::ERROR_HANDLER);
     let Ok(undefined_lambda) = arinsal_term::global_atoms().intern("undefined_lambda") else {
-        crate::native_hooks::set_error(process, "undef");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
     let mfa = crate::export::export_template((handler, undefined_lambda, 3));
     let Some(handler_export) = crate::export::find_function(&mfa, code_ix) else {
         process.heap.abi.current = std::ptr::null();
-        crate::native_hooks::set_error(process, "undef");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
     lambda_handler_call(process, registers, handler_export, module, fun, arity)
@@ -185,11 +185,11 @@ fn pending_purge_lambda(
         arinsal_term::global_atoms().intern("erts_code_purger"),
         arinsal_term::global_atoms().intern("pending_purge_lambda"),
     ) else {
-        crate::native_hooks::set_error(process, "undef");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
     let Some(export) = crate::export::active_export_entry((purger, function, 3)) else {
-        crate::native_hooks::set_error(process, "undef");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
     lambda_handler_call(process, registers, export, module, fun, arity)
@@ -313,7 +313,10 @@ pub extern "C" fn beam_jit_wait_timeout(
             // Port of erts/emulator/beam/erl_hl_timer.c:2786-2806 (erts_set_proc_timer_term).
             let Some(ms) = value.as_small().and_then(|ms| u32::try_from(ms).ok()) else {
                 receive_probe(process).release_receive_lock();
-                crate::native_hooks::set_error(process, "timeout_value");
+                // Port of erts/emulator/beam/error.h:154 (`EXC_TIMEOUT_VALUE`), OTP-29.1.1.
+                const EXC_TIMEOUT_VALUE: u64 =
+                    (12 << arinsal_term::exc::EXC_OFFSET) | arinsal_term::exc::EXC_ERROR;
+                process.heap.abi.exc.freason = EXC_TIMEOUT_VALUE;
                 process.msgq_set_save_first();
                 return 2; // RET_badarg
             };

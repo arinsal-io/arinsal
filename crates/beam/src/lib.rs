@@ -6,9 +6,9 @@
 use arinsal_etf::{BigInt, DecodeError, OwnedTerm, decode};
 use arinsal_spec::{BEAM_FORMAT_NUMBER, Opcode};
 
+mod erl_md5;
 mod scan;
 use flate2::read::{GzDecoder, ZlibDecoder};
-use md5::{Digest, Md5};
 pub use scan::{CodeScan, scan};
 use std::io::Read;
 
@@ -682,7 +682,7 @@ fn required<'a>(table: &ChunkTable<'a>, chunk: Chunk) -> Result<&'a [u8], BeamEr
 
 // Port of erts/emulator/beam/beam_file.c:1753 (beamfile_read's module checksum), OTP-29.1.1.
 fn module_checksum(table: &ChunkTable<'_>) -> [u8; 16] {
-    let mut digest = Md5::new();
+    let mut digest = erl_md5::ErtsMd5State::new();
     for data in table[..Chunk::FunT as usize].iter().flatten() {
         digest.update(data);
     }
@@ -690,7 +690,7 @@ fn module_checksum(table: &ChunkTable<'_>) -> [u8; 16] {
         digest.update(&fun_t[..4]);
         for entry in fun_t[4..].as_chunks::<24>().0 {
             digest.update(&entry[..20]);
-            digest.update([0; 4]);
+            digest.update(&[0; 4]);
         }
     }
     for chunk in [Chunk::LitT, Chunk::Meta, Chunk::Recs, Chunk::DbgB] {
@@ -698,7 +698,7 @@ fn module_checksum(table: &ChunkTable<'_>) -> [u8; 16] {
             digest.update(data);
         }
     }
-    digest.finalize().into()
+    digest.finish()
 }
 fn read_limited<R: Read>(
     reader: &mut R,

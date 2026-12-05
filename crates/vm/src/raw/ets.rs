@@ -15,7 +15,6 @@ struct DecentralizedReadSnapshotInfo {
     process: usize,
     work: Cell<Option<BegunSnapshot>>,
     result: UnsafeCell<[isize; ATOMICS_PER_CACHE_LINE]>,
-    structure_words: usize,
 }
 
 // SAFETY: the aux callback alone takes work and writes result. Only the requesting
@@ -41,7 +40,7 @@ pub(crate) fn snapshot_result_of(term: Term) -> Option<crate::db::CounterValues>
         let result = unsafe { &*info.result.get() };
         crate::db::CounterValues {
             size: result[crate::db::NITEMS_COUNTER_ID],
-            memory_words: info.structure_words + result[crate::db::MEM_COUNTER_ID].max(0) as usize,
+            memory_bytes: result[crate::db::MEM_COUNTER_ID],
         }
     })
 }
@@ -52,7 +51,6 @@ pub(crate) fn schedule_snapshot(
     process: &mut Process,
     esdp: &ErtsSchedulerData,
     work: BegunSnapshot,
-    structure_words: usize,
 ) -> Term {
     let refn = esdp.erts_sched_make_ref_in_array();
     let bin = MagicBin::with_erts_payload_size_and_refn(
@@ -61,7 +59,6 @@ pub(crate) fn schedule_snapshot(
             process: retain_snapshot_requester(process),
             work: Cell::new(Some(work)),
             result: UnsafeCell::new([0; ATOMICS_PER_CACHE_LINE]),
-            structure_words,
         },
         std::mem::size_of::<DecentralizedReadSnapshotInfo>(),
         refn,

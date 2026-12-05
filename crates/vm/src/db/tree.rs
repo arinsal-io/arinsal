@@ -1,13 +1,14 @@
 //! Port of erts/emulator/beam/erl_db_tree.c.
 
 use super::{EtsError, StoredTerm, Term, TreeDbTerm, cmp};
+use crate::db::NITEMS_COUNTER_ID;
 pub(super) use crate::db::dbterm::InsertResult;
+use crate::db::dbterm::db_free_term;
 use crate::db::dbterm::{
-    DbTreeStack, Link, SlotSearch, StackStorage, TreeDbHandle, slot_search, tree_insert,
+    DbTreeStack, Link, SlotSearch, StackStorage, TreeDbHandle, put_dbterm_tree, slot_search,
     tree_linkout, tree_put,
 };
 use crate::db::flxctr::FlxCtr;
-use crate::db::{MEM_COUNTER_ID, NITEMS_COUNTER_ID};
 use smallvec::SmallVec;
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
@@ -100,11 +101,6 @@ impl TreeRoot {
         Ok(end)
     }
 
-    /// `ERTS_DB_TABLE_MEM_COUNTER_ID` of a plain tree table (`erl_db.h:167`).
-    pub(super) fn object_memory_words(&self, counters: &FlxCtr) -> isize {
-        counters.read_centralized(MEM_COUNTER_ID)
-    }
-
     // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree,
     // do_free_tree_continue), OTP-29.1.1.
     pub(super) fn free_table_continue(&mut self, counters: &FlxCtr, reds: &mut isize) {
@@ -143,24 +139,22 @@ impl TreeRoot {
         key_clash_fail: bool,
     ) -> InsertResult {
         self.static_stack.get_mut().reset();
-        let new_words = object.db_size_words() as isize;
-        let result = tree_insert(&mut self.root, object, key, keypos, key_clash_fail);
-        match result {
-            InsertResult::Inserted => {
-                counters.add(NITEMS_COUNTER_ID, 1);
-                counters.add(MEM_COUNTER_ID, new_words);
-            }
-            InsertResult::Replaced(old_words) => {
-                counters.add(MEM_COUNTER_ID, new_words - old_words as isize);
-            }
-            InsertResult::Exists => {}
+        let result = put_dbterm_tree(
+            counters,
+            &mut self.root,
+            object,
+            key,
+            keypos,
+            key_clash_fail,
+        );
+        if result == InsertResult::Inserted {
+            counters.add(NITEMS_COUNTER_ID, 1);
         }
         result
     }
 
     /// Store the source object `term` under `key` in place, as `db_put_tree_common` does: an
-    /// equal key's block is reused (`replace_dbterm`), a new key gets a new block. Returns the
-    /// outcome and the accounting size of the stored object.
+    /// equal key's block is reused (`replace_dbterm`), a new key gets a new block.
     // Port of erts/emulator/beam/erl_db_tree.c (db_put_tree_common), OTP-29.1.1.
     pub(super) fn put_term(
         &mut self,
@@ -170,9 +164,10 @@ impl TreeRoot {
         keypos: usize,
         compressed: bool,
         key_clash_fail: bool,
-    ) -> Result<(InsertResult, usize), EtsError> {
+    ) -> Result<InsertResult, EtsError> {
         self.static_stack.get_mut().reset();
-        let (result, new_words) = put_tree_term(
+        let result = put_tree_term(
+            counters,
             &mut self.root,
             term,
             key,
@@ -180,17 +175,10 @@ impl TreeRoot {
             compressed,
             key_clash_fail,
         )?;
-        match result {
-            InsertResult::Inserted => {
-                counters.add(NITEMS_COUNTER_ID, 1);
-                counters.add(MEM_COUNTER_ID, new_words as isize);
-            }
-            InsertResult::Replaced(old_words) => {
-                counters.add(MEM_COUNTER_ID, new_words as isize - old_words as isize);
-            }
-            InsertResult::Exists => {}
+        if result == InsertResult::Inserted {
+            counters.add(NITEMS_COUNTER_ID, 1);
         }
-        Ok((result, new_words))
+        Ok(result)
     }
 
     /// Locate the update slot in the root protected by the table write lock.
@@ -214,17 +202,6 @@ impl TreeRoot {
         )
     }
 
-    /// Unlink the object with `key` and return it.
-    // Port of erts/emulator/beam/erl_db_tree.c (linkout_tree), OTP-29.1.1.
-    pub(super) fn linkout(
-        &mut self,
-        counters: &FlxCtr,
-        key: Term,
-        keypos: usize,
-    ) -> Option<TreeDbTerm> {
-        self.linkout_matching(counters, key, keypos, |_| true)
-    }
-
     /// Unlink the object with `key` for which `matches` holds, and return it.
     // Port of erts/emulator/beam/erl_db_tree.c (linkout_tree / linkout_object_tree),
     // OTP-29.1.1.
@@ -238,20 +215,24 @@ impl TreeRoot {
         let removed = tree_linkout(&mut self.root, key, keypos, &mut matches)?;
         self.static_stack.get_mut().reset();
         counters.add(NITEMS_COUNTER_ID, -1);
-        counters.add(MEM_COUNTER_ID, -(removed.db_size_words() as isize));
         Some(removed)
     }
 
-    /// Remove by key; the removed object's accounting size, for CA-tree memory updates.
+    /// Remove by key and free the object (`db_erase_tree_common`'s `free_term`).
     pub(super) fn remove_matching(
         &mut self,
         counters: &FlxCtr,
         key: Term,
         keypos: usize,
         matches: impl FnMut(&StoredTerm) -> bool,
-    ) -> Option<usize> {
-        self.linkout_matching(counters, key, keypos, matches)
-            .map(|removed| removed.db_size_words())
+    ) -> bool {
+        match self.linkout_matching(counters, key, keypos, matches) {
+            Some(removed) => {
+                db_free_term(counters, removed);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Find an edge object while saving the path to its slot when the stack is available.
@@ -325,27 +306,26 @@ impl TreeRoot {
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_put_tree_common), OTP-29.1.1.
 pub(super) fn put_tree_term(
+    counters: &FlxCtr,
     root: &mut Link,
     term: Term,
     key: Term,
     keypos: usize,
     compressed: bool,
     key_clash_fail: bool,
-) -> Result<(InsertResult, usize), EtsError> {
-    let mut new_words = 0;
-    let result = tree_put(root, key, keypos, key_clash_fail, |old| match old {
+) -> Result<InsertResult, EtsError> {
+    tree_put(root, key, keypos, key_clash_fail, |old| match old {
         Some(old) => {
-            StoredTerm::replace_from_input(old, term, compressed, keypos)?;
-            new_words = old.db_size_words();
+            StoredTerm::replace_from_input(counters, old, term, compressed, keypos)?;
             Ok(None)
         }
-        None => {
-            let new = StoredTerm::copy_for_table(term, compressed, keypos)?;
-            new_words = new.db_size_words();
-            Ok(Some(new))
-        }
-    })?;
-    Ok((result, new_words))
+        None => Ok(Some(StoredTerm::copy_for_table(
+            Some(counters),
+            term,
+            compressed,
+            keypos,
+        )?)),
+    })
 }
 
 impl TreeRoot {
@@ -528,7 +508,7 @@ mod tests {
         let tuple = TermBuilder::new(heap)
             .tuple(&[Term::small(key).unwrap(), Term::small(key * 2).unwrap()])
             .unwrap();
-        StoredTerm::copy_for_table::<crate::db::TreePrefix>(tuple, false, 1).unwrap()
+        StoredTerm::copy_for_table::<crate::db::TreePrefix>(None, tuple, false, 1).unwrap()
     }
 
     fn keys(root: &Link) -> Vec<i64> {
@@ -563,8 +543,9 @@ mod tests {
                 );
                 assert_eq!(model.insert(key), matches!(result, InsertResult::Inserted));
             } else {
-                let removed = tree.linkout(&counters, Term::small(key).unwrap(), 1);
-                assert_eq!(model.remove(&key), removed.is_some());
+                let removed =
+                    tree.remove_matching(&counters, Term::small(key).unwrap(), 1, |_| true);
+                assert_eq!(model.remove(&key), removed);
             }
             assert!(Node::validate(&tree.root), "round {round}");
             if round % 50 == 0 {

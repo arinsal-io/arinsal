@@ -1741,6 +1741,26 @@ pub fn boxed_header(term: Term) -> Option<u64> {
     (term.0 & 3 == 2).then(|| read_tagged(term.0, -2))
 }
 
+/// `erts_msgq_eq_recv_mark_id__`: the same word, or two boxed things (internal refs or
+/// bignums) with the same header and data words.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h:2092-2120 (erts_msgq_eq_recv_mark_id__),
+// OTP-29.1.1.
+#[inline]
+pub fn eq_recv_mark_id(term1: Term, term2: Term) -> bool {
+    if term1 == term2 {
+        return true;
+    }
+    let (Some(header1), Some(header2)) = (boxed_header(term1), boxed_header(term2)) else {
+        return false;
+    };
+    if header1 != header2 {
+        return false;
+    }
+    // Both are refs or bignums, whose `thing_arityval` is the header arity.
+    let arity = (header1 >> 6) as i64;
+    (1..=arity).all(|ix| read_tagged(term1.0, 8 * ix - 2) == read_tagged(term2.0, 8 * ix - 2))
+}
+
 /// Address of the first data word of a live tuple or record.
 // Port of erts/emulator/beam/erl_term_hashing.c (make_hash, tuple and record), OTP-29.1.1.
 #[inline(always)]

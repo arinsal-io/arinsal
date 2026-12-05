@@ -13,7 +13,10 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command;
 
-use arinsal_beamops::{OpSink, SpecificOperand, TransformArena};
+use arinsal_beamops::{
+    BeamOpArg, OpSink, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
+    TransformArena,
+};
 use arinsal_term::Term;
 use similar_asserts::assert_eq;
 
@@ -287,62 +290,53 @@ fn atom_word(name: &str) -> u64 {
 }
 
 /// asm_load.c `beam_load_emit_op` for the operand kinds of this module.
-fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, String> {
+fn massage(sign: &str, operands: &[BeamOpArg]) -> Result<Vec<ArgVal>, String> {
     let mut args = Vec::new();
     let mut rest = operands.iter();
     for letter in sign.chars() {
-        let curr = rest.next().ok_or("operand missing")?;
-        args.push(match (letter, curr) {
-            ('n', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('l', SpecificOperand::FloatRegister(index)) => ArgVal::FReg(index * 8),
-            ('x' | 'd' | 'S' | 's', SpecificOperand::X(index)) => ArgVal::X(*index),
-            ('x' | 'd' | 'S' | 's', SpecificOperand::TypedX { index, type_index }) => {
-                ArgVal::typed_x(*index, *type_index)
+        let curr = *rest.next().ok_or("operand missing")?;
+        args.push(match (letter, curr.ty) {
+            ('n', TAG_N) => ArgVal::Immediate(NIL),
+            ('l', TAG_L) => ArgVal::FReg((curr.val as u32) * 8),
+            ('x' | 'd' | 'S' | 's', TAG_X) => ArgVal::X(curr.val as u32),
+            ('y' | 'd' | 'S' | 's', TAG_Y) => ArgVal::Y(curr.val as u32),
+            ('a' | 'c' | 's' | 'i', TAG_A) => {
+                ArgVal::Immediate(Term::atom(arinsal_term::Atom(curr.val as u32)).word())
             }
-            ('y' | 'd' | 'S' | 's', SpecificOperand::Y(index)) => ArgVal::Y(*index),
-            ('y' | 'd' | 'S' | 's', SpecificOperand::TypedY { index, type_index }) => {
-                ArgVal::typed_y(*index, *type_index)
-            }
-            ('a' | 'c' | 's' | 'i', SpecificOperand::Atom(index)) => {
-                ArgVal::Immediate(Term::atom(arinsal_term::Atom(*index)).word())
-            }
-            ('c' | 's', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(make_small(*value)),
-            ('c' | 's', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('t' | 'I' | 'W', SpecificOperand::Unsigned(value)) => ArgVal::Word(*value),
-            ('A', SpecificOperand::Unsigned(value)) => ArgVal::Word(*value << 6),
-            ('A', SpecificOperand::ArityVal(value)) => ArgVal::Word(*value),
-            ('F', SpecificOperand::Unsigned(index)) => ArgVal::FunEntry(*index as u32),
-            ('P', SpecificOperand::Unsigned(value)) => ArgVal::Word((*value + 1) * 8),
-            ('f' | 'j', SpecificOperand::Label(label)) => ArgVal::Label(*label),
+            ('c' | 's', TAG_I) => ArgVal::Immediate(make_small(curr.val as i64)),
+            ('c' | 's', TAG_N) => ArgVal::Immediate(NIL),
+            ('t' | 'I' | 'W', TAG_U) => ArgVal::Word(curr.val),
+            ('A', TAG_U) => ArgVal::Word(curr.val << 6),
+            ('A', TAG_V) => ArgVal::Word(curr.val),
+            ('F', TAG_U) => ArgVal::FunEntry(curr.val as u32),
+            ('P', TAG_U) => ArgVal::Word((curr.val + 1) * 8),
+            ('f' | 'j', TAG_F) => ArgVal::Label(curr.val as u32),
+            ('j', TAG_P) => ArgVal::Label(0),
             // A defined label is verified as `TAG_u` and becomes `TAG_f`.
-            ('L', SpecificOperand::Unsigned(label)) => ArgVal::Label(*label as u32),
-            ('i', SpecificOperand::Unsigned(value)) => ArgVal::Immediate(*value),
-            ('c' | 'q' | 's', SpecificOperand::Literal(index)) => ArgVal::Literal(*index),
-            ('e', SpecificOperand::Unsigned(value)) => ArgVal::Export(*value as u32),
-            ('e', SpecificOperand::Export(index)) => ArgVal::Export(*index),
+            ('L', TAG_U) => ArgVal::Label(curr.val as u32),
+            ('i', TAG_U | TAG_I) => ArgVal::Immediate(curr.val),
+            ('c' | 'q' | 's', TAG_Q) => ArgVal::Literal(curr.val as i64),
+            ('e', TAG_U) => ArgVal::Export(curr.val as u32),
             // The BIF function pointer of an import: only `module_info`'s substituted
             // instructions take one here.
-            ('b', SpecificOperand::Unsigned(_)) => ArgVal::Word(TEST_FUNCTION_POINTER as u64),
-            (letter, other) => return Err(format!("bad tag {other:?} for '{letter}'")),
+            ('b', TAG_U) => ArgVal::Word(TEST_FUNCTION_POINTER as u64),
+            (letter, other) => return Err(format!("bad tag {other} for '{letter}'")),
         });
     }
-    for curr in rest {
-        args.push(match curr {
-            SpecificOperand::SmallInt(value) => ArgVal::Immediate(make_small(*value)),
-            SpecificOperand::Nil => ArgVal::Immediate(NIL),
-            SpecificOperand::Atom(index) => {
-                ArgVal::Immediate(Term::atom(arinsal_term::Atom(*index)).word())
-            }
-            SpecificOperand::Unsigned(value) => ArgVal::Word(*value),
-            SpecificOperand::Export(index) => ArgVal::Export(*index),
-            SpecificOperand::FloatRegister(index) => ArgVal::FReg(index * 8),
-            SpecificOperand::ArityVal(value) => ArgVal::Word(*value),
-            SpecificOperand::Literal(index) => ArgVal::Literal(*index),
-            SpecificOperand::Label(label) => ArgVal::Label(*label),
-            SpecificOperand::X(index) => ArgVal::X(*index),
-            SpecificOperand::TypedX { index, type_index } => ArgVal::typed_x(*index, *type_index),
-            SpecificOperand::Y(index) => ArgVal::Y(*index),
-            SpecificOperand::TypedY { index, type_index } => ArgVal::typed_y(*index, *type_index),
+    for &curr in rest {
+        args.push(match curr.ty {
+            TAG_I => ArgVal::Immediate(make_small(curr.val as i64)),
+            TAG_N => ArgVal::Immediate(NIL),
+            TAG_A => ArgVal::Immediate(Term::atom(arinsal_term::Atom(curr.val as u32)).word()),
+            TAG_U => ArgVal::Word(curr.val),
+            TAG_L => ArgVal::FReg((curr.val as u32) * 8),
+            TAG_V => ArgVal::Word(curr.val),
+            TAG_Q => ArgVal::Literal(curr.val as i64),
+            TAG_F => ArgVal::Label(curr.val as u32),
+            TAG_P => ArgVal::Label(0),
+            TAG_X => ArgVal::X(curr.val as u32),
+            TAG_Y => ArgVal::Y(curr.val as u32),
+            other => return Err(format!("unsupported primitive type {other}")),
         });
     }
     Ok(args)
@@ -372,7 +366,7 @@ impl OpSink for Loader<'_> {
         state: &mut arinsal_beamops::LoaderState<'_>,
         _op: u16,
         specific: u16,
-        operands: &[SpecificOperand],
+        operands: &[BeamOpArg],
     ) -> Result<(), String> {
         let info = arinsal_beamops::specific_op_info(specific).ok_or("no specific op")?;
         let a = massage(info.sign, operands)?;
@@ -514,7 +508,7 @@ fn emit_for_dump(
         function: ArgVal::Immediate(NIL),
         substituted: Vec::new(),
     };
-    arinsal_beamops::load_code(&beam, false, true, &mut TransformArena::new(), &mut loader)
+    arinsal_beamops::load_code(&beam, false, &mut TransformArena::new(), &mut loader)
         .map_err(|error| format!("{module_name}: {error:?}"))?;
     let spans = std::mem::take(&mut loader.spans);
     drop(loader);
@@ -708,8 +702,7 @@ fn erlc_module_runs_as_x86_native_code() {
         function: ArgVal::Immediate(NIL),
         substituted: Vec::new(),
     };
-    arinsal_beamops::load_code(&beam, false, true, &mut TransformArena::new(), &mut loader)
-        .unwrap();
+    arinsal_beamops::load_code(&beam, false, &mut TransformArena::new(), &mut loader).unwrap();
     let emitted = loader.emitted;
     let module_info = ArgVal::Immediate(atom_word("module_info"));
     assert!(
@@ -892,8 +885,7 @@ guard(X) when is_atom(X), is_function(X,1) -> true; guard(_) -> false.
         function: ArgVal::Immediate(NIL),
         substituted: Vec::new(),
     };
-    arinsal_beamops::load_code(&beam, false, true, &mut TransformArena::new(), &mut loader)
-        .unwrap();
+    arinsal_beamops::load_code(&beam, false, &mut TransformArena::new(), &mut loader).unwrap();
     let spans = std::mem::take(&mut loader.spans);
     drop(loader);
     let dump_blocks = full_dump_blocks(&dumps[1]);

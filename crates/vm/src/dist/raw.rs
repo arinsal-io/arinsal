@@ -1,9 +1,7 @@
 //! Port of erts/emulator/beam/dist.c (dist_seq_rbt_* and sequence cleanup), OTP-29.1.1.
 //! See erts/emulator/beam/dist.h (DistSeqNode) for the inline heap-fragment layout.
 
-use super::{
-    DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData, VmError, badarg,
-};
+use super::{DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData, badarg};
 use crate::erl_rbtree::raw::{Links, Rbt, YieldState};
 use crate::natives::external_dist::erts_make_dist_ext_copy;
 use crate::node_tables::DistEntry;
@@ -88,7 +86,7 @@ impl DistSeqTree {
         frag_id: u64,
         ctl_len: usize,
         edep: &mut ErtsDistExternal<&'dep DistEntry>,
-    ) -> Result<Option<DistInput<'dep>>, VmError> {
+    ) -> Result<Option<DistInput<'dep>>, u64> {
         let used = ctl_len.max(NODE_WORDS);
         let continuations = usize::try_from(frag_id - 1).map_err(|_| badarg())?;
         let words = dist_ext_words(continuations)
@@ -130,7 +128,7 @@ impl DistSeqTree {
         seq_id: u64,
         frag_id: u64,
         data: Option<ErtsDistExternalData>,
-    ) -> Result<Option<DistInput<'dep>>, VmError> {
+    ) -> Result<Option<DistInput<'dep>>, u64> {
         // SAFETY: the entry lock keeps every linked, initialized node live.
         let node = unsafe { self.0.lookup(|x| seq_id.cmp(&(*x).seq_id)) };
         if node.is_null() {

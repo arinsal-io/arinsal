@@ -539,6 +539,18 @@ impl Term {
         let data = (self.0 & !7) as *const u64;
         Some(f64::from_bits(crate::heap::load(data.wrapping_add(1))))
     }
+    /// `is_internal_ref(x)`: a boxed ref thing (ordinary, pid or magic) of this node.
+    // Port of erts/emulator/beam/erl_term.h (is_internal_ref), OTP-29.1.1.
+    #[inline(always)]
+    pub fn is_internal_ref(self) -> bool {
+        self.header().is_some_and(|header| header & 63 == REF)
+    }
+    /// `is_big(x)`: a boxed positive or negative bignum.
+    // Port of erts/emulator/beam/big.h (is_big), OTP-29.1.1.
+    #[inline(always)]
+    pub fn is_big(self) -> bool {
+        self.bignum_digit_count().is_some()
+    }
     /// Whether a boxed term is an internal magic reference.
     #[inline]
     pub fn is_magic_ref(self) -> bool {

@@ -17,7 +17,8 @@ use arinsal_beamasm::{
     types::{ArgType, TypedArg},
 };
 use arinsal_beamops::{
-    self as beamops, OpSink, SpecificOp, SpecificOperand, TransformArena, erts_tables,
+    self as beamops, BeamOpArg, OpSink, SpecificOp, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P,
+    TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y, TransformArena, erts_tables,
 };
 use arinsal_loader::{Coverage, CoverageLoadState, CoverageMode};
 use arinsal_term::{Atom, Term};
@@ -1200,7 +1201,8 @@ pub fn emit_parsed_module(
 /// The operation of `beamasm_emit`: a generic operation number with its operands.
 struct OpView<'a> {
     id: u16,
-    operands: &'a [SpecificOperand],
+    operands: &'a [BeamOpArg],
+    massaged: &'a [ArgVal],
 }
 
 impl OpView<'_> {
@@ -1208,7 +1210,7 @@ impl OpView<'_> {
         beamops::generic_op_name(self.id)
     }
 
-    fn operands(&self) -> &[SpecificOperand] {
+    fn operands(&self) -> &[BeamOpArg] {
         self.operands
     }
 }
@@ -1221,6 +1223,7 @@ struct ModuleCompiler<'a> {
     assembler: BeamModuleAssembler,
     compiled: Vec<CompiledFunction>,
     on_load: Option<usize>,
+    massaged: Vec<ArgVal>,
 }
 
 impl ModuleCompiler<'_> {
@@ -1239,14 +1242,15 @@ impl ModuleCompiler<'_> {
     }
 
     /// `i_func_info` names the function that `begin_function` started.
-    fn name_function(&mut self, operands: &[SpecificOperand]) -> Result<(), String> {
-        let (Some(SpecificOperand::Atom(atom)), Some(arity)) = (
-            operands.get(2),
+    fn name_function(&mut self, operands: &[BeamOpArg]) -> Result<(), String> {
+        let (Some(atom_op), Some(arity)) = (
+            operands.get(2).filter(|op| op.ty == TAG_A),
             operands.get(3).and_then(|operand| as_u32(Some(operand))),
         ) else {
             return Err("i_func_info expects atom and arity operands".to_owned());
         };
-        let name = beamops::atom_name(*atom).unwrap_or("<unknown>");
+        let atom = atom_op.val as u32;
+        let name = beamops::atom_name(atom).unwrap_or("<unknown>");
         let arity = arity.min(255) as u8;
         let index = self
             .compiled
@@ -1256,7 +1260,7 @@ impl ModuleCompiler<'_> {
         let function = &mut self.compiled[index];
         function.name = name;
         function.arity = arity;
-        function.atom = *atom;
+        function.atom = atom;
         self.assembler.name_dump_function(name, arity);
         Ok(())
     }
@@ -1268,18 +1272,41 @@ impl OpSink for ModuleCompiler<'_> {
         state: &mut beamops::LoaderState<'_>,
         op: u16,
         specific: u16,
-        operands: &[SpecificOperand],
+        operands: &[BeamOpArg],
     ) -> Result<(), String> {
         let id = i32::from(op);
-        let view = OpView { id: op, operands };
+        if id == erts_tables::GENOP_I_BS_CREATE_BIN_4 {
+            crate::beam_load_emit_op(state, "jItd", operands, &mut self.massaged).map_err(
+                |error| {
+                    let view = OpView {
+                        id: op,
+                        operands,
+                        massaged: &[],
+                    };
+                    describe(&view, &EmitError::Operand(error.into()))
+                },
+            )?;
+        }
         if id == erts_tables::GENOP_I_FUNC_LABEL_1 {
-            let label = as_u32(operands.first()).ok_or("i_func_label without a label")?;
+            let label = operands
+                .first()
+                .filter(|arg| arg.ty == TAG_U)
+                .ok_or("i_func_label without a label")?;
+            let label = state.define_label(label.val).map_err(String::from)?;
             self.begin_function(label);
+        } else if id == erts_tables::GENOP_LABEL_1 {
+            if let Some(arg) = operands.first().filter(|arg| arg.ty == TAG_U) {
+                state.define_label(arg.val).map_err(String::from)?;
+            }
         } else if id == erts_tables::GENOP_I_FUNC_INFO_4 {
+            state.enter_function().map_err(String::from)?;
             self.name_function(operands)?;
         } else if id == erts_tables::GENOP_ALIGNED_LABEL_2
             || id == erts_tables::GENOP_FUNC_PROLOGUE_2
         {
+            if let Some(arg) = operands.first().filter(|arg| arg.ty == TAG_U) {
+                state.define_label(arg.val).map_err(String::from)?;
+            }
             // The first label after the `func_info` is the entry label.
             if let Some(function) = self.compiled.last_mut()
                 && function.entry_label == 0
@@ -1292,14 +1319,22 @@ impl OpSink for ModuleCompiler<'_> {
             }
         } else if id == erts_tables::GENOP_ON_LOAD_0 {
             self.on_load = self.compiled.len().checked_sub(1);
+        } else if id == erts_tables::GENOP_INT_CODE_END_0 {
+            state.check_function_count().map_err(String::from)?;
         }
 
         let Self {
             assembler,
             ga,
             coverage,
+            massaged,
             ..
         } = self;
+        let view = OpView {
+            id: op,
+            operands,
+            massaged,
+        };
         let dump_enabled = assembler.dump_enabled();
         let start = if dump_enabled {
             assembler.code_offset()
@@ -1390,6 +1425,7 @@ fn emit_parsed_module_in_arena(
         assembler,
         compiled: Vec::new(),
         on_load: None,
+        massaged: Vec::new(),
     };
 
     // The lambdas of functions that are emitted get their table entries first, so the
@@ -1412,7 +1448,7 @@ fn emit_parsed_module_in_arena(
             .register_lambda(index as u32, lambda.label, total_arity, num_free)
             .map_err(|error| fail(format!("lambda {index}: {error:?}")))?;
     }
-    beamops::load_prepared_code(state, true, transform_arena, &mut compiler)
+    beamops::load_prepared_code(state, transform_arena, &mut compiler)
         .map_err(|error| fail(error.to_string()))?;
 
     let ModuleCompiler {
@@ -1632,13 +1668,13 @@ fn function_identity(ops: &[SpecificOp]) -> (String, u8, u32) {
     (name, arity, label)
 }
 
-fn as_u32(value: Option<&SpecificOperand>) -> Option<u32> {
-    match value? {
-        SpecificOperand::Label(value)
-        | SpecificOperand::Atom(value)
-        | SpecificOperand::Export(value) => Some(*value),
-        SpecificOperand::Unsigned(value) => u32::try_from(*value).ok(),
-        SpecificOperand::SmallInt(value) => u32::try_from(*value).ok(),
+fn as_u32(value: Option<&BeamOpArg>) -> Option<u32> {
+    let op = *value?;
+    match op.ty {
+        TAG_F | TAG_A => Some(op.val as u32),
+        TAG_P => Some(0),
+        TAG_U => u32::try_from(op.val).ok(),
+        TAG_I => u32::try_from(op.val as i64).ok(),
         _ => None,
     }
 }
@@ -1653,10 +1689,12 @@ fn call_target(op: &SpecificOp) -> Option<u32> {
 
 /// Maps `i_call_fun2` Safe operand: atom → Dynamic, lambda index → Lambda(id).
 // Port of erts/emulator/beam/jit/arm/ops.tab:879-880 (`aF`) and instr_fun.cpp:402-423, OTP-29.1.1.
-fn fun_call_tag(value: Option<&SpecificOperand>) -> Result<FunCallTag, EmitError> {
-    match value.ok_or_else(|| EmitError::Operand("missing call_fun2 tag".to_owned()))? {
-        SpecificOperand::Atom(index) => {
-            let name = beamops::atom_name(*index)
+fn fun_call_tag(value: Option<&BeamOpArg>) -> Result<FunCallTag, EmitError> {
+    let op = *value.ok_or_else(|| EmitError::Operand("missing call_fun2 tag".to_owned()))?;
+    match op.ty {
+        TAG_A => {
+            let index = op.val as u32;
+            let name = beamops::atom_name(index)
                 .ok_or_else(|| EmitError::Operand(format!("unknown call_fun2 atom {index}")))?;
             if name == "safe" {
                 Ok(FunCallTag::DynamicSafe)
@@ -1668,14 +1706,14 @@ fn fun_call_tag(value: Option<&SpecificOperand>) -> Result<FunCallTag, EmitError
                 )))
             }
         }
-        SpecificOperand::SmallInt(index) => {
-            let index = u32::try_from(*index).map_err(|_| {
+        TAG_I => {
+            let index = u32::try_from(op.val as i64).map_err(|_| {
                 EmitError::Operand("call_fun2 lambda index out of range".to_owned())
             })?;
             Ok(FunCallTag::Lambda(index))
         }
-        SpecificOperand::Unsigned(index) => {
-            let index = u32::try_from(*index).map_err(|_| {
+        TAG_U => {
+            let index = u32::try_from(op.val).map_err(|_| {
                 EmitError::Operand("call_fun2 lambda index out of range".to_owned())
             })?;
             Ok(FunCallTag::Lambda(index))
@@ -1695,34 +1733,29 @@ fn x_register(index: u32) -> Result<ArgVal, String> {
     }
 }
 
-fn arg(value: Option<&SpecificOperand>, beam: &BeamFile) -> Result<ArgVal, String> {
-    match value.ok_or_else(|| "missing operand".to_owned())? {
-        SpecificOperand::X(index) | SpecificOperand::TypedX { index, .. } => x_register(*index),
-        SpecificOperand::Y(index) | SpecificOperand::TypedY { index, .. } => Ok(ArgVal::Y(*index)),
-        SpecificOperand::Label(index) => Ok(ArgVal::Label(*index)),
+fn arg(value: Option<&BeamOpArg>, _beam: &BeamFile) -> Result<ArgVal, String> {
+    let op = *value.ok_or_else(|| "missing operand".to_owned())?;
+    match op.ty {
+        TAG_X => x_register(op.reg_index()),
+        TAG_Y => Ok(ArgVal::Y(op.reg_index())),
+        TAG_F => Ok(ArgVal::Label(op.val as u32)),
+        TAG_P => Ok(ArgVal::Label(0)),
         // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1.
         // The loader has already interned atoms. Export operands remain import slots.
-        SpecificOperand::Atom(index) => Ok(ArgVal::Immediate(Term::atom(Atom(*index)).word())),
-        SpecificOperand::Export(index) => beam
-            .imports
-            .get(*index as usize)
-            .map(|_| ArgVal::Export(*index))
-            .ok_or_else(|| format!("invalid import table index {index}")),
-        SpecificOperand::Literal(index) => Ok(ArgVal::Literal(*index)),
-        SpecificOperand::SmallInt(value) => {
-            Ok(ArgVal::Immediate((*value as u64).wrapping_shl(4) | 0xf))
-        }
-        SpecificOperand::Unsigned(value) => Ok(ArgVal::Immediate(*value)),
+        TAG_A => Ok(ArgVal::Immediate(Term::atom(Atom(op.val as u32)).word())),
+        TAG_Q => Ok(ArgVal::Literal(op.val as i64)),
+        TAG_I => Ok(ArgVal::Immediate(op.val.wrapping_shl(4) | 0xf)),
+        TAG_U => Ok(ArgVal::Immediate(op.val)),
         // Port of erts/emulator/beam/jit/asm_load.c:604-607 (case TAG_v), OTP-29.1.1:
         // preserve the tuple's make_arityval header immediate.
-        SpecificOperand::ArityVal(header) => Ok(ArgVal::Immediate(*header)),
-        SpecificOperand::Nil => Ok(ArgVal::Immediate(0x3b)),
+        TAG_V => Ok(ArgVal::Immediate(op.val)),
+        TAG_N => Ok(ArgVal::Immediate(0x3b)),
         _ => Err("operand form is not accepted by the module assembler".to_owned()),
     }
 }
 
 fn typed_arg(
-    value: Option<&SpecificOperand>,
+    value: Option<&BeamOpArg>,
     state: &beamops::LoaderState<'_>,
 ) -> Result<arinsal_beamasm::types::TypedArg, String> {
     Ok(arinsal_beamasm::types::TypedArg::new(
@@ -1735,25 +1768,23 @@ fn typed_arg(
 /// literal, otherwise `Any`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:229-282 (getTypeEntry, getTypeUnion),
 // OTP-29.1.1.
-fn operand_type(value: Option<&SpecificOperand>, state: &beamops::LoaderState<'_>) -> ArgType {
+fn operand_type(value: Option<&BeamOpArg>, state: &beamops::LoaderState<'_>) -> ArgType {
     match value {
-        Some(
-            SpecificOperand::TypedX { type_index, .. } | SpecificOperand::TypedY { type_index, .. },
-        ) => state
+        Some(op) if (op.ty == TAG_X || op.ty == TAG_Y) && op.reg_type() != 0 => state
             .beam()
             .types
             .as_ref()
-            .and_then(|table| table.entries.get(*type_index as usize))
+            .and_then(|table| table.entries.get(op.reg_type() as usize))
             .map_or(ArgType::ANY, |entry| ArgType {
                 union_bits: entry.union_bits,
                 min: entry.lower_bound,
                 max: entry.upper_bound,
                 unit: entry.unit,
             }),
-        Some(SpecificOperand::Literal(index)) => {
+        Some(op) if op.ty == TAG_Q => {
             state
                 .literals
-                .get(*index)
+                .get(op.val as i64)
                 .map_or(ArgType::ANY, |literal| ArgType {
                     union_bits: constant_type_union(literal),
                     min: None,
@@ -1766,13 +1797,13 @@ fn operand_type(value: Option<&SpecificOperand>, state: &beamops::LoaderState<'_
 }
 
 /// Whether OTP's Type chunk proves a BIF's map operand is exactly a map.
-fn operand_is_exact_map(value: Option<&SpecificOperand>, state: &beamops::LoaderState<'_>) -> bool {
+fn operand_is_exact_map(value: Option<&BeamOpArg>, state: &beamops::LoaderState<'_>) -> bool {
     operand_type(value, state).union_bits == arinsal_beamasm::types::type_id::MAP
 }
 
 /// Whether a typed BIF operand may be immediate, matching erts `maybe_one_of`.
 fn operand_maybe_one_of(
-    value: Option<&SpecificOperand>,
+    value: Option<&BeamOpArg>,
     state: &beamops::LoaderState<'_>,
     mask: u16,
 ) -> bool {
@@ -1783,28 +1814,31 @@ fn operand_maybe_one_of(
 // Port of erts/emulator/beam/beam_transform_helpers.c:54-110 (beam_load_map_key_sort),
 // OTP-29.1.1: a single pair is already sorted; several pairs need literal keys.
 /// `Live` of a bit-syntax match command: `nil` when the command cannot allocate.
-fn number(value: Option<&SpecificOperand>) -> Result<u32, String> {
-    match value {
-        Some(SpecificOperand::Label(value)) => Ok(*value),
-        Some(SpecificOperand::Unsigned(value)) => {
-            u32::try_from(*value).map_err(|_| "expected nonnegative integer operand".to_owned())
+fn number(value: Option<&BeamOpArg>) -> Result<u32, String> {
+    let Some(op) = value else {
+        return Err("expected nonnegative integer operand".to_owned());
+    };
+    match op.ty {
+        TAG_F => Ok(op.val as u32),
+        TAG_P => Ok(0),
+        TAG_U => {
+            u32::try_from(op.val).map_err(|_| "expected nonnegative integer operand".to_owned())
         }
         // TAG_i is still a tagged signed immediate; a few emitter paths use this helper for
         // operands that are defined as a label-or-integer word.
-        Some(SpecificOperand::SmallInt(value)) => {
-            u32::try_from(*value).map_err(|_| "expected nonnegative integer operand".to_owned())
-        }
+        TAG_I => u32::try_from(op.val as i64)
+            .map_err(|_| "expected nonnegative integer operand".to_owned()),
         _ => Err("expected nonnegative integer operand".to_owned()),
     }
 }
 
 /// Operand that is either an untagged count or an existing term for the bit-syntax API.
-fn small_or_arg(value: Option<&SpecificOperand>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
+fn small_or_arg(value: Option<&BeamOpArg>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
     match value {
-        Some(SpecificOperand::Unsigned(n)) if *n < (1 << 59) => {
-            Ok(ArgVal::Immediate((n << 4) | 0xf))
+        Some(op) if op.ty == TAG_U && op.val < (1 << 59) => {
+            Ok(ArgVal::Immediate((op.val << 4) | 0xf))
         }
-        Some(SpecificOperand::Unsigned(_)) => Err(EmitError::Operand(
+        Some(op) if op.ty == TAG_U => Err(EmitError::Operand(
             "unsigned operand does not fit a small integer".to_owned(),
         )),
         other => arg(other, beam).map_err(EmitError::Operand),
@@ -1813,25 +1847,24 @@ fn small_or_arg(value: Option<&SpecificOperand>, beam: &BeamFile) -> Result<ArgV
 
 /// Converts an untagged tuple arity to the header immediate used by BeamAsm.
 // Port of erts/emulator/beam/jit/asm_load.c:486-490 (case 'A'), OTP-29.1.1.
-fn arity_value(value: Option<&SpecificOperand>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
+fn arity_value(value: Option<&BeamOpArg>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
     match value {
-        Some(SpecificOperand::Unsigned(value)) => Ok(ArgVal::Immediate(*value << 6)),
-        Some(SpecificOperand::ArityVal(header)) => Ok(ArgVal::Immediate(*header)),
+        Some(op) if op.ty == TAG_U => Ok(ArgVal::Immediate(op.val << 6)),
+        Some(op) if op.ty == TAG_V => Ok(ArgVal::Immediate(op.val)),
         other => arg(other, beam).map_err(EmitError::Operand),
     }
 }
 
 /// Preserves a flags value as an operand for the module assembler's `bs_get_flags`.
-fn bs_flags_arg(value: Option<&SpecificOperand>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
+fn bs_flags_arg(value: Option<&BeamOpArg>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
     match value {
-        Some(SpecificOperand::Literal(index)) => Ok(ArgVal::Literal(*index)),
-        Some(SpecificOperand::Unsigned(flags)) => Ok(ArgVal::Word(*flags)),
-        Some(SpecificOperand::SmallInt(flags)) => Ok(ArgVal::Word(*flags as u64)),
+        Some(op) if op.ty == TAG_Q => Ok(ArgVal::Literal(op.val as i64)),
+        Some(op) if op.ty == TAG_U || op.ty == TAG_I => Ok(ArgVal::Word(op.val)),
         other => arg(other, beam).map_err(EmitError::Operand),
     }
 }
 
-fn count_at_least(args: &[SpecificOperand], minimum: usize, name: &str) -> Result<(), EmitError> {
+fn count_at_least(args: &[BeamOpArg], minimum: usize, name: &str) -> Result<(), EmitError> {
     if args.len() < minimum {
         Err(EmitError::Operand(format!(
             "{name} expects at least {minimum} operands, got {}",
@@ -1842,7 +1875,7 @@ fn count_at_least(args: &[SpecificOperand], minimum: usize, name: &str) -> Resul
     }
 }
 
-fn tuple_byte_offset(value: Option<&SpecificOperand>) -> Result<u32, String> {
+fn tuple_byte_offset(value: Option<&BeamOpArg>) -> Result<u32, String> {
     // ARM tuple loads use zero-based positions after the tuple header word.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-389, OTP-29.1.1.
     number(value)?
@@ -1990,7 +2023,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_I_FUNC_INFO_4 => {
                 count(4)?;
                 let atom = |index: usize| match args.get(index) {
-                    Some(SpecificOperand::Atom(value)) => Ok(Term::atom(Atom(*value)).word()),
+                    Some(op) if op.ty == TAG_A => Ok(Term::atom(Atom(op.val as u32)).word()),
                     _ => Err(EmitError::Operand(
                         "i_func_info expects atom operands".to_owned(),
                     )),
@@ -2128,13 +2161,12 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             }
             let mut indices = Vec::with_capacity(registers);
             for register in &args[1..] {
-                let (SpecificOperand::Y(index) | SpecificOperand::TypedY { index, .. }) = register
-                else {
+                if register.ty != TAG_Y {
                     return Err(EmitError::Operand(
                         "init_yregs list must contain Y registers".to_owned(),
                     ));
-                };
-                indices.push(*index);
+                }
+                indices.push(register.reg_index());
             }
             assembler.init_yregs_list(&indices)?;
             Ok(())
@@ -2415,7 +2447,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         count(3)?;
                         let external = matches!(
                             args.get(2),
-                            Some(SpecificOperand::Atom(index)) if beamops::atom_name(*index) == Some("external")
+                            Some(op) if op.ty == TAG_A && beamops::atom_name(op.val as u32) == Some("external")
                         );
                         let module = Term::atom(state.module_atom()).word();
                         assembler.emit_is_record_accessible(
@@ -2631,9 +2663,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     "binary segments must have six operands".to_owned(),
                 ));
             }
-            let mut operands = Vec::with_capacity(args.len());
-            crate::beam_load_emit_op(state, "jItd", args, &mut operands)
-                .map_err(EmitError::Operand)?;
+            let operands = op.massaged;
             let string =
                 ArgVal::Immediate(arinsal_term::Term::atom(arinsal_term::atoms::STRING).word());
             for segment in operands[4..].as_chunks::<6>().0 {
@@ -2690,7 +2720,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             }
             let bif = state
                 .bif_function(import as usize)
-                .map_err(EmitError::Operand)?;
+                .map_err(|e| EmitError::Operand(e.into()))?;
             assembler.emit_i_bif(bif, &sources, fail, value(bif_at + 1)?)
         }
         EmitterKind::Records => {
@@ -2823,7 +2853,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             // Port of erts/emulator/beam/jit/arm/instr_float.cpp:55-232, OTP-29.1.1.
             let fr = |index: usize| -> Result<u32, EmitError> {
                 match args.get(index) {
-                    Some(SpecificOperand::FloatRegister(register)) => Ok(*register),
+                    Some(op) if op.ty == TAG_L => Ok(op.val as u32),
                     _ => Err(EmitError::Operand("expected a float register".to_owned())),
                 }
             };
@@ -3021,15 +3051,20 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa),
             // OTP-29.1.1: `bif_table[e->bif_number].f` of the active export, called through
             // `call_bif_shared` with this function's MFA.
-            let (Some(SpecificOperand::Atom(module)), Some(SpecificOperand::Atom(function))) =
-                (args.first(), args.get(1))
-            else {
+            let (Some(module_op), Some(function_op)) = (
+                args.first().filter(|op| op.ty == TAG_A),
+                args.get(1).filter(|op| op.ty == TAG_A),
+            ) else {
                 return Err(EmitError::Operand("call_bif_mfa operands".to_owned()));
             };
             let arity = u8::try_from(n(2)?)
                 .map_err(|_| EmitError::Operand("call_bif_mfa arity".to_owned()))?;
-            let func = crate::raw::bif_mfa(*module, *function, u32::from(arity))
-                .map_err(EmitError::Operand)?;
+            let func = crate::raw::bif_mfa(
+                module_op.val as u32,
+                function_op.val as u32,
+                u32::from(arity),
+            )
+            .map_err(EmitError::Operand)?;
             assembler.emit_call_bif_mfa(func, ga.call_bif_shared())
         }
         EmitterKind::Construct => match GENERIC {
@@ -3106,7 +3141,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     .collect::<Result<Vec<_>, String>>()?;
                 let reuse = matches!(
                     args.first(),
-                    Some(SpecificOperand::Atom(index)) if beamops::atom_name(*index) == Some("reuse")
+                    Some(op) if op.ty == TAG_A && beamops::atom_name(op.val as u32) == Some("reuse")
                 );
                 assembler.emit_update_record(reuse, value(2)?, value(3)?, arity, &updates)
             }
@@ -3240,7 +3275,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 let bif = state
                     .bif_function(import as usize)
-                    .map_err(EmitError::Operand)?;
+                    .map_err(|e| EmitError::Operand(e.into()))?;
                 assembler.dispatch_light_bif(ga.call_light_bif(), import, bif)
             }
             erts_tables::GENOP_I_CALL_EXT_LAST_2 => {
@@ -3344,7 +3379,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         };
                         let bif = state
                             .bif_function(import as usize)
-                            .map_err(EmitError::Operand)?;
+                            .map_err(|e| EmitError::Operand(e.into()))?;
                         assembler.emit_i_bif(
                             bif,
                             &[value(key_at)?, value(map_at)?],
@@ -3487,7 +3522,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 // The base is a full machine word, so a negative base arrives as its
                 // two's-complement bit pattern.
                 let base = match args.get(2) {
-                    Some(SpecificOperand::Unsigned(word)) => *word,
+                    Some(op) if op.ty == TAG_U => op.val,
                     _ => {
                         return Err(EmitError::Operand(
                             "jump table base must be an integer".to_owned(),
@@ -3571,14 +3606,14 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     }
                     let word = |index: usize| -> Result<u64, EmitError> {
                         match args.get(index) {
-                            Some(SpecificOperand::Unsigned(word)) => Ok(*word),
+                            Some(op) if op.ty == TAG_U => Ok(op.val),
                             _ => Err(EmitError::Operand(
                                 "bitstring match command expects an integer operand".to_owned(),
                             )),
                         }
                     };
                     let live_at = |index: usize| -> Result<Option<u32>, EmitError> {
-                        if matches!(args.get(index), Some(SpecificOperand::Nil)) {
+                        if matches!(args.get(index), Some(op) if op.ty == TAG_N) {
                             Ok(None)
                         } else {
                             n(index).map(Some)
@@ -3592,12 +3627,12 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     };
                     let mut commands = Vec::new();
                     while at < args.len() {
-                        let Some(SpecificOperand::Atom(index)) = args.get(at) else {
+                        let Some(atom_op) = args.get(at).filter(|op| op.ty == TAG_A) else {
                             return Err(EmitError::Operand(
                                 "bitstring match expects command atoms".to_owned(),
                             ));
                         };
-                        let Some(name) = beamops::atom_name(*index) else {
+                        let Some(name) = beamops::atom_name(atom_op.val as u32) else {
                             return Err(EmitError::Operand(
                                 "bitstring match command atom is out of range".to_owned(),
                             ));

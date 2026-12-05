@@ -480,12 +480,14 @@ impl Module {
         if 2 * found.len() > u32::MAX as usize {
             return Err(LoadError::Limit);
         }
-        let mut labels = HashMap::with_capacity(found.len());
+        let label_count = file.code.label_count as usize;
+        let mut labels = vec![usize::MAX; label_count + 1];
         let mut functions = Vec::with_capacity(found.len());
         let mut function_atoms = Vec::with_capacity(found.len());
         let mut nif_stubs: Option<Vec<(&'static str, u8)>> = None;
+        let names = global_atoms();
         for function in found {
-            let name = global_atoms()
+            let name = names
                 .text(function.atom)
                 .ok_or(LoadError::Index("atom", function.atom.0))?;
             // A native-only module has no instruction stream; a function is named by the
@@ -499,10 +501,19 @@ impl Module {
                     .get_or_insert_with(Vec::new)
                     .push((name, function.arity));
             }
-            labels.insert(function.entry_label, start + 1);
+            let lbl = function.entry_label as usize;
+            if lbl >= labels.len() {
+                labels.resize(lbl + 1, usize::MAX);
+            }
+            labels[lbl] = start + 1;
         }
         for lambda in &file.lambdas {
-            if !labels.contains_key(&lambda.label) {
+            if labels
+                .get(lambda.label as usize)
+                .copied()
+                .unwrap_or(usize::MAX)
+                == usize::MAX
+            {
                 return Err(LoadError::Index("label", lambda.label));
             }
             let arity = lambda
@@ -537,38 +548,38 @@ pub fn file_atoms(file: &BeamFile) -> Result<&[u32], LoadError> {
         .map_err(|(index, _)| LoadError::Atom(file.atoms.get(index).unwrap_or_default().to_owned()))
 }
 
-/// The import table of a module.
+/// The import table of a module, with one extra slot reserved for `error_handler:breakpoint/3`.
 pub(crate) fn build_imports(file: &BeamFile) -> Result<Vec<Import>, LoadError> {
     let atom_ids = file_atoms(file)?;
-    file.imports
-        .iter()
-        .map(|item| {
-            let module_atom = Atom(
-                *atom_ids
-                    .get(item.module_atom as usize - 1)
-                    .ok_or(LoadError::Index("atom", item.module_atom))?,
-            );
-            let function_atom = Atom(
-                *atom_ids
-                    .get(item.function_atom as usize - 1)
-                    .ok_or(LoadError::Index("atom", item.function_atom))?,
-            );
-            // The names are the text of the atoms the file's table put.
-            let module = global_atoms()
-                .text(module_atom)
-                .ok_or(LoadError::Index("atom", item.module_atom))?;
-            let function = global_atoms()
-                .text(function_atom)
-                .ok_or(LoadError::Index("atom", item.function_atom))?;
-            Ok(Import {
-                module_atom,
-                function_atom,
-                module,
-                function,
-                arity: item.arity as u8,
-            })
-        })
-        .collect::<Result<Vec<_>, LoadError>>()
+    let names = global_atoms();
+    let mut imports = Vec::with_capacity(file.imports.len() + 1);
+    for item in &file.imports {
+        let module_atom = Atom(
+            *atom_ids
+                .get(item.module_atom as usize - 1)
+                .ok_or(LoadError::Index("atom", item.module_atom))?,
+        );
+        let function_atom = Atom(
+            *atom_ids
+                .get(item.function_atom as usize - 1)
+                .ok_or(LoadError::Index("atom", item.function_atom))?,
+        );
+        // The names are the text of the atoms the file's table put.
+        let module = names
+            .text(module_atom)
+            .ok_or(LoadError::Index("atom", item.module_atom))?;
+        let function = names
+            .text(function_atom)
+            .ok_or(LoadError::Index("atom", item.function_atom))?;
+        imports.push(Import {
+            module_atom,
+            function_atom,
+            module,
+            function,
+            arity: item.arity as u8,
+        });
+    }
+    Ok(imports)
 }
 
 /// The import every module gets for `error_handler:breakpoint/3`.
@@ -588,35 +599,37 @@ pub(crate) fn push_breakpoint_import(imports: &mut Vec<Import>) -> Result<u32, L
     Ok(index)
 }
 
-/// The export slots of a module; `labels` maps an entry label to its code index.
+/// The export slots of a module; `labels` maps an entry label to its code index (`usize::MAX` if absent).
 pub(crate) fn build_exports(
     file: &BeamFile,
-    labels: &HashMap<u32, usize>,
+    labels: &[usize],
 ) -> Result<Vec<Arc<ExportSlot>>, LoadError> {
     let atom_ids = file_atoms(file)?;
-    file.exports
-        .iter()
-        .map(|item| {
-            let target = *labels
-                .get(&item.label)
-                .ok_or(LoadError::Index("label", item.label))?;
-            let module_atom = Atom(atom_ids[0]);
-            let function_atom = Atom(
-                *atom_ids
-                    .get(item.function_atom as usize - 1)
-                    .ok_or(LoadError::Index("atom", item.function_atom))?,
-            );
-            let names = global_atoms();
-            Ok(Arc::new(ExportSlot {
-                module: names.text(module_atom).ok_or(LoadError::Index("atom", 1))?,
-                function: names
-                    .text(function_atom)
-                    .ok_or(LoadError::Index("atom", item.function_atom))?,
-                arity: item.arity as u8,
-                module_atom,
-                function_atom,
-                target_index: target,
-            }))
-        })
-        .collect::<Result<Vec<_>, LoadError>>()
+    let module_atom = Atom(atom_ids[0]);
+    let names = global_atoms();
+    let module = names.text(module_atom).ok_or(LoadError::Index("atom", 1))?;
+    let mut exports = Vec::with_capacity(file.exports.len());
+    for item in &file.exports {
+        let target = labels
+            .get(item.label as usize)
+            .copied()
+            .filter(|&target| target != usize::MAX)
+            .ok_or(LoadError::Index("label", item.label))?;
+        let function_atom = Atom(
+            *atom_ids
+                .get(item.function_atom as usize - 1)
+                .ok_or(LoadError::Index("atom", item.function_atom))?,
+        );
+        exports.push(Arc::new(ExportSlot {
+            module,
+            function: names
+                .text(function_atom)
+                .ok_or(LoadError::Index("atom", item.function_atom))?,
+            arity: item.arity as u8,
+            module_atom,
+            function_atom,
+            target_index: target,
+        }));
+    }
+    Ok(exports)
 }

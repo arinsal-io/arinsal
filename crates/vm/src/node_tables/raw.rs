@@ -18,11 +18,11 @@ use std::sync::atomic::Ordering;
 
 /// Build the debug view of the global `monitor_nodes` subscription list.
 // Port of erts/emulator/beam/dist.c (erts_processes_monitoring_nodes, nodes_monitor_info), OTP-29.1.1.
-pub(crate) fn erts_processes_monitoring_nodes(
-    process: &mut crate::Process,
-) -> Result<Term, crate::VmError> {
+pub(crate) fn erts_processes_monitoring_nodes(process: &mut crate::Process) -> Term {
     use super::{NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_VISIBLE};
-    let scheduler = process.runtime.scheduler()?;
+    let Ok(scheduler) = process.runtime.scheduler() else {
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_UNDEF);
+    };
     let mut result = Term::NIL;
     scheduler.with_thread_progress_blocked(|| {
         let monitors = lock_nodes_monitors();
@@ -58,7 +58,7 @@ pub(crate) fn erts_processes_monitoring_nodes(
             }
         }
     });
-    Ok(result)
+    result
 }
 
 /// Borrow the entry for no longer than its counted reference.

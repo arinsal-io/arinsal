@@ -219,8 +219,12 @@ impl TableReadGuard<'_> {
                                 crate::db::hash::HashModifyAction::Delete
                             }
                             (SelectModify::Replace, Some(result)) => {
-                                let replacement =
-                                    StoredTerm::copy_for_table(result, compressed, keypos)?;
+                                let replacement = StoredTerm::copy_for_table(
+                                    Some(&tb.common().counters),
+                                    result,
+                                    compressed,
+                                    keypos,
+                                )?;
                                 crate::db::hash::HashModifyAction::Replace(replacement)
                             }
                             _ => crate::db::hash::HashModifyAction::Keep,

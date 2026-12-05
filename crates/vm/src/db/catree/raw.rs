@@ -323,10 +323,7 @@ unsafe fn free_subtree(
                 reds,
                 &mut |object| {
                     counters.add(NITEMS_COUNTER_ID, -1);
-                    counters.add(
-                        crate::db::MEM_COUNTER_ID,
-                        -(object.db_size_words() as isize),
-                    );
+                    crate::db::dbterm::db_free_term(counters, object);
                     *deleted += 1;
                 },
             );

@@ -11,31 +11,45 @@ use crate::erts_tables::{GENOP_FUNC_INFO_3, GENOP_INT_CODE_END_0, GENOP_LABEL_1,
 use arinsal_beam::BeamFile;
 use arinsal_term::Atom;
 
+use std::num::NonZeroU32;
+
 /// `ERTS_BEAM_MAX_OPARGS`: the arguments `def_args` holds without a separate allocation.
 pub(crate) const ERTS_BEAM_MAX_OPARGS: usize = 8;
 
 // The `TAG_*` of beam_opcodes.h: the compiler's operand types, then the loader's.
-pub(crate) const TAG_U: u8 = 0;
-pub(crate) const TAG_I: u8 = 1;
-pub(crate) const TAG_A: u8 = 2;
-pub(crate) const TAG_X: u8 = 3;
-pub(crate) const TAG_Y: u8 = 4;
-pub(crate) const TAG_F: u8 = 5;
-#[allow(dead_code)]
-pub(crate) const TAG_H: u8 = 6;
-#[allow(dead_code)]
-pub(crate) const TAG_Z: u8 = 7;
-pub(crate) const TAG_N: u8 = 8;
-pub(crate) const TAG_P: u8 = 9;
-#[allow(dead_code)]
-pub(crate) const TAG_R: u8 = 10;
-pub(crate) const TAG_V: u8 = 11;
-pub(crate) const TAG_L: u8 = 12;
-pub(crate) const TAG_Q: u8 = 13;
-pub(crate) const TAG_O: u8 = 14;
+/// Unsigned immediate (`TAG_u`).
+pub const TAG_U: u8 = 0;
+/// Small signed immediate (`TAG_i`).
+pub const TAG_I: u8 = 1;
+/// Atom (`TAG_a`).
+pub const TAG_A: u8 = 2;
+/// X register (`TAG_x`).
+pub const TAG_X: u8 = 3;
+/// Y register (`TAG_y`).
+pub const TAG_Y: u8 = 4;
+/// Non-zero label (`TAG_f`).
+pub const TAG_F: u8 = 5;
+/// Character / header tag (`TAG_h`).
+pub const TAG_H: u8 = 6;
+/// Extended tag (`TAG_z`).
+pub const TAG_Z: u8 = 7;
+/// Nil (`TAG_n`).
+pub const TAG_N: u8 = 8;
+/// Zero label (`TAG_p`).
+pub const TAG_P: u8 = 9;
+/// Register x(0) shorthand (`TAG_r`).
+pub const TAG_R: u8 = 10;
+/// Tuple arity header (`TAG_v`).
+pub const TAG_V: u8 = 11;
+/// Float register (`TAG_l`).
+pub const TAG_L: u8 = 12;
+/// Literal table index (`TAG_q`).
+pub const TAG_Q: u8 = 13;
+/// Overflow tag (`TAG_o`).
+pub const TAG_O: u8 = 14;
 
 /// `tag_to_letter[]` of beam_opcodes.c.
-pub(crate) const TAG_TO_LETTER: [char; 15] = [
+pub const TAG_TO_LETTER: [char; 15] = [
     'u', 'i', 'a', 'x', 'y', 'f', 'h', 'z', 'n', 'p', 'r', 'v', 'l', 'q', 'o',
 ];
 
@@ -43,81 +57,105 @@ pub(crate) const TAG_TO_LETTER: [char; 15] = [
 const NIL: u64 = 0;
 
 /// `MAX_REG`: the number of X and Y registers.
-pub(crate) const MAX_REG: u64 = 1024;
+pub const MAX_REG: u64 = 1024;
 /// `REG_MASK` is below `1 << 10`: the type table index of a typed register is stored above it.
-pub(crate) const REG_TYPE_SHIFT: u32 = 10;
+pub const REG_TYPE_SHIFT: u32 = 10;
 
 /// `BeamOpArg`: an operand with its tag. An atom operand holds its global atom index, as erts
 /// holds the atom term.
+// Port of erts/emulator/beam/beam_file.h:254-258 (BeamOpArg), OTP-29.1.1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct BeamOpArg {
+pub struct BeamOpArg {
     /// `TAG_xyz`.
     pub ty: u8,
+    /// Operand value (for `TAG_X`/`TAG_Y`, `reg_index | (type_index << REG_TYPE_SHIFT)`).
     pub val: u64,
 }
 
 impl BeamOpArg {
-    pub(crate) const fn new(ty: u8, val: u64) -> Self {
+    /// Constructs a tagged operand.
+    #[inline(always)]
+    pub const fn new(ty: u8, val: u64) -> Self {
         Self { ty, val }
+    }
+
+    /// Register index of a `TAG_X`/`TAG_Y` operand (`val & REG_MASK`).
+    #[inline(always)]
+    pub const fn reg_index(self) -> u32 {
+        (self.val & (MAX_REG - 1)) as u32
+    }
+
+    /// Type-table index packed into a `TAG_X`/`TAG_Y` operand (`val >> REG_TYPE_SHIFT`).
+    #[inline(always)]
+    pub const fn reg_type(self) -> u32 {
+        (self.val >> REG_TYPE_SHIFT) as u32
     }
 }
 
-/// An index into the blocks of a [`BeamOpAllocator`]: the `BeamOp *` of erts.
+/// An index into the blocks of a [`BeamOpAllocator`]: the `BeamOp *` of erts, stored as
+/// `index + 1` so `Option<OpId>` is 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OpId(u32);
+pub(crate) struct OpId(NonZeroU32);
+
+impl OpId {
+    #[inline(always)]
+    const fn from_index(index: usize) -> Self {
+        Self(NonZeroU32::new(index as u32 + 1).expect("op index overflow"))
+    }
+
+    #[inline(always)]
+    const fn index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
 
 /// `BeamOp`.
+// Port of erts/emulator/beam/beam_file.h:260-274 (BeamOp), OTP-29.1.1.
 #[derive(Clone, Debug)]
 pub(crate) struct BeamOp {
     /// Opcode: the number of a generic instruction (`genop_*`).
     pub op: i32,
+    /// Next operation in the chain (or freelist).
+    pub next: Option<OpId>,
     /// Number of arguments.
     pub arity: usize,
-    /// Default buffer for arguments.
-    def_args: [BeamOpArg; ERTS_BEAM_MAX_OPARGS],
     /// The separately allocated arguments when more than `ERTS_BEAM_MAX_OPARGS` (`a` pointing
     /// away from `def_args`).
     spilled: Option<Box<[BeamOpArg]>>,
-    pub next: Option<OpId>,
+    /// Default buffer for arguments.
+    def_args: [BeamOpArg; ERTS_BEAM_MAX_OPARGS],
 }
 
 impl BeamOp {
-    fn empty() -> Self {
-        Self {
-            op: 0,
-            arity: 0,
-            def_args: [BeamOpArg::default(); ERTS_BEAM_MAX_OPARGS],
-            spilled: None,
-            next: None,
-        }
-    }
-
     /// `a[0..arity]`.
-    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn args(&self) -> &[BeamOpArg] {
         match &self.spilled {
-            Some(args) => &args[..self.arity],
             None => &self.def_args[..self.arity],
+            Some(args) => &args[..self.arity],
         }
     }
 
     /// `a[index]`.
+    #[inline(always)]
     pub(crate) fn a(&self, index: usize) -> BeamOpArg {
         match &self.spilled {
-            Some(args) => args[index],
             None => self.def_args[index],
+            Some(args) => args[index],
         }
     }
 
     /// `a[index] = value`.
+    #[inline(always)]
     pub(crate) fn set_a(&mut self, index: usize, value: BeamOpArg) {
         match &mut self.spilled {
-            Some(args) => args[index] = value,
             None => self.def_args[index] = value,
+            Some(args) => args[index] = value,
         }
     }
 
     /// `op->a == op->def_args`.
+    #[inline(always)]
     pub(crate) fn uses_def_args(&self) -> bool {
         self.spilled.is_none()
     }
@@ -125,10 +163,13 @@ impl BeamOp {
     /// Gives the operation room for `arity` arguments in a separate allocation, keeping the
     /// first `keep` ones (`erts_alloc` + `sys_memcpy` of beamcodereader_read_next and the
     /// `store_rest_args` step of the transform engine).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn spill(&mut self, arity: usize, keep: usize) {
         let mut args = vec![BeamOpArg::default(); arity].into_boxed_slice();
-        for index in 0..keep {
-            args[index] = self.a(index);
+        match &self.spilled {
+            None => args[..keep].copy_from_slice(&self.def_args[..keep]),
+            Some(prev) => args[..keep].copy_from_slice(&prev[..keep]),
         }
         self.spilled = Some(args);
         self.arity = arity;
@@ -137,6 +178,7 @@ impl BeamOp {
 
 /// `BeamOpAllocator`: the operations in blocks of 32 and a free list, like `BeamOpBlock`. The
 /// blocks are one vector, as an [`OpId`] is an index and not a pointer.
+// Port of erts/emulator/beam/beam_file.h:276-284, 360-385 and beam_file.c:2079-2111, OTP-29.1.1.
 #[derive(Default)]
 pub(crate) struct BeamOpAllocator {
     ops: Vec<BeamOp>,
@@ -150,48 +192,63 @@ impl BeamOpAllocator {
     }
 
     /// `beamopallocator_expand__`.
+    #[cold]
+    #[inline(never)]
     fn expand(&mut self) {
         let first = self.ops.len();
-        self.ops.extend((0..32).map(|_| BeamOp::empty()));
-        for index in 0..31 {
-            self.ops[first + index].next = Some(OpId((first + index + 1) as u32));
+        self.ops.reserve(32);
+        for index in 0..32 {
+            let next = if index < 31 {
+                Some(OpId::from_index(first + index + 1))
+            } else {
+                None
+            };
+            self.ops.push(BeamOp {
+                op: 0,
+                next,
+                arity: 0,
+                spilled: None,
+                def_args: [BeamOpArg::new(0, 0); ERTS_BEAM_MAX_OPARGS],
+            });
         }
-        self.ops[first + 31].next = None;
-        self.free = Some(OpId(first as u32));
+        self.free = Some(OpId::from_index(first));
     }
 
-    /// `beamopallocator_new_op`: the operation's arguments are its `def_args`.
+    /// `beamopallocator_new_op`: pops from the freelist without re-zeroing `def_args`.
+    // Port of erts/emulator/beam/beam_file.h:360-375 (beamopallocator_new_op), OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn new_op(&mut self) -> OpId {
         if self.free.is_none() {
             self.expand();
         }
-        let id = self.free.expect("expansion supplies free operations");
-        let op = self.op_mut(id);
-        let next = op.next.take();
-        op.spilled = None;
-        op.op = 0;
-        op.arity = 0;
-        self.free = next;
+        let id = self.free.unwrap();
+        let op = &mut self.ops[id.index()];
+        debug_assert!(op.spilled.is_none());
+        self.free = op.next;
         id
     }
 
-    /// `beamopallocator_free_op`.
+    /// `beamopallocator_free_op`: releases spilled args (if any) and pushes onto the freelist.
+    // Port of erts/emulator/beam/beam_file.h:377-385 (beamopallocator_free_op), OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn free_op(&mut self, id: OpId) {
         let free = self.free;
-        let op = self.op_mut(id);
-        op.spilled = None;
+        let op = &mut self.ops[id.index()];
+        if op.spilled.is_some() {
+            op.spilled = None;
+        }
         op.next = free;
         self.free = Some(id);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn op(&self, id: OpId) -> &BeamOp {
-        &self.ops[id.0 as usize]
+        &self.ops[id.index()]
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn op_mut(&mut self, id: OpId) -> &mut BeamOp {
-        &mut self.ops[id.0 as usize]
+        &mut self.ops[id.index()]
     }
 }
 
@@ -213,32 +270,28 @@ pub(crate) struct BeamCodeReader<'a> {
     /// The Code chunk's instruction bytes (`beamreader` head and end).
     data: &'a [u8],
     position: usize,
-    /// The global atoms of the module's atom table: `atoms->entries[]`.
-    atoms: Vec<Atom>,
     pending: Option<OpId>,
     current_func_label: BeamOpArg,
     current_entry_label: BeamOpArg,
     first: bool,
-    tagged_error: Option<ReadError>,
 }
 
 impl<'a> BeamCodeReader<'a> {
-    /// `beamfile_get_code`: the reader over a module whose atoms are already in the table.
-    pub(crate) fn with_atoms(file: &'a BeamFile, atoms: Vec<Atom>) -> Self {
+    /// `beamfile_get_code`: the reader over a module's code bytes.
+    pub(crate) fn new(file: &'a BeamFile) -> Self {
         Self {
             file,
             data: &file.code.bytes,
             position: 0,
-            atoms,
             pending: None,
             current_func_label: BeamOpArg::default(),
             current_entry_label: BeamOpArg::default(),
             first: true,
-            tagged_error: None,
         }
     }
 
     /// `beamreader_read_u8`.
+    #[inline(always)]
     fn read_u8(&mut self) -> Result<u8, ReadError> {
         let byte = *self
             .data
@@ -249,6 +302,7 @@ impl<'a> BeamCodeReader<'a> {
     }
 
     /// `beamreader_read_bytes`.
+    #[inline(always)]
     fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], ReadError> {
         let end = self
             .position
@@ -260,28 +314,11 @@ impl<'a> BeamCodeReader<'a> {
         Ok(bytes)
     }
 
-    /// `beamreader_read_tagged`.
-    fn read_tagged(&mut self) -> Tagged<'a> {
-        match self.read_tagged_inner() {
-            Ok(tagged) => tagged,
-            Err(error) => self.read_tagged_error(error),
-        }
-    }
-
-    /// The single cold error path used by `beamreader_read_tagged`'s `LoadError` exits.
-    #[cold]
-    fn read_tagged_error(&mut self, error: ReadError) -> Tagged<'a> {
-        self.tagged_error.get_or_insert(error);
-        Tagged {
-            tag: TAG_U,
-            value: 0,
-            big: None,
-        }
-    }
-
-    fn read_tagged_inner(&mut self) -> Result<Tagged<'a>, ReadError> {
-        let mut len_code = self.read_u8()?;
-        let mut tag = len_code & 0x07;
+    /// `beamreader_read_tagged`: inline 1-byte and 2-byte fast paths; cold multi-byte path.
+    #[inline(always)]
+    fn read_tagged(&mut self) -> Result<Tagged<'a>, ReadError> {
+        let len_code = self.read_u8()?;
+        let tag = len_code & 0x07;
         if len_code & 0x08 == 0 {
             return Ok(Tagged {
                 tag,
@@ -297,14 +334,17 @@ impl<'a> BeamCodeReader<'a> {
                 big: None,
             });
         }
-        len_code >>= 5;
+        self.read_tagged_long(len_code, tag)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_tagged_long(&mut self, len_code: u8, mut tag: u8) -> Result<Tagged<'a>, ReadError> {
+        let len_code = len_code >> 5;
         let count = if len_code < 7 {
             usize::from(len_code) + 2
         } else {
-            let prefix = self.read_tagged();
-            if let Some(error) = self.tagged_error {
-                return Err(error);
-            }
+            let prefix = self.read_tagged()?;
             if prefix.tag != TAG_U || prefix.big.is_some() {
                 return Err(ReadError("bad size prefix"));
             }
@@ -387,27 +427,20 @@ impl<'a> BeamCodeReader<'a> {
     }
 
     /// `marshal_allocation_list`: the size of the allocation list in words.
+    #[cold]
+    #[inline(never)]
     fn marshal_allocation_list(&mut self) -> Result<u64, ReadError> {
-        let count = self.read_tagged();
-        if let Some(error) = self.tagged_error {
-            return Err(error);
-        }
+        let count = self.read_tagged()?;
         if count.tag != TAG_U || count.big.is_some() || count.value > 3 {
             return Err(ReadError("bad allocation list"));
         }
         let mut sum: u64 = 0;
         for _ in 0..count.value {
-            let kind = self.read_tagged();
-            if let Some(error) = self.tagged_error {
-                return Err(error);
-            }
+            let kind = self.read_tagged()?;
             if kind.tag != TAG_U || kind.big.is_some() || kind.value > i32::MAX as u64 {
                 return Err(ReadError("bad allocation list"));
             }
-            let number = self.read_tagged();
-            if let Some(error) = self.tagged_error {
-                return Err(error);
-            }
+            let number = self.read_tagged()?;
             if number.tag != TAG_U || number.big.is_some() || number.value > (i32::MAX as u64) / 3 {
                 return Err(ReadError("bad allocation list"));
             }
@@ -426,6 +459,7 @@ impl<'a> BeamCodeReader<'a> {
     /// `beamcodereader_read_next`: the instruction at the reader's position as a `BeamOp`.
     fn read_next(
         &mut self,
+        atoms: &[Atom],
         alloc: &mut BeamOpAllocator,
         literals: &mut crate::BeamFileLiterals,
     ) -> Result<OpId, ReadError> {
@@ -442,10 +476,7 @@ impl<'a> BeamCodeReader<'a> {
         op.arity = arity;
         let mut i = 0;
         while i < arity {
-            let mut raw = self.read_tagged();
-            if let Some(error) = self.tagged_error.take() {
-                return Err(error);
-            }
+            let mut raw = self.read_tagged()?;
             let mut arg = BeamOpArg::new(raw.tag, raw.value);
             match raw.tag {
                 TAG_U | TAG_Q | TAG_O => {}
@@ -453,8 +484,7 @@ impl<'a> BeamCodeReader<'a> {
                     if raw.value == 0 {
                         arg = BeamOpArg::new(TAG_N, NIL);
                     } else {
-                        let atom = self
-                            .atoms
+                        let atom = atoms
                             .get(raw.value as usize - 1)
                             .ok_or(ReadError("atom index out of range"))?;
                         arg = BeamOpArg::new(TAG_A, u64::from(atom.0));
@@ -487,10 +517,7 @@ impl<'a> BeamCodeReader<'a> {
                         if i + 1 != arity {
                             return Err(ReadError("a list that is not the last operand"));
                         }
-                        let extra = self.read_tagged();
-                        if let Some(error) = self.tagged_error.take() {
-                            return Err(error);
-                        }
+                        let extra = self.read_tagged()?;
                         if extra.tag != TAG_U || extra.big.is_some() {
                             return Err(ReadError("bad list count"));
                         }
@@ -508,10 +535,7 @@ impl<'a> BeamCodeReader<'a> {
                     }
                     // Float register.
                     2 => {
-                        let index = self.read_tagged();
-                        if let Some(error) = self.tagged_error.take() {
-                            return Err(error);
-                        }
+                        let index = self.read_tagged()?;
                         if index.tag != TAG_U || index.big.is_some() || index.value >= MAX_REG {
                             return Err(ReadError("register out of range"));
                         }
@@ -521,10 +545,7 @@ impl<'a> BeamCodeReader<'a> {
                     3 => arg = BeamOpArg::new(TAG_U, self.marshal_allocation_list()?),
                     // Literal.
                     4 => {
-                        let index = self.read_tagged();
-                        if let Some(error) = self.tagged_error.take() {
-                            return Err(error);
-                        }
+                        let index = self.read_tagged()?;
                         // The referenced literal must be defined in the file, it must not have
                         // been created at runtime.
                         if index.tag != TAG_U
@@ -537,20 +558,14 @@ impl<'a> BeamCodeReader<'a> {
                     }
                     // Register with type hint.
                     5 => {
-                        raw = self.read_tagged();
-                        if let Some(error) = self.tagged_error.take() {
-                            return Err(error);
-                        }
+                        raw = self.read_tagged()?;
                         if (raw.tag != TAG_X && raw.tag != TAG_Y) || raw.big.is_some() {
                             return Err(ReadError("a type hint on a non-register"));
                         }
                         if raw.value >= MAX_REG {
                             return Err(ReadError("register out of range"));
                         }
-                        let index = self.read_tagged();
-                        if let Some(error) = self.tagged_error.take() {
-                            return Err(error);
-                        }
+                        let index = self.read_tagged()?;
                         if index.tag != TAG_U || index.big.is_some() {
                             return Err(ReadError("bad type index"));
                         }
@@ -575,9 +590,6 @@ impl<'a> BeamCodeReader<'a> {
             op.set_a(i, arg);
             i += 1;
         }
-        if let Some(error) = self.tagged_error.take() {
-            return Err(error);
-        }
         Ok(id)
     }
 
@@ -601,15 +613,16 @@ impl<'a> BeamCodeReader<'a> {
     /// `int_func_end/2` synthesized at function boundaries.
     pub(crate) fn next(
         &mut self,
+        atoms: &[Atom],
         alloc: &mut BeamOpAllocator,
         literals: &mut crate::BeamFileLiterals,
     ) -> Result<OpId, ReadError> {
         loop {
             if let Some(id) = self.pending {
-                self.pending = alloc.op_mut(id).next;
+                self.pending = alloc.op(id).next;
                 return Ok(id);
             }
-            let mut op = self.read_next(alloc, literals)?;
+            let mut op = self.read_next(atoms, alloc, literals)?;
             match alloc.op(op).op {
                 GENOP_LABEL_1 => {
                     // To simplify the rest of the loading process, attempt to synthesize
@@ -622,14 +635,14 @@ impl<'a> BeamCodeReader<'a> {
                     // So far we have seen a label/0 instruction. Put this instruction into the
                     // pending queue and decode the next instruction.
                     self.pending = Some(op);
-                    let next = self.read_next(alloc, literals)?;
+                    let next = self.read_next(atoms, alloc, literals)?;
                     alloc.op_mut(op).next = Some(next);
                     op = next;
 
                     // If the current instruction is a line instruction, append it to the
                     // pending queue and decode the following instruction.
                     if alloc.op(op).op == GENOP_LINE_1 {
-                        let next = self.read_next(alloc, literals)?;
+                        let next = self.read_next(atoms, alloc, literals)?;
                         alloc.op_mut(op).next = Some(next);
                         op = next;
                     }
@@ -645,7 +658,7 @@ impl<'a> BeamCodeReader<'a> {
                         alloc.op_mut(op).next = None;
                     } else {
                         // The func_info/3 instruction must be followed by its entry label.
-                        let entry_op = self.read_next(alloc, literals)?;
+                        let entry_op = self.read_next(atoms, alloc, literals)?;
                         if alloc.op(entry_op).op != GENOP_LABEL_1 {
                             return Err(ReadError("func_info without an entry label"));
                         }
@@ -848,12 +861,12 @@ mod tests {
             .map(|name| arinsal_term::global_atoms().intern(name).unwrap())
             .collect();
         let mut alloc = BeamOpAllocator::new();
-        let mut reader = BeamCodeReader::with_atoms(&file, atoms.clone());
+        let mut reader = BeamCodeReader::new(&file);
         let mut bignums = Vec::new();
         let mut literals = crate::BeamFileLiterals::read(&file).unwrap();
         for instr in &file.code.instructions {
             let Instr { op, args, .. } = instr;
-            let id = reader.read_next(&mut alloc, &mut literals).unwrap();
+            let id = reader.read_next(&atoms, &mut alloc, &mut literals).unwrap();
             let got = alloc.op(id);
             assert_eq!(got.op, *op as i32, "{}", path.display());
             let mut want: Vec<BeamOpArg> = Vec::new();

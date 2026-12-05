@@ -447,12 +447,10 @@ pub(crate) fn create_port(
     let drv_port = handle.arc();
     let port = raw::publish_created_port(creator, &drv_port, || {
         drv_port.set_parallelism(parallelism);
-        let port_id = erts_port()
-            .insert(handle.clone())
-            .inspect_err(|_| {
-                crate::ddll::port_closed(&driver);
-            })
-            .ok()?;
+        let Some(port_id) = erts_port().insert(handle.clone()) else {
+            crate::ddll::port_closed(&driver);
+            return None;
+        };
         crate::trace::port_opened(&drv_port);
         // io.c (driver_create_port): a failed link still releases the port's
         // driver reference through the normal erts_port_free path.
