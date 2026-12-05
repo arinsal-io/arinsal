@@ -1031,12 +1031,14 @@ pub(crate) fn sock_sendv(fd: i32, iov: *mut arinsal_nif::ErlNifIOVec) -> isize {
 }
 
 /// `sock_sendmsg` with `msg_name` = `addr`, `msg_iov` = the iovec and `msg_control` = the
-/// `decode_cmsghdrs` output (`NULL` when empty).
+/// `decode_cmsghdrs` output: `NULL` without a `ctrl`, else the buffer even when nothing was
+/// encoded into it, as essio_sendmsg passes `ctrlBuf` with `ctrlBufUsed` 0. Darwin rejects
+/// such a header with EINVAL; Linux ignores a zero `msg_controllen`.
 pub(crate) fn sock_sendmsg(
     fd: i32,
     addr: Option<&SockAddr>,
     iov: *mut arinsal_nif::ErlNifIOVec,
-    ctrl: &[u8],
+    ctrl: Option<&[u8]>,
     flags: c_int,
 ) -> isize {
     // SAFETY: zeroed msghdr is valid; every pointer set below outlives the call.
@@ -1048,7 +1050,7 @@ pub(crate) fn sock_sendmsg(
         }
         hdr.msg_iov = (*iov).iov.cast::<libc::iovec>();
         hdr.msg_iovlen = (*iov).iovcnt as _;
-        if !ctrl.is_empty() {
+        if let Some(ctrl) = ctrl {
             hdr.msg_control = ctrl.as_ptr().cast_mut().cast();
             hdr.msg_controllen = ctrl.len() as _;
         }
