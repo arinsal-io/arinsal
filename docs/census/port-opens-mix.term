@@ -1,6 +1,0 @@
-[[{spawn_driver,"udp_inet"},[binary]],
- [{spawn_driver,"tcp_inet"},[binary]],
- [{spawn_driver,"tcp_inet"},[binary]],
- [{spawn_driver,"tcp_inet"},[binary]],
- [{spawn_driver,"tcp_inet"},[binary]],
- [{spawn_driver,"tcp_inet"},[binary]]].

@@ -5,7 +5,7 @@
 //! configured as erts configures it (`beam_jit_common.cpp`: `EncodingOptions::kOptimizeForSize`,
 //! no base address). Every method picks the same encoding asmjit picks for that call, so the
 //! `jit/x86/*.cpp` emitters port 1:1. Families live in their own files as `impl Emitter` blocks;
-//! the shared prefix/ModRM/SIB/immediate machinery is in `core`. See `docs/design/x86_encoder_api.md`.
+//! the shared prefix/ModRM/SIB/immediate machinery is in `core`. See `priv-docs/design/x86_encoder_api.md`.
 //!
 //! Method names are the asmjit mnemonic plus an operand-shape suffix: `r` = [`Gp`], `m` = [`Mem`],
 //! `i` = immediate, `x` = [`Xmm`], `y` = [`Ymm`], `z` = [`Zmm`] (`add_ri` is asmjit

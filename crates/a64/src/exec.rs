@@ -1,7 +1,7 @@
 //! Executable memory: MAP_JIT, W^X toggling and instruction-cache flush.
 //!
 //! Port of OTP 29.1.1 `erts/emulator/beam/jit/beam_jit_main.cpp` allocator setup,
-//! macOS single-mapping path (task 3 of `docs/arch/beamasm-port.md`).
+//! macOS single-mapping path (task 3 of `priv-docs/arch/beamasm-port.md`).
 
 use core::fmt;
 use std::sync::{Arc, Mutex, OnceLock};

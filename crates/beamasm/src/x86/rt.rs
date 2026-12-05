@@ -41,7 +41,7 @@ unsafe extern "C" {
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:28-32 (`extern "C" { #include
 // "bif.h" #include "beam_common.h" }`) and erl_gc.h, OTP-29.1.1: the runtime functions the
 // fragments of this file call by address (`runtime_call`). They are defined with these erts
-// names and C signatures by the VM (docs/design/jit_runtime_symbols.md); fragments take their
+// names and C signatures by the VM (priv-docs/design/jit_runtime_symbols.md); fragments take their
 // address with `addr(f as *const ())`. The declarations live in this raw module (`unsafe
 // extern`); `beam_asm_global` re-exports them.
 unsafe extern "C" {

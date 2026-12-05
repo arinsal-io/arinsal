@@ -5,6 +5,11 @@ if [ "$#" -ne 2 ]; then
     echo "usage: package.sh <target-triple> <version>" >&2
     exit 2
 fi
+# A release version is <OTP version>-<Arinsal revision>; it must name the bundled OTP.
+if [[ "$version" != 29.1.1-* ]]; then
+    echo "package.sh: version must be 29.1.1-<revision>, got $version" >&2
+    exit 2
+fi
 
 target=$1
 version=$2
@@ -193,7 +198,7 @@ cp "$repo/LICENSE" "$repo/NOTICE" "$prefix/"
 done > SHA256SUMS)
 
 archive="arinsal-${version}-${target}${variant}.tar.gz"
-debug_archive="arinsal-${version}-otp-29.1.1-${target}${variant}.debug.tar.gz"
+debug_archive="arinsal-${version}-${target}${variant}.debug.tar.gz"
 tar -czf "$dist/$archive" -C "$prefix" bin lib LICENSE NOTICE SHA256SUMS
 tar -czf "$dist/$debug_archive" -C "$stage" "${debug_item##*/}"
 (
