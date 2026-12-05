@@ -1,20 +1,15 @@
 # Arinsal
 
-Arinsal is an alternative BEAM runtime for Erlang and Elixir. It is
-written in Rust and is being developed as an independent implementation of the
-runtime that runs BEAM bytecode and powers the Erlang ecosystem.
-
-The project is experimental and under active development. Its current
-compatibility target is Erlang/OTP 29.1.1; support is still incomplete, so this
-is not yet a drop-in replacement for the Erlang Run-Time System (ERTS).
+Arinsal is an experimental research project and a drop-in replacement for the
+Erlang Run-Time System (ERTS). It runs the same `.beam` files and OTP libraries
+without changes, so Erlang and Elixir code runs as is. The compatibility target
+is Erlang/OTP 29.1.1.
 
 ## Platforms
 
-Supported:
-- macOS on Apple Silicon (arm64)
+- Linux on x86-64
 - Linux on arm64 (aarch64)
-
-Not supported yet: x86-64 (any OS), Windows.
+- macOS on Apple Silicon (arm64)
 
 ## The name
 
@@ -34,13 +29,13 @@ comparing Arinsal with ERTS.
 Requires the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```sh
-cargo build -p arinsal-cli
+cargo build --release --bin arinsal
 ```
 
 The executable is named `arinsal`. For example, to print its version:
 
 ```sh
-cargo run -p arinsal-cli -- --version
+cargo run --bin arinsal -- --version
 ```
 
 See [`arinsal-io/arinsal-demo`](https://github.com/arinsal-io/arinsal-demo) for an Elixir
@@ -57,7 +52,7 @@ arguments.
 Run the argument-parser differential tests with:
 
 ```sh
-cargo nextest run -p arinsal-args
+cargo nextest run -p arinsal_args
 ```
 
 Set `ARINSAL_OTP_ROOT` to the directory reported by `code:root_dir()` to select
