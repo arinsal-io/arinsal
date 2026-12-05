@@ -7,7 +7,7 @@ use similar_asserts::assert_eq;
 const SOURCE: &str = r#"
 -module(ets_flxctr_diff).
 -export([quiet/0, concurrent/0, repeated/0, info_list/0, trap_args/0, info_deleted/0,
-         requester_exit/0, grouped_snapshots/0, reader_groups/0, empty_read_concurrent_tables/0]).
+         requester_exit/0, grouped_snapshots/0, reader_groups/0, empty_read_concurrent_tables/0, catree_memory/0]).
 reader_groups() ->
   erlang:system_info(reader_groups_map).
 empty_read_concurrent_tables() ->
@@ -19,6 +19,29 @@ empty_read_concurrent_tables() ->
    end || Opts <- [[ordered_set, {write_concurrency, true}],
                    [set, {read_concurrency, true}],
                    [ordered_set, {write_concurrency, true}, {read_concurrency, true}]]].
+%% CA-tree memory is the table counter: base and route nodes charge themselves through
+%% erts_db_alloc / erts_schedule_db_free, so memory returns to the empty value once every
+%% node a contended tree split into has been freed again.
+catree_memory() ->
+  [begin
+     T = ets:new(t, Opts),
+     Empty = ets:info(T, memory),
+     ets:insert(T, [{I, I} || I <- lists:seq(1, 10)]),
+     Filled = ets:info(T, memory),
+     ets:delete_all_objects(T),
+     Cleared = ets:info(T, memory),
+     Me = self(),
+     Ps = [spawn_link(fun() ->
+                          [ets:insert(T, {{W, I}, I}) || I <- lists:seq(1, 4000)],
+                          Me ! {done, self()}
+                      end) || W <- lists:seq(1, 8)],
+     [receive {done, P} -> ok end || P <- Ps],
+     true = ets:info(T, memory) > Empty,
+     ets:delete_all_objects(T),
+     {Opts, Empty, Filled, Cleared =:= Empty, ets:info(T, memory) =:= Empty}
+   end || Opts <- [[ordered_set, public, {write_concurrency, true}],
+                   [ordered_set, public, {write_concurrency, true}, {read_concurrency, true}],
+                   [ordered_set, public, {write_concurrency, true}, {decentralized_counters, false}]]].
 kinds() ->
   [{set, [set, public]},
    {set_decentralized, [set, public, {write_concurrency, true}, {decentralized_counters, true}]},
@@ -227,5 +250,18 @@ fn ets_empty_read_concurrent_table_memory_matches_otp_29() {
         &[&beam],
         "ets_flxctr_diff:empty_read_concurrent_tables()",
     );
+    assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn ets_catree_memory_matches_otp_29() {
+    let flags = &["+S", "4:4", "+rg", "2"];
+    let reference = RefErl::start_with_erl_args(flags).expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_flxctr_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_flxctr_diff", &beam).unwrap();
+    let expected = reference.call("ets_flxctr_diff", "catree_memory", &[]);
+    let actual = crate::common::peer_eval(flags, &[&beam], "ets_flxctr_diff:catree_memory()");
     assert_eq!(expected, CallResult::Ok(actual));
 }

@@ -47,6 +47,7 @@ fn db_lock_free() -> bool {
 }
 
 mod catree;
+mod db_alloc;
 mod dbterm;
 pub mod flxctr;
 mod hash;
@@ -1320,11 +1321,11 @@ impl TableReadGuard<'_> {
         let schedulers = schedulers.max(1);
         let concurrent = schedulers > 1 && self.protection() != Protection::Private;
         let rwlock_words = 8 * (schedulers + 2);
-        // Port of erl_db.c (ets_new_2): charge the counter allocation once.
-        let decentralized = self.counters().nr_of_allocated_bytes() / size_of::<usize>();
+        // `sizeof(DbTable)` and the decentralized counter array are in the table counter
+        // (`ets_new_common`, as erl_db.c ets_new_2); an ordered table's other blocks charge
+        // themselves through `erts_db_alloc`, so nothing is added here.
         match self.storage() {
-            Storage::Ordered(_) => TABLE_HEADER_WORDS,
-            Storage::CATree(_) => TABLE_HEADER_WORDS + decentralized,
+            Storage::Ordered(_) | Storage::CATree(_) => 0,
             Storage::Hash(storage) => {
                 // The empty hash table reports 312 words on OTP 29.1.1/M1;
                 // its initial segment is included in that allocation total.
@@ -1345,18 +1346,12 @@ impl TableReadGuard<'_> {
                             0
                         }
                 };
-                TABLE_HEADER_WORDS
-                    + raw::hash_table::FIRST_SEGSZ
-                    + storage.extended_segment_words()
-                    + fine_locks
-                    + decentralized
+                raw::hash_table::FIRST_SEGSZ + storage.extended_segment_words() + fine_locks
             }
         }
     }
 
     /// Return the OTP table allocation total for the runtime's scheduler count.
-    // `sizeof(DbTable)` depends on the platform's pthread mutex size, see
-    // `TABLE_HEADER_SHRINK`; the constants below are the macOS values.
     pub fn memory_words_for_schedulers(&self, schedulers: usize) -> usize {
         let object_words = match self.storage() {
             Storage::Ordered(root) => {
@@ -3483,25 +3478,6 @@ impl TableWriteGuard<'_> {
 #[derive(Default)]
 pub struct Db;
 
-/// `sizeof(pthread_mutex_t)` in words. erts' `ethr_mutex` wraps a pthread mutex, and the
-/// queue lock inside every own-implementation `ethr_rwmutex` is one too (erts/include/
-/// internal/ethr_mutex.h: `ETHR_MTX_QLOCK_TYPE__`, ethread.h: `ETHR_USE_OWN_RWMTX_IMPL__`).
-/// macOS: 64 bytes; glibc aarch64: 48; glibc x86_64: 40.
-const PTHREAD_MUTEX_WORDS: usize = if cfg!(target_os = "macos") {
-    8
-} else if cfg!(target_arch = "aarch64") {
-    6
-} else {
-    5
-};
-/// Words one pthread mutex is smaller than on macOS, where the constants in
-/// `memory_words_for_schedulers` were measured.
-const MUTEX_SHRINK: usize = 8 - PTHREAD_MUTEX_WORDS;
-/// `DbTableCommon` (erl_db_util.h) holds two such locks: `rwlock` and `fixlock`.
-const TABLE_HEADER_SHRINK: usize = 2 * MUTEX_SHRINK;
-/// Words in the OTP DbTable union prefix and its largest fixed backend.
-const TABLE_HEADER_WORDS: usize = 312 - raw::hash_table::FIRST_SEGSZ - TABLE_HEADER_SHRINK;
-
 /// A table identity backed by its nullable magic-binary table pointer.
 ///
 /// Port of erts/emulator/beam/erl_db.c (`tid2tab`, `btid2tab`), OTP-29.1.1.
@@ -3960,9 +3936,13 @@ impl DbTable {
         };
         // Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.
         let reader_words = (common.reader_array_size() / size_of::<usize>()) as isize;
-        common
-            .counters
-            .add(MEM_COUNTER_ID, reader_words + heir_words);
+        // Port of erts/emulator/beam/erl_db.c (ets_new_2): the counter starts with `sizeof(DbTable)`
+        // and the allocation of the decentralized counter array (`erts_flxctr_nr_of_allocated_bytes`).
+        let counter_words = (common.counters.nr_of_allocated_bytes() / size_of::<usize>()) as isize;
+        common.counters.add(
+            MEM_COUNTER_ID,
+            DB_TABLE_WORDS as isize + counter_words + reader_words + heir_words,
+        );
         Ok((
             common,
             DbCreate {
