@@ -48,14 +48,14 @@ jobs:
 
       - name: Install OTP build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install wxwidgets unixodbc openssl@3 autoconf
+        run: brew install wxwidgets@3.2 unixodbc openssl@3 autoconf
 
       - name: Restore OTP 29.1.1 build
         id: otp-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/arinsal/otp-29.1.1-wx
-          key: otp-29.1.1-wx-${{ matrix.target }}-v1
+          key: otp-29.1.1-wx-${{ matrix.target }}-v2
 
       - name: Build OTP 29.1.1 with wx
         if: steps.otp-cache.outputs.cache-hit != 'true'
