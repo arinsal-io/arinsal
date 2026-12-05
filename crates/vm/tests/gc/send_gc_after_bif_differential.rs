@@ -28,6 +28,9 @@ one(Kind, K) ->
     %% P enqueues its trace messages to the tracer before it exits; `done` alone is sent before
     %% the collection that follows the send, so the dump could overtake that event.
     receive {'DOWN', Mon, process, P, normal} -> ok end,
+    %% The tracee's trace messages may still sit in its trace_msg_q; trace_delivered/1 is the barrier.
+    TD = erlang:trace_delivered(P),
+    receive {trace_delivered, P, TD} -> ok end,
     Tracer ! {dump, self()},
     receive {events, L} -> {Kind, [event(E) || {trace, _, gc_minor_start, _} = E <- L]} end.
 

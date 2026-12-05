@@ -27,6 +27,7 @@ one(Beam, Step, K) ->
     1 = erlang:trace(P, true, [garbage_collection, {tracer, Tracer}]),
     P ! go,
     receive {P, done} -> ok end,
+    delivered(P),
     Tracer ! {dump, self()},
     Events = receive {events, L} -> L end,
     {K, [fmt(E) || E <- Events]}.
@@ -64,8 +65,16 @@ vheap(Beam) ->
     1 = erlang:trace(P, true, [garbage_collection, {tracer, Tracer}]),
     P ! go,
     receive {P, done} -> ok end,
+    delivered(P),
     Tracer ! {dump, self()},
     receive {events, L} -> [fmt(E) || E <- L] end.
+
+%% Trace messages of a tracee reach the tracer asynchronously (erl_nif.c enif_send queues them
+%% in the tracee's trace_msg_q when the tracer's message queue lock is busy), so a message
+%% from another process may overtake them. trace_delivered/1 is erts' barrier for that.
+delivered(P) ->
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered, P, Ref} -> ok end.
 
 fmt({trace, _, Tag, I}) ->
     [Heap, Block, Old, Stack, Vheap, Mbuf] =

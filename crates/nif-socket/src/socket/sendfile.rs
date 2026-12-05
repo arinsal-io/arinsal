@@ -65,18 +65,18 @@ fn essio_sendfile_start(
         return esock_make_error_closed(env);
     };
     if st.connector().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     if let Some(writer_check) = send_check_writer(env, h, st, send_ref) {
         return writer_check;
     }
     if st.sendfile_handle().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     // `enif_dynamic_resource_call(env, prim_file, efile, fRef, &dc_dup)`: the
     // prim_file_nif dup dyncall.
     let Some(file) = arinsal_nif_file::handle_fd(f_ref) else {
-        let reason = mk_tuple(env, &[mk_atom(env, "invalid"), mk_atom(env, "efile")]);
+        let reason = mk_tuple(env, &[atom(A::invalid), atom(A::efile)]);
         return essio_sendfile_error(env, h, st, sock_ref, reason);
     };
     let dup = raw::dup(file);
@@ -101,15 +101,14 @@ fn essio_sendfile_start(
                 let Some(mon) = monitor_process(env, h, &pid) else {
                     // Caller died already, can happen for dirty NIFs.
                     st.set_sendfile_handle(None);
-                    let reason =
-                        mk_tuple(env, &[mk_atom(env, "invalid"), mk_atom(env, "not_owner")]);
+                    let reason = mk_tuple(env, &[atom(A::invalid), atom(A::not_owner)]);
                     return essio_sendfile_error(env, h, st, sock_ref, reason);
                 };
                 st.set_current(Kind::Writer, Some(Requestor::new(pid, Some(mon), send_ref)));
             }
             essio_sendfile_select(env, h, st, sock, sock_ref, send_ref, count)
         }
-        Ok(false) => essio_sendfile_ok(env, h, st, sock, count),
+        Ok(false) => essio_sendfile_ok(env, h, st, sock, sock_ref, count),
     }
 }
 
@@ -128,15 +127,15 @@ fn essio_sendfile_cont(
         return esock_make_error_closed(env);
     };
     if st.connector().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     let caller = esock_self(env);
     let file = st.sendfile_handle();
     let (Some(current), Some(file)) = (st.current_writer(), file) else {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     };
     if current.pid != caller {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     }
     match essio_sendfile(st, sock, file, offset, &mut count) {
         Err(err) => {
@@ -147,17 +146,17 @@ fn essio_sendfile_cont(
             st.set_current_ref(Kind::Writer, send_ref);
             essio_sendfile_select(env, h, st, sock, sock_ref, send_ref, count)
         }
-        Ok(false) => essio_sendfile_ok(env, h, st, sock, count),
+        Ok(false) => essio_sendfile_ok(env, h, st, sock, sock_ref, count),
     }
 }
 
 /// `essio_sendfile_deferred_close`.
 fn essio_sendfile_deferred_close(env: Env, st: &mut State) -> Term {
     if st.sendfile_handle().is_none() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     st.set_sendfile_handle(None);
-    mk_atom(env, "ok")
+    atom(A::ok)
 }
 
 /// `essio_sendfile`: `Ok(false)` done, `Ok(true)` retry by select, `Err(errno)` terminal.
@@ -248,14 +247,11 @@ fn essio_sendfile_select(
     send_ref: Term,
     count: usize,
 ) -> Term {
-    let sres = select_write(env, h, sock, None, send_ref);
+    let sres = select_write(env, h, sock, None, sock_ref, send_ref);
     if sres < 0 {
         let reason = mk_tuple(
             env,
-            &[
-                mk_atom(env, "select_write"),
-                arinsal_nif::enif_make_int(env, sres),
-            ],
+            &[atom(A::select_write), arinsal_nif::enif_make_int(env, sres)],
         );
         requestor_release(env, h, st, Kind::Writer);
         send_error_waiting_writers(env, h, st, sock_ref, reason);
@@ -268,17 +264,24 @@ fn essio_sendfile_select(
     mk_tuple(
         env,
         &[
-            mk_atom(env, "select"),
+            atom(A::select),
             arinsal_nif::enif_make_uint64(env, count as u64),
         ],
     )
 }
 
 /// `essio_sendfile_ok`.
-fn essio_sendfile_ok(env: Env, h: &Handle, st: &mut State, sock: i32, count: usize) -> Term {
+fn essio_sendfile_ok(
+    env: Env,
+    h: &Handle,
+    st: &mut State,
+    sock: i32,
+    sock_ref: Term,
+    count: usize,
+) -> Term {
     if let Some(current) = st.current_writer() {
         demonitor_process(env, h, current.mon);
-        if !activate_next(env, h, st, sock, Kind::Writer) {
+        if !activate_next(env, h, st, sock, Kind::Writer, sock_ref) {
             st.set_current(Kind::Writer, None);
         }
     }

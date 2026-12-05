@@ -6,13 +6,12 @@
 //! prefix) plus the resource head and monitors block.
 
 use super::raw;
-use super::{Env, Kind, ReqView, Requestor, state_bits};
+use super::{A, Env, Kind, ReqView, Requestor, atom, state_bits};
 use arinsal_nif::ErlNifEnv;
 use arinsal_term::Term;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Mutex;
 
 /// `ErlNifPid`: `{ERL_NIF_TERM pid}`, `am_undefined` when unset (`enif_set_pid_undefined`).
 #[repr(C)]
@@ -45,6 +44,8 @@ pub(crate) const PATTERN_CREATED: u32 = 0x0303_0303;
 pub(crate) const PATTERN_DTOR: u32 = 0xC0C0_C0C0;
 /// `ESOCK_RECV_BUFFER_SIZE_DEFAULT`.
 pub(crate) const RECV_BUFFER_SIZE_DEFAULT: usize = 8 * 1024;
+/// `ESOCK_RECV_BUFFER_SIZE_MIN`.
+pub(crate) const RECV_BUFFER_SIZE_MIN: usize = 1;
 /// `ESOCK_RECV_CTRL_BUFFER_SIZE_DEFAULT`.
 pub(crate) const RECV_CTRL_BUFFER_SIZE_DEFAULT: usize = 1024;
 /// `ESOCK_SEND_CTRL_BUFFER_SIZE_DEFAULT`.
@@ -111,7 +112,7 @@ pub struct ESockDescriptor {
     pub(crate) domain: i32,
     pub(crate) type_: i32,
     pub(crate) protocol: i32,
-    pub(crate) write_mtx: *mut Mutex<()>,
+    pub(crate) write_mtx: *mut raw::ErlNifMutex,
     pub(crate) write_state: UnsafeCell<u32>,
     pub(crate) current_writer: UnsafeCell<ESockRequestor>,
     pub(crate) current_writer_p: UnsafeCell<*mut ESockRequestor>,
@@ -129,7 +130,7 @@ pub struct ESockDescriptor {
     pub(crate) connector_p: UnsafeCell<*mut ESockRequestor>,
     pub(crate) w_ctrl_sz: UnsafeCell<usize>,
     pub(crate) meta: UnsafeCell<ESockMeta>,
-    pub(crate) read_mtx: *mut Mutex<()>,
+    pub(crate) read_mtx: *mut raw::ErlNifMutex,
     pub(crate) read_state: UnsafeCell<u32>,
     pub(crate) current_reader: UnsafeCell<ESockRequestor>,
     pub(crate) current_reader_p: UnsafeCell<*mut ESockRequestor>,
@@ -177,45 +178,80 @@ pub(crate) type Handle = ESockDescriptor;
 impl ESockDescriptor {
     /// `MLOCK(descP->readMtx)`.
     pub(crate) fn lock_read(&self) -> DescLock<'_> {
+        raw::mlock(self.read_mtx);
         DescLock {
-            _read: Some(
-                raw::mutex_ref(self.read_mtx, self)
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
-            _write: None,
+            read: true,
+            write: false,
             desc: self,
         }
     }
 
     /// `MLOCK(descP->writeMtx)`.
     pub(crate) fn lock_write(&self) -> DescLock<'_> {
+        raw::mlock(self.write_mtx);
         DescLock {
-            _read: None,
-            _write: Some(
-                raw::mutex_ref(self.write_mtx, self)
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
+            read: false,
+            write: true,
             desc: self,
         }
     }
 
     /// Lock order: `readMtx`, `writeMtx`.
     pub(crate) fn lock_both(&self) -> DescLock<'_> {
+        raw::mlock(self.read_mtx);
+        raw::mlock(self.write_mtx);
         DescLock {
-            _read: Some(
-                raw::mutex_ref(self.read_mtx, self)
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
-            _write: Some(
-                raw::mutex_ref(self.write_mtx, self)
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
+            read: true,
+            write: true,
             desc: self,
         }
+    }
+
+    /// `descP->writeState |= ESOCK_STATE_CONNECTED` of `essio_open_with_fd`. The open
+    /// functions write the descriptor before it is returned to Erlang, when no other thread
+    /// can reach it, so erts takes neither `readMtx` nor `writeMtx` there.
+    pub(crate) fn open_set_connected(&self) {
+        let state = raw::read_u32(&self.write_state);
+        raw::write_u32(&self.write_state, state | super::state_bits::CONNECTED);
+    }
+    /// `MONP(..., &descP->ctrlPid, &descP->ctrlMon)` of the open functions, unlocked as
+    /// [`Self::open_set_connected`].
+    pub(crate) fn open_ctrl_pid(&self) -> Option<ErlNifPid> {
+        raw::load_pid(&self.ctrl_pid)
+    }
+    pub(crate) fn open_set_ctrl_mon(&self, mon: Option<u64>) {
+        raw::store_monitor(&self.ctrl_mon, mon);
+    }
+    /// The inherited fields `essio_accept_accepted` copies into the new, unpublished
+    /// descriptor while it holds the listening descriptor's `writeMtx`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept_inherit(
+        &self,
+        r_buf_sz: usize,
+        r_num: u32,
+        r_ctrl_sz: usize,
+        w_ctrl_sz: usize,
+        iow: bool,
+        dbg: bool,
+        use_reg: bool,
+    ) {
+        raw::write_usize(&self.r_buf_sz, r_buf_sz);
+        raw::write_u32(&self.r_num, r_num);
+        raw::write_u32(&self.r_num_cnt, 0);
+        raw::write_usize(&self.r_ctrl_sz, r_ctrl_sz);
+        raw::write_usize(&self.w_ctrl_sz, w_ctrl_sz);
+        raw::write_i32(&self.iow, i32::from(iow));
+        raw::write_i32(&self.dbg, i32::from(dbg));
+        raw::write_i32(&self.use_reg, i32::from(use_reg));
+    }
+    /// `accDescP->ctrlPid = pid` of `essio_accept_accepted`, unlocked as
+    /// [`Self::open_set_connected`].
+    pub(crate) fn open_set_ctrl_pid(&self, pid: &ErlNifPid) {
+        raw::store_pid(&self.ctrl_pid, Some(pid));
+    }
+    /// `descP->useReg` read by the open functions, unlocked as [`Self::open_set_connected`].
+    pub(crate) fn open_use_reg(&self) -> bool {
+        raw::read_i32(&self.use_reg) != 0
     }
 
     /// `descP->domain` as the OTP atom name.
@@ -228,23 +264,23 @@ impl ESockDescriptor {
         arinsal_nif::enif_make_resource(env, self.data())
     }
 
-    pub(crate) fn domain_name(&self) -> &'static str {
+    pub(crate) fn domain_name(&self) -> A {
         match self.domain {
-            libc::AF_INET => "inet",
-            libc::AF_INET6 => "inet6",
-            libc::AF_UNIX => "local",
-            _ => "inet",
+            libc::AF_INET => A::inet,
+            libc::AF_INET6 => A::inet6,
+            libc::AF_UNIX => A::local,
+            _ => A::inet,
         }
     }
 
     /// `descP->type` as the OTP atom name.
-    pub(crate) fn type_name(&self) -> &'static str {
+    pub(crate) fn type_name(&self) -> A {
         match self.type_ {
-            libc::SOCK_STREAM => "stream",
-            libc::SOCK_DGRAM => "dgram",
-            libc::SOCK_SEQPACKET => "seqpacket",
-            libc::SOCK_RAW => "raw",
-            _ => "stream",
+            libc::SOCK_STREAM => A::stream,
+            libc::SOCK_DGRAM => A::dgram,
+            libc::SOCK_SEQPACKET => A::seqpacket,
+            libc::SOCK_RAW => A::raw,
+            _ => A::stream,
         }
     }
 
@@ -278,17 +314,29 @@ impl Drop for ESockDescriptor {
 /// A held `readMtx` and/or `writeMtx`. Field access is the erts split: read-side fields
 /// need `readMtx`, write-side fields need `writeMtx`, and closer/ctrl/sock need both to write.
 pub(crate) struct DescLock<'a> {
-    _read: Option<std::sync::MutexGuard<'a, ()>>,
-    _write: Option<std::sync::MutexGuard<'a, ()>>,
+    read: bool,
+    write: bool,
     desc: &'a ESockDescriptor,
+}
+
+impl Drop for DescLock<'_> {
+    /// `MUNLOCK(descP->writeMtx)` / `MUNLOCK(descP->readMtx)`.
+    fn drop(&mut self) {
+        if self.write {
+            raw::munlock(self.desc.write_mtx);
+        }
+        if self.read {
+            raw::munlock(self.desc.read_mtx);
+        }
+    }
 }
 
 impl DescLock<'_> {
     fn has_read(&self) -> bool {
-        self._read.is_some()
+        self.read
     }
     fn has_write(&self) -> bool {
-        self._write.is_some()
+        self.write
     }
     fn has_both(&self) -> bool {
         self.has_read() && self.has_write()
@@ -327,9 +375,28 @@ impl DescLock<'_> {
         self.set_write_state(value);
     }
 
+    /// `descP->sock`, `INVALID_SOCKET` once closed.
+    pub(crate) fn sock_fd(&self) -> i32 {
+        raw::read_i32(&self.desc.sock)
+    }
+    /// `descP->domain`.
+    pub(crate) fn domain(&self) -> i32 {
+        self.desc.domain
+    }
     pub(crate) fn sock(&self) -> Option<i32> {
         let fd = raw::read_i32(&self.desc.sock);
         (fd != INVALID_SOCKET).then_some(fd)
+    }
+    /// `MUNLOCK(writeMtx); MUNLOCK(readMtx); f(); MLOCK(readMtx); MLOCK(writeMtx)`: the
+    /// window `esock_close_socket` opens around a blocking `close(2)`.
+    pub(crate) fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        debug_assert!(self.has_both());
+        raw::munlock(self.desc.write_mtx);
+        raw::munlock(self.desc.read_mtx);
+        let result = f();
+        raw::mlock(self.desc.read_mtx);
+        raw::mlock(self.desc.write_mtx);
+        result
     }
     pub(crate) fn take_sock(&mut self) -> Option<i32> {
         debug_assert!(self.has_both());
@@ -794,22 +861,22 @@ impl DescLock<'_> {
         debug_assert!(self.has_both());
         let d = &self.desc;
         let keys = [
-            "read_byte",
-            "read_fails",
-            "read_pkg",
-            "read_pkg_max",
-            "read_tries",
-            "read_waits",
-            "write_byte",
-            "write_fails",
-            "write_pkg",
-            "write_pkg_max",
-            "write_tries",
-            "write_waits",
-            "acc_success",
-            "acc_fails",
-            "acc_tries",
-            "acc_waits",
+            A::read_byte,
+            A::read_fails,
+            A::read_pkg,
+            A::read_pkg_max,
+            A::read_tries,
+            A::read_waits,
+            A::write_byte,
+            A::write_fails,
+            A::write_pkg,
+            A::write_pkg_max,
+            A::write_tries,
+            A::write_waits,
+            A::acc_success,
+            A::acc_fails,
+            A::acc_tries,
+            A::acc_waits,
         ];
         let vals = [
             &d.read_byte_cnt,
@@ -835,14 +902,14 @@ impl DescLock<'_> {
             return cnts;
         };
         let sf_keys = [
-            "sendfile",
-            "sendfile_byte",
-            "sendfile_fails",
-            "sendfile_max",
-            "sendfile_pkg",
-            "sendfile_pkg_max",
-            "sendfile_tries",
-            "sendfile_waits",
+            A::sendfile,
+            A::sendfile_byte,
+            A::sendfile_fails,
+            A::sendfile_max,
+            A::sendfile_pkg,
+            A::sendfile_pkg_max,
+            A::sendfile_tries,
+            A::sendfile_waits,
         ];
         let sf_vals = [
             c.cnt, c.byte_cnt, c.fails, c.max, c.pkg, c.pkg_max, c.tries, c.waits,
@@ -853,7 +920,7 @@ impl DescLock<'_> {
             let put = arinsal_nif::enif_make_map_put(
                 env,
                 cnts,
-                super::mk_atom(env, key),
+                atom(*key),
                 arinsal_nif::enif_make_uint64(env, val),
                 &mut m,
             );
@@ -881,7 +948,7 @@ pub(crate) fn alloc(
         domain,
         type_,
         protocol,
-        write_mtx: raw::create_mutex(),
+        write_mtx: raw::mcreate(c"esock.w"),
         write_state: UnsafeCell::new(0),
         current_writer: UnsafeCell::new(raw::requestor_init()),
         current_writer_p: UnsafeCell::new(std::ptr::null_mut()),
@@ -905,7 +972,7 @@ pub(crate) fn alloc(
             env: arinsal_nif::enif_alloc_env(),
             r#ref: raw::atom_undefined(),
         }),
-        read_mtx: raw::create_mutex(),
+        read_mtx: raw::mcreate(c"esock.r"),
         read_state: UnsafeCell::new(0),
         current_reader: UnsafeCell::new(raw::requestor_init()),
         current_reader_p: UnsafeCell::new(std::ptr::null_mut()),

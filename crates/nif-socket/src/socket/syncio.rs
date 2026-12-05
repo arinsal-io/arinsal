@@ -11,16 +11,15 @@ use super::socket_util::{esock_decode_sockaddr, esock_encode_sockaddr};
 use super::*;
 use arinsal_nif::{ErlNifBinary, ErlNifIOVec};
 
-const IOV_MAX: usize = 1024;
-
 pub(super) fn badarg(env: Env) -> Term {
     arinsal_nif::enif_make_badarg(env)
 }
 pub(super) fn is_ref(env: Env, t: Term) -> bool {
     arinsal_nif::enif_is_ref(env, t) != 0
 }
-pub(super) fn is(env: Env, t: Term, name: &str) -> bool {
-    arinsal_nif::enif_is_identical(t, mk_atom(env, name)) != 0
+/// `IS_IDENTICAL(t, esock_atom_x)`.
+pub(super) fn is(t: Term, a: A) -> bool {
+    arinsal_nif::enif_is_identical(t, atom(a)) != 0
 }
 fn mki(env: Env, v: i64) -> Term {
     arinsal_nif::enif_make_int64(env, v)
@@ -29,20 +28,20 @@ fn mkt2(env: Env, a: Term, b: Term) -> Term {
     mk_tuple(env, &[a, b])
 }
 /// `esock_make_error_invalid`: `{error, {invalid, What}}`.
-pub(super) fn esock_make_error_invalid(env: Env, what: &str) -> Term {
+pub(super) fn esock_make_error_invalid(env: Env, what: A) -> Term {
     esock_make_error(env, esock_make_invalid(env, what))
 }
 /// `esock_errno_to_term`.
 pub(super) fn errno_atom(env: Env, err: i32) -> Term {
     mk_atom(env, &arinsal_drv::errno_id(err))
 }
-fn last_errno() -> i32 {
+pub(super) fn last_errno() -> i32 {
     io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EINVAL)
 }
 /// `GET_INT` of the flags, with the `integer_range` / `badarg` fallbacks.
-fn get_flags(env: Env, t: Term) -> Result<i32, Term> {
+pub(super) fn get_flags(env: Env, t: Term) -> Result<i32, Term> {
     match get_int_term(env, t) {
         Some(flags) => Ok(flags),
         None if is_integer_term(t) => Err(esock_make_error_integer_range(env, t)),
@@ -98,7 +97,7 @@ pub(super) fn nif_sendto(env: Env, argv: &[Term]) -> Term {
         Err(result) => return result,
     };
     let Some(remote_addr) = esock_decode_sockaddr(env, argv[2]) else {
-        return esock_make_invalid(env, "sockaddr");
+        return esock_make_invalid(env, A::sockaddr);
     };
     let mut st = h.lock_write();
     essio_send(
@@ -129,10 +128,10 @@ fn essio_send(
         return esock_make_error_closed(env);
     };
     if st.connector().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     if isize::try_from(snd_data.size).is_err() {
-        return esock_make_error_invalid(env, "data_size");
+        return esock_make_error_invalid(env, A::data_size);
     }
     if let Some(writer_check) = send_check_writer(env, h, st, send_ref) {
         return writer_check;
@@ -165,23 +164,27 @@ pub(super) fn nif_sendv(env: Env, argv: &[Term]) -> Term {
 }
 
 /// The `enif_inspect_iovec` result, freed (`FREE_IOVEC`) on drop.
-struct IoVec(*mut ErlNifIOVec);
+pub(super) struct IoVec(pub(super) *mut ErlNifIOVec);
 impl Drop for IoVec {
     fn drop(&mut self) {
         arinsal_nif::enif_free_iovec(self.0);
     }
 }
 /// `enif_inspect_iovec(NULL, iov_max, eIOV, &tail, &iovec)`.
-fn inspect_iovec(e_iov: Term) -> Option<(IoVec, Term)> {
+pub(super) fn inspect_iovec(e_iov: Term, iov_max: usize) -> Option<(IoVec, Term)> {
     let mut tail = Term::NIL;
     let mut iovec: *mut ErlNifIOVec = std::ptr::null_mut();
-    if arinsal_nif::enif_inspect_iovec(std::ptr::null_mut(), IOV_MAX, e_iov, &mut tail, &mut iovec)
+    if arinsal_nif::enif_inspect_iovec(std::ptr::null_mut(), iov_max, e_iov, &mut tail, &mut iovec)
         == 0
         || iovec.is_null()
     {
         return None;
     }
     Some((IoVec(iovec), tail))
+}
+/// `data.iov_max`.
+fn iov_max() -> usize {
+    DATA.iov_max.load(Ordering::Relaxed) as usize
 }
 /// The loop skipping empty binaries at the head of the tail.
 fn skip_empty_binaries(env: Env, mut tail: Term) -> Term {
@@ -195,9 +198,10 @@ fn skip_empty_binaries(env: Env, mut tail: Term) -> Term {
 }
 /// The iovec count limit and the data size of `essio_sendv` / `essio_sendmsg`.
 fn iovec_data_size(h: &Handle, iovec: &IoVec, data_in_tail: bool) -> Option<usize> {
-    if raw::iovec_cnt(iovec.0, None) > IOV_MAX {
+    let iov_max = iov_max();
+    if raw::iovec_cnt(iovec.0, None) > iov_max {
         if is_stream(h) {
-            raw::iovec_cnt(iovec.0, Some(IOV_MAX));
+            raw::iovec_cnt(iovec.0, Some(iov_max));
         } else {
             return None;
         }
@@ -227,18 +231,18 @@ fn essio_sendv(
         return esock_make_error_closed(env);
     };
     if st.connector().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     if let Some(writer_check) = send_check_writer(env, h, st, send_ref) {
         return writer_check;
     }
-    let Some((iovec, tail)) = inspect_iovec(e_iov) else {
-        return esock_make_invalid(env, "iov");
+    let Some((iovec, tail)) = inspect_iovec(e_iov, iov_max()) else {
+        return esock_make_invalid(env, A::iov);
     };
     let data_in_tail = arinsal_nif::enif_is_empty_list(env, tail) == 0;
     skip_empty_binaries(env, tail);
     let Some(data_size) = iovec_data_size(h, &iovec, data_in_tail) else {
-        return esock_make_invalid(env, "iov");
+        return esock_make_invalid(env, A::iov);
     };
     st.add_write_tries(1);
     let sendv_result = raw::sock_sendv(fd, iovec.0);
@@ -292,39 +296,44 @@ fn essio_sendmsg(
         return esock_make_error_closed(env);
     };
     if st.connector().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     if let Some(writer_check) = send_check_writer(env, h, st, send_ref) {
         return writer_check;
     }
-    let addr = match map_value(env, e_msg, "addr") {
+    let addr = match map_value(env, e_msg, A::addr) {
         None => None,
         Some(e_addr) => match esock_decode_sockaddr(env, e_addr) {
             Some(addr) => Some(addr),
-            None => return esock_make_invalid(env, "addr"),
+            None => return esock_make_invalid(env, A::addr),
         },
     };
-    let Some((iovec, tail)) = inspect_iovec(e_iov) else {
-        return esock_make_invalid(env, "iov");
+    let Some((iovec, tail)) = inspect_iovec(e_iov, iov_max()) else {
+        return esock_make_invalid(env, A::iov);
     };
     let tail = skip_empty_binaries(env, tail);
     let data_in_tail = arinsal_nif::enif_is_empty_list(env, tail) == 0;
     let Some(data_size) = iovec_data_size(h, &iovec, data_in_tail) else {
-        return esock_make_invalid(env, "iov");
+        return esock_make_invalid(env, A::iov);
     };
-    if let Some(e_ctrl) = map_value(env, e_msg, "ctrl") {
-        // decode_cmsghdrs: only the empty list is encodable here.
-        if arinsal_nif::enif_is_empty_list(env, e_ctrl) == 0 {
-            let mut head = Term::NIL;
-            let mut rest = Term::NIL;
-            if arinsal_nif::enif_get_list_cell(env, e_ctrl, &mut head, &mut rest) == 0 {
-                return esock_make_invalid(env, "ctrl");
-            }
-            return arinsal_nif::enif_raise_exception(env, mk_atom(env, "notsup"));
+    // The optional `ctrl`, decoded into a `wCtrlSz` buffer.
+    let mut ctrl_buf = Vec::new();
+    let mut ctrl_buf_used = 0;
+    if let Some(e_ctrl) = map_value(env, e_msg, A::ctrl) {
+        ctrl_buf = vec![0u8; st.w_ctrl_sz()];
+        match decode_cmsghdrs(env, e_ctrl, &mut ctrl_buf) {
+            Some(used) => ctrl_buf_used = used,
+            None => return esock_make_invalid(env, A::ctrl),
         }
     }
     st.add_write_tries(1);
-    let sendmsg_result = raw::sock_sendmsg(fd, addr.as_ref(), iovec.0, flags);
+    let sendmsg_result = raw::sock_sendmsg(
+        fd,
+        addr.as_ref(),
+        iovec.0,
+        &ctrl_buf[..ctrl_buf_used],
+        flags,
+    );
     let sent = (
         sendmsg_result,
         if sendmsg_result < 0 { last_errno() } else { 0 },
@@ -356,15 +365,15 @@ pub(super) fn send_check_writer(
         return None;
     }
     if st.search4pid(Kind::Writer, &caller) {
-        return Some(esock_raise_invalid(env, "state"));
+        return Some(esock_raise_invalid(env, A::state));
     }
     st.push(env, h, Kind::Writer, &caller, send_ref);
-    Some(mk_atom(env, "select"))
+    Some(atom(A::select))
 }
 
 /// `send_check_result`: `sent` is the send result and the saved `sock_errno()`.
 #[allow(clippy::too_many_arguments)]
-fn send_check_result(
+pub(super) fn send_check_result(
     env: Env,
     h: &Handle,
     st: &mut State,
@@ -387,15 +396,22 @@ fn send_check_result(
         if written < data_size {
             send_check_retry(env, h, st, fd, send_result, sock_ref, send_ref)
         } else if data_in_tail {
-            send_check_retry(env, h, st, fd, send_result, sock_ref, mk_atom(env, "iov"))
+            send_check_retry(env, h, st, fd, send_result, sock_ref, atom(A::iov))
         } else {
-            send_check_ok(env, h, st, fd, written)
+            send_check_ok(env, h, st, fd, written, sock_ref)
         }
     }
 }
 
 /// `send_check_ok`.
-fn send_check_ok(env: Env, h: &Handle, st: &mut State, fd: i32, written: usize) -> Term {
+fn send_check_ok(
+    env: Env,
+    h: &Handle,
+    st: &mut State,
+    fd: i32,
+    written: usize,
+    sock_ref: Term,
+) -> Term {
     st.add_write_pkg(1);
     st.add_write_byte(written as u64);
     st.add_write_pkg_max_cnt(written as u64);
@@ -403,10 +419,10 @@ fn send_check_ok(env: Env, h: &Handle, st: &mut State, fd: i32, written: usize) 
     if let Some(current) = st.current_writer() {
         demonitor_process(env, h, current.mon);
     }
-    if !activate_next(env, h, st, fd, Kind::Writer) {
+    if !activate_next(env, h, st, fd, Kind::Writer, sock_ref) {
         st.set_current(Kind::Writer, None);
     }
-    mk_atom(env, "ok")
+    atom(A::ok)
 }
 
 /// `send_check_fail`.
@@ -455,7 +471,7 @@ fn send_check_retry(
             if let Some(current) = st.current_writer() {
                 demonitor_process(env, h, current.mon);
             }
-            if !activate_next(env, h, st, fd, Kind::Writer) {
+            if !activate_next(env, h, st, fd, Kind::Writer, sock_ref) {
                 st.set_current(Kind::Writer, None);
             }
             return esock_make_ok2(env, mki(env, written as i64));
@@ -469,15 +485,15 @@ fn send_check_retry(
         }
         Some(_) => st.set_current_ref(Kind::Writer, send_ref),
     }
-    if is(env, send_ref, "iov") {
-        return mkt2(env, mk_atom(env, "iov"), mki(env, written.max(0) as i64));
+    if is(send_ref, A::iov) {
+        return mkt2(env, atom(A::iov), mki(env, written.max(0) as i64));
     }
-    let sres = select_write(env, h, fd, None, send_ref);
+    let sres = select_write(env, h, fd, None, sock_ref, send_ref);
     if sres < 0 {
         if let Some(current) = st.current_writer() {
             demonitor_process(env, h, current.mon);
         }
-        let reason = mkt2(env, mk_atom(env, "select_write"), mki(env, sres.into()));
+        let reason = mkt2(env, atom(A::select_write), mki(env, sres.into()));
         requestor_release(env, h, st, Kind::Writer);
         send_error_waiting_writers(env, h, st, sock_ref, reason);
         st.set_current(Kind::Writer, None);
@@ -486,17 +502,17 @@ fn send_check_retry(
     st.add_write_waits(1);
     st.or_write_state(state_bits::SELECTED);
     if written >= 0 {
-        mkt2(env, mk_atom(env, "select"), mki(env, written as i64))
+        mkt2(env, atom(A::select), mki(env, written as i64))
     } else {
-        mk_atom(env, "select")
+        atom(A::select)
     }
 }
 
 // ---------------------------------------------------------------- recv
 
 /// `recvRef` must be a reference or the atom `zero`.
-fn recv_ref_ok(env: Env, recv_ref: Term) -> bool {
-    is_ref(env, recv_ref) || is(env, recv_ref, "zero")
+pub(super) fn recv_ref_ok(env: Env, recv_ref: Term) -> bool {
+    is_ref(env, recv_ref) || is(recv_ref, A::zero)
 }
 /// `GET_UINT64` fitting `ssize_t`.
 fn get_len(env: Env, t: Term) -> Option<Result<usize, Term>> {
@@ -592,7 +608,7 @@ pub(super) fn nif_recvmsg(env: Env, argv: &[Term]) -> Term {
 }
 
 /// What `essio_recv`, `essio_recvfrom` and `essio_recvmsg` share for one call.
-struct Receiver<'a> {
+pub(super) struct Receiver<'a> {
     env: Env,
     h: &'a Handle,
     sock_ref: Term,
@@ -603,13 +619,13 @@ struct Receiver<'a> {
 }
 
 impl<'a> Receiver<'a> {
-    fn new(env: Env, h: &'a Handle, st: &State, sock_ref: Term, recv_ref: Term) -> Self {
+    pub(super) fn new(env: Env, h: &'a Handle, st: &State, sock_ref: Term, recv_ref: Term) -> Self {
         Receiver {
             env,
             h,
             sock_ref,
             recv_ref,
-            zero: is(env, recv_ref, "zero"),
+            zero: is(recv_ref, A::zero),
             stream: is_stream(h),
             select_read: st.select_read(),
         }
@@ -724,9 +740,9 @@ impl<'a> Receiver<'a> {
     }
 
     /// The tail of `essio_recvfrom` / `essio_recvmsg`: `{select_read, Ret}` or `{ok, Ret}`.
-    fn recv_done(&self, st: &mut State, fd: i32, ret: Term) -> Term {
+    pub(super) fn recv_done(&self, st: &mut State, fd: i32, ret: Term) -> Term {
         if self.select_read && !self.zero {
-            let ret = mkt2(self.env, mk_atom(self.env, "select_read"), ret);
+            let ret = mkt2(self.env, atom(A::select_read), ret);
             self.recv_check_select(st, fd, ret)
         } else {
             self.recv_update_current_reader(st, fd);
@@ -735,32 +751,32 @@ impl<'a> Receiver<'a> {
     }
 
     /// `recv_check_entry`: `Err(result)` when the call is done without reading.
-    fn recv_check_entry(&self, st: &mut State) -> Result<i32, Term> {
+    pub(super) fn recv_check_entry(&self, st: &mut State) -> Result<i32, Term> {
         let env = self.env;
         let Some(fd) = st.open_sock(st.read_state()) else {
             return Err(esock_make_error_closed(env));
         };
         if st.current_acceptor().is_some() {
-            return Err(esock_make_error_invalid(env, "state"));
+            return Err(esock_make_error_invalid(env, A::state));
         }
         if let Some(current) = st.current_reader() {
             let caller = esock_self(env);
             if current.pid != caller {
                 if st.search4pid(Kind::Reader, &caller) {
-                    return Err(esock_raise_invalid(env, "state"));
+                    return Err(esock_raise_invalid(env, A::state));
                 }
                 if self.zero {
-                    return Err(mk_atom(env, "timeout"));
+                    return Err(atom(A::timeout));
                 }
                 st.push(env, self.h, Kind::Reader, &caller, self.recv_ref);
-                return Err(mk_atom(env, "select"));
+                return Err(atom(A::select));
             }
         }
         Ok(fd)
     }
 
     /// `recv_check_result`: end of stream and receive errors.
-    fn recv_check_result(
+    pub(super) fn recv_check_result(
         &self,
         st: &mut State,
         fd: i32,
@@ -768,7 +784,7 @@ impl<'a> Receiver<'a> {
         save_errno: i32,
     ) -> Result<(), Term> {
         if read_result == 0 && self.stream {
-            let reason = mk_atom(self.env, "closed");
+            let reason = atom(A::closed);
             st.add_read_fails(1);
             self.recv_error_current_reader(st, reason);
             Err(esock_make_error(self.env, reason))
@@ -798,7 +814,7 @@ impl<'a> Receiver<'a> {
         } else {
             self.recv_init_current_reader(st);
             let bin = arinsal_nif::enif_make_binary(self.env, &mut bin);
-            mkt2(self.env, mk_atom(self.env, "more"), bin)
+            mkt2(self.env, atom(A::more), bin)
         }
     }
 
@@ -819,9 +835,9 @@ impl<'a> Receiver<'a> {
         if save_errno == libc::EAGAIN || save_errno == libc::EWOULDBLOCK {
             if self.zero {
                 self.recv_update_current_reader(st, fd);
-                mk_atom(self.env, "timeout")
+                atom(A::timeout)
             } else {
-                self.recv_check_select(st, fd, mk_atom(self.env, "select"))
+                self.recv_check_select(st, fd, atom(A::select))
             }
         } else {
             st.add_read_fails(1);
@@ -833,14 +849,10 @@ impl<'a> Receiver<'a> {
 
     /// `recv_check_select`: select for more data and return `msg`, or raise.
     fn recv_check_select(&self, st: &mut State, fd: i32, msg: Term) -> Term {
-        let sres = select_read(self.env, self.h, fd, None, self.recv_ref);
+        let sres = select_read(self.env, self.h, fd, None, self.sock_ref, self.recv_ref);
         if sres < 0 {
             self.recv_update_current_reader(st, fd);
-            let reason = mkt2(
-                self.env,
-                mk_atom(self.env, "select_read"),
-                mki(self.env, sres.into()),
-            );
+            let reason = mkt2(self.env, atom(A::select_read), mki(self.env, sres.into()));
             return arinsal_nif::enif_raise_exception(self.env, reason);
         }
         self.recv_init_current_reader(st);
@@ -866,9 +878,9 @@ impl<'a> Receiver<'a> {
             if self.zero {
                 st.add_read_pkg(1);
                 self.recv_update_current_reader(st, fd);
-                mkt2(env, mk_atom(env, "timeout"), data)
+                mkt2(env, atom(A::timeout), data)
             } else {
-                self.recv_check_select(st, fd, mkt2(env, mk_atom(env, "select"), data))
+                self.recv_check_select(st, fd, mkt2(env, atom(A::select), data))
             }
         } else {
             st.add_read_pkg(1);
@@ -895,7 +907,7 @@ impl<'a> Receiver<'a> {
     fn recv_update_current_reader(&self, st: &mut State, fd: i32) {
         if let Some(current) = st.current_reader() {
             demonitor_process(self.env, self.h, current.mon);
-            if !activate_next(self.env, self.h, st, fd, Kind::Reader) {
+            if !activate_next(self.env, self.h, st, fd, Kind::Reader, self.sock_ref) {
                 st.set_current(Kind::Reader, None);
             }
         }
@@ -915,7 +927,7 @@ impl<'a> Receiver<'a> {
 }
 
 /// `encode_msg`: `#{iov => [Bin], ctrl => Ctrl, flags => Flags[, addr => Addr]}`.
-fn encode_msg(
+pub(super) fn encode_msg(
     env: Env,
     addr: &libc::sockaddr_storage,
     addr_len: usize,
@@ -928,17 +940,12 @@ fn encode_msg(
         let bin = arinsal_nif::enif_make_binary(env, data);
         arinsal_nif::enif_make_list_from_array(env, &bin, 1)
     };
-    let e_ctrl = encode_cmsgs(env, raw::binary_bytes(ctrl), ctrl_used);
-    arinsal_nif::enif_release_binary(ctrl);
+    let e_ctrl = encode_cmsgs(env, ctrl, ctrl_used);
     let e_flags = encode_msg_flags(env, msg_flags);
-    let mut keys = vec![
-        mk_atom(env, "iov"),
-        mk_atom(env, "ctrl"),
-        mk_atom(env, "flags"),
-    ];
+    let mut keys = vec![atom(A::iov), atom(A::ctrl), atom(A::flags)];
     let mut vals = vec![e_iov, e_ctrl, e_flags];
     if addr_len > 0 {
-        keys.push(mk_atom(env, "addr"));
+        keys.push(atom(A::addr));
         vals.push(esock_encode_sockaddr(
             env,
             raw::storage_bytes(addr),
@@ -957,115 +964,164 @@ fn encode_msg(
     out
 }
 
-/// `esock_encode_msg_flags`.
-fn encode_msg_flags(env: Env, msg_flags: i32) -> Term {
-    let flags: Vec<Term> = [
-        (libc::MSG_OOB, "oob"),
-        (libc::MSG_PEEK, "peek"),
-        (libc::MSG_DONTROUTE, "dontroute"),
-        (libc::MSG_EOR, "eor"),
-        (libc::MSG_TRUNC, "trunc"),
-        (libc::MSG_CTRUNC, "ctrunc"),
-    ]
-    .into_iter()
-    .filter(|(bit, _)| msg_flags & bit != 0)
-    .map(|(_, name)| mk_atom(env, name))
-    .collect();
+/// `esock_encode_msg_flags`: the names of the `esock_msg_flags` bits set in `msg_flags`, then
+/// the remaining bits as an integer.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_encode_msg_flags), OTP-29.1.1.
+fn encode_msg_flags(env: Env, mut msg_flags: i32) -> Term {
+    if msg_flags == 0 {
+        return Term::NIL;
+    }
+    let mut flags = Vec::new();
+    for &(flag_name, f) in supports::ESOCK_MSG_FLAGS {
+        if f != 0 && msg_flags & f == f {
+            msg_flags &= !f;
+            flags.push(atom(flag_name));
+        }
+        if msg_flags == 0 {
+            break;
+        }
+    }
+    if msg_flags != 0 {
+        flags.push(mki(env, msg_flags.into()));
+    }
     arinsal_nif::enif_make_list_from_array(env, flags.as_ptr(), flags.len() as u32)
 }
 
-/// `CMSG_ALIGN`: Darwin aligns to 4 bytes, elsewhere to `sizeof(size_t)`.
-const CMSG_ALIGNMENT: usize = if cfg!(target_os = "macos") {
-    4
-} else {
-    size_of::<usize>()
-};
+/// One `cmsg()` map of `encode_cmsgs` / `esock_getopt_pktoptions`: `esock_encode_level`, the
+/// type and value of `esock_encode_cmsg`, and `data` as a sub-binary of the whole control
+/// buffer `e_ctrl_buf`.
+pub(super) fn encode_cmsghdr(
+    env: Env,
+    e_ctrl_buf: Term,
+    level: i32,
+    type_: i32,
+    data: &[u8],
+    data_pos: usize,
+) -> Term {
+    let e_level = socket_util::esock_encode_level(env, level);
+    let e_data = arinsal_nif::enif_make_sub_binary(env, e_ctrl_buf, data_pos, data.len());
+    let (e_type, e_value) = cmsg::esock_encode_cmsg(env, level, type_, data);
+    let keys = [A::level, A::r#type, A::data, A::value];
+    match e_value {
+        Some(e_value) => socket_util::mk_map(env, &keys, &[e_level, e_type, e_data, e_value]),
+        None => socket_util::mk_map(env, &keys[..3], &[e_level, e_type, e_data]),
+    }
+}
 
-/// `encode_cmsgs`: the control messages as a list of `cmsg()` maps; types outside the
-/// socket/ip/ipv6 tables (`esock_encode_cmsg`) are reported by number without a value.
-fn encode_cmsgs(env: Env, bytes: &[u8], len: usize) -> Term {
-    let bytes = &bytes[..len.min(bytes.len())];
-    let header = size_of::<libc::cmsghdr>();
-    let data_start = header.div_ceil(CMSG_ALIGNMENT) * CMSG_ALIGNMENT;
-    let mut out = Vec::new();
-    let mut off = 0;
-    let i32_at = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-    while off + header <= bytes.len() {
-        let (total, level, kind) = if header == 16 {
-            (
-                u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()) as usize,
-                i32_at(off + 8),
-                i32_at(off + 12),
-            )
-        } else {
-            (
-                i32_at(off) as u32 as usize,
-                i32_at(off + 4),
-                i32_at(off + 8),
-            )
-        };
-        if total < header || off + total > bytes.len() {
-            out.push(mk_atom(env, "bad_data"));
+/// `encode_cmsgs`: the control messages of the first `controllen` bytes of `ctrl` as a list of
+/// `cmsg()` maps, walked with `CMSG_FIRSTHDR`/`CMSG_NXTHDR`; a header reaching past
+/// `controllen` ends the list with `bad_data`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (encode_cmsgs), OTP-29.1.1.
+fn encode_cmsgs(env: Env, ctrl: &mut ErlNifBinary, controllen: usize) -> Term {
+    let e_ctrl_buf = arinsal_nif::enif_make_binary(env, ctrl);
+    let ctrl_bin = get_bin(env, e_ctrl_buf).expect("MKBIN makes a binary");
+    let bytes = raw::binary_bytes(&ctrl_bin);
+    let mut cmsghdrs = Vec::new();
+    let mut current = cmsg::cmsg_firsthdr(controllen);
+    while let Some(off) = current {
+        let (len, level, type_) = cmsg::cmsg_header(bytes, off);
+        if off + len > controllen {
+            cmsghdrs.push(atom(A::bad_data));
             break;
         }
-        let data = &bytes[(off + data_start).min(off + total)..off + total];
-        let level_term = match level {
-            libc::SOL_SOCKET => mk_atom(env, "socket"),
-            libc::IPPROTO_IP => mk_atom(env, "ip"),
-            libc::IPPROTO_IPV6 => mk_atom(env, "ipv6"),
-            libc::IPPROTO_TCP => mk_atom(env, "tcp"),
-            libc::IPPROTO_UDP => mk_atom(env, "udp"),
-            n => mki(env, n.into()),
-        };
-        let int = || {
-            data.get(..4)
-                .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
-        };
-        let uchar = || data.first().copied().map(i32::from);
-        let tos = |v: i32| options::encode_ip_tos(env, v);
-        let int_term = |v: i32| mki(env, v.into());
-        let (type_term, value): (Term, Option<Term>) = match (level, kind) {
-            (libc::IPPROTO_IP, libc::IP_TOS) => (mk_atom(env, "tos"), uchar().map(tos)),
-            (libc::IPPROTO_IP, libc::IP_RECVTOS) => (mk_atom(env, "recvtos"), uchar().map(tos)),
-            (libc::IPPROTO_IP, libc::IP_TTL) => (mk_atom(env, "ttl"), int().map(int_term)),
-            (libc::IPPROTO_IP, libc::IP_RECVTTL) => {
-                (mk_atom(env, "recvttl"), uchar().map(int_term))
-            }
-            (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
-                (mk_atom(env, "hoplimit"), int().map(int_term))
-            }
-            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
-                (mk_atom(env, "tclass"), int().map(int_term))
-            }
-            (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS) => {
-                (mk_atom(env, "recvtclass"), int().map(int_term))
-            }
-            (_, n) => (mki(env, n.into()), None),
-        };
-        let mut keys = vec![
-            mk_atom(env, "level"),
-            mk_atom(env, "type"),
-            mk_atom(env, "data"),
-        ];
-        let mut vals = vec![
-            level_term,
-            type_term,
-            super::socket_util::esock_make_new_binary(env, data),
-        ];
-        if let Some(value) = value {
-            keys.push(mk_atom(env, "value"));
-            vals.push(value);
-        }
-        let mut map = Term::NIL;
-        arinsal_nif::enif_make_map_from_arrays(
-            env,
-            keys.as_ptr(),
-            vals.as_ptr(),
-            keys.len(),
-            &mut map,
-        );
-        out.push(map);
-        off += total.div_ceil(CMSG_ALIGNMENT) * CMSG_ALIGNMENT;
+        let data_pos = off + cmsg::CMSG_DATA_OFF;
+        let data = &bytes[data_pos..off + len];
+        cmsghdrs.push(encode_cmsghdr(
+            env, e_ctrl_buf, level, type_, data, data_pos,
+        ));
+        current = cmsg::cmsg_nxthdr(bytes, controllen, off);
     }
-    arinsal_nif::enif_make_list_from_array(env, out.as_ptr(), out.len() as u32)
+    arinsal_nif::enif_make_list_from_array(env, cmsghdrs.as_ptr(), cmsghdrs.len() as u32)
+}
+
+/// `decode_cmsghdrs`: each `cmsg()` of the list `e_cmsg` encoded into `buf` (`wCtrlSz`
+/// bytes) one after the other; the bytes used, or `None` (`FALSE`) on any bad element.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (decode_cmsghdrs), OTP-29.1.1.
+pub(super) fn decode_cmsghdrs(env: Env, e_cmsg: Term, buf: &mut [u8]) -> Option<usize> {
+    let mut len = 0;
+    if arinsal_nif::enif_get_list_length(env, e_cmsg, &mut len) == 0 {
+        return None;
+    }
+    let (mut list, mut tot_used) = (e_cmsg, 0);
+    for _ in 0..len {
+        let (mut elem, mut tail) = (Term::NIL, Term::NIL);
+        if arinsal_nif::enif_get_list_cell(env, list, &mut elem, &mut tail) == 0 {
+            return None;
+        }
+        let used = decode_cmsghdr(env, elem, &mut buf[tot_used..])?;
+        list = tail;
+        tot_used += used;
+    }
+    Some(tot_used)
+}
+
+/// `decode_cmsghdr`: one `#{level, type, data | value}` map at the start of `buf`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (decode_cmsghdr), OTP-29.1.1.
+fn decode_cmsghdr(env: Env, e_cmsg: Term, buf: &mut [u8]) -> Option<usize> {
+    let e_level = map_value(env, e_cmsg, A::level)?;
+    let e_type = map_value(env, e_cmsg, A::r#type)?;
+    let level = options::esock_decode_level(env, e_level)?;
+    match map_value(env, e_cmsg, A::data) {
+        None => {
+            let e_value = map_value(env, e_cmsg, A::value)?;
+            decode_cmsghdr_value(env, level, e_type, e_value, buf)
+        }
+        Some(e_data) => {
+            if map_value(env, e_cmsg, A::value).is_some() {
+                return None;
+            }
+            decode_cmsghdr_data(env, level, e_type, e_data, buf)
+        }
+    }
+}
+
+/// `decode_cmsghdr_value`: an atom type with a decode function in the level's table.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (decode_cmsghdr_value), OTP-29.1.1.
+fn decode_cmsghdr_value(
+    env: Env,
+    level: i32,
+    e_type: Term,
+    e_value: Term,
+    buf: &mut [u8],
+) -> Option<usize> {
+    if arinsal_nif::enif_is_atom(env, e_type) == 0 {
+        return None;
+    }
+    let table = cmsg::esock_lookup_cmsg_table(level)?;
+    let spec = cmsg::esock_lookup_cmsg_spec(table, e_type)?;
+    let used = (spec.decode?)(env, e_value, buf)?;
+    cmsg::set_cmsg_level_type(buf, level, spec.type_);
+    Some(used)
+}
+
+/// `decode_cmsghdr_data`: an integer type or a known atom type, with a binary, integer or
+/// boolean as the data.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (decode_cmsghdr_data), OTP-29.1.1.
+fn decode_cmsghdr_data(
+    env: Env,
+    level: i32,
+    e_type: Term,
+    e_data: Term,
+    buf: &mut [u8],
+) -> Option<usize> {
+    let type_ = match get_int_term(env, e_type) {
+        Some(type_) => type_,
+        None => {
+            if arinsal_nif::enif_is_atom(env, e_type) == 0 {
+                return None;
+            }
+            let table = cmsg::esock_lookup_cmsg_table(level)?;
+            cmsg::esock_lookup_cmsg_spec(table, e_type)?.type_
+        }
+    };
+    let used = if let Some(bin) = get_bin(env, e_data) {
+        let (used, data) = cmsg::esock_init_cmsghdr(buf, bin.size)?;
+        data.copy_from_slice(raw::binary_bytes(&bin));
+        used
+    } else {
+        cmsg::esock_cmsg_decode_int(env, e_data, buf)
+            .or_else(|| cmsg::esock_cmsg_decode_bool(env, e_data, buf))?
+    };
+    cmsg::set_cmsg_level_type(buf, level, type_);
+    Some(used)
 }

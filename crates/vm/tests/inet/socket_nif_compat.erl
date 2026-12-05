@@ -12,7 +12,7 @@
          supports/0, ioctl_reads/0, ioctl_setters/0, address_normalization/0,
          invalid_options/0, select_owner_death/0, short_stream_read/0,
          readers_queue/0, eof_aborts_readers/0, recv_buffer_options/0,
-         recv_arguments/0]).
+         recv_arguments/0, mmsg/0, option_table/0, cmsg/0, fromfd_close/0]).
 
 loop4() -> #{family => inet, addr => {127,0,0,1}, port => 0}.
 loop6() -> #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => 0}.
@@ -273,13 +273,16 @@ cancel_requestors() ->
     C1 = prim_socket:cancel(R, accept, Ref1),
     CRecv = prim_socket:cancel(R, recv, Ref1),
     CSend = prim_socket:cancel(R, send, Ref1),
+    CAll = [{Op, exc(fun() -> prim_socket:cancel(R, Op, Ref1) end)}
+            || Op <- [connect, recvfrom, recvmmsg, recvmsg, sendfile, sendmmsg, sendmsg,
+                      sendto, sendv, aaa, recva, recvz, sendn, zzz]],
     Bogus = exc(fun() -> prim_socket:cancel(R, bogus, Ref1) end),
     NotRef = exc(fun() -> prim_socket:cancel(R, recv, x) end),
     ok = prim_socket:close(R),
     Closed1 = prim_socket:cancel(R, recv, Ref1),
     Closed2 = exc(fun() -> prim_socket:cancel(R, bogus, Ref1) end),
     stop(A6), stop(A7),
-    {NF, norm(S1), norm(S2), C2, C1Other, C1, CRecv, CSend, Bogus, NotRef,
+    {NF, norm(S1), norm(S2), C2, C1Other, C1, CRecv, CSend, CAll, Bogus, NotRef,
      Closed1, Closed2, flush()}.
 
 registry() ->
@@ -305,6 +308,12 @@ otp_options() ->
     Owner = G(controlling_process) =:= {ok, self()},
     Rcv = [{V, Set(rcvbuf, V), G(rcvbuf)} || V <- [4096, default, {3, 100}, {3, default}]],
     Bad = [{V, Set(rcvbuf, V)} || V <- [0, -1, foo, {0, 10}, {2, 0}, {1, 2, 3}]],
+    Big = [{O, V, Set(O, V), G(O)}
+           || {O, V} <- [{rcvbuf, 1 bsl 63}, {rcvbuf, {(1 bsl 31) + 1, 10}},
+                         {rcvbuf, {1 bsl 32, 10}}, {rcvbuf, 1 bsl 64},
+                         {rcvctrlbuf, 1 bsl 63}, {rcvctrlbuf, (1 bsl 64) - 1},
+                         {sndctrlbuf, 1 bsl 63}, {sndctrlbuf, 1 bsl 64},
+                         {use_registry, false}, {use_registry, true}]],
     Other = [Set(rcvctrlbuf, 0), Set(sndctrlbuf, bad), Set(iow, 1),
              Set(select_read, true), G(select_read), Set(meta, hello), G(meta)],
     Fd = exc(fun() -> prim_socket:setopt(R, {otp, fd}, 1) end),
@@ -315,7 +324,7 @@ otp_options() ->
     SetClosed = Set(debug, true),
     Reg = G(use_registry),
     prim_socket:finalize_close(R),
-    {Defaults, Owner, Rcv, Bad, Other, Fd, Native, AfterClose, SetClosed, Reg}.
+    {Defaults, Owner, Rcv, Bad, Big, Other, Fd, Native, AfterClose, SetClosed, Reg}.
 
 accepted_inherit() ->
     {L, Port} = listener(),
@@ -890,3 +899,222 @@ recv_arguments() ->
     ok = socket:close(C),
     ok = socket:close(A),
     {Res, prim_socket:recv(R, 0, [], make_ref())}.
+
+%% ---------------------------------------------------------------- sendmmsg/recvmmsg
+
+%% sendmmsg/recvmmsg on loopback UDP, above ESOCK_MMSG_DIRTY_THRESHOLD (dirty reschedule)
+%% too, with the argument and state errors.
+mmsg() ->
+    P = fun(#{port := _} = M) -> M#{port := port}; (X) -> X end,
+    Np = fun Np(M) when is_map(M) -> maps:map(fun(_, V) -> Np(P(V)) end, P(M));
+             Np(L) when is_list(L) -> [Np(X) || X <- L];
+             Np(T) when is_tuple(T) -> list_to_tuple(Np(tuple_to_list(T)));
+             Np(X) -> X end,
+    R = fun(F) -> Np(norm(try F() catch C:E -> {C, E} end)) end,
+    {ok, A} = socket:open(inet, dgram, udp),
+    {ok, B} = socket:open(inet, dgram, udp),
+    ok = socket:bind(A, loop4()),
+    ok = socket:bind(B, loop4()),
+    {ok, BA} = socket:sockname(B),
+    {ok, AA} = socket:sockname(A),
+    Msg = fun(Bin) -> #{addr => BA, iov => [Bin]} end,
+    R1 = R(fun() -> socket:sendmmsg(A, [Msg(<<"one">>), Msg(<<"two">>),
+                                        #{addr => BA, iov => [<<"thr">>, <<"ee">>]}],
+                                    [], infinity) end),
+    timer:sleep(50),
+    R2 = R(fun() -> socket:recvmmsg(B, 8, 0, 0, [], infinity) end),
+    R3 = R(fun() -> socket:recvmmsg(B, 8, 0, 0, [], 0) end),
+    R4 = R(fun() -> socket:sendmmsg(A, [Msg(integer_to_binary(I)) || I <- lists:seq(1, 100)],
+                                    [], infinity) end),
+    timer:sleep(50),
+    R5 = R(fun() -> socket:recvmmsg(B, 100, 16, 0, [], infinity) end),
+    R6 = [R(F) || F <- [fun() -> socket:sendmmsg(A, [], [], infinity) end,
+                        fun() -> socket:sendmmsg(A, [foo], [], infinity) end,
+                        fun() -> socket:sendmmsg(A, [#{addr => BA}], [], infinity) end,
+                        fun() -> socket:sendmmsg(A, [#{addr => bad, iov => [<<1>>]}], [],
+                                                 infinity) end,
+                        fun() -> socket:recvmmsg(B, 0, 0, 0, [], 0) end,
+                        fun() -> prim_socket:recvmmsg(sref(B), 1 bsl 40, 0, 0, [], zero) end,
+                        fun() -> prim_socket:recvmmsg(sref(B), foo, 0, 0, [], zero) end]],
+    R7 = R(fun() -> socket:sendto(A, <<"truncated-data">>, BA) end),
+    timer:sleep(20),
+    R8 = R(fun() -> socket:recvmmsg(B, 4, 4, 0, [trunc], 0) end),
+    R9 = R(fun() -> socket:sendmmsg(B, [#{addr => AA, iov => [<<"x">>]}], [], infinity) end),
+    timer:sleep(20),
+    R10 = R(fun() -> socket:recvmmsg(A, 2, 0, 64, [], 0) end),
+    Counters = maps:get(counters, socket:info(B)),
+    socket:close(A),
+    R11 = [R(fun() -> socket:sendmmsg(A, [Msg(<<"z">>)], [], infinity) end),
+           R(fun() -> socket:recvmmsg(A, 1, 0, 0, [], 0) end)],
+    socket:close(B),
+    {R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, lists:sort(maps:to_list(Counters)), R11}.
+
+%% ---------------------------------------------------------------- optLevels
+
+%% Every compiled-in option (optLevels) read, written with a spread of values and read
+%% again, on inet/inet6 stream/dgram and local sockets, plus native get/set and the
+%% level/option number errors. tcp congestion is set only from strings: erts reads a
+%% binary value past its end (esock_strnlen).
+option_table() ->
+    R = fun(F) -> norm(try F() catch C:E -> {C, E} end) end,
+    Vals = [true, false, 1, 0, -1, 300, 1 bsl 40, abort, #{onoff => true, linger => 2},
+            #{onoff => true, linger => -1}, "lo", <<"lo">>, "cubic", default, 64,
+            do, want, dont, probe,
+            #{multiaddr => {224,0,0,1}, interface => {127,0,0,1}},
+            #{multiaddr => {224,0,0,1}, interface => {127,0,0,1}, sourceaddr => {127,0,0,1}},
+            #{multiaddr => {16#ff02,0,0,0,0,0,0,1}, interface => 0},
+            #{multiaddr => {224,0,0,1}, interface => {127,0,0,1}, mode => include,
+              slist => [{127,0,0,1}]},
+            null, {127,0,0,1}, any, inet, inet6, lowdelay, cs1,
+            #{precedence => flash, tos => mincost}, foo],
+    Opts = lists:sort([K || {K, true} <- socket:supports(options)]),
+    [begin
+         {ok, S} = socket:open(D, T, Pr),
+         %% One digest per option keeps the output small; a mismatch names the option.
+         PerOpt = [{O, erlang:phash2(
+                         {R(fun() -> socket:getopt(S, O) end),
+                          [R(fun() -> socket:setopt(S, O, V) end)
+                           || O =/= {socket, bindtodevice}, V <- Vals,
+                              not (O =:= {tcp, congestion} andalso is_binary(V))],
+                          R(fun() -> socket:getopt(S, O) end)})}
+                   || O <- Opts],
+         N = [R(fun() -> socket:getopt_native(S, {L, N0}, VS) end)
+              || {L, N0} <- [{socket, 2}, {ip, 1}, {tcp, 1}, {6, 13}],
+                 VS <- [integer, boolean, 4, 0, <<0:64>>, foo]],
+         Ns = [R(fun() -> socket:setopt_native(S, {L, N0}, V) end)
+               || {L, N0} <- [{socket, 2}, {socket, 7}, {6, 1}],
+                  V <- [true, 3, <<1:32/native>>, foo]],
+         Bad = [R(fun() -> prim_socket:getopt(sref(S), foo, 1) end),
+                R(fun() -> prim_socket:getopt(sref(S), 1 bsl 40, 1) end),
+                R(fun() -> prim_socket:setopt(sref(S), 1 bsl 40, 1, 1) end),
+                R(fun() -> socket:getopt(S, {socket, 99999}) end)],
+         socket:close(S),
+         Cl = [R(fun() -> socket:getopt(S, {socket, reuseaddr}) end),
+               R(fun() -> socket:setopt(S, {socket, reuseaddr}, true) end)],
+         {D, T, PerOpt, N, Ns, Bad, Cl}
+     end || {D, T, Pr} <- [{inet, stream, tcp}, {inet, dgram, udp}, {inet6, stream, tcp},
+                           {inet6, dgram, udp}, {local, stream, default}]].
+
+%% ---------------------------------------------------------------- control messages
+
+%% recvmsg control messages (ip recvtos/recvttl/pktinfo/origdstaddr, ipv6
+%% recvtclass/recvhoplimit/recvpktinfo, socket timestamp, ip recverr from the error queue),
+%% sendmsg/sendmmsg control messages (value and data forms, integer and atom types) and
+%% the invalid ctrl cases, on loopback UDP.
+cmsg() ->
+    Np = fun Np(#{sec := _, usec := _} = M) -> M#{sec := sec, usec := usec};
+             Np(M) when is_map(M) ->
+                 maps:map(fun(port, _) -> port; (_, V) -> Np(V) end, M);
+             Np(L) when is_list(L) -> [Np(X) || X <- L];
+             Np(T) when is_tuple(T) -> list_to_tuple(Np(tuple_to_list(T)));
+             Np(X) -> X end,
+    %% The data binary of a timestamp or an address with a port varies: drop it.
+    Nd = fun Nd(#{type := Ty, data := _} = M) when Ty =:= timestamp; Ty =:= origdstaddr;
+                                                   Ty =:= recverr ->
+                 maps:remove(data, M);
+             Nd(L) when is_list(L) -> [Nd(X) || X <- L];
+             Nd(M) when is_map(M) -> maps:map(fun(_, V) -> Nd(V) end, M);
+             Nd(T) when is_tuple(T) -> list_to_tuple(Nd(tuple_to_list(T)));
+             Nd(X) -> X end,
+    R = fun(F) -> Nd(Np(norm(try F() catch C:E -> {C, E} end))) end,
+    Pair = fun(D, Loop) ->
+                   {ok, A} = socket:open(D, dgram, udp),
+                   {ok, B} = socket:open(D, dgram, udp),
+                   ok = socket:bind(A, Loop),
+                   ok = socket:bind(B, Loop),
+                   {ok, BA} = socket:sockname(B),
+                   {A, B, BA}
+           end,
+    {A4, B4, BA4} = Pair(inet, loop4()),
+    Set4 = [R(fun() -> socket:setopt(B4, O, true) end)
+            || O <- [{ip, recvtos}, {ip, recvttl}, {ip, pktinfo}, {ip, recvorigdstaddr},
+                     {socket, timestamp}]],
+    Send4 = fun(Ctrl) ->
+                    S = R(fun() -> socket:sendmsg(A4, #{addr => BA4, iov => [<<"m">>],
+                                                       ctrl => Ctrl}, infinity) end),
+                    Rv = R(fun() -> socket:recvmsg(B4, 0, 0, [], 1000) end),
+                    {S, Rv}
+            end,
+    V4 = [Send4(C) || C <- [[],
+                            [#{level => ip, type => tos, value => 16}],
+                            [#{level => ip, type => ttl, value => 7}],
+                            [#{level => ip, type => tos, value => lowdelay},
+                             #{level => ip, type => ttl, value => 9}],
+                            [#{level => ip, type => tos, data => <<8:32/native>>}],
+                            [#{level => ip, type => 2, data => <<5:32/native>>}],
+                            [#{level => ip, type => ttl, data => 3}],
+                            [#{level => ip, type => ttl, data => true}],
+                            [#{level => socket, type => timestamp,
+                               value => #{sec => 1, usec => 2}}]]],
+    Bad4 = [R(fun() -> socket:sendmsg(A4, #{addr => BA4, iov => [<<"x">>], ctrl => C},
+                                      infinity) end)
+            || C <- [[#{level => ip, type => recvtos, value => 1}],
+                     [#{level => ip, type => foo, value => 1}],
+                     [#{level => ip, type => foo, data => <<1>>}],
+                     [#{level => ip, type => ttl, value => 1, data => <<1>>}],
+                     [#{level => ip, type => ttl}],
+                     [#{type => ttl, value => 1}],
+                     [#{level => 99, type => ttl, value => 1}],
+                     [#{level => ip, type => ttl, value => foo}],
+                     [#{level => ip, type => ttl, data => foo}],
+                     [#{level => ip, type => "ttl", value => 1}],
+                     [foo],
+                     [#{level => ip, type => ttl, data => binary:copy(<<0>>, 4096)}]]],
+    %% A small ctrl buffer on each side: ctrunc on receive, no room on send.
+    Small = [R(fun() -> socket:setopt(B4, {otp, rcvctrlbuf}, 16) end),
+             Send4([]),
+             R(fun() -> socket:setopt(B4, {otp, rcvctrlbuf}, 0) end),
+             R(fun() -> socket:setopt(A4, {otp, sndctrlbuf}, 20) end),
+             Send4([#{level => ip, type => ttl, value => 7}]),
+             R(fun() -> socket:setopt(A4, {otp, sndctrlbuf}, 0) end)],
+    Mmsg = [R(fun() -> socket:sendmmsg(A4, [#{addr => BA4, iov => [<<"a">>],
+                                              ctrl => [#{level => ip, type => ttl,
+                                                         value => 11}]},
+                                            #{addr => BA4, iov => [<<"b">>]}],
+                                       [], infinity) end),
+            begin timer:sleep(20), R(fun() -> socket:recvmmsg(B4, 4, 0, 0, [], 0) end) end,
+            R(fun() -> socket:sendmmsg(A4, [#{addr => BA4, iov => [<<"c">>],
+                                              ctrl => [#{level => ip, type => foo,
+                                                         value => 1}]}],
+                                       [], infinity) end)],
+    [socket:close(S) || S <- [A4, B4]],
+    {A6, B6, BA6} = Pair(inet6, loop6()),
+    Set6 = [R(fun() -> socket:setopt(B6, O, true) end)
+            || O <- [{ipv6, recvtclass}, {ipv6, recvhoplimit}, {ipv6, recvpktinfo}]],
+    V6 = [begin
+              S = R(fun() -> socket:sendmsg(A6, #{addr => BA6, iov => [<<"m">>], ctrl => C},
+                                            infinity) end),
+              {S, R(fun() -> socket:recvmsg(B6, 0, 0, [], 1000) end)}
+          end || C <- [[],
+                       [#{level => ipv6, type => tclass, value => 32}],
+                       [#{level => ipv6, type => hoplimit, value => 5}],
+                       [#{level => ipv6, type => recvtclass, value => 5}]]],
+    [socket:close(S) || S <- [A6, B6]],
+    %% ip recverr: an ICMP port unreachable on the error queue.
+    {ok, E} = socket:open(inet, dgram, udp),
+    ok = socket:bind(E, loop4()),
+    {ok, Dead} = socket:open(inet, dgram, udp),
+    ok = socket:bind(Dead, loop4()),
+    {ok, DeadAddr} = socket:sockname(Dead),
+    ok = socket:close(Dead),
+    Err = [R(fun() -> socket:setopt(E, {ip, recverr}, true) end),
+           R(fun() -> socket:sendto(E, <<"x">>, DeadAddr) end),
+           begin timer:sleep(50), R(fun() -> socket:recvmsg(E, 0, 0, [errqueue], 0) end) end],
+    socket:close(E),
+    {Set4, V4, Bad4, Small, Mmsg, Set6, V6, Err}.
+
+%% esock_close_socket closes the descriptor only when closeOnClose: a socket opened on an
+%% fd with dup => false leaves that fd open, a dup'ed one closes only its copy.
+fromfd_close() ->
+    {ok, A} = socket:open(inet, dgram, udp),
+    ok = socket:bind(A, loop4()),
+    {ok, Fd} = socket:getopt(A, {otp, fd}),
+    {ok, N} = socket:open(Fd, #{dup => false}),
+    {ok, D} = socket:open(Fd, #{dup => true}),
+    Types = [maps:get(ctype, socket:info(X)) =:= normal || X <- [A, N, D]],
+    C1 = socket:close(N),
+    After1 = element(1, socket:sockname(A)),
+    C2 = socket:close(D),
+    After2 = element(1, socket:sockname(A)),
+    ok = socket:close(A),
+    {Types, C1, After1, C2, After2}.

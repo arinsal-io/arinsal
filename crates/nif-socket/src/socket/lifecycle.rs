@@ -39,7 +39,7 @@ fn essio_close(env: Env, h: &Handle, st: &mut State) -> Term {
         let close_ref = st.alloc_close_ref();
         esock_make_ok2(env, arinsal_nif::enif_make_copy(env, close_ref))
     } else {
-        mk_atom(env, "ok")
+        atom(A::ok)
     }
 }
 
@@ -51,7 +51,7 @@ fn is_selected(st: &State) -> bool {
 /// it is told that the socket is gone.
 fn stop_handle_current(env: Env, h: &Handle, sock_ref: Term, requestor: &mut Requestor) {
     demonitor_process(env, h, requestor.mon);
-    send_abort_msg(env, sock_ref, requestor, mk_atom(env, "closed"));
+    send_abort_msg(env, sock_ref, requestor, atom(A::closed));
 }
 
 /// `esock_inform_waiting_procs`.
@@ -80,7 +80,7 @@ fn do_stop(env: Env, h: &Handle, st: &mut State) -> bool {
         sres = select_stop(env, h, fd).max(0);
         scheduled = sres & crate::SELECT_STOP_CALLED == 0;
     }
-    let closed = mk_atom(env, "closed");
+    let closed = atom(A::closed);
     let write_cancelled = sres & crate::SELECT_WRITE_CANCELLED != 0;
     let read_cancelled = sres & crate::SELECT_READ_CANCELLED != 0;
     if let Some(mut writer) = st.take_current(Kind::Writer) {
@@ -109,28 +109,22 @@ fn do_stop(env: Env, h: &Handle, st: &mut State) -> bool {
     scheduled
 }
 
-/// `esock_close_socket` up to the descriptor close: the states and the counters.
-fn mark_closed(h: &Handle, st: &mut State) {
+/// `esock_close_socket`: mark the descriptor closed, close the socket (with both mutexes
+/// released around `close(2)` when `unlock`, which is the blocking close of
+/// `nif_finalize_close`), and tell the registry.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_close_socket), OTP-29.1.1.
+fn esock_close_socket(env: Env, h: &Handle, st: &mut State, unlock: bool) -> i32 {
+    let sock = st.take_sock();
     st.or_read_state(state_bits::CLOSED);
     st.or_write_state(state_bits::CLOSED);
     esock_dec_socket(h.domain, h.type_, h.protocol);
     st.clear_meta();
-}
-
-/// The descriptor close of `esock_close_socket`, and the registry `del` message.
-/// `registered` is `descP->useReg` read under the mutex the caller already holds.
-fn close_socket_fd(
-    env: Env,
-    h: &Handle,
-    fd: Option<i32>,
-    sendfile: Option<i32>,
-    registered: bool,
-) -> i32 {
-    let err = fd.map_or(0, raw::close_socket);
-    if let Some(sendfile) = sendfile {
-        raw::close_fd(sendfile);
+    let mut err = 0;
+    if h.close_on_close != 0 {
+        let close = || sock.map_or(0, raw::close_socket);
+        err = if unlock { st.unlocked(close) } else { close() };
     }
-    if registered {
+    if st.use_reg() {
         send_reg_del_msg(env, h.make_resource(env));
     }
     err
@@ -146,37 +140,36 @@ pub(super) fn nif_finalize_close(env: Env, argv: &[Term]) -> Term {
 }
 
 /// `essio_fin_close`.
+// Port of erts/emulator/nifs/unix/unix_socket_syncio.c (essio_fin_close), OTP-29.1.1.
 fn essio_fin_close(env: Env, h: &Handle, st: &mut State) -> Term {
-    let Some(me) = self_pid(env) else {
-        return arinsal_nif::enif_make_badarg(env);
-    };
+    let me = super::syncio::esock_self(env);
     if state_bits::is_closed(st.read_state()) {
         return esock_make_error_closed(env);
     }
     if !state_bits::is_closing(st.read_state()) {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     }
     if is_selected(st) && !st.close_env().is_null() {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     }
     if st.closer() != Some(me) {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     }
     st.set_closer(None);
     demonitor_process(env, h, st.take_closer_mon());
     st.set_ctrl_pid(None);
     demonitor_process(env, h, st.take_ctrl_mon());
-    let sendfile = st.take_sendfile_handle();
-    let socket = st.take_sock();
-    if let Some(fd) = socket {
+    let sendfile_handle = st.take_sendfile_handle();
+    if let Some(fd) = st.sock() {
         let _ = raw::with_sock(fd, |s| s.set_nonblocking(false));
     }
-    let registered = st.use_reg();
-    mark_closed(h, st);
-    let err = close_socket_fd(env, h, socket, sendfile, registered);
+    let err = esock_close_socket(env, h, st, true);
+    // erts then closes `descP->sendfileHandle`, which is INVALID_HANDLE by now: the handle
+    // taken above is never closed, in erl as here.
+    let _ = sendfile_handle;
     match err {
-        0 => mk_atom(env, "ok"),
-        libc::EAGAIN => esock_make_error(env, mk_atom(env, "timeout")),
+        0 => atom(A::ok),
+        libc::EAGAIN => esock_make_error(env, atom(A::timeout)),
         err => esock_make_error_errno(env, err),
     }
 }
@@ -188,7 +181,7 @@ fn essio_fin_close(env: Env, h: &Handle, st: &mut State) -> Term {
 fn send_close_msg(env: Env, h: &Handle, st: &State, closer: &ErlNifPid) {
     let close_env = st.close_env();
     let sock_ref = h.make_resource(close_env);
-    let message = mk_socket_msg(close_env, sock_ref, "close", st.close_ref());
+    let message = mk_socket_msg(close_env, sock_ref, A::close, st.close_ref());
     send_msg(env, closer, message, close_env);
 }
 
@@ -199,21 +192,20 @@ pub(super) fn stop_callback(env: Env, h: &Handle) {
         send_close_msg(env, h, &st, &closer);
         st.forget_close_env();
     } else {
-        mark_closed(h, &mut st);
-        let socket = st.take_sock();
-        let sendfile = st.take_sendfile_handle();
-        let registered = st.use_reg();
-        close_socket_fd(env, h, socket, sendfile, registered);
+        if st.sendfile_handle().is_some() {
+            send_sendfile_deferred_close_msg(env, h);
+        }
+        esock_close_socket(env, h, &mut st, false);
     }
 }
 
 /// `essio_down_ctrl`: the controlling process is gone.
 pub(super) fn down_ctrl(env: Env, h: &Handle, st: &mut State) {
     if !do_stop(env, h, st) {
-        mark_closed(h, st);
-        let sendfile = st.take_sendfile_handle();
-        let registered = st.use_reg();
-        close_socket_fd(env, h, st.take_sock(), sendfile, registered);
+        if st.sendfile_handle().is_some() {
+            send_sendfile_deferred_close_msg(env, h);
+        }
+        esock_close_socket(env, h, st, false);
     }
 }
 
@@ -230,10 +222,10 @@ pub(super) fn essio_down(env: Env, h: &Handle, pid: &ErlNifPid, monitor: u64) {
         }
         let close_env = st.close_env();
         if close_env.is_null() {
-            mark_closed(h, &mut st);
-            let sendfile = st.take_sendfile_handle();
-            let registered = st.use_reg();
-            close_socket_fd(env, h, st.take_sock(), sendfile, registered);
+            if st.sendfile_handle().is_some() {
+                send_sendfile_deferred_close_msg(env, h);
+            }
+            esock_close_socket(env, h, &mut st, false);
         } else {
             arinsal_nif::enif_clear_env(close_env);
             raw::esock_free_env(close_env);
@@ -250,26 +242,27 @@ pub(super) fn essio_down(env: Env, h: &Handle, pid: &ErlNifPid, monitor: u64) {
     } else if st.connector().and_then(|c| c.mon) == Some(monitor) {
         st.set_connector(None);
         st.and_write_state(!state_bits::CONNECTING);
-    } else if !state_bits::is_closed(st.read_state()) {
-        let fd = st.sock();
-        if st.current_reader().is_some() {
-            down_requestor(env, h, &mut st, fd, Kind::Reader, pid, monitor);
-        }
-        if st.current_acceptor().is_some() {
-            down_requestor(env, h, &mut st, fd, Kind::Acceptor, pid, monitor);
-        }
-        if st.current_writer().is_some() {
-            down_requestor(env, h, &mut st, fd, Kind::Writer, pid, monitor);
+    } else {
+        let sock_ref = h.make_resource(env);
+        if !state_bits::is_closed(st.read_state()) {
+            let fd = st.sock();
+            for kind in [Kind::Reader, Kind::Acceptor, Kind::Writer] {
+                if st.current(kind).is_some() {
+                    down_requestor(env, h, &mut st, fd, sock_ref, kind, pid, monitor);
+                }
+            }
         }
     }
 }
 
 /// `essio_down_reader`, `essio_down_acceptor` and `essio_down_writer`.
+#[allow(clippy::too_many_arguments)]
 fn down_requestor(
     env: Env,
     h: &Handle,
     st: &mut State,
     fd: Option<i32>,
+    sock_ref: Term,
     kind: Kind,
     pid: &ErlNifPid,
     monitor: u64,
@@ -277,7 +270,7 @@ fn down_requestor(
     let is_current = st.current(kind).and_then(|req| req.mon) == Some(monitor);
     if is_current {
         st.set_current_mon(kind, None);
-        let activated = fd.is_some_and(|fd| activate_next(env, h, st, fd, kind));
+        let activated = fd.is_some_and(|fd| activate_next(env, h, st, fd, kind, sock_ref));
         if !activated {
             if kind == Kind::Acceptor {
                 st.and_read_state(!state_bits::ACCEPTING);
@@ -289,10 +282,19 @@ fn down_requestor(
     }
 }
 
-/// `essio_dtor`: the resource is gone. A descriptor that is still open is closed
-/// without blocking, and the monitors of the resource are dropped.
+/// `essio_dtor`, under both mutexes as `esock_dtor` calls it: a socket that was in the
+/// select machinery must already be closed; one that was only opened is closed here.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_dtor) and
+// erts/emulator/nifs/unix/unix_socket_syncio.c (essio_dtor), OTP-29.1.1.
 pub(super) fn dtor(h: &mut Handle) {
     let mut st = h.lock_both();
+    if is_selected(&st) {
+        assert!(state_bits::is_closed(st.read_state()));
+        assert!(state_bits::is_closed(st.write_state()));
+        assert!(st.sock().is_none());
+    } else if let Some(fd) = st.take_sock() {
+        raw::close_fd(fd);
+    }
     st.or_read_state(state_bits::DTOR | state_bits::CLOSED);
     st.or_write_state(state_bits::DTOR | state_bits::CLOSED);
     st.set_pattern(PATTERN_DTOR | state_bits::CLOSED);
@@ -305,15 +307,8 @@ pub(super) fn dtor(h: &mut Handle) {
     for kind in [Kind::Reader, Kind::Writer, Kind::Acceptor] {
         while st.qpop(kind).is_some() {}
     }
-    let fd = st.take_sock();
-    let sendfile = st.take_sendfile_handle();
+    assert!(st.sendfile_handle().is_none());
     drop(st);
-    if let Some(fd) = fd {
-        raw::close_fd(fd);
-    }
-    if let Some(sendfile) = sendfile {
-        raw::close_fd(sendfile);
-    }
     raw::free_descriptor_storage(h);
 }
 
@@ -326,33 +321,52 @@ pub(super) fn nif_cancel(env: Env, argv: &[Term]) -> Term {
     if arinsal_nif::enif_is_atom(env, op) == 0 || arinsal_nif::enif_is_ref(env, op_ref) == 0 {
         return arinsal_nif::enif_make_badarg(env);
     }
-    esock_cancel(env, h, op, op_ref)
+    esock_cancel(env, h, op, argv[0], op_ref)
 }
 
-/// `esock_cancel`: dispatch on the operation atom.
-fn esock_cancel(env: Env, h: &Handle, op: Term, op_ref: Term) -> Term {
-    let is = |name: &str| arinsal_nif::enif_is_identical(op, mk_atom(env, name)) != 0;
-    if is("connect") {
-        let mut st = h.lock_write();
-        return essio_cancel_connect(env, h, &mut st, op_ref);
+/// `esock_cancel`: erts' hand-made binary search over the operation atoms (in term order:
+/// accept | connect | recv | recvfrom | recvmmsg | recvmsg | send | sendfile | sendmmsg |
+/// sendmsg | sendto | sendv), each case under the mutex of its side.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_cancel), OTP-29.1.1.
+fn esock_cancel(env: Env, h: &Handle, op: Term, sock_ref: Term, op_ref: Term) -> Term {
+    let compare = |a: A| arinsal_nif::enif_compare(op, atom(a));
+    let is = |a: A| arinsal_nif::enif_is_identical(op, atom(a)) != 0;
+    let cancel_recv =
+        || essio_cancel_requestor(env, h, &mut h.lock_read(), Kind::Reader, sock_ref, op_ref);
+    let cancel_send =
+        || essio_cancel_requestor(env, h, &mut h.lock_write(), Kind::Writer, sock_ref, op_ref);
+    let cmp = compare(A::recvmsg);
+    if cmp == 0 {
+        return cancel_recv();
     }
-    if is("accept") {
-        let mut st = h.lock_read();
-        return essio_cancel_requestor(env, h, &mut st, Kind::Acceptor, op_ref);
-    }
-    if is("recv") || is("recvfrom") || is("recvmmsg") || is("recvmsg") {
-        let mut st = h.lock_read();
-        return essio_cancel_requestor(env, h, &mut st, Kind::Reader, op_ref);
-    }
-    if is("send")
-        || is("sendfile")
-        || is("sendmmsg")
-        || is("sendmsg")
-        || is("sendto")
-        || is("sendv")
-    {
-        let mut st = h.lock_write();
-        return essio_cancel_requestor(env, h, &mut st, Kind::Writer, op_ref);
+    if cmp < 0 {
+        let cmp = compare(A::recv);
+        if cmp == 0 {
+            return cancel_recv();
+        }
+        if cmp < 0 {
+            if is(A::connect) {
+                return essio_cancel_connect(env, h, &mut h.lock_write(), op_ref);
+            }
+            if is(A::accept) {
+                let mut st = h.lock_read();
+                return essio_cancel_requestor(env, h, &mut st, Kind::Acceptor, sock_ref, op_ref);
+            }
+        } else if is(A::recvfrom) || is(A::recvmmsg) {
+            return cancel_recv();
+        }
+    } else {
+        let cmp = compare(A::sendmsg);
+        if cmp == 0 {
+            return cancel_send();
+        }
+        if cmp < 0 {
+            if is(A::send) || is(A::sendfile) || is(A::sendmmsg) {
+                return cancel_send();
+            }
+        } else if is(A::sendto) || is(A::sendv) {
+            return cancel_send();
+        }
     }
     let st = h.lock_both();
     if state_bits::is_open(st.read_state()) {
@@ -382,7 +396,7 @@ fn essio_cancel_connect(env: Env, h: &Handle, st: &mut State, op_ref: Term) -> T
             st.and_write_state(!state_bits::CONNECTING);
             result
         }
-        _ => esock_make_error(env, mk_atom(env, "not_found")),
+        _ => esock_make_error(env, atom(A::not_found)),
     }
 }
 
@@ -393,7 +407,14 @@ fn raw_sock(st: &State) -> i32 {
 
 /// `essio_cancel_accept`, `essio_cancel_recv` and `essio_cancel_send`, with their
 /// `_current` and `_waiting` halves.
-fn essio_cancel_requestor(env: Env, h: &Handle, st: &mut State, kind: Kind, op_ref: Term) -> Term {
+fn essio_cancel_requestor(
+    env: Env,
+    h: &Handle,
+    st: &mut State,
+    kind: Kind,
+    sock_ref: Term,
+    op_ref: Term,
+) -> Term {
     let state = if kind == Kind::Writer {
         st.write_state()
     } else {
@@ -403,26 +424,26 @@ fn essio_cancel_requestor(env: Env, h: &Handle, st: &mut State, kind: Kind, op_r
         return esock_make_error_closed(env);
     }
     let Some(current) = st.current(kind) else {
-        return mk_atom(env, "not_found");
+        return atom(A::not_found);
     };
     let Some(me) = self_pid(env) else {
         return arinsal_nif::enif_make_badarg(env);
     };
     if me != current.pid {
         return if st.unqueue(env, h, kind, Some(op_ref), &me) {
-            mk_atom(env, "ok")
+            atom(A::ok)
         } else {
-            mk_atom(env, "not_found")
+            atom(A::not_found)
         };
     }
     if arinsal_nif::enif_compare(op_ref, current.r#ref) != 0 {
-        return mk_atom(env, "not_found");
+        return atom(A::not_found);
     }
     demonitor_process(env, h, current.mon);
     st.set_current_mon(kind, None);
     let fd = raw_sock(st);
     let result = esock_cancel_mode_select(env, h, fd, kind != Kind::Writer);
-    if !activate_next(env, h, st, fd, kind) {
+    if !activate_next(env, h, st, fd, kind, sock_ref) {
         if kind == Kind::Acceptor {
             st.and_read_state(!state_bits::ACCEPTING);
         }

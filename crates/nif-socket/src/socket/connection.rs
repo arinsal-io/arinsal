@@ -29,11 +29,8 @@ fn sock_errno(e: &io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EINVAL)
 }
 /// `enif_raise_exception(env, MKT2(env, Tag, MKI(env, sres)))`.
-fn raise_select_failed(env: Env, tag: &str, sres: i32) -> Term {
-    let reason = mk_tuple(
-        env,
-        &[mk_atom(env, tag), arinsal_nif::enif_make_int(env, sres)],
-    );
+fn raise_select_failed(env: Env, tag: A, sres: i32) -> Term {
+    let reason = mk_tuple(env, &[atom(tag), arinsal_nif::enif_make_int(env, sres)]);
     arinsal_nif::enif_raise_exception(env, reason)
 }
 
@@ -49,7 +46,7 @@ pub(super) fn nif_bind(env: Env, argv: &[Term]) -> Term {
         return raise_notsup(env);
     }
     let Some(sock_addr) = esock_decode_sockaddr(env, argv[1]) else {
-        return esock_make_invalid(env, "sockaddr");
+        return esock_make_invalid(env, A::sockaddr);
     };
     let mut st = h.lock_read();
     essio_bind(env, &mut st, &sock_addr)
@@ -64,7 +61,7 @@ fn essio_bind(env: Env, st: &mut State, sock_addr: &SockAddr) -> Term {
         return esock_make_error_errno(env, sock_errno(&e));
     }
     st.or_read_state(state_bits::BOUND);
-    mk_atom(env, "ok")
+    atom(A::ok)
 }
 
 // ---------------------------------------------------------------- connect
@@ -77,7 +74,7 @@ pub(super) fn nif_connect(env: Env, argv: &[Term]) -> Term {
     };
     if argv.len() != 3 {
         let mut st = h.lock_write();
-        return essio_connect(env, h, &mut st, mk_atom(env, "undefined"), None);
+        return essio_connect(env, h, &mut st, sock_ref, atom(A::undefined), None);
     }
     let (conn_ref, esa) = (argv[1], argv[2]);
     if !is_ref(env, conn_ref) {
@@ -96,7 +93,7 @@ pub(super) fn nif_connect(env: Env, argv: &[Term]) -> Term {
         Some(sa) => (raw::sockaddr_storage_of(&sa), sa.len()),
         None => (raw::zeroed_storage(), 0),
     };
-    essio_connect(env, h, &mut st, conn_ref, Some((&addr, addr_len)))
+    essio_connect(env, h, &mut st, sock_ref, conn_ref, Some((&addr, addr_len)))
 }
 
 /// `essio_connect`; `addr` `None` is `addrP == NULL`.
@@ -104,6 +101,7 @@ fn essio_connect(
     env: Env,
     h: &Handle,
     st: &mut State,
+    sock_ref: Term,
     conn_ref: Term,
     addr: Option<(&libc::sockaddr_storage, libc::socklen_t)>,
 ) -> Term {
@@ -113,14 +111,14 @@ fn essio_connect(
     };
     // Connect and write use the same select flag, so they cannot run at the same time.
     if st.current_writer().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     if let Some(connector) = st.connector() {
         if connector.pid != me {
             return if addr.is_some() {
-                esock_make_error(env, mk_atom(env, "already"))
+                esock_make_error(env, atom(A::already))
             } else {
-                esock_raise_invalid(env, "state")
+                esock_raise_invalid(env, A::state)
             };
         }
         // Finalize after the select message: `esock_requestor_release`.
@@ -132,27 +130,27 @@ fn essio_connect(
             return esock_make_error_errno(env, save_errno);
         }
         st.or_write_state(state_bits::CONNECTED);
-        return mk_atom(env, "ok");
+        return atom(A::ok);
     }
     let Some((addr, addr_len)) = addr else {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     };
     if raw::sock_connect(fd, addr, addr_len) == 0 {
         st.or_write_state(state_bits::CONNECTED);
-        return mk_atom(env, "ok");
+        return atom(A::ok);
     }
     let save_errno = sock_errno(&io::Error::last_os_error());
     if save_errno != libc::EINPROGRESS {
         return esock_make_error_errno(env, save_errno);
     }
-    let sres = select_write(env, h, fd, None, conn_ref);
+    let sres = select_write(env, h, fd, None, sock_ref, conn_ref);
     if sres < 0 {
-        return raise_select_failed(env, "select_write", sres);
+        return raise_select_failed(env, A::select_write, sres);
     }
     let mon = monitor_process(env, h, &me);
     st.set_connector(Some(Requestor::new(me, mon, conn_ref)));
     st.or_write_state(state_bits::CONNECTING | state_bits::SELECTED);
-    mk_atom(env, "select")
+    atom(A::select)
 }
 
 /// `verify_is_connected`: `SO_ERROR` of the socket, or the errno of the getsockopt.
@@ -191,7 +189,7 @@ fn esock_listen(env: Env, st: &mut State, backlog: i32) -> Term {
         return esock_make_error_errno(env, sock_errno(&e));
     }
     st.or_read_state(state_bits::LISTENING);
-    mk_atom(env, "ok")
+    atom(A::ok)
 }
 
 // ---------------------------------------------------------------- accept
@@ -222,16 +220,16 @@ fn essio_accept(env: Env, h: &Handle, st: &mut State, sock_ref: Term, acc_ref: T
     };
     // Accept and read use the same select flag, so they cannot run at the same time.
     if st.current_reader().is_some() {
-        return esock_make_error_invalid(env, "state");
+        return esock_make_error_invalid(env, A::state);
     }
     match st.current_acceptor() {
         None => {
             // No active acceptor, and so no acceptors in the queue.
             st.add_acc_tries(1);
             match sock_accept(fd) {
-                Err(save_errno) => {
-                    essio_accept_listening_error(env, h, st, fd, acc_ref, caller, save_errno)
-                }
+                Err(save_errno) => essio_accept_listening_error(
+                    env, h, st, fd, sock_ref, acc_ref, caller, save_errno,
+                ),
                 Ok(acc_sock) => essio_accept_accepted(env, h, st, acc_sock, caller),
             }
         }
@@ -243,11 +241,13 @@ fn essio_accept(env: Env, h: &Handle, st: &mut State, sock_ref: Term, acc_ref: T
 }
 
 /// `essio_accept_listening_error`: retry later on `EAGAIN`, else `{error, Errno}`.
+#[allow(clippy::too_many_arguments)]
 fn essio_accept_listening_error(
     env: Env,
     h: &Handle,
     st: &mut State,
     fd: i32,
+    sock_ref: Term,
     acc_ref: Term,
     caller: ErlNifPid,
     save_errno: i32,
@@ -255,7 +255,7 @@ fn essio_accept_listening_error(
     if save_errno == libc::EWOULDBLOCK || save_errno == libc::EAGAIN {
         let mon = monitor_process(env, h, &caller);
         st.set_current(Kind::Acceptor, Some(Requestor::new(caller, mon, acc_ref)));
-        essio_accept_busy_retry(env, h, st, fd, acc_ref, None)
+        essio_accept_busy_retry(env, h, st, fd, sock_ref, acc_ref, None)
     } else {
         st.add_acc_fails(1);
         esock_make_error_errno(env, save_errno)
@@ -276,7 +276,7 @@ fn essio_accept_accepting_current(
         Err(save_errno) => {
             essio_accept_accepting_current_error(env, h, st, fd, sock_ref, acc_ref, save_errno)
         }
-        Ok(acc_sock) => essio_accept_accepting_current_accept(env, h, st, fd, acc_sock),
+        Ok(acc_sock) => essio_accept_accepting_current_accept(env, h, st, fd, sock_ref, acc_sock),
     }
 }
 
@@ -286,6 +286,7 @@ fn essio_accept_accepting_current_accept(
     h: &Handle,
     st: &mut State,
     fd: i32,
+    sock_ref: Term,
     acc_sock: i32,
 ) -> Term {
     let current = st
@@ -294,7 +295,7 @@ fn essio_accept_accepting_current_accept(
     let res = essio_accept_accepted(env, h, st, acc_sock, current.pid);
     demonitor_process(env, h, current.mon);
     st.set_current_mon(Kind::Acceptor, None);
-    if !activate_next(env, h, st, fd, Kind::Acceptor) {
+    if !activate_next(env, h, st, fd, Kind::Acceptor, sock_ref) {
         st.and_read_state(!state_bits::ACCEPTING);
         st.set_current(Kind::Acceptor, None);
     }
@@ -315,20 +316,20 @@ fn essio_accept_accepting_current_error(
     if save_errno == libc::EWOULDBLOCK || save_errno == libc::EAGAIN {
         st.add_acc_waits(1);
         let res = esock_cancel_mode_select(env, h, fd, true);
-        if !is(env, res, "ok") {
+        if !is(res, A::ok) {
             return res;
         }
         let mut current = st
             .take_current(Kind::Acceptor)
             .expect("the current acceptor is set while accepting");
-        send_abort_msg(env, sock_ref, &mut current, mk_atom(env, "cancelled"));
+        send_abort_msg(env, sock_ref, &mut current, atom(A::cancelled));
         // Sending the abort message used up the old env: a new one holds the new ref.
         let pid = current.pid;
         st.set_current(
             Kind::Acceptor,
             Some(Requestor::new(pid, current.mon, acc_ref)),
         );
-        essio_accept_busy_retry(env, h, st, fd, acc_ref, Some(&pid))
+        essio_accept_busy_retry(env, h, st, fd, sock_ref, acc_ref, Some(&pid))
     } else {
         st.add_acc_fails(1);
         requestor_release(env, h, st, Kind::Acceptor);
@@ -352,10 +353,10 @@ fn essio_accept_accepting_other(
     caller: ErlNifPid,
 ) -> Term {
     if st.search4pid(Kind::Acceptor, &caller) {
-        return esock_raise_invalid(env, "state");
+        return esock_raise_invalid(env, A::state);
     }
     st.push(env, h, Kind::Acceptor, &caller, acc_ref);
-    mk_atom(env, "select")
+    atom(A::select)
 }
 
 /// `essio_accept_busy_retry`: select for the current acceptor.
@@ -364,25 +365,32 @@ fn essio_accept_busy_retry(
     h: &Handle,
     st: &mut State,
     fd: i32,
+    sock_ref: Term,
     acc_ref: Term,
     pid: Option<&ErlNifPid>,
 ) -> Term {
-    let sres = select_read(env, h, fd, pid, acc_ref);
+    let sres = select_read(env, h, fd, pid, sock_ref, acc_ref);
     if sres < 0 {
         if let Some(current) = st.current_acceptor() {
             demonitor_process(env, h, current.mon);
         }
         st.set_current_mon(Kind::Acceptor, None);
         // A next acceptor is unlikely to succeed, but the queue is cleaned.
-        if !activate_next(env, h, st, fd, Kind::Acceptor) {
+        if !activate_next(env, h, st, fd, Kind::Acceptor, sock_ref) {
             st.and_read_state(!state_bits::ACCEPTING);
             st.set_current(Kind::Acceptor, None);
         }
-        return raise_select_failed(env, "select_read", sres);
+        return raise_select_failed(env, A::select_read, sres);
     }
     st.or_read_state(state_bits::ACCEPTING | state_bits::SELECTED);
-    mk_atom(env, "select")
+    atom(A::select)
 }
+
+/// `ESOCK_DEBUG_DEFAULT`.
+const ESOCK_DEBUG_DEFAULT: bool = false;
+/// `ESOCK_USE_SOCKET_REGISTRY`: configure.ac defines it as 1 unless
+/// `--disable-esock-socket-registry`.
+const ESOCK_USE_SOCKET_REGISTRY: bool = true;
 
 /// `essio_accept_accepted`: the new descriptor inherits the buffer settings of the
 /// listening one under its `writeMtx`, is owned and monitored by `pid`, and is
@@ -395,35 +403,41 @@ fn essio_accept_accepted(
     pid: ErlNifPid,
 ) -> Term {
     st.add_acc_success(1);
-    let wst = h.lock_write();
+    // `esock_alloc_descriptor(accSock)` with its defaults; the caller overwrites them.
     let acc = Sock(raw::alloc_descriptor(
         nifs::SOCKET_RESOURCE_TYPE.load(Ordering::Acquire),
         || {
-            let mut acc = esock_descriptor::alloc(
+            esock_descriptor::alloc(
                 acc_sock,
                 h.domain,
                 h.type_,
                 h.protocol,
                 INVALID_SOCKET,
                 true,
-                st.dbg(),
-                st.use_reg(),
-            );
-            *acc.r_buf_sz.get_mut() = st.r_buf_sz();
-            *acc.r_num.get_mut() = st.r_num();
-            *acc.r_ctrl_sz.get_mut() = st.r_ctrl_sz();
-            *acc.w_ctrl_sz.get_mut() = wst.w_ctrl_sz();
-            *acc.iow.get_mut() = i32::from(wst.iow());
-            raw::store_pid(&acc.ctrl_pid, Some(&pid));
-            *acc.write_state.get_mut() = state_bits::CONNECTED;
-            acc
+                ESOCK_DEBUG_DEFAULT,
+                ESOCK_USE_SOCKET_REGISTRY,
+            )
         },
     ));
+    let wst = h.lock_write();
+    acc.accept_inherit(
+        st.r_buf_sz(),
+        st.r_num(),
+        st.r_ctrl_sz(),
+        wst.w_ctrl_sz(),
+        wst.iow(),
+        st.dbg(),
+        st.use_reg(),
+    );
     esock_inc_socket(acc.domain, acc.type_, acc.protocol);
     let acc_ref = acc.make_resource(env);
+    acc.open_set_ctrl_pid(&pid);
+    // `pid` was compared equal to self() just before.
     let mon = monitor_process(env, &acc, &pid);
-    raw::store_monitor(&acc.ctrl_mon, mon);
+    assert!(mon.is_some(), "MONP essio_accept_accepted -> ctrl");
+    acc.open_set_ctrl_mon(mon);
     set_nonblocking(acc_sock);
+    acc.open_set_connected();
     drop(wst);
     // `enif_release_resource(accDescP)`: the term now holds the descriptor.
     drop(acc);
@@ -436,12 +450,12 @@ fn essio_accept_accepted(
 // ---------------------------------------------------------------- shutdown
 
 /// `ehow2how`.
-fn ehow2how(env: Env, ehow: Term) -> Option<std::net::Shutdown> {
-    if is(env, ehow, "read_write") {
+fn ehow2how(ehow: Term) -> Option<std::net::Shutdown> {
+    if is(ehow, A::read_write) {
         Some(std::net::Shutdown::Both)
-    } else if is(env, ehow, "read") {
+    } else if is(ehow, A::read) {
         Some(std::net::Shutdown::Read)
-    } else if is(env, ehow, "write") {
+    } else if is(ehow, A::write) {
         Some(std::net::Shutdown::Write)
     } else {
         None
@@ -454,9 +468,9 @@ pub(super) fn nif_shutdown(env: Env, argv: &[Term]) -> Term {
         return badarg(env);
     };
     let ehow = argv[1];
-    let Some(how) = ehow2how(env, ehow) else {
-        let reason = mk_tuple(env, &[mk_atom(env, "how"), ehow]);
-        let reason = mk_tuple(env, &[mk_atom(env, "invalid"), reason]);
+    let Some(how) = ehow2how(ehow) else {
+        let reason = mk_tuple(env, &[atom(A::how), ehow]);
+        let reason = mk_tuple(env, &[atom(A::invalid), reason]);
         return arinsal_nif::enif_raise_exception(env, reason);
     };
     let st = h.lock_both();
@@ -469,7 +483,7 @@ fn esock_shutdown(env: Env, st: &State, how: std::net::Shutdown) -> Term {
         return esock_make_error_closed(env);
     };
     match raw::with_sock(fd, |s| s.shutdown(how)) {
-        Ok(()) => mk_atom(env, "ok"),
+        Ok(()) => atom(A::ok),
         Err(e) => esock_make_error_errno(env, sock_errno(&e)),
     }
 }
