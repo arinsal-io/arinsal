@@ -556,7 +556,7 @@ fn breakpoint(
     if !crate::code_ix::try_seize_code_mod_permission(process) {
         return Err(crate::natives::bif::erts_bif_yield(
             process,
-            crate::bif_table::bif_index("erl_debugger", "breakpoint", 3),
+            crate::bif_table::BIF_ERL_DEBUGGER_BREAKPOINT_3,
             &trap_args,
         ));
     }
@@ -1096,7 +1096,7 @@ fn debug_breakpoint(process: &mut Process, pattern: Term, enable: Term) -> Resul
     if !crate::code_ix::try_seize_code_mod_permission(process) {
         return Err(crate::natives::bif::erts_bif_yield(
             process,
-            crate::bif_table::bif_index("erts_debug", "breakpoint", 2),
+            crate::bif_table::BIF_ERTS_DEBUG_BREAKPOINT_2,
             &trap_args,
         ));
     }

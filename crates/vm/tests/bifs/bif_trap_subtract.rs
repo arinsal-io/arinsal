@@ -9,7 +9,27 @@ const SOURCE: &str = r#"
 result(N) ->
     Lhs = lists:seq(1, N),
     Rhs = lists:seq(1, N, 2),
-    length(Lhs -- Rhs).
+    Cases = [
+        {keys(16), keys(40)},
+        {keys(70), keys(16)},
+        {keys(70), keys(17)},
+        {[-(1 bsl 59), (1 bsl 59) - 1 | keys(70)], [(1 bsl 59) - 1 | keys(17)]},
+        {[-1 | keys(97) ++ lists:reverse(keys(96))] ++ [tail], keys(96) ++ keys(96)},
+        {keys(96), [never | keys(96)]}
+    ],
+    {length(Lhs -- Rhs), [{A -- B, erlang:subtract(A, B)} || {A, B} <- Cases]}.
+
+keys(N) ->
+    [case I rem 8 of
+         0 -> I;
+         1 -> same_atom;
+         2 -> {item, I};
+         3 -> [I];
+         4 -> <<I>>;
+         5 -> 12.0;
+         6 -> 0.0;
+         7 -> -0.0
+     end || I <- lists:seq(1, N)].
 "#;
 
 #[test]

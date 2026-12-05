@@ -86,6 +86,17 @@ dispatch({call_opts, Id, M, F, Args, Opts}, State) ->
         true -> reply(State#state.port, {Id, {exception, error, forbidden_call, undefined}}), State;
         false -> submit(Id, fun() -> apply(M, F, Args) end, Opts, State)
     end;
+%% One request carrying many argument lists for one function: a single worker applies them in
+%% order and answers with the list of per-call results ({ok, V} | {exception, C, R, Top}), so a
+%% corpus costs one round trip per chunk. The deadline is the per-call default times the count.
+dispatch({call_chunk, Id, M, F, ArgLists}, State) ->
+    case forbidden(M, F) of
+        true -> reply(State#state.port, {Id, {exception, error, forbidden_call, undefined}}), State;
+        false ->
+            Each = fun(Args) -> run(fun() -> apply(M, F, Args) end, []) end,
+            submit(Id, fun() -> [Each(Args) || Args <- ArgLists] end,
+                   [{timeout, 5000 * max(1, length(ArgLists))}], State)
+    end;
 dispatch(Other, State = #state{port = Port}) ->
     reply(Port, {protocol_error, {bad_request, Other}}), State.
 
@@ -126,8 +137,22 @@ start_worker(Id, Fun, Opts, State = #state{active = Active}) ->
     Pid ! {request_ref, Ref},
     Timeout = proplists:get_value(timeout, Opts, 5000),
     Ms = case Timeout of N when is_integer(N), N >= 0 -> N; _ -> 5000 end,
-    Timer = erlang:send_after(Ms, self(), {call_timeout, Ref}),
+    Timer = erlang:send_after(Ms * timeout_scale(), self(), {call_timeout, Ref}),
     State#state{active = Active#{Ref => {Id, Pid, Timer}}}.
+
+%% The tests stretch their own hang limits by DIFFTEST_TIMEOUT_SCALE (crates/difftest
+%% timeout_scale: set when the reference erl is emulated under qemu-user); call deadlines
+%% only detect a hung call and follow the same factor.
+timeout_scale() ->
+    case os:getenv("DIFFTEST_TIMEOUT_SCALE") of
+        false -> 1;
+        Value ->
+            try list_to_integer(Value) of
+                N when N >= 1 -> N;
+                _ -> 1
+            catch error:badarg -> 1
+            end
+    end.
 
 run(Fun, Opts) ->
     Sink = spawn_link(fun() -> io_sink([]) end),
@@ -146,7 +171,8 @@ run(Fun, Opts) ->
     Sink ! {output, self()},
     Output = receive {output, Chunks} -> unicode:characters_to_binary(lists:reverse(Chunks))
              after 1000 -> <<>> end,
-    exit(Sink, normal),
+    unlink(Sink),
+    exit(Sink, kill),
     Meta = [Item || Item <- [
         case proplists:get_value(capture_io, Opts) of true -> {io, Output}; _ -> skip end,
         case proplists:get_value(reductions, Opts) of true -> {reductions, After - Before}; _ -> skip end,

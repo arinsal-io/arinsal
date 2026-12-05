@@ -1036,44 +1036,44 @@ pub(crate) fn stage_debug_breakpoints(process: &Process, functions: &[BpFunction
     }
 }
 
-/// The active breakpoint data of one session in a function that is called.
+/// The active breakpoint data of one session in a function that is called: borrowed from the
+/// `GenericBp`, whose active slot no writer changes while a call runs.
 pub(crate) struct Hit {
     pub(crate) session: u64,
     pub(crate) flags: u32,
-    pub(crate) count: Option<Arc<AtomicU64>>,
-    pub(crate) local_ms: Option<Arc<MatchSpec>>,
-    pub(crate) meta_ms: Option<Arc<MatchSpec>>,
-    pub(crate) meta_tracer: Option<Arc<MetaTracer>>,
-    pub(crate) time: Option<Arc<TimemTrace>>,
-    pub(crate) memory: Option<Arc<TimemTrace>>,
+    pub(crate) count: Option<&'static AtomicU64>,
+    pub(crate) local_ms: Option<&'static Arc<MatchSpec>>,
+    pub(crate) meta_ms: Option<&'static Arc<MatchSpec>>,
+    pub(crate) meta_tracer: Option<&'static Arc<MetaTracer>>,
+    pub(crate) time: Option<&'static TimemTrace>,
+    pub(crate) memory: Option<&'static TimemTrace>,
 }
 
 /// The sessions with a breakpoint in a function.
 // Port of erts/emulator/beam/beam_bp.c:994-1015 (erts_generic_breakpoint, the GenericBp loop),
 // OTP-29.1.1.
-pub(crate) fn hits(process: &Process, ci: usize) -> Vec<Hit> {
+pub(crate) fn hits(process: &Process, ci: usize) -> impl Iterator<Item = Hit> + use<> {
     let ix = bp_node(process).active_bp_ix();
     let runtime = runtime_id(process);
     raw::chain(ci)
-        .filter(|g| g.runtime == runtime && g.data(ix).flags != 0)
-        .map(|g| {
+        .filter(move |g| g.runtime == runtime && g.data(ix).flags != 0)
+        .map(move |g| {
             let data = g.data(ix);
             Hit {
                 session: g.session,
                 flags: data.flags,
                 count: if data.flags & BPF_COUNT_ACTIVE != 0 {
-                    data.count.clone()
+                    data.count.as_deref()
                 } else {
                     None
                 },
-                local_ms: data.local_ms.clone(),
-                meta_ms: data.meta_ms.clone(),
-                meta_tracer: data.meta_tracer.clone(),
-                time: data.time.clone(),
-                memory: data.memory.clone(),
+                local_ms: data.local_ms.as_ref(),
+                meta_ms: data.meta_ms.as_ref(),
+                meta_tracer: data.meta_tracer.as_ref(),
+                time: data.time.as_deref(),
+                memory: data.memory.as_deref(),
             }
         })
-        .collect()
 }
 
 /// `Hit::flags` bits: global call trace of the export entry.
@@ -1608,15 +1608,20 @@ pub(crate) struct ProcBpTrace {
 
 // Port of erts/emulator/beam/beam_bp.c:2410-2442 (get_time_break, get_memory_break,
 // check_break), OTP-29.1.1.
-fn timem_break(node: &BpNode, session: u64, ci: usize, memory: bool) -> Option<Arc<TimemTrace>> {
+fn timem_break(
+    node: &BpNode,
+    session: u64,
+    ci: usize,
+    memory: bool,
+) -> Option<&'static TimemTrace> {
     let ix = node.active_bp_ix();
     let runtime = node_id(node);
     let g = raw::chain(ci).find(|g| g.runtime == runtime && g.session == session)?;
     let bp = g.data(ix);
     if memory {
-        (bp.flags & BPF_MEM_TRACE != 0).then(|| bp.memory.clone())?
+        (bp.flags & BPF_MEM_TRACE != 0).then_some(bp.memory.as_deref())?
     } else {
-        (bp.flags & BPF_TIME_TRACE != 0).then(|| bp.time.clone())?
+        (bp.flags & BPF_TIME_TRACE != 0).then_some(bp.time.as_deref())?
     }
 }
 
@@ -1666,43 +1671,36 @@ pub(crate) fn trace_call_acc(
     accum: i64,
     bdt: &TimemTrace,
 ) -> Option<usize> {
-    let pbt_index = if let Some(index) = pbt_list(process, memory)
-        .and_then(|entries| entries.iter().position(|pbt| pbt.session == session))
-    {
+    let node = &process.runtime.breakpoints;
+    let entries = pbt_list_or_default(process, memory);
+    let pbt_index = if let Some(index) = entries.iter().position(|pbt| pbt.session == session) {
         index
     } else {
-        pbt_list_or_default(process, memory).push(ProcBpTrace {
+        entries.push(ProcBpTrace {
             session,
             ci: None,
             accumulator: 0,
             allocated: 0,
         });
-        pbt_list(process, memory)
-            .expect("call breakpoint slot initialized")
-            .len()
-            - 1
+        entries.len() - 1
     };
-    let (previous, accumulator) = {
-        let pbt = &pbt_list(process, memory).expect("call breakpoint slot initialized")[pbt_index];
-        (pbt.ci, pbt.accumulator)
-    };
+    let pbt = &mut entries[pbt_index];
     let mut counted = false;
-    if let Some(previous) = previous {
+    if let Some(previous) = pbt.ci {
         // Add time/allocation to the previous code; none if its breakpoint was removed.
-        if let Some(previous_bdt) = timem_break(bp_node(process), session, previous, memory) {
-            if std::ptr::eq(&*previous_bdt, bdt) {
+        if let Some(previous_bdt) = timem_break(node, session, previous, memory) {
+            if std::ptr::eq(previous_bdt, bdt) {
                 // Recursion: one bucket update takes the call and the time.
-                previous_bdt.accum(pid, 1, accum - accumulator);
+                previous_bdt.accum(pid, 1, accum - pbt.accumulator);
                 counted = true;
             } else {
-                previous_bdt.accum(pid, 0, accum - accumulator);
+                previous_bdt.accum(pid, 0, accum - pbt.accumulator);
             }
         }
     }
     if !counted {
         bdt.accum(pid, 1, 0);
     }
-    let pbt = &mut pbt_list(process, memory).expect("call breakpoint slot initialized")[pbt_index];
     let prev = pbt.ci.replace(ci);
     pbt.accumulator = accum;
     prev
@@ -1718,41 +1716,34 @@ pub(crate) fn call_trace_return(
     bp_flags: u32,
     prev: Option<usize>,
 ) {
-    if bp_flags & BPF_TIME_TRACE_ACTIVE != 0 {
-        let pbt_index = pbt_list(process, false)
-            .and_then(|entries| entries.iter().position(|pbt| pbt.session == session));
-        if let Some(pbt_index) = pbt_index {
-            let (ci, accumulator) = {
-                let pbt = &pbt_list(process, false).expect("call time slot initialized")[pbt_index];
-                (pbt.ci, pbt.accumulator)
-            };
-            let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
-            // Might have been removed by trace_pattern(false).
-            if let Some(bdt) = ci.and_then(|ci| timem_break(bp_node(process), session, ci, false)) {
-                bdt.accum(pid, 0, time - accumulator);
-            }
-            let pbt = &mut pbt_list(process, false).expect("call time slot initialized")[pbt_index];
-            pbt.ci = prev;
-            pbt.accumulator = time;
+    let node = &process.runtime.breakpoints;
+    if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
+        && let Some(pbt) = pbt_list(process, false)
+            .and_then(|entries| entries.iter_mut().find(|pbt| pbt.session == session))
+    {
+        let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
+        // Might have been removed by trace_pattern(false).
+        if let Some(bdt) = pbt.ci.and_then(|ci| timem_break(node, session, ci, false)) {
+            bdt.accum(pid, 0, time - pbt.accumulator);
         }
+        pbt.ci = prev;
+        pbt.accumulator = time;
     }
     if bp_flags & BPF_MEM_TRACE_ACTIVE != 0 {
-        let pbt_index = pbt_list(process, true)
-            .and_then(|entries| entries.iter().position(|pbt| pbt.session == session));
-        if let Some(pbt_index) = pbt_index {
-            let (ci, accumulator, allocated) = {
-                let pbt =
-                    &pbt_list(process, true).expect("call memory slot initialized")[pbt_index];
-                (pbt.ci, pbt.accumulator, pbt.allocated)
-            };
+        let allocated_base = pbt_list(process, true)
+            .and_then(|entries| entries.iter().find(|pbt| pbt.session == session))
+            .map(|pbt| pbt.allocated);
+        if let Some(allocated) = allocated_base {
             let words = process.allocated_words(allocated);
-            if let Some(bdt) = ci.and_then(|ci| timem_break(bp_node(process), session, ci, true)) {
-                bdt.accum(pid, 0, words - accumulator);
+            if let Some(pbt) = pbt_list(process, true)
+                .and_then(|entries| entries.iter_mut().find(|pbt| pbt.session == session))
+            {
+                if let Some(bdt) = pbt.ci.and_then(|ci| timem_break(node, session, ci, true)) {
+                    bdt.accum(pid, 0, words - pbt.accumulator);
+                }
+                pbt.ci = prev;
+                pbt.accumulator = words;
             }
-            let pbt =
-                &mut pbt_list(process, true).expect("call memory slot initialized")[pbt_index];
-            pbt.ci = prev;
-            pbt.accumulator = words;
         }
     }
 }

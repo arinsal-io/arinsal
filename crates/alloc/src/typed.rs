@@ -159,6 +159,9 @@ impl ErtsAlcType {
     pub const TMP: Self = Self::named("TMP");
     /// Map BIF work arrays and continuation state (`ERTS_ALC_T_MAP_TRAP`).
     pub const MAP_TRAP: Self = Self::named("MAP_TRAP");
+    /// List BIF trap work arrays (`ERTS_ALC_T_LIST_TRAP`), served by sl_alloc.
+    // Port of erts/emulator/beam/erl_alloc.types:289, OTP-29.1.1.
+    pub const LIST_TRAP: Self = Self::named("LIST_TRAP");
     /// Process structures (`ERTS_ALC_T_PROC`), a fixed-size type of fix_alloc.
     pub const PROC: Self = Self::named("PROC");
     /// Permanent preallocation data (`ERTS_ALC_T_PRE_ALLOC_DATA`).

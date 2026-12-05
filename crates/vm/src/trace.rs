@@ -192,28 +192,13 @@ pub(crate) fn function_pc_from_mfa_word(word: Term) -> usize {
 /// `session->weak_id` of a trace frame: `am_default` for the legacy session, else a small.
 // Port of erts/emulator/beam/erl_bif_trace.c:178 (`s->weak_id = am_default`) and beam_bp.c
 // (`E[n] = session->weak_id`), OTP-29.1.1.
-fn session_weak_id_term(process: &Process, session: u64) -> Term {
-    let weak_id = session_ref(process, session)
-        .map(|(_, weak_id)| weak_id)
-        .unwrap_or(if session == 0 { -1 } else { session as i64 });
-    if weak_id < 0 {
-        Term::atom(arinsal_term::atoms::DEFAULT)
-    } else {
-        Term::small(weak_id).unwrap_or(Term::NIL)
+fn session_weak_id_term(session: u64) -> Term {
+    // `key()` is `weak_id + 1` (0 for the legacy session, weak id -1), so the breakpoint's
+    // session key names the weak id that erts reads from `g->session->weak_id`.
+    match ErtsTraceSession::weak_id_of_key(session) {
+        weak_id if weak_id < 0 => Term::atom(arinsal_term::atoms::DEFAULT),
+        weak_id => Term::small(weak_id).unwrap_or(Term::NIL),
     }
-}
-
-/// The session of a frame word: a weak id, `am_default`, a meta tracer id, or a session id.
-pub(crate) fn session_id_from_frame_term(process: &Process, session: Term) -> Option<u64> {
-    if session == Term::atom(arinsal_term::atoms::DEFAULT) {
-        return Some(0);
-    }
-    session_id_from_frame_id(process, session.as_small()? as u64)
-}
-
-fn session_id_from_frame_id(process: &Process, id: u64) -> Option<u64> {
-    session_id_from_weak_id(process, id as i64)
-        .or_else(|| session_ref(process, id).is_some().then_some(id))
 }
 
 /// The decoded data words of a trace frame.
@@ -579,6 +564,14 @@ fn tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
 /// The tracer reference of `session` on `pid`.
 // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref), OTP-29.1.1.
 fn tracee_ref(process: &Process, session: u64, pid: Pid) -> Option<TracerRefSnapshot> {
+    if let Some(probe) = running_probe(process, pid) {
+        // `get_tracer_ref(&c_p->common, session)`: a list walk under MAIN, no copy of the list.
+        return raw::with_tracee_refs(probe, |refs| {
+            refs.iter()
+                .find(|tracer_ref| tracer_ref.session.key() == session)
+                .and_then(snapshot_tracee_ref)
+        });
+    }
     tracee_refs(process, pid)
         .into_iter()
         .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)
@@ -927,11 +920,17 @@ impl ErtsTraceSession {
     }
 
     pub(crate) fn key(&self) -> u64 {
-        if self.weak_id < 0 {
-            0
-        } else {
-            self.weak_id as u64 + 1
-        }
+        Self::key_of_weak_id(self.weak_id)
+    }
+
+    /// The key of the session with `weak_id` (the legacy session has -1).
+    pub(crate) fn key_of_weak_id(weak_id: i64) -> u64 {
+        if weak_id < 0 { 0 } else { weak_id as u64 + 1 }
+    }
+
+    /// The weak id a [`key`](Self::key) was made from.
+    pub(crate) fn weak_id_of_key(key: u64) -> i64 {
+        key as i64 - 1
     }
 
     fn name(&self) -> String {
@@ -1746,7 +1745,27 @@ pub(crate) fn active_session_flags(process: &Process, session: u64, pid: Pid) ->
 }
 
 pub(crate) fn session_flags(process: &Process, session: u64, pid: Pid) -> u64 {
+    if let Some(probe) = running_probe(process, pid) {
+        // `ref ? ref->flags : 0` of `get_tracer_ref(&c_p->common, session)` under MAIN.
+        return raw::with_tracee_refs(probe, |refs| {
+            refs.iter()
+                .find(|tracer_ref| tracer_ref.session.key() == session)
+                .map_or(0, |tracer_ref| tracer_ref.flags())
+        });
+    }
     tracee_ref(process, session, pid).map_or(0, |tracer_ref| tracer_ref.flags)
+}
+
+/// The probe of `process` when `pid` is the process we run as: `c_p` holds MAIN, so its refs are
+/// read without TRACE and without a copy.
+// Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref on `&c_p->common`), OTP-29.1.1.
+fn running_probe(
+    process: &Process,
+    pid: Pid,
+) -> Option<arinsal_sched::SignalProbe<crate::process::Message>> {
+    (process.self_pid() == Some(pid))
+        .then(|| process.signal_probe().copied())
+        .flatten()
 }
 
 /// The tracer and flags reported by a trace-info RPC running in the tracee.
@@ -2192,12 +2211,8 @@ fn call_event_scope(
         return Ok(Vec::new());
     }
     let arity = args.len() as u8;
-    let hits = crate::trace_bp::hits(process, ci);
-    if hits.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut actions = Vec::new();
-    for hit in hits {
+    for hit in crate::trace_bp::hits(process, ci) {
         // The export entry's chain holds the global call trace, the function's code the others.
         let mut bp_flags = hit.flags;
         let flags = active_session_flags(process, hit.session, pid);
@@ -2212,13 +2227,8 @@ fn call_event_scope(
             bp_flags &= !(HIT_LOCAL | HIT_GLOBAL);
         } else if bp_flags & (HIT_LOCAL | HIT_GLOBAL) != 0 {
             let local_hit = bp_flags & HIT_LOCAL != 0;
-            let outcome = run_call_match(
-                process,
-                hit.local_ms.as_ref(),
-                hit.session,
-                (module, function),
-                args,
-            )?;
+            let outcome =
+                run_call_match(process, hit.local_ms, hit.session, (module, function), args)?;
             // The match specification may have changed the silent state.
             let call_was_enabled = flags & CALL != 0;
             let flags = active_session_flags(process, hit.session, pid);
@@ -2256,7 +2266,7 @@ fn call_event_scope(
             }
         }
         if bp_flags & HIT_META != 0
-            && let Some(meta) = hit.meta_tracer.as_ref()
+            && let Some(meta) = hit.meta_tracer
             // Port of erts/emulator/beam/erl_trace.c:1211-1240 (erts_call_trace, meta branch),
             // OTP-29.1.1: `remove` clears the meta tracer of the breakpoint.
             && tracer_call_enabled(&meta.tracer(), pid).unwrap_or_else(|| {
@@ -2265,13 +2275,8 @@ fn call_event_scope(
             })
         {
             // Meta trace: fixed flags, independent of the process flags.
-            let outcome = run_call_match(
-                process,
-                hit.meta_ms.as_ref(),
-                hit.session,
-                (module, function),
-                args,
-            )?;
+            let outcome =
+                run_call_match(process, hit.meta_ms, hit.session, (module, function), args)?;
             {
                 if !outcome.suppress_call {
                     emit_meta_call_event(process, meta, module, function, args, outcome.extra)?;
@@ -2290,14 +2295,14 @@ fn call_event_scope(
         }
         // Port of erts/emulator/beam/beam_bp.c:1090-1092 (ERTS_BPF_COUNT_ACTIVE), OTP-29.1.1.
         if bp_flags & HIT_COUNT_ACTIVE != 0
-            && let Some(count) = hit.count.as_ref()
+            && let Some(count) = hit.count
         {
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if bp_flags & acc_flags != 0 {
             let mut prev = None;
             if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
-                && let Some(bdt) = hit.time.as_ref()
+                && let Some(bdt) = hit.time
             {
                 let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
                 prev = crate::trace_bp::trace_call_acc(
@@ -2311,7 +2316,7 @@ fn call_event_scope(
                 );
             }
             if bp_flags & BPF_MEM_TRACE_ACTIVE != 0
-                && let Some(bdt) = hit.memory.as_ref()
+                && let Some(bdt) = hit.memory
             {
                 let adjustment = crate::trace_bp::call_memory_adjustment(process, hit.session);
                 // The initial call of a process starts counting from zero.
@@ -2501,7 +2506,7 @@ pub(crate) fn dedupe_return_frames(
     let mut actions = actions;
     for action in &mut actions {
         if action.return_to {
-            let weak_id = session_weak_id_term(process, action.session);
+            let weak_id = session_weak_id_term(action.session);
             if frames.iter().any(
                 |frame| matches!(frame, SpecialFrame::ReturnTo(session) if *session == weak_id),
             ) {
@@ -2842,7 +2847,7 @@ pub(crate) fn push_native_trace_frame(
     let mut tracer_roots = Vec::new();
     let mut tracer_words = 0;
     let small = |value: i64| Term::small(value).unwrap_or(Term::NIL);
-    let session_word = |session: u64| session_weak_id_term(process, session);
+    let session_word = |session: u64| session_weak_id_term(session);
     for action in actions {
         if action.return_to {
             frames.push((
@@ -3562,15 +3567,6 @@ fn native_trace_return(process: &mut Process, mfa: u64, value: Term, tracer: Ter
     trace_return_frame(process, mfa, tracer, session, None, value);
 }
 
-/// Resolves the frame's weak trace-session id through the process's active trace sessions.
-// Port of erl_trace.c (`get_tracer_ref_from_weak_id`), OTP-29.1.1.
-pub(crate) fn session_id_from_weak_id(process: &Process, weak_id: i64) -> Option<u64> {
-    if weak_id == -1 {
-        return Some(0);
-    }
-    find_session(process, |session| session.weak_id == weak_id).map(|session| session.key())
-}
-
 /// Resolves a native return-to frame and sends its trace event.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1258-1290 (beam_jit_return_to_trace), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -3644,9 +3640,15 @@ pub extern "C" fn erts_call_trace_return(
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let Some(session) =
-        session_id_from_frame_term(process, crate::native_hooks::from_raw(session_weak_id))
-    else {
+    // The frame holds `session->weak_id` (beam_bp.c: `E[3] = g->session->weak_id`). erts looks the
+    // ref up by it in the tracee (`get_tracer_ref_from_weak_id`), and `call_acc_return` does the
+    // same through the key made from it.
+    let weak_id = crate::native_hooks::from_raw(session_weak_id);
+    let session = if weak_id == Term::atom(arinsal_term::atoms::DEFAULT) {
+        ErtsTraceSession::key_of_weak_id(-1)
+    } else if let Some(weak_id) = weak_id.as_small() {
+        ErtsTraceSession::key_of_weak_id(weak_id)
+    } else {
         return;
     };
     let Some(flags) = crate::native_hooks::from_raw(bp_flags)

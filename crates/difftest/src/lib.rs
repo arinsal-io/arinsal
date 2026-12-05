@@ -298,6 +298,37 @@ impl RefErl {
             other => Err(Error::Protocol(format!("eval: {other:?}"))),
         }
     }
+    /// Apply one function to many argument lists in a single reference round trip: the server
+    /// runs them in order in one worker and returns one result per list, as `call` would.
+    pub fn call_chunk(&self, m: &str, f: &str, calls: &[Vec<OwnedTerm>]) -> Vec<CallResult> {
+        let lists = calls.iter().map(|args| list(args.clone())).collect();
+        let reply = self
+            .request("call_chunk", vec![atom(m), atom(f), list(lists)])
+            .map(parse_call)
+            .map(|outcome| outcome.result);
+        let items = match reply {
+            // OwnedTerm has a Drop impl, so the elements are taken out rather than moved.
+            Ok(CallResult::Ok(mut term)) => match &mut term {
+                OwnedTerm::List { elems, .. } => std::mem::take(elems),
+                OwnedTerm::Nil => Vec::new(),
+                _ => return vec![CallResult::Ok(term); calls.len()],
+            },
+            Ok(other) => return vec![other; calls.len()],
+            Err(error) => return vec![CallResult::TransportError(error.to_string()); calls.len()],
+        };
+        if items.len() != calls.len() {
+            let message = format!(
+                "chunk of {} calls answered {} results",
+                calls.len(),
+                items.len()
+            );
+            return vec![CallResult::TransportError(message); calls.len()];
+        }
+        items
+            .into_iter()
+            .map(|item| parse_call(item).result)
+            .collect()
+    }
     /// Send all calls before waiting for responses; used for throughput measurement.
     pub fn call_batch(&self, calls: &[(&str, &str, Vec<OwnedTerm>)]) -> Vec<CallResult> {
         let pending: Vec<_> = calls
@@ -833,13 +864,19 @@ fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Resu
             },
         ) => {
             cmp_seq(xs, ys, mode, path, "element")?;
-            cmp_term(xt, yt, mode, &format!("{path} → tail"))
+            cmp_term(xt, yt, mode, path).map_err(|m| rebase(m, path, || format!("{path} → tail")))
         }
         (OwnedTerm::Map(xs), OwnedTerm::Map(ys)) if xs.len() == ys.len() => {
-            for (k, v) in xs {
+            for (position, (k, v)) in xs.iter().enumerate() {
+                // Both maps come from the same term order, so the key is normally at the same
+                // position; a scan (which builds a mismatch report per miss) is only for maps
+                // that differ in order. Keys are unique under exact comparison.
+                let key_matches =
+                    |key: &OwnedTerm| cmp_term(k, key, CompareMode::Exact, "key").is_ok();
                 let Some((_, other)) = ys
-                    .iter()
-                    .find(|(key, _)| cmp_term(k, key, CompareMode::Exact, "key").is_ok())
+                    .get(position)
+                    .filter(|(key, _)| key_matches(key))
+                    .or_else(|| ys.iter().find(|(key, _)| key_matches(key)))
                 else {
                     return Err(Mismatch {
                         path: format!("{path} → key {}", pretty(k)),
@@ -847,7 +884,8 @@ fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Resu
                         right: "missing".into(),
                     });
                 };
-                cmp_term(v, other, mode, &format!("{path} → key {}", pretty(k)))?;
+                cmp_term(v, other, mode, path)
+                    .map_err(|m| rebase(m, path, || format!("{path} → key {}", pretty(k))))?;
             }
             Ok(())
         }
@@ -870,6 +908,17 @@ fn float_integer(value: f64) -> Option<arinsal_etf::BigInt> {
         arinsal_etf::BigInt::from_digits(digits.to_vec(), negative)
     })
 }
+/// Move a mismatch found under `path` below `child`, which is formatted only for a report: a
+/// success must not build a path string per element.
+fn rebase(mut mismatch: Mismatch, path: &str, child: impl FnOnce() -> String) -> Mismatch {
+    let suffix = mismatch
+        .path
+        .strip_prefix(path)
+        .expect("a mismatch path starts with the path it was compared under");
+    mismatch.path = format!("{}{suffix}", child());
+    mismatch
+}
+
 fn cmp_seq(
     xs: &[OwnedTerm],
     ys: &[OwnedTerm],
@@ -881,7 +930,8 @@ fn cmp_seq(
         return mismatch(&format!("{path} → arity/length"), xs.len(), ys.len());
     }
     for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
-        cmp_term(x, y, mode, &format!("{path} → {name} {}", i + 1))?;
+        cmp_term(x, y, mode, path)
+            .map_err(|m| rebase(m, path, || format!("{path} → {name} {}", i + 1)))?;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fmt::Write as _, fs, path::PathBuf};
 
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/otp-29.1.1");
@@ -74,7 +74,18 @@ fn main() {
         "        {}\n    ) }}\n}}\n",
         deprecated.join(" | ")
     ));
-    let mut bif_entries = Vec::new();
+    let dest = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    generate_bifs(&bifs, &mut out, &dest);
+    fs::write(dest.join("tables.rs"), out).expect("write tables");
+}
+
+// Port of erts/emulator/utils/make_tables:89-155, 213-297, OTP-29.1.1.
+fn generate_bifs(bifs: &str, out: &mut String, dest: &std::path::Path) {
+    let mut constants = String::new();
+    let mut numbers = String::new();
+    let mut entries = String::new();
+    let mut declarations = String::new();
+    let mut size = 0;
     for line in bifs.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -92,17 +103,66 @@ fn main() {
         let (name, arity) = rest.rsplit_once('/').expect("bif arity");
         let name = name.trim_matches('\'');
         let arity: u8 = arity.parse().expect("bif arity integer");
-        bif_entries.push((kind, module, name, arity, parts.get(2).copied()));
+        let c_name = parts.get(2).copied();
+        let alias = c_name.map_or_else(
+            || {
+                if module == "erlang" {
+                    format!("{name}_{arity}")
+                } else {
+                    format!("{module}_{name}_{arity}")
+                }
+            },
+            str::to_owned,
+        );
+        let number = format!("BIF_{alias}").to_ascii_uppercase();
+        writeln!(constants, "/// `{module}:{name}/{arity}`.").unwrap();
+        writeln!(constants, "pub const {number}: usize = {size};").unwrap();
+        writeln!(
+            numbers,
+            "        (b{module:?}, b{name:?}, {arity}) => {number},"
+        )
+        .unwrap();
+        writeln!(
+            entries,
+            "            $crate::erl_bif_table::BifEntry {{ module: const {{ $atom({module:?}) }}, name: const {{ $atom({name:?}) }}, arity: {arity}, f: $functions[{size}].expect({number:?}), implementation: $implementations[{size}].expect({number:?}), kind: $crate::BifKind::{kind} }},"
+        )
+        .unwrap();
+        writeln!(
+            declarations,
+            "    BifSpec {{ index: {size}, kind: BifKind::{kind}, module: {module:?}, name: {name:?}, arity: {arity}, c_name: {c_name:?} }},"
+        )
+        .unwrap();
+        size += 1;
     }
-    assert_eq!(bif_entries.len(), 553);
-    out.push_str("/// BIFs in the original table order.\npub static BIFS: [BifSpec; 553] = [\n");
-    for (i, (kind, module, name, arity, c_name)) in bif_entries.iter().enumerate() {
-        let c_name = c_name.map_or("None".to_owned(), |s| format!("Some({s:?})"));
-        out.push_str(&format!("    BifSpec {{ index: {i}, kind: BifKind::{kind}, module: {module:?}, name: {name:?}, arity: {arity}, c_name: {c_name} }},\n"));
-    }
-    out.push_str("];\n");
-    let path = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("tables.rs");
-    fs::write(path, out).expect("write tables");
+    assert_eq!(size, 553);
+    writeln!(
+        out,
+        "/// BIF declarations in the original table order.\npub static BIFS: [BifSpec; erl_bif_table::BIF_SIZE] = [\n{declarations}];"
+    )
+    .unwrap();
+    let header = format!(
+        r#"// Generated from OTP 29.1.1 bif.tab by the port of make_tables.
+/// Number of entries in bif_table.
+pub const BIF_SIZE: usize = {size};
+{constants}
+/// Resolve an MFA in a constant Rust body binding.
+pub const fn bif_index(module: &str, name: &str, arity: u8) -> usize {{
+    match (module.as_bytes(), name.as_bytes(), arity) {{
+{numbers}        _ => panic!("BIF is absent from OTP bif.tab"),
+    }}
+}}
+
+/// Initialize the VM's BIF table from the generated declarations in table order.
+#[macro_export]
+macro_rules! bif_entries {{
+    ($atom:ident, $functions:ident, $implementations:ident) => {{
+        [
+{entries}        ]
+    }};
+}}
+"#
+    );
+    fs::write(dest.join("erl_bif_table.rs"), header).expect("write erl_bif_table.rs");
 }
 
 fn camel(name: &str) -> String {
