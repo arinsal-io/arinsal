@@ -1,12 +1,12 @@
 # Benchmarks
 
-This directory is the home for the repository's benchmark programs and runners.
+Benchmarks that compare Arinsal with ERTS (Erlang/OTP 29.1.1).
 
-- `kernels/bench.erl`, `vs-go/bench.go`, and `vs-rust/` contain the shared cross-language kernels.
-- `prims/` measures process and messaging primitives.
-- `http/` runs the HTTP comparison services in `examples/http/`.
-- `mnesia/` and `nif/` contain focused subsystem probes.
-- `elixir/` points to the standalone demo and its Benchee suites.
-- `baseline/` contains the current checked-in kernel baseline; `out/` and `history/` are generated and ignored.
+- `parity/`: the parity suite; `parity.erl` runs each operation on both
+  runtimes and `run.py` compares them.
+- `prims/`: process and messaging primitives.
+- `timers_cost/`: timer start and cancel cost.
+- `mnesia/`, `nif/`, `phoenix_prims_bench.erl`: focused subsystem probes.
 
-Run the kernel comparison with `python3 tools/bench/compare.py --quick` or its `tools/bench/run.sh` wrapper. Details and measurement rules are in [`priv-docs/bench/README.md`](../../priv-docs/bench/README.md).
+Benchmarks against Go and Rust live in
+[arinsal-bench](https://github.com/arinsal-io/arinsal-bench).
