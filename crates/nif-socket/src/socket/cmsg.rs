@@ -15,11 +15,13 @@
 // esock_decode_timeval, esock_encode_timespec, esock_decode_timespec), OTP-29.1.1.
 
 use std::mem::{offset_of, size_of};
-use std::net::{Ipv4Addr, Ipv6Addr};
-
+use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
-use super::socket_util::esock_encode_sockaddr;
-use super::socket_util::{esock_encode_in_addr, esock_encode_in6_addr};
+use std::net::Ipv6Addr;
+
+use super::socket_util::esock_encode_in_addr;
+#[cfg(target_os = "linux")]
+use super::socket_util::{esock_encode_in6_addr, esock_encode_sockaddr};
 use super::*;
 
 /// `ESockCmsgSpec.encode`: the value of `data`, `None` for `FALSE`.
@@ -198,16 +200,11 @@ mod tables {
         ),
     ];
 
-    /// `cmsgLevelIPv6` after `initCmsgTables`: `IPV6_HOPLIMIT` 47, `IPV6_PKTINFO` 46,
-    /// `IPV6_RECVTCLASS` 35, `IPV6_TCLASS` 36; no `IPV6_RECVERR`, no `IPV6_FLOWINFO`.
-    pub(super) static CMSG_LEVEL_IPV6: [ESockCmsgSpec; 4] = [
-        spec(
-            47,
-            Some(esock_cmsg_encode_int),
-            Some(esock_cmsg_decode_int),
-            A::hoplimit,
-        ),
-        spec(46, Some(esock_cmsg_encode_in6_pktinfo), None, A::pktinfo),
+    /// `cmsgLevelIPv6` after `initCmsgTables`: `IPV6_RECVTCLASS` 35, `IPV6_TCLASS` 36. erts is
+    /// built on Darwin without `__APPLE_USE_RFC_3542` or `__APPLE_USE_RFC_2292`, so
+    /// <netinet6/in6.h> leaves `IPV6_PKTINFO` and `IPV6_HOPLIMIT` undefined and their
+    /// `#if defined` entries out; no `IPV6_RECVERR`, no `IPV6_FLOWINFO`.
+    pub(super) static CMSG_LEVEL_IPV6: [ESockCmsgSpec; 2] = [
         spec(35, Some(esock_cmsg_encode_int), None, A::recvtclass),
         spec(
             36,
@@ -610,7 +607,9 @@ fn esock_cmsg_encode_recverr(env: Env, data: &[u8]) -> Option<Term> {
 }
 
 /// `esock_cmsg_encode_in6_pktinfo`: `#{addr, ifindex}` of a `struct in6_pktinfo`
-/// (`struct in6_addr ipi6_addr; unsigned int ipi6_ifindex`).
+/// (`struct in6_addr ipi6_addr; unsigned int ipi6_ifindex`). Under `#if defined(IPV6_PKTINFO)`,
+/// which Darwin's erts build leaves undefined.
+#[cfg(target_os = "linux")]
 fn esock_cmsg_encode_in6_pktinfo(env: Env, data: &[u8]) -> Option<Term> {
     if data.len() < 20 {
         return None;
