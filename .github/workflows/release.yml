@@ -33,11 +33,14 @@ jobs:
         id: tag
         shell: bash
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a semver tag v0.x.y, got: $GITHUB_REF_NAME" >&2
+          # Tags are v<OTP version>-<Arinsal revision>, e.g. v29.1.1-1.
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+)*-[0-9]+$ ]]; then
+            echo "Expected a tag v<OTP version>-<revision>, got: $GITHUB_REF_NAME" >&2
             exit 1
           fi
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          version=${GITHUB_REF_NAME#v}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "otp=${version%-*}" >> "$GITHUB_OUTPUT"
 
       - name: Install OTP build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -109,11 +112,14 @@ jobs:
         id: tag
         shell: bash
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a semver tag v0.x.y, got: $GITHUB_REF_NAME" >&2
+          # Tags are v<OTP version>-<Arinsal revision>, e.g. v29.1.1-1.
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+)*-[0-9]+$ ]]; then
+            echo "Expected a tag v<OTP version>-<revision>, got: $GITHUB_REF_NAME" >&2
             exit 1
           fi
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          version=${GITHUB_REF_NAME#v}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "otp=${version%-*}" >> "$GITHUB_OUTPUT"
 
       - name: Download package artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -125,8 +131,8 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ github.ref_name }}
-          name: Arinsal ${{ steps.tag.outputs.version }} (OTP 29.1.1)
-          body: Arinsal ${{ steps.tag.outputs.version }} bundles the Erlang/OTP 29.1.1 libraries. Files with -wx include wx and observer for desktop use.
+          name: Arinsal ${{ steps.tag.outputs.version }}
+          body: Arinsal ${{ steps.tag.outputs.version }} is a drop-in runtime for Erlang/OTP ${{ steps.tag.outputs.otp }} and bundles its libraries. Files with -wx include wx and observer for desktop use.
           files: release-assets/*
           fail_on_unmatched_files: true
           draft: true

@@ -1,4 +1,4 @@
-//! AArch64 machine-code support for Arinsal's BeamAsm port (`docs/arch/beamasm-port.md`).
+//! AArch64 machine-code support for Arinsal's BeamAsm port (`priv-docs/arch/beamasm-port.md`).
 //!
 //! `enc` encodes instructions, `exec` owns executable memory.
 

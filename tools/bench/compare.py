@@ -208,7 +208,7 @@ def append_history(name, runtime, data, *, machine, versions, runs, schedulers, 
     return path
 
 
-# Benchmarks whose gate is not Go (docs/benchmarking.md): ETS has no Go equivalent.
+# Benchmarks whose gate is not Go (priv-docs/benchmarking.md): ETS has no Go equivalent.
 GATES = {"ets": "erts"}
 
 
@@ -266,7 +266,7 @@ def generate_scoreboard(history_root=None):
 
 
 def write_scoreboard():
-    path = ROOT / "docs/bench/scoreboard.md"
+    path = ROOT / "priv-docs/bench/scoreboard.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(generate_scoreboard(), encoding="utf-8")
     print(f"Generated scoreboard: {path.relative_to(ROOT)}")

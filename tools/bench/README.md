@@ -9,4 +9,4 @@ This directory is the home for the repository's benchmark programs and runners.
 - `elixir/` points to the standalone demo and its Benchee suites.
 - `baseline/` contains the current checked-in kernel baseline; `out/` and `history/` are generated and ignored.
 
-Run the kernel comparison with `python3 tools/bench/compare.py --quick` or its `tools/bench/run.sh` wrapper. Details and measurement rules are in [`docs/bench/README.md`](../../docs/bench/README.md).
+Run the kernel comparison with `python3 tools/bench/compare.py --quick` or its `tools/bench/run.sh` wrapper. Details and measurement rules are in [`priv-docs/bench/README.md`](../../priv-docs/bench/README.md).

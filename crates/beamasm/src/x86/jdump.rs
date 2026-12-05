@@ -1,5 +1,5 @@
 //! Test support: erts 29.1.1's own x86 code (`erl +JDdump true`) and GNU `as`, the reference
-//! the x86 emitters are byte-compared against (docs/design/x86_ibox_guide.md).
+//! the x86 emitters are byte-compared against (priv-docs/design/x86_ibox_guide.md).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

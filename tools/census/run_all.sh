@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OUT="$ROOT/docs/census"
+OUT="$ROOT/priv-docs/census"
 TMP="$ROOT/tmp/census"
 EBIN="$TMP/ebin"
 BOOT="$TMP/census_boot"
