@@ -372,3 +372,79 @@ fn nif_thread_send_null_and_alloc_env_match_erts() {
     similar_asserts::assert_eq!(actual, expected, "nifthr_env:run/0");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Port of erts/emulator/beam/erl_nif.c:860-1093 (enif_send), OTP-29.1.1. A process-bound env
+// sends a copy of `msg` (no `msg_env`) to itself and to another process, and sends from a
+// `msg_env` that is cleared and refilled between sends: the heap of each `msg_env` is the
+// message, and a send to a dead pid fails without consuming the env.
+#[test]
+fn nif_send_copy_and_msg_env_reuse_match_erts() {
+    let Ok(erl) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping NIF send copy differential test");
+        return;
+    };
+    let dir = work_dir("send_copy");
+    compile_so(
+        &dir,
+        "nif_send_copy",
+        r#"
+        #include "erl_nif.h"
+        static ERL_NIF_TERM send_copy(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid to;
+            if (!enif_get_local_pid(env, argv[0], &to)) return enif_make_badarg(env);
+            return enif_make_atom(env, enif_send(env, &to, NULL, argv[1]) ? "true" : "false");
+        }
+        static ERL_NIF_TERM send_env(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid to;
+            unsigned n, i, sent = 0;
+            ErlNifEnv *msg_env;
+            if (!enif_get_local_pid(env, argv[0], &to) || !enif_get_uint(env, argv[1], &n))
+                return enif_make_badarg(env);
+            msg_env = enif_alloc_env();
+            for (i = 0; i < n; i++) {
+                ERL_NIF_TERM msg = enif_make_tuple2(msg_env, enif_make_uint(msg_env, i),
+                    enif_make_list3(msg_env, enif_make_atom(msg_env, "x"),
+                        enif_make_int(msg_env, -1), enif_make_double(msg_env, 1.5)));
+                if (enif_send(env, &to, msg_env, msg)) sent++;
+                enif_clear_env(msg_env);
+            }
+            enif_free_env(msg_env);
+            return enif_make_uint(env, sent);
+        }
+        static ErlNifFunc funcs[] = {{"send_copy", 2, send_copy, 0}, {"send_env", 2, send_env, 0}};
+        ERL_NIF_INIT(nif_send_copy, funcs, NULL, NULL, NULL, NULL)
+        "#,
+    );
+    let source = format!(
+        r#"-module(nif_send_copy).
+        -export([run/0, send_copy/2, send_env/2]).
+        -nifs([send_copy/2, send_env/2]).
+        send_copy(_, _) -> erlang:nif_error(not_loaded).
+        send_env(_, _) -> erlang:nif_error(not_loaded).
+        drain(Acc) -> receive M -> drain([M|Acc]) after 0 -> lists:reverse(Acc) end.
+        run() ->
+            ok = erlang:load_nif("{}", 0),
+            Me = self(),
+            Big = {{lists:seq(1, 300), list_to_binary(lists:duplicate(100, 7)), #{{a => 1, b => [x]}}}},
+            T1 = send_copy(Me, Big),
+            T2 = send_copy(Me, atom),
+            Echo = spawn(fun() -> receive M -> Me ! {{echo, M}} end end),
+            T3 = send_copy(Echo, Big),
+            Echoed = receive {{echo, E}} -> E after 2000 -> timeout end,
+            Dead = spawn(fun() -> ok end),
+            MRef = erlang:monitor(process, Dead),
+            receive {{'DOWN', MRef, _, _, _}} -> ok end,
+            T4 = send_copy(Dead, Big),
+            Own = drain([]),
+            N1 = send_env(Me, 50),
+            N2 = send_env(Dead, 5),
+            Env = drain([]),
+            {{T1, T2, T3, T4, Echoed =:= Big, Own =:= [Big, atom], N1, N2, length(Env), lists:last(Env)}}."#,
+        dir.join("nif_send_copy").display()
+    );
+    compile_beam(&erl, &dir, "nif_send_copy", &source);
+    let expected = reference(&erl, "nif_send_copy");
+    let actual = scheduled(&dir, "nif_send_copy");
+    similar_asserts::assert_eq!(actual, expected, "nif_send_copy:run/0");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{Event, Inner, Local, Pid, Process, Scheduler, erts_proc, mailbox::psflg};
+use super::{Event, Inner, Local, Pid, ProcRef, Process, Scheduler, erts_proc, mailbox::psflg};
 use crate::sig_queue::SignalQueue;
 use arinsal_term::Term;
 
@@ -127,52 +127,44 @@ impl Scheduler {
         self.with_proc_lookup_raw(pid, |proc| f(proc))
     }
 
-    /// Queue one trace NIF message. A failed MSGQ trylock or an existing queue for the
-    /// receiver appends the message to the tracee's FIFO for that receiver.
-    // Port of erts/emulator/beam/erl_nif.c:998-1083 (enif_send), OTP-29.1.1.
+    /// Queue one trace NIF message on the receiver `enif_send` looked up. A failed MSGQ
+    /// trylock or an existing queue for the receiver appends the message to the tracee's
+    /// FIFO for that receiver.
+    // Port of erts/emulator/beam/erl_nif.c:998-1083 (enif_send, the `env->tracee` branch),
+    // OTP-29.1.1.
     pub fn enif_send_trace(
         &self,
         tracee: &Process,
         sender: Option<Pid>,
-        receiver: Pid,
-        prepare: impl FnOnce() -> Option<crate::MessageNode>,
-    ) -> bool {
-        self.with_proc_lookup_raw(receiver, |target| {
-            if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
-                return false;
-            }
-            let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
-            let Some(message) = prepare() else {
-                return false;
-            };
-            let mut message = message;
-            message.set_from(from);
-            let mut queue = tracee.lock_trace();
-            let pending = queue.for_receiver(receiver);
-            if pending.is_none()
-                && let Some(msgq) = target.sig_inq().try_lock_msgq()
-            {
-                drop(queue);
-                let mut messages = SignalQueue::new_unbound();
-                messages.init();
-                messages.push_back_node(message);
-                self.inner
-                    .queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
-                return true;
-            }
-            // erl_nif.c (enif_send): `ERL_MESSAGE_TOKEN(mp) = am_undefined`.
-            message.message_words_mut().token =
-                arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED);
-            if let Some(messages) = pending {
-                messages.push_back_node(message);
-            } else {
-                queue.insert(receiver, message);
-                drop(queue);
-                self.inner.schedule_flush_trace_messages(tracee, false);
-            }
-            true
-        })
-        .unwrap_or(false)
+        target: &ProcRef,
+        mut message: crate::MessageNode,
+    ) {
+        let receiver = target.pid();
+        let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
+        message.set_from(from);
+        let mut queue = tracee.lock_trace();
+        let pending = queue.for_receiver(receiver);
+        if pending.is_none()
+            && let Some(msgq) = target.sig_inq().try_lock_msgq()
+        {
+            drop(queue);
+            let mut messages = SignalQueue::new_unbound();
+            messages.init();
+            messages.push_back_node(message);
+            self.inner
+                .queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
+            return;
+        }
+        // erl_nif.c (enif_send): `ERL_MESSAGE_TOKEN(mp) = am_undefined`.
+        message.message_words_mut().token =
+            arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED);
+        if let Some(messages) = pending {
+            messages.push_back_node(message);
+        } else {
+            queue.insert(receiver, message);
+            drop(queue);
+            self.inner.schedule_flush_trace_messages(tracee, false);
+        }
     }
 }
 
