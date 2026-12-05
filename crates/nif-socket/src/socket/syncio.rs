@@ -317,21 +317,22 @@ fn essio_sendmsg(
         return esock_make_invalid(env, A::iov);
     };
     // The optional `ctrl`, decoded into a `wCtrlSz` buffer.
-    let mut ctrl_buf = Vec::new();
+    let mut ctrl_buf = None;
     let mut ctrl_buf_used = 0;
     if let Some(e_ctrl) = map_value(env, e_msg, A::ctrl) {
-        ctrl_buf = vec![0u8; st.w_ctrl_sz()];
-        match decode_cmsghdrs(env, e_ctrl, &mut ctrl_buf) {
+        let mut buf = vec![0u8; st.w_ctrl_sz()];
+        match decode_cmsghdrs(env, e_ctrl, &mut buf) {
             Some(used) => ctrl_buf_used = used,
             None => return esock_make_invalid(env, A::ctrl),
         }
+        ctrl_buf = Some(buf);
     }
     st.add_write_tries(1);
     let sendmsg_result = raw::sock_sendmsg(
         fd,
         addr.as_ref(),
         iovec.0,
-        &ctrl_buf[..ctrl_buf_used],
+        ctrl_buf.as_deref().map(|buf| &buf[..ctrl_buf_used]),
         flags,
     );
     let sent = (
