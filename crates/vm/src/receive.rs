@@ -3,12 +3,12 @@
 //! save pointer operations of the message queue.
 
 use crate::proc_create::raw::ErtsPSD;
-use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField};
-use crate::{Process, VmError};
-use arinsal_sched::{
+use crate::process::{MessageNode, MessageNodePtr, MessageQueue, SaveField};
+use crate::{
     Event, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END, RECV_MARKER_TYPE_RECV,
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
+use crate::{Process, VmError};
 use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 use arinsal_term::{Term, TermBuilder};
 use std::ffi::c_void;
@@ -791,10 +791,7 @@ impl Process {
     /// Release a receive marker unlinked from the middle queue during process exit.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7449 (erts_proc_sig_handle_exit:
     // ERTS_SIG_Q_OP_RECV_MARK), OTP-29.1.1.
-    pub(crate) fn recv_marker_exit(
-        slot: &mut *mut c_void,
-        node: arinsal_sched::OwnedSignal<Event<Message>>,
-    ) {
+    pub(crate) fn recv_marker_exit(slot: &mut *mut c_void, node: crate::OwnedSignal<Event>) {
         let addr = RecvMarker::from_signal(node);
         let b = raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
         let ix = b.ix_of(addr);
@@ -964,7 +961,7 @@ impl Process {
         let flags = self.heap.abi.flags;
         if flags & (F_INSLPQUEUE | F_TIMO) != 0 {
             if flags & F_INSLPQUEUE != 0 {
-                arinsal_sched::erts_cancel_proc_timer::<Self>(&self.heap.abi.timer);
+                crate::erts_cancel_proc_timer(&self.heap.abi.timer);
                 self.heap.abi.flags &= !(F_INSLPQUEUE | F_TIMO);
             } else {
                 self.heap.abi.flags &= !F_TIMO;
@@ -1078,7 +1075,7 @@ mod tests {
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         similar_asserts::assert_eq!(
             process.reserve_receive_marker().unwrap(),
             Term::atom(arinsal_term::atoms::UNDEFINED)
@@ -1101,7 +1098,7 @@ mod tests {
     #[test]
     fn marker_ids_continue_as_bignums_past_the_small_range() {
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         process.inbox.push_back(Term::small(7).unwrap());
         process.heap.abi.uniq = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
         let marker = process.reserve_receive_marker().unwrap();
@@ -1119,7 +1116,7 @@ mod tests {
     #[test]
     fn marker_count_stays_bounded_through_100k_call_cycles() {
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         for i in 0..100_000 {
             process.inbox.push_back(Term::small(i).unwrap());
             let marker = process.reserve_receive_marker().unwrap();
@@ -1143,12 +1140,12 @@ mod tests {
         // priority EXIT is at save ahead of an ordinary message already in the inner queue;
         // after it is received, save is the ordinary message, not a prio-queue marker.
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let first = Term::small(1).unwrap();
         let exit = Term::small(2).unwrap();
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
-        let mut node = arinsal_sched::erts_alloc_message_term(exit);
+        let mut node = crate::erts_alloc_message_term(exit);
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         process.insert_prio_message(node);
         Process::prio_item_deleted(
@@ -1177,7 +1174,7 @@ mod tests {
         // a scheduled port-op reply sets SAVE_INFO_LAST; receiving it must restore FIRST
         // so insert_prepared_prio_msg retargets save ahead of an ordinary message.
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let reply = Term::small(0).unwrap();
         let first = Term::small(1).unwrap();
         let exit = Term::small(2).unwrap();
@@ -1186,7 +1183,7 @@ mod tests {
         process.remove_message();
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
-        let mut node = arinsal_sched::erts_alloc_message_term(exit);
+        let mut node = crate::erts_alloc_message_term(exit);
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         process.insert_prio_message(node);
         Process::prio_item_deleted(

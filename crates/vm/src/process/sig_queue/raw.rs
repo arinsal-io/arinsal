@@ -1,8 +1,8 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
+use crate::{SigCont, SigContRef, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_sched::{SigCont, SigContRef, psflg};
 use arinsal_term::message::NODE_HEADER_BYTES;
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::NonNull;
@@ -54,8 +54,7 @@ impl ProcSigRpc {
     pub(super) fn prepare_reply(&mut self, c_p: *mut Process) -> Term {
         // SAFETY: the RPC sender holds MAIN and the heap borrow ends before setting SAVE.
         unsafe {
-            let words =
-                arinsal_sched::unique::ordinary_ref_words(arinsal_sched::unique::next_ref_id());
+            let words = crate::unique::ordinary_ref_words(crate::unique::next_ref_id());
             let reference = Term::local_ref(
                 &mut arinsal_term::ProcessHeapHandle(&mut (*c_p).heap),
                 words,
@@ -163,7 +162,7 @@ pub(crate) fn handle_dirty_signals(target: &mut CP<'_>, mut state: u32, reds: &m
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (accesses to p->sig_qs.cont), OTP-29.1.1.
 #[inline(always)]
-unsafe fn sig_cont<'a>(c_p: *mut Process) -> SigCont<'a, Event<Message>> {
+unsafe fn sig_cont<'a>(c_p: *mut Process) -> SigCont<'a, Event> {
     // SAFETY: the caller holds MAIN and uses the projection only until the next process access.
     unsafe {
         SigCont::from_raw(
@@ -351,9 +350,9 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
 #[inline(always)]
 pub(crate) unsafe fn erts_proc_sig_fetch(
     c_p: *mut Process,
-    input: &arinsal_sched::Incoming<Event<Message>>,
+    input: &crate::Incoming<Event>,
     trace_flags: &std::sync::atomic::AtomicU32,
-    queue: &mut arinsal_sched::ProcLockGuard<'_, arinsal_sched::SignalQueue<Event<Message>>>,
+    queue: &mut crate::ProcLockGuard<'_, crate::SignalQueue<Event>>,
 ) {
     let buffers = input.has_buffers();
     if buffers || !queue.is_empty() {
@@ -367,9 +366,9 @@ pub(crate) unsafe fn erts_proc_sig_fetch(
 #[inline(never)]
 unsafe fn erts_proc_sig_fetch__(
     c_p: *mut Process,
-    input: &arinsal_sched::Incoming<Event<Message>>,
+    input: &crate::Incoming<Event>,
     trace_flags: &std::sync::atomic::AtomicU32,
-    queue: &mut arinsal_sched::ProcLockGuard<'_, arinsal_sched::SignalQueue<Event<Message>>>,
+    queue: &mut crate::ProcLockGuard<'_, crate::SignalQueue<Event>>,
     buffers: bool,
 ) {
     // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the
@@ -403,7 +402,7 @@ unsafe fn erts_proc_sig_fetch__(
             );
         }
         let notify = input.publish_fetch(state, queue, buffers, set);
-        arinsal_sched::erts_schedule_sched_sig_notify::<Process>(
+        crate::erts_schedule_sched_sig_notify(
             || Pid::from_internal(crate::native_hooks::from_raw((*c_p).heap.abi.self_pid)),
             notify,
         );
@@ -431,7 +430,7 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
             }
         }
         let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
-        while let Some(node) = arinsal_sched::OwnedSignal::pop_pending(&mut (*pending).sync) {
+        while let Some(node) = crate::OwnedSignal::pop_pending(&mut (*pending).sync) {
             sync_suspend_reply(c_p, node, state);
         }
         free_pending_suspend(&mut (*c_p).psd);
@@ -448,7 +447,7 @@ unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
         .scheduler()
         .expect("a running process has a scheduler");
     match scheduler.send_node(requester, reply) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Ok(()) | Err(crate::Error::NoProcess) => {}
         Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),
     }
 }
@@ -480,7 +479,7 @@ pub(crate) unsafe fn handle_cont_signals(
         let mut cnt = 0_i32;
         let mut yield_ = false;
         let mut save_in_msgq = true;
-        let mut delayed = arinsal_sched::SavedNMSignals::default();
+        let mut delayed = crate::SavedNMSignals::default();
         loop {
             if let Some(cursor) = &mut tracing
                 && (*c_p).handle_msg_tracing(cursor)
@@ -545,7 +544,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 sigtag::OP_PROCESS_INFO => {
                     // SAFETY: this live node is the ErtsProcessInfoSig selected by its tag.
-                    let flags = arinsal_sched::ProcessInfoRequest::queued_flags(signal);
+                    let flags = crate::ProcessInfoRequest::queued_flags(signal);
                     if flags & crate::natives::proc::ERTS_PI_FLAG_NEED_MSGQ != 0 {
                         sig_cont(c_p).splice_to_inner(None);
                         if tracing == Some(next) {
@@ -594,7 +593,7 @@ pub(crate) unsafe fn handle_cont_signals(
                                 crate::trace::PROCS,
                             ) {
                                 crate::trace::trace_proc(
-                                    probe.process::<Process>(),
+                                    probe.process(),
                                     "getting_unlinked",
                                     &[from],
                                 );
@@ -607,7 +606,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             (*c_p).runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
-                            probe.process::<Process>(),
+                            probe.process(),
                             from,
                             unlink_op,
                         );
@@ -627,11 +626,7 @@ pub(crate) unsafe fn handle_cont_signals(
                         crate::trace::PROCS,
                     ) && let Some(from) = from.to_term()
                     {
-                        crate::trace::trace_proc(
-                            probe.process::<Process>(),
-                            "getting_linked",
-                            &[from],
-                        );
+                        crate::trace::trace_proc(probe.process(), "getting_linked", &[from]);
                     }
                     0
                 }
@@ -788,7 +783,7 @@ pub(crate) unsafe fn handle_cont_signals(
                                 let mut heap = arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
                                 let message = arinsal_term::copy_struct(term, &mut heap, words)
                                     .expect("monitor message size");
-                                let mut mp = arinsal_sched::erts_alloc_message_term(message);
+                                let mut mp = crate::erts_alloc_message_term(message);
                                 mp.set_from(from);
                                 mp
                             } else {
@@ -840,14 +835,9 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 sigtag::OP_TRACE_CHANGE_STATE => {
                     // SAFETY: this tag selects the trace-info node held by the receiver.
-                    arinsal_sched::TraceInfo::<Message>::with_header(
-                        signal.cast(),
-                        |on, off, tracer, session| {
-                            crate::trace::handle_trace_change_state(
-                                &probe, on, off, tracer, session,
-                            );
-                        },
-                    );
+                    crate::TraceInfo::with_header(signal.cast(), |on, off, tracer, session| {
+                        crate::trace::handle_trace_change_state(&probe, on, off, tracer, session);
+                    });
                     drop(sig_cont(c_p).remove_nm_sig(signal, None));
                     if crate::trace::is_traced_word(probe.erts_trace_flags(), crate::trace::RECEIVE)
                     {
@@ -900,7 +890,7 @@ pub(crate) unsafe fn handle_cont_signals(
         }
         let no_non_messages = sig_cont(c_p).finish_non_messages();
         sig_cont(c_p).splice_to_inner(tracing);
-        let done = SigContRef::<Event<Message>>::new(&(*c_p).heap.abi.sig_qs).is_empty();
+        let done = SigContRef::<Event>::new(&(*c_p).heap.abi.sig_qs).is_empty();
         // Port of erl_proc_sig_queue.c:7013-7112: only clear SIG_Q at the end of the chain.
         let mut state = if !no_non_messages {
             (*c_p).heap.abi.state.load(Ordering::Relaxed)
@@ -940,7 +930,7 @@ pub(crate) unsafe fn handle_cont_signals(
         if yield_ {
             let remaining = max_reds - *reds;
             if remaining > 0 {
-                arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+                crate::erts_get_scheduler_data(|esdp| {
                     esdp.add_virtual_reds(remaining as u32);
                 })
                 .expect("signal handling runs on a scheduler");

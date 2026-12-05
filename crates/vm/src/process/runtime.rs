@@ -7,17 +7,17 @@ pub(crate) struct Runtime {
     /// The node's code indexes and their code tables.
     pub(crate) code: Arc<crate::code_ix::CodeIndexes>,
     /// The system process `erts_literal_area_collector`.
-    pub(crate) literal_collector: OnceLock<arinsal_sched::ProcRef<Process>>,
+    pub(crate) literal_collector: OnceLock<crate::ProcRef>,
     /// The system process `erts_code_purger`.
-    pub(crate) code_purger: OnceLock<arinsal_sched::ProcRef<Process>>,
+    pub(crate) code_purger: OnceLock<crate::ProcRef>,
     /// `purger_lop_data` of beam_bif_load.c, shared by prepare and abort.
-    pub(crate) purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
+    pub(crate) purger_later_op: crate::ErtsThrPrgrLaterOp,
     /// `later_literal_area_switch` (`beam_bif_load.c`), the `rla_resume` thread-progress op.
-    pub(crate) literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
+    pub(crate) literal_area_switch_later_op: crate::ErtsThrPrgrLaterOp,
     // Set once when the scheduler starts; read without a lock like erts' scheduler data.
     /// Held for the VM lifetime (erts reads its scheduler data through globals / `esdp`, with no
     /// per-process runtime refcount).
-    pub(super) scheduler: OnceLock<Arc<Scheduler<Process>>>,
+    pub(super) scheduler: OnceLock<Arc<Scheduler>>,
     /// `process_reg` (`regtab_rwmtx`). Names are atom indexes, not strings.
     pub(crate) reg: crate::register::RegisterTable,
     pub(crate) next_trace_weak_id: AtomicU64,
@@ -66,7 +66,7 @@ pub(crate) struct Runtime {
     /// The persistent term store of the node, looked up once.
     pub(crate) persistent_terms: &'static arinsal_pterm::Store,
     /// `thr_prog_op` of erl_bif_persistent.c: the later-op node of a table update.
-    pub(crate) persistent_term_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
+    pub(crate) persistent_term_later_op: crate::ErtsThrPrgrLaterOp,
     /// Persistent-term update permission and its wait queue.
     pub(crate) persistent_term_permission: crate::natives::erl_bif_persistent::UpdatePermission,
 }
@@ -100,23 +100,23 @@ impl ScheduledResult {
 impl Runtime {
     #[inline]
     pub(crate) fn next_ref(&self) -> u64 {
-        arinsal_sched::unique::next_ref_id()
+        crate::unique::next_ref_id()
     }
 
     /// The scheduler once it exists; unlike [`Runtime::scheduler`] a missing one builds no error.
     #[inline]
-    pub(crate) fn scheduler_if_started(&self) -> Option<&Arc<Scheduler<Process>>> {
+    pub(crate) fn scheduler_if_started(&self) -> Option<&Arc<Scheduler>> {
         self.scheduler.get()
     }
 
-    pub(crate) fn scheduler(&self) -> Result<&Arc<Scheduler<Process>>, VmError> {
+    pub(crate) fn scheduler(&self) -> Result<&Arc<Scheduler>, VmError> {
         self.scheduler
             .get()
             .ok_or_else(|| VmError::Unsupported("scheduler has stopped".into()))
     }
 
     /// Owned handle for the few callers that store the scheduler (ports, deferred replies).
-    pub(crate) fn scheduler_arc(&self) -> Result<Arc<Scheduler<Process>>, VmError> {
+    pub(crate) fn scheduler_arc(&self) -> Result<Arc<Scheduler>, VmError> {
         self.scheduler().cloned()
     }
 
@@ -153,7 +153,7 @@ impl Runtime {
         }
         let probe = process.signal_probe().expect("a live suspended process");
         if let Some(time_left_ms) =
-            crate::erl_process::timer::time_left_for_proc_timer::<Process>(probe.receive_timer())
+            crate::erl_process::timer::time_left_for_proc_timer(probe.receive_timer())
         {
             process.cancel_receive_timer();
             process.timer_pause = Some(TimerPause {
@@ -182,11 +182,11 @@ impl Runtime {
         if left == 0 {
             process.heap.abi.flags |= F_TIMO;
         } else {
-            let pos = arinsal_sched::receive_timeout_pos(left);
+            let pos = crate::receive_timeout_pos(left);
             process.heap.abi.flags |= F_INSLPQUEUE;
             let c_p =
                 crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
-            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            crate::erts_proc_sched_data_ref(process, |esdp| {
                 c_p.erts_set_proc_timer_term(esdp, pos)
             })
             .expect("a suspended process resumes on a scheduler thread");
@@ -232,16 +232,14 @@ impl Runtime {
                 scheduler.with_proc_state(pid, |state| state.load(Ordering::Acquire))
             })
             .unwrap_or(0);
-        if state & arinsal_sched::psflg::EXITING != 0 {
+        if state & crate::psflg::EXITING != 0 {
             return "exiting";
         }
         if self.suspend_active(pid) {
             return "suspended";
         }
         if state
-            & (arinsal_sched::psflg::ACTIVE
-                | arinsal_sched::psflg::ACTIVE_SYS
-                | arinsal_sched::psflg::DIRTY_ACTIVE_SYS)
+            & (crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS | crate::psflg::DIRTY_ACTIVE_SYS)
             != 0
         {
             "runnable"

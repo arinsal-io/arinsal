@@ -36,11 +36,11 @@ impl ProcessLink {
     }
 
     /// The immutable `common.id` value of the linked process.
-    pub(crate) fn pid(self) -> Option<arinsal_sched::Pid> {
+    pub(crate) fn pid(self) -> Option<crate::Pid> {
         // SAFETY: the scheduler retains the process block across the dirty shadow job, and the
         // process identifier is written before publication and never changes.
         let word = unsafe { (*self.as_ptr()).heap.abi.self_pid };
-        arinsal_sched::Pid::from_term(crate::native_hooks::from_raw(word))
+        crate::Pid::from_term(crate::native_hooks::from_raw(word))
     }
 }
 
@@ -154,7 +154,7 @@ pub(crate) fn process_is_exiting(process: *const Process) -> bool {
     // SAFETY: the scheduler's `ProcessBlock` stores the process state at the asserted ABI
     // offset from its task pointer. The live process block owns this aligned AtomicU32 until
     // the dirty job completes, and AtomicU32 permits the concurrent state read without a lock.
-    unsafe { &*state }.load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0
+    unsafe { &*state }.load(Ordering::Acquire) & crate::psflg::EXITING != 0
 }
 
 /// Run under the main lock of the process linked by a dirty shadow.

@@ -132,7 +132,7 @@ impl SchedulerTables {
         loop {
             let shared = SharedTable::from_magic(table.common().btid.clone());
             if shared.is_live() {
-                let id = if table.options().named_table {
+                let id = if table.is_named() {
                     Term::atom(table.name())
                 } else {
                     shared.to_term(heap)
@@ -186,7 +186,7 @@ impl SchedulerTables {
             let shared = SharedTable::from_magic(table.common().btid.clone());
             // A live named table still owns its `meta_name_tab` entry; a deleting one has
             // already removed it. Retire removed bucket vectors through thread progress.
-            if shared.is_live() && table.options().named_table {
+            if shared.is_live() && table.is_named() {
                 assert!(raw::remove_named_tab(table.name()));
             }
             shared.clear_table_pointer();

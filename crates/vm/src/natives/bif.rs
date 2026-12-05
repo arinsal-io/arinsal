@@ -16,9 +16,9 @@ use crate::natives::erl_process::{
 use crate::proc_create::{AliasMode, MonitorInfo, OriginMonitor};
 use crate::process::Message;
 use crate::signals::OriginDemonitor;
+use crate::{ERTS_PROC_LOCK_MAIN, Pid};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{ERTS_PROC_LOCK_MAIN, Pid};
 use arinsal_term::message::sigtag;
 use arinsal_term::{
     AtomEncoding, AtomError, Term, TermBuilder, TermKind, atoms, cmp_exact, global_atoms, make_hash,
@@ -349,7 +349,7 @@ pub(crate) extern "C" fn demonitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: 
 // Port of erts/emulator/beam/bif.c (monitor_3: erts_monitor_opts, am_badopt; monitor),
 // OTP-29.1.1.
 fn monitor(
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     process: &mut Process,
     args: &[Term],
 ) -> Result<Term, VmError> {
@@ -437,7 +437,7 @@ fn monitor(
 // Port of erts/emulator/beam/bif.c (monitor: local_process) and erl_proc_sig_queue.c
 // (erts_proc_sig_send_monitor), OTP-29.1.1.
 fn monitor_process(
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     process: &mut Process,
     pid: Option<Pid>,
     name: Option<&str>,
@@ -477,8 +477,8 @@ fn monitor_process(
         process.monitors.insert(origin);
         // The target half is the signal node itself.
         let node = crate::proc_create::ProcessMonitorData::half_signal(target_half);
-        let sent = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-            arinsal_sched::erts_proc_sig_send_signal_node(esdp, c_p, pid, node, sigtag::OP_MONITOR)
+        let sent = crate::erts_proc_sched_data_ref(process, |esdp| {
+            crate::erts_proc_sig_send_signal_node(esdp, c_p, pid, node, sigtag::OP_MONITOR)
         })
         .ok_or_else(|| VmError::Unsupported("monitor: no scheduler data".into()))?;
         match sent {
@@ -490,10 +490,10 @@ fn monitor_process(
             }
             Err(error) => {
                 let (cause, signal) = error.into_parts();
-                if cause != arinsal_sched::Error::NoProcess {
+                if cause != crate::Error::NoProcess {
                     return Err(VmError::Unsupported(format!("monitor: {cause}")));
                 }
-                let arinsal_sched::Signal::Monitor { half } = signal else {
+                let crate::Signal::Monitor { half } = signal else {
                     unreachable!("rejected monitor send returns its target half");
                 };
                 crate::signals::send_noproc_down_half(process, me, pid, half)?;
@@ -525,7 +525,7 @@ pub(crate) fn prio_ml(
 /// `erts_internal:flush_monitor_messages/3`.
 // Port of erts/emulator/beam/bif.c (demonitor, demonitor_1, demonitor_2), OTP-29.1.1.
 fn demonitor(
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     process: &mut Process,
     args: &[Term],
 ) -> Result<Term, VmError> {
@@ -558,7 +558,7 @@ fn demonitor(
         // ERTS_MON_TYPE_PROC: the origin half itself is the demonitor signal
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
-            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            crate::erts_proc_sched_data_ref(process, |esdp| {
                 crate::signals::erts_proc_sig_send_demonitor(esdp, c_p, origin);
             })
             .ok_or_else(|| VmError::Unsupported("demonitor: no scheduler data".into()))?;
@@ -668,7 +668,7 @@ fn group_leader_2(process: &mut Process, leader: Term, target: Term) -> Result<T
                     erts_set_group_leader(target, leader)
                 })
         };
-        use arinsal_sched::SignalFreeError;
+        use crate::SignalFreeError;
         return Ok(Term::atom(match result {
             Ok(true) => atoms::TRUE,
             Ok(false) | Err(SignalFreeError::NoProcess) => atoms::BADARG,
@@ -704,7 +704,7 @@ fn group_leader_2(process: &mut Process, leader: Term, target: Term) -> Result<T
 /// Store the leader with MAIN held; the dirty scheduler may still own the young heap.
 // Port of erts/emulator/beam/bif.c:4861 (erts_set_group_leader), OTP-29.1.1.
 pub(crate) fn erts_set_group_leader(process: &mut Process, leader: Term) -> bool {
-    use arinsal_sched::psflg;
+    use crate::psflg;
     let state = process
         .heap
         .abi
@@ -786,7 +786,7 @@ fn process_flag(
         return Ok(old.unwrap_or(Term::atom(atoms::ERROR_HANDLER)));
     }
     if flag == Term::atom(atoms::PRIORITY) {
-        use arinsal_sched::Priority;
+        use crate::Priority;
         let priority = match value.as_atom() {
             Some(atoms::MAX) => Priority::Max,
             Some(atoms::HIGH) => Priority::High,
@@ -814,7 +814,7 @@ fn process_flag(
             return Ok(erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG));
         };
         let sched = sched as usize;
-        let binding = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        let binding = crate::erts_proc_sched_data_ref(process, |esdp| {
             if sched > esdp.scheduler_count() {
                 return None;
             }
@@ -1154,8 +1154,8 @@ fn do_send(
         if opts.priority {
             process.erts_proc_sig_send_altact_msg(c_p, to, msg, true);
         } else {
-            arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                arinsal_sched::erts_proc_lookup_raw(esdp, pid, |receiver| {
+            crate::erts_proc_sched_data(process, |process, esdp| {
+                crate::erts_proc_lookup_raw(esdp, pid, |receiver| {
                     let receiver_locks = if std::ptr::eq(c_p, &**receiver.proc_ref()) {
                         ERTS_PROC_LOCK_MAIN
                     } else {
@@ -1236,8 +1236,8 @@ fn do_send(
 
         match super::register::whereis(process, name) {
             Some(RegId::Proc(pid)) => {
-                let found = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                    arinsal_sched::erts_proc_lookup_raw(esdp, pid, |receiver| {
+                let found = crate::erts_proc_sched_data(process, |process, esdp| {
+                    crate::erts_proc_lookup_raw(esdp, pid, |receiver| {
                         if !local_tuple {
                             if trace::is_c_p_traced_fl(process, trace::SEND) {
                                 trace::trace_send(&raw mut *process, to, msg);
@@ -1344,7 +1344,7 @@ fn do_send(
         probe
             .proc_state()
             .load(std::sync::atomic::Ordering::Relaxed)
-            & arinsal_sched::psflg::EXITING
+            & crate::psflg::EXITING
             != 0
     }) {
         process.heap.abi.catches = 0;
@@ -1652,9 +1652,8 @@ fn link_opt(process: &mut Process, other: Term, opts: Term) -> Result<Term, VmEr
         if pid == me {
             return ok;
         }
-        return arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-            if arinsal_sched::erts_proc_lookup(esdp, pid, |_| ()).is_none() && !process.trap_exit()
-            {
+        return crate::erts_proc_sched_data(process, |process, esdp| {
+            if crate::erts_proc_lookup(esdp, pid, |_| ()).is_none() && !process.trap_exit() {
                 return link_no_proc(process);
             }
             let (send, before) = link_node_create(
@@ -1667,12 +1666,7 @@ fn link_opt(process: &mut Process, other: Term, opts: Term) -> Result<Term, VmEr
                 let c_p = process.signal_probe().expect("link sender holds MAIN");
                 let rlnk = crate::proc_create::process_link(me, false);
                 let node = crate::proc_create::ProcessMonitorData::link_signal(rlnk);
-                if let Err(node) = arinsal_sched::erts_proc_sig_send_link(
-                    esdp,
-                    c_p.process::<Process>(),
-                    pid,
-                    node,
-                ) {
+                if let Err(node) = crate::erts_proc_sig_send_link(esdp, c_p.process(), pid, node) {
                     // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL).
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
@@ -1833,10 +1827,7 @@ fn link_prio_item_change(process: &mut Process, before: bool, priority: bool) {
 #[cold]
 #[inline(never)]
 fn trace_procs(process: &Process, event: &str, other: Term) {
-    let tracee = process
-        .signal_probe()
-        .expect("link holds MAIN")
-        .process::<Process>();
+    let tracee = process.signal_probe().expect("link holds MAIN").process();
     crate::trace::trace_proc(tracee, event, &[other]);
 }
 
@@ -1867,8 +1858,8 @@ fn unlink_local_pid(c_p: *mut ProcessHeader, i: u64, process: &mut Process, pid:
     // `erts_proc_sched_data(c_p)`: the scheduler data the signal send needs, taken before the
     // link node is held (erts keeps `ilnk` as a pointer across the send).
     let probe = *process.signal_probe().expect("unlink sender holds MAIN");
-    let sender = probe.process::<Process>();
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let sender = probe.process();
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         // `erts_link_tree_lookup`; keep its node until the send determines whether to
         // mark it unlinking or pass it to `erts_link_tree_delete`.
         process.links.delete_if(pid.into(), |mut node| {
@@ -2023,11 +2014,11 @@ fn send_exit_signal_bif(
             None,
             prio,
         );
-        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        crate::erts_proc_sched_data_ref(process, |esdp| {
             let c_p = process.signal_probe().expect("exit sender holds MAIN");
-            let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+            let _ = crate::erts_proc_sig_send_signal_node(
                 esdp,
-                c_p.process::<Process>(),
+                c_p.process(),
                 pid,
                 node,
                 arinsal_term::message::sigtag::OP_EXIT,
@@ -3131,7 +3122,7 @@ pub(crate) extern "C" fn erts_internal_group_leader_3(
         if !crate::dist::ctl_is_internal_ref(reference) {
             return Err(badarg());
         }
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::erts_proc_sched_data(process, |process, esdp| {
             crate::signals::erts_proc_sig_send_group_leader(process, esdp, pid, leader, reference);
         })
         .expect("group_leader runs on a scheduler");
@@ -3361,11 +3352,11 @@ pub(crate) fn erts_schedule_bif(
     i: u64,
     mfa: &'static arinsal_term::ErtsCodeMfa,
     bif: crate::bif_table::Bif,
-    sched_type: arinsal_sched::SchedulerType,
+    sched_type: crate::SchedulerType,
     (module, func): (Term, Term),
     argc: i32,
 ) -> u64 {
-    use arinsal_sched::{SchedulerType, psflg};
+    use crate::{SchedulerType, psflg};
     let Some(proc) = crate::native_hooks::process_from_header(proc) else {
         return 0;
     };
@@ -3466,7 +3457,7 @@ pub(crate) fn erts_reschedule_bif(
     i: u64,
     mfa: &'static arinsal_term::ErtsCodeMfa,
     dbf: crate::bif_table::Bif,
-    sched_type: arinsal_sched::SchedulerType,
+    sched_type: crate::SchedulerType,
 ) -> u64 {
     erts_schedule_bif(
         proc,
@@ -3527,7 +3518,7 @@ pub(crate) fn erts_call_dirty_bif(
     c_p: &mut crate::process::CP<'_>,
     i: usize,
     esdp: &crate::process::SchedulerData,
-) -> arinsal_sched::DirtyJob<Process> {
+) -> crate::DirtyJob {
     let nep = crate::erl_nfunc_sched::i_beam_op_to_nfunc(i);
     let ep = crate::erl_nfunc_sched::nfunc_at(nep);
     ep.func = ERTS_SCHED_BIF_TRAP_MARKER;
@@ -3535,7 +3526,7 @@ pub(crate) fn erts_call_dirty_bif(
     // `c_p->arity` / `nep->argc` after erts_nfunc_schedule; `reg` is `esdp->registers`.
     // erts_atomic32_read_band_mb(&c_p->state, ~(DIRTY_CPU_PROC | DIRTY_IO_PROC)).
     c_p.state().fetch_and(
-        !(arinsal_sched::psflg::DIRTY_CPU_PROC | arinsal_sched::psflg::DIRTY_IO_PROC),
+        !(crate::psflg::DIRTY_CPU_PROC | crate::psflg::DIRTY_IO_PROC),
         std::sync::atomic::Ordering::SeqCst,
     );
     let mut shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(esdp, c_p);

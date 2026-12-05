@@ -2,13 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::Scheduler;
 use crate::drv::io::DeHandle;
-use arinsal_sched::Scheduler;
-
-use crate::Process;
 
 // Port of erl_bif_ddll.c (erts_ddll_dereference_driver), OTP-29.1.1.
-pub(super) fn schedule_no_more_references(scheduler: &Scheduler<Process>, handle: &Arc<DeHandle>) {
+pub(super) fn schedule_no_more_references(scheduler: &Scheduler, handle: &Arc<DeHandle>) {
     scheduler.erts_schedule_misc_op(
         ddll_no_more_references,
         Arc::into_raw(Arc::clone(handle)).expose_provenance(),

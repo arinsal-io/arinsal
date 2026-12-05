@@ -131,7 +131,7 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool, active_sc
     let Some(profile) = crate::erl_trace::get_system_profile() else {
         return;
     };
-    let Some(target) = profile_target(&profile).and_then(arinsal_sched::Pid::to_term) else {
+    let Some(target) = profile_target(&profile).and_then(crate::Pid::to_term) else {
         return;
     };
     let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
@@ -197,7 +197,7 @@ pub(crate) fn profile_port_event(port_id: Term, active: bool) {
     }
 }
 
-fn profile_target(profile: &O) -> Option<arinsal_sched::Pid> {
+fn profile_target(profile: &O) -> Option<crate::Pid> {
     let O::Pid {
         node,
         id,
@@ -211,7 +211,7 @@ fn profile_target(profile: &O) -> Option<arinsal_sched::Pid> {
     if *creation != 0 || (node != "nonode@nohost" && node != &local_name) {
         return None;
     }
-    Term::pid(*id, *serial).and_then(arinsal_sched::Pid::from_term)
+    Term::pid(*id, *serial).and_then(crate::Pid::from_term)
 }
 
 /// Whether runnable-process profiling is enabled (`erlang:system_profile/2`).
@@ -225,12 +225,12 @@ pub(crate) fn profile_runnable_procs() -> bool {
 /// code they point into from being purged until the function name has been read.
 // Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
 pub(crate) fn profile_runnable_proc(
-    id: arinsal_sched::Pid,
+    id: crate::Pid,
     exiting: bool,
     current: usize,
     i: usize,
     active: bool,
-    delay: arinsal_sched::UnmanagedDelay<'_>,
+    delay: crate::UnmanagedDelay<'_>,
 ) {
     // `where`: `p->current`, else the function `p->i` is in; an exiting process has none.
     let cmfa = if exiting {
@@ -261,7 +261,7 @@ pub(crate) fn profile_runnable_proc(
     let Some(profile) = crate::erl_trace::get_system_profile() else {
         return;
     };
-    let Some(target) = profile_target(&profile).and_then(arinsal_sched::Pid::to_term) else {
+    let Some(target) = profile_target(&profile).and_then(crate::Pid::to_term) else {
         return;
     };
     let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
@@ -319,7 +319,7 @@ fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
         )),
         Timestamp::StrictMonotonic => Some(O::Tuple(vec![
             owned_integer(arinsal_erts_process::erl_time_sup::monotonic_time_nanos()),
-            owned_integer(arinsal_sched::unique::next_unique_monotonic()),
+            owned_integer(crate::unique::next_unique_monotonic()),
         ])),
     }
 }

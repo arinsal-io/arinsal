@@ -194,10 +194,10 @@ pub struct Process {
     pub(crate) runtime: &'static process::Runtime,
     /// `p->scheduler_data` (erl_process.h): the data of the normal scheduler running the
     /// process, set and cleared by `erts_schedule`; read through
-    /// [`arinsal_sched::erts_proc_sched_data`].
-    pub(crate) scheduler_data: arinsal_sched::ProcSchedData<Process>,
+    /// [`crate::erts_proc_sched_data`].
+    pub(crate) scheduler_data: crate::ProcSchedData,
     /// The process's outer signal queue: native `loop_rec` probes it and fetches messages.
-    signal_probe: Option<arinsal_sched::SignalProbe<crate::process::Message>>,
+    signal_probe: Option<crate::SignalProbe>,
     pub(crate) inbox: process::MessageQueue,
     /// `ERTS_P_LINKS(p)`: links are embedded in the process block in erts.
     pub(crate) links: LinkTree,
@@ -320,7 +320,7 @@ pub(crate) type LinkTree = crate::monitor_link::MonLnkTree<crate::monitor_link::
 
 /// A new link to `pid` (`erts_link_internal_create(ERTS_LNK_TYPE_PROC, ...)`); `priority` is
 /// `ERTS_ML_FLG_PRIO_ML`.
-pub(crate) fn process_link(pid: arinsal_sched::Pid, priority: bool) -> crate::monitor_link::Link {
+pub(crate) fn process_link(pid: crate::Pid, priority: bool) -> crate::monitor_link::Link {
     let flags = if priority {
         crate::monitor_link::node_flag::PRIO_ML
     } else {
@@ -330,7 +330,7 @@ pub(crate) fn process_link(pid: arinsal_sched::Pid, priority: bool) -> crate::mo
 }
 
 /// A port's link half to `pid` (`erts_link_internal_create(ERTS_LNK_TYPE_PORT, ...)`).
-pub(crate) fn port_peer_link(pid: arinsal_sched::Pid) -> crate::monitor_link::Link {
+pub(crate) fn port_peer_link(pid: crate::Pid) -> crate::monitor_link::Link {
     crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, pid.into(), 0)
 }
 
@@ -360,8 +360,8 @@ impl Process {
     /// `ProcessHeader.self_pid`, set at creation (`init_in_place`). `None` before that.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.id) and erl_process.c
     // (erl_create_process: `p->common.id` from erts_ptab_new_element), OTP-29.1.1.
-    pub(crate) fn self_pid(&self) -> Option<arinsal_sched::Pid> {
-        arinsal_sched::Pid::from_term(arinsal_term::raw::term_from_bits(self.heap.abi.self_pid))
+    pub(crate) fn self_pid(&self) -> Option<crate::Pid> {
+        crate::Pid::from_term(arinsal_term::raw::term_from_bits(self.heap.abi.self_pid))
     }
 
     /// Words of the Erlang stack as erts counts them, with the frames of a trapped call.
@@ -487,16 +487,11 @@ impl Process {
         self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
     }
     #[inline(always)]
-    pub(crate) fn signal_probe(
-        &self,
-    ) -> Option<&arinsal_sched::SignalProbe<crate::process::Message>> {
+    pub(crate) fn signal_probe(&self) -> Option<&crate::SignalProbe> {
         self.signal_probe.as_ref()
     }
     #[inline(always)]
-    pub(crate) fn set_signal_probe(
-        &mut self,
-        probe: Option<arinsal_sched::SignalProbe<crate::process::Message>>,
-    ) {
+    pub(crate) fn set_signal_probe(&mut self, probe: Option<crate::SignalProbe>) {
         self.signal_probe = probe;
     }
     /// `p->u.initial` in the allocated process block.
@@ -506,17 +501,13 @@ impl Process {
     }
     /// The middle signal queue.
     #[inline(always)]
-    pub(crate) fn sig_cont(
-        &self,
-    ) -> arinsal_sched::SigContRef<'_, arinsal_sched::Event<crate::process::Message>> {
-        arinsal_sched::SigContRef::new(&self.heap.abi.sig_qs)
+    pub(crate) fn sig_cont(&self) -> crate::SigContRef<'_, crate::Event> {
+        crate::SigContRef::new(&self.heap.abi.sig_qs)
     }
     /// The middle signal queue for change.
     #[inline(always)]
-    pub(crate) fn sig_cont_mut(
-        &mut self,
-    ) -> arinsal_sched::SigCont<'_, arinsal_sched::Event<crate::process::Message>> {
-        arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token)
+    pub(crate) fn sig_cont_mut(&mut self) -> crate::SigCont<'_, crate::Event> {
+        crate::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token)
     }
     /// Construct a process of `runtime` with the erts minimum heap size.
     pub(crate) fn new(runtime: &'static crate::process::Runtime) -> Self {
@@ -600,7 +591,7 @@ impl Process {
             dictionary: None,
             stats: ProcessStats::default(),
             runtime,
-            scheduler_data: arinsal_sched::ProcSchedData::default(),
+            scheduler_data: crate::ProcSchedData::default(),
             signal_probe: None,
             inbox: process::MessageQueue::default(),
             links: LinkTree::default(),
@@ -699,8 +690,8 @@ pub(crate) enum EtsInsert {
         cursor: Term,
         prepared: Vec<crate::db::PreparedObject>,
     },
-    /// The remaining objects were handed to the busy table; the result lands in the slot.
-    Global(crate::db::InsertOutcome),
+    /// The busy table holds the continuation and can finish it on behalf of this process.
+    Global,
 }
 
 /// Port of erts/emulator/beam/erl_process.c:14160 (erts_continue_exit_process trap state),
@@ -710,7 +701,7 @@ pub(crate) struct ExitCont {
     pub(crate) block_rla_ref: u32,
     pub(crate) reason: arinsal_term::Term,
     /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
-    pub(crate) timer_yield_state: Option<arinsal_sched::BifTimerYieldState>,
+    pub(crate) timer_yield_state: Option<crate::BifTimerYieldState>,
     /// The deleting `DbTable` and its storage while `FREE_OWNED_TABLE` yields.
     pub(crate) free_table: Option<crate::db::OwnedTable>,
     /// The exit phase to resume after a reduction or distribution yield.
@@ -770,7 +761,7 @@ mod saved_register_tests {
     #[test]
     fn exit_arity_leaves_saved_arg_reg_slot_available() {
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let saved = Term::small(42).unwrap();
         for live in [1, DEF_ARG_REG + 1] {
             process.set_arity_arg_reg(live);
@@ -784,7 +775,7 @@ mod saved_register_tests {
     #[test]
     fn garbage_collection_rewrites_inline_and_grown_saved_registers() {
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         for live in [DEF_ARG_REG, DEF_ARG_REG + 1, 1] {
             let values: Vec<_> = (0..live)
                 .map(|index| {

@@ -8,10 +8,10 @@ use std::mem::size_of;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+use crate::ErtsThrPrgrLaterOp;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_sched::ErtsThrPrgrLaterOp;
 
-use crate::{Process, beam_ranges::Range};
+use crate::beam_ranges::Range;
 
 // Port of erts/emulator/beam/code_ix.c:52-79 (code_permission_queue_item), OTP-29.1.1.
 struct CodePermissionQueueItem {
@@ -66,7 +66,7 @@ impl Drop for CodePermissionQueue {
 impl super::CodeIndexes {
     /// Save the reference taken by the stager, until the publication callback.
     // Port of erts/emulator/beam/beam_bif_load.c:550-562 (staging_epilogue), OTP-29.1.1.
-    pub(crate) fn save_stager(&self, stager: arinsal_sched::ProcRef<Process>) {
+    pub(crate) fn save_stager(&self, stager: crate::ProcRef) {
         debug_assert!(self.commit_stager.load(Ordering::Relaxed).is_null());
         self.commit_stager
             .store(stager.into_raw(), Ordering::Relaxed);
@@ -74,12 +74,12 @@ impl super::CodeIndexes {
 
     /// Take the stager's reference back before releasing the load permissions.
     // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix), OTP-29.1.1.
-    pub(crate) fn take_stager(&self) -> arinsal_sched::ProcRef<Process> {
+    pub(crate) fn take_stager(&self) -> crate::ProcRef {
         let stager = self
             .commit_stager
             .swap(std::ptr::null_mut(), Ordering::Relaxed);
         // SAFETY: save_stager retained this Process and only the publication callback takes it.
-        unsafe { arinsal_sched::ProcRef::from_raw(stager) }
+        unsafe { crate::ProcRef::from_raw(stager) }
     }
 }
 
@@ -325,11 +325,9 @@ pub(crate) fn magic_payload<T: arinsal_term::MagicPayload>(bin: &arinsal_term::M
 fn schedule_code_barrier_later_op(barrier: &super::ErtsCodeBarrier) {
     let (func, data, lop, size) = barrier_enqueue_args(barrier);
     let scheduled = if size == 0 {
-        arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(func, data, lop)
+        crate::erts_schedule_thr_prgr_later_op_current(func, data, lop)
     } else {
-        arinsal_sched::erts_schedule_thr_prgr_later_cleanup_op_current::<crate::Process>(
-            func, data, lop, size,
-        )
+        crate::erts_schedule_thr_prgr_later_cleanup_op_current(func, data, lop, size)
     };
     debug_assert!(
         scheduled,
@@ -339,7 +337,7 @@ fn schedule_code_barrier_later_op(barrier: &super::ErtsCodeBarrier) {
 
 /// Port of erts/emulator/beam/code_ix.c:547 (`issue_instruction_barrier`), OTP-29.1.1.
 fn issue_instruction_barrier(barrier: &super::ErtsCodeBarrier) {
-    arinsal_sched::erts_thr_instruction_barrier();
+    crate::erts_thr_instruction_barrier();
     let pending = barrier.pending_schedulers.fetch_sub(1, Ordering::AcqRel) - 1;
     if pending == 0 {
         schedule_code_barrier_later_op(barrier);
@@ -356,11 +354,7 @@ fn issue_instruction_barrier_aux(arg: *mut std::ffi::c_void) {
 pub(crate) fn schedule_code_mod_aux(tid: usize, func: super::ErtsMiscAuxWorkFunction, arg: usize) {
     // SAFETY: the permission waiter keeps the argument alive until its callback runs.
     unsafe {
-        arinsal_sched::erts_schedule_misc_aux_work(
-            tid,
-            func,
-            std::ptr::with_exposed_provenance_mut(arg),
-        );
+        crate::erts_schedule_misc_aux_work(tid, func, std::ptr::with_exposed_provenance_mut(arg));
     }
 }
 
@@ -380,7 +374,7 @@ pub(super) fn erts_schedule_code_barrier_cleanup(
             later_data,
         };
     }
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         let no_schedulers = esdp.scheduler_count();
         barrier
             .pending_schedulers
@@ -388,7 +382,7 @@ pub(super) fn erts_schedule_code_barrier_cleanup(
         // SAFETY: the same retained barrier is shared by every scheduler. Its later op starts
         // only after the final scheduler acknowledges the barrier.
         unsafe {
-            arinsal_sched::erts_schedule_multi_misc_aux_work(
+            crate::erts_schedule_multi_misc_aux_work(
                 true,
                 1,
                 no_schedulers,
@@ -403,12 +397,7 @@ pub(super) fn erts_schedule_code_barrier_cleanup(
 
 fn barrier_enqueue_args(
     barrier: &super::ErtsCodeBarrier,
-) -> (
-    fn(*mut ()),
-    *mut (),
-    *mut arinsal_sched::ErtsThrPrgrLaterOp,
-    usize,
-) {
+) -> (fn(*mut ()), *mut (), *mut crate::ErtsThrPrgrLaterOp, usize) {
     // SAFETY: the final acknowledgement owns these published arguments until it queues
     // the later op. Its owner cannot reuse the barrier before that callback.
     let args = unsafe { &*barrier.args.get() };
@@ -427,9 +416,9 @@ static mut GLOBAL_CODE_BARRIER_LOP: ErtsThrPrgrLaterOp = ErtsThrPrgrLaterOp::new
 
 /// Port of erts/emulator/beam/code_ix.c:597 (`decrement_blocking_code_barriers`), OTP-29.1.1.
 fn decrement_blocking_code_barriers(_ignored: *mut ()) {
-    if arinsal_sched::outstanding_blocking_code_barriers().fetch_sub(1, Ordering::Relaxed) - 1 > 0 {
-        arinsal_sched::outstanding_blocking_code_barriers().store(1, Ordering::Relaxed);
-        let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(
+    if crate::outstanding_blocking_code_barriers().fetch_sub(1, Ordering::Relaxed) - 1 > 0 {
+        crate::outstanding_blocking_code_barriers().store(1, Ordering::Relaxed);
+        let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
             &raw mut GLOBAL_CODE_BARRIER_LOP,
@@ -443,10 +432,9 @@ fn decrement_blocking_code_barriers(_ignored: *mut ()) {
 
 /// Port of erts/emulator/beam/code_ix.c:612 (`schedule_blocking_code_barriers`), OTP-29.1.1.
 fn schedule_blocking_code_barriers(_ignored: *mut ()) {
-    arinsal_sched::erts_thr_instruction_barrier();
-    if arinsal_sched::outstanding_blocking_code_barriers().fetch_add(1, Ordering::Relaxed) + 1 == 1
-    {
-        let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<crate::Process>(
+    crate::erts_thr_instruction_barrier();
+    if crate::outstanding_blocking_code_barriers().fetch_add(1, Ordering::Relaxed) + 1 == 1 {
+        let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
             &raw mut GLOBAL_CODE_BARRIER_LOP,

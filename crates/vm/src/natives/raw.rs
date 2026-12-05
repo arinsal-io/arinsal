@@ -56,12 +56,12 @@ pub(super) fn load_nif_runtime(c_p: *const crate::Process) -> &'static crate::pr
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
 pub(super) fn with_nif_tracee<R>(
     tracee: *const std::ffi::c_void,
-    f: impl FnOnce(&crate::erl_process::Process<crate::Process>) -> R,
+    f: impl FnOnce(&crate::erl_process::Process) -> R,
 ) -> R {
     assert!(!tracee.is_null());
     // SAFETY: only the synchronous tracer call initializes env->tracee, from a live process
     // borrowed until the NIF returns. enif_send does not let the reference escape the call.
-    f(unsafe { &*tracee.cast::<crate::erl_process::Process<crate::Process>>() })
+    f(unsafe { &*tracee.cast::<crate::erl_process::Process>() })
 }
 
 // SAFETY: a context lives on the BIF's stack or in the magic binary of its trap state, which only
@@ -291,7 +291,7 @@ pub(crate) fn nif_mod_from_code_barrier(
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)`.
 // Port of erts/emulator/beam/erl_nif.c:3466 (static_schedule_dirty_nif), OTP-29.1.1.
 pub(crate) fn bset_proc_dirty_psflg(c_p: *mut crate::Process, flag: u32) {
-    use arinsal_sched::psflg;
+    use crate::psflg;
     // SAFETY: `PROCESS_STATE_OFFSET` is `offsetof(Process, state)`; `c_p` is a live process.
     let state = unsafe {
         &*c_p

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{Event, Inner, Local, Pid, Process, Scheduler, Task, mailbox::psflg};
+use super::{Event, Inner, Local, Pid, Process, Scheduler, mailbox::psflg};
 use crate::sig_queue::SignalQueue;
 use arinsal_term::Term;
 
@@ -26,19 +26,14 @@ const TRACEE_FLAGS: u64 = ((1 << 25) - 1) & !((1 << 3) | (1 << 12) | (1 << 18) |
 pub use raw::TraceInfo;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:603-662 (sig_enqueue_trace), OTP-29.1.1.
-pub(crate) fn sig_enqueue_trace<T: Task>(
-    sender: &Process<T>,
-    signals: &mut SignalQueue<Event<T::Message>>,
-) {
-    use crate::SignalMessage;
-
+pub(crate) fn sig_enqueue_trace(sender: &Process, signals: &mut SignalQueue<Event>) {
     sender.change_own_tracee(F_SENSITIVE, |refs| {
         for reference in refs.iter() {
             let flags = reference.flags() & TRACEE_FLAGS;
             if flags & u64::from(F_TRACE_SOL | F_TRACE_SOL1) == 0 {
                 continue;
             }
-            let session = T::Message::erts_ref_trace_session(&reference.session);
+            let session = reference.session.erts_ref_trace_session();
             let flags_off = if flags & u64::from(F_TRACE_SOL1) != 0 {
                 F_TRACE_SOL | F_TRACE_SOL1
             } else {
@@ -126,9 +121,9 @@ impl<Tr, S> Drop for ErtsTracee<Tr, S> {
     }
 }
 
-impl<T: Task> Scheduler<T> {
+impl Scheduler {
     /// `erts_proc_lookup_raw`: lend a process pointer for the lifetime of the callback.
-    pub fn with_proc_lookup<R>(&self, pid: Pid, f: impl FnOnce(&Process<T>) -> R) -> Option<R> {
+    pub fn with_proc_lookup<R>(&self, pid: Pid, f: impl FnOnce(&Process) -> R) -> Option<R> {
         self.with_proc_lookup_raw(pid, |proc| f(proc))
     }
 
@@ -137,10 +132,10 @@ impl<T: Task> Scheduler<T> {
     // Port of erts/emulator/beam/erl_nif.c:998-1083 (enif_send), OTP-29.1.1.
     pub fn enif_send_trace(
         &self,
-        tracee: &Process<T>,
+        tracee: &Process,
         sender: Option<Pid>,
         receiver: Pid,
-        prepare: impl FnOnce() -> Option<crate::MessageNode<T::Message>>,
+        prepare: impl FnOnce() -> Option<crate::MessageNode>,
     ) -> bool {
         self.with_proc_lookup_raw(receiver, |target| {
             if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
@@ -181,10 +176,10 @@ impl<T: Task> Scheduler<T> {
     }
 }
 
-impl<T: Task> Inner<T> {
+impl Inner {
     // Port of erts/emulator/beam/erl_process.c:11705 (erts_schedule_flush_trace_messages),
     // OTP-29.1.1. Dirty-running tracees are also serviced by ordinary scheduler 1's aux work.
-    pub(crate) fn schedule_flush_trace_messages(&self, tracee: &Process<T>, force_on_proc: bool) {
+    pub(crate) fn schedule_flush_trace_messages(&self, tracee: &Process, force_on_proc: bool) {
         let pid = tracee.pid();
         let state = tracee.proc_state();
         const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
@@ -194,18 +189,18 @@ impl<T: Task> Inner<T> {
                 return;
             }
         }
-        raw::schedule_flush_dirty_trace_messages::<T>(pid);
+        raw::schedule_flush_dirty_trace_messages(pid);
     }
 
     // Port of erts/emulator/beam/erl_message.c:528-560 (erts_queue_proc_message[s]), OTP-29.1.1.
     fn queue_trace_messages<'a>(
         &self,
         sender: Option<Pid>,
-        target: &'a crate::ProcRef<T>,
-        messages: &mut SignalQueue<crate::Event<T::Message>>,
+        target: &'a crate::ProcRef,
+        messages: &mut SignalQueue<crate::Event>,
         num_msgs: usize,
-        msgq: Option<crate::ProcLockGuard<'a, SignalQueue<crate::Event<T::Message>>>>,
-        local: Option<&Local<T>>,
+        msgq: Option<crate::ProcLockGuard<'a, SignalQueue<crate::Event>>>,
+        local: Option<&Local>,
     ) {
         if sender == Some(target.pid()) {
             target.set_maybe_self_sigs();
@@ -252,13 +247,9 @@ impl<T: Task> Inner<T> {
         }
     }
 
-    pub(crate) fn flush_trace_messages(
-        &self,
-        tracee: &Process<T>,
-        local: Option<&Local<T>>,
-    ) -> i32 {
+    pub(crate) fn flush_trace_messages(&self, tracee: &Process, local: Option<&Local>) -> i32 {
         raw::flush(tracee, |receiver, messages, num_msgs| {
-            let queue = |target: &crate::ProcRef<T>| {
+            let queue = |target: &crate::ProcRef| {
                 if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
                     return false;
                 }
@@ -284,9 +275,9 @@ impl<T: Task> Inner<T> {
 }
 
 // Port of erts/emulator/beam/erl_process.c:11684 (flush_dirty_trace_messages), OTP-29.1.1.
-fn flush_dirty_trace_messages<T: Task>(arg: *mut std::ffi::c_void) {
+fn flush_dirty_trace_messages(arg: *mut std::ffi::c_void) {
     let pid = Pid::from_pixdata(arg.addr() as u64 >> 4);
-    crate::erts_get_scheduler_data::<T, _>(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         let inner = &esdp.run_queue;
         if let Some(proc) = inner.table.lookup(pid) {
             let _main = proc.lock_main();
@@ -297,10 +288,10 @@ fn flush_dirty_trace_messages<T: Task>(arg: *mut std::ffi::c_void) {
     });
 }
 
-impl<T: Task> Process<T> {
+impl Process {
     /// Drain `p->trace_msg_q` with MAIN held.
     // Port of erts/emulator/beam/erl_nif.c (erts_flush_trace_messages), OTP-29.1.1.
-    pub fn flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData<T>) -> i32 {
+    pub fn flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
         esdp.run_queue.flush_trace_messages(self, esdp.local())
     }
 }

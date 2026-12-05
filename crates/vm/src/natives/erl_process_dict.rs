@@ -650,7 +650,7 @@ mod tests {
     fn dictionary_integers_survive_grow_and_shrink() {
         let _node = crate::boot::test_node();
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         for n in 1..=2000 {
             let key = Term::make_small(n);
             assert_eq!(pd_hash_put(&mut process, key, key), UNDEFINED);
@@ -673,7 +673,7 @@ mod tests {
     fn dictionary_get_all_copies_pairs_and_erase_all_reuses_them() {
         let _node = crate::boot::test_node();
         let mut process = Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let key = Term::make_small(1);
         let before = Term::make_small(10);
         let after = Term::make_small(11);

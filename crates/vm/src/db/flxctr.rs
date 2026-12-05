@@ -7,13 +7,16 @@
 //! thread progress point nobody can still add to the old one, so the old slots are summed into
 //! a result and into slot 0 of the new array. The VM suspends the caller until then.
 
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 mod raw;
+use raw::{ArrayPtr, CounterStorage, DetachedArray, create_decentralized_ctr_array, free_array};
 
 /// `ERTS_FLXCTR_ATOMICS_PER_CACHE_LINE`: counters in one [`FlxCtr`] (`ERTS_CACHE_LINE_SIZE` 64).
 pub const ATOMICS_PER_CACHE_LINE: usize = 8;
 const CACHE_LINE_SIZE: usize = 64;
+const ETS_COUNTERS: usize = 2;
 /// Default `+dcg` limit (`ERTS_MAX_FLXCTR_GROUPS`).
 pub const MAX_FLXCTR_GROUPS: usize = 256;
 
@@ -28,7 +31,16 @@ pub fn erts_flxctr_setup(decentralized_counter_groups: usize) {
 
 /// Read the configured group count, excluding slot zero.
 pub fn decentralized_counter_groups() -> usize {
-    READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed) - 1
+    slot_count() - 1
+}
+
+fn slot_count() -> usize {
+    READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed)
+}
+
+// Port of erl_flxctr.c (ERTS_FLXCTR_DECENTRALIZED_COUNTER_ARRAY_SIZE), OTP-29.1.1.
+fn counter_array_size() -> usize {
+    size_of::<CtrArray>() + slot_count() * size_of::<Elem>() + CACHE_LINE_SIZE
 }
 
 /// `ERTS_FLXCTR_SNAPSHOT_NOT_ONGOING`.
@@ -42,13 +54,14 @@ const SNAPSHOT_ONGOING_TP_THREAD_DO_FREE: isize = 2;
 /// `ErtsFlxCtrDecentralizedCtrArrayElem`: the counters of one scheduler on their own cache line.
 #[repr(C, align(64))]
 struct Elem {
-    counters: [AtomicIsize; ATOMICS_PER_CACHE_LINE],
+    counters: [AtomicIsize; ETS_COUNTERS],
 }
 
-/// `ErtsFlxCtrDecentralizedCtrArray`.
+/// `ErtsFlxCtrDecentralizedCtrArray`, followed by its cache-line-aligned slots.
+#[repr(C)]
 struct CtrArray {
+    block_start: NonNull<u8>,
     snapshot_status: AtomicIsize,
-    array: Box<[Elem]>,
 }
 
 // Port of erts/emulator/beam/erl_flxctr.h (erts_flxctr_get_slot_index), OTP-29.1.1.
@@ -57,44 +70,15 @@ fn erts_flxctr_get_slot_index() -> usize {
     arinsal_erts_process::with_head(|esdp| esdp.flxctr_slot_no.get() as usize).unwrap_or(0)
 }
 
-fn create_decentralized_ctr_array(nr_of_counters: usize) -> *mut CtrArray {
-    debug_assert!(nr_of_counters <= ATOMICS_PER_CACHE_LINE);
-    let array = (0..READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed))
-        .map(|_| Elem {
-            counters: std::array::from_fn(|_| AtomicIsize::new(0)),
-        })
-        .collect();
-    Box::into_raw(Box::new(CtrArray {
-        snapshot_status: AtomicIsize::new(SNAPSHOT_ONGOING),
-        array,
-    }))
-}
-
-/// `FLXCTR_FREE` of an array.
-fn free_array(array: *mut CtrArray) {
-    drop(raw::take_array(array));
-}
-
-/// `ErtsFlxCtr`.
+/// `ErtsFlxCtr` with the extra centralized word reserved by `DbTableCommon`.
+#[repr(C)]
 pub struct FlxCtr {
-    nr_of_counters: usize,
+    nr_of_counters: std::ffi::c_int,
     is_decentralized: bool,
-    /// `u.counters`, the centralized counters.
-    counters: [AtomicIsize; ATOMICS_PER_CACHE_LINE],
-    /// `u.counters_ptr`, the current [`CtrArray`] of a decentralized counter.
-    counters_ptr: AtomicPtr<CtrArray>,
+    storage: CounterStorage,
 }
 
-/// A raw array pointer handed to a thread progress operation.
-#[derive(Clone, Copy)]
-struct ArrayPtr(*mut CtrArray);
-
-// SAFETY: the pointer is owned by the operation that carries it; the array is
-// only made of atomics.
-unsafe impl Send for ArrayPtr {}
-// SAFETY: as for `Send`: the array is only atomics, and thread progress excludes adders before
-// the later op reads it.
-unsafe impl Sync for ArrayPtr {}
+const _: () = assert!(size_of::<FlxCtr>() == 3 * size_of::<usize>());
 
 /// The arrays of a decentralized snapshot after the pointer swap, before thread progress.
 // Port of erl_flxctr.c (`DecentralizedReadSnapshotInfo` array/next_array fields), OTP-29.1.1.
@@ -106,24 +90,22 @@ pub struct BegunSnapshot {
 }
 
 impl FlxCtr {
-    /// `erts_flxctr_init`.
-    pub fn new(is_decentralized: bool, nr_of_counters: usize) -> Self {
-        debug_assert!(nr_of_counters <= ATOMICS_PER_CACHE_LINE);
-        let counters_ptr = if is_decentralized {
-            let array = create_decentralized_ctr_array(nr_of_counters);
-            // SAFETY: the array was just created and is not shared yet.
-            unsafe { &*array }
+    /// `erts_flxctr_init` for the item and memory counters of an ETS table.
+    pub fn new(is_decentralized: bool) -> Self {
+        let storage = if is_decentralized {
+            let array = create_decentralized_ctr_array();
+            array
+                .array()
                 .snapshot_status
                 .store(SNAPSHOT_NOT_ONGOING, Ordering::Relaxed);
-            array
+            CounterStorage::decentralized(array)
         } else {
-            std::ptr::null_mut()
+            CounterStorage::centralized()
         };
         Self {
-            nr_of_counters,
+            nr_of_counters: ETS_COUNTERS as std::ffi::c_int,
             is_decentralized,
-            counters: std::array::from_fn(|_| AtomicIsize::new(0)),
-            counters_ptr: AtomicPtr::new(counters_ptr),
+            storage,
         }
     }
 
@@ -132,28 +114,21 @@ impl FlxCtr {
         self.is_decentralized
     }
 
-    /// `ERTS_FLXCTR_GET_CTR_ARRAY_PTR`.
-    fn array(&self) -> &CtrArray {
-        // SAFETY: a decentralized counter always has an array, and a replaced array is freed
-        // only after thread progress, by which time no caller (a scheduler running a process)
-        // still holds this reference.
-        unsafe { &*self.counters_ptr.load(Ordering::Acquire) }
-    }
-
     /// `ERTS_FLXCTR_GET_CTR_PTR`.
     fn slot_counter(&self, counter_nr: usize) -> &AtomicIsize {
-        &self.array().array[erts_flxctr_get_slot_index()].counters[counter_nr]
+        &self.array().slots()[erts_flxctr_get_slot_index()].counters[counter_nr]
     }
 
     /// `erts_flxctr_add`.
     #[inline]
     pub fn add(&self, counter_nr: usize, to_add: isize) {
-        debug_assert!(counter_nr < self.nr_of_counters);
+        debug_assert!(counter_nr < self.nr_of_counters as usize);
         if self.is_decentralized {
             self.slot_counter(counter_nr)
                 .fetch_add(to_add, Ordering::Relaxed);
         } else {
-            self.counters[counter_nr].fetch_add(to_add, Ordering::Relaxed);
+            self.centralized_counter(counter_nr)
+                .fetch_add(to_add, Ordering::Relaxed);
         }
     }
 
@@ -172,29 +147,30 @@ impl FlxCtr {
     /// `erts_flxctr_inc_read_centralized`.
     #[inline]
     pub fn inc_read_centralized(&self, counter_nr: usize) -> isize {
-        debug_assert!(counter_nr < self.nr_of_counters && !self.is_decentralized);
-        self.counters[counter_nr].fetch_add(1, Ordering::Relaxed) + 1
+        self.centralized_counter(counter_nr)
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
     }
 
     /// `erts_flxctr_dec_read_centralized`.
     #[inline]
     pub fn dec_read_centralized(&self, counter_nr: usize) -> isize {
-        debug_assert!(counter_nr < self.nr_of_counters && !self.is_decentralized);
-        self.counters[counter_nr].fetch_sub(1, Ordering::Relaxed) - 1
+        self.centralized_counter(counter_nr)
+            .fetch_sub(1, Ordering::Relaxed)
+            - 1
     }
 
     /// `erts_flxctr_read_centralized`.
     #[inline]
     pub fn read_centralized(&self, counter_nr: usize) -> isize {
-        debug_assert!(counter_nr < self.nr_of_counters && !self.is_decentralized);
-        self.counters[counter_nr].load(Ordering::Relaxed)
+        self.centralized_counter(counter_nr).load(Ordering::Relaxed)
     }
 
     /// `erts_flxctr_read_approx`.
     pub fn read_approx(&self, counter_nr: usize) -> isize {
         if self.is_decentralized {
             self.array()
-                .array
+                .slots()
                 .iter()
                 .map(|elem| elem.counters[counter_nr].load(Ordering::Relaxed))
                 .fold(0isize, isize::wrapping_add)
@@ -206,11 +182,12 @@ impl FlxCtr {
     /// `erts_flxctr_reset`: unsafe to call while a snapshot may be active.
     pub fn reset(&self, counter_nr: usize) {
         if self.is_decentralized {
-            for elem in &self.array().array {
+            for elem in self.array().slots() {
                 elem.counters[counter_nr].store(0, Ordering::Relaxed);
             }
         } else {
-            self.counters[counter_nr].store(0, Ordering::Relaxed);
+            self.centralized_counter(counter_nr)
+                .store(0, Ordering::Relaxed);
         }
     }
 
@@ -223,11 +200,7 @@ impl FlxCtr {
     /// `erts_flxctr_nr_of_allocated_bytes`: `ERTS_FLXCTR_DECENTRALIZED_COUNTER_ARRAY_SIZE`.
     pub fn nr_of_allocated_bytes(&self) -> usize {
         if self.is_decentralized {
-            // The array header (block start pointer and status), the slots, and the padding
-            // that aligns the first slot to a cache line.
-            2 * std::mem::size_of::<usize>()
-                + READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed) * CACHE_LINE_SIZE
-                + CACHE_LINE_SIZE
+            counter_array_size()
         } else {
             0
         }
@@ -239,23 +212,19 @@ impl FlxCtr {
         if !self.is_decentralized {
             return None;
         }
-        let array = self.counters_ptr.load(Ordering::Acquire);
+        let array = self.array_pointer();
         if self.is_snapshot_ongoing() {
             return None;
         }
-        let new_array = create_decentralized_ctr_array(self.nr_of_counters);
-        if self
-            .counters_ptr
-            .compare_exchange(array, new_array, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let new_array = create_decentralized_ctr_array();
+        if !self.swap_array(array, new_array) {
             free_array(new_array);
             return None;
         }
         Some(BegunSnapshot {
-            old: ArrayPtr(array),
-            new: ArrayPtr(new_array),
-            nr_of_counters: self.nr_of_counters,
+            old: array,
+            new: new_array,
+            nr_of_counters: self.nr_of_counters as usize,
         })
     }
 }
@@ -266,7 +235,7 @@ impl BegunSnapshot {
     // Port of erts/emulator/beam/erl_flxctr.c:75 (`thr_prg_wake_up_and_count`), OTP-29.1.1.
     pub fn complete(self, result: &mut [isize]) -> impl Sized + use<> {
         thr_prg_wake_up_and_count(self.old, self.new, self.nr_of_counters, result);
-        raw::take_array(self.old.0)
+        DetachedArray(self.old)
     }
 }
 
@@ -277,19 +246,17 @@ fn thr_prg_wake_up_and_count(
     nr_of_counters: usize,
     result: &mut [isize],
 ) {
-    // SAFETY: both arrays are alive: the operation owns `array`, and `next` is freed by
-    // whoever loses the status exchange below.
-    let (old, new) = unsafe { (&*array.0, &*next.0) };
+    let (old, new) = (array.array(), next.array());
     for slot in result.iter_mut() {
         *slot = 0;
     }
-    for elem in &old.array {
+    for elem in old.slots() {
         for (sum, counter) in result.iter_mut().zip(&elem.counters).take(nr_of_counters) {
             *sum = sum.wrapping_add(counter.load(Ordering::Relaxed));
         }
     }
     for (counter_nr, sum) in result.iter().enumerate().take(nr_of_counters) {
-        new.array[0].counters[counter_nr].fetch_add(*sum, Ordering::Relaxed);
+        new.slots()[0].counters[counter_nr].fetch_add(*sum, Ordering::Relaxed);
     }
     if new
         .snapshot_status
@@ -301,7 +268,7 @@ fn thr_prg_wake_up_and_count(
         )
         .is_err()
     {
-        free_array(next.0);
+        free_array(next);
     }
 }
 
@@ -311,9 +278,8 @@ impl Drop for FlxCtr {
         if !self.is_decentralized {
             return;
         }
-        let array = *self.counters_ptr.get_mut();
-        // SAFETY: the counter owns its current array.
-        let status = &unsafe { &*array }.snapshot_status;
+        let array = self.array_pointer();
+        let status = &array.array().snapshot_status;
         if self.is_snapshot_ongoing() {
             // Try to delegate the responsibility of freeing to thr_prg_wake_up_and_count.
             if status
@@ -339,10 +305,11 @@ impl Drop for FlxCtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn centralized_counters_read_and_reset() {
-        let counters = FlxCtr::new(false, 2);
+        let counters = FlxCtr::new(false);
         counters.add(0, 5);
         counters.inc(0);
         counters.dec(1);
@@ -356,7 +323,8 @@ mod tests {
 
     #[test]
     fn decentralized_snapshot_moves_the_sum_to_the_new_array() {
-        let counters = FlxCtr::new(true, 2);
+        arinsal_difftest::start_test_allocators();
+        let counters = FlxCtr::new(true);
         counters.add(0, 7);
         counters.add(1, -3);
         assert!(counters.is_decentralized());
@@ -374,7 +342,8 @@ mod tests {
 
     #[test]
     fn a_second_snapshot_waits_while_the_first_is_ongoing() {
-        let counters = FlxCtr::new(true, 2);
+        arinsal_difftest::start_test_allocators();
+        let counters = FlxCtr::new(true);
         counters.add(0, 2);
         let first = counters.try_begin_snapshot().unwrap();
         assert!(counters.is_snapshot_ongoing());
@@ -388,7 +357,8 @@ mod tests {
 
     #[test]
     fn destroy_during_a_snapshot_leaves_the_free_to_the_operation() {
-        let counters = FlxCtr::new(true, 2);
+        arinsal_difftest::start_test_allocators();
+        let counters = FlxCtr::new(true);
         counters.add(0, 2);
         let snapshot = counters.try_begin_snapshot().unwrap();
         drop(counters);

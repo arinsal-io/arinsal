@@ -2,11 +2,11 @@
 // Port of erts/emulator/beam/bif.c (halt_2) and dist.c (nodes_0/1/2, setnode_2,
 // monitor_node_2/3), OTP-29.1.1.
 
+use crate::ErtsSchedulerData;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::ErtsSchedulerData;
 use arinsal_term::{Term, TermBuilder, global_atoms, pflags};
 use std::io::Write;
 
@@ -45,7 +45,7 @@ pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64)
 
 fn setnode(
     process: &mut Process,
-    esdp: &ErtsSchedulerData<Process>,
+    esdp: &ErtsSchedulerData,
     name_term: Term,
     creation_term: Term,
 ) -> Result<Term, VmError> {
@@ -68,7 +68,7 @@ fn setnode(
     let net_kernel = global_atoms()
         .get("net_kernel")
         .and_then(|name| {
-            arinsal_sched::Pid::from_term(super::register::erts_whereis_name_to_id(process, name))
+            crate::Pid::from_term(super::register::erts_whereis_name_to_id(process, name))
         })
         .ok_or_else(badarg)?;
     let scheduler = runtime.scheduler()?;
@@ -80,8 +80,7 @@ fn setnode(
     esdp.with_thread_progress_blocked(|| {
         let exiting = scheduler
             .with_proc_state(net_kernel, |state| {
-                state.load(std::sync::atomic::Ordering::Acquire) & arinsal_sched::psflg::EXITING
-                    != 0
+                state.load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING != 0
             })
             .unwrap_or(true);
         // `net_kernel->flags` with net_kernel's locks held (dist.c:5043-5046): the caller's own
@@ -298,7 +297,7 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Result<Te
                     crate::atom_cache::put(value),
                 ));
             }
-            let mut random = || arinsal_sched::erts_sched_local_random(0);
+            let mut random = || crate::erts_sched_local_random(0);
             let info = builder
                 .flatmap_from_pairs_with_random(&pairs, &mut random)
                 .map_err(|_| badarg())?;
@@ -392,7 +391,7 @@ pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         setnode(process, esdp, name, creation)
     })
     .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
@@ -464,14 +463,9 @@ fn halt(process: &mut Process, code: Term, options: Term) -> Result<Term, VmErro
     }
 
     let timeout = combined_flush_timeout(flush_timeout);
-    let timeout = timeout.map(|ms| {
-        (
-            ms,
-            halt_flush_timeout_callback as arinsal_sched::TimerCallback,
-        )
-    });
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        arinsal_sched::erts_halt(esdp, status, timeout);
+    let timeout = timeout.map(|ms| (ms, halt_flush_timeout_callback as crate::TimerCallback));
+    crate::erts_proc_sched_data_ref(process, |esdp| {
+        crate::erts_halt(esdp, status, timeout);
     })
     .expect("halt runs on a scheduler");
     // bif.c:4355-4359: this process waits for the halt to terminate the runtime, suspended,

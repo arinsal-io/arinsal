@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (ErtsProcessInfoSig,
 //! erts_proc_sig_send_process_info_request, destroy_process_info_sig), OTP-29.1.1.
 
-use crate::{Event, OwnedSignal, Pid, SignalMessage};
+use crate::{Event, OwnedSignal, Pid};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::message::{HeapFragment, SignalNode, sigtag};
 use arinsal_term::{Term, copy_struct, exact_eq, size_object};
@@ -170,7 +170,7 @@ impl ProcessInfoRequest {
     }
 
     /// Queue the signal directly from its embedded ErtsNonMsgSignal header.
-    pub fn into_signal<M: SignalMessage>(self) -> OwnedSignal<Event<M>> {
+    pub fn into_signal(self) -> OwnedSignal<Event> {
         let header = self.0.cast();
         std::mem::forget(self);
         OwnedSignal::host_node(header, sigtag::make_tag(sigtag::OP_PROCESS_INFO, 0, 0))
@@ -181,7 +181,7 @@ impl ProcessInfoRequest {
     /// # Safety
     ///
     /// `header` belongs to a live, queued `ErtsProcessInfoSig`.
-    pub unsafe fn queued_flags<M: SignalMessage>(header: NonNull<SignalNode<Event<M>>>) -> i32 {
+    pub unsafe fn queued_flags(header: NonNull<SignalNode<Event>>) -> i32 {
         let flags = header
             .as_ptr()
             .cast::<u8>()

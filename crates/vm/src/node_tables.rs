@@ -3,13 +3,13 @@
 
 pub(crate) mod raw;
 
+use crate::Pid;
 use arinsal_etf::{AtomCache, OwnedTerm};
 use arinsal_external::EncodeError;
 use arinsal_external::dist::{
     DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, DsigEncode, DsigEncodeResult, ErtsAtomCache,
     ErtsAtomCacheMap, ErtsDistOutputBuf,
 };
-use arinsal_sched::Pid;
 use arinsal_term::{HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
@@ -57,7 +57,7 @@ pub(crate) struct NodeEntry {
     pub(crate) sequences: crate::dist::raw::DistSeqTree,
     /// Publish this connection's nodedown before a replacement can publish nodeup.
     pub(crate) pending_nodedown: bool,
-    pub(crate) suspended_nodeup: Option<arinsal_sched::SuspendedProcess<crate::Process>>,
+    pub(crate) suspended_nodeup: Option<crate::SuspendedProcess>,
 }
 
 impl NodeEntry {
@@ -238,7 +238,7 @@ pub(crate) struct DistState {
     pub(crate) busy_limit: u64,
     pub(crate) busy: bool,
     /// `dep->suspended`: the senders suspended on the busy entry.
-    pub(crate) suspended: arinsal_sched::ErtsProcList<crate::Process>,
+    pub(crate) suspended: crate::ErtsProcList,
     pub(crate) flags: u64,
 }
 
@@ -645,7 +645,7 @@ pub(crate) fn set_nodedown_reason(reason: &str) {
 
 /// Port of erts/emulator/beam/dist.c:854 (set_node_not_alive), OTP-29.1.1: the node goes back
 /// to `nonode@nohost` under the thread-progress block and its nodes monitors get nodedown.
-fn set_node_not_alive(scheduler: &arinsal_sched::Scheduler<crate::Process>) {
+fn set_node_not_alive(scheduler: &crate::Scheduler) {
     let nodename = this_node().0.to_owned();
     scheduler.with_thread_progress_blocked(|| {
         debug_assert_eq!(NO_NODES.load(Ordering::Acquire), 0);

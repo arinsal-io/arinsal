@@ -587,6 +587,19 @@ impl MagicBin {
         Self(ptr as usize)
     }
 
+    /// Recover the owner's magic binary count from `ERTS_MAGIC_BIN_DATA`.
+    ///
+    /// # Safety
+    /// `payload` must be the live inline payload of a magic binary, and the caller
+    /// must transfer one count on that binary to the returned owner.
+    // Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_FROM_DATA), OTP-29.1.1.
+    pub unsafe fn from_payload_ptr_held<T: MagicPayload>(payload: NonNull<T>) -> Self {
+        // SAFETY: the live inline payload and its header belong to the same allocation.
+        let block = unsafe { payload.byte_sub(data_offset::<T>()).cast::<MagicRef>() };
+        // SAFETY: the caller transferred a count on the recovered header.
+        unsafe { Self::from_raw_held(block.as_ptr()) }
+    }
+
     /// Give up this count to a raw pointer word (an `ErtsMRefThing` taking over the count).
     pub(crate) fn into_raw(this: Self) -> *const MagicRef {
         let ptr = this.0 as *const MagicRef;

@@ -763,7 +763,7 @@ impl ModuleEnv for VmModuleEnv {
     }
 
     fn sys_perf_counter(&self) -> usize {
-        arinsal_sched::sys_time::erts_sys_perf_counter as *const () as usize
+        crate::sys_time::erts_sys_perf_counter as *const () as usize
     }
 
     fn erts_this_node(&self) -> usize {

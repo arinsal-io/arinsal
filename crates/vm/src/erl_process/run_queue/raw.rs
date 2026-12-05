@@ -17,9 +17,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use crate::drv::Port;
 use crate::drv::ports::raw::{PortList, PortPtr};
-use crate::erl_process::{
-    Inner, PROC_QUEUES, Process, Task, psflg, queue_index, try_change_runq_proc,
-};
+use crate::erl_process::{Inner, PROC_QUEUES, Process, psflg, queue_index, try_change_runq_proc};
 use crate::proc_ref::ProcPtr;
 use crate::run_queue::ProcQueues;
 use arinsal_alloc::typed::{
@@ -38,14 +36,14 @@ pub(crate) fn port_ref(port: &PortPtr) -> &Port {
 /// or a dirty pool's, held with the `Inner` it lives in so that the pointer stays valid.
 // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.run_queue) and erl_process.c
 // (init_scheduler_data: `esdp->run_queue = runq` for every scheduler type), OTP-29.1.1.
-pub(crate) struct EsdpRunQueue<T: Task> {
-    _inner: Arc<Inner<T>>,
-    runq: std::ptr::NonNull<crate::run_queue::ProcQueues<T>>,
+pub(crate) struct EsdpRunQueue {
+    _inner: Arc<Inner>,
+    runq: std::ptr::NonNull<crate::run_queue::ProcQueues>,
 }
 
-impl<T: Task> EsdpRunQueue<T> {
+impl EsdpRunQueue {
     /// Normal run queue `ix` (`ERTS_RUNQ_IX(ix)`).
-    pub(crate) fn normal(inner: &Arc<Inner<T>>, ix: usize) -> Self {
+    pub(crate) fn normal(inner: &Arc<Inner>, ix: usize) -> Self {
         Self {
             runq: std::ptr::NonNull::from(&inner.balance.rqs[ix]),
             _inner: Arc::clone(inner),
@@ -53,7 +51,7 @@ impl<T: Task> EsdpRunQueue<T> {
     }
 
     /// The run queue of dirty pool `pool` (`ERTS_DIRTY_CPU_RUNQ`, `ERTS_DIRTY_IO_RUNQ`).
-    pub(crate) fn dirty(inner: &Arc<Inner<T>>, pool: usize) -> Self {
+    pub(crate) fn dirty(inner: &Arc<Inner>, pool: usize) -> Self {
         Self {
             runq: std::ptr::NonNull::from(&inner.dirty[pool].procs),
             _inner: Arc::clone(inner),
@@ -62,7 +60,7 @@ impl<T: Task> EsdpRunQueue<T> {
 
     /// `esdp->run_queue`.
     #[inline(always)]
-    pub(crate) fn get(&self) -> &crate::run_queue::ProcQueues<T> {
+    pub(crate) fn get(&self) -> &crate::run_queue::ProcQueues {
         // SAFETY: `runq` points into the `Inner` this value holds (its normal queue slice or a
         // dirty pool), which is never mutated or moved after it is shared.
         unsafe { self.runq.as_ref() }
@@ -368,24 +366,20 @@ impl Drop for MigrationPaths {
     }
 }
 
-impl<T: Task> Inner<T> {
+impl Inner {
     /// Resolve the normal run queue pointer in `p->run_queue` for one of this runtime's processes.
     // Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn process_runq(&self, rq: *mut ()) -> &ProcQueues<T> {
+    pub(crate) fn process_runq(&self, rq: *mut ()) -> &ProcQueues {
         // SAFETY: binding, spawn, migration and evacuation assign only pointers into this
         // runtime's stable run queue array. Borrowing Inner keeps that array alive.
-        unsafe { &*rq.cast::<ProcQueues<T>>() }
+        unsafe { &*rq.cast::<ProcQueues>() }
     }
 }
 
 /// Allocate a Process proxy or reuse the one selected by this call to `erts_schedule`.
 // Port of erts/emulator/beam/erl_process.c:6437 (make_proxy_proc), OTP-29.1.1.
-pub(crate) fn make_proxy_proc<T: Task>(
-    previous: Option<ProcPtr<T>>,
-    process: ProcPtr<T>,
-    prio: usize,
-) -> ProcPtr<T> {
+pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio: usize) -> ProcPtr {
     let prio = prio as u32;
     let state = psflg::PROXY
         | psflg::IN_RUNQ
@@ -402,11 +396,11 @@ pub(crate) fn make_proxy_proc<T: Task>(
             proxy
         }
         None => {
-            let size = Process::<T>::ALLOCATION_SIZE;
+            let size = Process::ALLOCATION_SIZE;
             let payload =
                 fix_alloc_payload_at(arinsal_alloc::thread_alloc_ix(), ErtsAlcType::PROC, size)
                     .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC, size));
-            let process = NonNull::new(payload.cast::<Process<T>>()).expect("process allocation");
+            let process = NonNull::new(payload.cast::<Process>()).expect("process allocation");
             let abi = ProcPtr { process }.native_abi_ptr();
             // SAFETY: this is a fresh, aligned Process allocation. The proxy uses only
             // the fields explicitly initialized here and below.
@@ -431,19 +425,19 @@ pub(crate) fn make_proxy_proc<T: Task>(
 
 /// Release a detached proxy and its reference to the real process.
 // Port of erts/emulator/beam/erl_process.c:4057 (free_proxy_proc), OTP-29.1.1.
-pub(crate) fn free_proxy_proc<T: Task>(proxy: ProcPtr<T>) {
+pub(crate) fn free_proxy_proc(proxy: ProcPtr) {
     drop(proxy.proxy_real_proc().adopt_proxy_refc());
     debug_assert_ne!(proxy.runq_state(Ordering::Relaxed) & psflg::PROXY, 0);
     let _ = fix_free_payload_at(ErtsAlcType::PROC, proxy.process.as_ptr().cast());
 }
 
-impl<T: Task> ProcPtr<T> {
+impl ProcPtr {
     /// The fields of `struct process` at fixed offsets, also used by a partial proxy.
     #[inline(always)]
     fn native_abi_ptr(&self) -> *mut NativeAbi {
         self.process
             .as_ptr()
-            .wrapping_byte_add(T::COMMON_ID_OFFSET)
+            .wrapping_byte_add(crate::Process::COMMON_ID_OFFSET)
             .cast()
     }
 
@@ -487,7 +481,7 @@ impl<T: Task> ProcPtr<T> {
 
     /// `erts_try_change_runq_proc` on the process or proxy reached through its intrusive link.
     #[inline]
-    pub(crate) fn try_change_runq_proc(&self, rq: &ProcQueues<T>) -> bool {
+    pub(crate) fn try_change_runq_proc(&self, rq: &ProcQueues) -> bool {
         try_change_runq_proc(self.run_queue_word(), rq)
     }
 
@@ -602,8 +596,8 @@ pub(crate) fn execute_misc_ops(mut ops: Option<Box<MiscOp>>) {
 }
 
 /// The lists of one run queue.
-pub(crate) struct Lists<T: Task> {
-    prio: [RunPrioQueue<T>; PROC_QUEUES],
+pub(crate) struct Lists {
+    prio: [RunPrioQueue; PROC_QUEUES],
     ports: PortList,
     misc: MiscOpList,
     /// `rq->full_reds_history_sum`, guarded by `rq->mtx`.
@@ -620,24 +614,16 @@ pub(crate) struct Lists<T: Task> {
 /// `ErtsRunPrioQueue` and `ErtsStuckBoundProcesses` both hold intrusive process pointers.
 // Port of erts/emulator/beam/erl_process.h (ErtsRunPrioQueue) and erl_process.c:4253
 // (ErtsStuckBoundProcesses), OTP-29.1.1.
-pub(crate) struct RunPrioQueue<T: Task> {
-    first: Option<ProcPtr<T>>,
-    last: Option<ProcPtr<T>>,
+#[derive(Default)]
+pub(crate) struct RunPrioQueue {
+    first: Option<ProcPtr>,
+    last: Option<ProcPtr>,
 }
 
-impl<T: Task> Default for RunPrioQueue<T> {
-    fn default() -> Self {
-        Self {
-            first: None,
-            last: None,
-        }
-    }
-}
-
-impl<T: Task> RunPrioQueue<T> {
+impl RunPrioQueue {
     // Port of erts/emulator/beam/erl_process.c:3942 (enqueue_process_internal), OTP-29.1.1.
     #[inline]
-    pub(crate) fn push_back(&mut self, p: ProcPtr<T>) {
+    pub(crate) fn push_back(&mut self, p: ProcPtr) {
         p.set_next(None);
         if let Some(last) = self.last {
             last.set_next(Some(p));
@@ -649,7 +635,7 @@ impl<T: Task> RunPrioQueue<T> {
 
     // Port of erts/emulator/beam/erl_process.c:3975 (unqueue_process_no_update_lengths).
     #[inline]
-    fn unlink(&mut self, prev: Option<ProcPtr<T>>, p: ProcPtr<T>) {
+    fn unlink(&mut self, prev: Option<ProcPtr>, p: ProcPtr) {
         let next = p.next();
         if let Some(prev) = prev {
             prev.set_next(next);
@@ -662,7 +648,7 @@ impl<T: Task> RunPrioQueue<T> {
     }
 
     /// Remove the first process from the detached bound or stolen list.
-    pub(crate) fn pop_first(&mut self) -> Option<ProcPtr<T>> {
+    pub(crate) fn pop_first(&mut self) -> Option<ProcPtr> {
         let p = self.first?;
         self.unlink(None, p);
         Some(p)
@@ -671,14 +657,14 @@ impl<T: Task> RunPrioQueue<T> {
 
 /// Detached process nodes stolen from one `ErtsRunPrioQueue`.
 // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-pub(crate) struct ProcessChain<T: Task> {
-    procs: RunPrioQueue<T>,
+pub(crate) struct ProcessChain {
+    procs: RunPrioQueue,
     first_prio: usize,
     queue: usize,
     counts: [usize; crate::balance::PRIO_LEVELS],
 }
 
-impl<T: Task> Default for ProcessChain<T> {
+impl Default for ProcessChain {
     fn default() -> Self {
         Self {
             procs: RunPrioQueue::default(),
@@ -689,7 +675,7 @@ impl<T: Task> Default for ProcessChain<T> {
     }
 }
 
-impl<T: Task> ProcessChain<T> {
+impl ProcessChain {
     pub(crate) fn is_empty(&self) -> bool {
         self.procs.first.is_none()
     }
@@ -700,7 +686,7 @@ impl<T: Task> ProcessChain<T> {
 
     /// Return the first stolen process and keep the rest linked for the thief.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn pop_first(&mut self) -> Option<ProcPtr<T>> {
+    pub(crate) fn pop_first(&mut self) -> Option<ProcPtr> {
         self.procs.last?.set_next(None);
         let p = self.procs.pop_first()?;
         self.counts[self.first_prio] -= 1;
@@ -708,7 +694,7 @@ impl<T: Task> ProcessChain<T> {
     }
 }
 
-impl<T: Task> Lists<T> {
+impl Lists {
     /// `counted`: a dirty run queue, whose entries stand for a reference.
     pub(crate) fn new(counted: bool) -> Self {
         Self {
@@ -751,7 +737,7 @@ impl<T: Task> Lists<T> {
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process) and :3940
     // (enqueue_process_internal), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr<T>) {
+    pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr) {
         let schedule_count = if prio == crate::balance::PRIORITY_LOW {
             crate::balance::RESCHEDULE_LOW
         } else {
@@ -767,7 +753,7 @@ impl<T: Task> Lists<T> {
     /// Read the head's state and unlink it. The caller accounts for the state word's priority.
     // Port of erts/emulator/beam/erl_process.c:4004 (dequeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr<T>> {
+    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr> {
         let rpq = &mut self.prio[queue];
         let p = rpq.first?;
         *state = p.runq_state(Ordering::Relaxed);
@@ -802,7 +788,7 @@ impl<T: Task> Lists<T> {
 
     /// Unlink the first process at the requested priority that can change run queues.
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
-    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues<T>) -> Option<ProcPtr<T>> {
+    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues) -> Option<ProcPtr> {
         let rpq = &mut self.prio[queue_index(prio)];
         let mut prev = None;
         let mut next = rpq.first;
@@ -824,8 +810,8 @@ impl<T: Task> Lists<T> {
         &mut self,
         queue: usize,
         mut max: usize,
-        to: &ProcQueues<T>,
-    ) -> ProcessChain<T> {
+        to: &ProcQueues,
+    ) -> ProcessChain {
         let mut chain = ProcessChain {
             queue,
             ..ProcessChain::default()
@@ -857,7 +843,7 @@ impl<T: Task> Lists<T> {
 
     /// Splice a detached chain at the tail of its priority queue.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn append_chain(&mut self, chain: ProcessChain<T>) {
+    pub(crate) fn append_chain(&mut self, chain: ProcessChain) {
         if chain.is_empty() {
             return;
         }
@@ -871,7 +857,7 @@ impl<T: Task> Lists<T> {
     }
 }
 
-impl<T: Task> Drop for Lists<T> {
+impl Drop for Lists {
     fn drop(&mut self) {
         for queue in 0..PROC_QUEUES {
             let mut state = 0;
@@ -918,18 +904,18 @@ pub(crate) struct RqGuard<'a, T> {
 
 // Port of erts/emulator/beam/erl_process.c:534 (ERTS_ATOMIC_FOREACH_RUNQ_X), OTP-29.1.1.
 // The locks are taken, sampled and later released in run-queue index order.
-pub(crate) fn atomic_foreach_runq<'a, T: super::Task, A, R>(
-    queues: impl Iterator<Item = &'a super::ProcQueues<T>> + Clone,
+pub(crate) fn atomic_foreach_runq<'a, A, R>(
+    queues: impl Iterator<Item = &'a super::ProcQueues> + Clone,
     mut acc: A,
-    mut visit: impl FnMut(A, &super::ProcQueues<T>) -> A,
+    mut visit: impl FnMut(A, &super::ProcQueues) -> A,
     finish: impl FnOnce(A) -> R,
 ) -> R {
-    struct Unlock<'a, T: super::Task, I: Iterator<Item = &'a super::ProcQueues<T>>> {
+    struct Unlock<'a, I: Iterator<Item = &'a super::ProcQueues>> {
         remaining: I,
         locked: usize,
     }
 
-    impl<'a, T: super::Task, I: Iterator<Item = &'a super::ProcQueues<T>>> Drop for Unlock<'a, T, I> {
+    impl<'a, I: Iterator<Item = &'a super::ProcQueues>> Drop for Unlock<'a, I> {
         fn drop(&mut self) {
             for rq in self.remaining.by_ref().take(self.locked) {
                 drop(RqGuard { mutex: &rq.lists });

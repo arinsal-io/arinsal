@@ -400,20 +400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal_sched"
-version = "0.0.1"
-dependencies = [
- "arinsal_alloc",
- "arinsal_erts_process",
- "arinsal_term",
- "arinsal_thr_progress",
- "arinsal_vm",
- "libc",
- "parking_lot",
- "similar-asserts",
-]
-
-[[package]]
 name = "arinsal_spec"
 version = "0.0.1"
 dependencies = [

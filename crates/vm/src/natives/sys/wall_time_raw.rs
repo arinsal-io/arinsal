@@ -6,16 +6,15 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use super::{ErtsSchedWallTimeReq, reply_sched_wall_time};
-use crate::Process;
-use arinsal_sched::ErtsSchedulerData;
+use crate::ErtsSchedulerData;
 
-pub(super) fn request_replies(esdp: &ErtsSchedulerData<Process>, request: ErtsSchedWallTimeReq) {
+pub(super) fn request_replies(esdp: &ErtsSchedulerData, request: ErtsSchedWallTimeReq) {
     let ptr = Box::into_raw(Box::new(request));
     let schedulers = esdp.scheduler_count();
     if schedulers > 1 {
         // SAFETY: the request has one reference for each normal scheduler, including ours.
         unsafe {
-            arinsal_sched::erts_schedule_multi_misc_aux_work(
+            crate::erts_schedule_multi_misc_aux_work(
                 true,
                 1,
                 schedulers,
@@ -30,14 +29,14 @@ pub(super) fn request_replies(esdp: &ErtsSchedulerData<Process>, request: ErtsSc
 
 // Port of erts/emulator/beam/erl_process.c (reply_sched_wall_time), OTP-29.1.1.
 unsafe fn reply_sched_wall_time_aux(arg: *mut c_void) {
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         // SAFETY: request_replies gives this invocation one reference.
         unsafe { reply(esdp, arg.cast()) };
     })
     .expect("scheduler wall-time aux work runs on a scheduler thread");
 }
 
-unsafe fn reply(esdp: &ErtsSchedulerData<Process>, ptr: *mut ErtsSchedWallTimeReq) {
+unsafe fn reply(esdp: &ErtsSchedulerData, ptr: *mut ErtsSchedWallTimeReq) {
     // SAFETY: each scheduler keeps a reference through its reply.
     let request = unsafe { &*ptr };
     reply_sched_wall_time(esdp, request);

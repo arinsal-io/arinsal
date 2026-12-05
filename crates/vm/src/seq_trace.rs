@@ -4,9 +4,9 @@
 //! `{Flags, Label, Serial, From, LastCnt}` (erl_process.h SEQ_TRACE_T_*). Messages carry their
 //! own copy in `ERL_MESSAGE_TOKEN`.
 
+use crate::Pid;
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::Pid;
 use arinsal_term::raw::Tuple;
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
 
@@ -225,7 +225,7 @@ pub(crate) fn on_send(c_p: *mut Process, receiver: Term, message: Term) -> Term 
     update_serial(c_p);
     if let (Ok(receiver), Ok(message)) = (to_owned(receiver), to_owned(message)) {
         emit(
-            probe.process::<Process>(),
+            probe.process(),
             token,
             SeqEvent {
                 kind: "send",
@@ -289,14 +289,14 @@ pub(crate) fn on_exit_signal(process: &mut Process, to: Pid, reason: Term) -> Te
         owned(Some(from)),
         owned(Some(reason)),
     ]);
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        arinsal_sched::erts_proc_lookup_raw(esdp, to, |receiver| {
+    crate::erts_proc_sched_data_ref(process, |esdp| {
+        crate::erts_proc_lookup_raw(esdp, to, |receiver| {
             let receiver = receiver.proc_ref();
             let _msgq = receiver.sig_inq().lock_msgq();
             if receiver
                 .proc_state()
                 .load(std::sync::atomic::Ordering::Relaxed)
-                & arinsal_sched::psflg::EXITING
+                & crate::psflg::EXITING
                 == 0
             {
                 emit(
@@ -410,8 +410,8 @@ fn term_of(pid: Pid) -> OwnedTerm {
 
 /// Clear the active and queued tokens in every process.
 // Port of erts/emulator/beam/bif.c (system_flag_2, am_reset_seq_trace), OTP-29.1.1.
-pub(crate) fn clear_all(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
-    arinsal_sched::erts_reset_seq_trace(
+pub(crate) fn clear_all(esdp: &crate::ErtsSchedulerData) {
+    crate::erts_reset_seq_trace(
         esdp,
         |process| {
             process.heap.abi.seq_trace_token = Term::NIL;
@@ -423,14 +423,14 @@ pub(crate) fn clear_all(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
     );
 }
 
-fn tracee(process: &Process) -> &crate::erl_process::Process<Process> {
+fn tracee(process: &Process) -> &crate::erl_process::Process {
     process
         .signal_probe()
         .expect("sequential tracing references a live process")
-        .process::<Process>()
+        .process()
 }
 
-fn emit(tracee: &crate::erl_process::Process<Process>, token: Term, event: SeqEvent) {
+fn emit(tracee: &crate::erl_process::Process, token: Term, event: SeqEvent) {
     // Port of erts/emulator/beam/erl_trace.c:964-1024 (seq_trace_output_generic), OTP-29.1.1.
     // The event is built in a local heap (erts' `local_heap`), never on the process heap:
     // the receive event is emitted inside remove_message, after a test_heap reserved space.
@@ -438,7 +438,7 @@ fn emit(tracee: &crate::erl_process::Process<Process>, token: Term, event: SeqEv
         return;
     };
     if token == Term::NIL
-        || tracee.erts_trace_flags() & arinsal_sched::F_SENSITIVE != 0
+        || tracee.erts_trace_flags() & crate::F_SENSITIVE != 0
         || crate::trace::call_enabled_tracer(&tracer, tracee.pid().into(), 0, "seq_trace")
             != Term::atom(arinsal_term::atoms::TRACE)
     {

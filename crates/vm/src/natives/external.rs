@@ -279,7 +279,7 @@ fn export_ttb_context(
     let state = MagicBin::with_erts_payload_size_and_refn(
         holder,
         ERTS_TTB_CONTEXT_SIZE,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     let result = return_ttb_state(process, state, term, opts, bif_ix);
     process.set_gc_enabled(false);
@@ -697,7 +697,7 @@ fn b2t_export_context(process: &mut Process, ctx: B2tContext) -> Term {
     let bin = MagicBin::with_erts_payload_size_and_refn(
         B2tHolder::new(Some(ctx)),
         ERTS_B2T_CONTEXT_SIZE,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     let mref = TermBuilder::new(&mut process.heap).magic_ref(bin);
     mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {

@@ -11,7 +11,7 @@ use crate::{Process, erl_process};
 // include_sigs_in_transit == 0), OTP-29.1.1.
 pub(crate) fn erts_process_memory(p: &mut Process) -> usize {
     let word = std::mem::size_of::<arinsal_term::Term>();
-    let mut size = erl_process::Process::<Process>::ALLOCATION_SIZE;
+    let mut size = erl_process::Process::ALLOCATION_SIZE;
     if !crate::raw::dirty_shadow::process_is_exiting(p) {
         size += p.links.iter().map(|link| link.size()).sum::<usize>();
         size += p.monitors.iter().map(|mon| mon.size()).sum::<usize>();

@@ -7,28 +7,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    ErtsSchedulerData, Inner, MessageNode, MsAccAction, MsAccSnapshot, Pid, Task,
+    ErtsSchedulerData, Inner, MessageNode, MsAccAction, MsAccSnapshot, Pid,
     erts_schedule_multi_misc_aux_work, erts_send_message, ssi,
 };
 use crate::msacc;
 
-struct ErtsMsAccReq<T: Task, F> {
+struct ErtsMsAccReq<F> {
     refc: AtomicUsize,
-    inner: Arc<Inner<T>>,
+    inner: Arc<Inner>,
     requester: Pid,
     action: Option<MsAccAction>,
     make_reply: F,
 }
 
 // Port of erts/emulator/beam/erl_msacc.c:342 (erts_msacc_request), OTP-29.1.1.
-pub(super) fn request<T: Task, F>(
-    esdp: &ErtsSchedulerData<T>,
+pub(super) fn request<F>(
+    esdp: &ErtsSchedulerData,
     requester: Pid,
     action: Option<MsAccAction>,
     make_reply: F,
 ) -> usize
 where
-    F: Fn(Option<MsAccSnapshot>) -> MessageNode<T::Message> + Send + Sync + 'static,
+    F: Fn(Option<MsAccSnapshot>) -> MessageNode + Send + Sync + 'static,
 {
     let managed = ssi::erts_no_aux_work_threads() as usize;
     let ptr = Box::into_raw(Box::new(ErtsMsAccReq {
@@ -41,7 +41,7 @@ where
     // SAFETY: all managed recipients have a reference. The current scheduler replies
     // synchronously and keeps its reference through the unmanaged replies.
     unsafe {
-        erts_schedule_multi_misc_aux_work(true, 0, managed - 1, reply_msacc::<T, F>, ptr.cast());
+        erts_schedule_multi_misc_aux_work(true, 0, managed - 1, reply_msacc::<F>, ptr.cast());
     }
 
     let mut total = managed;
@@ -57,16 +57,16 @@ where
         }
     }
     // SAFETY: this is the requester's synchronous acknowledgement.
-    unsafe { reply_msacc::<T, F>(ptr.cast()) };
+    unsafe { reply_msacc::<F>(ptr.cast()) };
     total
 }
 
 // Port of erts/emulator/beam/erl_msacc.c (reply_msacc), OTP-29.1.1.
-unsafe fn reply_msacc<T: Task, F>(arg: *mut c_void)
+unsafe fn reply_msacc<F>(arg: *mut c_void)
 where
-    F: Fn(Option<MsAccSnapshot>) -> MessageNode<T::Message> + Send + Sync + 'static,
+    F: Fn(Option<MsAccSnapshot>) -> MessageNode + Send + Sync + 'static,
 {
-    let ptr = arg.cast::<ErtsMsAccReq<T, F>>();
+    let ptr = arg.cast::<ErtsMsAccReq<F>>();
     // SAFETY: request gave this reply one reference to the shared work.
     let request = unsafe { &*ptr };
     let snapshot = if let Some(action) = request.action {

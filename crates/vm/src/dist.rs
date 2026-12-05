@@ -3,6 +3,7 @@
 //! Control tuples and packet framing follow `erts/emulator/beam/dist.c` in
 //! OTP-29.1.1. Socket ownership remains in Erlang's distribution modules.
 
+use crate::Pid;
 use crate::natives::external_dist::{ErtsDistExternal, ErtsDistExternalData};
 use crate::node_tables::{self, DistState};
 use crate::process::{Message, MessageNode};
@@ -12,7 +13,6 @@ use arinsal_external::dist::{
     DistHeaderFinalize, DsigEncode, DsigEncodeResult, ErtsDistOutputBuf,
     erts_encode_ext_dist_header_finalize,
 };
-use arinsal_sched::Pid;
 use arinsal_term::message::NodeFragment;
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, from_owned, global_atoms, to_owned};
 use std::collections::VecDeque;
@@ -132,7 +132,7 @@ pub(crate) struct SetupConnDistCtrl {
     dflags: u64,
     creation: u32,
     setup_pid: Pid,
-    net_kernel: crate::ProcRef<Process>,
+    net_kernel: crate::ProcRef,
 }
 
 // Port of erts/emulator/beam/dist.c:5127 (erts_internal_create_dist_channel_3), OTP-29.1.1:
@@ -302,10 +302,8 @@ fn suspend_nodeup(
     let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     c_p.erts_suspend();
     entry.suspended_nodeup = Some(
-        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-            arinsal_sched::SuspendedProcess::retain(c_p, esdp)
-        })
-        .expect("a distribution controller runs on a scheduler"),
+        crate::erts_proc_sched_data_ref(process, |esdp| crate::SuspendedProcess::retain(c_p, esdp))
+            .expect("a distribution controller runs on a scheduler"),
     );
     Err(crate::natives::bif::erts_bif_yield(
         process,
@@ -342,7 +340,7 @@ fn setup_connection_epiloge_rwunlock(
     flags: u64,
     creation: u32,
     setup_pid: Pid,
-    net_kernel: &crate::ProcRef<Process>,
+    net_kernel: &crate::ProcRef,
     busy_limit: u64,
 ) -> Result<bool, VmError> {
     let runtime = crate::proc_create::raw::process_runtime(c_p);
@@ -393,11 +391,10 @@ fn setup_connection_epiloge_rwunlock(
     if let Some(handler) = notify_proc {
         // Port of erts/emulator/beam/dist.c:3191 (notify_dist_data), OTP-29.1.1.
         crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-            arinsal_sched::erts_proc_lookup(esdp, handler, |rp| {
-                let message = arinsal_sched::erts_alloc_message_term(Term::atom(
-                    arinsal_term::atoms::DIST_DATA,
-                ));
-                let _ = arinsal_sched::erts_queue_system_message(esdp, rp.proc_ref(), message);
+            crate::erts_proc_lookup(esdp, handler, |rp| {
+                let message =
+                    crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::DIST_DATA));
+                let _ = crate::erts_queue_system_message(esdp, rp.proc_ref(), message);
             });
         });
     }
@@ -425,7 +422,7 @@ fn setup_connection_distctrl(
         *redsp = 1;
     }
     let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
-    if process.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
+    if process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
         return badarg_res;
     }
     // The table lock comes before the entry lock.
@@ -475,10 +472,7 @@ fn setup_connection_distctrl(
     };
     // *bpp = new_message_buffer(ERTS_DHANDLE_SIZE)
     let mut bp = arinsal_term::message::MessageHeapBlock::with_words(3 + 3);
-    let reference = Term::local_ref(
-        &mut bp,
-        arinsal_sched::unique::ordinary_ref_words(entry_ref),
-    );
+    let reference = Term::local_ref(&mut bp, crate::unique::ordinary_ref_words(entry_ref));
     let dhandle = TermBuilder::new(&mut bp).tuple2(integer(u64::from(conn_id)), reference);
     *bpp = Some(bp);
     dhandle
@@ -486,7 +480,7 @@ fn setup_connection_distctrl(
 
 fn notify_dist_ctrlr(
     c_p: *mut Process,
-    net_kernel: &crate::ProcRef<Process>,
+    net_kernel: &crate::ProcRef,
     ctrlr: Term,
     node: Term,
     setup_pid: Pid,
@@ -507,11 +501,7 @@ fn notify_dist_ctrlr(
         ])
         .map_err(|_| badarg())?;
     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-        arinsal_sched::erts_queue_system_message(
-            esdp,
-            net_kernel,
-            Message::from_heap_block(msg, heap),
-        )
+        crate::erts_queue_system_message(esdp, net_kernel, Message::from_heap_block(msg, heap))
     })
     .map_err(|error| VmError::Unsupported(format!("dist_ctrlr notify: {error}")))?;
     Ok(())
@@ -897,8 +887,7 @@ fn net_message_dispatch(
                 return Err(badarg());
             }
             if let Some(to) = ctl_internal_pid(parts[2]) {
-                let (node, _) =
-                    arinsal_sched::erts_sig_group_leader(parts[1], Term::NIL, Term::NIL);
+                let (node, _) = crate::erts_sig_group_leader(parts[1], Term::NIL, Term::NIL);
                 sched.proc_queue_signal(Term::NIL, to, node);
             }
         }
@@ -1194,7 +1183,7 @@ fn dist_exit_reason<'dep>(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg),
 // OTP-29.1.1.
 fn erts_proc_sig_send_dist_altact_msg(
-    sched: &arinsal_sched::Scheduler<Process>,
+    sched: &crate::Scheduler,
     from: Term,
     to: Term,
     edep: DistInput<'_>,
@@ -1256,7 +1245,7 @@ fn erts_proc_sig_send_dist_altact_msg(
 /// target that names no local process drops it.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_exit), OTP-29.1.1.
 fn erts_proc_sig_send_dist_exit(
-    sched: &arinsal_sched::Scheduler<Process>,
+    sched: &crate::Scheduler,
     from: Term,
     to: Term,
     edep: DistInput<'_>,
@@ -1600,15 +1589,15 @@ fn notify_auto_connect(
     let mut heap = arinsal_term::VecHeap::with_initial_chunk_words(16);
     let conn = Term::small(i64::from(conn_id)).ok_or_else(badarg)?;
     let mut builder = TermBuilder::new(&mut heap);
-    let dref = builder.local_ref(arinsal_sched::unique::ordinary_ref_words(entry_ref));
+    let dref = builder.local_ref(crate::unique::ordinary_ref_words(entry_ref));
     let dhandle = builder.tuple(&[conn, dref]).map_err(|_| badarg())?;
     let msg = builder
         .tuple(&[atom_term("auto_connect")?, Term::atom(dep.sysname), dhandle])
         .map_err(|_| badarg())?;
     let sender = process.self_pid().expect("a distribution sender has a pid");
     let message = Message::copy_from(msg)?;
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        arinsal_sched::erts_send_message(esdp, sender, net_kernel, message)
+    crate::erts_proc_sched_data_ref(process, |esdp| {
+        crate::erts_send_message(esdp, sender, net_kernel, message)
     })
     .expect("a distribution sender runs on a scheduler")
     .map_err(|error| VmError::Unsupported(format!("auto_connect notify: {error}")))?;
@@ -2113,7 +2102,7 @@ pub(crate) fn kill_connection(
 /// `kill_dist_ctrl_proc`: a `kill` exit signal from the init process (`erts_init_process_id`)
 /// to the process controller `pid`; its exit then runs `erts_do_net_exits` for the connection.
 // Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
-fn kill_dist_ctrl_proc(scheduler: &arinsal_sched::Scheduler<crate::Process>, pid: Pid) {
+fn kill_dist_ctrl_proc(scheduler: &crate::Scheduler, pid: Pid) {
     let init = crate::erl_init::erts_init_process_id();
     // erts_proc_sig_send_exit(NULL, erts_init_process_id, pid, am_kill, NIL, 0, 0).
     let node = Message::gen_exit_signal(
@@ -2140,8 +2129,8 @@ fn schedule_kill_dist_ctrl_proc(
     runtime: &crate::process::Runtime,
     pid: Pid,
 ) -> Result<(), VmError> {
-    let sched_ix = match arinsal_sched::current_scheduler_type() {
-        arinsal_sched::SchedulerType::Normal => arinsal_erts_process::current_normal_scheduler(),
+    let sched_ix = match crate::current_scheduler_type() {
+        crate::SchedulerType::Normal => arinsal_erts_process::current_normal_scheduler(),
         _ => None,
     }
     .map_or(0, |ix| ix + 1);
@@ -2152,7 +2141,7 @@ fn schedule_kill_dist_ctrl_proc(
 }
 
 pub(crate) fn send_nodes_monitor_events(
-    scheduler: &arinsal_sched::Scheduler<Process>,
+    scheduler: &crate::Scheduler,
     events: Vec<node_tables::NodesMonitorEvent>,
 ) -> Result<(), VmError> {
     for event in events {
@@ -2160,11 +2149,11 @@ pub(crate) fn send_nodes_monitor_events(
         let term = arinsal_term::from_owned(&event.message, &mut heap)
             .map_err(|error| VmError::Unsupported(format!("node monitor event: {error:?}")))?;
         let words = arinsal_term::size_object(term);
-        let signal = arinsal_sched::Signal::PersistentMonitorMessage {
+        let signal = crate::Signal::PersistentMonitorMessage {
             key: event.key,
             message: Term::NIL,
         };
-        let mut node = arinsal_sched::plain_event_node_with_fragment(signal, words);
+        let mut node = crate::plain_event_node_with_fragment(signal, words);
         // erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg):
         // `ERL_MESSAGE_FROM(mp) = from`, the `am_system` sender.
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
@@ -2174,7 +2163,7 @@ pub(crate) fn send_nodes_monitor_events(
             words,
         )
         .expect("node monitor message size");
-        node.payload = arinsal_sched::Signal::PersistentMonitorMessage {
+        node.payload = crate::Signal::PersistentMonitorMessage {
             key: event.key,
             message,
         };
@@ -2296,7 +2285,7 @@ fn dist_spawn_reply(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply),
 // OTP-29.1.1.
 fn erts_proc_sig_send_dist_spawn_reply(
-    scheduler: &arinsal_sched::Scheduler<Process>,
+    scheduler: &crate::Scheduler,
     from: Term,
     parent: Pid,
     reference: Term,
@@ -2314,7 +2303,7 @@ fn erts_proc_sig_send_dist_spawn_reply(
     };
     scheduler
         .signal_ordered_node(ordered_from, parent, node)
-        .map_err(arinsal_sched::SignalSendError::into_node)
+        .map_err(crate::SignalSendError::into_node)
 }
 
 /// Send the exit for an abandoned spawn-link over the pending monitor's connection.
@@ -2578,9 +2567,7 @@ pub(crate) fn spawn_down_message(
     // hsz = 5 (4-tuple) + reference, plus the tag.
     let hsz = 5 + arinsal_term::size_object(reference) + arinsal_term::size_object(tag);
     match crate::process::erts_alloc_message_heap(process, state, hsz) {
-        None => {
-            arinsal_sched::erts_alloc_message_term(build(&mut process.heap, tag, reference, reason))
-        }
+        None => crate::erts_alloc_message_term(build(&mut process.heap, tag, reference, reason)),
         Some(mut heap) => {
             let tuple = build(&mut heap, tag, reference, reason);
             crate::process::Message::from_heap_block(tuple, heap)
@@ -2761,7 +2748,7 @@ pub(crate) fn pend_spawn_exit(
     runtime: &crate::process::Runtime,
     parent: Pid,
     reason: Term,
-    mut suspend: Option<&mut dyn FnMut() -> arinsal_sched::SuspendedProcess<Process>>,
+    mut suspend: Option<&mut dyn FnMut() -> crate::SuspendedProcess>,
     pend_spawn_monitors: &mut crate::proc_create::MonitorTree,
 ) -> PendSpawnExit {
     use crate::monitor_link::node_flag;
@@ -3145,7 +3132,7 @@ pub(crate) fn monitor_remote(
     if named.is_some() && !node_tables::is_alive() {
         return Err(badarg());
     }
-    let id = arinsal_sched::unique::next_ref_id();
+    let id = crate::unique::next_ref_id();
     let reference = if alias_mode.is_some() {
         crate::signals::pid_reference(process, id, caller)?
     } else {
@@ -3398,7 +3385,7 @@ pub(crate) fn erts_dsend_export_trap_context(process: &mut Process, ctx: DsigSen
     let state = arinsal_term::MagicBin::with_erts_payload_size_and_refn(
         crate::bif_traps::TrapContext::new(ctx),
         ERTS_DSIG_SEND_CONTEXT_SIZE + ERTS_ATOM_CACHE_MAP_SIZE,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)).magic_ref(state)
 }
@@ -3494,7 +3481,7 @@ fn dsig_send(
             .runtime
             .scheduler()
             .expect("a running sender has a scheduler");
-        let plp = scheduler.erts_proclist_create(probe.erts_proc_inc_refc::<crate::Process>());
+        let plp = scheduler.erts_proclist_create(probe.erts_proc_inc_refc());
         // erts_suspend only: the BIF that gets ERTS_DSIG_SEND_YIELD gives up its slice
         // (ERTS_BIF_YIELD_RETURN), the exit continuation yields with BUMP_ALL_REDS.
         crate::suspend::suspend_self(process);
@@ -3956,9 +3943,7 @@ pub(crate) fn dist_cmd(
 /// `get_suspended_on_de(dep, ERTS_DE_QFLGS_ALL)` of a connection going down: the processes
 /// suspended on the busy entry, resumed once the entry is unlocked (`erts_do_net_exits`).
 // Port of erts/emulator/beam/dist.c (get_suspended_on_de; erts_do_net_exits), OTP-29.1.1.
-fn get_suspended_on_de(
-    entry: &mut node_tables::NodeEntry,
-) -> arinsal_sched::ErtsProcList<crate::Process> {
+fn get_suspended_on_de(entry: &mut node_tables::NodeEntry) -> crate::ErtsProcList {
     entry
         .dist
         .as_mut()
@@ -3971,10 +3956,7 @@ fn get_suspended_on_de(
 
 /// `erts_resume_processes`: returns how many were resumed.
 // Port of erts/emulator/beam/erl_process.c:9413 (erts_resume_processes), OTP-29.1.1.
-fn resume_dist_senders(
-    runtime: &crate::process::Runtime,
-    senders: arinsal_sched::ErtsProcList<crate::Process>,
-) -> usize {
+fn resume_dist_senders(runtime: &crate::process::Runtime, senders: crate::ErtsProcList) -> usize {
     if senders.is_empty() {
         return 0;
     }
@@ -4013,8 +3995,8 @@ fn get_data_notification(process: &Process, handle: Term) -> Result<Term, VmErro
     })?;
     if let Some(handler) = handler {
         let message = Message::copy_from(Term::atom(arinsal_term::atoms::DIST_DATA))?;
-        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-            arinsal_sched::erts_send_message(esdp, caller, handler, message)
+        crate::erts_proc_sched_data_ref(process, |esdp| {
+            crate::erts_send_message(esdp, caller, handler, message)
         })
         .expect("a distribution controller runs on a scheduler")
         .map_err(|error| VmError::Unsupported(format!("dist data notification: {error}")))?;

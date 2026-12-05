@@ -5,34 +5,34 @@
 // Port of erts/emulator/beam/erl_process.c (`proclist_create`, `erts_resume_processes`) and
 // erl_process.h (`erts_proclist_same`), OTP-29.1.1.
 
-use super::{Pid, ProcRef, Process, Task};
+use super::{Pid, ProcRef, Process};
 pub use arinsal_erts_process::proc_list::{ErtsProcListU, ProcPtr};
 
 /// An `ErtsProcList` whose `u.p` is a counted process reference.
-pub type ErtsProcList<T> = arinsal_erts_process::proc_list::ErtsProcList<ProcRef<T>>;
+pub type ErtsProcList = arinsal_erts_process::proc_list::ErtsProcList<ProcRef>;
 /// One element of an [`ErtsProcList`].
-pub type ErtsProcListEntry<T> = arinsal_erts_process::proc_list::ErtsProcListEntry<ProcRef<T>>;
+pub type ErtsProcListEntry = arinsal_erts_process::proc_list::ErtsProcListEntry<ProcRef>;
 /// `prt->suspended`: the list the port code below the process struct owns.
 pub type PortProcList = arinsal_erts_process::proc_list::ErtsProcList<ProcPtr>;
 /// One element of a [`PortProcList`].
 pub type PortProcListEntry = arinsal_erts_process::proc_list::ErtsProcListEntry<ProcPtr>;
 
 /// `u.p` of an element: the process it names.
-pub trait ProcListP<T: Task> {
+pub trait ProcListP {
     /// The process, with the reference the element kept.
-    fn into_proc_ref(self) -> ProcRef<T>;
+    fn into_proc_ref(self) -> ProcRef;
     /// Whether this is the process struct `p`.
-    fn is(&self, p: &Process<T>) -> bool;
+    fn is(&self, p: &Process) -> bool;
     /// The process's pid.
     fn pid(&self) -> Pid;
 }
 
-impl<T: Task> ProcListP<T> for ProcRef<T> {
-    fn into_proc_ref(self) -> ProcRef<T> {
+impl ProcListP for ProcRef {
+    fn into_proc_ref(self) -> ProcRef {
         self
     }
 
-    fn is(&self, p: &Process<T>) -> bool {
+    fn is(&self, p: &Process) -> bool {
         std::ptr::eq(&**self, p)
     }
 
@@ -41,29 +41,29 @@ impl<T: Task> ProcListP<T> for ProcRef<T> {
     }
 }
 
-impl<T: Task> ProcListP<T> for ProcPtr {
-    fn into_proc_ref(self) -> ProcRef<T> {
+impl ProcListP for ProcPtr {
+    fn into_proc_ref(self) -> ProcRef {
         // SAFETY: a `ProcPtr` element is made only by `erts_proclist_to_port` from
-        // `ProcRef::<T>::into_raw`, and the element is consumed here, once.
+        // `ProcRef::into_raw`, and the element is consumed here, once.
         unsafe { ProcRef::from_raw(self.into_raw().as_ptr()) }
     }
 
-    fn is(&self, p: &Process<T>) -> bool {
+    fn is(&self, p: &Process) -> bool {
         std::ptr::eq(self.as_ptr().cast_const().cast(), p)
     }
 
     fn pid(&self) -> Pid {
         // SAFETY: the element keeps the reference `erts_proclist_to_port` gave it, so the
         // process is alive while it is borrowed here.
-        unsafe { ProcRef::<T>::with_borrowed(self.as_ptr(), |p| p.pid()) }
+        unsafe { ProcRef::with_borrowed(self.as_ptr(), |p| p.pid()) }
     }
 }
 
 /// `erts_proclist_same(plp, p)`: the element names this incarnation of `p`.
 // Port of erts/emulator/beam/erl_process.h (erts_proclist_same), OTP-29.1.1.
-pub fn erts_proclist_same<T: Task, P: ProcListP<T>>(
+pub fn erts_proclist_same<P: ProcListP>(
     plp: &arinsal_erts_process::proc_list::ErtsProcListEntry<P>,
-    p: &Process<T>,
+    p: &Process,
 ) -> bool {
     let named = match &plp.u {
         ErtsProcListU::Pid(pid) => *pid == p.pid().data(),
@@ -73,7 +73,7 @@ pub fn erts_proclist_same<T: Task, P: ProcListP<T>>(
 }
 
 /// The pid an element names.
-pub fn erts_proclist_pid<T: Task, P: ProcListP<T>>(
+pub fn erts_proclist_pid<P: ProcListP>(
     plp: &arinsal_erts_process::proc_list::ErtsProcListEntry<P>,
 ) -> Pid {
     match &plp.u {
@@ -83,16 +83,16 @@ pub fn erts_proclist_pid<T: Task, P: ProcListP<T>>(
 }
 
 /// Hand an element to `prt->suspended`: `u.p` keeps its reference as a bare address.
-pub fn erts_proclist_to_port<T: Task>(plp: ErtsProcListEntry<T>) -> PortProcListEntry {
+pub fn erts_proclist_to_port(plp: ErtsProcListEntry) -> PortProcListEntry {
     plp.map_p(|p| ProcPtr::new(std::ptr::NonNull::new(p.into_raw()).expect("process address")))
 }
 
-impl<T: Task> super::Scheduler<T> {
+impl super::Scheduler {
     /// `proclist_create(p)`: an element naming `p`, by its pid while `p` is in the process
     /// table and by the process itself once it is FREE. The process table interval is moved
     /// past `p`'s, so a later incarnation of the same pid never matches the element.
     // Port of erts/emulator/beam/erl_process.c:1489 (proclist_create), OTP-29.1.1.
-    pub fn erts_proclist_create(&self, p: ProcRef<T>) -> ErtsProcListEntry<T> {
+    pub fn erts_proclist_create(&self, p: ProcRef) -> ErtsProcListEntry {
         let started_interval = p.started_interval();
         self.inner.table.ensure_later_interval_nob(started_interval);
         let free = p.proc_state().load(std::sync::atomic::Ordering::Acquire) & super::psflg::FREE;
@@ -111,7 +111,7 @@ impl<T: Task> super::Scheduler<T> {
     /// names (`resume_process` under its STATUS lock), destroying the elements. Returns how
     /// many were resumed.
     // Port of erts/emulator/beam/erl_process.c:9413 (erts_resume_processes), OTP-29.1.1.
-    pub fn erts_resume_processes<P: ProcListP<T>>(
+    pub fn erts_resume_processes<P: ProcListP>(
         &self,
         mut list: arinsal_erts_process::proc_list::ErtsProcList<P>,
     ) -> usize {

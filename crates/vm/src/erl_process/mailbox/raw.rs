@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 // The C union pads the size to a cache line without raising the allocator alignment.
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBuffer), OTP-29.1.1.
 const CACHE_LINE_SIZE: usize = 64;
-const SLOT_SIZE: usize = size_of::<RqMutex<SignalBuffer<crate::Event<()>>>>();
+const SLOT_SIZE: usize = size_of::<RqMutex<SignalBuffer<crate::Event>>>();
 
 #[repr(C)]
 pub(super) struct PaddedBuffer<T: SignalHost> {

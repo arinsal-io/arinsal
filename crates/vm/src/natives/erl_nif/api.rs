@@ -125,14 +125,14 @@ fn enif_send_locked(
     let sent = if tracee.is_null() {
         super::send_message(c_p, proc, caller, target, msg, env, msg_env)
     } else {
-        let Some(target) = arinsal_sched::Pid::from_term(target) else {
+        let Some(target) = crate::Pid::from_term(target) else {
             return 0;
         };
         crate::natives::raw::with_nif_tracee(tracee, |tracee| {
             send_trace_message(
                 c_p,
                 tracee,
-                caller.and_then(arinsal_sched::Pid::from_term),
+                caller.and_then(crate::Pid::from_term),
                 target,
                 msg,
                 msg_env,
@@ -154,9 +154,9 @@ fn enif_send_locked(
 // Port of erts/emulator/beam/erl_nif.c:969-1080 (enif_send), OTP-29.1.1.
 pub(crate) fn send_trace_message(
     c_p: *mut crate::Process,
-    tracee: &crate::erl_process::Process<crate::Process>,
-    caller: Option<arinsal_sched::Pid>,
-    target: arinsal_sched::Pid,
+    tracee: &crate::erl_process::Process,
+    caller: Option<crate::Pid>,
+    target: crate::Pid,
     msg: Term,
     msg_env: *mut arinsal_nif::ErlNifEnv,
 ) -> bool {
@@ -324,7 +324,7 @@ impl crate::drv::NifSelectResource for SelectedResource {
 
 /// Deliver a selected event through the target process's message queue.
 struct SelectEvent {
-    recipient: arinsal_sched::Pid,
+    recipient: crate::Pid,
     message: crate::process::MessageNode,
 }
 
@@ -379,7 +379,7 @@ pub extern "C" fn enif_select_x(
         } else {
             crate::natives::raw::nif_term(pid)
         };
-        let Some(recipient) = recipient.and_then(arinsal_sched::Pid::from_term) else {
+        let Some(recipient) = recipient.and_then(crate::Pid::from_term) else {
             return i32::MIN | SELECT_FAILED;
         };
         for (slot, (bit, name)) in messages

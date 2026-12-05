@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c and erl_message.c, OTP-29.1.1.
 
 use super::*;
-use arinsal_sched::psflg;
+use crate::psflg;
 use arinsal_term::ErtsSignalPrivQueues as SigQs;
 
 mod raw;
@@ -63,7 +63,7 @@ impl Process {
     // OTP-29.1.1.
     pub(crate) fn erts_change_message_queue_management(
         &mut self,
-        c_p: &crate::erl_process::Process<Self>,
+        c_p: &crate::erl_process::Process,
         new_state: Term,
     ) -> Result<Term, VmError> {
         let old = self.message_queue_data().to_term();
@@ -202,7 +202,7 @@ impl Process {
             node_type::MONITOR_PROC => {
                 let c_p =
                     crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
-                arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+                crate::erts_proc_sched_data_ref(self, |esdp| {
                     crate::signals::erts_proc_sig_send_demonitor(esdp, c_p, origin);
                 })
                 .expect("demonitor signal handling runs on a scheduler");

@@ -4,11 +4,9 @@
 //! and erl_proc_sig_queue.c (`handle_cla`), OTP-29.1.1.
 
 use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField};
+use crate::{Event, MessageQueueList, Pid, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{
-    Event, MessageQueueList, Pid, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
-};
 use arinsal_term::LiteralAreas;
 use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, global_atoms, pflags};
 use std::io::Write;
@@ -142,7 +140,7 @@ pub(crate) extern "C" fn await_exit_trap_0(
     let mut state = process.heap.abi.state.load(Ordering::Relaxed);
     crate::proc_create::raw::handle_incoming(process, &mut state, &mut reds, max_reds, true);
     crate::process::bump_fcalls(&mut process.heap.abi.fcalls, reds);
-    if state & arinsal_sched::psflg::EXITING != 0 {
+    if state & crate::psflg::EXITING != 0 {
         return Process::erts_bif_exited(process).word();
     }
     crate::bif_traps::vbump_all_reds(process);
@@ -244,7 +242,7 @@ pub(crate) fn handle_cla(
     signal: SaveField,
     node: MessageNodePtr,
     limit: i32,
-    delayed: &mut SavedNMSignals<Event<Message>>,
+    delayed: &mut SavedNMSignals<Event>,
 ) -> i32 {
     const REDS_FACTOR: i32 = 4;
     const SCAN_FACTOR: usize = 128;
@@ -371,7 +369,7 @@ pub(crate) fn handle_cla(
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (save_delayed_nm_signal), OTP-29.1.1.
 fn save_delayed_cla(
-    delayed: &mut SavedNMSignals<Event<Message>>,
+    delayed: &mut SavedNMSignals<Event>,
     mut node: MessageNode,
     progress: Option<YieldAdjMsgQOwner>,
 ) {
@@ -385,13 +383,13 @@ fn save_delayed_cla(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap),
 // OTP-29.1.1.
 pub(crate) fn handle_move_msgq_off_heap(
-    entries: &mut MessageQueueList<Event<Message>>,
-    mut middle: SigCont<'_, Event<Message>>,
+    entries: &mut MessageQueueList<Event>,
+    mut middle: SigCont<'_, Event>,
     state: &AtomicU32,
     signal: SaveField,
     node: MessageNodePtr,
     limit: i32,
-    delayed: &mut SavedNMSignals<Event<Message>>,
+    delayed: &mut SavedNMSignals<Event>,
 ) -> i32 {
     use arinsal_term::ErtsSignalPrivQueues as SigQs;
     debug_assert_ne!(entries.flags() & SigQs::FS_OFF_HEAP_MSGQ_CHNG, 0);
@@ -403,7 +401,7 @@ pub(crate) fn handle_move_msgq_off_heap(
     });
     let mut cnt = 1;
     if entries.flags() & SigQs::FS_OFF_HEAP_MSGQ == 0 {
-        state.fetch_and(!arinsal_sched::psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+        state.fetch_and(!crate::psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
     } else {
         let mut field = entries.first_field();
         let cont = middle.first_field();
@@ -462,7 +460,7 @@ pub(crate) fn handle_move_msgq_off_heap(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap: exiting),
 // OTP-29.1.1.
 pub(crate) fn handle_move_msgq_off_heap_exiting(
-    entries: &mut MessageQueueList<Event<Message>>,
+    entries: &mut MessageQueueList<Event>,
     mut node: MessageNode,
 ) {
     let Signal::MoveMsgqOffHeap(progress) = &mut node.payload else {
@@ -475,7 +473,7 @@ pub(crate) fn handle_move_msgq_off_heap_exiting(
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_adj_msgq_yield_markers), OTP-29.1.1.
 fn destroy_adj_msgq_yield_markers(
-    entries: &mut MessageQueueList<Event<Message>>,
+    entries: &mut MessageQueueList<Event>,
     progress: &mut Option<YieldAdjMsgQOwner>,
 ) {
     if let Some(mut yp) = progress.take() {
@@ -494,9 +492,9 @@ fn destroy_adj_msgq_yield_markers(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_cla_request) and
 // beam_bif_load.c (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_cla_request(
-    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    esdp: &crate::ErtsSchedulerData,
     runtime: &crate::process::Runtime,
-    sender: &crate::erl_process::Process<Process>,
+    sender: &crate::erl_process::Process,
     to: Pid,
     req_id: Term,
 ) {
@@ -505,9 +503,9 @@ pub(crate) fn erts_proc_sig_send_cla_request(
     let req_id_sz = arinsal_term::size_object(req_id);
     // The request id, then the room to overwrite with the reply 3-tuple.
     let hsz = req_id_sz + 4;
-    let mut node = arinsal_sched::signal_event_node_with_fragment(
+    let mut node = crate::signal_event_node_with_fragment(
         sigtag::make_tag(sigtag::OP_ADJ_MSGQ, sigtag::TYPE_CLA, 0),
-        Signal::LiteralAreaCopy(Box::new(arinsal_sched::LiteralAreaCopyRequest {
+        Signal::LiteralAreaCopy(Box::new(crate::LiteralAreaCopyRequest {
             request_id: Term::NIL,
             requester,
             yield_data: None,
@@ -526,7 +524,7 @@ pub(crate) fn erts_proc_sig_send_cla_request(
     cla.request_id = request_id;
     node.set_from(requester.into());
     if let Err(error) =
-        arinsal_sched::erts_proc_sig_send_signal_node(esdp, sender, to, node, sigtag::OP_ADJ_MSGQ)
+        crate::erts_proc_sig_send_signal_node(esdp, sender, to, node, sigtag::OP_ADJ_MSGQ)
     {
         send_cla_reply(
             runtime,
@@ -570,7 +568,7 @@ fn send_cla_reply(
         .scheduler()
         .expect("a running process has a scheduler");
     match scheduler.send_node(requester, node) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Ok(()) | Err(crate::Error::NoProcess) => {}
         Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
     }
 }
@@ -578,7 +576,7 @@ fn send_cla_reply(
 /// Handle an already unlinked CLA while exiting.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla: exiting), OTP-29.1.1.
 pub(crate) fn handle_cla_exiting(
-    entries: &mut MessageQueueList<Event<Message>>,
+    entries: &mut MessageQueueList<Event>,
     runtime: &crate::process::Runtime,
     sender: Pid,
     mut node: MessageNode,
@@ -734,10 +732,9 @@ pub(crate) extern "C" fn system_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, i
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        system_flag(process, esdp, &args)
-    })
-    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
+    let result =
+        crate::erts_proc_sched_data(process, |process, esdp| system_flag(process, esdp, &args))
+            .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
     crate::natives::bif::bif_ret(c_p, i, result)
 }
 
@@ -753,7 +750,7 @@ pub(crate) extern "C" fn scheduler_wall_time_1(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(process, |process, esdp| {
         set_scheduler_wall_enabled(process, esdp, atom_name(enable) == Some("true"))
     })
     .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
@@ -820,29 +817,19 @@ pub(crate) fn handle_signals_from_return(
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1916 (wake area-switch wait), OTP-29.1.1.
-pub(crate) fn wake_literal_collector(
-    process: &Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-) {
+pub(crate) fn wake_literal_collector(process: &Process, esdp: &crate::ErtsSchedulerData) {
     let Some(collector) = process.runtime.literal_collector.get() else {
         return;
     };
     if process.self_pid().is_some() {
-        let node =
-            arinsal_sched::erts_alloc_message_term(Term::atom(arinsal_term::atoms::COPY_LITERALS));
+        let node = crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::COPY_LITERALS));
         let c_p = process.signal_probe().expect("literal update holds MAIN");
-        let locks = if std::ptr::eq(c_p.process::<Process>(), &**collector) {
-            arinsal_sched::ERTS_PROC_LOCK_MAIN
+        let locks = if std::ptr::eq(c_p.process(), &**collector) {
+            crate::ERTS_PROC_LOCK_MAIN
         } else {
             0
         };
-        let _ = arinsal_sched::erts_queue_proc_message(
-            esdp,
-            c_p.process::<Process>(),
-            collector,
-            locks,
-            node,
-        );
+        let _ = crate::erts_queue_proc_message(esdp, c_p.process(), collector, locks, node);
     }
 }
 
@@ -1039,7 +1026,7 @@ pub(crate) fn system_info_process_item(
             ),
         )),
         Some("thread_progress") => {
-            arinsal_sched::thread_progress_debug_print_state();
+            crate::thread_progress_debug_print_state();
             Some(Ok(Term::atom(arinsal_term::atoms::TRUE)))
         }
         Some("update_cpu_info") => Some(Ok(crate::atom_cache::put(
@@ -2273,8 +2260,8 @@ fn ethread_info(process: &mut Process) -> Result<Term, VmError> {
         // i386/ethr_dw_atomic.h: only `ETHR_HAVE_ETHR_NATIVE_DW_ATOMIC_CMPXCHG_MB`.
         // su_dw read/set exist only when `ETHR_SIZEOF_PTR == 4`.
         const I386_DW_OPS: &[&str] = &["cmpxchg_mb"];
-        let have_dw = arinsal_sched::sys_time::ethr_x86_have_dw_cmpxchg();
-        let sse2 = if arinsal_sched::sys_time::ethr_x86_have_sse2() {
+        let have_dw = crate::sys_time::ethr_x86_have_dw_cmpxchg();
+        let sse2 = if crate::sys_time::ethr_x86_have_sse2() {
             "yes"
         } else {
             "no"
@@ -2577,7 +2564,7 @@ fn ets_structure_bytes(process: &Process) -> u64 {
 
 pub(crate) fn statistics(
     process: &mut Process,
-    esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
+    esdp: Option<&crate::ErtsSchedulerData>,
     key: Term,
 ) -> Result<Term, VmError> {
     let Some(name) = atom_name(key) else {
@@ -2598,7 +2585,7 @@ pub(crate) fn statistics(
             let flags = runtime_state(process);
             // Port of erts/emulator/beam/erl_bif_info.c (statistics_1), OTP-29.1.1.
             let (total, delta) = esdp.map_or((0, 0), |esdp| {
-                arinsal_sched::erts_get_reductions_since(esdp, &flags.last_reductions)
+                crate::erts_get_reductions_since(esdp, &flags.last_reductions)
             });
             pair(process, total, delta)
         }
@@ -2656,7 +2643,7 @@ pub(crate) fn statistics(
 
 fn system_flag(
     process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+    esdp: &crate::ErtsSchedulerData,
     args: &[Term],
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/bif.c:4972 (system_flag_2), OTP-29.1.1.
@@ -3244,7 +3231,7 @@ pub(crate) fn set_system_logger(_process: &Process, value: Term) -> Result<Term,
 
 fn set_scheduler_wall_enabled(
     process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+    esdp: &crate::ErtsSchedulerData,
     enable: bool,
 ) -> Result<Term, VmError> {
     erts_sched_wall_time_request(process, esdp, Some(enable), false, false)
@@ -3256,7 +3243,7 @@ struct ErtsSchedWallTimeReq {
     refc: AtomicUsize,
     set: bool,
     enable: bool,
-    proc: arinsal_sched::Pid,
+    proc: crate::Pid,
     reference: arinsal_etf::OwnedTerm,
     req_sched: usize,
     want_dirty_cpu: bool,
@@ -3265,10 +3252,7 @@ struct ErtsSchedWallTimeReq {
 
 /// Builds one scheduler's message and sends it from misc aux work.
 // Port of erts/emulator/beam/erl_process.c (reply_sched_wall_time), OTP-29.1.1.
-fn reply_sched_wall_time(
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    request: &ErtsSchedWallTimeReq,
-) {
+fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWallTimeReq) {
     if request.set {
         esdp.set_wall_time_enabled(request.enable);
     }
@@ -3307,7 +3291,7 @@ fn reply_sched_wall_time(
 // Port of erts/emulator/beam/erl_process.c (erts_sched_wall_time_request), OTP-29.1.1.
 fn erts_sched_wall_time_request(
     process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+    esdp: &crate::ErtsSchedulerData,
     set: Option<bool>,
     want_dirty_cpu: bool,
     want_dirty_io: bool,
@@ -3361,9 +3345,7 @@ fn erts_sched_wall_time_request(
 #[path = "sys/wall_time_raw.rs"]
 mod wall_time_raw;
 
-fn scheduler_wall_time_row(
-    snapshot: arinsal_sched::SchedulerWallTimeSnapshot,
-) -> arinsal_etf::OwnedTerm {
+fn scheduler_wall_time_row(snapshot: crate::SchedulerWallTimeSnapshot) -> arinsal_etf::OwnedTerm {
     arinsal_etf::OwnedTerm::Tuple(vec![
         arinsal_etf::OwnedTerm::Int(i64::from(snapshot.scheduler)),
         scheduler_wall_time_integer(snapshot.working_ns / 1_000),
@@ -3724,10 +3706,10 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
     let p = process
         .signal_probe()
         .ok_or_else(badarg)?
-        .erts_proc_inc_refc::<Process>();
+        .erts_proc_inc_refc();
     let result = scheduler.block_multi_scheduling(p, on, normal, false);
     match result {
-        arinsal_sched::SchedulerSuspendResult::DoneMschedBlocked => {
+        crate::SchedulerSuspendResult::DoneMschedBlocked => {
             if on {
                 crate::suspend::resume_self(process);
             } else if !scheduler.multi_scheduling_block_type_ongoing(normal) {
@@ -3735,7 +3717,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
             }
             Ok(crate::atom_cache::put("blocked"))
         }
-        arinsal_sched::SchedulerSuspendResult::DoneNmschedBlocked => {
+        crate::SchedulerSuspendResult::DoneNmschedBlocked => {
             if on {
                 crate::suspend::resume_self(process);
             } else if !scheduler.multi_scheduling_block_type_ongoing(normal) {
@@ -3743,7 +3725,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
             }
             Ok(crate::atom_cache::put("blocked_normal"))
         }
-        arinsal_sched::SchedulerSuspendResult::YieldDoneMschedBlocked => {
+        crate::SchedulerSuspendResult::YieldDoneMschedBlocked => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
                 bif_return_trap_export(),
@@ -3753,7 +3735,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
                 ],
             )))
         }
-        arinsal_sched::SchedulerSuspendResult::YieldDoneNmschedBlocked => {
+        crate::SchedulerSuspendResult::YieldDoneNmschedBlocked => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
                 bif_return_trap_export(),
@@ -3763,7 +3745,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
                 ],
             )))
         }
-        arinsal_sched::SchedulerSuspendResult::Done => {
+        crate::SchedulerSuspendResult::Done => {
             if on {
                 crate::suspend::resume_self(process);
             } else {
@@ -3771,14 +3753,14 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
             }
             Ok(crate::atom_cache::put("enabled"))
         }
-        arinsal_sched::SchedulerSuspendResult::YieldRestart => {
+        crate::SchedulerSuspendResult::YieldRestart => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
                 crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_SYSTEM_FLAG_2),
                 vec![crate::atom_cache::put("multi_scheduling"), value],
             )))
         }
-        arinsal_sched::SchedulerSuspendResult::YieldDone => {
+        crate::SchedulerSuspendResult::YieldDone => {
             crate::bif_traps::vbump_all_reds(process);
             Err(VmError::TrapExport(crate::ExportTrap::new(
                 bif_return_trap_export(),
@@ -3821,7 +3803,7 @@ pub(crate) fn release_multi_scheduling_blocks(process: &mut Process) {
     let p = process
         .signal_probe()
         .expect("an exiting process has its scheduler entry")
-        .erts_proc_inc_refc::<Process>();
+        .erts_proc_inc_refc();
     if full {
         let _ = scheduler.block_multi_scheduling(p.clone(), false, false, true);
         process.heap.set_flag(pflags::F_HAVE_BLCKD_MSCHED, false);
@@ -3927,17 +3909,14 @@ fn outstanding_limit(process: &Process, value: Term) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/bif.c:5258-5271 (system_flag_2), OTP-29.1.1.
-fn scheduling_statistics(
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    value: Term,
-) -> Result<Term, VmError> {
+fn scheduling_statistics(esdp: &crate::ErtsSchedulerData, value: Term) -> Result<Term, VmError> {
     let action = atom_name(value)
         .filter(|value| matches!(*value, "enable" | "disable" | "clear"))
         .ok_or_else(badarg)?;
     if matches!(action, "enable" | "disable") {
-        esdp.with_thread_progress_blocked(|| arinsal_sched::sched_stat::modify(action));
+        esdp.with_thread_progress_blocked(|| crate::sched_stat::modify(action));
     } else {
-        arinsal_sched::sched_stat::modify(action);
+        crate::sched_stat::modify(action);
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
@@ -3951,7 +3930,7 @@ fn scheduling_statistics_term(process: &mut Process, total: bool) -> Result<Term
         "process_low",
         "port",
     ];
-    let stats = arinsal_sched::sched_stat::snapshot(total);
+    let stats = crate::sched_stat::snapshot(total);
     let mut rows = Vec::with_capacity(names.len());
     for (name, (executed, migrated)) in names.into_iter().zip(stats) {
         let executed = non_neg(process, executed)?;
@@ -4056,7 +4035,7 @@ fn max_heap_map(process: &mut Process, limit: crate::process::MaxHeap) -> Result
         ),
         (Term::atom(arinsal_term::atoms::SIZE), size),
     ];
-    let mut random = || arinsal_sched::erts_sched_local_random(0);
+    let mut random = || crate::erts_sched_local_random(0);
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .flatmap_from_pairs_with_random(&pairs, &mut random)
         .map_err(|error| VmError::Unsupported(format!("max_heap_size map: {error:?}")))
@@ -4074,17 +4053,17 @@ fn set_microstate(
     value: Term,
 ) -> Result<Term, VmError> {
     let action = match atom_name(value) {
-        Some("true") => arinsal_sched::MsAccAction::Enable,
-        Some("false") => arinsal_sched::MsAccAction::Disable,
-        Some("reset") => arinsal_sched::MsAccAction::Reset,
+        Some("true") => crate::MsAccAction::Enable,
+        Some("false") => crate::MsAccAction::Disable,
+        Some("reset") => crate::MsAccAction::Reset,
         _ => return Err(badarg()),
     };
-    let previous = if action == arinsal_sched::MsAccAction::Reset {
+    let previous = if action == crate::MsAccAction::Reset {
         MSACC.load(Ordering::Relaxed)
     } else {
         // ERTS_MSACC_ENABLE = 1, ERTS_MSACC_DISABLE = 0 (erl_msacc.h).
         MSACC.swap(
-            if action == arinsal_sched::MsAccAction::Enable {
+            if action == crate::MsAccAction::Enable {
                 1
             } else {
                 0
@@ -4102,7 +4081,7 @@ fn set_microstate(
         .map_err(|error| VmError::Unsupported(format!("msacc reference: {error:?}")))?;
     let reply_reference = owned_reference.clone();
     let requester = process.self_pid().expect("microstate requester has a pid");
-    let Some(threads) = arinsal_sched::erts_msacc_request(esdp, requester, action, move || {
+    let Some(threads) = crate::erts_msacc_request(esdp, requester, action, move || {
         crate::process::Message::from_owned(&reply_reference)
             .expect("microstate request reference fits in a message")
     }) else {
@@ -4231,7 +4210,7 @@ fn scheduler_state_owned(kind: &str, [total, online, active]: [u64; 3]) -> arins
 
 fn queue_counts(
     process: &Process,
-    esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
+    esdp: Option<&crate::ErtsSchedulerData>,
     active: bool,
     include_dirty_io: bool,
 ) -> Vec<u64> {
@@ -4252,7 +4231,7 @@ fn queue_counts(
 
 fn scheduler_wall(
     process: &mut Process,
-    esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
+    esdp: Option<&crate::ErtsSchedulerData>,
     include_dirty_io: bool,
 ) -> Result<Term, VmError> {
     let Some(esdp) = esdp else {
@@ -4272,7 +4251,7 @@ fn microstate(
             .map_err(|error| VmError::Unsupported(format!("msacc reference: {error:?}")))?;
         let reply_reference = owned_reference.clone();
         let requester = process.self_pid().expect("microstate requester has a pid");
-        let threads = arinsal_sched::erts_msacc_gather(esdp, requester, move |snapshot| {
+        let threads = crate::erts_msacc_gather(esdp, requester, move |snapshot| {
             let reply = arinsal_etf::OwnedTerm::tuple(vec![
                 reply_reference.clone(),
                 msacc_snapshot_owned(snapshot),
@@ -4289,10 +4268,10 @@ fn microstate(
 }
 
 fn msacc_reference(process: &mut Process) -> Term {
-    Term::local_ref_with_process_heap(&mut process.heap, arinsal_sched::unique::next_ref_words)
+    Term::local_ref_with_process_heap(&mut process.heap, crate::unique::next_ref_words)
 }
 
-fn msacc_snapshot_owned(snapshot: arinsal_sched::MsAccSnapshot) -> arinsal_etf::OwnedTerm {
+fn msacc_snapshot_owned(snapshot: crate::MsAccSnapshot) -> arinsal_etf::OwnedTerm {
     use arinsal_etf::OwnedTerm as O;
 
     let states = [
@@ -4593,7 +4572,7 @@ mod tests {
             let expected =
                 reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
             let mut process = Process::new(crate::boot::test_runtime());
-            arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+            process.init_in_place();
             let term = Term::atom(global_atoms().intern(mode).unwrap());
             let mut regs = [crate::native_hooks::raw(term)];
             let raw = crate::natives::bif::erts_internal_garbage_collect_1(

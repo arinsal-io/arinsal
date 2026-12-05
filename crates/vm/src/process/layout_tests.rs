@@ -11,7 +11,7 @@ fn envelope() -> super::MessageNode {
 
 #[test]
 fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
-    use arinsal_sched::{Priority, psflg};
+    use crate::{Priority, psflg};
     use std::sync::atomic::Ordering;
 
     let runtime = crate::boot::test_runtime();
@@ -40,13 +40,11 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                 storage.unwrap()
             };
             assert_eq!(allocate(None), (false, true));
-            child
-                .with_task::<Process, _>(|process| {
-                    let before = process.heap.used_words();
-                    assert_eq!(allocate(Some(process)), (false, false));
-                    assert_eq!(process.heap.used_words(), before + 3);
-                })
-                .unwrap();
+            child.with_task(|process| {
+                let before = process.heap.used_words();
+                assert_eq!(allocate(Some(process)), (false, false));
+                assert_eq!(process.heap.used_words(), before + 3);
+            });
             receiver
                 .proc_state()
                 .fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
@@ -67,7 +65,7 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
 #[test]
 fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     process.init_off_heap_msgq();
     let heap_words = process.heap.total_heap_size_words();
     process.inbox.push_message(envelope()).unwrap();
@@ -89,7 +87,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
 #[test]
 fn on_heap_message_is_a_gc_root_in_the_process_heap() {
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     process.inbox.push_message(envelope()).unwrap();
 
     // The fetched message keeps its fragment until a collection moves it onto the heap.
@@ -119,7 +117,7 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
 fn collection_publishes_the_new_heap_to_the_native_header() {
     let _node = crate::boot::test_node();
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     let before = process.heap.heap_bounds();
     // Force a collection that grows the young heap.
     process.ensure_objv(1 << 14, &mut []);
@@ -140,7 +138,7 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
 #[test]
 fn delayed_collection_updates_active_heap_bounds_and_keeps_allocated_size() {
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     let (original_heap, _) = process.heap.heap_bounds();
     let original_size = process.heap.heap_size_words();
     process.heap.delay_collection(8);
@@ -155,7 +153,7 @@ fn delayed_collection_updates_active_heap_bounds_and_keeps_allocated_size() {
 #[test]
 fn post_bif_result_root_survives_collection_in_the_fast_arm() {
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     let elements = [
         Term::small(1).unwrap(),
         Term::small(2).unwrap(),
@@ -198,7 +196,7 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     // A return trace frame names its traced function by a pc in it (erts `&mfa`); a purge of
     // that code has to find it.
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     let range = (0x4000_usize, 0x5000_usize);
     let stub = crate::trace::TraceFrameKind::ReturnTrace.address();
     assert!(process.heap.reserve_stack(4));
@@ -243,7 +241,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     }
 
     let mut process = Process::new(crate::boot::test_runtime());
-    arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+    process.init_in_place();
     install(&mut process, 0x4500, 0, &[]);
     assert!(!Process::check_code_roots(
         &mut process.heap,
@@ -366,7 +364,7 @@ fn monitor_data_is_one_small_block() {
 fn queued_event_stays_compact() {
     // The intrusive link names ErtsSignalCommon. The allocation also carries mlenoffs
     // and the typed event.
-    type Event = arinsal_sched::Event<Message>;
+    type Event = crate::Event;
     type Header = arinsal_term::message::SignalNode<Event>;
     type Node = arinsal_term::message::OwnedSignal<Event>;
     // A message has no value: it is words 1-3 of its node. A signal keeps its data in its
@@ -374,7 +372,7 @@ fn queued_event_stays_compact() {
     assert_eq!(std::mem::size_of::<Message>(), 0);
     // erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply) stores the distributed
     // spawn reply in the ErtsMessage trailer. The remaining typed events fit in three words.
-    assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 24);
+    assert_eq!(std::mem::size_of::<crate::Signal>(), 24);
     assert_eq!(std::mem::size_of::<Event>(), 24);
     assert_eq!(std::mem::size_of::<Header>(), 24);
     // erl_message.h: a message without a fragment is an `ErtsMessageRef` (`MSG_REF` block,
@@ -402,7 +400,7 @@ fn message_node_prefix_matches_erl_message_h() {
     assert_eq!(super::ERTS_MESSAGE_TERM_OFFSET, 16);
     let from = Term::pid(77, 0).expect("local pid");
     let term = Term::small(5).expect("small");
-    let mut node: super::MessageNode = arinsal_sched::erts_alloc_message_term(term);
+    let mut node: super::MessageNode = crate::erts_alloc_message_term(term);
     node.message_words_mut().token = Term::NIL;
     node.set_from(from);
     assert_eq!(node.from(), from);

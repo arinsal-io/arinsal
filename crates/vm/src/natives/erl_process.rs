@@ -13,9 +13,9 @@
 use crate::natives::bif::{badarg, bif_ret};
 use crate::proc_create::AliasMode;
 use crate::process::{MaxHeap, Message, Runtime};
+use crate::{Pid, Priority};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{Pid, Priority};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, atoms};
 
 /// `ErlSpawnOpts`: the options `erl_create_process` takes.
@@ -295,7 +295,7 @@ fn parse_tuple_option(
 
 /// The child `create_child` has built and inserted but not yet queued.
 struct UnscheduledChild {
-    spawned: arinsal_sched::SpawnedProcess<Message>,
+    spawned: crate::SpawnedProcess,
     /// The parent had a token, now copied to the child (`have_seqtrace(token)`).
     seq_spawn: bool,
 }
@@ -377,11 +377,10 @@ pub(crate) fn erl_create_process(
         )?;
     }
     // Activate the child after releasing its main lock.
-    arinsal_sched::erts_proc_sched_data(parent, |_, esdp| {
-        arinsal_sched::erts_schedule_spawned(esdp, spawned)
+    crate::erts_proc_sched_data(parent, |_, esdp| {
+        crate::erts_schedule_spawned(esdp, spawned)
     })
-    .ok_or_else(|| VmError::Unsupported("spawn outside a normal scheduler".into()))?
-    .map_err(|error| VmError::Unsupported(format!("schedule spawn: {error}")))?;
+    .ok_or_else(|| VmError::Unsupported("spawn outside a normal scheduler".into()))?;
     Ok(pid_term)
 }
 
@@ -391,7 +390,7 @@ pub(crate) fn erl_create_process(
 #[inline(never)]
 fn trace_spawn(
     parent: &Process,
-    child: &arinsal_sched::SpawnedProcess<crate::process::Message>,
+    child: &crate::SpawnedProcess,
     mfa: (Term, Term, Term),
     linked: bool,
 ) -> Result<(), VmError> {
@@ -400,13 +399,8 @@ fn trace_spawn(
     let mfa = TermBuilder::new(&mut heap)
         .tuple(&[module, function, args])
         .map_err(|error| VmError::Unsupported(format!("spawn trace MFA: {error:?}")))?;
-    let parent = parent
-        .signal_probe()
-        .expect("parent holds MAIN")
-        .process::<Process>();
-    child
-        .with_process(|child| crate::trace::spawned(parent, child, mfa, linked))
-        .expect("child uses the VM process type");
+    let parent = parent.signal_probe().expect("parent holds MAIN").process();
+    child.with_process(|child| crate::trace::spawned(parent, child, mfa, linked));
     Ok(())
 }
 
@@ -421,7 +415,7 @@ fn trace_spawn(
 fn seq_spawn_events(
     parent: &mut Process,
     parent_pid: Pid,
-    spawned: &mut arinsal_sched::SpawnedProcess<Message>,
+    spawned: &mut crate::SpawnedProcess,
     call: (Term, Term, Term, usize),
     so: &ErlSpawnOpts,
     spawn_ref: Term,
@@ -454,16 +448,12 @@ fn seq_spawn_events(
     ]);
     // The child is not yet scheduled: its token is read and updated under the main lock the
     // creator holds.
-    let request = spawned
-        .with_task(|child: &mut Process| crate::seq_trace::token_of(child))
-        .unwrap_or(Term::NIL);
+    let request = spawned.with_task(|child: &mut Process| crate::seq_trace::token_of(child));
     crate::seq_trace::spawn_request_events(parent, request, child, request_message);
-    let reply = spawned
-        .with_task(|p: &mut Process| {
-            crate::seq_trace::update_serial(&raw mut *p);
-            crate::seq_trace::token_of(p)
-        })
-        .unwrap_or(Term::NIL);
+    let reply = spawned.with_task(|p: &mut Process| {
+        crate::seq_trace::update_serial(&raw mut *p);
+        crate::seq_trace::token_of(p)
+    });
     if !so.r#async {
         crate::seq_trace::spawn_reply_events(parent, reply, reply_message);
     }
@@ -634,7 +624,7 @@ fn create_child(
         Ok(())
     };
     let spawned = scheduler.spawn_unscheduled_try_prepare_init(
-        parent_probe.process::<Process>(),
+        parent_probe.process(),
         || {
             // erts allocates the Process before sizing the copied argument graph and
             // allocating its initial heap.
@@ -669,10 +659,10 @@ fn create_child(
     );
     let mut spawned = match spawned {
         Ok(spawned) => spawned,
-        Err(arinsal_sched::SpawnInitError::Init(error)) => return Err(CreateError::Vm(error)),
+        Err(crate::SpawnInitError::Init(error)) => return Err(CreateError::Vm(error)),
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1:
         // alloc_process logs this before setting SYSTEM_LIMIT when the process table is full.
-        Err(arinsal_sched::SpawnInitError::Table(_)) => {
+        Err(crate::SpawnInitError::Table(_)) => {
             crate::utils::send_error_to_logger_str(
                 runtime,
                 parent_pid,
@@ -682,10 +672,10 @@ fn create_child(
             return Err(CreateError::SystemLimit);
         }
     };
-    let seq_spawn = crate::seq_trace::has_token(parent)
-        && spawned
-            .with_task(|child: &mut Process| crate::seq_trace::spawn_prepare(parent, child))
-            .is_some();
+    let seq_spawn = crate::seq_trace::has_token(parent) && {
+        spawned.with_task(|child: &mut Process| crate::seq_trace::spawn_prepare(parent, child));
+        true
+    };
     if so.link {
         // `erts_link_tree_lookup_insert(&ERTS_P_LINKS(parent), lnk)` with `so->link_oflags`.
         parent.links.insert(crate::proc_create::process_link(
@@ -754,8 +744,8 @@ fn is_process_executing_dirty(process: &mut Process, pid: Term) -> Result<Term, 
     let Some(pid) = Pid::from_term(pid) else {
         return Err(badarg());
     };
-    let dirty = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-        arinsal_sched::erts_internal_is_process_executing_dirty_1(esdp, pid)
+    let dirty = crate::erts_proc_sched_data(process, |_, esdp| {
+        crate::erts_internal_is_process_executing_dirty_1(esdp, pid)
     })
     .expect("dirty execution query runs on a scheduler");
     Ok(Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }))
@@ -827,17 +817,15 @@ fn request_system_task(
         return Err(badarg());
     }
     let priority = match priority.as_atom() {
-        Some(atoms::INHERIT) => {
-            arinsal_sched::Priority::from_index(arinsal_sched::psflg::usr_prio(
-                process
-                    .proc_state()
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            ) as u8)
-        }
-        Some(atoms::MAX) => arinsal_sched::Priority::Max,
-        Some(atoms::HIGH) => arinsal_sched::Priority::High,
-        Some(atoms::NORMAL) => arinsal_sched::Priority::Normal,
-        Some(atoms::LOW) => arinsal_sched::Priority::Low,
+        Some(atoms::INHERIT) => crate::Priority::from_index(crate::psflg::usr_prio(
+            process
+                .proc_state()
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ) as u8),
+        Some(atoms::MAX) => crate::Priority::Max,
+        Some(atoms::HIGH) => crate::Priority::High,
+        Some(atoms::NORMAL) => crate::Priority::Normal,
+        Some(atoms::LOW) => crate::Priority::Low,
         _ => return Err(badarg()),
     };
     let Some((arity, [req_type, req_id, arg0, arg1])) =
@@ -845,7 +833,7 @@ fn request_system_task(
     else {
         return Err(badarg());
     };
-    if !(2..=2 + arinsal_sched::ERTS_MAX_PROC_SYS_TASK_ARGS).contains(&arity) {
+    if !(2..=2 + crate::ERTS_MAX_PROC_SYS_TASK_ARGS).contains(&arity) {
         return Err(badarg());
     }
     let op = match req_type.as_atom() {
@@ -866,7 +854,7 @@ fn request_system_task(
         if arity >= 3 { arg0 } else { Term::NON_VALUE },
         if arity == 4 { arg1 } else { Term::NON_VALUE },
     ];
-    let task = arinsal_sched::SysTask::new(
+    let task = crate::SysTask::new(
         op,
         crate::natives::proc::priority_term(priority),
         requester,

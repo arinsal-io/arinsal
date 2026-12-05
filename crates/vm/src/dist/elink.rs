@@ -10,8 +10,8 @@ use crate::Process;
 use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
 use crate::process::Message;
+use crate::{Pid, Signal, plain_event_node};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ impl DistLinkHalf {
     }
 
     /// Take the link half out of a [`Signal::DistLink`] payload.
-    pub(crate) fn take(shared: &arinsal_sched::SharedPayload) -> Option<Link> {
+    pub(crate) fn take(shared: &crate::SharedPayload) -> Option<Link> {
         shared
             .0
             .downcast_ref::<Self>()?
@@ -176,9 +176,7 @@ pub(super) fn incoming_link(
         let (proc_half, dist_half) =
             Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
         let not_inserted = dist_half.dist_insert(&mld).err();
-        let signal = Signal::DistLink(arinsal_sched::SharedPayload(Arc::new(DistLinkHalf::new(
-            proc_half,
-        ))));
+        let signal = Signal::DistLink(crate::SharedPayload(Arc::new(DistLinkHalf::new(proc_half))));
         if runtime
             .scheduler()?
             .signal_ordered_node(remote, to, plain_event_node(signal))
@@ -257,7 +255,7 @@ pub(super) fn link_connection_down(runtime: &crate::process::Runtime, link: Link
 // erts_proc_sig_send_dist_exit), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
 pub(super) fn send_dist_exit(
-    scheduler: &arinsal_sched::Scheduler<crate::Process>,
+    scheduler: &crate::Scheduler,
     sysname: arinsal_term::Atom,
     from: Term,
     to: Term,
@@ -304,7 +302,7 @@ pub(super) fn incoming_unlink(
     ack: bool,
 ) -> Result<(), crate::VmError> {
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
-    let op = Box::new(arinsal_sched::DistUnlinkOp {
+    let op = Box::new(crate::DistUnlinkOp {
         nodename: mld.nodename,
         connection_id,
         local: to,
@@ -329,10 +327,7 @@ pub(super) fn incoming_unlink(
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c (reply_dist_unlink_ack), OTP-29.1.1: the
 /// ack goes out only on the connection the unlink arrived on.
-pub(crate) fn reply_dist_unlink_ack(
-    runtime: &crate::process::Runtime,
-    op: &arinsal_sched::DistUnlinkOp,
-) {
+pub(crate) fn reply_dist_unlink_ack(runtime: &crate::process::Runtime, op: &crate::DistUnlinkOp) {
     if op.id == 0 {
         return;
     }

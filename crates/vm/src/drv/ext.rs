@@ -296,7 +296,7 @@ impl Port {
     /// Port of io.c:7098 (do_driver_get_monitored_process): the pid word or NIL.
     pub(crate) fn monitored_word(&self, monitor: &ErlDrvMonitor) -> usize {
         match crate::port::io::monitored_process(self, monitor.id()) {
-            Some(pid) => termspec::mk_pid(arinsal_sched::Pid::from_internal(pid).data()),
+            Some(pid) => termspec::mk_pid(crate::Pid::from_internal(pid).data()),
             None => termspec::NIL,
         }
     }

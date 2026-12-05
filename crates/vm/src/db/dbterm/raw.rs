@@ -1,12 +1,90 @@
 //! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
-use super::{BlockHeap, COMPRESSED_BIT, DbTerm, EtsError, Prefix, StoredTerm, Term};
+use super::{
+    BlockHeap, COMPRESSED_BIT, DbTerm, DbTreeStack, EtsError, OwnedStackSlots, Prefix, STACK_NEED,
+    StackStorage, StoredTerm, Term, TreeNode,
+};
+use crate::db::MEM_COUNTER_ID;
+use crate::db::tree::TreeRoot;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_external::{EncodeError, erts_encode_ext_ets, erts_encode_ext_size_ets};
 use arinsal_term::raw::{Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into};
 use arinsal_term::{HeapAlloc, HeapReservation, copy_term, size_object};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+
+/// `DbTableCommon.heir_data` is an immediate term or a boxed pointer to its owned DbTerm.
+#[repr(transparent)]
+pub(in crate::db) struct HeirData(Term);
+
+impl HeirData {
+    // Port of erts/emulator/beam/erl_db.c (set_heir), OTP-29.1.1.
+    pub(in crate::db) fn new(term: Term) -> Result<Self, EtsError> {
+        if term.is_non_value() || term.is_immed() {
+            return Ok(Self(term));
+        }
+        let term_words = size_object(term);
+        let size = term_words + 2;
+        let bytes = size_of::<StoredTerm>() + size * size_of::<u64>();
+        let ptr = erts_alloc_fnf(ErtsAlcType::DB_HEIR_DATA, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_HEIR_DATA, bytes))
+            .cast::<StoredTerm>();
+        // SAFETY: this is a fresh allocation for the DbTerm and one wrapped term.
+        let (data, words, boxed) = unsafe {
+            ptr.write(StoredTerm {
+                first_oh: 0,
+                meta: size as u64,
+            });
+            let data = &mut *ptr.as_ptr();
+            let words = std::slice::from_raw_parts_mut(data.words_mut_ptr().cast(), size);
+            let boxed = Term::from_raw_bits(ptr.as_ptr().expose_provenance() as u64 | 2);
+            (data, words, boxed)
+        };
+        let owner = Self(boxed);
+        let mut copy = BlockHeap::over_uninit(words);
+        copy_ets_tuple(&mut copy, 1, std::iter::once((term, term_words)))?;
+        data.first_oh = copy.into_off_heap();
+        Ok(owner)
+    }
+
+    fn dbterm(&self) -> Option<NonNull<StoredTerm>> {
+        if self.0.is_non_value() || self.0.is_immed() {
+            None
+        } else {
+            NonNull::new(std::ptr::with_exposed_provenance_mut(
+                (self.0.tagged_word() & !3) as usize,
+            ))
+        }
+    }
+
+    pub(in crate::db) fn term(&self) -> Term {
+        self.dbterm().map_or(self.0, |ptr| {
+            // SAFETY: this owner holds the boxed DbTerm and its initialized one-tuple.
+            unsafe { ptr.as_ref() }
+                .tuple_element(0)
+                .expect("wrapped heir data")
+        })
+    }
+
+    pub(in crate::db) fn words(&self) -> isize {
+        self.dbterm().map_or(0, |ptr| {
+            // SAFETY: the owner holds the header for the life of this borrow.
+            (unsafe { ptr.as_ref() }.term_size_words() + size_of::<StoredTerm>() / 8) as isize
+        })
+    }
+}
+
+impl Drop for HeirData {
+    // Port of erts/emulator/beam/erl_db.c (free_heir_data), OTP-29.1.1.
+    fn drop(&mut self) {
+        if let Some(mut ptr) = self.dbterm() {
+            // SAFETY: the boxed DbTerm is owned uniquely by heir_data.
+            unsafe { ptr.as_mut() }.clear_payload();
+            erts_free(ErtsAlcType::DB_HEIR_DATA, ptr.cast());
+        }
+    }
+}
 
 /// A `DbTerm` expanded into the temporary allocator, with a private off-heap chain.
 pub(in crate::db) struct TmpDbTerm(NonNull<StoredTerm>);
@@ -126,19 +204,68 @@ pub(in crate::db) fn overwrite_self_contained(old: Term, new: Term, words: usize
     unsafe { std::ptr::copy_nonoverlapping(new.raw_ptr(), old.raw_ptr().cast_mut(), words) };
 }
 
-impl super::DbTreeStack {
+const STACK_ARRAY_BYTES: usize = STACK_NEED * size_of::<NonNull<TreeNode>>();
+const DYNAMIC_STACK_BYTES: usize = size_of::<DbTreeStack>() + STACK_ARRAY_BYTES;
+
+fn alloc_stack(bytes: usize) -> NonNull<u8> {
+    erts_alloc_fnf(ErtsAlcType::DB_STK, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_STK, bytes))
+}
+
+// SAFETY: the array owns unshared storage; the tree lock and its stack flag protect all uses.
+unsafe impl Send for OwnedStackSlots {}
+
+impl StackStorage for OwnedStackSlots {
+    fn push(&mut self, pos: usize, node: NonNull<TreeNode>) {
+        assert!(pos < STACK_NEED);
+        let array = self.0.expect("allocated tree stack");
+        // SAFETY: pos is within the allocated array, which is held exclusively by this stack.
+        unsafe { array.as_ptr().add(pos).write(node) };
+    }
+
+    fn get(&self, index: usize) -> NonNull<TreeNode> {
+        let array = self.0.expect("allocated tree stack");
+        // SAFETY: DbTreeStack reads only entries below its current position; push initialized
+        // those entries and the stack holds exclusive access to the array.
+        unsafe { array.as_ptr().add(index).read() }
+    }
+}
+
+impl DbTreeStack {
+    // Port of erts/emulator/beam/erl_db_tree.c (db_create_tree), OTP-29.1.1.
+    pub(in crate::db) fn create_static(counters: &crate::db::flxctr::FlxCtr) -> Self {
+        let array = alloc_stack(STACK_ARRAY_BYTES).cast();
+        counters.add(MEM_COUNTER_ID, STACK_NEED as isize);
+        Self {
+            pos: 0,
+            slot: 0,
+            entries: OwnedStackSlots(Some(array)),
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
+    pub(in crate::db) fn free_static(&mut self, counters: &crate::db::flxctr::FlxCtr) {
+        let array = self.entries.0.take().expect("allocated static stack");
+        erts_free(ErtsAlcType::DB_STK, array.cast());
+        counters.add(MEM_COUNTER_ID, -(STACK_NEED as isize));
+    }
+
+    pub(in crate::db) fn has_array(&self) -> bool {
+        self.entries.0.is_some()
+    }
+
     // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree,
     // do_free_tree_continue), OTP-29.1.1.
     pub(in crate::db) fn free_table_continue(
         &mut self,
         root: &mut super::Link,
-        deletion: &mut bool,
+        deletion: &mut usize,
         counters: &crate::db::flxctr::FlxCtr,
         reds: &mut isize,
     ) {
-        if !*deletion {
+        if *deletion == 0 {
             self.clear();
-            *deletion = true;
+            *deletion = 1;
             if let Some(root) = root.take() {
                 self.push_owned(root);
             }
@@ -161,12 +288,100 @@ impl super::DbTreeStack {
                 }
             }
         }
-        *self = Self::new();
+        self.reset();
     }
 
     fn push_owned(&mut self, node: super::TreeDbTerm) {
         self.push(&node);
         std::mem::forget(node);
+    }
+}
+
+/// One acquisition of the static stack, or an owned dynamic stack when the static stack is busy.
+pub(in crate::db) struct DbTreeStackGuard<'a> {
+    table: &'a TreeRoot,
+    /// `tb->common.counters`, charged for a dynamic stack.
+    counters: &'a crate::db::flxctr::FlxCtr,
+    stack: NonNull<DbTreeStack>,
+}
+
+// SAFETY: the table lock excludes mutation, and the busy word grants a unique stack acquisition.
+unsafe impl Sync for TreeRoot {}
+
+impl TreeRoot {
+    // Port of erts/emulator/beam/erl_db_tree.c (get_static_stack), OTP-29.1.1.
+    pub(in crate::db) fn get_static_stack<'a>(
+        &'a self,
+        counters: &'a crate::db::flxctr::FlxCtr,
+    ) -> Option<DbTreeStackGuard<'a>> {
+        if self.is_stack_busy.swap(1, Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(DbTreeStackGuard {
+            table: self,
+            counters,
+            stack: NonNull::new(self.static_stack.get()).expect("inline tree stack"),
+        })
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (get_any_stack), OTP-29.1.1.
+    pub(in crate::db) fn get_any_stack<'a>(
+        &'a self,
+        counters: &'a crate::db::flxctr::FlxCtr,
+    ) -> DbTreeStackGuard<'a> {
+        if let Some(stack) = self.get_static_stack(counters) {
+            return stack;
+        }
+        let stack = alloc_stack(DYNAMIC_STACK_BYTES).cast::<DbTreeStack>();
+        let array = stack.as_ptr().wrapping_add(1).cast();
+        // SAFETY: the unpublished allocation has a word-aligned stack header and array.
+        unsafe {
+            stack.write(DbTreeStack {
+                pos: 0,
+                slot: 0,
+                entries: OwnedStackSlots(NonNull::new(array)),
+            });
+        }
+        counters.add(
+            MEM_COUNTER_ID,
+            (DYNAMIC_STACK_BYTES / size_of::<usize>()) as isize,
+        );
+        DbTreeStackGuard {
+            table: self,
+            counters,
+            stack,
+        }
+    }
+}
+
+impl std::ops::Deref for DbTreeStackGuard<'_> {
+    type Target = DbTreeStack;
+
+    fn deref(&self) -> &DbTreeStack {
+        // SAFETY: this guard owns the acquisition or the dynamic allocation.
+        unsafe { self.stack.as_ref() }
+    }
+}
+
+impl std::ops::DerefMut for DbTreeStackGuard<'_> {
+    fn deref_mut(&mut self) -> &mut DbTreeStack {
+        // SAFETY: this guard has exclusive access until release.
+        unsafe { self.stack.as_mut() }
+    }
+}
+
+impl Drop for DbTreeStackGuard<'_> {
+    // Port of erts/emulator/beam/erl_db_tree.c (release_stack), OTP-29.1.1.
+    fn drop(&mut self) {
+        if self.stack.as_ptr() == self.table.static_stack.get() {
+            self.table.is_stack_busy.store(0, Ordering::Release);
+        } else {
+            erts_free(ErtsAlcType::DB_STK, self.stack.cast());
+            self.counters.add(
+                MEM_COUNTER_ID,
+                -((DYNAMIC_STACK_BYTES / size_of::<usize>()) as isize),
+            );
+        }
     }
 }
 

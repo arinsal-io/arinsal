@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (receive helper), OTP-29.1.1.
 
 use super::{Ordering, Process, ReceiveHelper, SIG_HANDLE_REDS_MAX_PREFERED};
-use arinsal_sched::{Incoming, psflg};
+use crate::{Incoming, psflg};
 
 impl Process {
     /// Fetch messages and handle signals until `loop_rec` can continue or schedule out.

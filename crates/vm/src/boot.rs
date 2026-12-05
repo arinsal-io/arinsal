@@ -369,6 +369,13 @@ fn find_erl_child_setup() -> std::path::PathBuf {
 
 /// The runtime of this test process's node ([`test_node`]), booted on first use: every
 /// process belongs to a runtime, so a unit test that builds one needs the node first.
+/// The runtime of this test process after `erl_init`, before `erts_start_schedulers`: a
+/// process struct a test creates is only ever moved by the test itself.
+#[cfg(test)]
+pub(crate) fn test_runtime_unstarted(workers: usize) -> &'static crate::process::Runtime {
+    crate::nif_test_support::erl_init_runtime(workers)
+}
+
 #[cfg(test)]
 pub(crate) fn test_runtime() -> &'static crate::process::Runtime {
     if let Some(runtime) = crate::erl_init::erts_runtime() {

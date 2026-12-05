@@ -274,7 +274,7 @@ fn remove_message_leave_reds(
 }
 
 /// The process's signal queue handle, set when the process was created.
-fn receive_probe(process: &crate::Process) -> &arinsal_sched::SignalProbe<crate::process::Message> {
+fn receive_probe(process: &crate::Process) -> &crate::SignalProbe {
     process
         .signal_probe()
         .expect("erl_create_process set the process's signal probe")
@@ -326,10 +326,10 @@ pub extern "C" fn beam_jit_wait_timeout(
                 process.msgq_set_save_first();
                 return 2; // RET_badarg
             };
-            let pos = arinsal_sched::receive_timeout_pos(u64::from(ms));
+            let pos = crate::receive_timeout_pos(u64::from(ms));
             process.heap.abi.flags |= F_INSLPQUEUE;
             let c_p = crate::proc_create::raw::bif_process_fields(header.cast());
-            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            crate::erts_proc_sched_data_ref(process, |esdp| {
                 c_p.erts_set_proc_timer_term(esdp, pos);
             })
             .expect("native code runs on its scheduler");
@@ -389,7 +389,7 @@ mod tests {
     fn beam_jit_call_bif_runs_the_body_and_gc_epilogue() {
         let _node = crate::boot::test_node();
         let mut process = crate::Process::new(crate::boot::test_runtime());
-        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        process.init_in_place();
         let value =
             arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
                 .tuple(&[

@@ -181,7 +181,7 @@ pub(crate) fn erl_init(
     crate::boot::erl_init_global_literals();
     let no_schedulers = workers.max(system_flags.schedulers_total());
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
-    // the reference counters of init_reference are `arinsal_sched::unique`'s.
+    // the reference counters of init_reference are `crate::unique`'s.
     arinsal_alloc::magic_ref::init_magic_ref_tables(no_schedulers);
     crate::trace_bp::configure_debugger(debugger_support, line_breakpoints);
     // erts_code_ix_init and the time/statistics origins, then argv.

@@ -5,9 +5,9 @@ use crate::drv::ports::raw::ptab::{PortSlot, PortSlots, init_port_table};
 use crate::monitor_link::UnlinkOp;
 use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
+use crate::{Pid, Scheduler};
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::message::MessageHeapBuilder;
 use arinsal_term::{
     HeapAlloc, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms, to_owned,
@@ -172,9 +172,9 @@ pub(crate) struct PortTable {
     /// exists. The table's reference goes through the eager later op of
     /// `begin_port_cleanup` (erl_port_task.c `erts_schedule_thr_prgr_later_op(release_port)`);
     /// the port ptab has no `release_element` (io.c `erts_ptab_init_table`).
-    progress: OnceLock<arinsal_sched::Progress>,
+    progress: OnceLock<crate::Progress>,
     interval: std::sync::atomic::AtomicU64,
-    list_deleted: Mutex<arinsal_sched::PtabListLog<Term>>,
+    list_deleted: Mutex<crate::PtabListLog<Term>>,
 }
 
 impl Default for PortTable {
@@ -198,7 +198,7 @@ impl PortTable {
             slots: init_port_table(layout),
             progress: OnceLock::new(),
             interval: std::sync::atomic::AtomicU64::new(0),
-            list_deleted: Mutex::new(arinsal_sched::PtabListLog::default()),
+            list_deleted: Mutex::new(crate::PtabListLog::default()),
         }
     }
 
@@ -212,7 +212,7 @@ impl PortTable {
     }
 
     /// Attach the scheduler's thread progress domain: removed ports are freed after it.
-    pub(crate) fn attach(&self, progress: arinsal_sched::Progress) {
+    pub(crate) fn attach(&self, progress: crate::Progress) {
         let _ = self.progress.set(progress);
     }
 
@@ -317,14 +317,12 @@ impl PortTable {
         let index = self.slots.index(id);
         raw::unpublish_port(&self.slots.slots()[index], port);
         self.count.fetch_sub(1, Ordering::Relaxed);
-        self.list_deleted
-            .lock()
-            .record(arinsal_sched::PtabListDeleted {
-                index: index as u32,
-                id,
-                started_interval: port.started_interval.load(Ordering::Acquire),
-                deleted_interval: self.interval.load(Ordering::Acquire),
-            });
+        self.list_deleted.lock().record(crate::PtabListDeleted {
+            index: index as u32,
+            id,
+            started_interval: port.started_interval.load(Ordering::Acquire),
+            deleted_interval: self.interval.load(Ordering::Acquire),
+        });
     }
 
     /// `erts_ptab_count(&erts_port)`: the live ports, the forker port (port 0) among them.
@@ -564,7 +562,7 @@ impl Port {
     pub(crate) fn owner_pid(&self) -> Pid {
         Pid::from_data(self.connected())
     }
-    pub(crate) fn scheduler(&self) -> &'static Arc<Scheduler<Process>> {
+    pub(crate) fn scheduler(&self) -> &'static Arc<Scheduler> {
         self.runtime()
             .scheduler()
             .expect("ports are created after scheduler startup")
@@ -1127,14 +1125,14 @@ fn options(t: Term) -> Option<PortOptions> {
 }
 // Port of erts/emulator/beam/io.c:3304 (deliver_result), OTP-29.1.1.
 fn deliver_result(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     port: Term,
     to: Pid,
     result: arinsal_term::Atom,
     trace_scope: Option<&Port>,
 ) {
     let result = Term::atom(result);
-    let deliver = |receiver: Option<&arinsal_sched::ProcRef<Process>>| {
+    let deliver = |receiver: Option<&crate::ProcRef>| {
         if let Some(scope) = trace_scope
             && crate::trace::is_port_handle_traced_fl(scope, crate::trace::SEND)
         {
@@ -1158,7 +1156,7 @@ fn deliver_result(
     if scheduler
         .with_proc_lookup_raw(to, |receiver| {
             let state = receiver.proc_state().load(Ordering::Acquire);
-            deliver((state & arinsal_sched::psflg::EXITING == 0).then_some(receiver));
+            deliver((state & crate::psflg::EXITING == 0).then_some(receiver));
         })
         .is_none()
     {
@@ -1180,7 +1178,7 @@ fn connected_message(handle: &Port, to: Pid, deliver: bool) {
 }
 
 fn trace_port_send(
-    scheduler: &Scheduler<Process>,
+    scheduler: &Scheduler,
     trace_scope: &Port,
     receiver: Pid,
     message: Term,
@@ -1608,8 +1606,9 @@ fn open_driver_port(
             // Port of erts/emulator/beam/erl_bif_port.c:102: the opener gets a
             // reference and the port, or the error, in `{Ref, Result}` from `erl_drv_init_ack`.
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            return Ok(TermBuilder::new(&mut heap)
-                .local_ref(arinsal_sched::unique::ordinary_ref_words(reference)));
+            return Ok(
+                TermBuilder::new(&mut heap).local_ref(crate::unique::ordinary_ref_words(reference))
+            );
         }
         Ok(port_id)
     })
@@ -1708,7 +1707,7 @@ fn notify_links_monitors(
     // are DOWNs. The tree's drain follows erts' postorder foreach-delete traversal.
     for origin in origins {
         let target = Pid::from_internal(origin.view().other());
-        let _ = scheduler.signal(id, target, arinsal_sched::Signal::DemonitorOrigin(origin));
+        let _ = scheduler.signal(id, target, crate::Signal::DemonitorOrigin(origin));
     }
     for target in targets {
         let pid = Pid::from_internal(target.view().other());
@@ -1721,7 +1720,7 @@ fn notify_links_monitors(
             let _ = scheduler.signal(
                 id,
                 pid,
-                arinsal_sched::Signal::MonitorDownHalf {
+                crate::Signal::MonitorDownHalf {
                     half: target,
                     reason,
                 },
@@ -1907,9 +1906,7 @@ fn suspend_on_busy(process: &mut Process, handle: &Port, drv: &crate::drv::Port)
         .expect("a running process has a scheduler");
     let suspended = probe.erts_suspend_on_busy_port(|| {
         drv.save_suspend_process(|| {
-            arinsal_sched::erts_proclist_to_port(
-                scheduler.erts_proclist_create(probe.erts_proc_inc_refc::<crate::Process>()),
-            )
+            crate::erts_proclist_to_port(scheduler.erts_proclist_create(probe.erts_proc_inc_refc()))
         })
     });
     if suspended {
@@ -1925,7 +1922,7 @@ pub(crate) fn driver_report_exit(handle: &Port, id: Term, status: i64) {
     let scheduler = handle.scheduler();
     let to = handle.owner_pid();
     scheduler.with_proc_lookup_raw(to, |receiver| {
-        if receiver.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
+        if receiver.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
             return;
         }
         let build = |heap: &mut MessageHeapBuilder<'_>| {
@@ -2010,7 +2007,7 @@ fn port_data_word(term: Term) -> Option<u64> {
 #[repr(C)]
 struct PortDataBlock {
     /// `ErtsPortDataHeap.later_op`: the cleanup node lives in the block being freed.
-    later_op: arinsal_sched::ErtsThrPrgrLaterOp,
+    later_op: crate::ErtsThrPrgrLaterOp,
     /// The number of trailing words holding the copied term, as `ErtsPortDataHeap::hsize`.
     hsize: usize,
     term: Term,
@@ -2539,7 +2536,7 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
         if inserted {
             if handle
                 .scheduler()
-                .signal_null_sender(id, to, arinsal_sched::Signal::PortLink(id))
+                .signal_null_sender(id, to, crate::Signal::PortLink(id))
                 .is_err()
             {
                 handle.links.with(handle, |links| links.remove(to.into()));
@@ -2594,7 +2591,7 @@ pub(crate) fn owner_exit(
 // Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
 pub(crate) fn fire_port_monitor(
     runtime: &crate::process::Runtime,
-    c_p: &crate::erl_process::Process<Process>,
+    c_p: &crate::erl_process::Process,
     port: Term,
     monitor: Term,
 ) {
@@ -2606,7 +2603,7 @@ pub(crate) fn fire_port_monitor(
             let words = monitor
                 .local_ref_numbers()
                 .expect("driver monitor reference");
-            handle.process_exit(arinsal_sched::unique::ordinary_ref_key(words));
+            handle.process_exit(crate::unique::ordinary_ref_key(words));
         });
     c_p.erts_proc_lock_main();
 }
@@ -2683,10 +2680,9 @@ fn port_unlink(handle: &Port, operation: UnlinkOp) {
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_unlink_ack)
 // and io.c (port_unlink_failure), OTP-29.1.1.
-fn send_unlink_ack(scheduler: &Scheduler<Process>, port: Term, operation: UnlinkOp) {
+fn send_unlink_ack(scheduler: &Scheduler, port: Term, operation: UnlinkOp) {
     let (to, _) = operation.fields();
-    let ack = operation
-        .into_ack_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(port);
+    let ack = operation.into_ack_signal::<MonitorInfo, OriginMonitor, crate::Event>(port);
     scheduler.proc_queue_signal(port, Pid::from_internal(to), ack);
 }
 
@@ -2700,13 +2696,13 @@ fn unlink_proc(handle: &Port, pid: Pid) {
         if link.view().unlinking() != 0 {
             return;
         }
-        use arinsal_sched::unique::raw_get_unique_monotonic_integer;
+        use crate::unique::raw_get_unique_monotonic_integer;
         let mut id = raw_get_unique_monotonic_integer();
         if id == 0 {
             id = raw_get_unique_monotonic_integer();
         }
         let operation = UnlinkOp::new(handle.id(), id)
-            .into_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(false);
+            .into_signal::<MonitorInfo, OriginMonitor, crate::Event>(false);
         if handle
             .scheduler()
             .signal_ordered_node(handle.id(), pid, operation)

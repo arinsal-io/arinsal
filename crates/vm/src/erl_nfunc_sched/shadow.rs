@@ -29,9 +29,8 @@ pub(crate) fn erts_init_dirty_shadow_proc(
 ) -> Box<Process> {
     let mut sproc = Box::new(Process::new(runtime));
     sproc.heap = ProcessHeap::empty_dirty_shadow();
-    *sproc.heap.abi.state.get_mut() = arinsal_sched::psflg::ACTIVE
-        | arinsal_sched::psflg::DIRTY_RUNNING
-        | arinsal_sched::psflg::PROXY;
+    *sproc.heap.abi.state.get_mut() =
+        crate::psflg::ACTIVE | crate::psflg::DIRTY_RUNNING | crate::psflg::PROXY;
     sproc
 }
 

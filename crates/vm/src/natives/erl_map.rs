@@ -278,7 +278,7 @@ fn create_state_mref<T: arinsal_term::MagicPayload>(
     let state: MagicBin = MagicBin::with_erts_payload_size_and_refn(
         state,
         c_payload_size,
-        arinsal_sched::unique::next_ref_words(),
+        crate::unique::next_ref_words(),
     );
     let mut heap = ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap).magic_ref(state)
@@ -315,7 +315,7 @@ fn maps_build(
             let guard = &mut state.0;
             let walk = guard.as_mut()?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
-            let mut random = || arinsal_sched::erts_sched_local_random(0);
+            let mut random = || crate::erts_sched_local_random(0);
             let step = walk.step(&mut heap, &mut reds, &mut random);
             if !matches!(step, Ok(None)) {
                 // The trap state is gone: ycf_continue returned without a new trap state.
@@ -345,7 +345,7 @@ fn maps_build(
             };
             let step = {
                 let mut heap = ProcessHeapHandle(&mut process.heap);
-                let mut random = || arinsal_sched::erts_sched_local_random(0);
+                let mut random = || crate::erts_sched_local_random(0);
                 walk.step(&mut heap, &mut reds, &mut random)
             };
             (walk, step)
