@@ -638,10 +638,12 @@ fn text(int: Term, base: Term) -> Result<String, ArithError> {
     big::to_string(int, radix as usize).ok_or(ArithError::Badarg)
 }
 /// `integer_to_list(Int, Base)`.
+#[inline]
 pub fn integer_to_list<H: HeapAlloc + ?Sized>(int: Term, base: Term, heap: &mut H) -> ArithResult {
     integer_to_list_radix(int, base_value(base)?, heap)
 }
 
+#[inline(always)]
 fn integer_to_list_radix<H: HeapAlloc + ?Sized>(int: Term, base: u32, heap: &mut H) -> ArithResult {
     // Port of erts/emulator/beam/bif.c:3266-3308 (integer_to_list) and
     // utils.c:2994-3055 (Sint_to_buf, buf_to_intlist), OTP-29.1.1.
@@ -657,6 +659,7 @@ fn integer_to_list_radix<H: HeapAlloc + ?Sized>(int: Term, base: u32, heap: &mut
     big::to_list(int, base as usize, heap)
 }
 
+#[inline(always)]
 fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
     big::ascii_to_list(bytes, heap)
 }
@@ -708,6 +711,7 @@ fn list_bytes(list: Term) -> Result<Vec<u8>, ArithError> {
     }
 }
 /// `integer_to_list(Int)` in decimal.
+#[inline(always)]
 pub fn integer_to_list_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H) -> ArithResult {
     integer_to_list_radix(int, 10, heap)
 }

@@ -4,7 +4,7 @@
 
 use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::BinaryBlock;
-use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
+use arinsal_beamasm::ProcessHeader;
 use arinsal_bits::{SegFlags, SegSize, SegType, Segment, SegmentValue};
 use arinsal_term::{HeapAlloc, Term, TermBuilder};
 
@@ -44,17 +44,6 @@ fn with_state<R>(state: *mut u64, body: impl FnOnce(&mut [u64; 2]) -> R) -> Opti
     // SAFETY: `ErlBitsState` is two aligned words owned by the current scheduler; the C helper
     // ABI supplies that live state for the duration of this call.
     Some(body(unsafe { &mut *state.cast::<[u64; 2]>() }))
-}
-
-/// Uses the scheduler registers addressed by `reg`, with their erts bit cursor.
-fn with_registers<R>(reg: *mut u64, body: impl FnOnce(&mut SchedulerRegisters) -> R) -> Option<R> {
-    if reg.is_null() || !(reg as usize).is_multiple_of(core::mem::align_of::<u64>()) {
-        return None;
-    }
-    let registers = SchedulerRegisters::from_reg(reg);
-    // SAFETY: native BeamAsm passes the active scheduler's X-register array, which remains
-    // stationary and exclusively borrowed for the duration of the runtime helper.
-    Some(body(unsafe { &mut *registers }))
 }
 
 fn with_destination<R>(
@@ -216,9 +205,7 @@ pub extern "C" fn erts_bs_put_binary(
     value: u64,
     num_bits: u64,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let segment = binary_segment(value, SegSize::Units(num_bits));
     let Some(result) = with_state(ebs, |state| write_segment(state, &segment)) else {
         return 0;
@@ -244,9 +231,7 @@ pub extern "C" fn erts_bs_put_binary_all(
     value: u64,
     unit: u64,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let segment = binary_segment(value, SegSize::All);
     let Ok(size) = arinsal_bits::create_bin_size(std::slice::from_ref(&segment)) else {
         set_fvalue(process, value);
@@ -275,9 +260,7 @@ pub extern "C" fn erts_bs_put_binary_all(
 // Port of erts/emulator/beam/erl_bits.c:1311-1332 and jit/beam_jit_common.cpp:1043-1057,
 // OTP-29.1.1.
 fn put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: u64) {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let segment = binary_segment(value, SegSize::All);
     if let Some(Ok(bits)) = with_state(ebs, |state| write_segment(state, &segment)) {
         charge_binary_reductions(process, bits);
@@ -302,9 +285,7 @@ pub extern "C" fn erts_bs_put_float(
     num_bits: u64,
     flags: i32,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let segment = Segment {
         ty: SegType::Float,
         index: 1,
@@ -468,10 +449,9 @@ pub extern "C" fn erts_bs_append_checked(
     extra_words: u64,
     unit: u64,
 ) -> u64 {
-    let Some(result) = with_registers(reg, |registers| {
-        let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-            return 0;
-        };
+    let registers = crate::proc_create::raw::registers_at(reg);
+    {
+        let process = crate::proc_create::raw::process_from_header(c_p);
         let ebs = &mut registers.erl_bits_state;
         let x = &mut registers.x_reg_array;
         let build_size_in_bits = build_size_in_bits as usize;
@@ -678,10 +658,7 @@ pub extern "C" fn erts_bs_append_checked(
                 }
             }
         }
-    }) else {
-        return 0;
-    };
-    result
+    }
 }
 
 /// Private append of `extra_bits` into the unique writable `bin`.
@@ -696,8 +673,7 @@ pub extern "C" fn erts_bs_private_append_checked(
     bin: u64,
     extra_bits: u64,
 ) -> u64 {
-    let process =
-        crate::native_hooks::enter_runtime(c_p).expect("erts_bs_private_append_checked: Process *");
+    let process = crate::proc_create::raw::process_from_header(c_p);
     // SAFETY: BeamAsm `am_private_append` passes the live scheduler `ErlBitsState`, a
     // `HEADER_SUB_BITS` whose `orig` is a `HEADER_BIN_REF`, and that BinRef's `Binary`.
     // `sb->start == 0` and overflow are erts ASSERTs on BEAMASM; realloc and
@@ -906,9 +882,7 @@ pub extern "C" fn erts_cmp_bits(
 // (beam_jit_bs_field_size_argument_error), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_bs_field_size_argument_error(c_p: *mut ProcessHeader, size: u64) {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let size = crate::native_hooks::from_raw(size);
     let nonnegative_integer = size.as_small().is_some_and(|value| value >= 0)
         || (size.bignum_digit_count().is_some() && !size.is_negative_bignum());
@@ -930,9 +904,8 @@ pub extern "C" fn beam_jit_bs_init_bits(
     alloc: u64,
     live: u32,
 ) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let (Ok(bits), Ok(alloc)) = (usize::try_from(num_bits), usize::try_from(alloc)) else {
         crate::native_hooks::set_error(process, "system_limit");
         return 0;
@@ -981,9 +954,7 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
     arg3: u64,
     arg1: u64,
 ) {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let segment = (packed >> 10) as i64;
     let operation = match (packed >> 7) & 7 {
         1 => "float",

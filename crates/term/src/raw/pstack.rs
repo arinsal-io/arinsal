@@ -113,12 +113,28 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
         }
     }
 
-    /// `PSTACK_POP`: discard the top and return the new top when present.
+    /// `PSTACK_IS_EMPTY`.
     #[inline(always)]
-    pub fn pop(&mut self) -> Option<&mut T> {
-        assert!(self.offs >= 0);
+    pub fn is_empty(&self) -> bool {
+        self.offs < 0
+    }
+
+    /// `PSTACK_TOP` of a stack that is not empty (`ASSERT(!PSTACK_IS_EMPTY(s))` in erts).
+    ///
+    /// # Safety
+    /// The stack must hold at least one entry.
+    #[inline(always)]
+    pub unsafe fn top_unchecked(&mut self) -> &mut T {
+        debug_assert!(!self.is_empty());
+        // SAFETY: the caller guarantees `offs` addresses an initialized entry.
+        unsafe { &mut *self.pstart.cast::<u8>().offset(self.offs).cast::<T>() }
+    }
+
+    /// `PSTACK_POP`: discard the top entry.
+    #[inline(always)]
+    pub fn pop(&mut self) {
+        debug_assert!(!self.is_empty());
         self.offs -= size_of::<T>() as isize;
-        self.top_mut()
     }
 
     /// `PSTACK_SAVE`: copy the inline entries or transfer the grown allocation.
@@ -225,8 +241,10 @@ mod tests {
         stack.push(10);
         stack.push(20);
         assert_eq!(stack.top_mut().copied(), Some(20));
-        assert_eq!(stack.pop().copied(), Some(10));
-        assert_eq!(stack.pop().copied(), None);
+        stack.pop();
+        assert_eq!(stack.top_mut().copied(), Some(10));
+        stack.pop();
+        assert!(stack.is_empty());
     }
 
     #[test]
@@ -239,7 +257,7 @@ mod tests {
         }
         for value in [40, 30, 20, 10] {
             assert_eq!(stack.top_mut().copied(), Some(value));
-            let _ = stack.pop();
+            stack.pop();
         }
         assert_eq!(stack.top_mut().copied(), None);
     }
@@ -271,7 +289,7 @@ mod tests {
         assert_eq!(stack.alloc_type, ErtsAlcType::SAVED_ESTACK);
         for value in [30, 20, 10] {
             assert_eq!(stack.top_mut().copied(), Some(value));
-            let _ = stack.pop();
+            stack.pop();
         }
         assert_eq!(stack.top_mut().copied(), None);
     }

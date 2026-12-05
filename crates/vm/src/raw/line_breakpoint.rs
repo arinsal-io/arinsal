@@ -1,6 +1,6 @@
 //! Pointer boundary for the shared BeamAsm line-breakpoint callbacks.
 
-use arinsal_beamasm::{ProcessHeader, SchedulerRegisters, common::args::MAX_REG};
+use arinsal_beamasm::{ProcessHeader, common::args::MAX_REG};
 use arinsal_term::Term;
 
 /// Reads saved X registers from a native Erlang stack until its continuation word.
@@ -43,8 +43,7 @@ pub(crate) unsafe extern "C" fn line_breakpoint_hit_prepare_call(
     assert!(live <= u64::from(MAX_REG));
     let live = usize::try_from(live).expect("MAX_REG fits usize");
 
-    let registers = crate::native_hooks::registers_at(SchedulerRegisters::from_reg(registers))
-        .expect("line-breakpoint trampoline has an active register array");
+    let registers = crate::proc_create::raw::registers_at(registers);
     let export = {
         // SAFETY: the trampoline reserves exactly `live` words at E before this call and keeps
         // both E and the scheduler register array valid for the callback.
@@ -55,8 +54,7 @@ pub(crate) unsafe extern "C" fn line_breakpoint_hit_prepare_call(
         return 0;
     };
 
-    let process = crate::native_hooks::process_from_header(header)
-        .expect("line-breakpoint trampoline has an active process");
+    let process = crate::proc_create::raw::process_from_header(header);
     // The native dispatch setup reads the export arguments through this ABI field.
     process.heap.abi.arity = 4;
     export as *const arinsal_term::ExportEntry as usize as u64
@@ -74,8 +72,7 @@ pub(crate) unsafe extern "C" fn line_breakpoint_hit_cleanup(
     registers: *mut u64,
     stack: *mut u64,
 ) -> u64 {
-    let registers = crate::native_hooks::registers_at(SchedulerRegisters::from_reg(registers))
-        .expect("line-breakpoint cleanup has an active register array");
+    let registers = crate::proc_create::raw::registers_at(registers);
     // SAFETY: the cleanup trampoline returns with precisely the saved register prefix and its
     // continuation at this stack pointer; the stack remains active through this callback.
     let mut stack = StackWords { stack, index: 0 };

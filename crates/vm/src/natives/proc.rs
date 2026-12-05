@@ -100,8 +100,11 @@ fn info_uint(
 }
 
 /// `ERTS_PI_UNRESERVE`: take `words` out of the words still reserved for the result.
+// Port of `ERTS_PI_UNRESERVE` (erl_bif_info.c): `ASSERT(RS >= SZ), RS -= SZ`.
+#[inline(always)]
 fn info_unreserve(reserve: &mut usize, words: usize) {
-    *reserve = reserve.saturating_sub(words);
+    debug_assert!(*reserve >= words);
+    *reserve = reserve.wrapping_sub(words);
 }
 
 /// `ERTS_MAX_HEAP_SIZE_MAP_SZ` (erl_gc.h): a four-key flat map and its key tuple.
@@ -555,7 +558,7 @@ fn process_info_setup(
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:908 (`pi_arg2ix`), OTP-29.1.1.
-#[inline]
+#[inline(always)]
 fn info_arg_index(selector: Term, extra: &mut Term) -> i32 {
     match selector.as_atom() {
         Some(arinsal_term::atoms::REGISTERED_NAME) => 0,
@@ -598,14 +601,19 @@ fn info_arg_index(selector: Term, extra: &mut Term) -> i32 {
         Some(arinsal_term::atoms::ASYNC_DIST) => 37,
         Some(arinsal_term::atoms::LABEL) => 39,
         Some(arinsal_term::atoms::PRIORITY_MESSAGES) => 40,
-        _ => {
-            if let Some((key, _)) = dictionary_lookup(selector) {
-                *extra = key;
-                return 38;
-            }
-            -1
-        }
+        _ => info_arg_dictionary_key(selector, extra),
     }
+}
+
+/// The `default:` arm of `pi_arg2ix`: a `{dictionary, Key}` item.
+#[cold]
+#[inline(never)]
+fn info_arg_dictionary_key(selector: Term, extra: &mut Term) -> i32 {
+    if let Some((key, _)) = dictionary_lookup(selector) {
+        *extra = key;
+        return 38;
+    }
+    -1
 }
 
 // Port of pi_ix2flags, pi_ix2rsz and pi_ix2locks in erl_bif_info.c, OTP-29.1.1.
@@ -867,7 +875,8 @@ fn process_info_aux(
     reserve: &mut usize,
     info_reds: &mut i32,
 ) -> Result<Term, VmError> {
-    *info_reds = info_reds.saturating_add(1);
+    // `(*reds)++`.
+    *info_reds = info_reds.wrapping_add(1);
     // Port of the `ERTS_PI_UNRESERVE(reserve_size, pi_ix2rsz(item_ix))` that starts `process_info_aux`
     // (erl_bif_info.c), OTP-29.1.1.
     info_unreserve(reserve, pi_ix2rsz(item_ix));
@@ -1359,14 +1368,21 @@ fn process_info_item_monitors(
     );
     *info_reds = info_reds.saturating_add((entries.len() / 4) as i32);
 
-    let mut result = Term::NIL;
-    for (kind, object) in entries.into_iter().rev() {
-        let object_words = match &object {
+    let words_of = |object: &Object| {
+        let object_words = match object {
             Object::Term(_) => 0,
             Object::Remote(remote) => remote.heap_words(),
             Object::NameNode(..) => 3,
         };
-        let words = object_words.checked_add(5).ok_or_else(badarg)?;
+        object_words.checked_add(5).ok_or_else(badarg)
+    };
+    // `reserve_size += mic.sz` (collect_one_origin_monitor sums each entry's words).
+    for (_, object) in &entries {
+        *reserve += words_of(object)?;
+    }
+    let mut result = Term::NIL;
+    for (kind, object) in entries.into_iter().rev() {
+        let words = words_of(&object)?;
         info_unreserve(reserve, words);
         result = info_produce(factory, process, *reserve, words, |block| {
             let object = match &object {
@@ -1423,15 +1439,18 @@ fn process_info_item_monitored_by(
         }
     }
     items.reverse();
+    let words_of = |item: &Item| match item {
+        Item::Term(_) => 2,
+        Item::ExternalPid(_) => 6,
+        Item::Magic(_) => 5,
+    };
+    // `reserve_size += mic.sz` (collect_one_target_monitor sums each cons and entity).
+    *reserve += items.iter().map(words_of).sum::<usize>();
     *info_reds = info_reds.saturating_add((items.len() / 4) as i32);
 
     let mut result = Term::NIL;
     for item in items.into_iter().rev() {
-        let words = match &item {
-            Item::Term(_) => 2,
-            Item::ExternalPid(_) => 6,
-            Item::Magic(_) => 5,
-        };
+        let words = words_of(&item);
         info_unreserve(reserve, words);
         result = info_produce(factory, process, *reserve, words, |block| {
             let term = match &item {
@@ -2833,9 +2852,7 @@ pub(crate) extern "C" fn processes_next_1(
     i: u64,
 ) -> u64 {
     let [cursor] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = processes_next(process, cursor);
     crate::natives::bif::bif_ret(c_p, i, result)
 }

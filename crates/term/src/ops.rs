@@ -465,6 +465,8 @@ pub fn size_object_litopt(root: Term, literals: &crate::LiteralAreas) -> usize {
 /// Port of erts/emulator/beam/copy.c:88 (`size_object_x`), OTP-29.1.1.
 pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>) -> usize {
     let mut sum = 0usize;
+    let (literal_start, literal_end) = litopt.map_or((0, 0), |_| crate::literal::literal_area());
+    let literal_size = literal_end - literal_start;
     // DECLARE_ESTACK uses DEF_ESTACK_SIZE (global.h:322).
     let mut default = [MaybeUninit::uninit(); 16];
     let mut stack = ErtsEStack::new(&mut default);
@@ -478,7 +480,8 @@ pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>)
                 let mut ptr = (obj.0 & !7) as *const u64;
                 if litopt.is_some_and(|areas| {
                     let address = ptr as usize;
-                    crate::literal::is_literal_address(address) && !areas.in_purge_area(address)
+                    address.wrapping_sub(literal_start) < literal_size
+                        && !areas.in_purge_area(address)
                 }) {
                     break 'pop_next;
                 }
@@ -581,7 +584,8 @@ pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>)
                 let ptr = (obj.0 & !7) as *const u64;
                 if litopt.is_some_and(|areas| {
                     let address = ptr as usize;
-                    crate::literal::is_literal_address(address) && !areas.in_purge_area(address)
+                    address.wrapping_sub(literal_start) < literal_size
+                        && !areas.in_purge_area(address)
                 }) {
                     break 'pop_next;
                 }

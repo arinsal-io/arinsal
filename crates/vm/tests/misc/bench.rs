@@ -52,8 +52,14 @@ fn benchmark_kernels_match_otp_small_cases() {
         let actual = if let Some(n) = result.term.as_small() {
             n.to_string()
         } else {
+            let mut buffer = arinsal_float::FloatBuffer::uninit();
             // SAFETY: EvalResult keeps the process heap alive while formatting.
-            arinsal_float::format_shortest(unsafe { result.term.float_ref() }.unwrap().get())
+            let bytes = arinsal_float::d2s_buffered(
+                unsafe { result.term.float_ref() }.unwrap().get(),
+                &mut buffer,
+            )
+            .unwrap();
+            std::str::from_utf8(bytes).unwrap().to_owned()
         };
         assert_eq!(actual, expected, "{function}({n})");
     }

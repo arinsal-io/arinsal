@@ -64,10 +64,6 @@ fn system_limit() -> VmError {
     VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
-fn process<'a>(c_p: *mut ProcessHeader) -> Option<&'a mut Process> {
-    crate::native_hooks::process_from_header(c_p)
-}
-
 fn integer(process: &mut Process, value: i128) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value)
 }
@@ -175,18 +171,14 @@ fn call(
     i: u64,
     f: impl FnOnce(&mut Process) -> Result<Term, VmError>,
 ) -> u64 {
-    let Some(process) = process(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     bif_ret(c_p, i, f(process))
 }
 
 /// `erlang:monotonic_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (monotonic_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = process(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let value = crate::erts_proc_sched_data_ref(process, |esdp| {
         i128::from(erl_time_sup::erts_get_monotonic_time(esdp))
             + i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)

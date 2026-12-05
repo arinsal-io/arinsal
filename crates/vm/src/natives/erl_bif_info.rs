@@ -179,9 +179,7 @@ const MONOTONIC_TIME_END_EXTERNAL: i64 =
 /// `is_process_alive/1`.
 // Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_1), OTP-29.1.1.
 pub(crate) extern "C" fn is_process_alive_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     if Pid::from_term(arg).is_some() {
         if arg.tagged_word() == process.heap.abi.self_pid {
@@ -261,9 +259,7 @@ fn alive_trap(_process: &mut crate::Process, pid: Term) -> VmError {
 /// `process_info/2`.
 // Port of erts/emulator/beam/erl_bif_info.c (process_info_2 → process_info_bif), OTP-29.1.1.
 pub(crate) extern "C" fn process_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [pid, item] = crate::bif_table::bif_args::<2>(reg);
     let result = crate::natives::proc::process_info_call(process, pid, Some(item));
     bif_ret(c_p, i, result)
@@ -272,9 +268,7 @@ pub(crate) extern "C" fn process_info_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `system_info/1`.
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn system_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     let item = system_info_body(process, selector);
     bif_ret(c_p, i, item)
@@ -520,7 +514,7 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
                 (atom("error_logger"), atom("true")),
                 (atom("include_shared_binaries"), atom("false")),
             ];
-            arinsal_maps::from_list(&map_items, heap).map_err(|_| system_limit())
+            Ok(arinsal_maps::from_list(&map_items, heap))
         }
         "atom_count" => integer(heap, global_atoms().len() as u64),
         "machine" => string(heap, "BEAM"),
@@ -841,9 +835,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, 
         return crate::natives::bif::bif_badarg(c_p);
     }
     let funp = crate::natives::raw::fun_val(fun);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let hp = process.heap.alloc_halloc(4);
     let (module, name) = if crate::natives::raw::is_local_fun(funp) {
         let entry = crate::natives::raw::local_fun_entry(funp);
@@ -869,9 +861,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `process_info/1`: `process_info_bif` with `pi_1_keys_list`.
 // Port of erts/emulator/beam/erl_bif_info.c:1560 (process_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn process_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let result = crate::natives::proc::process_info_call(process, pid, None);
     bif_ret(c_p, i, result)
@@ -884,9 +874,7 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [pid, reference] = crate::bif_table::bif_args::<2>(reg);
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
@@ -901,9 +889,7 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
 /// `get_module_info/1`.
 // Port of erts/emulator/beam/erl_bif_info.c:6010 (get_module_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn get_module_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
     bif_ret(c_p, i, crate::natives::code::module_info(process, &args))
 }
@@ -911,9 +897,7 @@ pub(crate) extern "C" fn get_module_info_1(c_p: *mut ProcessHeader, reg: *mut u6
 /// `get_module_info/2`.
 // Port of erts/emulator/beam/erl_bif_info.c:6021 (get_module_info_2), OTP-29.1.1.
 pub(crate) extern "C" fn get_module_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
     bif_ret(c_p, i, crate::natives::code::module_info(process, &args))
 }
@@ -925,9 +909,7 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
     if let Some(pid) = Pid::from_term(target) {
         let is_system = process
@@ -976,9 +958,7 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     if selector != crate::atom_cache::put("schedulers") {
         return crate::natives::bif::bif_badarg(c_p);
@@ -1067,9 +1047,7 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     let result = crate::erts_proc_sched_data(process, |process, esdp| {
         crate::natives::erts_debug::internal_state_get(process, esdp, selector)
@@ -1085,9 +1063,7 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [selector, value] = crate::bif_table::bif_args::<2>(reg);
     let result = crate::erts_proc_sched_data(process, |process, esdp| {
         crate::natives::erts_debug::internal_state_set(process, esdp, selector, value)

@@ -124,7 +124,7 @@ impl Term {
     /// The owning heap must remain live and unmoved while the view exists.
     #[inline]
     pub unsafe fn float_ref<'a>(self) -> Option<FloatRef<'a>> {
-        if self.header()? & 63 != FLOAT {
+        if self.header()? != (1 << 6) | FLOAT {
             return None;
         }
         // SAFETY: A float has one data word following its header.

@@ -337,12 +337,13 @@ pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -
     // erts_monitor_create(ERTS_MON_TYPE_PORT): the port keeps the origin half in
     // ERTS_P_MONITORS, the target process gets the other one in a monitor signal.
     let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    let (origin, target_half) = crate::proc_create::create_monitor(
-        reference.term(),
+    let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
+        crate::monitor_link::node_type::MONITOR_PORT,
+        crate::monitor_link::MonitorReference::ordinary(reference.term()),
         port.id(),
         target.into(),
-        crate::proc_create::MonitorInfo::default(),
-        crate::proc_create::OriginMonitor::PortOrigin,
+        arinsal_term::Term::NIL,
+        None,
     );
     // The caller's prt->lock orders a racing erts_fire_port_monitor after the insert.
     let sent = crate::erts_proc_sig_send_from(

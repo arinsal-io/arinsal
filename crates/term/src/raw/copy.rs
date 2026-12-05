@@ -658,7 +658,7 @@ fn copy_struct_x<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return Ok(root);
     }
-    let layout = copy_struct_into_layout(root, *hpp, size, dst, litopt, true)?;
+    let layout = copy_struct_into_layout::<H, true>(root, *hpp, size, dst, litopt)?;
     *hpp = hpp.wrapping_add(size);
     Ok(layout.root)
 }
@@ -676,18 +676,38 @@ fn copy_struct_into_partial<H: HeapAlloc + ?Sized>(
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
 ) -> Result<CopyLayout, TermError> {
-    copy_struct_into_layout(root, base, available, dst, litopt, false)
+    copy_struct_into_layout::<H, false>(root, base, available, dst, litopt)
 }
 
-fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
+#[cold]
+#[inline(never)]
+fn in_purge_area_cold(areas: &LiteralAreas, address: usize) -> bool {
+    areas.in_purge_area(address)
+}
+
+#[inline(always)]
+fn is_kept_literal(
+    address: usize,
+    literal_start: usize,
+    literal_size: usize,
+    litopt: Option<&LiteralAreas>,
+) -> bool {
+    let Some(areas) = litopt else {
+        return false;
+    };
+    if address.wrapping_sub(literal_start) >= literal_size {
+        return false;
+    }
+    !in_purge_area_cold(areas, address)
+}
+
+fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
     root: Term,
     base: *mut u64,
     size: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-    require_full: bool,
 ) -> Result<CopyLayout, TermError> {
-    // Port of copy.c:674-675: `copy_struct_x` snapshots the literal range before copying.
     let (literal_start, literal_end) = litopt.map_or((0, 0), |_| crate::literal::literal_area());
     let literal_size = literal_end - literal_start;
     let hstart = base;
@@ -708,13 +728,6 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
     // The pending pointer to copy and the word that receives the copy (copy.c `obj`, `argp`).
     let mut argp: *mut u64 = &mut res;
     let mut obj = root;
-    // copy.c's literal test: one range test against the snapshot, then the purge area only
-    // for an object inside that range.
-    let is_literal = |address: usize| {
-        litopt.is_some_and(|areas| {
-            address.wrapping_sub(literal_start) < literal_size && !areas.in_purge_area(address)
-        })
-    };
     // SAFETY: `base` is `size` writable words that do not alias `root`. Every
     // source pointer is a live cons or boxed object. Off-heap owners are
     // retained on `dst` the way copy_struct links them into `off_heap`.
@@ -724,11 +737,11 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
         'copy: loop {
             if obj.0 & 3 == 1 {
                 // L_copy_list.
-                let mut objp = obj.raw_ptr();
-                if is_literal(objp as usize) {
+                let mut objp = (obj.0 - 1) as *const u64;
+                if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
                     *argp = obj.0;
                 } else {
-                    loop {
+                    'list: loop {
                         let tp = argp;
                         let elem = Term(*objp);
                         let tailp = if elem.is_immed() {
@@ -742,30 +755,33 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
                             tailp
                         };
                         *tp = Term::from_ptr(tailp.sub(1), 1).0;
-                        obj = Term(*objp.add(1));
                         argp = tailp;
+                        obj = Term(*objp.add(1));
                         if obj.0 & 3 != 1 {
-                            break;
+                            match obj.0 & 3 {
+                                2 => continue 'copy,
+                                3 => {
+                                    *argp = obj.0;
+                                    break 'list;
+                                }
+                                _ => {
+                                    debug_assert!(false, "copy_struct bad list tail {:#x}", obj.0);
+                                    *argp = obj.0;
+                                    break 'list;
+                                }
+                            }
                         }
-                        objp = obj.raw_ptr();
-                        if is_literal(objp as usize) {
-                            break;
-                        }
-                    }
-                    match obj.0 & 3 {
-                        2 => continue 'copy,
-                        // An immediate tail, or a literal list tail kept as it is.
-                        3 | 1 => *argp = obj.0,
-                        _ => {
-                            debug_assert!(false, "copy_struct bad list tail {:#x}", obj.0);
+                        objp = (obj.0 - 1) as *const u64;
+                        if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
                             *argp = obj.0;
+                            break 'list;
                         }
                     }
                 }
             } else {
                 // L_copy_boxed.
-                let mut objp = obj.raw_ptr();
-                if is_literal(objp as usize) {
+                let mut objp = (obj.0 - 2) as *const u64;
+                if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
                     *argp = obj.0;
                 } else {
                     let hdr = *objp;
@@ -847,7 +863,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
             // The scan of the copied words for pointers not yet copied.
             loop {
                 if hp == htop {
-                    if require_full {
+                    if REQUIRE_FULL {
                         debug_assert_eq!(
                             htop, hbot,
                             "copy_struct htop/hbot root={:#x} size={size}",
@@ -918,6 +934,8 @@ fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: &mut *mut u64) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn copy_off_heap_thing<H: HeapAlloc + ?Sized>(
     objp: *const u64,
     hdr: u64,
@@ -943,6 +961,8 @@ fn copy_off_heap_thing<H: HeapAlloc + ?Sized>(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn copy_sub_bits<H: HeapAlloc + ?Sized>(
     obj: Term,
     objp: *const u64,

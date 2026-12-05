@@ -15,9 +15,7 @@ use arinsal_term::{Term, TermBuilder, atoms};
 // Port of erts/emulator/beam/erl_bif_unique.c:822 (make_ref_0) and
 // erl_bif_unique.h (erts_sched_make_ref_in_buffer), OTP-29.1.1.
 pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let scheduler_data = &process.scheduler_data;
     let result = Term::local_ref_with_process_heap(&mut process.heap, || {
         scheduler_data
@@ -68,18 +66,14 @@ fn unique_monotonic_integer_bif(process: &mut Process, positive: bool) -> Term {
 /// `erlang:unique_integer/0`.
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_0), OTP-29.1.1.
 pub(crate) extern "C" fn unique_integer_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     unique_integer_bif(process, false).word()
 }
 
 /// `erlang:unique_integer/1`.
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_1), OTP-29.1.1.
 pub(crate) extern "C" fn unique_integer_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let Some((positive, monotonic)) = option_flags(bif_args::<1>(reg)[0]) else {
         return bif_badarg(c_p);
     };

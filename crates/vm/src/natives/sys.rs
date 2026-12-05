@@ -132,9 +132,7 @@ pub(crate) extern "C" fn await_exit_trap_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let mut reds = process.heap.abi.fcalls;
     let max_reds = reds;
     let mut state = process.heap.abi.state.load(Ordering::Relaxed);
@@ -658,9 +656,7 @@ pub(crate) extern "C" fn display_string_2(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/bif.c:4156 (erts_internal_term_to_string_2), OTP-29.1.1.
 pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [term, precision] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let limit = if precision == Term::atom(arinsal_term::atoms::UNDEFINED) {
         i32::MAX
     } else if let Some(limit) = precision
@@ -683,9 +679,7 @@ pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/bif.c:4972 (system_flag_2), OTP-29.1.1.
 pub(crate) extern "C" fn system_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let args = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result =
         crate::erts_proc_sched_data(process, |process, esdp| system_flag(process, esdp, &args))
             .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
@@ -701,9 +695,7 @@ pub(crate) extern "C" fn scheduler_wall_time_1(
     i: u64,
 ) -> u64 {
     let [enable] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = crate::erts_proc_sched_data(process, |process, esdp| {
         set_scheduler_wall_enabled(process, esdp, atom_name(enable) == Some("true"))
     })
@@ -742,9 +734,7 @@ pub(crate) extern "C" fn bif_handle_signals_return_2(
     i: u64,
 ) -> u64 {
     let [from, value] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = process.bif_handle_signals_return(from, value);
     crate::natives::bif::bif_ret(c_p, i, result)
 }

@@ -21,10 +21,11 @@ pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
     let registers = crate::erts_proc_sched_data_ref(c_p, |esdp| {
         crate::erts_sched_registers(esdp).registers_addr.get()
     })
-    .unwrap_or(0);
-    &mut crate::native_hooks::registers_at(registers as *mut arinsal_beamasm::SchedulerRegisters)
-        .expect("a running process has esdp->registers")
-        .x_reg_array[..]
+    .expect("a running process has esdp->registers");
+    &mut crate::proc_create::raw::registers_at(arinsal_beamasm::SchedulerRegisters::reg_ptr(
+        registers as *mut arinsal_beamasm::SchedulerRegisters,
+    ))
+    .x_reg_array[..]
 }
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
@@ -70,10 +71,6 @@ pub(crate) fn set_map_error(process: &mut Process, error: MapError) -> u64 {
         MapError::Badarg(value) => {
             process.heap.abi.exc.freason = exc::EXC_BADARG;
             process.heap.abi.exc.fvalue = raw(value);
-        }
-        MapError::Allocation => {
-            process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
-            process.heap.abi.exc.fvalue = raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
         }
     }
     Term::NON_VALUE.tagged_word()
@@ -223,9 +220,8 @@ pub extern "C" fn call_error_handler_abi(
     let Some(mfa) = crate::raw::beam_common_ffi::code_mfa(mfa_pointer as usize as u64) else {
         return 0;
     };
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let Some(function) = term(func).as_atom() else {
         return 0;
     };
@@ -306,9 +302,7 @@ fn add_stacktrace_term(process: &mut Process, value: Term, exception: Term) -> T
 /// Adds the symbolic stacktrace to an error value.
 #[unsafe(no_mangle)]
 pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception: u64) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return Term::NON_VALUE.tagged_word();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     raw(add_stacktrace_term(process, term(value), term(exception)))
 }
 
@@ -316,9 +310,7 @@ pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception:
 // Port of erts/emulator/beam/beam_common.c:1089-1097 (erts_sanitize_freason), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_sanitize_freason(c_p: *mut ProcessHeader, exception: u64) {
-    let Some(exc) = crate::raw::beam_common_ffi::exception_fields(c_p) else {
-        return;
-    };
+    let exc = crate::raw::beam_common_ffi::exception_fields(c_p);
     exc.freason = crate::stacktrace::raw_freason(term(exception))
         .map(arinsal_term::exc::primary_exception)
         .unwrap_or(arinsal_beamasm::exc::EXC_ERROR);

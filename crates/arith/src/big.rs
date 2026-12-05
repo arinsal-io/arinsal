@@ -400,12 +400,15 @@ pub fn to_string(term: Term, base: usize) -> Option<String> {
 
 /// Build the heap list of an integer's base-`base` characters.
 // Port of erts/emulator/beam/big.c (erts_big_to_list / write_big), OTP-29.1.1.
+#[cold]
+#[inline(never)]
 pub fn to_list<H: HeapAlloc + ?Sized>(term: Term, base: usize, heap: &mut H) -> ArithResult {
     raw::to_list(term, base, heap)
 }
 
 /// Build a heap list from ASCII bytes in natural string order.
 // Port of erts/emulator/beam/utils.c (buf_to_intlist), OTP-29.1.1.
+#[inline(always)]
 pub fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
     raw::ascii_to_list(bytes, heap)
 }

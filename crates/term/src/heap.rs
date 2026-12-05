@@ -1174,8 +1174,9 @@ impl HeapFactory {
         }
     }
 
-    // Port of erts/emulator/beam/erl_message.h (erts_produce_heap), OTP-29.1.1.
-    #[inline]
+    // Port of erts/emulator/beam/erl_message.h (erts_produce_heap), OTP-29.1.1: the fast path
+    // is inline, the overflow arm is the out-of-line `erts_reserve_heap__`.
+    #[inline(always)]
     fn produce_halloc(
         slot: &mut Option<HeapReservationState>,
         heap: &mut ProcessHeap,
@@ -1183,26 +1184,38 @@ impl HeapFactory {
         extra: usize,
     ) -> *mut u64 {
         let block = slot.as_mut().expect("factory block is parked");
-        assert_eq!(block.allocator, heap.allocator_identity());
+        // erts keeps `factory->p`; here the heap is passed in, so the pairing is an ASSERT.
+        debug_assert_eq!(block.allocator, heap.allocator_identity());
         let available = (block.end - block.cur) / std::mem::size_of::<u64>();
-        let start = if words <= available {
+        if words <= available {
             let start = block.cur;
             block.cur += words * std::mem::size_of::<u64>();
-            start
-        } else {
-            // erts returns the unused factory tail before HAllocX, allowing the allocation to
-            // use the young heap again before it falls back to a heap fragment.
-            release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
-            let start = heap.alloc_halloc_with_extra(words, extra) as usize;
-            let end = start + words * std::mem::size_of::<u64>();
-            *slot = Some(HeapReservationState {
-                start,
-                cur: end,
-                end,
-                allocator: heap.allocator_identity(),
-            });
-            start
-        };
+            return start as *mut u64;
+        }
+        Self::reserve_heap(slot, heap, words, extra)
+    }
+
+    // Port of erts/emulator/beam/erl_message.c (erts_reserve_heap__, FACTORY_HALLOC), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    fn reserve_heap(
+        slot: &mut Option<HeapReservationState>,
+        heap: &mut ProcessHeap,
+        words: usize,
+        extra: usize,
+    ) -> *mut u64 {
+        let block = slot.as_mut().expect("factory block is parked");
+        // erts returns the unused factory tail before HAllocX, allowing the allocation to
+        // use the young heap again before it falls back to a heap fragment.
+        release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
+        let start = heap.alloc_halloc_with_extra(words, extra) as usize;
+        let end = start + words * std::mem::size_of::<u64>();
+        *slot = Some(HeapReservationState {
+            start,
+            cur: end,
+            end,
+            allocator: heap.allocator_identity(),
+        });
         start as *mut u64
     }
 
@@ -4021,21 +4034,15 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Port of `erts_produce_heap(factory, words, extra)` in
     /// erts/emulator/beam/erl_map.c:857-911, OTP-29.1.1. The reservation can live
     /// across a reduction yield while the object is filled.
-    pub fn reserve_boxed_words(
-        &mut self,
-        words: usize,
-        extra: usize,
-    ) -> Result<HeapBlockBuilder, TermError> {
-        if words == 0 {
-            return Err(TermError::BadArg);
-        }
+    pub fn reserve_boxed_words(&mut self, words: usize, extra: usize) -> HeapBlockBuilder {
+        debug_assert!(words > 0);
         let start = self.heap.alloc_halloc_with_extra(words, extra);
-        Ok(HeapBlockBuilder {
+        HeapBlockBuilder {
             start: start as usize,
             words,
             written: 0,
             slot_base: self.heap.term_slot(start),
-        })
+        }
     }
     /// Reserve a tuple header and its element slots for an incremental decoder.
     ///
@@ -4050,8 +4057,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::SystemLimit);
         }
         let words = arity.checked_add(1).ok_or(TermError::SystemLimit)?;
-        let mut block = self.reserve_boxed_words(words, 0)?;
-        block.write_header((arity as u64) << 6 | ARITY)?;
+        let mut block = self.reserve_boxed_words(words, 0);
+        block.write_header((arity as u64) << 6 | ARITY);
         Ok(block)
     }
     pub(crate) fn words(&mut self, words: usize) -> *mut u64 {
@@ -4407,8 +4414,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Err(TermError::SystemLimit);
         }
         let words = digits.checked_add(1).ok_or(TermError::SystemLimit)?;
-        let mut block = self.reserve_boxed_words(words, 0)?;
-        block.write_header(((digits as u64) << 6) | POS_BIG)?;
+        let mut block = self.reserve_boxed_words(words, 0);
+        block.write_header(((digits as u64) << 6) | POS_BIG);
         Ok(block)
     }
 
@@ -5067,23 +5074,28 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Build a byte-aligned binary.
     // Port of erts/emulator/beam/erl_bits.c:2874-2878 (`erts_new_binary_from_data`), OTP-29.1.1.
     pub fn binary(&mut self, bytes: &[u8]) -> Result<Term, TermError> {
-        let bit_len = bytes.len().checked_mul(8).ok_or(TermError::SystemLimit)?;
-        Ok(self.new_bitstring_from_data(bytes, bit_len))
+        if bytes.len() > usize::MAX / 8 {
+            return Err(TermError::SystemLimit);
+        }
+        Ok(self.new_bitstring_from_data(bytes))
     }
 
     /// Allocate the final binary and copy in the payload. The size must fit in bits.
     // Port of erts/emulator/beam/erl_bits.c:2874-2878 (erts_new_binary_from_data), OTP-29.1.1.
     pub fn new_binary_from_data(&mut self, bytes: &[u8]) -> Term {
-        let bit_len = bytes.len().checked_mul(8).expect("binary size in bits");
-        self.new_bitstring_from_data(bytes, bit_len)
+        self.new_bitstring_from_data(bytes)
     }
 
     // Port of erts/emulator/beam/erl_bits.c:2820-2858 (erts_new_bitstring_refc,
     // erts_new_bitstring_from_data), OTP-29.1.1.
-    fn new_bitstring_from_data(&mut self, bytes: &[u8], bit_len: usize) -> Term {
+    fn new_bitstring_from_data(&mut self, bytes: &[u8]) -> Term {
+        debug_assert!(bytes.len() <= usize::MAX / 8);
+        let bit_len = bytes.len() * 8;
         let (term, payload) = if bytes.len() <= 64 {
-            let hp = self.heap.alloc_halloc(heap_bits_size(bit_len));
-            init_heap_bits(hp, bit_len);
+            let data_words = bytes.len().div_ceil(8);
+            let hp = self.heap.alloc_halloc(2 + data_words);
+            store(hp, (((1 + data_words) as u64) << 6) | HEAP_BITS);
+            store(hp.wrapping_add(1), bit_len as u64);
             (Term::from_ptr(hp, 2), hp.wrapping_add(2) as usize)
         } else {
             let binary = RefcBinary::new_uninit(bytes.len());
@@ -5779,19 +5791,19 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             .checked_mul(2)
             .and_then(|words| words.checked_add(4))
             .ok_or(TermError::SystemLimit)?;
-        let mut block = self.reserve_boxed_words(words, 0)?;
-        block.write_header((size as u64) << 6)?;
+        let mut block = self.reserve_boxed_words(words, 0);
+        block.write_header((size as u64) << 6);
         for key in keys {
-            block.write_term(*key)?;
+            block.write_term(*key);
         }
-        let key_tuple = block.term_at(0)?;
-        block.write_header(MAP_HEADER_FLATMAP)?;
-        block.write_header(size as u64)?;
-        block.write_term(key_tuple)?;
+        let key_tuple = block.term_at(0);
+        block.write_header(MAP_HEADER_FLATMAP);
+        block.write_header(size as u64);
+        block.write_term(key_tuple);
         for value in values {
-            block.write_term(*value)?;
+            block.write_term(*value);
         }
-        block.finish_at(size + 1)
+        Ok(block.finish_at(size + 1))
     }
 
     /// Build a flatmap from key and value arrays, sorting the reserved flatmap in place.
@@ -5811,42 +5823,42 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             .checked_mul(2)
             .and_then(|words| words.checked_add(4))
             .ok_or(TermError::SystemLimit)?;
-        let mut block = self.reserve_boxed_words(words, 0)?;
-        block.write_header((size as u64) << 6)?;
+        let mut block = self.reserve_boxed_words(words, 0);
+        block.write_header((size as u64) << 6);
         for key in keys {
-            block.write_term(*key)?;
+            block.write_term(*key);
         }
-        let key_tuple = block.term_at(0)?;
-        block.write_header(MAP_HEADER_FLATMAP)?;
-        block.write_header(size as u64)?;
-        block.write_term(key_tuple)?;
+        let key_tuple = block.term_at(0);
+        block.write_header(MAP_HEADER_FLATMAP);
+        block.write_header(size as u64);
+        block.write_term(key_tuple);
         for value in values {
-            block.write_term(*value)?;
+            block.write_term(*value);
         }
 
         for ix in 1..size {
             let mut jx = ix;
             while jx > 0 {
-                let key = block.term_at(1 + jx)?;
-                let prior = block.term_at(jx)?;
+                let key = block.term_at(1 + jx);
+                let prior = block.term_at(jx);
                 match flat_key_cmp(key, prior) {
                     Ordering::Equal => return Err(TermError::BadArg),
                     Ordering::Greater => break,
                     Ordering::Less => {
-                        block.replace_term_at(1 + jx, prior)?;
-                        block.replace_term_at(jx, key)?;
+                        block.replace_term_at(1 + jx, prior);
+                        block.replace_term_at(jx, key);
                         let value_offset = size + 4 + jx;
                         let prior_value_offset = value_offset - 1;
-                        let value = block.term_at(value_offset)?;
-                        let prior_value = block.term_at(prior_value_offset)?;
-                        block.replace_term_at(value_offset, prior_value)?;
-                        block.replace_term_at(prior_value_offset, value)?;
+                        let value = block.term_at(value_offset);
+                        let prior_value = block.term_at(prior_value_offset);
+                        block.replace_term_at(value_offset, prior_value);
+                        block.replace_term_at(prior_value_offset, value);
                         jx -= 1;
                     }
                 }
             }
         }
-        block.finish_at(size + 1)
+        Ok(block.finish_at(size + 1))
     }
     /// Port of erts/emulator/beam/erl_record.c:701-779 (records_create_4), OTP-29.1.1.
     /// Construct a native record, reusing the canonical definition of its module when one
@@ -6098,81 +6110,65 @@ pub struct HeapBlockBuilder {
 }
 
 impl HeapBlockBuilder {
-    /// Append consecutive header and term words after one reservation check.
+    /// Append consecutive header and term words after one reservation.
+    // erts initializes a `HAlloc`ed block with plain stores: the size was fixed by the caller
+    // before the allocation, so nothing here can fail.
     #[inline(always)]
-    pub(crate) fn write_words(&mut self, values: &[u64]) -> Result<(), TermError> {
-        let end = self
-            .written
-            .checked_add(values.len())
-            .filter(|end| *end <= self.words)
-            .ok_or(TermError::BadArg)?;
+    pub(crate) fn write_words(&mut self, values: &[u64]) {
+        debug_assert!(self.written + values.len() <= self.words);
         for (offset, value) in values.iter().copied().enumerate() {
             crate::raw::store(
                 self.start + (self.written + offset) * std::mem::size_of::<u64>(),
                 value,
             );
         }
-        self.written = end;
-        Ok(())
+        self.written += values.len();
     }
 
     /// Append a non-term header word to the reserved object.
     #[inline(always)]
-    pub fn write_header(&mut self, value: u64) -> Result<(), TermError> {
+    pub fn write_header(&mut self, value: u64) {
         self.write_word(value)
     }
 
     /// Append an Erlang term to the reserved object.
     #[inline(always)]
-    pub fn write_term(&mut self, value: Term) -> Result<(), TermError> {
+    pub fn write_term(&mut self, value: Term) {
         self.write_word(value.bits())
     }
 
     /// Append a previously saved term word, such as one popped from a HAMT build stack.
     #[inline(always)]
-    pub fn write_term_bits(&mut self, value: u64) -> Result<(), TermError> {
+    pub fn write_term_bits(&mut self, value: u64) {
         self.write_word(value)
     }
 
     /// Append reserved words from last to first, as the HAMT builder's stack pop loop does.
     #[inline(always)]
-    pub fn write_term_bits_reversed(&mut self, values: &[u64]) -> Result<(), TermError> {
-        let end = self
-            .written
-            .checked_add(values.len())
-            .filter(|end| *end <= self.words)
-            .ok_or(TermError::BadArg)?;
+    pub fn write_term_bits_reversed(&mut self, values: &[u64]) {
+        debug_assert!(self.written + values.len() <= self.words);
         for (offset, value) in values.iter().rev().enumerate() {
             crate::raw::store(
                 self.start + (self.written + offset) * std::mem::size_of::<u64>(),
                 *value,
             );
         }
-        self.written = end;
-        Ok(())
+        self.written += values.len();
     }
 
     /// A boxed term at a previously initialized word offset in the reservation.
-    pub fn term_at(&self, word_offset: usize) -> Result<Term, TermError> {
-        if word_offset >= self.written {
-            return Err(TermError::BadArg);
-        }
-        Ok(Term::from_ptr(
-            (self.start as *mut u64).wrapping_add(word_offset),
-            2,
-        ))
+    pub fn term_at(&self, word_offset: usize) -> Term {
+        debug_assert!(word_offset < self.written);
+        Term::from_ptr((self.start as *mut u64).wrapping_add(word_offset), 2)
     }
 
     /// Replace a term in an initialized slot of the reservation.
-    pub fn replace_term_at(&mut self, word_offset: usize, term: Term) -> Result<(), TermError> {
-        if word_offset >= self.written {
-            return Err(TermError::BadArg);
-        }
+    pub fn replace_term_at(&mut self, word_offset: usize, term: Term) {
+        debug_assert!(word_offset < self.written);
         crate::raw::store(
             self.start + word_offset * std::mem::size_of::<u64>(),
             term.bits(),
         );
-        Ok(())
     }
 
     /// Identify a term slot in the reserved object before it is initialized.
@@ -6329,34 +6325,23 @@ impl HeapBlockBuilder {
     }
 
     #[inline(always)]
-    fn write_word(&mut self, value: u64) -> Result<(), TermError> {
-        if self.written == self.words {
-            return Err(TermError::BadArg);
-        }
+    fn write_word(&mut self, value: u64) {
+        debug_assert!(self.written < self.words);
         let slot = (self.start as *mut u64).wrapping_add(self.written);
         store(slot, value);
         self.written += 1;
-        Ok(())
     }
 
     /// Finish after every reserved word has been initialized.
     #[inline(always)]
-    pub fn finish(self) -> Result<Term, TermError> {
+    pub fn finish(self) -> Term {
         self.finish_at(0)
     }
 
     /// Finish and return a boxed term whose header starts at `word_offset`.
-    pub fn finish_at(self, word_offset: usize) -> Result<Term, TermError> {
-        if self.written != self.words {
-            return Err(TermError::BadArg);
-        }
-        if word_offset >= self.words {
-            return Err(TermError::BadArg);
-        }
-        Ok(Term::from_ptr(
-            (self.start as *mut u64).wrapping_add(word_offset),
-            2,
-        ))
+    pub fn finish_at(self, word_offset: usize) -> Term {
+        debug_assert!(self.written == self.words && word_offset < self.words);
+        Term::from_ptr((self.start as *mut u64).wrapping_add(word_offset), 2)
     }
 }
 
@@ -6936,11 +6921,11 @@ mod heap_block_tests {
     fn positive_bignum_block_leaves_digits_for_incremental_fill() {
         let mut heap = VecHeap::new();
         let mut block = TermBuilder::new(&mut heap).pos_bignum_block(3).unwrap();
-        let term = block.term_at(0).unwrap();
+        let term = block.term_at(0);
         for digit in [11, 22, 33] {
-            block.write_header(digit).unwrap();
+            block.write_header(digit);
         }
-        similar_asserts::assert_eq!(block.finish_at(0).unwrap(), term);
+        similar_asserts::assert_eq!(block.finish_at(0), term);
         similar_asserts::assert_eq!(
             term.with_bignum_digits_mut(|digits| digits.to_vec()),
             Some(vec![11, 22, 33])

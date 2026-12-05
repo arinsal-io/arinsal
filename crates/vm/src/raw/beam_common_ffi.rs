@@ -19,13 +19,10 @@ pub(crate) fn process_mut<'a>(header: *mut ProcessHeader) -> &'a mut crate::Proc
 #[inline(always)]
 pub(crate) fn exception_fields<'a>(
     c_p: *mut ProcessHeader,
-) -> Option<&'a mut arinsal_term::exc::ExcFields> {
-    if c_p.is_null() {
-        return None;
-    }
-    // SAFETY: the runtime entry holds MAIN on the live process and exclusively uses its
-    // exception fields for the call.
-    Some(unsafe { &mut (*c_p).exc })
+) -> &'a mut arinsal_term::exc::ExcFields {
+    // SAFETY: the runtime entry passes the live process (never null), holds MAIN on it and
+    // exclusively uses its exception fields for the call.
+    unsafe { &mut (*c_p).exc }
 }
 
 /// Scans the RA-layout Erlang stack from `E` to `STACK_START(p)` and returns the first
@@ -93,12 +90,11 @@ pub(crate) extern "C" fn copy_out_registers(c_p: *mut ProcessHeader, reg: *mut u
 // Port of erts/emulator/beam/beam_common.c:1568-1602 (`erts_hibernate`), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity: i32) {
-    let (Ok(arity), Some((process, registers))) = (
-        usize::try_from(arity),
-        crate::native_hooks::enter_runtime_reg(c_p, regs),
-    ) else {
+    let Ok(arity) = usize::try_from(arity) else {
         return;
     };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(regs);
     crate::beam_common::erts_hibernate(process, &mut registers.x_reg_array, arity);
 }
 
@@ -111,9 +107,8 @@ pub extern "C" fn apply(
     return_ip: *const core::ffi::c_void,
     stack_offset: u64,
 ) -> *const arinsal_term::ExportEntry {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return core::ptr::null();
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     crate::native_helpers::resolve_apply(
         process,
         registers,
@@ -133,12 +128,11 @@ pub extern "C" fn fixed_apply(
     return_ip: *const core::ffi::c_void,
     stack_offset: u64,
 ) -> *const arinsal_term::ExportEntry {
-    let (Ok(arity), Some((process, registers))) = (
-        usize::try_from(arity),
-        crate::native_hooks::enter_runtime_reg(c_p, reg),
-    ) else {
+    let Ok(arity) = usize::try_from(arity) else {
         return core::ptr::null();
     };
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     crate::native_helpers::resolve_fixed_apply(
         process,
         registers,

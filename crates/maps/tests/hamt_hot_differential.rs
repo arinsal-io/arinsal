@@ -79,7 +79,7 @@ fn from_list_colliding_paths_duplicates_lookup_and_put_vs_erl() {
     let expected = erl(&eval);
 
     let mut heap = VecHeap::new();
-    let map = from_list(&pairs, &mut heap).unwrap();
+    let map = from_list(&pairs, &mut heap);
     let updated = put(map, small(update_key), small(123_456), &mut heap).unwrap();
     let actual = O::tuple(vec![
         local_pairs(map),

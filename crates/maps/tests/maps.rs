@@ -735,8 +735,7 @@ fn differential_error_reasons_and_helpers() {
         arinsal_maps::get_many(merged, &[small(1), small(7)]).unwrap(),
         vec![Some(small(9)), None]
     );
-    let made =
-        arinsal_maps::from_keys(&[small(2), small(1), small(2)], small(5), &mut heap).unwrap();
+    let made = arinsal_maps::from_keys(&[small(2), small(1), small(2)], small(5), &mut heap);
     assert_eq!(
         arinsal_maps::to_list(made).unwrap(),
         vec![(small(1), small(5)), (small(2), small(5))]

@@ -1036,170 +1036,173 @@ pub fn make_hash(mut term: Term) -> u32 {
     let mut stack = WordStack::declare(&mut default);
     let mut hash = 0_u32;
 
-    'tail_recur: loop {
-        let mut op = Ok(tag_val_def(term));
-        loop {
-            match op {
-                Ok(Nil) => hash = hash.wrapping_mul(F3).wrapping_add(1),
-                Ok(Atom) => {
+    // `goto tail_recur` of the C original is `op = tag_val_def(term); continue 'dispatch`: a single loop keeps
+    // `term` loop-variant, so LLVM cannot hoist every arm's field extraction ahead of the dispatch.
+    let mut op = Ok(tag_val_def(term));
+    'dispatch: loop {
+        match op {
+            Ok(Nil) => hash = hash.wrapping_mul(F3).wrapping_add(1),
+            Ok(Atom) => {
+                hash = hash
+                    .wrapping_mul(F1)
+                    .wrapping_add(atom_hvalue(term.as_atom().unwrap()));
+            }
+            Ok(Small) => {
+                let value = term.as_small().unwrap();
+                let magnitude = value.unsigned_abs();
+                step(&mut hash, magnitude as u32, F2);
+                if magnitude >> 32 != 0 {
+                    step(&mut hash, (magnitude >> 32) as u32, F2);
+                }
+                hash = hash.wrapping_mul(if value < 0 { F4 } else { F3 });
+            }
+            Ok(Bitstring) => hash = hash_binary_bytes(term, hash),
+            Ok(Fun) => match fun_of(term) {
+                crate::FunRef::Local { entry, free_vars } => {
+                    let num_free = free_vars.len();
+                    hash = hash.wrapping_mul(F10).wrapping_add(num_free as u32);
                     hash = hash
                         .wrapping_mul(F1)
-                        .wrapping_add(atom_hvalue(term.as_atom().unwrap()));
-                }
-                Ok(Small) => {
-                    let value = term.as_small().unwrap();
-                    let magnitude = value.unsigned_abs();
-                    step(&mut hash, magnitude as u32, F2);
-                    if magnitude >> 32 != 0 {
-                        step(&mut hash, (magnitude >> 32) as u32, F2);
-                    }
-                    hash = hash.wrapping_mul(if value < 0 { F4 } else { F3 });
-                }
-                Ok(Bitstring) => hash = hash_binary_bytes(term, hash),
-                Ok(Fun) => match fun_of(term) {
-                    crate::FunRef::Local { entry, free_vars } => {
-                        let num_free = free_vars.len();
-                        hash = hash.wrapping_mul(F10).wrapping_add(num_free as u32);
-                        hash = hash
-                            .wrapping_mul(F1)
-                            .wrapping_add(atom_hvalue(entry.module));
-                        hash = hash.wrapping_mul(F2).wrapping_add(entry.index);
-                        hash = hash.wrapping_mul(F2).wrapping_add(entry.old_uniq);
-                        if let Some((&first, rest)) = free_vars.split_first() {
-                            if !rest.is_empty() {
-                                stack.push3(
-                                    rest.as_ptr() as u64,
-                                    rest.len() as u64,
-                                    MAKE_HASH_TERM_ARRAY_OP,
-                                );
-                            }
-                            term = Term(first);
-                            continue 'tail_recur;
+                        .wrapping_add(atom_hvalue(entry.module));
+                    hash = hash.wrapping_mul(F2).wrapping_add(entry.index);
+                    hash = hash.wrapping_mul(F2).wrapping_add(entry.old_uniq);
+                    if let Some((&first, rest)) = free_vars.split_first() {
+                        if !rest.is_empty() {
+                            stack.push3(
+                                rest.as_ptr() as u64,
+                                rest.len() as u64,
+                                MAKE_HASH_TERM_ARRAY_OP,
+                            );
                         }
+                        term = Term(first);
+                        op = Ok(tag_val_def(term));
+                        continue 'dispatch;
                     }
-                    crate::FunRef::Export { entry } => {
-                        hash = hash.wrapping_mul(F11).wrapping_add(entry.arity());
-                        hash = hash
-                            .wrapping_mul(F1)
-                            .wrapping_add(atom_hvalue(entry.module()));
-                        hash = hash
-                            .wrapping_mul(F1)
-                            .wrapping_add(atom_hvalue(entry.function()));
-                    }
-                },
-                Ok(Pid | ExternalPid) => {
-                    let number = if op == Ok(Pid) {
-                        term.as_pid().unwrap().0
-                    } else {
-                        raw::external_thing_data(term) as u32
-                    };
-                    step(&mut hash, number, F5);
-                    hash = hash.wrapping_mul(F6);
                 }
-                Ok(Port | ExternalPort) => {
-                    let number = if op == Ok(Port) {
-                        term.as_port().unwrap()
-                    } else {
-                        raw::external_thing_data(term)
-                    };
-                    if number >> 32 != 0 {
-                        step(&mut hash, (number >> 32) as u32, F11);
-                    }
-                    step(&mut hash, number as u32, F9);
-                    hash = hash.wrapping_mul(F10);
-                }
-                Ok(Ref | ExternalRef) => {
-                    let number = if op == Ok(Ref) {
-                        raw::internal_ref_number(term)
-                    } else {
-                        (raw::external_thing_data(term) >> 32) as u32
-                    };
-                    step(&mut hash, number, F9);
-                    hash = hash.wrapping_mul(F10);
-                }
-                Ok(Float) => {
-                    let value = raw::float_value(term).unwrap();
-                    let bits = if value == 0.0 { 0 } else { value.to_bits() };
+                crate::FunRef::Export { entry } => {
+                    hash = hash.wrapping_mul(F11).wrapping_add(entry.arity());
                     hash = hash
-                        .wrapping_mul(F6)
-                        .wrapping_add((bits as u32) ^ ((bits >> 32) as u32));
-                }
-                Err(MAKE_HASH_CDR_PRE_OP) | Ok(List) => {
-                    if op == Err(MAKE_HASH_CDR_PRE_OP) {
-                        term = Term(stack.pop_word());
-                    }
-                    while let Some(list) = Cons::list_val(term) {
-                        let head = list.head();
-                        term = list.tail();
-                        if !raw::is_byte(head) {
-                            stack.push2(term.bits(), MAKE_HASH_CDR_PRE_OP);
-                            term = head;
-                            continue 'tail_recur;
-                        }
-                        hash = hash
-                            .wrapping_mul(F2)
-                            .wrapping_add((head.bits() >> 4) as u32);
-                    }
-                    stack.push(MAKE_HASH_CDR_POST_OP);
-                    continue 'tail_recur;
-                }
-                Err(MAKE_HASH_CDR_POST_OP) => hash = hash.wrapping_mul(F8),
-                Ok(Big) => {
-                    raw::with_bignum_digits(term, |digits, negative| {
-                        let (&last, lower) = digits.split_last().unwrap();
-                        for &digit in lower {
-                            step(&mut hash, digit as u32, F2);
-                            step(&mut hash, (digit >> 32) as u32, F2);
-                        }
-                        step(&mut hash, last as u32, F2);
-                        if last >> 32 != 0 {
-                            step(&mut hash, (last >> 32) as u32, F2);
-                        }
-                        hash = hash.wrapping_mul(if negative { F4 } else { F3 });
-                    })
-                    .unwrap();
-                }
-                Ok(Map) => {
+                        .wrapping_mul(F1)
+                        .wrapping_add(atom_hvalue(entry.module()));
                     hash = hash
-                        .wrapping_mul(F13)
-                        .wrapping_add(F14)
-                        .wrapping_add(make_hash2(term));
+                        .wrapping_mul(F1)
+                        .wrapping_add(atom_hvalue(entry.function()));
                 }
-                Ok(Tuple | Record) => {
-                    let arity = term.header().unwrap() >> 6;
-                    stack.push3(arity, raw::hash_boxed_array(term), arity);
-                    op = Err(if op == Ok(Tuple) {
-                        MAKE_HASH_TUPLE_OP
-                    } else {
-                        MAKE_HASH_RECORD_OP
-                    });
-                    continue;
-                }
-                Err(
-                    array @ (MAKE_HASH_TUPLE_OP | MAKE_HASH_RECORD_OP | MAKE_HASH_TERM_ARRAY_OP),
-                ) => {
-                    let count = stack.pop_word();
-                    let cursor = stack.pop_word();
-                    if count != 0 {
-                        term = raw::hash_array_term(cursor);
-                        stack.push3(cursor + size_of::<u64>() as u64, count - 1, array);
-                        continue 'tail_recur;
-                    }
-                    if array == MAKE_HASH_TUPLE_OP {
-                        hash = hash.wrapping_mul(F9).wrapping_add(stack.pop_word() as u32);
-                    } else if array == MAKE_HASH_RECORD_OP {
-                        hash = hash.wrapping_mul(F15).wrapping_add(stack.pop_word() as u32);
-                    }
-                }
-                other => panic!("invalid tag in make_hash: {other:?}"),
+            },
+            Ok(Pid | ExternalPid) => {
+                let number = if op == Ok(Pid) {
+                    term.as_pid().unwrap().0
+                } else {
+                    raw::external_thing_data(term) as u32
+                };
+                step(&mut hash, number, F5);
+                hash = hash.wrapping_mul(F6);
             }
-            let Some(next) = stack.pop() else {
-                return hash;
-            };
-            op = Err(next);
+            Ok(Port | ExternalPort) => {
+                let number = if op == Ok(Port) {
+                    term.as_port().unwrap()
+                } else {
+                    raw::external_thing_data(term)
+                };
+                if number >> 32 != 0 {
+                    step(&mut hash, (number >> 32) as u32, F11);
+                }
+                step(&mut hash, number as u32, F9);
+                hash = hash.wrapping_mul(F10);
+            }
+            Ok(Ref | ExternalRef) => {
+                let number = if op == Ok(Ref) {
+                    raw::internal_ref_number(term)
+                } else {
+                    (raw::external_thing_data(term) >> 32) as u32
+                };
+                step(&mut hash, number, F9);
+                hash = hash.wrapping_mul(F10);
+            }
+            Ok(Float) => {
+                let value = raw::float_value(term).unwrap();
+                let bits = if value == 0.0 { 0 } else { value.to_bits() };
+                hash = hash
+                    .wrapping_mul(F6)
+                    .wrapping_add((bits as u32) ^ ((bits >> 32) as u32));
+            }
+            Err(MAKE_HASH_CDR_PRE_OP) | Ok(List) => {
+                if op == Err(MAKE_HASH_CDR_PRE_OP) {
+                    term = Term(stack.pop_word());
+                }
+                while let Some(list) = Cons::list_val(term) {
+                    let head = list.head();
+                    term = list.tail();
+                    if !raw::is_byte(head) {
+                        stack.push2(term.bits(), MAKE_HASH_CDR_PRE_OP);
+                        term = head;
+                        op = Ok(tag_val_def(term));
+                        continue 'dispatch;
+                    }
+                    hash = hash
+                        .wrapping_mul(F2)
+                        .wrapping_add((head.bits() >> 4) as u32);
+                }
+                stack.push(MAKE_HASH_CDR_POST_OP);
+                op = Ok(tag_val_def(term));
+                continue 'dispatch;
+            }
+            Err(MAKE_HASH_CDR_POST_OP) => hash = hash.wrapping_mul(F8),
+            Ok(Big) => {
+                raw::with_bignum_digits(term, |digits, negative| {
+                    let (&last, lower) = digits.split_last().unwrap();
+                    for &digit in lower {
+                        step(&mut hash, digit as u32, F2);
+                        step(&mut hash, (digit >> 32) as u32, F2);
+                    }
+                    step(&mut hash, last as u32, F2);
+                    if last >> 32 != 0 {
+                        step(&mut hash, (last >> 32) as u32, F2);
+                    }
+                    hash = hash.wrapping_mul(if negative { F4 } else { F3 });
+                })
+                .unwrap();
+            }
+            Ok(Map) => {
+                hash = hash
+                    .wrapping_mul(F13)
+                    .wrapping_add(F14)
+                    .wrapping_add(make_hash2(term));
+            }
+            Ok(Tuple | Record) => {
+                let arity = term.header().unwrap() >> 6;
+                stack.push3(arity, raw::hash_boxed_array(term), arity);
+                op = Err(if op == Ok(Tuple) {
+                    MAKE_HASH_TUPLE_OP
+                } else {
+                    MAKE_HASH_RECORD_OP
+                });
+                continue;
+            }
+            Err(array @ (MAKE_HASH_TUPLE_OP | MAKE_HASH_RECORD_OP | MAKE_HASH_TERM_ARRAY_OP)) => {
+                let count = stack.pop_word();
+                let cursor = stack.pop_word();
+                if count != 0 {
+                    term = raw::hash_array_term(cursor);
+                    stack.push3(cursor + size_of::<u64>() as u64, count - 1, array);
+                    op = Ok(tag_val_def(term));
+                    continue 'dispatch;
+                }
+                if array == MAKE_HASH_TUPLE_OP {
+                    hash = hash.wrapping_mul(F9).wrapping_add(stack.pop_word() as u32);
+                } else if array == MAKE_HASH_RECORD_OP {
+                    hash = hash.wrapping_mul(F15).wrapping_add(stack.pop_word() as u32);
+                }
+            }
+            other => panic!("invalid tag in make_hash: {other:?}"),
         }
+        let Some(next) = stack.pop() else {
+            return hash;
+        };
+        op = Err(next);
     }
 }
+
 /// OTP `erlang:phash/2` in its one-based range, including the 2^32 case.
 pub fn phash(term: Term, range: u64) -> Option<u64> {
     if range == 0 || range > (1_u64 << 32) {

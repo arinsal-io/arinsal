@@ -1,5 +1,5 @@
 use arinsal_float::{
-    FloatFormatError, FloatFormatOpts, FloatNotation, float_to_list, format_shortest, list_to_float,
+    FloatBuffer, d2s_buffered, list_to_float, sys_double_to_chars_ext, sys_double_to_chars_fast,
 };
 use std::fs::{File, create_dir_all};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -56,35 +56,21 @@ fn otp_29_differential() {
                 similar_asserts::assert_eq!(fields.len(), 26);
                 let bits = u64::from_str_radix(fields[1], 16).unwrap();
                 let f = f64::from_bits(bits);
-                let mut actual = vec![float_to_list(f, &FloatFormatOpts::default())];
-                actual.push(float_to_list(
-                    f,
-                    &FloatFormatOpts {
-                        notation: FloatNotation::Short,
-                        compact: false,
-                    },
-                ));
+                let mut buf = FloatBuffer::uninit();
+                let to_str = |res: Option<&[u8]>| -> Option<String> {
+                    res.map(|b| std::str::from_utf8(b).unwrap().to_owned())
+                };
+                let mut actual = vec![to_str(sys_double_to_chars_ext(f, &mut buf, 20))];
+                actual.push(to_str(d2s_buffered(f, &mut buf)));
                 for d in [0, 1, 5, 10, 17, 20, 40] {
-                    actual.push(float_to_list(
-                        f,
-                        &FloatFormatOpts {
-                            notation: FloatNotation::Scientific(d),
-                            compact: false,
-                        },
-                    ));
+                    actual.push(to_str(sys_double_to_chars_ext(f, &mut buf, d)));
                 }
                 for d in [0, 1, 2, 4, 10, 20, 40] {
                     for compact in [false, true] {
-                        actual.push(float_to_list(
-                            f,
-                            &FloatFormatOpts {
-                                notation: FloatNotation::Decimals(d),
-                                compact,
-                            },
-                        ));
+                        actual.push(to_str(sys_double_to_chars_fast(f, &mut buf, d, compact)));
                     }
                 }
-                actual.push(Ok(format_shortest(f)));
+                actual.push(to_str(d2s_buffered(f, &mut buf)));
                 for (index, (got, want)) in actual.iter().zip(&fields[2..]).enumerate() {
                     let result = got.as_deref().unwrap_or("!");
                     if result != *want && mismatches.len() < 20 {
@@ -155,17 +141,18 @@ fn boundary_precision_differential() {
         similar_asserts::assert_eq!(fields.len(), 5);
         let f = f64::from_bits(u64::from_str_radix(fields[1], 16).unwrap());
         let d: i32 = fields[3].parse().unwrap();
-        let notation = match fields[2] {
-            "s" => FloatNotation::Scientific(d),
-            "d" | "c" => FloatNotation::Decimals(d),
+        let mut buf = FloatBuffer::uninit();
+        let got = match fields[2] {
+            "s" => sys_double_to_chars_ext(f, &mut buf, d),
+            "d" => sys_double_to_chars_fast(f, &mut buf, d, false),
+            "c" => sys_double_to_chars_fast(f, &mut buf, d, true),
             other => panic!("unknown format {other}"),
         };
-        let opts = FloatFormatOpts {
-            notation,
-            compact: fields[2] == "c",
-        };
-        let got = float_to_list(f, &opts);
-        similar_asserts::assert_eq!(got.as_deref().unwrap_or("!"), fields[4], "{line}");
+        similar_asserts::assert_eq!(
+            got.map(|b| std::str::from_utf8(b).unwrap()).unwrap_or("!"),
+            fields[4],
+            "{line}"
+        );
         count += 1;
     }
     similar_asserts::assert_eq!(count, 6 * (252 + 256 * 2));
@@ -175,26 +162,9 @@ fn boundary_precision_differential() {
 #[test]
 fn bounds_and_syntax() {
     let f = 1.0;
-    similar_asserts::assert_eq!(
-        float_to_list(
-            f,
-            &FloatFormatOpts {
-                notation: FloatNotation::Scientific(250),
-                compact: false,
-            }
-        ),
-        Err(FloatFormatError::BadArg)
-    );
-    similar_asserts::assert_eq!(
-        float_to_list(
-            f,
-            &FloatFormatOpts {
-                notation: FloatNotation::Decimals(254),
-                compact: false,
-            }
-        ),
-        Err(FloatFormatError::BadArg)
-    );
+    let mut buf = FloatBuffer::uninit();
+    similar_asserts::assert_eq!(sys_double_to_chars_ext(f, &mut buf, 250), None);
+    similar_asserts::assert_eq!(sys_double_to_chars_fast(f, &mut buf, 254, false), None);
     similar_asserts::assert_eq!(list_to_float(b"+1,0").unwrap().to_bits(), 1.0f64.to_bits());
     assert!(list_to_float(b"1e1").is_err());
 }
@@ -230,11 +200,10 @@ fn million_short_proptest() {
             stdout.read_line(line).unwrap();
             let f = f64::from_bits(bits);
             let expected = line.trim_end();
-            let got = if f.is_finite() {
-                format_shortest(f)
-            } else {
-                "!".to_owned()
-            };
+            let mut buf = FloatBuffer::uninit();
+            let got = d2s_buffered(f, &mut buf)
+                .map(|b| std::str::from_utf8(b).unwrap())
+                .unwrap_or("!");
             prop_assert_eq!(got, expected);
             Ok(())
         })

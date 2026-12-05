@@ -3,77 +3,8 @@
 
 use crate::Process;
 use arinsal_arith::ArithError;
-use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_term::{Term, cmp, cmp_compound};
 use std::cmp::Ordering;
-
-/// The process of a helper called from native code that reads no X register.
-// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:460-540 (emit_enter_runtime stores HTOP/E/
-// FCALLS into `c_p`), OTP-29.1.1. HTOP, E and FCALLS already live in `c_p` here
-// (`ProcessHeap::abi`), so nothing is converted. A helper that needs the X registers takes
-// `reg` from its fragment and enters through [`enter_runtime_reg`].
-#[track_caller]
-pub(crate) fn enter_runtime<'a>(header: *mut ProcessHeader) -> Option<&'a mut Process> {
-    process_from_header(header)
-}
-
-/// The process and the register array `reg` (`x19`, the scheduler's `x_reg_array`) a native
-/// fragment passed, as erts passes `reg` to the runtime functions it calls with X registers
-/// live (`load_x_reg_array(ARGn)`).
-// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:460-540 (emit_enter_runtime) and
-// beam_asm.hpp (load_x_reg_array), OTP-29.1.1.
-#[track_caller]
-pub(crate) fn enter_runtime_reg<'a>(
-    header: *mut ProcessHeader,
-    reg: *mut u64,
-) -> Option<(&'a mut Process, &'a mut SchedulerRegisters)> {
-    let process = process_from_header(header)?;
-    // `reg` is the register file's `x_reg_array`, which the JIT register base points at.
-    scheduler_registers_at(process, SchedulerRegisters::from_reg(reg))
-}
-
-/// [`enter_runtime_reg`] for the collection that follows a BIF: it must not take a new
-/// `live_hf_end`, the one spilled before the BIF is still the one that counts.
-pub(crate) fn enter_runtime_after_bif<'a>(
-    header: *mut ProcessHeader,
-    reg: *mut u64,
-) -> Option<(&'a mut Process, &'a mut SchedulerRegisters)> {
-    let process = process_from_header(header)?;
-    scheduler_registers_at(process, SchedulerRegisters::from_reg(reg))
-}
-
-/// The process and the register file `reg` a native fragment passed (`esdp->registers`, which
-/// erts hands to `handle_error` and the BIFs as `reg`).
-pub(crate) fn scheduler_registers_at(
-    process: &mut Process,
-    registers: *mut SchedulerRegisters,
-) -> Option<(&mut Process, &mut SchedulerRegisters)> {
-    Some((process, registers_at(registers)?))
-}
-
-/// The scheduler register file at `registers` (`esdp->registers`), or `None` for null.
-pub(crate) fn registers_at<'a>(
-    registers: *mut SchedulerRegisters,
-) -> Option<&'a mut SchedulerRegisters> {
-    if registers.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null address is the register file of the running scheduler (a native
-    // fragment's `reg`, or the executor's `esdp->registers` while it runs a process), which only
-    // this scheduler touches and which stays in place for the call.
-    Some(unsafe { &mut *registers })
-}
-
-pub(crate) fn process_from_header<'a>(header: *mut ProcessHeader) -> Option<&'a mut Process> {
-    if header.is_null() {
-        return None;
-    }
-
-    // SAFETY: ProcessHeader is the first repr(C) field of Process; native entry
-    // passes the active process header for the duration of the helper call.
-    let process = unsafe { &mut *header.cast::<Process>() };
-    Some(process)
-}
 
 pub(crate) fn set_error(process: &mut Process, name: &str) {
     // `am_badarg` and the other built-in error atoms. Interning the reason on

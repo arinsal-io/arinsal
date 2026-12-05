@@ -593,15 +593,26 @@ pub(crate) fn scheduler_data(c_p: &crate::erl_process::Process) -> &crate::ProcS
     unsafe { &(*std::ptr::from_ref(c_p).cast::<Process>()).scheduler_data }
 }
 
-/// The live `Process *` passed by BeamAsm to a BIF with MAIN held.
-// Port of erts/emulator/beam/bif.h:35 (BIF_P), OTP-29.1.1.
+/// `BIF_P`: the process at `c_p`, the native prefix BeamAsm passes to every BIF and runtime
+/// helper it calls.
+// Port of erts/emulator/beam/bif.h:35 (BIF_P) and jit/arm/beam_asm.hpp (emit_enter_runtime),
+// OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_process_from_header<'a>(
-    c_p: *mut arinsal_beamasm::ProcessHeader,
-) -> &'a crate::erl_process::Process {
-    // SAFETY: the native caller passes the live allocation address from CP. The running
-    // process remains locked throughout the BIF. Its native prefix starts at offset zero.
-    unsafe { &*c_p.cast::<crate::erl_process::Process>() }
+pub(crate) fn process_from_header<'a>(c_p: *mut arinsal_beamasm::ProcessHeader) -> &'a mut Process {
+    // SAFETY: native code passes the live, MAIN-locked process of the running scheduler as
+    // `c_p`, never null, and keeps it in place for the call. `ProcessHeader` is the first
+    // `repr(C)` field of `Process`, so the two share the address.
+    unsafe { &mut *c_p.cast::<Process>() }
+}
+
+/// `reg`: the scheduler register file whose `x_reg_array` native code passes to the BIFs and
+/// runtime helpers (`erts_proc_sched_data(c_p)->registers`).
+// Port of erts/emulator/beam/bif.h (BIF_ARG_1..3: `reg[0..2]`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn registers_at<'a>(reg: *mut u64) -> &'a mut arinsal_beamasm::SchedulerRegisters {
+    // SAFETY: `reg` is the `x_reg_array` of the running scheduler's register file, never null;
+    // only this scheduler touches it and it stays in place for the call.
+    unsafe { &mut *arinsal_beamasm::SchedulerRegisters::from_reg(reg) }
 }
 
 /// Run pre_nif on the heap of the MAIN-locked process before binding its dirty shadow.

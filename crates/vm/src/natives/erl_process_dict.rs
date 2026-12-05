@@ -113,9 +113,7 @@ impl ProcDict {
 // Port of erl_process_dict.c (erts_pd_hash_get), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_pd_hash_get(c_p: *mut ProcessHeader, key: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     term_word(pd_hash_get(process, from_raw(key)))
 }
 
@@ -123,9 +121,7 @@ pub extern "C" fn erts_pd_hash_get(c_p: *mut ProcessHeader, key: u64) -> u64 {
 // Port of erl_process_dict.c (erts_pd_hash_get_with_hx), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_pd_hash_get_with_hx(c_p: *mut ProcessHeader, hx: u64, key: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let key = from_raw(key);
     debug_assert_eq!(make_hash(key), hx);
     term_word(
@@ -148,18 +144,14 @@ fn pd_hash_get(process: &Process, key: Term) -> Term {
 /// `get/0`.
 // Port of erl_process_dict.c (get_0), OTP-29.1.1.
 pub(crate) extern "C" fn get_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     term_word(pd_hash_get_all(process, true))
 }
 
 /// `get/1`.
 // Port of erl_process_dict.c (get_1), OTP-29.1.1.
 pub(crate) extern "C" fn get_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [key] = crate::bif_table::bif_args::<1>(reg);
     term_word(pd_hash_get(process, key))
 }
@@ -167,9 +159,7 @@ pub(crate) extern "C" fn get_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) 
 /// `get_keys/0`.
 // Port of erl_process_dict.c (get_keys_0, pd_hash_get_all_keys), OTP-29.1.1.
 pub(crate) extern "C" fn get_keys_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let Some(dictionary) = &process.dictionary else {
         return term_word(Term::NIL);
     };
@@ -185,9 +175,7 @@ pub(crate) extern "C" fn get_keys_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
 /// `get_keys/1`.
 // Port of erl_process_dict.c (get_keys_1, pd_hash_get_keys), OTP-29.1.1.
 pub(crate) extern "C" fn get_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [value] = crate::bif_table::bif_args::<1>(reg);
     let Some(dictionary) = &process.dictionary else {
         return term_word(Term::NIL);
@@ -205,9 +193,7 @@ pub(crate) extern "C" fn get_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `put/2`.
 // Port of erl_process_dict.c (put_2), OTP-29.1.1.
 pub(crate) extern "C" fn put_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [key, value] = crate::bif_table::bif_args::<2>(reg);
     term_word(pd_hash_put(process, key, value))
 }
@@ -215,9 +201,7 @@ pub(crate) extern "C" fn put_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) 
 /// `erase/0`.
 // Port of erl_process_dict.c (erase_0, pd_hash_erase_all), OTP-29.1.1.
 pub(crate) extern "C" fn erase_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let result = pd_hash_get_all(process, false);
     process.dictionary = None;
     term_word(result)
@@ -226,9 +210,7 @@ pub(crate) extern "C" fn erase_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u6
 /// `erase/1`.
 // Port of erl_process_dict.c (erase_1), OTP-29.1.1.
 pub(crate) extern "C" fn erase_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [key] = crate::bif_table::bif_args::<1>(reg);
     term_word(pd_hash_erase(process, key))
 }

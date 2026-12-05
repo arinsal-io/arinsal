@@ -1149,9 +1149,7 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [pattern] = crate::bif_table::bif_args::<1>(reg);
     let mut heap = ProcessHeapHandle(&mut process.heap);
     match compile_pattern_result(&mut heap, pattern) {
@@ -1178,9 +1176,7 @@ fn binary_find(
     kind: BinarySearchKind,
     arity: usize,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (subject, pattern_arg, options) = if arity == 3 {
         let [subject, pattern, options] = crate::bif_table::bif_args::<3>(reg);
         (subject, pattern, options)
@@ -1333,9 +1329,7 @@ pub(crate) extern "C" fn binary_split_3(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `erlang:binary_find_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_find_trap), OTP-29.1.1.
 pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [subject, mref, pat_term] = crate::bif_table::bif_args::<3>(reg);
     let initial = get_reds(process);
     let Some(pattern) = raw::magic_ref(pat_term).and_then(SearchPattern::from_binary) else {
@@ -1464,9 +1458,7 @@ pub(crate) extern "C" fn binary_referenced_byte_size_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
@@ -1598,9 +1590,7 @@ fn continue_longest_common(
 /// `start_longest_common`.
 // Port of erts/emulator/beam/erl_bif_binary.c (start_longest_common), OTP-29.1.1.
 fn longest_common(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [list] = crate::bif_table::bif_args::<1>(reg);
     let mut smallest_size = usize::MAX;
     let mut binaries = Vec::new();
@@ -1628,9 +1618,7 @@ fn longest_common(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) 
 }
 
 fn longest_common_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [binaries, index, size, position] = crate::bif_table::bif_args::<4>(reg);
     let to_uint = |term: Term| term.as_small().and_then(|n| usize::try_from(n).ok());
     let (Some(index), Some(size), Some(position)) =
@@ -1691,9 +1679,7 @@ fn little_endian(order: Option<Term>) -> Option<bool> {
 
 // Port of erts/emulator/beam/erl_bif_binary.c (do_encode_unsigned), OTP-29.1.1.
 fn encode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
@@ -1748,9 +1734,7 @@ pub(crate) extern "C" fn binary_encode_unsigned_2(
 
 // Port of erts/emulator/beam/erl_bif_binary.c (do_decode_unsigned), OTP-29.1.1.
 fn decode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
@@ -1850,9 +1834,7 @@ fn copy_reds(process: &crate::Process) -> usize {
 /// `do_binary_copy`.
 // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_copy), OTP-29.1.1.
 fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (bin, count) = if arity == 1 {
         let [bin] = crate::bif_table::bif_args::<1>(reg);
         (bin, Some(1))
@@ -1920,9 +1902,7 @@ pub(crate) extern "C" fn binary_copy_2(c_p: *mut ProcessHeader, reg: *mut u64, i
 /// `erlang:binary_copy_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_trap), OTP-29.1.1.
 pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin, result, copied_term] = crate::bif_table::bif_args::<3>(reg);
     let (Some(copied_bits), Ok(target)) = (
         copied_term.as_small().and_then(|n| usize::try_from(n).ok()),
@@ -1962,9 +1942,7 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_bif_binary.c (erts_binary_part, binary_part_2, binary_part_3),
 // OTP-29.1.1.
 fn binary_part(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let (bin, mut position, mut length) = if arity == 2 {
         let [bin, range] = crate::bif_table::bif_args::<2>(reg);
         let pair = arinsal_term::erl_term::tuple_arity(range)

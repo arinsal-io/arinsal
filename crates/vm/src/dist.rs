@@ -2461,17 +2461,15 @@ fn dist_pend_spawn_exit_save_child_result(
             break;
         }
         // No monitor previously saved by the parent; create one and store the child pid.
-        let info = crate::proc_create::MonitorInfo::default()
-            .with_dist_target(crate::proc_create::DistTarget::new(result, dist.clone()));
-        let (origin, target) = crate::monitor_link::Monitor::create(
+        let (origin, target) = crate::proc_create::ProcessMonitor::create(
             crate::monitor_link::node_type::MONITOR_DIST_PROC,
             crate::monitor_link::MonitorReference::ordinary(reference),
             Term::atom(arinsal_term::atoms::UNDEFINED),
+            result,
             Term::NIL,
-            0,
-            info,
-            crate::proc_create::OriginMonitor::Distributed,
+            None,
         );
+        origin.set_dist(dist.clone());
         drop(origin);
         new_mdp = Some(target);
     }
@@ -3127,8 +3125,7 @@ pub(crate) fn monitor_remote(
     };
     // DOP_MONITOR_P ToProc is a pid or registered name atom (not {Name,Node}).
     let wire_target = named.map_or(target, |(name, _)| Term::atom(name));
-    let name = named.and_then(|(name, _)| global_atoms().text(name));
-    let info = crate::signals::monitor_info_for(tag, name)?;
+    let name = named.map_or(Term::NIL, |(name, _)| Term::atom(name));
     let prepared = dsig_prepare(process, &dep, true, true)?;
     let dist = match &prepared {
         DsigPrepare::Connected { mld, .. } => mld.clone(),
@@ -3147,8 +3144,8 @@ pub(crate) fn monitor_remote(
             priority,
         ),
         caller,
-        info,
-        crate::proc_create::DistTarget::new(remote, dist),
+        (remote, name, crate::signals::monitor_tag(tag)),
+        dist,
     );
     process.monitors.insert(origin);
     // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).

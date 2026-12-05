@@ -292,8 +292,7 @@ pub(crate) fn ets_give_away(
 ) -> Result<Term, VmError> {
     let group = esdp.no() - 1;
     let give = |recipient: Option<&crate::erl_process::Process>| {
-        let process = crate::native_hooks::process_from_header(caller_header)
-            .expect("the give-away caller holds MAIN after target lookup");
+        let process = crate::proc_create::raw::process_from_header(caller_header);
         let caller = direct_caller(process).ok_or_else(badarg)?;
         with_table(process, target, false, |shared, name, process| {
             let mut table = shared.write();

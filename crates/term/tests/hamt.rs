@@ -585,7 +585,7 @@ fn yielding_builder_matches_straight_line_builder() {
             let actual = loop {
                 let mut reds = 7;
                 let mut random = || 1;
-                if let Some(map) = build.step(&mut reds, &mut heap, &mut random).unwrap() {
+                if let Some(map) = build.step(&mut reds, &mut heap, &mut random) {
                     break map;
                 }
                 yields += 1;

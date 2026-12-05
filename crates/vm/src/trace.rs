@@ -348,8 +348,7 @@ impl crate::db::match_spec::MatchContext for CallMatchContext {
             // operation runs inside the program; a failure yields `FAIL_TERM` (`am_EXIT`).
             "enable_trace" | "disable_trace" | "trace" => {
                 let (c_p, session) = self.tracee.ok_or(crate::db::EtsError::BadArg)?;
-                let c_p = crate::native_hooks::process_from_header(c_p.cast())
-                    .ok_or(crate::db::EtsError::BadArg)?;
+                let c_p = crate::proc_create::raw::process_from_header(c_p.cast());
                 Ok(Term::atom(
                     if match_trace_operation(c_p, session, name, arguments) {
                         arinsal_term::atoms::TRUE
@@ -747,9 +746,7 @@ pub(crate) fn save_export_call(process: &mut Process, export: usize) {
 // Port of erts/emulator/beam/erl_trace.c:1409-1425 (save_calls), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn save_calls(c_p: *mut ProcessHeader, export: usize) {
-    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     save_export_call(process, export);
 }
 
@@ -3180,8 +3177,7 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
 #[cold]
 pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
     let (probe, runtime) = {
-        let sender = crate::native_hooks::process_from_header(c_p.cast())
-            .expect("send tracing holds sender MAIN");
+        let sender = crate::proc_create::raw::process_from_header(c_p.cast());
         (*sender.signal_probe().expect("live tracee"), sender.runtime)
     };
     let tracee = probe.process();
@@ -3200,8 +3196,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
             Some(spec) => {
                 let dump = process_dump_for(
                     &spec.0,
-                    crate::native_hooks::process_from_header(c_p.cast())
-                        .expect("send tracing holds sender MAIN"),
+                    crate::proc_create::raw::process_from_header(c_p.cast()),
                 );
                 let context = CallMatchContext::new(None, None, Vec::new(), dump)
                     .with_self_pid(Some(id))
@@ -3311,9 +3306,7 @@ pub extern "C" fn beam_jit_return_to_trace(
     session_weak_id: u64,
     continuation: *mut u64,
 ) {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let (Some(probe), Some(weak_id)) = (
         process.signal_probe().copied(),
         frame_weak_id(crate::native_hooks::from_raw(session_weak_id)),
@@ -3349,9 +3342,7 @@ pub extern "C" fn erts_trace_return(
     tracer: u64,
     session_id: u64,
 ) {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     native_trace_return(
         process,
         mfa as usize as u64,
@@ -3370,9 +3361,7 @@ pub extern "C" fn erts_call_trace_return(
     bp_flags: u64,
     session_weak_id: u64,
 ) {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let Some(pid) = process.self_pid() else {
         return;
     };

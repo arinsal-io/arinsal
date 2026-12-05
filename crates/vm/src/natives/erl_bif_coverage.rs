@@ -288,9 +288,7 @@ pub(crate) extern "C" fn code_get_coverage_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [kind, module] = crate::bif_table::bif_args::<2>(reg);
     let (Some(kind), Some(hdr)) = (kind.as_atom(), coverage_version(module)) else {
         return bif_badarg(c_p);

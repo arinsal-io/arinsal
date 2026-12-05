@@ -337,36 +337,28 @@ fn zlib_2(process: &mut Process, reg: *mut u64, adler: bool, bif_number: usize) 
 /// `erlang:crc32/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_1), OTP-29.1.1.
 pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     zlib_1(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word()
 }
 
 /// `erlang:crc32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_2), OTP-29.1.1.
 pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     zlib_2(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word()
 }
 
 /// `erlang:adler32/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_1), OTP-29.1.1.
 pub(crate) extern "C" fn adler32_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     zlib_1(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word()
 }
 
 /// `erlang:adler32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_2), OTP-29.1.1.
 pub(crate) extern "C" fn adler32_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     zlib_2(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word()
 }
 
@@ -432,9 +424,7 @@ fn md5_run(process: &mut Process, mut context: Md5State, data: Term) -> Term {
 /// `erlang:md5/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_1), OTP-29.1.1.
 pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [data] = crate::bif_table::bif_args::<1>(reg);
     md5_run(process, Md5State::new(), data).word()
 }
@@ -444,9 +434,7 @@ pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) 
 /// only `md5_1` and this function trap to it.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_2), OTP-29.1.1.
 pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
     let Some(state) = md5_state_arg(context) else {
         return bif_badarg(c_p);
@@ -457,18 +445,14 @@ pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `erlang:md5_init/0`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_init_0), OTP-29.1.1.
 pub(crate) extern "C" fn md5_init_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     binary(process, &Md5State::new().bytes()).word()
 }
 
 /// `erlang:md5_update/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_update_2), OTP-29.1.1.
 pub(crate) extern "C" fn md5_update_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
     md5_update(process, context, data).word()
 }
@@ -508,9 +492,7 @@ fn md5_update(process: &mut Process, context: Term, data: Term) -> Term {
 /// `erlang:md5_final/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_final_1), OTP-29.1.1.
 pub(crate) extern "C" fn md5_final_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [context] = crate::bif_table::bif_args::<1>(reg);
     let Some(state) = md5_state_arg(context) else {
         return bif_badarg(c_p);

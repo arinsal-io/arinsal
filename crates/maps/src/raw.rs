@@ -4,7 +4,8 @@ use crate::{
     FLATMAP_HEADER_WORDS, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed,
     cmp_flatmap_keys, hashmap_insert, term,
 };
-use arinsal_term::{HeapAlloc, Term, TermError, exact_eq, internal_hash};
+use arinsal_term::raw::pstack::PStack;
+use arinsal_term::{HeapAlloc, Term, exact_eq, internal_hash};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
@@ -390,6 +391,17 @@ pub struct HashmapMergeFrame {
     children: [MaybeUninit<u64>; 16],
 }
 
+/// `PSTACK_TOP` after a `PSTACK_POP` in `merge_nodes`.
+// Port of erts/emulator/beam/erl_map.c (hashmap_merge, `sp = PSTACK_POP(s)`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn top_frame<'s, const N: usize>(
+    stack: &'s mut PStack<'_, HashmapMergeFrame, N>,
+) -> &'s mut HashmapMergeFrame {
+    // SAFETY: the merge pops only while `ctx.lvl > 0`, so the parent frame pushed at the bit
+    // clash is still on the stack; restore leaves the saved stack's top frame in place.
+    unsafe { stack.top_unchecked() }
+}
+
 impl HashmapMergeFrame {
     /// Initialize the three fields set by `PSTACK_PUSH` at a bit clash.
     #[inline(always)]
@@ -498,9 +510,9 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     allocated: usize,
     pairs: impl Iterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     if allocated == 0 {
-        return Ok(crate::empty_flatmap(heap));
+        return crate::empty_flatmap(heap);
     }
 
     let words = 3 + 1 + 2 * allocated;
@@ -560,6 +572,55 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
         }
         tuple_arity.write(bits(term((size as u64) << 6)));
         mp.add(1).write(bits(term(size as u64)));
-        Ok(boxed(mp))
+        boxed(mp)
+    }
+}
+
+/// The `Eterm *hp` and `Eterm res` locals of an erts cons-building loop over one
+/// `HAlloc(2 * cells)` block.
+///
+/// Port of the `hp = HAlloc(p, 2 * n); … res = CONS(hp, value, res); hp += 2;` loops in
+/// erts/emulator/beam/erl_map.c (maps_keys_1_helper, hashmap_keys, hashmap_values,
+/// hashmap_from_validated_list), OTP-29.1.1. It outlives one call only as a YCF local of a
+/// yielded BIF, whose process has GC disabled meanwhile, so `hp` stays valid.
+pub struct ConsCursor {
+    hp: usize,
+    res: Term,
+}
+
+impl ConsCursor {
+    /// `hp = HAlloc(p, 2 * cells); res = NIL;`.
+    #[inline(always)]
+    pub fn halloc<H: HeapAlloc + ?Sized>(heap: &mut H, cells: usize) -> Self {
+        Self {
+            hp: heap.alloc_halloc(2 * cells) as usize,
+            res: Term::NIL,
+        }
+    }
+
+    /// `res = CONS(hp, head, res); hp += 2;`.
+    #[inline(always)]
+    pub fn cons(&mut self, head: Term) {
+        self.res = self.cell(head, self.res);
+    }
+
+    /// `CONS(hp, head, tail); hp += 2;` as an independent cell, e.g. a HAMT leaf `[Key | Value]`.
+    #[inline(always)]
+    pub fn cell(&mut self, head: Term, tail: Term) -> Term {
+        let hp = self.hp as *mut u64;
+        // SAFETY: `hp` is inside the `HAlloc(2 * cells)` block this cursor was created over,
+        // and the callers write at most `cells` cells, as the erts loops do.
+        unsafe {
+            hp.write(bits(head));
+            hp.add(1).write(bits(tail));
+        }
+        self.hp += 2 * std::mem::size_of::<u64>();
+        term(hp as u64 | 1)
+    }
+
+    /// The list built so far (`res`).
+    #[inline(always)]
+    pub fn res(&self) -> Term {
+        self.res
     }
 }

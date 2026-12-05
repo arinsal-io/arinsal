@@ -351,9 +351,8 @@ pub(crate) fn beam_jit_call_nif(
     arity: usize,
 ) -> Term {
     let Some(fptr) = crate::natives::raw::nif_fptr(fp) else {
-        if let Some(exc) = crate::raw::beam_common_ffi::exception_fields(c_p.cast()) {
-            exc.freason = arinsal_term::exc::EXC_BADARG;
-        }
+        crate::raw::beam_common_ffi::exception_fields(c_p.cast()).freason =
+            arinsal_term::exc::EXC_BADARG;
         return Term::NON_VALUE;
     };
     let lib = crate::natives::raw::nif_mod(nif_mod);
@@ -693,9 +692,7 @@ extern "C" fn execute_nif(
     let ep = current_nfunc(proc);
     let fp = crate::erl_nfunc_sched::nfunc_at(ep).func;
     let result = crate::natives::raw::call_nif_fn(fp, env, argc, argv);
-    let freason = crate::raw::beam_common_ffi::exception_fields(proc.cast())
-        .expect("the running NIF has exception fields")
-        .freason;
+    let freason = crate::raw::beam_common_ffi::exception_fields(proc.cast()).freason;
     if !result.is_non_value() || freason != arinsal_term::exc::TRAP {
         // Done (not rescheduled).
         if arinsal_nif::enif_has_pending_exception(env, std::ptr::null_mut()) == 0 {
@@ -703,9 +700,8 @@ extern "C" fn execute_nif(
         } else {
             erts_nfunc_cleanup_nif_mod(crate::erl_nfunc_sched::nfunc_at(ep));
             // Restore the original info for the error and clear the wrapper in handle_error().
-            crate::raw::beam_common_ffi::exception_fields(proc.cast())
-                .expect("the running NIF has exception fields")
-                .freason |= arinsal_term::exc::EXF_RESTORE_NFUNC;
+            crate::raw::beam_common_ffi::exception_fields(proc.cast()).freason |=
+                arinsal_term::exc::EXF_RESTORE_NFUNC;
         }
     }
     result
@@ -747,9 +743,8 @@ extern "C" fn dirty_nif_exception(
     erts_nfunc_cleanup_nif_mod(ep.get_mut());
     let ret = arinsal_nif::enif_raise_exception(env, exception);
     // Restore the original info for the error and clear the wrapper in handle_error().
-    crate::raw::beam_common_ffi::exception_fields(proc.cast())
-        .expect("the running NIF has exception fields")
-        .freason |= arinsal_term::exc::EXF_RESTORE_NFUNC;
+    crate::raw::beam_common_ffi::exception_fields(proc.cast()).freason |=
+        arinsal_term::exc::EXF_RESTORE_NFUNC;
     ret
 }
 
@@ -1684,8 +1679,13 @@ pub(super) fn send_message(
     let Ok(message) = prepare_send_message(c_p, pid, message, msg_env) else {
         return false;
     };
-    if crate::native_hooks::process_from_header(c_p.cast())
-        .is_some_and(|sender| crate::trace::is_c_p_traced_fl(sender, crate::trace::SEND))
+    // erl_nif.c:1000 `if (c_p)`: a NIF called outside a process (a resource `down`
+    // callback, a NIF thread) has no `c_p`.
+    if !c_p.is_null()
+        && crate::trace::is_c_p_traced_fl(
+            crate::proc_create::raw::process_from_header(c_p.cast()),
+            crate::trace::SEND,
+        )
     {
         // Port of erts/emulator/beam/erl_nif.c:998-1008 (enif_send), OTP-29.1.1.
         arinsal_nif::flush_env(env);

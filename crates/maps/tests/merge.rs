@@ -89,7 +89,7 @@ fn shared_size(roots: &[Term], seen: &mut HashSet<usize>) -> usize {
 
 fn int_map(heap: &mut VecHeap, keys: impl Iterator<Item = i64>, value_offset: i64) -> Term {
     let pairs: Vec<_> = keys.map(|k| (small(k), small(k + value_offset))).collect();
-    from_list(&pairs, heap).unwrap()
+    from_list(&pairs, heap)
 }
 
 fn keys_line(map: Term) -> String {
@@ -190,8 +190,7 @@ fn merge_deep_hash_prefix_matches_otp() {
             .map(|key| (small(key), small(-key)))
             .collect::<Vec<_>>(),
         &mut heap,
-    )
-    .unwrap();
+    );
     assert_eq!(
         keys_line(merge(left, right, &mut heap).unwrap()),
         expected[0]
@@ -304,8 +303,8 @@ fn small_young_heap_spills_map_results_into_heap_fragments() {
     assert_eq!(arinsal_maps::to_list(merged).unwrap().len(), 400);
     let attempts: [(&Attempt<'_>, usize, &str); 3] = [
         (&|h| merge(flat_left, right, h), 271, "merge"),
-        (&|h| from_list(&pairs, h), 250, "from_list"),
-        (&|h| from_keys(&keys, small(0), h), 250, "from_keys"),
+        (&|h| Ok(from_list(&pairs, h)), 250, "from_list"),
+        (&|h| Ok(from_keys(&keys, small(0), h)), 250, "from_keys"),
     ];
     for (attempt, expected_len, operation) in attempts {
         let mut tiny = ProcessHeap::with_words(16);
@@ -351,8 +350,8 @@ fn differential_from_list_and_from_keys() {
     for (index, &(n, d)) in cases.iter().enumerate() {
         let pairs: Vec<_> = (1..=n).map(|k| (small(k % d), small(k))).collect();
         let keys: Vec<_> = (1..=n).map(|k| small(k % d)).collect();
-        let m = from_list(&pairs, &mut heap).unwrap();
-        let f = from_keys(&keys, small(7), &mut heap).unwrap();
+        let m = from_list(&pairs, &mut heap);
+        let f = from_keys(&keys, small(7), &mut heap);
         assert_eq!(keys_line(m), lines[3 * index], "from_list {n} {d}");
         assert_eq!(keys_line(f), lines[3 * index + 1], "from_keys {n} {d}");
         let sizes = format!(

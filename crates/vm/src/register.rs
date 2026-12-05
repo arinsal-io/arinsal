@@ -215,7 +215,7 @@ pub(crate) fn registered(c_p: *mut arinsal_term::NativeAbi) -> Term {
     if need == 0 {
         return Term::NIL;
     }
-    let process = crate::native_hooks::process_from_header(c_p).expect("registered/0 has a caller");
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let mut heap = crate::ProcessHeapHandle(&mut process.heap);
     let mut block = HeapReservation::new(&mut heap, need);
     let mut builder = TermBuilder::new(&mut block);

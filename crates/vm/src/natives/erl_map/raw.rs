@@ -77,7 +77,7 @@ impl MapBuildWalk {
         // BIF_ERROR exits before that write.
         let mut remaining_reds = *reds;
         if self.hashmap_builder.is_some() {
-            return self.step_hashmap(heap, reds, random);
+            return Ok(self.step_hashmap(heap, reds, random));
         }
 
         if self.leaf_builder.is_none() {
@@ -122,18 +122,13 @@ impl MapBuildWalk {
                     cursor = cons.tail();
                     Some(Self::pair(fill, item))
                 });
-                let result = arinsal_maps::from_small_pairs(size, pairs, heap)
-                    .map(Some)
-                    .map_err(|_| Self::badarg());
-                if result.is_ok() {
-                    *reds = remaining_reds;
-                }
-                return result;
+                let result = arinsal_maps::from_small_pairs(size, pairs, heap);
+                *reds = remaining_reds;
+                return Ok(Some(result));
             }
 
             self.cursor = self.list;
-            self.leaf_builder =
-                Some(HashmapFromPairs::new(size, heap).map_err(|_| Self::badarg())?);
+            self.leaf_builder = Some(HashmapFromPairs::new(size, heap));
         }
 
         let mut cursor = self.cursor;
@@ -142,7 +137,7 @@ impl MapBuildWalk {
         if self.leaf_pending {
             let cons = Cons::list_val(cursor).expect("yielded on a cons");
             let (key, value) = Self::pair(fill, cons.head());
-            builder.push(key, value).map_err(|_| Self::badarg())?;
+            builder.push(key, value);
             cursor = cons.tail();
             self.leaf_pending = false;
         }
@@ -155,17 +150,15 @@ impl MapBuildWalk {
                 return Ok(None);
             }
             let (key, value) = Self::pair(fill, cons.head());
-            builder.push(key, value).map_err(|_| Self::badarg())?;
+            builder.push(key, value);
             cursor = cons.tail();
         }
 
         let builder = self.leaf_builder.take().expect("hashmap leaf builder");
         self.hashmap_builder = Some(builder.finish_leaves(heap.0));
         let result = self.step_hashmap(heap, &mut remaining_reds, random);
-        if result.is_ok() {
-            *reds = remaining_reds;
-        }
-        result
+        *reds = remaining_reds;
+        Ok(result)
     }
 
     // Port of erl_map.c:534-591 (factory completion, array free, flatmap conversion).
@@ -174,21 +167,13 @@ impl MapBuildWalk {
         heap: &mut ProcessHeapHandle<'_>,
         reds: &mut i64,
         random: &mut impl FnMut() -> u32,
-    ) -> Result<Option<Term>, MapError> {
-        let mut remaining_reds = *reds;
-        let result = self
+    ) -> Option<Term> {
+        let map = self
             .hashmap_builder
             .as_mut()
             .expect("hashmap builder")
-            .step(&mut remaining_reds, heap.0, random)
-            .map_err(|_| Self::badarg());
-        if result.is_ok() {
-            *reds = remaining_reds;
-        }
-        let Some(map) = result? else {
-            return Ok(None);
-        };
+            .step(reds, heap.0, random)?;
         self.hashmap_builder = None;
-        Ok(Some(arinsal_maps::flatmap_if_small(map, heap)))
+        Some(arinsal_maps::flatmap_if_small(map, heap))
     }
 }

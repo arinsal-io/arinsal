@@ -122,9 +122,7 @@ pub extern "C" fn raw_raise(
     value_raw: u64,
     header: *mut arinsal_beamasm::ProcessHeader,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::process_from_header(header) else {
-        return 1;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let class_term = crate::native_hooks::from_raw(class_raw);
     let class = match class_term.as_atom() {
         Some(atom) if atom == arinsal_term::atoms::ERROR => arinsal_term::exc::Class::Error,
@@ -149,9 +147,7 @@ pub extern "C" fn build_stacktrace(
     header: *mut arinsal_beamasm::ProcessHeader,
     trace_raw: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     let trace = crate::native_hooks::from_raw(trace_raw);
     crate::native_hooks::raw(stacktrace::build_stacktrace(process, trace))
 }

@@ -148,9 +148,7 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = bif_args::<1>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -175,9 +173,7 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
 /// `erlang:trace_info/2`.
 // Port of erts/emulator/beam/erl_bif_trace.c:1386 (trace_info_2), OTP-29.1.1.
 pub(crate) extern "C" fn trace_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args @ [spec, item] = bif_args::<2>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -202,9 +198,7 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args @ [session, spec, item] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -237,9 +231,7 @@ pub(crate) extern "C" fn erts_internal_trace_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args @ [spec, how, flags] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -261,9 +253,7 @@ pub(crate) extern "C" fn erts_internal_trace_4(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args @ [session, spec, how, flags] = bif_args::<4>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -288,9 +278,7 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args @ [spec, pattern, flags] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -311,9 +299,7 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_4(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args @ [session, spec, pattern, flags] = bif_args::<4>(reg);
     if !try_seize_code_mod_permission(process) {
         return erts_bif_prep_yield(
@@ -660,9 +646,7 @@ fn trace_info_finisher(_data: *mut ()) {
 
 // Port of erts/emulator/beam/erl_bif_trace.c:2103 (bif_trace_info_finish_trap), OTP-29.1.1.
 extern "C" fn bif_trace_info_finish_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [arg] = bif_args::<1>(reg);
     let state = TRACE_INFO_STATE
         .with_pending(Option::take)
@@ -1387,8 +1371,7 @@ fn trace_info_tracee(
     if tracee.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
         return Term::atom(atoms::UNDEFINED);
     }
-    let c_p = crate::native_hooks::process_from_header(c_p.cast())
-        .expect("trace-info RPC runs in its receiver");
+    let c_p = crate::proc_create::raw::process_from_header(c_p.cast());
     let (mut fragment, value) = if let Some(session) = session {
         let (flags, tracer) = crate::trace::trace_info_tracee(c_p, session.key());
         if key == Term::atom(atoms::FLAGS) {

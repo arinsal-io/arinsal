@@ -659,9 +659,7 @@ fn dirty_test(
     arg2: Term,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     if arg_name(arg1).as_deref() == Some("reschedule") {
         // Reschedule operation after decrement of two until we reach zero. Switch between
         // dirty scheduler types when 'n' is evenly divided by 4. If the initial value wasn't
@@ -735,9 +733,7 @@ fn dirty_test(
 /// `erts_debug:flat_size/1`.
 // Port of erts/emulator/beam/beam_debug.c (erts_debug_flat_size_1), OTP-29.1.1.
 pub(crate) extern "C" fn flat_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::raw(
         TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))

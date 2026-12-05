@@ -34,9 +34,7 @@ impl Fail {
 /// `BIF_ERROR(c_p, freason)` with `c_p->fvalue` set when erts stores a tagged value.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 fn bif_error_value(c_p: *mut ProcessHeader, freason: u64, fvalue: Term) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     process.heap.abi.exc.freason = freason;
     process.heap.abi.exc.fvalue = fvalue.word();
     arinsal_term::THE_NON_VALUE
@@ -61,9 +59,7 @@ pub(crate) fn field_id(process: &mut Process, module: Atom, name: Atom, key: Ter
 /// `records:create/4`.
 // Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
 pub(crate) extern "C" fn records_create_4(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [module, name, fs, opts] = crate::bif_table::bif_args::<4>(reg);
     let (Some(module_atom), Some(name_atom)) = (module.as_atom(), name.as_atom()) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, name);
@@ -116,9 +112,7 @@ fn create(
 /// `records:update/4`.
 // Port of erts/emulator/beam/erl_record.c (records_update_4), OTP-29.1.1.
 pub(crate) extern "C" fn records_update_4(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let args = crate::bif_table::bif_args::<4>(reg);
     ret(c_p, update(process, &args))
 }
@@ -229,9 +223,7 @@ pub(crate) extern "C" fn records_get_field_names_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [record] = crate::bif_table::bif_args::<1>(reg);
     let Some(snapshot) = record.record_snapshot() else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
@@ -269,9 +261,7 @@ pub(crate) extern "C" fn records_get_definition_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [module, name] = crate::bif_table::bif_args::<2>(reg);
     let (Some(module), Some(name)) = (module.as_atom(), name.as_atom()) else {
         return bif_badarg(c_p);

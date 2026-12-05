@@ -228,9 +228,7 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     i: u64,
 ) -> u64 {
     let [mut accumulator, mut magic_ref] = bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
     let result = magic_ref.with_magic_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
         let state = &mut state.0;
@@ -263,9 +261,7 @@ pub(crate) extern "C" fn ptab_list_continue_2(
 }
 
 fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
 
     let ptab = if processes {

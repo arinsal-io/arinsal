@@ -908,6 +908,17 @@ fn check(cases: &[Case]) {
 
 /// [`check`] against a reference node started with `erl_args`.
 fn check_with(cases: &[Case], erl_args: &[&str]) {
+    // `+S N` is for both nodes: the Arinsal node reads it from `request_eval_plus_s` when it
+    // boots (`common::node`), so it must be recorded before the first `node()` call. Otherwise
+    // the slices run on every CPU while the reference runs on one, and trace delivery and
+    // slice budgets vary with the load.
+    if let Some(schedulers) = erl_args
+        .windows(2)
+        .find(|pair| pair[0] == "+S")
+        .and_then(|pair| pair[1].parse().ok())
+    {
+        arinsal_vm::Vm::request_eval_plus_s(schedulers);
+    }
     let reference =
         RefErl::start_with_erl_args(erl_args).expect("OTP 29.1.1 is required for this test");
     let source = arinsal_difftest::scale_hang_limits(&source(cases));

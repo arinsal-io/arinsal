@@ -48,9 +48,8 @@ pub(crate) extern "C" fn erts_gc_after_bif_call_lhf(
     regs: *mut u64,
     arity: u64,
 ) -> u64 {
-    let Some((p, registers)) = crate::native_hooks::enter_runtime_after_bif(c_p, regs) else {
-        return result;
-    };
+    let p = crate::proc_create::raw::process_from_header(c_p);
+    let registers = crate::proc_create::raw::registers_at(regs);
     crate::erl_gc::erts_gc_after_bif_call_lhf(
         p,
         live_hf_end,

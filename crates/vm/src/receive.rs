@@ -976,9 +976,7 @@ impl Process {
 // inserted, with the scheduler data the process reaches through `c_p`.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::ProcessHeader) -> u64 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
-        return 0;
-    };
+    let process = crate::proc_create::raw::process_from_header(header);
     crate::proc_create::raw::fetch_signals(process);
     match process.reserve_receive_marker() {
         Ok(marker) => crate::native_hooks::raw(marker),
@@ -996,12 +994,11 @@ pub extern "C" fn erts_msgq_recv_marker_bind(
     marker: u64,
     reference: u64,
 ) {
-    if let Some(process) = crate::native_hooks::enter_runtime(header) {
-        process.bind_receive_marker(
-            crate::native_hooks::from_raw(marker),
-            crate::native_hooks::from_raw(reference),
-        );
-    }
+    let process = crate::proc_create::raw::process_from_header(header);
+    process.bind_receive_marker(
+        crate::native_hooks::from_raw(marker),
+        crate::native_hooks::from_raw(reference),
+    );
 }
 
 /// Clears the marker of a reference (`recv_marker_clear`).
@@ -1010,9 +1007,8 @@ pub extern "C" fn erts_msgq_recv_marker_clear(
     header: *mut arinsal_beamasm::ProcessHeader,
     reference: u64,
 ) {
-    if let Some(process) = crate::native_hooks::enter_runtime(header) {
-        process.clear_receive_marker(crate::native_hooks::from_raw(reference));
-    }
+    let process = crate::proc_create::raw::process_from_header(header);
+    process.clear_receive_marker(crate::native_hooks::from_raw(reference));
 }
 
 /// Moves the save pointer to the marker of a reference (`recv_marker_use`).
@@ -1021,9 +1017,8 @@ pub extern "C" fn erts_msgq_recv_marker_set_save(
     header: *mut arinsal_beamasm::ProcessHeader,
     reference: u64,
 ) {
-    if let Some(process) = crate::native_hooks::enter_runtime(header) {
-        process.use_receive_marker(crate::native_hooks::from_raw(reference));
-    }
+    let process = crate::proc_create::raw::process_from_header(header);
+    process.use_receive_marker(crate::native_hooks::from_raw(reference));
 }
 
 /// `erts_proc_sig_receive_helper`, called by `i_loop_rec_shared` when the message queue is
@@ -1040,9 +1035,6 @@ pub extern "C" fn erts_proc_sig_receive_helper(
     msgpp: *mut u64,
     get_outp: *mut i32,
 ) -> i32 {
-    if c_p.is_null() {
-        return 0;
-    }
     let c_p = c_p.cast::<Process>();
     let result = Process::receive_helper(c_p, fcalls, neg_o_reds);
     let (consumed, message, get_out) = match result {
@@ -1063,9 +1055,8 @@ pub extern "C" fn erts_proc_sig_receive_helper(
 /// Advances the save pointer (`loop_rec_end`).
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessHeader) {
-    if let Some(process) = crate::native_hooks::enter_runtime(header) {
-        process.loop_rec_end();
-    }
+    let process = crate::proc_create::raw::process_from_header(header);
+    process.loop_rec_end();
 }
 
 #[cfg(test)]
