@@ -219,11 +219,13 @@ fn kqueue_apply(
     loop {
         // SAFETY: changes contain descriptor IDs managed by check_io, and the result buffer has
         // `result_capacity` writable slots. kqueue copies both lists during this nonblocking call.
+        // With no result slots this is erl_poll.c's `kevent(kp_fd, evts, len, NULL, 0, &ts)`;
+        // rustix's `spare_capacity` asserts a nonzero capacity, so pass the empty slice.
         match unsafe {
             kqueue::kevent_timespec(
                 queue.as_fd(),
                 changes,
-                spare_capacity(&mut results),
+                results.spare_capacity_mut(),
                 Some(&timeout),
             )
         } {
