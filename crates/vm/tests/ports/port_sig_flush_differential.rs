@@ -17,7 +17,7 @@ const SOURCE: &str = r#"
 -export([run/1]).
 
 run(port_info_after_self_send) ->
-    P = open_port({spawn_executable, "/bin/true"}, [exit_status]),
+    P = open_port({spawn_executable, "/usr/bin/true"}, [exit_status]),
     self() ! a,
     self() ! b,
     Info = erlang:port_info(P, connected),

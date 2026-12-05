@@ -1109,8 +1109,13 @@ fromfd_close() ->
     {ok, A} = socket:open(inet, dgram, udp),
     ok = socket:bind(A, loop4()),
     {ok, Fd} = socket:getopt(A, {otp, fd}),
-    {ok, N} = socket:open(Fd, #{dup => false}),
-    {ok, D} = socket:open(Fd, #{dup => true}),
+    %% Without SO_DOMAIN (Darwin) prim_socket_nif.c needs the domain of an fd socket given.
+    Domain = case os:type() of
+                 {unix, darwin} -> #{domain => inet};
+                 _ -> #{}
+             end,
+    {ok, N} = socket:open(Fd, Domain#{dup => false}),
+    {ok, D} = socket:open(Fd, Domain#{dup => true}),
     Types = [maps:get(ctype, socket:info(X)) =:= normal || X <- [A, N, D]],
     C1 = socket:close(N),
     After1 = element(1, socket:sockname(A)),
