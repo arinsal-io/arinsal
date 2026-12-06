@@ -6,7 +6,6 @@ use crate::{
 };
 use arinsal_term::raw::pstack::PStack;
 use arinsal_term::{HeapAlloc, Term, exact_eq, internal_hash};
-use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
 /// Insert in a HAMT already selected by the caller's map-header check.
@@ -342,7 +341,7 @@ pub(crate) fn merge_collision_node<H: HeapAlloc + ?Sized>(
             let key_a = term(a.raw_ptr().read());
             let key_b = term(b.raw_ptr().read());
             let order = arinsal_term::cmp_exact(key_a, key_b);
-            if order == Ordering::Less {
+            if order < 0 {
                 hp.write(bits(a));
                 src_a.advance();
                 sz_a -= 1;
@@ -350,7 +349,7 @@ pub(crate) fn merge_collision_node<H: HeapAlloc + ?Sized>(
                 hp.write(bits(b));
                 src_b.advance();
                 sz_b -= 1;
-                if order == Ordering::Equal {
+                if order == 0 {
                     src_a.advance();
                     sz_a -= 1;
                     arity -= 1;

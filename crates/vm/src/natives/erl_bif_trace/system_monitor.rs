@@ -2,7 +2,6 @@
 //! system_monitor), OTP-29.1.1.
 
 use super::{SessionRef, badarg, erts_trace_session_0};
-use crate::Process;
 use crate::erl_trace::system_monitor::{LARGE_HEAP, LONG_GC, LONG_MSGQ, LONG_SCHEDULE, Settings};
 use crate::process::ErtsSchedulerData;
 use crate::trace::{ErtsTraceSession, Tracer, raw::reference, term_to_session};
@@ -18,16 +17,16 @@ pub(super) fn resolve(term: Term) -> Result<SessionRef, u64> {
     }
 }
 
-pub(super) fn get(process: &mut Process, session: &ErtsTraceSession) -> Term {
+pub(super) fn get(p: &mut crate::CP<'_>, session: &ErtsTraceSession) -> Term {
     let receiver = session.system_monitor.receiver();
     if receiver == Term::NIL {
         return Term::atom(atoms::UNDEFINED);
     }
-    make_result(process, session, receiver)
+    make_result(p, session, receiver)
 }
 
 // Port of erl_bif_trace.c (system_monitor_make_list), OTP-29.1.1.
-pub(super) fn make_result(process: &mut Process, session: &ErtsTraceSession, tag: Term) -> Term {
+pub(super) fn make_result(p: &mut crate::CP<'_>, session: &ErtsTraceSession, tag: Term) -> Term {
     let settings = session.system_monitor.settings();
     let uint_words = |value| 2 * usize::from(value > arinsal_term::MAX_SMALL as u64);
     let mut words =
@@ -42,7 +41,7 @@ pub(super) fn make_result(process: &mut Process, session: &ErtsTraceSession, tag
         }
     }
     let mut list = Term::NIL;
-    let mut heap = HeapReservation::new(&mut process.heap, words);
+    let mut heap = HeapReservation::new(p.heap_mut(), words);
     let mut builder = TermBuilder::new(&mut heap);
     if settings.long_msgq_off >= 0 {
         let off = builder.int_from_u64(settings.long_msgq_off as u64);
@@ -128,8 +127,7 @@ fn apply_option(want: &mut Settings, term: Term) -> Option<()> {
 
 // Port of erl_bif_trace.c (system_monitor), OTP-29.1.1.
 pub(super) fn set(
-    process: &mut Process,
-    c_p: &crate::erl_process::Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     session: &ErtsTraceSession,
     receiver: Term,
@@ -165,7 +163,7 @@ pub(super) fn set(
                     Term::NIL
                 } else {
                     let pid = Pid::from_term(receiver).ok_or_else(badarg)?;
-                    erts_pid2proc(esdp, c_p, ERTS_PROC_LOCK_MAIN, pid, 0, 0, |_| ())
+                    erts_pid2proc(esdp, p.proc_ptr(), ERTS_PROC_LOCK_MAIN, pid, 0, 0, |_| ())
                         .map_err(|_| badarg())?;
                     receiver
                 };
@@ -174,7 +172,7 @@ pub(super) fn set(
                         receiver,
                         ..Settings::EMPTY
                     },
-                    get(process, session),
+                    get(p, session),
                 )
             };
             while let Ok(cell) = Cons::try_from(list) {

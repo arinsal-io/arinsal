@@ -91,12 +91,12 @@ pub fn erts_proclist_to_port(plp: ErtsProcListEntry) -> PortProcListEntry {
 /// table and by the process itself once it is FREE. The process table interval is moved
 /// past `p`'s, so a later incarnation of the same pid never matches the element.
 // Port of erts/emulator/beam/erl_process.c:1489 (proclist_create), OTP-29.1.1.
-pub fn erts_proclist_create(p: &Process) -> ErtsProcListEntry {
+pub fn erts_proclist_create(p: &super::ProcRef) -> ErtsProcListEntry {
     let started_interval = p.started_interval();
     erts_proc().ensure_later_interval_nob(started_interval);
     let free = p.proc_state().load(std::sync::atomic::Ordering::Acquire) & super::psflg::FREE;
     let u = if free != 0 {
-        ErtsProcListU::P(super::ProcPtr::of(p).inc_refc())
+        ErtsProcListU::P(p.clone())
     } else {
         ErtsProcListU::Pid(p.pid().data())
     };

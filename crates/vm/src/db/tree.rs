@@ -11,7 +11,6 @@ use crate::db::dbterm::{
 use crate::db::flxctr::FlxCtr;
 use smallvec::SmallVec;
 use std::cell::UnsafeCell;
-use std::cmp::Ordering;
 use std::sync::atomic::AtomicUsize;
 
 // Port of erl_db_tree_util.h (STACK_NEED): 90 entries on 64-bit, 50 on 32-bit.
@@ -258,7 +257,7 @@ impl TreeRoot {
         let stack = self.get_static_stack(counters);
         if let Some(node) = stack.as_ref().and_then(|stack| stack.top(&self.root)) {
             let obj_key = node.key(keypos);
-            if key == obj_key || cmp(key, obj_key) == Ordering::Equal {
+            if key == obj_key || cmp(key, obj_key) == 0 {
                 return Some(&node.data);
             }
         }
@@ -348,10 +347,13 @@ impl Node {
     pub(super) fn get(root: &Link, key: Term, keypos: usize) -> Option<&StoredTerm> {
         let mut node = root.as_deref();
         while let Some(current) = node {
-            match cmp(key, current.key(keypos)) {
-                Ordering::Equal => return Some(current),
-                Ordering::Less => node = current.prefix.left.as_deref(),
-                Ordering::Greater => node = current.prefix.right.as_deref(),
+            let res = cmp(key, current.key(keypos));
+            if res < 0 {
+                node = current.prefix.left.as_deref();
+            } else if res > 0 {
+                node = current.prefix.right.as_deref();
+            } else {
+                return Some(current);
             }
         }
         None

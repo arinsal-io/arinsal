@@ -33,7 +33,7 @@ pub struct SchedulerData {
     pub(crate) current_nif: std::cell::Cell<Option<crate::natives::nif::CurrentNif>>,
     /// `esdp->dirty_shadow_process` of a dirty scheduler (`None` on a normal one, and while a
     /// dirty job runs on it).
-    pub(crate) dirty_shadow_process: std::cell::Cell<Option<Box<crate::Process>>>,
+    pub(crate) dirty_shadow_process: std::cell::Cell<Option<crate::EmptyProcess>>,
     /// `esdp->u.ets_tables`: tables linked by the scheduler that created them.
     pub(crate) ets_tables: crate::db::SchedulerTables,
     /// `esdp->aux_work_data.yield.ets_all`: yielded ETS listing work.
@@ -97,13 +97,14 @@ pub(crate) fn switched_out_live(process: &Process) -> usize {
 
 // g_proc_sched. `erlang:apply/3` is the continuation erts installs after
 // `erts_hibernate` and the body of `erts_internal:spawn_init/1`.
-impl Process {
+impl crate::CP<'_> {
     /// `p->i = beam_run_process; p->arity = 3`: the process starts like any switched-out one,
     /// resuming at its code address with three live registers.
     // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process), OTP-29.1.1.
     pub(crate) fn set_run_process_entry(&mut self) -> Result<(), VmError> {
-        self.heap.abi.i = crate::beam_jit_main::beam_run_process() as *const _;
-        self.heap.abi.arity = 3;
+        let abi = &mut self.heap_mut().abi;
+        abi.i = crate::beam_jit_main::beam_run_process() as *const _;
+        abi.arity = 3;
         Ok(())
     }
 
@@ -118,8 +119,8 @@ impl Process {
         args: Term,
         arity: usize,
     ) -> Result<(), VmError> {
-        self.set_arity_arg_reg(3);
-        let arg_reg = self.arg_reg_mut();
+        crate::proc_create::set_arity_arg_reg(&mut self.heap_mut().abi, 3);
+        let arg_reg = crate::proc_create::arg_reg_mut(&mut self.heap_mut().abi);
         arg_reg[0] = Term::atom(module);
         arg_reg[1] = Term::atom(function);
         arg_reg[2] = args;
@@ -136,25 +137,23 @@ impl Process {
         function: arinsal_term::Atom,
         arity: usize,
     ) {
-        self.heap.abi.u.get_mut().initial = arinsal_term::ErtsCodeMfa {
+        let abi = &mut self.heap_mut().abi;
+        abi.u.get_mut().initial = arinsal_term::ErtsCodeMfa {
             module: Term::atom(module).tagged_word(),
             function: Term::atom(function).tagged_word(),
             arity,
         };
-        self.heap.abi.current = self.heap.abi.u.get().cast();
+        abi.current = abi.u.get().cast();
     }
 
     /// The stack of a new process: `p->stop[0] = make_cp(beam_normal_exit)`, the return
     /// address of its first function (ERTS_FRAME_LAYOUT_RA).
     // Port of erts/emulator/beam/erl_process.c:12598-12620 (erl_create_process), OTP-29.1.1.
     pub(crate) fn erl_create_process_stack(&mut self) -> Result<(), VmError> {
-        debug_assert_eq!(
-            self.heap.stack_words(),
-            0,
-            "a new process has an empty stack"
-        );
-        if !self.heap.reserve_stack(1)
-            || !self.heap.stack_set(
+        let heap = self.heap_mut();
+        debug_assert_eq!(heap.stack_words(), 0, "a new process has an empty stack");
+        if !heap.reserve_stack(1)
+            || !heap.stack_set(
                 0,
                 crate::proc_create::native_continuation_term(
                     crate::beam_jit_main::beam_normal_exit(),

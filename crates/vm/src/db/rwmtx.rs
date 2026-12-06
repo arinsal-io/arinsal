@@ -134,20 +134,6 @@ impl Default for RwMtx {
 }
 
 impl RwMtx {
-    /// The caller's reader group is used only by a frequent-read lock.
-    #[inline(always)]
-    pub(in crate::db) fn calling_reader_group(&self) -> usize {
-        if self.is_frequent_read() {
-            arinsal_term::current_reader_group()
-        } else {
-            0
-        }
-    }
-
-    pub(in crate::db) fn is_frequent_read(&self) -> bool {
-        self.readers.is_some()
-    }
-
     /// Bytes of the separately allocated reader array: one cache line for each reader group and
     /// one more, as `ethr_rwmutex_size` of a frequent-read lock; a normal lock has none.
     // Port of erts/lib_src/common/ethr_mutex.c (ethr_rwmutex_size), OTP-29.1.1.
@@ -239,10 +225,11 @@ impl RwMtx {
         true
     }
 
-    /// `ethr_rwmutex_tryrlock`; `group` is the caller's reader group (frequent-read type).
-    pub fn try_read_lock(&self, group: usize) -> bool {
+    /// `ethr_rwmutex_tryrlock`; a frequent-read lock takes the caller's reader group here
+    /// (`tse->rgix`).
+    pub fn try_read_lock(&self) -> bool {
         if self.readers.is_some() {
-            return self.freq_read_lock(group, true);
+            return self.freq_read_lock(arinsal_term::current_reader_group(), true);
         }
         let mut expected = 0;
         let mut tries = 0;
@@ -265,11 +252,12 @@ impl RwMtx {
         }
     }
 
-    /// `ethr_rwmutex_rlock`.
+    /// `ethr_rwmutex_rlock`; a frequent-read lock takes the caller's reader group here
+    /// (`tse->rgix`).
     #[inline]
-    pub fn read_lock(&self, group: usize) {
+    pub fn read_lock(&self) {
         if self.readers.is_some() {
-            self.freq_read_lock(group, false);
+            self.freq_read_lock(arinsal_term::current_reader_group(), false);
             return;
         }
         let mut expected = 0;
@@ -292,11 +280,12 @@ impl RwMtx {
         }
     }
 
-    /// `ethr_rwmutex_runlock`.
+    /// `ethr_rwmutex_runlock`; the group is the one `read_lock` took, as the thread cannot change
+    /// it while it holds a frequent-read lock.
     #[inline]
-    pub fn read_unlock(&self, group: usize) {
+    pub fn read_unlock(&self) {
         if let Some(readers) = &self.readers {
-            let slot = &readers.slots[group & readers.mask];
+            let slot = &readers.slots[arinsal_term::current_reader_group() & readers.mask];
             let act = slot.readers.fetch_sub(1, Ordering::Release) - 1;
             fence(Ordering::SeqCst);
             if act == 0 {
@@ -1094,7 +1083,7 @@ mod tests {
                 fn a_waiting_writer_blocks_new_readers_then_hands_over() {
                     let lock = Arc::new($new());
                     let value = Arc::new(AtomicUsize::new(0));
-                    lock.read_lock(0);
+                    lock.read_lock();
                     let writer = {
                         let lock = Arc::clone(&lock);
                         let value = Arc::clone(&value);
@@ -1108,12 +1097,12 @@ mod tests {
                     while lock.flgs.load(Ordering::Acquire) & W_WAIT_FLG == 0 {
                         std::thread::yield_now();
                     }
-                    assert!(!lock.try_read_lock(0), "the write-wait bit stops readers");
-                    lock.read_unlock(0);
+                    assert!(!lock.try_read_lock(), "the write-wait bit stops readers");
+                    lock.read_unlock();
                     writer.join().unwrap();
-                    lock.read_lock(0);
+                    lock.read_lock();
                     assert_eq!(value.load(Ordering::Relaxed), 1);
-                    lock.read_unlock(0);
+                    lock.read_unlock();
                 }
 
                 #[test]
@@ -1126,9 +1115,9 @@ mod tests {
                         let lock = Arc::clone(&lock);
                         let value = Arc::clone(&value);
                         threads.push(std::thread::spawn(move || {
-                            lock.read_lock(0);
+                            lock.read_lock();
                             let result = value.load(Ordering::Relaxed);
-                            lock.read_unlock(0);
+                            lock.read_unlock();
                             result
                         }));
                     }

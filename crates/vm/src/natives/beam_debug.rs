@@ -24,7 +24,7 @@ pub(crate) extern "C" fn erts_debug_copy_shared_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut process = crate::CP::bif_p(c_p);
     let [term, flag] = crate::bif_table::bif_args::<2>(reg);
     let copy_literals = if flag == Term::atom(atoms::TRUE) {
         true
@@ -35,7 +35,7 @@ pub(crate) extern "C" fn erts_debug_copy_shared_2(
     };
     match arinsal_term::copy_shared(
         term,
-        &mut ProcessHeapHandle(&mut process.heap),
+        &mut ProcessHeapHandle(process.heap_mut()),
         copy_literals,
         &arinsal_term::copy_literal_areas(),
     ) {
@@ -51,10 +51,10 @@ pub(crate) extern "C" fn erts_debug_size_shared_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut process = crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     crate::native_hooks::raw(
-        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        TermBuilder::new(&mut ProcessHeapHandle(process.heap_mut()))
             .int_from_u64(arinsal_term::size_shared(term) as u64),
     )
 }
@@ -66,7 +66,7 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut process = crate::CP::bif_p(c_p);
     let [bitstring, offset] = crate::bif_table::bif_args::<2>(reg);
     let Ok(view) = BinRef::try_from(bitstring) else {
         return badarg(c_p);
@@ -87,11 +87,9 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
         let dest = index + offset;
         target[dest / 8] |= bit << (7 - dest % 8);
     }
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut heap = ProcessHeapHandle(process.heap_mut());
     let mut builder = TermBuilder::new(&mut heap);
-    let Ok(binary) = builder.binary(&target) else {
-        return bif_system_limit(c_p);
-    };
+    let binary = builder.binary(&target);
     match builder.sub_binary(binary, offset, source_size) {
         Ok(result) => crate::native_hooks::raw(result),
         Err(_) => bif_system_limit(c_p),
@@ -111,23 +109,17 @@ pub(crate) extern "C" fn erts_debug_instructions_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut process = crate::CP::bif_p(c_p);
+    let mut heap = ProcessHeapHandle(process.heap_mut());
     let mut builder = TermBuilder::new(&mut heap);
     let mut names = Vec::new();
     for name in INSTRUCTION_NAMES.lines() {
         let bytes = name
             .bytes()
             .map(|byte| Term::small(i64::from(byte)).expect("instruction name byte"));
-        match builder.list_from_iter(bytes) {
-            Ok(string) => names.push(string),
-            Err(_) => return bif_system_limit(c_p),
-        }
+        names.push(builder.list_from_iter(bytes));
     }
-    match builder.list_from_iter(names) {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p),
-    }
+    crate::native_hooks::raw(builder.list_from_iter(names))
 }
 
 /// `erts_debug:disassemble/1`.

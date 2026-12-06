@@ -44,12 +44,12 @@ fn native_bytes(term: Term, key: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn filename_term(process: &mut crate::Process, bytes: &[u8]) -> Option<Term> {
+fn filename_term(p: &mut crate::CP<'_>, bytes: &[u8]) -> Option<Term> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut tail = Term::NIL;
     for ch in text.chars().rev() {
         let code = Term::small(i64::from(ch as u32))?;
-        let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+        let mut heap = crate::ProcessHeapHandle(p.heap_mut());
         tail = TermBuilder::new(&mut heap).cons(code, tail);
     }
     Some(tail)
@@ -58,17 +58,17 @@ fn filename_term(process: &mut crate::Process, bytes: &[u8]) -> Option<Term> {
 /// `os:env/0`.
 // Port of erts/emulator/beam/erl_bif_os.c:81-91 (os_getenv_foreach, os_env_0), OTP-29.1.1.
 pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let env = crate::erl_osenv::read();
     let mut result = Term::NIL;
     for (key, value) in env.iter() {
-        let Some(key) = filename_term(process, key) else {
+        let Some(key) = filename_term(p, key) else {
             return bif_badarg(c_p);
         };
-        let Some(value) = filename_term(process, value) else {
+        let Some(value) = filename_term(p, value) else {
             return bif_badarg(c_p);
         };
-        let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+        let mut heap = crate::ProcessHeapHandle(p.heap_mut());
         let pair = TermBuilder::new(&mut heap).tuple2(key, value);
         result = TermBuilder::new(&mut heap).cons(pair, result);
     }
@@ -78,13 +78,11 @@ pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64)
 /// `os:getpid/0`: the OS process id as a character list of decimal digits.
 // Port of erts/emulator/beam/erl_bif_os.c:60-69 (os_getpid_0), OTP-29.1.1.
 pub(crate) extern "C" fn getpid_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let mut buf = [0u8; 21];
     let len = sys_get_pid(&mut buf);
-    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-    let term = TermBuilder::new(&mut heap)
-        .bytes_to_list(&buf[..len])
-        .expect("HAlloc");
+    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
+    let term = TermBuilder::new(&mut heap).bytes_to_list(&buf[..len]);
     crate::native_hooks::raw(term)
 }
 
@@ -108,13 +106,13 @@ fn sys_get_pid(buf: &mut [u8; 21]) -> usize {
 /// `os:getenv/1`.
 // Port of erts/emulator/beam/erl_bif_os.c:94-111 (os_getenv_1), OTP-29.1.1.
 pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let env = crate::erl_osenv::read();
     let Some(key) = native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) else {
         return bif_badarg(c_p);
     };
     match env.get(&key) {
-        Some(value) => match filename_term(process, value) {
+        Some(value) => match filename_term(p, value) {
             Some(value) => crate::native_hooks::raw(value),
             None => bif_badarg(c_p),
         },
@@ -148,7 +146,6 @@ pub(crate) extern "C" fn unsetenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `os:set_signal/2`.
 // Port of erts/emulator/beam/erl_bif_os.c:145-164 (os_set_signal_2), OTP-29.1.1.
 pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
     let [signal, action] = crate::bif_table::bif_args::<2>(reg);
     if action != Term::atom(atoms::IGNORE)
         && action != Term::atom(atoms::DEFAULT)
@@ -156,7 +153,7 @@ pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     {
         return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     }
-    match crate::sys_signals::erts_set_signal(process, signal, action) {
+    match crate::sys_signals::erts_set_signal(signal, action) {
         Ok(true) => Term::atom(atoms::OK).word(),
         Ok(false) => bif_badarg(c_p),
         Err(_) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
@@ -166,13 +163,12 @@ pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Process;
 
     #[test]
     fn getpid_0_returns_decimal_charlist() {
-        let mut process = Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let raw = getpid_0(
-            std::ptr::from_mut(&mut process).cast(),
+            std::ptr::from_mut::<crate::Process>(&mut process).cast(),
             std::ptr::null_mut(),
             0,
         );

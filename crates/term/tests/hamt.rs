@@ -19,8 +19,8 @@ fn key(index: usize, builder: &mut TermBuilder<'_, VecHeap>) -> Term {
         0 => Term::small(n + 100_000).unwrap(),
         1 => builder.float(n as f64 + 0.5),
         2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
-        3 => builder.list_from_iter([Term::small(n).unwrap()]).unwrap(),
-        4 => builder.binary(&(index as u32).to_be_bytes()).unwrap(),
+        3 => builder.list_from_iter([Term::small(n).unwrap()]),
+        4 => builder.binary(&(index as u32).to_be_bytes()),
         _ => Term::small(-n - 1).unwrap(),
     }
 }
@@ -206,11 +206,7 @@ fn differential_5000_mixed_maps() {
                 (float_one, Term::small(19).unwrap()),
             ])
             .unwrap();
-        let sign = |order: std::cmp::Ordering| match order {
-            std::cmp::Ordering::Less => 0,
-            std::cmp::Ordering::Equal => 1,
-            std::cmp::Ordering::Greater => 2,
-        };
+        let sign = |order: isize| (order.signum() + 1) as u64;
         similar_asserts::assert_eq!(
             [
                 sign(cmp(map, changed_map)),
@@ -223,7 +219,7 @@ fn differential_5000_mixed_maps() {
             "map comparison case {case}"
         );
         let mut copied_heap = VecHeap::new();
-        let copied = copy_term(map, &mut copied_heap).unwrap();
+        let copied = copy_term(map, &mut copied_heap);
         assert!(exact_eq(map, copied), "copy case {case}");
         similar_asserts::assert_eq!(
             node_shapes(map),
@@ -248,11 +244,7 @@ fn differential_5000_mixed_maps() {
             internal_hash(rebuilt),
             "owned structure case {case}"
         );
-        similar_asserts::assert_eq!(
-            cmp(map, rebuilt),
-            std::cmp::Ordering::Equal,
-            "compare case {case}"
-        );
+        similar_asserts::assert_eq!(cmp(map, rebuilt), 0, "compare case {case}");
     }
 }
 
@@ -313,8 +305,8 @@ fn differential_mixed_hamt_comparison_sizes() {
                 0 => Term::small(n + 100_000).unwrap(),
                 1 => builder.float(n as f64 + 0.5),
                 2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
-                3 => builder.list_from_iter([Term::small(n).unwrap()]).unwrap(),
-                4 => builder.binary(&(key_index as u32).to_be_bytes()).unwrap(),
+                3 => builder.list_from_iter([Term::small(n).unwrap()]),
+                4 => builder.binary(&(key_index as u32).to_be_bytes()),
                 _ => Term::small(-n - 1).unwrap(),
             };
             pairs.push((key, Term::small(index as i64 * 3 - 4).unwrap()));
@@ -341,11 +333,7 @@ fn differential_mixed_hamt_comparison_sizes() {
         key_pairs.push((float_two, Term::small(4).unwrap()));
         let changed_key = builder.flatmap_from_pairs(&key_pairs).unwrap();
         assert!(map.is_hashmap() && changed.is_hashmap() && changed_key.is_hashmap());
-        let sign = |order| match order {
-            std::cmp::Ordering::Less => 0,
-            std::cmp::Ordering::Equal => 1,
-            std::cmp::Ordering::Greater => 2,
-        };
+        let sign = |order: isize| (order.signum() + 1) as u64;
         let actual = vec![
             size as u64,
             sign(cmp(map, changed)),
@@ -430,7 +418,7 @@ fn nested_hamt_key_and_value() {
     let outer = builder.flatmap_from_pairs(&outer_pairs).unwrap();
     assert!(inner.is_hashmap() && outer.is_hashmap());
     let mut copy_heap = VecHeap::new();
-    let copy = copy_term(outer, &mut copy_heap).unwrap();
+    let copy = copy_term(outer, &mut copy_heap);
     similar_asserts::assert_eq!(size_object(outer), copy_heap.used_words());
     similar_asserts::assert_eq!(node_shapes(outer), node_shapes(copy));
     assert!(exact_eq(outer, copy));
@@ -547,7 +535,7 @@ fn flatmap_and_hamt_with_identical_entries_compare_equal() {
     #[cfg(not(miri))]
     similar_asserts::assert_eq!(make_hash2(flat), make_hash2(hamt));
     let mut copied_heap = VecHeap::new();
-    let copied = copy_term(hamt, &mut copied_heap).unwrap();
+    let copied = copy_term(hamt, &mut copied_heap);
     similar_asserts::assert_eq!(node_shapes(hamt), node_shapes(copied));
     similar_asserts::assert_eq!(to_owned(hamt).unwrap(), to_owned(copied).unwrap());
     similar_asserts::assert_eq!(size_object(hamt), copied_heap.used_words());

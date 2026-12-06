@@ -137,8 +137,14 @@ fn run_arinsal(against: &OwnedTerm, spec: &OwnedTerm, dialect: MatchDialect) -> 
     let mut heap = VecHeap::new();
     let against = from_owned(against, &mut heap).unwrap();
     let spec = from_owned(spec, &mut heap).unwrap();
-    let mut out = VecHeap::new();
-    let result = match_spec_test(against, spec, dialect, &mut out, &()).unwrap();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
+    let result = match_spec_test(
+        &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+        against,
+        spec,
+        dialect,
+    )
+    .unwrap();
     to_owned(result).unwrap()
 }
 

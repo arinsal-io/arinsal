@@ -15,39 +15,36 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
-/// `ProcessHeap::alloc_ix` of a heap whose allocations read the thread's allocator index.
-pub(crate) const NO_ALLOC_IX: u16 = u16::MAX;
-
 const LITERAL_HEAP_BIT: usize = MAPPED_WORDS;
 const MAPPED_WORDS: usize = 1 << (usize::BITS - 1);
 
 /// Order of flatmap keys (`erts_cmp_flatmap_keys`), also the order of record fields.
 // Port of erts/emulator/beam/erl_utils.h:267-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
-pub fn flat_key_cmp(a: Term, b: Term) -> Ordering {
+pub fn flat_key_cmp(a: Term, b: Term) -> isize {
     exact_flat_key_cmp(a, b, true)
 }
 
-pub(crate) fn exact_flat_key_cmp(a: Term, b: Term, flat_atom: bool) -> Ordering {
+pub(crate) fn exact_flat_key_cmp(a: Term, b: Term, flat_atom: bool) -> isize {
     if let (Some(a), Some(b)) = (a.as_atom(), b.as_atom())
         && flat_atom
     {
         return Term::atom(a)
             .tagged_word()
-            .cmp(&Term::atom(b).tagged_word());
+            .cmp(&Term::atom(b).tagged_word()) as isize;
     }
     if a.classify() == TermKind::Number && b.classify() == TermKind::Number {
         let af = a.header().is_some_and(|h| h & 63 == FLOAT);
         let bf = b.header().is_some_and(|h| h & 63 == FLOAT);
         return match (af, bf) {
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
+            (false, true) => -1,
+            (true, false) => 1,
             (true, true) => {
                 // SAFETY: both headers identify live float terms.
                 unsafe {
                     a.float_ref()
                         .unwrap()
                         .get()
-                        .total_cmp(&b.float_ref().unwrap().get())
+                        .total_cmp(&b.float_ref().unwrap().get()) as isize
                 }
             }
             (false, false) => cmp(a, b),
@@ -57,44 +54,48 @@ pub(crate) fn exact_flat_key_cmp(a: Term, b: Term, flat_atom: bool) -> Ordering 
         (TermKind::Tuple, TermKind::Tuple) => {
             // SAFETY: the tuple terms remain live during sorting.
             let (a, b) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
-            let order = a.len().cmp(&b.len());
-            if order != Ordering::Equal {
+            let order = a.len().cmp(&b.len()) as isize;
+            if order != 0 {
                 return order;
             }
             for i in 0..a.len() {
                 let order = exact_flat_key_cmp(a.get(i).unwrap(), b.get(i).unwrap(), false);
-                if order != Ordering::Equal {
+                if order != 0 {
                     return order;
                 }
             }
-            Ordering::Equal
+            0
         }
         (TermKind::List, TermKind::List) => {
             // SAFETY: the list cells remain live during sorting.
             let ((ah, at), (bh, bt)) = unsafe { (a.cons_ref().unwrap(), b.cons_ref().unwrap()) };
-            exact_flat_key_cmp(ah, bh, false).then_with(|| exact_flat_key_cmp(at, bt, false))
+            let order = exact_flat_key_cmp(ah, bh, false);
+            if order != 0 {
+                return order;
+            }
+            exact_flat_key_cmp(at, bt, false)
         }
         (TermKind::Map, TermKind::Map) => {
             let (mut av, mut bv) = (crate::hamt::pairs(a), crate::hamt::pairs(b));
-            let order = av.len().cmp(&bv.len());
-            if order != Ordering::Equal {
+            let order = av.len().cmp(&bv.len()) as isize;
+            if order != 0 {
                 return order;
             }
-            av.sort_by(|x, y| exact_flat_key_cmp(x.0, y.0, false));
-            bv.sort_by(|x, y| exact_flat_key_cmp(x.0, y.0, false));
+            av.sort_by(|x, y| exact_flat_key_cmp(x.0, y.0, false).cmp(&0));
+            bv.sort_by(|x, y| exact_flat_key_cmp(x.0, y.0, false).cmp(&0));
             for i in 0..av.len() {
                 let order = exact_flat_key_cmp(av[i].0, bv[i].0, false);
-                if order != Ordering::Equal {
+                if order != 0 {
                     return order;
                 }
             }
             for i in 0..av.len() {
                 let order = exact_flat_key_cmp(av[i].1, bv[i].1, false);
-                if order != Ordering::Equal {
+                if order != 0 {
                     return order;
                 }
             }
-            Ordering::Equal
+            0
         }
         _ => cmp(a, b),
     }
@@ -721,7 +722,6 @@ pub struct HeapFactoryMark {
     heap_frags_saved_used: usize,
     off_heap_first: usize,
     overhead: u64,
-    bin_vheap: u64,
 }
 
 /// A suspended heap reservation whose owning process heap remains live across a BIF trap.
@@ -1756,8 +1756,13 @@ pub struct ErtsPTabAlive {
     pub started_interval: AtomicU64,
     /// `RegProc *reg`, written with MAIN and the registry lock held.
     pub reg: *mut (),
-    /// Links and monitors are detached before the release operation is scheduled.
-    pub links_and_monitors: [std::mem::MaybeUninit<usize>; 3],
+    /// `ERTS_P_LINKS(p)`, under MAIN; the exit path detaches it before the release operation
+    /// reuses the storage.
+    pub links: crate::monitor_link::LinkTree,
+    /// `ERTS_P_LT_MONITORS(p)`, under MAIN; detached like `links`.
+    pub lt_monitors: crate::monitor_link::TargetMonitorList,
+    /// `ERTS_P_MONITORS(p)`, under MAIN; detached like `links`.
+    pub monitors: crate::monitor_link::MonitorTree,
 }
 
 /// `ErtsPTabElementCommon.u`: the live fields and the thread-progress release node.
@@ -1865,8 +1870,13 @@ pub struct NativeAbi {
     pub uniq: i64,
     /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
     pub sig_qs: ErtsSignalPrivQueues,
-    /// `bif_timers` and `dictionary`.
-    pub _pad_400_416: [u8; 16],
+    /// `p->bif_timers`: the root of the BIF timers aimed at the process, under
+    /// `ERTS_PROC_LOCK_BTM`.
+    // Port of erts/emulator/beam/erl_process.h (`Process.bif_timers`), OTP-29.1.1.
+    pub bif_timers: UnsafeCell<*mut ()>,
+    /// `p->dictionary`: nullable `ProcDict *`, under MAIN; the VM reads it through its typed
+    /// view.
+    pub dictionary: UnsafeCell<*mut ()>,
     /// `seq_trace_clock`: the process's next sequential trace serial is based on this clock.
     pub seq_trace_clock: u64,
     /// `seq_trace_lastcnt`: serial of the last sequential trace token received.
@@ -1896,8 +1906,9 @@ pub struct NativeAbi {
     pub old_heap: *mut u64,
     /// `p->off_heap` (`first` at 520, `overhead` at 528).
     pub off_heap: ErlOffHeap,
-    /// `wrt_bins`.
-    pub _pad_536_544: [u8; 8],
+    /// `p->wrt_bins`: head of the list of writable `BinRef`s, rebuilt in place by
+    /// `sweep_off_heap`; 0 when empty.
+    pub wrt_bins: usize,
     /// `c_p->mbuf`: the process's heap fragments, newest first. Generated code tests it
     /// against null after a light BIF.
     // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf`), OTP-29.1.1.
@@ -1909,12 +1920,15 @@ pub struct NativeAbi {
     pub msg_frag: Option<std::ptr::NonNull<u8>>,
     /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
     pub mbuf_sz: usize,
-    /// `psd`.
-    pub _pad_576_584: [u8; 8],
+    /// `p->psd`: nullable `ErtsPSD *`, allocated when a PSD value is first stored; the VM reads
+    /// it through its typed view.
+    pub psd: std::sync::atomic::AtomicPtr<()>,
     /// `p->bin_vheap_sz`: young virtual binary heap block size.
     pub bin_vheap_sz: u64,
-    /// `bin_old_vheap_sz` and `bin_old_vheap`.
-    pub _pad_592_608: [u8; 16],
+    /// `p->bin_old_vheap_sz`: old virtual binary heap block size.
+    pub bin_old_vheap_sz: u64,
+    /// `p->bin_old_vheap`: old virtual binary heap usage, in words.
+    pub bin_old_vheap: u64,
     /// `p->sys_task_qs`: nullable queue-set pointer under STATUS.
     pub sys_task_qs: UnsafeCell<*mut ()>,
     /// `p->dirty_sys_tasks`: nullable task-list head under MAIN.
@@ -1928,12 +1942,15 @@ pub struct NativeAbi {
     /// `trace_msg_q` and `lock`. The VM initializes their message-specific types
     /// in place before publishing the process.
     pub sig_inq_and_lock: UnsafeCell<std::mem::MaybeUninit<[usize; 14]>>,
-    /// `scheduler_data`.
-    pub _pad_744_752: [u8; 8],
+    /// `p->scheduler_data`: the normal scheduler running the process, set and cleared by
+    /// `erts_schedule`; the VM reads it through its typed view.
+    pub scheduler_data: UnsafeCell<*const ()>,
     /// `p->run_queue`: aligned run queue pointer with the bound flag in bit zero.
     pub run_queue: std::sync::atomic::AtomicPtr<()>,
-    /// `paused_bif_timers`.
-    pub _pad_760_768: [u8; 8],
+    /// `p->paused_bif_timers`: nullable, set while a suspend holds the BIF timers, under
+    /// `ERTS_PROC_LOCK_BTM`.
+    // Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
+    pub paused_bif_timers: UnsafeCell<*mut ()>,
     /// The prefix is shared memory, as erts' `Process *`: other threads write `refc`, `all_trace_flags`,
     /// `state`, `xstate`, `timer`, `next`, `run_queue`, `schedule_count` and `rcount` while the
     /// process's own thread holds MAIN and a `&mut` to the process. `!Unpin` takes the
@@ -1977,7 +1994,9 @@ impl Default for NativeAbi {
                 alive: std::mem::ManuallyDrop::new(ErtsPTabAlive {
                     started_interval: AtomicU64::new(0),
                     reg: std::ptr::null_mut(),
-                    links_and_monitors: [std::mem::MaybeUninit::uninit(); 3],
+                    links: Default::default(),
+                    lt_monitors: Default::default(),
+                    monitors: Default::default(),
                 }),
             }),
             all_trace_flags: AtomicU32::new(0),
@@ -2012,7 +2031,8 @@ impl Default for NativeAbi {
             next: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             uniq: 0,
             sig_qs: ErtsSignalPrivQueues::default(),
-            _pad_400_416: [0; 16],
+            bif_timers: UnsafeCell::new(std::ptr::null_mut()),
+            dictionary: UnsafeCell::new(std::ptr::null_mut()),
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
             seq_trace_token: Term::NIL,
@@ -2033,23 +2053,26 @@ impl Default for NativeAbi {
             old_htop: std::ptr::null_mut(),
             old_heap: std::ptr::null_mut(),
             off_heap: ErlOffHeap::default(),
-            _pad_536_544: [0; 8],
+            wrt_bins: 0,
             mbuf: crate::raw::heap_frag::MbufList::EMPTY,
             live_hf_end: INVALID_HFRAG,
             msg_frag: None,
             mbuf_sz: 0,
-            _pad_576_584: [0; 8],
+            psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             bin_vheap_sz: 46_422,
-            _pad_592_608: [0; 16],
+            // erl_process.c:13230-13231 (erts_init_empty_process: `bin_old_vheap_sz =
+            // BIN_VH_MIN_SIZE`, `bin_old_vheap = 0`).
+            bin_old_vheap_sz: 46_422,
+            bin_old_vheap: 0,
             sys_task_qs: UnsafeCell::new(std::ptr::null_mut()),
             dirty_sys_tasks: std::ptr::null_mut(),
             state: AtomicU32::new(0),
             // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
             xstate: AtomicU32::new(0),
             sig_inq_and_lock: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
-            _pad_744_752: [0; 8],
+            scheduler_data: UnsafeCell::new(std::ptr::null()),
             run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            _pad_760_768: [0; 8],
+            paused_bif_timers: UnsafeCell::new(std::ptr::null_mut()),
             _shared: std::marker::PhantomData,
         }
     }
@@ -2065,6 +2088,9 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, refc) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, ptab_data) == 24);
 const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, reg) == 8);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, links) == 16);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, lt_monitors) == 24);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, monitors) == 32);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, all_trace_flags) == 64);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, first_ref) == 72);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
@@ -2126,6 +2152,9 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_and_lock) == 632);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, dictionary) == 408);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, psd) == 576);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, scheduler_data) == 744);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
 
@@ -2134,12 +2163,6 @@ const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x4
 pub struct ProcessHeap {
     /// The fixed native ABI fields share storage with this heap's cursors.
     pub abi: NativeAbi,
-    // Drop token owners before the heap words referenced by BinRef.val/next.
-    pub(crate) owners: LazyOwners,
-    /// Allocator index of the scheduler thread running this process, set for the span of one
-    /// run; [`NO_ALLOC_IX`] otherwise, when allocations read it from thread-local storage.
-    pub(crate) alloc_ix: u16,
-    pub(crate) bin_vheap: u64,
 }
 
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h) as the address the marks hold.
@@ -2198,27 +2221,6 @@ pub const S_REDZONE: usize = CP_WORDS * 3;
 /// Minimum free gap kept between the young heap and Erlang stack.
 // Port of erts/emulator/beam/erl_vm.h:120, OTP-29.1.1.
 pub const S_RESERVED: usize = CP_WORDS + S_REDZONE;
-/// Rarely touched virtual binary heap state, kept out of the hot `ProcessHeap`.
-pub(crate) struct VheapCold {
-    pub(crate) old: u64,
-    pub(crate) old_size: u64,
-}
-
-impl Default for VheapCold {
-    fn default() -> Self {
-        Self {
-            old: 0,
-            old_size: 46_422,
-        }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct HeapOwners {
-    pub(crate) vheap: VheapCold,
-    pub(crate) wrt_bins: usize,
-}
-
 /// Off-heap owners of temporary inline storage.
 #[derive(Default)]
 pub(crate) struct OffHeapLists {
@@ -2231,54 +2233,6 @@ impl Drop for OffHeapLists {
     fn drop(&mut self) {
         crate::gc::release_off_heap_chain(self.off_heap_first);
         crate::gc::release_off_heap_chain(self.wrt_bins);
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct LazyOwners(pub(crate) HeapOwners);
-impl Drop for LazyOwners {
-    fn drop(&mut self) {
-        crate::gc::release_off_heap_chain(self.0.wrt_bins);
-    }
-}
-
-impl LazyOwners {
-    pub(crate) fn as_mut(&mut self) -> Option<&mut HeapOwners> {
-        Some(&mut self.0)
-    }
-
-    /// Whether this process has owner-box state that needs off-heap collection work.
-    pub(crate) fn is_allocated(&self) -> bool {
-        self.0.wrt_bins != 0 || self.0.vheap.old != 0 || self.0.vheap.old_size != 46_422
-    }
-
-    /// The writable off-heap list head.
-    pub(crate) fn chain_heads(&self) -> (usize, usize) {
-        (0, self.0.wrt_bins)
-    }
-
-    pub(crate) fn vheap_old(&self) -> u64 {
-        self.0.vheap.old
-    }
-
-    pub(crate) fn vheap_old_size(&self) -> u64 {
-        self.0.vheap.old_size
-    }
-
-    pub(crate) fn has_collection_state(&self) -> bool {
-        self.0.vheap.old != 0 || self.0.vheap.old_size != 46_422
-    }
-}
-
-impl std::ops::Deref for LazyOwners {
-    type Target = HeapOwners;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for LazyOwners {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
 
@@ -2307,8 +2261,6 @@ impl ProcessHeap {
     pub const MBUF_SZ_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, mbuf_sz);
     /// Byte offset of the process off-heap overhead field.
-    /// Size of the owner state kept inline, as `Process.off_heap` is in erts.
-    pub const OWNERS_SIZE: usize = std::mem::size_of::<HeapOwners>();
     pub const OFF_HEAP_OVERHEAD_OFFSET: usize = std::mem::offset_of!(ProcessHeap, abi)
         + std::mem::offset_of!(NativeAbi, off_heap)
         + std::mem::offset_of!(ErlOffHeap, overhead);
@@ -2330,12 +2282,6 @@ impl ProcessHeap {
         + std::mem::offset_of!(NativeAbi, sig_qs)
         + std::mem::offset_of!(ErtsSignalPrivQueues, save);
 
-    /// Off-heap list, overhead, or owner-box state that collection must walk.
-    pub(crate) fn has_off_heap_state(&self) -> bool {
-        self.abi.off_heap.first != 0
-            || self.abi.off_heap.overhead != 0
-            || self.owners.is_allocated()
-    }
     /// Byte offset of `c_p->flags` ([`pflags`]) in the heap, which starts `c_p`.
     pub const FLAGS_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, flags);
@@ -2428,19 +2374,11 @@ impl ProcessHeap {
                 min_vheap_size,
                 // erl_process.c:12606 (`p->bin_vheap_sz = p->min_vheap_size`).
                 bin_vheap_sz: min_vheap_size,
+                // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
+                // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
+                bin_old_vheap_sz: min_vheap_size,
                 ..NativeAbi::default()
             },
-            alloc_ix: NO_ALLOC_IX,
-            bin_vheap: 0,
-            // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
-            // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
-            owners: LazyOwners(HeapOwners {
-                vheap: VheapCold {
-                    old: 0,
-                    old_size: min_vheap_size,
-                },
-                wrt_bins: 0,
-            }),
         }
     }
 
@@ -2449,9 +2387,6 @@ impl ProcessHeap {
     fn empty_fields() -> Self {
         Self {
             abi: NativeAbi::default(),
-            alloc_ix: NO_ALLOC_IX,
-            bin_vheap: 0,
-            owners: LazyOwners::default(),
         }
     }
 
@@ -2470,12 +2405,38 @@ impl ProcessHeap {
         std::mem::ManuallyDrop::new(process)
     }
 
+    /// The heap fields of a process `erts_init_empty_process` sets up: no heap block
+    /// (`p->heap = NULL`), so HAlloc builds in heap fragments.
+    // Port of erts/emulator/beam/erl_process.c:13205 (erts_init_empty_process), OTP-29.1.1.
+    pub fn empty_process() -> Self {
+        Self::empty_fields()
+    }
+
+    /// Free the off-heap objects and heap fragments of an empty process.
+    // Port of erts/emulator/beam/erl_process.c:13373 (erts_cleanup_empty_process:
+    // erts_cleanup_offheap_list of `off_heap.first` and `wrt_bins`, free_message_buffer of
+    // `mbuf`), OTP-29.1.1.
+    pub fn erts_cleanup_empty_process(&mut self) {
+        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
+        self.abi.off_heap = ErlOffHeap::default();
+        crate::gc::release_off_heap_chain(std::mem::take(&mut self.abi.wrt_bins));
+        drop(self.abi.mbuf.take());
+        self.abi.mbuf_sz = 0;
+    }
+
+    /// Whether an empty process holds heap fragments or off-heap objects
+    /// (`p->mbuf || p->off_heap.first`).
+    // Port of erts/emulator/beam/erl_db_util.c (cleanup_match_pseudo_process), OTP-29.1.1.
+    pub fn has_mbuf_or_off_heap(&self) -> bool {
+        !self.abi.mbuf.is_empty() || self.abi.off_heap.first != 0
+    }
+
     /// Free an independent NIF environment's off-heap objects and fragments.
     // Port of erts/emulator/beam/erl_nif.c (enif_clear_env), OTP-29.1.1.
     pub fn clear_nif_message_heap(&mut self) {
         crate::gc::release_off_heap_chain(self.abi.off_heap.first);
         self.abi.off_heap = ErlOffHeap::default();
-        self.owners = LazyOwners::default();
+        crate::gc::release_off_heap_chain(std::mem::take(&mut self.abi.wrt_bins));
         drop(self.abi.mbuf.take());
         self.abi.mbuf_sz = 0;
     }
@@ -2513,25 +2474,6 @@ impl ProcessHeap {
         self.abi.old_hend = process.abi.old_hend;
     }
 
-    /// Names the allocator index of the scheduler thread that runs this process for callers
-    /// that already have that index, or `None` once it stops running.
-    ///
-    /// Port of the `esdp->no` the scheduler passes to `erts_alloc` for the thread-specific heap
-    /// types, in place of a lookup of the thread, OTP-29.1.1. The index must be that of the
-    /// calling thread for as long as it is set.
-    pub fn set_alloc_ix(&mut self, ix: Option<usize>) {
-        self.alloc_ix = ix.map_or(NO_ALLOC_IX, |ix| {
-            u16::try_from(ix).map_or(NO_ALLOC_IX, |ix| ix.min(NO_ALLOC_IX - 1))
-        });
-    }
-
-    /// The allocator index set by [`ProcessHeap::set_alloc_ix`], `None` while the process is
-    /// not running.
-    #[inline]
-    pub fn alloc_ix(&self) -> Option<usize> {
-        (self.alloc_ix != NO_ALLOC_IX).then_some(usize::from(self.alloc_ix))
-    }
-
     /// Record the allocation state a failing builder can roll back to.
     // Port of erts/emulator/beam/erl_message.c (erts_factory_proc_init / erts_factory_proc_prealloc_init:
     // `original_htop`, `off_heap_saved`, `heap_frags_saved`, `heap_frags_saved_used`), OTP-29.1.1.
@@ -2543,7 +2485,6 @@ impl ProcessHeap {
             heap_frags_saved_used: saved.map_or(0, |bp| bp.used_size()),
             off_heap_first: self.abi.off_heap.first,
             overhead: self.abi.off_heap.overhead,
-            bin_vheap: self.bin_vheap,
         }
     }
 
@@ -2566,7 +2507,6 @@ impl ProcessHeap {
             self.abi.off_heap.first = mark.off_heap_first;
             self.abi.off_heap.overhead = mark.overhead;
         }
-        self.bin_vheap = mark.bin_vheap;
         // Free heap frags. erts leaves `mbuf_sz` as it is: the next collection resets it.
         self.abi
             .mbuf
@@ -2708,9 +2648,8 @@ impl ProcessHeap {
         overhead_words: u64,
         owner: arinsal_alloc::raw::OwnedBinaryRef,
     ) {
-        let owners = &mut self.owners.0;
-        crate::raw::store(bin_ref.wrapping_add(2) as usize, owners.wrt_bins as u64);
-        owners.wrt_bins = bin_ref as usize;
+        crate::raw::store(bin_ref.wrapping_add(2) as usize, self.abi.wrt_bins as u64);
+        self.abi.wrt_bins = bin_ref as usize;
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.wrapping_add(overhead_words);
         owner.transfer_to_bin_ref(bin_ref);
     }
@@ -3078,7 +3017,6 @@ impl ProcessHeap {
         self.abi.mbuf_sz += source.abi.mbuf_sz;
         source.abi.mbuf_sz = 0;
         self.absorb_fragment_owners(source);
-        source.bin_vheap = 0;
     }
 
     /// Words of message data held by a standalone message heap: the used part of its block
@@ -3105,8 +3043,14 @@ impl ProcessHeap {
             &mut self.abi.off_heap.first,
             std::mem::take(&mut source.abi.off_heap.first),
         );
-        let owners = std::mem::take(&mut source.owners);
-        self.absorb_owners(owners, source.bin_vheap);
+        Self::prepend_bin_ref_chain(
+            &mut self.abi.wrt_bins,
+            std::mem::take(&mut source.abi.wrt_bins),
+        );
+        self.abi.bin_old_vheap = self
+            .abi
+            .bin_old_vheap
+            .saturating_add(std::mem::take(&mut source.abi.bin_old_vheap));
     }
 
     /// Transfer one message fragment's off-heap list and its overhead.
@@ -3114,18 +3058,6 @@ impl ProcessHeap {
     pub(crate) fn absorb_message_off_heap(&mut self, source: ErlOffHeap) {
         Self::prepend_bin_ref_chain(&mut self.abi.off_heap.first, source.first);
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(source.overhead);
-    }
-
-    pub(crate) fn absorb_owners(&mut self, mut source: LazyOwners, bin_vheap: u64) {
-        if !source.is_allocated() {
-            return;
-        }
-        self.bin_vheap = self.bin_vheap.saturating_add(bin_vheap);
-        self.owners.vheap.old = self.owners.vheap.old.saturating_add(source.vheap.old);
-        Self::prepend_bin_ref_chain(
-            &mut self.owners.wrt_bins,
-            std::mem::take(&mut source.wrt_bins),
-        );
     }
 
     fn prepend_bin_ref_chain(head: &mut usize, prefix: usize) {
@@ -3146,7 +3078,7 @@ impl ProcessHeap {
     /// Number of off-heap binary owners retained by this process.
     pub fn off_heap_count(&self) -> usize {
         Self::bin_ref_chain_count(self.abi.off_heap.first)
-            + Self::bin_ref_chain_count(self.owners.wrt_bins)
+            + Self::bin_ref_chain_count(self.abi.wrt_bins)
     }
 
     fn bin_ref_chain_count(mut head: usize) -> usize {
@@ -3204,13 +3136,13 @@ impl ProcessHeap {
 
     /// Current old virtual binary heap usage, in machine words.
     pub fn bin_old_vheap_used(&self) -> u64 {
-        self.owners.vheap.old
+        self.abi.bin_old_vheap
     }
 
     /// Old virtual binary heap usage plus off-heap overhead used by `max_heap_size`.
     // Port of erts/emulator/beam/erl_gc.c:3730 (`has_reached_max_heap_size`), OTP-29.1.1.
     pub fn max_heap_off_heap_words(&self) -> u64 {
-        self.owners.vheap.old + self.abi.off_heap.overhead
+        self.abi.bin_old_vheap + self.abi.off_heap.overhead
     }
 
     /// Current young virtual binary heap block size, in machine words.
@@ -3220,7 +3152,7 @@ impl ProcessHeap {
 
     /// Current old virtual binary heap block size, in machine words.
     pub fn bin_old_vheap_block_size(&self) -> u64 {
-        self.owners.vheap.old_size
+        self.abi.bin_old_vheap_sz
     }
 
     /// Initialize the binary virtual heap at the process's normalized minimum.
@@ -3228,16 +3160,7 @@ impl ProcessHeap {
     pub fn init_bin_vheap_size(&mut self, words: u64) {
         self.abi.min_vheap_size = words;
         self.abi.bin_vheap_sz = words;
-        self.owners.vheap.old_size = words;
-    }
-
-    /// Account `words` of virtual binary heap to the young or old counter.
-    pub(crate) fn add_vheap(&mut self, promote: bool, words: u64) {
-        if promote {
-            self.owners.vheap.old = self.owners.vheap.old.saturating_add(words);
-        } else {
-            self.bin_vheap = self.bin_vheap.saturating_add(words);
-        }
+        self.abi.bin_old_vheap_sz = words;
     }
 
     /// Whether off-heap binary overhead has reached the young virtual heap limit.
@@ -3289,7 +3212,7 @@ impl Drop for ProcessHeap {
         if self.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0 {
             // erl_process.c (erts_cleanup_empty_process): the real process owns the heaps.
             crate::gc::release_off_heap_chain(self.abi.off_heap.first);
-            drop(std::mem::take(&mut self.owners));
+            crate::gc::release_off_heap_chain(self.abi.wrt_bins);
         } else {
             self.clear_for_exit();
         }
@@ -3392,8 +3315,6 @@ impl HeapAlloc for ProcessHeap {
         self.abi.mbuf_sz -= released;
     }
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        // Port of erts/emulator/beam/erl_message.h:85 (OH_OVERHEAD), OTP-29.1.1.
-        self.bin_vheap = self.bin_vheap.saturating_add((binary.len() / 8) as u64);
         drop(binary);
     }
     fn link_bin_ref(
@@ -3404,7 +3325,7 @@ impl HeapAlloc for ProcessHeap {
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
         let head = if writable {
-            &mut self.owners.0.wrt_bins
+            &mut self.abi.wrt_bins
         } else {
             &mut self.abi.off_heap.first
         };
@@ -3414,26 +3335,6 @@ impl HeapAlloc for ProcessHeap {
             owner.transfer_to_bin_ref(bin_ref);
         }
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(overhead_words);
-    }
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.bin_vheap = self.bin_vheap.saturating_add(words);
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        self.bin_vheap = self
-            .bin_vheap
-            .saturating_add((binary.capacity() / 8) as u64);
-        drop(binary);
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        // Port of erl_bits.c:1691 (`build_writable_bitstring`), OTP-29.1.1.
-        self.bin_vheap = self
-            .bin_vheap
-            .saturating_add((apparent_size_bits.div_ceil(8) / 8) as u64);
-        drop(binary);
     }
     fn update_writable_binary_overhead(
         &mut self,
@@ -3462,7 +3363,7 @@ impl HeapAlloc for ProcessHeap {
         let old_end = self.abi.old_htop as usize;
         let old_generation = bin_ref >= old_start && bin_ref < old_end;
         if old_generation {
-            self.owners.0.vheap.old = self.owners.0.vheap.old.wrapping_add(increase);
+            self.abi.bin_old_vheap = self.abi.bin_old_vheap.wrapping_add(increase);
         } else {
             self.abi.off_heap.overhead = self.abi.off_heap.overhead.wrapping_add(increase);
         }
@@ -4058,21 +3959,20 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Push heads in reverse list order, then call [`ConsListBuilder::finish`] with the final tail.
     ///
     /// Port of erts/emulator/beam/erl_map.c:1222 and :2277, OTP-29.1.1.
-    pub fn reserve_cons_list(&mut self, len: usize) -> Result<ConsListBuilder, TermError> {
-        let words = len.checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let start = if words == 0 {
+    pub fn reserve_cons_list(&mut self, len: usize) -> ConsListBuilder {
+        let start = if len == 0 {
             std::ptr::null_mut()
         } else {
-            self.words(words)
+            self.words(len * 2)
         };
-        Ok(ConsListBuilder {
+        ConsListBuilder {
             start: start as usize,
             len,
             written: 0,
             head: Term::NIL,
             first_cdr: None,
             last_cdr: None,
-        })
+        }
     }
     /// Reserve a boxed heap object and fill its header and terms in allocation order.
     ///
@@ -4544,12 +4444,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
 
     /// Write `STRING_EXT` bytes as one contiguous run of cons cells.
     /// Port of erts/emulator/beam/external.c:4615 (STRING_EXT), OTP-29.1.1.
-    pub fn byte_string_list(&mut self, bytes: &[u8]) -> Result<Term, TermError> {
+    pub fn byte_string_list(&mut self, bytes: &[u8]) -> Term {
         if bytes.is_empty() {
-            return Ok(Term::NIL);
+            return Term::NIL;
         }
-        let words = bytes.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let p = self.words(words);
+        let p = self.words(bytes.len() * 2);
         for (i, byte) in bytes.iter().enumerate() {
             let cell = p.wrapping_add(i * 2);
             store(cell, Term::small(i64::from(*byte)).unwrap().bits());
@@ -4560,7 +4459,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             };
             store(cell.wrapping_add(1), tail);
         }
-        Ok(Term::from_ptr(p, 1))
+        Term::from_ptr(p, 1)
     }
 
     /// Build a two-word cons cell.
@@ -4575,10 +4474,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// (erts/emulator/beam/utils.c) that `integer_to_list` in
     /// erts/emulator/beam/bif.c issues: the whole run lands on the heap or in
     /// one heap fragment, never split across both.
-    pub fn list_from_iter(
-        &mut self,
-        values: impl IntoIterator<Item = Term>,
-    ) -> Result<Term, TermError> {
+    pub fn list_from_iter(&mut self, values: impl IntoIterator<Item = Term>) -> Term {
         let values: Vec<Term> = values.into_iter().collect();
         self.list_from_slice(&values)
     }
@@ -4610,12 +4506,12 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(tail)
     }
     /// Build a list from a slice with one reservation of `2 * n` words.
-    pub fn list_from_slice(&mut self, values: &[Term]) -> Result<Term, TermError> {
+    pub fn list_from_slice(&mut self, values: &[Term]) -> Term {
         self.list_from_slice_with_tail(values, Term::NIL)
     }
     /// Build a list of the characters of `text` ending in `tail`.
     // Port of erts/emulator/beam/atom.c (erts_atom_to_string with a tail), OTP-29.1.1.
-    pub fn string_to_list_with_tail(&mut self, text: &str, tail: Term) -> Result<Term, TermError> {
+    pub fn string_to_list_with_tail(&mut self, text: &str, tail: Term) -> Term {
         let chars: Vec<Term> = text
             .chars()
             .map(|c| Term::small(c as i64).unwrap())
@@ -4623,16 +4519,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         self.list_from_slice_with_tail(&chars, tail)
     }
     /// Build a list of `values` ending in `end` from one reservation of `2 * n` words.
-    pub fn list_from_slice_with_tail(
-        &mut self,
-        values: &[Term],
-        end: Term,
-    ) -> Result<Term, TermError> {
+    pub fn list_from_slice_with_tail(&mut self, values: &[Term], end: Term) -> Term {
         if values.is_empty() {
-            return Ok(end);
+            return end;
         }
-        let words = values.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let run = self.words(words);
+        let run = self.words(values.len() * 2);
         let mut tail = end;
         for (index, value) in values.iter().enumerate().rev() {
             let cell = run.wrapping_add(2 * index);
@@ -4640,35 +4531,30 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             store(cell.wrapping_add(1), tail.bits());
             tail = Term::from_ptr(cell, 1);
         }
-        Ok(tail)
+        tail
     }
     /// Build a list of the byte values of `bytes` with one reservation of `2 * n` words.
-    pub fn bytes_to_list(&mut self, bytes: &[u8]) -> Result<Term, TermError> {
+    pub fn bytes_to_list(&mut self, bytes: &[u8]) -> Term {
         self.bytes_to_list_with_tail(bytes, Term::NIL)
     }
 
     /// Prepend the byte values of `bytes` to `tail` in one heap reservation.
     // Port of erts/emulator/beam/utils.c:3040 (buf_to_intlist), OTP-29.1.1.
-    pub fn bytes_to_list_with_tail(
-        &mut self,
-        bytes: &[u8],
-        mut tail: Term,
-    ) -> Result<Term, TermError> {
+    pub fn bytes_to_list_with_tail(&mut self, bytes: &[u8], mut tail: Term) -> Term {
         if bytes.is_empty() {
-            return Ok(tail);
+            return tail;
         }
-        let words = bytes.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let mut hp = self.words(words);
+        let mut hp = self.words(bytes.len() * 2);
         for &byte in bytes.iter().rev() {
             store(hp, Term::make_small(i64::from(byte)).bits());
             store(hp.wrapping_add(1), tail.bits());
             tail = Term::from_ptr(hp, 1);
             hp = hp.wrapping_add(2);
         }
-        Ok(tail)
+        tail
     }
     /// Build a list of Unicode scalar values.
-    pub fn string_to_list(&mut self, text: &str) -> Result<Term, TermError> {
+    pub fn string_to_list(&mut self, text: &str) -> Term {
         self.list_from_iter(text.chars().map(|c| Term::small(c as i64).unwrap()))
     }
     /// Box a 64-bit float, retaining its exact bit pattern.
@@ -5118,11 +5004,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     }
     /// Build a byte-aligned binary.
     // Port of erts/emulator/beam/erl_bits.c:2874-2878 (`erts_new_binary_from_data`), OTP-29.1.1.
-    pub fn binary(&mut self, bytes: &[u8]) -> Result<Term, TermError> {
-        if bytes.len() > usize::MAX / 8 {
-            return Err(TermError::SystemLimit);
-        }
-        Ok(self.new_bitstring_from_data(bytes))
+    pub fn binary(&mut self, bytes: &[u8]) -> Term {
+        self.new_bitstring_from_data(bytes)
     }
 
     /// Allocate the final binary and copy in the payload. The size must fit in bits.
@@ -5205,25 +5088,35 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         (Term::from_ptr(hp, 2), address)
     }
     /// Build a bitstring with high bits significant in its final byte.
-    pub fn bitstring(&mut self, bytes: &[u8], bit_len: usize) -> Result<Term, TermError> {
-        if bit_len > bytes.len().saturating_mul(8) {
-            return Err(TermError::BadArg);
-        }
+    pub fn bitstring(&mut self, bytes: &[u8], bit_len: usize) -> Term {
+        debug_assert!(bit_len <= bytes.len().saturating_mul(8));
         let count = bit_len.div_ceil(8);
         if count <= 64 {
-            return self.heap_bitstring_from_parts(bytes, &[], bit_len);
+            // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring), OTP-29.1.1.
+            let (term, payload) = self.bitstring_with_address(bit_len);
+            if count > 0 {
+                let mut data = [0u8; 64];
+                data[..count].copy_from_slice(&bytes[..count]);
+                if !bit_len.is_multiple_of(8) {
+                    data[count - 1] &= 0xff << (8 - bit_len % 8);
+                }
+                crate::raw::copy_to_binary_payload(payload, &data[..count]);
+            }
+            return term;
         }
         // Port of erts/emulator/beam/external.c (`dec_term`, BINARY_EXT / BIT_BINARY_EXT),
         // OTP-29.1.1: allocate the final refc binary and copy the payload once.
         let mut binary = RefcBinary::new_uninit(count);
-        let data = binary.bytes_mut_unique().ok_or(TermError::BadArg)?;
+        let data = binary
+            .bytes_mut_unique()
+            .expect("a fresh Binary has one owner");
         data.copy_from_slice(&bytes[..count]);
         if !bit_len.is_multiple_of(8)
             && let Some(last) = data.last_mut()
         {
             *last &= 0xff << (8 - bit_len % 8);
         }
-        Ok(self.install_refc_binary(binary, bit_len))
+        self.install_refc_binary(binary, bit_len)
     }
 
     /// Allocate the final bitstring and return its payload address for a native writer.
@@ -5231,17 +5124,17 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// The returned address remains valid while the term is rooted and the heap is not moved.
     // Port of erts/emulator/beam/erl_bits.c (`erts_new_bitstring`), OTP-29.1.1.
     #[inline]
-    pub fn bitstring_with_address(&mut self, bit_len: usize) -> Result<(Term, usize), TermError> {
+    pub fn bitstring_with_address(&mut self, bit_len: usize) -> (Term, usize) {
         let count = bit_len.div_ceil(8);
         if count <= 64 {
             let hp = self.heap.alloc_halloc(heap_bits_size(bit_len));
             init_heap_bits(hp, bit_len);
-            return Ok((Term::from_ptr(hp, 2), hp.wrapping_add(2) as usize));
+            return (Term::from_ptr(hp, 2), hp.wrapping_add(2) as usize);
         }
         let binary = RefcBinary::new_uninit(count);
         let address = binary.as_ptr() as usize;
         let term = self.install_refc_binary(binary, bit_len);
-        Ok((term, address))
+        (term, address)
     }
 
     /// A sub-binary of `len` bytes at `offset` of a refc binary the caller keeps, as the
@@ -5725,7 +5618,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     ) -> Result<Term, TermError> {
         // Port of erts/emulator/beam/erl_utils.h:267 (erts_cmp_flatmap_keys), OTP-29.1.1.
         let mut sorted: Vec<_> = pairs.iter().copied().enumerate().collect();
-        sorted.sort_by(|a, b| flat_key_cmp(a.1.0, b.1.0).then(a.0.cmp(&b.0)));
+        sorted.sort_by(|a, b| flat_key_cmp(a.1.0, b.1.0).cmp(&0).then(a.0.cmp(&b.0)));
         let mut unique: Vec<(Term, Term)> = Vec::with_capacity(sorted.len());
         for (_, pair) in sorted {
             if unique.last().is_some_and(|prior| exact_eq(prior.0, pair.0)) {
@@ -5764,7 +5657,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         if pairs.is_empty() {
             return self.flatmap_from_pairs_with_random(&[], random);
         }
-        pairs.sort_by(|a, b| flat_key_cmp(a.0, b.0));
+        pairs.sort_by(|a, b| flat_key_cmp(a.0, b.0).cmp(&0));
         if pairs.windows(2).any(|pair| exact_eq(pair[0].0, pair[1].0)) {
             return Err(TermError::BadArg);
         }
@@ -5886,7 +5779,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             while jx > 0 {
                 let key = block.term_at(1 + jx);
                 let prior = block.term_at(jx);
-                match flat_key_cmp(key, prior) {
+                match flat_key_cmp(key, prior).cmp(&0) {
                     Ordering::Equal => return Err(TermError::BadArg),
                     Ordering::Greater => break,
                     Ordering::Less => {
@@ -6410,10 +6303,8 @@ impl ConsListBuilder {
         self,
         mut values: impl Iterator<Item = Term>,
         tail: Term,
-    ) -> Result<Term, TermError> {
-        if self.written != 0 {
-            return Err(TermError::BadArg);
-        }
+    ) -> Term {
+        assert_eq!(self.written, 0, "an exact reservation is filled at once");
         let mut head = tail;
         let mut cell = self.start as *mut u64;
         let mut valid = true;
@@ -6428,10 +6319,8 @@ impl ConsListBuilder {
             cell = cell.wrapping_add(2);
         }
         valid &= values.next().is_none();
-        if !valid {
-            return Err(TermError::BadArg);
-        }
-        Ok(head)
+        assert!(valid, "the iterator yields exactly the reserved length");
+        head
     }
 
     /// Build a list directly from a flatmap's stored tagged-word array.
@@ -6985,7 +6874,7 @@ mod heap_block_tests {
             .tuple(&[Term::small(17).unwrap()])
             .unwrap();
         let values = (0..400).map(|value| Term::small(value).unwrap());
-        let list = TermBuilder::new(&mut heap).list_from_iter(values).unwrap();
+        let list = TermBuilder::new(&mut heap).list_from_iter(values);
 
         // SAFETY: Both terms are allocated by `heap`, which remains alive through these reads.
         let tuple_value = unsafe { first.tuple_ref().unwrap().get(0).unwrap() };
@@ -7013,9 +6902,6 @@ mod heap_block_tests {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(200_000);
             let mut heap = ProcessHeap::with_words(64);
-            if std::env::var_os("FRAG_TLS").is_none() {
-                heap.set_alloc_ix(Some(arinsal_alloc::thread_alloc_ix()));
-            }
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let started = std::time::Instant::now();

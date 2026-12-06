@@ -28,8 +28,8 @@ fn bounded_byte_reads_reuse_one_context_without_heap_words() {
     let mut heap = VecHeap::new();
     let mut process = process_with_heap(16_384);
     let bytes = (0..4096).map(|n| n as u8).collect::<Vec<_>>();
-    let source = TermBuilder::new(&mut heap).binary(&bytes).unwrap();
-    let context = invoke_erts_bs_start_match_3(&mut process, source);
+    let source = TermBuilder::new(&mut heap).binary(&bytes);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
     let allocated = process.heap.used_words();
     for &byte in &bytes {
         assert_eq!(
@@ -51,11 +51,11 @@ fn bounded_byte_reads_reuse_one_context_without_heap_words() {
 fn bounded_byte_read_preserves_unaligned_and_failed_match_positions() {
     let mut heap = VecHeap::new();
     let mut process = process_with_heap(16_384);
-    let source = TermBuilder::new(&mut heap).binary(&[0xaa, 0xcc]).unwrap();
+    let source = TermBuilder::new(&mut heap).binary(&[0xaa, 0xcc]);
     let slice = TermBuilder::new(&mut heap)
         .sub_binary(source, 1, 9)
         .unwrap();
-    let context = invoke_erts_bs_start_match_3(&mut process, slice);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), slice);
     assert_eq!(arinsal_bits::match_uint_be(context, 8, 1, 8), Some(0x55));
     let position = context.position();
     assert_eq!(arinsal_bits::match_uint_be(context, 8, 1, 8), None);
@@ -67,7 +67,7 @@ fn bounded_byte_read_preserves_unaligned_and_failed_match_positions() {
 fn private_byte_append_reuses_writer_without_heap_words() {
     arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
-    let mut writer = init_writable(&mut heap).unwrap();
+    let mut writer = init_writable(&mut heap);
     let allocated = heap.used_words();
     for byte in 0..4096 {
         writer = arinsal_bits::private_append_byte(writer, byte, &mut heap).unwrap();
@@ -84,7 +84,7 @@ fn private_byte_append_reuses_writer_without_heap_words() {
 fn private_append_fallback_uses_a_fragment_and_apparent_vheap_size() {
     arinsal_difftest::start_test_allocators();
     let mut heap = ProcessHeap::with_words(128);
-    let empty = TermBuilder::new(&mut heap).bitstring(&[], 0).unwrap();
+    let empty = TermBuilder::new(&mut heap).bitstring(&[], 0);
     let mut binary = private_append(empty, &[1], 8, &mut heap).unwrap();
 
     assert_eq!(heap.fragment_count(), 1);
@@ -103,15 +103,15 @@ fn private_append_fallback_uses_a_fragment_and_apparent_vheap_size() {
 fn raw_match_start_recreates_context_and_round_trips_absolute_positions() {
     let mut heap = VecHeap::new();
     let mut process = process_with_heap(16_384);
-    let source = TermBuilder::new(&mut heap).binary(&[10; 80]).unwrap();
+    let source = TermBuilder::new(&mut heap).binary(&[10; 80]);
     let slice = TermBuilder::new(&mut heap)
         .sub_binary(source, 16, 40)
         .unwrap();
-    let context = invoke_erts_bs_start_match_3(&mut process, slice);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), slice);
     assert!(is_match_context(context));
     let initial_position = 16;
     assert_eq!(context.position(), initial_position);
-    let next = invoke_erts_bs_start_match_3(&mut process, context);
+    let next = invoke_erts_bs_start_match_3(&mut process.c_p(), context);
     assert_ne!(next, context);
     assert_eq!(next.position(), initial_position);
     assert!(context.skip(8));
@@ -127,7 +127,7 @@ fn raw_match_start_recreates_context_and_round_trips_absolute_positions() {
     assert!(!is_match_context(tail));
     assert_eq!(payload(tail).1, 32);
     let mut copy_heap = VecHeap::new();
-    let copied = copy_term(context, &mut copy_heap).unwrap();
+    let copied = copy_term(context, &mut copy_heap);
     assert!(copied.skip(8));
     assert_eq!(copied.position(), initial_position + 16);
     assert_eq!(context.position(), initial_position + 8);
@@ -137,7 +137,7 @@ fn raw_match_start_recreates_context_and_round_trips_absolute_positions() {
 fn writable_slices_survive_growth_and_force_copy_on_write() {
     arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
-    let writer = init_writable(&mut heap).unwrap();
+    let writer = init_writable(&mut heap);
     assert!(is_writable_binary(writer));
     assert_eq!(sub_bits_flags(writer), 3);
     let writer = append(writer, &[11; 80], 640, &mut heap).unwrap();
@@ -162,7 +162,7 @@ fn writable_slices_survive_growth_and_force_copy_on_write() {
 fn gc_visits_preserve_active_writer_and_shrink_inactive_capacity() {
     arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
-    let initial = init_writable(&mut heap).unwrap();
+    let initial = init_writable(&mut heap);
     let writer = private_append(initial, b"x", 8, &mut heap).unwrap();
     assert_eq!(writable_capacity(writer), Some(1024));
     // SAFETY: this stopped single-process test has no live binary view.
@@ -181,7 +181,7 @@ fn gc_visits_preserve_active_writer_and_shrink_inactive_capacity() {
 fn create_bin_append_segments_share_the_writable_path() {
     arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
-    let initial_source = init_writable(&mut heap).unwrap();
+    let initial_source = init_writable(&mut heap);
     let initial = [
         Segment {
             ty: SegType::PrivateAppend,
@@ -231,7 +231,7 @@ fn ten_megabyte_private_append_is_linear_and_matches_erl() {
     arinsal_difftest::start_test_allocators();
     fn build(bytes: usize) -> (std::time::Duration, VecHeap, arinsal_term::Term) {
         let mut heap = VecHeap::new();
-        let mut binary = init_writable(&mut heap).unwrap();
+        let mut binary = init_writable(&mut heap);
         let start = Instant::now();
         for _ in 0..bytes {
             binary = private_append(binary, &[42], 8, &mut heap).unwrap();

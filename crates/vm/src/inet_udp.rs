@@ -1932,7 +1932,7 @@ fn load_address(heap: &mut ProcessHeap, addr: &[u8]) -> Option<(Term, Term)> {
             if addr.len() < 2 + n {
                 return None;
             }
-            let path = TermBuilder::new(heap).binary(&addr[2..2 + n]).ok()?;
+            let path = TermBuilder::new(heap).binary(&addr[2..2 + n]);
             let local = TermBuilder::new(heap)
                 .tuple(&[Term::atom(arinsal_term::atoms::LOCAL), path])
                 .ok()?;
@@ -1950,11 +1950,11 @@ fn byte_term(heap: &mut ProcessHeap, bytes: &[u8], binary: bool, hsz: usize) -> 
     // Port of inet_drv.c:3951 (list, or [H1..Hsz | Binary]), OTP-29.1.1.
     let mut builder = TermBuilder::new(heap);
     if !binary || hsz > bytes.len() {
-        return builder
-            .list_from_iter(bytes.iter().map(|b| Term::small(i64::from(*b)).unwrap()))
-            .ok();
+        return Some(
+            builder.list_from_iter(bytes.iter().map(|b| Term::small(i64::from(*b)).unwrap())),
+        );
     }
-    let mut tail = builder.binary(&bytes[hsz..]).ok()?;
+    let mut tail = builder.binary(&bytes[hsz..]);
     for byte in bytes[..hsz].iter().rev() {
         tail = builder.cons(Term::small(i64::from(*byte)).unwrap(), tail);
     }
@@ -1974,7 +1974,7 @@ fn anc_term(heap: &mut ProcessHeap, anc: &[Anc]) -> Option<Term> {
             .ok()?;
         items.push(pair);
     }
-    TermBuilder::new(heap).list_from_iter(items).ok()
+    Some(TermBuilder::new(heap).list_from_iter(items))
 }
 
 pub(crate) struct Sock {

@@ -30,7 +30,7 @@ pub extern "C" fn erts_schedule(
     let scheduler_data = (!p.is_null()).then(|| {
         // SAFETY: BeamAsm passes the first member of the live process it just ran, with
         // MAIN still held. Only scheduler_data is borrowed, until its address is read.
-        unsafe { (*p.cast::<crate::Process>()).scheduler_data.addr() }
+        unsafe { (*p.cast::<crate::Process>()).scheduler_data().addr() }
     });
     // ProcessHeader is the first repr(C) field of the VM Process: the two addresses are one.
     crate::erts_schedule_c_abi(p.cast(), scheduler_data, calls).cast()
@@ -48,7 +48,7 @@ pub extern "C" fn erts_psd_get(p: *mut ProcessHeader, ix: i32) -> *mut core::ffi
         "erts_psd_get: ix is ERTS_PSD_*"
     );
     // SAFETY: c_p addresses the live process. The only borrow is of its atomic psd field.
-    let psd = unsafe { &(*p.cast::<crate::Process>()).psd };
+    let psd = unsafe { &(*p.cast::<crate::Process>()).psd() };
     crate::proc_create::raw::erts_psd_get_ptr(psd, ix as usize)
 }
 
@@ -58,9 +58,9 @@ pub extern "C" fn erts_psd_get(p: *mut ProcessHeader, ix: i32) -> *mut core::ffi
 // Port of erts/emulator/beam/erl_process.c:14171 (erts_do_exit_process), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: u64) {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let reason = crate::native_hooks::from_raw(reason);
-    process.erts_do_exit_process(reason);
+    p.erts_do_exit_process(reason);
 }
 
 /// `void erts_continue_exit_process(Process *p)`: resume the exit yielded into

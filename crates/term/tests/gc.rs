@@ -77,14 +77,14 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut source = VecHeap::new();
-    let binary = TermBuilder::new(&mut source).binary(&[0x5a; 100]).unwrap();
+    let binary = TermBuilder::new(&mut source).binary(&[0x5a; 100]);
     let list = TermBuilder::new(&mut source).cons(Term::small(7).unwrap(), Term::NIL);
     let message = TermBuilder::new(&mut source)
         .tuple(&[binary, list])
         .unwrap();
     let expected = to_owned(message).unwrap();
     let mut envelope = arinsal_term::message::MessageHeapBlock::with_words(size_object(message));
-    let copied = copy_term(message, &mut envelope).unwrap();
+    let copied = copy_term(message, &mut envelope);
     let mut receiver = ProcessHeap::new();
     receiver.link_message_buffer(envelope.into_fragment());
     drop(source);
@@ -129,7 +129,7 @@ fn gc_leaves_a_combined_message_in_its_node_fragment() {
     );
     let message = {
         let mut fragment = node.heap_fragment().unwrap();
-        let binary = TermBuilder::new(&mut fragment).binary(&payload).unwrap();
+        let binary = TermBuilder::new(&mut fragment).binary(&payload);
         TermBuilder::new(&mut fragment).tuple(&[binary]).unwrap()
     };
     node.message_words_mut().term = message;
@@ -155,9 +155,7 @@ fn gc_moves_a_heap_frag_message_onto_the_heap_and_roots_it() {
     arinsal_term::init_atom_table();
     let mut message_heap = arinsal_term::message::MessageHeapBlock::with_words(128);
     let payload = vec![0x5a; 100];
-    let binary = TermBuilder::new(&mut message_heap)
-        .binary(&payload)
-        .unwrap();
+    let binary = TermBuilder::new(&mut message_heap).binary(&payload);
     let message = TermBuilder::new(&mut message_heap)
         .tuple(&[binary])
         .unwrap();
@@ -205,7 +203,7 @@ fn magic_reference_survives_copy_and_gc_then_releases() {
         TermBuilder::new(&mut source).local_ref([owner.id() as u32, (owner.id() >> 32) as u32, 0]);
     assert!(!exact_eq(term, ordinary));
     let mut heap = ProcessHeap::with_words(128);
-    let mut roots = [copy_term(term, &mut heap).unwrap()];
+    let mut roots = [copy_term(term, &mut heap)];
     drop(owner);
     drop(source);
     heap.collect(&mut roots, &mut [], 0);
@@ -247,7 +245,7 @@ fn magic_reference_stays_alive_while_any_heap_holds_it() {
     let mut source = VecHeap::new();
     let term = TermBuilder::new(&mut source).magic_ref(owner.clone());
     let mut heap = ProcessHeap::with_words(128);
-    let mut roots = [copy_term(term, &mut heap).unwrap()];
+    let mut roots = [copy_term(term, &mut heap)];
     drop(owner);
     drop(source);
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -327,7 +325,7 @@ fn resource_binary_keeps_magic_binary_through_copy_and_gc() {
         MagicBin::as_ptr(&owner)
     ));
     let mut heap = ProcessHeap::with_words(128);
-    let mut roots = [copy_term(term, &mut heap).unwrap()];
+    let mut roots = [copy_term(term, &mut heap)];
     drop(owner);
     drop(source);
     heap.collect(&mut roots, &mut [], 0);
@@ -389,7 +387,7 @@ fn dead_off_heap_binary_is_released() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(256);
-    let _binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
+    let _binary = TermBuilder::new(&mut heap).binary(&[7; 100]);
     assert_eq!(heap.off_heap_count(), 1);
     heap.collect(&mut [], &mut [], 1);
     assert_eq!(heap.off_heap_count(), 0);
@@ -580,9 +578,7 @@ fn writable_append_survives_collections_and_releases_dead_owners() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(256);
-    let mut roots = [TermBuilder::new(&mut heap)
-        .writable_binary(&[], 0, 1_048_576)
-        .unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).writable_binary(&[], 0, 1_048_576)];
     let capacity = writable_capacity(roots[0]).unwrap();
     for block in 0..if cfg!(miri) { 4 } else { 64 } {
         let block_size = if cfg!(miri) { 256 } else { 16_384 };
@@ -604,9 +600,7 @@ fn writable_append_survives_collections_and_releases_dead_owners() {
         assert!(chunk.iter().all(|&byte| byte == block as u8));
     }
     for _ in 0..3 {
-        let _dead = TermBuilder::new(&mut heap)
-            .writable_binary(&[1; 100], 800, 4_096)
-            .unwrap();
+        let _dead = TermBuilder::new(&mut heap).writable_binary(&[1; 100], 800, 4_096);
     }
     assert_eq!(heap.off_heap_count(), 4);
     heap.collect(&mut roots, &mut [], 0);
@@ -647,7 +641,7 @@ fn live_binary_keeps_one_reference_per_binref_through_collections() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(256);
-    let binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
+    let binary = TermBuilder::new(&mut heap).binary(&[7; 100]);
     let Some(token) = binary_owner(binary) else {
         panic!("a 100 byte binary is reference counted");
     };
@@ -671,8 +665,8 @@ fn br_val_names_the_binary_without_taking_a_count() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(256);
-    let binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
-    let small = TermBuilder::new(&mut heap).binary(&[7; 8]).unwrap();
+    let binary = TermBuilder::new(&mut heap).binary(&[7; 100]);
+    let small = TermBuilder::new(&mut heap).binary(&[7; 8]);
     let br_val = bitstring_br_val(binary).expect("a 100 byte binary is reference counted");
     let Some(owner) = binary_owner(binary) else {
         panic!("a 100 byte binary is reference counted");
@@ -714,7 +708,7 @@ fn heaps_do_not_count_fun_or_export_entries() {
     let _export = TermBuilder::new(&mut heap).export_fun(export.clone());
     let fun_owners = Arc::strong_count(&fun);
     let export_owners = Arc::strong_count(&export);
-    let binary = TermBuilder::new(&mut heap).binary(&[9; 100]).unwrap();
+    let binary = TermBuilder::new(&mut heap).binary(&[9; 100]);
     let Some(binary_owner) = binary_owner(binary) else {
         panic!("a 100 byte binary is reference counted");
     };
@@ -775,9 +769,7 @@ fn sub_binary_of_writable_owner_shares_the_binref_and_owner_is_released() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(256);
-    let writable = TermBuilder::new(&mut heap)
-        .writable_binary(&[5; 100], 800, 1_024)
-        .unwrap();
+    let writable = TermBuilder::new(&mut heap).writable_binary(&[5; 100], 800, 1_024);
     let Some(witness) = binary_owner(writable) else {
         panic!("a writable binary is owned by an erts Binary");
     };
@@ -944,12 +936,12 @@ fn young_owners_release_on_minor_and_old_owners_on_major() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(1024);
-    let mut roots = [TermBuilder::new(&mut heap).binary(&[1; 100]).unwrap()];
+    let mut roots = [TermBuilder::new(&mut heap).binary(&[1; 100])];
     heap.collect(&mut roots, &mut [], 0);
     heap.collect(&mut roots, &mut [], 0);
     assert!(heap.old_generation_contains(roots[0]));
     assert_eq!(heap.off_heap_count(), 1);
-    let _dead_young = TermBuilder::new(&mut heap).binary(&[2; 100]).unwrap();
+    let _dead_young = TermBuilder::new(&mut heap).binary(&[2; 100]);
     assert_eq!(heap.off_heap_count(), 2);
     heap.collect(&mut roots, &mut [], 0);
     assert_eq!(heap.off_heap_count(), 1);
@@ -1061,8 +1053,8 @@ fn minor_gc_shrinks_a_dead_heap_without_a_presizing_walk() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(16_000);
-    let bits = TermBuilder::new(&mut heap).binary(&[0xab; 32]).unwrap();
-    let off_heap = TermBuilder::new(&mut heap).binary(&[0xcd; 80]).unwrap();
+    let bits = TermBuilder::new(&mut heap).binary(&[0xab; 32]);
+    let off_heap = TermBuilder::new(&mut heap).binary(&[0xcd; 80]);
     let sub = TermBuilder::new(&mut heap)
         .sub_binary(off_heap, 1, 16)
         .unwrap();
@@ -1075,7 +1067,7 @@ fn minor_gc_shrinks_a_dead_heap_without_a_presizing_walk() {
         let _dead = TermBuilder::new(&mut heap).tuple(&[value, value]).unwrap();
     }
     let mut reference = VecHeap::new();
-    let expected = copy_term(live, &mut reference).unwrap();
+    let expected = copy_term(live, &mut reference);
     let mut roots = [live];
     heap.collect(&mut roots, &mut [], 8);
     assert!(heap.capacity_words() < 2_000);

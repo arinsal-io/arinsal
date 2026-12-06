@@ -67,167 +67,19 @@ pub(super) fn gen_exit_message_words(
     }
 }
 
-impl Process {
+impl Process {}
+
+impl crate::CP<'_> {
     /// Clear tokens in `sig_qs.first` and `sig_qs.cont` under MAIN and MSGQ.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_clear_seq_trace_tokens),
     // OTP-29.1.1.
     pub(crate) fn erts_proc_sig_clear_seq_trace_tokens(&mut self) {
-        self.inbox
-            .entries
+        self.msgq()
             .iter_mut()
             .for_each(|message| message.token = Term::NIL);
         for node in self.sig_cont_mut().nodes() {
             clear_seq_trace_token(node);
         }
-    }
-
-    /// Insert a flush signal and set `FS_FLUSHING_SIGS`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3520-3560
-    // (`erts_proc_sig_init_flush_signals`), OTP-29.1.1.
-    pub(crate) fn erts_proc_sig_init_flush_signals(&mut self, flags: i32, from: Term) {
-        debug_assert!(
-            *self.inbox.flags_mut()
-                & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
-                == 0
-        );
-        // `proc_queue_signal(NULL, id, ..)`: the flush is queued as sent by `id` (a pid or a
-        // port), which selects the outer-queue buffer slot.
-        let (from_id, force_flush, slot) = match flags {
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (
-                Term::from(self.self_pid().expect("a running process has a pid")),
-                true,
-                None,
-            ),
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => (from, false, None),
-            _ => {
-                self.set_gc_enabled(false);
-                crate::proc_create::raw::fetch_signals(self);
-                *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
-                return;
-            }
-        };
-        let probe = self
-            .signal_probe()
-            .expect("a running process has a signal queue");
-        probe
-            .process()
-            .queue_self_flush(from_id, force_flush, slot)
-            .expect("Failed to send flush signal to ourselves");
-        self.set_gc_enabled(false);
-        crate::proc_create::raw::fetch_signals(self);
-        *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
-    }
-
-    /// Flush signals the caller may have sent to itself before gathering `process_info`.
-    // Port of erts/emulator/beam/erl_bif_info.c:1198-1271 (`pi_maybe_flush_signals`),
-    // OTP-29.1.1.
-    pub(crate) fn pi_maybe_flush_signals(c_p: &mut Process) -> FlushSignals {
-        use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
-        let flags = c_p.heap.abi.sig_qs.flags;
-        if flags & FS_FLUSHED_SIGS != 0 {
-            debug_assert!(flags & FS_FLUSHING_SIGS != 0);
-            c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-            c_p.set_gc_enabled(true);
-            return FlushSignals::Done;
-        }
-        let state = c_p.heap.abi.state.load(Ordering::Relaxed);
-        let start_flush = flags & FS_FLUSHING_SIGS == 0;
-        if start_flush
-            && !c_p
-                .signal_probe()
-                .expect("a running process has its signal probe")
-                .maybe_self_sigs()
-        {
-            if state & crate::psflg::MSG_SIG_IN_Q != 0 {
-                crate::proc_create::raw::fetch_signals(c_p);
-            }
-            return FlushSignals::Done;
-        }
-        let mut state = state;
-        if start_flush {
-            c_p.erts_proc_sig_init_flush_signals(
-                ERTS_PROC_SIG_FLUSH_FLG_FROM_ID,
-                Term::from(c_p.self_pid().expect("a running process has a pid")),
-            );
-            if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
-                c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-                c_p.set_gc_enabled(true);
-                return FlushSignals::Done;
-            }
-        }
-        debug_assert!(c_p.heap.abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
-        let mut reds_left = c_p.heap.abi.fcalls;
-        loop {
-            let mut sreds = reds_left;
-            let max = sreds;
-            crate::proc_create::raw::handle_incoming(c_p, &mut state, &mut sreds, max, true);
-            super::executor::bump_fcalls(&mut c_p.heap.abi.fcalls, sreds);
-            if state & crate::psflg::EXITING != 0 {
-                return FlushSignals::Exiting;
-            }
-            if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
-                c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-                c_p.set_gc_enabled(true);
-                return FlushSignals::Done;
-            }
-            reds_left -= sreds;
-            if reds_left <= 0 {
-                return FlushSignals::Yield;
-            }
-        }
-    }
-
-    /// `bif_handle_signals_return/2`: flush signals from `from` then return `value`.
-    // Port of erts/emulator/beam/bif.c:5452-5498 (`bif_handle_signals_return`), OTP-29.1.1.
-    pub(crate) fn bif_handle_signals_return(&mut self, from: Term, value: Term) -> Term {
-        use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
-        if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-            debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
-            *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-            self.set_gc_enabled(true);
-            return value;
-        }
-        if *self.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
-            let flags = if from.is_pid() || from.is_port() {
-                ERTS_PROC_SIG_FLUSH_FLG_FROM_ID
-            } else {
-                ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL
-            };
-            self.erts_proc_sig_init_flush_signals(flags, from);
-            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-                self.set_gc_enabled(true);
-                return value;
-            }
-        }
-        debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
-        let mut reds_left = self.heap.abi.fcalls;
-        let mut state = self.heap.abi.state.load(Ordering::Relaxed);
-        while reds_left > 0 {
-            let mut sreds = reds_left;
-            let max = sreds;
-            crate::proc_create::raw::handle_incoming(self, &mut state, &mut sreds, max, true);
-            super::executor::bump_fcalls(&mut self.heap.abi.fcalls, sreds);
-            if state & crate::psflg::EXITING != 0 {
-                return Self::erts_bif_exited(self);
-            }
-            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-                self.set_gc_enabled(true);
-                return value;
-            }
-            reds_left -= sreds;
-        }
-        crate::bif_traps::vbump_all_reds(self);
-        crate::natives::sys::handle_signals_from_return(self, from, value)
-    }
-
-    /// `ERTS_BIF_EXITED(c_p)`: leave the exit value installed by `erts_set_self_exiting`.
-    // Port of erts/emulator/beam/bif.h (ERTS_BIF_EXITED), OTP-29.1.1.
-    pub(crate) fn erts_bif_exited(c_p: &mut Process) -> Term {
-        c_p.heap.abi.catches = 0;
-        c_p.heap.abi.exc.freason = arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
-        Term::NON_VALUE
     }
 
     /// Keep a converted ordinary message at its signal position, or put a priority message
@@ -246,22 +98,24 @@ impl Process {
             let from = node.from();
             let (field, term, cnt) = self.insert_prio_message(node);
             if traced {
-                crate::trace::trace_receive(self, from, term);
+                crate::trace::trace_receive(self.process(), from, term);
             }
+            let (heap, _, psd) = self.rootset_mut();
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut self.psd,
-                &mut self.inbox,
-                self.heap.abi.self_pid,
+                psd,
+                &mut heap.abi.sig_qs,
+                heap.abi.self_pid,
             );
             (field, cnt)
         } else {
             self.sig_cont_mut()
                 .insert_converted_message(next, node, traced);
             if !traced {
+                let (heap, _, psd) = self.rootset_mut();
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    &mut self.psd,
-                    &mut self.inbox,
-                    self.heap.abi.self_pid,
+                    psd,
+                    &mut heap.abi.sig_qs,
+                    heap.abi.self_pid,
                 );
             }
             (next, 0)
@@ -287,10 +141,11 @@ impl Process {
             self.sig_cont_mut()
                 .convert_prepared_sig_to_msg(signal, words, traced);
             if !traced {
+                let (heap, _, psd) = self.rootset_mut();
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    &mut self.psd,
-                    &mut self.inbox,
-                    self.heap.abi.self_pid,
+                    psd,
+                    &mut heap.abi.sig_qs,
+                    heap.abi.self_pid,
                 );
             }
             (next, 0)
@@ -302,10 +157,10 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8634 (handle_msg_tracing), OTP-29.1.1.
     fn handle_msg_tracing(&mut self, cursor: &mut SaveField) -> bool {
         if self.sig_cont_mut().handled_marker_at(*cursor) {
-            *cursor = self.inbox.entries.next_of(*cursor).expect("queued marker");
+            *cursor = self.msgq().next_of(*cursor).expect("queued marker");
         }
         let mut cnt = 0;
-        while let Some(tag) = self.inbox.entries.tag_at(*cursor) {
+        while let Some(tag) = self.msgq().tag_at(*cursor) {
             if sigtag::is_signal(tag) {
                 break;
             }
@@ -313,11 +168,10 @@ impl Process {
                 return true;
             }
             self.sig_cont_mut().change_mlenoffs(-1);
-            let runtime = self.runtime;
-            let from = self.inbox.entries.from_at(*cursor);
+            let runtime = crate::erl_init::erts_globals();
+            let from = self.msgq().from_at(*cursor);
             let msgp = self
-                .inbox
-                .entries
+                .msgq()
                 .node_at(*cursor)
                 .expect("the private-queue cursor names a message");
             let decoded = if MessageNode::message_words_of(msgp).is_external() {
@@ -329,31 +183,20 @@ impl Process {
             let term = decoded.then(|| (MessageNode::message_words_of(msgp).term, from));
             if let Some((term, from)) = term {
                 self.sig_cont_mut().account_traced_message();
+                let (heap, _, psd) = self.rootset_mut();
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    &mut self.psd,
-                    &mut self.inbox,
-                    self.heap.abi.self_pid,
+                    psd,
+                    &mut heap.abi.sig_qs,
+                    heap.abi.self_pid,
                 );
-                crate::trace::trace_receive(self, from, term);
-                *cursor = self.inbox.entries.next_of(*cursor).expect("queued message");
+                crate::trace::trace_receive(self.process(), from, term);
+                *cursor = self.msgq().next_of(*cursor).expect("queued message");
                 cnt += 1;
             } else {
                 self.sig_cont_mut().remove_message(*cursor);
             }
         }
         false
-    }
-
-    /// `erts_proc_notify_new_message(c_p, ERTS_PROC_LOCK_MAIN)` on the running process after a
-    /// signal became a message: ERTS_PSFLG_ACTIVE is set (erts_schedule_process of a running
-    /// process enqueues nothing), so a process scheduled for its signals alone
-    /// (ERTS_PSFLG_RUNNING_SYS) goes on to run the receive that takes the message.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message),
-    // OTP-29.1.1.
-    pub(super) fn erts_proc_notify_new_message(state: &std::sync::atomic::AtomicU32) {
-        if state.load(Ordering::Relaxed) & crate::psflg::ACTIVE == 0 {
-            state.fetch_or(crate::psflg::ACTIVE, Ordering::AcqRel);
-        }
     }
 
     /// Handle one non-message signal; returns its reduction count (`cnt`) in units of
@@ -371,7 +214,9 @@ impl Process {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
             // link whose origin is a port.
             crate::Signal::PortLink(id) => {
-                if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
+                if let Err(duplicate) = self
+                    .links_mut()
+                    .lookup_insert(crate::proc_create::port_link(id))
                 {
                     drop(duplicate);
                 } else {
@@ -390,11 +235,8 @@ impl Process {
                 unreachable!("sync suspend is handled with its owning fragment")
             }
             crate::Signal::Monitor { half } => {
-                Self::insert_target_process_monitor_half(
-                    &mut self.monitors,
-                    &mut self.lt_monitors,
-                    half,
-                );
+                let (monitors, lt_monitors) = self.monitor_trees_mut();
+                crate::Process::insert_target_process_monitor_half(monitors, lt_monitors, half);
                 2
             }
             crate::Signal::DistDemonitor(_) => {
@@ -402,12 +244,8 @@ impl Process {
             }
             crate::Signal::DemonitorOrigin(origin) => {
                 let kind = origin.view().kind();
-                Self::remove_demonitored_target_half(
-                    &mut self.monitors,
-                    &mut self.lt_monitors,
-                    origin,
-                    kind,
-                )
+                let (monitors, lt_monitors) = self.monitor_trees_mut();
+                crate::Process::remove_demonitored_target_half(monitors, lt_monitors, origin, kind)
             }
             crate::Signal::MonitorDownHalf { half, .. } => {
                 self.handle_monitor_down_half(next, half, traced)
@@ -435,7 +273,7 @@ impl Process {
                 // the connection.
                 if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
                     let remote = link.view().external_pid();
-                    match self.links.lookup_insert(link) {
+                    match self.links_mut().lookup_insert(link) {
                         Ok(()) => {
                             if let Some(remote) = remote {
                                 self.trace_link_signal("getting_linked", remote);
@@ -455,25 +293,20 @@ impl Process {
                 let mut cnt = 0;
                 let remote = op.remote.term();
                 let active = self
-                    .links
+                    .links_mut()
                     .get_external(remote)
                     .is_some_and(|link| link.unlinking() == 0);
-                if active && let Some(link) = self.links.remove_external(remote) {
+                if active && let Some(link) = self.links_mut().remove_external(remote) {
                     // erl_proc_sig_queue.c:6680-6684: a priority link is a priority item.
                     if link.view().is_priority() {
-                        Self::prio_item_deleted(
-                            &mut self.inbox,
-                            &mut self.psd,
-                            &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                            crate::receive::PrioItemType::Link,
-                        );
+                        self.prio_item_deleted(crate::receive::PrioItemType::Link);
                     }
                     let deleted = link.dist_delete_other();
                     link.release_external(deleted);
                     cnt += 8;
                     self.trace_link_signal("getting_unlinked", remote);
                 }
-                let runtime = self.runtime;
+                let runtime = crate::erl_init::erts_globals();
                 crate::dist::reply_dist_unlink_ack(runtime, &op);
                 cnt + 1
             }
@@ -482,10 +315,10 @@ impl Process {
                 // ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
                 let remote = op.remote.term();
                 if self
-                    .links
+                    .links_mut()
                     .get_external(remote)
                     .is_some_and(|link| link.unlinking() == op.id)
-                    && let Some(link) = self.links.remove_external(remote)
+                    && let Some(link) = self.links_mut().remove_external(remote)
                 {
                     let deleted = link.dist_delete_other();
                     link.release_external(deleted);
@@ -519,10 +352,9 @@ impl Process {
         use crate::monitor_link::node_flag;
         let data = MessageNode::dist_spawn_reply_data_of(signal);
         let (id, result, message) = (data.reference, data.result, data.message);
-        let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
         let mut cnt = 1;
         let Some(mut omon) = self
-            .monitors
+            .monitors_mut()
             .get_mut(id)
             .filter(|omon| omon.info().spawn_pending())
         else {
@@ -547,12 +379,7 @@ impl Process {
                 convert_to_message = false;
             }
             if flags & node_flag::PRIO_ML != 0 {
-                Self::prio_item_deleted(
-                    &mut self.inbox,
-                    &mut self.psd,
-                    &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                    crate::receive::PrioItemType::Monitor,
-                );
+                self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
             }
         } else if flags & node_flag::SPAWN_ABANDONED != 0 {
             debug_assert_eq!(flags & node_flag::PRIO_ML, 0);
@@ -575,22 +402,9 @@ impl Process {
             if flags & node_flag::SPAWN_NO_SMSG != 0 {
                 convert_to_message = false;
             }
-            if let Some(mut link) = link {
-                cnt += 1;
-                let link_priority = flags & node_flag::SPAWN_LINK_PRIO != 0;
-                if link_priority {
-                    link.view_mut().set_priority(true);
-                }
-                self.links.insert(link);
-                if link_priority {
-                    Self::prio_item_added_fields(
-                        &mut self.inbox,
-                        &mut self.psd,
-                        crate::receive::PrioItemType::Link,
-                    );
-                }
-                crate::trace::trace_proc(c_p, "link", &[result]);
-            }
+            let linked = link.is_some();
+            // The monitor half is updated before the link is inserted (erts does it after):
+            // `omon` borrows the monitor tree of `c_p`, and nothing observes the order.
             adjust_monitor = flags & node_flag::SPAWN_MONITOR != 0;
             if adjust_monitor {
                 // Port of erl_proc_sig_queue.c:5848-5875 (handle_dist_spawn_reply),
@@ -600,10 +414,29 @@ impl Process {
                 omon.info().set_item(result);
                 cnt += 2;
             }
+            if let Some(mut link) = link {
+                cnt += 1;
+                let link_priority = flags & node_flag::SPAWN_LINK_PRIO != 0;
+                if link_priority {
+                    link.view_mut().set_priority(true);
+                }
+                self.links_mut().insert(link);
+                if link_priority {
+                    self.prio_item_added(crate::receive::PrioItemType::Link);
+                }
+            }
+            // `linking(c_p, result)`: emitted after the monitor half is updated, which nothing
+            // observes in between, so the borrow of the monitor tree has ended.
+            if linked {
+                crate::trace::trace_proc(self.process(), "link", &[result]);
+            }
         }
         if !adjust_monitor {
             // Delete monitor; either spawn error or no monitor requested.
-            let mut omon = self.monitors.remove(id).expect("pending spawn monitor");
+            let mut omon = self
+                .monitors_mut()
+                .remove(id)
+                .expect("pending spawn monitor");
             omon.view_mut().update_flags(0, node_flag::SPAWNS);
             crate::dist::release_origin(omon);
             cnt += 2;
@@ -622,19 +455,350 @@ impl Process {
             if let Some(fragment) = tag_hfrag {
                 MessageNode::attach_dist_spawn_reply_tag_of(signal, fragment);
             }
-            Self::erts_proc_notify_new_message(&self.heap.abi.state);
+            self.proc_ptr()
+                .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
         } else {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
         }
         cnt
     }
 
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_suspend), OTP-29.1.1.
+    fn handle_suspend(
+        &mut self,
+        monitor: std::ptr::NonNull<crate::monitor_link::ProcessSuspendMonitor>,
+        yield_: &mut bool,
+    ) {
+        use crate::monitor_link::raw;
+        use crate::proc_create::raw::{init_pending_suspend, pending_suspend};
+        if self.heap().abi.state.load(Ordering::Relaxed) & crate::psflg::DIRTY_RUNNING == 0 {
+            crate::suspend::activate(self, raw::suspend_state(monitor));
+            *yield_ = true;
+        } else {
+            if pending_suspend(self.psd_mut()).is_none() {
+                init_pending_suspend(self.psd_mut());
+            }
+            let pending = pending_suspend(self.psd_mut()).expect("pending dirty suspend");
+            raw::push_pending_suspend(&mut pending.mon, monitor);
+        }
+    }
+
+    /// Handle an exit signal (`ERTS_SIG_Q_TYPE_GEN_EXIT` with `ERTS_SIG_Q_OP_EXIT` or
+    /// `ERTS_SIG_Q_OP_EXIT_LINKED`) whose prepared tuple and reason are in its fragment.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
+    fn handle_exit_signal(
+        &mut self,
+        next: SaveField,
+        signal: MessageNodePtr,
+        tag: usize,
+        traced: bool,
+    ) -> (i32, bool) {
+        use arinsal_term::message::sigtag;
+        let op = sigtag::op(tag);
+        let extra = sigtag::xtra(tag);
+        let data = super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
+        let from = data.from;
+        let mut prio = false;
+        let mut prio_link_removed = false;
+        let mut ignore = false;
+        let mut linked = false;
+        if extra & sigtag::ALTACT_ALIAS != 0 {
+            match self.process().alias_exit_accepted(data.reference) {
+                // Not an active alias...
+                None => ignore = true,
+                Some(prio_alias) => prio = extra & sigtag::ALTACT_PRIO != 0 && prio_alias,
+            }
+        } else if op == sigtag::OP_EXIT_LINKED {
+            let link = if from.is_pointer() {
+                if let Some(id) = data.connection_id()
+                    && self
+                        .process()
+                        .links()
+                        .get_external(from)
+                        .is_some_and(|link| {
+                            link.external_dist()
+                                .is_some_and(|dist| dist.connection_id != id)
+                        })
+                {
+                    // The exit is due to the loss of a connection the current link was not
+                    // set up on: the link is left unaffected and the signal dropped.
+                    None
+                } else {
+                    self.links_mut().remove_external(from)
+                }
+            } else {
+                self.links_mut().remove(from)
+            };
+            match link {
+                // No longer active.
+                None => ignore = true,
+                Some(link) => {
+                    let view = link.view();
+                    linked = view.unlinking() == 0;
+                    ignore = !linked;
+                    if view.is_priority() {
+                        prio_link_removed = true;
+                        prio = linked;
+                    }
+                    if view.is_external() {
+                        let deleted = link.dist_delete_other();
+                        link.release_external(deleted);
+                    } else {
+                        drop(link);
+                    }
+                }
+            }
+        }
+
+        let mut reason = data.reason;
+        let mut message = data.message;
+        if !ignore && reason.is_non_value() {
+            // This GEN_EXIT was received from another node, decode the exit reason.
+            let decoded = super::message::erts_proc_sig_decode_dist_exit(
+                Some(crate::erl_init::erts_globals()),
+                tag,
+                MessageNode::gen_exit_fragment_of(signal),
+            );
+            if decoded {
+                let data =
+                    super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
+                (reason, message) = (data.reason, data.message);
+            } else {
+                // Bad distribution message; remove it from queue...
+                ignore = true;
+            }
+        }
+
+        let kill = Term::atom(arinsal_term::atoms::KILL);
+        let mut cnt = 1;
+        let mut exit = false;
+        let mut converted = false;
+        if !ignore {
+            if (op != sigtag::OP_EXIT || reason != kill) && self.process().trap_exit() {
+                let words = gen_exit_message_words(signal, tag, message);
+                let (_, cost) =
+                    self.convert_prepared_exit_signal(next, signal, words, prio, traced);
+                cnt += cost;
+                converted = true;
+            } else if reason == Term::atom(arinsal_term::atoms::NORMAL) && !data.normal_kills() {
+                // Ignore it...
+                ignore = true;
+            } else {
+                // Terminate...
+                exit = true;
+                if op == sigtag::OP_EXIT && reason == kill {
+                    reason = Term::atom(arinsal_term::atoms::KILLED);
+                }
+            }
+        }
+
+        if ignore || exit {
+            if exit {
+                // `data.attached = ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) =
+                // xsigd->message`, erts_save_message_in_proc.
+                let words = gen_exit_message_words(signal, tag, message);
+                let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+                node.convert_to_message(words);
+                self.erts_save_message_in_proc(node);
+                self.erts_set_self_exiting(reason);
+                cnt += 1;
+            } else {
+                // destroy
+                drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+                cnt += 1;
+            }
+        }
+
+        if !exit {
+            if converted {
+                self.proc_ptr()
+                    .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
+            }
+            if linked {
+                self.trace_link_signal("getting_unlinked", from);
+            }
+        }
+
+        if prio_link_removed {
+            // After the message is inserted, so that the prio queue is still installed for it.
+            self.prio_item_deleted(crate::receive::PrioItemType::Link);
+        }
+        (cnt, exit)
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (linking, getting_linked,
+    // getting_unlinked), OTP-29.1.1.
+    fn trace_link_signal(&mut self, operation: &str, peer: Term) {
+        crate::trace::trace_proc(self.process(), operation, &[peer]);
+    }
+
+    /// Insert a flush signal and set `FS_FLUSHING_SIGS`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3520-3560
+    // (`erts_proc_sig_init_flush_signals`), OTP-29.1.1.
+    pub(crate) fn erts_proc_sig_init_flush_signals(&mut self, flags: i32, from: Term) {
+        debug_assert!(
+            self.heap().abi.sig_qs.flags
+                & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
+                == 0
+        );
+        // `proc_queue_signal(NULL, id, ..)`: the flush is queued as sent by `id` (a pid or a
+        // port), which selects the outer-queue buffer slot.
+        let (from_id, force_flush, slot) = match flags {
+            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (
+                Term::from(
+                    self.process()
+                        .self_pid()
+                        .expect("a running process has a pid"),
+                ),
+                true,
+                None,
+            ),
+            ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => (from, false, None),
+            _ => {
+                self.set_gc_enabled(false);
+                crate::proc_create::raw::fetch_signals(self);
+                self.heap_mut().abi.sig_qs.flags |= crate::receive::FS_FLUSHING_SIGS;
+                return;
+            }
+        };
+        self.process()
+            .queue_self_flush(from_id, force_flush, slot)
+            .expect("Failed to send flush signal to ourselves");
+        self.set_gc_enabled(false);
+        crate::proc_create::raw::fetch_signals(self);
+        self.heap_mut().abi.sig_qs.flags |= crate::receive::FS_FLUSHING_SIGS;
+    }
+
+    /// Flush signals the caller may have sent to itself before gathering `process_info`.
+    // Port of erts/emulator/beam/erl_bif_info.c:1198-1271 (`pi_maybe_flush_signals`),
+    // OTP-29.1.1.
+    pub(crate) fn pi_maybe_flush_signals(&mut self) -> FlushSignals {
+        use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
+        let flags = self.heap().abi.sig_qs.flags;
+        if flags & FS_FLUSHED_SIGS != 0 {
+            debug_assert!(flags & FS_FLUSHING_SIGS != 0);
+            self.heap_mut().abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            self.set_gc_enabled(true);
+            return FlushSignals::Done;
+        }
+        let state = self.heap().abi.state.load(Ordering::Relaxed);
+        let start_flush = flags & FS_FLUSHING_SIGS == 0;
+        if start_flush && !self.proc_ptr().maybe_self_sigs() {
+            if state & crate::psflg::MSG_SIG_IN_Q != 0 {
+                crate::proc_create::raw::fetch_signals(self);
+            }
+            return FlushSignals::Done;
+        }
+        let mut state = state;
+        if start_flush {
+            let id = Term::from(
+                self.process()
+                    .self_pid()
+                    .expect("a running process has a pid"),
+            );
+            self.erts_proc_sig_init_flush_signals(ERTS_PROC_SIG_FLUSH_FLG_FROM_ID, id);
+            if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                self.heap_mut().abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+                self.set_gc_enabled(true);
+                return FlushSignals::Done;
+            }
+        }
+        debug_assert!(self.heap().abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
+        let mut reds_left = self.heap().abi.fcalls;
+        loop {
+            let mut sreds = reds_left;
+            let max = sreds;
+            crate::proc_create::raw::handle_incoming(
+                self.as_ptr(),
+                &mut state,
+                &mut sreds,
+                max,
+                true,
+            );
+            super::executor::bump_fcalls(&mut self.heap_mut().abi.fcalls, sreds);
+            if state & crate::psflg::EXITING != 0 {
+                return FlushSignals::Exiting;
+            }
+            if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                self.heap_mut().abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+                self.set_gc_enabled(true);
+                return FlushSignals::Done;
+            }
+            reds_left -= sreds;
+            if reds_left <= 0 {
+                return FlushSignals::Yield;
+            }
+        }
+    }
+
+    /// `bif_handle_signals_return/2`: flush signals from `from` then return `value`.
+    // Port of erts/emulator/beam/bif.c:5452-5498 (`bif_handle_signals_return`), OTP-29.1.1.
+    pub(crate) fn bif_handle_signals_return(&mut self, from: Term, value: Term) -> Term {
+        use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
+        if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+            debug_assert!(self.heap().abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
+            self.heap_mut().abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            self.set_gc_enabled(true);
+            return value;
+        }
+        if self.heap().abi.sig_qs.flags & FS_FLUSHING_SIGS == 0 {
+            let flags = if from.is_pid() || from.is_port() {
+                ERTS_PROC_SIG_FLUSH_FLG_FROM_ID
+            } else {
+                ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL
+            };
+            self.erts_proc_sig_init_flush_signals(flags, from);
+            if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                self.heap_mut().abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+                self.set_gc_enabled(true);
+                return value;
+            }
+        }
+        debug_assert!(self.heap().abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
+        let mut reds_left = self.heap().abi.fcalls;
+        let mut state = self.heap().abi.state.load(Ordering::Relaxed);
+        while reds_left > 0 {
+            let mut sreds = reds_left;
+            let max = sreds;
+            crate::proc_create::raw::handle_incoming(
+                self.as_ptr(),
+                &mut state,
+                &mut sreds,
+                max,
+                true,
+            );
+            super::executor::bump_fcalls(&mut self.heap_mut().abi.fcalls, sreds);
+            if state & crate::psflg::EXITING != 0 {
+                return self.erts_bif_exited();
+            }
+            if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                self.heap_mut().abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+                self.set_gc_enabled(true);
+                return value;
+            }
+            reds_left -= sreds;
+        }
+        crate::bif_traps::vbump_all_reds(self);
+        crate::natives::sys::handle_signals_from_return(self, from, value)
+    }
+
+    /// `ERTS_BIF_EXITED(c_p)`: leave the exit value installed by `erts_set_self_exiting`.
+    // Port of erts/emulator/beam/bif.h (ERTS_BIF_EXITED), OTP-29.1.1.
+    pub(crate) fn erts_bif_exited(&mut self) -> Term {
+        let abi = &mut self.heap_mut().abi;
+        abi.catches = 0;
+        abi.exc.freason = arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
+        Term::NON_VALUE
+    }
+}
+
+impl Process {
     /// Send the received unlink operation back from a running or exiting process.
     // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK), OTP-29.1.1.
     pub(super) fn reply_unlink(
         psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
         fcalls: &mut i32,
-        c_p: &crate::erl_process::Process,
+        c_p: &crate::Process,
         from: Term,
         operation: crate::monitor_link::UnlinkOp,
     ) {
@@ -688,179 +852,9 @@ impl Drop for PendingSuspend {
     }
 }
 
-impl Process {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_suspend), OTP-29.1.1.
-    fn handle_suspend(
-        &mut self,
-        monitor: std::ptr::NonNull<crate::monitor_link::ProcessSuspendMonitor>,
-        yield_: &mut bool,
-    ) {
-        use crate::monitor_link::raw;
-        use crate::proc_create::raw::{init_pending_suspend, pending_suspend};
-        if self.heap.abi.state.load(Ordering::Relaxed) & crate::psflg::DIRTY_RUNNING == 0 {
-            crate::suspend::activate(self, raw::suspend_state(monitor));
-            *yield_ = true;
-        } else {
-            if pending_suspend(&mut self.psd).is_none() {
-                init_pending_suspend(&mut self.psd);
-            }
-            let pending = pending_suspend(&mut self.psd).expect("pending dirty suspend");
-            raw::push_pending_suspend(&mut pending.mon, monitor);
-        }
-    }
-}
+impl Process {}
 
-impl Process {
-    /// Handle an exit signal (`ERTS_SIG_Q_TYPE_GEN_EXIT` with `ERTS_SIG_Q_OP_EXIT` or
-    /// `ERTS_SIG_Q_OP_EXIT_LINKED`) whose prepared tuple and reason are in its fragment.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
-    fn handle_exit_signal(
-        &mut self,
-        next: SaveField,
-        signal: MessageNodePtr,
-        tag: usize,
-        traced: bool,
-    ) -> (i32, bool) {
-        use arinsal_term::message::sigtag;
-        let op = sigtag::op(tag);
-        let extra = sigtag::xtra(tag);
-        let data = super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
-        let from = data.from;
-        let mut prio = false;
-        let mut prio_link_removed = false;
-        let mut ignore = false;
-        let mut linked = false;
-        if extra & sigtag::ALTACT_ALIAS != 0 {
-            match self.alias_exit_accepted(data.reference) {
-                // Not an active alias...
-                None => ignore = true,
-                Some(prio_alias) => prio = extra & sigtag::ALTACT_PRIO != 0 && prio_alias,
-            }
-        } else if op == sigtag::OP_EXIT_LINKED {
-            let link = if from.is_pointer() {
-                if let Some(id) = data.connection_id()
-                    && self.links.get_external(from).is_some_and(|link| {
-                        link.external_dist()
-                            .is_some_and(|dist| dist.connection_id != id)
-                    })
-                {
-                    // The exit is due to the loss of a connection the current link was not
-                    // set up on: the link is left unaffected and the signal dropped.
-                    None
-                } else {
-                    self.links.remove_external(from)
-                }
-            } else {
-                self.links.remove(from)
-            };
-            match link {
-                // No longer active.
-                None => ignore = true,
-                Some(link) => {
-                    let view = link.view();
-                    linked = view.unlinking() == 0;
-                    ignore = !linked;
-                    if view.is_priority() {
-                        prio_link_removed = true;
-                        prio = linked;
-                    }
-                    if view.is_external() {
-                        let deleted = link.dist_delete_other();
-                        link.release_external(deleted);
-                    } else {
-                        drop(link);
-                    }
-                }
-            }
-        }
-
-        let mut reason = data.reason;
-        let mut message = data.message;
-        if !ignore && reason.is_non_value() {
-            // This GEN_EXIT was received from another node, decode the exit reason.
-            let decoded = super::message::erts_proc_sig_decode_dist_exit(
-                Some(self.runtime),
-                tag,
-                MessageNode::gen_exit_fragment_of(signal),
-            );
-            if decoded {
-                let data =
-                    super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
-                (reason, message) = (data.reason, data.message);
-            } else {
-                // Bad distribution message; remove it from queue...
-                ignore = true;
-            }
-        }
-
-        let kill = Term::atom(arinsal_term::atoms::KILL);
-        let mut cnt = 1;
-        let mut exit = false;
-        let mut converted = false;
-        if !ignore {
-            if (op != sigtag::OP_EXIT || reason != kill) && self.trap_exit() {
-                let words = gen_exit_message_words(signal, tag, message);
-                let (_, cost) =
-                    self.convert_prepared_exit_signal(next, signal, words, prio, traced);
-                cnt += cost;
-                converted = true;
-            } else if reason == Term::atom(arinsal_term::atoms::NORMAL) && !data.normal_kills() {
-                // Ignore it...
-                ignore = true;
-            } else {
-                // Terminate...
-                exit = true;
-                if op == sigtag::OP_EXIT && reason == kill {
-                    reason = Term::atom(arinsal_term::atoms::KILLED);
-                }
-            }
-        }
-
-        if ignore || exit {
-            if exit {
-                // `data.attached = ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) =
-                // xsigd->message`, erts_save_message_in_proc.
-                let words = gen_exit_message_words(signal, tag, message);
-                let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
-                node.convert_to_message(words);
-                self.erts_save_message_in_proc(node);
-                self.erts_set_self_exiting(reason);
-                cnt += 1;
-            } else {
-                // destroy
-                drop(self.sig_cont_mut().remove_nm_sig(signal, None));
-                cnt += 1;
-            }
-        }
-
-        if !exit {
-            if converted {
-                Self::erts_proc_notify_new_message(&self.heap.abi.state);
-            }
-            if linked {
-                self.trace_link_signal("getting_unlinked", from);
-            }
-        }
-
-        if prio_link_removed {
-            // After the message is inserted, so that the prio queue is still installed for it.
-            Self::prio_item_deleted(
-                &mut self.inbox,
-                &mut self.psd,
-                &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                crate::receive::PrioItemType::Link,
-            );
-        }
-        (cnt, exit)
-    }
-
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (linking, getting_linked,
-    // getting_unlinked), OTP-29.1.1.
-    fn trace_link_signal(&mut self, operation: &str, peer: Term) {
-        let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
-        crate::trace::trace_proc(c_p, operation, &[peer]);
-    }
-}
+impl Process {}
 
 /// `func` of an `ErtsProcSigRPC`: runs in the receiving process `c_p` with `arg`. `redsp` is
 /// `NULL` for a direct call; on entry it holds the reductions left, on return the reductions
@@ -914,7 +908,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     arg: Option<RpcArg>,
     prio: Option<crate::Priority>,
 ) -> Result<Term, Option<RpcArg>> {
-    let sender = crate::proc_create::raw::bif_process_fields(c_p.cast());
+    let sender = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let requester = if reply {
         sender.pid().into()
     } else {
@@ -926,7 +920,8 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     } else {
         Term::atom(arinsal_term::atoms::OK)
     };
-    let sent = crate::erts_proc_sig_send_signal_node(sender, to, rpc.into_signal(), sigtag::OP_RPC);
+    let sent =
+        crate::erts_proc_sig_send_signal_node(&sender, to, rpc.into_signal(), sigtag::OP_RPC);
     match sent {
         Ok(()) => {
             crate::signals::elevate_sig_handling_prio(c_p, to, prio);
@@ -967,7 +962,7 @@ fn handle_rpc(
     }
 
     if let Some(requester) = rpc.requester() {
-        let sender = crate::proc_create::raw::bif_process_fields(c_p.cast());
+        let sender = crate::CP::bif_p(c_p.cast()).proc_ptr();
         crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
             crate::erts_proc_lookup(esdp, requester, |rp| {
                 let words = raw::OREF_WORDS;
@@ -979,7 +974,7 @@ fn handle_rpc(
                         }
                         msg
                     });
-                let _ = crate::erts_queue_proc_message(esdp, sender, rp.proc_ref(), 0, msg);
+                let _ = crate::erts_queue_proc_message(esdp, &sender, rp.proc_ref(), 0, msg);
             });
         });
     }

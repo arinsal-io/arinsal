@@ -9,6 +9,7 @@ use crate::{
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
 use crate::{Process, VmError};
+use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 use arinsal_term::{Term, TermBuilder};
 use std::ffi::c_void;
@@ -201,13 +202,15 @@ impl Process {
     pub(crate) fn recv_marker_block(&self) -> Option<&ReceiveMarkers> {
         raw::recv_marker_block(&self.heap.abi.sig_qs.recv_mrk_blk)
     }
+}
 
+impl crate::CP<'_> {
     fn recv_marker_block_mut(&mut self) -> Option<&mut ReceiveMarkers> {
-        raw::recv_marker_block_mut(&mut self.heap.abi.sig_qs.recv_mrk_blk)
+        raw::recv_marker_block_mut(&mut self.heap_mut().abi.sig_qs.recv_mrk_blk)
     }
 }
 
-impl MessageQueue {
+impl MessageQueue<'_> {
     fn save_info(&self) -> u32 {
         self.flags() & FS_SET_SAVE_INFO_MASK
     }
@@ -225,7 +228,7 @@ impl MessageQueue {
             crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
         )
         .expect("prio queue info");
-        self.entries.remove_marker(&mut pq.marker[which]);
+        self.remove_marker(&mut pq.marker[which]);
         pq.marker[which].in_msgq = 0;
         pq.marker[which].in_sigq = 0;
     }
@@ -234,12 +237,7 @@ impl MessageQueue {
     /// freed; outside process termination only once no priority item and no prio queue
     /// end marker is left.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9065 (destroy_prio_q_info), OTP-29.1.1.
-    fn destroy_prio_q_info(
-        &mut self,
-        psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
-        terminating: bool,
-    ) {
+    fn destroy_prio_q_info(&mut self, psd: &mut AtomicPtr<ErtsPSD>, terminating: bool) {
         debug_assert!(terminating || self.flags() & FS_PRIO_MQ_SAVE == 0);
         debug_assert!(terminating || self.flags() & FS_PRIO_MQ_END_MARK == 0);
         debug_assert!(
@@ -271,7 +269,7 @@ impl MessageQueue {
         )
         .expect("prio queue info");
         drop(pq);
-        if let Some(blk) = raw::recv_marker_block_mut(slot) {
+        if let Some(blk) = raw::recv_marker_block_mut(self.recv_mrk_blk_mut()) {
             for marker in &mut blk.marker {
                 marker.in_prioq = 0;
             }
@@ -286,16 +284,16 @@ impl MessageQueue {
     fn msgq_pass_recv_markers(
         &mut self,
         psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
         mut field: SaveField,
         leading: bool,
     ) -> SaveField {
-        while let Some(marker) = self.entries.marker_at(field) {
+        while let Some(marker) = self.marker_at(field) {
             match marker.mark_type {
                 RECV_MARKER_TYPE_RECV => {
                     let addr = std::ptr::from_ref(marker) as usize;
-                    let b =
-                        raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
+                    let mut blkp = *self.recv_mrk_blk_mut();
+                    let b = raw::recv_marker_block_mut(&mut blkp)
+                        .expect("a queued marker has its block");
                     let ix = b.ix_of(addr);
                     let marker = &mut b.marker[ix];
                     let dequeue = leading || {
@@ -307,16 +305,16 @@ impl MessageQueue {
                         continue;
                     }
                     debug_assert!(marker.in_sigq > 0 && marker.in_msgq != 0);
-                    self.entries.remove_marker(marker);
+                    self.remove_marker(marker);
                     marker.in_prioq = 0;
                     marker.in_msgq = 0;
                     marker.in_sigq = 0;
                     if b.deallocate(ix) {
-                        raw::recv_marker_free_block(slot);
+                        raw::recv_marker_free_block(self.recv_mrk_blk_mut());
                     }
                 }
                 RECV_MARKER_TYPE_YIELD => {
-                    field = self.entries.next_of(field).expect("yield marker");
+                    field = self.next_of(field).expect("yield marker");
                 }
                 RECV_MARKER_TYPE_PRIO_Q_END => {
                     if leading && self.save_info() == FS_SET_SAVE_INFO_FIRST {
@@ -326,14 +324,14 @@ impl MessageQueue {
                         if self.flags() & FS_PRIO_MQ != 0 {
                             self.remove_prio_q_marker(psd, PRIO_Q_MARK_END);
                         } else {
-                            self.destroy_prio_q_info(psd, slot, false);
+                            self.destroy_prio_q_info(psd, false);
                         }
                     } else {
                         *self.flags_mut() &= !FS_PRIO_MQ_SAVE;
                         if self.save_info() != FS_SET_SAVE_INFO_FIRST {
-                            return self.msgq_pass_recv_markers_prioq_end(psd, slot);
+                            return self.msgq_pass_recv_markers_prioq_end(psd);
                         }
-                        field = self.entries.next_of(field).expect("prio end marker");
+                        field = self.next_of(field).expect("prio end marker");
                     }
                 }
                 RECV_MARKER_TYPE_PRIO_Q_CONT => {
@@ -349,11 +347,7 @@ impl MessageQueue {
     /// the prio queue got its messages.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4484 (msgq_pass_recv_markers_prioq_end),
     // OTP-29.1.1.
-    fn msgq_pass_recv_markers_prioq_end(
-        &mut self,
-        psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
-    ) -> SaveField {
+    fn msgq_pass_recv_markers_prioq_end(&mut self, psd: &mut AtomicPtr<ErtsPSD>) -> SaveField {
         let field = match self.save_info() {
             FS_SET_SAVE_INFO_MARK => {
                 let (saved, field) = crate::proc_create::raw::erts_psd_get::<PrioQInfo>(
@@ -367,30 +361,27 @@ impl MessageQueue {
                 field
             }
             FS_SET_SAVE_INFO_RCVM => {
-                let blk = raw::recv_marker_block_mut(slot).expect("a receive marker block");
+                let mut blkp = *self.recv_mrk_blk_mut();
+                let blk = raw::recv_marker_block_mut(&mut blkp).expect("a receive marker block");
                 let ix = blk.set_save_ix as usize;
                 if blk.marker[ix].in_msgq != 0 {
                     blk.marker[ix].next_field()
                 } else {
                     self.recv_marker_pending_set_save(blk, ix);
-                    self.entries.last_field()
+                    self.last_field()
                 }
             }
             _ => unreachable!("invalid message queue state at the end of the prio queue"),
         };
-        self.msgq_pass_recv_markers(psd, slot, field, false)
+        self.msgq_pass_recv_markers(psd, field, false)
     }
 
     /// Pass the markers at the save pointer, if any (`erts_msgq_pass_recv_markers`).
     #[inline(always)]
-    pub(crate) fn pass_markers_at_save(
-        &mut self,
-        psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
-    ) {
-        let save = self.entries.save_field();
-        if self.entries.marker_at(save).is_some() {
-            let field = self.msgq_pass_recv_markers(psd, slot, save, false);
+    pub(crate) fn pass_markers_at_save(&mut self, psd: &mut AtomicPtr<ErtsPSD>) {
+        let save = self.save_field();
+        if self.marker_at(save).is_some() {
+            let field = self.msgq_pass_recv_markers(psd, save, false);
             self.pass_save_to(field);
         }
     }
@@ -399,11 +390,7 @@ impl MessageQueue {
     // (erts_msgq_remove_leading_recv_markers_set_save_first), OTP-29.1.1.
     #[cold]
     #[inline(never)]
-    fn remove_leading_recv_markers_set_save_first(
-        &mut self,
-        psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
-    ) {
+    fn remove_leading_recv_markers_set_save_first(&mut self, psd: &mut AtomicPtr<ErtsPSD>) {
         let flags = self.flags_mut();
         if *flags & FS_PRIO_MQ_END_MARK != 0 {
             *flags |= FS_PRIO_MQ_SAVE;
@@ -411,8 +398,8 @@ impl MessageQueue {
             debug_assert_eq!(*flags & FS_PRIO_MQ_SAVE, 0);
         }
         self.set_save_info(FS_SET_SAVE_INFO_FIRST);
-        let first = self.entries.first_field();
-        let field = self.msgq_pass_recv_markers(psd, slot, first, true);
+        let first = self.first_field();
+        let field = self.msgq_pass_recv_markers(psd, first, true);
         self.pass_save_to(field);
     }
 
@@ -429,140 +416,16 @@ impl MessageQueue {
 }
 
 impl Process {
-    /// `erts_msgq_set_save_first`: leave the receive; leading markers are passed (receive
-    /// markers removed, an empty prio queue's end marker too).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2331 (erts_msgq_set_save_first) and
-    // erl_proc_sig_queue.c:4591 (erts_msgq_remove_leading_recv_markers_set_save_first),
-    // OTP-29.1.1.
-    #[inline]
-    pub(crate) fn msgq_set_save_first(&mut self) {
-        if let Some(blk) = self.recv_marker_block_mut() {
-            blk.clear_pending_set_save();
-        }
-        if raw::first_is_receive_marker(self) {
-            self.inbox.remove_leading_recv_markers_set_save_first(
-                &mut self.psd,
-                &mut self.heap.abi.sig_qs.recv_mrk_blk,
-            );
-        } else {
-            let qs = &mut self.heap.abi.sig_qs;
-            if qs.flags & FS_PRIO_MQ_END_MARK != 0 {
-                qs.flags |= FS_PRIO_MQ_SAVE;
-            } else {
-                debug_assert_eq!(qs.flags & FS_PRIO_MQ_SAVE, 0);
-            }
-            qs.flags &= !FS_SET_SAVE_INFO_MASK;
-            qs.save = (&raw mut qs.first).expose_provenance();
-        }
-    }
-
-    /// `erts_msgq_set_save_end`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2397, OTP-29.1.1 (the caller fetched).
-    pub(crate) fn msgq_set_save_end(&mut self) {
-        if self.sig_cont_empty() {
-            self.inbox.set_save_end();
-            *self.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
-        } else {
-            self.recv_marker_create_insert_set_save();
-        }
-        self.inbox.set_save_info(FS_SET_SAVE_INFO_LAST);
-    }
-
-    /// Link a priority message at the end of the prio queue; a save pointer outside the prio
-    /// queue moves before it, a marker remembering where to continue. Return the field
-    /// that names the inserted message under MAIN.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:9300
-    // (insert_prepared_prio_msg_attached), OTP-29.1.1.
-    pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> (SaveField, Term, i32) {
-        let message = node.message_words().term;
-        let mut cnt = 1;
-        let empty_prio_q = *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0;
-        let slot = &mut self.heap.abi.sig_qs.recv_mrk_blk;
-        if let Some(blk) = raw::recv_marker_block_mut(slot) {
-            // References of receive markers seen in this prio message (`in_prioq`).
-            for ix in 0..MARKER_SLOTS {
-                if empty_prio_q {
-                    blk.marker[ix].in_prioq = 0;
-                }
-                if crate::signals::ref_id(blk.refs[ix]).is_some()
-                    && blk.marker[ix].in_sigq != 0
-                    && blk.marker[ix].in_prioq == 0
-                    && contains_reference(message, blk.refs[ix])
-                {
-                    blk.marker[ix].in_prioq = 1;
-                    cnt += 4;
-                }
-            }
-        }
-        debug_assert!(*self.inbox.flags_mut() & FS_PRIO_MQ != 0);
-        let (psd, inbox) = (&mut self.psd, &mut self.inbox);
-        let pq = crate::proc_create::raw::erts_psd_get_mut::<PrioQInfo>(
-            psd,
-            crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
-        )
-        .expect("a priority message needs an installed prio queue");
-        if *inbox.flags_mut() & FS_PRIO_MQ_SAVE == 0 {
-            let save_info = *inbox.flags_mut() & FS_SET_SAVE_INFO_MASK;
-            let set_save = match save_info {
-                FS_SET_SAVE_INFO_FIRST => true,
-                FS_SET_SAVE_INFO_LAST => false,
-                FS_SET_SAVE_INFO_RCVM => raw::recv_marker_block(slot)
-                    .is_some_and(|blk| blk.marker[blk.set_save_ix as usize].in_prioq != 0),
-                _ => unreachable!("save mark set while save is outside the prio queue"),
-            };
-            if empty_prio_q {
-                let first = inbox.entries.first_field();
-                inbox
-                    .entries
-                    .insert_marker_at(first, &mut pq.marker[PRIO_Q_MARK_END]);
-                *inbox.flags_mut() |= FS_PRIO_MQ_END_MARK;
-            }
-            if set_save {
-                if pq.marker[PRIO_Q_MARK_CONT].in_msgq != 0 {
-                    inbox
-                        .entries
-                        .remove_marker(&mut pq.marker[PRIO_Q_MARK_CONT]);
-                    pq.marker[PRIO_Q_MARK_CONT].in_msgq = 0;
-                    pq.marker[PRIO_Q_MARK_CONT].in_sigq = 0;
-                }
-                let save = inbox.entries.save_field();
-                inbox
-                    .entries
-                    .insert_marker_at(save, &mut pq.marker[PRIO_Q_MARK_CONT]);
-                pq.saved_save_info = save_info;
-                let flags = inbox.flags_mut();
-                *flags = (*flags & !FS_SET_SAVE_INFO_MASK) | FS_SET_SAVE_INFO_MARK;
-                let end = pq.marker[PRIO_Q_MARK_END].prev_next();
-                inbox.entries.set_save_field(end);
-                *inbox.flags_mut() |= FS_PRIO_MQ_SAVE;
-            }
-        }
-        let field = pq.marker[PRIO_Q_MARK_END].prev_next();
-        inbox
-            .entries
-            .insert_before_marker(&mut pq.marker[PRIO_Q_MARK_END], node);
-        (field, message, cnt)
-    }
-
-    /// `erts_proc_sig_prio_item_added`: a priority alias, link or monitor was created; the
-    /// first one installs the prio queue (its info is created unless a prio queue end marker
-    /// still holds it).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:9543 (erts_proc_sig_prio_item_added),
-    // OTP-29.1.1.
-    pub(crate) fn prio_item_added(&mut self, item: PrioItemType) {
-        Self::prio_item_added_fields(&mut self.inbox, &mut self.psd, item);
-    }
-
     /// Add a priority item while the caller owns the signal queue and PSD under MAIN.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_prio_item_added), OTP-29.1.1.
     pub(crate) fn prio_item_added_fields(
-        inbox: &mut MessageQueue,
+        qs: &mut ErtsSignalPrivQueues,
         psd: &mut AtomicPtr<ErtsPSD>,
         item: PrioItemType,
     ) {
-        if *inbox.flags_mut() & FS_PRIO_MQ == 0 {
-            *inbox.flags_mut() |= FS_PRIO_MQ;
-            if *inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0 {
+        if qs.flags & FS_PRIO_MQ == 0 {
+            qs.flags |= FS_PRIO_MQ;
+            if qs.flags & FS_PRIO_MQ_END_MARK == 0 {
                 let previous = crate::proc_create::raw::erts_psd_set::<PrioQInfo>(
                     psd,
                     crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
@@ -591,12 +454,11 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9502 (erts_proc_sig_prio_item_deleted),
     // OTP-29.1.1.
     pub(crate) fn prio_item_deleted(
-        inbox: &mut MessageQueue,
+        qs: &mut ErtsSignalPrivQueues,
         psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
         item: PrioItemType,
     ) {
-        debug_assert!(*inbox.flags_mut() & FS_PRIO_MQ != 0);
+        debug_assert!(qs.flags & FS_PRIO_MQ != 0);
         let pq = crate::proc_create::raw::erts_psd_get_mut::<PrioQInfo>(
             psd,
             crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
@@ -611,9 +473,9 @@ impl Process {
         }
         let _ = item;
         if pq.refc == 0 {
-            *inbox.flags_mut() &= !FS_PRIO_MQ;
-            if *inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0 {
-                inbox.destroy_prio_q_info(psd, slot, false);
+            qs.flags &= !FS_PRIO_MQ;
+            if qs.flags & FS_PRIO_MQ_END_MARK == 0 {
+                MessageQueue::new(qs).destroy_prio_q_info(psd, false);
             }
         }
     }
@@ -623,13 +485,205 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7270-7271 (erts_proc_sig_handle_exit),
     // OTP-29.1.1.
     pub(crate) fn destroy_prio_q_info_terminating(
-        inbox: &mut crate::process::MessageQueue,
+        qs: &mut ErtsSignalPrivQueues,
         psd: &mut AtomicPtr<ErtsPSD>,
-        slot: &mut *mut c_void,
     ) {
-        if *inbox.flags_mut() & (FS_PRIO_MQ | FS_PRIO_MQ_END_MARK) != 0 {
-            inbox.destroy_prio_q_info(psd, slot, true);
+        if qs.flags & (FS_PRIO_MQ | FS_PRIO_MQ_END_MARK) != 0 {
+            MessageQueue::new(qs).destroy_prio_q_info(psd, true);
         }
+    }
+
+    /// Whether the middle signal queue is empty (`!c_p->sig_qs.cont`).
+    pub(crate) fn sig_cont_empty(&self) -> bool {
+        self.sig_cont().is_empty()
+    }
+
+    /// Release a receive marker unlinked from the middle queue during process exit.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7449 (erts_proc_sig_handle_exit:
+    // ERTS_SIG_Q_OP_RECV_MARK), OTP-29.1.1.
+    pub(crate) fn recv_marker_exit(slot: &mut *mut c_void, node: crate::OwnedSignal<Event>) {
+        let addr = RecvMarker::from_signal(node);
+        let b = raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
+        let ix = b.ix_of(addr);
+        let marker = &mut b.marker[ix];
+        debug_assert_eq!(marker.mark_type, RECV_MARKER_TYPE_RECV);
+        marker.in_msgq = 0;
+        marker.in_sigq = 0;
+        marker.set_save = 0;
+        if b.deallocate(ix) {
+            raw::recv_marker_free_block(slot);
+        }
+    }
+
+    /// `ERTS_SIG_Q_OP_RECV_MARK`: update the marker in place and the save field if requested.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6893-6945, OTP-29.1.1.
+    pub(crate) fn handle_recv_marker(
+        msgq: &mut MessageQueue<'_>,
+        at: SaveField,
+        signal: MessageNodePtr,
+    ) -> bool {
+        let marker = msgq.marker_at(at).expect("queued receive marker");
+        let addr = std::ptr::from_ref(marker) as usize;
+        let mut blkp = *msgq.recv_mrk_blk_mut();
+        let b = raw::recv_marker_block_mut(&mut blkp).expect("a queued marker has its block");
+        let ix = b.ix_of(addr);
+        let marker = &mut b.marker[ix];
+        let set_save = marker.set_save != 0;
+        if marker.in_sigq < 0 {
+            if set_save {
+                msgq.set_save_field(at);
+            }
+            let node = msgq.middle_queue().remove_nm_sig(signal, None);
+            RecvMarker::from_signal(node);
+            marker.in_prioq = 0;
+            marker.in_msgq = 0;
+            marker.in_sigq = 0;
+            marker.set_save = 0;
+            if b.deallocate(ix) {
+                raw::recv_marker_free_block(msgq.recv_mrk_blk_mut());
+            }
+        } else {
+            msgq.middle_queue().handle_recv_marker(signal, marker);
+            if set_save {
+                marker.set_save = 0;
+                msgq.set_save_field(marker.next_field());
+            }
+        }
+        if set_save {
+            if let Some(b) = raw::recv_marker_block_mut(msgq.recv_mrk_blk_mut()) {
+                b.pending_set_save_ix = -1;
+            }
+            *msgq.flags_mut() &= !FS_PRIO_MQ_SAVE;
+        }
+        set_save
+    }
+}
+
+impl crate::CP<'_> {
+    /// `erts_msgq_set_save_first`: leave the receive; leading markers are passed (receive
+    /// markers removed, an empty prio queue's end marker too).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2331 (erts_msgq_set_save_first) and
+    // erl_proc_sig_queue.c:4591 (erts_msgq_remove_leading_recv_markers_set_save_first),
+    // OTP-29.1.1.
+    #[inline]
+    pub(crate) fn msgq_set_save_first(&mut self) {
+        if let Some(blk) = self.recv_marker_block_mut() {
+            blk.clear_pending_set_save();
+        }
+        if raw::first_is_receive_marker(self.process()) {
+            let (heap, _, psd) = self.rootset_mut();
+            MessageQueue::new(&mut heap.abi.sig_qs).remove_leading_recv_markers_set_save_first(psd);
+        } else {
+            let qs = &mut self.heap_mut().abi.sig_qs;
+            if qs.flags & FS_PRIO_MQ_END_MARK != 0 {
+                qs.flags |= FS_PRIO_MQ_SAVE;
+            } else {
+                debug_assert_eq!(qs.flags & FS_PRIO_MQ_SAVE, 0);
+            }
+            qs.flags &= !FS_SET_SAVE_INFO_MASK;
+            qs.save = (&raw mut qs.first).expose_provenance();
+        }
+    }
+
+    /// `erts_msgq_set_save_end`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2397, OTP-29.1.1 (the caller fetched).
+    pub(crate) fn msgq_set_save_end(&mut self) {
+        if self.process().sig_cont_empty() {
+            self.msgq().set_save_end();
+            self.heap_mut().abi.sig_qs.flags &= !FS_PRIO_MQ_SAVE;
+        } else {
+            self.recv_marker_create_insert_set_save();
+        }
+        self.msgq().set_save_info(FS_SET_SAVE_INFO_LAST);
+    }
+
+    /// Link a priority message at the end of the prio queue; a save pointer outside the prio
+    /// queue moves before it, a marker remembering where to continue. Return the field
+    /// that names the inserted message under MAIN.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:9300
+    // (insert_prepared_prio_msg_attached), OTP-29.1.1.
+    pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> (SaveField, Term, i32) {
+        let message = node.message_words().term;
+        let mut cnt = 1;
+        let empty_prio_q = self.heap_mut().abi.sig_qs.flags & FS_PRIO_MQ_END_MARK == 0;
+        let mut blkp = self.heap_mut().abi.sig_qs.recv_mrk_blk;
+        let slot = &mut blkp;
+        if let Some(blk) = raw::recv_marker_block_mut(slot) {
+            // References of receive markers seen in this prio message (`in_prioq`).
+            for ix in 0..MARKER_SLOTS {
+                if empty_prio_q {
+                    blk.marker[ix].in_prioq = 0;
+                }
+                if crate::signals::ref_id(blk.refs[ix]).is_some()
+                    && blk.marker[ix].in_sigq != 0
+                    && blk.marker[ix].in_prioq == 0
+                    && contains_reference(message, blk.refs[ix])
+                {
+                    blk.marker[ix].in_prioq = 1;
+                    cnt += 4;
+                }
+            }
+        }
+        debug_assert!(self.heap_mut().abi.sig_qs.flags & FS_PRIO_MQ != 0);
+        let (heap, _, psd) = self.rootset_mut();
+        let mut msgq = MessageQueue::new(&mut heap.abi.sig_qs);
+        let pq = crate::proc_create::raw::erts_psd_get_mut::<PrioQInfo>(
+            psd,
+            crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
+        )
+        .expect("a priority message needs an installed prio queue");
+        if *msgq.flags_mut() & FS_PRIO_MQ_SAVE == 0 {
+            let save_info = *msgq.flags_mut() & FS_SET_SAVE_INFO_MASK;
+            let set_save = match save_info {
+                FS_SET_SAVE_INFO_FIRST => true,
+                FS_SET_SAVE_INFO_LAST => false,
+                FS_SET_SAVE_INFO_RCVM => raw::recv_marker_block(slot)
+                    .is_some_and(|blk| blk.marker[blk.set_save_ix as usize].in_prioq != 0),
+                _ => unreachable!("save mark set while save is outside the prio queue"),
+            };
+            if empty_prio_q {
+                let first = msgq.first_field();
+                msgq.insert_marker_at(first, &mut pq.marker[PRIO_Q_MARK_END]);
+                *msgq.flags_mut() |= FS_PRIO_MQ_END_MARK;
+            }
+            if set_save {
+                if pq.marker[PRIO_Q_MARK_CONT].in_msgq != 0 {
+                    msgq.remove_marker(&mut pq.marker[PRIO_Q_MARK_CONT]);
+                    pq.marker[PRIO_Q_MARK_CONT].in_msgq = 0;
+                    pq.marker[PRIO_Q_MARK_CONT].in_sigq = 0;
+                }
+                let save = msgq.save_field();
+                msgq.insert_marker_at(save, &mut pq.marker[PRIO_Q_MARK_CONT]);
+                pq.saved_save_info = save_info;
+                let flags = msgq.flags_mut();
+                *flags = (*flags & !FS_SET_SAVE_INFO_MASK) | FS_SET_SAVE_INFO_MARK;
+                let end = pq.marker[PRIO_Q_MARK_END].prev_next();
+                msgq.set_save_field(end);
+                *msgq.flags_mut() |= FS_PRIO_MQ_SAVE;
+            }
+        }
+        let field = pq.marker[PRIO_Q_MARK_END].prev_next();
+        msgq.insert_before_marker(&mut pq.marker[PRIO_Q_MARK_END], node);
+        (field, message, cnt)
+    }
+
+    /// `erts_proc_sig_prio_item_added`: a priority alias, link or monitor was created; the
+    /// first one installs the prio queue (its info is created unless a prio queue end marker
+    /// still holds it).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:9543 (erts_proc_sig_prio_item_added),
+    // OTP-29.1.1.
+    pub(crate) fn prio_item_added(&mut self, item: PrioItemType) {
+        let (heap, _, psd) = self.rootset_mut();
+        Process::prio_item_added_fields(&mut heap.abi.sig_qs, psd, item);
+    }
+
+    /// `erts_proc_sig_prio_item_deleted(c_p, type)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_prio_item_deleted),
+    // OTP-29.1.1.
+    #[inline]
+    pub(crate) fn prio_item_deleted(&mut self, item: PrioItemType) {
+        let (heap, _, psd) = self.rootset_mut();
+        Process::prio_item_deleted(&mut heap.abi.sig_qs, psd, item);
     }
 
     /// Allocate a marker for `uniq`: a free one, or the least recently allocated (preferably
@@ -638,9 +692,9 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4148 (recv_marker_reuse) and 4243
     // (recv_marker_alloc), OTP-29.1.1.
     fn recv_marker_alloc(&mut self) -> Option<usize> {
-        let slot = &mut self.heap.abi.sig_qs.recv_mrk_blk;
-        let Some(b) = raw::recv_marker_block_mut(slot) else {
-            raw::recv_marker_alloc_block(slot);
+        let mut blkp = self.heap_mut().abi.sig_qs.recv_mrk_blk;
+        let Some(b) = raw::recv_marker_block_mut(&mut blkp) else {
+            raw::recv_marker_alloc_block(&mut self.heap_mut().abi.sig_qs.recv_mrk_blk);
             return Some(0);
         };
         let ix = if b.free_ix >= 0 {
@@ -698,7 +752,7 @@ impl Process {
                 }
             };
             debug_assert!(b.marker[ix].in_sigq != 0 && b.marker[ix].set_save == 0);
-            self.inbox.entries.remove_marker(&mut b.marker[ix]);
+            self.msgq().remove_marker(&mut b.marker[ix]);
             let marker = &mut b.marker[ix];
             marker.in_prioq = 0;
             marker.in_msgq = 0;
@@ -712,9 +766,9 @@ impl Process {
     /// wait there.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4290 (recv_marker_insert), OTP-29.1.1.
     fn recv_marker_insert(&mut self, ix: usize, setting: bool) {
-        let cont = !self.sig_cont().is_empty();
-        let blk = raw::recv_marker_block_mut(&mut self.heap.abi.sig_qs.recv_mrk_blk)
-            .expect("allocated marker block");
+        let cont = !self.process().sig_cont().is_empty();
+        let mut blkp = self.heap_mut().abi.sig_qs.recv_mrk_blk;
+        let blk = raw::recv_marker_block_mut(&mut blkp).expect("allocated marker block");
         let marker = &mut blk.marker[ix];
         marker.mark_type = RECV_MARKER_TYPE_RECV;
         marker.pass = 0;
@@ -723,12 +777,13 @@ impl Process {
         marker.in_prioq = 0;
         if !cont {
             marker.in_msgq = 1;
-            self.inbox.entries.push_back_marker(marker.signal());
-            if !setting && self.inbox.entries.save_field() == marker.prev_next() {
+            let mut msgq = self.msgq();
+            msgq.push_back_marker(marker.signal());
+            if !setting && msgq.save_field() == marker.prev_next() {
                 // A marker that just entered the message queue through the middle queue.
                 marker.pass += 1;
-                let last = self.inbox.entries.last_field();
-                self.inbox.pass_save_to(last);
+                let last = msgq.last_field();
+                msgq.pass_save_to(last);
             }
         } else {
             marker.in_msgq = 0;
@@ -744,16 +799,16 @@ impl Process {
     // and erl_proc_sig_queue.c:4366 (erts_msgq_recv_marker_create_insert), OTP-29.1.1.
     pub(crate) fn reserve_receive_marker(&mut self) -> Result<Term, VmError> {
         let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-        if self.sig_cont().is_empty() && self.inbox.is_empty() {
+        if self.process().sig_cont().is_empty() && self.msgq().is_empty() {
             return Ok(undefined);
         }
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:4084 (recv_marker_uniq), OTP-29.1.1.
-        let id = arinsal_term::MIN_SMALL.wrapping_add(self.heap.abi.uniq);
+        let id = arinsal_term::MIN_SMALL.wrapping_add(self.heap_mut().abi.uniq);
         let Some(ix) = self.recv_marker_alloc() else {
             return Ok(undefined);
         };
-        let id_term = TermBuilder::new(&mut self.heap).int_from_i64(id);
-        self.heap.abi.uniq = self.heap.abi.uniq.wrapping_add(1);
+        let id_term = TermBuilder::new(self.heap_mut()).int_from_i64(id);
+        self.heap_mut().abi.uniq = self.heap_mut().abi.uniq.wrapping_add(1);
         self.recv_marker_block_mut().expect("allocated").refs[ix] = id_term;
         self.recv_marker_insert(ix, false);
         Ok(id_term)
@@ -773,77 +828,6 @@ impl Process {
         let b = self.recv_marker_block_mut().expect("allocated");
         debug_assert!(b.marker[ix].in_msgq == 0 && b.marker[ix].set_save != 0);
         b.marker[ix].in_sigq = -1;
-    }
-
-    /// Whether the middle signal queue is empty (`!c_p->sig_qs.cont`).
-    pub(crate) fn sig_cont_empty(&self) -> bool {
-        self.sig_cont().is_empty()
-    }
-
-    /// Release a receive marker unlinked from the middle queue during process exit.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7449 (erts_proc_sig_handle_exit:
-    // ERTS_SIG_Q_OP_RECV_MARK), OTP-29.1.1.
-    pub(crate) fn recv_marker_exit(slot: &mut *mut c_void, node: crate::OwnedSignal<Event>) {
-        let addr = RecvMarker::from_signal(node);
-        let b = raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
-        let ix = b.ix_of(addr);
-        let marker = &mut b.marker[ix];
-        debug_assert_eq!(marker.mark_type, RECV_MARKER_TYPE_RECV);
-        marker.in_msgq = 0;
-        marker.in_sigq = 0;
-        marker.set_save = 0;
-        if b.deallocate(ix) {
-            raw::recv_marker_free_block(slot);
-        }
-    }
-
-    /// `ERTS_SIG_Q_OP_RECV_MARK`: update the marker in place and the save field if requested.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6893-6945, OTP-29.1.1.
-    pub(crate) fn handle_recv_marker(
-        slot: &mut *mut std::ffi::c_void,
-        inbox: &mut crate::process::MessageQueue,
-        at: SaveField,
-        signal: MessageNodePtr,
-    ) -> bool {
-        let marker = inbox.entries.marker_at(at).expect("queued receive marker");
-        let addr = std::ptr::from_ref(marker) as usize;
-        let b = raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
-        let ix = b.ix_of(addr);
-        let marker = &mut b.marker[ix];
-        let set_save = marker.set_save != 0;
-        if marker.in_sigq < 0 {
-            if set_save {
-                inbox.entries.set_save_field(at);
-            }
-            let node = inbox
-                .entries
-                .middle_queue(&mut inbox.cont_token)
-                .remove_nm_sig(signal, None);
-            RecvMarker::from_signal(node);
-            marker.in_prioq = 0;
-            marker.in_msgq = 0;
-            marker.in_sigq = 0;
-            marker.set_save = 0;
-            if b.deallocate(ix) {
-                raw::recv_marker_free_block(slot);
-            }
-        } else {
-            inbox
-                .entries
-                .middle_queue(&mut inbox.cont_token)
-                .handle_recv_marker(signal, marker);
-            if set_save {
-                marker.set_save = 0;
-                inbox.entries.set_save_field(marker.next_field());
-            }
-        }
-        if set_save {
-            if let Some(b) = raw::recv_marker_block_mut(slot) {
-                b.pending_set_save_ix = -1;
-            }
-            *inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
-        }
-        set_save
     }
 
     /// `erts_msgq_recv_marker_bind`: a non-reference leaves the marker unused.
@@ -882,34 +866,33 @@ impl Process {
     /// `erts_msgq_recv_marker_set_save__`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2151, OTP-29.1.1.
     fn recv_marker_set_save(&mut self, ix: usize) {
-        let slot = &mut self.heap.abi.sig_qs.recv_mrk_blk;
-        let blk = raw::recv_marker_block_mut(slot).expect("a receive marker block");
+        let mut blkp = self.heap_mut().abi.sig_qs.recv_mrk_blk;
+        let blk = raw::recv_marker_block_mut(&mut blkp).expect("a receive marker block");
         blk.clear_pending_set_save();
         debug_assert!(blk.marker[ix].set_save == 0 && blk.marker[ix].in_sigq != 0);
+        let (heap, _, psd) = self.rootset_mut();
+        let mut msgq = MessageQueue::new(&mut heap.abi.sig_qs);
         if blk.marker[ix].in_msgq == 0 {
-            self.inbox.recv_marker_pending_set_save(blk, ix);
+            msgq.recv_marker_pending_set_save(blk, ix);
         } else {
-            let field = if blk.marker[ix].in_prioq != 0
-                && *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0
-            {
+            let field = if blk.marker[ix].in_prioq != 0 && msgq.flags() & FS_PRIO_MQ_END_MARK != 0 {
                 // Messages with the reference were seen in the prio queue: scan it first.
-                *self.inbox.flags_mut() |= FS_PRIO_MQ_SAVE;
-                self.inbox.entries.first_field()
+                *msgq.flags_mut() |= FS_PRIO_MQ_SAVE;
+                msgq.first_field()
             } else {
                 // The prio queue is empty or has no message with the reference.
                 blk.marker[ix].in_prioq = 0;
-                *self.inbox.flags_mut() &= !FS_PRIO_MQ_SAVE;
+                *msgq.flags_mut() &= !FS_PRIO_MQ_SAVE;
                 blk.marker[ix].next_field()
             };
-            let field = if self.inbox.entries.marker_at(field).is_some() {
-                self.inbox
-                    .msgq_pass_recv_markers(&mut self.psd, slot, field, false)
+            let field = if msgq.marker_at(field).is_some() {
+                msgq.msgq_pass_recv_markers(psd, field, false)
             } else {
                 field
             };
-            self.inbox.set_save_field(field);
+            msgq.set_save_field(field);
         }
-        self.inbox.set_save_info(FS_SET_SAVE_INFO_RCVM);
+        msgq.set_save_info(FS_SET_SAVE_INFO_RCVM);
         if let Some(blk) = self.recv_marker_block_mut() {
             blk.set_save_ix = ix as i8;
         }
@@ -922,7 +905,11 @@ impl Process {
         if !term.is_internal_ref() {
             return;
         }
-        if let Some(ix) = self.recv_marker_block().and_then(|blk| blk.find(term)) {
+        if let Some(ix) = self
+            .process()
+            .recv_marker_block()
+            .and_then(|blk| blk.find(term))
+        {
             self.recv_marker_set_save(ix);
         }
     }
@@ -930,9 +917,10 @@ impl Process {
     pub(crate) fn loop_rec_end(&mut self) {
         // Port of erts/emulator/beam/erl_proc_sig_queue.h:2384 (erts_msgq_set_save_next),
         // OTP-29.1.1.
-        self.inbox.set_save_next();
-        self.inbox
-            .pass_markers_at_save(&mut self.psd, &mut self.heap.abi.sig_qs.recv_mrk_blk);
+        let (heap, _, psd) = self.rootset_mut();
+        let mut msgq = MessageQueue::new(&mut heap.abi.sig_qs);
+        msgq.set_save_next();
+        msgq.pass_markers_at_save(psd);
     }
 
     #[inline(always)]
@@ -940,7 +928,7 @@ impl Process {
         // `timeout` leaves the current receive and prepares the next one.
         // Port of erts/emulator/beam/emu/msg_instrs.tab (`timeout`) and
         // erl_proc_sig_queue.h:2331 (`erts_msgq_set_save_first`), OTP-29.1.1.
-        self.heap.abi.flags &= !F_TIMO;
+        self.heap_mut().abi.flags &= !F_TIMO;
         self.msgq_set_save_first();
     }
 
@@ -950,13 +938,13 @@ impl Process {
     // erl_hl_timer.c:2832-2846 (erts_cancel_proc_timer), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn cancel_receive_timer(&mut self) {
-        let flags = self.heap.abi.flags;
+        let flags = self.heap_mut().abi.flags;
         if flags & (F_INSLPQUEUE | F_TIMO) != 0 {
             if flags & F_INSLPQUEUE != 0 {
-                crate::erts_cancel_proc_timer(&self.heap.abi.timer);
-                self.heap.abi.flags &= !(F_INSLPQUEUE | F_TIMO);
+                crate::erts_cancel_proc_timer(&self.heap_mut().abi.timer);
+                self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
             } else {
-                self.heap.abi.flags &= !F_TIMO;
+                self.heap_mut().abi.flags &= !F_TIMO;
             }
         }
     }
@@ -968,12 +956,12 @@ impl Process {
 // inserted, with the scheduler data the process reaches through `c_p`.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::ProcessHeader) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
-    crate::proc_create::raw::fetch_signals(process);
-    match process.reserve_receive_marker() {
+    let p = &mut crate::CP::bif_p(header);
+    crate::proc_create::raw::fetch_signals(p);
+    match p.reserve_receive_marker() {
         Ok(marker) => crate::native_hooks::raw(marker),
         Err(_) => {
-            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
+            p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
             0
         }
     }
@@ -986,8 +974,8 @@ pub extern "C" fn erts_msgq_recv_marker_bind(
     marker: u64,
     reference: u64,
 ) {
-    let process = crate::proc_create::raw::process_from_header(header);
-    process.bind_receive_marker(
+    let p = &mut crate::CP::bif_p(header);
+    p.bind_receive_marker(
         crate::native_hooks::from_raw(marker),
         crate::native_hooks::from_raw(reference),
     );
@@ -999,8 +987,8 @@ pub extern "C" fn erts_msgq_recv_marker_clear(
     header: *mut arinsal_beamasm::ProcessHeader,
     reference: u64,
 ) {
-    let process = crate::proc_create::raw::process_from_header(header);
-    process.clear_receive_marker(crate::native_hooks::from_raw(reference));
+    let p = &mut crate::CP::bif_p(header);
+    p.clear_receive_marker(crate::native_hooks::from_raw(reference));
 }
 
 /// Moves the save pointer to the marker of a reference (`recv_marker_use`).
@@ -1009,8 +997,8 @@ pub extern "C" fn erts_msgq_recv_marker_set_save(
     header: *mut arinsal_beamasm::ProcessHeader,
     reference: u64,
 ) {
-    let process = crate::proc_create::raw::process_from_header(header);
-    process.use_receive_marker(crate::native_hooks::from_raw(reference));
+    let p = &mut crate::CP::bif_p(header);
+    p.use_receive_marker(crate::native_hooks::from_raw(reference));
 }
 
 /// `erts_proc_sig_receive_helper`, called by `i_loop_rec_shared` when the message queue is
@@ -1047,8 +1035,8 @@ pub extern "C" fn erts_proc_sig_receive_helper(
 /// Advances the save pointer (`loop_rec_end`).
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessHeader) {
-    let process = crate::proc_create::raw::process_from_header(header);
-    process.loop_rec_end();
+    let p = &mut crate::CP::bif_p(header);
+    p.loop_rec_end();
 }
 
 #[cfg(test)]
@@ -1057,34 +1045,35 @@ mod tests {
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         similar_asserts::assert_eq!(
-            process.reserve_receive_marker().unwrap(),
+            process.c_p().reserve_receive_marker().unwrap(),
             Term::atom(arinsal_term::atoms::UNDEFINED)
         );
         assert!(process.heap.abi.sig_qs.recv_mrk_blk.is_null());
-        process.inbox.push_back(Term::small(7).unwrap());
-        let first = process.reserve_receive_marker().unwrap();
+        process.msgq().push_back_term(Term::small(7).unwrap());
+        let first = process.c_p().reserve_receive_marker().unwrap();
         similar_asserts::assert_eq!(first, Term::small(arinsal_term::MIN_SMALL).unwrap());
         let block = process.recv_marker_block().unwrap();
         similar_asserts::assert_eq!(
             process.heap.abi.sig_qs.recv_mrk_blk.cast_const(),
             std::ptr::from_ref(block).cast()
         );
-        process.remove_message();
+        process.c_p().remove_message();
         assert!(process.heap.abi.sig_qs.recv_mrk_blk.is_null());
-        process.inbox.push_back(Term::small(8).unwrap());
-        similar_asserts::assert_eq!(first == process.reserve_receive_marker().unwrap(), false);
+        process.msgq().push_back_term(Term::small(8).unwrap());
+        similar_asserts::assert_eq!(
+            first == process.c_p().reserve_receive_marker().unwrap(),
+            false
+        );
     }
 
     #[test]
     fn marker_ids_continue_as_bignums_past_the_small_range() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
-        process.inbox.push_back(Term::small(7).unwrap());
+        let mut process = crate::boot::test_empty_process();
+        process.msgq().push_back_term(Term::small(7).unwrap());
         process.heap.abi.uniq = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
-        let marker = process.reserve_receive_marker().unwrap();
+        let marker = process.c_p().reserve_receive_marker().unwrap();
         similar_asserts::assert_eq!(marker.as_small(), None);
         similar_asserts::assert_eq!(
             arinsal_term::raw::bignum_to_i128(marker).and_then(|value| i64::try_from(value).ok()),
@@ -1100,23 +1089,22 @@ mod tests {
     fn a_marker_bound_to_a_ref_is_found_by_a_copy_of_the_ref() {
         // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__): a ref
         // matches the marker's ref by its words, wherever the copy lives.
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
-        process.inbox.push_back(Term::small(1).unwrap());
-        let marker = process.reserve_receive_marker().unwrap();
-        let reference = crate::signals::reference(&mut process, 7);
-        let other = crate::signals::reference(&mut process, 8);
+        let mut process = crate::boot::test_empty_process();
+        process.msgq().push_back_term(Term::small(1).unwrap());
+        let marker = process.c_p().reserve_receive_marker().unwrap();
+        let reference = crate::signals::reference(&mut process.c_p(), 7);
+        let other = crate::signals::reference(&mut process.c_p(), 8);
         let copy = {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::copy_struct(reference, &mut heap, arinsal_term::size_object(reference))
                 .unwrap()
         };
         assert_ne!(copy, reference);
-        process.bind_receive_marker(marker, reference);
+        process.c_p().bind_receive_marker(marker, reference);
         let blk = process.recv_marker_block().unwrap();
         assert!(blk.find(copy).is_some());
         assert!(blk.find(other).is_none());
-        process.clear_receive_marker(copy);
+        process.c_p().clear_receive_marker(copy);
         assert!(
             process
                 .recv_marker_block()
@@ -1128,22 +1116,23 @@ mod tests {
 
     #[test]
     fn marker_count_stays_bounded_through_100k_call_cycles() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         for i in 0..100_000 {
-            process.inbox.push_back(Term::small(i).unwrap());
-            let marker = process.reserve_receive_marker().unwrap();
+            process.msgq().push_back_term(Term::small(i).unwrap());
+            let marker = process.c_p().reserve_receive_marker().unwrap();
             // Bound to a non-reference: the marker is unused and reused first.
-            process.bind_receive_marker(marker, Term::atom(arinsal_term::atoms::UNDEFINED));
+            process
+                .c_p()
+                .bind_receive_marker(marker, Term::atom(arinsal_term::atoms::UNDEFINED));
             let live = process
                 .recv_marker_block()
                 .map_or(0, |markers| markers.len());
             assert!(live <= MARKER_SLOTS);
-            process.remove_message();
+            process.c_p().remove_message();
         }
         // The leading markers went with the last message.
         assert!(process.heap.abi.sig_qs.recv_mrk_blk.is_null());
-        assert!(process.inbox.is_empty());
+        assert!(process.msgq().is_empty());
     }
 
     #[test]
@@ -1152,32 +1141,30 @@ mod tests {
         // insert_prepared_prio_msg) and :2331 (erts_msgq_set_save_first after unlink): a
         // priority EXIT is at save ahead of an ordinary message already in the inner queue;
         // after it is received, save is the ordinary message, not a prio-queue marker.
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let first = Term::small(1).unwrap();
         let exit = Term::small(2).unwrap();
-        process.inbox.push_back(first);
-        process.prio_item_added(super::PrioItemType::Link);
+        process.msgq().push_back_term(first);
+        process.c_p().prio_item_added(super::PrioItemType::Link);
         let mut node = crate::erts_alloc_message_term(exit);
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-        process.insert_prio_message(node);
-        Process::prio_item_deleted(
-            &mut process.inbox,
-            &mut process.psd,
-            &mut process.heap.abi.sig_qs.recv_mrk_blk,
-            super::PrioItemType::Link,
-        );
+        process.c_p().insert_prio_message(node);
+        {
+            let mut c_p = process.c_p();
+            let (heap, _, psd) = c_p.rootset_mut();
+            Process::prio_item_deleted(&mut heap.abi.sig_qs, psd, super::PrioItemType::Link);
+        }
         similar_asserts::assert_eq!(
-            process.inbox.entries.peek().map(|message| message.term),
+            process.msgq().peek().map(|message| message.term),
             Some(exit)
         );
-        process.remove_message();
+        process.c_p().remove_message();
         similar_asserts::assert_eq!(
-            process.inbox.entries.peek().map(|message| message.term),
+            process.msgq().peek().map(|message| message.term),
             Some(first)
         );
-        process.remove_message();
-        assert!(process.inbox.entries.peek().is_none());
+        process.c_p().remove_message();
+        assert!(process.msgq().peek().is_none());
     }
 
     #[test]
@@ -1186,35 +1173,33 @@ mod tests {
         // (erts_msgq_unlink_msg_set_save_first) and erl_proc_sig_queue.h:2366, OTP-29.1.1:
         // a scheduled port-op reply sets SAVE_INFO_LAST; receiving it must restore FIRST
         // so insert_prepared_prio_msg retargets save ahead of an ordinary message.
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let reply = Term::small(0).unwrap();
         let first = Term::small(1).unwrap();
         let exit = Term::small(2).unwrap();
-        process.msgq_set_save_end();
-        process.inbox.push_back(reply);
-        process.remove_message();
-        process.inbox.push_back(first);
-        process.prio_item_added(super::PrioItemType::Link);
+        process.c_p().msgq_set_save_end();
+        process.msgq().push_back_term(reply);
+        process.c_p().remove_message();
+        process.msgq().push_back_term(first);
+        process.c_p().prio_item_added(super::PrioItemType::Link);
         let mut node = crate::erts_alloc_message_term(exit);
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-        process.insert_prio_message(node);
-        Process::prio_item_deleted(
-            &mut process.inbox,
-            &mut process.psd,
-            &mut process.heap.abi.sig_qs.recv_mrk_blk,
-            super::PrioItemType::Link,
-        );
+        process.c_p().insert_prio_message(node);
+        {
+            let mut c_p = process.c_p();
+            let (heap, _, psd) = c_p.rootset_mut();
+            Process::prio_item_deleted(&mut heap.abi.sig_qs, psd, super::PrioItemType::Link);
+        }
         similar_asserts::assert_eq!(
-            process.inbox.entries.peek().map(|message| message.term),
+            process.msgq().peek().map(|message| message.term),
             Some(exit)
         );
-        process.remove_message();
+        process.c_p().remove_message();
         similar_asserts::assert_eq!(
-            process.inbox.entries.peek().map(|message| message.term),
+            process.msgq().peek().map(|message| message.term),
             Some(first)
         );
-        process.remove_message();
-        assert!(process.inbox.entries.peek().is_none());
+        process.c_p().remove_message();
+        assert!(process.msgq().peek().is_none());
     }
 }

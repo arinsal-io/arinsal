@@ -1928,7 +1928,7 @@ mod tests {
         let mut heap = VecHeap::new();
         let data: Vec<u8> = (0..4096).map(|i| (i * 3) as u8).collect();
         let mut builder = TermBuilder::new(&mut heap);
-        let bin = builder.binary(&data).unwrap();
+        let bin = builder.binary(&data);
         let msg = builder.tuple(&[bin, Term::small(5).unwrap()]).unwrap();
         let (owner, _) = crate::raw::refc_payload(bin).expect("a refc binary");
         let refs = owner.ref_count().unwrap();
@@ -1982,10 +1982,8 @@ mod tests {
             .map(|i| i as u8)
             .collect();
         let mut builder = TermBuilder::new(&mut heap);
-        let bin = builder.binary(&data).unwrap();
-        let msg = builder
-            .list_from_slice(&[bin, Term::small(1).unwrap()])
-            .unwrap();
+        let bin = builder.binary(&data);
+        let msg = builder.list_from_slice(&[bin, Term::small(1).unwrap()]);
         let ctl = ctl(&mut heap, "a");
         let mut cache = ErtsAtomCache::default();
         let map = ErtsAtomCacheMap::default();
@@ -2021,7 +2019,7 @@ mod tests {
             .map(|i| (i * 7) as u8)
             .collect();
         let mut builder = TermBuilder::new(&mut heap);
-        let bin = builder.binary(&data).unwrap();
+        let bin = builder.binary(&data);
         let msg = builder.tuple(&[bin, Term::small(5).unwrap()]).unwrap();
         let (owner, base) = crate::raw::refc_payload(bin).expect("a refc binary");
         let offset = base - owner.payload_ptr() as usize;
@@ -2069,9 +2067,7 @@ mod tests {
         // encode, then referenced in the I/O vector like any refc binary.
         let mut heap = VecHeap::new();
         let data: Vec<u8> = (0..4000).map(|i| (i * 11) as u8).collect();
-        let bin = TermBuilder::new(&mut heap)
-            .writable_binary(&data, data.len() * 8, 8192)
-            .unwrap();
+        let bin = TermBuilder::new(&mut heap).writable_binary(&data, data.len() * 8, 8192);
         assert!(
             crate::raw::refc_payload(bin).is_none(),
             "writable before the encode"
@@ -2107,7 +2103,7 @@ mod tests {
         let mut heap = VecHeap::new();
         let data: Vec<u8> = (0..1001).map(|i| (i * 13) as u8).collect();
         let bits = 1000 * 8 + 3;
-        let msg = TermBuilder::new(&mut heap).bitstring(&data, bits).unwrap();
+        let msg = TermBuilder::new(&mut heap).bitstring(&data, bits);
         let referenced = crate::raw::refc_payload(msg).is_some();
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();
@@ -2140,7 +2136,7 @@ mod tests {
         crate::init_test_runtime();
         let mut heap = VecHeap::new();
         let elems: Vec<Term> = (0..20_000).map(|i| Term::small(i).unwrap()).collect();
-        let msg = TermBuilder::new(&mut heap).list_from_slice(&elems).unwrap();
+        let msg = TermBuilder::new(&mut heap).list_from_slice(&elems);
         let ctl = ctl(&mut heap, "a");
         let map = ErtsAtomCacheMap::default();
         let mut enc = DsigEncode::new(ctl, Some(msg), DFLAGS, 1);

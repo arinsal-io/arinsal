@@ -4,10 +4,11 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::proc_ref::raw::{ProcLock, ProcLockGuard};
+use crate::Event;
+use crate::proc_ref::raw::MsgqLock;
 use crate::process_lock::ERTS_PROC_LOCK_MSGQ;
 use crate::process_lock::flags::ErtsProcLock;
-use crate::sig_queue::{OwnedSignal, SignalHost, SignalQueue};
+use crate::sig_queue::{OwnedSignal, SignalQueue};
 use crate::thr_progress::raw as thr_progress_raw;
 
 mod msgq_lock;
@@ -196,11 +197,11 @@ pub struct QueueClosed;
 /// One parallel sender buffer (erts `ErtsSignalInQueueBuffer`).
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBuffer), OTP-29.1.1.
 #[repr(C)]
-struct SignalBuffer<T: SignalHost> {
+struct SignalBuffer {
     /// Cleared when the buffers are uninstalled; a sender then enqueues directly.
     alive: i32,
     enqueues: usize,
-    queue: SignalQueue<T>,
+    queue: SignalQueue<Event>,
 }
 
 /// The outer signal queue of a process.
@@ -213,28 +214,45 @@ struct SignalBuffer<T: SignalHost> {
 /// Producers for one logical sender must serialize their calls to preserve
 /// sender order, just as execution of one Erlang process serializes sends.
 #[repr(C)]
-pub struct Incoming<T: SignalHost + Send + 'static> {
+pub struct Incoming {
     /// `p->sig_inq_contention_counter`, updated by contending MSGQ users.
     contention_count: AtomicUsize,
-    /// The queue `ERTS_PROC_LOCK_MSGQ` protects.
-    msgq: ProcLock<SignalQueue<T>>,
+    /// `p->sig_inq`: the queue `ERTS_PROC_LOCK_MSGQ` protects, a plain field reached through
+    /// [`Self::msgq`] given a [`MsgqLock`].
+    msgq: std::cell::UnsafeCell<SignalQueue<Event>>,
     /// `p->sig_inq_buffers`: null while the buffers are not installed.
-    buffers: BufferArraySlot<T>,
-    /// `p->trace_msg_q`: the tracee's nullable message-chain pointer under TRACE.
-    pub(super) trace_msg_q: ProcLock<std::mem::MaybeUninit<usize>>,
+    buffers: BufferArraySlot,
+    /// `p->trace_msg_q`: the tracee's nullable message-chain pointer, a plain field under TRACE
+    /// ([`crate::Process::trace_msg_q`] given a [`crate::TraceLock`]).
+    pub(super) trace_msg_q: std::cell::UnsafeCell<std::mem::MaybeUninit<usize>>,
     /// `p->lock`: every lock bit, waiter bit and waiter queue of the process.
     // Port of erts/emulator/beam/erl_process.h (`erts_proc_lock_t lock` in `struct process`),
     // OTP-29.1.1.
     lock: ErtsProcLock,
 }
 
-impl<T: SignalHost + Send + 'static> Default for Incoming<T> {
+// SAFETY: `trace_msg_q` is a plain word reached only through `Process::trace_msg_q`, which
+// requires the TRACE bit of `lock`, and `msgq` only through `Incoming::msgq`, which requires
+// its MSGQ bit (a mutex's contract, `Sync` for a `Send` queue); every other field is `Sync` on
+// its own (the bound).
+unsafe impl Sync for Incoming {}
+
+impl Default for Incoming {
+    /// The in-queue of a process no table entry holds, with its locks released as
+    /// `erts_init_empty_process` releases them after `erts_proc_lock_init`.
+    // Port of erts/emulator/beam/erl_process.c:13314-13315 (erts_init_empty_process),
+    // OTP-29.1.1.
     fn default() -> Self {
-        Self::new(0)
+        let input = Self::new(0);
+        crate::process_lock::flags::erts_proc_unlock(
+            &input.lock,
+            crate::process_lock::ERTS_PROC_LOCKS_ALL,
+        );
+        input
     }
 }
 
-impl<T: SignalHost + Send + 'static> Incoming<T> {
+impl Incoming {
     pub(super) const NATIVE_SIZE: usize = {
         assert!(std::mem::offset_of!(Self, contention_count) == 0);
         assert!(std::mem::offset_of!(Self, msgq) == 8);
@@ -248,15 +266,15 @@ impl<T: SignalHost + Send + 'static> Incoming<T> {
     pub fn new(pid_data: u64) -> Self {
         Self {
             contention_count: AtomicUsize::new(0),
-            msgq: ProcLock::new(SignalQueue::new_unbound()),
+            msgq: std::cell::UnsafeCell::new(SignalQueue::new_unbound()),
             buffers: BufferArraySlot::new(),
-            trace_msg_q: ProcLock::new(std::mem::MaybeUninit::zeroed()),
+            trace_msg_q: std::cell::UnsafeCell::new(std::mem::MaybeUninit::zeroed()),
             lock: ErtsProcLock::new(pid_data),
         }
     }
 }
 
-impl<T: SignalHost + Send + 'static> Incoming<T> {
+impl Incoming {
     /// Initialize `sig_inq.last` once the process block has its final address.
     pub(crate) fn init_queue(&mut self) {
         self.msgq.get_mut().init();
@@ -276,7 +294,7 @@ impl<T: SignalHost + Send + 'static> Incoming<T> {
     }
 }
 
-impl<T: InSignal + Send + 'static> Incoming<T> {
+impl Incoming {
     /// The in-queue state bits for `count` signals, `nmsgs` of them non-message.
     fn in_queue_flags(count: usize, nmsgs: usize) -> u32 {
         let mut set = 0;
@@ -329,7 +347,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1434-1514 (erts_proc_sig_fetch__: clear
     // `clear_flags` and set `set_flags` in one RMW; with buffers re-check `nonempty_slots` and
     // re-set from `nonmsgs_in_slots` / `msgs_in_slots`), OTP-29.1.1.
-    fn dequeued(&self, p_state: &AtomicU32, queue: &SignalQueue<T>, set: u32) -> SigNotify {
+    fn dequeued(&self, p_state: &AtomicU32, queue: &SignalQueue<Event>, set: u32) -> SigNotify {
         // erts takes the whole in-queue; only `fetch_first_if` leaves signals in it, whose
         // bits stay.
         let clear = psflg::SIG_IN_Q & !Self::queue_bits(queue);
@@ -353,7 +371,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// may have had its bit cleared; set the bits its enqueuer announced again.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1453-1513 (erts_proc_sig_fetch__),
     // OTP-29.1.1.
-    fn lost_buffer_race(p_state: &AtomicU32, buffers: &SignalBuffers<T>) -> SigNotify {
+    fn lost_buffer_race(p_state: &AtomicU32, buffers: &SignalBuffers) -> SigNotify {
         if buffers.nonempty_slots().load(Ordering::SeqCst) == 0 {
             return SigNotify::default();
         }
@@ -386,7 +404,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     }
 
     /// The in-queue state bits for the signals in the msgq queue.
-    fn queue_bits(queue: &SignalQueue<T>) -> u32 {
+    fn queue_bits(queue: &SignalQueue<Event>) -> u32 {
         let mut set = 0;
         if queue.has_messages() {
             set |= psflg::MSG_SIG_IN_Q;
@@ -403,12 +421,24 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         &self.lock
     }
 
+    /// `p->sig_inq`, under MSGQ.
+    // Port of erts/emulator/beam/erl_process.h (`Process.sig_inq`, ERTS_PROC_LOCK_MSGQ),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn msgq<'s>(&self, msgq: &'s mut MsgqLock<'_>) -> &'s mut SignalQueue<Event> {
+        debug_assert!(msgq.is_of(&self.lock));
+        // SAFETY: `msgq` holds the MSGQ bit of this in-queue's lock word, which protects the
+        // queue; the guard is mutably borrowed for `'s` and borrows the lock word (and so this
+        // in-queue) for longer.
+        unsafe { &mut *self.msgq.get() }
+    }
+
     /// `erts_proc_sig_queue_lock`: take the msgq lock; a busy lock counts as contention, a
     /// free one cancels one. The contention counter lives under the lock.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10240 (erts_proc_sig_queue_lock), OTP-29.1.1.
     #[inline(always)]
-    pub fn lock_msgq(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
-        if let Some(queue) = self.msgq.try_lock(&self.lock, ERTS_PROC_LOCK_MSGQ) {
+    pub fn lock_msgq(&self) -> MsgqLock<'_> {
+        if let Some(queue) = MsgqLock::try_lock(&self.lock) {
             let contention = self.contention_count.load(Ordering::Relaxed);
             if contention > 0 {
                 self.contention_count
@@ -427,8 +457,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lock with ERTS_PROC_LOCK_MSGQ),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn erts_proc_lock_msgq(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
-        self.msgq.lock(&self.lock, ERTS_PROC_LOCK_MSGQ)
+    pub fn erts_proc_lock_msgq(&self) -> MsgqLock<'_> {
+        MsgqLock::lock(&self.lock)
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_clear_seq_trace_tokens),
@@ -436,9 +466,10 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn erts_proc_sig_clear_seq_trace_tokens(
         &self,
         clear_private: impl FnOnce(),
-        mut clear_token: impl FnMut(std::ptr::NonNull<arinsal_term::message::SignalNode<T>>),
+        mut clear_token: impl FnMut(std::ptr::NonNull<arinsal_term::message::SignalNode<Event>>),
     ) {
-        let mut queue = self.erts_proc_lock_msgq();
+        let mut msgq = self.erts_proc_lock_msgq();
+        let queue = self.msgq(&mut msgq);
         clear_private();
         for node in queue.nodes() {
             clear_token(node);
@@ -456,14 +487,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     }
 
     /// `erts_proc_trylock(p, ERTS_PROC_LOCK_MSGQ)` in `enif_send`.
-    pub(crate) fn try_lock_msgq(&self) -> Option<ProcLockGuard<'_, SignalQueue<T>>> {
-        self.msgq.try_lock(&self.lock, ERTS_PROC_LOCK_MSGQ)
-    }
-
-    /// The guard of ERTS_PROC_LOCK_MSGQ, which the caller took with other locks of the
-    /// process in one `erts_proc_lock(p, locks)`.
-    pub(crate) fn msgq_guard_locked(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
-        self.msgq.guard_locked(&self.lock, ERTS_PROC_LOCK_MSGQ)
+    pub(crate) fn try_lock_msgq(&self) -> Option<MsgqLock<'_>> {
+        MsgqLock::try_lock(&self.lock)
     }
 
     /// Append an event, flushing the sender buffers first so it cannot overtake them.
@@ -472,15 +497,15 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn push(
         &self,
         p_state: &AtomicU32,
-        value: T,
+        signal: OwnedSignal<Event>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
-        let signal = value.into_node();
         let nmsg = usize::from(non_message_signal(&signal));
-        let mut queue = self.lock_msgq();
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
         let later_op = self
             .buffers
             .is_occupied()
-            .then(|| self.flush_buffers_locked(&mut queue))
+            .then(|| self.flush_buffers_locked(queue))
             .flatten();
         queue.push_back_node(signal);
         Self::enqueued_locked(p_state, 1, nmsg);
@@ -493,10 +518,11 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn push_after_flush_node(
         &self,
         p_state: &AtomicU32,
-        signal: OwnedSignal<T>,
-    ) -> Result<u32, OwnedSignal<T>> {
-        let mut queue = self.lock_msgq();
-        if let Some(args) = self.flush_buffers_locked(&mut queue) {
+        signal: OwnedSignal<Event>,
+    ) -> Result<u32, OwnedSignal<Event>> {
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
+        if let Some(args) = self.flush_buffers_locked(queue) {
             arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
                 args.func,
                 args.data,
@@ -510,7 +536,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         let nmsg = usize::from(non_message_signal(&signal));
         queue.push_back_node(signal);
         let state = Self::enqueued_locked(p_state, 1, nmsg);
-        drop(queue);
+        drop(msgq);
         Ok(state)
     }
 
@@ -520,7 +546,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         &self,
         p_state: &AtomicU32,
         from: arinsal_term::Term,
-        signal: OwnedSignal<T>,
+        signal: OwnedSignal<Event>,
     ) -> Option<(u32, Option<thr_progress_raw::LaterOpArgs>)> {
         let signal = if !from.is_pid() && from.classify() == arinsal_term::TermKind::Pid {
             match self.try_push_buffer(
@@ -538,14 +564,15 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         } else {
             signal
         };
-        let mut queue = self.lock_msgq();
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
         let state = p_state.load(Ordering::Acquire);
         if state & (psflg::EXITING | psflg::FREE) != 0 {
             return None;
         }
         let later_op = if state & psflg::OFF_HEAP_MSGQ != 0 {
             self.maybe_install_buffers_locked(state);
-            self.flush_buffers_locked(&mut queue)
+            self.flush_buffers_locked(queue)
         } else {
             None
         };
@@ -554,30 +581,18 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         Some((state, later_op))
     }
 
-    /// Publish a signal through its sender's parallel buffer when buffering is enabled.
+    /// Publish a signal node the sender allocated through its sender's parallel buffer when
+    /// buffering is enabled (erts enqueues the `ErtsMessage` the sender built). Gives the node
+    /// back once the receiver closed its queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10261 (erts_proc_sig_queue_try_enqueue_to_buffer)
     // and :712 (enqueue_signals), OTP-29.1.1. The sender's buffer slot is hashed only when
     // buffers are installed (erl_proc_sig_queue.c:10271-10288).
-    /// Fails, giving the signal back, once the receiver closed its queue.
-    #[cfg(test)]
-    pub(crate) fn push_routed(
-        &self,
-        p_state: &AtomicU32,
-        slot: impl FnOnce() -> usize,
-        value: T,
-    ) -> Result<u32, T> {
-        self.push_routed_node(p_state, slot, value.into_node())
-            .map_err(OwnedSignal::into_value)
-    }
-
-    /// [`Incoming::push_routed`] of a signal node the sender allocated (erts enqueues the
-    /// `ErtsMessage` the sender built). Gives the node back once the receiver closed its queue.
     pub(crate) fn push_routed_node(
         &self,
         p_state: &AtomicU32,
         slot: impl FnOnce() -> usize,
-        signal: OwnedSignal<T>,
-    ) -> Result<u32, OwnedSignal<T>> {
+        signal: OwnedSignal<Event>,
+    ) -> Result<u32, OwnedSignal<Event>> {
         let num_msgs = usize::from(!non_message_signal(&signal));
         self.push_routed_chain(p_state, slot, signal, None, num_msgs, false)
             .map_err(|(signal, _)| signal)
@@ -595,11 +610,11 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         &self,
         p_state: &AtomicU32,
         slot: impl FnOnce() -> usize,
-        mut first: OwnedSignal<T>,
-        mut last: Option<OwnedSignal<T>>,
+        mut first: OwnedSignal<Event>,
+        mut last: Option<OwnedSignal<Event>>,
         num_msgs: usize,
         force_flush: bool,
-    ) -> Result<u32, (OwnedSignal<T>, Option<OwnedSignal<T>>)> {
+    ) -> Result<u32, (OwnedSignal<Event>, Option<OwnedSignal<Event>>)> {
         let last_next = SignalQueue::prepare_signal_run(&mut first, last.as_mut(), num_msgs);
         let (first, last) = if force_flush {
             (first, last)
@@ -609,7 +624,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
                 Err(chain) => chain,
             }
         };
-        let mut queue = self.lock_msgq();
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
         let state = p_state.load(Ordering::Relaxed);
         // erl_message.c:414 (queue_messages) drops ordinary message runs for an
         // exiting receiver. proc_queue_signal accepts control signals until FREE.
@@ -623,7 +639,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         // (queue_messages): flush under MSGQ before appending to the main in-queue.
         let free = state & psflg::FREE != 0;
         let later_op = if force_flush || (!free && state & psflg::OFF_HEAP_MSGQ != 0) {
-            self.flush_buffers_locked(&mut queue)
+            self.flush_buffers_locked(queue)
         } else {
             None
         };
@@ -638,7 +654,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
             };
             Ok(Self::set_enqueued_flags(p_state, state, set))
         };
-        drop(queue);
+        drop(msgq);
         if let Some(args) = later_op {
             arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
                 args.func,
@@ -657,11 +673,11 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         &self,
         p_state: &AtomicU32,
         slot: impl FnOnce() -> usize,
-        first: OwnedSignal<T>,
-        last: Option<OwnedSignal<T>>,
+        first: OwnedSignal<Event>,
+        last: Option<OwnedSignal<Event>>,
         last_next: crate::sig_queue::InqField,
         num_msgs: usize,
-    ) -> Result<u32, (OwnedSignal<T>, Option<OwnedSignal<T>>)> {
+    ) -> Result<u32, (OwnedSignal<Event>, Option<OwnedSignal<Event>>)> {
         let nonmsg = non_message_signal(&first);
         let mut chain = Some((first, last));
         self.try_enqueue_buffer(p_state, slot, num_msgs != 0, nonmsg, |queue| {
@@ -679,7 +695,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         slot: impl FnOnce() -> usize,
         msgs: bool,
         nonmsg: bool,
-        append: impl FnOnce(&mut SignalQueue<T>) -> u32,
+        append: impl FnOnce(&mut SignalQueue<Event>) -> u32,
     ) -> Option<u32> {
         self.buffers
             .with_reader(|buffers| {
@@ -749,9 +765,9 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         &self,
         p_state: &AtomicU32,
         from: arinsal_term::Term,
-        messages: &mut SignalQueue<T>,
+        messages: &mut SignalQueue<Event>,
         num_msgs: usize,
-        msgq: Option<ProcLockGuard<'_, SignalQueue<T>>>,
+        msgq: Option<MsgqLock<'_>>,
     ) -> Option<u32> {
         let nonmsg = messages.has_non_messages();
         let nmsgs = usize::from(nonmsg);
@@ -770,20 +786,21 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         {
             return Some(state);
         }
-        let mut queue = msgq.unwrap_or_else(|| self.lock_msgq());
+        let mut msgq = msgq.unwrap_or_else(|| self.lock_msgq());
+        let queue = self.msgq(&mut msgq);
         let state = p_state.load(Ordering::Relaxed);
         if state & psflg::FREE != 0 || (num_msgs != 0 && state & psflg::EXITING != 0) {
             return None;
         }
         self.maybe_install_buffers_locked(state);
         let later_op = if state & psflg::OFF_HEAP_MSGQ != 0 {
-            self.flush_buffers_locked(&mut queue)
+            self.flush_buffers_locked(queue)
         } else {
             None
         };
         queue.append(messages);
         let state = Self::set_enqueued_flags(p_state, state, set);
-        drop(queue);
+        drop(msgq);
         if let Some(args) = later_op {
             arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
                 args.func,
@@ -804,8 +821,9 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         if !self.buffers.is_occupied() {
             return None;
         }
-        let mut queue = self.erts_proc_lock_msgq();
-        self.uninstall_buffers_locked(&mut queue)
+        let mut msgq = self.erts_proc_lock_msgq();
+        let queue = self.msgq(&mut msgq);
+        self.uninstall_buffers_locked(queue)
     }
 
     /// Force installation for the test hook that enables OTP's adaptive optimization; a
@@ -843,7 +861,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // freed by a later operation after thread progress (`take`).
     pub fn uninstall_buffers_locked(
         &self,
-        queue: &mut SignalQueue<T>,
+        queue: &mut SignalQueue<Event>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
         self.buffers.deinstall_locked(|buffers| {
             self.contention_count.store(0, Ordering::Relaxed);
@@ -864,7 +882,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// Move one buffer's signals to the queue tail; the caller holds the msgq lock and the
     /// buffer's lock.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_sig_queue_flush_buffer), OTP-29.1.1.
-    fn take_buffered(buffer: &mut SignalBuffer<T>, queue: &mut SignalQueue<T>) -> usize {
+    fn take_buffered(buffer: &mut SignalBuffer, queue: &mut SignalQueue<Event>) -> usize {
         if buffer.queue.is_empty() {
             debug_assert_eq!(buffer.enqueues, 0);
             return 0;
@@ -882,7 +900,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // OTP-29.1.1: the nonempty mask is exchanged to zero and only its buffers are visited.
     pub fn flush_buffers_locked(
         &self,
-        queue: &mut SignalQueue<T>,
+        queue: &mut SignalQueue<Event>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
         let deinstall = self.buffers.with_locked(|buffers| {
             buffers.msgs_in_slots().store(0, Ordering::Relaxed);
@@ -909,7 +927,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn push_block(
         &self,
         p_state: &AtomicU32,
-        values: Vec<T>,
+        values: Vec<OwnedSignal<Event>>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
         let mut values = values;
         self.push_block_reuse(p_state, &mut values)
@@ -920,22 +938,23 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn push_block_reuse(
         &self,
         p_state: &AtomicU32,
-        values: &mut Vec<T>,
+        values: &mut Vec<OwnedSignal<Event>>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
         if values.is_empty() {
             return None;
         }
         let mut block = SignalQueue::new_unbound();
         block.init();
-        for value in values.drain(..) {
-            block.push_back(value);
+        for signal in values.drain(..) {
+            block.push_back_node(signal);
         }
         let set = Self::queue_bits(&block);
-        let mut queue = self.lock_msgq();
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
         let later_op = self
             .buffers
             .is_occupied()
-            .then(|| self.flush_buffers_locked(&mut queue))
+            .then(|| self.flush_buffers_locked(queue))
             .flatten();
         queue.append(&mut block);
         Self::enqueued_set_locked(p_state, set);
@@ -948,8 +967,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn push_block_routed(
         &self,
         p_state: &AtomicU32,
-        values: &mut Vec<OwnedSignal<T>>,
-        sender_slot: impl Fn(&OwnedSignal<T>) -> usize,
+        values: &mut Vec<OwnedSignal<Event>>,
+        sender_slot: impl Fn(&OwnedSignal<Event>) -> usize,
     ) -> Result<(), QueueClosed> {
         if values.is_empty() {
             return Ok(());
@@ -957,7 +976,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         if !self.buffers.is_occupied() {
             let mut block = SignalQueue::new_unbound();
             block.init();
-            let mut queue = self.lock_msgq();
+            let mut msgq = self.lock_msgq();
+            let queue = self.msgq(&mut msgq);
             self.maybe_install_buffers_locked(p_state.load(Ordering::Relaxed));
             if p_state.load(Ordering::Relaxed) & psflg::FREE != 0 {
                 return Err(QueueClosed);
@@ -968,7 +988,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
             let set = Self::queue_bits(&block);
             queue.append(&mut block);
             Self::enqueued_set_locked(p_state, set);
-            drop(queue);
+            drop(msgq);
             return Ok(());
         }
         let mut pending = std::mem::take(values).into_iter();
@@ -984,7 +1004,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
                 std::ptr::null_mut(),
                 num_msgs,
             ) {
-                let mut queue = self.lock_msgq();
+                let mut msgq = self.lock_msgq();
+                let queue = self.msgq(&mut msgq);
                 if p_state.load(Ordering::Relaxed) & psflg::FREE != 0 {
                     values.push(signal);
                     values.extend(pending);
@@ -1001,7 +1022,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// Keep MSGQ held for the BEAM wait instruction after a receive finds no work.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7794 (erts_proc_sig_receive_helper),
     // OTP-29.1.1.
-    pub fn keep_receive_lock(queue: ProcLockGuard<'_, SignalQueue<T>>) {
+    pub fn keep_receive_lock(&self, queue: MsgqLock<'_>) {
+        debug_assert!(queue.is_of(&self.lock));
         msgq_lock::keep_locked(queue);
     }
 
@@ -1018,7 +1040,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// beam_jit_timeout_locked).
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1256, OTP-29.1.1.
     pub(crate) fn release_receive_lock(&self) {
-        msgq_lock::release_kept(&self.msgq, &self.lock);
+        msgq_lock::release_kept(&self.lock);
     }
 
     /// A wait outside a receive (erts_hibernate): under the msgq lock, clear
@@ -1028,7 +1050,8 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // (!erts_proc_sig_fetch(c_p)) erts_atomic32_read_band_relb(&c_p->state,
     // ~ERTS_PSFLG_ACTIVE)` under ERTS_PROC_LOCK_MSGQ), OTP-29.1.1.
     pub(crate) fn clear_active_unless_queued(&self, p_state: &AtomicU32) -> bool {
-        let queue = self.lock_msgq();
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
         // A buffered signal keeps its slot's `nonempty_slots` bit until a flush under this
         // lock takes it.
         let buffered = self
@@ -1055,7 +1078,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub fn publish_fetch(
         &self,
         p_state: &AtomicU32,
-        queue: &ProcLockGuard<'_, SignalQueue<T>>,
+        queue: &SignalQueue<Event>,
         buffers: bool,
         set: u32,
     ) -> SigNotify {
@@ -1081,21 +1104,22 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// matching.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7730-7790 (erts_proc_sig_receive_helper),
     // OTP-29.1.1.
-    pub(crate) fn fetch_first(&self, p_state: &AtomicU32) -> (Option<OwnedSignal<T>>, Fetched) {
-        let mut queue = self.lock_msgq();
+    pub(crate) fn fetch_first(&self, p_state: &AtomicU32) -> (Option<OwnedSignal<Event>>, Fetched) {
+        let mut msgq = self.lock_msgq();
+        let queue = self.msgq(&mut msgq);
         let mut fetched = Fetched {
             later_op: self
                 .buffers
                 .is_occupied()
-                .then(|| self.flush_buffers_locked(&mut queue))
+                .then(|| self.flush_buffers_locked(queue))
                 .flatten(),
             ..Fetched::default()
         };
         let Some(signal) = queue.pop_front_signal() else {
             return (None, fetched);
         };
-        fetched.notify = self.dequeued(p_state, &queue, 0);
-        drop(queue);
+        fetched.notify = self.dequeued(p_state, queue, 0);
+        drop(msgq);
         (Some(signal), fetched)
     }
 }
@@ -1119,33 +1143,32 @@ mod tests {
         thr_progress::init(0, 0, 0);
     }
 
-    use crate::sig_queue::test_value::{Val, node_val, val};
+    use crate::sig_queue::test_value::{Val, ev_val, node_ev};
 
     /// A message queue and a middle queue placed where they stay, in the words of
     /// `c_p->sig_qs` they name.
-    struct TestMsgq<T: SignalHost> {
-        msgq: MessageQueueList<T>,
+    struct TestMsgq {
         qs: Box<arinsal_term::ErtsSignalPrivQueues>,
-        token: crate::sig_queue::SigContToken,
     }
 
-    impl<T: SignalHost> TestMsgq<T> {
+    impl TestMsgq {
         fn new() -> Self {
-            let mut qs = Box::<arinsal_term::ErtsSignalPrivQueues>::default();
-            let mut msgq = MessageQueueList::default();
-            msgq.bind(&mut qs);
-            msgq.init_in_place();
-            let mut this = Self {
-                msgq,
-                qs,
-                token: Default::default(),
-            };
+            let mut this = Self { qs: Box::default() };
+            this.msgq().init_in_place();
             this.cont().init_in_place();
             this
         }
 
-        fn cont(&mut self) -> SigCont<'_, T> {
-            SigCont::new(&mut self.qs, &mut self.token)
+        fn msgq(&mut self) -> MessageQueueList<'_, Event> {
+            MessageQueueList::new(&mut self.qs)
+        }
+
+        fn cont(&mut self) -> SigCont<'_, Event> {
+            SigCont::new(&mut self.qs)
+        }
+
+        fn msgq_len(&mut self) -> usize {
+            self.msgq().len()
         }
 
         fn cont_len(&mut self) -> usize {
@@ -1153,37 +1176,34 @@ mod tests {
         }
     }
 
-    impl<T: InSignal + SignalHost + Send + 'static> TestMsgq<T> {
-        fn take_all(
-            &mut self,
-            input: &Incoming<T>,
-            state: &AtomicU32,
-            recv_traced: bool,
-        ) -> Fetched {
-            let mut queue = input.lock_msgq();
-            self.fetch_locked(input, state, &mut queue, recv_traced).0
+    impl TestMsgq {
+        fn take_all(&mut self, input: &Incoming, state: &AtomicU32, recv_traced: bool) -> Fetched {
+            let mut msgq = input.lock_msgq();
+            let queue = input.msgq(&mut msgq);
+            self.fetch_locked(input, state, queue, recv_traced).0
         }
 
         fn take_all_or_keep_locked(
             &mut self,
-            input: &Incoming<T>,
+            input: &Incoming,
             state: &AtomicU32,
             recv_traced: bool,
         ) -> (Fetched, bool, bool) {
-            let mut queue = input.lock_msgq();
-            let (fetched, spliced) = self.fetch_locked(input, state, &mut queue, recv_traced);
-            let locked = self.cont().is_empty() && self.msgq.peek().is_none();
+            let mut msgq = input.lock_msgq();
+            let queue = input.msgq(&mut msgq);
+            let (fetched, spliced) = self.fetch_locked(input, state, queue, recv_traced);
+            let locked = self.cont().is_empty() && self.msgq().peek().is_none();
             if locked {
-                Incoming::keep_receive_lock(queue);
+                input.keep_receive_lock(msgq);
             }
             (fetched, spliced, locked)
         }
 
         fn fetch_locked(
             &mut self,
-            input: &Incoming<T>,
+            input: &Incoming,
             state: &AtomicU32,
-            queue: &mut ProcLockGuard<'_, SignalQueue<T>>,
+            queue: &mut SignalQueue<Event>,
             recv_traced: bool,
         ) -> (Fetched, bool) {
             let buffers = input.has_buffers();
@@ -1191,31 +1211,31 @@ mod tests {
             let (spliced, set) = if queue.is_empty() {
                 (false, 0)
             } else {
-                let mut cont = SigCont::new(&mut self.qs, &mut self.token);
                 let flags = AtomicU32::new(if recv_traced {
                     crate::erl_process::erl_trace::F_TRACE_RECEIVE
                 } else {
                     0
                 });
-                self.msgq.splice_fetched(queue, &mut cont, &flags)
+                self.msgq().splice_fetched(queue, &flags)
             };
             let notify = input.publish_fetch(state, queue, buffers, set);
             (Fetched { later_op, notify }, spliced)
         }
     }
 
-    impl<T: SignalHost> Drop for TestMsgq<T> {
+    impl Drop for TestMsgq {
         fn drop(&mut self) {
+            self.msgq().clear();
             self.cont().clear();
         }
     }
 
     /// `erts_proc_sig_fetch` with receive tracing on, so every fetched signal lands in the
     /// middle queue; its signals are moved to `inner`, which the tests inspect in order.
-    fn fetch_all<T: InSignal + SignalHost + Send + 'static>(
-        input: &Incoming<T>,
+    fn fetch_all(
+        input: &Incoming,
         state: &AtomicU32,
-        inner: &mut SignalQueue<T>,
+        inner: &mut SignalQueue<Event>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
         let mut qs = TestMsgq::new();
         let later_op = qs.take_all(input, state, true).later_op;
@@ -1235,21 +1255,24 @@ mod tests {
         inner.init();
         let bits = || state.load(Ordering::SeqCst) & psflg::SIG_IN_Q;
         assert_eq!(bits(), 0);
-        let _ = input.push(&state, Val(1));
+        let _ = input.push(&state, Val(1).ev());
         assert_eq!(bits(), psflg::MSG_SIG_IN_Q);
-        let _ = input.push(&state, Val(-1));
+        let _ = input.push(&state, Val(-1).ev());
         assert_eq!(bits(), psflg::SIG_IN_Q);
-        assert_eq!(input.fetch_first(&state).0.map(val), Some(Val(1)));
+        assert_eq!(input.fetch_first(&state).0.map(ev_val), Some(Val(1)));
         assert_eq!(bits(), psflg::NMSG_SIG_IN_Q);
-        let _ = input.push(&state, Val(2));
+        let _ = input.push(&state, Val(2).ev());
         run_later_op(fetch_all(&input, &state, &mut inner));
         assert_eq!(bits(), 0);
-        run_later_op(input.push_block(&state, vec![Val(3), Val(4)]));
+        run_later_op(input.push_block(&state, vec![Val(3).ev(), Val(4).ev()]));
         assert_eq!(bits(), psflg::MSG_SIG_IN_Q);
         run_later_op(fetch_all(&input, &state, &mut inner));
         assert_eq!(bits(), 0);
         assert_eq!(
-            inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
+            inner
+                .nodes()
+                .map(|n| node_ev::<i32>(n).0)
+                .collect::<Vec<_>>(),
             [-1, 2, 3, 4]
         );
     }
@@ -1263,13 +1286,16 @@ mod tests {
         let mut inner = SignalQueue::new_unbound();
         inner.init();
         for i in 0..10 {
-            let _ = input.push(&state, Val(i));
+            let _ = input.push(&state, Val(i).ev());
         }
         run_later_op(fetch_all(&input, &state, &mut inner));
-        let _ = input.push(&state, Val(20));
+        let _ = input.push(&state, Val(20).ev());
         run_later_op(fetch_all(&input, &state, &mut inner));
         assert_eq!(
-            inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
+            inner
+                .nodes()
+                .map(|n| node_ev::<i32>(n).0)
+                .collect::<Vec<_>>(),
             (0..10).chain([20]).collect::<Vec<_>>()
         );
     }
@@ -1277,32 +1303,32 @@ mod tests {
     #[test]
     fn fetch_of_messages_splices_onto_the_message_queue() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut input = Incoming::<Val<i32>>::default();
+        let mut input = Incoming::default();
         let state = AtomicU32::new(0);
         input.init_queue();
         let mut qs = TestMsgq::new();
         for i in 0..3 {
-            let _ = input.push(&state, Val(i));
+            let _ = input.push(&state, Val(i).ev());
         }
         run_later_op(qs.take_all(&input, &state, false).later_op);
         assert!(qs.cont().is_empty());
-        assert_eq!(qs.msgq.len(), 3);
+        assert_eq!(qs.msgq_len(), 3);
         let flags = || state.load(Ordering::SeqCst);
         assert_eq!(flags() & (psflg::SIG_Q | psflg::SIG_IN_Q), 0);
         // A non-message signal goes to the middle queue and raises `SIG_Q` with the clear.
-        let _ = input.push(&state, Val(-1));
+        let _ = input.push(&state, Val(-1).ev());
         run_later_op(qs.take_all(&input, &state, false).later_op);
-        assert_eq!((qs.cont_len(), qs.msgq.len()), (1, 3));
+        assert_eq!((qs.cont_len(), qs.msgq_len()), (1, 3));
         assert_eq!(flags() & (psflg::SIG_Q | psflg::SIG_IN_Q), psflg::SIG_Q);
         // With the middle queue in use, messages follow it.
-        let _ = input.push(&state, Val(4));
+        let _ = input.push(&state, Val(4).ev());
         run_later_op(qs.take_all(&input, &state, false).later_op);
-        assert_eq!((qs.cont_len(), qs.msgq.len()), (2, 3));
+        assert_eq!((qs.cont_len(), qs.msgq_len()), (2, 3));
     }
 
     /// The middle queue's non-message chain: each signal's value and `mlenoffs`, then
     /// `sig_qs.mlenoffs`; checks `nmsigs.last` names the chain's last signal.
-    fn cont_chain(qs: &mut TestMsgq<Val<i32>>) -> (Vec<(i32, isize)>, isize) {
+    fn cont_chain(qs: &mut TestMsgq) -> (Vec<(i32, isize)>, isize) {
         let cont = qs.cont();
         let (nodes, last_ok) = cont.nm_chain();
         assert!(last_ok);
@@ -1310,7 +1336,7 @@ mod tests {
             .into_iter()
             .map(|node| {
                 (
-                    OwnedSignal::<Val<i32>>::value_of(node.cast()).unwrap().0,
+                    node_ev::<i32>(node.cast()).0,
                     arinsal_term::message::ErtsMessageRef::mlenoffs(node),
                 )
             })
@@ -1321,22 +1347,22 @@ mod tests {
     #[test]
     fn fetch_chains_non_message_signals_into_the_middle_queue() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut input = Incoming::<Val<i32>>::default();
+        let mut input = Incoming::default();
         let state = AtomicU32::new(0);
         input.init_queue();
         let mut qs = TestMsgq::new();
         for value in [1, -2, 3, -4] {
-            let _ = input.push(&state, Val(value));
+            let _ = input.push(&state, Val(value).ev());
         }
         run_later_op(qs.take_all(&input, &state, false).later_op);
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 1), (-4, 1)], 0));
         for value in [5, 6, -7, 8] {
-            let _ = input.push(&state, Val(value));
+            let _ = input.push(&state, Val(value).ev());
         }
         run_later_op(qs.take_all(&input, &state, false).later_op);
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 1), (-4, 1), (-7, 2)], 1));
         // Taken from the front: a message lowers the offset of the signal after it.
-        assert_eq!(val(qs.cont().pop_front_signal().unwrap()), Val(1));
+        assert_eq!(ev_val(qs.cont().pop_front_signal().unwrap()), Val(1));
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 0), (-4, 1), (-7, 2)], 1));
         let mut delayed = crate::SavedNMSignals::default();
         delayed.push(qs.cont().pop_front_signal().unwrap());
@@ -1345,17 +1371,17 @@ mod tests {
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 0), (-4, 1), (-7, 2)], 1));
         let mut taken = Vec::new();
         while let Some(signal) = qs.cont().pop_front_signal() {
-            taken.push(val(signal).0);
+            taken.push(ev_val::<i32>(signal).0);
         }
         assert_eq!(taken, [-2, 3, -4, 5, 6, -7, 8]);
         assert_eq!(cont_chain(&mut qs), (vec![], 0));
         // A signal restored into an empty middle queue is its only non-message signal.
-        let _ = input.push(&state, Val(-9));
+        let _ = input.push(&state, Val(-9).ev());
         run_later_op(qs.take_all(&input, &state, false).later_op);
         delayed.push(qs.cont().pop_front_signal().unwrap());
         qs.cont().restore_delayed_nm_signals(&mut delayed);
         assert_eq!(cont_chain(&mut qs), (vec![(-9, 0)], 0));
-        let _ = input.push(&state, Val(10));
+        let _ = input.push(&state, Val(10).ev());
         run_later_op(qs.take_all(&input, &state, false).later_op);
         assert_eq!(cont_chain(&mut qs), (vec![(-9, 0)], 1));
     }
@@ -1369,30 +1395,30 @@ mod tests {
     #[test]
     fn handling_pass_splices_message_runs_up_to_each_non_message_signal() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut input = Incoming::<Val<i32>>::default();
+        let mut input = Incoming::default();
         let state = AtomicU32::new(0);
         input.init_queue();
         let mut qs = TestMsgq::new();
         for value in [1, -2, 3, 4, -5, 6] {
-            let _ = input.push(&state, Val(value));
+            let _ = input.push(&state, Val(value).ev());
         }
         run_later_op(qs.take_all(&input, &state, false).later_op);
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 1), (-5, 2)], 1));
-        assert_eq!(qs.msgq.len(), 0);
-        let pass = |qs: &mut TestMsgq<Val<i32>>| {
+        assert_eq!(qs.msgq_len(), 0);
+        let pass = |qs: &mut TestMsgq| {
             let (_, sig, tag) = qs.cont().account_next_nm_sig()?;
             assert!(arinsal_term::message::sigtag::is_signal(tag));
             qs.cont().splice_to_inner(None);
-            Some(val(qs.cont().remove_nm_sig(sig, None)).0)
+            Some(ev_val(qs.cont().remove_nm_sig(sig, None)).0)
         };
         assert_eq!(pass(&mut qs), Some(-2));
-        assert_eq!((qs.msgq.len(), values(&qs.msgq)), (1, vec![1]));
+        assert_eq!((qs.msgq_len(), msgq_values(&mut qs)), (1, vec![1]));
         assert_eq!(cont_chain(&mut qs), (vec![(-5, 2)], 1));
-        qs.msgq.set_save_end();
-        assert!(qs.msgq.peek().is_none());
+        qs.msgq().set_save_end();
+        assert!(qs.msgq().peek().is_none());
         assert_eq!(pass(&mut qs), Some(-5));
-        assert_eq!((qs.msgq.len(), values(&qs.msgq)), (3, vec![1, 3, 4]));
-        assert_eq!(qs.msgq.peek().map(Val::of), Some(Val(3)));
+        assert_eq!((qs.msgq_len(), msgq_values(&mut qs)), (3, vec![1, 3, 4]));
+        assert_eq!(qs.msgq().peek().map(Val::of), Some(Val(3)));
         // `nmsigs.last` is cleared only when the pass stops with no next signal.
         assert_eq!(pass(&mut qs), None);
         assert!(qs.cont().finish_non_messages());
@@ -1400,24 +1426,28 @@ mod tests {
         qs.cont().account_message_run();
         qs.cont().splice_to_inner(None);
         assert!(qs.cont().is_empty());
-        assert_eq!((qs.msgq.len(), values(&qs.msgq)), (4, vec![1, 3, 4, 6]));
+        assert_eq!((qs.msgq_len(), msgq_values(&mut qs)), (4, vec![1, 3, 4, 6]));
         assert_eq!(cont_chain(&mut qs), (vec![], 0));
         // `last` names the end of the joined run.
-        qs.msgq.push_back(Val(7).into_node());
-        assert_eq!(values(&qs.msgq), [1, 3, 4, 6, 7]);
-        qs.msgq.set_save_first();
-        while qs.msgq.unlink_at_save().is_some() {}
-        assert_eq!((qs.msgq.len(), qs.msgq.is_empty()), (0, true));
+        qs.msgq().push_back(Val(7).ev());
+        assert_eq!(msgq_values(&mut qs), [1, 3, 4, 6, 7]);
+        qs.msgq().set_save_first();
+        while qs.msgq().unlink_at_save().is_some() {}
+        assert_eq!((qs.msgq_len(), qs.msgq().is_empty()), (0, true));
     }
 
-    fn values(list: &MessageQueueList<Val<i32>>) -> Vec<i32> {
+    fn msgq_values(qs: &mut TestMsgq) -> Vec<i32> {
+        values(&qs.msgq())
+    }
+
+    fn values(list: &MessageQueueList<'_, Event>) -> Vec<i32> {
         list.iter().map(|v| Val::<i32>::of(v).0).collect()
     }
 
     #[test]
     fn receive_fetch_keeps_the_lock_only_when_nothing_is_queued() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut input = Incoming::<Val<i32>>::default();
+        let mut input = Incoming::default();
         let state = AtomicU32::new(0);
         input.init_queue();
         let mut qs = TestMsgq::new();
@@ -1427,21 +1457,21 @@ mod tests {
         assert!(locked);
         assert!(!spliced);
         input.release_receive_lock();
-        let _ = input.push(&state, Val(1));
+        let _ = input.push(&state, Val(1).ev());
         let (Fetched { later_op, .. }, spliced, locked) =
             qs.take_all_or_keep_locked(&input, &state, false);
         run_later_op(later_op);
         assert!(!locked);
         assert!(spliced);
-        assert_eq!(qs.msgq.len(), 1);
+        assert_eq!(qs.msgq_len(), 1);
         // Receive tracing keeps the fetched messages in the middle queue: no splice.
-        let _ = input.push(&state, Val(2));
+        let _ = input.push(&state, Val(2).ev());
         let (Fetched { later_op, .. }, spliced, locked) =
             qs.take_all_or_keep_locked(&input, &state, true);
         run_later_op(later_op);
         assert!(!locked);
         assert!(!spliced);
-        assert_eq!((qs.cont_len(), qs.msgq.len()), (1, 1));
+        assert_eq!((qs.cont_len(), qs.msgq_len()), (1, 1));
     }
 
     #[test]
@@ -1461,7 +1491,7 @@ mod tests {
                 let state = &state;
                 scope.spawn(move || {
                     for sequence in 0..32 {
-                        let _ = input.push(state, Val((sender, sequence)));
+                        let _ = input.push(state, Val((sender, sequence)).ev());
                     }
                     done.fetch_add(1, Ordering::Release);
                 });
@@ -1475,7 +1505,7 @@ mod tests {
         });
         run_later_op(fetch_all(&input, &state, &mut inner));
         let mut expected = [0; 4];
-        while let Some(Val((sender, sequence))) = inner.pop_front_signal().map(val) {
+        while let Some(Val((sender, sequence))) = inner.pop_front_signal().map(ev_val) {
             assert_eq!(sequence, expected[sender]);
             expected[sender] += 1;
         }
@@ -1492,22 +1522,26 @@ mod tests {
         inner.init();
         input.force_buffers_enabled(&state);
         for sequence in 0..128 {
-            input.push_routed(&state, || 17, Val(sequence)).unwrap();
+            assert!(
+                input
+                    .push_routed_node(&state, || 17, Val(sequence).ev())
+                    .is_ok()
+            );
         }
         assert!(state.load(Ordering::SeqCst) & psflg::SIG_IN_Q != 0);
         run_later_op(fetch_all(&input, &state, &mut inner));
         assert_eq!(
-            std::iter::from_fn(|| inner.pop_front_signal().map(val).map(|v| v.0))
+            std::iter::from_fn(|| inner.pop_front_signal().map(ev_val::<i32>).map(|v| v.0))
                 .collect::<Vec<_>>(),
             (0..128).collect::<Vec<_>>()
         );
 
-        input.push_routed(&state, || 17, Val(128)).unwrap();
+        assert!(input.push_routed_node(&state, || 17, Val(128).ev()).is_ok());
         run_later_op(input.flush_and_deinstall_buffers());
-        input.push_routed(&state, || 17, Val(129)).unwrap();
+        assert!(input.push_routed_node(&state, || 17, Val(129).ev()).is_ok());
         run_later_op(fetch_all(&input, &state, &mut inner));
         assert_eq!(
-            std::iter::from_fn(|| inner.pop_front_signal().map(val).map(|v| v.0))
+            std::iter::from_fn(|| inner.pop_front_signal().map(ev_val::<i32>).map(|v| v.0))
                 .collect::<Vec<_>>(),
             [128, 129]
         );
@@ -1518,18 +1552,22 @@ mod tests {
     /// The insert into an empty buffer array waits until the lock is released
     /// (erts_proc_lock_wait_until_released, erl_proc_sig_queue.c:10379-10409).
     fn insert_racing_locked_fetch<R>(
-        input: &Incoming<Val<i32>>,
+        input: &Incoming,
         state: &AtomicU32,
         slot: usize,
         value: i32,
-        locked: impl FnOnce(&SignalQueue<Val<i32>>) -> R,
+        locked: impl FnOnce(&SignalQueue<Event>) -> R,
     ) -> R {
         use std::sync::atomic::AtomicBool;
         let returned = AtomicBool::new(false);
-        let queue = input.lock_msgq();
+        let mut msgq = input.lock_msgq();
         std::thread::scope(|scope| {
             let sender = scope.spawn(|| {
-                input.push_routed(state, || slot, Val(value)).unwrap();
+                assert!(
+                    input
+                        .push_routed_node(state, || slot, Val(value).ev())
+                        .is_ok()
+                );
                 returned.store(true, Ordering::SeqCst);
             });
             let bit = 1u64 << slot;
@@ -1541,13 +1579,13 @@ mod tests {
             {
                 std::hint::spin_loop();
             }
-            let result = locked(&queue);
+            let result = locked(input.msgq(&mut msgq));
             std::thread::sleep(std::time::Duration::from_millis(20));
             assert!(
                 !returned.load(Ordering::SeqCst),
                 "the insert waits for the msgq lock its receiver holds"
             );
-            drop(queue);
+            drop(msgq);
             sender.join().unwrap();
             assert!(returned.load(Ordering::SeqCst));
             result
@@ -1560,15 +1598,16 @@ mod tests {
     /// empty, so it returns only after the fetch released the msgq lock.
     #[test]
     fn fetch_sets_again_the_bits_of_a_racing_buffer_insert() {
-        let mut input = Incoming::<Val<i32>>::default();
+        let mut input = Incoming::default();
         let state = AtomicU32::new(psflg::OFF_HEAP_MSGQ);
         input.init_queue();
         test_progress();
         assert!(input.force_buffers_enabled(&state));
         let bits = || state.load(Ordering::SeqCst) & psflg::SIG_IN_Q;
         {
-            let mut queue = input.lock_msgq();
-            assert!(input.flush_buffers_locked(&mut queue).is_none());
+            let mut msgq = input.lock_msgq();
+            let queue = input.msgq(&mut msgq);
+            assert!(input.flush_buffers_locked(queue).is_none());
         }
         let notify = insert_racing_locked_fetch(&input, &state, 3, 1, |queue| {
             assert_eq!(bits(), psflg::MSG_SIG_IN_Q);
@@ -1588,7 +1627,10 @@ mod tests {
         inner.init();
         run_later_op(fetch_all(&input, &state, &mut inner));
         assert_eq!(
-            inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
+            inner
+                .nodes()
+                .map(|n| node_ev::<i32>(n).0)
+                .collect::<Vec<_>>(),
             [1]
         );
         assert_eq!(bits(), 0);
@@ -1606,15 +1648,15 @@ mod tests {
     /// (erl_proc_sig_queue.c:10379-10383).
     #[test]
     fn buffer_insert_behind_a_nonempty_slot_does_not_wait() {
-        let mut input = Incoming::<Val<i32>>::default();
+        let mut input = Incoming::default();
         let state = AtomicU32::new(psflg::OFF_HEAP_MSGQ);
         input.init_queue();
         test_progress();
         assert!(input.force_buffers_enabled(&state));
-        input.push_routed(&state, || 7, Val(1)).unwrap();
+        assert!(input.push_routed_node(&state, || 7, Val(1).ev()).is_ok());
         let _queue = input.lock_msgq();
-        input.push_routed(&state, || 9, Val(2)).unwrap();
-        input.push_routed(&state, || 7, Val(3)).unwrap();
+        assert!(input.push_routed_node(&state, || 9, Val(2).ev()).is_ok());
+        assert!(input.push_routed_node(&state, || 7, Val(3).ev()).is_ok());
     }
 
     /// Senders race with the receiver installing, flushing and removing the buffer array:
@@ -1624,7 +1666,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         const SENDERS: usize = 4;
         const PER_SENDER: usize = 20_000;
-        let mut input = Arc::new(Incoming::<Val<(usize, usize)>>::default());
+        let mut input = Arc::new(Incoming::default());
         let state = AtomicU32::new(psflg::OFF_HEAP_MSGQ);
         Arc::get_mut(&mut input).unwrap().init_queue();
         test_progress();
@@ -1640,9 +1682,11 @@ mod tests {
                 scope.spawn(move || {
                     for sequence in 0..PER_SENDER {
                         // Same slot per sender, as the hash of the sender pid does.
-                        input
-                            .push_routed(state, || sender, Val((sender, sequence)))
-                            .unwrap();
+                        assert!(
+                            input
+                                .push_routed_node(state, || sender, Val((sender, sequence)).ev())
+                                .is_ok()
+                        );
                     }
                     done.fetch_add(1, Ordering::Release);
                 });
@@ -1667,7 +1711,7 @@ mod tests {
             (later_op.func)(later_op.data);
         }
         let mut expected = [0; SENDERS];
-        while let Some(Val((sender, sequence))) = inner.pop_front_signal().map(val) {
+        while let Some(Val((sender, sequence))) = inner.pop_front_signal().map(ev_val) {
             assert_eq!(sequence, expected[sender]);
             expected[sender] += 1;
         }

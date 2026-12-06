@@ -128,19 +128,14 @@ pub fn erl_start(
     load_preloaded(&erts_ebin)?;
 
     let mut input_heap = VecHeap::new();
-    let boot_list =
-        {
-            let mut builder = TermBuilder::new(&mut input_heap);
-            let mut args = Vec::with_capacity(boot_args.len());
-            for argument in boot_args {
-                args.push(builder.binary(argument.as_bytes()).map_err(|e| {
-                    VmError::Load(format!("cannot construct boot argument: {e:?}"))
-                })?);
-            }
-            builder
-                .list_from_iter(args)
-                .map_err(|e| VmError::Load(format!("cannot construct boot arguments: {e:?}")))?
-        };
+    let boot_list = {
+        let mut builder = TermBuilder::new(&mut input_heap);
+        let mut args = Vec::with_capacity(boot_args.len());
+        for argument in boot_args {
+            args.push(builder.binary(argument.as_bytes()));
+        }
+        builder.list_from_iter(args)
+    };
     let init = global_atoms()
         .intern("init")
         .map_err(|error| VmError::Load(format!("cannot intern init: {error:?}")))?;
@@ -412,6 +407,14 @@ pub(crate) fn test_init_atoms() {
 #[cfg(test)]
 pub(crate) fn test_runtime_unstarted(workers: usize) -> &'static crate::process::Runtime {
     crate::nif_test_support::erl_init_runtime(workers)
+}
+
+/// A process that no process table entry holds, on this test process's node (erl_init.c's
+/// `parent`: `erts_init_empty_process` after `erl_init`).
+#[cfg(test)]
+pub(crate) fn test_empty_process() -> crate::EmptyProcess {
+    test_runtime();
+    crate::EmptyProcess::new()
 }
 
 #[cfg(test)]

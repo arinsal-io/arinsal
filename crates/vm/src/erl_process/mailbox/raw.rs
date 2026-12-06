@@ -5,7 +5,7 @@
 
 use super::{BUFFER_ENQUEUES_TO_KEEP, BUFFER_FLUSH_ROUNDS, SIGNAL_BUFFER_COUNT, SignalBuffer};
 use crate::run_queue::raw::RqMutex;
-use crate::sig_queue::{SignalHost, SignalQueue};
+use crate::sig_queue::SignalQueue;
 use crate::thr_progress::erts_thr_progress_unmanaged_delay;
 use crate::thr_progress::raw::{ErtsThrPrgrLaterOp, LaterOpArgs};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
@@ -17,11 +17,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 // The C union pads the size to a cache line without raising the allocator alignment.
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBuffer), OTP-29.1.1.
 const CACHE_LINE_SIZE: usize = 64;
-const SLOT_SIZE: usize = size_of::<RqMutex<SignalBuffer<crate::Event>>>();
+const SLOT_SIZE: usize = size_of::<RqMutex<SignalBuffer>>();
 
 #[repr(C)]
-pub(super) struct PaddedBuffer<T: SignalHost> {
-    pub(super) mutex: RqMutex<SignalBuffer<T>>,
+pub(super) struct PaddedBuffer {
+    pub(super) mutex: RqMutex<SignalBuffer>,
     padding: MaybeUninit<[u8; SLOT_SIZE.next_multiple_of(CACHE_LINE_SIZE) - SLOT_SIZE]>,
 }
 
@@ -44,16 +44,16 @@ struct BufferArrayTail {
 
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBufferArray), OTP-29.1.1.
 #[repr(C)]
-pub(super) struct SignalBuffers<T: SignalHost> {
-    pub(super) slots: [PaddedBuffer<T>; SIGNAL_BUFFER_COUNT],
+pub(super) struct SignalBuffers {
+    pub(super) slots: [PaddedBuffer; SIGNAL_BUFFER_COUNT],
     tail: BufferArrayTail,
 }
 
 // SAFETY: each slot owns its queue under its own mutex. MSGQ serializes stats access;
 // only the normal scheduler that owns the deferred operation accesses free_item.
-unsafe impl<T: SignalHost + Send> Sync for SignalBuffers<T> {}
+unsafe impl Sync for SignalBuffers {}
 
-impl<T: SignalHost> SignalBuffers<T> {
+impl SignalBuffers {
     pub(super) fn nonempty_slots(&self) -> &AtomicU64 {
         &self.tail.nonempty_slots
     }
@@ -94,9 +94,9 @@ impl<T: SignalHost> SignalBuffers<T> {
 
 /// `p->sig_inq_buffers`, published and cleared under ERTS_PROC_LOCK_MSGQ.
 #[repr(transparent)]
-pub(super) struct BufferArraySlot<T: SignalHost>(AtomicPtr<SignalBuffers<T>>);
+pub(super) struct BufferArraySlot(AtomicPtr<SignalBuffers>);
 
-impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
+impl BufferArraySlot {
     pub(super) const fn new() -> Self {
         Self(AtomicPtr::new(ptr::null_mut()))
     }
@@ -108,14 +108,14 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_queue_maybe_install_buffers),
     // OTP-29.1.1.
     pub(super) fn install_locked(&self) {
-        let bytes = size_of::<SignalBuffers<T>>();
+        let bytes = size_of::<SignalBuffers>();
         const {
-            assert!(align_of::<SignalBuffers<T>>() <= align_of::<usize>());
-            assert!(size_of::<RqMutex<SignalBuffer<T>>>() == SLOT_SIZE);
+            assert!(align_of::<SignalBuffers>() <= align_of::<usize>());
+            assert!(size_of::<RqMutex<SignalBuffer>>() == SLOT_SIZE);
         };
         let block = erts_alloc_fnf(ErtsAlcType::SIGQ_BUFFERS, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIGQ_BUFFERS, bytes));
-        let buffers = block.cast::<SignalBuffers<T>>().as_ptr();
+        let buffers = block.cast::<SignalBuffers>().as_ptr();
         // SAFETY: the fresh block is properly aligned and has room for the entire array.
         // Initialize each slot in place so its queue tail points at its final address.
         unsafe {
@@ -131,7 +131,7 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
                     alive: 1,
                 }),
             });
-            let slots = (&raw mut (*buffers).slots).cast::<PaddedBuffer<T>>();
+            let slots = (&raw mut (*buffers).slots).cast::<PaddedBuffer>();
             for i in 0..SIGNAL_BUFFER_COUNT {
                 let slot = slots.add(i);
                 slot.write(PaddedBuffer {
@@ -148,7 +148,7 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
         self.0.store(buffers, Ordering::Release);
     }
 
-    pub(super) fn with_locked<R>(&self, f: impl FnOnce(&SignalBuffers<T>) -> R) -> Option<R> {
+    pub(super) fn with_locked<R>(&self, f: impl FnOnce(&SignalBuffers) -> R) -> Option<R> {
         let buffers = NonNull::new(self.0.load(Ordering::Acquire))?;
         // SAFETY: MSGQ prevents the current array from being removed during this call.
         Some(f(unsafe { buffers.as_ref() }))
@@ -156,7 +156,7 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_queue_get_buffers,
     // erts_proc_sig_queue_unget_buffers), OTP-29.1.1.
-    pub(super) fn with_reader<R>(&self, f: impl FnOnce(&SignalBuffers<T>) -> R) -> Option<R> {
+    pub(super) fn with_reader<R>(&self, f: impl FnOnce(&SignalBuffers) -> R) -> Option<R> {
         let delay = erts_thr_progress_unmanaged_delay();
         let pointer = self.0.load(Ordering::Acquire);
         let counted = !delay.is_managed();
@@ -177,7 +177,7 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
     // schedule_sigq_buffer_array_refc_dec), OTP-29.1.1.
     pub(super) fn deinstall_locked(
         &self,
-        drain: impl FnOnce(&SignalBuffers<T>),
+        drain: impl FnOnce(&SignalBuffers),
     ) -> Option<LaterOpArgs> {
         let buffers = NonNull::new(self.0.load(Ordering::Acquire))?;
         // SAFETY: MSGQ excludes another removal and serializes stats access. The slot owns
@@ -188,15 +188,15 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
         drain(array);
         self.0.store(ptr::null_mut(), Ordering::SeqCst);
         Some(LaterOpArgs {
-            func: release_array::<T>,
+            func: release_array,
             data: buffers.as_ptr().cast(),
             lop: array.tail.free_item.get(),
-            size: Some(size_of::<SignalBuffers<T>>()),
+            size: Some(size_of::<SignalBuffers>()),
         })
     }
 }
 
-impl<T: SignalHost> Drop for BufferArraySlot<T> {
+impl Drop for BufferArraySlot {
     fn drop(&mut self) {
         // Exclusive teardown has no readers. A deinstalled array is owned by its later op.
         if let Some(buffers) = NonNull::new(*self.0.get_mut()) {
@@ -205,18 +205,18 @@ impl<T: SignalHost> Drop for BufferArraySlot<T> {
     }
 }
 
-struct DirtyBufferReader<T: SignalHost>(*mut SignalBuffers<T>);
+struct DirtyBufferReader(*mut SignalBuffers);
 
-impl<T: SignalHost> Drop for DirtyBufferReader<T> {
+impl Drop for DirtyBufferReader {
     fn drop(&mut self) {
-        release_array::<T>(self.0.cast());
+        release_array(self.0.cast());
     }
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_queue_unget_buffers) and
 // erl_proc_sig_queue.c (sigq_buffer_array_refc_dec), OTP-29.1.1.
-fn release_array<T: SignalHost>(data: *mut ()) {
-    let buffers = data.cast::<SignalBuffers<T>>();
+fn release_array(data: *mut ()) {
+    let buffers = data.cast::<SignalBuffers>();
     // SAFETY: the caller owns one reference to this live array.
     let last = unsafe { (*buffers).tail.dirty_refc.fetch_sub(1, Ordering::AcqRel) == 1 };
     if last {
@@ -227,7 +227,7 @@ fn release_array<T: SignalHost>(data: *mut ()) {
     }
 }
 
-fn free_array<T: SignalHost>(buffers: NonNull<SignalBuffers<T>>) {
+fn free_array(buffers: NonNull<SignalBuffers>) {
     // SAFETY: no reader remains, so this call owns the initialized block and all its slots.
     unsafe { ptr::drop_in_place(buffers.as_ptr()) };
     erts_free(ErtsAlcType::SIGQ_BUFFERS, buffers.cast());

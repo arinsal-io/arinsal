@@ -17,13 +17,11 @@ fn binary_parse_uses_raw_match_start() {
     frame[..4].copy_from_slice(&(1024u32).to_be_bytes());
     frame[4] = 7;
     frame[1027] = 9;
-    let stream = TermBuilder::new(&mut heap)
-        .binary(&frame.repeat(FRAMES))
-        .unwrap();
+    let stream = TermBuilder::new(&mut heap).binary(&frame.repeat(FRAMES));
     let begin = Instant::now();
     let mut checksum = 0usize;
     for _ in 0..ROUNDS {
-        let ctx = invoke_erts_bs_start_match_3(&mut process, stream);
+        let ctx = invoke_erts_bs_start_match_3(&mut process.c_p(), stream);
         while ctx.remaining() != 0 {
             assert!(ctx.ensure_at_least(32, 8));
             let length = ctx

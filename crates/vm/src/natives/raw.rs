@@ -46,22 +46,15 @@ pub(super) fn nif_process_id(c_p: *const crate::Process) -> Term {
     crate::native_hooks::from_raw(unsafe { (*c_p).heap.abi.self_pid })
 }
 
-/// Read the live calling process's runtime for NIF code publication.
-// Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
-pub(super) fn load_nif_runtime(c_p: *const crate::Process) -> &'static crate::process::Runtime {
-    // SAFETY: the caller holds MAIN on the live process and runtime is immutable.
-    unsafe { (*c_p).runtime }
-}
-
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
 pub(super) fn with_nif_tracee<R>(
     tracee: *const std::ffi::c_void,
-    f: impl FnOnce(&crate::erl_process::Process) -> R,
+    f: impl FnOnce(&crate::Process) -> R,
 ) -> R {
     assert!(!tracee.is_null());
     // SAFETY: only the synchronous tracer call initializes env->tracee, from a live process
     // borrowed until the NIF returns. enif_send does not let the reference escape the call.
-    f(unsafe { &*tracee.cast::<crate::erl_process::Process>() })
+    f(unsafe { &*tracee.cast::<crate::Process>() })
 }
 
 // SAFETY: a context lives on the BIF's stack or in the magic binary of its trap state, which only
@@ -319,7 +312,7 @@ pub(crate) fn nfunc_psd<'a>(
     c_p: *mut crate::Process,
 ) -> &'a mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD> {
     // SAFETY: the caller holds MAIN and exclusively accesses this process's PSD slot.
-    unsafe { &mut (*c_p).psd }
+    unsafe { &mut *crate::Process::psd_at(c_p) }
 }
 
 /// The continuation in the RA-layout Erlang stack frame above the scheduled NIF.
@@ -367,7 +360,7 @@ pub(crate) fn erts_vbump_all_reds(c_p: *mut crate::Process) {
         let fcalls = &mut (*c_p).heap.abi.fcalls;
         if *fcalls > 0 {
             (*c_p)
-                .scheduler_data
+                .scheduler_data()
                 .erts_proc_sched_data(|esdp| esdp.add_virtual_reds(*fcalls as u32))
                 .expect("erts_proc_sched_data: called on a scheduler thread");
         }
@@ -382,7 +375,7 @@ pub(super) fn enif_send_bump_reds(c_p: *mut crate::Process, words: usize) {
     unsafe {
         super::bif::bump_reds(
             &mut (*c_p).heap.abi.fcalls,
-            &(*c_p).psd,
+            &*crate::Process::psd_at(c_p),
             (words / 64).min(4000) as i32,
         );
     }

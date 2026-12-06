@@ -39,7 +39,7 @@ fn run_native(
     common::init_runtime();
     let mut heap = ProcessHeap::with_words(4096);
     let mut builder = TermBuilder::new(&mut heap);
-    let binary = builder.binary(&[0x5a; 1000]).unwrap();
+    let binary = builder.binary(&[0x5a; 1000]);
     let sliced = builder
         .sub_binary(binary, bit_offset, 8000 - bit_offset)
         .unwrap();

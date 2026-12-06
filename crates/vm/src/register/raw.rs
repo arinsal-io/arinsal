@@ -67,11 +67,12 @@ pub(crate) fn erts_whereis_process<R>(
 ) -> Option<R> {
     let _delay = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
     let table = reg_safe_read_lock(None, &mut false);
-    let process = table.get(name)?.process()?;
+    let entry = table.get(name)?;
+    let process = entry.process()?;
     if process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
         return None;
     }
-    let process = ptr::from_ref(process).cast_mut().cast();
+    let process = entry.p.cast_mut().cast();
     drop(table);
     // SAFETY: exit removes the registry entry before the process table releases its reference
     // through thread progress. The current thread has not passed that progress point.

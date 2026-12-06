@@ -54,7 +54,7 @@ fn integer(term: &OwnedTerm) -> arinsal_etf::BigInt {
 
 fn term_from_owned<H: HeapAlloc>(value: &OwnedTerm, heap: &mut H) -> Term {
     let (bytes, bits) = byte_term(value);
-    TermBuilder::new(heap).bitstring(bytes, bits).unwrap()
+    TermBuilder::new(heap).bitstring(bytes, bits)
 }
 
 #[test]
@@ -82,10 +82,8 @@ fn get_integer_all_sizes_signed_unsigned_endian_vs_erl() {
             for pair in list(reference.eval(&expr).unwrap()) {
                 let (encoded, expected) = tuple(pair);
                 let (bytes, total_bits) = byte_term(&encoded);
-                let source = TermBuilder::new(&mut heap)
-                    .bitstring(bytes, total_bits)
-                    .unwrap();
-                let context = invoke_erts_bs_start_match_3(&mut process, source);
+                let source = TermBuilder::new(&mut heap).bitstring(bytes, total_bits);
+                let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
                 let offset = total_bits - bits;
                 assert!(context.skip(offset));
                 let actual = context
@@ -127,8 +125,8 @@ fn match_string_unaligned_and_partial_fields_vs_erl() {
                     (expected << 1) | u64::from((bytes[position / 8] >> (7 - position % 8)) & 1);
             }
             for candidate in [expected, expected ^ (1 << (bits - 1))] {
-                let source = TermBuilder::new(&mut heap).bitstring(&bytes, 32).unwrap();
-                let context = invoke_erts_bs_start_match_3(&mut process, source);
+                let source = TermBuilder::new(&mut heap).bitstring(&bytes, 32);
+                let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
                 assert!(context.skip(offset));
 
                 let actual = context.match_string(&(candidate << (64 - bits)).to_be_bytes(), bits);
@@ -233,10 +231,8 @@ fn utf8_16_32_roundtrip_vs_erl() {
                 let actual = to_owned(create_bin(&[segment], &mut heap).unwrap()).unwrap();
                 similar_asserts::assert_eq!(actual, expected, "{suffix} U+{point:04X}");
                 let (bytes, bit_len) = byte_term(&expected);
-                let source = TermBuilder::new(&mut heap)
-                    .bitstring(bytes, bit_len)
-                    .unwrap();
-                let context = invoke_erts_bs_start_match_3(&mut process, source);
+                let source = TermBuilder::new(&mut heap).bitstring(bytes, bit_len);
+                let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
                 let decoded = match ty {
                     SegType::Utf8 => context.get_utf8(),
                     SegType::Utf16 => context.get_utf16(SegFlags {
@@ -352,7 +348,7 @@ fn copy_bits_unaligned_vs_erl() {
 fn private_append_loop_is_amortised() {
     arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
-    let mut binary = arinsal_bits::init_writable(&mut heap).unwrap();
+    let mut binary = arinsal_bits::init_writable(&mut heap);
     let mut capacity_changes = 0usize;
     let mut capacity = writable_capacity(binary).unwrap();
     for byte in 0..(1024 * 1024) {

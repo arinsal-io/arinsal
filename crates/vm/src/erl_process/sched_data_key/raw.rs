@@ -145,6 +145,7 @@ pub(super) fn with<R>(f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R
 
 /// `p->scheduler_data`: the address of the scheduler data of the normal scheduler running
 /// the process, or null.
+#[repr(transparent)]
 pub struct ProcSchedData(Cell<*const ErtsSchedulerData>);
 
 impl ProcSchedData {

@@ -64,9 +64,9 @@ pub use bits::{
 };
 pub use copy::{
     SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
-    copy_struct_litopt, copy_struct_litopt_infallible, copy_term, copy_term_infallible,
-    copy_term_litopt, copy_term_litopt_infallible, copy_term_preserving_sharing,
-    copy_term_preserving_sharing_with_cache, nc_heap_size, shallow_copyable, store_nc,
+    copy_struct_litopt, copy_struct_litopt_infallible, copy_term, copy_term_litopt,
+    copy_term_preserving_sharing, copy_term_preserving_sharing_with_cache, nc_heap_size,
+    shallow_copyable, store_nc,
 };
 pub use erl_init::{intern_erl_init_atoms, intern_erl_init_atoms_into};
 pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};

@@ -17,16 +17,16 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
     let runtime = crate::boot::test_runtime();
     let scheduler = runtime.scheduler().unwrap();
     let mut child = scheduler
-        .spawn_unscheduled_handle(Process::new(runtime), Priority::Normal)
+        .spawn_unscheduled_handle(Priority::Normal)
         .unwrap();
     let pid = child.pid();
     scheduler
         .with_proc_lookup_raw(pid, |receiver| {
-            let allocate = |current: Option<&mut Process>| {
+            let allocate = |current: Option<*mut Process>| {
                 let mut storage = None;
                 Message::alloc_message_heap(
                     receiver,
-                    current.map(std::ptr::from_mut),
+                    current,
                     Term::atom(arinsal_term::atoms::SYSTEM),
                     3,
                     |heap| TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL),
@@ -40,10 +40,10 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                 storage.unwrap()
             };
             assert_eq!(allocate(None), (false, true));
-            child.with_task(|process| {
-                let before = process.heap.used_words();
-                assert_eq!(allocate(Some(process)), (false, false));
-                assert_eq!(process.heap.used_words(), before + 3);
+            child.with_task(|c_p| {
+                let before = c_p.heap().used_words();
+                assert_eq!(allocate(Some(c_p.as_ptr())), (false, false));
+                assert_eq!(c_p.heap().used_words(), before + 3);
             });
             receiver
                 .proc_state()
@@ -62,21 +62,32 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
         .unwrap();
 }
 
+/// Whether the message at the save pointer has attached data, and its term.
+fn peek_message(p: &mut crate::CP<'_>) -> (bool, Term) {
+    let msgq = p.msgq();
+    let message = msgq.peek().unwrap();
+    (message.data.is_some(), message.term)
+}
+
 #[test]
 fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
-    process.init_off_heap_msgq();
+    let mut process = crate::boot::test_empty_process();
+    process.c_p().init_off_heap_msgq();
     let heap_words = process.heap.total_heap_size_words();
-    process.inbox.push_message(envelope()).unwrap();
+    process.msgq().push_message(envelope()).unwrap();
 
-    let message = process.inbox.entries.peek().unwrap();
-    assert!(message.data.is_some());
-    assert!(!process.heap.owns_term(message.term));
+    let (attached, term) = peek_message(&mut process.c_p());
+    assert!(attached);
+    assert!(!process.heap.owns_term(term));
     assert_eq!(process.heap.total_heap_size_words(), heap_words);
-    process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    let term = process.inbox.entries.peek().unwrap().term;
-    process.remove_message();
+    process.c_p().collect_heap_roots_objv(
+        arinsal_term::raw::INVALID_HFRAG_PTR,
+        &mut [],
+        &mut [],
+        0,
+    );
+    let term = process.msgq().peek().unwrap().term;
+    process.c_p().remove_message();
     assert_eq!(
         arinsal_term::to_owned(term).unwrap(),
         arinsal_etf::OwnedTerm::Tuple(vec![arinsal_etf::OwnedTerm::Int(17)])
@@ -86,23 +97,32 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
 
 #[test]
 fn on_heap_message_is_a_gc_root_in_the_process_heap() {
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
-    process.inbox.push_message(envelope()).unwrap();
+    let mut process = crate::boot::test_empty_process();
+    process.msgq().push_message(envelope()).unwrap();
 
     // The fetched message keeps its fragment until a collection moves it onto the heap.
     // `data.attached != NULL`: the message is not on the heap yet.
-    let message = process.inbox.entries.peek().unwrap();
-    assert!(message.data.is_some());
-    assert!(!process.heap.owns_term(message.term));
-    process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    assert_eq!(process.inbox.entries.len(), 1);
-    let message = process.inbox.entries.peek().unwrap();
-    assert!(message.data.is_none());
-    assert!(process.heap.owns_term(message.term));
-    process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    let term = process.inbox.entries.peek().unwrap().term;
-    process.remove_message();
+    let (attached, term) = peek_message(&mut process.c_p());
+    assert!(attached);
+    assert!(!process.heap.owns_term(term));
+    process.c_p().collect_heap_roots_objv(
+        arinsal_term::raw::INVALID_HFRAG_PTR,
+        &mut [],
+        &mut [],
+        0,
+    );
+    assert_eq!(process.msgq().len(), 1);
+    let (attached, term) = peek_message(&mut process.c_p());
+    assert!(!attached);
+    assert!(process.heap.owns_term(term));
+    process.c_p().collect_heap_roots_objv(
+        arinsal_term::raw::INVALID_HFRAG_PTR,
+        &mut [],
+        &mut [],
+        0,
+    );
+    let term = process.msgq().peek().unwrap().term;
+    process.c_p().remove_message();
     assert_eq!(
         arinsal_term::to_owned(term).unwrap(),
         arinsal_etf::OwnedTerm::Tuple(vec![arinsal_etf::OwnedTerm::Int(17)])
@@ -116,11 +136,10 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
 #[test]
 fn collection_publishes_the_new_heap_to_the_native_header() {
     let _node = crate::boot::test_node();
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
+    let mut process = crate::boot::test_empty_process();
     let before = process.heap.heap_bounds();
     // Force a collection that grows the young heap.
-    process.ensure_objv(1 << 14, &mut []);
+    process.c_p().ensure_objv(1 << 14, &mut []);
     let (heap, hend) = process.heap.heap_bounds();
     let (htop, stop) = process.heap.heap_cursor();
     similar_asserts::assert_eq!(
@@ -137,8 +156,7 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
 
 #[test]
 fn delayed_collection_updates_active_heap_bounds_and_keeps_allocated_size() {
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
+    let mut process = crate::boot::test_empty_process();
     let (original_heap, _) = process.heap.heap_bounds();
     let original_size = process.heap.heap_size_words();
     process.heap.delay_collection(8);
@@ -152,8 +170,7 @@ fn delayed_collection_updates_active_heap_bounds_and_keeps_allocated_size() {
 
 #[test]
 fn post_bif_result_root_survives_collection_in_the_fast_arm() {
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
+    let mut process = crate::boot::test_empty_process();
     let elements = [
         Term::small(1).unwrap(),
         Term::small(2).unwrap(),
@@ -164,7 +181,7 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
         .unwrap();
     let expected = arinsal_term::to_owned(result).unwrap();
     let mut roots = [result];
-    let stats = process.collect_heap_roots_objv(
+    let stats = process.c_p().collect_heap_roots_objv(
         arinsal_term::raw::INVALID_HFRAG_PTR,
         &mut [],
         &mut roots,
@@ -195,8 +212,7 @@ fn trace_frame_kinds_round_trip_through_their_return_addresses() {
 fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     // A return trace frame names its traced function by a pc in it (erts `&mfa`); a purge of
     // that code has to find it.
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
+    let mut process = crate::boot::test_empty_process();
     let range = (0x4000_usize, 0x5000_usize);
     let stub = crate::trace::TraceFrameKind::ReturnTrace.address();
     assert!(process.heap.reserve_stack(4));
@@ -223,7 +239,7 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
 /// are left alone (the latter answers true).
 #[test]
 fn check_process_code_clears_ftrace_that_names_the_module() {
-    fn install(process: &mut Process, pc: u64, current: u64, trace: &[u64]) {
+    fn install(p: &mut crate::CP<'_>, pc: u64, current: u64, trace: &[u64]) {
         let mut digits = vec![
             arinsal_beamasm::exc::EXC_ERROR,
             pc,
@@ -231,18 +247,17 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
             trace.len() as u64 | ((trace.len() as u64) << 32),
         ];
         digits.extend_from_slice(trace);
-        let stack = TermBuilder::new(&mut process.heap)
+        let stack = TermBuilder::new(p.heap_mut())
             .pos_bignum_from_digits(&digits)
             .unwrap();
-        let ftrace = TermBuilder::new(&mut process.heap).tuple3(stack, Term::NIL, Term::NIL);
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-        process.heap.abi.exc.fvalue = Term::small(1).unwrap().tagged_word();
-        process.heap.abi.ftrace = ftrace.tagged_word();
+        let ftrace = TermBuilder::new(p.heap_mut()).tuple3(stack, Term::NIL, Term::NIL);
+        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
+        p.heap_mut().abi.exc.fvalue = Term::small(1).unwrap().tagged_word();
+        p.heap_mut().abi.ftrace = ftrace.tagged_word();
     }
 
-    let mut process = Process::new(crate::boot::test_runtime());
-    process.init_in_place();
-    install(&mut process, 0x4500, 0, &[]);
+    let mut process = crate::boot::test_empty_process();
+    install(&mut process.c_p(), 0x4500, 0, &[]);
     assert!(!Process::check_code_roots(
         &mut process.heap,
         |address| address == 0x4500
@@ -251,14 +266,14 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     assert_eq!(process.heap.abi.exc.fvalue, 0);
     assert_eq!(process.heap.abi.ftrace, 0);
 
-    install(&mut process, 0, 0x4600, &[]);
+    install(&mut process.c_p(), 0, 0x4600, &[]);
     assert!(!Process::check_code_roots(
         &mut process.heap,
         |address| address == 0x4600
     ));
     assert_eq!(process.heap.abi.ftrace, 0);
 
-    install(&mut process, 0, 0, &[0x4700]);
+    install(&mut process.c_p(), 0, 0, &[0x4700]);
     assert!(!Process::check_code_roots(
         &mut process.heap,
         |address| address == 0x4700
@@ -266,7 +281,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     assert_eq!(process.heap.abi.ftrace, 0);
 
     // A BIF `ErtsCodeMFA*` in `current` lives in the export table, not the purged module.
-    install(&mut process, 0x4500, 0x100, &[0x4501]);
+    install(&mut process.c_p(), 0x4500, 0x100, &[0x4501]);
     let other = process.heap.abi.ftrace;
     assert!(!Process::check_code_roots(
         &mut process.heap,
@@ -279,8 +294,8 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     );
 
     // The process itself is in the module (`rp->i`): erts returns before looking at ftrace.
-    process.set_native_pc(Some(0x7000));
-    install(&mut process, 0x4500, 0, &[]);
+    process.heap.abi.i = 0x7000 as *const std::ffi::c_void;
+    install(&mut process.c_p(), 0x4500, 0, &[]);
     let live = process.heap.abi.ftrace;
     assert!(Process::check_code_roots(
         &mut process.heap,
@@ -288,7 +303,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     ));
     assert_eq!(process.heap.abi.ftrace, live);
 
-    process.set_native_pc(None);
+    process.heap.abi.i = std::ptr::null();
     process.heap.abi.ftrace = 0;
     process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
     assert!(!Process::check_code_roots(&mut process.heap, |_| false));
@@ -320,12 +335,10 @@ fn idle_process_layout_stays_compact() {
     assert_eq!(std::mem::size_of::<super::MessageQueue>(), 8);
     // Before `MessageHeapBlock`, the enum was the same size as its 240-byte ProcessHeap
     // payload; the NodeFragment variant needed no extra discriminant space.
-    // The native ABI words (erts c_p htop/stop/heap/hend/fcalls/freason) moved into the heap.
-    assert!(
-        std::mem::size_of::<arinsal_term::ProcessHeap>()
-            <= 160
-                + std::mem::size_of::<arinsal_term::NativeAbi>()
-                + arinsal_term::ProcessHeap::OWNERS_SIZE
+    // The heap is `struct process` itself: nothing follows the native prefix.
+    assert_eq!(
+        std::mem::size_of::<arinsal_term::ProcessHeap>(),
+        std::mem::size_of::<arinsal_term::NativeAbi>()
     );
     eprintln!(
         "Process={} ProcessHeap={} MessageHeap={} PreviousMessageHeap={} VecDeque={}",
@@ -478,20 +491,16 @@ fn process_state_word_offset_is_a_single_load_from_c_p() {
 fn sig_qs_fields_are_at_their_exported_offsets() {
     arinsal_difftest::start_test_allocators();
     let mut qs = Box::<arinsal_term::ErtsSignalPrivQueues>::default();
-    let mut queue = super::MessageQueue::default();
-    queue.entries.bind(&mut qs);
+    let mut queue = super::MessageQueue::new(&mut qs);
     queue.init_in_place();
     let term = Term::small(42).expect("small");
-    queue.push_back(term);
-    let node = queue
-        .entries
-        .peek_node()
-        .expect("a message at the save pointer");
-    let save = queue.entries.save_field();
-    assert_eq!(queue.entries.first_field(), save);
+    queue.push_back_term(term);
+    let node = queue.peek_node().expect("a message at the save pointer");
+    let save = queue.save_field();
+    assert_eq!(queue.first_field(), save);
     let term_at = node.as_ptr() as usize + super::ERTS_MESSAGE_TERM_OFFSET;
     assert_eq!(
-        std::ptr::from_ref(&queue.entries.peek().expect("peek").term) as usize,
+        std::ptr::from_ref(&queue.peek().expect("peek").term) as usize,
         term_at
     );
     similar_asserts::assert_eq!(super::PROCESS_SIGQ_FIRST_OFFSET, 312);
@@ -509,4 +518,5 @@ fn sig_qs_fields_are_at_their_exported_offsets() {
         assert!(offset <= 4095 * 8, "sig_qs field at {offset:#x}");
     }
     assert_eq!(queue.len(), 1);
+    queue.clear();
 }

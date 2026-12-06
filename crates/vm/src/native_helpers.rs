@@ -10,7 +10,7 @@ use arinsal_term::{ErtsCodeMfa, Term, atoms};
 // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u64) -> usize {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let ix = crate::code_ix::erts_active_code_ix();
     let address = crate::native_hooks::from_raw(module_raw)
         .as_atom()
@@ -21,7 +21,7 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
     match address {
         Some(address) => address,
         None => {
-            process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+            p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_BADARG;
             0
         }
     }
@@ -31,15 +31,16 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
 /// reductions; the part beyond what is left ends the slice.
 // Port of erts/emulator/beam/bif.h:85 (ERTS_VBUMP_REDS), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
-    if process.heap.abi.fcalls >= reds {
-        process.heap.abi.fcalls -= reds;
-        process.add_sched_virtual_reds(reds as u32);
+pub(crate) fn vbump_reds(p: &mut crate::CP<'_>, reds: i32) {
+    if p.heap().abi.fcalls >= reds {
+        p.heap_mut().abi.fcalls -= reds;
+        p.process().add_sched_virtual_reds(reds as u32);
     } else {
-        if process.heap.abi.fcalls > 0 {
-            process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
+        if p.heap().abi.fcalls > 0 {
+            p.process()
+                .add_sched_virtual_reds(p.heap().abi.fcalls as u32);
         }
-        process.heap.abi.fcalls = 0;
+        p.heap_mut().abi.fcalls = 0;
     }
 }
 
@@ -59,7 +60,7 @@ pub(crate) fn get_exc_class(freason: u64) -> arinsal_term::exc::Class {
 /// `c_p->freason`.
 // Port of erts/emulator/beam/beam_common.c:742-777 (expand_error_value) and :382 (error_atom),
 // OTP-29.1.1.
-pub(crate) fn expand_error_value(process: &mut crate::Process, freason: u64, value: Term) -> Term {
+pub(crate) fn expand_error_value(p: &mut crate::CP<'_>, freason: u64, value: Term) -> Term {
     use arinsal_term::atoms;
     const ERROR_ATOM: [arinsal_term::Atom; 23] = [
         atoms::INTERNAL_ERROR,
@@ -93,7 +94,7 @@ pub(crate) fn expand_error_value(process: &mut crate::Process, freason: u64, val
         0 => value,
         // Some common exceptions: value -> {atom, value}.
         5 | 7 | 10 | 11 | 16 | 18 | 19 | 20 | 21 | 22 => {
-            process.heap.halloc_tuple2(Term::atom(ERROR_ATOM[r]), value)
+            p.heap_mut().halloc_tuple2(Term::atom(ERROR_ATOM[r]), value)
         }
         // Other exceptions just use an atom as descriptor.
         _ => Term::atom(ERROR_ATOM[r]),
@@ -104,7 +105,7 @@ pub(crate) fn expand_error_value(process: &mut crate::Process, freason: u64, val
 /// stacktrace shows the caller. False when the stack could not grow (`system_limit` set).
 // Port of erts/emulator/beam/beam_common.c:1345-1427 (apply_bif_error_adjustment), OTP-29.1.1.
 fn apply_bif_error_adjustment(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     export: &arinsal_term::ExportEntry,
     arity: usize,
@@ -131,30 +132,30 @@ fn apply_bif_error_adjustment(
     if need == 0 {
         need = arinsal_term::CP_WORDS;
     }
-    if process.heap.words_left() < need {
-        process.ensure_objv(need, &mut registers.x_reg_array[..arity + 1]);
+    if p.heap().words_left() < need {
+        p.ensure_objv(need, &mut registers.x_reg_array[..arity + 1]);
     }
-    let stop = process.heap.abi.stop;
+    let stop = p.heap().abi.stop;
     let new_stop = stop.wrapping_sub(need);
     if apply_only {
-        process.heap.abi.stop = new_stop;
+        p.heap_mut().abi.stop = new_stop;
         crate::raw::beam_common_ffi::write_word(new_stop, return_ip);
     } else {
         // The generated `apply_last` drops the dummy frame and exposes this CP.
         crate::raw::beam_common_ffi::write_word(stop, return_ip);
-        process.heap.abi.stop = new_stop;
+        p.heap_mut().abi.stop = new_stop;
     }
 }
 
 fn apply_error(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     module: Term,
     function: Term,
     args: Term,
     freason: u64,
 ) -> Option<&'static arinsal_term::ExportEntry> {
-    process.heap.abi.exc.freason = freason;
+    p.heap_mut().abi.exc.freason = freason;
     registers.x_reg_array[0] = module;
     registers.x_reg_array[1] = function;
     registers.x_reg_array[2] = args;
@@ -164,7 +165,7 @@ fn apply_error(
 /// Resolves OTP's `fixed_apply` operation for both the x86 C ABI and arm BeamAsm.
 // Port of erts/emulator/beam/beam_common.c:1529-1566 (`fixed_apply`), OTP-29.1.1.
 pub(crate) fn resolve_fixed_apply(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     arity: usize,
     return_ip: u64,
@@ -172,7 +173,7 @@ pub(crate) fn resolve_fixed_apply(
 ) -> Option<&'static arinsal_term::ExportEntry> {
     if arity + 1 >= registers.x_reg_array.len() {
         return apply_error(
-            process,
+            p,
             registers,
             Term::NIL,
             Term::NIL,
@@ -184,10 +185,9 @@ pub(crate) fn resolve_fixed_apply(
     let function = registers.x_reg_array[arity + 1];
     if !function.is_atom() || !module.is_atom() {
         // Port of erts/emulator/beam/beam_common.c:1540-1552 (`fixed_apply` error path).
-        let list =
-            crate::stacktrace::make_arglist(process, registers.x_reg_array.as_ptr().cast(), arity);
+        let list = crate::stacktrace::make_arglist(p, registers.x_reg_array.as_ptr().cast(), arity);
         return apply_error(
-            process,
+            p,
             registers,
             module,
             function,
@@ -196,7 +196,7 @@ pub(crate) fn resolve_fixed_apply(
         );
     }
     if module == Term::atom(atoms::ERLANG) && function == Term::atom(atoms::APPLY) && arity == 3 {
-        return resolve_apply(process, registers, return_ip, stack_offset);
+        return resolve_apply(p, registers, return_ip, stack_offset);
     }
     let mfa = ErtsCodeMfa {
         module: module.tagged_word(),
@@ -204,14 +204,14 @@ pub(crate) fn resolve_fixed_apply(
         arity,
     };
     let export = crate::export::export_entry_or_stub(&mfa);
-    apply_bif_error_adjustment(process, registers, export, arity, return_ip, stack_offset);
+    apply_bif_error_adjustment(p, registers, export, arity, return_ip, stack_offset);
     Some(export)
 }
 
 /// Resolves OTP's variable `apply` operation and copies its proper-list arguments to X registers.
 // Port of erts/emulator/beam/beam_common.c:1434-1527 (`apply`), OTP-29.1.1.
 pub(crate) fn resolve_apply(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     return_ip: u64,
     stack_offset: u64,
@@ -225,7 +225,7 @@ pub(crate) fn resolve_apply(
     loop {
         if !function.is_atom() || !module.is_atom() {
             return apply_error(
-                process,
+                p,
                 registers,
                 module,
                 function,
@@ -256,7 +256,7 @@ pub(crate) fn resolve_apply(
         // `arity < (MAX_REG - 1)`: the three extra scheduler slots are not argument registers.
         if arity >= crate::proc_create::MAX_REG - 1 {
             return apply_error(
-                process,
+                p,
                 registers,
                 module,
                 function,
@@ -270,7 +270,7 @@ pub(crate) fn resolve_apply(
     }
     if list != Term::NIL {
         return apply_error(
-            process,
+            p,
             registers,
             module,
             function,
@@ -284,6 +284,6 @@ pub(crate) fn resolve_apply(
         arity,
     };
     let export = crate::export::export_entry_or_stub(&mfa);
-    apply_bif_error_adjustment(process, registers, export, arity, return_ip, stack_offset);
+    apply_bif_error_adjustment(p, registers, export, arity, return_ip, stack_offset);
     Some(export)
 }

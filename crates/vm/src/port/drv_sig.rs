@@ -162,8 +162,8 @@ impl ProcSigData {
 }
 
 /// The reference term of a reply on the caller's heap.
-pub(crate) fn reference_term(process: &mut Process, reference: u64) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+pub(crate) fn reference_term(p: &mut crate::CP<'_>, reference: u64) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     TermBuilder::new(&mut heap).local_ref(crate::unique::ordinary_ref_words(reference))
 }
 
@@ -241,9 +241,9 @@ fn caller_data(pid: Pid) -> u64 {
 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
 // finalize_imm_drv_call), OTP-29.1.1.
 // The caller (`c_p`) traces its own `out`/`in` around the immediate call (trace_sched).
-fn trace_immediate_process(process: &mut Process, pid: Pid, name: &str) {
-    if crate::trace::is_traced_fl(process, pid, crate::trace::RUNNING_PROCS) {
-        crate::trace::emit_process(process, pid, crate::trace::RUNNING_PROCS, name, &[]);
+fn trace_immediate_process(p: &mut crate::CP<'_>, pid: Pid, name: &str) {
+    if crate::trace::is_traced_fl(p.process(), pid, crate::trace::RUNNING_PROCS) {
+        crate::trace::emit_process(p, pid, crate::trace::RUNNING_PROCS, name, &[]);
     }
 }
 
@@ -425,7 +425,7 @@ fn port_sig_command(
 /// `port_command` (`refp`); bang sends are asynchronous.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn output(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     caller: Pid,
     handle: &Port,
     drv: &Port,
@@ -460,10 +460,10 @@ pub(crate) fn output(
     let Some(command) = command else {
         // io.c:2160 bad_value: bad_port_signal with ERTS_PORT_SIG_FLG_BAD_OUTPUT;
         // badsig_received logs the bad value and, for a bang operation, signals badsig.
-        return bad_port_signal(process, handle, drv, flags.bang, true, want_ref);
+        return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
     };
     if try_call {
-        let reductions_left = u32::try_from(process.heap.abi.fcalls.max(0)).unwrap_or(0);
+        let reductions_left = u32::try_from(p.heap().abi.fcalls.max(0)).unwrap_or(0);
         match drv.try_imm_call(
             SFLGS_INVALID_LOOKUP,
             invalid_flags,
@@ -474,14 +474,14 @@ pub(crate) fn output(
             Ok(imm) => {
                 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
                 // finalize_imm_drv_call), OTP-29.1.1.
-                trace_immediate_process(process, caller, "out");
+                trace_immediate_process(p, caller, "out");
                 call_driver_output(handle, drv, flags.bang, Some(caller), from, command);
                 let reductions_used = imm.reductions_used();
                 drop(imm);
-                trace_immediate_process(process, caller, "in");
+                trace_immediate_process(p, caller, "in");
                 // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
-                process.heap.abi.fcalls = process
-                    .heap
+                p.heap_mut().abi.fcalls = p
+                    .heap_mut()
                     .abi
                     .fcalls
                     .saturating_sub(i32::try_from(reductions_used).unwrap_or(i32::MAX));
@@ -510,7 +510,7 @@ pub(crate) fn output(
             task_flags = PT_FLG_NOSUSPEND;
         }
     }
-    let reference = want_ref.then(|| prepare_port_reply(process));
+    let reference = want_ref.then(|| prepare_port_reply(p));
     // `esdp->nosuspend_port_task_handle`: a temporary handle for an asynchronous nosuspend
     // command, aborted or detached below before thread progress.
     let port_task_handle = ErtsPortTaskHandle::new();
@@ -547,13 +547,13 @@ pub(crate) fn output(
 /// Port of erts/emulator/beam/io.c:4268 (erts_port_control) for a loaded driver:
 /// the reply term, or a reference the caller waits on.
 pub(crate) fn control(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     caller: Pid,
     drv: &Port,
     op: u32,
     bytes: smallvec::SmallVec<[u8; 256]>,
 ) -> Term {
-    let runtime = process.runtime;
+    let runtime = crate::erl_init::erts_globals();
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(
@@ -570,23 +570,19 @@ pub(crate) fn control(
                     return Term::atom(arinsal_term::atoms::BADARG);
                 };
                 let words = port_control_result_size(&reply);
-                let result =
-                    MessageHeapBuilder::with_process_heap(&mut process.heap, words, |heap| {
-                        write_port_control_result(heap, reply)
-                            .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
-                    });
-                crate::natives::bif::bump_reds(
-                    &mut process.heap.abi.fcalls,
-                    &process.psd,
-                    REDS_CONTROL,
-                );
+                let result = MessageHeapBuilder::with_process_heap(p.heap_mut(), words, |heap| {
+                    write_port_control_result(heap, reply)
+                        .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
+                });
+                let (heap, _, psd) = p.rootset_mut();
+                crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_CONTROL);
                 return result;
             }
             Err(ImmFail::InvalidPort) => return Term::atom(arinsal_term::atoms::BADARG),
             Err(_) => {}
         }
     }
-    let reference = prepare_port_reply(process);
+    let reference = prepare_port_reply(p);
     schedule(
         drv,
         caller,
@@ -598,7 +594,7 @@ pub(crate) fn control(
         },
         port_sig_control,
     );
-    reference_term(process, reference)
+    reference_term(p, reference)
 }
 
 impl Port {
@@ -683,9 +679,9 @@ fn call_driver_control(
             }
         };
         let mut trace_heap = VecHeap::new();
-        if let Ok(binary) = TermBuilder::new(&mut trace_heap).binary(response)
-            && let Ok(control) = TermBuilder::new(&mut trace_heap)
-                .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
+        let binary = TermBuilder::new(&mut trace_heap).binary(response);
+        if let Ok(control) = TermBuilder::new(&mut trace_heap)
+            .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
             && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[id, control])
         {
             trace_port_send(handle.scheduler(), handle, caller, message, true);
@@ -720,8 +716,8 @@ fn write_port_control_result(
     let mut builder = TermBuilder::new(heap);
     match reply {
         ControlReply::Nil => Ok(Term::NIL),
-        ControlReply::Binary(bytes) => builder.binary(&bytes),
-        ControlReply::List(bytes) => builder.bytes_to_list(&bytes),
+        ControlReply::Binary(bytes) => Ok(builder.binary(&bytes)),
+        ControlReply::List(bytes) => Ok(builder.bytes_to_list(&bytes)),
         ControlReply::DriverBinary(binary) => {
             let len = binary.capacity().expect("driver binary size");
             let bytes = binary.payload(0, len).expect("driver binary payload");
@@ -729,7 +725,7 @@ fn write_port_control_result(
                 let payload = bytes.as_ptr();
                 Ok(builder.wrap_refc_bitstring(binary, payload, 0, len * 8))
             } else {
-                builder.binary(bytes)
+                Ok(builder.binary(bytes))
             }
         }
     }
@@ -737,7 +733,7 @@ fn write_port_control_result(
 
 /// Execute or schedule a driver `call` and decode its external term on the result heap.
 // Port of erts/emulator/beam/io.c:4618 (erts_port_call), OTP-29.1.1.
-pub(super) fn call(process: &mut Process, handle: &Port, drv: &Port, op: u32, data: Term) -> Term {
+pub(super) fn call(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, op: u32, data: Term) -> Term {
     let badarg = Term::atom(arinsal_term::atoms::BADARG);
     let flags = drv.sched_flags();
     if flags & PTS_FLG_EXIT != 0 {
@@ -746,43 +742,39 @@ pub(super) fn call(process: &mut Process, handle: &Port, drv: &Port, op: u32, da
     let Ok(bytes) = arinsal_external::encode_term_to_binary(data) else {
         return badarg;
     };
-    let caller = process.self_pid().expect("a port caller has a pid");
+    let caller = p.process().self_pid().expect("a port caller has a pid");
     if flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(
             SFLGS_INVALID_LOOKUP,
             0,
             false,
             "call",
-            process.heap.abi.fcalls.max(0) as u32,
+            p.heap().abi.fcalls.max(0) as u32,
         ) {
             Ok(imm) => {
                 let result = call_driver_call(handle, drv, caller, op, &bytes);
                 drop(imm);
                 let result = result.as_deref().and_then(|bytes| {
                     let (words, body) = erts_decode_ext_size(bytes)?;
-                    let mark = process.heap.factory_mark();
-                    let term = MessageHeapBuilder::with_process_heap(
-                        &mut process.heap,
-                        words + 3,
-                        |heap| decode_port_call_result(heap, words, body),
-                    );
+                    let mark = p.heap_mut().factory_mark();
+                    let term =
+                        MessageHeapBuilder::with_process_heap(p.heap_mut(), words + 3, |heap| {
+                            decode_port_call_result(heap, words, body)
+                        });
                     if term.is_none() {
-                        process.heap.factory_undo(mark);
+                        p.heap_mut().factory_undo(mark);
                     }
                     term
                 });
-                crate::natives::bif::bump_reds(
-                    &mut process.heap.abi.fcalls,
-                    &process.psd,
-                    REDS_CALL,
-                );
+                let (heap, _, psd) = p.rootset_mut();
+                crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_CALL);
                 return result.unwrap_or(badarg);
             }
             Err(ImmFail::InvalidPort) => return badarg,
             Err(_) => {}
         }
     }
-    let reference = prepare_port_reply(process);
+    let reference = prepare_port_reply(p);
     schedule(
         drv,
         caller,
@@ -794,7 +786,7 @@ pub(super) fn call(process: &mut Process, handle: &Port, drv: &Port, op: u32, da
         },
         port_sig_call,
     );
-    reference_term(process, reference)
+    reference_term(p, reference)
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_call), OTP-29.1.1.
@@ -866,9 +858,9 @@ fn decode_port_call_result(
 }
 
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
-pub(super) fn info(process: &mut Process, handle: &Port, item: Option<Term>) -> Term {
+pub(super) fn info(p: &mut crate::CP<'_>, handle: &Port, item: Option<Term>) -> Term {
     let drv = handle;
-    let reductions_left = process.heap.abi.fcalls.max(0) as u32;
+    let reductions_left = p.heap().abi.fcalls.max(0) as u32;
     match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, false, "info", reductions_left) {
         Ok(imm) => {
             let registered_name = handle.registered_atom();
@@ -895,18 +887,19 @@ pub(super) fn info(process: &mut Process, handle: &Port, item: Option<Term>) -> 
                 };
                 let used = fragment_heap.used();
                 drop(imm);
-                MessageHeapBuilder::with_process_heap(&mut process.heap, used, |heap| {
+                MessageHeapBuilder::with_process_heap(p.heap_mut(), used, |heap| {
                     arinsal_term::copy_struct(value, heap, used).expect("sized port info")
                 })
             };
-            crate::natives::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, REDS_INFO);
+            let (heap, _, psd) = p.rootset_mut();
+            crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_INFO);
             return result;
         }
         Err(ImmFail::InvalidPort) => return Term::atom(arinsal_term::atoms::UNDEFINED),
         Err(_) => {}
     }
-    let caller = process.self_pid().expect("a port caller has a pid");
-    let reference = prepare_port_reply(process);
+    let caller = p.process().self_pid().expect("a port caller has a pid");
+    let reference = prepare_port_reply(p);
     schedule(
         drv,
         caller,
@@ -915,7 +908,7 @@ pub(super) fn info(process: &mut Process, handle: &Port, item: Option<Term>) -> 
         ProcSigPayload::Info { item },
         port_sig_info,
     );
-    reference_term(process, reference)
+    reference_term(p, reference)
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_info), OTP-29.1.1.
@@ -1009,7 +1002,7 @@ fn trace_close_receive(runtime: &crate::process::Runtime, id: Term, from: Pid) {
 /// scheduled. `Err` is `badarg`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exit(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     caller: Pid,
     handle: &Port,
     drv: &Port,
@@ -1029,18 +1022,17 @@ pub(crate) fn exit(
             let done = deliver_exit(handle, bang, from, reason, false, true);
             drop(imm);
             if done {
-                crate::natives::bif::bump_reds(
-                    &mut process.heap.abi.fcalls,
-                    &process.psd,
-                    REDS_EXIT,
-                );
+                {
+                    let (heap, _, psd) = p.rootset_mut();
+                    crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_EXIT);
+                }
             }
             return if done { PortOp::Done } else { PortOp::Badarg };
         }
         Err(ImmFail::InvalidPort) => return PortOp::Dropped,
         Err(_) => {}
     }
-    let reference = want_ref.then(|| prepare_port_reply(process));
+    let reference = want_ref.then(|| prepare_port_reply(p));
     schedule(
         drv,
         caller,
@@ -1118,7 +1110,7 @@ pub(crate) fn exit_for_process_termination(drv: &Port, from: Pid, reason: Term) 
 /// Port of erts/emulator/beam/io.c (erts_port_connect, set_port_connected), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn connect(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     handle: &Port,
     drv: &Port,
     bang: bool,
@@ -1126,7 +1118,7 @@ pub(crate) fn connect(
     to: Option<Pid>,
     want_ref: bool,
 ) -> PortOp {
-    let caller = process.self_pid().expect("a port caller has a pid");
+    let caller = p.process().self_pid().expect("a port caller has a pid");
     match drv.try_imm_call(
         SFLGS_INVALID_LOOKUP,
         0,
@@ -1138,11 +1130,10 @@ pub(crate) fn connect(
             let done = set_port_connected(handle, bang, from, to);
             drop(imm);
             if done {
-                crate::natives::bif::bump_reds(
-                    &mut process.heap.abi.fcalls,
-                    &process.psd,
-                    REDS_CONNECT,
-                );
+                {
+                    let (heap, _, psd) = p.rootset_mut();
+                    crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_CONNECT);
+                }
                 return PortOp::Done;
             }
             return PortOp::Dropped;
@@ -1150,7 +1141,7 @@ pub(crate) fn connect(
         Err(ImmFail::InvalidPort) => return PortOp::Dropped,
         Err(_) => {}
     }
-    let reference = want_ref.then(|| prepare_port_reply(process));
+    let reference = want_ref.then(|| prepare_port_reply(p));
     schedule(
         drv,
         caller,
@@ -1183,9 +1174,9 @@ fn port_sig_connect(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigD
 
 /// `erts_schedule_proc2port_signal` prepares the reply before scheduling the port task.
 // Port of erts/emulator/beam/io.c (erts_schedule_proc2port_signal), OTP-29.1.1.
-fn prepare_port_reply(process: &mut Process) -> u64 {
-    let reference = process.next_ref();
-    set_save_end(process);
+fn prepare_port_reply(p: &mut crate::CP<'_>) -> u64 {
+    let reference = p.process().next_ref();
+    set_save_end(p);
     reference
 }
 
@@ -1210,14 +1201,14 @@ fn schedule(
 // Port of erts/emulator/beam/io.c (bad_port_signal, port_badsig), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bad_port_signal(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     handle: &Port,
     drv: &Port,
     bang: bool,
     bad_output: bool,
     want_ref: bool,
 ) -> PortOp {
-    let caller = process.self_pid().expect("port operation has a caller");
+    let caller = p.process().self_pid().expect("port operation has a caller");
     let flags = (if bang { SIG_BANG } else { 0 }) | (if bad_output { SIG_BAD_OUTPUT } else { 0 });
     match drv.try_imm_call(
         SFLGS_INVALID_LOOKUP,
@@ -1231,13 +1222,14 @@ pub(super) fn bad_port_signal(
             // utils.c (do_allocate_logger_message) uses its pid even for no-gl reports.
             badsig_received(handle, flags, Some(caller));
             drop(imm);
-            crate::natives::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, REDS_BADSIG);
+            let (heap, _, psd) = p.rootset_mut();
+            crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_BADSIG);
             return PortOp::Badarg;
         }
         Err(ImmFail::InvalidPort) => return PortOp::Dropped,
         Err(_) => {}
     }
-    let reference = want_ref.then(|| prepare_port_reply(process));
+    let reference = want_ref.then(|| prepare_port_reply(p));
     schedule(
         drv,
         caller,
@@ -1343,18 +1335,19 @@ fn port_sig_link(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData)
 /// Execute or schedule a process-to-port unlink with ownership of the operation.
 // Port of erts/emulator/beam/io.c (erts_port_unlink, port_sig_unlink), OTP-29.1.1.
 pub(super) fn unlink(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     handle: &Port,
     drv: &Port,
     operation: UnlinkOp,
 ) -> Option<Term> {
     let synchronous = super::ERTS_PORT_SYNCHRONOUS_OPS.load(Ordering::Relaxed);
-    let reductions_left = process.heap.abi.fcalls.max(0) as u32;
+    let reductions_left = p.heap().abi.fcalls.max(0) as u32;
     match drv.try_imm_call(SFLGS_DEAD, 0, !synchronous, "unlink", reductions_left) {
         Ok(imm) => {
             port_unlink(handle, operation);
             drop(imm);
-            crate::natives::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, REDS_UNLINK);
+            let (heap, _, psd) = p.rootset_mut();
+            crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_UNLINK);
             return None;
         }
         Err(ImmFail::InvalidPort) => {
@@ -1365,8 +1358,8 @@ pub(super) fn unlink(
     }
     let (caller, _) = operation.fields();
     let caller = Pid::from_internal(caller);
-    let reference = synchronous.then(|| prepare_port_reply(process));
-    let retval = reference.map(|reference| reference_term(process, reference));
+    let reference = synchronous.then(|| prepare_port_reply(p));
+    let retval = reference.map(|reference| reference_term(p, reference));
     schedule(
         drv,
         caller,
@@ -1444,22 +1437,21 @@ fn port_sig_unlink_ack(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcS
 /// Install the target half of a port monitor or enqueue it in port-signal order.
 // Port of erts/emulator/beam/io.c (erts_port_monitor), OTP-29.1.1.
 pub(crate) fn monitor(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     caller: Pid,
     port: &Port,
     target: crate::proc_create::ProcessMonitor,
 ) -> Result<(), crate::proc_create::ProcessMonitor> {
-    let reductions = process.heap.abi.fcalls.max(0) as u32;
+    let reductions = p.heap().abi.fcalls.max(0) as u32;
     match port.try_imm_call(SFLGS_INVALID_LOOKUP, 0, true, "monitor", reductions) {
         Ok(imm) => {
             port.lt_monitors
                 .with(port, |monitors| monitors.insert(target));
             drop(imm);
-            crate::natives::bif::bump_reds(
-                &mut process.heap.abi.fcalls,
-                &process.psd,
-                REDS_MONITOR,
-            );
+            {
+                let (heap, _, psd) = p.rootset_mut();
+                crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_MONITOR);
+            }
         }
         Err(ImmFail::InvalidPort) => return Err(target),
         Err(_) => schedule(

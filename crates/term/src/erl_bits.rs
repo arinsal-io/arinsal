@@ -167,9 +167,7 @@ mod tests {
     #[test]
     fn byte_helpers_copy_the_significant_range() {
         let mut heap = VecHeap::new();
-        let binary = TermBuilder::new(&mut heap)
-            .binary(&[0x12, 0x34, 0x56])
-            .unwrap();
+        let binary = TermBuilder::new(&mut heap).binary(&[0x12, 0x34, 0x56]);
         let mut bytes = [0; 2];
 
         assert_eq!(binary_bytes(binary), Some(vec![0x12, 0x34, 0x56]));
@@ -184,9 +182,7 @@ mod tests {
     #[test]
     fn copy_to_preserves_destination_bits_outside_the_range() {
         let mut heap = VecHeap::new();
-        let bitstring = TermBuilder::new(&mut heap)
-            .bitstring(&[0b1011_0110, 0b1100_0000], 13)
-            .unwrap();
+        let bitstring = TermBuilder::new(&mut heap).bitstring(&[0b1011_0110, 0b1100_0000], 13);
         let mut destination = [0x55, 0x55];
 
         assert_eq!(

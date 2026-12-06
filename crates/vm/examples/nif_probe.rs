@@ -12,7 +12,7 @@ fn main() {
     let mut heap = VecHeap::new();
     let info = if module == "crypto" {
         let mut builder = TermBuilder::new(&mut heap);
-        let binary = builder.binary(path.as_bytes()).unwrap();
+        let binary = builder.binary(path.as_bytes());
         let false_atom = Term::atom(global_atoms().get("false").unwrap());
         builder
             .tuple(&[Term::small(302).unwrap(), binary, false_atom])
@@ -58,10 +58,10 @@ fn main() {
         let aes = Term::atom(global_atoms().intern("aes_128_ctr").unwrap());
         let yes = Term::atom(global_atoms().get("true").unwrap());
         let mut builder = TermBuilder::new(&mut heap);
-        let abc = builder.binary(b"abc").unwrap();
-        let key = builder.binary(&[0; 16]).unwrap();
-        let iv = builder.binary(&[0; 16]).unwrap();
-        let hmac_key = builder.binary(b"key").unwrap();
+        let abc = builder.binary(b"abc");
+        let key = builder.binary(&[0; 16]);
+        let iv = builder.binary(&[0; 16]);
+        let hmac_key = builder.binary(b"key");
         let calls = [
             ("hash_nif", vec![sha, abc]),
             ("mac_nif", vec![hmac, sha, hmac_key, abc]),

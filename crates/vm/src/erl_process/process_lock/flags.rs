@@ -84,14 +84,15 @@ pub(crate) struct ErtsProcLock {
 /// `ERTS_PROC_LOCK_FLGS_*_` with ERTS_PROC_LOCK_ATOMIC_IMPL.
 impl ErtsProcLock {
     /// The lock word of the process with pid data `pid_data` (`internal_pid_data`), every
-    /// lock free and every queue empty.
+    /// queue empty and every lock held by the creating thread ("We always start with all
+    /// locks locked").
     // Port of erts/emulator/beam/erl_process_lock.c:1031-1092 (erts_proc_lock_init),
     // OTP-29.1.1.
     pub(crate) const fn new(pid_data: u64) -> Self {
         // ERTS_PID2PIXLOCK: `internal_pid_data(PID) & ((1 << ERTS_PIX_LOCKS_BITS) - 1)`.
         let pix = (pid_data as usize & (ERTS_NO_OF_PIX_LOCKS - 1)) as u32;
         Self {
-            flags: AtomicU32::new(0),
+            flags: AtomicU32::new(ERTS_PROC_LOCKS_ALL),
             pix,
             queue: [const { AtomicPtr::new(std::ptr::null_mut()) };
                 ERTS_PROC_LOCK_MAX_BIT as usize + 1],
@@ -473,6 +474,8 @@ mod tests {
     #[test]
     fn uncontended_lock_sets_and_unlock_clears_the_bits() {
         let lck = ErtsProcLock::new(0);
+        assert_eq!(lck.flags_read(), ERTS_PROC_LOCKS_ALL, "erts_proc_lock_init");
+        erts_proc_unlock(&lck, ERTS_PROC_LOCKS_ALL);
         erts_proc_lock(&lck, ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ);
         assert_eq!(lck.flags_read(), ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ);
         assert!(!erts_proc_trylock(
@@ -494,6 +497,7 @@ mod tests {
     fn contended_locks_are_transferred_to_sleeping_waiters() {
         // Spin count 0: every contended lock goes straight to wait_for_locks.
         let lck = ErtsProcLock::new(0);
+        erts_proc_unlock(&lck, ERTS_PROC_LOCKS_ALL);
         let counter = std::sync::atomic::AtomicUsize::new(0);
         let both = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS;
         std::thread::scope(|scope| {

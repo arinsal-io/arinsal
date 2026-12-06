@@ -78,8 +78,8 @@ impl StackTrace {
 /// The first `arity` argument registers as a list on the process heap (HAlloc: young heap,
 /// else a heap fragment; never fails).
 // Port of erts/emulator/beam/beam_common.c:1186 (make_arglist), OTP-29.1.1.
-pub(crate) fn make_arglist(p: &mut Process, registers: *const u64, arity: usize) -> Term {
-    let mut hp = p.heap.alloc_halloc(arity * 2);
+pub(crate) fn make_arglist(p: &mut crate::CP<'_>, registers: *const u64, arity: usize) -> Term {
+    let mut hp = p.heap_mut().alloc_halloc(arity * 2);
     let mut args = Term::NIL;
     for index in (0..arity).rev() {
         let value =
@@ -193,7 +193,7 @@ fn format_module_for(module: u64) -> Option<Atom> {
 ///
 /// Fills `c_p->ftrace` with `{StackTrace, Args, ErrorInfo}`.
 pub(super) fn save_stacktrace(
-    p: &mut Process,
+    p: &mut crate::CP<'_>,
     pc: usize,
     registers: *const u64,
     bif_mfa: *const ErtsCodeMfa,
@@ -203,9 +203,9 @@ pub(super) fn save_stacktrace(
     use arinsal_term::exc::{EXC_ERROR_3, EXF_HAS_EXT_INFO};
 
     let max_depth = crate::erl_init::erts_backtrace_depth().saturating_sub(1);
-    let freason = p.heap.abi.exc.freason;
+    let freason = p.heap().abi.exc.freason;
     let words = STACKTRACE_TRACE_OFFSET_WORDS + max_depth;
-    let saved_trace = StackTrace::initialize(p.heap.alloc_halloc(words), freason, max_depth);
+    let saved_trace = StackTrace::initialize(p.heap_mut().alloc_halloc(words), freason, max_depth);
     let mut error_info = Term::NON_VALUE;
 
     let mfa = (!bif_mfa.is_null()).then(|| crate::natives::raw::code_mfa(bif_mfa as usize));
@@ -217,9 +217,9 @@ pub(super) fn save_stacktrace(
         saved_trace.set_pc(0);
         if let Some(format_module) = format_module_for(mfa.module) {
             let cause = (freason & EXF_HAS_EXT_INFO != 0)
-                .then(|| crate::native_hooks::from_raw(p.heap.abi.exc.fvalue));
+                .then(|| crate::native_hooks::from_raw(p.heap().abi.exc.fvalue));
             error_info = crate::raw::stacktrace::format_error_info(
-                &mut p.heap,
+                p.heap_mut(),
                 Term::atom(format_module),
                 cause,
             );
@@ -227,14 +227,14 @@ pub(super) fn save_stacktrace(
         args = make_arglist(p, registers, mfa.arity);
     } else {
         if bif_mfa.is_null() && freason & EXF_HAS_EXT_INFO != 0 {
-            let value = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
+            let value = crate::native_hooks::from_raw(p.heap().abi.exc.fvalue);
             if value.classify() == TermKind::Map {
                 error_info = value;
             }
         }
-        saved_trace.set_current(p.heap.abi.current.cast());
+        saved_trace.set_current(p.heap().abi.current.cast());
         if is_function_clause(freason) {
-            let current = p.heap.abi.current as usize;
+            let current = p.heap().abi.current as usize;
             let arity = if current == 0 {
                 0
             } else {
@@ -247,14 +247,14 @@ pub(super) fn save_stacktrace(
         }
     }
     if freason == EXC_ERROR_3 {
-        error_info = crate::native_hooks::from_raw(p.heap.abi.exc.fvalue);
+        error_info = crate::native_hooks::from_raw(p.heap().abi.exc.fvalue);
     }
 
     let package_words = 4 + if error_info.is_non_value() { 0 } else { 5 };
-    let mut hp = p.heap.alloc_halloc(package_words);
+    let mut hp = p.heap_mut().alloc_halloc(package_words);
     let ftrace = crate::raw::stacktrace::package(&mut hp, saved_trace.boxed(), args, error_info);
-    p.heap.abi.ftrace = crate::native_hooks::raw(ftrace);
-    gather_stacktrace(p, saved_trace);
+    p.heap_mut().abi.ftrace = crate::native_hooks::raw(ftrace);
+    gather_stacktrace(p.process(), saved_trace);
 }
 
 /// The generic exit code of a class (`EXC_ERROR`, `EXC_EXIT`, `EXC_THROWN`), zero for none.
@@ -328,7 +328,7 @@ pub(crate) fn raw_freason(term: Term) -> Option<u64> {
 
 /// Port of erts/emulator/beam/beam_common.c:1131-1178 (`get_freason_ptr_from_exc`,
 /// `raw_raise`), OTP-29.1.1: the class goes straight into `StackTrace.freason`.
-pub(super) fn set_raw_class(_p: &mut Process, term: Term, class: Class) -> bool {
+pub(super) fn set_raw_class(_p: &mut crate::CP<'_>, term: Term, class: Class) -> bool {
     let code = class_to_freason(Some(class)) & !arinsal_beamasm::exc::EXF_SAVETRACE;
     let Some((stack, _, _)) = ftrace_parts(term) else {
         return false;
@@ -387,7 +387,7 @@ pub(super) fn erts_build_mfa_item(
 
 /// Materialize a saved exception trace on the process heap.
 // Port of erts/emulator/beam/beam_common.c:1205 (`build_stacktrace`), OTP-29.1.1.
-pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Term {
+pub(super) fn build_stacktrace(p: &mut crate::CP<'_>, exc: Term) -> Term {
     use crate::raw::stacktrace::{StackTrace, get_args_from_exc, get_error_info_from_exc};
 
     let Some(trace) = StackTrace::from_exception(exc) else {
@@ -415,10 +415,8 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Term {
         get_args_from_exc(exc)
     } else {
         if depth == 0 {
-            initial = p.initial_mfa();
-            if let Some(initial) = initial.as_ref() {
-                fi = erts_set_current_function(&mut current_info, initial);
-            }
+            initial = p.process().initial_mfa();
+            fi = erts_set_current_function(&mut current_info, &initial);
         }
         Term::atom(arinsal_term::atoms::TRUE)
     };
@@ -426,7 +424,7 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Term {
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = if fi.present() { fi.needed + 2 } else { 0 };
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
-    let mut hp = p.heap.alloc_halloc(heap_size);
+    let mut hp = p.heap_mut().alloc_halloc(heap_size);
     let mut res = build_stacktrace_frames(&mut hp, frames);
     if fi.present() {
         let mut frame = Term::NIL;
@@ -438,7 +436,7 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Term {
 
 /// Port of erts/emulator/beam/erl_bif_info.c:2408 (`erts_build_stacktrace`), OTP-29.1.1.
 fn erts_build_stacktrace(
-    p: &mut Process,
+    c_p: &mut crate::CP<'_>,
     max_depth: usize,
     include_i: bool,
     mut factory: Option<&mut HeapFactory>,
@@ -450,19 +448,19 @@ fn erts_build_stacktrace(
     );
     let trace = crate::raw::stacktrace::StackTrace::initialize_temporary(&mut trace, max_depth);
     if include_i && max_depth > 0 {
-        let i = p.heap.abi.i as usize;
+        let i = c_p.heap().abi.i as usize;
         if i != 0 {
             trace.push(i);
         }
     }
-    gather_stacktrace(p, trace);
+    gather_stacktrace(c_p.process(), trace);
     let depth = trace.depth();
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = 3;
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
     if factory.is_none() && temporary_heap.is_none() {
         // Match-spec callers materialize their trace directly on the process heap.
-        let mut hp = p.heap.alloc_halloc(heap_size - 3);
+        let mut hp = c_p.heap_mut().alloc_halloc(heap_size - 3);
         return build_stacktrace_frames(&mut hp, frames);
     }
 
@@ -474,7 +472,7 @@ fn erts_build_stacktrace(
         let words = info.needed + 2;
         reserve_size -= words;
         let hp = if let Some(factory) = factory.as_deref_mut() {
-            factory.produce(&mut p.heap, words, reserve_size, |block| {
+            factory.produce(c_p.heap_mut(), words, reserve_size, |block| {
                 block.heap_alloc().alloc_halloc(words)
             })
         } else {
@@ -508,15 +506,15 @@ fn build_stacktrace_frames(hp: &mut *mut u64, frames: &[FunctionInfo]) -> Term {
 
 /// Port of erts/emulator/beam/beam_common.c:781 (gather_stacktrace) used as a live
 /// `process_info` / match-spec capture: `s->pc == NULL`, frames from the stack only.
-pub(super) fn build(p: &mut Process, depth: usize) -> Term {
-    erts_build_stacktrace(p, depth, false, None, None, None)
+pub(crate) fn build(c_p: &mut crate::CP<'_>, depth: usize) -> Term {
+    erts_build_stacktrace(c_p, depth, false, None, None, None)
 }
 
 /// Build `erts_build_stacktrace` terms in the caller's temporary factory.
 // Port of erts/emulator/beam/erl_gc.c:3777 (`erts_build_stacktrace`, include_i = 1), OTP-29.1.1.
-pub(super) fn build_tmp(p: &mut Process, depth: usize) -> (TemporaryHeapFactory, Term) {
+pub(super) fn build_tmp(c_p: &mut crate::CP<'_>, depth: usize) -> (TemporaryHeapFactory, Term) {
     let mut heap = TemporaryHeapFactory::new();
-    let trace = erts_build_stacktrace(p, depth, true, None, None, Some(&mut heap));
+    let trace = erts_build_stacktrace(c_p, depth, true, None, None, Some(&mut heap));
     (heap, trace)
 }
 
@@ -524,12 +522,12 @@ pub(super) fn build_tmp(p: &mut Process, depth: usize) -> (TemporaryHeapFactory,
 /// reservations and the caller's remaining result reserve.
 pub(super) fn build_for_process_info(
     factory: &mut HeapFactory,
-    p: &mut Process,
+    c_p: &mut crate::CP<'_>,
     depth: usize,
     include_i: bool,
     reserve: &mut usize,
 ) -> Term {
-    erts_build_stacktrace(p, depth, include_i, Some(factory), Some(reserve), None)
+    erts_build_stacktrace(c_p, depth, include_i, Some(factory), Some(reserve), None)
 }
 
 /// Handler address of a stack word that is a catch tag of native code.

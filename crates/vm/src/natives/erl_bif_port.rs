@@ -42,7 +42,7 @@ fn port_signal_from(arg: Term, prt: Option<Term>) -> Term {
 // Port of erts/emulator/beam/erl_bif_port.c:238-258 (`erts_internal_port_command_3`) and the
 // same tail on call/control/close/connect/info, OTP-29.1.1.
 pub(crate) fn after_port_return(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     arg: Term,
     prt: Option<Term>,
     retval: Term,
@@ -52,22 +52,21 @@ pub(crate) fn after_port_return(
     if retval.local_ref_numbers().is_some() {
         return retval;
     }
-    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     match exiting {
         PortExiting::Ignore => {}
-        PortExiting::Exited if Process::erts_proc_is_exiting(c_p) => {
-            return Process::erts_bif_exited(process);
+        PortExiting::Exited if Process::erts_proc_is_exiting(p.process()) => {
+            return p.erts_bif_exited();
         }
-        PortExiting::Error if Process::erts_proc_is_exiting(c_p) => {
-            process.heap.abi.catches = 0;
-            process.heap.abi.exc.freason = exc::EXC_ERROR;
+        PortExiting::Error if Process::erts_proc_is_exiting(p.process()) => {
+            p.heap_mut().abi.catches = 0;
+            p.heap_mut().abi.exc.freason = exc::EXC_ERROR;
             return Term::NON_VALUE;
         }
         _ => {}
     }
-    if c_p.has_incoming_signals() {
+    if p.process().has_incoming_signals() {
         return crate::natives::sys::handle_signals_from_return(
-            process,
+            p,
             port_signal_from(arg, prt),
             retval,
         );
@@ -82,9 +81,9 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [spec, opts] = crate::bif_table::bif_args::<2>(reg);
-    crate::port::start(process, spec, opts).word()
+    crate::port::start(p, spec, opts).word()
 }
 
 /// `erts_internal:port_command/3`.
@@ -94,9 +93,9 @@ pub(crate) extern "C" fn erts_internal_port_command_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    crate::port::port_command(process, args[0], args[1], &args).word()
+    crate::port::port_command(p, args[0], args[1], &args).word()
 }
 
 /// `erts_internal:port_call/3`.
@@ -106,11 +105,11 @@ pub(crate) extern "C" fn erts_internal_port_call_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
-    let prt = crate::port::resolved_port_term(process, port);
-    let retval = crate::port::port_call(process, port, op, data);
-    after_port_return(process, port, prt, retval, PortExiting::Exited).word()
+    let prt = crate::port::resolved_port_term(p.process(), port);
+    let retval = crate::port::port_call(p, port, op, data);
+    after_port_return(p, port, prt, retval, PortExiting::Exited).word()
 }
 
 /// `erts_internal:port_control/3`.
@@ -120,11 +119,11 @@ pub(crate) extern "C" fn erts_internal_port_control_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
-    let prt = crate::port::resolved_port_term(process, port);
-    let retval = crate::port::port_control(process, port, op, data);
-    after_port_return(process, port, prt, retval, PortExiting::Exited).word()
+    let prt = crate::port::resolved_port_term(p.process(), port);
+    let retval = crate::port::port_control(p, port, op, data);
+    after_port_return(p, port, prt, retval, PortExiting::Exited).word()
 }
 
 /// `erts_internal:port_close/1`.
@@ -134,12 +133,12 @@ pub(crate) extern "C" fn erts_internal_port_close_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port] = crate::bif_table::bif_args::<1>(reg);
-    let prt = crate::port::resolved_port_term(process, port);
-    let caller = process.self_pid().expect("a port caller has a pid");
-    let retval = crate::port::port_close(process, caller, port);
-    after_port_return(process, port, prt, retval, PortExiting::Ignore).word()
+    let prt = crate::port::resolved_port_term(p.process(), port);
+    let caller = p.process().self_pid().expect("a port caller has a pid");
+    let retval = crate::port::port_close(p, caller, port);
+    after_port_return(p, port, prt, retval, PortExiting::Ignore).word()
 }
 
 /// `erts_internal:port_connect/2`.
@@ -149,11 +148,11 @@ pub(crate) extern "C" fn erts_internal_port_connect_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port, pid] = crate::bif_table::bif_args::<2>(reg);
-    let prt = crate::port::resolved_port_term(process, port);
-    let retval = crate::port::connect(process, port, pid);
-    after_port_return(process, port, prt, retval, PortExiting::Ignore).word()
+    let prt = crate::port::resolved_port_term(p.process(), port);
+    let retval = crate::port::connect(p, port, pid);
+    after_port_return(p, port, prt, retval, PortExiting::Ignore).word()
 }
 
 /// `erts_internal:port_info/1`.
@@ -163,11 +162,11 @@ pub(crate) extern "C" fn erts_internal_port_info_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port] = crate::bif_table::bif_args::<1>(reg);
-    let prt = crate::port::resolved_port_term(process, port);
-    let retval = port_info_reply(process, port, None, false);
-    after_port_return(process, port, prt, retval, PortExiting::Ignore).word()
+    let prt = crate::port::resolved_port_term(p.process(), port);
+    let retval = port_info_reply(p, port, None, false);
+    after_port_return(p, port, prt, retval, PortExiting::Ignore).word()
 }
 
 /// `erts_internal:port_info/2`.
@@ -177,16 +176,16 @@ pub(crate) extern "C" fn erts_internal_port_info_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port, item] = crate::bif_table::bif_args::<2>(reg);
-    let prt = crate::port::resolved_port_term(process, port);
-    let retval = port_info_reply(process, port, Some(item), true);
-    after_port_return(process, port, prt, retval, PortExiting::Ignore).word()
+    let prt = crate::port::resolved_port_term(p.process(), port);
+    let retval = port_info_reply(p, port, Some(item), true);
+    after_port_return(p, port, prt, retval, PortExiting::Ignore).word()
 }
 
-fn port_info_reply(process: &mut Process, port: Term, item: Option<Term>, info_2: bool) -> Term {
+fn port_info_reply(p: &mut crate::CP<'_>, port: Term, item: Option<Term>, info_2: bool) -> Term {
     if port.is_port() || port.as_atom().is_some() {
-        return crate::port::port_info(process, port, item);
+        return crate::port::port_info(p, port, item);
     }
     if let Some(Identity::Port { node, creation, .. }) = port.identity()
         && !port.is_port()
@@ -211,25 +210,25 @@ fn port_info_reply(process: &mut Process, port: Term, item: Option<Term>, info_2
 /// `erlang:port_set_data/2`.
 // Port of erts/emulator/beam/erl_bif_port.c:687 (port_set_data_2), OTP-29.1.1.
 pub(crate) extern "C" fn port_set_data_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port, data] = crate::bif_table::bif_args::<2>(reg);
-    crate::port::port_set_data(process, port, data).word()
+    crate::port::port_set_data(p, port, data).word()
 }
 
 /// `erlang:port_get_data/1`.
 // Port of erts/emulator/beam/erl_bif_port.c:734 (port_get_data_1), OTP-29.1.1.
 pub(crate) extern "C" fn port_get_data_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [port] = crate::bif_table::bif_args::<1>(reg);
-    crate::port::port_get_data(process, port).word()
+    crate::port::port_get_data(p, port).word()
 }
 
 /// `erlang:decode_packet/3`.
 // Port of erts/emulator/beam/erl_bif_port.c:1476 (decode_packet_3), OTP-29.1.1.
 pub(crate) extern "C" fn decode_packet_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [ty, data, opts] = crate::bif_table::bif_args::<3>(reg);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     match decode_packet_on(&mut heap, ty, data, opts) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(DecodePacketError::Badopt) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),

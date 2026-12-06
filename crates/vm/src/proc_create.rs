@@ -2,7 +2,6 @@
 //! Port of erts/emulator/beam/erl_process.c and erl_gc.c, OTP-29.1.1.
 
 use super::*;
-use crate::natives::erl_process_dict::ProcDict;
 use std::sync::atomic::Ordering;
 
 pub(crate) mod raw;
@@ -11,46 +10,6 @@ pub(crate) mod raw;
 static PF_SPAWN_CONSTRUCTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "pf-mem-counters")]
 static PF_SPAWN_CONSTRUCT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[derive(Default)]
-pub(crate) struct ProcessStats {
-    pub(crate) instructions: u64,
-    pub(crate) gc: GcStats,
-    pub(crate) heap_words: usize,
-    #[cfg(feature = "instr-count")]
-    opcodes: HashMap<&'static str, u64>,
-    #[cfg(feature = "instr-count")]
-    generic_opcodes: HashMap<&'static str, u64>,
-}
-impl ProcessStats {
-    pub(crate) fn snapshot(&self) -> Stats {
-        Stats {
-            instructions: self.instructions,
-            opcodes: {
-                #[cfg(feature = "instr-count")]
-                {
-                    self.opcodes.clone()
-                }
-                #[cfg(not(feature = "instr-count"))]
-                {
-                    HashMap::new()
-                }
-            },
-            generic_opcodes: {
-                #[cfg(feature = "instr-count")]
-                {
-                    self.generic_opcodes.clone()
-                }
-                #[cfg(not(feature = "instr-count"))]
-                {
-                    HashMap::new()
-                }
-            },
-            gc: self.gc,
-            heap_words: self.heap_words,
-        }
-    }
-}
 
 /// Number of X registers code may use (`MAX_REG`, erl_vm.h); the scheduler array holds three
 /// more (`ERTS_X_REGS_ALLOCATED`).
@@ -84,61 +43,13 @@ impl Process {
         )[index]
     }
 
-    /// `c_p->arg_reg[0..c_p->arity]`, mutably.
-    #[inline]
-    pub fn arg_reg_mut(&mut self) -> &mut [Term] {
-        raw::arg_reg_mut(
-            self.heap.abi.arity,
-            self.heap.abi.max_arg_reg,
-            &mut self.heap.abi.arg_reg,
-            &mut self.heap.abi.def_arg_reg,
-        )
-    }
-
     /// `c_p->arity = arity` with room for `arity` saved registers: the `arity > max_arg_reg`
     /// growth of `copy_out_registers`, used where erts writes `p->arg_reg[i]` directly
     /// (erl_create_process, `erts_hibernate`).
     // Port of erts/emulator/beam/beam_common.c:306-328 (copy_out_registers), OTP-29.1.1.
     #[inline]
     pub fn set_arity_arg_reg(&mut self, arity: usize) {
-        let arity = u8::try_from(arity).expect("arity fits c_p->arity");
-        if arity > self.heap.abi.max_arg_reg {
-            raw::arg_reg_grow(
-                &mut self.heap.abi.max_arg_reg,
-                &mut self.heap.abi.arg_reg,
-                &mut self.heap.abi.def_arg_reg,
-                arity,
-            );
-        }
-        self.heap.abi.arity = arity;
-    }
-
-    /// Save the `c_p->arity` live registers of `reg` (the scheduler's `x_reg_array`) into
-    /// `c_p->arg_reg`, growing it past `def_arg_reg` when needed.
-    // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
-    #[inline]
-    pub fn copy_out_registers(&mut self, reg: &[Term]) {
-        raw::save_arg_reg(
-            self.heap.abi.arity,
-            &mut self.heap.abi.max_arg_reg,
-            &mut self.heap.abi.arg_reg,
-            &mut self.heap.abi.def_arg_reg,
-            reg,
-        );
-    }
-
-    /// `erts_hibernate`'s memory saving: with `arity` registers fitting `def_arg_reg`, an
-    /// `arg_reg` grown past it is freed and `def_arg_reg` is used again.
-    // Port of erts/emulator/beam/beam_common.c:1572-1577 (erts_hibernate), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn hibernate_shrink_arg_reg(&mut self, arity: usize) {
-        if arity <= DEF_ARG_REG {
-            raw::arg_reg_free(
-                &mut self.heap.abi.max_arg_reg,
-                &mut self.heap.abi.arg_reg,
-                &mut self.heap.abi.def_arg_reg,
-            );
-        }
+        set_arity_arg_reg(&mut self.heap.abi, arity);
     }
 
     /// Load the `c_p->arity` saved registers into `reg`.
@@ -170,11 +81,54 @@ impl Process {
     pub fn reds_in(&self) -> i32 {
         self.heap.abi.def_arg_reg[5].tagged_word() as i32
     }
+}
 
-    /// Store `REDS_IN` in `c_p->def_arg_reg[5]` at schedule-in.
-    #[inline]
-    pub fn set_reds_in(&mut self, reds: i32) {
-        self.heap.abi.def_arg_reg[5] = raw::reds_in_word(reds);
+/// `p->arg_reg[0..p->arity]`, mutably, of the process whose `c_p` prefix is `abi`.
+#[inline]
+pub(crate) fn arg_reg_mut(abi: &mut arinsal_term::NativeAbi) -> &mut [Term] {
+    raw::arg_reg_mut(
+        abi.arity,
+        abi.max_arg_reg,
+        &mut abi.arg_reg,
+        &mut abi.def_arg_reg,
+    )
+}
+
+/// `p->arity = arity` with room for `arity` saved registers in the `c_p` prefix `abi`.
+// Port of erts/emulator/beam/beam_common.c:306-328 (copy_out_registers), OTP-29.1.1.
+#[inline]
+pub(crate) fn set_arity_arg_reg(abi: &mut arinsal_term::NativeAbi, arity: usize) {
+    let arity = u8::try_from(arity).expect("arity fits c_p->arity");
+    if arity > abi.max_arg_reg {
+        raw::arg_reg_grow(
+            &mut abi.max_arg_reg,
+            &mut abi.arg_reg,
+            &mut abi.def_arg_reg,
+            arity,
+        );
+    }
+    abi.arity = arity;
+}
+
+impl crate::EmptyProcess {
+    /// A process that no process table entry holds, with the erts minimum heap size, set up
+    /// in place by `erts_init_empty_process`.
+    pub(crate) fn new() -> Self {
+        Self::with_heap(Process::initial_heap(
+            crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize,
+        ))
+    }
+    /// [`Self::new`] with `heap` as the initial heap.
+    // Port of erts/emulator/beam/erl_process.c:13205 (erts_init_empty_process), OTP-29.1.1.
+    pub(crate) fn with_heap(heap: ProcessHeap) -> Self {
+        Self::erts_init_empty_process(|slot| slot.write(Process::write_heap(heap)))
+    }
+    /// [`Self::with_heap`] keeping every field of `heap` as it is: the dirty shadow process
+    /// takes its heap state from the process it runs for.
+    // Port of erts/emulator/beam/erl_process.c:6032-6040 (init_scheduler_data:
+    // erts_init_empty_process(shadow_proc)), OTP-29.1.1.
+    pub(crate) fn shadow(heap: ProcessHeap) -> Self {
+        Self::erts_init_empty_process(|slot| slot.write(Process::with_fields(heap)))
     }
 }
 
@@ -183,31 +137,6 @@ impl Process {
 pub struct Process {
     /// The first member of the process is the fixed native ABI prefix.
     pub heap: ProcessHeap,
-    /// Nullable `p->psd` (`ErtsPSD *`), allocated when a non-null PSD value is first stored.
-    // Port of erts/emulator/beam/erl_process.h (`Process.psd`), OTP-29.1.1.
-    pub(crate) psd: std::sync::atomic::AtomicPtr<raw::ErtsPSD>,
-    /// The erts process dictionary pointer is part of the hot process structure.
-    pub(crate) dictionary: Option<ProcDict>,
-    pub(crate) stats: ProcessStats,
-    // ---- processes and messages ----
-    /// The runtime system the process belongs to; erts has one per node and no process
-    /// outside it.
-    pub(crate) runtime: &'static process::Runtime,
-    /// `p->scheduler_data` (erl_process.h): the data of the normal scheduler running the
-    /// process, set and cleared by `erts_schedule`; read through
-    /// [`crate::erts_proc_sched_data`].
-    pub(crate) scheduler_data: crate::ProcSchedData,
-    /// The process's outer signal queue: native `loop_rec` probes it and fetches messages.
-    signal_probe: Option<crate::SignalProbe>,
-    pub(crate) inbox: process::MessageQueue,
-    /// `ERTS_P_LINKS(p)`: links are embedded in the process block in erts.
-    pub(crate) links: LinkTree,
-    /// `ERTS_P_MONITORS(p)`: origin monitor tree embedded in the process block in erts.
-    pub(crate) monitors: MonitorTree,
-    /// `ERTS_P_LT_MONITORS(p)`: target monitor list embedded in the process block in erts.
-    pub(crate) lt_monitors: TargetMonitorList,
-    /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
-    pub(crate) timer_pause: Option<crate::process::TimerPause>,
 }
 // SAFETY: ProcessHeader pointers refer only to this process's stable heap/code allocations.
 // The scheduler transfers exclusive ownership of each Process between workers.
@@ -216,17 +145,11 @@ const _: () = assert!(std::mem::offset_of!(Process, heap) == 0);
 
 pub use crate::monitor_link::{AliasMode, DistOrigin, MonitorInfo, OriginMonitor};
 
-/// One half of a monitor this process holds: an origin entry in `ERTS_P_MONITORS` or a target
-/// entry in `ERTS_P_LT_MONITORS` (or, for a remote origin, in `ERTS_P_MONITORS`).
-pub(crate) type ProcessMonitor = crate::monitor_link::Monitor<MonitorInfo, OriginMonitor>;
+pub(crate) use crate::monitor_link::{LinkTree, MonitorTree, ProcessMonitor, TargetMonitorList};
 pub(crate) type ProcessMonitorRef<'a> =
     crate::monitor_link::MonitorRef<'a, MonitorInfo, OriginMonitor>;
 /// The allocation both halves of a monitor share (`ErtsMonitorData`).
 pub type ProcessMonitorData = crate::monitor_link::MonitorData<MonitorInfo, OriginMonitor>;
-/// `ERTS_P_MONITORS`: origin halves, and target halves of remote origins, keyed by reference.
-pub(crate) type MonitorTree = crate::monitor_link::MonLnkTree<ProcessMonitor>;
-/// `ERTS_P_LT_MONITORS`: target halves of local monitors.
-pub(crate) type TargetMonitorList = crate::monitor_link::MonitorList<MonitorInfo, OriginMonitor>;
 
 /// The reference flags of a new monitor or alias: `alias_priority` is `ERTS_ML_FLG_PRIO_ALIAS`
 /// (`alias([priority])` only); a priority monitor adds `with_prio_ml` itself.
@@ -245,9 +168,6 @@ pub(crate) fn monitor_reference(
     }
     reference
 }
-
-/// `ERTS_P_LINKS`: the local links of a process, keyed by the pid at the other end.
-pub(crate) type LinkTree = crate::monitor_link::MonLnkTree<crate::monitor_link::Link>;
 
 /// A new link to `pid` (`erts_link_internal_create(ERTS_LNK_TYPE_PROC, ...)`); `priority` is
 /// `ERTS_ML_FLG_PRIO_ML`.
@@ -276,15 +196,13 @@ pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
 pub(crate) const ERTS_STC_FLG_SYSTEM_PROC: u32 = 1 << 0;
 
 impl Process {
-    /// Bind `def_arg_reg`, `arg_reg` and `sig_qs` to the erts prefix of this process block.
+    /// Bind `def_arg_reg` and `arg_reg` to the erts prefix of this process block.
     // Port of erts/emulator/beam/erl_process.c (erl_create_process:
-    // `p->arg_reg = p->def_arg_reg`, `p->sig_qs.last = p->sig_qs.save = &p->sig_qs.first`),
-    // OTP-29.1.1.
+    // `p->arg_reg = p->def_arg_reg`), OTP-29.1.1.
     pub(crate) fn bind_erts_prefix(&mut self) {
         if usize::from(self.heap.abi.max_arg_reg) <= DEF_ARG_REG {
             self.heap.abi.arg_reg = (&raw mut self.heap.abi.def_arg_reg).cast();
         }
-        self.inbox.entries.bind(&mut self.heap.abi.sig_qs);
     }
 
     /// `p->common.id`, the one copy of the process's own pid: the word native code reads at
@@ -304,19 +222,6 @@ impl Process {
     pub(crate) fn trap_exit(&self) -> bool {
         self.heap.has_flag(arinsal_term::pflags::F_TRAP_EXIT)
     }
-    /// Set or clear `F_TRAP_EXIT` (`process_flag(trap_exit, _)`).
-    pub(crate) fn set_trap_exit(&mut self, on: bool) {
-        self.heap.set_flag(arinsal_term::pflags::F_TRAP_EXIT, on);
-    }
-    /// Set or clear `F_DELAY_GC`.
-    #[inline(always)]
-    pub(crate) fn set_delay_gc(&mut self, on: bool) {
-        self.heap.set_flag(arinsal_term::pflags::F_DELAY_GC, on);
-    }
-    /// Set or clear `F_HIBERNATED`.
-    pub(crate) fn set_hibernated(&mut self, on: bool) {
-        self.heap.set_flag(arinsal_term::pflags::F_HIBERNATED, on);
-    }
     /// `c_p->flags & F_HIBERNATE_SCHED`: schedule out after the hibernate operation; set
     /// until the process resumes.
     pub(crate) fn hibernate_sched(&self) -> bool {
@@ -328,40 +233,11 @@ impl Process {
         std::ptr::from_mut(self).cast()
     }
 
-    /// Push a native return address onto the Erlang stack. Like any CP push in erts
-    /// it leaves `c_p->i`, `c_p->arity` and `c_p->current` as they are: a trapped BIF's
-    /// `beam_bif_export_trap` still reads its export from `c_p->current`.
-    pub fn push_native_continuation(&mut self, address: usize) -> Result<(), &'static str> {
-        if !self.heap.reserve_stack(1) {
-            return Err("process stack is full");
-        }
-        let continuation = native_continuation_term(address);
-        let _ = self.heap.stack_set(0, continuation);
-        Ok(())
-    }
-
-    /// Replace the current interpreter continuation with a native continuation.
-    pub fn replace_native_continuation(&mut self, address: usize) {
-        let _ = self.heap.stack_set(0, native_continuation_term(address));
-        self.clear_native_resume();
-    }
-
-    /// Runtime state owned by this process in erts.
-    #[inline(always)]
-    pub(crate) fn runtime(&self) -> &'static crate::process::Runtime {
-        self.runtime
-    }
-
     /// Read the node-wide persistent-term table, as persistent-term BIFs do in erts.
     // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_get_1), OTP-29.1.1.
     #[inline]
     pub(crate) fn persistent_terms(&self) -> &'static arinsal_pterm::Store {
         arinsal_pterm::global_store()
-    }
-
-    /// Select a native function as the process's next entry point.
-    pub fn set_native_entry(&mut self, address: usize) {
-        self.set_native_pc(Some(address));
     }
 
     /// Clear the resume words (`c_p->i`, `arity`, `current`) at a native entry.
@@ -378,27 +254,6 @@ impl Process {
         usize::from(self.heap.abi.arity)
     }
 
-    /// Satisfy `need` words in a fresh heap fragment without collecting, keeping the call_memory
-    /// accounting of the abandoned heap.
-    // Port of erts/emulator/beam/erl_gc.c:500-582 (delay_garbage_collection), OTP-29.1.1.
-    pub(crate) fn delay_heap_collection(&mut self, need: usize) {
-        if need == 0 {
-            return;
-        }
-        let first_abandon = !self.heap.has_abandoned_heap();
-        let used = self.heap.words_since_high_water() as i64;
-        self.heap.delay_collection(need);
-        if first_abandon
-            && raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
-                &self.psd,
-                raw::ERTS_PSD_CALL_MEMORY_BP,
-            )
-            .is_some_and(|entries| !entries.is_empty())
-        {
-            crate::trace_bp::adjust_memory_break(&mut self.psd, used);
-        }
-    }
-
     /// Words allocated by the process since its last collection, plus `adjustment`.
     // Port of erts/emulator/beam/beam_bp.c:989-992 (get_allocated_words), OTP-29.1.1.
     pub(crate) fn allocated_words(&self, adjustment: i64) -> i64 {
@@ -412,23 +267,10 @@ impl Process {
     pub(crate) fn native_pc(&self) -> Option<usize> {
         (!self.heap.abi.i.is_null()).then_some(self.heap.abi.i as usize)
     }
-    /// `c_p->i = pc` (see [`Self::native_pc`]).
-    #[inline(always)]
-    pub(crate) fn set_native_pc(&mut self, pc: Option<usize>) {
-        self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
-    }
-    #[inline(always)]
-    pub(crate) fn signal_probe(&self) -> Option<&crate::SignalProbe> {
-        self.signal_probe.as_ref()
-    }
-    #[inline(always)]
-    pub(crate) fn set_signal_probe(&mut self, probe: Option<crate::SignalProbe>) {
-        self.signal_probe = probe;
-    }
     /// `p->u.initial` in the allocated process block.
     // Port of erts/emulator/beam/erl_process.h:1116 (struct process.u), OTP-29.1.1.
-    pub(crate) fn initial_mfa(&self) -> Option<arinsal_term::ErtsCodeMfa> {
-        self.signal_probe().map(raw::initial_mfa)
+    pub(crate) fn initial_mfa(&self) -> arinsal_term::ErtsCodeMfa {
+        raw::initial_mfa(self)
     }
     /// The middle signal queue.
     #[inline(always)]
@@ -438,62 +280,25 @@ impl Process {
     /// The middle signal queue for change.
     #[inline(always)]
     pub(crate) fn sig_cont_mut(&mut self) -> crate::SigCont<'_, crate::Event> {
-        crate::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token)
+        crate::SigCont::new(&mut self.heap.abi.sig_qs)
     }
-    /// Construct a process of `runtime` with the erts minimum heap size.
-    pub(crate) fn new(runtime: &'static crate::process::Runtime) -> Self {
-        Self::with_min_heap(
-            runtime,
-            crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize,
-        )
-    }
-    pub(crate) fn with_spawn_registers(
-        runtime: &'static crate::process::Runtime,
-        x_registers: usize,
-    ) -> Self {
-        Self::with_spawn_registers_heap(
-            runtime,
-            x_registers,
-            Self::initial_heap(crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize),
-        )
-    }
-    /// A spawned process whose initial heap of `heap_words` words holds its copied arguments,
-    /// with `min_heap` as its minimum heap size (erl_create_process: `heap_sz` and
-    /// `min_heap_size`).
-    pub(crate) fn with_spawn_registers_sized(
-        runtime: &'static crate::process::Runtime,
-        x_registers: usize,
-        heap_words: usize,
-        min_heap: usize,
-    ) -> Self {
-        let mut heap = Self::initial_heap(heap_words);
-        heap.set_min_heap_size(min_heap);
-        Self::with_spawn_registers_heap(runtime, x_registers, heap)
-    }
-    /// [`Self::with_spawn_registers`] with the heap `erl_create_process` sized for the
-    /// child: erts allocates the initial heap once, at its final size.
-    pub(crate) fn with_spawn_registers_heap(
-        runtime: &'static crate::process::Runtime,
-        x_registers: usize,
-        heap: ProcessHeap,
-    ) -> Self {
-        Self::spawn_registers_and_heap(runtime, x_registers, heap)
-    }
-    /// Build a spawned process after its process slot has been allocated.
+    /// The message queue (`c_p->sig_qs` first/last/save/mq_len).
     #[inline(always)]
-    pub(crate) fn spawn_registers_and_heap(
-        runtime: &'static crate::process::Runtime,
-        x_registers: usize,
-        heap: ProcessHeap,
-    ) -> Self {
-        let mut process = Self::write_heap(runtime, heap);
-        // Port of erts/emulator/beam/erl_process.c (erl_create_process: c_p->arity = arg
-        // count): a collection before the first run must keep the initial arguments alive.
-        process.set_arity_arg_reg(x_registers);
-        process
+    pub(crate) fn msgq(&mut self) -> process::MessageQueue<'_> {
+        process::MessageQueue::new(&mut self.heap.abi.sig_qs)
     }
-    fn with_min_heap(runtime: &'static crate::process::Runtime, min_heap: usize) -> Self {
-        Self::write_heap(runtime, Self::initial_heap(min_heap))
+    /// The fields of a process with the default spawn options and no code to run
+    /// yet, written into its allocated block (erl_create_process with `ERTS_SET_DEFAULT_SPAWN_OPTS`).
+    #[cfg(test)]
+    pub(crate) fn erl_create_process_fields(slot: &mut std::mem::MaybeUninit<Self>) -> &mut Self {
+        let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
+        raw::initialize_spawned(
+            slot,
+            0,
+            arinsal_term::spawned_heap_words(arinsal_term::S_RESERVED, min_heap),
+            min_heap,
+            crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
+        )
     }
     /// A heap of `min_heap` words with the boot GC defaults; 64 builds the zero-word heap.
     fn initial_heap(min_heap: usize) -> ProcessHeap {
@@ -507,14 +312,9 @@ impl Process {
         heap.set_min_heap_size(min_heap);
         heap
     }
-    /// erl_create_process: the process is created for `runtime` and takes its
-    /// `min_vheap_size` from the node default (`BIN_VH_MIN_SIZE`) unless spawn options set it.
-    #[inline(always)]
-    fn write_heap(runtime: &'static crate::process::Runtime, heap: ProcessHeap) -> Self {
-        #[cfg(feature = "pf-mem-counters")]
-        let started = std::time::Instant::now();
-        #[cfg(feature = "pf-mem-counters")]
-        let min_heap = heap.min_heap_size_words();
+    /// The fields of an empty process around `heap`, with the node's default
+    /// `min_vheap_size`, `fullsweep_after` and `max_heap_size`.
+    pub(crate) fn write_heap(heap: ProcessHeap) -> Self {
         let mut heap = heap;
         heap.init_bin_vheap_size(crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64);
         heap.set_fullsweep_after(crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16);
@@ -523,41 +323,23 @@ impl Process {
         // `c_p->fcalls` starts at a full slice; there is no separate counter to refill it.
         heap.abi.fcalls = crate::process::CONTEXT_REDS;
         heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
-        let mut process = Self {
-            heap,
-            psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            dictionary: None,
-            stats: ProcessStats::default(),
-            runtime,
-            scheduler_data: crate::ProcSchedData::default(),
-            signal_probe: None,
-            inbox: process::MessageQueue::default(),
-            links: LinkTree::default(),
-            monitors: MonitorTree::default(),
-            lt_monitors: TargetMonitorList::default(),
-            timer_pause: None,
-        };
+        Self::with_fields(heap)
+    }
+    /// The fields of a process around `heap`, before the prefix is set up in place.
+    #[inline(always)]
+    fn with_fields(heap: ProcessHeap) -> Self {
+        let mut process = Self { heap };
         process.clear_native_resume();
-        #[cfg(feature = "pf-mem-counters")]
-        if min_heap == 233 {
-            PF_SPAWN_CONSTRUCTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            PF_SPAWN_CONSTRUCT_NS.fetch_add(
-                started.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
         process
     }
-    /// Charge `cost` reductions for a collection against FCALLS, which stops at zero.
-    // Port of erts/emulator/beam/bif.h (BUMP_REDS) as used by erl_gc.c
-    // (`erts_gc_after_bif_call_lhf`, `erts_garbage_collect`), OTP-29.1.1.
-    pub(crate) fn bump_gc_reds(&mut self, cost: u32) {
-        self.heap.abi.fcalls = self
-            .heap
-            .abi
-            .fcalls
-            .saturating_sub(cost.min(i32::MAX as u32) as i32)
-            .max(0);
+}
+
+impl crate::CP<'_> {
+    /// Set or clear `F_DELAY_GC`.
+    #[inline(always)]
+    pub(crate) fn set_delay_gc(&mut self, on: bool) {
+        self.heap_mut()
+            .set_flag(arinsal_term::pflags::F_DELAY_GC, on);
     }
     /// Ensure with `objv` (the register array prefix the caller holds) as the roots, without
     /// a collection when the heap has room.
@@ -565,8 +347,8 @@ impl Process {
     /// Port of erts/emulator/beam/erl_bits.c:1769-1840 (`erts_bs_append_checked`), OTP-29.1.1.
     pub(crate) fn ensure_native_roots(&mut self, words: usize, objv: &mut [Term]) -> bool {
         let allocation_words = words + arinsal_term::S_RESERVED;
-        if self.heap.free_words() >= allocation_words
-            && !self.heap.bin_vheap_gc_due()
+        if self.heap().free_words() >= allocation_words
+            && !self.heap().bin_vheap_gc_due()
             && !gc_stress_enabled()
         {
             return false;
@@ -574,7 +356,7 @@ impl Process {
         self.ensure_objv(words, objv);
         true
     }
-    /// [`Process::ensure_objv`] rooting `objv`, the register array prefix the caller holds
+    /// [`crate::CP::ensure_objv`] rooting `objv`, the register array prefix the caller holds
     /// (`erts_garbage_collect(p, need, reg, live)`).
     // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect), OTP-29.1.1.
     #[cold]
@@ -589,8 +371,8 @@ impl Process {
     fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> u32 {
         let allocation_words = words + arinsal_term::S_RESERVED;
         // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
-        if self.heap.free_words() >= allocation_words
-            && !self.heap.bin_vheap_gc_due()
+        if self.heap().free_words() >= allocation_words
+            && !self.heap().bin_vheap_gc_due()
             && !gc_stress_enabled()
         {
             return 0;
@@ -606,10 +388,46 @@ impl Process {
         // erl_gc.c:961 (garbage_collect): `ASSERT(need <= HEAP_LIMIT(p) - HEAP_TOP(p))`; the
         // collection (or the delayed collection's fresh heap) always leaves room for `need`.
         debug_assert!(
-            self.heap.free_words() >= words,
+            self.heap().free_words() >= words,
             "garbage_collect left less than need on the heap"
         );
         gc.reductions
+    }
+    /// Save the `c_p->arity` live registers of `reg` (the scheduler's `x_reg_array`) into
+    /// `c_p->arg_reg`, growing it past `def_arg_reg` when needed.
+    // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
+    #[inline]
+    pub fn copy_out_registers(&mut self, reg: &[Term]) {
+        let abi = &mut self.heap_mut().abi;
+        raw::save_arg_reg(
+            abi.arity,
+            &mut abi.max_arg_reg,
+            &mut abi.arg_reg,
+            &mut abi.def_arg_reg,
+            reg,
+        );
+    }
+
+    /// `erts_hibernate`'s memory saving: with `arity` registers fitting `def_arg_reg`, an
+    /// `arg_reg` grown past it is freed and `def_arg_reg` is used again.
+    // Port of erts/emulator/beam/beam_common.c:1572-1577 (erts_hibernate), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn hibernate_shrink_arg_reg(&mut self, arity: usize) {
+        if arity <= DEF_ARG_REG {
+            let abi = &mut self.heap_mut().abi;
+            raw::arg_reg_free(&mut abi.max_arg_reg, &mut abi.arg_reg, &mut abi.def_arg_reg);
+        }
+    }
+
+    /// The middle signal queue for change (`c_p->sig_qs.cont`, under MAIN).
+    #[inline(always)]
+    pub(crate) fn sig_cont_mut(&mut self) -> crate::SigCont<'_, crate::Event> {
+        crate::SigCont::new(&mut self.heap_mut().abi.sig_qs)
+    }
+    /// The message queue (`c_p->sig_qs` first/last/save/mq_len, under MAIN).
+    #[inline(always)]
+    pub(crate) fn msgq(&mut self) -> process::MessageQueue<'_> {
+        process::MessageQueue::new(&mut self.heap_mut().abi.sig_qs)
     }
 }
 
@@ -700,12 +518,11 @@ mod saved_register_tests {
 
     #[test]
     fn exit_arity_leaves_saved_arg_reg_slot_available() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let saved = Term::small(42).unwrap();
         for live in [1, DEF_ARG_REG + 1] {
             process.set_arity_arg_reg(live);
-            process.copy_out_registers(&[saved; DEF_ARG_REG + 1]);
+            process.c_p().copy_out_registers(&[saved; DEF_ARG_REG + 1]);
             process.heap.abi.arity = 0;
             assert!(process.arg_reg().is_empty());
             assert_eq!(process.saved_arg_reg(0), saved);
@@ -714,8 +531,7 @@ mod saved_register_tests {
 
     #[test]
     fn garbage_collection_rewrites_inline_and_grown_saved_registers() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         for live in [DEF_ARG_REG, DEF_ARG_REG + 1, 1] {
             let values: Vec<_> = (0..live)
                 .map(|index| {
@@ -724,9 +540,9 @@ mod saved_register_tests {
                 })
                 .collect();
             process.set_arity_arg_reg(live);
-            process.copy_out_registers(&values);
+            process.c_p().copy_out_registers(&values);
             process.heap.request_full_sweep();
-            let stats = raw::collect_arg_reg(&mut process, live);
+            let stats = raw::collect_arg_reg(&mut *process, live);
             assert_eq!(stats.major_collections, 1);
             let roots = process.arg_reg();
             for (index, (&root, &previous)) in roots.iter().zip(&values).enumerate() {

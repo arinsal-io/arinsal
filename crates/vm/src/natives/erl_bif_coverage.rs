@@ -5,7 +5,6 @@
 //! code_get_coverage_2, code_reset_coverage_1), OTP-29.1.1. Each BIF is
 //! `bif_table[].f` with `(c_p, reg, I)`.
 
-use crate::Process;
 use crate::code_ix::erts_active_code_ix;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
@@ -83,10 +82,8 @@ fn coverage_count(value: u64, flags: bool) -> Term {
     }
 }
 
-fn make_list(process: &mut Process, values: &[Term]) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .list_from_slice(values)
-        .expect("coverage table length fits a cons list")
+fn make_list(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).list_from_slice(values)
 }
 
 fn skip_module_info(function: arinsal_term::Atom, arity: u8) -> bool {
@@ -95,7 +92,7 @@ fn skip_module_info(function: arinsal_term::Atom, arity: u8) -> bool {
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:164-279 (get_function_coverage), OTP-29.1.1.
 fn get_function_coverage(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     hdr: &crate::beamasm_integration::CompiledVersion,
 ) -> Term {
     let mode = hdr.coverage_mode();
@@ -106,7 +103,7 @@ fn get_function_coverage(
             let flags = mode == ERTS_COV_FUNCTION;
             for i in 0..n {
                 let Some((function, arity)) = hdr.coverage_function_mfa(i) else {
-                    process.heap.abi.exc.freason = exc::EXC_BADARG;
+                    p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
                     return Term::NON_VALUE;
                 };
                 if skip_module_info(function, arity) {
@@ -117,13 +114,13 @@ fn get_function_coverage(
                 } else {
                     hdr.coverage_word(i)
                 };
-                rows.push(function_row(process, function, arity, count, flags));
+                rows.push(function_row(p, function, arity, count, flags));
             }
         }
         ERTS_COV_LINE | ERTS_COV_LINE_COUNTERS => {
             for i in 0..n {
                 let Some((function, arity)) = hdr.coverage_function_mfa(i) else {
-                    process.heap.abi.exc.freason = exc::EXC_BADARG;
+                    p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
                     return Term::NON_VALUE;
                 };
                 if skip_module_info(function, arity) {
@@ -137,31 +134,25 @@ fn get_function_coverage(
                         hdr.coverage_word(slot) != 0
                     }
                 });
-                rows.push(function_row(
-                    process,
-                    function,
-                    arity,
-                    u64::from(covered),
-                    true,
-                ));
+                rows.push(function_row(p, function, arity, u64::from(covered), true));
             }
         }
         _ => {
-            process.heap.abi.exc.freason = exc::EXC_BADARG;
+            p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
             return Term::NON_VALUE;
         }
     }
-    make_list(process, &rows)
+    make_list(p, &rows)
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:284-342 (get_line_coverage), OTP-29.1.1.
 fn get_line_coverage(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     hdr: &crate::beamasm_integration::CompiledVersion,
 ) -> Term {
     let mode = hdr.coverage_mode();
     if !matches!(mode, ERTS_COV_LINE | ERTS_COV_LINE_COUNTERS) {
-        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
         return Term::NON_VALUE;
     }
     let flags = mode == ERTS_COV_LINE;
@@ -181,21 +172,20 @@ fn get_line_coverage(
         };
         let key = Term::small(i64::from(location & LOC_LINE_MASK)).expect("line fits a small");
         rows.push(
-            process
-                .heap
+            p.heap_mut()
                 .halloc_tuple2(key, coverage_count(count, flags)),
         );
     }
-    make_list(process, &rows)
+    make_list(p, &rows)
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:347-404 (get_cover_id_line), OTP-29.1.1.
 fn get_cover_id_line(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     hdr: &crate::beamasm_integration::CompiledVersion,
 ) -> Term {
     if hdr.coverage_mode() != ERTS_COV_LINE_COUNTERS {
-        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
         return Term::NON_VALUE;
     }
     let mut rows = Vec::new();
@@ -209,25 +199,23 @@ fn get_cover_id_line(
         let key =
             Term::small(i64::from(hdr.loc_index_to_cover_id(i))).expect("cover id fits a small");
         rows.push(
-            process
-                .heap
+            p.heap_mut()
                 .halloc_tuple2(key, coverage_count(hdr.coverage_word(i), false)),
         );
     }
-    make_list(process, &rows)
+    make_list(p, &rows)
 }
 
 fn function_row(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     function: arinsal_term::Atom,
     arity: u8,
     count: u64,
     flags: bool,
 ) -> Term {
     let arity = Term::small(i64::from(arity)).expect("arity fits a small");
-    let mfa = process.heap.halloc_tuple2(Term::atom(function), arity);
-    process
-        .heap
+    let mfa = p.heap_mut().halloc_tuple2(Term::atom(function), arity);
+    p.heap_mut()
         .halloc_tuple2(mfa, coverage_count(count, flags))
 }
 
@@ -288,17 +276,17 @@ pub(crate) extern "C" fn code_get_coverage_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [kind, module] = crate::bif_table::bif_args::<2>(reg);
     let (Some(kind), Some(hdr)) = (kind.as_atom(), coverage_version(module)) else {
         return bif_badarg(c_p);
     };
     let result = if kind == atoms::FUNCTION {
-        get_function_coverage(process, hdr)
+        get_function_coverage(p, hdr)
     } else if kind == atoms::LINE {
-        get_line_coverage(process, hdr)
+        get_line_coverage(p, hdr)
     } else if global_atoms().text(kind) == Some("cover_id_line") {
-        get_cover_id_line(process, hdr)
+        get_cover_id_line(p, hdr)
     } else {
         return bif_badarg(c_p);
     };

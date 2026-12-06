@@ -13,12 +13,12 @@ fn bytes_to_list_matches_list_from_slice() {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 256) as u8).collect();
         // HEAP_LIMIT keeps S_REDZONE words below the stack free (erl_process.h:997).
         let mut heap = ProcessHeap::with_words(4096 + arinsal_term::S_REDZONE);
-        let fast = TermBuilder::new(&mut heap).bytes_to_list(&bytes).unwrap();
+        let fast = TermBuilder::new(&mut heap).bytes_to_list(&bytes);
         let terms: Vec<Term> = bytes
             .iter()
             .map(|b| Term::small(i64::from(*b)).unwrap())
             .collect();
-        let slow = TermBuilder::new(&mut heap).list_from_slice(&terms).unwrap();
+        let slow = TermBuilder::new(&mut heap).list_from_slice(&terms);
         assert_eq!(
             to_owned(fast).unwrap(),
             to_owned(slow).unwrap(),

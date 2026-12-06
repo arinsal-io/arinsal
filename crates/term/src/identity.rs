@@ -1,7 +1,5 @@
 //! Node and external identity layouts.
-use crate::{
-    Atom, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, REF, Term, TermError, atoms, global_atoms,
-};
+use crate::{Atom, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, REF, Term, TermError, atoms};
 
 /// Process identifier, port, or ordinary reference decoded from a tagged term.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,10 +183,6 @@ impl Term {
             _ => None,
         }
     }
-}
-
-pub(crate) fn node_order(a: Atom, b: Atom) -> std::cmp::Ordering {
-    global_atoms().text(a).cmp(&global_atoms().text(b))
 }
 
 /// Return a typed error if an external identity cannot fit the OTP layout.

@@ -122,7 +122,7 @@ pub extern "C" fn raw_raise(
     value_raw: u64,
     header: *mut arinsal_beamasm::ProcessHeader,
 ) -> i32 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let class_term = crate::native_hooks::from_raw(class_raw);
     let class = match class_term.as_atom() {
         Some(atom) if atom == arinsal_term::atoms::ERROR => arinsal_term::exc::Class::Error,
@@ -132,11 +132,11 @@ pub extern "C" fn raw_raise(
     };
     let trace = crate::native_hooks::from_raw(trace_raw);
     // `get_freason_ptr_from_exc` updates saved traces and tolerates NIL through its dummy word.
-    crate::stacktrace::set_raw_class(process, trace, class);
-    process.heap.abi.exc.freason =
+    crate::stacktrace::set_raw_class(p, trace, class);
+    p.heap_mut().abi.exc.freason =
         crate::stacktrace::class_to_freason(Some(class)) & !arinsal_beamasm::exc::EXF_SAVETRACE;
-    process.heap.abi.exc.fvalue = value_raw;
-    process.heap.abi.ftrace = trace_raw;
+    p.heap_mut().abi.exc.fvalue = value_raw;
+    p.heap_mut().abi.ftrace = trace_raw;
     0
 }
 
@@ -147,9 +147,9 @@ pub extern "C" fn build_stacktrace(
     header: *mut arinsal_beamasm::ProcessHeader,
     trace_raw: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let trace = crate::native_hooks::from_raw(trace_raw);
-    crate::native_hooks::raw(stacktrace::build_stacktrace(process, trace))
+    crate::native_hooks::raw(stacktrace::build_stacktrace(p, trace))
 }
 
 #[cfg(test)]

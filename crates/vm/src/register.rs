@@ -10,7 +10,7 @@ use crate::drv::Port;
 pub(crate) mod raw;
 pub(crate) use raw::{RegProc, erts_whereis_process, init_register_table};
 
-type ErtsProcess = crate::erl_process::Process;
+type ErtsProcess = crate::Process;
 
 /// A registered process or port identifier returned under the register lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,18 +53,18 @@ pub(crate) fn whereis_proc_str(name: &str) -> Option<Pid> {
 
 /// Register one live local process or port, returning the BIF error cause on failure.
 // Port of erts/emulator/beam/register.c (erts_register_name), OTP-29.1.1.
-pub(crate) fn erts_register_name(c_p: &ErtsProcess, name: Term, id: Term) -> Result<(), Atom> {
+pub(crate) fn erts_register_name(c_p: crate::ProcPtr, name: Term, id: Term) -> Result<(), Atom> {
     let name = name
         .as_atom()
         .filter(|&name| name != atoms::UNDEFINED)
         .ok_or(atoms::NONE)?;
     if Pid::from_term(id) == Some(c_p.pid()) {
         let mut held_main = true;
-        let table = raw::reg_safe_write_lock(Some(c_p), &mut held_main);
+        let table = raw::reg_safe_write_lock(Some(c_p.process()), &mut held_main);
         if !held_main {
             c_p.erts_proc_lock_main();
         }
-        return register_process(table, c_p, name);
+        return register_process(table, &c_p, name);
     }
 
     let pid = Pid::from_term(id);
@@ -96,7 +96,7 @@ pub(crate) fn erts_register_name(c_p: &ErtsProcess, name: Term, id: Term) -> Res
 
 fn register_process(
     mut table: raw::RegWriteLock,
-    target: &ErtsProcess,
+    target: &crate::ProcRef,
     name: Atom,
 ) -> Result<(), Atom> {
     if target.registered_atom().is_some() {
@@ -106,10 +106,10 @@ fn register_process(
     }
     let entry = table.put(&raw::RegTemplate {
         name,
-        p: ptr::from_ref(target),
+        p: target.ptr().into_raw().cast_const().cast(),
         pt: ptr::null(),
     });
-    if !entry.process().is_some_and(|p| ptr::eq(p, target)) {
+    if !entry.process().is_some_and(|p| ptr::eq(p, &**target)) {
         return Err(atoms::NONE);
     }
     crate::trace::trace_proc(target, "register", &[Term::atom(name)]);
@@ -205,18 +205,18 @@ pub(crate) fn erts_unregister_name(
 /// Build the list of registered names while holding the registry read lock.
 // Port of erts/emulator/beam/register.c (registered_0, registered_foreach), OTP-29.1.1.
 pub(crate) fn registered(c_p: *mut arinsal_term::NativeAbi) -> Term {
-    let caller = crate::proc_create::raw::bif_process_fields(c_p);
+    let mut c_p = crate::CP::bif_p(c_p.cast());
+    let process = c_p.process();
     let mut held_main = true;
-    let registry = raw::reg_safe_read_lock(Some(caller), &mut held_main);
+    let registry = raw::reg_safe_read_lock(Some(process), &mut held_main);
     if !held_main {
-        caller.erts_proc_lock_main();
+        process.erts_proc_lock_main();
     }
     let need = registry.count() * 2;
     if need == 0 {
         return Term::NIL;
     }
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+    let mut heap = crate::ProcessHeapHandle(c_p.heap_mut());
     let mut block = HeapReservation::new(&mut heap, need);
     let mut builder = TermBuilder::new(&mut block);
     let mut res = Term::NIL;

@@ -41,28 +41,28 @@ fn is_list(term: Term) -> bool {
 /// `ERTS_BIF_REDS_LEFT(c_p)`.
 // Port of erts/emulator/beam/bif.h (ERTS_REDS_LEFT under BEAMASM), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn bif_reds_left(process: &crate::Process) -> usize {
-    debug_assert!(process.heap.abi.fcalls >= 0);
-    process.heap.abi.fcalls as usize
+pub(crate) fn bif_reds_left(p: &crate::CP<'_>) -> usize {
+    debug_assert!(p.heap().abi.fcalls >= 0);
+    p.heap().abi.fcalls as usize
 }
 
 /// `BUMP_REDS(p, reds)`.
 // Port of erts/emulator/beam/bif.h (BUMP_REDS), OTP-29.1.1.
 #[inline(always)]
-pub(super) fn bump_reds(process: &mut crate::Process, reds: usize) {
-    process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds as i32).max(0);
+pub(super) fn bump_reds(p: &mut crate::CP<'_>, reds: usize) {
+    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.wrapping_sub(reds as i32).max(0);
 }
 
 /// `BUMP_ALL_REDS(p)`.
 // Port of erts/emulator/beam/bif.h (BUMP_ALL_REDS), OTP-29.1.1.
 #[inline(always)]
-fn bump_all_reds(process: &mut crate::Process) {
-    process.heap.abi.fcalls = 0;
+fn bump_all_reds(p: &mut crate::CP<'_>) {
+    p.heap_mut().abi.fcalls = 0;
 }
 
 /// `erts_create_magic_binary` and `erts_mk_magic_ref` for a trap context.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state, subtract_create_trap_state), OTP-29.1.1.
-pub(crate) fn create_trap_state<T>(process: &mut crate::Process, context: T, c_size: usize) -> Term
+pub(crate) fn create_trap_state<T>(p: &mut crate::CP<'_>, context: T, c_size: usize) -> Term
 where
     TrapContext<T>: arinsal_term::MagicPayload,
 {
@@ -71,7 +71,7 @@ where
         c_size,
         crate::unique::next_ref_words(),
     );
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).magic_ref(state)
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(state)
 }
 
 /// `ErtsAppendContext`; `result_cdr` is the address of `result` or of the open CDR slot. The
@@ -105,7 +105,7 @@ pub(crate) extern "C" fn append_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 // Port of erts/emulator/beam/erl_bif_lists.c (append), OTP-29.1.1.
 #[inline(always)]
 fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if lhs == Term::NIL {
         return crate::native_hooks::raw(rhs);
@@ -120,16 +120,16 @@ fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> 
             result_cdr: Cell::new(0),
         };
         context.result_cdr.set(context.result.as_ptr() as usize);
-        let result = append_continue(process, &context);
+        let result = append_continue(p, &context);
         return if result == 0 {
-            append_trap(c_p, i, process, &context, bif_number)
+            append_trap(c_p, i, p, &context, bif_number)
         } else if result < 0 {
             bif_badarg(c_p)
         } else {
             crate::native_hooks::raw(context.result.get())
         };
     }
-    append_resume(c_p, reg, i, process, lhs, bif_number)
+    append_resume(c_p, reg, i, p, lhs, bif_number)
 }
 
 /// The `is_internal_magic_ref(lhs)` arm of `append`: continue a trapped append.
@@ -139,14 +139,14 @@ fn append_resume(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     _i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     lhs: Term,
     bif_number: usize,
 ) -> u64 {
     let resumed = lhs.with_magic_payload_mut::<TrapContext<AppendContext>, _>(|context| {
         let context = &mut context.0;
         let originals = (context.lhs_original, context.rhs_original);
-        let result = append_continue(process, context);
+        let result = append_continue(p, context);
         (result, originals, context.result.get())
     });
     let Some((result, (lhs_original, rhs_original), value)) = resumed else {
@@ -154,16 +154,16 @@ fn append_resume(
     };
     match result {
         1 => {
-            process.set_gc_enabled(true);
+            p.set_gc_enabled(true);
             crate::native_hooks::raw(value)
         }
         0 => bif_trap_export(
-            process,
+            p,
             crate::bif_table::trap_export(bif_number),
             &[lhs, Term::NIL],
         ),
         _ => {
-            process.set_gc_enabled(true);
+            p.set_gc_enabled(true);
             crate::bif_table::set_bif_arg(reg, 0, lhs_original);
             crate::bif_table::set_bif_arg(reg, 1, rhs_original);
             bif_badarg(c_p)
@@ -178,14 +178,14 @@ fn append_resume(
 fn append_trap(
     _c_p: *mut ProcessHeader,
     _i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     context: &AppendContext,
     bif_number: usize,
 ) -> u64 {
-    let state_mref = create_append_trap_state(process, context);
-    process.set_gc_enabled(false);
+    let state_mref = create_append_trap_state(p, context);
+    p.set_gc_enabled(false);
     bif_trap_export(
-        process,
+        p,
         crate::bif_table::trap_export(bif_number),
         &[state_mref, Term::NIL],
     )
@@ -193,8 +193,8 @@ fn append_trap(
 
 /// Copy `ErtsAppendContext` into the magic binary and rebase its self-referential result slot.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state), OTP-29.1.1.
-fn create_append_trap_state(process: &mut crate::Process, context: &AppendContext) -> Term {
-    let state = create_trap_state(process, context.clone(), ERTS_APPEND_CONTEXT_SIZE);
+fn create_append_trap_state(p: &mut crate::CP<'_>, context: &AppendContext) -> Term {
+    let state = create_trap_state(p, context.clone(), ERTS_APPEND_CONTEXT_SIZE);
     state
         .with_magic_payload_mut::<TrapContext<AppendContext>, _>(|payload| {
             if context.result_cdr.get() == context.result.as_ptr() as usize {
@@ -208,24 +208,24 @@ fn create_append_trap_state(process: &mut crate::Process, context: &AppendContex
 /// `append_continue`: nil-RHS scan, young-heap copy, or exact alloc chunk.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_start, append_continue), OTP-29.1.1.
 #[inline(always)]
-fn append_continue(process: &mut crate::Process, context: &AppendContext) -> i32 {
+fn append_continue(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
     // Fast lane when the rhs is nil: return lhs.
     if context.rhs_original == Term::NIL {
-        return append_empty_rhs(process, context);
+        return append_empty_rhs(p, context);
     }
     // Build the result on the unused part of the heap if possible, falling back to
     // lists_append_alloc when it runs out.
-    if process.heap.heap_words_left() > 8 {
-        return lists_append_onheap(process, context);
+    if p.heap().heap_words_left() > 8 {
+        return lists_append_onheap(p, context);
     }
-    lists_append_alloc(process, context)
+    lists_append_alloc(p, context)
 }
 
 /// Walk `lhs` to check that it is a proper list; the result is `lhs` itself.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_empty_rhs), OTP-29.1.1.
 #[inline(never)]
-fn append_empty_rhs(process: &mut crate::Process, context: &AppendContext) -> i32 {
-    let budget = APPEND_EMPTY_PER_RED * bif_reds_left(process);
+fn append_empty_rhs(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
+    let budget = APPEND_EMPTY_PER_RED * bif_reds_left(p);
     let mut count = 0;
     while count < budget
         && let Some(cell) = Cons::list_val(context.iterator.get())
@@ -233,7 +233,7 @@ fn append_empty_rhs(process: &mut crate::Process, context: &AppendContext) -> i3
         context.iterator.set(cell.tail());
         count += 1;
     }
-    bump_reds(process, count / APPEND_EMPTY_PER_RED);
+    bump_reds(p, count / APPEND_EMPTY_PER_RED);
     let iterator = context.iterator.get();
     if is_list(iterator) {
         return 0;
@@ -247,13 +247,13 @@ fn append_empty_rhs(process: &mut crate::Process, context: &AppendContext) -> i3
 /// Copy `lhs` into `[HEAP_TOP, HEAP_LIMIT - 2)` for at most the cells the reductions allow.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_append_onheap), OTP-29.1.1.
 #[inline(always)]
-fn lists_append_onheap(process: &mut crate::Process, context: &AppendContext) -> i32 {
-    let max_cells = APPEND_ONHEAP_PER_RED * bif_reds_left(process);
-    let alloc_start = process.heap.abi.htop;
+fn lists_append_onheap(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
+    let max_cells = APPEND_ONHEAP_PER_RED * bif_reds_left(p);
+    let alloc_start = p.heap().abi.htop;
     // Don't process more cells than we have reductions for.
     let alloc_end = alloc_start
         .wrapping_add(max_cells * 2)
-        .min((process.heap.heap_limit_addr() as *mut u64).wrapping_sub(2));
+        .min((p.heap().heap_limit_addr() as *mut u64).wrapping_sub(2));
     let mut alloc_top = alloc_start;
     while alloc_top < alloc_end
         && let Some(cell) = Cons::list_val(context.iterator.get())
@@ -265,8 +265,8 @@ fn lists_append_onheap(process: &mut crate::Process, context: &AppendContext) ->
         alloc_top = alloc_top.wrapping_add(2);
     }
     let cells = (alloc_top as usize - alloc_start as usize) / 16;
-    process.heap.abi.htop = alloc_top;
-    bump_reds(process, cells / APPEND_ONHEAP_PER_RED);
+    p.heap_mut().abi.htop = alloc_top;
+    bump_reds(p, cells / APPEND_ONHEAP_PER_RED);
     let iterator = context.iterator.get();
     if !is_list(iterator) && iterator != Term::NIL {
         set_result_cdr(context.result_cdr.get(), Term::NIL);
@@ -274,7 +274,7 @@ fn lists_append_onheap(process: &mut crate::Process, context: &AppendContext) ->
     }
     if is_list(iterator) {
         if max_cells - cells > APPEND_ONHEAP_PER_RED {
-            return lists_append_alloc(process, context);
+            return lists_append_alloc(p, context);
         }
         set_result_cdr(context.result_cdr.get(), Term::NIL);
         return 0;
@@ -296,8 +296,8 @@ fn append_finish(context: &AppendContext) -> i32 {
 /// Count the cells the reductions allow, then copy them into one `HAlloc`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_append_alloc), OTP-29.1.1.
 #[inline(never)]
-fn lists_append_alloc(process: &mut crate::Process, context: &AppendContext) -> i32 {
-    let max_cells = APPEND_ALLOC_PER_RED * bif_reds_left(process);
+fn lists_append_alloc(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
+    let max_cells = APPEND_ALLOC_PER_RED * bif_reds_left(p);
     let mut cells_left = max_cells;
     let mut lookahead = context.iterator.get();
     while cells_left != 0
@@ -307,14 +307,14 @@ fn lists_append_alloc(process: &mut crate::Process, context: &AppendContext) -> 
         cells_left -= 1;
     }
     let cells = max_cells - cells_left;
-    bump_reds(process, cells / APPEND_ALLOC_PER_RED);
+    bump_reds(p, cells / APPEND_ALLOC_PER_RED);
     if !is_list(lookahead) && lookahead != Term::NIL {
         // The incomplete list must be terminated or it leaves a hole in the heap.
         set_result_cdr(context.result_cdr.get(), Term::NIL);
         return -1;
     }
 
-    let mut alloc_top = process.heap.alloc_halloc(2 * cells);
+    let mut alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
     while alloc_top < alloc_end
         && let Some(cell) = Cons::list_val(context.iterator.get())
@@ -402,7 +402,7 @@ fn finalize_subtract_context(_: &MagicRef, context: &mut TrapContext<SubtractCon
 /// tree: the caller traps without `subtract_ctx_dtor`.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_ctx_move, subtract_create_trap_state),
 // OTP-29.1.1.
-fn subtract_create_trap_state(process: &mut crate::Process, from: &SubtractContext) -> Term {
+fn subtract_create_trap_state(p: &mut crate::CP<'_>, from: &SubtractContext) -> Term {
     let to = SubtractContext {
         stage: from.stage.clone(),
         lhs_original: from.lhs_original,
@@ -414,7 +414,7 @@ fn subtract_create_trap_state(process: &mut crate::Process, from: &SubtractConte
         result: from.result.clone(),
         u: from.u.take(),
     };
-    let state = create_trap_state(process, to, ERTS_SUBTRACT_CONTEXT_SIZE);
+    let state = create_trap_state(p, to, ERTS_SUBTRACT_CONTEXT_SIZE);
     state
         .with_magic_payload_mut::<TrapContext<SubtractContext>, _>(|payload| {
             if from.result_cdr.get() == from.result.as_ptr() as usize {
@@ -427,32 +427,32 @@ fn subtract_create_trap_state(process: &mut crate::Process, from: &SubtractConte
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_len_lhs), OTP-29.1.1.
 #[inline(always)]
-fn subtract_enter_len_lhs(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_enter_len_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     context.stage.set(SubtractStage::LenLhs);
     context.iterator.set(context.lhs_original);
     context.lhs_remaining.set(0);
-    subtract_continue(process, context)
+    subtract_continue(p, context)
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_len_rhs), OTP-29.1.1.
 #[inline(always)]
-fn subtract_enter_len_rhs(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_enter_len_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     context.stage.set(SubtractStage::LenRhs);
     context.iterator.set(context.rhs_original);
     context.rhs_remaining.set(0);
-    subtract_continue(process, context)
+    subtract_continue(p, context)
 }
 
 /// `subtract_get_length`, in 32-cell reduction slices.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_get_length), OTP-29.1.1.
 #[inline(always)]
 fn subtract_get_length(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     iterator_p: &Cell<Term>,
     count_p: &Cell<usize>,
 ) -> i32 {
     const ELEMENTS_PER_RED: usize = 32;
-    let budget = ELEMENTS_PER_RED * bif_reds_left(process);
+    let budget = ELEMENTS_PER_RED * bif_reds_left(p);
     let mut iterator = iterator_p.get();
     let mut count = 0;
     while count < budget
@@ -464,7 +464,7 @@ fn subtract_get_length(
     if !is_list(iterator) && iterator != Term::NIL {
         return -1;
     }
-    bump_reds(process, count / ELEMENTS_PER_RED);
+    bump_reds(p, count / ELEMENTS_PER_RED);
     iterator_p.set(iterator);
     count_p.set(count_p.get() + count);
     i32::from(iterator == Term::NIL)
@@ -483,20 +483,20 @@ fn subtract_fill_elements(context: &SubtractContext, mut list: Term) {
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_naive_lhs), OTP-29.1.1.
 #[inline(always)]
-fn subtract_enter_naive_lhs(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_enter_naive_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     context.stage.set(SubtractStage::NaiveLhs);
     context.iterator.set(context.rhs_original);
     context.result.set(Term::NIL);
     subtract_fill_elements(context, context.lhs_original);
-    subtract_continue(process, context)
+    subtract_continue(p, context)
 }
 
 /// `subtract_naive_lhs`: remove matching RHS elements from the <=16-entry LHS array.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_naive_lhs), OTP-29.1.1.
 #[inline(always)]
-fn subtract_naive_lhs(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_naive_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const CHECKS_PER_RED: usize = 16;
-    let budget = CHECKS_PER_RED * bif_reds_left(process);
+    let budget = CHECKS_PER_RED * bif_reds_left(p);
     let mut checks = 0;
     while checks < budget
         && let Some(cell) = Cons::list_val(context.iterator.get())
@@ -520,7 +520,7 @@ fn subtract_naive_lhs(process: &mut crate::Process, context: &SubtractContext) -
         checks += context.lhs_remaining.get().max(1);
         context.iterator.set(next);
     }
-    bump_reds(process, checks.min(budget) / CHECKS_PER_RED);
+    bump_reds(p, checks.min(budget) / CHECKS_PER_RED);
     let iterator = context.iterator.get();
     if is_list(iterator) {
         return 0;
@@ -529,7 +529,7 @@ fn subtract_naive_lhs(process: &mut crate::Process, context: &SubtractContext) -
     }
     let remaining = context.lhs_remaining.get();
     if remaining > 0 {
-        let mut hp = process.heap.alloc_halloc(remaining * 2);
+        let mut hp = p.heap_mut().alloc_halloc(remaining * 2);
         let mut result = context.result.get();
         for i in (0..remaining).rev() {
             result = cons(hp, context.u.element(i), result);
@@ -542,20 +542,20 @@ fn subtract_naive_lhs(process: &mut crate::Process, context: &SubtractContext) -
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_naive_rhs), OTP-29.1.1.
 #[inline(always)]
-fn subtract_enter_naive_rhs(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_enter_naive_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     context.stage.set(SubtractStage::NaiveRhs);
     context.iterator.set(context.lhs_original);
     context.result_cdr.set(context.result.as_ptr() as usize);
     context.result.set(Term::NIL);
     subtract_fill_elements(context, context.rhs_original);
-    subtract_continue(process, context)
+    subtract_continue(p, context)
 }
 
 /// `subtract_naive_rhs`: scan LHS and consume the last matching RHS occurrence.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_naive_rhs), OTP-29.1.1.
-fn subtract_naive_rhs(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_naive_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const CHECKS_PER_RED: usize = 16;
-    let budget = CHECKS_PER_RED * bif_reds_left(process);
+    let budget = CHECKS_PER_RED * bif_reds_left(p);
     let mut checks = 0;
     while checks < budget
         && let Some(cell) = Cons::list_val(context.iterator.get())
@@ -569,7 +569,7 @@ fn subtract_naive_rhs(process: &mut crate::Process, context: &SubtractContext) -
         if found_at == 0 {
             // Destructively add the value to the result: GC is disabled while trapped and the
             // unfinished term never leaks.
-            subtract_add_to_result(process, context, value);
+            subtract_add_to_result(p, context, value);
         } else {
             let remaining = context.rhs_remaining.get() - 1;
             context.rhs_remaining.set(remaining);
@@ -577,7 +577,7 @@ fn subtract_naive_rhs(process: &mut crate::Process, context: &SubtractContext) -
                 // No items left to remove: the rest of the result is the rest of the input,
                 // already known to be well-formed.
                 set_result_cdr(context.result_cdr.get(), next);
-                bump_reds(process, budget.min(checks) / CHECKS_PER_RED);
+                bump_reds(p, budget.min(checks) / CHECKS_PER_RED);
                 return 1;
             }
             let swap = context.u.element(remaining);
@@ -589,16 +589,16 @@ fn subtract_naive_rhs(process: &mut crate::Process, context: &SubtractContext) -
     }
     // Terminated when trapping too, as erts does.
     set_result_cdr(context.result_cdr.get(), Term::NIL);
-    bump_reds(process, budget.min(checks) / CHECKS_PER_RED);
+    bump_reds(p, budget.min(checks) / CHECKS_PER_RED);
     i32::from(!is_list(context.iterator.get()))
 }
 
 /// `HAllocX(p, 2, lhs_remaining * 2)` and the cell at `result_cdr`.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_naive_rhs, subtract_set_finish), OTP-29.1.1.
 #[inline(always)]
-fn subtract_add_to_result(process: &mut crate::Process, context: &SubtractContext, value: Term) {
-    let hp = process
-        .heap
+fn subtract_add_to_result(p: &mut crate::CP<'_>, context: &SubtractContext, value: Term) {
+    let hp = p
+        .heap_mut()
         .alloc_halloc_with_extra(2, context.lhs_remaining.get() * 2);
     context
         .result_cdr
@@ -606,31 +606,31 @@ fn subtract_add_to_result(process: &mut crate::Process, context: &SubtractContex
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_set_build), OTP-29.1.1.
-fn subtract_enter_set_build(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_enter_set_build(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     context.stage.set(SubtractStage::SetBuild);
     context
         .u
         .enter_set(SubtractTree::with_capacity(context.rhs_remaining.get()));
     context.iterator.set(context.rhs_original);
-    subtract_continue(process, context)
+    subtract_continue(p, context)
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_enter_set_finish), OTP-29.1.1.
-fn subtract_enter_set_finish(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_enter_set_finish(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     context.stage.set(SubtractStage::SetFinish);
     context.result_cdr.set(context.result.as_ptr() as usize);
     context.result.set(Term::NIL);
     context.iterator.set(context.lhs_original);
-    subtract_continue(process, context)
+    subtract_continue(p, context)
 }
 
 /// `subtract_continue`: run the current stage; -1 is badarg, 0 traps and 1 is done.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_continue), OTP-29.1.1.
-fn subtract_continue(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+fn subtract_continue(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     match context.stage.get() {
-        SubtractStage::Start => subtract_enter_len_lhs(process, context),
+        SubtractStage::Start => subtract_enter_len_lhs(p, context),
         SubtractStage::LenLhs => {
-            let res = subtract_get_length(process, &context.iterator, &context.lhs_remaining);
+            let res = subtract_get_length(p, &context.iterator, &context.lhs_remaining);
             if res != 1 {
                 return res;
             }
@@ -638,13 +638,13 @@ fn subtract_continue(process: &mut crate::Process, context: &SubtractContext) ->
             let remaining = context.lhs_remaining.get();
             if remaining > 0 && remaining <= SUBTRACT_LHS_THRESHOLD && is_list(context.rhs_original)
             {
-                return subtract_enter_naive_lhs(process, context);
+                return subtract_enter_naive_lhs(p, context);
             }
-            subtract_enter_len_rhs(process, context)
+            subtract_enter_len_rhs(p, context)
         }
-        SubtractStage::NaiveLhs => subtract_naive_lhs(process, context),
+        SubtractStage::NaiveLhs => subtract_naive_lhs(p, context),
         SubtractStage::LenRhs => {
-            let res = subtract_get_length(process, &context.iterator, &context.rhs_remaining);
+            let res = subtract_get_length(p, &context.iterator, &context.rhs_remaining);
             if res != 1 {
                 return res;
             }
@@ -658,19 +658,19 @@ fn subtract_continue(process: &mut crate::Process, context: &SubtractContext) ->
             }
             // Both lists are fully walked: no errors are possible past this point.
             if context.rhs_remaining.get() <= SUBTRACT_RHS_THRESHOLD {
-                return subtract_enter_naive_rhs(process, context);
+                return subtract_enter_naive_rhs(p, context);
             }
-            subtract_enter_set_build(process, context)
+            subtract_enter_set_build(p, context)
         }
-        SubtractStage::NaiveRhs => subtract_naive_rhs(process, context),
+        SubtractStage::NaiveRhs => subtract_naive_rhs(p, context),
         SubtractStage::SetBuild => {
-            let res = subtract_set_build(process, context);
+            let res = subtract_set_build(p, context);
             if res != 1 {
                 return res;
             }
-            subtract_enter_set_finish(process, context)
+            subtract_enter_set_finish(p, context)
         }
-        SubtractStage::SetFinish => subtract_set_finish(process, context),
+        SubtractStage::SetFinish => subtract_set_finish(p, context),
     }
 }
 
@@ -687,7 +687,7 @@ fn subtract_term_eq(left: Term, right: Term) -> bool {
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract, subtract_start), OTP-29.1.1.
 #[inline(always)]
 fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if (is_list(lhs) || lhs == Term::NIL) && (is_list(rhs) || rhs == Term::NIL) {
         // The context starts on the stack in the hope that the call does not trap.
@@ -702,9 +702,9 @@ fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -
             result: Cell::new(Term::NIL),
             u: SubtractUnion::new(),
         };
-        let res = subtract_continue(process, &context);
+        let res = subtract_continue(p, &context);
         if res == 0 {
-            return subtract_trap(c_p, i, process, &context, bif_number);
+            return subtract_trap(c_p, i, p, &context, bif_number);
         }
         subtract_ctx_dtor(&context);
         if res < 0 {
@@ -712,7 +712,7 @@ fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -
         }
         return crate::native_hooks::raw(context.result.get());
     }
-    subtract_resume(c_p, reg, i, process, lhs, bif_number)
+    subtract_resume(c_p, reg, i, p, lhs, bif_number)
 }
 
 /// The `is_internal_magic_ref(lhs)` arm of `subtract`: continue a trapped subtraction.
@@ -722,13 +722,13 @@ fn subtract_resume(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     _i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     lhs: Term,
     bif_number: usize,
 ) -> u64 {
     let resumed = lhs.with_magic_payload_mut::<TrapContext<SubtractContext>, _>(|payload| {
         let context = &payload.0;
-        let res = subtract_continue(process, context);
+        let res = subtract_continue(p, context);
         let originals = (context.lhs_original, context.rhs_original);
         (res, originals, context.result.get())
     });
@@ -737,12 +737,12 @@ fn subtract_resume(
     };
     if res == 0 {
         return bif_trap_export(
-            process,
+            p,
             crate::bif_table::trap_export(bif_number),
             &[lhs, Term::NIL],
         );
     }
-    process.set_gc_enabled(true);
+    p.set_gc_enabled(true);
     if res < 0 {
         crate::bif_table::set_bif_arg(reg, 0, lhs_original);
         crate::bif_table::set_bif_arg(reg, 1, rhs_original);
@@ -758,14 +758,14 @@ fn subtract_resume(
 fn subtract_trap(
     _c_p: *mut ProcessHeader,
     _i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     context: &SubtractContext,
     bif_number: usize,
 ) -> u64 {
-    let state_mref = subtract_create_trap_state(process, context);
-    process.set_gc_enabled(false);
+    let state_mref = subtract_create_trap_state(p, context);
+    p.set_gc_enabled(false);
     bif_trap_export(
-        process,
+        p,
         crate::bif_table::trap_export(bif_number),
         &[state_mref, Term::NIL],
     )
@@ -774,7 +774,7 @@ fn subtract_trap(
 /// `lists:member/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_member_2), OTP-29.1.1.
 pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [term, list] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
@@ -782,28 +782,28 @@ pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     if !is_list(list) {
         return bif_badarg(c_p);
     }
-    let reds_left = process.heap.abi.fcalls;
+    let reds_left = p.heap().abi.fcalls;
     let non_immed_key = !term.is_immed();
     let mut max_iter = MEMBER_PER_RED * reds_left;
     let mut list = list;
     while let Some(cell) = Cons::list_val(list) {
         max_iter -= 1;
         if max_iter < 0 {
-            bump_all_reds(process);
+            bump_all_reds(p);
             return bif_trap_export(
-                process,
+                p,
                 crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_MEMBER_2),
                 &[term, list],
             );
         }
         let item = cell.head();
         if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
-            bump_reds(process, (reds_left - max_iter / MEMBER_PER_RED) as usize);
+            bump_reds(p, (reds_left - max_iter / MEMBER_PER_RED) as usize);
             return crate::native_hooks::raw(Term::atom(atoms::TRUE));
         }
         list = cell.tail();
     }
-    bump_reds(process, (reds_left - max_iter / MEMBER_PER_RED) as usize);
+    bump_reds(p, (reds_left - max_iter / MEMBER_PER_RED) as usize);
     if list != Term::NIL {
         return bif_badarg(c_p);
     }
@@ -813,7 +813,7 @@ pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `lists:reverse/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_2), OTP-29.1.1.
 pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [list, tail] = crate::bif_table::bif_args::<2>(reg);
     // Handle legal and illegal non-lists quickly.
     if list == Term::NIL {
@@ -824,10 +824,10 @@ pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64,
     }
     // Build the reversal on the unused part of the heap if possible, falling back to
     // lists_reverse_alloc when it runs out.
-    if process.heap.heap_words_left() > 8 {
-        return lists_reverse_onheap(c_p, i, process, list, tail);
+    if p.heap().heap_words_left() > 8 {
+        return lists_reverse_onheap(c_p, i, p, list, tail);
     }
-    lists_reverse_alloc(c_p, i, process, list, tail)
+    lists_reverse_alloc(c_p, i, p, list, tail)
 }
 
 /// Reverse into `[HEAP_TOP, HEAP_LIMIT - 2)` for at most the cells the reductions allow.
@@ -836,16 +836,16 @@ pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64,
 fn lists_reverse_onheap(
     c_p: *mut ProcessHeader,
     i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     mut list: Term,
     mut tail: Term,
 ) -> u64 {
-    let max_cells = REVERSE_ONHEAP_PER_RED * bif_reds_left(process);
-    let alloc_start = process.heap.abi.htop;
+    let max_cells = REVERSE_ONHEAP_PER_RED * bif_reds_left(p);
+    let alloc_start = p.heap().abi.htop;
     // Don't process more cells than we have reductions for.
     let alloc_end = alloc_start
         .wrapping_add(max_cells * 2)
-        .min((process.heap.heap_limit_addr() as *mut u64).wrapping_sub(2));
+        .min((p.heap().heap_limit_addr() as *mut u64).wrapping_sub(2));
     let mut alloc_top = alloc_start;
     while alloc_top < alloc_end
         && let Some(cell) = Cons::list_val(list)
@@ -856,12 +856,12 @@ fn lists_reverse_onheap(
         alloc_top = alloc_top.wrapping_add(2);
     }
     let cells = (alloc_top as usize - alloc_start as usize) / 16;
-    process.heap.abi.htop = alloc_top;
-    bump_reds(process, cells / REVERSE_ONHEAP_PER_RED);
+    p.heap_mut().abi.htop = alloc_top;
+    bump_reds(p, cells / REVERSE_ONHEAP_PER_RED);
     if list == Term::NIL {
         return crate::native_hooks::raw(tail);
     }
-    lists_reverse_onheap_rest(c_p, i, process, list, tail, max_cells - cells)
+    lists_reverse_onheap_rest(c_p, i, p, list, tail, max_cells - cells)
 }
 
 /// The not-nil exits of `lists_reverse_onheap`: badarg, the `HAlloc` rest or a trap.
@@ -870,7 +870,7 @@ fn lists_reverse_onheap(
 fn lists_reverse_onheap_rest(
     c_p: *mut ProcessHeader,
     i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     list: Term,
     tail: Term,
     cells_left: usize,
@@ -879,9 +879,9 @@ fn lists_reverse_onheap_rest(
         return bif_badarg(c_p);
     }
     if cells_left > REVERSE_ONHEAP_PER_RED {
-        return lists_reverse_alloc(c_p, i, process, list, tail);
+        return lists_reverse_alloc(c_p, i, p, list, tail);
     }
-    bump_all_reds(process);
+    bump_all_reds(p);
     lists_reverse_trap(c_p, i, list, tail)
 }
 
@@ -891,11 +891,11 @@ fn lists_reverse_onheap_rest(
 fn lists_reverse_alloc(
     c_p: *mut ProcessHeader,
     i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     mut list: Term,
     mut tail: Term,
 ) -> u64 {
-    let max_cells = REVERSE_ALLOC_PER_RED * bif_reds_left(process);
+    let max_cells = REVERSE_ALLOC_PER_RED * bif_reds_left(p);
     let mut cells_left = max_cells;
     let mut lookahead = list;
     while cells_left != 0
@@ -905,11 +905,11 @@ fn lists_reverse_alloc(
         cells_left -= 1;
     }
     let cells = max_cells - cells_left;
-    bump_reds(process, cells / REVERSE_ALLOC_PER_RED);
+    bump_reds(p, cells / REVERSE_ALLOC_PER_RED);
     if lookahead != Term::NIL && !is_list(lookahead) {
         return bif_badarg(c_p);
     }
-    let mut alloc_top = process.heap.alloc_halloc(2 * cells);
+    let mut alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
     while alloc_top < alloc_end
         && let Some(cell) = Cons::list_val(list)
@@ -929,9 +929,9 @@ fn lists_reverse_alloc(
 #[cold]
 #[inline(never)]
 fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: u64, list: Term, tail: Term) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     bif_trap_export(
-        process,
+        p,
         crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_REVERSE_2),
         &[list, tail],
     )
@@ -955,9 +955,8 @@ pub(crate) extern "C" fn lists_keysearch_3(c_p: *mut ProcessHeader, reg: *mut u6
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
     let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYSEARCH_3, key, pos, list);
     if Tuple::try_from(result).is_ok() {
-        let process = crate::raw::beam_common_ffi::process_mut(c_p);
-        process
-            .heap
+        let p = &mut crate::CP::bif_p(c_p);
+        p.heap_mut()
             .halloc_tuple2(Term::atom(atoms::VALUE), result)
             .tagged_word()
     } else {
@@ -1050,11 +1049,11 @@ fn keyfind_trap(
     pos: Term,
     list: Term,
 ) -> Term {
-    let process = crate::raw::beam_common_ffi::process_mut(c_p);
-    bump_all_reds(process);
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+    let p = &mut crate::CP::bif_p(c_p);
+    bump_all_reds(p);
+    let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
     let export = crate::bif_table::trap_export(bif_number);
-    crate::natives::bif::erts_bif_prep_trap(process, reg, export, &[key, pos, list]);
+    crate::natives::bif::erts_bif_prep_trap(p, reg, export, &[key, pos, list]);
     Term::NON_VALUE
 }
 

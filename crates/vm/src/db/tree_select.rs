@@ -148,7 +148,8 @@ impl TableWriteGuard<'_> {
     // traverse_update_backwards, doit_select_delete, doit_select_replace), OTP-29.1.1.
     pub fn tree_modify_cycle(
         &mut self,
-        matcher: (&MatchProgram, &impl match_spec::MatchContext),
+        c_p: &mut crate::CP<'_>,
+        matcher: &MatchProgram,
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
@@ -160,6 +161,7 @@ impl TableWriteGuard<'_> {
             StorageMut::Hash(_) => return Err(EtsError::BadArg),
         };
         TableReadGuard::db_select_modify_tree_common(
+            c_p,
             roots,
             counters,
             tb,
@@ -176,7 +178,8 @@ impl TableReadGuard<'_> {
     // db_select_replace_catree), OTP-29.1.1.
     pub fn tree_modify_cycle_shared(
         &self,
-        matcher: (&MatchProgram, &impl match_spec::MatchContext),
+        c_p: &mut crate::CP<'_>,
+        matcher: &MatchProgram,
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
@@ -184,6 +187,7 @@ impl TableReadGuard<'_> {
             return Err(EtsError::BadArg);
         };
         Self::db_select_modify_tree_common(
+            c_p,
             (None, Some(tree)),
             &self.common().counters,
             self.db_table(),
@@ -196,10 +200,11 @@ impl TableReadGuard<'_> {
     // Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_tree_common,
     // db_select_replace_tree_common), OTP-29.1.1.
     fn db_select_modify_tree_common(
+        c_p: &mut crate::CP<'_>,
         (root, catree): (Option<&mut TreeRoot>, Option<&CATree>),
         counters: &flxctr::FlxCtr,
         tb: &DbTable,
-        (program, context): (&MatchProgram, &impl match_spec::MatchContext),
+        program: &MatchProgram,
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
@@ -227,11 +232,12 @@ impl TableReadGuard<'_> {
             TreeKeys::Bound(key) => Some(key),
             _ => None,
         };
-        let mut runner = program.runner();
+        let mut runner = program.runner(Some(c_p.process()));
+        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
         let true_atom = Term::atom(global_true());
         let mut evaluate = |object: &StoredTerm| {
             object.with_term_for_filter(keypos, crate::db::TREE_DBTERM_OFFSET, |term, _| {
-                runner.run_temporary(term, context, |result| {
+                runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
                     Ok(match (operation, result) {
                         (SelectModify::Delete, Some(result)) if result == true_atom => {
                             catree::SelectModifyAction::Delete
@@ -359,16 +365,15 @@ impl TableReadGuard<'_> {
 
     /// Run the ordered match traversal, consing each result onto its accumulator.
     // Port of erts/emulator/beam/erl_db_tree.c (doit_select, doit_select_chunk), OTP-29.1.1.
-    pub fn db_select_tree<H: HeapAlloc, C: match_spec::MatchContext>(
+    pub fn db_select_tree(
         &self,
+        c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
         backwards: bool,
         after: Option<Term>,
         (chunk_size, mut got, mut accum): (usize, usize, Term),
-        dst: &mut H,
-        context: &C,
     ) -> Result<(TreeScanEnd, Term, usize), EtsError> {
-        let mut runner = program.runner();
+        let mut runner = program.runner(Some(c_p.process()));
         let end = self.tree_scan(
             program,
             backwards,
@@ -380,9 +385,12 @@ impl TableReadGuard<'_> {
                     crate::db::TREE_DBTERM_OFFSET,
                     |term, stored| {
                         if let Some(result) =
-                            runner.run_with_context_sized(term, dst, context, stored, None)?
+                            runner.run_with_context_sized(c_p, term, stored, &[])?
                         {
-                            accum = TermBuilder::new(dst).cons(result, accum);
+                            accum = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(
+                                c_p.heap_mut(),
+                            ))
+                            .cons(result, accum);
                             if chunk_size != 0 {
                                 got += 1;
                             }
@@ -399,16 +407,17 @@ impl TableReadGuard<'_> {
     // Port of erts/emulator/beam/erl_db_tree.c, doit_select_count, OTP-29.1.1.
     pub fn db_select_count_tree(
         &self,
+        c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
         after: Option<Term>,
-        context: &impl match_spec::MatchContext,
     ) -> Result<(TreeScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
-        let mut runner = program.runner();
+        let mut runner = program.runner(Some(c_p.process()));
+        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
         let mut count = 0;
         let end = self.tree_scan(program, true, after, TREE_SELECT_ITERATIONS, |object| {
             object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term, _| {
-                runner.run_temporary(term, context, |result| {
+                runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
                     count += usize::from(result == Some(true_atom));
                     Ok(false)
                 })

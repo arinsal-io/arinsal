@@ -20,7 +20,7 @@ fn encoding(term: Term) -> Option<AtomEncoding> {
 /// `atom_to_binary/2`.
 // Port of erts/emulator/beam/erl_unicode.c (atom_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn atom_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut process = crate::CP::bif_p(c_p);
     let [term, encoding_term] = crate::bif_table::bif_args::<2>(reg);
     let (Some(atom), Some(encoding)) = (term.as_atom(), encoding(encoding_term)) else {
         return bif_badarg(c_p);
@@ -39,12 +39,10 @@ pub(crate) extern "C" fn atom_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
             let Some(bytes) = table.latin1_bytes(atom) else {
                 return bif_badarg(c_p);
             };
-            match TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .binary(&bytes)
-            {
-                Ok(result) => crate::native_hooks::raw(result),
-                Err(_) => bif_system_limit(c_p),
-            }
+            crate::native_hooks::raw(
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(process.heap_mut()))
+                    .binary(&bytes),
+            )
         }
         None => bif_badarg(c_p),
     }

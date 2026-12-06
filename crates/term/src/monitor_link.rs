@@ -362,7 +362,9 @@ fn set_color(node: NodePtr, color: usize) {
     links.parent = (links.parent & !RED) | color;
 }
 
-/// A red-black tree of monitor or link nodes (`ERTS_P_MONITORS`, `ERTS_P_LINKS`).
+/// A red-black tree of monitor or link nodes (`ERTS_P_MONITORS`, `ERTS_P_LINKS`): the one
+/// root pointer erts keeps in the process struct.
+#[repr(transparent)]
 pub struct MonLnkTree<H: NodeHandle> {
     root: Option<NodePtr>,
     _handles: PhantomData<H>,
@@ -884,7 +886,9 @@ impl<H: NodeHandle> Drop for TreeDrain<H> {
     }
 }
 
-/// A doubly linked circular list of monitor target halves (`ERTS_P_LT_MONITORS`).
+/// A doubly linked circular list of monitor target halves (`ERTS_P_LT_MONITORS`): the one
+/// list pointer erts keeps in the process struct.
+#[repr(transparent)]
 pub struct MonitorList<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     first: Option<NodePtr>,
     _handles: PhantomData<Monitor<I, O, S>>,
@@ -1118,6 +1122,16 @@ pub struct MonitorSuspend<I: MonitorDataPart, O: MonitorDataPart, S> {
     next: UnsafeCell<Option<NonNull<Self>>>,
     state: std::sync::atomic::AtomicUsize,
 }
+
+/// One half of a monitor a process holds: an origin entry in `ERTS_P_MONITORS` or a target
+/// entry in `ERTS_P_LT_MONITORS` (or, for a remote origin, in `ERTS_P_MONITORS`).
+pub type ProcessMonitor = Monitor<MonitorInfo, OriginMonitor>;
+/// `ERTS_P_LINKS`: the links of a process, keyed by the pid at the other end.
+pub type LinkTree = MonLnkTree<Link>;
+/// `ERTS_P_MONITORS`: origin halves, and target halves of remote origins, keyed by reference.
+pub type MonitorTree = MonLnkTree<ProcessMonitor>;
+/// `ERTS_P_LT_MONITORS`: target halves of local monitors.
+pub type TargetMonitorList = MonitorList<MonitorInfo, OriginMonitor>;
 
 pub type ProcessSuspendMonitor = MonitorSuspend<MonitorInfo, OriginMonitor, ()>;
 
@@ -1584,22 +1598,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     /// The origin half's `other` is `target`, the target half's `other` is `origin`. `name` is
     /// `NIL` unless the monitor is by name (or holds a pending spawn's reply tag); `tag` is
     /// `None` for `THE_NON_VALUE`.
-    pub fn create(
-        kind: u32,
-        reference: MonitorReference,
-        origin: Term,
-        target: Term,
-        name: Term,
-        tag: Option<Term>,
-    ) -> (Self, Self) {
-        Self::create_at(None, kind, reference, origin, target, name, tag)
-    }
-
-    /// [`Monitor::create`] allocating on the creating scheduler's allocator index `ix`
-    /// (`esdp->no`) when the caller has it, else on the thread's.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
-    pub fn create_at(
-        ix: Option<usize>,
+    pub fn create(
         kind: u32,
         reference: MonitorReference,
         origin: Term,
@@ -1613,7 +1613,6 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
             "resource monitors require a resource pointer"
         );
         Self::create_with_origin(
-            ix,
             kind,
             reference,
             MonitorOther { item: origin },
@@ -1624,7 +1623,6 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     }
 
     fn create_with_origin(
-        ix: Option<usize>,
         kind: u32,
         reference: MonitorReference,
         origin: MonitorOther,
@@ -1633,7 +1631,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         tag: Option<Term>,
     ) -> (Self, Self) {
         debug_assert!(kind < node_type::MONITOR_ALIAS);
-        let owner_ix = ix.unwrap_or_else(arinsal_alloc::instances::thread_alloc_ix);
+        // erts_alloc picks the allocator instance from thread-specific data.
+        let owner_ix = arinsal_alloc::instances::thread_alloc_ix();
         let (origin, target) =
             raw::create_monitor::<I, O, S>(owner_ix, kind, reference, origin, target, name, tag);
         (
@@ -2153,8 +2152,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
     ) -> NodesMonitorLookup<'_, I, O, S> {
         let mut target_half = None;
         let (node, _) = self.lookup_create_node(key, || {
-            let (origin, target) = Monitor::create_at(
-                None,
+            let (origin, target) = Monitor::create(
                 node_type::MONITOR_NODES,
                 MonitorReference::ordinary(Term::NIL),
                 origin,
@@ -2188,14 +2186,12 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_tree_lookup_create), OTP-29.1.1.
     pub fn suspend_lookup_create(
         &mut self,
-        ix: Option<usize>,
         origin: Term,
         target: Term,
     ) -> SuspendLookup<'_, I, O, S> {
         let mut target_half = None;
         let (node, _) = self.lookup_create_node(target, || {
-            let (origin, target) = Monitor::create_at(
-                ix,
+            let (origin, target) = Monitor::create(
                 node_type::MONITOR_SUSPEND,
                 MonitorReference::ordinary(Term::NIL),
                 origin,

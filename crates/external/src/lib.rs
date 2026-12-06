@@ -16,7 +16,6 @@ pub mod external_dec_size;
 pub mod external_dec_term;
 mod raw;
 
-use std::cmp::Ordering;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
@@ -618,7 +617,7 @@ fn external_string_prefix(mut term: Term, first: Cons<'static>) -> (usize, bool)
     }
 }
 
-fn exact_key_cmp(left: Term, right: Term) -> Ordering {
+fn exact_key_cmp(left: Term, right: Term) -> isize {
     // Port of erts/emulator/beam/external.c:3217 (CMP_TERM), OTP-29.1.1.
     cmp_exact(left, right)
 }
@@ -1201,8 +1200,7 @@ impl MapSort {
             let right_index = self.middle + self.output - self.left;
             let take_left = self.left < self.middle
                 && (right_index >= self.right
-                    || exact_key_cmp(self.source[self.left].0, self.source[right_index].0)
-                        != Ordering::Greater);
+                    || exact_key_cmp(self.source[self.left].0, self.source[right_index].0) <= 0);
             let selected = if take_left {
                 let pair = self.source[self.left];
                 self.left += 1;

@@ -15,7 +15,6 @@ use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::{MagicBin, TermBuilder};
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay, erts_thr_progress_unmanaged_delay};
 use std::cell::UnsafeCell;
-use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 
 mod raw;
@@ -350,9 +349,7 @@ impl CATree {
                 NodeRef::Route(route) => {
                     parent = Some(route);
                     level += 1;
-                    node = route
-                        .child(cmp(key, route.key.term) != Ordering::Less)
-                        .load(progress);
+                    node = route.child(cmp(key, route.key.term) >= 0).load(progress);
                 }
             }
         }
@@ -732,7 +729,7 @@ impl CATree {
                 unreachable!("a locked route stays linked")
             };
             parent = Some(route);
-            let right = cmp(child.key.term, route.key.term) != Ordering::Less;
+            let right = cmp(child.key.term, route.key.term) >= 0;
             node = route.child(right).load(progress);
         }
         parent
@@ -911,11 +908,7 @@ impl CATree {
             } else {
                 route_key.is_none_or(|key| {
                     let order = cmp(key, route.key.term);
-                    if reverse {
-                        order == Ordering::Greater
-                    } else {
-                        order == Ordering::Less
-                    }
+                    if reverse { order > 0 } else { order < 0 }
                 })
             };
             if take_near_side {
@@ -958,12 +951,9 @@ impl CATree {
         last: bool,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
-        self.with_roots(counters, None, None, last, |_, root| {
-            Node::edge(root, last).map(|obj| {
-                arinsal_term::copy_term(obj.key(self.keypos), dst).map_err(EtsError::Term)
-            })
-        })
-        .transpose()
+        Ok(self.with_roots(counters, None, None, last, |_, root| {
+            Node::edge(root, last).map(|obj| arinsal_term::copy_term(obj.key(self.keypos), dst))
+        }))
     }
 
     // Port of erl_db_catree.c (db_next_catree_common / db_prev_catree_common), OTP-29.1.1.
@@ -974,10 +964,9 @@ impl CATree {
         reverse: bool,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
-        self.with_next(counters, key, reverse, |object| {
-            arinsal_term::copy_term(object.key(self.keypos), dst).map_err(EtsError::Term)
-        })
-        .transpose()
+        Ok(self.with_next(counters, key, reverse, |object| {
+            arinsal_term::copy_term(object.key(self.keypos), dst)
+        }))
     }
 
     fn with_next<R>(

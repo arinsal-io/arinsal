@@ -72,12 +72,12 @@ fn test_ms_results_vs_erl() {
             &[object.clone(), spec.clone(), atom("table")],
         );
         let mut heap = VecHeap::new();
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
         let actual = match_spec_test(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
             from_owned(&object, &mut heap).unwrap(),
             from_owned(&spec, &mut heap).unwrap(),
             MatchDialect::Table,
-            &mut heap,
-            &(),
         );
         match expected {
             CallResult::Ok(expected) => similar_asserts::assert_eq!(
@@ -123,12 +123,12 @@ fn map_guard_sorts_evaluated_keys_like_otp() {
         other => panic!("OTP match_spec_test failed: {other:?}"),
     };
     let mut heap = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let actual = match_spec_test(
+        &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
         from_owned(&object, &mut heap).unwrap(),
         from_owned(&spec, &mut heap).unwrap(),
         MatchDialect::Table,
-        &mut heap,
-        &(),
     )
     .map(|term| to_owned(term).unwrap());
     similar_asserts::assert_eq!(actual, Ok(expected));
@@ -173,9 +173,12 @@ fn tuple_construction_evaluates_nested_matchspec_expressions_like_otp() {
         .iter()
         .map(|object| from_owned(object, &mut heap).unwrap())
         .collect::<Vec<_>>();
-    let mut output = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let actual = program
-        .run_many(&input, &mut output)
+        .run_many(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+            &input,
+        )
         .unwrap()
         .into_iter()
         .map(|term| to_owned(term).unwrap())
@@ -231,9 +234,12 @@ fn tuple_construction_in_guard_matches_otp() {
     let mut heap = VecHeap::new();
     let program = MatchProgram::compile(from_owned(&spec, &mut heap).unwrap()).unwrap();
     let object = from_owned(&object, &mut heap).unwrap();
-    let mut output = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let actual = program
-        .run(object, &mut output)
+        .run(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+            object,
+        )
         .unwrap()
         .map(|term| to_owned(term).unwrap());
     similar_asserts::assert_eq!(expected, CallResult::Ok(list(actual.into_iter().collect())));
@@ -251,12 +257,12 @@ fn ets_test_ms_errors_vs_erl() {
     ])]);
     let expected = erl.call("ets", "test_ms", &[object.clone(), spec.clone()]);
     let mut heap = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let actual = match_spec_test(
+        &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
         from_owned(&object, &mut heap).unwrap(),
         from_owned(&spec, &mut heap).unwrap(),
         MatchDialect::Table,
-        &mut heap,
-        &(),
     )
     .map(|term| to_owned(term).unwrap());
     similar_asserts::assert_eq!(
@@ -287,14 +293,75 @@ fn match_spec_run_vs_erl() {
         .map(|n| from_owned(&tuple(vec![int(n), atom("item")]), &mut heap).unwrap())
         .collect::<Vec<_>>();
     let program = MatchProgram::compile(from_owned(&spec, &mut heap).unwrap()).unwrap();
-    let mut output = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let actual = OwnedTerm::list(
         program
-            .run_many(&object_terms, &mut output)
+            .run_many(
+                &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                &object_terms,
+            )
             .unwrap()
             .iter()
             .map(|term| to_owned(*term).unwrap())
             .collect(),
     );
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+/// A program whose variables and stack exceed the pseudo process's default run heap
+/// (`ERTS_DEFAULT_MS_HEAP_SIZE`, so `get_match_pseudo_process` allocates a
+/// `DB_MS_RUN_HEAP`), whose first clause builds a bignum on the pseudo process before it
+/// fails (the restart cleans the pseudo process up), run repeatedly on one thread.
+#[test]
+fn wide_program_and_clause_restart_match_erl() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let Some(erl) = ref_erl() else { return };
+    let width = 150;
+    let var = |n: usize| atom(&format!("${n}"));
+    let head = tuple((1..=width).map(var).collect());
+    // 1 bsl 70.
+    let big = OwnedTerm::integer(arinsal_etf::BigInt::from_digits(vec![0, 1 << 6], false));
+    let failing = tuple(vec![
+        head.clone(),
+        list(vec![tuple(vec![
+            atom("=:="),
+            tuple(vec![atom("+"), var(1), big.clone()]),
+            int(0),
+        ])]),
+        list(vec![atom("$_")]),
+    ]);
+    let matching = tuple(vec![
+        head,
+        list(vec![tuple(vec![atom(">"), var(width), var(1)])]),
+        list(vec![tuple(vec![tuple(vec![
+            var(width),
+            var(1),
+            tuple(vec![atom("+"), var(2), big]),
+        ])])]),
+    ]);
+    let spec = list(vec![failing, matching]);
+    for seed in 0..8_i64 {
+        let object = tuple((0..width as i64).map(|n| int(n * seed - 3)).collect());
+        let expected = erl.call(
+            "erlang",
+            "match_spec_test",
+            &[object.clone(), spec.clone(), atom("table")],
+        );
+        let mut heap = VecHeap::new();
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
+        let actual = match_spec_test(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+            from_owned(&object, &mut heap).unwrap(),
+            from_owned(&spec, &mut heap).unwrap(),
+            MatchDialect::Table,
+        );
+        match expected {
+            CallResult::Ok(expected) => similar_asserts::assert_eq!(
+                actual.map(|term| to_owned(term).unwrap()),
+                Ok(expected),
+                "seed {seed}"
+            ),
+            result => panic!("unexpected OTP result for seed {seed}: {result:?}"),
+        }
+    }
 }

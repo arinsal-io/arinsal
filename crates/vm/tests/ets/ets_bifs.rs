@@ -5,12 +5,50 @@ const SOURCE: &str = r#"
 -module(ets_bifs_diff).
 -export([match_spec/0, raw_walk/0, tid_ref_roundtrip/0, setopts_delete/0, bad_super_user/0,
          super_user_access/0, binary_info/0, setopts_heir/0, request_all_schedulers/0,
-         request_all_yield/0, match_spec_run_r/0, new_options/0, match_spec_tcw/0, tcw_target/0]).
+         request_all_yield/0, match_spec_run_r/0, match_spec_guard_bifs/0, new_options/0, match_spec_tcw/0, tcw_target/0]).
 
 match_spec() ->
   MS = [{{'$1','_'}, [], [{{'$1',ok}}]}],
   {erlang:match_spec_test({a,1}, MS, table),
    erlang:match_spec_test([{a,1},{b,2}], [{{'$1','_'},[],[return_trace]}], trace)}.
+
+match_spec_guard_bifs() ->
+  Big = 1 bsl 70,
+  Terms = [0, 1, -1, 7, -7, Big, -Big, 1.5, -2.5, 0.0, a, true, false, [], [1,2], [1|2],
+           {}, {r,1}, {r,1,2}, #{a => 1}, <<"abc">>, <<1:3>>, self(), make_ref(), fun(_) -> ok end,
+           fun erlang:self/0],
+  Ops1 = [is_atom, is_float, is_integer, is_list, is_number, is_pid, is_port, is_reference,
+          is_tuple, is_map, is_binary, is_bitstring, is_boolean, is_function, abs, hd, length,
+          node, round, size, map_size, bit_size, byte_size, tuple_size, tl, trunc, float, ceil,
+          floor, '+', '-', 'bnot', 'not'],
+  Ops2 = [{is_function, 2}, {element, 2}, max, min, map_get, is_map_key, binary_part, '+', '-',
+          '*', '/', 'div', 'rem', 'band', 'bor', 'bxor', 'bsl', 'bsr', '>', '>=', '<', '=<', '==', '=:=',
+          '/=', '=/=', 'xor'],
+  Ops3 = [{is_integer, 3}, {is_record, 3}, {binary_part, 3}],
+  Spec = fun(Guards, Body) -> [{'_', Guards, [Body]}] end,
+  Run = fun(Call) ->
+    norm({erlang:match_spec_test([], Spec([], Call), table),
+          erlang:match_spec_test([], Spec([Call], {const, guard_true}), table)})
+  end,
+  C = fun(T) -> {const, T} end,
+  One = [{Op, norm(T), Run({Op, C(T)})} || Op <- Ops1, T <- Terms],
+  Two = [{Op, norm(A), norm(B), Run({Op, C(A), C(B)})}
+         || Op0 <- Ops2, Op <- [case Op0 of {N, _} -> N; N -> N end],
+            A <- Terms, B <- [0, 1, -3, 70, Big, 2.0, a, {r,1}, {1,2}, <<"abc">>, [1,2]]],
+  Three = [{Op, norm(A), norm(B), norm(D), Run({Op, C(A), C(B), C(D)})}
+           || {Op, _} <- Ops3, A <- Terms, B <- [0, 1, a, {r,1}], D <- [0, 2, 3, r, a]],
+  Node0 = Run({node}),
+  {One, Two, Three, Node0}.
+
+%% Identities differ between nodes: compare them by kind.
+norm(X) when is_pid(X) -> pid;
+norm(X) when is_reference(X) -> ref;
+norm(X) when is_function(X) -> {'fun', erlang:fun_info(X, arity)};
+norm(X) when X =:= node() -> node;
+norm(X) when is_tuple(X) -> list_to_tuple([norm(E) || E <- tuple_to_list(X)]);
+norm([H|T]) -> [norm(H)|norm(T)];
+norm(X) when is_map(X) -> maps:from_list([{norm(K), norm(V)} || {K, V} <- maps:to_list(X)]);
+norm(X) -> X.
 
 match_spec_tcw() ->
   Old = erlang:system_flag(trace_control_word, 37),
@@ -194,6 +232,16 @@ fn ets_bifs_match_spec_test_matches_otp_29() {
     reference.load("ets_bifs_diff", &beam).unwrap();
     run("match_spec", &reference, &beam);
     run("match_spec_run_r", &reference, &beam);
+}
+
+#[test]
+fn ets_bifs_match_spec_guard_bifs_match_otp_29() {
+    let reference = RefErl::start().expect("OTP 29 reference runtime");
+    let beam = reference
+        .compile_named("ets_bifs_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_bifs_diff", &beam).unwrap();
+    run("match_spec_guard_bifs", &reference, &beam);
 }
 
 #[test]

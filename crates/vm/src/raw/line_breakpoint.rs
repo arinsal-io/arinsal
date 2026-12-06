@@ -54,9 +54,8 @@ pub(crate) unsafe extern "C" fn line_breakpoint_hit_prepare_call(
         return 0;
     };
 
-    let process = crate::proc_create::raw::process_from_header(header);
     // The native dispatch setup reads the export arguments through this ABI field.
-    process.heap.abi.arity = 4;
+    crate::CP::bif_p(header).heap_mut().abi.arity = 4;
     export as *const arinsal_term::ExportEntry as usize as u64
 }
 

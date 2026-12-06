@@ -60,8 +60,8 @@ impl ProcSigRpc {
                 words,
             );
             self.set_reference(reference);
-            crate::proc_create::raw::fetch_signals(c_p);
-            (*c_p).msgq_set_save_end();
+            crate::proc_create::raw::fetch_signals(&mut crate::CP::bif_p(c_p.cast()));
+            crate::CP::bif_p(c_p.cast()).msgq_set_save_end();
             reference
         }
     }
@@ -140,36 +140,32 @@ impl Drop for ProcSigRpc {
 }
 
 pub(super) fn restore_rpc_save(c_p: *mut Process) {
-    // SAFETY: the caller holds MAIN and the failed RPC was not queued.
-    unsafe { (*c_p).msgq_set_save_first() };
+    // The caller holds MAIN and the failed RPC was not queued.
+    crate::CP::bif_p(c_p.cast()).msgq_set_save_first();
 }
 
 /// Handle incoming signals for a dirty process with the signal handler's reductions.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8947-8953
 // (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
 pub(crate) fn handle_dirty_signals(target: &mut CP<'_>, mut state: u32, reds: &mut i32) -> bool {
-    let c_p = target.as_ptr();
     let max_reds = *reds;
-    // SAFETY: target holds MAIN. The temporary GC borrows end before dispatch and are
-    // recovered from the original address only after dispatch returns with MAIN.
-    unsafe {
-        let gc = (*c_p).set_gc_enabled(false);
-        let done = crate::proc_create::raw::handle_incoming(c_p, &mut state, reds, max_reds, false);
-        (*c_p).set_gc_enabled(gc);
-        done || state & psflg::EXITING != 0
-    }
+    let gc = target.set_gc_enabled(false);
+    let done = crate::proc_create::raw::handle_incoming(
+        target.as_ptr(),
+        &mut state,
+        reds,
+        max_reds,
+        false,
+    );
+    target.set_gc_enabled(gc);
+    done || state & psflg::EXITING != 0
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (accesses to p->sig_qs.cont), OTP-29.1.1.
 #[inline(always)]
 unsafe fn sig_cont<'a>(c_p: *mut Process) -> SigCont<'a, Event> {
     // SAFETY: the caller holds MAIN and uses the projection only until the next process access.
-    unsafe {
-        SigCont::from_raw(
-            &raw mut (*c_p).heap.abi.sig_qs,
-            &mut (*c_p).inbox.cont_token,
-        )
-    }
+    unsafe { SigCont::from_raw(&raw mut (*c_p).heap.abi.sig_qs) }
 }
 
 /// Dispatch the non-message middle queue of an exiting process under MAIN.
@@ -186,12 +182,11 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
     // that can release MAIN, and the signal has already been unlinked at that point.
     unsafe {
         Process::destroy_prio_q_info_terminating(
-            &mut (*c_p).inbox,
-            &mut (*c_p).psd,
-            &mut (*c_p).heap.abi.sig_qs.recv_mrk_blk,
+            &mut (*c_p).heap.abi.sig_qs,
+            &mut *crate::Process::psd_at(c_p),
         );
-        let runtime = (*c_p).runtime;
-        let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
+        let runtime = crate::erl_init::erts_globals();
+        let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
         let noproc = Term::atom(NOPROC);
         let limit = *reds * SIG_REDS_CNT_FACTOR;
         let mut cnt = 0;
@@ -208,14 +203,14 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 sigtag::OP_ADJ_MSGQ => {
                     match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => crate::natives::sys::handle_cla_exiting(
-                            &mut (*c_p).inbox.entries,
+                            &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                             runtime,
                             process.pid(),
                             signal,
                         ),
                         sigtag::TYPE_OFF_HEAP => {
                             crate::natives::sys::handle_move_msgq_off_heap_exiting(
-                                &mut (*c_p).inbox.entries,
+                                &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                                 signal,
                             )
                         }
@@ -232,7 +227,11 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     continue;
                 }
                 sigtag::OP_DIST_SPAWN_REPLY => {
-                    cnt += crate::dist::handle_dist_spawn_reply_exiting(&mut *c_p, signal, exit);
+                    cnt += crate::dist::handle_dist_spawn_reply_exiting(
+                        &mut crate::CP::bif_p(c_p.cast()),
+                        signal,
+                        exit,
+                    );
                     continue;
                 }
                 // erl_proc_sig_queue.c (erts_proc_sig_handle_exit): a GEN_EXIT signal is
@@ -267,9 +266,9 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                             .expect("host unlink node has an unlink operation");
                     if !ack {
                         Process::reply_unlink(
-                            &(*c_p).psd,
+                            &*crate::Process::psd_at(c_p),
                             &mut (*c_p).heap.abi.fcalls,
-                            process,
+                            &process,
                             from,
                             op,
                         );
@@ -290,7 +289,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     // The exit callback runs with noproc as its reason (erl_proc_sig_queue.c:7351).
                     Process::erts_proc_exit_handle_monitor(
                         runtime,
-                        process,
+                        &process,
                         half,
                         noproc,
                         &mut Default::default(),
@@ -312,16 +311,20 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(runtime, &op),
                 Signal::PortLink(port) => crate::port::owner_exit(process.pid(), noproc, &[port]),
                 Signal::ProcessInfo(request) => {
-                    crate::signals::reply_request_failure(esdp, process, &request);
+                    crate::signals::reply_request_failure(esdp, &process, &request);
                 }
                 Signal::GroupLeader(request) => {
-                    crate::signals::handle_group_leader(&mut *c_p, esdp, request);
+                    crate::signals::handle_group_leader(
+                        &mut crate::CP::bif_p(c_p.cast()),
+                        esdp,
+                        request,
+                    );
                 }
                 Signal::Rpc(request) => {
                     cnt += handle_rpc(c_p, request, cnt, limit, &mut yield_);
                 }
                 Signal::Flush => {
-                    let flags = (*c_p).inbox.flags_mut();
+                    let flags = &mut (*c_p).heap.abi.sig_qs.flags;
                     debug_assert!(*flags & crate::receive::FS_FLUSHING_SIGS != 0);
                     *flags |= crate::receive::FS_FLUSHED_SIGS;
                 }
@@ -343,9 +346,9 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
 #[inline(always)]
 pub(crate) unsafe fn erts_proc_sig_fetch(
     c_p: *mut Process,
-    input: &crate::Incoming<Event>,
+    input: &crate::Incoming,
     trace_flags: &std::sync::atomic::AtomicU32,
-    queue: &mut crate::ProcLockGuard<'_, crate::SignalQueue<Event>>,
+    queue: &mut crate::SignalQueue<Event>,
 ) {
     let buffers = input.has_buffers();
     if buffers || !queue.is_empty() {
@@ -359,9 +362,9 @@ pub(crate) unsafe fn erts_proc_sig_fetch(
 #[inline(never)]
 unsafe fn erts_proc_sig_fetch__(
     c_p: *mut Process,
-    input: &crate::Incoming<Event>,
+    input: &crate::Incoming,
     trace_flags: &std::sync::atomic::AtomicU32,
-    queue: &mut crate::ProcLockGuard<'_, crate::SignalQueue<Event>>,
+    queue: &mut crate::SignalQueue<Event>,
     buffers: bool,
 ) {
     // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the
@@ -369,8 +372,7 @@ unsafe fn erts_proc_sig_fetch__(
     unsafe {
         let state = &(*c_p).heap.abi.state;
         if buffers && let Some(args) = input.flush_buffers_locked(queue) {
-            (*c_p)
-                .runtime
+            crate::erl_init::erts_globals()
                 .scheduler()
                 .expect("a running process has a scheduler")
                 .schedule_later_op_args(args);
@@ -381,15 +383,12 @@ unsafe fn erts_proc_sig_fetch__(
             }
             (false, 0)
         } else {
-            let inbox = &mut (*c_p).inbox;
-            let mut cont =
-                SigCont::from_raw(&raw mut (*c_p).heap.abi.sig_qs, &mut inbox.cont_token);
-            inbox.entries.splice_fetched(queue, &mut cont, trace_flags)
+            MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).splice_fetched(queue, trace_flags)
         };
         if spliced {
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut (*c_p).psd,
-                &mut (*c_p).inbox,
+                &mut *crate::Process::psd_at(c_p),
+                &mut (*c_p).heap.abi.sig_qs,
                 (*c_p).heap.abi.self_pid,
             );
         }
@@ -412,27 +411,33 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
     // SAFETY: dirty schedule-out holds MAIN. Detach each list node before activating its
     // monitor or sending its reply so no borrow of the PSD survives either operation.
     unsafe {
-        let Some(pending) = pending_suspend(&mut (*c_p).psd).map(std::ptr::from_mut) else {
+        let Some(pending) =
+            pending_suspend(&mut *crate::Process::psd_at(c_p)).map(std::ptr::from_mut)
+        else {
             return;
         };
         let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
         while let Some(monitor) = pop_pending_suspend(&mut (*pending).mon) {
             if state & psflg::EXITING == 0 && monitor.in_table() {
-                crate::suspend::activate(&mut *c_p, monitor.view().suspend_state());
+                crate::suspend::activate(
+                    &mut crate::CP::bif_p(c_p.cast()),
+                    monitor.view().suspend_state(),
+                );
             }
         }
         let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
         while let Some(node) = crate::OwnedSignal::pop_pending(&mut (*pending).sync) {
             sync_suspend_reply(c_p, node, state);
         }
-        free_pending_suspend(&mut (*c_p).psd);
+        free_pending_suspend(&mut *crate::Process::psd_at(c_p));
     }
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
 unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
-    // SAFETY: the live target holds MAIN for the pending request; runtime has node lifetime.
-    let (runtime, sender) = unsafe { ((*c_p).runtime, (*c_p).heap.abi.self_pid) };
+    let runtime = crate::erl_init::erts_globals();
+    // SAFETY: the live target holds MAIN for the pending request.
+    let sender = unsafe { (*c_p).heap.abi.self_pid };
     let (requester, reply) =
         crate::suspend::sync_reply_node(node, crate::native_hooks::from_raw(sender), state);
     let scheduler = runtime
@@ -458,7 +463,7 @@ pub(crate) unsafe fn handle_cont_signals(
     // SAFETY: the caller holds MAIN and owns all projected fields. Each queue projection
     // ends before running any signal handler, which can read or change those fields itself.
     unsafe {
-        let probe = crate::proc_create::raw::signal_probe(c_p);
+        let probe = crate::CP::bif_p(c_p.cast()).proc_ptr();
         let mut limit = limit_in * SIG_REDS_CNT_FACTOR;
         let mut abs_lim = SIG_REDS_CNT_FACTOR * max_reds;
         if limit > abs_lim {
@@ -474,7 +479,7 @@ pub(crate) unsafe fn handle_cont_signals(
         let mut delayed = crate::SavedNMSignals::default();
         loop {
             if let Some(cursor) = &mut tracing
-                && (*c_p).handle_msg_tracing(cursor)
+                && crate::CP::bif_p(c_p.cast()).handle_msg_tracing(cursor)
             {
                 yield_ = true;
                 break;
@@ -483,15 +488,15 @@ pub(crate) unsafe fn handle_cont_signals(
                 break;
             };
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut (*c_p).psd,
-                &mut (*c_p).inbox,
+                &mut *crate::Process::psd_at(c_p),
+                &mut (*c_p).heap.abi.sig_qs,
                 (*c_p).heap.abi.self_pid,
             );
             let op = sigtag::op(tag);
             let cost = match op {
                 sigtag::OP_ADJ_MSGQ => {
                     let min_adj_limit = SIG_REDS_CNT_FACTOR * crate::process::CONTEXT_REDS / 6;
-                    let entries = &(*c_p).inbox.entries;
+                    let entries = &MessageQueue::new(&mut (*c_p).heap.abi.sig_qs);
                     let adj_limit = if entries
                         .next_of(next)
                         .and_then(|field| entries.tag_at(field))
@@ -503,15 +508,14 @@ pub(crate) unsafe fn handle_cont_signals(
                     };
                     let adj_cnt = match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => crate::natives::sys::handle_cla(
-                            &mut *c_p,
+                            &mut crate::CP::bif_p(c_p.cast()),
                             next,
                             signal,
                             adj_limit,
                             &mut delayed,
                         ),
                         sigtag::TYPE_OFF_HEAP => crate::natives::sys::handle_move_msgq_off_heap(
-                            &mut (*c_p).inbox.entries,
-                            sig_cont(c_p),
+                            &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                             &(*c_p).heap.abi.state,
                             next,
                             signal,
@@ -526,8 +530,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 sigtag::OP_RECV_MARK => {
                     save_in_msgq &= !Process::handle_recv_marker(
-                        &mut (*c_p).heap.abi.sig_qs.recv_mrk_blk,
-                        &mut (*c_p).inbox,
+                        &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                         next,
                         signal,
                     );
@@ -549,7 +552,12 @@ pub(crate) unsafe fn handle_cont_signals(
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     // The dispatch at erl_proc_sig_queue.c:6796 charges the base iteration.
                     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-                        (*c_p).handle_signal(esdp, event.payload, next, tracing.is_some());
+                        crate::CP::bif_p(c_p.cast()).handle_signal(
+                            esdp,
+                            event.payload,
+                            next,
+                            tracing.is_some(),
+                        );
                     });
                     0
                 }
@@ -561,21 +569,24 @@ pub(crate) unsafe fn handle_cont_signals(
                     if ack {
                         // erl_proc_sig_queue.c:6733 (ERTS_SIG_Q_OP_UNLINK_ACK): release the
                         // matching link before destroying the unlink operation.
-                        let cost = Process::handle_unlink_ack_signal(&mut (*c_p).links, from, id);
+                        let cost = Process::handle_unlink_ack_signal(
+                            &mut *Process::links_at(c_p),
+                            from,
+                            id,
+                        );
                         drop(unlink_op);
                         cost
                     } else {
                         // erl_proc_sig_queue.c:6697-6724 (ERTS_SIG_Q_OP_UNLINK).
-                        let removed = (*c_p).links.delete_if(from, |mut link| {
+                        let removed = (*Process::links_at(c_p)).delete_if(from, |mut link| {
                             if link.view().unlinking() != 0 {
                                 return false;
                             }
                             if link.view().is_priority() {
                                 link.set_priority(false);
                                 Process::prio_item_deleted(
-                                    &mut (*c_p).inbox,
-                                    &mut (*c_p).psd,
-                                    &mut (*c_p).heap.abi.sig_qs.recv_mrk_blk,
+                                    &mut (*c_p).heap.abi.sig_qs,
+                                    &mut *crate::Process::psd_at(c_p),
                                     crate::receive::PrioItemType::Link,
                                 );
                             }
@@ -594,7 +605,7 @@ pub(crate) unsafe fn handle_cont_signals(
                         let cost = if removed.is_some() { 4 } else { 0 };
                         drop(removed);
                         Process::reply_unlink(
-                            &(*c_p).psd,
+                            &*crate::Process::psd_at(c_p),
                             &mut (*c_p).heap.abi.fcalls,
                             probe.process(),
                             from,
@@ -609,7 +620,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
                     let from = Pid::from_internal(link.view().other());
-                    if let Err(duplicate) = (*c_p).links.lookup_insert(link) {
+                    if let Err(duplicate) = (*Process::links_at(c_p)).lookup_insert(link) {
                         drop(duplicate);
                     } else if crate::trace::is_traced_word(
                         probe.erts_trace_flags(),
@@ -626,16 +637,16 @@ pub(crate) unsafe fn handle_cont_signals(
                     let target = crate::proc_create::ProcessMonitorData::take_signal_half(node);
                     if sigtag::ty(tag) == sigtag::TYPE_MON_SUSPEND {
                         let monitor = target.suspend_monitor();
-                        (*c_p).lt_monitors.insert(target);
-                        (*c_p).handle_suspend(monitor, &mut yield_);
+                        (*Process::lt_monitors_at(c_p)).insert(target);
+                        crate::CP::bif_p(c_p.cast()).handle_suspend(monitor, &mut yield_);
                         if yield_ {
                             cnt += 3;
                             break;
                         }
                     } else {
                         Process::insert_target_process_monitor_half(
-                            &mut (*c_p).monitors,
-                            &mut (*c_p).lt_monitors,
+                            &mut *Process::monitors_at(c_p),
+                            &mut *Process::lt_monitors_at(c_p),
                             target,
                         );
                     }
@@ -646,8 +657,13 @@ pub(crate) unsafe fn handle_cont_signals(
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
                     let origin = crate::proc_create::ProcessMonitorData::take_signal_half(node);
                     if kind == sigtag::TYPE_MON_SUSPEND {
-                        if let Some(target) = (*c_p).lt_monitors.remove_target_of(&origin) {
-                            crate::suspend::release(&mut *c_p, target.view().suspend_state());
+                        if let Some(target) =
+                            (*Process::lt_monitors_at(c_p)).remove_target_of(&origin)
+                        {
+                            crate::suspend::release(
+                                &mut crate::CP::bif_p(c_p.cast()),
+                                target.view().suspend_state(),
+                            );
                             crate::proc_create::ProcessMonitor::release_both(origin, target);
                             2
                         } else {
@@ -655,8 +671,8 @@ pub(crate) unsafe fn handle_cont_signals(
                         }
                     } else {
                         Process::remove_demonitored_target_half(
-                            &mut (*c_p).monitors,
-                            &mut (*c_p).lt_monitors,
+                            &mut *Process::monitors_at(c_p),
+                            &mut *Process::lt_monitors_at(c_p),
                             origin,
                             kind,
                         )
@@ -667,7 +683,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 {
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
                     let target = crate::proc_create::ProcessMonitorData::take_signal_half(node);
-                    crate::suspend::suspendee_down(&mut (*c_p).monitors, target);
+                    crate::suspend::suspendee_down(&mut *Process::monitors_at(c_p), target);
                     2
                 }
                 sigtag::OP_SYNC_SUSPEND
@@ -677,7 +693,8 @@ pub(crate) unsafe fn handle_cont_signals(
                     ) =>
                 {
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
-                    if let Some(pending) = crate::proc_create::raw::pending_suspend(&mut (*c_p).psd)
+                    if let Some(pending) =
+                        crate::proc_create::raw::pending_suspend(&mut *crate::Process::psd_at(c_p))
                     {
                         node.push_pending(&mut pending.sync);
                     } else {
@@ -695,16 +712,16 @@ pub(crate) unsafe fn handle_cont_signals(
                         unreachable!("distributed demonitor signal");
                     };
                     1 + 2 * i32::from(crate::dist::handle_dist_demonitor(
-                        &mut (*c_p).monitors,
+                        &mut *Process::monitors_at(c_p),
                         *reference,
                     ))
                 }
                 sigtag::OP_FLUSH => {
                     // erl_proc_sig_queue.c:6853-6865: set FS_FLUSHED_SIGS and go to stop.
                     drop(sig_cont(c_p).remove_nm_sig(signal, None));
-                    let inbox = &mut (*c_p).inbox;
-                    debug_assert!(inbox.flags() & crate::receive::FS_FLUSHING_SIGS != 0);
-                    *inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
+                    let qs = &mut (*c_p).heap.abi.sig_qs;
+                    debug_assert!(qs.flags & crate::receive::FS_FLUSHING_SIGS != 0);
+                    qs.flags |= crate::receive::FS_FLUSHED_SIGS;
                     break;
                 }
                 sigtag::OP_IS_ALIVE => {
@@ -714,16 +731,27 @@ pub(crate) unsafe fn handle_cont_signals(
                     });
                     0
                 }
-                sigtag::OP_ALTACT_MSG => (*c_p).handle_altact_msg(signal, next, tracing.is_some()),
+                sigtag::OP_ALTACT_MSG => {
+                    crate::CP::bif_p(c_p.cast()).handle_altact_msg(signal, next, tracing.is_some())
+                }
                 sigtag::OP_DIST_SPAWN_REPLY => {
-                    (*c_p).handle_dist_spawn_reply(signal, tracing.is_some()) - 1
+                    crate::CP::bif_p(c_p.cast()).handle_dist_spawn_reply(signal, tracing.is_some())
+                        - 1
                 }
                 sigtag::OP_MONITOR_DOWN if sigtag::ty(tag) == sigtag::TYPE_GEN_EXIT => {
-                    (*c_p).convert_prepared_down_message(next, signal, tracing.is_some())
+                    crate::CP::bif_p(c_p.cast()).convert_prepared_down_message(
+                        next,
+                        signal,
+                        tracing.is_some(),
+                    )
                 }
                 sigtag::OP_EXIT | sigtag::OP_EXIT_LINKED if sigtag::is_gen_exit(tag) => {
-                    let (cost, exited) =
-                        (*c_p).handle_exit_signal(next, signal, tag, tracing.is_some());
+                    let (cost, exited) = crate::CP::bif_p(c_p.cast()).handle_exit_signal(
+                        next,
+                        signal,
+                        tag,
+                        tracing.is_some(),
+                    );
                     if exited {
                         cnt += cost + 1;
                         break;
@@ -733,17 +761,17 @@ pub(crate) unsafe fn handle_cont_signals(
                 sigtag::OP_PERSISTENT_MON_MSG => {
                     // Port of erts/emulator/beam/erl_proc_sig_queue.c:5170,6516
                     // (handle_persistent_mon_msg, ERTS_SIG_Q_OP_PERSISTENT_MON_MSG).
-                    let (term, count) = (*c_p).inbox.entries.with_signal_at(next, |event, _| {
-                        let Signal::PersistentMonitorMessage { key, message } = event.payload
-                        else {
-                            unreachable!("persistent monitor message");
-                        };
-                        let count = (*c_p)
-                            .monitors
-                            .get(key)
-                            .map_or(0, |mon| mon.nodes_monitor_count());
-                        (message, count)
-                    });
+                    let (term, count) = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
+                        .with_signal_at(next, |event, _| {
+                            let Signal::PersistentMonitorMessage { key, message } = event.payload
+                            else {
+                                unreachable!("persistent monitor message");
+                            };
+                            let count = (*Process::monitors_at(c_p))
+                                .get(key)
+                                .map_or(0, |mon| mon.nodes_monitor_count());
+                            (message, count)
+                        });
                     if count == 0 {
                         drop(sig_cont(c_p).remove_nm_sig(signal, None));
                         2
@@ -754,9 +782,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             MessageWords::prepared(term),
                             traced,
                         );
-                        let field = (*c_p)
-                            .inbox
-                            .entries
+                        let field = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
                             .next_of(next)
                             .expect("converted message");
                         let words = arinsal_term::size_object(term);
@@ -788,24 +814,28 @@ pub(crate) unsafe fn handle_cont_signals(
                         }
                         if !traced {
                             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                                &mut (*c_p).psd,
-                                &mut (*c_p).inbox,
+                                &mut *crate::Process::psd_at(c_p),
+                                &mut (*c_p).heap.abi.sig_qs,
                                 (*c_p).heap.abi.self_pid,
                             );
                         }
-                        Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
+                        probe
+                            .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
                         1
                     }
                 }
                 sigtag::OP_NIF_SELECT => {
                     // erl_proc_sig_queue.c:6949-6968 (OP_NIF_SELECT).
-                    let term = (*c_p).inbox.entries.with_signal_at(next, |_, fragment| {
-                        let (term, fd) = fragment
-                            .expect("prepared NIF select fragment")
-                            .nif_select_data();
-                        crate::check_io::erts_io_handle_nif_select(fd);
-                        term
-                    });
+                    let term = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).with_signal_at(
+                        next,
+                        |_, fragment| {
+                            let (term, fd) = fragment
+                                .expect("prepared NIF select fragment")
+                                .nif_select_data();
+                            crate::check_io::erts_io_handle_nif_select(fd);
+                            term
+                        },
+                    );
                     sig_cont(c_p).convert_prepared_sig_to_msg(
                         signal,
                         MessageWords::prepared(term),
@@ -813,12 +843,12 @@ pub(crate) unsafe fn handle_cont_signals(
                     );
                     if tracing.is_none() {
                         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                            &mut (*c_p).psd,
-                            &mut (*c_p).inbox,
+                            &mut *crate::Process::psd_at(c_p),
+                            &mut (*c_p).heap.abi.sig_qs,
                             (*c_p).heap.abi.self_pid,
                         );
                     }
-                    Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
+                    probe.erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
                     4
                 }
                 sigtag::OP_TRACE_CHANGE_STATE => {
@@ -840,7 +870,12 @@ pub(crate) unsafe fn handle_cont_signals(
                     match event.payload {
                         Signal::Rpc(rpc) => handle_rpc(c_p, rpc, cnt, limit, &mut yield_),
                         payload => crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-                            (*c_p).handle_signal(esdp, payload, next, tracing.is_some())
+                            crate::CP::bif_p(c_p.cast()).handle_signal(
+                                esdp,
+                                payload,
+                                next,
+                                tracing.is_some(),
+                            )
                         }),
                     }
                 }
@@ -848,7 +883,7 @@ pub(crate) unsafe fn handle_cont_signals(
             cnt += cost + 1;
             if cnt > limit
                 && !Process::stretch_limit(
-                    &(*c_p).inbox,
+                    &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                     abs_lim,
                     &mut limit,
                     cont,
@@ -861,17 +896,15 @@ pub(crate) unsafe fn handle_cont_signals(
         }
         if let Some(cursor) = &mut tracing {
             if sig_cont(c_p).handled_marker_at(*cursor) {
-                *cursor = (*c_p)
-                    .inbox
-                    .entries
+                *cursor = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
                     .next_of(*cursor)
                     .expect("queued marker");
             }
         } else {
             sig_cont(c_p).account_message_run();
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut (*c_p).psd,
-                &mut (*c_p).inbox,
+                &mut *crate::Process::psd_at(c_p),
+                &mut (*c_p).heap.abi.sig_qs,
                 (*c_p).heap.abi.self_pid,
             );
         }
@@ -903,14 +936,13 @@ pub(crate) unsafe fn handle_cont_signals(
         }
         *statep = state;
         // Port of erl_proc_sig_queue.c:7146-7150: the save pointer does not stay at a marker.
-        (*c_p)
-            .inbox
-            .pass_markers_at_save(&mut (*c_p).psd, &mut (*c_p).heap.abi.sig_qs.recv_mrk_blk);
+        MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
+            .pass_markers_at_save(&mut *crate::Process::psd_at(c_p));
         // Port of erl_proc_sig_queue.c:7151-7153: a hibernated process with messages is made active.
-        if !(*c_p).inbox.is_empty()
+        if !MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).is_empty()
             && (*c_p).heap.abi.flags & arinsal_term::pflags::F_HIBERNATED != 0
         {
-            Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
+            probe.erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
         }
         // Port of erl_proc_sig_queue.c:7160-7172: report consumed reductions.
         *reds = cnt / SIG_REDS_CNT_FACTOR + 1;

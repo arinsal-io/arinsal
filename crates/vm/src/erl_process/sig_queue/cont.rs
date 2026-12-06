@@ -20,12 +20,6 @@ use super::{
     InqField, NextField, NodePtr, OwnedSignal, RecvMarker, Sig, SignalHost, SignalNode, SignalQueue,
 };
 
-/// The borrow the views of a process's middle queue hold: a zero-sized field of the process
-/// next to its prefix, so the nodes a view lends stay apart from borrows of the rest of the
-/// prefix (the collector roots the messages of the middle queue while it rewrites the heap).
-#[derive(Debug, Default)]
-pub struct SigContToken(());
-
 /// `ErtsSavedNMSignals` for one call to `erts_proc_sig_handle_incoming`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (save_delayed_nm_signal), OTP-29.1.1.
 pub struct SavedNMSignals<T: SignalHost> {
@@ -79,7 +73,7 @@ impl<T: SignalHost> Drop for SavedNMSignals<T> {
 /// `c_p->sig_qs.cont`, for change.
 pub struct SigCont<'a, T: SignalHost> {
     qs: NonNull<ErtsSignalPrivQueues>,
-    _queue: PhantomData<(&'a mut SigContToken, &'a mut T)>,
+    _queue: PhantomData<(&'a mut ErtsSignalPrivQueues, &'a mut T)>,
 }
 
 /// `c_p->sig_qs.cont`, read only.
@@ -135,17 +129,14 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
 }
 
 impl<'a, T: SignalHost> SigCont<'a, T> {
-    /// The middle queue of `qs`; `token` is the process's borrow of it, held for `'a`.
+    /// The middle queue of `qs` (`c_p->sig_qs`).
     #[inline(always)]
-    pub fn new(qs: &mut ErtsSignalPrivQueues, token: &'a mut SigContToken) -> Self {
-        Self::from_bound(NonNull::from(qs), token)
+    pub fn new(qs: &'a mut ErtsSignalPrivQueues) -> Self {
+        Self::from_bound(NonNull::from(qs))
     }
 
-    pub(super) fn from_bound(
-        qs: NonNull<ErtsSignalPrivQueues>,
-        token: &'a mut SigContToken,
-    ) -> Self {
-        let _ = token;
+    #[inline(always)]
+    pub(super) fn from_bound(qs: NonNull<ErtsSignalPrivQueues>) -> Self {
         Self {
             qs,
             _queue: PhantomData,

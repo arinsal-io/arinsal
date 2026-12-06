@@ -1,7 +1,6 @@
 //! Iterative comparison and object sizing.
 // Port of erts/emulator/beam/utils.c, OTP-29.1.1.
 use crate::FunRef;
-use crate::identity::node_order;
 use crate::raw::estack::{ErtsEStack, read_size_word};
 use crate::raw::{
     WStackDefault, WordStack, eq_array_words, eq_map_arrays, hashmap_iterator_init,
@@ -13,7 +12,6 @@ use crate::{
     MAP, NEG_BIG, POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
 };
 use smallvec::SmallVec;
-use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
 /// Add two small integers, preserving their tag and detecting 60-bit overflow.
@@ -122,70 +120,73 @@ impl Integer {
     }
 }
 
-fn cmp_magnitude(a: &Integer, b: &Integer) -> Ordering {
+/// `x < y ? -1 : x > y ? 1 : 0`, the three-way result of erts' `I_comp`, `erts_float_comp` and
+/// the `a < b ? -1 : 1` branches of `erts_cmp_compound`.
+#[inline(always)]
+fn sign3<T: PartialOrd>(x: T, y: T) -> isize {
+    (x > y) as isize - (x < y) as isize
+}
+
+// Port of erts/emulator/beam/big.c (I_comp), OTP-29.1.1: size first, then digits from the top.
+fn cmp_magnitude(a: &Integer, b: &Integer) -> isize {
     let alen = a.magnitude_len();
     let blen = b.magnitude_len();
-    alen.cmp(&blen).then_with(|| {
-        (0..alen)
-            .rev()
-            .map(|index| a.magnitude_digit(index).cmp(&b.magnitude_digit(index)))
-            .find(|order| *order != Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
-    })
+    if alen != blen {
+        return sign3(alen, blen);
+    }
+    for index in (0..alen).rev() {
+        let (x, y) = (a.magnitude_digit(index), b.magnitude_digit(index));
+        if x != y {
+            return sign3(x, y);
+        }
+    }
+    0
 }
 
 /// Compare integer magnitudes without considering signs.
 ///
 /// Port of erts/emulator/beam/erl_arith.c:1208 (`big_ucomp`), OTP-29.1.1.
-pub fn integer_magnitude_cmp(a: Term, b: Term) -> Option<Ordering> {
+pub fn integer_magnitude_cmp(a: Term, b: Term) -> Option<isize> {
     match (number(a)?, number(b)?) {
         (Number::Integer(a), Number::Integer(b)) => Some(cmp_magnitude(&a, &b)),
         _ => None,
     }
 }
 
-fn integer_cmp(a: &Integer, b: &Integer) -> Ordering {
+fn integer_cmp(a: &Integer, b: &Integer) -> isize {
     if a.zero() && b.zero() {
-        return Ordering::Equal;
+        return 0;
     }
     match (a.negative(), b.negative()) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
+        (true, false) => -1,
+        (false, true) => 1,
         (negative, _) => {
             let order = cmp_magnitude(a, b);
-            if negative { order.reverse() } else { order }
+            if negative { -order } else { order }
         }
     }
 }
 
-fn integer_float_cmp(n: &Integer, f: f64) -> Ordering {
+fn integer_float_cmp(n: &Integer, f: f64) -> isize {
     if f.is_nan() {
-        return Ordering::Less;
+        return -1;
     }
     if f.is_infinite() {
-        return if f.is_sign_positive() {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
+        return if f.is_sign_positive() { -1 } else { 1 };
     }
     if f == 0.0 {
         return if n.zero() {
-            Ordering::Equal
+            0
         } else if n.negative() {
-            Ordering::Less
+            -1
         } else {
-            Ordering::Greater
+            1
         };
     }
     let n_negative = n.negative();
     let f_negative = f.is_sign_negative();
     if n_negative != f_negative {
-        return if n_negative {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
+        return if n_negative { -1 } else { 1 };
     }
 
     // Compare unsigned limb magnitudes with the exact IEEE-754 significand.
@@ -205,57 +206,84 @@ fn integer_float_cmp(n: &Integer, f: f64) -> Ordering {
         let low = shifted as u64;
         let high = (shifted >> 64) as u64;
         let high_index = if high != 0 { base + 1 } else { base };
-        n.magnitude_len().cmp(&(high_index + 1)).then_with(|| {
-            (0..=high_index)
-                .rev()
-                .map(|index| {
-                    let float_digit = if index == base {
-                        low
-                    } else if index == base + 1 {
-                        high
-                    } else {
-                        0
-                    };
-                    n.magnitude_digit(index).cmp(&float_digit)
-                })
-                .find(|order| *order != Ordering::Equal)
-                .unwrap_or(Ordering::Equal)
-        })
+        let size_order = sign3(n.magnitude_len(), high_index + 1);
+        if size_order != 0 {
+            size_order
+        } else {
+            let mut order = 0;
+            for index in (0..=high_index).rev() {
+                let float_digit = if index == base {
+                    low
+                } else if index == base + 1 {
+                    high
+                } else {
+                    0
+                };
+                let digit = n.magnitude_digit(index);
+                if digit != float_digit {
+                    order = sign3(digit, float_digit);
+                    break;
+                }
+            }
+            order
+        }
     } else {
         let fractional_bits = (-shift) as usize;
         let float_exponent =
             (63 - significand.leading_zeros() as usize) as i32 - fractional_bits as i32;
         if n.zero() {
-            Ordering::Less
+            -1
         } else if float_exponent < 0 {
-            Ordering::Greater
+            1
         } else {
             let integer_bits = (n.magnitude_len() - 1) * 64
                 + (64 - n.magnitude_digit(n.magnitude_len() - 1).leading_zeros() as usize);
             let float_bits = float_exponent as usize + 1;
-            integer_bits.cmp(&float_bits).then_with(|| {
+            let bits_order = sign3(integer_bits, float_bits);
+            if bits_order != 0 {
+                bits_order
+            } else {
                 let floor = significand >> fractional_bits;
                 let floor_order = cmp_magnitude(n, &Integer::Small(floor as i64));
-                if floor_order != Ordering::Equal {
+                if floor_order != 0 {
                     floor_order
                 } else {
                     let fractional_mask = (1_u64 << fractional_bits) - 1;
                     if significand & fractional_mask == 0 {
-                        Ordering::Equal
+                        0
                     } else {
-                        Ordering::Less
+                        -1
                     }
                 }
-            })
+            }
         }
     };
     if n_negative {
-        magnitude_order.reverse()
+        -magnitude_order
     } else {
         magnitude_order
     }
 }
-fn number_cmp(a: Term, b: Term, exact: bool) -> Ordering {
+// Port of erts/emulator/beam/erl_utils.h (erts_float_exact_sortable, erts_float_comp),
+// OTP-29.1.1: exact order sorts the IEEE bits as unsigned (-0.0 < 0.0), loose order is `<`/`==`.
+#[inline(always)]
+fn float_cmp(a: f64, b: f64, exact: bool) -> isize {
+    if exact {
+        let sortable = |f: f64| {
+            let bits = f.to_bits();
+            if bits >> 63 != 0 {
+                !bits
+            } else {
+                bits ^ (1 << 63)
+            }
+        };
+        sign3(sortable(a), sortable(b))
+    } else {
+        sign3(a, b)
+    }
+}
+
+fn number_cmp(a: Term, b: Term, exact: bool) -> isize {
     // erts dispatches by the boxed numeric header before decoding either payload.
     // Exact ordering can therefore resolve integer/float pairs without reading them.
     // Port of erts/emulator/beam/utils.c:2110-2144 (erts_cmp_compound), OTP-29.1.1.
@@ -270,70 +298,52 @@ fn number_cmp(a: Term, b: Term, exact: bool) -> Ordering {
         let a_float = a.header().is_some_and(|header| header & 63 == FLOAT);
         let b_float = b.header().is_some_and(|header| header & 63 == FLOAT);
         if a_float != b_float {
-            return if a_float {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
+            return if a_float { 1 } else { -1 };
         }
     }
     match (number(a).unwrap(), number(b).unwrap()) {
         (Number::Integer(a), Number::Integer(b)) => integer_cmp(&a, &b),
-        (Number::Float(a), Number::Float(b)) => {
-            let c = a.total_cmp(&b);
-            if !exact && a == b { Ordering::Equal } else { c }
-        }
-        (Number::Integer(_), Number::Float(_)) if exact => Ordering::Less,
-        (Number::Float(_), Number::Integer(_)) if exact => Ordering::Greater,
-        (Number::Integer(a), Number::Float(b)) => {
-            if exact {
-                return Ordering::Less;
-            }
-            integer_float_cmp(&a, b)
-        }
-        (Number::Float(a), Number::Integer(b)) => {
-            if exact {
-                return Ordering::Greater;
-            }
-            integer_float_cmp(&b, a).reverse()
-        }
+        (Number::Float(a), Number::Float(b)) => float_cmp(a, b, exact),
+        (Number::Integer(_), Number::Float(_)) if exact => -1,
+        (Number::Float(_), Number::Integer(_)) if exact => 1,
+        (Number::Integer(a), Number::Float(b)) => integer_float_cmp(&a, b),
+        (Number::Float(a), Number::Integer(b)) => -integer_float_cmp(&b, a),
     }
 }
 
 // Port of erts/emulator/beam/big.c:3375-3391 (big_comp), OTP-29.1.1.
 // Compare the heap digits in place; materializing another digit vector adds two copies.
-fn bignum_cmp(a: Term, b: Term, a_negative: bool, b_negative: bool) -> Option<Ordering> {
+fn bignum_cmp(a: Term, b: Term, a_negative: bool, b_negative: bool) -> Option<isize> {
     if a_negative != b_negative {
-        return Some(if a_negative {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        });
+        return Some(if a_negative { -1 } else { 1 });
     }
     let magnitude = a.with_bignum_digits_mut(|left| {
         b.with_bignum_digits_mut(|right| {
-            left.len()
-                .cmp(&right.len())
-                .then_with(|| left.iter().rev().cmp(right.iter().rev()))
+            if left.len() != right.len() {
+                return sign3(left.len(), right.len());
+            }
+            for (x, y) in left.iter().rev().zip(right.iter().rev()) {
+                if x != y {
+                    return sign3(*x, *y);
+                }
+            }
+            0
         })
     })??;
-    Some(if a_negative {
-        magnitude.reverse()
-    } else {
-        magnitude
-    })
+    Some(if a_negative { -magnitude } else { magnitude })
 }
 
-fn bits_cmp(a: Term, b: Term, eq_only: bool) -> Ordering {
-    // Port of erts/emulator/beam/erl_bits.h:560 and erl_bits.c:2293-2372,
-    // OTP-29.1.1. The offsets belong to the compared bitstrings, including
-    // SUB_BITS views over a byte-aligned literal or reference binary.
+// Port of erts/emulator/beam/erl_bits.h:560 (erts_cmp_bits) and erl_bits.c:2293 (erts_cmp_bits__),
+// OTP-29.1.1, as the length-then-bits order of erts_cmp_compound's bitstring case. The offsets
+// belong to the compared bitstrings, including SUB_BITS views over a byte-aligned literal or
+// reference binary.
+fn bits_cmp(a: Term, b: Term, eq_only: bool) -> isize {
     // SAFETY: comparison requires both owning heaps to remain live.
     let a = unsafe { a.binary_ref().unwrap() };
     // SAFETY: comparison requires both owning heaps to remain live.
     let b = unsafe { b.binary_ref().unwrap() };
-    let length_order = a.bit_len().cmp(&b.bit_len());
-    if eq_only && length_order != Ordering::Equal {
+    let length_order = sign3(a.bit_len(), b.bit_len());
+    if eq_only && length_order != 0 {
         return length_order;
     }
     let common_bits = a.bit_len().min(b.bit_len());
@@ -341,17 +351,17 @@ fn bits_cmp(a: Term, b: Term, eq_only: bool) -> Ordering {
     if (a_start | b_start | common_bits).is_multiple_of(8) {
         let a_bytes = &a.bytes()[a_start / 8..][..common_bits / 8];
         let b_bytes = &b.bytes()[b_start / 8..][..common_bits / 8];
+        // The slice order is `sys_memcmp`: its Ordering is the memcmp sign (-1/0/1).
         let order = a_bytes.cmp(b_bytes);
-        if order != Ordering::Equal {
-            return order;
+        if order.is_ne() {
+            return order as isize;
         }
     } else {
         for i in 0..common_bits {
             let a_bit = (a.bytes()[(a_start + i) / 8] >> (7 - (a_start + i) % 8)) & 1;
             let b_bit = (b.bytes()[(b_start + i) / 8] >> (7 - (b_start + i) % 8)) & 1;
-            match a_bit.cmp(&b_bit) {
-                Ordering::Equal => {}
-                c => return c,
+            if a_bit != b_bit {
+                return sign3(a_bit, b_bit);
             }
         }
     }
@@ -372,7 +382,7 @@ fn bits_eq(a: Term, b: Term) -> bool {
         return a_ref.bytes()[a_start / 8..][..size / 8]
             == b_ref.bytes()[b_start / 8..][..size / 8];
     }
-    bits_cmp(a, b, true) == Ordering::Equal
+    bits_cmp(a, b, true) == 0
 }
 pub(crate) struct Children {
     ptr: *const u64,
@@ -669,7 +679,7 @@ fn size_object_estack_growth_matches_erts() {
         similar_asserts::assert_eq!(size_object(term), expected, "tuple width {width}");
 
         let mut destination = VecHeap::new();
-        let copy = crate::copy_term(term, &mut destination).unwrap();
+        let copy = crate::copy_term(term, &mut destination);
         assert!(exact_eq(term, copy), "tuple width {width}");
         similar_asserts::assert_eq!(destination.used_words(), expected, "tuple width {width}");
     }
@@ -881,7 +891,17 @@ fn localize_identity(identity: Identity) -> Identity {
     }
 }
 
-fn identity_cmp(a: Identity, b: Identity) -> Ordering {
+// Port of erts/emulator/beam/utils.c (CMP_NODES and the pid/port/ref cases of erts_cmp_compound),
+// OTP-29.1.1: `RETURN_NEQ(erts_cmp_atoms(sysname))`, then `creation < ? -1 : 1`.
+#[inline]
+fn cmp_nodes(an: crate::Atom, ac: u32, bn: crate::Atom, bc: u32) -> isize {
+    if an != bn {
+        return global_atoms().cmp_atoms(an, bn);
+    }
+    sign3(ac, bc)
+}
+
+fn identity_cmp(a: Identity, b: Identity) -> isize {
     match (localize_identity(a), localize_identity(b)) {
         (
             Identity::Pid {
@@ -896,11 +916,15 @@ fn identity_cmp(a: Identity, b: Identity) -> Ordering {
                 index: bi,
                 serial: bser,
             },
-        ) => aser
-            .cmp(&bser)
-            .then(ai.cmp(&bi))
-            .then(node_order(an, bn))
-            .then(ac.cmp(&bc)),
+        ) => {
+            if aser != bser {
+                return sign3(aser, bser);
+            }
+            if ai != bi {
+                return sign3(ai, bi);
+            }
+            cmp_nodes(an, ac, bn, bc)
+        }
         (
             Identity::Port {
                 node: an,
@@ -912,7 +936,10 @@ fn identity_cmp(a: Identity, b: Identity) -> Ordering {
                 creation: bc,
                 id: bi,
             },
-        ) => node_order(an, bn).then(ac.cmp(&bc)).then(ai.cmp(&bi)),
+        ) => {
+            let nodes = cmp_nodes(an, ac, bn, bc);
+            if nodes != 0 { nodes } else { sign3(ai, bi) }
+        }
         (
             Identity::Ref {
                 node: an,
@@ -931,12 +958,21 @@ fn identity_cmp(a: Identity, b: Identity) -> Ordering {
             while other.last() == Some(&0) && other.len() > 1 {
                 other.pop();
             }
-            node_order(an, bn)
-                .then(ac.cmp(&bc))
-                .then(ids.len().cmp(&other.len()))
-                .then_with(|| ids.iter().rev().cmp(other.iter().rev()))
+            let nodes = cmp_nodes(an, ac, bn, bc);
+            if nodes != 0 {
+                return nodes;
+            }
+            if ids.len() != other.len() {
+                return sign3(ids.len(), other.len());
+            }
+            for (x, y) in ids.iter().rev().zip(other.iter().rev()) {
+                if x != y {
+                    return sign3(*x, *y);
+                }
+            }
+            0
         }
-        _ => Ordering::Equal,
+        _ => 0,
     }
 }
 /// Alias for the number of words in a flattened copy.
@@ -946,31 +982,37 @@ pub fn flat_size(term: Term) -> usize {
 /// Compare Erlang terms in term order. Port of `utils.c:1654` (`erts_cmp`),
 /// OTP-29.1.1, for the implemented term classes.
 #[inline]
-pub fn cmp(a: Term, b: Term) -> Ordering {
+pub fn cmp(a: Term, b: Term) -> isize {
     // Port of erts/emulator/beam/erl_utils.h (erts_cmp), OTP-29.1.1: atoms and small integers
     // are compared inline; everything else goes to the out-of-line erts_cmp_compound.
     if let (Some(x), Some(y)) = (a.as_atom(), b.as_atom()) {
         return if a == b {
-            Ordering::Equal
+            0
         } else {
             global_atoms().cmp_atoms(x, y)
         };
     }
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-        return x.cmp(&y);
+        return (x - y) as isize;
+    }
+    if let (Some(x), Some(y)) = (a.float_value(), b.float_value()) {
+        return float_cmp(x, y, false);
     }
     cmp_compound(a, b, false, false)
 }
 /// Compare Erlang terms using exact numeric ordering, including nested terms.
 ///
 /// This is the ordering used by `erts_internal:cmp_term/2` and map keys.
-pub fn cmp_exact(a: Term, b: Term) -> Ordering {
+pub fn cmp_exact(a: Term, b: Term) -> isize {
     // Keep the same immediate path as cmp before constructing the compound work stack.
     if let (Some(left), Some(right)) = (a.as_atom(), b.as_atom()) {
         return global_atoms().cmp_atoms(left, right);
     }
     if let (Some(left), Some(right)) = (a.as_small(), b.as_small()) {
-        return left.cmp(&right);
+        return (left - right) as isize;
+    }
+    if let (Some(left), Some(right)) = (a.float_value(), b.float_value()) {
+        return float_cmp(left, right, true);
     }
     if let Some(order) = cmp_tuple_immediates(a, b) {
         return order;
@@ -981,14 +1023,14 @@ pub fn cmp_exact(a: Term, b: Term) -> Ordering {
 // Port of utils.c:2466-2491 (erts_cmp_compound, term_array), OTP-29.1.1.
 // erts scans equal tuple fields and resolves atom/small pairs before scheduling a continuation.
 #[inline]
-fn cmp_tuple_immediates(a: Term, b: Term) -> Option<Ordering> {
+fn cmp_tuple_immediates(a: Term, b: Term) -> Option<isize> {
     if a.classify() != TermKind::Tuple || b.classify() != TermKind::Tuple {
         return None;
     }
     // SAFETY: callers retain both tuple terms and their owning heaps for this comparison.
     let (left, right) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
-    let size = left.len().cmp(&right.len());
-    if size != Ordering::Equal {
+    let size = sign3(left.len(), right.len());
+    if size != 0 {
         return Some(size);
     }
     for index in 0..left.len() {
@@ -1000,25 +1042,25 @@ fn cmp_tuple_immediates(a: Term, b: Term) -> Option<Ordering> {
         }
         if let (Some(a), Some(b)) = (a.as_atom(), b.as_atom()) {
             let order = global_atoms().cmp_atoms(a, b);
-            if order != Ordering::Equal {
+            if order != 0 {
                 return Some(order);
             }
             continue;
         }
         if let (Some(a), Some(b)) = (a.as_small(), b.as_small()) {
-            let order = a.cmp(&b);
-            if order != Ordering::Equal {
+            let order = sign3(a, b);
+            if order != 0 {
                 return Some(order);
             }
             continue;
         }
         return None;
     }
-    Some(Ordering::Equal)
+    Some(0)
 }
 
 /// Compares compound terms. In equality mode, only the distinction from `Equal` matters.
-pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
+pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
     // Port of erts/emulator/beam/utils.c:1658-2735 (erts_cmp_compound), OTP-29.1.1.
     let mut pending = CmpStack::new();
     let (mut a, mut b, mut exact) = (a, b, exact);
@@ -1037,7 +1079,7 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
             }};
         }
         if a == b {
-            match pending.resume_result(Ordering::Equal, exact, eq_only) {
+            match pending.resume_result(0, exact, eq_only) {
                 CmpAction::Compare(left, right, next_exact) => {
                     a = left;
                     b = right;
@@ -1054,14 +1096,14 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
             resolve_order!(global_atoms().cmp_atoms(left, right));
         }
         if let (Some(left), Some(right)) = (a.as_small(), b.as_small()) {
-            resolve_order!(left.cmp(&right));
+            resolve_order!(sign3(left, right));
         }
         // Port of the primary-list dispatch in erts/emulator/beam/utils.c:1827-1850,
         // OTP-29.1.1. Common list pairs stay in the tail-recursive path without classifying
         // both terms on every cons cell.
         if a.bits() & 3 == 1 {
             if b.bits() & 3 != 1 {
-                resolve_order!(TermKind::List.cmp(&b.classify()));
+                resolve_order!(TermKind::List as isize - b.classify() as isize);
             }
             // SAFETY: both list cells remain live on their owning heaps for this comparison.
             let (left_head, left_tail) = unsafe { a.cons_ref().unwrap() };
@@ -1080,7 +1122,7 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
             continue 'term;
         }
         if b.bits() & 3 == 1 && !a.header().is_some_and(|header| header & 63 == ARITY) {
-            resolve_order!(a.classify().cmp(&TermKind::List));
+            resolve_order!(a.classify() as isize - TermKind::List as isize);
         }
         // Port of the TAG_PRIMARY_BOXED/ARITYVAL path in erts_cmp_compound,
         // erts/emulator/beam/utils.c:1856-1877, OTP-29.1.1.
@@ -1088,18 +1130,18 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
             && header & 63 == ARITY
         {
             if b.header().is_none_or(|other| other & 63 != ARITY) {
-                resolve_order!(TermKind::Tuple.cmp(&b.classify()));
+                resolve_order!(TermKind::Tuple as isize - b.classify() as isize);
             }
             // SAFETY: both tuple payloads remain live on their owning heaps.
             let (av, bv) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
             // The arity word is the tuple length; erts compares it before walking elements.
-            let arity_order = av.len().cmp(&bv.len());
-            if arity_order != Ordering::Equal {
+            let arity_order = sign3(av.len(), bv.len());
+            if arity_order != 0 {
                 resolve_order!(arity_order);
             }
             match first_cmp_words(av.words(), bv.words(), 0) {
                 Err(order) => resolve_order!(order),
-                Ok(None) => resolve_order!(Ordering::Equal),
+                Ok(None) => resolve_order!(0),
                 Ok(Some((index, left_term, right_term))) => {
                     let next = index + 1;
                     if next < av.len() {
@@ -1113,19 +1155,19 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
         }
         let ak = a.classify();
         let bk = b.classify();
-        let c = ak.cmp(&bk);
-        if c != Ordering::Equal {
+        let c = ak as isize - bk as isize;
+        if c != 0 {
             resolve_order!(c);
         }
         if ak == TermKind::Map {
             let a_hashmap = a.is_hashmap();
             let b_hashmap = b.is_hashmap();
-            let layout_order = a_hashmap.cmp(&b_hashmap);
-            if layout_order != Ordering::Equal {
+            let layout_order = a_hashmap as isize - b_hashmap as isize;
+            if layout_order != 0 {
                 resolve_order!(layout_order);
             }
-            let size_order = crate::hamt::len(a).cmp(&crate::hamt::len(b));
-            if size_order != Ordering::Equal {
+            let size_order = sign3(crate::hamt::len(a), crate::hamt::len(b));
+            if size_order != 0 {
                 resolve_order!(size_order);
             }
             if a_hashmap {
@@ -1140,13 +1182,13 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
                 }
             } else {
                 pending.start_flatmap(a, b, &mut exact);
-                resolve_order!(Ordering::Equal);
+                resolve_order!(0);
             }
         }
         let c = match ak {
             TermKind::Number => number_cmp(a, b, exact),
             TermKind::Atom => global_atoms().cmp_atoms(a.as_atom().unwrap(), b.as_atom().unwrap()),
-            TermKind::Nil => Ordering::Equal,
+            TermKind::Nil => 0,
             TermKind::Pid | TermKind::Port | TermKind::Ref => {
                 identity_cmp(a.identity().unwrap(), b.identity().unwrap())
             }
@@ -1158,19 +1200,26 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
                 let av = unsafe { a.record_ref().unwrap() };
                 // SAFETY: both record definitions and instances remain live.
                 let bv = unsafe { b.record_ref().unwrap() };
-                let c = node_order(av.module(), bv.module())
-                    .then(node_order(av.name(), bv.name()))
-                    .then(av.is_exported().cmp(&bv.is_exported()))
-                    .then(av.len().cmp(&bv.len()));
-                if c != Ordering::Equal {
+                let atoms = global_atoms();
+                let mut c = atoms.cmp_atoms(av.module(), bv.module());
+                if c == 0 {
+                    c = atoms.cmp_atoms(av.name(), bv.name());
+                }
+                if c == 0 {
+                    c = av.is_exported() as isize - bv.is_exported() as isize;
+                }
+                if c == 0 {
+                    c = sign3(av.len(), bv.len());
+                }
+                if c != 0 {
                     resolve_order!(c);
                 }
                 // Port of erts/emulator/beam/erl_record.c:696-769, OTP-29.1.1.
                 for i in 0..av.len() {
                     let ai = av.sorted_index(i).unwrap();
                     let bi = bv.sorted_index(i).unwrap();
-                    let c = node_order(av.key(ai).unwrap(), bv.key(bi).unwrap());
-                    if c != Ordering::Equal {
+                    let c = global_atoms().cmp_atoms(av.key(ai).unwrap(), bv.key(bi).unwrap());
+                    if c != 0 {
                         resolve_order!(c);
                     }
                 }
@@ -1187,7 +1236,7 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
                         ]);
                     }
                 }
-                Ordering::Equal
+                0
             }
             TermKind::Fun => {
                 // SAFETY: both owning heaps retain their fun entries.
@@ -1205,16 +1254,22 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
                             free_vars: bf,
                         },
                     ) => {
-                        let c = node_order(ae.module, be.module)
-                            .then(ae.index.cmp(&be.index))
-                            .then(ae.old_uniq.cmp(&be.old_uniq))
-                            .then(af.len().cmp(&bf.len()));
-                        if c != Ordering::Equal {
+                        let mut c = global_atoms().cmp_atoms(ae.module, be.module);
+                        if c == 0 {
+                            c = sign3(ae.index, be.index);
+                        }
+                        if c == 0 {
+                            c = sign3(ae.old_uniq, be.old_uniq);
+                        }
+                        if c == 0 {
+                            c = sign3(af.len(), bf.len());
+                        }
+                        if c != 0 {
                             resolve_order!(c);
                         }
                         match first_cmp_words(af, bf, 0) {
                             Err(order) => resolve_order!(order),
-                            Ok(None) => Ordering::Equal,
+                            Ok(None) => 0,
                             Ok(Some((index, left_term, right_term))) => {
                                 let next = index + 1;
                                 if next < af.len() {
@@ -1227,18 +1282,24 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
                         }
                     }
                     (FunRef::Export { entry: ae }, FunRef::Export { entry: be }) => {
-                        node_order(ae.module(), be.module())
-                            .then(node_order(ae.function(), be.function()))
-                            .then(ae.arity().cmp(&be.arity()))
+                        let atoms = global_atoms();
+                        let mut c = atoms.cmp_atoms(ae.module(), be.module());
+                        if c == 0 {
+                            c = atoms.cmp_atoms(ae.function(), be.function());
+                        }
+                        if c == 0 {
+                            c = sign3(ae.arity(), be.arity());
+                        }
+                        c
                     }
-                    (FunRef::Local { .. }, FunRef::Export { .. }) => Ordering::Less,
-                    (FunRef::Export { .. }, FunRef::Local { .. }) => Ordering::Greater,
+                    (FunRef::Local { .. }, FunRef::Export { .. }) => -1,
+                    (FunRef::Export { .. }, FunRef::Local { .. }) => 1,
                 }
             }
             TermKind::Map => unreachable!("maps are handled by the map work-stack paths"),
-            _ => a.bits().cmp(&b.bits()),
+            _ => sign3(a.bits(), b.bits()),
         };
-        if c != Ordering::Equal {
+        if c != 0 {
             resolve_order!(c);
         }
         a = b;
@@ -1253,12 +1314,12 @@ struct CmpMapState {
     ap: u64,
     bp: u64,
     min_key: Term,
-    cmp_res: Ordering,
+    cmp_res: isize,
 }
 
 enum CmpAction {
     Compare(Term, Term, bool),
-    Return(Ordering),
+    Return(isize),
 }
 
 // Port of WSTACK_DECLARE(stack) and PSTACK_DECLARE(map_stack, 1) in
@@ -1339,7 +1400,7 @@ impl CmpStack {
         self.map_frames.push(CmpMapState {
             ap: ap.bits(),
             bp: bp.bits(),
-            cmp_res: Ordering::Equal,
+            cmp_res: 0,
             min_key: Term::NON_VALUE,
             atom_keys: 0,
             was_exact: exact,
@@ -1417,9 +1478,9 @@ impl CmpStack {
 
     // Port of pop_next and not_equal rollback in utils.c:2493-2745, OTP-29.1.1.
     #[inline(always)]
-    fn resume_result(&mut self, mut result: Ordering, mut exact: bool, eq_only: bool) -> CmpAction {
+    fn resume_result(&mut self, mut result: isize, mut exact: bool, eq_only: bool) -> CmpAction {
         loop {
-            if result != Ordering::Equal {
+            if result != 0 {
                 if eq_only {
                     return CmpAction::Return(result);
                 }
@@ -1489,7 +1550,7 @@ impl CmpStack {
         let result = first_cmp_words(left, right, 0);
         match result {
             Err(order) => CmpAction::Return(order),
-            Ok(None) => CmpAction::Return(Ordering::Equal),
+            Ok(None) => CmpAction::Return(0),
             Ok(Some((index, left_term, right_term))) => {
                 let next = index + 1;
                 if next < count {
@@ -1510,7 +1571,7 @@ impl CmpStack {
             ap,
             bp,
             min_key: Term::NON_VALUE,
-            cmp_res: Ordering::Equal,
+            cmp_res: 0,
             was_exact: exact,
             rollback: 0,
         });
@@ -1520,11 +1581,11 @@ impl CmpStack {
     fn resume_flatmap_atom_values(
         &mut self,
         count: usize,
-        result: Ordering,
+        result: isize,
         exact: bool,
     ) -> CmpAction {
         let state = self.map_state_mut();
-        if result != Ordering::Equal {
+        if result != 0 {
             state.min_key = Term(read_size_word(state.atom_keys as *const u64));
             state.cmp_res = result;
         }
@@ -1542,8 +1603,9 @@ impl CmpStack {
             state.ap += 8;
             state.bp += 8;
             if state.min_key.is_non_value()
-                || node_order(key.as_atom().unwrap(), state.min_key.as_atom().unwrap())
-                    == Ordering::Less
+                || global_atoms()
+                    .cmp_atoms(key.as_atom().unwrap(), state.min_key.as_atom().unwrap())
+                    < 0
             {
                 let left = Term(read_size_word(left as *const u64));
                 let right = Term(read_size_word(right as *const u64));
@@ -1560,31 +1622,27 @@ impl CmpStack {
     }
 
     // Port of the HASHMAP_PHASE1/2 operations in utils.c:2511-2665, OTP-29.1.1.
-    fn resume_hashmap(&mut self, operation: u64, result: Ordering, exact: &mut bool) -> CmpAction {
+    fn resume_hashmap(&mut self, operation: u64, result: isize, exact: &mut bool) -> CmpAction {
         match operation {
             CMP_HASHMAP_PHASE1_KEYS_OP => {
-                if result != Ordering::Equal {
+                if result != 0 {
                     let state = self.map_state();
                     let hash_order = hashmap_key_hash_order(
                         Some(crate::hamt::leaf_key(Term(state.ap))),
                         Some(crate::hamt::leaf_key(Term(state.bp))),
                     );
-                    let side = if hash_order == Ordering::Equal {
-                        result
-                    } else {
-                        hash_order
-                    };
-                    if side == Ordering::Less {
+                    let side = if hash_order == 0 { result } else { hash_order };
+                    if side < 0 {
                         let ap = hashmap_iterator_next(&mut self.work);
                         let state = self.map_state_mut();
                         state.min_key = crate::hamt::leaf_key(Term(state.ap));
-                        state.cmp_res = Ordering::Less;
+                        state.cmp_res = -1;
                         state.ap = ap.bits();
                     } else {
                         let bp = hashmap_iterator_next(&mut self.b_stack);
                         let state = self.map_state_mut();
                         state.min_key = crate::hamt::leaf_key(Term(state.bp));
-                        state.cmp_res = Ordering::Greater;
+                        state.cmp_res = 1;
                         state.bp = bp.bits();
                     }
                     self.start_hashmap_phase2(exact)
@@ -1592,7 +1650,7 @@ impl CmpStack {
                     let state = self.map_state();
                     let min_key = state.min_key;
                     let was_exact = state.was_exact;
-                    if state.cmp_res != Ordering::Equal {
+                    if state.cmp_res != 0 {
                         let ap_key = self.hashmap_current_left_key();
                         self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_MIN_KEY_OP));
                         CmpAction::Compare(ap_key, min_key, true)
@@ -1604,7 +1662,7 @@ impl CmpStack {
                 }
             }
             CMP_HASHMAP_PHASE1_MIN_KEY_OP => {
-                if result == Ordering::Less {
+                if result < 0 {
                     let (left_value, right_value) = self.hashmap_current_values();
                     let was_exact = self.map_state().was_exact;
                     self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_VALUES_OP));
@@ -1614,7 +1672,7 @@ impl CmpStack {
                 }
             }
             CMP_HASHMAP_PHASE1_VALUES_OP => {
-                if result != Ordering::Equal {
+                if result != 0 {
                     let left_key = self.hashmap_current_left_key();
                     let state = self.map_state_mut();
                     state.cmp_res = result;
@@ -1623,7 +1681,7 @@ impl CmpStack {
                 self.advance_hashmap_phase1(exact)
             }
             CMP_HASHMAP_PHASE2_KEYS_OP => {
-                if result == Ordering::Equal {
+                if result == 0 {
                     let ap = hashmap_iterator_next(&mut self.work);
                     let bp = hashmap_iterator_next(&mut self.b_stack);
                     let state = self.map_state_mut();
@@ -1635,10 +1693,10 @@ impl CmpStack {
                 }
             }
             CMP_HASHMAP_PHASE2_MIN_LEFT_OP => {
-                if result == Ordering::Less {
+                if result < 0 {
                     let left_key = self.hashmap_current_left_key();
                     let state = self.map_state_mut();
-                    state.cmp_res = Ordering::Less;
+                    state.cmp_res = -1;
                     state.min_key = left_key;
                 }
                 let ap = hashmap_iterator_next(&mut self.work);
@@ -1646,10 +1704,10 @@ impl CmpStack {
                 self.start_hashmap_phase2(exact)
             }
             CMP_HASHMAP_PHASE2_MIN_RIGHT_OP => {
-                if result == Ordering::Less {
+                if result < 0 {
                     let right_key = self.hashmap_current_right_key();
                     let state = self.map_state_mut();
-                    state.cmp_res = Ordering::Greater;
+                    state.cmp_res = 1;
                     state.min_key = right_key;
                 }
                 let bp = hashmap_iterator_next(&mut self.b_stack);
@@ -1702,11 +1760,11 @@ impl CmpStack {
             self.push_map_operation(op_word(CMP_HASHMAP_PHASE2_KEYS_OP));
             CmpAction::Compare(crate::hamt::leaf_key(ap), crate::hamt::leaf_key(bp), true)
         } else {
-            self.hashmap_phase2_next(Ordering::Equal, exact)
+            self.hashmap_phase2_next(0, exact)
         }
     }
 
-    fn hashmap_phase2_next(&mut self, key_order: Ordering, exact: &mut bool) -> CmpAction {
+    fn hashmap_phase2_next(&mut self, key_order: isize, exact: &mut bool) -> CmpAction {
         let state = self.map_state();
         let (ap, bp, min_key) = (Term(state.ap), Term(state.bp), state.min_key);
         if ap.is_non_value() && bp.is_non_value() {
@@ -1721,12 +1779,12 @@ impl CmpStack {
             (!ap.is_non_value()).then(|| crate::hamt::leaf_key(ap)),
             (!bp.is_non_value()).then(|| crate::hamt::leaf_key(bp)),
         );
-        let side = if hash_order == Ordering::Equal {
+        let side = if hash_order == 0 {
             key_order
         } else {
             hash_order
         };
-        if side == Ordering::Less {
+        if side < 0 {
             self.push_map_operation(op_word(CMP_HASHMAP_PHASE2_MIN_LEFT_OP));
             CmpAction::Compare(crate::hamt::leaf_key(ap), min_key, true)
         } else {
@@ -1742,7 +1800,7 @@ fn first_cmp_words(
     left: &[u64],
     right: &[u64],
     start: usize,
-) -> Result<Option<(usize, Term, Term)>, Ordering> {
+) -> Result<Option<(usize, Term, Term)>, isize> {
     for (offset, (&left_word, &right_word)) in
         left[start..].iter().zip(right[start..].iter()).enumerate()
     {
@@ -1754,14 +1812,14 @@ fn first_cmp_words(
         }
         if let (Some(a), Some(b)) = (a.as_atom(), b.as_atom()) {
             let order = global_atoms().cmp_atoms(a, b);
-            if order != Ordering::Equal {
+            if order != 0 {
                 return Err(order);
             }
             continue;
         }
         if let (Some(a), Some(b)) = (a.as_small(), b.as_small()) {
-            let order = a.cmp(&b);
-            if order != Ordering::Equal {
+            let order = (a - b) as isize;
+            if order != 0 {
                 return Err(order);
             }
             continue;
@@ -1777,7 +1835,7 @@ fn flatmap_atom_key_cmp(
     right_keys: &[u64],
     start: usize,
     count: usize,
-) -> Ordering {
+) -> isize {
     fn atom_at(keys: &[u64], index: usize, remaining: usize) -> Option<Term> {
         if remaining == 0 {
             return None;
@@ -1790,14 +1848,14 @@ fn flatmap_atom_key_cmp(
     let mut right_index = start;
     let mut left_remaining = count;
     let mut right_remaining = count;
-    let mut minimum: Option<(crate::Atom, Ordering)> = None;
+    let mut minimum: Option<(crate::Atom, isize)> = None;
     let mut left_key = atom_at(left_keys, left_index, left_remaining);
     let mut right_key = atom_at(right_keys, right_index, right_remaining);
     while left_key.is_some() && left_key == right_key {
         left_remaining -= 1;
         right_remaining -= 1;
         if left_remaining == 0 {
-            return Ordering::Equal;
+            return 0;
         }
         left_index += 1;
         right_index += 1;
@@ -1822,55 +1880,53 @@ fn flatmap_atom_key_cmp(
                 left_remaining -= 1;
                 left_index += 1;
                 left_key = atom_at(left_keys, left_index, left_remaining);
-                (left_atom, Ordering::Less)
+                (left_atom, -1)
             }
             (Some(_), Some(right_atom)) => {
                 right_remaining -= 1;
                 right_index += 1;
                 right_key = atom_at(right_keys, right_index, right_remaining);
-                (right_atom, Ordering::Greater)
+                (right_atom, 1)
             }
             (Some(atom), None) => {
                 left_remaining -= 1;
                 left_index += 1;
                 left_key = atom_at(left_keys, left_index, left_remaining);
-                (atom, Ordering::Less)
+                (atom, -1)
             }
             (None, Some(atom)) => {
                 right_remaining -= 1;
                 right_index += 1;
                 right_key = atom_at(right_keys, right_index, right_remaining);
-                (atom, Ordering::Greater)
+                (atom, 1)
             }
         };
-        if minimum.is_none_or(|(current, _)| {
-            global_atoms().cmp_atoms(candidate, current) == Ordering::Less
-        }) {
+        if minimum.is_none_or(|(current, _)| global_atoms().cmp_atoms(candidate, current) < 0) {
             minimum = Some((candidate, side));
         }
     }
-    minimum.map_or(Ordering::Equal, |(_, side)| side)
+    minimum.map_or(0, |(_, side)| side)
 }
 
 // Port of erts/emulator/beam/erl_map.c:1881-1898 (hashmap_key_hash_cmp/hash_cmp), OTP-29.1.1.
-fn hashmap_key_hash_order(left: Option<Term>, right: Option<Term>) -> Ordering {
+fn hashmap_key_hash_order(left: Option<Term>, right: Option<Term>) -> isize {
     match (left, right) {
         (Some(left), Some(right)) => {
             let (mut left_hash, mut right_hash) =
                 (crate::internal_hash(left), crate::internal_hash(right));
             for _ in 0..16 {
-                let order = (left_hash & 0xF).cmp(&(right_hash & 0xF));
-                if order != Ordering::Equal {
+                let order = sign3(left_hash & 0xF, right_hash & 0xF);
+                if order != 0 {
                     return order;
                 }
                 left_hash >>= 4;
                 right_hash >>= 4;
             }
-            Ordering::Equal
+            0
         }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+        (Some(_), None) => -1,
+        (None, Some(_)) => 1,
+        (None, None) => 0,
     }
 }
 
@@ -1954,7 +2010,7 @@ fn exact_eq_mixed_map_layouts(left: Term, right: Term) -> Option<Vec<(Term, Term
     let mut values = Vec::with_capacity(crate::hamt::len(left));
     for (key, value) in crate::hamt::PairIter::new(left) {
         let (_, right_value) = crate::hamt::PairIter::new(right)
-            .find(|(right_key, _)| cmp_compound(key, *right_key, true, true) == Ordering::Equal)?;
+            .find(|(right_key, _)| cmp_compound(key, *right_key, true, true) == 0)?;
         values.push((value, right_value));
     }
     Some(values)
@@ -2154,8 +2210,8 @@ fn eq(a: Term, b: Term) -> bool {
                         // SAFETY: both record definitions and instances remain live.
                         let (av, bv) =
                             unsafe { (a.record_ref().unwrap(), b.record_ref().unwrap()) };
-                        if node_order(av.module(), bv.module()) != Ordering::Equal
-                            || node_order(av.name(), bv.name()) != Ordering::Equal
+                        if av.module() != bv.module()
+                            || av.name() != bv.name()
                             || av.is_exported() != bv.is_exported()
                             || av.len() != bv.len()
                         {
@@ -2164,9 +2220,7 @@ fn eq(a: Term, b: Term) -> bool {
                         for i in 0..av.len() {
                             let (ai, bi) =
                                 (av.sorted_index(i).unwrap(), bv.sorted_index(i).unwrap());
-                            if node_order(av.key(ai).unwrap(), bv.key(bi).unwrap())
-                                != Ordering::Equal
-                            {
+                            if av.key(ai).unwrap() != bv.key(bi).unwrap() {
                                 return false;
                             }
                             pending
@@ -2187,7 +2241,7 @@ fn eq(a: Term, b: Term) -> bool {
                                     free_vars: bf,
                                 },
                             ) => {
-                                if node_order(ae.module, be.module) != Ordering::Equal
+                                if ae.module != be.module
                                     || ae.index != be.index
                                     || ae.old_uniq != be.old_uniq
                                     || af.len() != bf.len()
@@ -2205,8 +2259,8 @@ fn eq(a: Term, b: Term) -> bool {
                                 }
                             }
                             (FunRef::Export { entry: ae }, FunRef::Export { entry: be }) => {
-                                if node_order(ae.module(), be.module()) != Ordering::Equal
-                                    || node_order(ae.function(), be.function()) != Ordering::Equal
+                                if ae.module() != be.module()
+                                    || ae.function() != be.function()
                                     || ae.arity() != be.arity()
                                 {
                                     return false;
@@ -2256,7 +2310,7 @@ fn eq(a: Term, b: Term) -> bool {
 }
 /// Erlang `==` for implemented types.
 pub fn loose_eq(a: Term, b: Term) -> bool {
-    a == b || cmp_compound(a, b, false, true) == Ordering::Equal
+    a == b || cmp_compound(a, b, false, true) == 0
 }
 
 #[cfg(test)]
@@ -2267,7 +2321,7 @@ mod hashmap_oracle_tests {
     use std::process::Command;
 
     fn old_cmp_map_key(left: Term, right: Term) -> Ordering {
-        cmp_compound(left, right, true, false)
+        cmp_compound(left, right, true, false).cmp(&0)
     }
 
     // Test-only copy of the main-branch hashmap loop, retained as a small regression oracle.
@@ -2287,7 +2341,7 @@ mod hashmap_oracle_tests {
             let is_new_minimum =
                 min_key.is_none_or(|current| old_cmp_map_key(left_key, current) == Ordering::Less);
             if is_new_minimum {
-                let j = cmp_compound(left_value, right_value, exact, false);
+                let j = cmp_compound(left_value, right_value, exact, false).cmp(&0);
                 if j != Ordering::Equal {
                     min_key = Some(left_key);
                     cmp_res = j;
@@ -2305,7 +2359,8 @@ mod hashmap_oracle_tests {
             (None, Some(_)) => Ordering::Greater,
             (None, None) => unreachable!(),
         };
-        let hash_order = hashmap_key_hash_order(ap.map(|pair| pair.0), bp.map(|pair| pair.0));
+        let hash_order =
+            hashmap_key_hash_order(ap.map(|pair| pair.0), bp.map(|pair| pair.0)).cmp(&0);
         let side = if hash_order == Ordering::Equal {
             j
         } else {
@@ -2333,7 +2388,8 @@ mod hashmap_oracle_tests {
                 bp = right.next();
                 continue;
             }
-            let hash_order = hashmap_key_hash_order(ap.map(|pair| pair.0), bp.map(|pair| pair.0));
+            let hash_order =
+                hashmap_key_hash_order(ap.map(|pair| pair.0), bp.map(|pair| pair.0)).cmp(&0);
             let side = if hash_order == Ordering::Equal {
                 j
             } else {
@@ -2389,8 +2445,8 @@ mod hashmap_oracle_tests {
                 0 => Term::small(n + 100_000).unwrap(),
                 1 => builder.float(n as f64 + 0.5),
                 2 => builder.tuple(&[Term::small(n).unwrap()]).unwrap(),
-                3 => builder.list_from_iter([Term::small(n).unwrap()]).unwrap(),
-                4 => builder.binary(&(key_index as u32).to_be_bytes()).unwrap(),
+                3 => builder.list_from_iter([Term::small(n).unwrap()]),
+                4 => builder.binary(&(key_index as u32).to_be_bytes()),
                 _ => Term::small(-n - 1).unwrap(),
             };
             pairs.push((key, Term::small(index as i64 * 3 - 4).unwrap()));
@@ -2412,7 +2468,7 @@ mod hashmap_oracle_tests {
             (changed_key, Ordering::Less),
         ] {
             let old = old_main_hashmap_cmp(map, right, false);
-            let new = cmp_compound(map, right, false, false);
+            let new = cmp_compound(map, right, false, false).cmp(&0);
             similar_asserts::assert_eq!(old, expected);
             similar_asserts::assert_eq!(new, expected);
         }

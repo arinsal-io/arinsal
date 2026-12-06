@@ -161,9 +161,9 @@ fn allowed_iterations(process: &Process) -> i64 {
 
 /// `cost_to_proc`.
 // Port of erts/emulator/beam/erl_unicode.c (cost_to_proc), OTP-29.1.1.
-fn cost_to_proc(process: &mut Process, cost: i64) {
+fn cost_to_proc(p: &mut crate::CP<'_>, cost: i64) {
     let reds = (cost / i64::from(LOOP_FACTOR)) as i32;
-    process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds).max(0);
+    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.wrapping_sub(reds).max(0);
 }
 
 /// `simple_loops_to_common`.
@@ -538,15 +538,15 @@ impl BuildState {
 }
 
 /// `CONS(hp, head, tail)` on the process heap.
-fn cons(process: &mut Process, head: Term, tail: Term) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).cons(head, tail)
+fn cons(p: &mut crate::CP<'_>, head: Term, tail: Term) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).cons(head, tail)
 }
 
 /// `do_build_utf8`: convert `ioterm` into `state.target` until `state.left` runs out; returns
 /// what is left of the input (`NIL` when all was converted).
 // Port of erts/emulator/beam/erl_unicode.c (do_build_utf8), OTP-29.1.1.
 fn do_build_utf8(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     ioterm: Term,
     state: &mut BuildState,
     target: &mut [MaybeUninit<u8>],
@@ -570,7 +570,7 @@ fn do_build_utf8(
             }
             if size as i64 > state.left {
                 let left = state.left as usize;
-                res_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+                res_term = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
                     .extracted_sub_binary(ioterm, left * 8, (size - left) * 8)
                     .expect("a range within the source binary");
                 size = left;
@@ -605,11 +605,9 @@ fn do_build_utf8(
             Ok(res_term)
         }) {
             Some(Ok(rest)) => rest,
-            Some(Err((offset, size))) => {
-                TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-                    .extracted_sub_binary(ioterm, offset * 8, size * 8)
-                    .expect("a range within the source binary")
-            }
+            Some(Err((offset, size))) => TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                .extracted_sub_binary(ioterm, offset * 8, size * 8)
+                .expect("a range within the source binary"),
             None => {
                 state.err = true;
                 ioterm
@@ -685,13 +683,13 @@ fn do_build_utf8(
                         cell = next;
                         continue 'again;
                     } else if is_bitstring(obj) {
-                        let rest_term = do_build_utf8(process, obj, state, target, latin1);
+                        let rest_term = do_build_utf8(p, obj, state, target, latin1);
                         if state.err {
-                            ioterm = cons(process, rest_term, cell.tail());
+                            ioterm = cons(p, rest_term, cell.tail());
                             break 'outer;
                         }
                         if rest_term != Term::NIL {
-                            ioterm = cons(process, rest_term, cell.tail());
+                            ioterm = cons(p, rest_term, cell.tail());
                             state.left = 0;
                             break;
                         }
@@ -714,7 +712,7 @@ fn do_build_utf8(
         if state.left != 0 && Cons::list_val(ioterm).is_none() && ioterm != Term::NIL {
             // Improper list end.
             if is_bitstring(ioterm) {
-                ioterm = do_build_utf8(process, ioterm, state, target, latin1);
+                ioterm = do_build_utf8(p, ioterm, state, target, latin1);
                 if state.err {
                     break;
                 }
@@ -724,18 +722,18 @@ fn do_build_utf8(
             }
         }
     }
-    finish_stack(process, &mut stack, ioterm)
+    finish_stack(p, &mut stack, ioterm)
 }
 
 /// The `done:` label of `do_build_utf8`: what is left of the stack becomes the tail of the
 /// rest term.
 fn finish_stack(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     stack: &mut ErtsEStack<'_, Term, 16>,
     mut ioterm: Term,
 ) -> Term {
     if !stack.is_empty() {
-        let mut hp = process.heap.alloc_halloc(2 * stack.len());
+        let mut hp = p.heap_mut().alloc_halloc(2 * stack.len());
         while !stack.is_empty() {
             ioterm = cons_at(hp, ioterm, stack.pop());
             hp = hp.wrapping_add(2);
@@ -767,7 +765,7 @@ fn check_leftovers(source: &[u8]) -> i32 {
 /// `build_utf8_return`.
 // Port of erts/emulator/beam/erl_unicode.c (build_utf8_return), OTP-29.1.1.
 fn build_utf8_return(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     bin: Term,
     state: &BuildState,
     rest_term: Term,
@@ -781,15 +779,16 @@ fn build_utf8_return(
     } else if !err && rest_term != Term::NIL {
         // Trap.
         if num_leftovers > 0 {
-            let leftover_bin = binary(process, leftover);
-            rest_term = cons(process, leftover_bin, rest_term);
+            let leftover_bin = binary(p, leftover);
+            rest_term = cons(p, leftover_bin, rest_term);
         }
-        process.heap.abi.fcalls = 0;
+        p.heap_mut().abi.fcalls = 0;
         let pos_term =
-            TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(pos as u64);
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(pos as u64);
+        let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
         erts_bif_prep_trap(
-            process,
-            crate::beam_common::erts_proc_sched_x_reg_array(process),
+            p,
+            reg,
             characters_to_utf8_trap_export(),
             &[bin, pos_term, rest_term, encoding],
         );
@@ -798,18 +797,18 @@ fn build_utf8_return(
         let mut reason = Term::atom(atoms::ERROR);
         if err {
             if num_leftovers > 0 {
-                let leftover_bin = binary(process, leftover);
-                let hp = process.heap.alloc_halloc(4);
+                let leftover_bin = binary(p, leftover);
+                let hp = p.heap_mut().alloc_halloc(4);
                 rest_term = cons_at(hp, rest_term, Term::NIL);
                 rest_term = cons_at(hp.wrapping_add(2), leftover_bin, rest_term);
             }
         } else {
-            rest_term = binary(process, leftover);
+            rest_term = binary(p, leftover);
             if check_leftovers(leftover) == 0 {
                 reason = Term::atom(atoms::INCOMPLETE);
             }
         }
-        let hp = process.heap.alloc_halloc(4);
+        let hp = p.heap_mut().alloc_halloc(4);
         let bin = raw::mk_utf8_result_bin(bin, pos);
         arinsal_term::tuple3_at(hp, reason, bin, rest_term)
     };
@@ -817,8 +816,8 @@ fn build_utf8_return(
 }
 
 /// `erts_new_binary_from_data`.
-fn binary(process: &mut Process, bytes: &[u8]) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).new_binary_from_data(bytes)
+fn binary(p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(bytes)
 }
 
 /// `unicode:characters_to_binary/2`.
@@ -828,19 +827,15 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
     let latin1 = if arg2 == Term::atom(atoms::LATIN1) {
         true
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        erts_bif_prep_trap(
-            process,
-            crate::beam_common::erts_proc_sched_x_reg_array(process),
-            characters_to_binary_int_export(),
-            &[arg1, arg2],
-        );
+        let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
+        erts_bif_prep_trap(p, reg, characters_to_binary_int_export(), &[arg1, arg2]);
         return arinsal_term::THE_NON_VALUE;
     };
     let subject = match Cons::list_val(arg1) {
@@ -857,23 +852,22 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
             || with_aligned_bytes(subject, |bytes| analyze_utf8(bytes, None).0 == ERTS_UTF8_OK)
                 == Some(true))
     {
-        cost_to_proc(process, simple_loops_to_common(cost_of_utf8_need));
+        cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
         return crate::native_hooks::raw(subject);
     }
     let need = need as usize;
-    let (bin, address) = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .bitstring_with_address(need * 8)
-        .expect("erts_new_binary");
-    cost_to_proc(process, simple_loops_to_common(cost_of_utf8_need));
-    let mut left = allowed_iterations(process) - simple_loops_to_common(cost_of_utf8_need);
+    let (bin, address) =
+        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).bitstring_with_address(need * 8);
+    cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
+    let mut left = allowed_iterations(p.process()) - simple_loops_to_common(cost_of_utf8_need);
     // Give the first slice enough iterations to fill a heap binary.
     if left <= ERL_ONHEAP_BINARY_LIMIT {
         left = ERL_ONHEAP_BINARY_LIMIT;
     }
     let mut state = BuildState::new(0, 0, left);
-    let rest_term = raw::build_utf8(process, subject, address, need, &mut state, latin1);
-    cost_to_proc(process, left - state.left);
-    build_utf8_return(process, bin, &state, rest_term, arg2)
+    let rest_term = raw::build_utf8(p, subject, address, need, &mut state, latin1);
+    cost_to_proc(p, left - state.left);
+    build_utf8_return(p, bin, &state, rest_term, arg2)
 }
 
 /// `characters_to_utf8_trap/4`.
@@ -883,16 +877,16 @@ pub(crate) extern "C" fn characters_to_utf8_trap(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [bin, pos_term, rest, encoding] = crate::bif_table::bif_args::<4>(reg);
     let pos = crate::natives::erl_bif_binary::term_to_uint(pos_term).expect("trap byte offset");
     let latin1 = encoding == Term::atom(atoms::LATIN1);
     let (address, need) = raw::trap_binary_payload(bin);
-    let left = allowed_iterations(process);
+    let left = allowed_iterations(p.process());
     let mut state = BuildState::new(pos, 0, left);
-    let rest_term = raw::build_utf8(process, rest, address, need, &mut state, latin1);
-    cost_to_proc(process, left - state.left);
-    build_utf8_return(process, bin, &state, rest_term, encoding)
+    let rest_term = raw::build_utf8(p, rest, address, need, &mut state, latin1);
+    cost_to_proc(p, left - state.left);
+    build_utf8_return(p, bin, &state, rest_term, encoding)
 }
 
 // ---- unicode:characters_to_list/2 ---------------------------------------------------------
@@ -921,13 +915,13 @@ type RestartHolder = crate::bif_traps::TrapContext<RestartContext>;
 arinsal_term::magic_payload!(RestartHolder => cleanup_restart_context_bin);
 
 /// `make_magic_bin_for_restart`: a magic reference holding `rc`.
-fn make_magic_bin_for_restart(process: &mut Process, rc: RestartContext) -> Term {
+fn make_magic_bin_for_restart(p: &mut crate::CP<'_>, rc: RestartContext) -> Term {
     let bin = arinsal_term::MagicBin::with_erts_payload_size_and_refn(
         RestartHolder::new(rc),
         ERTS_RESTART_CONTEXT_SIZE,
         crate::unique::next_ref_words(),
     );
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).magic_ref(bin)
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(bin)
 }
 
 /// `analyze_utf8` without the Latin-1 and maximum-character options: the state, the end of the
@@ -1010,7 +1004,7 @@ fn analyze_utf8(source: &[u8], mut left: Option<&mut i64>) -> (i32, usize, usize
 // Port of erts/emulator/beam/erl_unicode.c (do_utf8_to_list, erts_make_list_from_utf8_buf),
 // OTP-29.1.1.
 fn do_utf8_to_list(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     num: usize,
     bytes: &[u8],
     left: usize,
@@ -1051,24 +1045,19 @@ fn do_utf8_to_list(
     }
     points.reverse();
     let eaten = bytes.len() - source;
-    let list = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .list_from_slice_with_tail(&points, tail)
-        .expect("HAlloc");
+    let list = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+        .list_from_slice_with_tail(&points, tail);
     (list, num, eaten)
 }
 
 /// `{Tag, Converted, Rest}` as `finalize_list_to_list` and `do_bif_utf8_to_list` return it.
-fn tuple3(process: &mut Process, tag: arinsal_term::Atom, converted: Term, rest: Term) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple3(
-        Term::atom(tag),
-        converted,
-        rest,
-    )
+fn tuple3(p: &mut crate::CP<'_>, tag: arinsal_term::Atom, converted: Term, rest: Term) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).tuple3(Term::atom(tag), converted, rest)
 }
 
 /// `erts_make_integer`.
-fn make_integer(process: &mut Process, value: usize) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(value as u64)
+fn make_integer(p: &mut crate::CP<'_>, value: usize) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(value as u64)
 }
 
 /// `finalize_list_to_list`: the last step of `characters_to_list`, building the list from the
@@ -1078,7 +1067,7 @@ fn make_integer(process: &mut Process, value: usize) -> Term {
 fn finalize_list_to_list(
     _c_p: *mut ProcessHeader,
     _i: u64,
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     bytes: Vec<u8>,
     rest: Term,
     num_processed_bytes: usize,
@@ -1092,13 +1081,13 @@ fn finalize_list_to_list(
         tail
     } else {
         let (converted, num_built, num_eaten) = do_utf8_to_list(
-            process,
+            p,
             num_resulting_chars,
             &bytes[..num_bytes_to_process],
             left as u64 as usize,
             tail,
         );
-        cost_to_proc(process, num_built as i64);
+        cost_to_proc(p, num_built as i64);
         if num_built != num_resulting_chars {
             // Work left to do.
             let rc = RestartContext {
@@ -1108,10 +1097,10 @@ fn finalize_list_to_list(
                 num_resulting_chars: num_resulting_chars - num_built,
                 state,
             };
-            process.heap.abi.fcalls = 0;
-            let mref = make_magic_bin_for_restart(process, rc);
+            p.heap_mut().abi.fcalls = 0;
+            let mref = make_magic_bin_for_restart(p, rc);
             return bif_trap_export(
-                process,
+                p,
                 characters_to_list_trap_2_export(),
                 &[mref, rest, converted],
             );
@@ -1121,9 +1110,9 @@ fn finalize_list_to_list(
     // No more trapping: the temporary array is released (`free_restart`).
     drop(bytes);
     let ret = if state == ERTS_UTF8_INCOMPLETE {
-        tuple3(process, atoms::INCOMPLETE, converted, rest)
+        tuple3(p, atoms::INCOMPLETE, converted, rest)
     } else if state == ERTS_UTF8_ERROR {
-        tuple3(process, atoms::ERROR, converted, rest)
+        tuple3(p, atoms::ERROR, converted, rest)
     } else {
         converted
     };
@@ -1136,7 +1125,7 @@ fn finalize_list_to_list(
 fn build_list_return(
     c_p: *mut ProcessHeader,
     i: u64,
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     bytes: Vec<u8>,
     state: &BuildState,
     rest_term: Term,
@@ -1150,14 +1139,14 @@ fn build_list_return(
     let mut rest_term = rest_term;
     if err {
         if num_leftovers > 0 {
-            let leftover_bin = binary(process, leftover);
-            rest_term = cons(process, rest_term, Term::NIL);
-            rest_term = cons(process, leftover_bin, rest_term);
+            let leftover_bin = binary(p, leftover);
+            rest_term = cons(p, rest_term, Term::NIL);
+            rest_term = cons(p, leftover_bin, rest_term);
         }
         return finalize_list_to_list(
             c_p,
             i,
-            process,
+            p,
             bytes,
             rest_term,
             0,
@@ -1169,7 +1158,7 @@ fn build_list_return(
         );
     }
     if rest_term == Term::NIL && num_leftovers != 0 {
-        let leftover_bin = binary(process, leftover);
+        let leftover_bin = binary(p, leftover);
         let state = if check_leftovers(leftover) != 0 {
             ERTS_UTF8_ERROR
         } else {
@@ -1178,7 +1167,7 @@ fn build_list_return(
         return finalize_list_to_list(
             c_p,
             i,
-            process,
+            p,
             bytes,
             leftover_bin,
             0,
@@ -1192,10 +1181,10 @@ fn build_list_return(
     if rest_term != Term::NIL {
         // Trap.
         if num_leftovers > 0 {
-            let rest_bin = binary(process, leftover);
-            rest_term = cons(process, rest_bin, rest_term);
+            let rest_bin = binary(p, leftover);
+            rest_term = cons(p, rest_bin, rest_term);
         }
-        process.heap.abi.fcalls = 0;
+        p.heap_mut().abi.fcalls = 0;
         let rc = RestartContext {
             bytes,
             num_processed_bytes: 0,
@@ -1203,9 +1192,9 @@ fn build_list_return(
             num_resulting_chars: characters,
             state: ERTS_UTF8_OK,
         };
-        let mref = make_magic_bin_for_restart(process, rc);
+        let mref = make_magic_bin_for_restart(p, rc);
         return bif_trap_export(
-            process,
+            p,
             characters_to_list_trap_1_export(),
             &[mref, rest_term, latin1],
         );
@@ -1213,7 +1202,7 @@ fn build_list_return(
     finalize_list_to_list(
         c_p,
         i,
-        process,
+        p,
         bytes,
         Term::NIL,
         0,
@@ -1232,39 +1221,29 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
     let latin1 = if arg2 == Term::atom(atoms::LATIN1) {
         true
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        return bif_trap_export(process, characters_to_list_int_export(), &[arg1, arg2]);
+        return bif_trap_export(p, characters_to_list_int_export(), &[arg1, arg2]);
     };
     if is_bitstring(arg1) && !latin1 {
         // Optimized behaviour for this case: `utf8_to_list`.
         if aligned_binary_size(arg1) < 0 {
             return bif_badarg(c_p);
         }
-        return do_bif_utf8_to_list(
-            c_p,
-            i,
-            process,
-            arg1,
-            0,
-            0,
-            0,
-            ERTS_UTF8_ANALYZE_MORE,
-            Term::NIL,
-        );
+        return do_bif_utf8_to_list(c_p, i, p, arg1, 0, 0, 0, ERTS_UTF8_ANALYZE_MORE, Term::NIL);
     }
     let (need, cost_of_utf8_need) = utf8_need(arg1, latin1);
     if need < 0 {
         return bif_badarg(c_p);
     }
     let mut bytes = vec![0u8; need as usize];
-    cost_to_proc(process, simple_loops_to_common(cost_of_utf8_need));
-    let mut left = allowed_iterations(process) - simple_loops_to_common(cost_of_utf8_need);
+    cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
+    let mut left = allowed_iterations(p.process()) - simple_loops_to_common(cost_of_utf8_need);
     if left <= 0 {
         // Simplified: let everything be set up by setting left to 1.
         left = 1;
@@ -1272,15 +1251,15 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     let sleft = left;
     let mut state = BuildState::new(0, 0, left);
     let rest_term = raw::build_utf8(
-        process,
+        p,
         arg1,
         bytes.as_mut_ptr() as usize,
         bytes.len(),
         &mut state,
         latin1,
     );
-    cost_to_proc(process, sleft - state.left);
-    build_list_return(c_p, i, process, bytes, &state, rest_term, arg2, state.left)
+    cost_to_proc(p, sleft - state.left);
+    build_list_return(c_p, i, p, bytes, &state, rest_term, arg2, state.left)
 }
 
 /// `do_bif_utf8_to_list`: a plain UTF-8 binary is analyzed from its start while the result is
@@ -1290,7 +1269,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
 fn do_bif_utf8_to_list(
     _c_p: *mut ProcessHeader,
     _i: u64,
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     orig_bin: Term,
     num_processed_bytes: usize,
     mut num_bytes_to_process: usize,
@@ -1299,24 +1278,24 @@ fn do_bif_utf8_to_list(
     tail: Term,
 ) -> u64 {
     let Some(bytes) = aligned_bytes(orig_bin) else {
-        let ret = tuple3(process, atoms::ERROR, Term::NIL, orig_bin);
+        let ret = tuple3(p, atoms::ERROR, Term::NIL, orig_bin);
         return crate::native_hooks::raw(ret);
     };
     let size = bytes.len();
-    let mut left = allowed_iterations(process);
+    let mut left = allowed_iterations(p.process());
     if state == ERTS_UTF8_ANALYZE_MORE {
         let (analyzed, end, numchar) =
             analyze_utf8(&bytes[num_bytes_to_process..], Some(&mut left));
         state = analyzed;
-        cost_to_proc(process, numchar as i64);
+        cost_to_proc(p, numchar as i64);
         num_resulting_chars += numchar;
         num_bytes_to_process += end;
         if state == ERTS_UTF8_ANALYZE_MORE {
-            let epos = make_integer(process, num_bytes_to_process);
-            let enumchar = make_integer(process, num_resulting_chars);
-            process.heap.abi.fcalls = 0;
+            let epos = make_integer(p, num_bytes_to_process);
+            let enumchar = make_integer(p, num_resulting_chars);
+            p.heap_mut().abi.fcalls = 0;
             return bif_trap_export(
-                process,
+                p,
                 characters_to_list_trap_3_export(),
                 &[orig_bin, epos, enumchar],
             );
@@ -1327,19 +1306,19 @@ fn do_bif_utf8_to_list(
         tail
     } else {
         let (list, num_built, num_eaten) = do_utf8_to_list(
-            process,
+            p,
             num_resulting_chars,
             &bytes[..num_bytes_to_process],
             left as u64 as usize,
             tail,
         );
-        cost_to_proc(process, num_built as i64);
+        cost_to_proc(p, num_built as i64);
         if num_built != num_resulting_chars {
-            let new_chars = make_integer(process, num_resulting_chars - num_built);
-            let new_bytes = make_integer(process, num_bytes_to_process - num_eaten);
-            let new_processed = make_integer(process, num_processed_bytes + num_eaten);
+            let new_chars = make_integer(p, num_resulting_chars - num_built);
+            let new_bytes = make_integer(p, num_bytes_to_process - num_eaten);
+            let new_processed = make_integer(p, num_processed_bytes + num_eaten);
             let state_term = Term::small(i64::from(state)).expect("a small state");
-            let trap_tuple = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+            let trap_tuple = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
                 .tuple(&[
                     orig_bin,
                     new_processed,
@@ -1349,8 +1328,8 @@ fn do_bif_utf8_to_list(
                     list,
                 ])
                 .expect("HAlloc");
-            process.heap.abi.fcalls = 0;
-            return bif_trap_export(process, characters_to_list_trap_4_export(), &[trap_tuple]);
+            p.heap_mut().abi.fcalls = 0;
+            return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple]);
         }
         list
     };
@@ -1359,24 +1338,24 @@ fn do_bif_utf8_to_list(
     let mut rest = Term::NIL;
     if b_sz != 0 {
         let offset = num_bytes_to_process + num_processed_bytes;
-        rest = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        rest = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
             .sub_binary(orig_bin, offset * 8, b_sz * 8)
             .expect("HAlloc");
     }
-    let error = |process: &mut Process, converted: Term, rest: Term| {
-        let ret = tuple3(process, atoms::ERROR, converted, rest);
+    let error = |p: &mut crate::CP<'_>, converted: Term, rest: Term| {
+        let ret = tuple3(p, atoms::ERROR, converted, rest);
         crate::native_hooks::raw(ret)
     };
     if state == ERTS_UTF8_INCOMPLETE {
         let from = num_bytes_to_process + num_processed_bytes;
         if check_leftovers(&bytes[from..from + b_sz]) != 0 {
-            return error(process, converted, rest);
+            return error(p, converted, rest);
         }
-        let ret = tuple3(process, atoms::INCOMPLETE, converted, rest);
+        let ret = tuple3(p, atoms::INCOMPLETE, converted, rest);
         return crate::native_hooks::raw(ret);
     }
     if state == ERTS_UTF8_ERROR {
-        return error(process, converted, rest);
+        return error(p, converted, rest);
     }
     crate::native_hooks::raw(converted)
 }
@@ -1388,7 +1367,7 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [mref, rest, encoding] = crate::bif_table::bif_args::<3>(reg);
     let latin1 = encoding == Term::atom(atoms::LATIN1);
     let taken = mref.with_magic_payload_mut::<RestartHolder, _>(|holder| {
@@ -1402,20 +1381,18 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
     let Some(Some((mut bytes, pos, characters))) = taken else {
         return bif_badarg(c_p);
     };
-    let sleft = allowed_iterations(process);
+    let sleft = allowed_iterations(p.process());
     let mut state = BuildState::new(pos, characters, sleft);
     let rest_term = raw::build_utf8(
-        process,
+        p,
         rest,
         bytes.as_mut_ptr() as usize,
         bytes.len(),
         &mut state,
         latin1,
     );
-    cost_to_proc(process, sleft - state.left);
-    build_list_return(
-        c_p, i, process, bytes, &state, rest_term, encoding, state.left,
-    )
+    cost_to_proc(p, sleft - state.left);
+    build_list_return(c_p, i, p, bytes, &state, rest_term, encoding, state.left)
 }
 
 /// `characters_to_list_trap_2/3`.
@@ -1425,7 +1402,7 @@ pub(crate) extern "C" fn characters_to_list_trap_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [mref, rest, tail] = crate::bif_table::bif_args::<3>(reg);
     let taken = mref.with_magic_payload_mut::<RestartHolder, _>(|holder| {
         let rc = &mut holder.0;
@@ -1440,9 +1417,9 @@ pub(crate) extern "C" fn characters_to_list_trap_2(
     let Some(Some((bytes, processed, to_process, chars, state))) = taken else {
         return bif_badarg(c_p);
     };
-    let left = allowed_iterations(process);
+    let left = allowed_iterations(p.process());
     finalize_list_to_list(
-        c_p, i, process, bytes, rest, processed, to_process, chars, state, left, tail,
+        c_p, i, p, bytes, rest, processed, to_process, chars, state, left, tail,
     )
 }
 
@@ -1453,7 +1430,7 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [bin, analyzed, chars] = crate::bif_table::bif_args::<3>(reg);
     let (Some(analyzed), Some(chars)) = (
         analyzed.as_small().and_then(|n| usize::try_from(n).ok()),
@@ -1464,7 +1441,7 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
     do_bif_utf8_to_list(
         c_p,
         i,
-        process,
+        p,
         bin,
         0,
         analyzed,
@@ -1481,7 +1458,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [state_tuple] = crate::bif_table::bif_args::<1>(reg);
     let element = |index: usize| arinsal_term::erl_term::tuple_element(state_tuple, index);
     let (
@@ -1505,7 +1482,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
     do_bif_utf8_to_list(
         c_p,
         i,
-        process,
+        p,
         orig_bin,
         processed as usize,
         to_process as usize,
@@ -1609,14 +1586,13 @@ fn filename_list_bytes(root: Term, encoding: FilenameEncoding) -> Option<Vec<u8>
 }
 
 /// A list of the code points, in order, from one reservation.
-fn codepoint_list(process: &mut Process, points: &[u32]) -> Term {
+fn codepoint_list(p: &mut crate::CP<'_>, points: &[u32]) -> Term {
     let terms: smallvec::SmallVec<[Term; 64]> = points
         .iter()
         .map(|&cp| Term::small(i64::from(cp)).expect("a code point is small"))
         .collect();
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .list_from_slice_with_tail(&terms, Term::NIL)
-        .expect("HAlloc")
 }
 
 /// `prim_file:internal_name2native/1`.
@@ -1626,7 +1602,7 @@ pub(crate) extern "C" fn prim_file_internal_name2native_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let data = if is_bitstring(name) {
         match aligned_bytes(name) {
@@ -1641,7 +1617,7 @@ pub(crate) extern "C" fn prim_file_internal_name2native_1(
     };
     let mut data = data;
     data.push(0);
-    let result = binary(process, &data);
+    let result = binary(p, &data);
     crate::native_hooks::raw(result)
 }
 
@@ -1652,7 +1628,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
         return bif_badarg(c_p);
@@ -1663,7 +1639,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
     let encoding = filename_encoding();
     if encoding == FilenameEncoding::Latin1 {
         let points: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
-        let list = codepoint_list(process, &points);
+        let list = codepoint_list(p, &points);
         return crate::native_hooks::raw(list);
     }
     let Ok(text) = std::str::from_utf8(&data) else {
@@ -1672,7 +1648,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
                 .intern("warning")
                 .expect("the warning atom"),
         );
-        let result = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        let result = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
             .tuple(&[Term::atom(atoms::ERROR), warning])
             .expect("HAlloc");
         return crate::native_hooks::raw(result);
@@ -1682,7 +1658,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
     } else {
         text.chars().map(|c| c as u32).collect()
     };
-    let list = codepoint_list(process, &points);
+    let list = codepoint_list(p, &points);
     crate::native_hooks::raw(list)
 }
 
@@ -1693,7 +1669,7 @@ pub(crate) extern "C" fn prim_file_internal_normalize_utf8_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
         return bif_badarg(c_p);
@@ -1702,7 +1678,7 @@ pub(crate) extern "C" fn prim_file_internal_normalize_utf8_1(
         return bif_badarg(c_p);
     };
     let normalized = super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes());
-    let list = codepoint_list(process, &normalized);
+    let list = codepoint_list(p, &normalized);
     crate::native_hooks::raw(list)
 }
 

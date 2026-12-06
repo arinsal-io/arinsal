@@ -39,9 +39,9 @@ struct ErtsGcInfoReq {
 
 /// Request the local GC totals of each normal scheduler.
 // Port of erts/emulator/beam/erl_gc.c:3617-3646 (erts_gc_info_request), OTP-29.1.1.
-pub(crate) fn erts_gc_info_request(process: &mut Process, esdp: &ErtsSchedulerData) -> Term {
+pub(crate) fn erts_gc_info_request(p: &mut crate::CP<'_>, esdp: &ErtsSchedulerData) -> Term {
     let reference = esdp.erts_sched_make_ref_in_array();
-    let term = Term::local_ref(&mut ProcessHeapHandle(&mut process.heap), reference);
+    let term = Term::local_ref(&mut ProcessHeapHandle(p.heap_mut()), reference);
     let schedulers = esdp.scheduler_count();
     let request = ErtsGcInfoReq {
         refc: AtomicUsize::new(schedulers),
@@ -49,7 +49,7 @@ pub(crate) fn erts_gc_info_request(process: &mut Process, esdp: &ErtsSchedulerDa
         reference,
         req_sched: esdp.no(),
     };
-    raw::request_replies(esdp, request, process);
+    raw::request_replies(esdp, request, p);
     term
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn erts_gc_info_request(process: &mut Process, esdp: &ErtsSchedulerDa
 fn reply_gc_info(
     esdp: &ErtsSchedulerData,
     request: &ErtsGcInfoReq,
-    requester: Option<&mut Process>,
+    requester: Option<*mut Process>,
 ) {
     let receiver = &request.proc;
     let (collections, reclaimed) = esdp.gc_info(request.req_sched);
@@ -69,7 +69,7 @@ fn reply_gc_info(
     let from = Term::atom(atoms::SYSTEM);
     Message::alloc_message_heap(
         receiver,
-        requester.map(std::ptr::from_mut),
+        requester,
         from,
         words,
         |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
@@ -101,13 +101,13 @@ fn build_gc_info_reply(
 /// moved; the non-value keeps `regs[..arity]` live (`c_p->arity` registers after a trap).
 // Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf), OTP-29.1.1.
 pub(crate) fn erts_gc_after_bif_call_lhf(
-    p: &mut Process,
+    p: &mut crate::CP<'_>,
     live_hf_end: usize,
     result: u64,
     regs: &mut [Term],
     arity: usize,
 ) -> u64 {
-    let live_hf_end = if p.heap.abi.mbuf.is_empty() {
+    let live_hf_end = if p.heap().abi.mbuf.is_empty() {
         arinsal_term::raw::INVALID_HFRAG_PTR
     } else {
         live_hf_end
@@ -115,16 +115,16 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     // Port of erl_gc.c:428-445: `if (p->flags & (F_HIBERNATE_SCHED | F_DISABLE_GC))`.
     // Hibernate must not be followed by an ordinary GC; F_DISABLE_GC still books live_hf_end
     // on the first trap.
-    let gc_disabled = !p.heap.gc_enabled();
-    if p.hibernate_sched() || gc_disabled {
-        if gc_disabled && result == THE_NON_VALUE && p.heap.abi.exc.freason == exc::TRAP {
-            p.heap.save_live_frags_mark(live_hf_end);
+    let gc_disabled = !p.heap().gc_enabled();
+    if p.process().hibernate_sched() || gc_disabled {
+        if gc_disabled && result == THE_NON_VALUE && p.heap().abi.exc.freason == exc::TRAP {
+            p.heap_mut().save_live_frags_mark(live_hf_end);
         }
         return result;
     }
     let (stats, result) = if result == THE_NON_VALUE {
-        let live = if p.heap.abi.exc.freason == exc::TRAP {
-            usize::from(p.heap.abi.arity)
+        let live = if p.heap().abi.exc.freason == exc::TRAP {
+            usize::from(p.heap().abi.arity)
         } else {
             arity
         };
@@ -135,7 +135,7 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     } else {
         let mut val = [crate::native_hooks::from_raw(result)];
         let stats = p.collect_heap_roots_objv(live_hf_end, &mut [], &mut val, 0);
-        let result = if p.erts_c_p_state_exiting() {
+        let result = if p.process().erts_c_p_state_exiting() {
             THE_NON_VALUE
         } else {
             crate::native_hooks::raw(val[0])
@@ -156,10 +156,10 @@ pub extern "C" fn erts_garbage_collect_nobump(
     nobj: i32,
     fcalls: i32,
 ) -> i32 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let nobj = usize::try_from(nobj).expect("erts_garbage_collect_nobump: nobj >= 0");
     crate::raw::beam_common_ffi::with_mut_terms(objv, nobj, |roots| {
-        process.garbage_collect_nobump(roots, need, fcalls)
+        p.garbage_collect_nobump(roots, need, fcalls)
     })
     .expect("erts_garbage_collect_nobump: objv holds nobj registers")
 }
@@ -186,14 +186,14 @@ mod tests {
     #[test]
     fn bif_epilogue_charges_one_reduction_when_gc_is_delayed_without_need() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         process
             .heap
             .set_flag(arinsal_term::pflags::F_DELAY_GC, true);
         process.heap.abi.fcalls = 37;
         let result = Term::atom(atoms::OK).tagged_word();
         similar_asserts::assert_eq!(
-            erts_gc_after_bif_call_lhf(&mut process, 0, result, &mut [], 0),
+            erts_gc_after_bif_call_lhf(&mut process.c_p(), 0, result, &mut [], 0),
             result
         );
         similar_asserts::assert_eq!(process.heap.abi.fcalls, 36);

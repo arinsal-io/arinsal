@@ -5,14 +5,6 @@
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::Term;
 
-/// The live process whose first field is the header passed by generated code.
-// Port of erts/emulator/beam/beam_common.c (`handle_error` receives `Process *`), OTP-29.1.1.
-pub(crate) fn process_mut<'a>(header: *mut ProcessHeader) -> &'a mut crate::Process {
-    // SAFETY: the generated exception ABI passes the active process; `Process.heap.abi` is its
-    // first repr(C) field, so the header and process addresses are identical.
-    unsafe { &mut *header.cast::<crate::Process>() }
-}
-
 /// The `freason` and `fvalue` fields updated by BIF_ERROR and erts_sanitize_freason.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR) and beam_common.c (erts_sanitize_freason),
 // OTP-29.1.1.
@@ -93,9 +85,9 @@ pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity:
     let Ok(arity) = usize::try_from(arity) else {
         return;
     };
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let registers = crate::proc_create::raw::registers_at(regs);
-    crate::beam_common::erts_hibernate(process, &mut registers.x_reg_array, arity);
+    crate::beam_common::erts_hibernate(p, &mut registers.x_reg_array, arity);
 }
 
 /// Implements the x86 BeamAsm `apply` C ABI through the shared apply resolver.
@@ -107,15 +99,10 @@ pub extern "C" fn apply(
     return_ip: *const core::ffi::c_void,
     stack_offset: u64,
 ) -> *const arinsal_term::ExportEntry {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let registers = crate::proc_create::raw::registers_at(reg);
-    crate::native_helpers::resolve_apply(
-        process,
-        registers,
-        return_ip as usize as u64,
-        stack_offset,
-    )
-    .map_or(core::ptr::null(), core::ptr::from_ref)
+    crate::native_helpers::resolve_apply(p, registers, return_ip as usize as u64, stack_offset)
+        .map_or(core::ptr::null(), core::ptr::from_ref)
 }
 
 /// Implements the x86 BeamAsm fixed-arity apply C ABI through the shared resolver.
@@ -131,10 +118,10 @@ pub extern "C" fn fixed_apply(
     let Ok(arity) = usize::try_from(arity) else {
         return core::ptr::null();
     };
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let registers = crate::proc_create::raw::registers_at(reg);
     crate::native_helpers::resolve_fixed_apply(
-        process,
+        p,
         registers,
         arity,
         return_ip as usize as u64,
@@ -272,9 +259,8 @@ mod saved_register_abi_tests {
 
     #[test]
     fn native_register_copy_uses_inline_then_grown_storage() {
-        let mut process = crate::Process::new(crate::boot::test_runtime());
-        process.init_in_place();
-        let c_p = (&raw mut process).cast::<ProcessHeader>();
+        let mut process = crate::boot::test_empty_process();
+        let c_p = (&raw mut *process).cast::<ProcessHeader>();
         let source: [u64; 12] =
             std::array::from_fn(|i| Term::small(i as i64).unwrap().tagged_word());
         let dead = Term::NIL.tagged_word();

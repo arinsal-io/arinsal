@@ -91,6 +91,18 @@ pub fn start_nif_test_scheduler() {
     });
 }
 
+/// A process of the test runtime that no process table entry holds (erl_init.c's `parent`:
+/// `erts_init_empty_process`), for tests that run a match program as a BIF caller does.
+pub fn new_test_process() -> crate::EmptyProcess {
+    start_nif_test_scheduler();
+    crate::EmptyProcess::new()
+}
+
+/// `c_p` of a process [`new_test_process`] returned, for BIF-level code under test.
+pub fn test_c_p(process: &mut crate::EmptyProcess) -> crate::CP<'_> {
+    process.c_p()
+}
+
 /// Register an external ETS caller with the test runtime's thread progress.
 pub fn register_ets_test_thread() -> crate::UnmanagedRegistration {
     start_nif_test_scheduler();

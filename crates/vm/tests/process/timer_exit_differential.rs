@@ -3,7 +3,8 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(timer_exit_diff).
--export([run/0, remote_cancel/0, exit_paused/0, dirty_suspend/0]).
+-export([run/0, remote_cancel/0, exit_paused/0, dirty_suspend/0, paused_receive/0,
+         exit_paused_receive/0]).
 
 run() ->
     Pid = spawn(fun() -> receive stop -> ok end end),
@@ -26,6 +27,29 @@ remote_cancel() ->
         Parent ! {remote_cancel, Down, erlang:read_timer(Timer)}
     end, [{scheduler, 1}]),
     receive Result -> Result after 6000 -> timeout end.
+
+paused_receive() ->
+    Parent = self(),
+    Pid = spawn(fun() -> receive never -> ok after 200 -> Parent ! {self(), fired} end end),
+    erlang:yield(),
+    receive after 20 -> ok end,
+    true = erlang:suspend_process(Pid),
+    true = erlang:suspend_process(Pid),
+    receive after 400 -> ok end,
+    true = erlang:resume_process(Pid),
+    Held = receive {Pid, fired} -> fired_while_suspended after 300 -> held end,
+    true = erlang:resume_process(Pid),
+    Fired = receive {Pid, fired} -> fired after 2000 -> timeout end,
+    {Held, Fired}.
+
+exit_paused_receive() ->
+    Pid = spawn(fun() -> receive never -> ok after 60000 -> ok end end),
+    erlang:yield(),
+    receive after 20 -> ok end,
+    Monitor = erlang:monitor(process, Pid),
+    true = erlang:suspend_process(Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Monitor, process, Pid, killed} -> ok after 5000 -> timeout end.
 
 exit_paused() ->
     Pid = spawn(fun() -> receive stop -> ok end end),
@@ -217,4 +241,40 @@ fn resumed_bif_timer_is_not_reached_by_its_first_reference() {
         .term;
 
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "resumed timer reference");
+}
+
+fn run_diff(function: &str) {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping {function} differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("timer_exit_diff", SOURCE, &[])
+        .expect("compile timer differential");
+    reference
+        .load("timer_exit_diff", &beam)
+        .expect("load timer differential");
+    let expected = reference.call("timer_exit_diff", function, &[]);
+
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load timer differential");
+    let actual = vm
+        .eval_scheduled("timer_exit_diff", function, &[], 2)
+        .expect("run timer differential")
+        .term;
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
+}
+
+// erl_hl_timer.c (erts_pause_proc_timer, erts_resume_paused_proc_timer): nested suspends hold
+// the receive timeout in a paused timer; the last resume sets it again with the time it had left.
+#[test]
+fn suspend_pauses_receive_timer() {
+    run_diff("paused_receive");
+}
+
+// erl_process.c (erts_do_exit_process: ERTS_PTMR_IS_SET -> erts_cancel_proc_timer): a process
+// killed while its receive timer is paused releases the paused timer.
+#[test]
+fn exit_releases_paused_receive_timer() {
+    run_diff("exit_paused_receive");
 }

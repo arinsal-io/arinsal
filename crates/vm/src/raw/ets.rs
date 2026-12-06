@@ -1,7 +1,6 @@
 //! Raw ETS table pointers.
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
-use crate::Process;
 use crate::db::flxctr::{ATOMICS_PER_CACHE_LINE, BegunSnapshot};
 use crate::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcRef, psflg};
 use arinsal_term::{MagicBin, Term};
@@ -48,7 +47,7 @@ pub(crate) fn snapshot_result_of(term: Term) -> Option<crate::db::CounterValues>
 /// Suspend the caller and publish the result through its magic reference after thread progress.
 // Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_snapshot), OTP-29.1.1.
 pub(crate) fn schedule_snapshot(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     work: BegunSnapshot,
 ) -> Term {
@@ -56,7 +55,7 @@ pub(crate) fn schedule_snapshot(
     let bin = MagicBin::with_erts_payload_size_and_refn(
         DecentralizedReadSnapshotInfo {
             later_op: ErtsThrPrgrLaterOp::new(),
-            process: retain_snapshot_requester(process),
+            process: retain_snapshot_requester(p.proc_ptr()),
             work: Cell::new(Some(work)),
             result: UnsafeCell::new([0; ATOMICS_PER_CACHE_LINE]),
         },
@@ -64,56 +63,46 @@ pub(crate) fn schedule_snapshot(
         refn,
     );
     let reference =
-        arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+        arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
             .magic_ref(bin.clone());
     let info = crate::code_ix::raw_magic_payload::<DecentralizedReadSnapshotInfo>(&bin);
-    schedule_snapshot_later_op(
-        process,
-        esdp,
-        thr_prg_wake_up_and_count,
-        &bin,
-        &info.later_op,
-    );
+    schedule_snapshot_later_op(p, esdp, thr_prg_wake_up_and_count, &bin, &info.later_op);
     reference
 }
 
 /// Suspend a caller that lost the counter-array exchange until it can try again.
 // Port of erts/emulator/beam/erl_flxctr.c (suspend_until_thr_prg), OTP-29.1.1.
-pub(crate) fn suspend_until_thr_prg(process: &mut Process, esdp: &ErtsSchedulerData) {
+pub(crate) fn suspend_until_thr_prg(p: &mut crate::CP<'_>, esdp: &ErtsSchedulerData) {
     let bin = MagicBin::with_erts_payload_size_and_refn(
         ErtsFlxCtrWakeUpLaterInfo {
             later_op: ErtsThrPrgrLaterOp::new(),
-            process: retain_snapshot_requester(process),
+            process: retain_snapshot_requester(p.proc_ptr()),
         },
         std::mem::size_of::<ErtsFlxCtrWakeUpLaterInfo>(),
         esdp.erts_sched_make_ref_in_array(),
     );
     let info = crate::code_ix::raw_magic_payload::<ErtsFlxCtrWakeUpLaterInfo>(&bin);
-    schedule_snapshot_later_op(process, esdp, thr_prg_wake_up_later, &bin, &info.later_op);
+    schedule_snapshot_later_op(p, esdp, thr_prg_wake_up_later, &bin, &info.later_op);
 }
 
-fn retain_snapshot_requester(process: &Process) -> usize {
-    process
-        .signal_probe()
-        .expect("snapshot caller holds MAIN")
-        .erts_proc_inc_refc()
-        .into_raw() as usize
+fn retain_snapshot_requester(process: crate::ProcPtr) -> usize {
+    process.erts_proc_inc_refc().into_raw() as usize
 }
 
 // Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_snapshot, suspend_until_thr_prg),
 // OTP-29.1.1.
 fn schedule_snapshot_later_op(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     callback: fn(*mut ()),
     bin: &MagicBin,
     later_op: &ErtsThrPrgrLaterOp,
 ) {
-    crate::suspend::suspend_self(process);
-    if process.heap.abi.fcalls > 0 {
-        esdp.add_virtual_reds(process.heap.abi.fcalls as u32);
+    crate::suspend::suspend_self(p);
+    if p.heap().abi.fcalls > 0 {
+        esdp.add_virtual_reds(p.heap().abi.fcalls as u32);
     }
-    process.heap.abi.fcalls = 0;
+    p.heap_mut().abi.fcalls = 0;
     let data = MagicBin::as_ptr(bin) as *mut ();
     std::mem::forget(bin.clone());
     crate::erts_schedule_thr_prgr_later_op(esdp, callback, data, later_op.as_list_node());

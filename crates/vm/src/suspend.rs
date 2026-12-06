@@ -52,13 +52,14 @@ pub(crate) struct SuspendOutcome {
 /// directly under its main lock (`erts_try_lock_sig_free_proc`, `suspend_process`); any other
 /// gets the suspend signal.
 pub(crate) fn suspend_remote(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     origin: Pid,
     target: Pid,
     unless_suspending: bool,
     asynchronous: bool,
 ) -> Result<SuspendOutcome, ()> {
-    if unless_suspending && let Some(monitor) = process.monitors.suspend_lookup(target.into()) {
+    if unless_suspending && let Some(monitor) = p.process().monitors().suspend_lookup(target.into())
+    {
         return Ok(SuspendOutcome {
             changed: false,
             sync: !asynchronous && monitor.suspend_state().load(Ordering::Relaxed) & ACTIVE == 0,
@@ -66,11 +67,9 @@ pub(crate) fn suspend_remote(
         });
     }
 
-    let (monitor, mut target_half) = process.monitors.suspend_lookup_create(
-        process.heap.alloc_ix(),
-        origin.into(),
-        target.into(),
-    );
+    let (monitor, mut target_half) = p
+        .monitors_mut()
+        .suspend_lookup_create(origin.into(), target.into());
     let state = monitor.suspend_state();
     let mstate = state.fetch_add(1, Ordering::Release) + 1;
     if mstate & COUNT_MASK == COUNT_MASK {
@@ -85,13 +84,13 @@ pub(crate) fn suspend_remote(
         });
     }
 
-    if let Ok(scheduler) = process.runtime.scheduler() {
+    if let Ok(scheduler) = crate::erl_init::erts_globals().scheduler() {
         match scheduler.suspend_signal_free(
             target,
-            |rp| rp.runtime.erts_pause_proc_timer(rp),
+            |rp| rp.erts_pause_proc_timer(),
             |rp| {
                 let half = target_half.take().expect("new suspend target half");
-                rp.lt_monitors.insert(half);
+                rp.lt_monitors_mut().insert(half);
                 state.fetch_or(ACTIVE, Ordering::Release);
             },
         ) {
@@ -129,8 +128,8 @@ pub(crate) fn suspend_remote(
             }
         }
     }
-    let monitor = process
-        .monitors
+    let monitor = p
+        .monitors_mut()
         .remove_suspend(target.into())
         .expect("new suspend origin half");
     ProcessMonitor::release_both(monitor, target_half.expect("new suspend target half"));
@@ -144,7 +143,7 @@ pub(crate) fn suspend_remote(
 /// `erts_proc_sig_send_sync_suspend` (erl_proc_sig_queue.c:3192): queues the reply request behind
 /// the suspend. A target that is gone is answered here, on the requester itself.
 pub(crate) fn send_sync_suspend(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     me: Pid,
     target: Pid,
     tag: Term,
@@ -171,10 +170,7 @@ pub(crate) fn send_sync_suspend(
                     }))
                 },
             );
-            let _ = process
-                .signal_probe()
-                .expect("a running process has a signal queue")
-                .send_self_node(me, reply);
+            let _ = p.proc_ptr().send_self_node(reply);
             false
         }
     }
@@ -213,12 +209,12 @@ fn prepare_sync_reply(
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.
 /// `None` when this process holds none.
-pub(crate) fn resume_remote(process: &mut Process, me: Pid, target: Pid) -> Option<()> {
-    let monitor = process.monitors.suspend_lookup(target.into())?;
+pub(crate) fn resume_remote(p: &mut crate::CP<'_>, me: Pid, target: Pid) -> Option<()> {
+    let monitor = p.process().monitors().suspend_lookup(target.into())?;
     let state = monitor.suspend_state().fetch_sub(1, Ordering::Release) - 1;
     if state & COUNT_MASK == 0 {
-        let origin = process
-            .monitors
+        let origin = p
+            .monitors_mut()
             .remove_suspend(target.into())
             .expect("retiring suspend origin half");
         let _ = crate::proc_queue_signal(
@@ -244,7 +240,7 @@ pub(crate) fn suspendee_down(
 
 /// Send the target half to the suspender when its suspendee exits.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-pub(crate) fn send_suspend_down(c_p: &crate::erl_process::Process, target: ProcessMonitor) {
+pub(crate) fn send_suspend_down(c_p: &crate::Process, target: ProcessMonitor) {
     use arinsal_term::message::sigtag;
     let origin = Pid::from_internal(target.view().other());
     let signal =
@@ -256,7 +252,7 @@ pub(crate) fn send_suspend_down(c_p: &crate::erl_process::Process, target: Proce
 /// (erl_bif_info.c:727): an applied suspend is active, one not yet applied is outstanding.
 pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {
     process
-        .monitors
+        .monitors()
         .iter()
         .filter(|monitor| monitor.kind() == node_type::MONITOR_SUSPEND)
         .map(|monitor| {
@@ -274,19 +270,13 @@ pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {
 
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend
 /// it takes on itself, undone by [`resume_self`] or by [`erts_resume_kept`].
-pub(crate) fn suspend_self(process: &mut Process) {
-    process
-        .signal_probe()
-        .expect("suspend has a process")
-        .erts_suspend_self();
+pub(crate) fn suspend_self(p: &mut crate::CP<'_>) {
+    p.proc_ptr().erts_suspend_self();
 }
 
 /// Undoes one [`suspend_self`] of the calling process (erl_process.c:9402, erts_resume).
-pub(crate) fn resume_self(process: &mut Process) -> bool {
-    process
-        .signal_probe()
-        .expect("resume has a process")
-        .erts_resume_self()
+pub(crate) fn resume_self(p: &mut crate::CP<'_>) -> bool {
+    p.proc_ptr().erts_resume_self()
 }
 
 /// The resume of a waiter whose `Process *` the structure it waits on kept: under its STATUS

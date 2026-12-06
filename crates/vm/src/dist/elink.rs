@@ -361,7 +361,7 @@ pub(crate) fn proc_exit_handle_link(
 // Port of erts/emulator/beam/erl_process.c:13981-14066 (erts_proc_exit_handle_dist_link),
 // OTP-29.1.1.
 pub(crate) fn proc_exit_handle_dist_link(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     link: Link,
     reason: Term,
     reds: i32,
@@ -379,12 +379,16 @@ pub(crate) fn proc_exit_handle_dist_link(
             connection_id: cid,
             dflags,
             ..
-        }) = super::dsig_prepare(process, &dep, false, true)
+        }) = super::dsig_prepare(p, &dep, false, true)
         && Some(cid) == connection_id
     {
         // erts_dsig_send_exit_tt: DOP_PAYLOAD_EXIT with the reason as payload, or DOP_EXIT.
         let mut ctl = CtlHeap::new();
-        let local = local_pid_term(process.self_pid().expect("a distribution sender has a pid"));
+        let local = local_pid_term(
+            p.process()
+                .self_pid()
+                .expect("a distribution sender has a pid"),
+        );
         let built = if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
             ctl.control(24, &[local, remote]).map(|c| (c, Some(reason)))
         } else {
@@ -392,7 +396,7 @@ pub(crate) fn proc_exit_handle_dist_link(
         };
         if let Ok((control, payload)) = built {
             reds_consumed =
-                super::proc_exit_dist_send(process, &dep, cid, control, payload, reds, pectxt);
+                super::proc_exit_dist_send(p, &dep, cid, control, payload, reds, pectxt);
         }
     }
     link.release_external(deleted);
@@ -402,21 +406,21 @@ pub(crate) fn proc_exit_handle_dist_link(
 /// `link(Pid, Options)` for an external pid.
 // Port of erts/emulator/beam/bif.c:136-365 (link_opt: is_external_pid), OTP-29.1.1.
 pub(super) fn link_external(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     dep: &node_tables::DistEntryRef,
     target: Term,
     priority: bool,
 ) -> Result<Term, u64> {
     let remote = target;
-    let me = process
+    let me = p
+        .process()
         .self_pid()
         .expect("a distribution link has a local owner");
     // `created` comes with the new link's dist half; an existing link being unlinked comes
     // with the connection it was made on and a prepared replacement (`pelnk`).
     let (dist_half, old_connection, prepared, was_priority, unlinking) = {
         let (mut link, dist_half) =
-            process
-                .links
+            p.links_mut()
                 .lookup_create_external(node_type::LINK_DIST_PROC, me.into(), remote);
         let was_priority = link.view().is_priority();
         let unlinking = link.view().unlinking() != 0;
@@ -443,26 +447,28 @@ pub(super) fn link_external(
         }
     };
     match (was_priority, priority) {
-        (false, true) => process.prio_item_added(crate::receive::PrioItemType::Link),
-        (true, false) => Process::prio_item_deleted(
-            &mut process.inbox,
-            &mut process.psd,
-            &mut process.heap.abi.sig_qs.recv_mrk_blk,
-            crate::receive::PrioItemType::Link,
-        ),
+        (false, true) => p.prio_item_added(crate::receive::PrioItemType::Link),
+        (true, false) => {
+            let (heap, _, psd) = p.rootset_mut();
+            Process::prio_item_deleted(
+                &mut heap.abi.sig_qs,
+                psd,
+                crate::receive::PrioItemType::Link,
+            );
+        }
         _ => {}
     }
     if dist_half.is_none() && prepared.is_none() && !unlinking {
         return Ok(Term::atom(arinsal_term::atoms::TRUE));
     }
-    match super::dsig_prepare(process, dep, true, true)? {
+    match super::dsig_prepare(p, dep, true, true)? {
         super::DsigPrepare::NotAlive | super::DsigPrepare::NotConnected => {
             let mut dist_half = match (dist_half, prepared) {
                 (Some(dist_half), _) => dist_half,
                 // Unlinking an old link of an old connection: replace it with the prepared
                 // one (`erts_link_tree_replace`, then `erts_link_release(rlnk)`).
                 (None, Some((proc_half, dist_half))) => {
-                    replace_proc_half(process, remote, proc_half, false);
+                    replace_proc_half(p, remote, proc_half, false);
                     dist_half
                 }
                 (None, None) => unreachable!("an existing link is replaced"),
@@ -478,7 +484,7 @@ pub(super) fn link_external(
                 (None, Some((proc_half, dist_half))) if old_connection != Some(connection_id) => {
                     // Unlinking an old link of an old connection: replace it, taking the old
                     // dist half out of its connection (`erts_link_dist_delete`).
-                    replace_proc_half(process, remote, proc_half, true);
+                    replace_proc_half(p, remote, proc_half, true);
                     Some(dist_half)
                 }
                 (None, prepared) => {
@@ -486,7 +492,7 @@ pub(super) fn link_external(
                     if let Some((proc_half, dist_half)) = prepared {
                         Link::release_both(proc_half, dist_half);
                     }
-                    if let Some(mut link) = process.links.get_external_mut(remote) {
+                    if let Some(mut link) = p.links_mut().get_external_mut(remote) {
                         link.set_unlinking(0);
                     }
                     None
@@ -501,9 +507,9 @@ pub(super) fn link_external(
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
             let mut ctl = CtlHeap::new();
             let control = ctl.control(1, &[local_pid_term(me), target])?;
-            if dsig_send_ctl(process, dep, connection_id, control)? == DsigSend::Yield {
+            if dsig_send_ctl(p, dep, connection_id, control)? == DsigSend::Yield {
                 return Ok(crate::natives::bif::erts_bif_prep_yield_return(
-                    process,
+                    p,
                     Term::atom(arinsal_term::atoms::TRUE),
                 ));
             }
@@ -516,29 +522,24 @@ pub(super) fn link_external(
 /// `erts_link_tree_replace` of the proc half keyed by `remote` with `proc_half`, then the
 /// release of the old half: with its dist half when `delete_dist` takes that out of its
 /// connection (`erts_link_release_both`), else alone (`erts_link_release`).
-fn replace_proc_half(
-    process: &mut crate::Process,
-    remote: Term,
-    proc_half: Link,
-    delete_dist: bool,
-) {
-    if let Some(old) = process.links.remove_external(remote) {
+fn replace_proc_half(p: &mut crate::CP<'_>, remote: Term, proc_half: Link, delete_dist: bool) {
+    if let Some(old) = p.links_mut().remove_external(remote) {
         let deleted = delete_dist && old.dist_delete_other();
         old.release_external(deleted);
     }
-    process.links.insert(proc_half);
+    p.links_mut().insert(proc_half);
 }
 
 /// `unlink(Pid)` for an external pid.
 // Port of erts/emulator/beam/bif.c (unlink_1, ERTS_LNK_TYPE_DIST_PROC), OTP-29.1.1.
 pub(super) fn unlink_external(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     dep: &node_tables::DistEntryRef,
     target: Term,
 ) -> Result<Term, u64> {
-    let id = process.next_ref();
+    let id = p.process().next_ref();
     let (connection_id, was_priority) = {
-        let Some(mut link) = process.links.get_external_mut(target) else {
+        let Some(mut link) = p.links_mut().get_external_mut(target) else {
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         };
         if link.view().unlinking() != 0 {
@@ -555,12 +556,14 @@ pub(super) fn unlink_external(
     // Port of bif.c:1318 (unlink_clear_prio): the process stops accepting priority link
     // messages as soon as unlink starts, before the unlink acknowledgement.
     if was_priority {
-        Process::prio_item_deleted(
-            &mut process.inbox,
-            &mut process.psd,
-            &mut process.heap.abi.sig_qs.recv_mrk_blk,
-            crate::receive::PrioItemType::Link,
-        );
+        {
+            let (heap, _, psd) = p.rootset_mut();
+            Process::prio_item_deleted(
+                &mut heap.abi.sig_qs,
+                psd,
+                crate::receive::PrioItemType::Link,
+            );
+        };
     }
     let current = {
         let entry = dep.lock();
@@ -580,16 +583,16 @@ pub(super) fn unlink_external(
         let fields = [
             ctl.owned(&OwnedTerm::Int(id as i64))?,
             local_pid_term(
-                process
+                p.process()
                     .self_pid()
                     .expect("a distribution link has a local owner"),
             ),
             target,
         ];
         let control = ctl.control(35, &fields)?;
-        if dsig_send_ctl(process, dep, cur_id, control)? == DsigSend::Yield {
+        if dsig_send_ctl(p, dep, cur_id, control)? == DsigSend::Yield {
             return Ok(crate::natives::bif::erts_bif_prep_yield_return(
-                process,
+                p,
                 Term::atom(arinsal_term::atoms::TRUE),
             ));
         }

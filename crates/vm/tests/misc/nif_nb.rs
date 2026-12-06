@@ -47,10 +47,9 @@ fn benchmark_nif_callbacks() {
     )
     .unwrap();
     let mut heap = VecHeap::new();
-    let binary = TermBuilder::new(&mut heap).binary(&[1, 2, 3]).unwrap();
-    let list = TermBuilder::new(&mut heap)
-        .list_from_iter([1, 2, 3].map(|n| Term::small(n).unwrap()))
-        .unwrap();
+    let binary = TermBuilder::new(&mut heap).binary(&[1, 2, 3]);
+    let list =
+        TermBuilder::new(&mut heap).list_from_iter([1, 2, 3].map(|n| Term::small(n).unwrap()));
     let mut output_heap = ProcessHeap::with_words(4096);
     for (name, args, expected) in [
         ("noop", vec![Term::small(7).unwrap()], 7),

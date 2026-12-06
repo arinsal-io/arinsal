@@ -69,14 +69,16 @@ impl Process {
         MaxHeap::from_word(self.heap.abi.max_heap_size)
     }
 
-    /// Store the heap limit and flags together in `p->max_heap_size`.
-    pub(crate) fn set_max_heap(&mut self, limit: MaxHeap) {
-        self.heap.abi.max_heap_size = limit.word();
-    }
-
     /// Whether this process has a `max_heap_size` limit. The peak is tracked only then.
     pub(super) fn max_heap_limited(&self) -> bool {
         self.heap.abi.max_heap_size >> MAX_HEAP_FLAG_BITS != 0
+    }
+}
+
+impl CP<'_> {
+    /// Store the heap limit and flags together in `p->max_heap_size`.
+    pub(crate) fn set_max_heap(&mut self, limit: MaxHeap) {
+        self.heap_mut().abi.max_heap_size = limit.word();
     }
 }
 
@@ -86,11 +88,12 @@ impl Process {
 /// every collection over the limit reports: a killed process collects no more.
 // Port of erts/emulator/beam/erl_gc.c:3741-3822 (reached_max_heap_size), OTP-29.1.1.
 pub(crate) fn reached_max_heap_size(
-    process: &mut Process,
+    c_p: &mut CP<'_>,
     limit: MaxHeap,
     check: arinsal_term::MaxHeapCollectionCheck,
 ) -> bool {
     // `ERTS_IS_P_TRACED_FL(p, F_TRACE_GC)`.
+    let process = c_p.process();
     let traced = process
         .self_pid()
         .filter(|_| crate::trace::c_p_flags(process) & crate::trace::GC != 0);
@@ -103,12 +106,12 @@ pub(crate) fn reached_max_heap_size(
             check.extra_old_heap_size,
         );
         if limit.log {
-            report_max_heap(process, limit, check.total_heap_size as u64, msg);
+            report_max_heap(c_p, limit, check.total_heap_size as u64, msg);
         }
         if let Some(pid) = traced {
             // `trace_gc(p, am_gc_max_heap_size, 0, msg)` (erl_trace.c:1439): `msg` is a value,
             // so it is sent as is, without the `{wordsize, Size}` entry.
-            crate::trace::emit_process(process, pid, crate::trace::GC, "gc_max_heap_size", &[msg]);
+            crate::trace::emit_process(c_p, pid, crate::trace::GC, "gc_max_heap_size", &[msg]);
         }
     }
     limit.kill
@@ -116,9 +119,9 @@ pub(crate) fn reached_max_heap_size(
 
 // g_proc_sched. Port of erl_gc.c:3756 (error_logger report in `reached_max_heap_size`),
 // OTP-29.1.1.
-fn report_max_heap(process: &mut Process, limit: MaxHeap, used: u64, gc_info: Term) {
-    let runtime = process.runtime;
-    let Some(self_pid) = process.self_pid() else {
+fn report_max_heap(c_p: &mut CP<'_>, limit: MaxHeap, used: u64, gc_info: Term) {
+    let runtime = crate::erl_init::erts_globals();
+    let Some(self_pid) = c_p.process().self_pid() else {
         return;
     };
     let Some(pid) = self_pid.to_term() else {
@@ -131,7 +134,7 @@ fn report_max_heap(process: &mut Process, limit: MaxHeap, used: u64, gc_info: Te
         format.push_str("on node ~p");
     }
     format.push_str("~n     Context:            maximum heap size reached~n     Max Heap Size:      ~p~n     Total Heap Size:    ~p~n     Kill:               ~p~n     Error Logger:       ~p~n     Message Queue Len:  ~p~n     GC Info:            ~p~n     Stacktrace:         ~p~n");
-    let group_leader = process.heap.abi.group_leader;
+    let group_leader = c_p.heap().abi.group_leader;
     let bool_atom = |on: bool| {
         Term::atom(if on {
             arinsal_term::atoms::TRUE
@@ -141,7 +144,7 @@ fn report_max_heap(process: &mut Process, limit: MaxHeap, used: u64, gc_info: Te
     };
     // `erts_factory_tmp_init` holds both the stacktrace and logger arguments in ERTS_ALC_T_TMP.
     let depth = crate::erl_init::erts_backtrace_depth();
-    let (mut heap, stacktrace) = crate::stacktrace::build_tmp(process, depth);
+    let (mut heap, stacktrace) = crate::stacktrace::build_tmp(c_p, depth);
     let mut args = vec![pid];
     if let Some(node_name) = node_name {
         let node = arinsal_term::global_atoms()
@@ -154,12 +157,11 @@ fn report_max_heap(process: &mut Process, limit: MaxHeap, used: u64, gc_info: Te
         Term::small(used as i64).expect("total heap size fits a small integer"),
         bool_atom(limit.kill),
         Term::atom(arinsal_term::atoms::TRUE),
-        Term::small(process.inbox.len() as i64).expect("message queue length fits a small integer"),
+        Term::small(MessageQueue::new(&mut c_p.heap_mut().abi.sig_qs).len() as i64)
+            .expect("message queue length fits a small integer"),
         gc_info,
         stacktrace,
     ]);
-    let args = TermBuilder::new(&mut heap)
-        .list_from_iter(args)
-        .expect("erts_produce_heap logger arguments");
+    let args = TermBuilder::new(&mut heap).list_from_iter(args);
     crate::utils::send_error_term_to_logger(runtime, self_pid, group_leader, &format, args);
 }

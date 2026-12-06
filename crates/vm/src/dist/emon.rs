@@ -191,7 +191,7 @@ pub(crate) fn proc_exit_handle_target(
 // Port of erts/emulator/beam/erl_process.c:13551-13644 (erts_proc_exit_handle_dist_monitor),
 // OTP-29.1.1.
 pub(crate) fn proc_exit_handle_dist_monitor(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     monitor: ProcessMonitor,
     reason: Term,
     reds: i32,
@@ -207,7 +207,11 @@ pub(crate) fn proc_exit_handle_dist_monitor(
         .expect("a dist proc target monitor has its origin");
     let watched = match info.name() {
         Some(name) => global_atoms().intern(name).map_or(Term::NIL, Term::atom),
-        None => local_pid_term(process.self_pid().expect("a distribution sender has a pid")),
+        None => local_pid_term(
+            p.process()
+                .self_pid()
+                .expect("a distribution sender has a pid"),
+        ),
     };
     let watcher = origin.watcher();
     let reference = origin.reference_term();
@@ -218,7 +222,7 @@ pub(crate) fn proc_exit_handle_dist_monitor(
             connection_id,
             dflags,
             ..
-        }) = super::dsig_prepare(process, &dep, true, true)
+        }) = super::dsig_prepare(p, &dep, true, true)
         && connection_id == dist.connection_id
         // erts_dsig_send_m_exit: a receiver without DOP_MONITOR_P_EXIT gets nothing.
         && dflags & (DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME)
@@ -233,15 +237,8 @@ pub(crate) fn proc_exit_handle_dist_monitor(
                 .map(|c| (c, None))
         };
         if let Ok((control, payload)) = built {
-            reds_consumed = super::proc_exit_dist_send(
-                process,
-                &dep,
-                connection_id,
-                control,
-                payload,
-                reds,
-                pectxt,
-            );
+            reds_consumed =
+                super::proc_exit_dist_send(p, &dep, connection_id, control, payload, reds, pectxt);
         }
     }
     match dist.monitor_delete_other(&monitor) {
@@ -343,14 +340,12 @@ fn watched_remote(target: crate::proc_create::ProcessMonitorRef<'_>) -> Term {
 // Port of erts/emulator/beam/bif.c (erts_internal_monitor_process_2, remote_process),
 // OTP-29.1.1.
 pub(crate) fn create_origin(
-    ix: Option<usize>,
     reference: crate::monitor_link::MonitorReference,
     watcher: Pid,
     (target, name, tag): (Term, Term, Option<Term>),
     dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 ) -> (ProcessMonitor, Option<ProcessMonitor>) {
-    let (origin, target) = Monitor::create_at(
-        ix,
+    let (origin, target) = Monitor::create(
         node_type::MONITOR_DIST_PROC,
         reference,
         watcher.into(),
@@ -365,13 +360,12 @@ pub(crate) fn create_origin(
 /// [`create_origin`] followed by the `noconnection` DOWN when the target half reached no
 /// connection, for an origin half the caller inserts itself.
 pub(crate) fn create_origin_or_down(
-    ix: Option<usize>,
     reference: crate::monitor_link::MonitorReference,
     watcher: Pid,
     target: (Term, Term, Option<Term>),
     dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 ) -> ProcessMonitor {
-    let (origin, rejected) = create_origin(ix, reference, watcher, target, dist);
+    let (origin, rejected) = create_origin(reference, watcher, target, dist);
     if let Some(target) = rejected {
         send_monitor_down_noconnection(target);
     }
@@ -465,7 +459,7 @@ impl RemoteObject {
             Some(name) => {
                 arinsal_term::TermBuilder::new(heap).tuple(&[Term::atom(name), self.target])
             }
-            None => arinsal_term::copy_term(self.target, heap),
+            None => Ok(arinsal_term::copy_term(self.target, heap)),
         }
     }
 
@@ -491,7 +485,7 @@ pub(crate) fn remote_object(
 /// (the remote parent) goes into the connection, the target half into the child's monitor
 /// tree; both are released when the connection is gone.
 // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR), OTP-29.1.1.
-pub(crate) fn insert_spawn_child_monitor(child: &mut crate::Process, pid: Pid, origin: DistOrigin) {
+pub(crate) fn insert_spawn_child_monitor(child: &mut crate::CP<'_>, pid: Pid, origin: DistOrigin) {
     let reference = origin.reference();
     let dist = origin.dist.clone();
     let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
@@ -504,7 +498,7 @@ pub(crate) fn insert_spawn_child_monitor(child: &mut crate::Process, pid: Pid, o
     );
     origin.set_dist(dist.clone());
     match dist.monitor_insert(origin) {
-        Ok(()) => child.monitors.insert(target),
+        Ok(()) => child.monitors_mut().insert(target),
         Err(origin) => ProcessMonitor::release_both(origin, target),
     }
 }

@@ -15,11 +15,11 @@ pub(crate) extern "C" fn erts_internal_spawn_system_process_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
     let mut so = ErlSpawnOpts::new();
     so.system_proc = true;
-    match erl_create_process(process, module, function, args, &mut so) {
+    match erl_create_process(p, module, function, args, &mut so) {
         Ok(pid) => pid.word(),
         Err(error) => bif_error(c_p, CreateError::into_freason(error)),
     }

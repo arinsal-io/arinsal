@@ -32,12 +32,12 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                         .map_err(|_| TermError::SystemLimit)?,
                 )),
                 OwnedTerm::Nil => values.push(Term::NIL),
-                OwnedTerm::Binary(bytes) => values.push(builder.binary(bytes)?),
+                OwnedTerm::Binary(bytes) => values.push(builder.binary(bytes)),
                 OwnedTerm::BitString { bytes, bits } => {
                     if !(1..=7).contains(bits) || bytes.is_empty() {
                         return Err(TermError::BadArg);
                     }
-                    values.push(builder.bitstring(bytes, (bytes.len() - 1) * 8 + *bits as usize)?);
+                    values.push(builder.bitstring(bytes, (bytes.len() - 1) * 8 + *bits as usize));
                 }
                 OwnedTerm::Tuple(items) => {
                     tasks.push(Task::Tuple(items.len()));

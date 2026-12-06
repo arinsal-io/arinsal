@@ -11,7 +11,6 @@ use crate::bif_table::bif_args;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermKind, atoms, cmp, exact_eq, loose_eq};
-use std::cmp::Ordering;
 
 /// `am_true` / `am_false`.
 #[inline(always)]
@@ -81,19 +80,19 @@ macro_rules! comparison {
 
 comparison!(
     /// `erlang:'>'/2`. Port of erl_bif_op.c (sgt_2).
-    sgt_2, |a, b| cmp(a, b) == Ordering::Greater
+    sgt_2, |a, b| cmp(a, b) > 0
 );
 comparison!(
     /// `erlang:'>='/2`. Port of erl_bif_op.c (sge_2).
-    sge_2, |a, b| cmp(a, b) != Ordering::Less
+    sge_2, |a, b| cmp(a, b) >= 0
 );
 comparison!(
     /// `erlang:'<'/2`. Port of erl_bif_op.c (slt_2).
-    slt_2, |a, b| cmp(a, b) == Ordering::Less
+    slt_2, |a, b| cmp(a, b) < 0
 );
 comparison!(
     /// `erlang:'=<'/2`. Port of erl_bif_op.c (sle_2).
-    sle_2, |a, b| cmp(a, b) != Ordering::Greater
+    sle_2, |a, b| cmp(a, b) <= 0
 );
 comparison!(
     /// `erlang:'=:='/2`. Port of erl_bif_op.c (seq_2: `eq`).

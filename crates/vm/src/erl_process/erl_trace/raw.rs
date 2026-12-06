@@ -218,7 +218,7 @@ impl Process {
         ) -> bool,
     ) {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned());
+        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
         // SAFETY: MAIN excludes all structural writers while the callback runs.
         let mut next = unsafe { self.tracee().read(|refs: &ErtsTracerRefs| refs.first_ref) };
         while let Some(pointer) = next {
@@ -366,9 +366,9 @@ pub(crate) fn flush(
     mut enqueue: impl FnMut(Pid, &mut SignalQueue<Event>, usize) -> bool,
 ) -> i32 {
     #[cfg(debug_assertions)]
-    assert!(tracee.cell.is_owned());
+    assert!(tracee.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
     let mut queue = tracee.lock_trace();
-    let mut entry = queue.first;
+    let mut entry = tracee.trace_msg_q(&mut queue).first;
     let mut reds = 0;
     while let Some(pointer) = entry {
         // SAFETY: the list owns this entry. TRACE protects its fields and MAIN prevents
@@ -387,6 +387,6 @@ pub(crate) fn flush(
         reds += 1;
         queue = tracee.lock_trace();
     }
-    queue.remove_empty();
+    tracee.trace_msg_q(&mut queue).remove_empty();
     reds
 }

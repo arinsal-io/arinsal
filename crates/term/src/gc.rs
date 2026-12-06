@@ -324,7 +324,6 @@ struct FromSpace {
     #[cfg(debug_assertions)]
     htop: *mut u64,
     stop: *mut u64,
-    owners: crate::heap::LazyOwners,
     /// `p->mbuf` when the collection began.
     mbuf: MbufList,
     /// `p->abandoned_heap` when the collection began.
@@ -332,17 +331,15 @@ struct FromSpace {
 }
 
 impl FromSpace {
-    /// Free the collected generations after their objects and owners have moved.
+    /// Free the collected generations after their objects have moved.
     // Port of erts/emulator/beam/erl_gc.c (do_minor, major_collection), OTP-29.1.1.
     fn release(self, heap: &mut ProcessHeap) {
         let Self {
             heap: young_heap,
-            owners,
             mbuf,
             abandoned_heap,
             ..
         } = self;
-        drop(owners);
         deallocate_young_generation(
             young_heap,
             abandoned_heap,
@@ -584,15 +581,13 @@ impl Copier<'_> {
     fn visit_writable_bins(to: &ProcessHeap) {
         // Port of erts/emulator/beam/erl_gc.c:3149-3157 (wrt_bins traversal), OTP-29.1.1.
         // Visit every live writable BinRef, including entries that stayed in the old heap.
-        if to.owners.is_allocated() {
-            let mut writable = to.owners.wrt_bins as *mut u64;
-            while !writable.is_null() {
-                // SAFETY: sweep_off_heap linked only retained, complete BinRef objects here.
-                unsafe {
-                    let next = *writable.add(2) as *mut u64;
-                    writable_gc_visit(Term::from_ptr(writable, 2));
-                    writable = next;
-                }
+        let mut writable = to.abi.wrt_bins as *mut u64;
+        while !writable.is_null() {
+            // SAFETY: sweep_off_heap linked only retained, complete BinRef objects here.
+            unsafe {
+                let next = *writable.add(2) as *mut u64;
+                writable_gc_visit(Term::from_ptr(writable, 2));
+                writable = next;
             }
         }
     }
@@ -600,7 +595,9 @@ impl Copier<'_> {
     /// Walk one off-heap list of the abandoned heap and build the new list in source order:
     /// a forwarded thing is replaced by its copy, which carries the counted reference of the
     /// original; a thing in the old generation stays in place when a minor collection leaves
-    /// it there; the rest is released. Returns the head of the new list.
+    /// it there; the rest is released. Returns the head of the new list. The overhead of a
+    /// thing that stays young is added to `bin_vheap`, of one in the old heap to
+    /// `p->bin_old_vheap`.
     ///
     /// The refc list keeps young things before old ones, so a minor collection links the
     /// remaining tail at the first old thing without visiting it. The writable list is walked
@@ -609,6 +606,7 @@ impl Copier<'_> {
     fn sweep_off_heap_list(
         &self,
         to: &mut ProcessHeap,
+        bin_vheap: &mut u64,
         source_head: usize,
         writable: bool,
         old_block: Area,
@@ -623,7 +621,11 @@ impl Copier<'_> {
             let keep = if thing & 3 == 2 {
                 let copy = (thing & !3) as usize;
                 let words = off_heap_node_overhead_words(copy);
-                to.add_vheap(old_block.contains(copy), words);
+                if old_block.contains(copy) {
+                    to.abi.bin_old_vheap = to.abi.bin_old_vheap.saturating_add(words);
+                } else {
+                    *bin_vheap = bin_vheap.saturating_add(words);
+                }
                 Some(copy)
             } else if !self.major && self.old.contains(source) {
                 Some(source)
@@ -651,13 +653,12 @@ impl Copier<'_> {
         head
     }
 
-    /// Sweep the refc list, then the separate writable list, before releasing from-space.
+    /// Sweep `p->off_heap.first`, then `p->wrt_bins`, rebuilding both lists in place in the
+    /// process; `MSO(p).overhead` becomes the young overhead counted here. A full sweep also
+    /// resets `bin_old_vheap` and resizes `bin_old_vheap_sz` from the overhead before it.
     // Port of erts/emulator/beam/erl_gc.c:2996-3289 (sweep_off_heap), OTP-29.1.1.
     fn sweep_off_heap(&mut self, to: &mut ProcessHeap) {
-        let (refc_head, writable_head) = (to.abi.off_heap.first, self.from.owners.wrt_bins);
-        if refc_head == 0 && writable_head == 0 && !to.has_off_heap_state() {
-            return;
-        }
+        let mut bin_vheap = 0u64;
         let old_block = if self.major {
             Area::EMPTY
         } else {
@@ -667,16 +668,21 @@ impl Copier<'_> {
                 end: to.abi.old_hend as usize,
             }
         };
-        let refc = self.sweep_off_heap_list(to, refc_head, false, old_block);
-        let writable = self.sweep_off_heap_list(to, writable_head, true, old_block);
-        to.abi.off_heap.first = refc;
-        if let Some(owners) = self.from.owners.as_mut() {
-            owners.wrt_bins = 0;
+        let refc_head = to.abi.off_heap.first;
+        to.abi.off_heap.first =
+            self.sweep_off_heap_list(to, &mut bin_vheap, refc_head, false, old_block);
+        let writable_head = to.abi.wrt_bins;
+        to.abi.wrt_bins =
+            self.sweep_off_heap_list(to, &mut bin_vheap, writable_head, true, old_block);
+        if self.major {
+            to.abi.bin_old_vheap = 0;
+            to.abi.bin_old_vheap_sz = next_vheap_size(
+                to.abi.off_heap.overhead,
+                to.abi.bin_old_vheap_sz,
+                to.abi.min_vheap_size,
+            );
         }
-        to.owners.wrt_bins = writable;
-        if to.has_off_heap_state() {
-            to.abi.off_heap.overhead = to.bin_vheap;
-        }
+        to.abi.off_heap.overhead = bin_vheap;
     }
 }
 
@@ -1258,7 +1264,7 @@ impl ProcessHeap {
         (self.abi.old_heap.is_null() && mature == 0)
             || (!self.abi.old_heap.is_null()
                 && (mature > self.old_heap_words().saturating_sub(self.old_used_words())
-                    || self.owners.vheap_old_size() <= self.owners.vheap_old()))
+                    || self.abi.bin_old_vheap_sz <= self.abi.bin_old_vheap))
     }
 
     /// Whether heap fragments exceed the free young-generation area.
@@ -1467,8 +1473,6 @@ impl ProcessHeap {
             ranges.sort_unstable_by_key(|&(start, _)| start);
             ranges
         };
-        // `erl_gc.c:3285` sizes the old virtual heap from MSO(p).overhead before sweep_off_heap.
-        let off_heap_overhead = self.abi.off_heap.overhead;
         let major = self.collection_is_major() || self.minor_attempt_fails(mature_words);
         let stack = self.stack_words();
         let source_words = ygen_usage;
@@ -1496,14 +1500,6 @@ impl ProcessHeap {
         {
             capacity = next_heap_size(capacity, 1, self.abi.min_heap_size);
         }
-        // Match the embedded ERTS vheap state without materializing an empty owner
-        // box when a previous collection left only default values behind.
-        let old_vheap = self.owners.has_collection_state().then(|| {
-            (
-                self.owners.vheap_old_size(),
-                if major { 0 } else { self.owners.vheap_old() },
-            )
-        });
         if !major && self.abi.old_heap.is_null() && mature_words > 0 {
             // Port of erl_gc.c:1471 (`erts_next_heap_size(size_before, 1)`):
             // reserve one additional table step beyond the rounded young usage.
@@ -1518,7 +1514,6 @@ impl ProcessHeap {
             #[cfg(debug_assertions)]
             htop: self.abi.htop,
             stop: self.abi.stop,
-            owners: std::mem::take(&mut self.owners),
             mbuf: self.abi.mbuf.take(),
             abandoned_heap: self.abi.abandoned_heap,
         };
@@ -1531,15 +1526,10 @@ impl ProcessHeap {
             );
         }
         self.abi.gen_gcs = if major { 0 } else { self.abi.gen_gcs + 1 };
-        self.bin_vheap = 0;
         self.set_gc_enabled(true);
         // Port of erts/emulator/beam/erl_gc.c:934 and 1100 (`FLAGS(p) &= ~F_FORCE_GC`),
         // OTP-29.1.1.
         self.set_force_gc(false);
-        if let Some((old_size, old)) = old_vheap {
-            self.owners.vheap.old_size = old_size;
-            self.owners.vheap.old = old;
-        }
         let stack_move = MoveRange {
             old_start: from.stop as usize,
             old_end: from.hend as usize,
@@ -1745,15 +1735,6 @@ impl ProcessHeap {
                 if adjusted { copied as usize } else { 0 },
             ),
         };
-        // Port of erts/emulator/beam/erl_gc.c:3284-3289 (sweep_off_heap), OTP-29.1.1.
-        if major && self.has_off_heap_state() {
-            self.owners.vheap.old = 0;
-            self.owners.vheap.old_size = next_vheap_size(
-                off_heap_overhead,
-                self.owners.vheap_old_size(),
-                self.abi.min_vheap_size,
-            );
-        }
         crate::validate::check_heap_bits_if_active(self, "after collection");
         stats
     }
@@ -2141,9 +2122,7 @@ impl ProcessHeap {
         offset_stack_slots(self.abi.stop, stack, heap_move, stack_move);
         if new_heap != prev_heap {
             offset_off_heap_head(&mut self.abi.off_heap.first, heap_move);
-            if let Some(owners) = self.owners.as_mut() {
-                offset_off_heap_head(&mut owners.wrt_bins, heap_move);
-            }
+            offset_off_heap_head(&mut self.abi.wrt_bins, heap_move);
         }
         #[cfg(debug_assertions)]
         {
@@ -2665,20 +2644,14 @@ mod tests {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
         let mut heap = ProcessHeap::with_words(64);
-        let mut roots = [crate::TermBuilder::new(&mut heap)
-            .binary(&[1; 100])
-            .unwrap()];
+        let mut roots = [crate::TermBuilder::new(&mut heap).binary(&[1; 100])];
         heap.collect(&mut roots, &mut [], 0);
         heap.collect(&mut roots, &mut [], 0);
         let old_bin = heap.abi.off_heap.first;
         assert!(old_bin >= heap.abi.old_heap as usize && old_bin < heap.abi.old_htop as usize);
-        crate::TermBuilder::new(&mut heap)
-            .binary(&[2; 100])
-            .unwrap();
+        crate::TermBuilder::new(&mut heap).binary(&[2; 100]);
         let first = heap.abi.off_heap.first;
-        crate::TermBuilder::new(&mut heap)
-            .binary(&[3; 100])
-            .unwrap();
+        crate::TermBuilder::new(&mut heap).binary(&[3; 100]);
         let second = heap.abi.off_heap.first;
 
         let words = heap.htop_index();
@@ -2753,9 +2726,7 @@ mod tests {
         let mut older = crate::message::NodeFragment::new_message_buffer(8);
         let inner = {
             let mut fragment = older.fragment_mut();
-            crate::TermBuilder::new(&mut fragment)
-                .binary(&[0x5a; 100])
-                .unwrap()
+            crate::TermBuilder::new(&mut fragment).binary(&[0x5a; 100])
         };
         let mut newer = crate::message::NodeFragment::new_message_buffer(8);
         let outer = {
@@ -2805,9 +2776,7 @@ mod tests {
     fn list_that_fits_the_heap_lands_entirely_on_it() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
-        crate::TermBuilder::new(&mut heap)
-            .string_to_list("12345")
-            .unwrap();
+        crate::TermBuilder::new(&mut heap).string_to_list("12345");
         assert_eq!(heap.fragment_words(), 0);
         assert_eq!(heap.used_words(), 10);
     }
@@ -2829,16 +2798,15 @@ mod tests {
     }
 
     #[test]
-    fn minor_collection_preserves_empty_inline_owner_state() {
+    fn minor_collection_keeps_empty_off_heap_lists() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(128);
         heap.init_old_heap(128);
-        heap.owners.vheap.old = 0;
 
         heap.collect(&mut [], &mut [], 0);
 
         assert!(!heap.collection_is_major());
-        similar_asserts::assert_eq!((heap.abi.off_heap.first, heap.owners.wrt_bins), (0, 0));
+        similar_asserts::assert_eq!((heap.abi.off_heap.first, heap.abi.wrt_bins), (0, 0));
         similar_asserts::assert_eq!(heap.abi.off_heap.overhead, 0);
     }
 

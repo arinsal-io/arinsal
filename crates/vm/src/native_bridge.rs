@@ -89,7 +89,7 @@ fn update_perf_map(code_hdr: usize, code_end: usize) {
 
 /// Find and commit the nearest native catch while processing trace frames in that same walk.
 // Port of erts/emulator/beam/beam_common.c:581-678 (`next_catch`), OTP-29.1.1.
-pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> usize {
+pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
     use crate::beam_catches::{catch_pc, is_catch};
     use crate::beam_jit_main::{
         beam_call_trace_return, beam_exception_trace, beam_return_to_trace, beam_return_trace,
@@ -100,11 +100,11 @@ pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> usize {
     };
     use arinsal_term::{CP_WORDS, is_cp};
 
-    let mut ptr = process.heap.abi.stop;
-    let stack_start = process.heap.abi.hend;
+    let mut ptr = p.heap().abi.stop;
+    let stack_start = p.heap().abi.hend;
     let mut prev = ptr;
     let mut return_address = 0usize;
-    let active_catches = process.heap.abi.catches > 0;
+    let active_catches = p.heap().abi.catches > 0;
     let mut have_return_to_trace = false;
 
     while ptr < stack_start {
@@ -135,11 +135,9 @@ pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> usize {
                     let reason = crate::native_hooks::from_raw(
                         crate::raw::beam_common_ffi::read_word(reg, 1),
                     );
-                    crate::trace::native_exception_event(
-                        process, mfa, tracer, session, class, reason,
-                    );
+                    crate::trace::native_exception_event(p, mfa, tracer, session, class, reason);
                 } else {
-                    crate::trace::release_return_frame(process);
+                    crate::trace::release_return_frame(p);
                 }
                 ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
             } else if return_address == beam_call_trace_return() {
@@ -147,7 +145,7 @@ pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> usize {
             } else if return_address == beam_return_to_trace() {
                 let session =
                     crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(frame, 0));
-                have_return_to_trace |= crate::trace::mark_return_to_ref(process, session);
+                have_return_to_trace |= crate::trace::mark_return_to_ref(p.process(), session);
                 ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TO_TRACE_FRAME_SZ);
             } else {
                 ptr = ptr.wrapping_add(CP_WORDS);
@@ -159,14 +157,14 @@ pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> usize {
 
     if ptr >= stack_start {
         if have_return_to_trace {
-            crate::trace::finish_return_to_trace(process, None);
+            crate::trace::finish_return_to_trace(p, None);
         }
         return 0;
     }
 
-    process.heap.abi.stop = prev;
+    p.heap_mut().abi.stop = prev;
     if have_return_to_trace {
-        crate::trace::finish_return_to_trace(process, Some(return_address));
+        crate::trace::finish_return_to_trace(p, Some(return_address));
     }
 
     let target = catch_pc(crate::raw::beam_common_ffi::read_word(ptr, 0));

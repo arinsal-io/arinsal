@@ -75,7 +75,7 @@ pub(super) fn load_callbacks(
         if let Some(upgrade) = library.upgrade_callback() {
             let saved = previous.priv_data();
             let mut veto = 0;
-            let scheduler = super::super::raw::load_nif_runtime(c_p)
+            let scheduler = crate::erl_init::erts_globals()
                 .scheduler()
                 .expect("the process loading a NIF has a scheduler");
             scheduler.with_thread_progress_blocked(|| {

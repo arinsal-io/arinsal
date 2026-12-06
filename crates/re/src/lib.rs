@@ -1874,9 +1874,7 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
         for row in &state.matches {
             matches.push(build_capture_row(row, state, subject, can_reference, heap)?);
         }
-        TermBuilder::new(&mut *heap)
-            .list_from_slice(&matches)
-            .map_err(|_| TermError::SystemLimit)?
+        TermBuilder::new(&mut *heap).list_from_slice(&matches)
     } else {
         build_capture_current(state, subject, can_reference, heap)?
     };
@@ -1903,9 +1901,7 @@ fn build_capture_row<H: HeapAlloc + ?Sized>(
             heap,
         )?);
     }
-    TermBuilder::new(&mut *heap)
-        .list_from_slice(&captures)
-        .map_err(|_| TermError::SystemLimit)
+    Ok(TermBuilder::new(&mut *heap).list_from_slice(&captures))
 }
 
 fn build_capture_current<H: HeapAlloc + ?Sized>(
@@ -1935,9 +1931,7 @@ fn build_capture_current<H: HeapAlloc + ?Sized>(
         )?);
         Ok(())
     })?;
-    TermBuilder::new(&mut *heap)
-        .list_from_slice(&captures)
-        .map_err(|_| TermError::SystemLimit)
+    Ok(TermBuilder::new(&mut *heap).list_from_slice(&captures))
 }
 
 fn build_capture_value<H: HeapAlloc + ?Sized>(
@@ -1958,9 +1952,7 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
                 .tuple(&[small_term(start)?, small_term(length)?])
                 .map_err(|_| TermError::SystemLimit)
         }
-        (CaptureType::Binary, None) => TermBuilder::new(&mut *heap)
-            .binary(&[])
-            .map_err(|_| TermError::SystemLimit),
+        (CaptureType::Binary, None) => Ok(TermBuilder::new(&mut *heap).binary(&[])),
         (CaptureType::Binary, Some((start, length))) if can_reference => {
             let subject = subject.ok_or(TermError::BadArg)?;
             TermBuilder::new(&mut *heap)
@@ -1969,9 +1961,7 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
         }
         (CaptureType::Binary, Some((start, length))) => {
             with_subject_range(state, subject, start, length, |bytes| {
-                TermBuilder::new(&mut *heap)
-                    .binary(bytes)
-                    .map_err(|_| TermError::SystemLimit)
+                Ok(TermBuilder::new(&mut *heap).binary(bytes))
             })
         }
         (CaptureType::List, None) => Ok(Term::NIL),
@@ -1989,18 +1979,15 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
                                 "incomplete"
                             })?;
                             let valid = build_charlist(valid, heap)?;
-                            let rest = TermBuilder::new(&mut *heap)
-                                .binary(&bytes[error.valid_up_to()..])
-                                .map_err(|_| TermError::SystemLimit)?;
+                            let rest =
+                                TermBuilder::new(&mut *heap).binary(&bytes[error.valid_up_to()..]);
                             TermBuilder::new(&mut *heap)
                                 .tuple(&[tag, valid, rest])
                                 .map_err(|_| TermError::SystemLimit)?
                         }
                     }
                 } else {
-                    TermBuilder::new(&mut *heap)
-                        .bytes_to_list(bytes)
-                        .map_err(|_| TermError::SystemLimit)?
+                    TermBuilder::new(&mut *heap).bytes_to_list(bytes)
                 };
                 Ok(capture)
             })
@@ -2042,9 +2029,7 @@ fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Result<Ter
         .chars()
         .map(|ch| small_term(i64::from(u32::from(ch))))
         .collect::<Result<Vec<_>, _>>()?;
-    TermBuilder::new(heap)
-        .list_from_slice(&values)
-        .map_err(|_| TermError::SystemLimit)
+    Ok(TermBuilder::new(heap).list_from_slice(&values))
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1495-1795 (re_run), OTP-29.1.1.

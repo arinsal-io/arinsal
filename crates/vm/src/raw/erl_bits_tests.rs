@@ -13,25 +13,22 @@ mod differential;
 #[path = "erl_bits_tests/erl_bits_port.rs"]
 mod erl_bits_port;
 
-use crate::Process;
 use arinsal_term::{
     ExportEntry, FunEntry, Node, ProcessHeap, Term, TermBuilder, VecHeap, copy_term, exact_eq,
     global_atoms, match_position, set_match_position,
 };
 use similar_asserts::assert_eq;
 
-fn process_with_heap(words: usize) -> Process {
-    Process::with_spawn_registers_heap(
-        crate::boot::test_runtime(),
-        6,
-        ProcessHeap::with_words(words),
-    )
+fn process_with_heap(words: usize) -> crate::EmptyProcess {
+    crate::boot::test_runtime();
+    let mut process = crate::EmptyProcess::with_heap(ProcessHeap::with_words(words));
+    process.set_arity_arg_reg(6);
+    process
 }
 
 /// Call the raw erts entry and tag its returned `ErlSubBits*` as an Erlang term.
-fn invoke_erts_bs_start_match_3(process: &mut Process, source: Term) -> Term {
-    let context =
-        crate::raw::erl_bits::erts_bs_start_match_3(process.native_header(), source.word());
+fn invoke_erts_bs_start_match_3(c_p: &mut crate::CP<'_>, source: Term) -> Term {
+    let context = crate::raw::erl_bits::erts_bs_start_match_3(c_p.as_ptr().cast(), source.word());
     crate::native_hooks::from_raw(context as u64 | 2)
 }
 
@@ -39,10 +36,8 @@ fn invoke_erts_bs_start_match_3(process: &mut Process, source: Term) -> Term {
 fn match_context_aliases_keep_one_cursor_and_moved_base() {
     let mut process = process_with_heap(256);
     arinsal_term::init_global_literals();
-    let source = TermBuilder::new(&mut process.heap)
-        .binary(&[0xa5; 32])
-        .unwrap();
-    let context = invoke_erts_bs_start_match_3(&mut process, source);
+    let source = TermBuilder::new(&mut process.heap).binary(&[0xa5; 32]);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
     assert!(set_match_position(context, 19));
     let mut roots = [context, context];
     process.heap.collect(&mut roots, &mut [], 0);
@@ -60,14 +55,12 @@ fn match_context_aliases_keep_one_cursor_and_moved_base() {
 fn start_match_uses_the_heap_test_without_rechecking_a_stale_stack_pointer() {
     let mut process = process_with_heap(64);
     arinsal_term::init_global_literals();
-    let source = TermBuilder::new(&mut process.heap)
-        .binary(&[0xa5; 8])
-        .unwrap();
+    let source = TermBuilder::new(&mut process.heap).binary(&[0xa5; 8]);
     let htop = process.heap.abi.htop;
     // The native stack cursor remains in E across eHeapOnlyAlloc and is newer than c_p->stop.
     process.heap.abi.stop = htop;
 
-    let context = invoke_erts_bs_start_match_3(&mut process, source);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
 
     assert!(arinsal_term::is_match_context(context));
     assert_eq!(process.heap.abi.htop, htop.wrapping_add(5));
@@ -83,13 +76,9 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
     let number = TermBuilder::new(&mut process.heap).int_from_i128(1_i128 << 100);
     let float = TermBuilder::new(&mut process.heap).float(1.25);
     let local_ref = TermBuilder::new(&mut process.heap).local_ref([1, 2, 3]);
-    let heap_bits = TermBuilder::new(&mut process.heap)
-        .bitstring(&[0xab; 32], 253)
-        .unwrap();
-    let context = invoke_erts_bs_start_match_3(&mut process, heap_bits);
-    let off_heap = TermBuilder::new(&mut process.heap)
-        .binary(&[0xcd; 100])
-        .unwrap();
+    let heap_bits = TermBuilder::new(&mut process.heap).bitstring(&[0xab; 32], 253);
+    let context = invoke_erts_bs_start_match_3(&mut process.c_p(), heap_bits);
+    let off_heap = TermBuilder::new(&mut process.heap).binary(&[0xcd; 100]);
     let sub_bits = TermBuilder::new(&mut process.heap)
         .sub_binary(off_heap, 5, 700)
         .unwrap();
@@ -151,7 +140,7 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
         };
     }
     let mut reference_heap = VecHeap::new();
-    let expected = copy_term(root, &mut reference_heap).unwrap();
+    let expected = copy_term(root, &mut reference_heap);
     let mut roots = [root];
     for _ in 0..if cfg!(miri) { 10 } else { 100 } {
         process.heap.collect(&mut roots, &mut [], 0);

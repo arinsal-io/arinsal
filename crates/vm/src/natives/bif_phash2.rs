@@ -2,16 +2,15 @@
 //!
 //! Port of erts/emulator/beam/bif.c (`phash2_1`, `phash2_2`), OTP-29.1.1.
 
-use crate::Process;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::Term;
 
 #[inline(never)]
-fn trapping_make_hash2(process: &mut Process, term: Term, trap_state: &mut Term) -> u32 {
-    let (hash, resumed) = arinsal_term::trapping_make_hash2(term, &mut process.heap, trap_state);
+fn trapping_make_hash2(p: &mut crate::CP<'_>, term: Term, trap_state: &mut Term) -> u32 {
+    let (hash, resumed) = arinsal_term::trapping_make_hash2(term, p.heap_mut(), trap_state);
     if resumed {
-        crate::proc_create::raw::erts_move_delayed_gc_tasks_if_any(process);
+        crate::proc_create::raw::erts_move_delayed_gc_tasks_if_any(p.as_ptr());
     }
     hash
 }
@@ -19,18 +18,14 @@ fn trapping_make_hash2(process: &mut Process, term: Term, trap_state: &mut Term)
 /// `erlang:phash2/1`.
 // Port of erts/emulator/beam/bif.c (phash2_1), OTP-29.1.1.
 pub(crate) extern "C" fn phash2_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut trap_state = Term::NON_VALUE;
-    let hash = trapping_make_hash2(process, term, &mut trap_state);
+    let hash = trapping_make_hash2(p, term, &mut trap_state);
     if trap_state == Term::NON_VALUE {
         return Term::make_small(i64::from(hash & ((1 << 27) - 1))).word();
     }
-    trap(
-        process,
-        crate::bif_table::BIF_ERLANG_PHASH2_1,
-        &[trap_state],
-    )
+    trap(p, crate::bif_table::BIF_ERLANG_PHASH2_1, &[trap_state])
 }
 
 /// `erlang:phash2/2`.
@@ -40,12 +35,12 @@ pub(crate) extern "C" fn phash2_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u6
     let Some(range) = phash2_range_arg(range_term) else {
         return bif_badarg(c_p);
     };
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let mut trap_state = Term::NON_VALUE;
-    let hash = trapping_make_hash2(process, term, &mut trap_state);
+    let hash = trapping_make_hash2(p, term, &mut trap_state);
     if trap_state != Term::NON_VALUE {
         return trap(
-            process,
+            p,
             crate::bif_table::BIF_ERLANG_PHASH2_2,
             &[trap_state, range_term],
         );
@@ -68,13 +63,8 @@ fn phash2_range_arg(term: Term) -> Option<u32> {
 // Port of erts/emulator/beam/bif.h:403-415 (BIF_TRAP1, BIF_TRAP2), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn trap(process: &mut Process, bif_number: usize, args: &[Term]) -> u64 {
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
-    super::bif::erts_bif_prep_trap(
-        process,
-        reg,
-        crate::bif_table::trap_export(bif_number),
-        args,
-    );
+fn trap(p: &mut crate::CP<'_>, bif_number: usize, args: &[Term]) -> u64 {
+    let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
+    super::bif::erts_bif_prep_trap(p, reg, crate::bif_table::trap_export(bif_number), args);
     arinsal_term::THE_NON_VALUE
 }

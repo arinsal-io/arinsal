@@ -423,7 +423,7 @@ pub fn check_heap_bits_if_active(heap: &ProcessHeap, context: &str) {
             describe(heap)
         );
     }
-    let (_, mut node) = heap.owners.chain_heads();
+    let mut node = heap.abi.wrt_bins;
     let mut count = 0usize;
     while node != 0 {
         let header = if area_of(&areas, node).is_some() {

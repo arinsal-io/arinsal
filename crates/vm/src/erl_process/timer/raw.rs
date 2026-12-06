@@ -29,7 +29,7 @@ use crate::{
 
 use super::cq::{CanceledQueueHead, CanceledTimerQueue};
 
-impl crate::erl_process::Process {
+impl crate::Process {
     /// Cancel the exiting process's BIF timers. Returns false when the tree walk yields.
     ///
     /// # Safety
@@ -45,31 +45,29 @@ impl crate::erl_process::Process {
         yield_state: &mut Option<BifTimerYieldState>,
     ) -> bool {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned());
+        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
         debug_assert_ne!(
             self.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
             0
         );
-        let btm = self.btm.data_ptr();
         // SAFETY: BTM was held when EXITING was set. Insertion and unlink check EXITING
         // under BTM before borrowing these fields, and pause/resume require MAIN.
         unsafe {
-            let tree = &mut (*btm).tree;
+            let tree = &mut *self.bif_timers_ptr();
             if !tree.is_empty()
                 && !crate::erl_process::erts_cancel_bif_timers(esdp, tree, reds, yield_state)
             {
                 return false;
             }
-            if (*btm).paused.is_some() {
+            if (*self.paused_bif_timers_ptr()).get().is_some() {
                 // erl_hl_timer.c (erts_destroy_paused_bif_timers).
-                self.lock_btm().paused = None;
+                let mut btm = self.lock_btm();
+                self.btm_fields(&mut btm).1.destroy();
             }
         }
         true
     }
-}
 
-impl crate::SignalProbe {
     /// Hold the process's BIF timers while its suspend monitor is active.
     ///
     /// # Safety
@@ -77,13 +75,14 @@ impl crate::SignalProbe {
     /// The caller holds this process's MAIN lock.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers), OTP-29.1.1.
     pub unsafe fn erts_pause_bif_timers(&self, esdp: &crate::ErtsSchedulerData) {
-        let process = self.process();
         #[cfg(debug_assertions)]
-        assert!(process.cell.is_owned());
+        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
         esdp.run_queue
-            .pause_bif_timers(esdp, &mut process.lock_btm());
+            .pause_bif_timers(esdp, self, &mut self.lock_btm());
     }
+}
 
+impl crate::ProcRef {
     /// Release a suspend of the process's BIF timers and re-arm them on the last release.
     ///
     /// # Safety
@@ -91,10 +90,9 @@ impl crate::SignalProbe {
     /// The caller holds this process's MAIN lock.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_resume_paused_bif_timers), OTP-29.1.1.
     pub unsafe fn erts_resume_paused_bif_timers(&self, esdp: &crate::ErtsSchedulerData) {
-        let process = self.process_ptr();
         #[cfg(debug_assertions)]
-        assert!(process.cell.is_owned());
-        esdp.run_queue.resume_bif_timers(esdp, process);
+        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
+        esdp.run_queue.resume_bif_timers(esdp, self.ptr());
     }
 }
 
@@ -124,6 +122,7 @@ const ERTS_TMR_ROFLG_REG_NAME: u32 = 1 << 14;
 const ERTS_TMR_ROFLG_PROC: u32 = 1 << 15;
 const ERTS_TMR_ROFLG_PORT: u32 = 1 << 16;
 const ERTS_TMR_ROFLG_CALLBACK: u32 = 1 << 17;
+const ERTS_TMR_ROFLG_PAUSED: u32 = 1 << 18;
 const ERTS_TMR_ROFLG_SID_MASK: u32 = ERTS_TMR_ROFLG_HLT - 1;
 
 const BIF_TIMER_PREALC_SZ: usize = 100;
@@ -875,9 +874,9 @@ impl TimerPtr {
     // OTP-29.1.1: the removal
     // from the receiver's tree under its BTM lock.
     pub(super) fn unlink_bif_timer(self, process: &ProcRef) -> bool {
-        let btm = process.lock_btm();
+        let mut btm = process.lock_btm();
         let exiting = process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0;
-        !exiting && btm.tree.delete_timer(self)
+        !exiting && process.bif_timers(&mut btm).delete_timer(self)
     }
 
     /// Cancel from the exiting receiver's tree while its MAIN lock is held.
@@ -1455,6 +1454,176 @@ const _: () = {
     assert!(size_of::<HlTimer>() == 64);
 };
 
+/// `ErtsPausedProcTimer`: the `ERTS_ALC_T_PAUSED_TIMER` block `c_p->common.timer` holds while
+/// suspends hold the receive timer. The head copies the paused timer's `roflgs` (with
+/// `ERTS_TMR_ROFLG_PAUSED`) and receiver, so the word stays an `ErtsTimer *`.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsPausedProcTimer), OTP-29.1.1.
+#[repr(C)]
+struct PausedProcTimer {
+    head: TimerHead,
+    time_left_in_msec: Cell<u64>,
+    count: Cell<usize>,
+}
+
+impl TimerPtr {
+    /// `tmr->head.roflgs & ERTS_TMR_ROFLG_PAUSED`: an [`PausedProcTimer`], not a live timer.
+    pub(crate) fn is_paused(self) -> bool {
+        self.get().has(ERTS_TMR_ROFLG_PAUSED)
+    }
+
+    fn paused_proc<'a>(self) -> &'a PausedProcTimer {
+        debug_assert!(self.is_paused());
+        // SAFETY: `ERTS_TMR_ROFLG_PAUSED` selects the paused layout; `c_p->common.timer` keeps
+        // the block alive and only the owner, under MAIN, reaches it.
+        unsafe { &*self.0.as_ptr().cast::<PausedProcTimer>() }
+    }
+
+    /// The paused copy of this receive timer: `roflgs | ERTS_TMR_ROFLG_PAUSED`, one reference,
+    /// the same receiver, `count = 1`.
+    // Port of erts/emulator/beam/erl_hl_timer.c:1029 (create_paused_proc_timer), OTP-29.1.1.
+    pub(crate) fn create_paused_proc(self, time_left_in_msec: u64) -> Self {
+        let head = self.get();
+        debug_assert!(head.has(ERTS_TMR_ROFLG_PROC));
+        let paused = TimerHead::timer(head.roflgs.get() | ERTS_TMR_ROFLG_PAUSED);
+        paused.set_receiver_proc(head.receiver_proc());
+        let block = paused_timer_alloc(PausedProcTimer {
+            head: paused,
+            time_left_in_msec: Cell::new(time_left_in_msec),
+            count: Cell::new(1),
+        });
+        Self::from_arg(block.cast())
+    }
+
+    /// `pptmr->count++`: a nested suspend reuses the paused timer.
+    pub(crate) fn paused_proc_inc(self) {
+        let paused = self.paused_proc();
+        paused.count.set(paused.count.get() + 1);
+    }
+
+    /// `pptmr->count -= 1`: the time left once the last suspend is gone.
+    // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer), OTP-29.1.1.
+    pub(crate) fn paused_proc_dec(self) -> Option<u64> {
+        let paused = self.paused_proc();
+        debug_assert!(paused.count.get() > 0);
+        paused.count.set(paused.count.get() - 1);
+        (paused.count.get() == 0).then(|| paused.time_left_in_msec.get())
+    }
+
+    /// Drop a reference to a paused timer and free it with the last one.
+    // Port of erts/emulator/beam/erl_hl_timer.c:1060 (paused_proc_timer_dec_refc), OTP-29.1.1.
+    pub(crate) fn paused_proc_timer_dec_refc(self) {
+        if self.paused_proc().head.release_reference() {
+            let _ = paused_timer_free(self.0.as_ptr().cast::<PausedProcTimer>());
+        }
+    }
+}
+
+/// `ErtsPausedBifTimer`: one held timer, an `ERTS_ALC_T_PAUSED_TIMER` block prepended to
+/// `paused_bif_timers->list`.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsPausedBifTimer), OTP-29.1.1.
+struct PausedBifTimerNode {
+    next: *mut PausedBifTimerNode,
+    timer: super::PausedBifTimer,
+}
+
+/// `ErtsPausedBifTimers`: the `ERTS_ALC_T_PAUSED_TIMER` block `p->paused_bif_timers` points
+/// to while a suspend holds the process's BIF timers.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsPausedBifTimers), OTP-29.1.1.
+pub(crate) struct PausedBifTimers {
+    count: u32,
+    list: *mut PausedBifTimerNode,
+}
+
+/// `p->paused_bif_timers`: null, or the [`PausedBifTimers`] block a suspend allocated.
+// Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
+#[repr(transparent)]
+pub(crate) struct PausedBifTimersPtr(*mut PausedBifTimers);
+
+fn paused_timer_alloc<T>(value: T) -> *mut T {
+    let size = size_of::<T>();
+    let block = arinsal_alloc::typed::erts_alloc_fnf(ErtsAlcType::PAUSED_TIMER, size)
+        .unwrap_or_else(|_| {
+            arinsal_alloc::typed::erts_alloc_enomem(ErtsAlcType::PAUSED_TIMER, size)
+        })
+        .cast::<T>();
+    // SAFETY: the typed allocation is sized and word aligned for `T`, and still private.
+    unsafe { block.as_ptr().write(value) };
+    block.as_ptr()
+}
+
+fn paused_timer_free<T>(block: *mut T) -> T {
+    let block = NonNull::new(block).expect("ERTS_ALC_T_PAUSED_TIMER block");
+    // SAFETY: `block` came from `paused_timer_alloc::<T>` and its owner has just unlinked it.
+    let value = unsafe { block.as_ptr().read() };
+    arinsal_alloc::typed::erts_free(ErtsAlcType::PAUSED_TIMER, block.cast());
+    value
+}
+
+impl PausedBifTimersPtr {
+    /// The block while a suspend holds the timers.
+    pub(crate) fn get(&mut self) -> Option<&mut PausedBifTimers> {
+        // SAFETY: a non-null field owns its block; the `&mut` borrow comes from the BTM lock.
+        unsafe { self.0.as_mut() }
+    }
+
+    /// The first pause: `erts_alloc(ERTS_ALC_T_PAUSED_TIMER, sizeof(ErtsPausedBifTimers))` with
+    /// `count = 1` and an empty list.
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers), OTP-29.1.1.
+    pub(crate) fn create(&mut self) -> &mut PausedBifTimers {
+        debug_assert!(self.0.is_null());
+        self.0 = paused_timer_alloc(PausedBifTimers {
+            count: 1,
+            list: std::ptr::null_mut(),
+        });
+        self.get().expect("just allocated")
+    }
+
+    /// Free the remaining held timers with their messages and the block, and clear the field.
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_destroy_paused_bif_timers, and the end of
+    // erts_resume_paused_bif_timers), OTP-29.1.1.
+    pub(crate) fn destroy(&mut self) {
+        let block = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        let mut paused = paused_timer_free(block);
+        while paused.pop().is_some() {}
+    }
+}
+
+impl PausedBifTimers {
+    /// `++paused_bif_timers->count`: a nested suspend.
+    pub(crate) fn inc(&mut self) {
+        debug_assert!(self.count > 0);
+        self.count += 1;
+    }
+
+    /// `--paused_bif_timers->count`: the suspends still active.
+    pub(crate) fn dec(&mut self) -> u32 {
+        debug_assert!(self.count > 0);
+        self.count -= 1;
+        self.count
+    }
+
+    /// Prepend a held timer in its own `ERTS_ALC_T_PAUSED_TIMER` block.
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_paused_bif_timer), OTP-29.1.1.
+    pub(crate) fn push(&mut self, timer: super::PausedBifTimer) {
+        debug_assert!(self.count > 0);
+        self.list = paused_timer_alloc(PausedBifTimerNode {
+            next: self.list,
+            timer,
+        });
+    }
+
+    /// Unlink the head of the list and free its block; the caller owns the timer's message.
+    // Port of erts/emulator/beam/erl_hl_timer.c (destroy_paused_bif_timer), OTP-29.1.1.
+    pub(crate) fn pop(&mut self) -> Option<super::PausedBifTimer> {
+        if self.list.is_null() {
+            return None;
+        }
+        let node = paused_timer_free(self.list);
+        self.list = node.next;
+        Some(node.timer)
+    }
+}
+
 /// One timer [`BifTimerTree::pause_all`] took out of the process tree.
 pub(crate) struct PausedBtm {
     /// The paused timer that keeps the time left and its own copy of the message.
@@ -1465,7 +1634,9 @@ pub(crate) struct PausedBtm {
     pub(crate) sid: usize,
 }
 
-/// An `erl_rbtree.h` tree of BIF timers; `I` names the instance (its link field).
+/// An `erl_rbtree.h` tree of BIF timers; `I` names the instance (its link field). Transparent
+/// over the root, as the `ErtsBifTimers *` field of the process struct.
+#[repr(transparent)]
 pub(crate) struct Rbt<I: RbtInstance> {
     root: Cell<*mut BifTimerNode>,
     _instance: std::marker::PhantomData<I>,

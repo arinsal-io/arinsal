@@ -681,9 +681,7 @@ pub fn create_utf_segment<H: HeapAlloc>(
     let bits = size_of(&segment)?;
     let mut bytes = [0; 4];
     write_segments(std::slice::from_ref(&segment), &mut bytes, 0)?;
-    TermBuilder::new(heap)
-        .bitstring(&bytes, bits)
-        .map_err(|error| term_error(error, 1))
+    Ok(TermBuilder::new(heap).bitstring(&bytes, bits))
 }
 
 /// Young-heap words [`concat_byte_binary`] writes for these operands, or `None` when it does not
@@ -827,15 +825,11 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
                 } else {
                     (ch as u32).to_be_bytes()
                 };
-                return TermBuilder::new(heap)
-                    .bitstring(&bytes, 32)
-                    .map_err(|e| term_error(e, segment.index));
+                return Ok(TermBuilder::new(heap).bitstring(&bytes, 32));
             }
             _ => unreachable!(),
         };
-        return TermBuilder::new(heap)
-            .bitstring(&bytes[..bits / 8], bits)
-            .map_err(|e| term_error(e, segment.index));
+        return Ok(TermBuilder::new(heap).bitstring(&bytes[..bits / 8], bits));
     }
     if let [segment] = segments
         && segment.ty == SegType::Integer
@@ -861,9 +855,7 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
             };
             *byte = (raw >> shift) as u8;
         }
-        return TermBuilder::new(heap)
-            .bitstring(&bytes[..count], bits)
-            .map_err(|e| term_error(e, segment.index));
+        return Ok(TermBuilder::new(heap).bitstring(&bytes[..count], bits));
     }
     let size = create_bin_size(segments)?;
     if let [prefix, extra] = segments
@@ -916,9 +908,7 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
                 segment: first.index,
             })?;
             write_segments(&segments[1..], &mut bytes, prefix_bits)?;
-            return TermBuilder::new(heap)
-                .writable_from_vec(bytes, size.bits)
-                .map_err(|e| term_error(e, first.index));
+            return Ok(TermBuilder::new(heap).writable_from_vec(bytes, size.bits));
         }
         let mut suffix = vec![0; suffix_bits.div_ceil(8)];
         write_segments(&segments[1..], &mut suffix, 0)?;
@@ -944,9 +934,7 @@ pub fn create_bin<H: HeapAlloc>(segments: &[Segment<'_>], heap: &mut H) -> Resul
     }
     let mut bytes = vec![0u8; size.bits.div_ceil(8)];
     write_segments(segments, &mut bytes, 0)?;
-    TermBuilder::new(heap)
-        .bitstring(&bytes, size.bits)
-        .map_err(|e| term_error(e, segments.last().map_or(0, |s| s.index)))
+    Ok(TermBuilder::new(heap).bitstring(&bytes, size.bits))
 }
 
 fn fresh_append<H: HeapAlloc>(
@@ -966,12 +954,11 @@ fn fresh_append<H: HeapAlloc>(
     .ok_or(BitsError::BadArg { segment: index })?;
     let capacity = total_bits.div_ceil(8).max(256);
     let mut builder = TermBuilder::new(heap);
-    let result = if private {
+    Ok(if private {
         builder.writable_binary_in_fragment(&bytes, total_bits, capacity, total_bits)
     } else {
         builder.writable_binary_with_apparent_size(&bytes, total_bits, capacity, total_bits)
-    };
-    result.map_err(|e| term_error(e, index))
+    })
 }
 
 fn write_segments(segments: &[Segment<'_>], bytes: &mut [u8], pos: usize) -> Result<(), BitsError> {
@@ -1085,27 +1072,24 @@ pub fn write_segment_at(
 }
 
 /// Build `bs_init_writable`'s empty binary with OTP's default capacity.
-pub fn init_writable<H: HeapAlloc>(heap: &mut H) -> Result<Term, BitsError> {
+pub fn init_writable<H: HeapAlloc>(heap: &mut H) -> Term {
     init_writable_with_size(None, heap)
 }
 
 /// Build `bs_init_writable`'s empty binary using its optional byte capacity.
 // Port of erts/emulator/beam/erl_bits.c:2021-2046 (`erts_bs_init_writable`), OTP-29.1.1.
-pub fn init_writable_with_size<H: HeapAlloc>(
-    size: Option<i64>,
-    heap: &mut H,
-) -> Result<Term, BitsError> {
+pub fn init_writable_with_size<H: HeapAlloc>(size: Option<i64>, heap: &mut H) -> Term {
     let capacity = size
         .filter(|size| *size >= 0)
         .and_then(|size| usize::try_from(size).ok())
         .unwrap_or(1024);
-    let apparent_size_bits = capacity
-        .checked_mul(8)
-        .filter(|size| *size <= isize::MAX as usize)
-        .ok_or(BitsError::SystemLimit { segment: 0 })?;
-    TermBuilder::new(heap)
-        .writable_binary_with_apparent_size(&[], 0, capacity, apparent_size_bits)
-        .map_err(|e| term_error(e, 0))
+    // An oversize `bin_size` ends the node in `erts_bin_nrml_alloc`; there is no error return.
+    TermBuilder::new(heap).writable_binary_with_apparent_size(
+        &[],
+        0,
+        capacity,
+        capacity.saturating_mul(8),
+    )
 }
 
 /// Append bits through `bs_private_append`. The caller must ensure the source

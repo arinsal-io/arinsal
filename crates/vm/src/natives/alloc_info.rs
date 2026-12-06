@@ -3,7 +3,7 @@
 //! Port of erts/emulator/beam/erl_bif_info.c:2499 and
 //! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info), OTP-29.1.1.
 
-use super::{MemorySources, Process};
+use super::MemorySources;
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret};
 use crate::{ProcRef, Scheduler};
 use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats, Strategy};
@@ -37,7 +37,7 @@ fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
 
 /// Handle allocator and internal memory requests made by preloaded `erlang.erl`.
 // Port of erts/emulator/beam/erl_bif_info.c (info_1_tuple), OTP-29.1.1.
-pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Term> {
+pub(crate) fn system_info(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
     let operation = global_atoms().text(tuple_element(selector, 0)?.as_atom()?)?;
     let arity = tuple_arity(selector)?;
     Some(match (operation, arity) {
@@ -50,20 +50,20 @@ pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Term>
                 alloc_sizes_export()
             };
             erts_bif_prep_trap_ret(
-                process,
+                p,
                 export,
                 &[tuple_element(selector, 1).expect("two-element allocator selector")],
             )
         }
         ("memory_internal" | "allocator" | "allocator_sizes", 3) => erts_request_alloc_info(
-            process,
+            p,
             tuple_element(selector, 1).expect("allocator request reference"),
             tuple_element(selector, 2).expect("allocator request list"),
             operation != "allocator",
             operation == "memory_internal",
         ),
         ("memory_internal" | "allocator" | "allocator_sizes", _) => {
-            erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)
+            erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
         }
         _ => return None,
     })
@@ -84,17 +84,17 @@ struct ErtsAllocInfoReq {
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
 fn erts_request_alloc_info(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     reference: Term,
     allocators: Term,
     only_sizes: bool,
     internal: bool,
 ) -> Term {
     let Some(names) = validate_request(reference, allocators) else {
-        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let Ok(reference) = arinsal_term::to_owned(reference) else {
-        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     // Port of erl_alloc.c:3102 (reply_alloc_info) atom initialization. Done on
     // the caller before aux workers build replies, so the intern order matches
@@ -109,14 +109,13 @@ fn erts_request_alloc_info(
         && names.iter().any(|name| {
             *name == "test_alloc" || arinsal_alloc::typed::allocator_names().contains(name)
         }))
-    .then(|| MemorySources::gather(process));
+    .then(|| MemorySources::gather(p.process()));
     let configured = arinsal_args::active_allocator_options();
     let allocators = names
         .into_iter()
         .map(|name| (name, super::allocator_reply_spec(name, &configured)))
         .collect::<Vec<_>>();
-    let scheduler = process
-        .runtime
+    let scheduler = crate::erl_init::erts_globals()
         .scheduler()
         .expect("allocator info BIF runs on a scheduler");
     let (proc, requester) =

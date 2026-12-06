@@ -136,12 +136,12 @@ mod tests {
         arinsal_difftest::start_test_allocators();
         let mut heap = ProcessHeap::with_words(1024);
         let mut builder = TermBuilder::new(&mut heap);
-        let refc = builder.binary(&[0x5a; 128]).unwrap();
-        let small = builder.binary(b"small").unwrap();
-        let empty = builder.binary(b"").unwrap();
+        let refc = builder.binary(&[0x5a; 128]);
+        let small = builder.binary(b"small");
+        let empty = builder.binary(b"");
         let mut bytes = [0; 128];
         bytes[..3].copy_from_slice(&[0xaa, 0xcc, 0xf0]);
-        let source = builder.binary(&bytes).unwrap();
+        let source = builder.binary(&bytes);
         let unaligned = builder.sub_binary(source, 3, 16).unwrap();
         let mut list = Term::NIL;
         for item in [refc, unaligned, small, empty, refc] {

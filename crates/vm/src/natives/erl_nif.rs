@@ -564,8 +564,8 @@ fn current_proc(env: *const arinsal_nif::ErlNifEnv) -> Option<std::ptr::NonNull<
 
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)` on the
 /// state word of the process running on this normal scheduler.
-pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
-    crate::natives::raw::bset_proc_dirty_psflg(std::ptr::from_mut(c_p), flag);
+pub(crate) fn bset_running_dirty_psflg(c_p: &mut crate::CP<'_>, flag: u32) {
+    crate::natives::raw::bset_proc_dirty_psflg(c_p.as_ptr(), flag);
 }
 
 /// Schedule `direct_fp` (called by `call_nif` through the wrapper's trampoline, with
@@ -882,9 +882,7 @@ impl DirtyNifJob {
     ) -> crate::DirtyJob {
         use crate::psflg;
         let mut env = raw::erts_pre_nif(c_p.as_ptr(), &self.lib, std::ptr::null());
-        let shadow = Box::into_raw(crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(
-            esdp, c_p,
-        ));
+        let shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(esdp, c_p).into_raw();
         crate::raw::dirty_shadow::bind_dirty_nif(
             shadow,
             &mut env,
@@ -1050,7 +1048,7 @@ pub(crate) fn erts_call_dirty_nif_finish(
 // :3270-3290 (call_enabled_tracer: `erts_nif_call_function(NULL, NULL, ...)`), OTP-29.1.1.
 pub(crate) fn invoke_tracer(
     c_p: Option<std::ptr::NonNull<Process>>,
-    tracee: Option<&crate::erl_process::Process>,
+    tracee: Option<&crate::Process>,
     module: &str,
     function: &str,
     specialized: Option<&str>,
@@ -1473,7 +1471,7 @@ fn load_image(
         Ok(code_infos) => code_infos,
         Err(message) => return error_reason(process, "bad_lib", &message),
     };
-    let scheduler = crate::natives::raw::load_nif_runtime(process)
+    let scheduler = crate::erl_init::erts_globals()
         .scheduler()
         .ok()
         .map_or_else(Weak::new, Arc::downgrade);
@@ -1666,8 +1664,8 @@ pub(super) fn call_whereis(
 
     // The registry lock can release MAIN. Publish the NIF's heap cursors before that.
     arinsal_nif::flush_env(env);
-    let c_p = crate::proc_create::raw::bif_process_fields(proc.cast());
-    let id = crate::register::erts_whereis_name_to_id(Some(c_p), name);
+    let c_p = crate::CP::bif_p(proc.cast()).proc_ptr();
+    let id = crate::register::erts_whereis_name_to_id(Some(&c_p), name);
     arinsal_nif::cache_env(env);
     id
 }

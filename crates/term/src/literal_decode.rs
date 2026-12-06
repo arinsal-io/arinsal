@@ -226,7 +226,7 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                     let bytes = self.bytes;
                     let from = self.at;
                     self.take(n)?;
-                    self.builder.byte_string_list(&bytes[from..from + n]).ok()
+                    Some(self.builder.byte_string_list(&bytes[from..from + n]))
                 }
                 108 => {
                     let n = self.u32()? as usize;
@@ -254,7 +254,7 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                     } else {
                         n.checked_mul(8)?
                     };
-                    self.builder.bitstring(&bytes[from..from + n], bit_len).ok()
+                    Some(self.builder.bitstring(&bytes[from..from + n], bit_len))
                 }
                 116 => {
                     let n = self.u32()? as usize;

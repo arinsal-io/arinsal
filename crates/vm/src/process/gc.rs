@@ -5,7 +5,7 @@ use super::*;
 /// Collect when a slice starts and the heap wants it.
 ///
 /// The caller has already drained the outer queue, so a message that woke this
-/// process is an inbox root. The new heap is sized from that message, the same
+/// process is a message queue root. The new heap is sized from that message, the same
 /// way `scheduler_gc_proc` sizes from `mbuf` after `erts_proc_sig_handle_incoming`.
 // Port of erts/emulator/beam/erl_process.c:10415-10418 and 9558 (`scheduler_gc_proc`),
 // OTP-29.1.1.
@@ -24,15 +24,15 @@ pub(super) fn collect_on_schedule_in(c_p: &mut CP<'_>, reds: &mut i32) -> bool {
     *reds <= 0 || raw::process_flags(c_p) & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) != 0
 }
 
-impl Process {
+impl CP<'_> {
     /// Set this process's `F_DISABLE_GC` equivalent and return its previous state.
     /// Port of erts/emulator/beam/erl_process.c:11823 (`erts_set_gc_state`), OTP-29.1.1.
     pub(crate) fn set_gc_enabled(&mut self, enabled: bool) -> bool {
-        let previous = self.heap.gc_enabled();
+        let previous = self.heap().gc_enabled();
         if enabled {
             self.erts_set_gc_state_enable();
         } else {
-            self.heap.set_gc_enabled(false);
+            self.heap_mut().set_gc_enabled(false);
         }
         previous
     }
@@ -42,7 +42,17 @@ impl Process {
     /// in `c_p->state`. Returns whether tasks were moved.
     // Port of erts/emulator/beam/erl_process.c:11823-11935 (erts_set_gc_state), OTP-29.1.1.
     pub(crate) fn erts_set_gc_state_enable(&mut self) -> bool {
-        crate::proc_create::raw::erts_set_gc_state_enable(self)
+        crate::proc_create::raw::erts_set_gc_state_enable(self.as_ptr())
+    }
+
+    /// Charge `cost` reductions for a collection against FCALLS, which stops at zero.
+    // Port of erts/emulator/beam/bif.h (BUMP_REDS) as used by erl_gc.c
+    // (`erts_gc_after_bif_call_lhf`, `erts_garbage_collect`), OTP-29.1.1.
+    pub(crate) fn bump_gc_reds(&mut self, cost: u32) {
+        let fcalls = &mut self.heap_mut().abi.fcalls;
+        *fcalls = fcalls
+            .saturating_sub(cost.min(i32::MAX as u32) as i32)
+            .max(0);
     }
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
@@ -52,12 +62,12 @@ impl Process {
         // `{wordsize, Size}` row it is consed onto. The block returns to the temp allocator
         // when `temp` drops, after the tracer message was copied, and stays readable: the
         // dead trace tuple on the tracee's heap fragment still points at it.
-        let words = crate::natives::proc::process_gc_info_words(self, 0, 0) + 3 + 2;
+        let words = crate::natives::proc::process_gc_info_words(self.process(), 0, 0) + 3 + 2;
         let Ok(mut temp) = arinsal_term::TemporaryTermBuffer::new(words) else {
             return;
         };
         let mut builder = TermBuilder::new(&mut temp);
-        let msg = crate::natives::proc::build_process_gc_info(&mut builder, self, 0, 0);
+        let msg = crate::natives::proc::build_process_gc_info(&mut builder, self.process(), 0, 0);
         let Some(size) = Term::small(size as i64) else {
             return;
         };
@@ -75,13 +85,14 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
-        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self.as_ptr());
+        let fcalls = self.heap().abi.fcalls;
         self.garbage_collect(
             live_hf_end,
             arinsal_term::GcRootRange::from_slice(objv),
             extra,
             min_free,
-            self.heap.abi.fcalls,
+            fcalls,
         )
     }
 
@@ -97,10 +108,11 @@ impl Process {
     ) -> arinsal_term::GcStats {
         let stats = self.collect_roots(live_hf_end, objv, extra, min_free, false, fcalls);
         if stats.collections != 0 {
-            crate::erts_proc_sched_data_ref(self, |esdp| {
+            crate::erts_proc_sched_data_ref(self.process(), |esdp| {
                 esdp.record_garbage_collection(stats.words_reclaimed);
             });
-            self.set_hibernated(false);
+            self.heap_mut()
+                .set_flag(arinsal_term::pflags::F_HIBERNATED, false);
         }
         stats
     }
@@ -113,7 +125,7 @@ impl Process {
         need: usize,
         fcalls: i32,
     ) -> i32 {
-        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self.as_ptr());
         let stats = self.garbage_collect(
             arinsal_term::raw::INVALID_HFRAG_PTR,
             arinsal_term::GcRootRange::from_slice(objv),
@@ -122,5 +134,26 @@ impl Process {
             fcalls,
         );
         (stats.reductions as i32).min(fcalls)
+    }
+
+    /// Satisfy `need` words in a fresh heap fragment without collecting, keeping the call_memory
+    /// accounting of the abandoned heap.
+    // Port of erts/emulator/beam/erl_gc.c:500-582 (delay_garbage_collection), OTP-29.1.1.
+    pub(crate) fn delay_heap_collection(&mut self, need: usize) {
+        if need == 0 {
+            return;
+        }
+        let first_abandon = !self.heap().has_abandoned_heap();
+        let used = self.heap().words_since_high_water() as i64;
+        self.heap_mut().delay_collection(need);
+        if first_abandon
+            && crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
+                self.process().psd(),
+                crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
+            )
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            crate::trace_bp::adjust_memory_break(self.psd_mut(), used);
+        }
     }
 }

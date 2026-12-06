@@ -6,6 +6,10 @@
 
 use super::{cons, is_float_term, tuple_view, variable};
 use crate::db::EtsError;
+use crate::natives::{
+    bif, erl_arith, erl_bif_binary, erl_bif_guard, erl_bif_op, erl_db_util, erl_map,
+};
+use arinsal_spec::erl_bif_table::Bif;
 use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, TermKind, VecHeap, global_atoms};
 
 /// `DCOMP_TABLE`: ETS and dets.
@@ -125,7 +129,7 @@ impl DmcErrInfo {
                 .iter()
                 .map(|&byte| Term::small(i64::from(byte)).ok_or(EtsError::BadArg))
                 .collect::<Result<Vec<_>, _>>()?;
-            let text = builder.list_from_iter(chars)?;
+            let text = builder.list_from_iter(chars);
             entries.push(builder.tuple(&[Term::atom(arinsal_term::atoms::ERROR), text])?);
         }
         for entry in entries.into_iter().rev() {
@@ -159,113 +163,111 @@ fn term_message(prefix: &str, term: Term, suffix: &str) -> Vec<u8> {
 /// `DMC_DEFAULT_SIZE`: variables numbered at or above this force a compaction.
 const DMC_DEFAULT_SIZE: usize = 100;
 
-/// Guard BIF entry as used by a PAM call instruction.
-pub(super) type GuardBifFn = fn(&[Term], &mut VecHeap) -> Term;
-
-/// One entry of `guard_tab`.
-// Port of erts/emulator/beam/erl_db_util.c:572 (guard_tab), OTP-29.1.1.
-#[derive(Debug)]
+/// One entry of `guard_tab`: the BIF's `bif_table[].f` body, which `db_prog_match` calls with
+/// the pseudo process as `c_p`.
+// Port of erts/emulator/beam/erl_db_util.c:572 (guard_tab, DMCGuardBif), OTP-29.1.1.
 pub(super) struct GuardBif {
     pub name: &'static str,
     pub arity: usize,
     flags: u32,
-    pub function: GuardBifFn,
+    /// `biff`.
+    pub biff: Bif,
 }
 
-macro_rules! bif {
-    ($name:expr, $arity:expr, $flags:expr) => {
+macro_rules! guard_bif {
+    ($name:expr, $arity:expr, $flags:expr, $biff:path) => {
         GuardBif {
             name: $name,
             arity: $arity,
             flags: $flags,
-            function: |args, heap| super::builtin($name, args, heap).unwrap_or(Term::NON_VALUE),
+            biff: $biff,
         }
     };
 }
 
 static GUARD_TAB: &[GuardBif] = &[
-    bif!("is_atom", 1, DBIF_ALL),
-    bif!("is_float", 1, DBIF_ALL),
-    bif!("is_integer", 1, DBIF_ALL),
-    bif!("is_integer", 3, DBIF_ALL),
-    bif!("is_list", 1, DBIF_ALL),
-    bif!("is_number", 1, DBIF_ALL),
-    bif!("is_pid", 1, DBIF_ALL),
-    bif!("is_port", 1, DBIF_ALL),
-    bif!("is_reference", 1, DBIF_ALL),
-    bif!("is_tuple", 1, DBIF_ALL),
-    bif!("is_map", 1, DBIF_ALL),
-    bif!("is_binary", 1, DBIF_ALL),
-    bif!("is_bitstring", 1, DBIF_ALL),
-    bif!("is_boolean", 1, DBIF_ALL),
-    bif!("is_function", 1, DBIF_ALL),
-    bif!("is_function", 2, DBIF_ALL),
-    bif!("is_record", 3, DBIF_ALL),
-    bif!("abs", 1, DBIF_ALL),
-    bif!("element", 2, DBIF_ALL),
-    bif!("hd", 1, DBIF_ALL),
-    bif!("length", 1, DBIF_ALL),
-    bif!("max", 2, DBIF_ALL),
-    bif!("min", 2, DBIF_ALL),
-    bif!("node", 1, DBIF_ALL),
-    bif!("node", 0, DBIF_ALL),
-    bif!("round", 1, DBIF_ALL),
-    bif!("size", 1, DBIF_ALL),
-    bif!("map_size", 1, DBIF_ALL),
-    bif!("map_get", 2, DBIF_ALL),
-    bif!("is_map_key", 2, DBIF_ALL),
-    bif!("bit_size", 1, DBIF_ALL),
-    bif!("byte_size", 1, DBIF_ALL),
-    bif!("tuple_size", 1, DBIF_ALL),
-    bif!("binary_part", 2, DBIF_ALL),
-    bif!("binary_part", 3, DBIF_ALL),
-    bif!("tl", 1, DBIF_ALL),
-    bif!("trunc", 1, DBIF_ALL),
-    bif!("float", 1, DBIF_ALL),
-    bif!("ceil", 1, DBIF_ALL),
-    bif!("floor", 1, DBIF_ALL),
-    bif!("+", 1, DBIF_ALL),
-    bif!("-", 1, DBIF_ALL),
-    bif!("+", 2, DBIF_ALL),
-    bif!("-", 2, DBIF_ALL),
-    bif!("*", 2, DBIF_ALL),
-    bif!("/", 2, DBIF_ALL),
-    bif!("div", 2, DBIF_ALL),
-    bif!("rem", 2, DBIF_ALL),
-    bif!("band", 2, DBIF_ALL),
-    bif!("bor", 2, DBIF_ALL),
-    bif!("bxor", 2, DBIF_ALL),
-    bif!("bnot", 1, DBIF_ALL),
-    bif!("bsl", 2, DBIF_ALL),
-    bif!("bsr", 2, DBIF_ALL),
-    bif!(">", 2, DBIF_ALL),
-    bif!(">=", 2, DBIF_ALL),
-    bif!("<", 2, DBIF_ALL),
-    bif!("=<", 2, DBIF_ALL),
-    bif!("==", 2, DBIF_ALL),
-    bif!("=:=", 2, DBIF_ALL),
-    bif!("/=", 2, DBIF_ALL),
-    bif!("=/=", 2, DBIF_ALL),
-    bif!("not", 1, DBIF_ALL),
-    bif!("xor", 2, DBIF_ALL),
-    GuardBif {
-        name: "get_tcw",
-        arity: 0,
-        flags: DBIF_TRACE_GUARD | DBIF_TRACE_BODY,
-        function: |_, _| super::trace_control_word(),
-    },
-    GuardBif {
-        name: "set_tcw",
-        arity: 1,
-        flags: DBIF_TRACE_BODY,
-        function: |args, _| super::set_trace_control_word(args[0]).unwrap_or(Term::NON_VALUE),
-    },
-    GuardBif {
-        name: "set_tcw_fake",
-        arity: 1,
-        flags: DBIF_TRACE_BODY,
-        function: |args, _| super::set_trace_control_word_fake(args[0]).unwrap_or(Term::NON_VALUE),
-    },
+    guard_bif!("is_atom", 1, DBIF_ALL, erl_bif_op::is_atom_1),
+    guard_bif!("is_float", 1, DBIF_ALL, erl_bif_op::is_float_1),
+    guard_bif!("is_integer", 1, DBIF_ALL, erl_bif_op::is_integer_1),
+    guard_bif!("is_integer", 3, DBIF_ALL, erl_bif_guard::is_integer_3),
+    guard_bif!("is_list", 1, DBIF_ALL, erl_bif_op::is_list_1),
+    guard_bif!("is_number", 1, DBIF_ALL, erl_bif_op::is_number_1),
+    guard_bif!("is_pid", 1, DBIF_ALL, erl_bif_op::is_pid_1),
+    guard_bif!("is_port", 1, DBIF_ALL, erl_bif_op::is_port_1),
+    guard_bif!("is_reference", 1, DBIF_ALL, erl_bif_op::is_reference_1),
+    guard_bif!("is_tuple", 1, DBIF_ALL, erl_bif_op::is_tuple_1),
+    guard_bif!("is_map", 1, DBIF_ALL, erl_bif_op::is_map_1),
+    guard_bif!("is_binary", 1, DBIF_ALL, erl_bif_op::is_binary_1),
+    guard_bif!("is_bitstring", 1, DBIF_ALL, erl_bif_op::is_bitstring_1),
+    guard_bif!("is_boolean", 1, DBIF_ALL, erl_bif_op::is_boolean_1),
+    guard_bif!("is_function", 1, DBIF_ALL, erl_bif_op::is_function_1),
+    guard_bif!("is_function", 2, DBIF_ALL, erl_bif_op::is_function_2),
+    guard_bif!("is_record", 3, DBIF_ALL, erl_bif_op::is_record_3),
+    guard_bif!("abs", 1, DBIF_ALL, erl_bif_guard::abs_1),
+    guard_bif!("element", 2, DBIF_ALL, bif::element_2),
+    guard_bif!("hd", 1, DBIF_ALL, bif::hd_1),
+    guard_bif!("length", 1, DBIF_ALL, erl_db_util::db_length_1),
+    guard_bif!("max", 2, DBIF_ALL, erl_bif_guard::max_2),
+    guard_bif!("min", 2, DBIF_ALL, erl_bif_guard::min_2),
+    guard_bif!("node", 1, DBIF_ALL, crate::dist::node_1),
+    guard_bif!("node", 0, DBIF_ALL, crate::dist::node_0),
+    guard_bif!("round", 1, DBIF_ALL, erl_bif_guard::round_1),
+    guard_bif!("size", 1, DBIF_ALL, erl_bif_guard::size_1),
+    guard_bif!("map_size", 1, DBIF_ALL, erl_map::map_size_1),
+    guard_bif!("map_get", 2, DBIF_ALL, erl_map::map_get_2),
+    guard_bif!("is_map_key", 2, DBIF_ALL, erl_map::is_map_key_2),
+    guard_bif!("bit_size", 1, DBIF_ALL, erl_bif_guard::bit_size_1),
+    guard_bif!("byte_size", 1, DBIF_ALL, erl_bif_guard::byte_size_1),
+    guard_bif!("tuple_size", 1, DBIF_ALL, bif::tuple_size_1),
+    guard_bif!("binary_part", 2, DBIF_ALL, erl_bif_binary::binary_part_2),
+    guard_bif!("binary_part", 3, DBIF_ALL, erl_bif_binary::binary_part_3),
+    guard_bif!("tl", 1, DBIF_ALL, bif::tl_1),
+    guard_bif!("trunc", 1, DBIF_ALL, erl_bif_guard::trunc_1),
+    guard_bif!("float", 1, DBIF_ALL, erl_bif_guard::float_1),
+    guard_bif!("ceil", 1, DBIF_ALL, erl_bif_guard::ceil_1),
+    guard_bif!("floor", 1, DBIF_ALL, erl_bif_guard::floor_1),
+    guard_bif!("+", 1, DBIF_ALL, erl_arith::plus_1),
+    guard_bif!("-", 1, DBIF_ALL, erl_arith::neg_1),
+    guard_bif!("+", 2, DBIF_ALL, erl_arith::add_2),
+    guard_bif!("-", 2, DBIF_ALL, erl_arith::sub_2),
+    guard_bif!("*", 2, DBIF_ALL, erl_arith::mul_2),
+    guard_bif!("/", 2, DBIF_ALL, erl_arith::fdiv_2),
+    guard_bif!("div", 2, DBIF_ALL, erl_arith::int_div_2),
+    guard_bif!("rem", 2, DBIF_ALL, erl_arith::rem_2),
+    guard_bif!("band", 2, DBIF_ALL, erl_arith::band_2),
+    guard_bif!("bor", 2, DBIF_ALL, erl_arith::bor_2),
+    guard_bif!("bxor", 2, DBIF_ALL, erl_arith::bxor_2),
+    guard_bif!("bnot", 1, DBIF_ALL, erl_arith::bnot_1),
+    guard_bif!("bsl", 2, DBIF_ALL, erl_arith::bsl_2),
+    guard_bif!("bsr", 2, DBIF_ALL, erl_arith::bsr_2),
+    guard_bif!(">", 2, DBIF_ALL, erl_bif_op::sgt_2),
+    guard_bif!(">=", 2, DBIF_ALL, erl_bif_op::sge_2),
+    guard_bif!("<", 2, DBIF_ALL, erl_bif_op::slt_2),
+    guard_bif!("=<", 2, DBIF_ALL, erl_bif_op::sle_2),
+    guard_bif!("=:=", 2, DBIF_ALL, erl_bif_op::seq_2),
+    guard_bif!("==", 2, DBIF_ALL, erl_bif_op::seqeq_2),
+    guard_bif!("=/=", 2, DBIF_ALL, erl_bif_op::sneq_2),
+    guard_bif!("/=", 2, DBIF_ALL, erl_bif_op::sneqeq_2),
+    guard_bif!("not", 1, DBIF_ALL, erl_bif_op::not_1),
+    guard_bif!("xor", 2, DBIF_ALL, erl_bif_op::xor_2),
+    guard_bif!(
+        "get_tcw",
+        0,
+        DBIF_TRACE_GUARD | DBIF_TRACE_BODY,
+        erl_db_util::db_get_trace_control_word_0
+    ),
+    guard_bif!(
+        "set_tcw",
+        1,
+        DBIF_TRACE_BODY,
+        erl_db_util::db_set_trace_control_word_1
+    ),
+    guard_bif!(
+        "set_tcw_fake",
+        1,
+        DBIF_TRACE_BODY,
+        erl_db_util::db_set_trace_control_word_fake_1
+    ),
 ];
 
 /// Port of erts/emulator/beam/erl_db_util.c:5720 (dmc_lookup_bif), OTP-29.1.1.
@@ -1233,12 +1235,7 @@ impl Dmc<'_> {
             3 => MATCH_CALL3,
             _ => return fail(),
         };
-        let function = match opcode {
-            MATCH_CALL2 | MATCH_CALL3 => b.function as usize,
-            // Context for node/0 and node/1 is supplied by the caller.
-            _ => b as *const GuardBif as usize,
-        };
-        self.emit1(opcode, function as u64);
+        self.emit1(opcode, b.biff as usize as u64);
         self.stack_used -= a as isize - 2;
         self.bump_need();
         Ok(false)

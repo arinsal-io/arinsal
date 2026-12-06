@@ -54,21 +54,21 @@ impl IolistState {
     }
 
     /// `state.reds_left = ERTS_BIF_REDS_LEFT(c_p)`.
-    pub(crate) fn set_reds_left(&mut self, process: &crate::Process) {
-        self.reds_left = process.heap.abi.fcalls;
+    pub(crate) fn set_reds_left(&mut self, p: &crate::CP<'_>) {
+        self.reds_left = p.heap().abi.fcalls;
     }
 
     /// `BUMP_REDS` for `used` yield counts and the reductions left.
     #[inline(always)]
-    fn finish_reds(&mut self, process: &mut crate::Process, init: i32, yield_count: i32) {
+    fn finish_reds(&mut self, p: &mut crate::CP<'_>, init: i32, yield_count: i32) {
         let reds = (init - yield_count - 1) / YIELDS_PER_RED + 1;
-        process.heap.abi.fcalls = (process.heap.abi.fcalls - reds).max(0);
+        p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - reds).max(0);
         self.reds_left -= reds;
     }
 
     /// `L_yield`: `BUMP_ALL_REDS`, `reds_left = 0`, keep the cursor.
-    fn yield_pass(&mut self, process: &mut crate::Process, obj: Term) {
-        process.heap.abi.fcalls = 0;
+    fn yield_pass(&mut self, p: &mut crate::CP<'_>, obj: Term) {
+        p.heap_mut().abi.fcalls = 0;
         self.reds_left = 0;
         self.obj = obj;
     }
@@ -150,7 +150,7 @@ fn should_copy<const UNIT: usize>(threshold: usize, start_bit: usize, bit_len: u
 #[inline(always)]
 pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
     state: &mut IolistState,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
 ) -> IolistAction {
     if state.reds_left <= 0 {
         return IolistAction::Yield;
@@ -236,17 +236,17 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
                 state.size = size;
             }
             drop(stack);
-            state.finish_reds(process, init, yield_count);
+            state.finish_reds(p, init, yield_count);
         }
         IolistAction::Overflow => {
             stack.save(&mut state.estack);
             state.size = size;
             state.obj = obj;
-            state.finish_reds(process, init, yield_count);
+            state.finish_reds(p, init, yield_count);
         }
         IolistAction::Yield => {
             state.size = size;
-            state.yield_pass(process, obj);
+            state.yield_pass(p, obj);
             stack.save(&mut state.estack);
         }
     }
@@ -257,8 +257,8 @@ pub(crate) fn generic_iolist_size<const THRESHOLD: usize, const UNIT: usize>(
 // Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy), OTP-29.1.1.
 pub(crate) fn generic_iolist_copy<const UNIT: usize>(
     copy: &mut CopyState,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     threshold: usize,
 ) -> IolistAction {
-    raw::generic_iolist_copy::<UNIT>(copy, process, threshold)
+    raw::generic_iolist_copy::<UNIT>(copy, p, threshold)
 }

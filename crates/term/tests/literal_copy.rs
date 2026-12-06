@@ -19,7 +19,7 @@ mod support;
 fn fixture(area: &mut LiteralArea, heap: &mut VecHeap) -> (Term, Term) {
     let literal = {
         let mut builder = area.builder();
-        let list = builder.list_from_slice(&[small(1), small(2)]).unwrap();
+        let list = builder.list_from_slice(&[small(1), small(2)]);
         let float = builder.float(1.5);
         builder.tuple(&[list, float]).unwrap()
     };
@@ -55,14 +55,14 @@ fn litopt_copy_keeps_literal_references() {
     similar_asserts::assert_eq!(size_object_litopt(outer, &literals), 5);
     similar_asserts::assert_eq!(size_object_litopt(literal, &literals), 0);
     let mut target = VecHeap::new();
-    let copy = copy_term_litopt(outer, &mut target, &literals).unwrap();
+    let copy = copy_term_litopt(outer, &mut target, &literals);
     assert_ne!(copy, outer);
     similar_asserts::assert_eq!(element(copy, 1), literal);
     similar_asserts::assert_eq!(cons(element(copy, 2)), (literal, literal));
     // A plain copy duplicates every literal occurrence (`size_object` without litopt).
     similar_asserts::assert_eq!(size_object(outer), 5 + 3 * size_object(literal));
     let mut full_heap = VecHeap::new();
-    let full = copy_term(outer, &mut full_heap).unwrap();
+    let full = copy_term(outer, &mut full_heap);
     assert_ne!(element(full, 1), literal);
     // size_shared counts the heap part once and ignores literals.
     similar_asserts::assert_eq!(size_shared(outer), 5);
@@ -80,7 +80,7 @@ fn purge_area_literals_are_copied() {
     let literals = LiteralAreas::from_purge_range(ranges.first().copied());
     similar_asserts::assert_eq!(size_object_litopt(outer, &literals), size_object(outer));
     let mut target = VecHeap::new();
-    let copy = copy_term_litopt(outer, &mut target, &literals).unwrap();
+    let copy = copy_term_litopt(outer, &mut target, &literals);
     assert!(!element(copy, 1).is_literal());
     similar_asserts::assert_eq!(element(copy, 1) == literal, false);
     // A fresh snapshot shares the area again.
@@ -128,7 +128,7 @@ fn shared_copy_cache_reuses_earlier_roots() {
     use arinsal_term::{ProcessHeap, SharedCopyCache, copy_term_preserving_sharing_with_cache};
     let mut source = VecHeap::new();
     let mut builder = TermBuilder::new(&mut source);
-    let shared = builder.list_from_slice(&[small(1), small(2)]).unwrap();
+    let shared = builder.list_from_slice(&[small(1), small(2)]);
     let roots: Vec<Term> = (0..50)
         .map(|n| builder.tuple(&[shared, small(n)]).unwrap())
         .collect();
@@ -153,7 +153,7 @@ fn literal_collection_forwards_aliases_into_the_old_heap() {
     use arinsal_term::{GcRootSet, ProcessHeap, erts_next_heap_size};
     let mut fragments = VecHeap::with_initial_chunk_words(4);
     let mut builder = TermBuilder::new(&mut fragments);
-    let shared = builder.list_from_slice(&[small(1), small(2)]).unwrap();
+    let shared = builder.list_from_slice(&[small(1), small(2)]);
     let first = builder.tuple(&[shared, small(3)]).unwrap();
     let second = builder.tuple(&[shared, small(4)]).unwrap();
     let mut literal_roots = [first, second];

@@ -6,7 +6,6 @@
 mod raw;
 mod shadow;
 
-use crate::Process;
 use crate::proc_create::raw::ErtsPSD;
 use arinsal_beamasm::common::beam_asm_h::{BEAM_ASM_NFUNC_SIZE, ErtsCodeInfo};
 use arinsal_term::{ErtsCodeMfa, Term};
@@ -194,19 +193,19 @@ pub(crate) fn erts_nfunc_restore(current: &mut *const core::ffi::c_void, ep: &mu
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_nfunc_restore_error), OTP-29.1.1:
 /// `pc`, the original MFA and arguments of the call for `handle_error`.
 pub(crate) fn erts_nfunc_restore_error(
-    c_p: &mut Process,
+    c_p: &mut crate::CP<'_>,
     pc: &mut usize,
     reg: *mut u64,
     nif_mfa: &mut u64,
 ) {
-    let mut current = c_p.heap.abi.current;
-    let nep = get_nfunc_trap_wrapper(&mut c_p.psd).expect("EXF_RESTORE_NFUNC with a wrapper");
+    let mut current = c_p.heap().abi.current;
+    let nep = get_nfunc_trap_wrapper(c_p.psd_mut()).expect("EXF_RESTORE_NFUNC with a wrapper");
     *pc = nep.get().pc;
     *nif_mfa = nep.get().mfa as u64;
     let argc = nep.get().argc.max(0) as usize;
     crate::raw::beam_common_ffi::copy_terms_to_registers(reg, &nep.argv_mut()[..argc]);
     erts_nfunc_restore(&mut current, nep.get_mut());
-    c_p.heap.abi.current = current;
+    c_p.heap_mut().abi.current = current;
 }
 
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:

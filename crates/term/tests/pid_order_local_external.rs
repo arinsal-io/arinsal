@@ -5,7 +5,6 @@
 mod test_support;
 
 use arinsal_term::{Node, ProcessHeap, Term, TermBuilder, cmp, global_atoms, set_this_node};
-use std::cmp::Ordering;
 
 #[test]
 fn local_pid_orders_against_external_pids_by_node_name() {
@@ -24,14 +23,14 @@ fn local_pid_orders_against_external_pids_by_node_name() {
     let z = builder.external_pid(after, 60, 0);
     let later_creation = builder.external_pid(same_name, 60, 0);
     // Same serial and number, so the node name decides.
-    assert_eq!(cmp(a, local), Ordering::Less);
-    assert_eq!(cmp(local, a), Ordering::Greater);
-    assert_eq!(cmp(local, z), Ordering::Less);
-    assert_eq!(cmp(z, local), Ordering::Greater);
+    assert!(cmp(a, local) < 0);
+    assert!(cmp(local, a) > 0);
+    assert!(cmp(local, z) < 0);
+    assert!(cmp(z, local) > 0);
     // Same name: the creation decides.
-    assert_eq!(cmp(local, later_creation), Ordering::Less);
+    assert!(cmp(local, later_creation) < 0);
     // The number is compared before the node.
-    assert_eq!(cmp(Term::pid(59, 0).unwrap(), z), Ordering::Less);
+    assert!(cmp(Term::pid(59, 0).unwrap(), z) < 0);
 }
 
 #[path = "support/mod.rs"]

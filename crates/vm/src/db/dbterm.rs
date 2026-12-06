@@ -16,7 +16,6 @@ use crate::db::match_spec::cmp_partly_bound;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free};
 use arinsal_term::raw::BlockHeap;
 use arinsal_term::{HeapAlloc, Term, cmp, size_object};
-use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -636,9 +635,9 @@ pub(in crate::db) struct TreeDbHandle<'a, Base = ()> {
 fn find_node2(mut slot: Slot, key: Term, keypos: usize) -> Option<Slot> {
     while let Some(row) = slot.link() {
         slot = match cmp(key, row.key(keypos)) {
-            Ordering::Equal => return Some(slot),
-            Ordering::Less => Slot::of(&mut row.prefix.left),
-            Ordering::Greater => Slot::of(&mut row.prefix.right),
+            res if res < 0 => Slot::of(&mut row.prefix.left),
+            res if res > 0 => Slot::of(&mut row.prefix.right),
+            _ => return Some(slot),
         };
     }
     None
@@ -1093,19 +1092,19 @@ pub(in crate::db) fn tree_put(
             Some(current) => cmp(key, current.key(keypos)),
         };
         match order {
-            Ordering::Less => {
+            res if res < 0 => {
                 path.push(this, DIR_LEFT);
                 this = Slot::of(&mut node(slot).prefix.left);
             }
-            Ordering::Greater => {
+            res if res > 0 => {
                 path.push(this, DIR_RIGHT);
                 this = Slot::of(&mut node(slot).prefix.right);
             }
-            Ordering::Equal if !key_clash_fail => {
+            0 if !key_clash_fail => {
                 make(Some(node(slot)))?;
                 return Ok(InsertResult::Replaced);
             }
-            Ordering::Equal => return Ok(InsertResult::Exists),
+            _ => return Ok(InsertResult::Exists),
         }
     }
 }
@@ -1155,15 +1154,15 @@ pub(in crate::db) fn tree_linkout(
         let slot = this.link();
         let order = cmp(key, slot.as_ref()?.key(keypos));
         match order {
-            Ordering::Less => {
+            res if res < 0 => {
                 path.push(this, DIR_LEFT);
                 this = Slot::of(&mut node(slot).prefix.left);
             }
-            Ordering::Greater => {
+            res if res > 0 => {
                 path.push(this, DIR_RIGHT);
                 this = Slot::of(&mut node(slot).prefix.right);
             }
-            Ordering::Equal => {
+            _ => {
                 if !matches(slot.as_ref().expect("slot checked above")) {
                     return None;
                 }
@@ -1582,7 +1581,7 @@ impl<S: StackStorage> DbTreeStack<S> {
     ) -> Option<&'a TreeNode> {
         if self
             .top(root)
-            .is_some_and(|node| cmp(key, node.key(keypos)) != Ordering::Equal)
+            .is_some_and(|node| cmp(key, node.key(keypos)) != 0)
         {
             self.clear();
             self.slot = 0;
@@ -1593,18 +1592,18 @@ impl<S: StackStorage> DbTreeStack<S> {
             loop {
                 self.push(this);
                 match cmp(key, this.key(keypos)) {
-                    Ordering::Greater => match this.prefix.right.as_ref() {
-                        Some(right) => this = right,
-                        None => break,
-                    },
-                    Ordering::Less => match this.prefix.left.as_ref() {
+                    res if res < 0 => match this.prefix.left.as_ref() {
                         Some(left) => this = left,
                         None => {
                             found_next = true;
                             break;
                         }
                     },
-                    Ordering::Equal => break,
+                    res if res > 0 => match this.prefix.right.as_ref() {
+                        Some(right) => this = right,
+                        None => break,
+                    },
+                    _ => break,
                 }
             }
         }
@@ -1655,7 +1654,7 @@ impl<S: StackStorage> DbTreeStack<S> {
     ) -> Option<&'a TreeNode> {
         if self
             .top(root)
-            .is_some_and(|node| cmp(key, node.key(keypos)) != Ordering::Equal)
+            .is_some_and(|node| cmp(key, node.key(keypos)) != 0)
         {
             self.clear();
             self.slot = 0;
@@ -1666,18 +1665,18 @@ impl<S: StackStorage> DbTreeStack<S> {
             loop {
                 self.push(this);
                 match cmp(key, this.key(keypos)) {
-                    Ordering::Less => match this.prefix.left.as_ref() {
+                    res if res < 0 => match this.prefix.left.as_ref() {
                         Some(left) => this = left,
                         None => break,
                     },
-                    Ordering::Greater => match this.prefix.right.as_ref() {
+                    res if res > 0 => match this.prefix.right.as_ref() {
                         Some(right) => this = right,
                         None => {
                             found_prev = true;
                             break;
                         }
                     },
-                    Ordering::Equal => break,
+                    _ => break,
                 }
             }
         }
