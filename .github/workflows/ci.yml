@@ -121,6 +121,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # The NIF crate tests start ports through erl_child_setup, a binary of arinsal_vm,
+      # which the run below excludes.
+      - run: cargo build -p arinsal_vm --bin erl_child_setup
       # The beamasm byte-test runtime stubs define symbols the VM defines too, so the
       # JIT crates run apart from the crates that link the VM.
       - run: cargo nextest run --workspace --exclude arinsal_vm --exclude arinsal_beamasm --exclude arinsal_beamjit --profile gate
