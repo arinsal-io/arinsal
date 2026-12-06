@@ -776,7 +776,9 @@ run() ->
     ok.
 run_round() ->
     Parent = self(),
-    Workers = [spawn_opt(fun() -> worker(Parent) end, [{scheduler, N + 1}])
+    %% Schedulers 2..5, wrapped to the ones a smaller machine has.
+    Schedulers = erlang:system_info(schedulers),
+    Workers = [spawn_opt(fun() -> worker(Parent) end, [{scheduler, N rem Schedulers + 1}])
                || N <- lists:seq(1, 4)],
     collect_started(Workers),
     blocked_normal = erlang:system_flag(multi_scheduling, block_normal),
