@@ -343,4 +343,5 @@ pub(crate) fn peer_eval_dir(
     eval_once(&cli, flags, dir, expr).unwrap_or_else(|| panic!("arinsal peer failed for {expr}"))
 }
 mod fixture_code;
-pub(crate) use fixture_code::load as load_fixture;
+#[allow(unused_imports)]
+pub(crate) use fixture_code::{load as load_fixture, load_over};
