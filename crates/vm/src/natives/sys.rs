@@ -5,13 +5,12 @@
 
 use crate::Process;
 use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MAX_FLAGS, H_MAX_SIZE, H_MIN_SIZE};
-use crate::natives::bif::{
-    bif_error, erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_yield_ret,
-};
+use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_yield_ret};
 use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField};
 use crate::{Event, Pid, SavedNMSignals, Signal, YieldAdjMsgQOwner};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::LiteralAreas;
+use arinsal_term::exc::EXC_BADARG;
 use arinsal_term::{HeapReservation, Term, TermBuilder, global_atoms, pflags};
 use std::io::Write;
 use std::sync::OnceLock;
@@ -631,12 +630,9 @@ fn erts_check_copy_literals_gc_need_max_reds(process: &Process) -> i32 {
 
 /// `erlang:display/1`.
 // Port of erts/emulator/beam/bif.c:4144 (display_1), OTP-29.1.1.
-pub(crate) extern "C" fn display_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn display_1(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    match display(term) {
-        Ok(term) => term.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+    display(term).word()
 }
 
 /// `erlang:display_string/2`: every failure is `BIF_ERROR(BIF_P, BADARG)`.
@@ -676,12 +672,9 @@ pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64
 pub(crate) extern "C" fn system_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let args = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    let result = crate::erts_proc_sched_data(p, |p, esdp| system_flag(p, esdp, &args))
-        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
-    match result {
-        Ok(term) => term.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+    crate::erts_proc_sched_data(p, |p, esdp| system_flag(p, esdp, &args))
+        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
+        .word()
 }
 
 /// `erts_internal:scheduler_wall_time/1`: any term other than `true` disables accounting;
@@ -694,14 +687,11 @@ pub(crate) extern "C" fn scheduler_wall_time_1(
 ) -> u64 {
     let [enable] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+    crate::erts_proc_sched_data(p, |p, esdp| {
         set_scheduler_wall_enabled(p, esdp, atom_name(enable) == Some("true"))
     })
-    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
-    match result {
-        Ok(term) => term.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
+    .word()
 }
 
 /// `erlang:bif_return_trap/2`, the continuation of `ERTS_BIF_YIELD_RETURN`.
@@ -771,9 +761,9 @@ pub(crate) fn wake_literal_collector(process: &Process, esdp: &crate::ErtsSchedu
 // Port of erts/emulator/beam/bif.c:4144 (display_1) and :4156
 // (erts_internal_term_to_string_2), OTP-29.1.1.
 // boot_loop2: init formats fatal boot errors before io_lib is available.
-fn display(term: Term) -> Result<Term, u64> {
-    display_match_spec(term)?;
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
+fn display(term: Term) -> Term {
+    display_match_spec(term);
+    Term::atom(arinsal_term::atoms::TRUE)
 }
 
 /// `erts_dsprintf(dsbufp, "%.*T", precision, term)`: the term printed into a buffer.
@@ -786,13 +776,11 @@ pub(crate) fn printf_t(term: Term, precision: i32) -> Vec<u8> {
 }
 
 /// `erts_printf("%.*T\n", INT_MAX, term)`: `write_f_add_cr` ends the line with CR LF.
-pub(crate) fn display_match_spec(term: Term) -> Result<(), u64> {
+pub(crate) fn display_match_spec(term: Term) {
     let mut rendered = printf_t(term, i32::MAX);
     rendered.extend_from_slice(b"\r\n");
-    std::io::stdout()
-        .lock()
-        .write_all(&rendered)
-        .map_err(|_| arinsal_term::exc::EXC_UNDEF)
+    // `erts_printf` does not report a failed write.
+    let _ = std::io::stdout().lock().write_all(&rendered);
 }
 
 // Port of erts/emulator/beam/bif.c:4192 (display_string_2), OTP-29.1.1.
@@ -845,10 +833,7 @@ fn display_string(args: &[Term]) -> Result<(), ()> {
 /// `c_p` and globals: the light BIF path runs them without leaving the generated code.
 /// `None` means the item is not one of them (the scheduler path or the BIF table answers).
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
-pub(crate) fn system_info_process_item(
-    p: &mut crate::CP<'_>,
-    name: &str,
-) -> Option<Result<Term, u64>> {
+pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Option<Term> {
     match Some(name) {
         Some("alloc_util_allocators") => Some(allocator_names(p)),
         Some("allocator") => Some(all_allocator_options(p)),
@@ -877,12 +862,12 @@ pub(crate) fn system_info_process_item(
         // `erts_debug:set_internal_state(node_tab_delayed_delete, _)` changes.
         Some("delayed_node_table_gc") => Some(match crate::node_tables::delayed_node_table_gc() {
             crate::node_tables::NODE_TAB_DELAY_GC_INFINITY => {
-                Ok(Term::atom(arinsal_term::atoms::INFINITY))
+                Term::atom(arinsal_term::atoms::INFINITY)
             }
             secs => non_neg(p, secs),
         }),
         // Port of erts/emulator/beam/erl_bif_info.c:3524-3529, OTP-29.1.1.
-        Some("tolerant_timeofday") => Some(Ok(Term::atom(arinsal_term::atoms::DISABLED))),
+        Some("tolerant_timeofday") => Some(Term::atom(arinsal_term::atoms::DISABLED)),
         // Port of erts/emulator/beam/erl_bif_info.c:3515, OTP-29.1.1.
         Some("ets_count") => Some(non_neg(
             p,
@@ -893,29 +878,33 @@ pub(crate) fn system_info_process_item(
                 .unwrap_or(0) as u64,
         )),
         // Port of erts/emulator/beam/erl_bif_info.c:3547-3548, OTP-29.1.1.
-        Some("system_logger") => Some(Ok(system_logger(p.process()))),
-        Some("debug_compiled") => Some(Ok(Term::atom(arinsal_term::atoms::FALSE))),
+        Some("system_logger") => Some(system_logger(p.process())),
+        Some("debug_compiled") => Some(Term::atom(arinsal_term::atoms::FALSE)),
         // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
-        Some("port_tasks") => Some(Ok(Term::atom(arinsal_term::atoms::TRUE))),
-        Some("io_thread" | "lock_counting") => Some(Ok(Term::atom(arinsal_term::atoms::FALSE))),
-        Some("literal_test") => Some(Ok(crate::atom_cache::put("range"))),
-        Some("reader_groups_map") => Some(Ok(cpu_groups_map_info(p))),
-        Some("decentralized_counter_groups_map") => Some(Ok(
-            super::erl_cpu_topology::decentralized_counter_groups_map(p),
-        )),
+        Some("port_tasks") => Some(Term::atom(arinsal_term::atoms::TRUE)),
+        Some("io_thread" | "lock_counting") => Some(Term::atom(arinsal_term::atoms::FALSE)),
+        Some("literal_test") => Some(crate::atom_cache::put("range")),
+        Some("reader_groups_map") => Some(cpu_groups_map_info(p)),
+        Some("decentralized_counter_groups_map") => {
+            Some(super::erl_cpu_topology::decentralized_counter_groups_map(p))
+        }
         Some("dist_ctrl") => Some(dist_ctrl_info(p)),
-        Some("modified_timing_level") => Some(Ok(crate::erl_init::modified_timing_level()
-            .and_then(|level| Term::small(i64::from(level)))
-            .unwrap_or_else(|| crate::atom_cache::put("undefined")))),
-        Some("halt_flush_timeout") => Some(Ok(arinsal_args::active_emulator_flags()
-            .ignored
-            .iter()
-            .find(|flag| flag.name == "+zhft")
-            .and_then(|flag| flag.value.as_deref())
-            .and_then(|timeout| timeout.parse::<i64>().ok())
-            .filter(|timeout| *timeout >= 0)
-            .and_then(Term::small)
-            .unwrap_or_else(|| crate::atom_cache::put("infinity")))),
+        Some("modified_timing_level") => Some(
+            crate::erl_init::modified_timing_level()
+                .and_then(|level| Term::small(i64::from(level)))
+                .unwrap_or_else(|| crate::atom_cache::put("undefined")),
+        ),
+        Some("halt_flush_timeout") => Some(
+            arinsal_args::active_emulator_flags()
+                .ignored
+                .iter()
+                .find(|flag| flag.name == "+zhft")
+                .and_then(|flag| flag.value.as_deref())
+                .and_then(|timeout| timeout.parse::<i64>().ok())
+                .filter(|timeout| *timeout >= 0)
+                .and_then(Term::small)
+                .unwrap_or_else(|| crate::atom_cache::put("infinity")),
+        ),
         Some("compile_info") => Some(owned_system_info(
             p,
             arinsal_etf::OwnedTerm::List {
@@ -961,35 +950,35 @@ pub(crate) fn system_info_process_item(
         )),
         Some("thread_progress") => {
             crate::thread_progress_debug_print_state();
-            Some(Ok(Term::atom(arinsal_term::atoms::TRUE)))
+            Some(Term::atom(arinsal_term::atoms::TRUE))
         }
-        Some("update_cpu_info") => Some(Ok(crate::atom_cache::put(
+        Some("update_cpu_info") => Some(crate::atom_cache::put(
             if arinsal_alloc::cpuinfo::update_cpu_info() {
                 "changed"
             } else {
                 "unchanged"
             },
-        ))),
+        )),
         // Port of erts/emulator/beam/erl_bif_info.c:3448-3449, OTP-29.1.1.
         // Arinsal's loaded BEAM select instructions use the jump-table dispatch path.
-        Some("beam_jump_table") => Some(Ok(Term::atom(arinsal_term::atoms::TRUE))),
+        Some("beam_jump_table") => Some(Term::atom(arinsal_term::atoms::TRUE)),
         // Port of erts/emulator/beam/erl_bif_info.c:3370-3376, OTP-29.1.1.
-        Some("lock_checking") => Some(Ok(Term::atom(arinsal_term::atoms::FALSE))),
+        Some("lock_checking") => Some(Term::atom(arinsal_term::atoms::FALSE)),
         // Port of erts/emulator/beam/erl_bif_info.c:2888-2889, OTP-29.1.1.
-        Some("ets_always_compress") => Some(Ok(Term::atom(arinsal_term::atoms::FALSE))),
+        Some("ets_always_compress") => Some(Term::atom(arinsal_term::atoms::FALSE)),
         // Port of erts/emulator/beam/erl_bif_info.c:3412 (taints), OTP-29.1.1.
-        Some("taints") => Some(Ok(crate::ddll::taint_term(p))),
+        Some("taints") => Some(crate::ddll::taint_term(p)),
         // Port of erts/emulator/beam/erl_bif_info.c:3235-3248 (driver_version, nif_version), OTP-29.1.1.
-        Some("driver_version") => Some(Ok(crate::ddll::text_term(
+        Some("driver_version") => Some(crate::ddll::text_term(
             p,
             &format!(
                 "{}.{}",
                 crate::drv::layout::ERL_DRV_EXTENDED_MAJOR_VERSION,
                 crate::drv::layout::ERL_DRV_EXTENDED_MINOR_VERSION
             ),
-        ))),
-        Some("nif_version") => Some(Ok(crate::ddll::text_term(p, "2.18"))),
-        Some("threads") => Some(Ok(Term::atom(arinsal_term::atoms::TRUE))),
+        )),
+        Some("nif_version") => Some(crate::ddll::text_term(p, "2.18")),
+        Some("threads") => Some(Term::atom(arinsal_term::atoms::TRUE)),
         Some("check_io") => Some(check_io_info(p)),
         // Port of erts/emulator/beam/erl_bif_info.c:3222 (system_info_1 cpu_quota), OTP-29.1.1.
         Some("cpu_quota") => {
@@ -997,7 +986,7 @@ pub(crate) fn system_info_process_item(
             Some(if quota > 0 {
                 non_neg(p, quota as u64)
             } else {
-                Ok(crate::atom_cache::put("unknown"))
+                crate::atom_cache::put("unknown")
             })
         }
         Some("ethread_info") => Some(ethread_info(p)),
@@ -1025,29 +1014,29 @@ pub(crate) fn system_info_process_item(
         Some("thread_pool_size") => Some(non_neg(p, crate::drv::erts_async_max_threads() as u64)),
         // Port of erts/emulator/beam/erl_bif_info.c (system_info_1 garbage_collection), OTP-29.1.1:
         // the four tuples in the order erts conses them.
-        Some("garbage_collection") => Some((|| {
+        Some("garbage_collection") => {
             let max_heap = Term::make_small(H_MAX_SIZE.load(Ordering::Relaxed) as i64);
             let max_heap = tuple(
                 p,
                 &[Term::atom(arinsal_term::atoms::MAX_HEAP_SIZE), max_heap],
-            )?;
+            );
             let bin_vheap =
-                heap_min_info(p, arinsal_term::atoms::MIN_BIN_VHEAP_SIZE, &BIN_VH_MIN_SIZE)?;
-            let heap = heap_min_info(p, arinsal_term::atoms::MIN_HEAP_SIZE, &H_MIN_SIZE)?;
+                heap_min_info(p, arinsal_term::atoms::MIN_BIN_VHEAP_SIZE, &BIN_VH_MIN_SIZE);
+            let heap = heap_min_info(p, arinsal_term::atoms::MIN_HEAP_SIZE, &H_MIN_SIZE);
             let sweep = tagged(
                 p,
                 "fullsweep_after",
                 u64::from(ERTS_MAX_GEN_GCS.load(Ordering::Relaxed)),
-            )?;
-            Ok(cons_list(p, &[max_heap, bin_vheap, heap, sweep]))
-        })()),
+            );
+            Some(cons_list(p, &[max_heap, bin_vheap, heap, sweep]))
+        }
         Some("fullsweep_after") => {
             let value = ERTS_MAX_GEN_GCS.load(Ordering::Relaxed);
             Some(tagged(p, "fullsweep_after", u64::from(value)))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2884-2885, OTP-29.1.1.
         Some("trace_control_word") => {
-            Some(Ok(crate::natives::erl_db_util::db_get_trace_control_word()))
+            Some(crate::natives::erl_db_util::db_get_trace_control_word())
         }
         Some("min_heap_size") => Some(heap_min_info(
             p,
@@ -1063,9 +1052,9 @@ pub(crate) fn system_info_process_item(
             let value = crate::erl_gc::max_heap_size();
             Some(max_heap_map(p, value))
         }
-        Some("multi_scheduling") => Some(Ok(crate::atom_cache::put(
+        Some("multi_scheduling") => Some(crate::atom_cache::put(
             crate::erts_is_multi_scheduling_blocked(),
-        ))),
+        )),
         // Port of erts/emulator/beam/erl_bif_info.c:3390 (multi_scheduling_blockers), OTP-29.1.1.
         Some(name @ ("multi_scheduling_blockers" | "normal_multi_scheduling_blockers")) => {
             let normal = name.starts_with("normal");
@@ -1086,7 +1075,7 @@ pub(crate) fn system_info_process_item(
                 "no_spread" | "ns" => "no_spread",
                 _ => "unbound",
             };
-            Some(Ok(crate::atom_cache::put(atom_name)))
+            Some(crate::atom_cache::put(atom_name))
         }
         Some("scheduler_bindings") => {
             let bindings =
@@ -1104,7 +1093,7 @@ pub(crate) fn system_info_process_item(
             Some(tuple(p, &values))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:3352-3353, OTP-29.1.1.
-        Some("port_parallelism") => Some(Ok(Term::atom(
+        Some("port_parallelism") => Some(Term::atom(
             if arinsal_args::active_scheduler_options()
                 .0
                 .port_parallelism
@@ -1114,14 +1103,14 @@ pub(crate) fn system_info_process_item(
             } else {
                 arinsal_term::atoms::FALSE
             },
-        ))),
-        Some("sequential_tracer") => Some(Ok(crate::seq_trace::system_tracer_info(p))),
+        )),
+        Some("sequential_tracer") => Some(crate::seq_trace::system_tracer_info(p)),
         _ => None,
     }
 }
 
 // Port of erts/emulator/beam/erl_gc.c (erts_heap_sizes), OTP-29.1.1.
-fn heap_sizes(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn heap_sizes(p: &mut crate::CP<'_>) -> Term {
     let sizes = arinsal_term::heap_sizes();
     let mut reservation = HeapReservation::new(p.heap_mut(), 2 * sizes.len());
     let mut builder = TermBuilder::new(&mut reservation);
@@ -1131,10 +1120,10 @@ fn heap_sizes(p: &mut crate::CP<'_>) -> Result<Term, u64> {
         let value = Term::small(size as i64).expect("heap size fits a small term");
         list = builder.cons(value, list);
     }
-    Ok(list)
+    list
 }
 
-fn allocator_names(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn allocator_names(p: &mut crate::CP<'_>) -> Term {
     use arinsal_etf::OwnedTerm as O;
     // Port of erl_alloc.c:2805. Names are interned from the highest allocator down.
     alloc_atoms::note_alloc_util_allocator_names();
@@ -1166,7 +1155,7 @@ fn process_count() -> usize {
         .map_or(1, |scheduler| scheduler.process_count())
 }
 
-pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Result<Term, u64> {
+pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
     use arinsal_etf::OwnedTerm as O;
 
     let dump = match selector {
@@ -1377,7 +1366,7 @@ fn allocator_calls_info(
     }
 }
 
-fn all_allocator_options(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     use arinsal_etf::OwnedTerm as O;
     // Port of erl_alloc.c:2902 (erts_allocator_options).
     alloc_atoms::note_allocator_catalog();
@@ -2055,7 +2044,7 @@ fn tagged_text(name: &str, text: &str) -> arinsal_etf::OwnedTerm {
     option(name, owned_text(text))
 }
 
-fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/erl_bif_info.c (system_info_1 dist_ctrl), OTP-29.1.1:
     // enumerate the distribution table under its membership lock, then read each entry.
     let entries = crate::node_tables::dist_entries()
@@ -2070,29 +2059,42 @@ fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
                 .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))?;
             Some((entry.name.clone(), cid))
         })
+        .collect::<Vec<_>>();
+    let entries = entries
+        .into_iter()
         .map(|(node, cid)| {
             let node = crate::atom_cache::put(&node);
             tuple(p, &[node, cid])
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(cons_list(p, &entries))
+        .collect::<Vec<_>>();
+    cons_list(p, &entries)
 }
 
-fn owned_system_info(p: &mut crate::CP<'_>, value: arinsal_etf::OwnedTerm) -> Result<Term, u64> {
-    arinsal_term::from_owned(&value, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .map_err(|_| badarg())
+fn owned_system_info(p: &mut crate::CP<'_>, value: arinsal_etf::OwnedTerm) -> Term {
+    let built =
+        arinsal_term::from_owned(&value, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()));
+    term_or_system_limit(p, built)
+}
+
+/// A builder that refused its size leaves `BIF_ERROR(p, SYSTEM_LIMIT)`.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
+fn term_or_system_limit(
+    p: &mut crate::CP<'_>,
+    built: Result<Term, arinsal_term::TermError>,
+) -> Term {
+    built.unwrap_or_else(|_| erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1, max_integer), OTP-29.1.1.
-fn max_integer(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn max_integer(p: &mut crate::CP<'_>) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap)
-        .pos_bignum_fill(arinsal_term::erl_term::BIG_ARITY_MAX, |_| u64::MAX)
-        .map_err(|_| badarg())
+    let built = TermBuilder::new(&mut heap)
+        .pos_bignum_fill(arinsal_term::erl_term::BIG_ARITY_MAX, |_| u64::MAX);
+    term_or_system_limit(p, built)
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:5484 (erts_get_ethread_info), OTP-29.1.1.
-fn ethread_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn ethread_info(p: &mut crate::CP<'_>) -> Term {
     use arinsal_etf::OwnedTerm as O;
 
     fn list(items: Vec<O>) -> O {
@@ -2248,14 +2250,10 @@ fn ethread_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
             ]),
         ]
     };
-    arinsal_term::from_owned(
-        &list(entries),
-        &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
-    )
-    .map_err(|_| arinsal_term::exc::EXC_UNDEF)
+    owned_system_info(p, list(entries))
 }
 
-pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1.
     alloc_atoms::note_allocated_areas();
     let sources = MemorySources::gather(p.process());
@@ -2291,11 +2289,11 @@ pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Result<Term, u64> {
     for (name, values) in areas {
         let mut fields = vec![atom_term(name)];
         for value in values {
-            fields.push(non_neg(p, *value)?);
+            fields.push(non_neg(p, *value));
         }
-        entries.push(tuple(p, &fields)?);
+        entries.push(tuple(p, &fields));
     }
-    Ok(cons_list(p, &entries))
+    cons_list(p, &entries)
 }
 
 fn atom_term(name: &str) -> Term {
@@ -2422,9 +2420,9 @@ pub(crate) fn statistics(
     p: &mut crate::CP<'_>,
     esdp: Option<&crate::ErtsSchedulerData>,
     key: Term,
-) -> Result<Term, u64> {
+) -> Term {
     let Some(name) = atom_name(key) else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     match name {
         "runtime" => {
@@ -2474,18 +2472,14 @@ pub(crate) fn statistics(
         "scheduler_wall_time" => scheduler_wall(p, esdp, false),
         "scheduler_wall_time_all" => scheduler_wall(p, esdp, true),
         "microstate_accounting" => microstate(p, esdp),
-        _ => Err(badarg()),
+        _ => erts_bif_prep_error(p, EXC_BADARG),
     }
 }
 
-fn system_flag(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::ErtsSchedulerData,
-    args: &[Term],
-) -> Result<Term, u64> {
+fn system_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, args: &[Term]) -> Term {
     // Port of erts/emulator/beam/bif.c:4972 (system_flag_2), OTP-29.1.1.
     let Some(name) = atom_name(args[0]) else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     match name {
         "multi_scheduling" => multi_scheduling(p, esdp, args[1]),
@@ -2496,19 +2490,18 @@ fn system_flag(
             args[1],
             name == "dirty_cpu_schedulers_online",
         ),
-        "fullsweep_after" => fullsweep_after(args[1]),
-        "min_heap_size" => heap_minimum(esdp, args[1], &H_MIN_SIZE),
-        "min_bin_vheap_size" => heap_minimum(esdp, args[1], &BIN_VH_MIN_SIZE),
+        "fullsweep_after" => fullsweep_after(p, args[1]),
+        "min_heap_size" => heap_minimum(p, esdp, args[1], &H_MIN_SIZE),
+        "min_bin_vheap_size" => heap_minimum(p, esdp, args[1], &BIN_VH_MIN_SIZE),
         "max_heap_size" => max_heap_flag(p, esdp, args[1]),
-        "debug_flags" => Ok(Term::atom(arinsal_term::atoms::TRUE)),
-        "backtrace_depth" => backtrace_depth(args[1]),
-        "trace_control_word" => {
-            crate::natives::erl_db_util::db_set_trace_control_word(args[1]).ok_or_else(badarg)
-        }
-        "sequential_tracer" => Ok(crate::seq_trace::set_system_tracer(p, args[1])),
+        "debug_flags" => Term::atom(arinsal_term::atoms::TRUE),
+        "backtrace_depth" => backtrace_depth(p, args[1]),
+        "trace_control_word" => crate::natives::erl_db_util::db_set_trace_control_word(args[1])
+            .unwrap_or_else(|| erts_bif_prep_error(p, EXC_BADARG)),
+        "sequential_tracer" => crate::seq_trace::set_system_tracer(p, args[1]),
         "reset_seq_trace" => {
             crate::seq_trace::clear_all(esdp);
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
+            Term::atom(arinsal_term::atoms::TRUE)
         }
         "scheduler_wall_time" => {
             // Port of erts/emulator/beam/bif.c:5174-5176 (system_flag_2), OTP-29.1.1.
@@ -2517,61 +2510,51 @@ fn system_flag(
             if args[1] != Term::atom(arinsal_term::atoms::TRUE)
                 && args[1] != Term::atom(arinsal_term::atoms::FALSE)
             {
-                return Err(badarg());
+                return erts_bif_prep_error(p, EXC_BADARG);
             }
-            Ok(erts_bif_prep_trap_ret(
-                p,
-                system_flag_scheduler_wall_time_export(),
-                &[args[1]],
-            ))
+            erts_bif_prep_trap_ret(p, system_flag_scheduler_wall_time_export(), &[args[1]])
         }
         "microstate_accounting" => set_microstate(p, esdp, args[1]),
-        "outstanding_system_requests_limit" => outstanding_limit(args[1]),
-        "scheduling_statistics" => scheduling_statistics(esdp, args[1]),
-        "time_offset" if atom_name(args[1]) == Some("finalize") => {
-            Ok(crate::atom_cache::put("final"))
-        }
+        "outstanding_system_requests_limit" => outstanding_limit(p, args[1]),
+        "scheduling_statistics" => scheduling_statistics(p, esdp, args[1]),
+        "time_offset" if atom_name(args[1]) == Some("finalize") => crate::atom_cache::put("final"),
         "scheduler_bind_type" => {
             // Port of erts/emulator/beam/bif.c:5284 and
             // erts/emulator/beam/erl_cpu_topology.c:714, OTP-29.1.1.
             warn_deprecated_scheduler_bind(p);
-            Ok(crate::natives::erl_cpu_topology::bind_schedulers(
-                p, args[1],
-            ))
+            crate::natives::erl_cpu_topology::bind_schedulers(p, args[1])
         }
         "cpu_topology" => {
             // Port of erts/emulator/beam/bif.c:5276 and
             // erts/emulator/beam/erl_cpu_topology.c:1348, OTP-29.1.1.
             warn_deprecated_cpu_topology(p);
-            Ok(crate::natives::erl_cpu_topology::set_cpu_topology(
-                p, args[1],
-            ))
+            crate::natives::erl_cpu_topology::set_cpu_topology(p, args[1])
         }
         "internal_cpu_topology" => {
             // Port of erts/emulator/beam/bif.c:5272 and
             // erts/emulator/beam/erl_cpu_topology.c:1348, OTP-29.1.1.
-            Ok(crate::natives::erl_cpu_topology::set_cpu_topology(
-                p, args[1],
-            ))
+            crate::natives::erl_cpu_topology::set_cpu_topology(p, args[1])
         }
-        "erts_alloc" => erts_alloc_flag(args[1]),
-        "system_logger" => set_system_logger(p.process(), args[1]),
-        _ => Err(badarg()),
+        "erts_alloc" => erts_alloc_flag(p, args[1]),
+        // Port of erts/emulator/beam/bif.c (system_flag_2, am_system_logger), OTP-29.1.1:
+        // `erts_set_system_logger` answers THE_NON_VALUE for an invalid logger.
+        "system_logger" => match crate::erl_trace::erts_set_system_logger(args[1]) {
+            Term::NON_VALUE => erts_bif_prep_error(p, EXC_BADARG),
+            previous => previous,
+        },
+        _ => erts_bif_prep_error(p, EXC_BADARG),
     }
 }
 
 /// The cpu_topology selectors are answered by the system_info BIF body on OTP's direct path.
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
-pub(crate) fn system_info_topology_item(
-    p: &mut crate::CP<'_>,
-    selector: Term,
-) -> Option<Result<Term, u64>> {
+pub(crate) fn system_info_topology_item(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
     if selector
         .as_atom()
         .and_then(|atom| global_atoms().text(atom))
         == Some("cpu_topology")
     {
-        return crate::natives::erl_cpu_topology::system_info_topology_item(p, selector).map(Ok);
+        return crate::natives::erl_cpu_topology::system_info_topology_item(p, selector);
     }
     let owned = arinsal_term::to_owned(selector).ok()?;
     let arinsal_etf::OwnedTerm::Tuple(parts) = &owned else {
@@ -2586,15 +2569,11 @@ pub(crate) fn system_info_topology_item(
     };
     match (name.as_str(), kind.as_str()) {
         // Port of erts/emulator/beam/erl_bif_info.c:2520-2526 (`sizeof(Eterm)` / `sizeof(UWord)`).
-        ("wordsize", "internal") => {
-            Some(Ok(Term::small(std::mem::size_of::<Term>() as i64).unwrap()))
-        }
-        ("wordsize", "external") => {
-            Some(Ok(Term::small(std::mem::size_of::<usize>() as i64).unwrap()))
-        }
-        ("wordsize", _) => Some(Err(badarg())),
+        ("wordsize", "internal") => Some(Term::small(std::mem::size_of::<Term>() as i64).unwrap()),
+        ("wordsize", "external") => Some(Term::small(std::mem::size_of::<usize>() as i64).unwrap()),
+        ("wordsize", _) => Some(erts_bif_prep_error(p, EXC_BADARG)),
         ("cpu_topology", _) => {
-            crate::natives::erl_cpu_topology::system_info_topology_item(p, selector).map(Ok)
+            crate::natives::erl_cpu_topology::system_info_topology_item(p, selector)
         }
         _ => None,
     }
@@ -2802,7 +2781,7 @@ pub(crate) fn reader_groups_map(p: &mut crate::CP<'_>, groups: i64) -> Term {
             }
         }
     }
-    let Ok(mut pairs) = assign_cpu_groups(rows, groups as usize) else {
+    let Some(mut pairs) = assign_cpu_groups(rows, groups as usize) else {
         return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     pairs.sort_unstable_by_key(|(logical, _)| *logical);
@@ -2814,9 +2793,9 @@ pub(crate) fn reader_groups_map(p: &mut crate::CP<'_>, groups: i64) -> Term {
 pub(super) fn assign_cpu_groups(
     mut rows: Vec<AvailableCpu>,
     groups: usize,
-) -> Result<Vec<(i32, i32)>, u64> {
+) -> Option<Vec<(i32, i32)>> {
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Some(Vec::new());
     }
     // Port of make_available_cpu_topology: count changes at each level.
     let mut counts = [-1_i32; 6];
@@ -2914,7 +2893,7 @@ pub(super) fn assign_cpu_groups(
                 }
                 // The C loop spins forever here; no group can be placed, so it is badarg.
                 if !progressed {
-                    return Err(badarg());
+                    return None;
                 }
             }
             counts.sort_by_key(|entry| entry.0);
@@ -2929,7 +2908,7 @@ pub(super) fn assign_cpu_groups(
                 sub_levels.checked_div(cpu_groups),
                 sub_levels.checked_rem(cpu_groups),
             ) else {
-                return Err(badarg());
+                return None;
             };
             let xsl_cg_lim = (cpu_groups - xsl) as i32 + cg + 1;
             let mut sls = 0;
@@ -2955,11 +2934,12 @@ pub(super) fn assign_cpu_groups(
             ix += 1;
         }
     }
-    Ok(rows
-        .into_iter()
-        .zip(assigned)
-        .map(|(row, group)| (row.level[5], group))
-        .collect())
+    Some(
+        rows.into_iter()
+            .zip(assigned)
+            .map(|(row, group)| (row.level[5], group))
+            .collect(),
+    )
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_groups_map), OTP-29.1.1.
@@ -3002,10 +2982,12 @@ fn warn_deprecated_cpu_topology(p: &mut crate::CP<'_>) {
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:3445 (`erts_alloc_set_dyn_param`), OTP-29.1.1.
-fn erts_alloc_flag(value: Term) -> Result<Term, u64> {
-    let owned = arinsal_term::to_owned(value).map_err(|_| badarg())?;
+fn erts_alloc_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
+    let Ok(owned) = arinsal_term::to_owned(value) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let arinsal_etf::OwnedTerm::Tuple(ref items) = owned else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let [
         arinsal_etf::OwnedTerm::Atom(allocator),
@@ -3013,7 +2995,7 @@ fn erts_alloc_flag(value: Term) -> Result<Term, u64> {
         integer,
     ] = items.as_slice()
     else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let amount = match integer {
         arinsal_etf::OwnedTerm::Int(amount) => u64::try_from(*amount).ok(),
@@ -3021,7 +3003,7 @@ fn erts_alloc_flag(value: Term) -> Result<Term, u64> {
         _ => None,
     };
     let Some(amount) = amount else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     const ALLOCATORS: &[&str] = &[
         "temp_alloc",
@@ -3038,7 +3020,7 @@ fn erts_alloc_flag(value: Term) -> Result<Term, u64> {
         "test_alloc",
     ];
     if !ALLOCATORS.contains(&allocator.as_str()) {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     }
     // Only alloc_util allocators accept dynamic parameters, and only `sbct`.
     // Port of erts/emulator/beam/erl_alloc.c:3445 (`erts_alloc_set_dyn_param`), OTP-29.1.1.
@@ -3049,33 +3031,22 @@ fn erts_alloc_flag(value: Term) -> Result<Term, u64> {
         spec.enabled
     });
     if !enabled || parameter != "sbct" {
-        return Ok(Term::atom(arinsal_term::atoms::NOTSUP));
+        return Term::atom(arinsal_term::atoms::NOTSUP);
     }
     let accepted = usize::try_from(amount)
         .ok()
         .and_then(|amount| arinsal_alloc::typed::try_set_dyn_sbct(allocator, amount));
     if accepted != Some(true) {
-        return Ok(Term::atom(arinsal_term::atoms::NOTSUP));
+        return Term::atom(arinsal_term::atoms::NOTSUP);
     }
-    Ok(Term::atom(arinsal_term::atoms::OK))
-}
-
-pub(crate) fn set_system_logger(_process: &Process, value: Term) -> Result<Term, u64> {
-    // Port of erts/emulator/beam/erl_trace.c:2486, OTP-29.1.1.
-    if value != Term::atom(arinsal_term::atoms::LOGGER)
-        && value != Term::atom(arinsal_term::atoms::UNDEFINED)
-        && value.as_pid().is_none()
-    {
-        return Err(badarg());
-    }
-    Ok(crate::erl_trace::erts_set_system_logger(value))
+    Term::atom(arinsal_term::atoms::OK)
 }
 
 fn set_scheduler_wall_enabled(
     p: &mut crate::CP<'_>,
     esdp: &crate::ErtsSchedulerData,
     enable: bool,
-) -> Result<Term, u64> {
+) -> Term {
     erts_sched_wall_time_request(p, esdp, Some(enable), false, false)
 }
 
@@ -3137,16 +3108,16 @@ fn erts_sched_wall_time_request(
     set: Option<bool>,
     want_dirty_cpu: bool,
     want_dirty_io: bool,
-) -> Result<Term, u64> {
+) -> Term {
     let previous = esdp.scheduler_wall_time_enabled();
     if set.is_none() && !previous {
-        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
     }
 
     let reference_id = p.process().next_ref();
     let reference = crate::signals::reference(p, reference_id);
     let owned_reference =
-        arinsal_term::to_owned(reference).map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
+        arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
     let scheduler_count = esdp.scheduler_count();
     let request = ErtsSchedWallTimeReq {
         refc: AtomicUsize::new(scheduler_count),
@@ -3166,7 +3137,7 @@ fn erts_sched_wall_time_request(
     wall_time_raw::request_replies(esdp, request);
 
     if set.is_some() {
-        Ok(erts_bif_prep_trap_ret(
+        erts_bif_prep_trap_ret(
             p,
             await_sched_wall_time_modifications_export(),
             &[
@@ -3177,13 +3148,9 @@ fn erts_sched_wall_time_request(
                     arinsal_term::atoms::FALSE
                 }),
             ],
-        ))
+        )
     } else {
-        Ok(erts_bif_prep_trap_ret(
-            p,
-            gather_sched_wall_time_result_export(),
-            &[reference],
-        ))
+        erts_bif_prep_trap_ret(p, gather_sched_wall_time_result_export(), &[reference])
     }
 }
 
@@ -3205,18 +3172,18 @@ fn scheduler_wall_time_integer(value: u64) -> arinsal_etf::OwnedTerm {
     )
 }
 
-fn multi_scheduling_blockers(p: &mut crate::CP<'_>, normal: bool) -> Result<Term, u64> {
+fn multi_scheduling_blockers(p: &mut crate::CP<'_>, normal: bool) -> Term {
     crate::erts_multi_scheduling_blockers(normal, |max_entries, pids| {
         if max_entries == 0 {
-            return Ok(Term::NIL);
+            return Term::NIL;
         }
         let mut reservation = HeapReservation::new(p.heap_mut(), 2 * max_entries);
         let mut list = Term::NIL;
         for pid in pids {
-            let pid = pid.to_term().ok_or_else(badarg)?;
+            let pid = pid.to_term().expect("a blocker is a local pid");
             list = TermBuilder::new(&mut reservation).cons(pid, list);
         }
-        Ok(list)
+        list
     })
 }
 
@@ -3234,11 +3201,7 @@ fn parse_scheduler_pair(value: &str, cpus: usize) -> Option<(usize, usize)> {
     )
 }
 
-fn multi_scheduling(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::ErtsSchedulerData,
-    value: Term,
-) -> Result<Term, u64> {
+fn multi_scheduling(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, value: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:4976-5010 (system_flag_2) and
     // erl_process.c:8484-8665 (erts_block_multi_scheduling), OTP-29.1.1.
     let (on, normal) = match atom_name(value) {
@@ -3246,54 +3209,54 @@ fn multi_scheduling(
         Some("unblock") => (false, false),
         Some("block_normal") => (true, true),
         Some("unblock_normal") => (false, true),
-        _ => return Err(badarg()),
+        _ => return erts_bif_prep_error(p, EXC_BADARG),
     };
     let result = crate::erts_block_multi_scheduling(p, esdp, on, normal, false);
     match result {
-        crate::SchedulerSuspendResult::DoneMschedBlocked => Ok(crate::atom_cache::put("blocked")),
+        crate::SchedulerSuspendResult::DoneMschedBlocked => crate::atom_cache::put("blocked"),
         crate::SchedulerSuspendResult::DoneNmschedBlocked => {
-            Ok(crate::atom_cache::put("blocked_normal"))
+            crate::atom_cache::put("blocked_normal")
         }
         crate::SchedulerSuspendResult::YieldDoneMschedBlocked => {
             crate::bif_traps::vbump_all_reds(p);
-            Ok(erts_bif_prep_trap_ret(
+            erts_bif_prep_trap_ret(
                 p,
                 bif_return_trap_export(),
                 &[
                     crate::atom_cache::put("blocked"),
                     crate::atom_cache::put("multi_scheduling"),
                 ],
-            ))
+            )
         }
         crate::SchedulerSuspendResult::YieldDoneNmschedBlocked => {
             crate::bif_traps::vbump_all_reds(p);
-            Ok(erts_bif_prep_trap_ret(
+            erts_bif_prep_trap_ret(
                 p,
                 bif_return_trap_export(),
                 &[
                     crate::atom_cache::put("blocked_normal"),
                     crate::atom_cache::put("multi_scheduling"),
                 ],
-            ))
+            )
         }
-        crate::SchedulerSuspendResult::Done => Ok(crate::atom_cache::put("enabled")),
-        crate::SchedulerSuspendResult::YieldRestart => Ok(erts_bif_yield_ret(
+        crate::SchedulerSuspendResult::Done => crate::atom_cache::put("enabled"),
+        crate::SchedulerSuspendResult::YieldRestart => erts_bif_yield_ret(
             p,
             crate::bif_table::BIF_ERLANG_SYSTEM_FLAG_2,
             &[crate::atom_cache::put("multi_scheduling"), value],
-        )),
+        ),
         crate::SchedulerSuspendResult::YieldDone => {
             crate::bif_traps::vbump_all_reds(p);
-            Ok(erts_bif_prep_trap_ret(
+            erts_bif_prep_trap_ret(
                 p,
                 bif_return_trap_export(),
                 &[
                     crate::atom_cache::put("enabled"),
                     crate::atom_cache::put("multi_scheduling"),
                 ],
-            ))
+            )
         }
-        crate::SchedulerSuspendResult::Invalid => Err(badarg()),
+        crate::SchedulerSuspendResult::Invalid => erts_bif_prep_error(p, EXC_BADARG),
     }
 }
 
@@ -3330,93 +3293,104 @@ fn schedulers_online(
     flag: Term,
     value: Term,
     dirty: bool,
-) -> Result<Term, u64> {
+) -> Term {
     use crate::SchedulerSuspendResult;
 
-    let requested = value.as_small().ok_or_else(badarg)?;
+    let Some(requested) = value.as_small() else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let mut previous = 0;
     match crate::erts_set_schedulers_online(p, esdp, requested, &mut previous, dirty) {
-        SchedulerSuspendResult::Done => Ok(small(previous as i64)),
-        SchedulerSuspendResult::YieldRestart => Ok(erts_bif_yield_ret(
+        SchedulerSuspendResult::Done => small(previous as i64),
+        SchedulerSuspendResult::YieldRestart => erts_bif_yield_ret(
             p,
             crate::bif_table::BIF_ERLANG_SYSTEM_FLAG_2,
             &[flag, value],
-        )),
+        ),
         SchedulerSuspendResult::YieldDone => {
             crate::natives::raw::erts_vbump_all_reds(p.as_ptr());
-            Ok(erts_bif_prep_trap_ret(
-                p,
-                bif_return_trap_export(),
-                &[small(previous as i64), flag],
-            ))
+            erts_bif_prep_trap_ret(p, bif_return_trap_export(), &[small(previous as i64), flag])
         }
-        SchedulerSuspendResult::Invalid => Err(badarg()),
+        SchedulerSuspendResult::Invalid => erts_bif_prep_error(p, EXC_BADARG),
         _ => unreachable!("online scheduler changes do not return multi-scheduling state"),
     }
 }
 
-fn fullsweep_after(value: Term) -> Result<Term, u64> {
-    let requested = value.as_small().filter(|n| *n >= 0).ok_or_else(badarg)?;
+fn fullsweep_after(p: &mut crate::CP<'_>, value: Term) -> Term {
+    let Some(requested) = value.as_small().filter(|n| *n >= 0) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let stored = u16::try_from(requested).unwrap_or(u16::MAX);
     let previous = ERTS_MAX_GEN_GCS.swap(u32::from(stored), Ordering::Relaxed);
-    Ok(Term::small(i64::from(previous)).unwrap())
+    Term::small(i64::from(previous)).unwrap()
 }
 
 fn heap_minimum(
+    p: &mut crate::CP<'_>,
     esdp: &crate::ErtsSchedulerData,
     value: Term,
     slot: &AtomicI32,
-) -> Result<Term, u64> {
+) -> Term {
     let previous = slot.load(Ordering::Relaxed);
-    let requested = value.as_small().filter(|n| *n >= 0).ok_or_else(badarg)?;
+    let Some(requested) = value.as_small().filter(|n| *n >= 0) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     crate::erts_thr_progress_block_with_main_released(esdp, || {
         let rounded = arinsal_term::erts_next_heap_size(requested as usize, 0) as i32;
         slot.store(rounded, Ordering::Relaxed);
     });
-    Ok(Term::make_small(i64::from(previous)))
+    Term::make_small(i64::from(previous))
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1, heap minima), OTP-29.1.1.
-fn heap_min_info(
-    p: &mut crate::CP<'_>,
-    name: arinsal_term::Atom,
-    slot: &AtomicI32,
-) -> Result<Term, u64> {
+fn heap_min_info(p: &mut crate::CP<'_>, name: arinsal_term::Atom, slot: &AtomicI32) -> Term {
     let value = Term::make_small(i64::from(slot.load(Ordering::Relaxed)));
     tuple(p, &[Term::atom(name), value])
 }
 
-fn backtrace_depth(value: Term) -> Result<Term, u64> {
-    let requested = value.as_small().filter(|n| *n >= 0).ok_or_else(badarg)?;
+fn backtrace_depth(p: &mut crate::CP<'_>, value: Term) -> Term {
+    let Some(requested) = value.as_small().filter(|n| *n >= 0) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let requested = (requested as usize).min(64);
     let previous = crate::erl_init::set_erts_backtrace_depth(requested);
-    Term::small(previous as i64).ok_or_else(badarg)
+    Term::make_small(previous as i64)
 }
 
 // Port of erts/emulator/beam/bif.c (system_flag_2, am_outstanding_system_requests_limit), OTP-29.1.1.
-fn outstanding_limit(value: Term) -> Result<Term, u64> {
-    let requested = value.as_small().filter(|n| *n > 0).ok_or_else(badarg)?;
-    let previous =
+fn outstanding_limit(p: &mut crate::CP<'_>, value: Term) -> Term {
+    let Some(requested) = value.as_small().filter(|n| *n > 0) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let Some(previous) =
         crate::natives::code::erts_set_outstanding_system_requests_limit(requested as u64)
-            .ok_or_else(badarg)?;
-    Ok(Term::make_small(previous as i64))
+    else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    Term::make_small(previous as i64)
 }
 
 // Port of erts/emulator/beam/bif.c:5258-5271 (system_flag_2), OTP-29.1.1.
-fn scheduling_statistics(esdp: &crate::ErtsSchedulerData, value: Term) -> Result<Term, u64> {
-    let action = atom_name(value)
-        .filter(|value| matches!(*value, "enable" | "disable" | "clear"))
-        .ok_or_else(badarg)?;
+fn scheduling_statistics(
+    p: &mut crate::CP<'_>,
+    esdp: &crate::ErtsSchedulerData,
+    value: Term,
+) -> Term {
+    let Some(action) =
+        atom_name(value).filter(|value| matches!(*value, "enable" | "disable" | "clear"))
+    else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     if matches!(action, "enable" | "disable") {
         esdp.with_thread_progress_blocked(|| crate::sched_stat::modify(action));
     } else {
         crate::sched_stat::modify(action);
     }
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
+    Term::atom(arinsal_term::atoms::TRUE)
 }
 
 // Port of erts/emulator/beam/erl_process.c:11977-12008 (erts_sched_stat_term), OTP-29.1.1.
-fn scheduling_statistics_term(p: &mut crate::CP<'_>, total: bool) -> Result<Term, u64> {
+fn scheduling_statistics_term(p: &mut crate::CP<'_>, total: bool) -> Term {
     let names = [
         "process_max",
         "process_high",
@@ -3427,36 +3401,35 @@ fn scheduling_statistics_term(p: &mut crate::CP<'_>, total: bool) -> Result<Term
     let stats = crate::sched_stat::snapshot(total);
     let mut rows = Vec::with_capacity(names.len());
     for (name, (executed, migrated)) in names.into_iter().zip(stats) {
-        let executed = non_neg(p, executed)?;
-        let migrated = non_neg(p, migrated)?;
+        let executed = non_neg(p, executed);
+        let migrated = non_neg(p, migrated);
         rows.push(tuple(
             p,
             &[crate::atom_cache::put(name), executed, migrated],
-        )?);
+        ));
     }
-    Ok(cons_list(p, &rows))
+    cons_list(p, &rows)
 }
 
-fn max_heap_flag(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::ErtsSchedulerData,
-    value: Term,
-) -> Result<Term, u64> {
-    let parsed = crate::natives::proc::parse_max_heap_from(value, crate::erl_gc::max_heap_size())
-        .map_err(|_| badarg())?;
+fn max_heap_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, value: Term) -> Term {
+    let Ok(parsed) =
+        crate::natives::proc::parse_max_heap_from(value, crate::erl_gc::max_heap_size())
+    else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     if parsed.size < H_MIN_SIZE.load(Ordering::Relaxed) as u64 && parsed.size != 0 {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     }
-    let previous = max_heap_map(p, crate::erl_gc::max_heap_size())?;
+    let previous = max_heap_map(p, crate::erl_gc::max_heap_size());
     crate::erts_thr_progress_block_with_main_released(esdp, || {
         H_MAX_SIZE.store(parsed.size, Ordering::Relaxed);
         H_MAX_FLAGS.store(parsed.flags(), Ordering::Relaxed);
     });
-    Ok(previous)
+    previous
 }
 
-fn max_heap_map(p: &mut crate::CP<'_>, limit: crate::process::MaxHeap) -> Result<Term, u64> {
-    let size = Term::small(i64::try_from(limit.size).map_err(|_| badarg())?).ok_or_else(badarg)?;
+fn max_heap_map(p: &mut crate::CP<'_>, limit: crate::process::MaxHeap) -> Term {
+    let size = non_neg(p, limit.size);
     let pairs = [
         (
             Term::atom(arinsal_term::atoms::ERROR_LOGGER),
@@ -3485,9 +3458,9 @@ fn max_heap_map(p: &mut crate::CP<'_>, limit: crate::process::MaxHeap) -> Result
         (Term::atom(arinsal_term::atoms::SIZE), size),
     ];
     let mut random = || crate::erts_sched_local_random(0);
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .flatmap_from_pairs_with_random(&pairs, &mut random)
-        .map_err(|_| arinsal_term::exc::EXC_UNDEF)
+    let built = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
+        .flatmap_from_pairs_with_random(&pairs, &mut random);
+    term_or_system_limit(p, built)
 }
 
 /// `static erts_atomic32_t msacc` in bif.c: the BIF-visible previous enable/disable.
@@ -3500,12 +3473,12 @@ fn set_microstate(
     p: &mut crate::CP<'_>,
     esdp: &crate::process::ErtsSchedulerData,
     value: Term,
-) -> Result<Term, u64> {
+) -> Term {
     let action = match atom_name(value) {
         Some("true") => crate::MsAccAction::Enable,
         Some("false") => crate::MsAccAction::Disable,
         Some("reset") => crate::MsAccAction::Reset,
-        _ => return Err(badarg()),
+        _ => return erts_bif_prep_error(p, EXC_BADARG),
     };
     let previous = if action == crate::MsAccAction::Reset {
         MSACC.load(Ordering::Relaxed)
@@ -3527,7 +3500,7 @@ fn set_microstate(
     });
     let reference = msacc_reference(p);
     let owned_reference =
-        arinsal_term::to_owned(reference).map_err(|_| arinsal_term::exc::EXC_UNDEF)?;
+        arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
     let reply_reference = owned_reference.clone();
     let requester = p
         .process()
@@ -3537,9 +3510,9 @@ fn set_microstate(
         crate::process::Message::from_owned(&reply_reference)
             .expect("microstate request reference fits in a message")
     }) else {
-        return Ok(previous_atom);
+        return previous_atom;
     };
-    Ok(erts_bif_prep_trap_ret(
+    erts_bif_prep_trap_ret(
         p,
         await_microstate_modifications_export(),
         &[
@@ -3547,20 +3520,20 @@ fn set_microstate(
             previous_atom,
             small(i64::try_from(threads).unwrap_or(i64::MAX)),
         ],
-    ))
+    )
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:3261-3347 (system_info_1), OTP-29.1.1.
-fn schedulers_state(p: &mut crate::CP<'_>, name: &str) -> Result<Term, u64> {
+fn schedulers_state(p: &mut crate::CP<'_>, name: &str) -> Term {
     let states = crate::erts_schedulers_state();
     let ([total, online, active], [dirty_cpu, dirty_online, _], [dirty_io, _, _]) =
         (states[0], states[1], states[2]);
     match name {
-        "schedulers_online" => Ok(small(online as i64)),
-        "schedulers_active" => Ok(small(active as i64)),
-        "dirty_cpu_schedulers" => Ok(small(dirty_cpu as i64)),
-        "dirty_cpu_schedulers_online" => Ok(small(dirty_online as i64)),
-        "dirty_io_schedulers" => Ok(small(dirty_io as i64)),
+        "schedulers_online" => small(online as i64),
+        "schedulers_active" => small(active as i64),
+        "dirty_cpu_schedulers" => small(dirty_cpu as i64),
+        "dirty_cpu_schedulers_online" => small(dirty_online as i64),
+        "dirty_io_schedulers" => small(dirty_io as i64),
         "schedulers_state" => tuple(
             p,
             &[
@@ -3591,7 +3564,7 @@ fn schedulers_state(p: &mut crate::CP<'_>, name: &str) -> Result<Term, u64> {
                     result = builder.cons(state, result);
                 }
             }
-            Ok(result)
+            result
         }
         _ => unreachable!("scheduler state selector"),
     }
@@ -3601,22 +3574,19 @@ fn scheduler_wall(
     p: &mut crate::CP<'_>,
     esdp: Option<&crate::ErtsSchedulerData>,
     include_dirty_io: bool,
-) -> Result<Term, u64> {
+) -> Term {
     let Some(esdp) = esdp else {
-        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
     };
     erts_sched_wall_time_request(p, esdp, None, true, include_dirty_io)
 }
 
-fn microstate(
-    p: &mut crate::CP<'_>,
-    esdp: Option<&crate::process::ErtsSchedulerData>,
-) -> Result<Term, u64> {
+fn microstate(p: &mut crate::CP<'_>, esdp: Option<&crate::process::ErtsSchedulerData>) -> Term {
     // Port of erts/emulator/beam/erl_msacc.c result layout, OTP-29.1.1.
     if let Some(esdp) = esdp {
         let reference = msacc_reference(p);
         let owned_reference =
-            arinsal_term::to_owned(reference).map_err(|_| arinsal_term::exc::EXC_UNDEF)?;
+            arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
         let reply_reference = owned_reference.clone();
         let requester = p
             .process()
@@ -3630,13 +3600,13 @@ fn microstate(
             crate::process::Message::from_owned(&reply)
                 .expect("microstate snapshot fits in a message")
         });
-        return Ok(erts_bif_prep_trap_ret(
+        return erts_bif_prep_trap_ret(
             p,
             gather_microstate_result_export(),
             &[reference, small(i64::try_from(threads).unwrap_or(i64::MAX))],
-        ));
+        );
     }
-    Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
+    Term::atom(arinsal_term::atoms::UNDEFINED)
 }
 
 fn msacc_reference(p: &mut crate::CP<'_>) -> Term {
@@ -3663,10 +3633,10 @@ fn msacc_snapshot_owned(snapshot: crate::MsAccSnapshot) -> arinsal_etf::OwnedTer
     ])
 }
 
-fn io_counters(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn io_counters(p: &mut crate::CP<'_>) -> Term {
     // Port byte totals stay zero until port read/write paths publish counters.
-    let input = tagged(p, "input", 0)?;
-    let output = tagged(p, "output", 0)?;
+    let input = tagged(p, "input", 0);
+    let output = tagged(p, "output", 0);
     tuple(p, &[input, output])
 }
 
@@ -3674,7 +3644,7 @@ fn small(value: i64) -> Term {
     Term::small(value).unwrap_or(Term::NIL)
 }
 
-fn check_io_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn check_io_info(p: &mut crate::CP<'_>) -> Term {
     // Port of erts_check_io_info in erts/emulator/sys/common/erl_check_io.c:2675,
     // OTP-29.1.1. The fallback and scheduler sets are part of OTP's Mac layout.
     #[cfg(target_os = "macos")]
@@ -3728,7 +3698,7 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
             ("name", crate::atom_cache::put("erts_poll")),
             ("primary", crate::atom_cache::put(primary)),
             ("kernel_poll", crate::atom_cache::put(kernel_poll)),
-            ("memory_size", non_neg(p, memory)?),
+            ("memory_size", non_neg(p, memory)),
             ("total_poll_set_size", small(set_size)),
             ("lazy_updates", crate::atom_cache::put(lazy)),
             ("pending_updates", small(0)),
@@ -3737,7 +3707,7 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
             ("fallback", crate::atom_cache::put(fallback)),
             (
                 "max_fds",
-                non_neg(p, arinsal_alloc::cpuinfo::poll_max_fds() as u64)?,
+                non_neg(p, arinsal_alloc::cpuinfo::poll_max_fds() as u64),
             ),
             ("active_fds", small(0)),
             ("poll_threads", small(poll_threads)),
@@ -3745,34 +3715,34 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Result<Term, u64> {
         let properties = properties
             .iter()
             .map(|(key, value)| tuple(p, &[crate::atom_cache::put(key), *value]))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
         sets.push(cons_list(p, &properties));
     }
-    Ok(cons_list(p, &sets))
+    cons_list(p, &sets)
 }
 
 pub(crate) fn atom_name(term: Term) -> Option<&'static str> {
     global_atoms().text(term.as_atom()?)
 }
 
-pub(crate) fn non_neg(p: &mut crate::CP<'_>, value: u64) -> Result<Term, u64> {
+pub(crate) fn non_neg(p: &mut crate::CP<'_>, value: u64) -> Term {
     if let Ok(value) = i64::try_from(value)
         && let Some(term) = Term::small(value)
     {
-        return Ok(term);
+        return term;
     }
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    Ok(TermBuilder::new(&mut heap).int_from_u64(value))
+    TermBuilder::new(&mut heap).int_from_u64(value)
 }
 
-fn pair(p: &mut crate::CP<'_>, a: u64, b: u64) -> Result<Term, u64> {
-    let a = non_neg(p, a)?;
-    let b = non_neg(p, b)?;
+fn pair(p: &mut crate::CP<'_>, a: u64, b: u64) -> Term {
+    let a = non_neg(p, a);
+    let b = non_neg(p, b);
     tuple(p, &[a, b])
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c (statistics_1, runtime and wall_clock), OTP-29.1.1.
-fn clock_statistics_pair(p: &mut crate::CP<'_>, total: i64, delta: i64) -> Result<Term, u64> {
+fn clock_statistics_pair(p: &mut crate::CP<'_>, total: i64, delta: i64) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     let mut terms = TermBuilder::new(&mut heap);
     let total = terms.int_from_i64(total);
@@ -3780,16 +3750,16 @@ fn clock_statistics_pair(p: &mut crate::CP<'_>, total: i64, delta: i64) -> Resul
     tuple(p, &[total, delta])
 }
 
-fn tagged(p: &mut crate::CP<'_>, name: &str, value: u64) -> Result<Term, u64> {
-    let value = non_neg(p, value)?;
+fn tagged(p: &mut crate::CP<'_>, name: &str, value: u64) -> Term {
+    let value = non_neg(p, value);
     tuple(p, &[crate::atom_cache::put(name), value])
 }
 
-fn tuple(p: &mut crate::CP<'_>, terms: &[Term]) -> Result<Term, u64> {
+fn tuple(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     TermBuilder::new(&mut heap)
         .tuple(terms)
-        .map_err(|_| badarg())
+        .expect("a system_info tuple is far below the tuple arity limit")
 }
 
 fn cons_list(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
@@ -3801,24 +3771,20 @@ fn cons_list(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
     list
 }
 
-fn int_list(p: &mut crate::CP<'_>, values: &[u64]) -> Result<Term, u64> {
+fn int_list(p: &mut crate::CP<'_>, values: &[u64]) -> Term {
     let mut terms = Vec::with_capacity(values.len());
     for value in values {
-        terms.push(non_neg(p, *value)?);
+        terms.push(non_neg(p, *value));
     }
-    Ok(cons_list(p, &terms))
+    cons_list(p, &terms)
 }
 
-fn int_tuple(p: &mut crate::CP<'_>, values: &[u64]) -> Result<Term, u64> {
+fn int_tuple(p: &mut crate::CP<'_>, values: &[u64]) -> Term {
     let mut terms = Vec::with_capacity(values.len());
     for value in values {
-        terms.push(non_neg(p, *value)?);
+        terms.push(non_neg(p, *value));
     }
     tuple(p, &terms)
-}
-
-pub(crate) fn badarg() -> u64 {
-    arinsal_term::exc::EXC_BADARG
 }
 
 #[cfg(test)]
@@ -3836,7 +3802,7 @@ mod tests {
         _vm: &crate::Vm,
         p: &mut crate::CP<'_>,
         selector: Term,
-    ) -> Option<Result<Term, u64>> {
+    ) -> Option<Term> {
         Some(crate::natives::erl_bif_info::system_info_body(p, selector))
     }
 
@@ -3988,7 +3954,6 @@ mod tests {
         let selector = Term::atom(global_atoms().intern("debug_compiled").unwrap());
         let actual =
             system_info_test_item(&vm, &mut crate::boot::test_empty_process().c_p(), selector)
-                .unwrap()
                 .unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
@@ -4008,7 +3973,6 @@ mod tests {
         let selector = Term::atom(global_atoms().intern("ets_always_compress").unwrap());
         let actual =
             system_info_test_item(&vm, &mut crate::boot::test_empty_process().c_p(), selector)
-                .unwrap()
                 .unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
@@ -4024,7 +3988,6 @@ mod tests {
         let selector = Term::atom(global_atoms().intern("max_integer").unwrap());
         let actual =
             system_info_test_item(&vm, &mut crate::boot::test_empty_process().c_p(), selector)
-                .unwrap()
                 .unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
@@ -4039,9 +4002,7 @@ mod tests {
         let node = crate::boot::test_node();
         let selector = Term::atom(global_atoms().intern("check_io").unwrap());
         let mut process = crate::boot::test_empty_process();
-        let actual = system_info_test_item(&node, &mut process.c_p(), selector)
-            .unwrap()
-            .unwrap();
+        let actual = system_info_test_item(&node, &mut process.c_p(), selector).unwrap();
         drop(node);
         let CallResult::Ok(expected) = expected else {
             panic!("OTP check_io system_info failed: {expected:?}");
@@ -4064,7 +4025,6 @@ mod tests {
         let selector = Term::atom(global_atoms().intern("cpu_quota").unwrap());
         let actual =
             system_info_test_item(&vm, &mut crate::boot::test_empty_process().c_p(), selector)
-                .unwrap()
                 .unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
@@ -4123,9 +4083,7 @@ mod tests {
             let mut heap = VecHeap::new();
             let selector_term = from_owned(&selector, &mut heap).unwrap();
             let mut process = crate::boot::test_empty_process();
-            let actual = system_info_test_item(&node, &mut process.c_p(), selector_term)
-                .unwrap()
-                .unwrap();
+            let actual = system_info_test_item(&node, &mut process.c_p(), selector_term).unwrap();
             drop(node);
             assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
         }
@@ -4195,7 +4153,6 @@ mod tests {
             let input = Term::atom(global_atoms().intern(selector).unwrap());
             let actual =
                 system_info_test_item(&vm, &mut crate::boot::test_empty_process().c_p(), input)
-                    .unwrap()
                     .unwrap();
             assert_eq!(
                 CallResult::Ok(to_owned(actual).unwrap()),
@@ -4507,9 +4464,7 @@ mod tests {
             let mut heap = VecHeap::new();
             let input = from_owned(&OwnedTerm::atom(selector), &mut heap).unwrap();
             let mut process = crate::boot::test_empty_process();
-            let actual = statistics(&mut process.c_p(), None, input)
-                .and_then(|term| to_owned(term).map_err(|_| badarg()))
-                .unwrap();
+            let actual = to_owned(statistics(&mut process.c_p(), None, input)).unwrap();
             match (&actual, &expected) {
                 (
                     OwnedTerm::List { elems: actual, .. },
@@ -4605,9 +4560,7 @@ sample(Key) ->
         let mut heap = VecHeap::new();
         let micro = from_owned(&OwnedTerm::atom("microstate_accounting"), &mut heap).unwrap();
         let mut process = crate::boot::test_empty_process();
-        let actual = statistics(&mut process.c_p(), None, micro)
-            .and_then(|term| to_owned(term).map_err(|_| badarg()))
-            .expect("microstate");
+        let actual = to_owned(statistics(&mut process.c_p(), None, micro)).expect("microstate");
         assert_eq!(actual, OwnedTerm::atom("undefined"));
         let invalid = from_owned(&OwnedTerm::atom("invalid"), &mut heap).unwrap();
         assert!(

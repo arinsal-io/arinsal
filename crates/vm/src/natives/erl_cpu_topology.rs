@@ -223,13 +223,13 @@ pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(),
         data.user_cpudata.as_ref(),
         &data.system_cpudata,
     )
-    .map_err(|_| VmError::Unsupported("invalid cpu topology".into()))?;
+    .ok_or_else(|| VmError::Unsupported("invalid cpu topology".into()))?;
     data.decentralized_counter_groups_map = make_cpu_groups_map(
         crate::db::flxctr::decentralized_counter_groups(),
         data.user_cpudata.as_ref(),
         &data.system_cpudata,
     )
-    .map_err(|_| VmError::Unsupported("invalid cpu topology".into()))?;
+    .ok_or_else(|| VmError::Unsupported("invalid cpu topology".into()))?;
     if data.cpu_bind_order.is_unbound() {
         return Ok(());
     }
@@ -438,14 +438,14 @@ pub(crate) fn set_cpu_topology(p: &mut crate::CP<'_>, value: Term) -> Term {
         }
         Some(canonical_cpu_topology(owned))
     };
-    let Ok(reader_groups_map) = make_cpu_groups_map(
+    let Some(reader_groups_map) = make_cpu_groups_map(
         reader_groups(scheduler.worker_count()),
         new.as_ref(),
         &data.system_cpudata,
     ) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
-    let Ok(decentralized_counter_groups_map) = make_cpu_groups_map(
+    let Some(decentralized_counter_groups_map) = make_cpu_groups_map(
         crate::db::flxctr::decentralized_counter_groups(),
         new.as_ref(),
         &data.system_cpudata,
@@ -518,9 +518,9 @@ fn make_cpu_groups_map(
     groups: usize,
     user_cpudata: Option<&arinsal_etf::OwnedTerm>,
     system_cpudata: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
-) -> Result<CpuGroupsMap, u64> {
+) -> Option<CpuGroupsMap> {
     if groups == 0 {
-        return Ok(CpuGroupsMap::default());
+        return Some(CpuGroupsMap::default());
     }
     let entries = user_cpudata.map(topology_bind_entries);
     let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(

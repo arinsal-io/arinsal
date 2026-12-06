@@ -18,14 +18,14 @@ use crate::module::{
     Module, erts_get_module, erts_put_module, erts_rlock_old_code, erts_rwlock_old_code,
 };
 use crate::natives::bif::{
-    bif_error, erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_prep_yield_return,
-    erts_bif_yield_ret,
+    erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
 use crate::process::Runtime;
 use crate::psflg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::ProcessHeapHandle;
+use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP, EXC_SYSTEM_LIMIT};
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -259,14 +259,6 @@ pub(crate) extern "C" fn has_prepared_code_on_load_1(
     }
 }
 
-#[inline(always)]
-fn code_bif_ret(c_p: *mut ProcessHeader, result: Result<Term, u64>) -> u64 {
-    match result {
-        Ok(value) => value.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
-}
-
 /// `erts_internal:prepare_loading/2`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_prepare_loading_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_prepare_loading_2(
@@ -276,7 +268,7 @@ pub(crate) extern "C" fn erts_internal_prepare_loading_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    code_bif_ret(c_p, prepare(p, &args))
+    prepare(p, &args).word()
 }
 
 /// `erlang:finish_loading/1`.
@@ -284,7 +276,7 @@ pub(crate) extern "C" fn erts_internal_prepare_loading_2(
 pub(crate) extern "C" fn finish_loading_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    code_bif_ret(c_p, finish(p, &args))
+    finish(p, &args).word()
 }
 
 /// `erlang:delete_module/1`.
@@ -292,7 +284,7 @@ pub(crate) extern "C" fn finish_loading_1(c_p: *mut ProcessHeader, reg: *mut u64
 pub(crate) extern "C" fn delete_module_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    code_bif_ret(c_p, delete_module_1_body(p, &args))
+    delete_module_1_body(p, &args).word()
 }
 
 /// `erts_internal:purge_module/2`.
@@ -304,7 +296,7 @@ pub(crate) extern "C" fn erts_internal_purge_module_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    code_bif_ret(c_p, purge_module_2_body(p, &args))
+    purge_module_2_body(p, &args).word()
 }
 
 /// `erts_internal:check_process_code/1`.
@@ -340,7 +332,7 @@ pub(crate) extern "C" fn erts_internal_check_dirty_process_code_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    code_bif_ret(c_p, check_dirty_process_code_2_body(p, &args))
+    check_dirty_process_code_2_body(p, &args).word()
 }
 
 /// `erlang:finish_after_on_load/2`.
@@ -352,7 +344,7 @@ pub(crate) extern "C" fn finish_after_on_load_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    code_bif_ret(c_p, finish_after_on_load_2_body(p, &args))
+    finish_after_on_load_2_body(p, &args).word()
 }
 
 /// `erts_internal:beamfile_chunk/2`.
@@ -364,7 +356,7 @@ pub(crate) extern "C" fn erts_internal_beamfile_chunk_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    code_bif_ret(c_p, beamfile_chunk(p, &args))
+    beamfile_chunk(p, &args).word()
 }
 
 /// `erts_internal:beamfile_module_md5/1`.
@@ -376,7 +368,7 @@ pub(crate) extern "C" fn erts_internal_beamfile_module_md5_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [binary] = crate::bif_table::bif_args::<1>(reg);
-    code_bif_ret(c_p, beamfile_module_md5(p, binary))
+    beamfile_module_md5(p, binary).word()
 }
 
 /// `code:get_debug_info/1`.
@@ -388,7 +380,7 @@ pub(crate) extern "C" fn code_get_debug_info_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [module] = crate::bif_table::bif_args::<1>(reg);
-    code_bif_ret(c_p, get_debug_info(p, module))
+    get_debug_info(p, module).word()
 }
 
 /// `erts_literal_area_collector:send_copy_request/3`.
@@ -400,7 +392,7 @@ pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
     _i: u64,
 ) -> u64 {
     let args = crate::bif_table::bif_args::<3>(reg);
-    code_bif_ret(c_p, send_copy_request(c_p.cast(), args))
+    send_copy_request(c_p.cast(), args).word()
 }
 
 /// `erts_literal_area_collector:release_area_switch/0`.
@@ -412,7 +404,7 @@ pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
     _i: u64,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    code_bif_ret(c_p, release_area_switch(p))
+    release_area_switch(p).word()
 }
 
 fn has_prepared_code_on_load(term: Term) -> Option<Term> {
@@ -424,20 +416,8 @@ fn has_prepared_code_on_load(term: Term) -> Option<Term> {
     }))
 }
 
-fn badarg() -> u64 {
-    arinsal_term::exc::EXC_BADARG
-}
-
-fn system_limit() -> u64 {
-    arinsal_term::exc::EXC_SYSTEM_LIMIT
-}
-
-fn undef() -> u64 {
-    arinsal_term::exc::EXC_UNDEF
-}
-
-fn did_trap(p: &Process, result: &Result<Term, u64>) -> bool {
-    *result == Ok(Term::NON_VALUE) && p.heap.abi.exc.freason == arinsal_term::exc::TRAP
+fn did_trap(p: &Process, result: Term) -> bool {
+    result == Term::NON_VALUE && p.heap.abi.exc.freason == arinsal_term::exc::TRAP
 }
 
 fn list(term: Term) -> Option<Vec<Term>> {
@@ -452,34 +432,37 @@ fn make_list(p: &mut crate::CP<'_>, values: impl IntoIterator<Item = Term>) -> T
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).list_from_iter(values)
 }
 
-fn make_tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Result<Term, u64> {
+fn make_tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .tuple(values)
-        .map_err(|_| system_limit())
+        .expect("a code info tuple is far below the tuple arity limit")
 }
 
 fn info_list(p: &mut crate::CP<'_>, items: impl IntoIterator<Item = Term>) -> Term {
     make_list(p, items)
 }
 
-pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    match module_info_body(p, args) {
-        Ok(value) => value,
-        Err(freason) => erts_bif_prep_error(p, freason),
-    }
+/// `from_owned` of a chunk or checksum: a builder refusing the size is `SYSTEM_LIMIT`.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
+fn owned_term(p: &mut crate::CP<'_>, value: &OwnedTerm) -> Term {
+    let built = from_owned(value, &mut ProcessHeapHandle(p.heap_mut()));
+    built.unwrap_or_else(|_| erts_bif_prep_error(p, EXC_SYSTEM_LIMIT))
 }
 
-fn module_info_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+// Port of erts/emulator/beam/erl_bif_info.c (get_module_info, module_info_0/1), OTP-29.1.1.
+pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let ix = erts_active_code_ix();
-    let name = args[0].as_atom().ok_or_else(badarg)?;
-    let instance = erts_get_module(&name, ix)
-        .and_then(Module::curr)
-        .ok_or_else(badarg)?;
+    let Some(name) = args[0].as_atom() else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let Some(instance) = erts_get_module(&name, ix).and_then(Module::curr) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let code = instance.code();
     let module = &code.module;
-    let value = |field: &str, p: &mut crate::CP<'_>| -> Result<Term, u64> {
+    let value = |field: &str, p: &mut crate::CP<'_>| -> Term {
         match field {
-            "module" => Ok(args[0]),
+            "module" => args[0],
             "exports" => {
                 // Port of erts/emulator/beam/erl_bif_info.c:5825 (exported_from_module),
                 // OTP-29.1.1. The export index is walked from 0 and consed, which is
@@ -497,9 +480,9 @@ fn module_info_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
                             Term::atom(export.function()),
                             Term::small(i64::from(export.arity())).unwrap(),
                         ],
-                    )?);
+                    ));
                 }
-                Ok(info_list(p, exports))
+                info_list(p, exports)
             }
             "functions" => {
                 // Port of erts/emulator/beam/erl_bif_info.c:5735 (functions_in_module),
@@ -513,9 +496,9 @@ fn module_info_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
                             crate::atom_cache::put(function),
                             Term::small(i64::from(*arity)).unwrap(),
                         ],
-                    )?);
+                    ));
                 }
-                Ok(info_list(p, functions))
+                info_list(p, functions)
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5772-5805 (nifs_in_module), OTP-29.1.1.
             "nifs" => {
@@ -529,14 +512,14 @@ fn module_info_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
                                 crate::atom_cache::put(&function),
                                 Term::small(i64::from(arity)).unwrap(),
                             ],
-                        )?);
+                        ));
                     }
                 }
-                Ok(info_list(p, nifs))
+                info_list(p, nifs)
             }
-            "native" => Ok(Term::atom(atoms::FALSE)),
+            "native" => Term::atom(atoms::FALSE),
             // Port of erts/emulator/beam/erl_bif_info.c:5817-5823 (native_addresses), OTP-29.1.1.
-            "native_addresses" => Ok(info_list(p, [])),
+            "native_addresses" => info_list(p, []),
             // Port of erts/emulator/beam/erl_bif_info.c:5866 (attributes_for_module)
             // and :5889 (compilation_info_for_module), OTP-29.1.1.
             "attributes" | "compile" => {
@@ -545,37 +528,36 @@ fn module_info_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
                 } else {
                     &code.compile_info
                 };
-                let value = chunk
+                let Ok(value) = chunk
                     .as_ref()
-                    .map(|bytes| arinsal_etf::decode(bytes).map_err(|_| badarg()))
-                    .transpose()?
-                    .unwrap_or(OwnedTerm::Nil);
-                let mut heap = ProcessHeapHandle(p.heap_mut());
-                from_owned(&value, &mut heap).map_err(|_| badarg())
+                    .map(|bytes| arinsal_etf::decode(bytes))
+                    .transpose()
+                else {
+                    return erts_bif_prep_error(p, EXC_BADARG);
+                };
+                owned_term(p, &value.unwrap_or(OwnedTerm::Nil))
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5913 (md5_of_module), OTP-29.1.1.
-            "md5" => {
-                let mut heap = ProcessHeapHandle(p.heap_mut());
-                from_owned(&OwnedTerm::Binary(code.checksum.to_vec()), &mut heap)
-                    .map_err(|_| badarg())
-            }
-            _ => Err(badarg()),
+            "md5" => owned_term(p, &OwnedTerm::Binary(code.checksum.to_vec())),
+            _ => erts_bif_prep_error(p, EXC_BADARG),
         }
     };
     if args.len() == 2 {
-        let field = module_name(args[1]).ok_or_else(badarg)?;
+        let Some(field) = module_name(args[1]) else {
+            return erts_bif_prep_error(p, EXC_BADARG);
+        };
         return value(&field, p);
     }
     let mut pairs = Vec::new();
     // Port of erts/emulator/beam/erl_bif_info.c:5947 (module_info_0), OTP-29.1.1.
     for field in ["module", "exports", "attributes", "compile", "md5"] {
-        let field_value = value(field, p)?;
-        pairs.push(make_tuple(
-            p,
-            &[crate::atom_cache::put(field), field_value],
-        )?);
+        let field_value = value(field, p);
+        if field_value == Term::NON_VALUE {
+            return field_value;
+        }
+        pairs.push(make_tuple(p, &[crate::atom_cache::put(field), field_value]));
     }
-    Ok(info_list(p, pairs))
+    info_list(p, pairs)
 }
 
 fn module_name(term: Term) -> Option<String> {
@@ -586,12 +568,14 @@ fn module_name(term: Term) -> Option<String> {
 
 // Port of erts/emulator/beam/beam_bif_load.c:232-264 (erts_internal_prepare_loading_2),
 // OTP-29.1.1.
-fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let Some(name) = args.first().and_then(|arg| module_name(*arg)) else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let binary = *args.get(1).ok_or_else(badarg)?;
-    let prepared = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
+    let Some(&binary) = args.get(1) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let Some(prepared) = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
         let refn = crate::unique::ordinary_ref_words(p.process().next_ref());
         let magic =
             MagicBin::with_orig_size_and_refn(Prepared::new(), LOADER_STATE_MAGIC_ORIG_SIZE, refn);
@@ -601,8 +585,9 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
             .expect("allocated loader state")
             .prepare(code);
         Ok(magic)
-    })
-    .ok_or_else(badarg)?;
+    }) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let magic = match prepared {
         Ok(magic) => magic,
         Err(error) => {
@@ -632,7 +617,7 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
     // OTP-29.1.1: `HAlloc(BIF_P, ERTS_MAGIC_REF_THING_SIZE)` takes a heap fragment when the
     // young heap is full, so no collection happens here. The magic binary charges
     // `orig_size` of `erts_alloc_loader_state` (beam_load.c) to the virtual binary heap.
-    Ok(TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(magic))
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(magic)
 }
 
 // Port of erts/emulator/beam/beam_load.c:372-414 (beam_load_report_error), OTP-29.1.1.
@@ -701,40 +686,38 @@ fn beam_load_reason(error: &arinsal_beam::BeamError) -> BeamLoadReason {
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:340-372 (finish_loading_1), OTP-29.1.1.
-fn finish(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+fn finish(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     if !try_seize_code_load_permission(p.proc_ptr()) {
-        return Ok(erts_bif_yield_ret(
-            p,
-            crate::bif_table::BIF_ERLANG_FINISH_LOADING_1,
-            args,
-        ));
+        return erts_bif_yield_ret(p, crate::bif_table::BIF_ERLANG_FINISH_LOADING_1, args);
     }
     let result = finish_stage(p, args);
     // A load waiting for its code barrier keeps the permission; commit_code_ix releases it.
-    if !did_trap(p.process(), &result) {
+    if !did_trap(p.process(), result) {
         release_code_load_permission();
     }
     result
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:340-507 (finish_loading_1), OTP-29.1.1.
-fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let Some(codes) = args.first().and_then(|term| list(*term)) else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let mut modules = Vec::with_capacity(codes.len());
     for code in codes {
         // `erts_module_for_prepared_code` reads the header while the BIF arguments own it.
-        let (module, on_load) = code
+        let Some((module, on_load)) = code
             .with_magic_payload::<Prepared, _>(|prepared| {
                 Some((prepared.module_for_prepared_code()?, prepared.has_on_load()))
             })
             .flatten()
-            .ok_or_else(badarg)?;
+        else {
+            return erts_bif_prep_error(p, EXC_BADARG);
+        };
         modules.push((code, module, on_load));
     }
     if modules.len() > 1 && modules.iter().any(|&(_, _, on_load)| on_load) {
-        return Err(system_limit());
+        return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
     }
 
     let staging = crate::code_ix::erts_start_staging_code_ix(modules.len());
@@ -764,7 +747,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
         }
     };
     if let Some((reason, conflicts)) = conflicts {
-        let result = load_exception_list(p, crate::atom_cache::put(reason), conflicts)?;
+        let result = load_exception_list(p, crate::atom_cache::put(reason), conflicts);
         return staging_epilogue(p, staging, false, false, std::iter::empty(), result);
     }
 
@@ -799,7 +782,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
         let res = if on_load_modules.is_empty() {
             Term::atom(atoms::OK)
         } else {
-            load_exception_list(p, Term::atom(atoms::ON_LOAD), on_load_modules)?
+            load_exception_list(p, Term::atom(atoms::ON_LOAD), on_load_modules)
         };
         staging_epilogue(
             p,
@@ -813,10 +796,10 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
         )
     };
     if blocking {
-        let mut result = Ok(Term::NIL);
+        let mut result = Term::NIL;
         crate::erl_init::erts_globals()
             .scheduler()
-            .map_err(|_| undef())?
+            .expect("a BIF runs on a scheduler")
             .with_thread_progress_blocked(|| result = finalize(p));
         return result;
     }
@@ -824,11 +807,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:326-338 (exception_list), OTP-29.1.1.
-fn load_exception_list(
-    p: &mut crate::CP<'_>,
-    reason: Term,
-    modules: Vec<Atom>,
-) -> Result<Term, u64> {
+fn load_exception_list(p: &mut crate::CP<'_>, reason: Term, modules: Vec<Atom>) -> Term {
     let names = make_list(p, modules.into_iter().rev().map(Term::atom));
     make_tuple(p, &[reason, names])
 }
@@ -843,10 +822,10 @@ fn staging_epilogue(
     blocking: bool,
     modules: impl Iterator<Item = Atom>,
     res: Term,
-) -> Result<Term, u64> {
+) -> Term {
     if !commit {
         staging.abort();
-        return Ok(res);
+        return res;
     }
     if blocking {
         staging.end().commit();
@@ -854,13 +833,13 @@ fn staging_epilogue(
             crate::natives::erl_bif_trace::set_on_load_trace_pattern(module);
         }
         crate::code_ix::erts_blocking_code_barrier();
-        return Ok(res);
+        return res;
     }
     // `commit_code_ix` commits the ended staging area after the code barrier.
     let _ended = staging.end();
     schedule_commit_code_ix(p);
     crate::suspend::suspend_self(p);
-    Ok(erts_bif_prep_yield_return(p, res))
+    erts_bif_prep_yield_return(p, res)
 }
 
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
@@ -896,13 +875,15 @@ pub(crate) fn check_process_code(
     (references, 3 + stack_reds)
 }
 
-fn beamfile_chunk(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
-    let owned = to_owned(args[0]).map_err(|_| badarg())?;
+fn beamfile_chunk(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
+    let Ok(owned) = to_owned(args[0]) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let OwnedTerm::Binary(bytes) = &owned else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let Some(chunk) = list(args[1]) else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let Some(id_vec) = chunk
         .iter()
@@ -913,44 +894,47 @@ fn beamfile_chunk(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
         })
         .collect::<Option<Vec<_>>>()
     else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let id: Option<[u8; 4]> = id_vec.try_into().ok();
     let Some(id) = id else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let result = arinsal_loader::beamfile_chunk(bytes, id).map_err(|_| badarg())?;
+    let Ok(result) = arinsal_loader::beamfile_chunk(bytes, id) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     match result {
-        Some(chunk) => {
-            let mut heap = ProcessHeapHandle(p.heap_mut());
-            from_owned(&OwnedTerm::Binary(chunk), &mut heap).map_err(|_| system_limit())
-        }
-        None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        Some(chunk) => owned_term(p, &OwnedTerm::Binary(chunk)),
+        None => Term::atom(arinsal_term::atoms::UNDEFINED),
     }
 }
 
-fn beamfile_module_md5(p: &mut crate::CP<'_>, binary: Term) -> Result<Term, u64> {
-    let owned = to_owned(binary).map_err(|_| badarg())?;
+fn beamfile_module_md5(p: &mut crate::CP<'_>, binary: Term) -> Term {
+    let Ok(owned) = to_owned(binary) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let OwnedTerm::Binary(bytes) = &owned else {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     };
     let Ok(beam) = arinsal_beam::read(bytes) else {
-        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
     };
-    let mut heap = ProcessHeapHandle(p.heap_mut());
-    from_owned(&OwnedTerm::Binary(beam.checksum.to_vec()), &mut heap).map_err(|_| system_limit())
+    owned_term(p, &OwnedTerm::Binary(beam.checksum.to_vec()))
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1275-1450, OTP-29.1.1.
-fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Result<Term, u64> {
-    let name = module_name(module).ok_or_else(badarg)?;
-    let code = erts_get_module(&name, erts_active_code_ix())
-        .and_then(Module::curr)
-        .ok_or_else(badarg)?
-        .code();
+fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
+    let Some(name) = module_name(module) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let Some(instance) = erts_get_module(&name, erts_active_code_ix()).and_then(Module::curr)
+    else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let code = instance.code();
     // The table was decoded at load (erts keeps it in the code header, `BeamCodeHeader::debug`).
     let Some(table) = code.debug_table.as_ref() else {
-        return Ok(Term::atom(arinsal_term::atoms::NONE));
+        return Term::atom(arinsal_term::atoms::NONE);
     };
     let module = &code.module;
     // Items without an `i_debug_line` (never instrumented) have no location and are skipped.
@@ -973,12 +957,11 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Result<Term, u64> {
         elems,
         tail: Box::new(OwnedTerm::Nil),
     };
-    let mut heap = ProcessHeapHandle(p.heap_mut());
-    from_owned(&list(result), &mut heap).map_err(|_| system_limit())
+    owned_term(p, &list(result))
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:679-736 (delete_module_1), OTP-29.1.1.
-fn delete(p: &mut crate::CP<'_>, name: &str) -> Result<Term, u64> {
+fn delete(p: &mut crate::CP<'_>, name: &str) -> Term {
     let staging = crate::code_ix::erts_start_staging_code_ix(0);
     let ix = staging.ix();
     let module = erts_get_module(name, ix);
@@ -999,7 +982,7 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Result<Term, u64> {
                     arinsal_etf::OwnedTerm::Atom(name.to_owned())
                 ),
             );
-            return Err(badarg());
+            return erts_bif_prep_error(p, EXC_BADARG);
         }
         None => (false, Term::atom(atoms::UNDEFINED)),
         Some(_) => (true, Term::atom(atoms::TRUE)),
@@ -1020,10 +1003,10 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Result<Term, u64> {
         staging_epilogue(p, staging, success, blocking, std::iter::empty(), res)
     };
     if blocking {
-        let mut result = Ok(Term::NIL);
+        let mut result = Term::NIL;
         crate::erl_init::erts_globals()
             .scheduler()
-            .map_err(|_| undef())?
+            .expect("a BIF runs on a scheduler")
             .with_thread_progress_blocked(|| result = finalize(p));
         return result;
     }
@@ -1031,25 +1014,25 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Result<Term, u64> {
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2112-2330 (erts_internal_purge_module_2), OTP-29.1.1.
-fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Result<Term, u64> {
+fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term {
     let runtime = crate::erl_init::erts_globals();
     let state = erts_purge_state();
     match phase {
         "prepare" | "prepare_on_load" => {
             if state.is_prepared() {
-                return purge_badarg(state);
+                return purge_badarg(p, state);
             }
             if !try_seize_code_stage_permission(p.proc_ptr()) {
-                return Ok(erts_bif_yield_ret(
+                return erts_bif_yield_ret(
                     p,
                     crate::bif_table::BIF_ERTS_INTERNAL_PURGE_MODULE_2,
                     args,
-                ));
+                );
             }
             let code_ix = erts_active_code_ix();
             let Some(module) = erts_get_module(name, code_ix) else {
                 release_code_stage_permission();
-                return Ok(Term::atom(atoms::FALSE));
+                return Term::atom(atoms::FALSE);
             };
             let prepare = |old: &crate::module::ModuleInstance, saved_old| {
                 let (start, end) = old.code().native().code_range();
@@ -1067,51 +1050,51 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Resul
             };
             if prepared.is_none() {
                 release_code_stage_permission();
-                return Ok(Term::atom(atoms::FALSE));
+                return Term::atom(atoms::FALSE);
             }
             if !state.has_pending_funs() {
                 release_code_stage_permission();
             }
             runtime
                 .scheduler()
-                .map_err(|_| undef())?
+                .expect("a BIF runs on a scheduler")
                 .erts_schedule_thr_prgr_later_op(
                     resume_purger,
                     runtime as *const Runtime as *mut (),
                     PURGER_LOP_DATA.as_list_node(),
                 );
             crate::suspend::suspend_self(p);
-            Ok(erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE)))
+            erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE))
         }
         "abort" => {
             if !state.is_module(name) {
-                return purge_badarg(state);
+                return purge_badarg(p, state);
             }
             if state.abort_prepare(erts_active_code_ix()) {
                 runtime
                     .scheduler()
-                    .map_err(|_| undef())?
+                    .expect("a BIF runs on a scheduler")
                     .erts_schedule_thr_prgr_later_op(
                         finalize_purge_abort,
                         runtime as *const Runtime as *mut (),
                         PURGER_LOP_DATA.as_list_node(),
                     );
                 crate::suspend::suspend_self(p);
-                return Ok(erts_bif_prep_yield_return(p, Term::atom(atoms::FALSE)));
+                return erts_bif_prep_yield_return(p, Term::atom(atoms::FALSE));
             }
             state.finish(runtime);
-            Ok(Term::atom(atoms::FALSE))
+            Term::atom(atoms::FALSE)
         }
         "complete" => {
             if !state.is_module(name) {
-                return purge_badarg(state);
+                return purge_badarg(p, state);
             }
             if !try_seize_code_mod_permission(p.proc_ptr()) {
-                return Ok(erts_bif_yield_ret(
+                return erts_bif_yield_ret(
                     p,
                     crate::bif_table::BIF_ERTS_INTERNAL_PURGE_MODULE_2,
                     args,
-                ));
+                );
             }
             let code_ix = erts_active_code_ix();
             let module = erts_get_module(name, code_ix).expect("prepared module entry");
@@ -1138,18 +1121,18 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Resul
                 })
                 .expect("purge has scheduler data");
             }
-            Ok(Term::atom(if removed { atoms::TRUE } else { atoms::FALSE }))
+            Term::atom(if removed { atoms::TRUE } else { atoms::FALSE })
         }
-        _ => purge_badarg(state),
+        _ => purge_badarg(p, state),
     }
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2330 (raise_badarg), OTP-29.1.1.
-fn purge_badarg(state: &'static PurgeState) -> Result<Term, u64> {
+fn purge_badarg(p: &mut crate::CP<'_>, state: &'static PurgeState) -> Term {
     if state.has_pending_funs() {
         release_code_stage_permission();
     }
-    Err(badarg())
+    erts_bif_prep_error(p, EXC_BADARG)
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2064 (resume_purger), OTP-29.1.1.
@@ -1174,17 +1157,17 @@ fn finalize_purge_abort(data: *mut ()) {
 
 // Port of erts/emulator/beam/beam_bif_load.c:837-938 (erts_internal_finish_after_on_load_2),
 // OTP-29.1.1.
-fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Result<Term, u64> {
+fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Term {
     if erts_get_module(&module, erts_active_code_ix())
         .and_then(Module::on_load)
         .is_none()
     {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     }
     let result = Term::atom(atoms::TRUE);
     if !keep {
         crate::export::finish_after_on_load(module, false, erts_active_code_ix());
-        return Ok(result);
+        return result;
     }
 
     let staging = crate::code_ix::erts_start_staging_code_ix(0);
@@ -1192,7 +1175,7 @@ fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Resu
     let blocking = !crate::trace_bp::on_load_patterns_of().is_empty();
     let scheduler = crate::erl_init::erts_globals()
         .scheduler()
-        .map_err(|_| undef())?;
+        .expect("a BIF runs on a scheduler");
     let finalize = || {
         let entry = erts_get_module(&module, ix).expect("module with pending on_load code");
         entry.finish_on_load();
@@ -1200,7 +1183,7 @@ fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Resu
         staging_epilogue(p, staging, true, blocking, std::iter::once(module), result)
     };
     if blocking {
-        let mut result = Ok(Term::NIL);
+        let mut result = Term::NIL;
         scheduler.with_thread_progress_blocked(|| result = finalize());
         result
     } else {
@@ -1208,38 +1191,36 @@ fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Resu
     }
 }
 
-fn delete_module_1_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
-    let name = module_name(args[0]).ok_or_else(badarg)?;
+fn delete_module_1_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
+    let Some(name) = module_name(args[0]) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     // Port of erts/emulator/beam/beam_bif_load.c:691-694, OTP-29.1.1.
     if !try_seize_code_load_permission(p.proc_ptr()) {
-        return Ok(erts_bif_yield_ret(
-            p,
-            crate::bif_table::BIF_ERLANG_DELETE_MODULE_1,
-            args,
-        ));
+        return erts_bif_yield_ret(p, crate::bif_table::BIF_ERLANG_DELETE_MODULE_1, args);
     }
     let result = delete(p, &name);
     // A delete waiting for its code barrier keeps the permission; commit_code_ix releases it.
-    if !did_trap(p.process(), &result) {
+    if !did_trap(p.process(), result) {
         release_code_load_permission();
     }
     result
 }
 
-fn purge_module_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+fn purge_module_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let allowed = ERTS_CODE_PURGER
         .get()
         .is_some_and(|purger| p.proc_ptr().is_process(purger));
     if !allowed {
-        return Err(notsup());
+        return erts_bif_prep_error(p, EXC_NOTSUP);
     }
     let (Some(name), Some(phase)) = (module_name(args[0]), module_name(args[1])) else {
-        return purge_badarg(erts_purge_state());
+        return purge_badarg(p, erts_purge_state());
     };
     purge(p, &name, &phase, args)
 }
 
-fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     // Port of erts/emulator/beam/beam_bif_load.c:634
     // (erts_internal_check_dirty_process_code_2), OTP-29.1.1.
     // notsup is raised before argument checks when the caller is not a
@@ -1248,12 +1229,16 @@ fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Resu
     if crate::erts_proc_sched_data_ref(p.process(), |esdp| esdp.is_dirty_signal_handler())
         != Some(true)
     {
-        return Err(notsup());
+        return erts_bif_prep_error(p, EXC_NOTSUP);
     }
-    let pid = Pid::from_term(args[0]).ok_or_else(badarg)?;
-    let module = args[1].as_atom().ok_or_else(badarg)?;
+    let Some(pid) = Pid::from_term(args[0]) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
+    let Some(module) = args[1].as_atom() else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     if pid == caller {
-        return Ok(Term::atom(arinsal_term::atoms::NORMAL));
+        return Term::atom(arinsal_term::atoms::NORMAL);
     }
     let result = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
         crate::erts_proc_lookup_raw(esdp, pid, |target| {
@@ -1283,32 +1268,25 @@ fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Resu
     .expect("a running signal handler has scheduler data");
     let (heap, _, psd) = p.rootset_mut();
     super::bif::bump_reds(&mut heap.abi.fcalls, psd, result.1);
-    Ok(result.0)
+    result.0
 }
 
-fn finish_after_on_load_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
-    let module = args[0].as_atom().ok_or_else(badarg)?;
-    let keep = args[1].as_atom().ok_or_else(badarg)?;
+fn finish_after_on_load_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
+    let (Some(module), Some(keep)) = (args[0].as_atom(), args[1].as_atom()) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     if keep != atoms::TRUE && keep != atoms::FALSE {
-        return Err(badarg());
+        return erts_bif_prep_error(p, EXC_BADARG);
     }
     // Port of erts/emulator/beam/beam_bif_load.c:828-831, OTP-29.1.1.
     if !try_seize_code_load_permission(p.proc_ptr()) {
-        return Ok(erts_bif_yield_ret(
-            p,
-            crate::bif_table::BIF_ERLANG_FINISH_AFTER_ON_LOAD_2,
-            args,
-        ));
+        return erts_bif_yield_ret(p, crate::bif_table::BIF_ERLANG_FINISH_AFTER_ON_LOAD_2, args);
     }
     let result = finish_after_on_load(p, module, keep == atoms::TRUE);
-    if !did_trap(p.process(), &result) {
+    if !did_trap(p.process(), result) {
         release_code_load_permission();
     }
     result
-}
-
-fn notsup() -> u64 {
-    arinsal_term::exc::EXC_NOTSUP
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1804 (`BIF_P != erts_literal_area_collector`),
@@ -1322,19 +1300,19 @@ fn literal_collector(p: &Process) -> bool {
 // Port of erts/emulator/beam/beam_bif_load.c:1794
 // (erts_literal_area_collector_release_area_switch_0), OTP-29.1.1.
 // Persistent-term and purged-module literal areas share the collector queue.
-fn release_area_switch(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn release_area_switch(p: &mut crate::CP<'_>) -> Term {
     if !literal_collector(p.process()) {
-        return Err(notsup());
+        return erts_bif_prep_error(p, EXC_NOTSUP);
     }
     match p.process().persistent_terms().collector_switch() {
-        arinsal_pterm::RlaSwitch::Done => Ok(Term::atom(arinsal_term::atoms::FALSE)),
+        arinsal_pterm::RlaSwitch::Done => Term::atom(arinsal_term::atoms::FALSE),
         arinsal_pterm::RlaSwitch::Publish { new_area } => {
             // publish_new_info (beam_bif_load.c:1830-1861): resume after thread progress, so
             // every scheduler has observed the new area and block index before scanning.
             let runtime = crate::erl_init::erts_globals();
             runtime
                 .scheduler()
-                .map_err(|_| undef())?
+                .expect("a BIF runs on a scheduler")
                 .erts_schedule_thr_prgr_later_op(
                     rla_resume,
                     runtime as *const Runtime as *mut (),
@@ -1343,24 +1321,21 @@ fn release_area_switch(p: &mut crate::CP<'_>) -> Result<Term, u64> {
             crate::suspend::suspend_self(p);
             if new_area {
                 // `ERTS_BIF_YIELD_RETURN(BIF_P, am_true)`.
-                return Ok(erts_bif_prep_yield_return(
-                    p,
-                    Term::atom(arinsal_term::atoms::TRUE),
-                ));
+                return erts_bif_prep_yield_return(p, Term::atom(arinsal_term::atoms::TRUE));
             }
             // `ERTS_VBUMP_ALL_REDS` + `BIF_TRAP0` to this BIF.
-            Ok(erts_bif_yield_ret(
+            erts_bif_yield_ret(
                 p,
                 crate::bif_table::BIF_ERTS_LITERAL_AREA_COLLECTOR_RELEASE_AREA_SWITCH_0,
                 &[],
-            ))
+            )
         }
         // `BIF_TRAP1(wait_release_literal_area_switch, BIF_P, am_copy_literals)`.
-        arinsal_pterm::RlaSwitch::Wait => Ok(erts_bif_prep_trap_ret(
+        arinsal_pterm::RlaSwitch::Wait => erts_bif_prep_trap_ret(
             p,
             wait_release_literal_area_switch_export(),
             &[Term::atom(arinsal_term::atoms::COPY_LITERALS)],
-        )),
+        ),
     }
 }
 
@@ -1401,7 +1376,7 @@ fn wakeup_literal_area_collector() {
 
 // Port of erts/emulator/beam/beam_bif_load.c:1750
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
-fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Term, u64> {
+fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
     use crate::proc_create::raw;
     let runtime = crate::erl_init::erts_globals();
     let p = &mut crate::CP::bif_p(c_p.cast());
@@ -1410,9 +1385,11 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
         .get()
         .is_some_and(|collector| collector.pid() == requester)
     {
-        return Err(notsup());
+        return erts_bif_prep_error(p, EXC_NOTSUP);
     }
-    let target = Pid::from_term(to).ok_or_else(badarg)?;
+    let Some(target) = Pid::from_term(to) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let mut tmp_heap = [0; 4];
     let req_id = arinsal_term::tuple3_at(tmp_heap.as_mut_ptr(), area, how, to);
     raw::with_proc_sched_data(c_p, |esdp| {
@@ -1451,9 +1428,9 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
                 crate::signals::notify_sys_task_executed(c_p, esdp, task, Term::atom(atoms::OK));
             }
         } else {
-            return Err(badarg());
+            return erts_bif_prep_error(p, EXC_BADARG);
         }
-        Ok(Term::atom(atoms::OK))
+        Term::atom(atoms::OK)
     })
 }
 
@@ -1531,8 +1508,8 @@ mod tests {
                 .iter()
                 .map(|value| Term::small(i64::from(*value)).unwrap()),
         );
-        let chunk = to_owned(beamfile_chunk(p, &[binary, chunk_id]).unwrap()).unwrap();
-        let md5 = to_owned(beamfile_module_md5(p, binary).unwrap()).unwrap();
+        let chunk = to_owned(beamfile_chunk(p, &[binary, chunk_id])).unwrap();
+        let md5 = to_owned(beamfile_module_md5(p, binary)).unwrap();
         let path = std::env::temp_dir().join(format!("{module}-{}.beam", std::process::id()));
         std::fs::write(&path, beam).unwrap();
         let path = path.display().to_string();
@@ -1670,13 +1647,10 @@ mod tests {
             .unwrap();
         let mut vm = crate::boot::test_node();
         loaded(&mut vm, &beam);
-        let actual = to_owned(
-            get_debug_info(
-                &mut crate::boot::test_empty_process().c_p(),
-                crate::atom_cache::put(module),
-            )
-            .unwrap(),
-        )
+        let actual = to_owned(get_debug_info(
+            &mut crate::boot::test_empty_process().c_p(),
+            crate::atom_cache::put(module),
+        ))
         .unwrap();
         assert_eq!(actual, expected);
 
@@ -1696,13 +1670,10 @@ mod tests {
             .eval("code:get_debug_info(code_bifs_debug_chunk)")
             .unwrap();
         loaded(&mut vm, &debug_beam);
-        let actual = to_owned(
-            get_debug_info(
-                &mut crate::boot::test_empty_process().c_p(),
-                crate::atom_cache::put(debug_module),
-            )
-            .unwrap(),
-        )
+        let actual = to_owned(get_debug_info(
+            &mut crate::boot::test_empty_process().c_p(),
+            crate::atom_cache::put(debug_module),
+        ))
         .unwrap();
         assert_eq!(actual, expected);
     }
@@ -2429,7 +2400,7 @@ mod boot_loop1_tests {
             let binary = from_owned(&OwnedTerm::Binary(beam), &mut input_heap).unwrap();
             let mut owner = crate::boot::test_empty_process();
             let p = &mut owner.c_p();
-            let prepared = prepare(p, &[name, binary]).unwrap();
+            let prepared = prepare(p, &[name, binary]);
             drop(node);
             let actual = has_prepared_code_on_load(prepared).unwrap();
             assert_eq!(to_owned(actual).unwrap(), expected, "{module}");
