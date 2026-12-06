@@ -2226,7 +2226,10 @@ pub(crate) fn erts_proc() -> &'static ErtsPTab {
 // Port of erts/emulator/beam/erl_process.c (erts_init_process), OTP-29.1.1.
 pub(crate) fn erts_init_process(capacity: u32, no_schedulers: usize) {
     assert!(capacity > 0 && capacity <= PID_LIMIT);
-    arinsal_term::set_reader_groups(no_schedulers);
+    // ethr_mutex_lib_late_init's reader groups (erts_thr_late_init), not the scheduler count.
+    arinsal_term::set_reader_groups(crate::natives::erl_cpu_topology::reader_groups(
+        no_schedulers,
+    ));
     let ncpu = std::thread::available_parallelism().ok().map(usize::from);
     process_lock::flags::erts_init_proc_lock(ncpu, no_schedulers);
     assert!(ERTS_PROC.set(ErtsPTab::init_table(capacity)).is_ok());

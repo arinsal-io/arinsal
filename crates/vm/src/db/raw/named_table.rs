@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_db.c (meta_name_tab), OTP-29.1.1.
 
+use crate::db::db_alloc::ets_misc_mem_add;
 use crate::db::{DbTable, db_lock_free};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
 use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
@@ -108,6 +109,9 @@ pub fn init_db(schedulers: usize, busy_wait_threshold: &str) {
                 bytes / size_of::<u64>(),
             )
         });
+    } else {
+        // erl_db.c:4802: the name table counts as ETS memory outside the tables.
+        ets_misc_mem_add(bytes as isize);
     }
 }
 

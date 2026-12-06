@@ -787,16 +787,9 @@ impl Default for EthrRwMutex {
 impl EthrRwMutex {
     /// Port of `ethr_rwmutex_init_opt`, including the topology-dependent type selection.
     pub fn with_options(options: EthrRwMutexOptions) -> Self {
-        let config = configuration();
-        let mut kind = options.kind;
-        if kind == EthrRwMutexType::FrequentRead
-            && config.main_threads_array_size <= config.reader_groups_array_size
-        {
-            kind = EthrRwMutexType::ExtremelyFrequentRead;
-        }
+        let kind = Self::effective_kind(options.kind);
         let length = Self::array_length(kind);
-        let tdata = if length <= 1 {
-            kind = EthrRwMutexType::Normal;
+        let tdata = if kind == EthrRwMutexType::Normal {
             ReaderData { waiting_readers: 0 }
         } else {
             ReaderData {
@@ -808,6 +801,33 @@ impl EthrRwMutex {
             kind,
             rq_end: AtomicPtr::new(ptr::null_mut()),
             tdata: UnsafeCell::new(tdata),
+        }
+    }
+
+    /// The type `ethr_rwmutex_init_opt` gives a lock asked for as `kind`: a frequent-read lock is an
+    /// extremely-frequent-read one when there are no more main threads than reader groups, and a
+    /// normal one when its reader array would have a single entry.
+    fn effective_kind(kind: EthrRwMutexType) -> EthrRwMutexType {
+        let config = configuration();
+        let kind = if kind == EthrRwMutexType::FrequentRead
+            && config.main_threads_array_size <= config.reader_groups_array_size
+        {
+            EthrRwMutexType::ExtremelyFrequentRead
+        } else {
+            kind
+        };
+        if Self::array_length(kind) <= 1 {
+            EthrRwMutexType::Normal
+        } else {
+            kind
+        }
+    }
+
+    /// `ethr_rwmutex_size` of a lock `ethr_rwmutex_init_opt` makes for `kind`.
+    pub fn size_for(kind: EthrRwMutexType) -> usize {
+        match Self::effective_kind(kind) {
+            EthrRwMutexType::Normal => 0,
+            kind => CACHE_LINE * (Self::array_length(kind) + 1),
         }
     }
 
@@ -827,11 +847,7 @@ impl EthrRwMutex {
 
     /// `ethr_rwmutex_size`: bytes in the separate reader array allocation.
     pub fn reader_array_size(&self) -> usize {
-        if self.kind == EthrRwMutexType::Normal {
-            0
-        } else {
-            CACHE_LINE * (Self::array_length(self.kind) + 1)
-        }
+        Self::size_for(self.kind)
     }
 
     fn qlock(self: Pin<&Self>) -> EthrMutexGuard<'_> {

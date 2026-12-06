@@ -25,6 +25,22 @@ opts() ->
 %% Table memory is freed in the background after thread progress.
 settle() -> erlang:garbage_collect(), timer:sleep(50).
 
+%% erlang:memory(ets), and ets_alloc's alloc, free and realloc calls over all its instances.
+mem() ->
+  {erlang:memory(ets),
+   lists:foldl(fun({instance, _, Info}, {A, F, R}) ->
+                       {calls, Calls} = lists:keyfind(calls, 1, Info),
+                       {A + calls(ets_alloc, Calls), F + calls(ets_free, Calls),
+                        R + calls(ets_realloc, Calls)}
+               end, {0, 0, 0}, erlang:system_info({allocator, ets_alloc}))}.
+calls(Name, Calls) -> {Name, Giga, N} = lists:keyfind(Name, 1, Calls), Giga * 1000000000 + N.
+delta({B1, {A1, F1, R1}}, {B0, {A0, F0, R0}}) -> {B1 - B0, {A1 - A0, F1 - F0, R1 - R0}}.
+
+%% ets:insert/2 stores a list straight from the heap only with as many reductions left as it has
+%% objects (can_insert_without_yield); otherwise it copies the objects first. A fresh time slice
+%% takes the same path whatever the code before it cost.
+insert(T, Objects) -> erlang:yield(), ets:insert(T, Objects).
+
 obj(1, I) -> {I, I, [a, b, I]};
 obj(2, I) -> {x, I, [a, b, I]}.
 
@@ -35,23 +51,23 @@ matrix() ->
 row(Type, Prot, Opts) ->
   Pos = case lists:keyfind(keypos, 1, Opts) of {_, P} -> P; false -> 1 end,
   settle(),
-  M0 = erlang:memory(ets),
+  M0 = mem(),
   T = ets:new(t, [Type, Prot | Opts]),
   E0 = ets:info(T, memory),
-  M1 = erlang:memory(ets),
+  M1 = mem(),
   Objs = [obj(Pos, I) || I <- lists:seq(1, 1000)],
-  true = ets:insert(T, Objs),
+  true = insert(T, Objs),
   E1 = ets:info(T, memory),
-  M2 = erlang:memory(ets),
-  true = ets:insert(T, [obj(Pos, I) || I <- lists:seq(1, 1000, 3)]),
+  M2 = mem(),
+  true = insert(T, [obj(Pos, I) || I <- lists:seq(1, 1000, 3)]),
   E2 = ets:info(T, memory),
   ets:delete(T, 7),
   ets:select_delete(T, [{'_', [], [true]}]),
   E3 = ets:info(T, memory),
-  true = ets:insert(T, Objs),
+  true = insert(T, Objs),
   true = ets:delete_all_objects(T),
   E4 = ets:info(T, memory),
-  true = ets:insert(T, [obj(Pos, I) || I <- lists:seq(1, 20000)]),
+  true = insert(T, [obj(Pos, I) || I <- lists:seq(1, 20000)]),
   E5 = ets:info(T, memory),
   true = ets:delete_all_objects(T),
   E6 = ets:info(T, memory),
@@ -60,29 +76,29 @@ row(Type, Prot, Opts) ->
   E7 = ets:info(T, memory),
   true = ets:delete(T),
   settle(),
-  M3 = erlang:memory(ets),
+  M3 = mem(),
   {{Type, Prot, Opts},
    {E0, E1, E2, E3, E4, E5, E6, E7},
-   {M1 - M0, M2 - M1, M3 - M0}}.
+   {delta(M1, M0), delta(M2, M1), delta(M3, M0)}}.
 
 %% Fixation, fixed deletion, heir data, select_replace, take, update_counter and a big update.
 mechanisms() ->
   Heir = spawn(fun() -> receive stop -> ok end end),
   [begin
      settle(),
-     M0 = erlang:memory(ets),
+     M0 = mem(),
      T = ets:new(t, [Type, public | Opts]),
-     true = ets:insert(T, [{I, I, [a, I]} || I <- lists:seq(1, 300)]),
+     true = insert(T, [{I, I, [a, I]} || I <- lists:seq(1, 300)]),
      E0 = ets:info(T, memory),
      true = ets:safe_fixtable(T, true),
      E1 = ets:info(T, memory),
-     M1 = erlang:memory(ets),
+     M1 = mem(),
      ets:delete(T, 5),
      ets:select_delete(T, [{{'$1', '_', '_'}, [{'<', '$1', 100}], [true]}]),
      E2 = ets:info(T, memory),
      true = ets:safe_fixtable(T, false),
      E3 = ets:info(T, memory),
-     M2 = erlang:memory(ets),
+     M2 = mem(),
      true = ets:setopts(T, {heir, Heir, {data, lists:seq(1, 100)}}),
      E4 = ets:info(T, memory),
      true = ets:setopts(T, {heir, none}),
@@ -96,8 +112,9 @@ mechanisms() ->
      E8 = ets:info(T, memory),
      true = ets:delete(T),
      settle(),
-     M3 = erlang:memory(ets),
-     {{Type, Opts}, N, {E0, E1, E2, E3, E4, E5, E6, E7, E8}, {M1 - M0, M2 - M1, M3 - M0}}
+     M3 = mem(),
+     {{Type, Opts}, N, {E0, E1, E2, E3, E4, E5, E6, E7, E8},
+      {delta(M1, M0), delta(M2, M1), delta(M3, M0)}}
    end || Type <- [set, ordered_set, bag],
           Opts <- [[], [{write_concurrency, true}], [{write_concurrency, true}, {read_concurrency, true}]]].
 
@@ -105,9 +122,9 @@ mechanisms() ->
 fixers() ->
   [begin
      settle(),
-     M0 = erlang:memory(ets),
+     M0 = mem(),
      T = ets:new(t, [Type, public]),
-     true = ets:insert(T, [{I, I} || I <- lists:seq(1, 50)]),
+     true = insert(T, [{I, I} || I <- lists:seq(1, 50)]),
      Me = self(),
      Fixer = fun() ->
                  true = ets:safe_fixtable(T, true),
@@ -118,33 +135,33 @@ fixers() ->
      {P1, R1} = spawn_monitor(Fixer),
      receive {fixed, P1} -> ok end,
      E1 = ets:info(T, memory),
-     MFixed = erlang:memory(ets),
+     MFixed = mem(),
      P1 ! stop,
      receive {'DOWN', R1, process, P1, _} -> ok end,
      settle(),
      E2 = ets:info(T, memory),
-     MExited = erlang:memory(ets),
+     MExited = mem(),
      {P2, R2} = spawn_monitor(Fixer),
      receive {fixed, P2} -> ok end,
      true = ets:delete(T),
      P2 ! stop,
      receive {'DOWN', R2, process, P2, _} -> ok end,
      settle(),
-     M3 = erlang:memory(ets),
-     {Type, {E1, E2}, {MFixed - M0, MExited - M0, M3 - M0}}
+     M3 = mem(),
+     {Type, {E1, E2}, {delta(MFixed, M0), delta(MExited, M0), delta(M3, M0)}}
    end || Type <- [set, bag, ordered_set]].
 "#;
 
 /// Two schedulers and no async threads leave nothing else allocating from `ets_alloc` while a
-/// step runs, so `erl` repeats its allocator deltas exactly.
+/// step runs, so the calls of a step are the table's own.
 const FLAGS: &[&str] = &["+S", "2:2", "+A", "0"];
 
-/// An `ets_alloc` block is the request plus its header; when the free block alloc_util picks is
-/// larger than the request by less than the minimum block size, the whole block is handed out.
-/// Which free block that is depends on the earlier allocation history of the allocator, so
-/// `erl` and Arinsal differ by such a remainder (24 or 40 bytes seen) for the same table
-/// operations while every counter agrees to the byte.
-const ALLOCATOR_BLOCK_SLACK: i64 = 64;
+/// alloc_util's best fit hands out a whole free block when it exceeds the request by less than
+/// the minimum block size (56 bytes, `aoffcbf`), so a block can carry up to 48 bytes more than
+/// asked for. Which blocks do depends on the allocator's earlier history, which differs between
+/// runs of `erl` itself, so the bytes of a step agree within that much per block the step
+/// allocates, frees or reallocates, while its `ets_alloc` calls agree exactly.
+const BLOCK_REMAINDER: i64 = 48;
 
 fn int(term: &OwnedTerm) -> i64 {
     match term {
@@ -162,7 +179,7 @@ fn elements(term: &OwnedTerm) -> &[OwnedTerm] {
 }
 
 /// Rows `{Key, Counters, Allocator deltas}`: keys and every `ets:info(T, memory)` value equal,
-/// allocator deltas within the noise bound.
+/// each allocator delta's `ets_alloc` calls equal and its bytes within the block remainders.
 fn assert_rows_match(function: &str, expected: &OwnedTerm, actual: &OwnedTerm) {
     let (expected, actual) = (elements(expected), elements(actual));
     assert_eq!(expected.len(), actual.len(), "{function}: row count");
@@ -175,19 +192,27 @@ fn assert_rows_match(function: &str, expected: &OwnedTerm, actual: &OwnedTerm) {
         let (want_mem, got_mem) = (elements(&want[last]), elements(&got[last]));
         let steps = want_mem.len();
         for (step, (w, g)) in want_mem.iter().zip(got_mem).enumerate() {
+            let (w, g) = (elements(w), elements(g));
+            assert_eq!(
+                w[1], g[1],
+                "{function}: {:?} allocator step {step}: ets_alloc {{allocs, frees, reallocs}}",
+                want[0]
+            );
+            let calls = elements(&w[1]);
             // The last delta is the whole life of the table: everything it allocated is freed
             // again, to the byte.
             let slack = if step + 1 == steps {
                 0
             } else {
-                ALLOCATOR_BLOCK_SLACK
+                // A freed block gives back its remainder too; a reallocation swaps two blocks.
+                BLOCK_REMAINDER * (int(&calls[0]) + int(&calls[1]) + 2 * int(&calls[2]))
             };
             assert!(
-                (int(w) - int(g)).abs() <= slack,
-                "{function}: {:?} allocator step {step}: erl {} arinsal {}",
+                (int(&w[0]) - int(&g[0])).abs() <= slack,
+                "{function}: {:?} allocator step {step}: erl {} arinsal {} bytes",
                 want[0],
-                int(w),
-                int(g)
+                int(&w[0]),
+                int(&g[0])
             );
         }
     }

@@ -125,6 +125,8 @@ pub struct RwMtx {
     q: Mutex<Queue>,
     /// Present for the frequent-read type.
     readers: Option<Readers>,
+    /// `ethr_rwmutex_size` of the type `ethr_rwmutex_init_opt` gave the lock.
+    size: usize,
 }
 
 impl Default for RwMtx {
@@ -134,24 +136,26 @@ impl Default for RwMtx {
 }
 
 impl RwMtx {
-    /// Bytes of the separately allocated reader array: one cache line for each reader group and
-    /// one more, as `ethr_rwmutex_size` of a frequent-read lock; a normal lock has none.
-    // Port of erts/lib_src/common/ethr_mutex.c (ethr_rwmutex_size), OTP-29.1.1.
+    /// Bytes of the separately allocated reader array, `ethr_rwmutex_size`: none for a normal
+    /// lock, else a cache line per reader slot and one more.
+    // Port of erts/lib_src/common/ethr_mutex.c:2728-2746 (ethr_rwmutex_size), OTP-29.1.1.
     pub(in crate::db) fn erts_rwmtx_size(&self) -> usize {
-        if self.readers.is_some() {
-            size_of::<ReaderSlot>() * (arinsal_term::reader_group_slots() + 1)
-        } else {
-            0
-        }
+        self.size
     }
 
     /// `ethr_rwmutex_init` with the default spin counts (`mtxb_init`).
     pub fn new() -> Self {
-        Self::with_readers(None)
+        Self::with_readers(None, 0)
     }
 
-    /// `ethr_rwmutex_init_opt` of `ETHR_RWMUTEX_TYPE_FREQUENT_READ`.
+    /// `ethr_rwmutex_init_opt` of `ETHR_RWMUTEX_TYPE_FREQUENT_READ`. Its type is settled here
+    /// under the late-init topology: extremely-frequent-read when there are no more main threads
+    /// than reader groups, normal when its reader array would have one entry.
+    // Port of erts/lib_src/common/ethr_mutex.c:2650-2680 (ethr_rwmutex_init_opt), OTP-29.1.1.
     pub fn new_freq_read() -> Self {
+        let size = arinsal_alloc::ethread::EthrRwMutex::size_for(
+            arinsal_alloc::ethread::EthrRwMutexType::FrequentRead,
+        );
         let len = arinsal_term::reader_group_slots()
             .max(1)
             .next_power_of_two();
@@ -161,13 +165,16 @@ impl RwMtx {
                 waiting: AtomicU32::new(0),
             })
             .collect();
-        Self::with_readers(Some(Readers {
-            slots,
-            mask: len - 1,
-        }))
+        Self::with_readers(
+            Some(Readers {
+                slots,
+                mask: len - 1,
+            }),
+            size,
+        )
     }
 
-    fn with_readers(readers: Option<Readers>) -> Self {
+    fn with_readers(readers: Option<Readers>, size: usize) -> Self {
         let aux_scnt = DEFAULT_AUX_SPINCOUNT;
         Self {
             flgs: AtomicU32::new(0),
@@ -175,6 +182,7 @@ impl RwMtx {
             main_scnt: default_main_spincount().max(aux_scnt),
             q: Mutex::new(Queue::default()),
             readers,
+            size,
         }
     }
 
@@ -1015,6 +1023,15 @@ mod tests {
                     Arc::pin(ErtsRwMtx::with_options(options))
                 }
 
+                /// The lock under test, after the late init whose topology
+                /// `ethr_rwmutex_init_opt` reads.
+                fn make_db() -> RwMtx {
+                    arinsal_alloc::ethread::erts_thr_init();
+                    arinsal_alloc::typed::start_test_allocators();
+                    arinsal_alloc::ethread::erts_thr_late_init(2, 4);
+                    $new()
+                }
+
                 #[test]
                 fn writers_exclude_each_other_and_readers() {
                     let lock = make();
@@ -1081,7 +1098,7 @@ mod tests {
 
                 #[test]
                 fn a_waiting_writer_blocks_new_readers_then_hands_over() {
-                    let lock = Arc::new($new());
+                    let lock = Arc::new(make_db());
                     let value = Arc::new(AtomicUsize::new(0));
                     lock.read_lock();
                     let writer = {
@@ -1107,7 +1124,7 @@ mod tests {
 
                 #[test]
                 fn queued_readers_are_granted_together() {
-                    let lock = Arc::new($new());
+                    let lock = Arc::new(make_db());
                     let value = Arc::new(AtomicUsize::new(0));
                     lock.write_lock();
                     let mut threads = Vec::new();
