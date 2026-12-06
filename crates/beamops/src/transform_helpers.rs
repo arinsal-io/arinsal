@@ -385,6 +385,8 @@ pub(crate) mod predicates {
             // Atoms. Can't use a jump table.
             return false;
         }
+        // `Rest[i].val` is a `BeamInstr` and `min`/`max` are `Sint`: C compares them unsigned, so
+        // a negative value next to non-negative ones never gets a jump table.
         let mut min = sint(rest.get(st, 0).val);
         let mut max = min;
         let mut i = 2;
@@ -393,14 +395,14 @@ pub(crate) mod predicates {
             if key.ty != TAG_I || rest.get(st, i + 1).ty != TAG_F {
                 return false;
             }
-            if sint(key.val) < min {
+            if key.val < min as u64 {
                 min = sint(key.val);
-            } else if max < sint(key.val) {
+            } else if (max as u64) < key.val {
                 max = sint(key.val);
             }
             i += 2;
         }
-        (max - min) as u64 <= size.val
+        (max.wrapping_sub(min)) as u64 <= size.val
     }
 }
 
@@ -921,9 +923,10 @@ pub(crate) mod generators {
         while i < size.val as usize {
             let key = rest.get(st, i);
             debug_assert!(key.ty == TAG_I && rest.get(st, i + 1).ty == TAG_F);
-            if sint(key.val) < min {
+            // Compared unsigned, as `use_jump_tab` (a `BeamInstr` against a `Sint`).
+            if key.val < min as u64 {
                 min = sint(key.val);
-            } else if max < sint(key.val) {
+            } else if (max as u64) < key.val {
                 max = sint(key.val);
             }
             i += 2;

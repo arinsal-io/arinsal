@@ -1,97 +1,40 @@
-//! The transformation of every module of OTP's every OTP application on the code path (and of
-//! Elixir's standard library when it is installed) yields exactly the specific operations the
-//! recorded hashes stand for: a change of the transform engine that alters any output of any of
-//! these modules fails here.
+//! Every recorded module of OTP's applications (and of Elixir's standard library when it is
+//! installed) loads into exactly the instructions erts loads it into: the same specific operations
+//! with the same operand types, in the same order, as erts' BeamAsm listings (`erl +JDdump true`)
+//! name them. The fixtures hold, per module, a digest of erts' sequence.
 //!
-//! `BEAMOPS_GOLDEN_WRITE=1 cargo test --release -p arinsal_beamops --test golden` rewrites the
-//! fixtures from the current engine.
+//! `BEAMOPS_GOLDEN_WRITE=1 cargo test -p arinsal_beamops --test golden` records the fixtures from
+//! the `erl` on `PATH`, for every module on its code path. The listings name the JIT's
+//! instructions, so each architecture's fixture is recorded with an `erl` of that architecture.
 mod common;
+mod erts_ops;
 use arinsal_term_test_symbols as _;
 
 use arinsal_beam::parse;
-use arinsal_beamops::{
-    BeamOpArg, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
-    transform_module,
-};
+use arinsal_beamops::transform_module;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-fn fnv(hash: &mut u64, text: &str) {
-    for byte in text.bytes() {
-        *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-}
-
-fn format_operand(arg: BeamOpArg, keep_type: bool) -> String {
-    match arg.ty {
-        TAG_U => format!("Unsigned({})", arg.val),
-        TAG_I => format!("SmallInt({})", arg.val as i64),
-        TAG_A => format!("Atom({:?})", arinsal_beamops::atom_name(arg.val as u32)),
-        TAG_X => {
-            let index = arg.reg_index();
-            let type_index = arg.reg_type();
-            if keep_type && type_index != 0 {
-                format!("TypedX {{ index: {index}, type_index: {type_index} }}")
-            } else {
-                format!("X({index})")
-            }
-        }
-        TAG_Y => {
-            let index = arg.reg_index();
-            let type_index = arg.reg_type();
-            if keep_type && type_index != 0 {
-                format!("TypedY {{ index: {index}, type_index: {type_index} }}")
-            } else {
-                format!("Y({index})")
-            }
-        }
-        TAG_F => format!("Label({})", arg.val as u32),
-        TAG_P => "Label(0)".to_owned(),
-        TAG_N => "Nil".to_owned(),
-        TAG_L => format!("FloatRegister({})", arg.val as u32),
-        TAG_Q => format!("Literal({})", arg.val as i64),
-        TAG_V => format!("ArityVal({})", arg.val),
-        TAG_O => "SmallInt(0)".to_owned(),
-        other => format!("Tag({other}, {})", arg.val),
-    }
-}
-
-/// The text of an operation that does not depend on the order in which this process created its
-/// atoms: atoms by name, and the key hashes (functions of the atom indexes) left out.
-fn stable_text(op: &arinsal_beamops::SpecificOp, keep_type: bool) -> String {
-    let hash_at = |index: usize| match op.name() {
-        "i_get_hash" => index == 1,
-        "i_get_map_element_hash" => index == 3,
-        "i_get_map_elements" => index >= 3 && (index - 3) % 3 == 2,
-        _ => false,
-    };
-    let mut text = format!("{}(", op.name());
-    for (index, &operand) in op.operands().iter().enumerate() {
-        if operand.ty != TAG_A && hash_at(index) {
-            text.push_str("Hash, ");
-        } else {
-            text.push_str(&format_operand(operand, keep_type));
-            text.push_str(", ");
+/// FNV-1a over the spellings, one per line.
+fn digest(spellings: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for spelling in spellings {
+        for byte in spelling.as_ref().bytes().chain(*b"\n") {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    text.push(')');
-    text
+    format!("{hash:016x}")
 }
 
-fn hash_module(bytes: &[u8]) -> Option<(u64, u64)> {
-    let beam = parse(bytes).ok()?;
-    let functions = transform_module(&beam).ok()?;
-    let digest = |keep_type: bool| {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for function in &functions {
-            fnv(&mut hash, "|function|");
-            for op in function {
-                fnv(&mut hash, &stable_text(op, keep_type));
-            }
-        }
-        hash
-    };
-    Some((digest(true), digest(false)))
+/// The digest of the instructions this engine loads `path` into; `None` when it cannot load it.
+fn our_digest(path: &Path) -> Option<String> {
+    let beam = parse(&std::fs::read(path).ok()?).ok()?;
+    let ops = transform_module(&beam)
+        .ok()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    Some(digest(erts_ops::our_spellings(&ops)))
 }
 
 fn erl_output(expression: &str) -> Option<String> {
@@ -106,22 +49,24 @@ fn erl_output(expression: &str) -> Option<String> {
         .flatten()
 }
 
-fn module_hashes(ebin: &Path, hashes: &mut BTreeMap<String, (u64, u64)>) {
-    let Ok(entries) = std::fs::read_dir(ebin) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.extension().is_none_or(|extension| extension != "beam") {
+/// The `.beam` files of `dirs` by module name; the first file of a name wins, as on the code path.
+fn module_files<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> BTreeMap<String, PathBuf> {
+    let mut files = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
-        }
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let bytes = std::fs::read(&path).expect("beam file");
-        if let Some(pair) = hash_module(&bytes) {
-            hashes.insert(name, pair);
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "beam")
+                && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                files.entry(name.to_owned()).or_insert(path);
+            }
         }
     }
+    files
 }
 
 /// The fixture of the target's JIT: the specific ops differ between `jit/arm` and `jit/x86`.
@@ -137,55 +82,73 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn render(hashes: &BTreeMap<String, (u64, u64)>) -> String {
-    hashes
+/// Records the digest of erts' listing of every module in `files`.
+fn record(path: &Path, files: &BTreeMap<String, PathBuf>) {
+    assert!(files.len() > 200, "modules found: {}", files.len());
+    let dir = std::env::temp_dir().join(format!("arinsal-golden-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let modules = files
         .iter()
-        .map(|(name, (typed, plain))| format!("{name} {typed:016x} {plain:016x}\n"))
-        .collect()
+        .map(|(name, file)| (name.clone(), file.as_path()))
+        .collect::<Vec<_>>();
+    erts_ops::dump_listings(&modules, &dir).expect("erl +JDdump");
+    let mut lines = String::new();
+    for name in files.keys() {
+        let listing = std::fs::read(dir.join(format!("{name}.asm")))
+            .unwrap_or_else(|error| panic!("no erts listing of {name}: {error}"));
+        let ops = erts_ops::listing_ops(&String::from_utf8_lossy(&listing));
+        let spellings = ops
+            .iter()
+            .map(|op| erts_ops::spelling(&op.name, &op.suffix));
+        lines.push_str(&format!("{name} {}\n", digest(spellings)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, lines).unwrap();
 }
 
-fn check(fixture_name: &str, hashes: &BTreeMap<String, (u64, u64)>) {
+/// Loads every recorded module found in `files` and compares its digest with erts'. A recorded
+/// module missing here belongs to an application this OTP was built without.
+fn check(fixture_name: &str, files: &BTreeMap<String, PathBuf>) {
     let path = fixture(fixture_name);
-    let actual = render(hashes);
     if std::env::var_os("BEAMOPS_GOLDEN_WRITE").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, actual).unwrap();
+        record(&path, files);
         return;
     }
     let expected =
         std::fs::read_to_string(&path).expect("fixture (BEAMOPS_GOLDEN_WRITE=1 makes it)");
-    let expected_lines: BTreeMap<_, _> = expected
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .collect();
+    let mut absent = Vec::new();
     let mut differing = Vec::new();
-    for line in actual.lines() {
-        let (name, rest) = line.split_once(' ').unwrap();
-        // A module absent from the fixture comes from another OTP build; only recorded modules count.
-        if let Some(recorded) = expected_lines.get(name)
-            && *recorded != rest
-        {
-            differing.push(name.to_owned());
+    let mut checked = 0;
+    for line in expected.lines() {
+        let (name, recorded) = line.split_once(' ').unwrap();
+        let Some(file) = files.get(name) else {
+            absent.push(name);
+            continue;
+        };
+        checked += 1;
+        if our_digest(file).as_deref() != Some(recorded) {
+            differing.push(name);
         }
     }
+    if !absent.is_empty() {
+        eprintln!(
+            "{fixture_name}: {} recorded modules are not on this code path: {:?}",
+            absent.len(),
+            &absent[..absent.len().min(20)]
+        );
+    }
+    assert!(checked > 200, "{fixture_name}: modules checked: {checked}");
     assert!(
         differing.is_empty(),
-        "{} modules transform differently: {:?}",
+        "{fixture_name}: {} modules load differently from erts: {:?}",
         differing.len(),
         &differing[..differing.len().min(20)]
     );
 }
 
-/// One test, so the process creates its atoms in one fixed order: erts sorts select values and map
-/// keys by atom, so the output depends on the order of the atoms, and the digests with it.
 #[test]
-fn modules_transform_as_recorded() {
-    common::init_test_runtime();
-    otp_modules_transform_as_recorded();
-    elixir_modules_transform_as_recorded();
-}
-
-fn otp_modules_transform_as_recorded() {
+fn otp_modules_load_as_erts() {
     common::init_test_runtime();
     let Some(dirs) = erl_output(
         "io:format(\"~s\", [string:join([P || P <- code:get_path(), P =/= \".\"], \"\\n\")]), halt().",
@@ -193,31 +156,29 @@ fn otp_modules_transform_as_recorded() {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut hashes = BTreeMap::new();
-    for dir in dirs.lines() {
-        module_hashes(Path::new(dir), &mut hashes);
-    }
-    assert!(hashes.len() > 200, "OTP modules found: {}", hashes.len());
-    check("transform_golden_otp.txt", &hashes);
+    check(
+        "transform_golden_otp.txt",
+        &module_files(dirs.lines().map(Path::new)),
+    );
 }
 
-fn elixir_modules_transform_as_recorded() {
+#[test]
+fn elixir_modules_load_as_erts() {
     common::init_test_runtime();
-    let Some(dir) = erl_output("io:format(\"~s\", [filename:dirname(code:which(lists))]), halt().")
-        .and_then(|_| {
-            std::process::Command::new("elixir")
-                .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .and_then(|output| String::from_utf8(output.stdout).ok())
-        })
-    else {
+    let Some(dir) = erl_output("halt().").and_then(|_| {
+        std::process::Command::new("elixir")
+            .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+    }) else {
         eprintln!("Elixir unavailable; skipping");
         return;
     };
-    let mut hashes = BTreeMap::new();
-    module_hashes(&Path::new(&dir).join("ebin"), &mut hashes);
-    assert!(hashes.len() > 200, "Elixir modules found: {}", hashes.len());
-    check("transform_golden_elixir.txt", &hashes);
+    let ebin = Path::new(&dir).join("ebin");
+    check(
+        "transform_golden_elixir.txt",
+        &module_files([ebin.as_path()]),
+    );
 }
