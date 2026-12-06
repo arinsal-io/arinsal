@@ -103,7 +103,7 @@ fn scheduled_re_calls_match_otp() {
         b"foo",
         "é".as_bytes(),
         "aéb".as_bytes(),
-        "中文".as_bytes(),
+        "ねこ".as_bytes(),
         b"abab",
     ];
     let options = [

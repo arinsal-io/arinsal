@@ -52,7 +52,7 @@ pub fn atom() -> impl Strategy<Value = OwnedTerm> {
         "false",
         "",
         "å",
-        "猫",
+        "ね",
         "quoted atom",
         "nil",
     ])

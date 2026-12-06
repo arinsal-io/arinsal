@@ -1585,6 +1585,49 @@ fn filename_list_bytes(root: Term, encoding: FilenameEncoding) -> Option<Vec<u8>
     Some(result)
 }
 
+/// `erts_native_filename_need` and `erts_native_filename_put` in the runtime's native file name
+/// encoding: the bytes of a (deep) list of code points; `None` where erts' need is -1 (a binary,
+/// a 0, or a code point the encoding cannot hold, such as one above 255 in latin1).
+// Port of erts/emulator/beam/erl_unicode.c:2222,2400 (erts_native_filename_need,
+// erts_native_filename_put), OTP-29.1.1.
+pub(crate) fn native_filename_bytes(name: Term) -> Option<Vec<u8>> {
+    filename_list_bytes(name, filename_encoding())
+}
+
+/// `erts_native_filename_need` and `erts_native_filename_put` of an atom: its name in the native
+/// encoding; `None` under latin1 for a name beyond latin1 (`latin1_chars` of -1), and for a name
+/// holding a 0.
+// Port of erts/emulator/beam/erl_unicode.c:2222,2400 (erts_native_filename_need,
+// erts_native_filename_put: is_atom), OTP-29.1.1.
+pub(crate) fn native_atom_bytes(atom: arinsal_term::Atom) -> Option<Vec<u8>> {
+    let text = arinsal_term::global_atoms().text(atom)?;
+    if text.contains('\0') {
+        return None;
+    }
+    if filename_encoding() == FilenameEncoding::Latin1 {
+        text.chars()
+            .map(|c| u8::try_from(u32::from(c)).ok())
+            .collect()
+    } else {
+        Some(text.as_bytes().to_vec())
+    }
+}
+
+/// `erts_convert_native_to_filename`: native bytes as a list of code points, decoded by the
+/// runtime's native file name encoding; bytes that are not UTF-8 under a UTF-8 encoding come back
+/// one code point per byte, as under latin1.
+// Port of erts/emulator/beam/erl_unicode.c:2164 (erts_convert_native_to_filename), OTP-29.1.1.
+pub(crate) fn convert_native_to_filename(p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
+    let points: Vec<u32> = match (filename_encoding(), std::str::from_utf8(bytes)) {
+        (FilenameEncoding::Utf8Mac, Ok(text)) => {
+            super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes())
+        }
+        (FilenameEncoding::Utf8, Ok(text)) => text.chars().map(|c| c as u32).collect(),
+        _ => bytes.iter().map(|&b| u32::from(b)).collect(),
+    };
+    codepoint_list(p, &points)
+}
+
 /// A list of the code points, in order, from one reservation.
 fn codepoint_list(p: &mut crate::CP<'_>, points: &[u32]) -> Term {
     let terms: smallvec::SmallVec<[Term; 64]> = points
