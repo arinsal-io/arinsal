@@ -174,6 +174,28 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         }
     }
 
+    /// `ESTACK_PUSH4`: reserve four slots before writing them (`SHTABLE_PUSH`).
+    #[inline(always)]
+    pub(crate) fn push4(&mut self, first: T, second: T, third: T, fourth: T) {
+        if (self.end as usize - self.sp as usize) / size_of::<T>() < 4 {
+            self.grow(4);
+        }
+        // SAFETY: the reserve leaves at least four writable entries above sp.
+        unsafe {
+            self.sp.write(first);
+            self.sp.add(1).write(second);
+            self.sp.add(2).write(third);
+            self.sp.add(3).write(fourth);
+            self.sp = self.sp.add(4);
+        }
+    }
+
+    /// The array the entries start at: the caller's default array or the grown block.
+    #[inline(always)]
+    pub(crate) fn start(&self) -> *mut T {
+        self.start
+    }
+
     /// Initialized entries that the caller can read before advancing the cursor.
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[T] {
@@ -273,6 +295,17 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
     }
 }
 
+impl<const N: usize> ErtsEStack<'_, u64, N> {
+    /// Leave the entries for the second half of a shared copy: `info->X_start = s.start`.
+    /// A stack still on its default array leaves them there.
+    pub(crate) fn into_info(mut self, info: &mut InfoArray) {
+        if self.start != self.default {
+            info.keep(self.start, self.len(), self.alloc_type);
+            self.start = self.default;
+        }
+    }
+}
+
 impl<T: Copy, const N: usize> Drop for ErtsEStack<'_, T, N> {
     #[inline(always)]
     fn drop(&mut self) {
@@ -312,31 +345,57 @@ pub struct ErtsEQueue<'a, const N: usize> {
     inline: PhantomData<&'a mut [MaybeUninit<u64>; N]>,
 }
 
-/// The queue fields of `erts_shcopy_t` between the two halves of a shared copy: the block
-/// the first half grew the queue into, or `None` for the default array.
-pub struct SavedEQueue {
+/// A `*_start` field of `erts_shcopy_t` between the two halves of a shared copy: the block an
+/// array grew into and its word count, or `None` while the array is the default one in the
+/// info.
+pub struct InfoArray {
     grown: Option<(NonNull<u64>, usize)>,
     alloc_type: ErtsAlcType,
 }
 
-impl SavedEQueue {
-    /// `info.queue_start = info.queue_default`.
+impl InfoArray {
+    /// `info.X_start = info.X_default` (INITIALIZE_SHCOPY).
     pub const fn new() -> Self {
         Self {
             grown: None,
             alloc_type: ErtsAlcType::ESTACK,
         }
     }
+
+    /// `info->X_start`: the grown block, or `default`, the info's default array.
+    #[inline(always)]
+    pub fn start<const N: usize>(&self, default: &[MaybeUninit<u64>; N]) -> *const u64 {
+        match self.grown {
+            Some((start, _)) => start.as_ptr(),
+            None => default.as_ptr().cast(),
+        }
+    }
+
+    /// `info->X_start`, writable: the grown block, or `default`.
+    #[inline(always)]
+    pub fn start_mut<const N: usize>(&self, default: &mut [MaybeUninit<u64>; N]) -> *mut u64 {
+        match self.grown {
+            Some((start, _)) => start.as_ptr(),
+            None => default.as_mut_ptr().cast(),
+        }
+    }
+
+    /// Take the block of a grown array.
+    fn keep(&mut self, start: *mut u64, words: usize, alloc_type: ErtsAlcType) {
+        debug_assert!(self.grown.is_none());
+        self.grown = NonNull::new(start).map(|start| (start, words));
+        self.alloc_type = alloc_type;
+    }
 }
 
-impl Default for SavedEQueue {
+impl Default for InfoArray {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Drop for SavedEQueue {
-    /// The queue part of `DESTROY_SHCOPY`.
+impl Drop for InfoArray {
+    /// `DESTROY_SHCOPY` for one array.
     fn drop(&mut self) {
         if let Some((start, _)) = self.grown {
             free_grown_estack(self.alloc_type, start.as_ptr().cast());
@@ -367,7 +426,7 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
     /// copy left in `saved`, large enough for every [`Self::put_unchecked`] of the second half.
     /// `saved` keeps the block.
     #[inline(always)]
-    pub fn from_saved(default: &'a mut [MaybeUninit<u64>; N], saved: &SavedEQueue) -> Self {
+    pub fn from_saved(default: &'a mut [MaybeUninit<u64>; N], saved: &InfoArray) -> Self {
         let mut queue = Self::new(default);
         if let Some((start, words)) = saved.grown {
             queue.start = start.as_ptr();
@@ -382,17 +441,16 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
 
     /// Store the queue's array in `saved` for the second half of a shared copy
     /// (`info->queue_start = s.start; info->queue_end = s.end`).
-    pub fn save(mut self, saved: &mut SavedEQueue) {
-        debug_assert!(saved.grown.is_none());
+    pub fn save(mut self, saved: &mut InfoArray) {
         if self.owns_block && self.start != self.default_equeue {
             let words = (self.end as usize - self.start as usize) / 8;
-            saved.grown = NonNull::new(self.start).map(|start| (start, words));
-            saved.alloc_type = self.alloc_type;
+            saved.keep(self.start, words, self.alloc_type);
             self.owns_block = false;
         }
     }
 
-    /// `EQUEUE_PUT_UNCHECKED`: the ring has room, as the first half of the copy sized it.
+    /// `EQUEUE_PUT_UNCHECKED`: the ring has room, because [`Self::put`] grew it or the first
+    /// half of a shared copy sized it.
     #[inline(always)]
     pub fn put_unchecked(&mut self, x: u64) {
         debug_assert!(
@@ -422,15 +480,7 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
         if self.back == self.front && !self.possibly_empty {
             self.grow();
         }
-        self.possibly_empty = false;
-        // SAFETY: `back` is a slot of the ring below `end`; the ring is not full.
-        unsafe {
-            self.back.write(x);
-            self.back = self.back.add(1);
-        }
-        if self.back == self.end {
-            self.back = self.start;
-        }
+        self.put_unchecked(x);
     }
 
     /// `EQUEUE_GET`; callers check [`Self::is_empty`] first.

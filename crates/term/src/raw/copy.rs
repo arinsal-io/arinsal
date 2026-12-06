@@ -2,7 +2,7 @@
 use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing, load, store};
 use crate::literal::LiteralAreas;
 use crate::raw::DEF_WSTACK_SIZE;
-use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, SavedEQueue, WStack};
+use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FUN, HEAP_BITS, HeapAlloc, MAP,
     Node, RECORD, REF, SUB_BITS, Term, TermError, size_object,
@@ -520,15 +520,18 @@ pub fn copy_struct_litopt_infallible<H: HeapAlloc + ?Sized>(
 // Port of erts/emulator/beam/global.h:1056-1077 (erts_shcopy_t) and global.h:1079-1098
 // (INITIALIZE_SHCOPY), OTP-29.1.1.
 pub struct ShCopy {
-    /// `bitstore`: the head tag of each cons cell with a boxed tail, two bits per cell.
-    bitstore: WStack<u64, DEF_WSTACK_SIZE>,
-    /// `shtable`: four words per shared object (old head or header, old tail, forwarding
-    /// pointer, back pointer), closed by a sentinel entry.
-    shtable: WStack<u64, DEF_ESTACK_SIZE>,
-    /// `queue_default`: the default array of the breadth-first queue.
+    /// `queue_default`, and `queue_start`/`queue_end` once the first half grew the
+    /// breadth-first queue.
     queue_default: [MaybeUninit<u64>; DEF_EQUEUE_SIZE],
-    /// `queue_start` and `queue_end` once the first half grew the queue.
-    queue: SavedEQueue,
+    queue: InfoArray,
+    /// `bitstore_default` and `bitstore_start`: the head tag of each cons cell with a boxed
+    /// tail, two bits per cell.
+    bitstore_default: [MaybeUninit<u64>; DEF_WSTACK_SIZE],
+    bitstore: InfoArray,
+    /// `shtable_default` and `shtable_start`: four words per shared object (old head or
+    /// header, old tail, forwarding pointer, back pointer), closed by a sentinel entry.
+    shtable_default: [MaybeUninit<u64>; DEF_ESTACK_SIZE],
+    shtable: InfoArray,
     literal_size: usize,
     copy_literals: bool,
     purge: LiteralAreas,
@@ -539,10 +542,12 @@ impl ShCopy {
     /// collected (`ERTS_COPY_LITERAL_AREA`).
     pub fn new(copy_literals: bool, purge: LiteralAreas) -> Self {
         Self {
-            bitstore: WStack::new(),
-            shtable: WStack::new(),
             queue_default: [MaybeUninit::uninit(); DEF_EQUEUE_SIZE],
-            queue: SavedEQueue::new(),
+            queue: InfoArray::new(),
+            bitstore_default: [MaybeUninit::uninit(); DEF_WSTACK_SIZE],
+            bitstore: InfoArray::new(),
+            shtable_default: [MaybeUninit::uninit(); DEF_ESTACK_SIZE],
+            shtable: InfoArray::new(),
             literal_size: 0,
             copy_literals,
             purge,
@@ -1040,7 +1045,7 @@ fn is_const(word: u64) -> bool {
 
 /// `DECLARE_BITSTORE`, `BITSTORE_PUT` and `BITSTORE_CLOSE` (copy.c:270-293).
 struct BitStorePut<'a> {
-    stack: &'a mut WStack<u64, DEF_WSTACK_SIZE>,
+    stack: ErtsEStack<'a, u64, DEF_WSTACK_SIZE>,
     buffer: u64,
     bitoffs: u32,
 }
@@ -1065,37 +1070,45 @@ impl BitStorePut<'_> {
     }
 }
 
-/// `BITSTORE_FETCH` (copy.c:295-308).
-struct BitStoreFetch<'a> {
-    words: &'a [u64],
-    offset: usize,
+/// The `BITSTORE_FETCH` state (copy.c:295-308): `words` is the store's `wstart`, advanced
+/// past the words already read.
+struct BitStoreFetch {
+    words: *const u64,
     buffer: u64,
     bitoffs: u32,
 }
 
-impl BitStoreFetch<'_> {
-    #[inline(always)]
-    fn fetch(&mut self) -> u64 {
-        if self.bitoffs == 0 {
-            self.buffer = self.words[self.offset];
-            self.offset += 1;
-            self.bitoffs = u64::BITS;
+/// `BITSTORE_FETCH(b, dst)`, expanded inside the caller's `unsafe` block: the store has a word
+/// left when the buffer is empty.
+macro_rules! bitstore_fetch {
+    ($b:expr) => {{
+        let b: &mut BitStoreFetch = $b;
+        if b.bitoffs == 0 {
+            b.buffer = *b.words;
+            b.words = b.words.add(1);
+            b.bitoffs = u64::BITS;
         }
-        self.bitoffs -= 2;
-        let result = self.buffer & 3;
-        self.buffer >>= 2;
+        b.bitoffs -= 2;
+        let result = b.buffer & 3;
+        b.buffer >>= 2;
         result
-    }
+    }};
 }
 
 /// The header of a boxed object as it was before the traversal marked it: a visited header
-/// keeps its subtag bits, a shared one is in the table.
-#[inline]
-fn unmarked_header(word: u64, shtable: &[u64]) -> u64 {
-    match word & 3 {
-        BOXED_SHARED_UNPROCESSED | BOXED_SHARED_PROCESSED => shtable[(word >> 2) as usize] & !3,
-        _ => word & !3,
-    }
+/// keeps its subtag bits, a shared one is `SHTABLE_X` of its entry in `shtable`. Expanded
+/// inside the caller's `unsafe` block: a shared mark names an entry of `shtable`.
+macro_rules! unmarked_header {
+    ($word:expr, $shtable:expr) => {{
+        let word: u64 = $word;
+        let shtable: *const u64 = $shtable;
+        match word & 3 {
+            BOXED_SHARED_UNPROCESSED | BOXED_SHARED_PROCESSED => {
+                *shtable.add((word >> 2) as usize) & !3
+            }
+            _ => word & !3,
+        }
+    }};
 }
 
 /// Copy object "obj" preserving sharing. First half: count size and calculate sharing.
@@ -1119,11 +1132,12 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
     let empty_tuple_literal = crate::global_empty_tuple().0;
     let mut queue = ErtsEQueue::new(&mut info.queue_default);
     let mut bits = BitStorePut {
-        stack: &mut info.bitstore,
+        stack: ErtsEStack::new(&mut info.bitstore_default),
         buffer: 0,
         bitoffs: 0,
     };
-    let shtable = &mut info.shtable;
+    let mut shtable = ErtsEStack::<u64, DEF_ESTACK_SIZE>::new(&mut info.shtable_default);
+    let mut shtable_offset = 0u64;
     let mut sum = 0;
     // SAFETY: the caller's contract: every non-literal object reached from `obj` is live and
     // writable by this traversal alone, and literals are only read.
@@ -1142,11 +1156,9 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                         if tail & 3 == TAG_PRIMARY_HEADER || head & 3 == TAG_PRIMARY_HEADER {
                             // Visited before: unless already shared, table it.
                             if tail != crate::THE_NON_VALUE {
-                                let e = shtable.len() as u64;
-                                shtable.push(head);
-                                shtable.push(tail);
-                                shtable.push(0);
-                                shtable.push(ptr as u64);
+                                let e = shtable_offset;
+                                shtable.push4(head, tail, 0, ptr as u64);
+                                shtable_offset += SHTABLE_INCR as u64;
                                 *ptr = (e << 2) | LIST_SHARED_UNPROCESSED;
                                 *ptr.add(1) = crate::THE_NON_VALUE;
                             }
@@ -1185,16 +1197,14 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                         if hdr & 3 != TAG_PRIMARY_HEADER {
                             // Visited before: unless already shared, table it.
                             if hdr & 3 == BOXED_VISITED {
-                                let e = shtable.len() as u64;
-                                shtable.push(hdr);
-                                shtable.push(crate::THE_NON_VALUE);
-                                shtable.push(0);
-                                shtable.push(ptr as u64);
+                                let e = shtable_offset;
+                                shtable.push4(hdr, crate::THE_NON_VALUE, 0, ptr as u64);
+                                shtable_offset += SHTABLE_INCR as u64;
                                 *ptr = (e << 2) | BOXED_SHARED_UNPROCESSED;
                             }
                         } else {
                             if hdr & 63 == SUB_BITS {
-                                pin_writable_binary(obj, ptr, shtable.as_slice());
+                                pin_writable_binary(obj, ptr, shtable.start());
                             }
                             *ptr = (hdr - (hdr & 3)) + BOXED_VISITED;
                             match hdr & 63 {
@@ -1223,7 +1233,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                                 SUB_BITS => {
                                     let orig = *ptr.add(4);
                                     let underlying = (orig - 2) as *const u64;
-                                    let orig_hdr = unmarked_header(*underlying, shtable.as_slice());
+                                    let orig_hdr = unmarked_header!(*underlying, shtable.start());
                                     if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
                                         queue.put(orig);
                                         sum += ERL_SUB_BITS_SIZE;
@@ -1262,25 +1272,24 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
         }
     }
     // The sentinel entry, then the persistent state.
-    shtable.push(crate::THE_NON_VALUE);
-    shtable.push(crate::THE_NON_VALUE);
-    shtable.push(0);
-    shtable.push(0);
+    shtable.push4(crate::THE_NON_VALUE, crate::THE_NON_VALUE, 0, 0);
     bits.close();
     queue.save(&mut info.queue);
+    bits.stack.into_info(&mut info.bitstore);
+    shtable.into_info(&mut info.shtable);
     sum + info.literal_size
 }
 
 /// `erts_pin_writable_binary` for a sub-bits whose original is a BinRef, with the headers it
 /// reads unmarked for the call.
 // Port of erts/emulator/beam/copy.c:1288-1289, OTP-29.1.1.
-unsafe fn pin_writable_binary(obj: u64, ptr: *mut u64, shtable: &[u64]) {
+unsafe fn pin_writable_binary(obj: u64, ptr: *mut u64, shtable: *const u64) {
     // SAFETY: `ptr` is the unmarked live sub-bits `obj`; its original is a live boxed object
     // this traversal owns, restored to its marked word after the call.
     unsafe {
         let underlying = (*ptr.add(4) - 2) as *mut u64;
         let marked = *underlying;
-        let orig_hdr = unmarked_header(marked, shtable);
+        let orig_hdr = unmarked_header!(marked, shtable);
         if orig_hdr & HEADER_SUBTAG_MASK != BIN_REF {
             return;
         }
@@ -1311,12 +1320,11 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
     let copy_literals = info.copy_literals;
     let purge = info.purge;
     let mut bits = BitStoreFetch {
-        words: info.bitstore.as_slice(),
-        offset: 0,
+        words: info.bitstore.start(&info.bitstore_default),
         buffer: 0,
         bitoffs: 0,
     };
-    let table = info.shtable.as_mut_slice().as_mut_ptr();
+    let table = info.shtable.start_mut(&mut info.shtable_default);
     let mut queue = ErtsEQueue::from_saved(&mut info.queue_default, &info.queue);
     let mut obj = obj.0;
     let mut result = 0;
@@ -1370,7 +1378,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                         }
                         if tail & 3 == TAG_PRIMARY_HEADER {
                             if head & 3 == TAG_PRIMARY_HEADER {
-                                let saved = bits.fetch();
+                                let saved = bitstore_fetch!(&mut bits);
                                 head = (head - TAG_PRIMARY_HEADER) + saved;
                                 *ptr = head;
                                 tail = (tail - TAG_PRIMARY_HEADER) + 2;
@@ -1506,10 +1514,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                             }
                             SUB_BITS => {
                                 let orig = *ptr.add(4);
-                                let orig_hdr = unmarked_header(
-                                    *((orig - 2) as *const u64),
-                                    info.shtable.as_slice(),
-                                );
+                                let orig_hdr = unmarked_header!(*((orig - 2) as *const u64), table);
                                 if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
                                     queue.put_unchecked(orig);
                                     std::ptr::copy_nonoverlapping(ptr, hp, ERL_SUB_BITS_SIZE);
@@ -1635,9 +1640,9 @@ pub fn size_shared(obj: Term) -> usize {
     let mut sum = 0;
     let mut queue_default = [MaybeUninit::uninit(); DEF_EQUEUE_SIZE];
     let mut queue = ErtsEQueue::new(&mut queue_default);
-    let mut stack = WStack::<u64, DEF_WSTACK_SIZE>::new();
+    let mut bitstore_default = [MaybeUninit::uninit(); DEF_WSTACK_SIZE];
     let mut bits = BitStorePut {
-        stack: &mut stack,
+        stack: ErtsEStack::new(&mut bitstore_default),
         buffer: 0,
         bitoffs: 0,
     };
@@ -1700,8 +1705,7 @@ pub fn size_shared(obj: Term) -> usize {
         obj = saved_obj;
         bits.close();
         let mut fetch = BitStoreFetch {
-            words: stack.as_slice(),
-            offset: 0,
+            words: bits.stack.start(),
             buffer: 0,
             bitoffs: 0,
         };
@@ -1714,7 +1718,7 @@ pub fn size_shared(obj: Term) -> usize {
                         let mut tail = *ptr.add(1);
                         let clean = if tail & 3 == TAG_PRIMARY_HEADER {
                             if head & 3 == TAG_PRIMARY_HEADER {
-                                let saved = fetch.fetch();
+                                let saved = bitstore_fetch!(&mut fetch);
                                 head = (head - TAG_PRIMARY_HEADER) | saved;
                                 *ptr = head;
                                 tail = (tail - TAG_PRIMARY_HEADER) | 2;
