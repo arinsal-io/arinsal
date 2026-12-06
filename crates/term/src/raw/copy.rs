@@ -2,12 +2,11 @@
 use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing, load, store};
 use crate::literal::LiteralAreas;
 use crate::raw::DEF_WSTACK_SIZE;
-use crate::raw::estack::WStack;
+use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, SavedEQueue, WStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FUN, HEAP_BITS, HeapAlloc, MAP,
     Node, RECORD, REF, SUB_BITS, Term, TermError, size_object,
 };
-use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -228,62 +227,6 @@ fn immediate_head(term: Term) -> Option<(Term, Term)> {
         }
     }
     None
-}
-
-const COPY_QUEUE_INLINE: usize = 16;
-
-/// The frame-local FIFO used by `copy_shared_perform_x`.
-struct CopyQueue {
-    inline: [u64; COPY_QUEUE_INLINE],
-    front: usize,
-    len: usize,
-    overflow: Option<VecDeque<u64>>,
-}
-
-impl CopyQueue {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            inline: [0; COPY_QUEUE_INLINE],
-            front: 0,
-            len: 0,
-            overflow: None,
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, word: u64) {
-        if let Some(overflow) = &mut self.overflow {
-            overflow.push_back(word);
-        } else if self.len < COPY_QUEUE_INLINE {
-            let index = (self.front + self.len) % COPY_QUEUE_INLINE;
-            self.inline[index] = word;
-            self.len += 1;
-        } else {
-            let mut overflow = VecDeque::with_capacity(COPY_QUEUE_INLINE * 2);
-            for offset in 0..self.len {
-                overflow.push_back(self.inline[(self.front + offset) % COPY_QUEUE_INLINE]);
-            }
-            overflow.push_back(word);
-            self.front = 0;
-            self.len = 0;
-            self.overflow = Some(overflow);
-        }
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) -> Option<u64> {
-        if let Some(overflow) = &mut self.overflow {
-            return overflow.pop_front();
-        }
-        if self.len == 0 {
-            return None;
-        }
-        let word = self.inline[self.front];
-        self.front = (self.front + 1) % COPY_QUEUE_INLINE;
-        self.len -= 1;
-        Some(word)
-    }
 }
 
 /// Copy an Erlang term after sizing its entire reachable object graph.
@@ -582,6 +525,10 @@ pub struct ShCopy {
     /// `shtable`: four words per shared object (old head or header, old tail, forwarding
     /// pointer, back pointer), closed by a sentinel entry.
     shtable: WStack<u64, DEF_ESTACK_SIZE>,
+    /// `queue_default`: the default array of the breadth-first queue.
+    queue_default: [MaybeUninit<u64>; DEF_EQUEUE_SIZE],
+    /// `queue_start` and `queue_end` once the first half grew the queue.
+    queue: SavedEQueue,
     literal_size: usize,
     copy_literals: bool,
     purge: LiteralAreas,
@@ -594,6 +541,8 @@ impl ShCopy {
         Self {
             bitstore: WStack::new(),
             shtable: WStack::new(),
+            queue_default: [MaybeUninit::uninit(); DEF_EQUEUE_SIZE],
+            queue: SavedEQueue::new(),
             literal_size: 0,
             copy_literals,
             purge,
@@ -1168,7 +1117,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
         return 0;
     }
     let empty_tuple_literal = crate::global_empty_tuple().0;
-    let mut queue = CopyQueue::new();
+    let mut queue = ErtsEQueue::new(&mut info.queue_default);
     let mut bits = BitStorePut {
         stack: &mut info.bitstore,
         buffer: 0,
@@ -1216,7 +1165,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                             }
                             sum += 2;
                             if !is_const(head) {
-                                queue.push(head);
+                                queue.put(head);
                             }
                             obj = tail;
                             continue;
@@ -1257,7 +1206,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                                     for index in 1..=arity {
                                         let child = *ptr.add(index);
                                         if !is_const(child) {
-                                            queue.push(child);
+                                            queue.put(child);
                                         }
                                     }
                                 }
@@ -1267,7 +1216,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                                     for index in 0..num_free {
                                         let child = *ptr.add(2 + index);
                                         if !is_const(child) {
-                                            queue.push(child);
+                                            queue.put(child);
                                         }
                                     }
                                 }
@@ -1276,7 +1225,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                                     let underlying = (orig - 2) as *const u64;
                                     let orig_hdr = unmarked_header(*underlying, shtable.as_slice());
                                     if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
-                                        queue.push(orig);
+                                        queue.put(orig);
                                         sum += ERL_SUB_BITS_SIZE;
                                     } else {
                                         // A match context over a heap bitstring: a blunt copy
@@ -1291,7 +1240,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                                     for index in crate::hamt::child_range(hdr, words) {
                                         let child = *ptr.add(index);
                                         if !is_const(child) {
-                                            queue.push(child);
+                                            queue.put(child);
                                         }
                                     }
                                 }
@@ -1306,10 +1255,10 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                     &format!("size_shared: bad tag for {obj:#x}"),
                 ),
             }
-            match queue.pop() {
-                Some(next) => obj = next,
-                None => break,
+            if queue.is_empty() {
+                break;
             }
+            obj = queue.get();
         }
     }
     // The sentinel entry, then the persistent state.
@@ -1318,6 +1267,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
     shtable.push(0);
     shtable.push(0);
     bits.close();
+    queue.save(&mut info.queue);
     sum + info.literal_size
 }
 
@@ -1367,7 +1317,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
         bitoffs: 0,
     };
     let table = info.shtable.as_mut_slice().as_mut_ptr();
-    let mut queue = CopyQueue::new();
+    let mut queue = ErtsEQueue::from_saved(&mut info.queue_default, &info.queue);
     let mut obj = obj.0;
     let mut result = 0;
     let mut resp: *mut u64 = &mut result;
@@ -1441,7 +1391,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                         if is_const(head) {
                             *hp = head;
                         } else {
-                            queue.push(head);
+                            queue.put_unchecked(head);
                             *hp = HEAP_ELEM_TO_BE_FILLED;
                         }
                         *resp = (hp as u64) | 1;
@@ -1469,9 +1419,6 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                             break 'cleanup_next;
                         }
                         let mut hdr = *ptr;
-                        // While a shared object is copied its header is the real one, so the
-                        // off-heap helpers read a valid object; it is marked processed after.
-                        let mut processed_mark = None;
                         match hdr & 3 {
                             BOXED_SHARED_PROCESSED => {
                                 let e = (hdr >> 2) as usize;
@@ -1480,11 +1427,10 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                             }
                             BOXED_SHARED_UNPROCESSED => {
                                 let e = (hdr >> 2) as usize;
+                                *ptr = (hdr - (hdr & 3)) + BOXED_SHARED_PROCESSED;
                                 hdr = *entry(e) - BOXED_VISITED;
                                 *entry(e) = hdr;
                                 *entry(e + 2) = hp as u64;
-                                *ptr = hdr;
-                                processed_mark = Some(((e as u64) << 2) | BOXED_SHARED_PROCESSED);
                             }
                             BOXED_VISITED => {
                                 hdr -= BOXED_VISITED;
@@ -1503,7 +1449,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                     if is_const(child) {
                                         *hp = child;
                                     } else {
-                                        queue.push(child);
+                                        queue.put_unchecked(child);
                                         *hp = HEAP_ELEM_TO_BE_FILLED;
                                     }
                                     hp = hp.add(1);
@@ -1516,7 +1462,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 for index in 0..num_free {
                                     let mut child = *ptr.add(2 + index);
                                     if !is_const(child) {
-                                        queue.push(child);
+                                        queue.put_unchecked(child);
                                         child = HEAP_ELEM_TO_BE_FILLED;
                                     }
                                     *hp.add(2 + index) = child;
@@ -1536,7 +1482,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 for index in children {
                                     let mut child = *ptr.add(index);
                                     if !is_const(child) {
-                                        queue.push(child);
+                                        queue.put_unchecked(child);
                                         child = HEAP_ELEM_TO_BE_FILLED;
                                     }
                                     *hp.add(index) = child;
@@ -1565,7 +1511,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                     info.shtable.as_slice(),
                                 );
                                 if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
-                                    queue.push(orig);
+                                    queue.put_unchecked(orig);
                                     std::ptr::copy_nonoverlapping(ptr, hp, ERL_SUB_BITS_SIZE);
                                     *hp = hdr;
                                     *hp.add(4) = HEAP_ELEM_TO_BE_FILLED;
@@ -1577,12 +1523,16 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 }
                             }
                             EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
+                                let thing = hp;
                                 hp = copy_off_heap_thing(ptr, hdr, resp, hp, dst, false);
+                                // The source header may carry the processed mark.
+                                *thing = hdr;
                             }
                             REF if crate::is_magic_ref_thing_with_hdr(hdr, *ptr.add(1)) => {
                                 let owner = crate::MagicBin::thing_owner(*ptr.add(1), true);
                                 let thing = hp;
                                 hp = copy_off_heap_thing(ptr, hdr, resp, hp, dst, true);
+                                *thing = hdr;
                                 dst.link_magic_ref(thing, owner);
                             }
                             _ => {
@@ -1593,9 +1543,6 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 hp = hp.add(words);
                             }
                         }
-                        if let Some(mark) = processed_mark {
-                            *ptr = mark;
-                        }
                     }
                     3 => *resp = obj,
                     _ => crate::erl_init::erts_exit(
@@ -1605,10 +1552,10 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                 }
             }
             // cleanup_next: the next queued object goes to the next unfilled slot.
-            let Some(next) = queue.pop() else {
+            if queue.is_empty() {
                 break;
-            };
-            obj = next;
+            }
+            obj = queue.get();
             loop {
                 debug_assert!(hscan < hp);
                 let word = *hscan;
@@ -1686,7 +1633,8 @@ pub fn size_shared(obj: Term) -> usize {
     let saved_obj = obj.0;
     let mut obj = obj.0;
     let mut sum = 0;
-    let mut queue = CopyQueue::new();
+    let mut queue_default = [MaybeUninit::uninit(); DEF_EQUEUE_SIZE];
+    let mut queue = ErtsEQueue::new(&mut queue_default);
     let mut stack = WStack::<u64, DEF_WSTACK_SIZE>::new();
     let mut bits = BitStorePut {
         stack: &mut stack,
@@ -1719,7 +1667,7 @@ pub fn size_shared(obj: Term) -> usize {
                             }
                             sum += 2;
                             if !is_const(head) {
-                                queue.push(head);
+                                queue.put(head);
                             }
                             obj = tail;
                             continue;
@@ -1742,10 +1690,10 @@ pub fn size_shared(obj: Term) -> usize {
                     &format!("size_shared: bad tag for {obj:#x}"),
                 ),
             }
-            match queue.pop() {
-                Some(next) => obj = next,
-                None => break,
+            if queue.is_empty() {
+                break;
             }
+            obj = queue.get();
         }
 
         // cleanup:
@@ -1787,7 +1735,7 @@ pub fn size_shared(obj: Term) -> usize {
                         };
                         if !clean {
                             if !is_const(head) {
-                                queue.push(head);
+                                queue.put(head);
                             }
                             obj = tail;
                             continue;
@@ -1812,10 +1760,10 @@ pub fn size_shared(obj: Term) -> usize {
                     &format!("size_shared: bad tag for {obj:#x}"),
                 ),
             }
-            match queue.pop() {
-                Some(next) => obj = next,
-                None => break,
+            if queue.is_empty() {
+                break;
             }
+            obj = queue.get();
         }
     }
     sum
@@ -1825,11 +1773,12 @@ pub fn size_shared(obj: Term) -> usize {
 /// the cleanup loop only queues its children, except for HAMT nodes, whose words it adds a
 /// second time (copy.c:607).
 // Port of erts/emulator/beam/copy.c:383-479 and copy.c:546-622, OTP-29.1.1.
+#[inline(always)]
 unsafe fn size_shared_children(
     hdr: u64,
     ptr: *const u64,
     sum: &mut usize,
-    queue: &mut CopyQueue,
+    queue: &mut ErtsEQueue<'_, DEF_EQUEUE_SIZE>,
     counting: bool,
 ) {
     let mut add = |words: usize| {
@@ -1839,7 +1788,7 @@ unsafe fn size_shared_children(
     };
     let mut put = |child: u64| {
         if !is_const(child) {
-            queue.push(child);
+            queue.put(child);
         }
     };
     // SAFETY: `ptr` is the live boxed object `hdr` describes, with its header marked.

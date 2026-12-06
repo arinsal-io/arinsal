@@ -292,6 +292,206 @@ fn free_grown_estack(alloc_type: ErtsAlcType, start: *mut u8) {
     );
 }
 
+/// `DEF_EQUEUE_SIZE`.
+pub const DEF_EQUEUE_SIZE: usize = 16;
+
+/// A FIFO ring whose pointers address a local `DECLARE_EQUEUE` array or its grown block.
+// Port of erts/emulator/beam/global.h:828-895 (ErtsEQueue, DECLARE_EQUEUE, EQUEUE_PUT,
+// EQUEUE_ISEMPTY, EQUEUE_GET, DESTROY_EQUEUE), OTP-29.1.1.
+pub struct ErtsEQueue<'a, const N: usize> {
+    start: *mut u64,
+    front: *mut u64,
+    back: *mut u64,
+    possibly_empty: bool,
+    end: *mut u64,
+    default_equeue: *mut u64,
+    alloc_type: ErtsAlcType,
+    /// Whether dropping the queue frees a grown block; a queue opened from saved info does not
+    /// own it.
+    owns_block: bool,
+    inline: PhantomData<&'a mut [MaybeUninit<u64>; N]>,
+}
+
+/// The queue fields of `erts_shcopy_t` between the two halves of a shared copy: the block
+/// the first half grew the queue into, or `None` for the default array.
+pub struct SavedEQueue {
+    grown: Option<(NonNull<u64>, usize)>,
+    alloc_type: ErtsAlcType,
+}
+
+impl SavedEQueue {
+    /// `info.queue_start = info.queue_default`.
+    pub const fn new() -> Self {
+        Self {
+            grown: None,
+            alloc_type: ErtsAlcType::ESTACK,
+        }
+    }
+}
+
+impl Default for SavedEQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SavedEQueue {
+    /// The queue part of `DESTROY_SHCOPY`.
+    fn drop(&mut self) {
+        if let Some((start, _)) = self.grown {
+            free_grown_estack(self.alloc_type, start.as_ptr().cast());
+        }
+    }
+}
+
+impl<'a, const N: usize> ErtsEQueue<'a, N> {
+    /// `DECLARE_EQUEUE`: an empty ring over its caller-owned array.
+    #[inline(always)]
+    pub fn new(default: &'a mut [MaybeUninit<u64>; N]) -> Self {
+        let range = default.as_mut_ptr_range();
+        let start = range.start.cast::<u64>();
+        Self {
+            start,
+            front: start,
+            back: start,
+            possibly_empty: true,
+            end: range.end.cast::<u64>(),
+            default_equeue: start,
+            alloc_type: ErtsAlcType::ESTACK,
+            owns_block: true,
+            inline: PhantomData,
+        }
+    }
+
+    /// `DECLARE_EQUEUE_FROM_INFO`: an empty ring over the array the first half of a shared
+    /// copy left in `saved`, large enough for every [`Self::put_unchecked`] of the second half.
+    /// `saved` keeps the block.
+    #[inline(always)]
+    pub fn from_saved(default: &'a mut [MaybeUninit<u64>; N], saved: &SavedEQueue) -> Self {
+        let mut queue = Self::new(default);
+        if let Some((start, words)) = saved.grown {
+            queue.start = start.as_ptr();
+            queue.front = queue.start;
+            queue.back = queue.start;
+            queue.end = queue.start.wrapping_add(words);
+            queue.alloc_type = saved.alloc_type;
+            queue.owns_block = false;
+        }
+        queue
+    }
+
+    /// Store the queue's array in `saved` for the second half of a shared copy
+    /// (`info->queue_start = s.start; info->queue_end = s.end`).
+    pub fn save(mut self, saved: &mut SavedEQueue) {
+        debug_assert!(saved.grown.is_none());
+        if self.owns_block && self.start != self.default_equeue {
+            let words = (self.end as usize - self.start as usize) / 8;
+            saved.grown = NonNull::new(self.start).map(|start| (start, words));
+            saved.alloc_type = self.alloc_type;
+            self.owns_block = false;
+        }
+    }
+
+    /// `EQUEUE_PUT_UNCHECKED`: the ring has room, as the first half of the copy sized it.
+    #[inline(always)]
+    pub fn put_unchecked(&mut self, x: u64) {
+        debug_assert!(
+            self.back != self.front || self.possibly_empty,
+            "equeue overflow"
+        );
+        self.possibly_empty = false;
+        // SAFETY: `back` is a slot of the ring below `end`, and the ring has room.
+        unsafe {
+            self.back.write(x);
+            self.back = self.back.add(1);
+        }
+        if self.back == self.end {
+            self.back = self.start;
+        }
+    }
+
+    /// `EQUEUE_ISEMPTY`.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.back == self.front && self.possibly_empty
+    }
+
+    /// `EQUEUE_PUT`.
+    #[inline(always)]
+    pub fn put(&mut self, x: u64) {
+        if self.back == self.front && !self.possibly_empty {
+            self.grow();
+        }
+        self.possibly_empty = false;
+        // SAFETY: `back` is a slot of the ring below `end`; the ring is not full.
+        unsafe {
+            self.back.write(x);
+            self.back = self.back.add(1);
+        }
+        if self.back == self.end {
+            self.back = self.start;
+        }
+    }
+
+    /// `EQUEUE_GET`; callers check [`Self::is_empty`] first.
+    #[inline(always)]
+    pub fn get(&mut self) -> u64 {
+        debug_assert!(!self.is_empty());
+        self.possibly_empty = true;
+        // SAFETY: the ring is not empty, so `front` addresses a queued word below `end`, and
+        // the slot after it is in the ring or its end.
+        let x = unsafe {
+            let x = self.front.read();
+            self.front = self.front.add(1);
+            x
+        };
+        if self.front == self.end {
+            self.front = self.start;
+        }
+        x
+    }
+
+    // Port of erts/emulator/beam/utils.c:290-308 (erl_grow_equeue), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let old_size = (self.end as usize - self.start as usize) / 8;
+        let new_size = old_size * 2;
+        let first_part = (self.end as usize - self.front as usize) / 8;
+        let second_part = (self.back as usize - self.start as usize) / 8;
+        let new_bytes = new_size * 8;
+        let new_ptr = erts_alloc_fnf(self.alloc_type, new_bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(self.alloc_type, new_bytes))
+            .as_ptr()
+            .cast::<u64>();
+        debug_assert!(self.back == self.front);
+        // SAFETY: the full ring holds `first_part` words from `front` to `end` and
+        // `second_part` from `start` to `back`; the new block has room for `new_size` words.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.front, new_ptr, first_part);
+            std::ptr::copy_nonoverlapping(self.start, new_ptr.add(first_part), second_part);
+            self.end = new_ptr.add(new_size);
+            self.back = new_ptr.add(old_size);
+        }
+        if self.owns_block && self.start != self.default_equeue {
+            free_grown_estack(self.alloc_type, self.start.cast());
+        }
+        self.owns_block = true;
+        self.start = new_ptr;
+        self.front = new_ptr;
+    }
+}
+
+impl<const N: usize> Drop for ErtsEQueue<'_, N> {
+    /// `DESTROY_EQUEUE`.
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.owns_block && self.start != self.default_equeue {
+            free_grown_estack(self.alloc_type, self.start.cast());
+        }
+    }
+}
+
 /// A work stack of `T` with a default array of `N` entries (DEF_ESTACK_SIZE for `N = 16`).
 pub struct WStack<T, const N: usize> {
     /// `sp - start`: entries in use.
