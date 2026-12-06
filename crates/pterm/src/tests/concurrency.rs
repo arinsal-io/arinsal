@@ -1,15 +1,11 @@
-use arinsal_term_test_symbols as _;
-
-mod common;
-
-use common::Updater;
+use super::Updater;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
+use crate::Store;
 use arinsal_etf::OwnedTerm;
-use arinsal_pterm::Store;
 use arinsal_term::{Term, TermBuilder, VecHeap, to_owned};
 
 struct DoneOnDrop<'a>(&'a AtomicBool);
@@ -35,9 +31,9 @@ fn tuple_pair(value: Term) -> (i64, i64) {
 fn finish_unblocked_areas(store: &Store) {
     loop {
         match store.collector_switch() {
-            arinsal_pterm::RlaSwitch::Publish { .. } => {}
-            arinsal_pterm::RlaSwitch::Done => return,
-            arinsal_pterm::RlaSwitch::Wait => {
+            crate::RlaSwitch::Publish { .. } => {}
+            crate::RlaSwitch::Done => return,
+            crate::RlaSwitch::Wait => {
                 panic!("unblocked test store entered the wait state")
             }
         }
@@ -144,7 +140,7 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
     similar_asserts::assert_eq!(store.retired_count(), 1);
     similar_asserts::assert_eq!(
         store.collector_switch(),
-        arinsal_pterm::RlaSwitch::Publish { new_area: true }
+        crate::RlaSwitch::Publish { new_area: true }
     );
     let address = arinsal_term::raw::copy_literal_area_ptr();
     let first_area = arinsal_term::copy_literal_areas();

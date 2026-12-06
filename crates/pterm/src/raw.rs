@@ -307,6 +307,10 @@ impl Store {
     /// # Safety
     /// `data` is this store's scheduled delete op and its thread-progress point has passed.
     pub unsafe fn scheduled_deleter(&self, data: *mut ()) -> usize {
+        self.run_deletes(data)
+    }
+
+    pub(super) fn run_deletes(&self, data: *mut ()) -> usize {
         let list = self.delete_queue.ready(data);
         let mut retired = 0;
         for op in list {

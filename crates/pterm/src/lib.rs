@@ -7,6 +7,11 @@
 //! collector walks the process table.
 // Port of erts/emulator/beam/erl_bif_persistent.c and beam_bif_load.c, OTP-29.1.1.
 mod raw;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+use arinsal_term_test_symbols as _;
 
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};

@@ -1,16 +1,12 @@
-use arinsal_term_test_symbols as _;
-
-mod common;
-
-use common::Updater;
+use super::Updater;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
+use crate::{RlaSwitch, Store};
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
-use arinsal_pterm::{RlaSwitch, Store};
 use arinsal_term::{Term, TermBuilder, VecHeap, to_owned};
 
 fn pair(term: Term) -> (i64, i64) {
@@ -218,7 +214,7 @@ fn info_matches_erl() {
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let mut updater = Updater::new(&store);
-    let baseline = common::info(&store);
+    let baseline = super::info(&store);
     let ref_baseline = info_fields(reference.call("persistent_term", "info", &[]));
     let key = Term::small(81).unwrap();
     updater.put(key, Term::small(82).unwrap()).unwrap();
@@ -227,7 +223,7 @@ fn info_matches_erl() {
         "put",
         &[OwnedTerm::Int(81), OwnedTerm::Int(82)],
     );
-    let actual = common::info(&store);
+    let actual = super::info(&store);
     let expected = info_fields(reference.call("persistent_term", "info", &[]));
     similar_asserts::assert_eq!(
         actual.0 as i64 - baseline.0 as i64,
@@ -267,9 +263,9 @@ fn put_same_value_is_noop_like_erl() {
     let key = Term::small(101).unwrap();
     let value = Term::small(102).unwrap();
     updater.put(key, value).unwrap();
-    let after_first = common::info(&store);
+    let after_first = super::info(&store);
     updater.put(key, value).unwrap();
-    similar_asserts::assert_eq!(common::info(&store), after_first);
+    similar_asserts::assert_eq!(super::info(&store), after_first);
 
     let args = [OwnedTerm::Int(101), OwnedTerm::Int(102)];
     similar_asserts::assert_eq!(
