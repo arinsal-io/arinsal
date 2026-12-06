@@ -206,7 +206,8 @@ impl ErtsProcLockWaiter {
 #[cfg(target_os = "macos")]
 #[repr(C)]
 pub struct ThreadEvent {
-    event: std::pin::Pin<Box<raw::DarwinEvent>>,
+    /// `ethr_event`, held inline as in `erts_tse_t`.
+    event: raw::DarwinEvent,
     /// The process lock waiter fields of `erts_tse_t`.
     pub waiter: ErtsProcLockWaiter,
 }
@@ -246,7 +247,7 @@ impl ThreadEvent {
         #[cfg(target_os = "macos")]
         {
             Self {
-                event: Box::pin(raw::DarwinEvent::new()),
+                event: raw::DarwinEvent::new(),
                 waiter: ErtsProcLockWaiter::new(),
             }
         }
@@ -261,7 +262,7 @@ impl ThreadEvent {
 
     #[cfg(target_os = "macos")]
     fn event(&self) -> std::pin::Pin<&raw::DarwinEvent> {
-        self.event.as_ref()
+        std::pin::Pin::new(&self.event)
     }
 
     #[cfg(not(target_os = "macos"))]
