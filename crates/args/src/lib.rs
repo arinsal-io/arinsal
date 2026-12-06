@@ -1986,6 +1986,8 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
         "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+zebwt", "+hmbs", "+hms",
         "+hpds", "+Dibpl", "+JDdump", "+dcg", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc",
         "+pa", "+SP", "+S", "+P", "+Q", "+t", "+C", "+c", "+rg",
+        // erl_init.c reads these with get_arg(argv[i]+2, argv[i+1], &i): `+A0` as `+A 0`.
+        "+A", "+a", "+e", "+i", "+n", "+R", "+W",
     ];
     for prefix in PREFIXES {
         if let Some(rest) = token.strip_prefix(prefix) {
