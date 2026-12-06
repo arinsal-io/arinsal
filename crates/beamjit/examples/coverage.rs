@@ -3,6 +3,7 @@
 //! fails the build and there is nothing to report at run time.
 #[cfg(target_arch = "aarch64")]
 use arinsal_beamjit::coverage;
+use arinsal_term_test_symbols as _;
 
 #[cfg(target_arch = "aarch64")]
 fn main() {
