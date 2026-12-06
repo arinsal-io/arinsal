@@ -1,4 +1,4 @@
-//! Child processes of a test process that hosts the in-process node.
+//! Child processes of tests, above all of a test process that hosts the in-process node.
 //!
 //! Once that node boots, SIGCHLD is ignored as in erts (sys.c `erts_sys_unix_later_init`).
 //! Linux then reaps an exited child itself, and a blocking `waitpid` on it fails with ECHILD.
@@ -94,13 +94,19 @@ impl ChildExt for Child {
 /// it: `-s`/`--signal`, `-k`/`--kill-after`, `--preserve-status` and `--foreground`, exit status
 /// 124 on a timeout and the command's own process group unless `--foreground`.
 pub fn timeout() -> Command {
+    // By absolute path: some tests give the command a PATH of their own, which `Command` would
+    // search instead of this process's.
     #[cfg(target_os = "linux")]
     {
-        Command::new("timeout")
+        let program = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join("timeout"))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| "timeout".into());
+        Command::new(program)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut command = Command::new("perl");
+        let mut command = Command::new("/usr/bin/perl");
         command.args(["-e", TIMEOUT_PL, "--"]);
         command
     }

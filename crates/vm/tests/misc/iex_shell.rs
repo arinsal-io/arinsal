@@ -2,7 +2,7 @@ use arinsal_difftest::child::ChildExt as _;
 use similar_asserts::assert_eq;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -63,10 +63,10 @@ fn env_path(shim: bool) -> String {
 }
 
 fn run(args: &[&str], input: &str, path: String, cwd: Option<&Path>) -> Output {
-    let mut command = Command::new("/bin/sh");
+    let mut command = arinsal_difftest::child::timeout();
     command
-        .arg("-c")
-        .arg("ulimit -u 1200; exec timeout 120 iex \"$@\"")
+        .args(["120", "/bin/sh", "-c"])
+        .arg("ulimit -u 1200; exec iex \"$@\"")
         .arg("iex_shell_test")
         .args(args)
         .env("PATH", path)
@@ -166,12 +166,12 @@ fn iex_shell_pty_banner_and_prompts_match_otp() {
         .unwrap_or_else(|error| error.into_inner());
     fn pty(path: String) -> Output {
         let script = if cfg!(target_os = "linux") {
-            "ulimit -u 1200; exec timeout 120 script -q -c iex /dev/null"
+            "ulimit -u 1200; exec script -q -c iex /dev/null"
         } else {
-            "ulimit -u 1200; exec timeout 120 script -q /dev/null iex"
+            "ulimit -u 1200; exec script -q /dev/null iex"
         };
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
+        let mut child = arinsal_difftest::child::timeout()
+            .args(["120", "/bin/sh", "-c"])
             .arg(script)
             .env("PATH", path)
             .env_remove("ERL_ROOTDIR")

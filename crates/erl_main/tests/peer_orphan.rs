@@ -72,7 +72,7 @@ fn wait_for_exit(pid: u32, duration: Duration) -> bool {
 }
 
 fn erl_path() -> String {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "10",
             "erl",
@@ -103,7 +103,7 @@ fn start_peer_parent(executable: &str, label: &str, standard_io: bool) -> (Child
          file:write_file(\"{path_string}\",[rpc:call(Node,os,getpid,[]),\"\\n\"],[append]), timer:sleep(infinity)."
     );
     let parent_name = format!("peer_orphan_parent_{}@127.0.0.1", label);
-    let child = Command::new("timeout")
+    let child = arinsal_difftest::child::timeout()
         .args([
             "60",
             executable,
@@ -156,7 +156,7 @@ fn detached_sigterm_stops_node(executable: &str, label: &str) {
         "file:write_file(\"{}\",os:getpid()), timer:sleep(infinity).",
         path.to_string_lossy()
     );
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "30",
             executable,

@@ -1264,9 +1264,9 @@ impl crate::CP<'_> {
 mod tests {
     use super::*;
     use crate::unique::ordinary_ref_words;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
-    use std::{cell::RefCell, process::Command};
 
     struct DropMessage(Arc<AtomicBool>);
 
@@ -1540,7 +1540,7 @@ mod tests {
         // Each process stays alive until both have cancelled: a process that exits first
         // cancels its own timer (erl_hl_timer.c erts_cancel_proc_timers via erts_do_exit_process),
         // and the peer's cancel_timer then returns false in erts too.
-        let reference = Command::new("timeout")
+        let reference = arinsal_difftest::child::timeout()
             .args([
                 "60",
                 "erl",

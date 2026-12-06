@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn otp_include() -> PathBuf {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .arg("30")
         .arg("erl")
         .args([
@@ -56,7 +56,10 @@ fn stolen_main_thread_matches_otp() {
         .expect("cc");
     assert!(status.success(), "compile test driver");
 
-    let expected = run(Command::new("timeout").arg("60").arg("erl"), &dir);
+    let expected = run(
+        arinsal_difftest::child::timeout().arg("60").arg("erl"),
+        &dir,
+    );
     assert!(expected.status.success(), "erl: {expected:?}");
     assert_eq!(
         expected.stdout, b"49\n",
@@ -64,7 +67,7 @@ fn stolen_main_thread_matches_otp() {
     );
 
     let actual = run(
-        Command::new("timeout")
+        arinsal_difftest::child::timeout()
             .arg("60")
             .arg(env!("CARGO_BIN_EXE_arinsal")),
         &dir,

@@ -14,6 +14,7 @@ members = [
     "crates/term",
     "crates/term_test_symbols",
     "crates/difftest",
+    "crates/test_child",
     "crates/arith",
     "crates/maps",
     "crates/bits",
@@ -52,6 +53,7 @@ arinsal_beam = { path = "crates/beam" }
 arinsal_float = { path = "crates/float" }
 arinsal_term = { path = "crates/term" }
 arinsal_difftest = { path = "crates/difftest" }
+arinsal_test_child = { path = "crates/test_child" }
 arinsal_arith = { path = "crates/arith" }
 arinsal_maps = { path = "crates/maps" }
 arinsal_bits = { path = "crates/bits" }

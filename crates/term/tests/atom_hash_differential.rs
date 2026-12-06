@@ -4,14 +4,12 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use std::process::Command;
-
 use arinsal_term::{
     AtomEncoding, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, Term, global_atoms, internal_hash,
 };
 
 fn erl_stdout(expr: &str) -> Option<String> {
-    let output = Command::new("timeout")
+    let output = arinsal_test_child::timeout()
         .args(["60", "erl", "-noshell", "-eval", expr])
         .output()
         .ok()?;

@@ -636,9 +636,8 @@ fn heap_bits_words(num_bits: usize) -> usize {
 fn size_object_estack_growth_matches_erts() {
     use crate::{TermBuilder, VecHeap};
     use std::io::ErrorKind;
-    use std::process::Command;
 
-    let output = match Command::new("timeout")
+    let output = match arinsal_test_child::timeout()
         .args([
             "30",
             "erl",

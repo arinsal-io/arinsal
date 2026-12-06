@@ -4167,7 +4167,7 @@ mod tests {
         use OwnedTerm as O;
 
         fn startup_term(program: &std::path::Path, arguments: &[&str], eval: &str) -> O {
-            let output = std::process::Command::new("timeout")
+            let output = arinsal_difftest::child::timeout()
                 .args(["-s", "KILL", "120"])
                 .arg(program)
                 .args(arguments)

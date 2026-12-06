@@ -73,7 +73,6 @@ pub(crate) fn os_string(bytes: &[u8]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::{erts_sys_env_init, get};
-    use std::process::Command;
 
     #[test]
     fn osenv_inherited_duplicate_keys_match_otp() {
@@ -91,7 +90,11 @@ mod tests {
         }
 
         let path = format!("PATH={}", std::env::var("PATH").expect("PATH"));
-        let expected = Command::new("timeout")
+        // The release's own `erl`: a version manager's `erl` shim needs the cleared $HOME.
+        let erl = arinsal_difftest::reference::otp_root()
+            .expect("reference OTP root")
+            .join("bin/erl");
+        let expected = arinsal_difftest::child::timeout()
             .args([
                 "60",
                 "env",
@@ -100,8 +103,8 @@ mod tests {
                 "ARINSAL_OSENV_DUP=last",
             ])
             .arg(&path)
+            .arg(&erl)
             .args([
-                "erl",
                 "-noshell",
                 "-eval",
                 "io:format(\"OSENV_VALUE=~s~n\", [os:getenv(\"ARINSAL_OSENV_DUP\")]), halt().",
@@ -115,7 +118,7 @@ mod tests {
         );
 
         let test_binary = std::env::current_exe().expect("test binary path");
-        let actual = Command::new("timeout")
+        let actual = arinsal_difftest::child::timeout()
             .args([
                 "60",
                 "env",

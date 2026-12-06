@@ -29,15 +29,8 @@ fn otp_root() -> PathBuf {
         .expect("reference OTP is required; set ARINSAL_OTP_ROOT or put erl on PATH")
 }
 
-fn timeout_program() -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| directory.join("timeout"))
-        .find(|candidate| candidate.is_file())
-        .expect("timeout must be installed to bound child processes")
-}
-
 fn timed(command: Command, seconds: &str) -> Output {
-    let mut timeout = Command::new(timeout_program());
+    let mut timeout = arinsal_difftest::child::timeout();
     timeout
         .arg(seconds)
         .arg(command.get_program())
