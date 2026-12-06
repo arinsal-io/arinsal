@@ -95,12 +95,12 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
     #[inline(always)]
     pub fn new(default: &'a mut [MaybeUninit<T>; N]) -> Self {
         let () = Self::ALIGNED;
-        let start = default.as_mut_ptr().cast::<T>();
+        let range = default.as_mut_ptr_range();
+        let start = range.start.cast::<T>();
         Self {
             start,
             sp: start,
-            // SAFETY: the `N`-element array contains `N` aligned `MaybeUninit<T>` slots.
-            end: unsafe { start.add(N) },
+            end: range.end.cast::<T>(),
             default: start,
             alloc_type: ErtsAlcType::ESTACK,
             inline: PhantomData,
@@ -288,10 +288,9 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
             start
         };
         self.start = start;
-        // SAFETY: the allocator returned `new_size` entries.
-        self.end = unsafe { start.add(new_size) };
-        // SAFETY: `used <= new_size`, and the allocator returned `new_size` entries.
-        self.sp = unsafe { start.add(used) };
+        // The allocator returned `new_size` entries, and `used <= new_size`.
+        self.end = start.wrapping_add(new_size);
+        self.sp = start.wrapping_add(used);
     }
 }
 
