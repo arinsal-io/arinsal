@@ -1528,11 +1528,14 @@ fn internal_state_get_body(
             Ok(Term::atom(arinsal_term::atoms::FALSE))
         }
         // Port of erl_bif_info.c:4503 (`ERTS_HAVE_TRY_CATCH && ERTS_SYS_SUSPEND_SIGNAL`).
-        Some("scheduler_dump") => Ok(Term::atom(if cfg!(unix) {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        })),
+        // erl_unix_sys.h defines ERTS_HAVE_TRY_CATCH only `!defined(__APPLE__)`.
+        Some("scheduler_dump") => Ok(Term::atom(
+            if cfg!(all(unix, not(target_vendor = "apple"))) {
+                arinsal_term::atoms::TRUE
+            } else {
+                arinsal_term::atoms::FALSE
+            },
+        )),
         Some("debugger_support") => Ok(Term::atom(if crate::trace_bp::debugger_supported() {
             arinsal_term::atoms::TRUE
         } else {

@@ -177,7 +177,7 @@ fn jd_dump_is_a_typed_emulator_flag() {
 fn accepted_ignored_flags_are_reported() {
     let launch = parse(
         &[
-            "erl", "+A", "8", "+K", "true", "+sbt", "db", "+Muas", "ageffcbf", "+JPcover", "false",
+            "erl", "+A", "8", "+K", "true", "+sbt", "u", "+Muas", "ageffcbf", "+JPcover", "false",
             "+fnu", "+ec", "+B", "i", "+L", "+v",
         ],
         &environment(),
@@ -193,6 +193,19 @@ fn accepted_ignored_flags_are_reported() {
             .iter()
             .all(|warning| !warning.starts_with("+A ") && !warning.starts_with("+M"))
     );
+}
+
+/// erts_init_scheduler_bind_type_string: without an affinity API erts_bind_to_cpu is -ENOTSUP,
+/// so every bind type but `u` is refused.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn scheduler_bind_types_other_than_unbound_are_not_supported() {
+    assert!(parse(&["erl", "+sbt", "u"], &environment()).is_ok());
+    assert!(matches!(
+        parse(&["erl", "+sbt", "db"], &environment()),
+        Err(ArgsError::ErlDiagnostic(message))
+            if message.starts_with("setting scheduler bind type 'db' failed: not supported\r\n")
+    ));
 }
 
 #[test]

@@ -1577,6 +1577,14 @@ fn parse_emulator_flag(
                     "setting scheduler bind type '{v}' failed: invalid type"
                 )));
             }
+            // erts_init_scheduler_bind_type_string: erts_bind_to_cpu is -ENOTSUP without an
+            // affinity API (no sched_setaffinity on Darwin), so only `u` is accepted there.
+            #[cfg(not(target_os = "linux"))]
+            if v != "u" {
+                return Err(scheduler_diagnostic(format!(
+                    "setting scheduler bind type '{v}' failed: not supported"
+                )));
+            }
             out.scheduler.bind_type = Some(v);
         }
         // Port of erts/emulator/beam/erl_init.c:1648-1667, OTP-29.1.1.

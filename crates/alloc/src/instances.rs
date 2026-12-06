@@ -2430,8 +2430,20 @@ mod tests {
     ) -> (InstanceAllocation, InstanceAllocation) {
         let allocators = Arc::clone(allocators);
         schedulers.run(0, move || {
-            let first = allocators.alloc(15_500_000).unwrap();
-            let live = allocators.alloc(14_000_000).unwrap();
+            // AoffCbf puts the triggers in the lower carrier, which is then abandoned to the
+            // pool with `live` in it. mmap places carriers downward on Linux and upward on
+            // Darwin, so `live` is allocated second on Linux and first on Darwin.
+            #[cfg(not(target_vendor = "apple"))]
+            let (first, live) = {
+                let first = allocators.alloc(15_500_000).unwrap();
+                (first, allocators.alloc(14_000_000).unwrap())
+            };
+            #[cfg(target_vendor = "apple")]
+            let (first, live) = {
+                let live = allocators.alloc(14_000_000).unwrap();
+                (allocators.alloc(15_500_000).unwrap(), live)
+            };
+            assert!(live.allocation_id() < first.allocation_id());
             allocators.write(live, 0, b"carrier migration").unwrap();
             let triggers: Vec<_> = (0..100).map(|_| allocators.alloc(4096).unwrap()).collect();
             for trigger in triggers {
