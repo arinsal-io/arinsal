@@ -687,7 +687,7 @@ pub(crate) extern "C" fn bif_return_trap_2(c_p: *mut ProcessHeader, reg: *mut u6
 }
 
 fn bif_return_trap(p: &mut crate::CP<'_>, value: Term, tag: Term) -> Term {
-    if tag == crate::atom_cache::put("multi_scheduling") {
+    if tag == Term::atom(arinsal_term::atoms::MULTI_SCHEDULING) {
         let state = crate::erts_is_multi_scheduling_blocked();
         if state == "enabled" {
             erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF)
