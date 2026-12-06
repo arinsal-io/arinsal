@@ -233,3 +233,53 @@ fn ddll_driver_list_reload_and_owner_exit_match_erl() {
     std::fs::remove_dir_all(&dir).expect("remove driver directories");
     similar_asserts::assert_eq!(actual, expected);
 }
+
+#[test]
+fn ddll_with_open_ports_matches_otp() {
+    if !common::isolate_dyld_environment("ddll_with_open_ports_matches_otp") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("arinsal-ddll-refs-{}", std::process::id()));
+    let reload = dir.join("reload");
+    std::fs::create_dir_all(&reload).expect("create driver directories");
+    compile_driver(&dir, "smoke_drv", &[]);
+    std::fs::copy(dir.join("smoke_drv.so"), reload.join("smoke_drv.so"))
+        .expect("copy reload fixture");
+    let charlist = |path: &Path| {
+        OwnedTerm::list(
+            path.to_str()
+                .unwrap()
+                .bytes()
+                .map(|b| OwnedTerm::Int(b.into()))
+                .collect(),
+        )
+    };
+    let args = [charlist(&dir), charlist(&reload)];
+
+    let erl = RefErl::start().expect("erl reference node");
+    let source = include_str!("../../../drv/tests/fixtures/ddll_refs.erl");
+    let beam = erl
+        .compile_named("ddll_refs", source, &[])
+        .expect("compile ddll_refs");
+    erl.load("ddll_refs", &beam).expect("load ddll_refs");
+    let options = CallOptions {
+        timeout_ms: Some(90_000),
+        ..CallOptions::default()
+    };
+    let expected = match erl.call_opts("ddll_refs", "run", &args, &options).result {
+        CallResult::Ok(term) => term,
+        other => panic!("ddll_refs on erl: {other:?}"),
+    };
+    drop(erl);
+
+    std::fs::write(dir.join("ddll_refs.beam"), beam).expect("write fixture beam");
+    let mut vm = common::node_with_dir(&dir);
+    let mut heap = arinsal_term::ProcessHeap::with_words(512);
+    let args = args.map(|arg| arinsal_term::from_owned(&arg, &mut heap).expect("driver path term"));
+    let actual = vm
+        .eval_scheduled("ddll_refs", "run", &args, 1)
+        .expect("ddll_refs on Arinsal")
+        .term;
+    std::fs::remove_dir_all(&dir).expect("remove driver directories");
+    similar_asserts::assert_eq!(actual, expected);
+}
