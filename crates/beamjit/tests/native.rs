@@ -38,6 +38,7 @@ fn global_assembler() -> &'static BeamGlobalAssembler {
     GLOBAL_ASSEMBLER.get_or_init(|| {
         arinsal_difftest::start_test_allocators();
         arinsal_term::init_global_literals();
+        arinsal_term::init_atom_table();
         arinsal_loader::beamfile_init();
         raw::init_bif_exports();
         BeamGlobalAssembler::new(ProcessOffsets {
@@ -467,6 +468,7 @@ fn extended_x_ops(bytes: &[u8]) -> std::collections::BTreeSet<String> {
 fn extended_x_fixtures_cover_op_families() {
     arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     arinsal_loader::beamfile_init();
     for (file, required) in [
         (

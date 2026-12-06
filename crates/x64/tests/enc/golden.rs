@@ -38,12 +38,24 @@ fn run(cmd: &mut Command) -> Vec<u8> {
     out.stdout
 }
 
+/// The prefix of the GNU binutils that assemble x86-64: the host's own (`as` of an x86-64 host),
+/// else the `x86_64-linux-gnu-` cross tools. `None` when neither is installed (the host `as` of
+/// an arm64 machine assembles arm64 only).
+fn binutils_prefix() -> Option<&'static str> {
+    ["", "x86_64-linux-gnu-"].into_iter().find(|prefix| {
+        let tool = |name: &str| format!("{prefix}{name}");
+        tool_ok(&tool("as"), "GNU assembler")
+            && tool_ok(&tool("as"), "x86_64")
+            && tool_ok(&tool("objcopy"), "GNU objcopy")
+    })
+}
+
 /// Assembles each line (one instruction, Intel syntax, no `ptr` prefix needed for registers) with
-/// GNU `as --64` and returns the bytes of every line. `None` when GNU binutils are not installed.
+/// GNU `as --64` and returns the bytes of every line. `None` when GNU binutils for x86-64 are not
+/// installed.
 pub fn assemble(lines: &[&str]) -> Option<Vec<Vec<u8>>> {
-    if !tool_ok("as", "GNU assembler") || !tool_ok("objcopy", "GNU objcopy") {
-        return None;
-    }
+    let prefix = binutils_prefix()?;
+    let tool = |name: &str| format!("{prefix}{name}");
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "arinsal-x64-golden-{}-{}",
         std::process::id(),
@@ -56,13 +68,17 @@ pub fn assemble(lines: &[&str]) -> Option<Vec<Vec<u8>>> {
     }
     let (s, o, bin) = (dir.join("g.s"), dir.join("g.o"), dir.join("g.bin"));
     std::fs::write(&s, src).expect("write golden source");
-    run(Command::new("as").arg("--64").arg("-o").arg(&o).arg(&s));
-    run(Command::new("objcopy")
+    run(Command::new(tool("as"))
+        .arg("--64")
+        .arg("-o")
+        .arg(&o)
+        .arg(&s));
+    run(Command::new(tool("objcopy"))
         .args(["-O", "binary", "-j", ".text"])
         .arg(&o)
         .arg(&bin));
     let text = std::fs::read(&bin).expect("read golden text");
-    let syms = String::from_utf8(run(Command::new("nm").arg(&o))).expect("nm output");
+    let syms = String::from_utf8(run(Command::new(tool("nm")).arg(&o))).expect("nm output");
     let mut ends = vec![0usize; lines.len()];
     for sym in syms.lines() {
         let mut parts = sym.split_whitespace();
@@ -98,12 +114,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Encodes every case and compares with the assembler's bytes; panics listing all mismatches.
-/// Without GNU binutils it prints why and checks only that every case encodes.
+/// Without GNU binutils for x86-64 it prints why and checks only that every case encodes.
 pub fn check(cases: &[Case]) {
     let texts: Vec<&str> = cases.iter().map(|(text, _)| *text).collect();
     let expected = assemble(&texts);
     if expected.is_none() {
-        eprintln!("GNU as/objcopy not found: golden bytes not compared (encodings still checked)");
+        eprintln!(
+            "GNU as/objcopy for x86-64 not found: golden bytes not compared (encodings still checked)"
+        );
     }
     let mut failures = Vec::new();
     for (i, (text, encode)) in cases.iter().enumerate() {

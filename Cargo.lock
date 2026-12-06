@@ -286,7 +286,6 @@ dependencies = [
  "arinsal_etf",
  "arinsal_nif",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "similar-asserts",
 ]
@@ -299,7 +298,6 @@ dependencies = [
  "arinsal_etf",
  "arinsal_nif",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "libc",
  "nix",

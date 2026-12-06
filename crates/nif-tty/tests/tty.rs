@@ -1,4 +1,3 @@
-use arinsal_term_test_symbols as _;
 mod common;
 
 use std::fs;

@@ -329,6 +329,12 @@ fn scheduler_count_rejections_match_erl() {
         command.args(&owned);
         apply_env(&mut command, &env);
         let erl = command.output().unwrap();
+        // An online count of 0 means the online CPUs, so `+S 4:0` is rejected only on a host
+        // with more than four of them; where `erl` accepts a case, Arinsal must too.
+        if erl.status.success() {
+            assert!(parse(&argv, &env).is_ok(), "{args:?}: erl accepts it");
+            continue;
+        }
         let (status, text) = parse(&argv, &env)
             .expect_err(&format!("{args:?}: accepted"))
             .exit_report();

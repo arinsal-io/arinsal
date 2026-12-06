@@ -1,5 +1,4 @@
 use arinsal_difftest::child::CommandExt as _;
-use arinsal_term_test_symbols as _;
 mod common;
 
 use std::fs;

@@ -39,6 +39,8 @@ struct Terms {
 
 fn terms() -> Terms {
     arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(2048);
     let mut b = TermBuilder::new(&mut heap);
     let alpha_atom = global_atoms().intern("guard_alpha").unwrap();
@@ -999,6 +1001,8 @@ struct ShapeFixture {
 
 fn shape_fixture() -> ShapeFixture {
     arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(2048);
     let mut b = TermBuilder::new(&mut heap);
     let c = Term::atom(global_atoms().intern("guard_c").unwrap());

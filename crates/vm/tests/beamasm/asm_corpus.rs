@@ -45,7 +45,8 @@ fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
 
 #[test]
 fn otp_and_elixir_corpus_compiles_with_beamasm() {
-    let _node = crate::common::node();
+    // `erl` and `elixir` run before the node boots: after it, SIGCHLD is ignored and their
+    // output would come back with ECHILD instead of an exit status.
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)
@@ -69,6 +70,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
             })
             .expect("Elixir root: set ARINSAL_ELIXIR_ROOT or put elixir on PATH"),
     ];
+    let _node = crate::common::node();
     let mut paths = Vec::new();
     for root in &roots {
         collect_beams(root, &mut paths);
@@ -129,15 +131,16 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
 /// fixtures keep X6+ operands in most op families; `jit_xmem.rs` runs them against `erl`.
 #[test]
 fn extended_x_fixtures_compile_with_beamasm() {
-    let _node = crate::common::node();
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("asm_corpus_xmem");
     std::fs::create_dir_all(&root).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beamjit/tests/fixtures");
-    for (file, module) in [
+    let modules = [
         ("jit_xmem.erl", "jit_xmem"),
         ("jit_xmem_asm.S", "jit_xmem_asm"),
         ("jit_big_range.erl", "jit_big_range"),
-    ] {
+    ];
+    // erlc runs before the node boots, as in otp_and_elixir_corpus_compiles_with_beamasm.
+    for (file, _) in modules {
         let output = std::process::Command::new("erlc")
             .arg("-o")
             .arg(&root)
@@ -149,6 +152,9 @@ fn extended_x_fixtures_compile_with_beamasm() {
             "erlc {file}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    let _node = crate::common::node();
+    for (file, module) in modules {
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
         let compiled = compile_module(&bytes, global_assembler()).unwrap();
         assert!(
@@ -162,7 +168,6 @@ fn extended_x_fixtures_compile_with_beamasm() {
 #[test]
 #[ignore = "benchmark"]
 fn beamasm_compile_time_per_module() {
-    let _node = crate::common::node();
     let dir = std::env::var_os("ARINSAL_BENCH_BEAMS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -170,6 +175,7 @@ fn beamasm_compile_time_per_module() {
                 .expect("elixir on PATH")
                 .join("ebin")
         });
+    let _node = crate::common::node();
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
