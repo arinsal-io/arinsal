@@ -53,7 +53,7 @@ fn compile_fixtures() -> Option<PathBuf> {
 }
 
 fn reference(dir: &Path, module: &str) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .args(["120", "erl", "-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &format!("{module}:run(), halt().")])
@@ -63,7 +63,7 @@ fn reference(dir: &Path, module: &str) -> Output {
 }
 
 fn native(dir: &Path, module: &str) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .args(["120", env!("CARGO_BIN_EXE_arinsal"), "-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &format!("{module}:run(), halt().")])
@@ -95,7 +95,7 @@ fn compile_far_branch_fixture() -> Option<PathBuf> {
     );
     let source_path = dir.join("beamasm_far_branch.erl");
     std::fs::write(&source_path, source).unwrap();
-    let status = Command::new("timeout")
+    let status = arinsal_difftest::child::timeout()
         .args(["120", "erlc", "-o"])
         .arg(&dir)
         .arg(&source_path)
@@ -109,7 +109,7 @@ fn compile_far_branch_fixture() -> Option<PathBuf> {
 }
 
 fn run_eval(dir: &Path, executable: &str, expression: &str) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .args(["120", executable, "-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", expression])

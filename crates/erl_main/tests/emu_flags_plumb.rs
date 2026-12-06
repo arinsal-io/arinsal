@@ -24,7 +24,7 @@ fn reference(flags: &[&str]) -> Option<Output> {
 }
 
 fn arinsal(flags: &[&str]) -> Output {
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.arg("30").arg(env!("CARGO_BIN_EXE_arinsal"));
     run(&mut command, flags)
 }

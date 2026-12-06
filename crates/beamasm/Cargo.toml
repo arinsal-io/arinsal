@@ -20,6 +20,7 @@ arinsal_beamops = { path = "../beamops" }
 arinsal_x64 = { path = "../x64" }
 
 [dev-dependencies]
+arinsal_test_child.workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_term_test_symbols = { path = "../term_test_symbols" }
 arinsal_beamasm = { path = ".", features = ["test-runtime-stubs"] }

@@ -34,7 +34,7 @@ fn run(
     let mut command = if runtime == "erl" {
         arinsal_difftest::reference::erl().expect("reference OTP emulator")
     } else {
-        let mut command = Command::new("timeout");
+        let mut command = arinsal_difftest::child::timeout();
         command.arg("30").arg(env!("CARGO_BIN_EXE_arinsal"));
         command
     };
@@ -177,7 +177,7 @@ fn invalid_resource_flag_diagnostics_match_otp() {
             .args([flag, value, "-noshell", "-eval", "halt()."])
             .output()
             .unwrap();
-        let actual = Command::new("timeout")
+        let actual = arinsal_difftest::child::timeout()
             .args([
                 "30",
                 env!("CARGO_BIN_EXE_arinsal"),

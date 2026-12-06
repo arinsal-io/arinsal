@@ -62,7 +62,7 @@ fn fixture() -> std::path::PathBuf {
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("halt_fixture.erl");
     fs::write(&source, SOURCE).unwrap();
-    let status = Command::new("timeout")
+    let status = arinsal_difftest::child::timeout()
         .args(["30", &otp_tool("erlc"), "-o"])
         .arg(&dir)
         .arg(&source)
@@ -81,7 +81,7 @@ fn arinsal_boot(
         .join("../..")
         .canonicalize()
         .unwrap();
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command
         .args(["30", env!("CARGO_BIN_EXE_arinsal"), "-noshell", "-pa"])
         .arg(dir)
@@ -94,7 +94,7 @@ fn arinsal_boot(
 }
 
 fn reference_eval(dir: &std::path::Path, function: &str) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .args(["30", &otp_tool("erl"), "-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &format!("halt_fixture:{function}().")])
@@ -108,7 +108,7 @@ fn reference_eval_with_dump(
     function: &str,
     dump_path: &std::path::Path,
 ) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .args(["30", &otp_tool("erl"), "-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &format!("halt_fixture:{function}().")])

@@ -1858,9 +1858,8 @@ mod tests {
     fn reference_trace(groups: u16, main_threads: u16) {
         use std::fmt::Write;
         use std::path::Path;
-        use std::process::Command;
 
-        let output = Command::new("timeout")
+        let output = arinsal_test_child::timeout()
             .args([
                 "60", "erl", "+S", "1:1", "-noshell", "-eval",
                 "io:format(\"~s/erts-~s\", [code:root_dir(), erlang:system_info(version)]), halt().",
@@ -1921,7 +1920,7 @@ mod tests {
                 .unwrap()
                 .split_whitespace()
         };
-        let build = Command::new("timeout")
+        let build = arinsal_test_child::timeout()
             .arg("60")
             .arg(cc)
             .args(flags("ETHR_DEFS="))
@@ -1942,7 +1941,7 @@ mod tests {
             "cc: {}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let mut run = Command::new("timeout");
+        let mut run = arinsal_test_child::timeout();
         run.arg("60");
         if let Some(runner) = std::env::var_os("ARINSAL_ETHREAD_PROBE_RUNNER") {
             run.arg(runner);

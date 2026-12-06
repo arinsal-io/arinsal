@@ -10,7 +10,7 @@ fn run(binary: &str, timeout: bool) -> String {
     std::fs::create_dir_all(&decoy).unwrap();
     let path = format!("{}:{}", decoy.display(), std::env::var("PATH").unwrap());
     let mut command = if timeout {
-        let mut c = Command::new("timeout");
+        let mut c = arinsal_difftest::child::timeout();
         c.arg("60").arg(binary);
         c
     } else {

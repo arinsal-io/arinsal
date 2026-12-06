@@ -152,7 +152,7 @@ fn s_and_run_execute_in_order() {
     ];
     let expected = quiet(Command::new("erl").args(args)).output().unwrap();
     let actual = quiet(
-        Command::new("timeout")
+        arinsal_difftest::child::timeout()
             .args(["30", env!("CARGO_BIN_EXE_arinsal")])
             .args(args)
             .env("ERL_ROOTDIR", root()),

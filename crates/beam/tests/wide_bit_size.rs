@@ -1,5 +1,5 @@
 use arinsal_beam::{BeamFile, Operand, parse};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 fn has_wide_integer(operand: &Operand) -> bool {
     match operand {
@@ -19,7 +19,7 @@ fn compile_fixture() -> Option<(PathBuf, PathBuf)> {
         "-module(wide_bit_size).\n-export([match/1]).\nmatch(<<N:8, _:16#1_0000_0000_0000_0000>>) -> N.\n",
     )
     .ok()?;
-    let result = Command::new("timeout")
+    let result = arinsal_test_child::timeout()
         .args(["30", "erlc", "-W0", "-o"])
         .arg(&temp)
         .arg(&source)

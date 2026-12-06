@@ -19,6 +19,7 @@ arinsal_alloc = { path = "../alloc" }
 arinsal_arith.workspace = true
 arinsal_etf.workspace = true
 arinsal_term.workspace = true
+arinsal_test_child.workspace = true
 libc = "0.2.189"
 proptest.workspace = true
 thiserror.workspace = true

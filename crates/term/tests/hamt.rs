@@ -358,7 +358,7 @@ fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
         io:format("~B ~B ~B ~B ~B~n",[Cmp(A,B),Cmp({A,3},{B,2}),Cmp(A,C),Cmp(A,D),Cmp(D,A)]),
         halt().
     "#;
-    let output = Command::new("timeout")
+    let output = arinsal_test_child::timeout()
         .args(["45", "erl", "+S", "1", "-noshell", "-eval", expression])
         .output()
         .expect("run reference OTP");

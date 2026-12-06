@@ -2,7 +2,6 @@
 //! scheduler and dirty allocator instance flags.
 
 use similar_asserts::assert_eq;
-use std::process::Command;
 
 const PROBE: &str = "As = erlang:system_info(alloc_util_allocators), \
     io:format(\"~s~n\", [string:join([atom_to_list(A) ++ \":\" ++ \
@@ -13,7 +12,7 @@ fn run(runtime: &str, flags: &[&str], probe: &str) -> String {
     let mut command = if runtime == "erl" {
         arinsal_difftest::reference::erl().expect("reference OTP emulator")
     } else {
-        let mut command = Command::new("timeout");
+        let mut command = arinsal_difftest::child::timeout();
         command.arg("30").arg(env!("CARGO_BIN_EXE_arinsal"));
         command
     };
