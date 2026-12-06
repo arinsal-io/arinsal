@@ -13,7 +13,7 @@ use super::{DbTable, EtsError, NITEMS_COUNTER_ID};
 use crate::db::catree::CATreeDbLock;
 use crate::db::flxctr::FlxCtr;
 use crate::db::match_spec::cmp_partly_bound;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free};
+use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::raw::BlockHeap;
 use arinsal_term::{HeapAlloc, Term, cmp, size_object};
 use std::marker::PhantomData;
@@ -26,24 +26,29 @@ pub(in crate::db) use raw::{
 };
 pub(in crate::db) mod raw_select;
 
-/// Row state of `DbUpdateHandle` from `db_lookup_dbterm` to `db_finalize_dbterm`.
+/// The `dbterm`, `new_size`, `flags` and `old_tpl` fields of `DbUpdateHandle`, from
+/// `db_lookup_dbterm` to `db_finalize_dbterm`.
 // Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle), OTP-29.1.1.
-pub(in crate::db) struct DbUpdateHandle {
+pub(in crate::db) struct DbUpdateTerm {
+    /// `handle->dbterm`: the held record, in its bucket or tree node until
+    /// `db_finalize_dbterm`.
+    dbterm: NonNull<StoredTerm>,
     new_size: usize,
     temporary: Option<raw::TmpDbTerm>,
-    old_tpl: Option<AllocBlock>,
+    old_tpl: raw::OldTpl,
     old_tpl_dflt: [MaybeUninit<u64>; 8],
     must_resize: bool,
 }
 
-impl DbUpdateHandle {
-    /// Begin an update with the held row's expanded size.
+impl DbUpdateTerm {
+    /// Begin an update of the held row, with its expanded size.
     #[inline(always)]
-    pub(in crate::db) fn new(row: &StoredTerm) -> Self {
+    pub(in crate::db) fn new(row: &mut StoredTerm) -> Self {
         Self {
             new_size: row.term_size_words(),
+            dbterm: NonNull::from(row),
             temporary: None,
-            old_tpl: None,
+            old_tpl: raw::OldTpl::NULL,
             old_tpl_dflt: [MaybeUninit::uninit(); 8],
             must_resize: false,
         }
@@ -125,19 +130,7 @@ impl DbUpdateHandle {
             + new_words.unwrap_or_else(|| size_object(value));
         if !self.must_resize {
             let len = row.arity() + 1;
-            let original = row.tpl_words(len);
-            if len > self.old_tpl_dflt.len() {
-                let mut saved = AllocBlock::new(ErtsAlcType::TMP, len).unwrap_or_else(|_| {
-                    arinsal_alloc::typed::erts_alloc_enomem(
-                        ErtsAlcType::TMP,
-                        std::mem::size_of_val(original),
-                    )
-                });
-                saved.as_mut_slice().copy_from_slice(original);
-                self.old_tpl = Some(saved);
-            } else {
-                self.old_tpl_dflt[..len].write_copy_of_slice(original);
-            }
+            self.old_tpl = raw::OldTpl::save(&mut self.old_tpl_dflt, row.tpl_words(len));
             self.must_resize = true;
         }
         self.temporary
@@ -145,6 +138,18 @@ impl DbUpdateHandle {
             .map_or(row, raw::TmpDbTerm::dbterm_mut)
             .write_field(position, value);
         Ok(())
+    }
+
+    /// Free the uncompressed copy and the saved `old_tpl` of an update that ends without
+    /// `db_finalize_resize`: the handle slot is never dropped.
+    // Port of erts/emulator/beam/erl_db_util.c (db_free_tmp_uncompressed and the `old_tpl`
+    // free of db_finalize_resize), OTP-29.1.1.
+    #[inline(always)]
+    pub(in crate::db) fn free_tmp(&mut self) {
+        if self.must_resize {
+            drop(self.temporary.take());
+            self.old_tpl.free();
+        }
     }
 
     /// `DB_MUST_RESIZE`, checked by the backend while it holds the record lock.
@@ -172,15 +177,11 @@ impl DbUpdateHandle {
                 tb.keypos(),
                 self.new_size,
                 Some(counters),
-            )?;
+            );
             fresh.expect("the replacement row was built")
         } else {
             let len = row.arity() + 1;
-            let original = match &self.old_tpl {
-                Some(saved) => saved.as_slice(),
-                None => raw::saved_old_tpl(&self.old_tpl_dflt[..len]),
-            };
-            let original = raw::old_tpl_fields(original);
+            let original = raw::old_tpl_fields(self.old_tpl.words(&self.old_tpl_dflt, len));
             build_block::<P>(Some(counters), self.new_size, |heap| {
                 let fields = (1..len).zip(original.clone()).map(|(position, previous)| {
                     let value = row.update_field(position);
@@ -196,7 +197,7 @@ impl DbUpdateHandle {
         };
         let old = row.replace_row(replacement);
         drop(self.temporary.take());
-        drop(self.old_tpl.take());
+        self.old_tpl.free();
         Ok(old)
     }
 }
@@ -619,8 +620,8 @@ fn node(link: &mut Link) -> &mut TreeDbTerm {
     link.as_mut().expect("AVL slot holds a node")
 }
 
-/// `DbUpdateHandle` from the lookup until the owning table or base unlocks.
-// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle), OTP-29.1.1.
+/// `DbUpdateHandle.u` from the lookup until the owning table or base unlocks.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle.u), OTP-29.1.1.
 #[must_use]
 pub(in crate::db) struct TreeDbHandle<'a, Base = ()> {
     root: Slot,
@@ -628,8 +629,8 @@ pub(in crate::db) struct TreeDbHandle<'a, Base = ()> {
     new_object: bool,
     static_stack: Option<&'a mut DbTreeStack>,
     counters: &'a FlxCtr,
-    update: DbUpdateHandle,
-    base: Base,
+    /// Taken by `finalize_common`.
+    base: Option<Base>,
     _tree: PhantomData<&'a mut Link>,
 }
 
@@ -671,8 +672,13 @@ impl<'a> TreeDbHandle<'a> {
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree), OTP-29.1.1.
-    pub(in crate::db) fn db_finalize_dbterm(self, ok: bool, tb: &DbTable) -> Result<(), EtsError> {
-        self.finalize_common(ok, tb).1
+    pub(in crate::db) fn db_finalize_dbterm(
+        &mut self,
+        update: &mut DbUpdateTerm,
+        ok: bool,
+        tb: &DbTable,
+    ) -> Result<(), EtsError> {
+        self.finalize_common(update, ok, tb).1
     }
 }
 
@@ -731,42 +737,34 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 (bp, true)
             }
         };
-        let update = DbUpdateHandle::new(node(bp.link()));
         Ok(Self {
             root,
             bp,
             new_object,
             counters,
             static_stack,
-            update,
-            base,
+            base: Some(base),
             _tree: PhantomData,
         })
     }
 
-    fn dbterm(&mut self) -> &mut TreeDbTerm {
+    /// `*handle->bp`: the held node.
+    pub(in crate::db) fn dbterm(&mut self) -> &mut TreeDbTerm {
         node(self.bp.link())
-    }
-
-    /// The locked record and the temporary tuple used by `DB_MUST_RESIZE`.
-    pub(in crate::db) fn record(&mut self) -> (&mut TreeDbTerm, &mut DbUpdateHandle) {
-        (node(self.bp.link()), &mut self.update)
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree_common), OTP-29.1.1.
     pub(in crate::db) fn finalize_common(
-        mut self,
+        &mut self,
+        update: &mut DbUpdateTerm,
         ok: bool,
         tb: &DbTable,
     ) -> (Base, Result<(), EtsError>) {
         let result = if self.new_object && !ok {
             self.erase_default(tb.keypos());
             Ok(())
-        } else if self.update.must_resize() {
-            match self
-                .update
-                .finalize_resize(node(self.bp.link()), tb, self.counters)
-            {
+        } else if update.must_resize() {
+            match update.finalize_resize(node(self.bp.link()), tb, self.counters) {
                 Ok(old) => {
                     reset_update_stack(&mut self.static_stack);
                     db_free_term(self.counters, old);
@@ -782,7 +780,11 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
         } else {
             Ok(())
         };
-        (self.base, result)
+        update.free_tmp();
+        (
+            self.base.take().expect("the handle is finalized once"),
+            result,
+        )
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_erase_tree_common), OTP-29.1.1.

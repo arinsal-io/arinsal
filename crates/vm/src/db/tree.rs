@@ -489,7 +489,8 @@ impl Node {
 // The `db_tree` entries of `tb->common.meth`; an ordered set is never fine-locked, so every
 // change holds the exclusive table lock.
 use crate::db::{
-    TREE_DBTERM_OFFSET, TableGuard, TableReadGuard, db_key_and_objects, dbterm, key_of,
+    DbUpdateHandle, DbUpdateU, TREE_DBTERM_OFFSET, TableGuard, TableReadGuard, db_key_and_objects,
+    dbterm, key_of,
 };
 use arinsal_term::{ProcessHeapHandle, TermBuilder, copy_term};
 
@@ -558,6 +559,57 @@ pub(super) fn db_put_tree(
         .tree_mut()
         .put_term(counters, obj, key, keypos, compressed, key_clash_fail)?;
     Ok(!matches!(result, InsertResult::Exists))
+}
+
+/// One tree root of `db_print`: without `TREE_DEBUG` erts prints the object count only.
+// Port of erts/emulator/beam/erl_db_tree.c (db_print_tree_common), OTP-29.1.1.
+pub(super) fn db_print_tree_common(out: &mut Vec<u8>, _show: bool, tb: &TableReadGuard<'_>) {
+    use std::io::Write;
+    let elements = tb.counters().read_approx(NITEMS_COUNTER_ID);
+    let _ = writeln!(out, "Ordered set (AVL tree), Elements: {}", elements as i32);
+}
+
+/// `db_print` of `db_tree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_print_tree), OTP-29.1.1.
+pub(super) fn db_print_tree(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'_>) {
+    db_print_tree_common(out, show, tb);
+}
+
+/// `db_lookup_dbterm` of `db_tree`: the update slot in the root under the table write lock.
+// Port of erts/emulator/beam/erl_db_tree.c (db_lookup_dbterm_tree), OTP-29.1.1.
+pub(super) fn db_lookup_dbterm_tree<'h, 'o>(
+    tb: &'h mut TableGuard<'_>,
+    key: Term,
+    obj: Option<Term>,
+    heap: &mut crate::ProcessHeap,
+    handle: &'o mut std::mem::MaybeUninit<DbUpdateHandle<'h>>,
+) -> Result<Option<&'o mut DbUpdateHandle<'h>>, EtsError> {
+    let tb = tb.write_guard();
+    let counters = &tb.common().counters;
+    let table = tb.db_table();
+    Ok(tb
+        .tree_mut()
+        .db_lookup_dbterm(counters, key, obj, table, heap)?
+        .map(|mut found| {
+            handle.write(DbUpdateHandle {
+                tb: table,
+                update: crate::db::DbUpdateTerm::new(found.dbterm()),
+                u: DbUpdateU::Tree(found),
+            })
+        }))
+}
+
+/// `db_finalize_dbterm` of `db_tree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree), OTP-29.1.1.
+pub(super) fn db_finalize_dbterm_tree(
+    ok: bool,
+    handle: &mut DbUpdateHandle<'_>,
+) -> Result<(), EtsError> {
+    let DbUpdateHandle { tb, update, u } = handle;
+    let DbUpdateU::Tree(tree) = u else {
+        unreachable!("db_tree method on a tree table handle")
+    };
+    tree.db_finalize_dbterm(update, ok, tb)
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_get_tree, db_get_tree_common), OTP-29.1.1.

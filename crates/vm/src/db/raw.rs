@@ -1,7 +1,7 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
 use crate::db::{
-    Db, DbTable, DbTableCommon, EtsAllCursor, EtsError, InsertListInfo, OwnedTable,
+    Db, DbTable, DbTableCommon, DbTablePtr, EtsAllCursor, EtsError, InsertListInfo,
     SchedulerTables, SharedTable, StoredTerm, TableOptions, Tid,
 };
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
@@ -214,7 +214,7 @@ pub(in crate::db) fn free_stopped_table(table: &DbTable) {
 /// Allocate a `DbTable` (`erts_db_alloc(ERTS_ALC_T_DB_TABLE, ...)`), write its common part and
 /// let `common.meth->db_create` build the backend member in place; `free_dbtable` frees it.
 // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
-pub(in crate::db) fn db_alloc_table(common: DbTableCommon, create: &super::DbCreate) -> OwnedTable {
+pub(in crate::db) fn db_alloc_table(common: DbTableCommon, number_of_locks: usize) -> DbTablePtr {
     const { assert!(align_of::<DbTable>() <= align_of::<usize>()) };
     let size = size_of::<DbTable>();
     let allocation = erts_alloc_fnf(ErtsAlcType::DB_TABLE, size)
@@ -232,10 +232,10 @@ pub(in crate::db) fn db_alloc_table(common: DbTableCommon, create: &super::DbCre
         let common = &*std::ptr::addr_of!((*table).common);
         let suffix = &mut *std::ptr::addr_of_mut!((*table).suffix)
             .cast::<std::mem::MaybeUninit<DbTableSuffix>>();
-        (common.meth.db_create)(suffix, common, create);
+        (common.meth.db_create)(suffix, common, number_of_locks);
     }
     // The initial `common.refc` (alive + deletion) keeps the allocation until `free_dbtable`.
-    OwnedTable(allocation)
+    DbTablePtr(allocation)
 }
 
 // SAFETY: `release` is written after the last reference was dropped. Fixation state is
@@ -356,23 +356,31 @@ fn link(table: Option<&DbTable>) -> *mut DbTable {
 /// `address` must be 0 or a table the owner's list still holds, read under its STATUS lock, or
 /// the table of a deletion that has not finished `free_table_continue`.
 // Port of erts/emulator/beam/erl_db.c (`ERTS_PSD_ETS_OWNED_TABLES`, `GET_OWNED_TABLE`), OTP-29.1.1.
-pub unsafe fn owned_table_from_address(address: usize) -> Option<OwnedTable> {
-    NonNull::new(address as *mut DbTable).map(OwnedTable)
+pub unsafe fn owned_table_from_address(address: usize) -> Option<DbTablePtr> {
+    NonNull::new(address as *mut DbTable).map(DbTablePtr)
 }
 
-impl OwnedTable {
+impl DbTablePtr {
     pub(in crate::db) fn from_ref(table: &DbTable) -> Self {
         Self(NonNull::from(table))
     }
 
-    /// The table this `DbTable *` names.
-    pub fn table(&self) -> &DbTable {
-        // SAFETY: an `OwnedTable` is built from a table a refc holder keeps (creation, owner
-        // list, deletion, scheduler list removal); its holder drops it before that reference
-        // goes.
+    /// The table this `DbTable *` names, for as long as its holder keeps it.
+    #[inline(always)]
+    pub fn table<'a>(self) -> &'a DbTable {
+        // SAFETY: a `DbTablePtr` is built from a table that a refc holder keeps (creation,
+        // owner list, deletion, scheduler list removal), or read by `tid2tab`, `btid2tab` or
+        // the name table for a BIF on a normal scheduler, which keeps it until it returns: the
+        // table is freed only by a later-op after that scheduler's thread progress.
         unsafe { self.0.as_ref() }
+    }
+
+    /// Run the BIF body on the table.
+    #[inline(always)]
+    pub(crate) fn with<R>(self, body: impl FnOnce(&DbTable) -> R) -> R {
+        body(self.table())
     }
 }
 
 // SAFETY: a `DbTable *` is passed between schedulers (scheduled_remove_sched_table) as in erts.
-unsafe impl Send for OwnedTable {}
+unsafe impl Send for DbTablePtr {}

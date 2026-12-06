@@ -813,7 +813,7 @@ impl WeakPortRef {
 /// The parts of a [`Port`] most ports never use.
 #[derive(Default)]
 pub(crate) struct PortCold {
-    linebuf: Option<Box<LineBuf>>,
+    linebuf: Option<LineBuf>,
     /// `prt->async_open_port`: the `open_port` reference id and opener waiting for
     /// `erl_drv_init_ack`.
     pub(crate) async_open: Option<(u64, crate::Pid)>,
@@ -1176,9 +1176,16 @@ impl Port {
         }
         if let Some(size) = line {
             flags |= SFLG_LINEBUF_IO;
-            self.with_cold(|cold| cold.linebuf = Some(Box::new(LineBuf::new(size))));
+            self.with_cold(|cold| cold.linebuf = Some(LineBuf::new(size)));
         }
         self.state.fetch_or(flags, Ordering::AcqRel);
+    }
+
+    /// `sizeof(LineBuf) + prt->linebuf->ovsiz` when `{line, N}` is active, else 0.
+    // Port of erts/emulator/beam/erl_bif_info.c:3840-3841 (erts_bld_port_info), OTP-29.1.1.
+    pub(crate) fn linebuf_memory(&self) -> u64 {
+        self.peek_cold(|cold| cold.linebuf.as_ref().map_or(0, LineBuf::memory_bytes))
+            .unwrap_or(0)
     }
 
     /// Run `output` with the port lock held. A native driver may keep the flattened data.

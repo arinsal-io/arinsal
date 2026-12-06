@@ -767,6 +767,21 @@ pub(crate) fn display_match_spec(term: Term) {
     let _ = std::io::stdout().lock().write_all(&rendered);
 }
 
+/// `erts_print(ERTS_PRINT_STDOUT, NULL, ...)`: stdout through `write_f_add_cr`, which turns
+/// each `\n` into CR LF.
+// Port of erts/emulator/beam/erl_printf.c (erts_print, write_f_add_cr), OTP-29.1.1.
+pub(crate) fn erts_print_stdout(text: &[u8]) {
+    let mut out = Vec::with_capacity(text.len() + text.len() / 16);
+    for &byte in text {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    // `erts_print` does not report a failed write.
+    let _ = std::io::stdout().lock().write_all(&out);
+}
+
 // Port of erts/emulator/beam/bif.c:4192 (display_string_2), OTP-29.1.1.
 // boot_loop1: logger_simple_h writes directly to stdout after a boot failure.
 fn display_string(args: &[Term]) -> Result<(), ()> {
@@ -2233,18 +2248,20 @@ fn ethread_info(p: &mut crate::CP<'_>) -> Term {
 }
 
 pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
-    // Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1.
-    alloc_atoms::note_allocated_areas();
+    // Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1:
+    // gather all sizes before interning the area-name atoms for the return list.
     let sources = MemorySources::gather();
-    let atom = sources.atom;
+    let (reserved_atom_space, atom_space) = global_atoms().text_space_sizes();
+    let atom_table = global_atoms().table_sz();
     let code = sources.code;
+    alloc_atoms::note_allocated_areas();
     // `external_alloc` is the data no alloc_util allocator holds, which `erlang:memory/0` adds
     // to `total` (the JIT keeps its code outside the allocators).
     let areas: [(&str, &[u64]); 19] = [
         ("sys_misc", &[0]),
         ("static", &[0]),
-        ("atom_space", &[atom.text, atom.text]),
-        ("atom_table", &[atom.table]),
+        ("atom_space", &[reserved_atom_space, atom_space]),
+        ("atom_table", &[atom_table]),
         ("module_table", &[code.module_table]),
         ("export_table", &[code.export_table]),
         ("export_list", &[code.export_list]),
@@ -2256,8 +2273,12 @@ pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
         ("dist_table", &[0]),
         ("node_table", &[0]),
         ("bif_timer", &[0]),
-        ("process_table", &[sources.process_table]),
-        ("port_table", &[sources.port_table]),
+        (
+            "process_table",
+            &[crate::erl_process::erts_scheduler_if_started()
+                .map_or(0, |scheduler| scheduler.process_table_bytes())],
+        ),
+        ("port_table", &[crate::port::erts_port().memory_bytes()]),
         (
             "ets_misc",
             &[crate::db::erts_get_ets_misc_mem_size() as u64],
@@ -2283,40 +2304,29 @@ fn atom_term(name: &str) -> Term {
 /// is attributed to the allocator erts would allocate it from ([`MemorySources::blocks_in`]).
 #[derive(Clone, Copy)]
 pub(crate) struct MemorySources {
-    pub(crate) atom: arinsal_term::AtomMemory,
     pub(crate) code: crate::load::CodeTableBytes,
-    pub(crate) process_table: u64,
-    pub(crate) port_table: u64,
 }
 
 impl MemorySources {
     pub(crate) fn gather() -> Self {
         Self {
-            atom: global_atoms().memory(),
             code: crate::load::code_table_bytes(),
-            process_table: crate::erl_process::erts_scheduler_if_started()
-                .map_or(0, |scheduler| scheduler.process_table_bytes()),
-            port_table: crate::port::erts_port().memory_bytes(),
         }
     }
 
     /// Bytes Arinsal holds in its own structures that erts allocates from `allocator`.
     // Port of the ERTS_ALC_T_* to allocator mapping of erts/emulator/beam/erl_alloc.types
-    // (atoms and runtime tables in ll_alloc), OTP-29.1.1.
+    // (runtime tables in ll_alloc; atom table/entries are already allocated from ll_alloc),
+    // OTP-29.1.1.
     pub(crate) fn blocks_in(&self, allocator: &str) -> u64 {
         match allocator {
             "ll_alloc" => self
-                .atom
-                .table
-                .saturating_add(self.atom.entries)
-                .saturating_add(self.atom.text)
-                .saturating_add(self.code.module_table)
+                .code
+                .module_table
                 .saturating_add(self.code.export_table)
                 .saturating_add(self.code.export_list)
                 .saturating_add(self.code.fun_table)
-                .saturating_add(self.code.fun_list)
-                .saturating_add(self.process_table)
-                .saturating_add(self.port_table),
+                .saturating_add(self.code.fun_list),
             _ => 0,
         }
     }
@@ -2340,11 +2350,15 @@ pub(crate) fn memory_values() -> [(&'static str, u64); 9] {
     // `external_alloc`: JIT code is not held by an alloc_util allocator.
     total = total.saturating_add(sources.code.loaded_code);
     let (fix_allocated, fix_used) = fix_process_bytes();
-    let base = blocks("eheap_alloc").saturating_add(sources.process_table);
+    let process_table = crate::erl_process::erts_scheduler_if_started()
+        .map_or(0, |scheduler| scheduler.process_table_bytes());
+    let base = blocks("eheap_alloc").saturating_add(process_table);
     let processes = base.saturating_add(fix_allocated);
     let processes_used = base.saturating_add(fix_used);
-    let atom = sources.atom.table.saturating_add(sources.atom.text);
-    let atom_used = atom;
+    let (reserved_atom_space, atom_space) = global_atoms().text_space_sizes();
+    let atom_table = global_atoms().table_sz();
+    let atom = atom_table.saturating_add(reserved_atom_space);
+    let atom_used = atom_table.saturating_add(atom_space);
     let code = sources
         .code
         .module_table

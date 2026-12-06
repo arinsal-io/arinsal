@@ -2456,7 +2456,7 @@ impl ErtsPTab {
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
     fn init_table(capacity: u32) -> Self {
         let lock = arinsal_term::FrequentReadRwLock::new(());
-        let ids = PtabIdRing::new_table(capacity);
+        let ids = PtabIdRing::new_table(arinsal_alloc::typed::ErtsAlcType::PROC_TABLE, capacity);
         // erts_ptab_init_table fills in `erts_proc.r.o`, the one layout every pid word
         // (`erts_ptab_make_id`) and `internal_pid_index` use: install it before any pid exists.
         // Port of erts/emulator/beam/erl_ptab.c:383 (erts_ptab_init_table), OTP-29.1.1.
@@ -9054,12 +9054,10 @@ impl Scheduler {
         erts_proc().pids_in_range(first, limit, max)
     }
 
-    /// Bytes of the process table: the slot array and the free identifier ring.
+    /// Bytes reported by `erts_ptab_mem_size(&erts_proc)`.
     // Port of erts/emulator/beam/erl_ptab.c:349 (erts_ptab_mem_size), OTP-29.1.1.
     pub fn process_table_bytes(&self) -> u64 {
-        let table = erts_proc();
-        (table.ids.process_slot_count() as usize * std::mem::size_of::<AtomicPtr<()>>()
-            + table.ids.free_id_bytes()) as u64
+        erts_proc().ids.mem_size() as u64
     }
 
     /// Process-table size (`erlang:system_info(process_limit)`).

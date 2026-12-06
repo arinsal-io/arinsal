@@ -5,7 +5,28 @@ const SOURCE: &str = r#"
 -module(ets_point_ops_diff).
 -export([set_ops/0, ordered_ops/0, shared_ordered_ops/0, shared_set_ops/0, overflow/0, errors/0,
          resize_list/0, compressed_key/0, compressed_lookup/0, fixed_default_rollback/0, default_tuple/0,
-         large_hash_directory/0, tree_update_handle/0]).
+         large_hash_directory/0, tree_update_handle/0, wide_update_handle/0]).
+
+wide_update_handle() ->
+    Opts = [[set], [set, {write_concurrency, true}], [ordered_set],
+            [ordered_set, {write_concurrency, true}], [set, compressed],
+            [ordered_set, compressed]],
+    [wide_update(O) || O <- Opts].
+
+wide_update(Opts) ->
+    T = ets:new(wide_update, [public | Opts]),
+    Wide = list_to_tuple([k | [{f, I, [I]} || I <- lists:seq(2, 12)]]),
+    true = ets:insert(T, Wide),
+    true = ets:update_element(T, k, [{3, {g, "longer value"}}, {11, <<"bin">>}, {12, 7}]),
+    true = ets:update_element(T, k, {4, 1}),
+    Big = ets:update_counter(T, k, {4, 1 bsl 62}),
+    Again = ets:update_counter(T, k, [{4, 1 bsl 62}, {12, -1}]),
+    Rejected = badarg(fun() -> ets:update_counter(T, n, {2, 1}, {n, a}) end),
+    RejectedElement = badarg(fun() -> ets:update_element(T, n, {9, x}, {n, a}) end),
+    Default = ets:update_counter(T, d, {2, 5}, {d, 1, 2}),
+    DefaultElement = ets:update_element(T, e, {3, {boxed, e}}, {e, 1, 2}),
+    {ets:lookup(T, k), ets:lookup(T, n), ets:lookup(T, d), ets:lookup(T, e), Big, Again,
+     Rejected, RejectedElement, Default, DefaultElement, ets:info(T, size)}.
 
 set_ops() ->
     T = ets:new(point_set, [set, public]),
@@ -315,4 +336,14 @@ fn ets_tree_update_handle_rolls_back_and_replaces_the_slot_like_otp() {
         .unwrap();
     reference.load("ets_point_ops_diff", &beam).unwrap();
     run("tree_update_handle", &reference, &beam);
+}
+
+#[test]
+fn ets_wide_update_handle_resizes_and_rolls_back_like_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_point_ops_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_point_ops_diff", &beam).unwrap();
+    run("wide_update_handle", &reference, &beam);
 }

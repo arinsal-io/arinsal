@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod raw;
 use raw::RestartContext;
 
-use arinsal_etf::OwnedTerm as O;
 use arinsal_term::erl_bits::with_binary_bytes;
 use arinsal_term::erl_iolist::{IolistCopyWalk, IolistError, IolistSizeWalk};
+use arinsal_term::raw::Cons;
 use arinsal_term::{
-    BinaryOwner, HeapAlloc, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError, TermKind,
-    from_owned, global_atoms, to_owned,
+    Atom, BinaryOwner, HeapAlloc, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError,
+    TermKind, atoms, global_atoms,
 };
 
 const ANCHORED: u32 = 0x8000_0000;
@@ -173,102 +173,9 @@ impl Code {
     }
 }
 
-fn call(
-    heap: &mut ProcessHeapHandle<'_>,
-    args: &[Term],
-    op: impl FnOnce(&[O]) -> Result<O, TermError>,
-) -> Result<Term, TermError> {
-    let args = args
-        .iter()
-        .map(|term| to_owned(*term).map_err(|_| TermError::BadArg))
-        .collect::<Result<Vec<_>, _>>()?;
-    let result = op(&args)?;
-    from_owned(&result, heap).map_err(|_| TermError::SystemLimit)
-}
-fn atom(name: &str) -> O {
-    O::atom(name)
-}
-fn pair(a: O, b: O) -> O {
-    O::Tuple(vec![a, b])
-}
-fn success(value: O) -> O {
-    pair(atom("ok"), value)
-}
-fn error(value: O) -> O {
-    pair(atom("error"), value)
-}
-fn atom_name(value: &O) -> Option<&str> {
-    if let O::Atom(s) = value {
-        Some(s)
-    } else {
-        None
-    }
-}
-fn number(value: &O) -> Option<i64> {
-    match value {
-        O::Int(n) => Some(*n),
-        O::BigInt(n) => n.to_i64(),
-        _ => None,
-    }
-}
 // Port of erts/emulator/beam/erl_bif_re.c (re_compile, re_run), OTP-29.1.1.
 fn badopt_error() -> TermError {
     TermError::BadArg
-}
-fn list(value: &O) -> Result<&[O], TermError> {
-    match value {
-        O::Nil => Ok(&[]),
-        O::List { elems, tail } if **tail == O::Nil => Ok(elems),
-        _ => Err(TermError::BadArg),
-    }
-}
-fn iodata(value: &O, unicode: bool) -> Result<Vec<u8>, TermError> {
-    let mut out = Vec::new();
-    fn append_element(value: &O, unicode: bool, out: &mut Vec<u8>) -> Result<(), TermError> {
-        match value {
-            O::Binary(bytes) => out.extend(bytes),
-            O::Nil => (),
-            O::List { .. } => append_list(value, unicode, out)?,
-            O::Int(n) => {
-                if unicode {
-                    let ch = u32::try_from(*n)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .ok_or(TermError::BadArg)?;
-                    let mut buf = [0; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                } else {
-                    out.push(u8::try_from(*n).map_err(|_| TermError::BadArg)?);
-                }
-            }
-            _ => return Err(TermError::BadArg),
-        }
-        Ok(())
-    }
-    fn append_list(value: &O, unicode: bool, out: &mut Vec<u8>) -> Result<(), TermError> {
-        let O::List { elems, tail } = value else {
-            return append_element(value, unicode, out);
-        };
-        for item in elems {
-            append_element(item, unicode, out)?;
-        }
-        match tail.as_ref() {
-            O::Nil => Ok(()),
-            O::Binary(bytes) => {
-                out.extend(bytes);
-                Ok(())
-            }
-            O::List { .. } => append_list(tail, unicode, out),
-            _ => Err(TermError::BadArg),
-        }
-    }
-    match value {
-        O::Binary(bytes) => out.extend(bytes),
-        O::Nil => (),
-        O::List { .. } => append_list(value, unicode, &mut out)?,
-        _ => return Err(TermError::BadArg),
-    }
-    Ok(out)
 }
 
 fn iolist_error(error: IolistError) -> TermError {
@@ -303,6 +210,95 @@ fn term_iodata(value: Term) -> Result<Vec<u8>, TermError> {
     Ok(bytes)
 }
 
+fn term_iodata_unicode(value: Term) -> Result<Vec<u8>, TermError> {
+    if !matches!(
+        value.classify(),
+        TermKind::Bitstring | TermKind::Nil | TermKind::List
+    ) {
+        return Err(TermError::BadArg);
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current.classify() {
+            TermKind::Bitstring => {
+                with_aligned_binary_bytes(current, |bytes| {
+                    out.extend_from_slice(bytes);
+                    Ok(())
+                })?;
+            }
+            TermKind::Nil => (),
+            TermKind::List => {
+                let mut head_items = Vec::new();
+                let mut cursor = current;
+                while let Ok(cons) = Cons::try_from(cursor) {
+                    head_items.push(cons.head());
+                    cursor = cons.tail();
+                }
+                match cursor.classify() {
+                    TermKind::Nil => (),
+                    TermKind::Bitstring => stack.push(cursor),
+                    _ => return Err(TermError::BadArg),
+                }
+                for item in head_items.into_iter().rev() {
+                    stack.push(item);
+                }
+            }
+            TermKind::Number => {
+                let n = current.as_small().ok_or(TermError::BadArg)?;
+                let ch = u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or(TermError::BadArg)?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            _ => return Err(TermError::BadArg),
+        }
+    }
+    Ok(out)
+}
+
+fn term_iodata_with_unicode(value: Term, unicode: bool) -> Result<Vec<u8>, TermError> {
+    if unicode {
+        term_iodata_unicode(value)
+    } else {
+        term_iodata(value)
+    }
+}
+
+fn with_aligned_binary_bytes<T>(
+    term: Term,
+    f: impl FnOnce(&[u8]) -> Result<T, TermError>,
+) -> Result<T, TermError> {
+    if term.classify() != TermKind::Bitstring {
+        return Err(TermError::BadArg);
+    }
+    let mut f = Some(f);
+    let aligned = with_binary_bytes(term, |view| {
+        if !view.bit_len().is_multiple_of(8) {
+            return Err(TermError::BadArg);
+        }
+        if !view.start_bit().is_multiple_of(8) {
+            return Ok(None);
+        }
+        let start = view.start_bit() / 8;
+        let len = view.bit_len() / 8;
+        let end = start.checked_add(len).ok_or(TermError::BadArg)?;
+        let bytes = view.bytes().get(start..end).ok_or(TermError::BadArg)?;
+        let call = f.take().expect("callback called once");
+        Ok(Some(call(bytes)?))
+    })
+    .ok_or(TermError::BadArg)??;
+    match aligned {
+        Some(value) => Ok(value),
+        None => {
+            let bytes = term_iodata(term)?;
+            f.take().expect("callback called once")(&bytes)
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Options {
     compile: u32,
@@ -318,130 +314,13 @@ pub struct Options {
     offset: usize,
     match_limit: i32,
     depth_limit: i32,
-    capture: Option<(CaptureSpec, CaptureType)>,
-}
-#[derive(Clone)]
-enum CaptureSpec {
-    Owned(O),
-    Term(Term),
+    capture: Option<(Term, CaptureType)>,
 }
 #[derive(Clone, Copy)]
 enum CaptureType {
     Index,
     List,
     Binary,
-}
-fn options(value: &O) -> Result<Options, TermError> {
-    // Port of erts/emulator/beam/erl_bif_re.c:310-530 (parse_options), OTP-29.1.1.
-    let mut result = Options {
-        match_limit: -1,
-        depth_limit: -1,
-        ..Options::default()
-    };
-    for item in list(value).map_err(|_| badopt_error())? {
-        if let O::Tuple(fields) = item {
-            let key = fields
-                .first()
-                .and_then(atom_name)
-                .ok_or_else(badopt_error)?;
-            match (key, fields.as_slice()) {
-                ("capture", [_, spec]) => {
-                    result.capture = Some((CaptureSpec::Owned(spec.clone()), CaptureType::Index));
-                    result.unique_exec = true;
-                }
-                ("capture", [_, spec, ty]) => {
-                    let kind = match atom_name(ty) {
-                        Some("index") => CaptureType::Index,
-                        Some("list") => CaptureType::List,
-                        Some("binary") => CaptureType::Binary,
-                        _ => return Err(badopt_error()),
-                    };
-                    result.capture = Some((CaptureSpec::Owned(spec.clone()), kind));
-                    result.unique_exec = true;
-                }
-                ("offset", [_, n]) => {
-                    result.offset = usize::try_from(number(n).ok_or_else(badopt_error)?)
-                        .map_err(|_| badopt_error())?;
-                    if result.offset > i32::MAX as usize {
-                        return Err(badopt_error());
-                    }
-                    result.unique_exec = true;
-                }
-                ("match_limit", [_, n]) => {
-                    result.match_limit = i32::try_from(number(n).ok_or_else(badopt_error)?)
-                        .map_err(|_| badopt_error())?;
-                    if result.match_limit < 0 {
-                        return Err(badopt_error());
-                    }
-                    result.unique_exec = true;
-                }
-                ("match_limit_recursion", [_, n]) => {
-                    result.depth_limit = i32::try_from(number(n).ok_or_else(badopt_error)?)
-                        .map_err(|_| badopt_error())?;
-                    if result.depth_limit < 0 {
-                        return Err(badopt_error());
-                    }
-                    result.unique_exec = true;
-                }
-                ("newline", [_, value]) => {
-                    result.newline = match atom_name(value) {
-                        Some("cr") => 1,
-                        Some("lf") => 2,
-                        Some("crlf") => 3,
-                        Some("any") => 4,
-                        Some("anycrlf") => 5,
-                        Some("nul") => 6,
-                        _ => return Err(badopt_error()),
-                    }
-                }
-                _ => return Err(badopt_error()),
-            }
-            continue;
-        }
-        let name = atom_name(item).ok_or_else(badopt_error)?;
-        match name {
-            "anchored" => {
-                result.compile |= ANCHORED;
-                result.match_flags |= ANCHORED;
-            }
-            "caseless" => result.compile |= 0x8,
-            "dollar_endonly" => result.compile |= 0x10,
-            "dotall" => result.compile |= 0x20,
-            "dupnames" => result.compile |= DUPNAMES,
-            "extended" => result.compile |= 0x80,
-            "firstline" => result.compile |= 0x100,
-            "multiline" => result.compile |= 0x400,
-            "never_utf" => result.compile |= 0x1000,
-            "no_auto_capture" => result.compile |= 0x2000,
-            "no_start_optimize" => result.compile |= 0x10000,
-            "ucp" => result.compile |= 0x20000,
-            "ungreedy" => result.compile |= 0x40000,
-            "unicode" => {
-                result.compile |= UTF;
-                result.unicode = true;
-            }
-            "notbol" => result.match_flags |= 1,
-            "noteol" => result.match_flags |= 2,
-            "notempty" => result.match_flags |= 4,
-            "notempty_atstart" => result.match_flags |= 8,
-            "bsr_unicode" => result.bsr = 1,
-            "bsr_anycrlf" => result.bsr = 2,
-            "global" => result.global = true,
-            "report_errors" => result.report_errors = true,
-            "export" => result.export = true,
-            _ => return Err(badopt_error()),
-        }
-        match name {
-            "caseless" | "dollar_endonly" | "dotall" | "dupnames" | "extended" | "firstline"
-            | "multiline" | "never_utf" | "no_auto_capture" | "no_start_optimize" | "ucp"
-            | "ungreedy" | "unicode" | "export" => result.unique_compile = true,
-            "notbol" | "noteol" | "notempty" | "notempty_atstart" | "global" | "report_errors" => {
-                result.unique_exec = true
-            }
-            _ => (),
-        }
-    }
-    Ok(result)
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:350-530 (parse_options), OTP-29.1.1.
@@ -462,7 +341,7 @@ pub fn parse_options_term(value: Term) -> Result<Options, TermError> {
                 ("capture", 2) => {
                     let spec =
                         arinsal_term::erl_term::tuple_element(item, 1).ok_or_else(badopt_error)?;
-                    result.capture = Some((CaptureSpec::Term(spec), CaptureType::Index));
+                    result.capture = Some((spec, CaptureType::Index));
                     result.unique_exec = true;
                 }
                 ("capture", 3) => {
@@ -476,7 +355,7 @@ pub fn parse_options_term(value: Term) -> Result<Options, TermError> {
                         Some("binary") => CaptureType::Binary,
                         _ => return Err(badopt_error()),
                     };
-                    result.capture = Some((CaptureSpec::Term(spec), kind));
+                    result.capture = Some((spec, kind));
                     result.unique_exec = true;
                 }
                 ("offset", 2) => {
@@ -581,7 +460,6 @@ fn term_atom_name(term: Term) -> Option<&'static str> {
 
 fn term_number(term: Term) -> Option<i64> {
     term.as_small()
-        .or_else(|| to_owned(term).ok().and_then(|value| number(&value)))
 }
 
 fn compile_code(pattern: &[u8], opts: &Options) -> Result<Code, (i32, usize)> {
@@ -605,54 +483,62 @@ fn compile_code(pattern: &[u8], opts: &Options) -> Result<Code, (i32, usize)> {
         Ok(Code(code))
     }
 }
-fn compile_error(err: i32, offset: usize, run: bool) -> O {
+// Port of erts/emulator/beam/erl_bif_re.c:803-834 (build_compile_error), OTP-29.1.1.
+fn build_compile_error(
+    heap: &mut ProcessHeapHandle<'_>,
+    err: i32,
+    offset: usize,
+    run: bool,
+) -> Term {
     let mut bytes = [0u8; 120];
     // SAFETY: `bytes` is writable for its full length.
     let len = unsafe { ar_re_error_message(err, bytes.as_mut_ptr(), bytes.len()) };
+    let mut builder = TermBuilder::new(heap);
     let message = if len < 0 {
-        format!("Unknown error ({err})").into_bytes()
+        let fallback = format!("Unknown error ({err})");
+        builder.bytes_to_list(fallback.as_bytes())
     } else {
-        bytes[..len as usize].to_vec()
+        builder.bytes_to_list(&bytes[..len as usize])
     };
-    let detail = pair(
-        O::list(message.into_iter().map(|b| O::Int(i64::from(b))).collect()),
-        O::Int(offset as i64),
-    );
-    if run {
-        error(pair(atom("compile"), detail))
+    let offset_term = builder.int_from_u64(offset as u64);
+    let detail = builder.tuple2(message, offset_term);
+    let body = if run {
+        builder.tuple2(Term::atom(atoms::COMPILE), detail)
     } else {
-        error(detail)
-    }
+        detail
+    };
+    builder.tuple2(Term::atom(atoms::ERROR), body)
 }
-fn compiled_tuple(code: &Code, unicode: bool) -> Result<O, TermError> {
-    let newline = code.info(INFO_NEWLINE);
-    Ok(O::Tuple(vec![
-        atom("re_pattern"),
-        O::Int(i64::from(code.info(INFO_CAPTURES))),
-        O::Int(i64::from(unicode)),
-        O::Int(i64::from(matches!(newline, 3..=5))),
-        O::Binary(code.serialize()?),
-    ]))
-}
-fn exported_pattern(
+
+// Port of erts/emulator/beam/erl_bif_re.c:645-701 (build_compile_export), OTP-29.1.1.
+fn build_compile_export(
+    heap: &mut ProcessHeapHandle<'_>,
     pattern: &[u8],
-    original_options: &O,
+    original_options: Term,
     opts: &Options,
     code: &Code,
-) -> Result<O, TermError> {
+) -> Result<Term, TermError> {
     let bytes = code.serialize()?;
     let checksum = crc32(&bytes);
-    let mut header = b"re-PCRE2".to_vec();
-    header.extend(checksum.to_be_bytes());
-    header.extend([1, u8::from(opts.unicode)]);
-    Ok(success(O::Tuple(vec![
-        atom("re_exported_pattern"),
-        O::Binary(header),
-        O::Binary(pattern.to_vec()),
-        original_options.clone(),
-        O::Binary(bytes),
-    ])))
+    let mut header = [0u8; 14];
+    header[..8].copy_from_slice(b"re-PCRE2");
+    header[8..12].copy_from_slice(&checksum.to_be_bytes());
+    header[12] = 1;
+    header[13] = u8::from(opts.unicode);
+    let mut builder = TermBuilder::new(heap);
+    let hdr_bin = builder.binary(&header);
+    let regex_bin = builder.binary(pattern);
+    let encode_bin = builder.binary(&bytes);
+    let exported = builder.tuple5(
+        Term::atom(atoms::RE_EXPORTED_PATTERN),
+        hdr_bin,
+        regex_bin,
+        original_options,
+        encode_bin,
+    );
+    Ok(builder.tuple2(Term::atom(atoms::OK), exported))
 }
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for b in bytes {
@@ -663,42 +549,18 @@ fn crc32(bytes: &[u8]) -> u32 {
     }
     !crc
 }
-fn decode(value: &O) -> Result<(Code, bool), TermError> {
-    let O::Tuple(fields) = value else {
-        return Err(TermError::BadArg);
-    };
-    if fields.len() != 5 || atom_name(&fields[0]) != Some("re_pattern") {
-        return Err(TermError::BadArg);
-    }
-    let count = number(&fields[1]).ok_or(TermError::BadArg)?;
-    let unicode = number(&fields[2]).ok_or(TermError::BadArg)? != 0;
-    number(&fields[3]).ok_or(TermError::BadArg)?;
-    let O::Binary(bytes) = &fields[4] else {
-        return Err(TermError::BadArg);
-    };
-    if bytes.len() < 32 {
-        return Err(TermError::BadArg);
-    }
-    let mut code = ptr::null_mut();
-    // SAFETY: serialized data was produced by the vendored PCRE2 encoder.
-    let rc = unsafe { ar_re_deserialize(bytes.as_ptr(), bytes.len(), &mut code) };
-    if rc != 1 || code.is_null() {
-        return Err(TermError::BadArg);
-    }
-    let code = Code(code);
-    if count != i64::from(code.info(INFO_CAPTURES)) {
-        return Err(TermError::BadArg);
-    }
-    Ok((code, unicode))
-}
+
+// Port of erts/emulator/beam/erl_bif_re.c:842-848 (re_version_0), OTP-29.1.1.
 pub fn version(heap: &mut ProcessHeapHandle<'_>) -> Result<Term, TermError> {
-    call(heap, &[], |_| {
-        let mut bytes = [0; 32];
-        // SAFETY: PCRE2 writes a version string shorter than this buffer.
-        let size = unsafe { ar_re_version(bytes.as_mut_ptr()) };
-        Ok(O::Binary(bytes[..(size - 1) as usize].to_vec()))
-    })
+    let mut bytes = [0u8; 32];
+    // SAFETY: PCRE2 writes a version string shorter than this buffer.
+    let size = unsafe { ar_re_version(bytes.as_mut_ptr()) };
+    let len = usize::try_from(size.saturating_sub(1))
+        .unwrap_or(0)
+        .min(bytes.len());
+    Ok(TermBuilder::new(heap).binary(&bytes[..len]))
 }
+
 pub fn compile(
     heap: &mut ProcessHeapHandle<'_>,
     args: &[Term],
@@ -707,71 +569,92 @@ pub fn compile(
     compile_magic(heap, args, options)
 }
 
+// Port of erts/emulator/beam/erl_bif_re.c:1920-2013 (re_inspect_2), OTP-29.1.1.
 pub fn inspect(heap: &mut ProcessHeapHandle<'_>, args: &[Term]) -> Result<Term, TermError> {
-    if args.len() == 2
-        && let Some(compiled) = magic_code(args[0])?
-    {
-        return inspect_magic(heap, compiled, args[1]);
+    if args.len() != 2 {
+        return Err(TermError::BadArg);
     }
-    inspect_serialized(heap, args)
+    let Some(compiled) = magic_code(args[0])? else {
+        return Err(TermError::BadArg);
+    };
+    if args[1] != Term::atom(atoms::NAMELIST) {
+        return Err(TermError::BadArg);
+    }
+    let code = std::mem::ManuallyDrop::new(Code(compiled.code as *mut c_void));
+    let mut names = code
+        .names()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    names.dedup();
+    let mut builder = TermBuilder::new(heap);
+    let name_terms = names
+        .iter()
+        .map(|name| builder.binary(name))
+        .collect::<Vec<_>>();
+    let list = builder.list_from_slice(&name_terms);
+    Ok(builder.tuple2(Term::atom(atoms::NAMELIST), list))
 }
 
-fn inspect_serialized(heap: &mut ProcessHeapHandle<'_>, args: &[Term]) -> Result<Term, TermError> {
-    call(heap, args, |a| {
-        if atom_name(&a[1]) != Some("namelist") {
-            return Err(TermError::BadArg);
-        }
-        let (code, _) = decode(&a[0])?;
-        let mut names = code
-            .names()
-            .into_iter()
-            .map(|(name, _)| O::Binary(name))
-            .collect::<Vec<_>>();
-        names.dedup();
-        Ok(pair(atom("namelist"), O::list(names)))
-    })
-}
+// Port of erts/emulator/beam/erl_bif_re.c:704-796 (re_import_1), OTP-29.1.1.
 pub fn import(heap: &mut ProcessHeapHandle<'_>, args: &[Term]) -> Result<Term, TermError> {
-    let result = call(heap, args, |a| {
-        let O::Tuple(fields) = &a[0] else {
-            return Err(TermError::BadArg);
-        };
-        if fields.len() != 5 || atom_name(&fields[0]) != Some("re_exported_pattern") {
-            return Err(TermError::BadArg);
-        }
-        let O::Binary(header) = &fields[1] else {
-            return Err(TermError::BadArg);
-        };
+    if args.len() != 1 {
+        return Err(TermError::BadArg);
+    }
+    let arg = args[0];
+    if arinsal_term::erl_term::tuple_arity(arg) != Some(5) {
+        return Err(TermError::BadArg);
+    }
+    let tag = arinsal_term::erl_term::tuple_element(arg, 0).ok_or(TermError::BadArg)?;
+    if tag != Term::atom(atoms::RE_EXPORTED_PATTERN) {
+        return Err(TermError::BadArg);
+    }
+    let header_term = arinsal_term::erl_term::tuple_element(arg, 1).ok_or(TermError::BadArg)?;
+    let orig_bin_term = arinsal_term::erl_term::tuple_element(arg, 2).ok_or(TermError::BadArg)?;
+    let orig_opts_term = arinsal_term::erl_term::tuple_element(arg, 3).ok_or(TermError::BadArg)?;
+    let encoded_term = arinsal_term::erl_term::tuple_element(arg, 4).ok_or(TermError::BadArg)?;
+
+    let (enc_ver, checksum, header_unicode) = with_aligned_binary_bytes(header_term, |header| {
         if header.len() < 14 || &header[..8] != b"re-PCRE2" {
             return Err(TermError::BadArg);
         }
-        if header[12] == 1 {
-            let O::Binary(bytes) = &fields[4] else {
-                return Err(TermError::BadArg);
-            };
-            if bytes.len() < 32
-                || crc32(bytes) != u32::from_be_bytes(header[8..12].try_into().unwrap())
-            {
-                return Err(TermError::BadArg);
-            }
-            let mut code = ptr::null_mut();
-            // SAFETY: CRC and header identify a serialized PCRE2 pattern.
-            let rc = unsafe { ar_re_deserialize(bytes.as_ptr(), bytes.len(), &mut code) };
-            if rc == 1 && !code.is_null() {
-                return compiled_tuple(&Code(code), header[13] != 0);
-            }
-            if rc != -32 && rc != -31 {
-                return Err(TermError::BadArg);
-            }
-        }
-        let O::Binary(pattern) = &fields[2] else {
-            return Err(TermError::BadArg);
-        };
-        let opts = options(&fields[3])?;
-        let code = compile_code(pattern, &opts).map_err(|_| TermError::BadArg)?;
-        compiled_tuple(&code, opts.unicode)
+        let checksum = u32::from_be_bytes(header[8..12].try_into().unwrap());
+        Ok((header[12], checksum, header[13] != 0))
     })?;
-    magic_compile_result(heap, result)
+
+    let decode_rc = if enc_ver == 1 {
+        let mut code = ptr::null_mut();
+        let rc = with_aligned_binary_bytes(encoded_term, |bytes| {
+            if bytes.len() < 32 || crc32(bytes) != checksum {
+                return Err(TermError::BadArg);
+            }
+            // SAFETY: CRC and header identify a serialized PCRE2 pattern.
+            Ok(unsafe { ar_re_deserialize(bytes.as_ptr(), bytes.len(), &mut code) })
+        })?;
+        if rc == 1 && !code.is_null() {
+            return Ok(build_compile_result(
+                heap,
+                Code(code),
+                header_unicode,
+                false,
+            ));
+        }
+        rc
+    } else {
+        -32
+    };
+
+    if decode_rc != -32 && decode_rc != -31 {
+        return Err(TermError::BadArg);
+    }
+    let opts = parse_options_term(orig_opts_term)?;
+    if opts.unique_exec {
+        return Err(TermError::BadArg);
+    }
+    let code = with_aligned_binary_bytes(orig_bin_term, |pattern| {
+        compile_code(pattern, &opts).map_err(|_| TermError::BadArg)
+    })?;
+    Ok(build_compile_result(heap, code, opts.unicode, false))
 }
 
 /// Whether `re:compile` must `BIF_TRAP2` to `re:ucompile/2`.
@@ -844,7 +727,7 @@ impl Drop for RegexHandle {
     }
 }
 
-// Port of erts/emulator/beam/erl_bif_re.c:544-574 and :591-612 (compile and build_compile_result), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_re.c:544-574 and :582-615 (compile and build_compile_result), OTP-29.1.1.
 fn compile_magic(
     heap: &mut ProcessHeapHandle<'_>,
     args: &[Term],
@@ -856,135 +739,57 @@ fn compile_magic(
     }
     let (pattern, result) = if opts.export || args[0].classify() != TermKind::Bitstring {
         let pattern = if opts.unicode && args[0].classify() == TermKind::List {
-            iodata(&to_owned(args[0]).map_err(|_| TermError::BadArg)?, true)?
+            term_iodata_unicode(args[0])?
         } else {
             term_iodata(args[0])?
         };
         let result = compile_code(&pattern, &opts);
         (Some(pattern), result)
     } else {
-        let result = with_binary_bytes(args[0], |view| {
-            if !view.start_bit().is_multiple_of(8) || !view.bit_len().is_multiple_of(8) {
-                return None;
-            }
-            let start = view.start_bit() / 8;
-            let end = start.checked_add(view.bit_len() / 8)?;
-            let pattern = view.bytes().get(start..end)?;
-            Some(compile_code(pattern, &opts))
-        })
-        .ok_or(TermError::BadArg)?
-        .ok_or(TermError::BadArg)?;
+        let result =
+            with_aligned_binary_bytes(args[0], |pattern| Ok(compile_code(pattern, &opts)))?;
         (None, result)
     };
     let code = match result {
         Ok(code) => code,
-        Err((error, offset)) => {
-            return from_owned(&compile_error(error, offset, false), heap)
-                .map_err(|_| TermError::SystemLimit);
-        }
+        Err((error, offset)) => return Ok(build_compile_error(heap, error, offset, false)),
     };
     if opts.export {
         let pattern = pattern.as_deref().ok_or(TermError::BadArg)?;
-        let options_owned = to_owned(options_arg).map_err(|_| TermError::BadArg)?;
-        let result = exported_pattern(pattern, &options_owned, &opts, &code)?;
-        return from_owned(&result, heap).map_err(|_| TermError::SystemLimit);
+        return build_compile_export(heap, pattern, options_arg, &opts, &code);
     }
-    compiled_magic_term(heap, code, opts.unicode, true)
+    Ok(build_compile_result(heap, code, opts.unicode, true))
 }
 
-fn compiled_magic_term(
+// Port of erts/emulator/beam/erl_bif_re.c:582-615 (build_compile_result), OTP-29.1.1.
+fn build_compile_result(
     heap: &mut ProcessHeapHandle<'_>,
     code: Code,
     unicode: bool,
     with_ok: bool,
-) -> Result<Term, TermError> {
+) -> Term {
     let captures = code.info(INFO_CAPTURES);
     let newline = code.info(INFO_NEWLINE);
-    let captures = i64::from(captures);
+    let use_crlf = matches!(newline, 3..=5);
+    // Port of erts/emulator/beam/erl_bif_re.c (struct regex_magic_indirect): one code pointer.
     let owner = MagicBin::with_erts_payload_size_and_refn(
         RegexHandle(code.into_raw()),
         8,
         arinsal_erts_process::unique::next_ref_words(),
     );
-    let fields = [
-        atom_term("re_pattern")?,
-        small_term(captures)?,
-        small_term(i64::from(unicode))?,
-        small_term(i64::from(matches!(newline, 3..=5)))?,
-        TermBuilder::new(heap).magic_ref(owner),
-    ];
-    let compiled = TermBuilder::new(heap)
-        .tuple(&fields)
-        .map_err(|_| TermError::SystemLimit)?;
+    let mut builder = TermBuilder::new(heap);
+    let magic_ref = builder.magic_ref(owner);
+    let compiled = builder.tuple5(
+        Term::atom(atoms::RE_PATTERN),
+        Term::small(i64::from(captures)).expect("PCRE2 capture count fits in small"),
+        Term::small(i64::from(unicode)).expect("bool fits in small"),
+        Term::small(i64::from(use_crlf)).expect("bool fits in small"),
+        magic_ref,
+    );
     if with_ok {
-        let ok = atom_term("ok")?;
-        TermBuilder::new(heap)
-            .tuple(&[ok, compiled])
-            .map_err(|_| TermError::SystemLimit)
+        builder.tuple2(Term::atom(atoms::OK), compiled)
     } else {
-        Ok(compiled)
-    }
-}
-
-// Port of erts/emulator/beam/erl_bif_re.c:1920-1976 (re_inspect_2), OTP-29.1.1.
-fn inspect_magic(
-    heap: &mut ProcessHeapHandle<'_>,
-    compiled: CompiledCode,
-    option: Term,
-) -> Result<Term, TermError> {
-    if atom_name(&to_owned(option).map_err(|_| TermError::BadArg)?) != Some("namelist") {
-        return Err(TermError::BadArg);
-    }
-    let code = std::mem::ManuallyDrop::new(Code(compiled.code as *mut c_void));
-    let mut names = code
-        .names()
-        .into_iter()
-        .map(|(name, _)| O::Binary(name))
-        .collect::<Vec<_>>();
-    names.dedup();
-    from_owned(&pair(atom("namelist"), O::list(names)), heap).map_err(|_| TermError::SystemLimit)
-}
-
-fn magic_compile_result(heap: &mut ProcessHeapHandle<'_>, result: Term) -> Result<Term, TermError> {
-    let owned = to_owned(result).map_err(|_| TermError::SystemLimit)?;
-    let O::Tuple(outer) = &owned else {
-        return Ok(result);
-    };
-    let (wrapper, pattern_term) = if outer.len() == 2 && atom_name(&outer[0]) == Some("ok") {
-        (Some(&outer[0]), &outer[1])
-    } else if outer.len() == 5 && atom_name(&outer[0]) == Some("re_pattern") {
-        (None, &owned)
-    } else {
-        return Ok(result);
-    };
-    let O::Tuple(pattern) = pattern_term else {
-        return Ok(result);
-    };
-    if pattern.len() != 5 || atom_name(&pattern[0]) != Some("re_pattern") {
-        return Ok(result);
-    }
-    let (code, _) = decode(pattern_term)?;
-    let mut terms = pattern[..4]
-        .iter()
-        .map(|item| from_owned(item, heap).map_err(|_| TermError::SystemLimit))
-        .collect::<Result<Vec<_>, _>>()?;
-    // Port of erts/emulator/beam/erl_bif_re.c (struct regex_magic_indirect): one code pointer.
-    let reference = TermBuilder::new(heap).magic_ref(MagicBin::with_erts_payload_size_and_refn(
-        RegexHandle(code.into_raw()),
-        8,
-        arinsal_erts_process::unique::next_ref_words(),
-    ));
-    terms.push(reference);
-    let compiled = TermBuilder::new(heap)
-        .tuple(&terms)
-        .map_err(|_| TermError::SystemLimit)?;
-    if let Some(ok) = wrapper {
-        let ok = from_owned(ok, heap).map_err(|_| TermError::SystemLimit)?;
-        TermBuilder::new(heap)
-            .tuple(&[ok, compiled])
-            .map_err(|_| TermError::SystemLimit)
-    } else {
-        Ok(compiled)
+        compiled
     }
 }
 
@@ -1000,57 +805,16 @@ enum CaptureKey {
     Number(i32),
     Name(Vec<u8>),
 }
+// Port of erts/emulator/beam/erl_bif_re.c:1310-1490 (build_capture), OTP-29.1.1.
 fn selection(
     code: &Code,
-    spec: Option<&(CaptureSpec, CaptureType)>,
+    spec: Option<&(Term, CaptureType)>,
 ) -> Result<(Selection, CaptureType), TermError> {
     let Some((value, kind)) = spec else {
         return Ok((Selection::All, CaptureType::Index));
     };
-    let chosen = match value {
-        CaptureSpec::Owned(value) => selection_owned(code, value)?,
-        CaptureSpec::Term(value) => selection_term(code, *value)?,
-    };
+    let chosen = selection_term(code, *value)?;
     Ok((chosen, *kind))
-}
-
-fn selection_owned(code: &Code, value: &O) -> Result<Selection, TermError> {
-    let chosen = match atom_name(value) {
-        Some("all") => Selection::All,
-        Some("all_but_first") => Selection::AllButFirst,
-        Some("first") => Selection::Specific(vec![CaptureKey::Number(0)]),
-        Some("none") => Selection::None,
-        Some("all_names") => {
-            let mut names = code.names().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-            names.dedup();
-            if names.is_empty() {
-                Selection::None
-            } else {
-                Selection::Specific(names.into_iter().map(CaptureKey::Name).collect())
-            }
-        }
-        Some(_) => return Err(TermError::BadArg),
-        None => {
-            let mut keys = Vec::new();
-            for item in list(value)? {
-                if let Some(n) = number(item) {
-                    keys.push(CaptureKey::Number(
-                        i32::try_from(n).map_err(|_| TermError::BadArg)?,
-                    ));
-                } else if let Some(name) = atom_name(item) {
-                    keys.push(CaptureKey::Name(name.as_bytes().to_vec()));
-                } else {
-                    keys.push(CaptureKey::Name(iodata(item, false)?));
-                }
-            }
-            if keys.is_empty() {
-                Selection::None
-            } else {
-                Selection::Specific(keys)
-            }
-        }
-    };
-    Ok(chosen)
 }
 
 fn selection_term(code: &Code, value: Term) -> Result<Selection, TermError> {
@@ -1173,7 +937,7 @@ fn selected_indices(
 }
 enum MatchFailure {
     Badarg,
-    Limit(&'static str),
+    Limit(Atom),
 }
 enum Subject {
     Bytes(Vec<u8>),
@@ -1409,17 +1173,24 @@ fn match_slice(
         PCRE2_ERROR_LOOP_LIMIT => Ok(Slice::Yield),
         rc if rc > 0 => Ok(Slice::Done(Some(rc))),
         -1 | -52 | -63 => Ok(Slice::Done(None)),
-        -47 if opts.report_errors => Err(MatchFailure::Limit("match_limit")),
-        -53 if opts.report_errors => Err(MatchFailure::Limit("match_limit_recursion")),
+        -47 if opts.report_errors => Err(MatchFailure::Limit(atoms::MATCH_LIMIT)),
+        -53 if opts.report_errors => Err(MatchFailure::Limit(atoms::MATCH_LIMIT_RECURSION)),
         -47 | -53 => Ok(Slice::Done(None)),
         _ => Err(MatchFailure::Badarg),
     }
 }
 const PCRE2_ERROR_LOOP_LIMIT: i32 = -76;
 
+/// What a finished match slice produced.
+enum ExecOutcome {
+    Match,
+    NoMatch,
+    Limit(Atom),
+}
+
 /// What a slice of a run produced.
 enum Step {
-    Done(O),
+    Done(ExecOutcome),
     Yield,
 }
 
@@ -1455,7 +1226,9 @@ fn advance_with(
                 {
                     Ok(Slice::Yield) => return Ok(Step::Yield),
                     Ok(Slice::Done(found)) => found,
-                    Err(MatchFailure::Limit(reason)) => return Ok(Step::Done(error(atom(reason)))),
+                    Err(MatchFailure::Limit(reason)) => {
+                        return Ok(Step::Done(ExecOutcome::Limit(reason)));
+                    }
                     Err(MatchFailure::Badarg) => return Err(TermError::BadArg),
                 };
                 let Some(rc) = found else {
@@ -1498,7 +1271,9 @@ fn advance_with(
                 ) {
                     Ok(Slice::Yield) => return Ok(Step::Yield),
                     Ok(Slice::Done(found)) => found,
-                    Err(MatchFailure::Limit(reason)) => return Ok(Step::Done(error(atom(reason)))),
+                    Err(MatchFailure::Limit(reason)) => {
+                        return Ok(Step::Done(ExecOutcome::Limit(reason)));
+                    }
                     Err(MatchFailure::Badarg) => return Err(TermError::BadArg),
                 };
                 if let Some(retry_rc) = retry
@@ -1557,11 +1332,11 @@ fn advance_with(
             }
         }
     }
-    Ok(Step::Done(atom(if !state.matched {
-        "nomatch"
+    Ok(Step::Done(if !state.matched {
+        ExecOutcome::NoMatch
     } else {
-        "match"
-    })))
+        ExecOutcome::Match
+    }))
 }
 
 fn push_match(
@@ -1650,10 +1425,7 @@ fn prepare_global_run(
         if opts.bsr != 0 && opts.bsr != code.info(INFO_BSR) {
             return Err(TermError::BadArg);
         }
-        let no_clean = from_owned(&atom("false"), heap).map_err(|_| TermError::SystemLimit)?;
-        let options = TermBuilder::new(heap)
-            .tuple(&[options_term, no_clean])
-            .map_err(|_| TermError::SystemLimit)?;
+        let options = TermBuilder::new(heap).tuple2(options_term, Term::atom(atoms::FALSE));
         (pattern_term, options)
     } else {
         if opts.unicode
@@ -1666,21 +1438,18 @@ fn prepare_global_run(
         let code = match compile_code(&pattern_bytes, opts) {
             Ok(code) => code,
             Err((error, offset)) if opts.report_errors => {
-                let value = from_owned(&compile_error(error, offset, true), heap)
-                    .map_err(|_| TermError::SystemLimit)?;
+                let value = build_compile_error(heap, error, offset, true);
                 return Ok(GlobalRun::Return(value));
             }
             Err(_) => return Err(TermError::BadArg),
         };
-        let compiled = compiled_magic_term(heap, code, opts.unicode, false)?;
-        let need_clean = from_owned(
-            &atom(if opts.unique_compile { "true" } else { "false" }),
-            heap,
-        )
-        .map_err(|_| TermError::SystemLimit)?;
-        let options = TermBuilder::new(heap)
-            .tuple(&[options_term, need_clean, pattern_term])
-            .map_err(|_| TermError::SystemLimit)?;
+        let compiled = build_compile_result(heap, code, opts.unicode, false);
+        let need_clean = Term::atom(if opts.unique_compile {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        });
+        let options = TermBuilder::new(heap).tuple3(options_term, need_clean, pattern_term);
         (compiled, options)
     };
 
@@ -1772,49 +1541,34 @@ fn run_slice_inner(
             .ok_or(TermError::BadArg)?;
     }
 
-    let compiled = args
-        .get(1)
-        .map(|pattern| magic_code(*pattern))
-        .transpose()?
-        .flatten();
-    let parsed_options = match initial_options {
-        Some(options) => options,
-        None => parse_options_term(args.get(2).copied().unwrap_or(Term::NIL))?,
-    };
-    let subject = match (compiled.is_some(), args.first()) {
-        (true, Some(term)) => prepared_subject(*term)?,
-        _ => None,
-    };
     let first = match (name, args.len()) {
         ("run", 2 | 3) => true,
-        ("internal_run", 4) => match term_atom_name(args[3]) {
-            Some("true") => true,
-            Some("false") => false,
+        ("internal_run", 4) => match args[3] {
+            t if t == Term::atom(atoms::TRUE) => true,
+            t if t == Term::atom(atoms::FALSE) => false,
             _ => return Err(TermError::BadArg),
         },
         _ => return Err(TermError::BadArg),
     };
-    let owned = if compiled.is_some() {
-        if subject.is_some() {
-            Vec::new()
-        } else {
-            vec![to_owned(*args.first().ok_or(TermError::BadArg)?).map_err(|_| TermError::BadArg)?]
-        }
-    } else {
-        args.iter()
-            .map(|term| to_owned(*term).map_err(|_| TermError::BadArg))
-            .collect::<Result<Vec<_>, _>>()?
+    let parsed_options = match initial_options {
+        Some(options) => options,
+        None => parse_options_term(args.get(2).copied().unwrap_or(Term::NIL))?,
     };
-    run_owned_slice(
+    let subject_term = args[0];
+    let pattern_term = args[1];
+    let compiled = magic_code(pattern_term)?;
+    let subject = prepared_subject(subject_term)?;
+    run_new_slice(
         heap,
-        &owned,
+        subject_term,
+        pattern_term,
         first,
         loop_budget,
         compiled,
         parsed_options,
         RunSubject {
             prepared: subject,
-            original: args.first().copied(),
+            original: Some(subject_term),
         },
     )
 }
@@ -1826,35 +1580,26 @@ fn execute_slice(
     budget: i32,
 ) -> Result<(Option<Term>, u64), TermError> {
     let mut loops = 0;
-    let Step::Done(result) = advance(state, subject, budget, &mut loops)? else {
+    let Step::Done(outcome) = advance(state, subject, budget, &mut loops)? else {
         return Ok((None, loops));
     };
-    let term = match atom_name(&result) {
-        Some("match") => build_exec_return(state, subject, heap)?,
-        Some("nomatch") => atom_term("nomatch")?,
-        _ => from_owned(&result, heap).map_err(|_| TermError::SystemLimit)?,
+    let term = match outcome {
+        ExecOutcome::Match => build_exec_return(state, subject, heap)?,
+        ExecOutcome::NoMatch => Term::atom(atoms::NOMATCH),
+        ExecOutcome::Limit(reason) => {
+            TermBuilder::new(heap).tuple2(Term::atom(atoms::ERROR), Term::atom(reason))
+        }
     };
     Ok((Some(term), loops))
 }
 
-fn atom_term(name: &str) -> Result<Term, TermError> {
-    global_atoms()
-        .intern(name)
-        .map(Term::atom)
-        .map_err(|_| TermError::SystemLimit)
-}
-
-fn small_term(value: i64) -> Result<Term, TermError> {
-    Term::small(value).ok_or(TermError::SystemLimit)
-}
-
-// Port of erts/emulator/beam/erl_bif_re.c:1030-1262 (build_exec_return), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_re.c:1047-1256 (build_exec_return), OTP-29.1.1.
 fn build_exec_return<H: HeapAlloc + ?Sized>(
     state: &RunState,
     subject: Option<Term>,
     heap: &mut H,
 ) -> Result<Term, TermError> {
-    let tag = atom_term("match")?;
+    let tag = Term::atom(atoms::MATCH);
     if matches!(state.selection, Selection::None) {
         return Ok(tag);
     }
@@ -1878,9 +1623,7 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
     } else {
         build_capture_current(state, subject, can_reference, heap)?
     };
-    TermBuilder::new(&mut *heap)
-        .tuple(&[tag, captures])
-        .map_err(|_| TermError::SystemLimit)
+    Ok(TermBuilder::new(&mut *heap).tuple2(tag, captures))
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1120-1258 (capture result construction), OTP-29.1.1.
@@ -1942,22 +1685,20 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Result<Term, TermError> {
     match (state.capture_type, range) {
-        (CaptureType::Index, None) => TermBuilder::new(&mut *heap)
-            .tuple(&[small_term(-1)?, small_term(0)?])
-            .map_err(|_| TermError::SystemLimit),
+        (CaptureType::Index, None) => Ok(TermBuilder::new(&mut *heap).tuple2(
+            Term::small(-1).expect("-1 fits in small"),
+            Term::small(0).expect("0 fits in small"),
+        )),
         (CaptureType::Index, Some((start, length))) => {
-            let start = i64::try_from(start).map_err(|_| TermError::SystemLimit)?;
-            let length = i64::try_from(length).map_err(|_| TermError::SystemLimit)?;
-            TermBuilder::new(&mut *heap)
-                .tuple(&[small_term(start)?, small_term(length)?])
-                .map_err(|_| TermError::SystemLimit)
+            let mut builder = TermBuilder::new(&mut *heap);
+            let start = builder.int_from_u64(start as u64);
+            let length = builder.int_from_u64(length as u64);
+            Ok(builder.tuple2(start, length))
         }
         (CaptureType::Binary, None) => Ok(TermBuilder::new(&mut *heap).binary(&[])),
         (CaptureType::Binary, Some((start, length))) if can_reference => {
             let subject = subject.ok_or(TermError::BadArg)?;
-            TermBuilder::new(&mut *heap)
-                .sub_binary_bif(subject, start * 8, length * 8)
-                .map_err(|_| TermError::SystemLimit)
+            TermBuilder::new(&mut *heap).extracted_sub_binary(subject, start * 8, length * 8)
         }
         (CaptureType::Binary, Some((start, length))) => {
             with_subject_range(state, subject, start, length, |bytes| {
@@ -1969,21 +1710,19 @@ fn build_capture_value<H: HeapAlloc + ?Sized>(
             with_subject_range(state, subject, start, length, |bytes| {
                 let capture = if state.unicode {
                     match std::str::from_utf8(bytes) {
-                        Ok(text) => build_charlist(text, heap)?,
+                        Ok(text) => build_charlist(text, heap),
                         Err(error) => {
                             let valid = std::str::from_utf8(&bytes[..error.valid_up_to()])
                                 .expect("validated UTF-8 prefix");
-                            let tag = atom_term(if error.error_len().is_some() {
-                                "error"
+                            let tag = Term::atom(if error.error_len().is_some() {
+                                atoms::ERROR
                             } else {
-                                "incomplete"
-                            })?;
-                            let valid = build_charlist(valid, heap)?;
-                            let rest =
-                                TermBuilder::new(&mut *heap).binary(&bytes[error.valid_up_to()..]);
-                            TermBuilder::new(&mut *heap)
-                                .tuple(&[tag, valid, rest])
-                                .map_err(|_| TermError::SystemLimit)?
+                                atoms::INCOMPLETE
+                            });
+                            let valid = build_charlist(valid, heap);
+                            let mut builder = TermBuilder::new(&mut *heap);
+                            let rest = builder.binary(&bytes[error.valid_up_to()..]);
+                            builder.tuple3(tag, valid, rest)
                         }
                     }
                 } else {
@@ -2024,18 +1763,23 @@ fn with_subject_range<T>(
     .ok_or(TermError::BadArg)?
 }
 
-fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Result<Term, TermError> {
-    let values = text
-        .chars()
-        .map(|ch| small_term(i64::from(u32::from(ch))))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(TermBuilder::new(heap).list_from_slice(&values))
+fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Term {
+    let count = text.chars().count();
+    let mut builder = TermBuilder::new(heap);
+    builder.reserve_cons_list(count).prepend_exact_with_tail(
+        text.chars()
+            .rev()
+            .map(|ch| Term::small(i64::from(u32::from(ch))).expect("Unicode scalar fits in small")),
+        Term::NIL,
+    )
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1495-1795 (re_run), OTP-29.1.1.
-fn run_owned_slice(
+#[allow(clippy::too_many_arguments)]
+fn run_new_slice(
     heap: &mut ProcessHeapHandle<'_>,
-    args: &[O],
+    subject_term: Term,
+    pattern_term: Term,
     first: bool,
     loop_budget: i32,
     compiled_code: Option<CompiledCode>,
@@ -2044,14 +1788,12 @@ fn run_owned_slice(
 ) -> Result<(Progress, u64), TermError> {
     let RunSubject {
         prepared: prepared_subject,
-        original: subject_term,
+        original: subject_term_opt,
     } = run_subject;
     let mut state = {
         if opts.export {
             return Err(badopt_error());
         }
-        let compiled = compiled_code.is_none()
-            && matches!(args.get(1), Some(O::Tuple(fields)) if fields.len() == 5);
         let (code, capture_count, code_owner, unicode) = if let Some(compiled) = compiled_code {
             if opts.unique_compile {
                 return Err(TermError::BadArg);
@@ -2070,29 +1812,17 @@ fn run_owned_slice(
                 return Err(TermError::BadArg);
             }
             (code, capture_count as usize, Some(owner), unicode)
-        } else if compiled {
-            if opts.unique_compile {
-                return Err(TermError::BadArg);
-            }
-            let (code, unicode) = decode(&args[1])?;
-            if opts.newline != 0 && opts.newline != code.info(INFO_NEWLINE) {
-                return Err(TermError::BadArg);
-            }
-            if opts.bsr != 0 && opts.bsr != code.info(INFO_BSR) {
-                return Err(TermError::BadArg);
-            }
-            let capture_count = code.info(INFO_CAPTURES) as usize;
-            (code.into_raw(), capture_count, None, unicode)
+        } else if arinsal_term::erl_term::tuple_arity(pattern_term) == Some(5) {
+            return Err(TermError::BadArg);
         } else {
-            let pattern = iodata(&args[1], opts.unicode)?;
+            let pattern = term_iodata_with_unicode(pattern_term, opts.unicode)?;
             match compile_code(&pattern, &opts) {
                 Ok(code) => {
                     let capture_count = code.info(INFO_CAPTURES) as usize;
                     (code.into_raw(), capture_count, None, opts.unicode)
                 }
                 Err((err, pos)) if opts.report_errors => {
-                    let term = from_owned(&compile_error(err, pos, true), heap)
-                        .map_err(|_| TermError::SystemLimit)?;
+                    let term = build_compile_error(heap, err, pos, true);
                     return Ok((Progress::Done(term), 0));
                 }
                 Err(_) => return Err(TermError::BadArg),
@@ -2100,7 +1830,7 @@ fn run_owned_slice(
         };
         let subject = match prepared_subject {
             Some(subject) => subject,
-            None => match iodata(&args[0], unicode) {
+            None => match term_iodata_with_unicode(subject_term, unicode) {
                 Ok(subject) => Subject::Bytes(subject),
                 Err(error) => {
                     if code_owner.is_none() {
@@ -2150,7 +1880,7 @@ fn run_owned_slice(
             opts,
         }
     };
-    let (result, loops) = execute_slice(heap, &mut state, subject_term, loop_budget)?;
+    let (result, loops) = execute_slice(heap, &mut state, subject_term_opt, loop_budget)?;
     if let Some(term) = result {
         return Ok((Progress::Done(term), loops));
     }
@@ -2172,4 +1902,217 @@ fn run_owned_slice(
         .expect("regex restart magic binary");
     let restart = TermBuilder::new(heap).magic_ref(context);
     Ok((Progress::Yield(restart), loops))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arinsal_difftest::{CallResult, Error as RefError, RefErl};
+    use arinsal_etf::OwnedTerm as O;
+    use arinsal_term::{ProcessHeap, from_owned, to_owned};
+    use similar_asserts::assert_eq;
+
+    fn test_heap(words: usize) -> ProcessHeap {
+        arinsal_difftest::start_test_allocators();
+        arinsal_term::init_global_literals();
+        arinsal_term::init_atom_table();
+        ProcessHeap::with_words(words)
+    }
+
+    fn reference() -> Option<&'static RefErl> {
+        match RefErl::shared() {
+            Ok(r) => Some(r),
+            Err(RefError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping OTP differential: erl or erlc not found");
+                None
+            }
+            Err(e) => panic!("reference failed: {e}"),
+        }
+    }
+
+    fn run_local(args: &[O]) -> CallResult {
+        let mut heap = test_heap(8192);
+        let mut alloc = ProcessHeapHandle(&mut heap);
+        let terms: Vec<Term> = args
+            .iter()
+            .map(|arg| from_owned(arg, &mut alloc).expect("test arg"))
+            .collect();
+        let mut state = None;
+        loop {
+            match run_slice(
+                &mut alloc,
+                "run",
+                &terms,
+                state.take(),
+                loop_limit_for_reductions(4_000),
+            ) {
+                Ok((Progress::Done(value), _)) => {
+                    return CallResult::Ok(to_owned(value).expect("convert result"));
+                }
+                Ok((Progress::Yield(next), _)) => state = Some(next),
+                Err(TermError::BadArg) => {
+                    return CallResult::Exception {
+                        class: "error".into(),
+                        reason: O::atom("badarg"),
+                        stack_top: None,
+                    };
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn re_run_capture_types_and_specs_differential() {
+        let Some(erl) = reference() else {
+            return;
+        };
+
+        let small_subject = O::Binary(b"xxab123yy".to_vec());
+        let large_subject =
+            O::Binary(format!("{}ab123{}", "x".repeat(80), "y".repeat(80)).into_bytes());
+        let pattern = O::Binary(b"(?<word>ab)(?<digits>[0-9]+)(?<opt>z)?".to_vec());
+
+        let specs = [
+            O::atom("all"),
+            O::atom("all_but_first"),
+            O::atom("first"),
+            O::atom("none"),
+            O::atom("all_names"),
+            O::list(vec![
+                O::atom("word"),
+                O::Binary(b"digits".to_vec()),
+                O::atom("opt"),
+                O::atom("missing"),
+            ]),
+            O::list(vec![O::Int(0), O::Int(2), O::Int(3), O::Int(9)]),
+        ];
+        let types = [O::atom("index"), O::atom("list"), O::atom("binary")];
+
+        for subject in [&small_subject, &large_subject] {
+            for spec in &specs {
+                for ty in &types {
+                    let opts = O::list(vec![O::Tuple(vec![
+                        O::atom("capture"),
+                        spec.clone(),
+                        ty.clone(),
+                    ])]);
+                    let args = [subject.clone(), pattern.clone(), opts];
+                    let actual = run_local(&args);
+                    let expected = erl.call("re", "run", &args);
+                    assert_eq!(
+                        actual, expected,
+                        "subject={subject:?} spec={spec:?} ty={ty:?}"
+                    );
+                }
+            }
+        }
+
+        // Dupnames + named capture resolution across alternatives.
+        let dup_pattern = O::Binary(b"(?:(?<k>foo)|(?<k>bar))".to_vec());
+        for subject in [b"bar".as_slice(), b"foo".as_slice(), b"baz".as_slice()] {
+            for ty in &types {
+                let opts = O::list(vec![
+                    O::atom("dupnames"),
+                    O::Tuple(vec![
+                        O::atom("capture"),
+                        O::list(vec![O::atom("k")]),
+                        ty.clone(),
+                    ]),
+                ]);
+                let args = [O::Binary(subject.to_vec()), dup_pattern.clone(), opts];
+                let actual = run_local(&args);
+                let expected = erl.call("re", "run", &args);
+                assert_eq!(actual, expected, "dupnames subject={subject:?} ty={ty:?}");
+            }
+        }
+
+        // Unicode subject & pattern with index, binary, and list captures.
+        let uni_subject = O::Binary("αβγ-123".as_bytes().to_vec());
+        let uni_pattern = O::Binary("(?<greek>\\p{L}+)-(?<num>\\d+)".as_bytes().to_vec());
+        for ty in &types {
+            let opts = O::list(vec![
+                O::atom("unicode"),
+                O::Tuple(vec![O::atom("capture"), O::atom("all_names"), ty.clone()]),
+            ]);
+            let args = [uni_subject.clone(), uni_pattern.clone(), opts];
+            let actual = run_local(&args);
+            let expected = erl.call("re", "run", &args);
+            assert_eq!(actual, expected, "unicode ty={ty:?}");
+        }
+    }
+
+    #[test]
+    fn re_compile_export_import_inspect_and_errors_differential() {
+        let Some(erl) = reference() else {
+            return;
+        };
+
+        // Compile error in both compile/2 and run/3 with report_errors.
+        let bad_pattern = O::Binary(b"(unclosed".to_vec());
+        {
+            let mut heap = test_heap(4096);
+            let mut alloc = ProcessHeapHandle(&mut heap);
+            let pat = from_owned(&bad_pattern, &mut alloc).unwrap();
+            let opts = parse_options_term(Term::NIL).unwrap();
+            let compiled = compile(&mut alloc, &[pat, Term::NIL], opts).unwrap();
+            let actual = CallResult::Ok(to_owned(compiled).unwrap());
+            let expected = erl.call("re", "compile", &[bad_pattern.clone(), O::Nil]);
+            assert_eq!(actual, expected);
+        }
+        {
+            let args = [
+                O::Binary(b"abc".to_vec()),
+                bad_pattern.clone(),
+                O::list(vec![O::atom("report_errors")]),
+            ];
+            assert_eq!(run_local(&args), erl.call("re", "run", &args));
+        }
+
+        // Export -> import -> inspect -> run with HAlloc builders.
+        let mut heap = test_heap(8192);
+        let mut alloc = ProcessHeapHandle(&mut heap);
+        let pat_term = from_owned(&O::Binary(b"(?<a>foo)(?<b>bar)".to_vec()), &mut alloc).unwrap();
+        let exp_opts_term = from_owned(&O::list(vec![O::atom("export")]), &mut alloc).unwrap();
+        let parsed = parse_options_term(exp_opts_term).unwrap();
+        let exported_tuple = compile(&mut alloc, &[pat_term, exp_opts_term], parsed).unwrap();
+        let exported = arinsal_term::erl_term::tuple_element(exported_tuple, 1).unwrap();
+        let imported = import(&mut alloc, &[exported]).unwrap();
+        let namelist_atom = Term::atom(atoms::NAMELIST);
+        let inspected = inspect(&mut alloc, &[imported, namelist_atom]).unwrap();
+        assert_eq!(
+            to_owned(inspected).unwrap(),
+            O::Tuple(vec![
+                O::atom("namelist"),
+                O::list(vec![O::Binary(b"a".to_vec()), O::Binary(b"b".to_vec())]),
+            ])
+        );
+        let subj = from_owned(&O::Binary(b"xxfoobar".to_vec()), &mut alloc).unwrap();
+        let run_opts = from_owned(
+            &O::list(vec![O::Tuple(vec![
+                O::atom("capture"),
+                O::atom("all_names"),
+                O::atom("binary"),
+            ])]),
+            &mut alloc,
+        )
+        .unwrap();
+        let (Progress::Done(res), _) = run_slice(
+            &mut alloc,
+            "run",
+            &[subj, imported, run_opts],
+            None,
+            loop_limit_for_reductions(4_000),
+        )
+        .unwrap() else {
+            panic!("expected single-slice match");
+        };
+        assert_eq!(
+            to_owned(res).unwrap(),
+            O::Tuple(vec![
+                O::atom("match"),
+                O::list(vec![O::Binary(b"foo".to_vec()), O::Binary(b"bar".to_vec())]),
+            ])
+        );
+    }
 }

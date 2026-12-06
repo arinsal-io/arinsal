@@ -8,6 +8,9 @@
 //! one process table and the one port table of this OS process is global, as
 //! `erts_proc` and `erts_port` are in erts.
 
+mod raw;
+
+use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Bits of identifier data in a local pid or port word.
@@ -195,7 +198,7 @@ pub struct PtabIdRing {
     aid_ix: AtomicU32,
     fid_ix: AtomicU32,
     last_data: AtomicU64,
-    words: Box<[PtabCacheLine]>,
+    words: &'static [PtabCacheLine],
     slot_count: u32,
     legacy: bool,
     invalid_pix: Option<u32>,
@@ -212,6 +215,14 @@ fn last_data_before(left: u64, right: u64) -> bool {
 }
 
 impl PtabIdRing {
+    /// Bytes `erts_ptab_mem_size` reports: the slot array (`max * sizeof(erts_atomic_t)`) plus,
+    /// when non-legacy, one `erts_atomic32_t` per table index (although erts stores the ring in
+    /// word-sized `erts_atomic_t` entries).
+    // Port of erts/emulator/beam/erl_ptab.c:349 (erts_ptab_mem_size), OTP-29.1.1.
+    pub fn mem_size(&self) -> usize {
+        self.slot_count as usize * std::mem::size_of::<AtomicPtr<()>>() + self.free_id_bytes()
+    }
+
     /// Bytes `erts_ptab_mem_size` counts for the free identifier ring: one `erts_atomic32_t` per
     /// table index, although erts stores the ring in word sized `erts_atomic_t` entries.
     // Port of erts/emulator/beam/erl_ptab.c:349 (erts_ptab_mem_size), OTP-29.1.1.
@@ -227,24 +238,29 @@ impl PtabIdRing {
     /// `capacity` elements are live at once even when the table rounds up.
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:359 (erts_ptab_init_table), OTP-29.1.1.
-    pub fn new(capacity: u32) -> Self {
-        Self::init_table(capacity, false, false)
+    pub fn new(allocation_type: ErtsAlcType, capacity: u32) -> Self {
+        Self::init_table(allocation_type, capacity, false, false)
     }
 
     /// Allocate the `tab` and `free_id_data` arrays in a single aligned block.
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:359 (erts_ptab_init_table), OTP-29.1.1.
-    pub fn new_table(capacity: u32) -> Self {
-        Self::init_table(capacity, true, false)
+    pub fn new_table(allocation_type: ErtsAlcType, capacity: u32) -> Self {
+        Self::init_table(allocation_type, capacity, true, false)
     }
 
     /// Allocate the legacy `tab` array, with `free_id_data` unset.
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
-    pub fn new_legacy_table(capacity: u32) -> Self {
-        Self::init_table(capacity, true, true)
+    pub fn new_legacy_table(allocation_type: ErtsAlcType, capacity: u32) -> Self {
+        Self::init_table(allocation_type, capacity, true, true)
     }
 
-    fn init_table(capacity: u32, has_slots: bool, legacy: bool) -> Self {
+    fn init_table(
+        allocation_type: ErtsAlcType,
+        capacity: u32,
+        has_slots: bool,
+        legacy: bool,
+    ) -> Self {
         let layout = PtabLayout::new(capacity);
         let slot_count = if has_slots { layout.max() } else { 0 };
         let word_count = (slot_count + u32::from(!legacy) * layout.max()) as usize;
@@ -252,23 +268,16 @@ impl PtabIdRing {
         // ERTS_PTAB_MAX_SIZE-1 identifiers are ever handed out (erl_ptab.c:470).
         let invalid_pix =
             (layout.max() == PTAB_MAX_SIZE).then(|| layout.data2pix(PTAB_INVALID_DATA));
-        // Port of erts/emulator/beam/erl_ptab.c:393-463 (erts_ptab_init_table), OTP-29.1.1:
-        // allocate cache-line-aligned `tab` and `free_id_data` in one zeroed block, then fill
-        // `free_id_data` cache line by cache line with non-atomic stores (`erts_atomic_init_nob`).
         let total_lines = word_count / IX_PER_CACHE_LINE as usize;
-        let words = Box::<[PtabCacheLine]>::new_zeroed_slice(total_lines);
-        // SAFETY: `PtabCacheLine` is `[AtomicPtr<()>; 8]`, whose all-zero representation is
-        // eight null pointers.
-        let mut words = unsafe { words.assume_init() };
-        if !legacy {
-            let slot_lines = (slot_count / IX_PER_CACHE_LINE) as usize;
-            let tab_cache_lines = (layout.max() / IX_PER_CACHE_LINE) as usize;
-            for (cl, line) in words[slot_lines..].iter_mut().enumerate() {
-                for (cli, slot) in line.0.iter_mut().enumerate() {
-                    *slot.get_mut() = (cli * tab_cache_lines + cl) as *mut ();
-                }
-            }
-        }
+        let slot_lines = (slot_count / IX_PER_CACHE_LINE) as usize;
+        let tab_cache_lines = (layout.max() / IX_PER_CACHE_LINE) as usize;
+        let words = raw::alloc_table_words(
+            allocation_type,
+            total_lines,
+            slot_lines,
+            tab_cache_lines,
+            legacy,
+        );
         Self {
             layout,
             limit: capacity.clamp(1, layout.max()),
@@ -592,16 +601,16 @@ mod tests {
 
     #[test]
     fn table_words_match_erts_aligned_allocation_sizes() {
-        let process = PtabIdRing::new_table(1 << 20);
-        let port = PtabIdRing::new_legacy_table(1 << 20);
-        assert_eq!(
-            process.words.len() * std::mem::size_of::<PtabCacheLine>(),
-            16 << 20
-        );
-        assert_eq!(
-            port.words.len() * std::mem::size_of::<PtabCacheLine>(),
-            8 << 20
-        );
+        arinsal_alloc::typed::start_test_allocators();
+        let before = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        let process = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 1 << 20);
+        let port = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 1 << 20);
+        let after = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        assert_eq!(std::mem::size_of_val(process.words), 16 << 20);
+        assert_eq!(std::mem::size_of_val(port.words), 8 << 20);
+        assert!(after - before >= (24 << 20));
+        assert_eq!(process.mem_size(), 12 << 20);
+        assert_eq!(port.mem_size(), 8 << 20);
         assert_eq!(process.process_slot_count(), 1 << 20);
         assert_eq!(port.process_slot_count(), 1 << 20);
         assert_eq!(port.free_id_bytes(), 0);
@@ -611,7 +620,8 @@ mod tests {
 
     #[test]
     fn legacy_allocator_restarts_from_last_data_after_slot_contention() {
-        let table = PtabIdRing::new_legacy_table(16);
+        arinsal_alloc::typed::start_test_allocators();
+        let table = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 16);
         assert!(table.reserve_count());
         assert_eq!(table.reserve_legacy_slot(Some(1)), Some(0));
         table.test_next_legacy_id(true, 15);
@@ -623,7 +633,8 @@ mod tests {
 
     #[test]
     fn slot_chunks_walk_the_table_words_in_index_order() {
-        let table = PtabIdRing::new_table(64);
+        arinsal_alloc::typed::start_test_allocators();
+        let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 64);
         for (marker, pix) in (1_usize..).zip([0, 5, 8, 13, 63]) {
             table.process_slot_store(pix, marker as *mut (), Ordering::Relaxed);
         }
@@ -643,7 +654,7 @@ mod tests {
                 .collect();
             assert_eq!(seen, want, "scan from {first}");
         }
-        let ports = PtabIdRing::new(64);
+        let ports = PtabIdRing::new(ErtsAlcType::PORT_TABLE, 64);
         assert_eq!(ports.process_slot_chunks(0).count(), 0);
     }
 
@@ -678,7 +689,8 @@ mod tests {
 
     #[test]
     fn ring_hands_out_sequential_then_recycled_data() {
-        let ring = PtabIdRing::new(16);
+        arinsal_alloc::typed::start_test_allocators();
+        let ring = PtabIdRing::new(ErtsAlcType::PROC_TABLE, 16);
         let first: Vec<u64> = (0..16).map(|_| ring.reserve().unwrap()).collect();
         assert_eq!(first, (0..16).collect::<Vec<_>>());
         assert_eq!(ring.reserve(), None);
@@ -700,8 +712,9 @@ mod tests {
 
     #[test]
     fn init_table_populates_free_ring_and_zeroes_slots() {
+        arinsal_alloc::typed::start_test_allocators();
         for size in [16, 64, 1024, 1 << 16] {
-            let table = PtabIdRing::new_table(size);
+            let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, size);
             let layout = table.layout();
             for pix in 0..layout.max() {
                 assert!(table.word(pix).load(Ordering::Relaxed).is_null());

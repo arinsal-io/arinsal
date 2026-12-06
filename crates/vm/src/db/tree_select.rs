@@ -135,18 +135,11 @@ impl TreeModifyEnd {
     }
 }
 
-impl TableReadGuard<'_> {
-    /// Whether the table is an ordered_set, with or without write concurrency.
-    pub fn is_ordered(&self) -> bool {
-        self.table_type() == TableType::OrderedSet
-    }
-}
-
 impl TableWriteGuard<'_> {
     /// Run one bounded ordered-table `select_delete` or `select_replace` cycle.
     // Port of erts/emulator/beam/erl_db_tree.c (traverse_backwards,
     // traverse_update_backwards, doit_select_delete, doit_select_replace), OTP-29.1.1.
-    pub fn tree_modify_cycle(
+    fn tree_modify_cycle(
         &mut self,
         c_p: &mut crate::CP<'_>,
         matcher: &MatchProgram,
@@ -176,7 +169,7 @@ impl TableReadGuard<'_> {
     /// Run one ordered mutation cycle using CA-tree base write locks under LCK_WRITE_REC.
     // Port of erts/emulator/beam/erl_db_catree.c (db_select_delete_catree,
     // db_select_replace_catree), OTP-29.1.1.
-    pub fn tree_modify_cycle_shared(
+    fn tree_modify_cycle_shared(
         &self,
         c_p: &mut crate::CP<'_>,
         matcher: &MatchProgram,
@@ -263,7 +256,7 @@ impl TableReadGuard<'_> {
             evaluate(object).map(Some)
         };
         let mut end = if let Some(tree) = catree {
-            tree.traverse_modify(counters, operation, (bound_key, after, upper), visit)?
+            tree.traverse_modify(tb.common(), operation, (bound_key, after, upper), visit)?
         } else {
             root.expect("plain ordered table root").traverse_modify(
                 counters,
@@ -320,10 +313,9 @@ impl TableReadGuard<'_> {
                         visit(object)?;
                     }
                 } else {
-                    self.catree()
-                        .with_matching(&self.common().counters, key, |object| {
-                            object.map_or(Ok(false), &mut visit)
-                        })?;
+                    self.catree().with_matching(self.common(), key, |object| {
+                        object.map_or(Ok(false), &mut visit)
+                    })?;
                 }
                 return Ok(end);
             }
@@ -359,12 +351,8 @@ impl TableReadGuard<'_> {
             }
         } else {
             {
-                self.catree().scan(
-                    &self.common().counters,
-                    backwards,
-                    (after, start),
-                    &mut step,
-                )?;
+                self.catree()
+                    .scan(self.common(), backwards, (after, start), &mut step)?;
             }
         }
         Ok(end)
@@ -372,7 +360,7 @@ impl TableReadGuard<'_> {
 
     /// Run the ordered match traversal, consing each result onto its accumulator.
     // Port of erts/emulator/beam/erl_db_tree.c (doit_select, doit_select_chunk), OTP-29.1.1.
-    pub fn db_select_tree(
+    fn select_tree_cycle(
         &self,
         c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
@@ -412,7 +400,7 @@ impl TableReadGuard<'_> {
 
     /// One `select_count` cycle: the objects the program selected and where the cycle ended.
     // Port of erts/emulator/beam/erl_db_tree.c, doit_select_count, OTP-29.1.1.
-    pub fn db_select_count_tree(
+    fn select_count_tree_cycle(
         &self,
         c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
@@ -432,4 +420,447 @@ impl TableReadGuard<'_> {
         })?;
         Ok((end, count))
     }
+}
+
+// The select entries `db_tree` and `db_catree` share in `tb->common.meth`, with their
+// continuations; the root or CA-tree iterator is picked from the table as erts passes
+// `&tbl->tree` or a `CATreeRootIterator` to the `*_tree_common` functions.
+
+/// The state of a select over an ordered table.
+// Port of erts/emulator/beam/erl_db_tree.c (struct select_context), OTP-29.1.1.
+struct TreeSelectContext {
+    last_key: Option<Term>,
+    end_condition: Term,
+    accum: Term,
+    got: usize,
+    /// The match program reference of a resumed call.
+    reference: Option<Term>,
+    program: MatchProgram,
+    chunk: usize,
+    reverse: bool,
+}
+
+impl TreeSelectContext {
+    fn new(program: MatchProgram, chunk: usize, reverse: bool) -> Self {
+        Self {
+            last_key: None,
+            end_condition: Term::NIL,
+            accum: Term::NIL,
+            got: 0,
+            reference: None,
+            program,
+            chunk,
+            reverse,
+        }
+    }
+}
+
+/// Decode a select continuation of an ordered table: an 8-tuple.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_continue_tree_common), OTP-29.1.1.
+fn decode_select_continuation(tuple: arinsal_term::raw::Tuple<'_>) -> Option<TreeSelectContext> {
+    if tuple.arity() != 8 {
+        return None;
+    }
+    let chunk = tuple.get(3)?.as_small()?;
+    let reverse = tuple.get(6)?.as_small()?;
+    let got = tuple.get(7)?.as_small()?;
+    let reference = tuple.get(4)?;
+    let program = MatchProgram::from_reference(reference)?;
+    if chunk < 0 || got < 0 {
+        return None;
+    }
+    Some(TreeSelectContext {
+        got: got as usize,
+        reference: Some(reference),
+        program,
+        chunk: chunk as usize,
+        reverse: reverse != 0,
+        end_condition: tuple.get(2)?,
+        last_key: tuple.get(1),
+        accum: hash_select::continuation_list(tuple.get(5)?)?,
+    })
+}
+
+/// Decode a count, delete or replace trap: `{Tid, LastKey, EndCondition, MatchProgram, Got}`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_count_continue_tree_common,
+// db_select_delete_continue_tree_common, db_select_replace_continue_tree_common), OTP-29.1.1.
+fn decode_count_continuation(tuple: arinsal_term::raw::Tuple<'_>) -> Option<TreeSelectContext> {
+    if tuple.arity() != 5 {
+        return None;
+    }
+    let reference = tuple.get(3)?;
+    Some(TreeSelectContext {
+        got: hash_select::continuation_count(tuple.get(4)?)?,
+        reference: Some(reference),
+        program: MatchProgram::from_reference(reference)?,
+        chunk: 0,
+        reverse: false,
+        end_condition: tuple.get(2)?,
+        last_key: tuple.get(1),
+        accum: Term::NIL,
+    })
+}
+
+/// `{Tid, Key, End, Chunk, MatchProgram, Accum, Reverse, Got}`, the accumulator newest first.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_chunk_tree_common, db_select_tree_common),
+// OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+fn select_continuation<H: HeapAlloc>(
+    heap: &mut H,
+    tid: Term,
+    reference: Term,
+    chunk: usize,
+    reverse: bool,
+    key: &SavedKey,
+    end_condition: Term,
+    (list, got): (Term, usize),
+) -> Option<Term> {
+    let key = copy_term(key.term(), heap);
+    TermBuilder::new(heap)
+        .tuple(&[
+            tid,
+            key,
+            end_condition,
+            Term::small(chunk as i64)?,
+            reference,
+            list,
+            Term::small(i64::from(reverse))?,
+            Term::small(got as i64)?,
+        ])
+        .ok()
+}
+
+/// `{Tid, Key, End, MatchProgram, Got}`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_count_tree_common,
+// db_select_count_continue_tree_common), OTP-29.1.1.
+fn count_continuation<H: HeapAlloc>(
+    heap: &mut H,
+    tid: Term,
+    reference: Term,
+    key: &SavedKey,
+    end_condition: Term,
+    got: usize,
+) -> Option<Term> {
+    let key = copy_term(key.term(), heap);
+    let got = TermBuilder::new(heap).int_from_i128(got as i128);
+    TermBuilder::new(heap)
+        .tuple(&[tid, key, end_condition, reference, got])
+        .ok()
+}
+
+/// One select or select_count cycle and the result or trap it ends with.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_tree_common, db_select_chunk_tree_common,
+// db_select_continue_tree_common, db_select_count_tree_common,
+// db_select_count_continue_tree_common), OTP-29.1.1.
+fn select_tree_traverse(
+    p: &mut crate::CP<'_>,
+    tb: &TableReadGuard<'_>,
+    tid: Term,
+    ctx: &TreeSelectContext,
+    count: bool,
+) -> Result<Term, EtsError> {
+    use crate::natives::ets::bump_direct;
+    let program = &ctx.program;
+    let chunk = ctx.chunk;
+    let backwards = ctx.reverse != (chunk == 0);
+    let (end, accum, got) = if count {
+        tb.select_count_tree_cycle(p, program, ctx.last_key)
+            .map(|(end, counted)| (end, Term::NIL, ctx.got + counted))
+    } else {
+        tb.select_tree_cycle(
+            p,
+            program,
+            backwards,
+            ctx.last_key,
+            (chunk, ctx.got, ctx.accum),
+        )
+    }?;
+    bump_direct(p, TREE_SELECT_ITERATIONS - end.iterations_left);
+    let page_full = chunk > 0 && got == chunk;
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let eot = Term::atom(atoms::EOT);
+    let mut continuation = eot;
+    if let Some(key) = &end.resume_key
+        && (page_full
+            || ctx.reference.is_none()
+            || !past_end_condition(ctx.end_condition, backwards, key.term()))
+    {
+        let bound = if ctx.reference.is_some() {
+            ctx.end_condition
+        } else {
+            copy_term(end.end_condition, &mut heap)
+        };
+        let reference = ctx
+            .reference
+            .unwrap_or_else(|| program.reference(&mut heap));
+        let (term, export) = if count {
+            let term = count_continuation(&mut heap, tid, reference, key, bound, got)
+                .ok_or(EtsError::BadArg)?;
+            (term, crate::natives::erl_db::ets_count_trap_export())
+        } else {
+            let term = select_continuation(
+                &mut heap,
+                tid,
+                reference,
+                chunk,
+                ctx.reverse,
+                key,
+                bound,
+                if page_full {
+                    (Term::NIL, 0)
+                } else {
+                    (accum, got)
+                },
+            )
+            .ok_or(EtsError::BadArg)?;
+            (
+                term,
+                crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SELECT_1),
+            )
+        };
+        if !page_full {
+            return Ok(crate::natives::bif::erts_bif_prep_trap_ret(
+                p,
+                export,
+                &[term],
+            ));
+        }
+        continuation = term;
+    }
+    if count {
+        return Ok(TermBuilder::new(&mut heap).int_from_i128(got as i128));
+    }
+    if chunk == 0 {
+        return Ok(accum);
+    }
+    if got == 0 {
+        return Ok(eot);
+    }
+    if end.key_bound {
+        return TermBuilder::new(&mut heap)
+            .tuple(&[accum, eot])
+            .map_err(|_| EtsError::BadArg);
+    }
+    Ok(crate::natives::bif::erts_bif_prep_trap_ret(
+        p,
+        crate::natives::ets::ets_reverse_export(),
+        &[accum, Term::NIL, continuation],
+    ))
+}
+
+/// `db_select_chunk` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_chunk_tree, db_select_chunk_tree_common)
+// and erl_db_catree.c (db_select_chunk_catree), OTP-29.1.1.
+pub(super) fn db_select_chunk_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &TableReadGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    chunk_size: usize,
+    reverse: bool,
+    _safety: IterSafety,
+) -> Result<Term, EtsError> {
+    let Some(program) = hash_select::select_compile(pattern)? else {
+        return Ok(if chunk_size > 0 {
+            Term::atom(atoms::EOT)
+        } else {
+            Term::NIL
+        });
+    };
+    let ctx = TreeSelectContext::new(program, chunk_size, reverse);
+    select_tree_traverse(p, tb, tid, &ctx, false)
+}
+
+/// `db_select` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_tree, db_select_tree_common) and
+// erl_db_catree.c (db_select_catree), OTP-29.1.1.
+pub(super) fn db_select_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &TableReadGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    reverse: bool,
+    safety: IterSafety,
+) -> Result<Term, EtsError> {
+    db_select_chunk_tree_common(p, tb, tid, pattern, 0, reverse, safety)
+}
+
+/// `db_select_continue` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_continue_tree,
+// db_select_continue_tree_common) and erl_db_catree.c (db_select_continue_catree), OTP-29.1.1.
+pub(super) fn db_select_continue_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &TableReadGuard<'_>,
+    continuation: Term,
+    _safety_p: &mut IterSafety,
+) -> Result<Term, EtsError> {
+    let tuple = hash_select::continuation_tuple(continuation)?;
+    let ctx = decode_select_continuation(tuple).ok_or(EtsError::BadArg)?;
+    let tid = tuple.get(0).ok_or(EtsError::BadArg)?;
+    select_tree_traverse(p, tb, tid, &ctx, false)
+}
+
+/// `db_select_count` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_count_tree, db_select_count_tree_common)
+// and erl_db_catree.c (db_select_count_catree), OTP-29.1.1.
+pub(super) fn db_select_count_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &TableReadGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    _safety: IterSafety,
+) -> Result<Term, EtsError> {
+    let Some(program) = hash_select::select_compile(pattern)? else {
+        return Term::small(0).ok_or(EtsError::BadArg);
+    };
+    let ctx = TreeSelectContext::new(program, 0, false);
+    select_tree_traverse(p, tb, tid, &ctx, true)
+}
+
+/// `db_select_count_continue` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_count_continue_tree,
+// db_select_count_continue_tree_common) and erl_db_catree.c (db_select_count_continue_catree),
+// OTP-29.1.1.
+pub(super) fn db_select_count_continue_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &TableReadGuard<'_>,
+    continuation: Term,
+    _safety_p: &mut IterSafety,
+) -> Result<Term, EtsError> {
+    let tuple = hash_select::continuation_tuple(continuation)?;
+    let ctx = decode_count_continuation(tuple).ok_or(EtsError::BadArg)?;
+    let tid = tuple.get(0).ok_or(EtsError::BadArg)?;
+    select_tree_traverse(p, tb, tid, &ctx, true)
+}
+
+/// One select_delete or select_replace cycle and the result or trap it ends with.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_tree_common,
+// db_select_delete_continue_tree_common, db_select_replace_tree_common,
+// db_select_replace_continue_tree_common), OTP-29.1.1.
+fn select_modify_tree_traverse(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    tid: Term,
+    ctx: &TreeSelectContext,
+    operation: SelectModify,
+) -> Result<Term, EtsError> {
+    use crate::natives::ets::bump_direct;
+    let program = &ctx.program;
+    let after = ctx.last_key.map(|key| (key, ctx.end_condition));
+    let (end, end_condition) = match tb {
+        TableGuard::Read(tb) => tb.tree_modify_cycle_shared(p, program, operation, after),
+        TableGuard::Write(tb) => tb.tree_modify_cycle(p, program, operation, after),
+    }?;
+    let changed = end.changed;
+    let total = ctx.got + changed;
+    let used = TREE_SELECT_ITERATIONS - end.iterations_left;
+    let charge = if end.key_bound {
+        0
+    } else if operation == SelectModify::Replace {
+        (used + changed.min(2000) as isize).min(2000)
+    } else {
+        used
+    };
+    bump_direct(p, charge);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    if let Some(key) = end.resume_key {
+        let reference = ctx
+            .reference
+            .unwrap_or_else(|| program.reference(&mut heap));
+        let end = if ctx.reference.is_some() {
+            end_condition
+        } else {
+            copy_term(end_condition, &mut heap)
+        };
+        let continuation = count_continuation(&mut heap, tid, reference, &key, end, total)
+            .ok_or(EtsError::BadArg)?;
+        let export = match operation {
+            SelectModify::Delete => crate::natives::erl_db::ets_select_delete_trap_export(),
+            SelectModify::Replace => crate::natives::erl_db::ets_replace_trap_export(),
+        };
+        return Ok(crate::natives::bif::erts_bif_prep_trap_ret(
+            p,
+            export,
+            &[continuation],
+        ));
+    }
+    Ok(TermBuilder::new(&mut heap).int_from_i128(total as i128))
+}
+
+fn db_select_modify_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    operation: SelectModify,
+) -> Result<Term, EtsError> {
+    let Some(program) = hash_select::select_compile(pattern)? else {
+        return Term::small(0).ok_or(EtsError::BadArg);
+    };
+    let ctx = TreeSelectContext::new(program, 0, false);
+    select_modify_tree_traverse(p, tb, tid, &ctx, operation)
+}
+
+fn db_select_modify_continue_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    continuation: Term,
+    operation: SelectModify,
+) -> Result<Term, EtsError> {
+    let tuple = hash_select::continuation_tuple(continuation)?;
+    let ctx = decode_count_continuation(tuple).ok_or(EtsError::BadArg)?;
+    let tid = tuple.get(0).ok_or(EtsError::BadArg)?;
+    select_modify_tree_traverse(p, tb, tid, &ctx, operation)
+}
+
+/// `db_select_delete` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_tree,
+// db_select_delete_tree_common) and erl_db_catree.c (db_select_delete_catree), OTP-29.1.1.
+pub(super) fn db_select_delete_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    _safety: IterSafety,
+) -> Result<Term, EtsError> {
+    db_select_modify_tree_common(p, tb, tid, pattern, SelectModify::Delete)
+}
+
+/// `db_select_delete_continue` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_continue_tree,
+// db_select_delete_continue_tree_common) and erl_db_catree.c
+// (db_select_delete_continue_catree), OTP-29.1.1.
+pub(super) fn db_select_delete_continue_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    continuation: Term,
+    _safety_p: &mut IterSafety,
+) -> Result<Term, EtsError> {
+    db_select_modify_continue_tree_common(p, tb, continuation, SelectModify::Delete)
+}
+
+/// `db_select_replace` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_replace_tree,
+// db_select_replace_tree_common) and erl_db_catree.c (db_select_replace_catree), OTP-29.1.1.
+pub(super) fn db_select_replace_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    _safety: IterSafety,
+) -> Result<Term, EtsError> {
+    db_select_modify_tree_common(p, tb, tid, pattern, SelectModify::Replace)
+}
+
+/// `db_select_replace_continue` of `db_tree` and `db_catree`.
+// Port of erts/emulator/beam/erl_db_tree.c (db_select_replace_continue_tree,
+// db_select_replace_continue_tree_common) and erl_db_catree.c
+// (db_select_replace_continue_catree), OTP-29.1.1.
+pub(super) fn db_select_replace_continue_tree_common(
+    p: &mut crate::CP<'_>,
+    tb: &mut TableGuard<'_>,
+    continuation: Term,
+    _safety_p: &mut IterSafety,
+) -> Result<Term, EtsError> {
+    db_select_modify_continue_tree_common(p, tb, continuation, SelectModify::Replace)
 }

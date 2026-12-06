@@ -174,7 +174,7 @@ impl RenameNameLocks {
 // Port of erts/emulator/beam/erl_db.c:417,823 (meta_name_tab_bucket, db_get_table_aux),
 // OTP-29.1.1.
 #[inline(always)]
-pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<DbTable>> {
+pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<crate::db::DbTablePtr> {
     let (bucket, _) = meta_name_tab_bucket(name);
     let entries = bucket.entries.load(Ordering::Acquire);
     let name = Term::atom(name).word();
@@ -186,7 +186,7 @@ pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<DbTable>> {
         for index in 0..size {
             let slot = &*entry_at(entries, index);
             if slot.name.load(Ordering::Relaxed) == name {
-                return NonNull::new(slot.table.load(Ordering::Relaxed));
+                return NonNull::new(slot.table.load(Ordering::Relaxed)).map(crate::db::DbTablePtr);
             }
         }
     }

@@ -172,7 +172,7 @@ unsafe fn scheduled_ets_all_request(arg: *mut std::ffi::c_void) {
 }
 
 // Port of erts/emulator/beam/erl_db.c:625 (delete_sched_table), OTP-29.1.1.
-pub(crate) fn schedule_remove_sched_table(tid: usize, table: crate::db::OwnedTable) {
+pub(crate) fn schedule_remove_sched_table(tid: usize, table: crate::db::DbTablePtr) {
     // SAFETY: the scheduler's list keeps the table alive until its scheduled removal.
     unsafe {
         crate::erts_schedule_misc_aux_work(
@@ -301,43 +301,25 @@ impl EtsAllRequests {
     }
 }
 
-/// The `DbTable *` that `db_get_table_aux` resolved on this normal scheduler.
-///
-/// Built only by [`tid2tab`] and [`name_tab_lookup`]; not `Send`, so it is used on the scheduler
-/// that resolved it, before that scheduler can report thread progress.
-pub(crate) struct DbTablePtr(std::ptr::NonNull<crate::db::DbTable>);
-
-impl DbTablePtr {
-    /// The `DbTable *` itself: valid until this BIF returns to the scheduler.
-    #[inline(always)]
-    pub(crate) fn table<'a>(self) -> &'a crate::db::DbTable {
-        // SAFETY: the pointer was read from a tid or name bucket on this normal scheduler during
-        // the current BIF. Unlinked tables are freed only by a later-op after thread progress,
-        // which this scheduler does not report before the BIF returns; the BIF holds the
-        // reference only until then, as erl_db.c holds `DbTable *tb`.
-        unsafe { self.0.as_ref() }
-    }
-
-    /// Run the BIF body on the resolved table.
-    #[inline(always)]
-    pub(crate) fn with<R>(self, body: impl FnOnce(&crate::db::DbTable) -> R) -> R {
-        body(self.table())
-    }
-}
-
 /// Resolve a tid term (`tid2tab`).
 // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn tid2tab(term: arinsal_term::Term) -> Result<DbTablePtr, crate::db::EtsError> {
+pub(crate) fn tid2tab(
+    term: arinsal_term::Term,
+) -> Result<crate::db::DbTablePtr, crate::db::EtsError> {
     debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
-    crate::db::Tid::term_table(term).map(DbTablePtr)
+    // The BIF on this normal scheduler uses the table until it returns; unlinked tables are
+    // freed only by a later-op after thread progress, which this scheduler does not report
+    // before then, as erl_db.c holds `DbTable *tb`.
+    crate::db::Tid::term_table(term)
 }
 
 /// Resolve the magic binary retained by a trapping ETS BIF.
 // Port of erts/emulator/beam/erl_db.c (btid2tab), OTP-29.1.1.
-pub(crate) fn btid2tab(tid: &crate::db::Tid) -> Option<DbTablePtr> {
+pub(crate) fn btid2tab(tid: &crate::db::Tid) -> Option<crate::db::DbTablePtr> {
     debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
-    tid.table_pointer().map(DbTablePtr)
+    // As in `tid2tab`.
+    tid.table_pointer()
 }
 
 /// Create and link a table on the scheduler of its owner.
@@ -369,16 +351,16 @@ pub(crate) fn lock_rename_names(
 /// Resolve an atom through its thread-progress-protected name bucket.
 // Port of erts/emulator/beam/erl_db.c (meta_name_tab_bucket, db_get_table_aux), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn name_tab_lookup(name: arinsal_term::Atom) -> Option<DbTablePtr> {
+pub(crate) fn name_tab_lookup(name: arinsal_term::Atom) -> Option<crate::db::DbTablePtr> {
     debug_assert_ne!(crate::erts_get_scheduler_id(), 0);
     // SAFETY: ETS BIFs run on a normal scheduler. The bucket vector and the table it names are
     // freed only after this scheduler passes thread progress, after the BIF.
-    unsafe { crate::db::raw::meta_name_tab_lookup(name) }.map(DbTablePtr)
+    unsafe { crate::db::raw::meta_name_tab_lookup(name) }
 }
 
 /// Retain the table pointer stored in `ERTS_PSD_ETS_OWNED_TABLES` as the list's direct identity.
 // Port of erts/emulator/beam/erl_db.c (`erts_psd_get` in `erts_db_process_exiting`), OTP-29.1.1.
-pub(crate) fn owned_table_from_word(word: usize) -> Option<crate::db::OwnedTable> {
+pub(crate) fn owned_table_from_word(word: usize) -> Option<crate::db::DbTablePtr> {
     if word == 0 {
         return None;
     }
@@ -388,7 +370,7 @@ pub(crate) fn owned_table_from_word(word: usize) -> Option<crate::db::OwnedTable
 }
 
 // Port of erts/emulator/beam/erl_db.c (ets_delete_trap), OTP-29.1.1.
-pub(crate) fn delete_trap_table(continuation: Term) -> crate::db::OwnedTable {
+pub(crate) fn delete_trap_table(continuation: Term) -> crate::db::DbTablePtr {
     let word = arinsal_term::raw::with_bignum_digits(continuation, |digits, negative| {
         assert!(!negative);
         let &[word] = digits else {

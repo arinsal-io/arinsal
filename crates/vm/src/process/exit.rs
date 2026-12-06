@@ -27,7 +27,7 @@ impl Process {
         c_p: crate::ProcPtr,
         esdp: &crate::ErtsSchedulerData,
         reds: &mut isize,
-        interrupted: &mut Option<crate::db::OwnedTable>,
+        interrupted: &mut Option<crate::db::DbTablePtr>,
     ) -> bool {
         // erl_process.c:14362: erts_db_process_exiting runs only when F_USING_DB is set.
         let me = c_p.pid();

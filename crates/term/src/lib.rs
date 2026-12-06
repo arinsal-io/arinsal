@@ -59,8 +59,8 @@ mod views;
 pub use arinsal_alloc::raw::OwnedBinaryRef;
 pub use arinsal_erts_process::sched_random::erts_sched_local_random_no_scheduler;
 pub use atom::{
-    Atom, AtomEncoding, AtomEntryRef, AtomError, AtomMemory, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
-    HashInfo, IndexInfo, atoms, global_atoms, init_atom_table, set_atom_table_limit,
+    Atom, AtomEncoding, AtomEntryRef, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, HashInfo,
+    IndexInfo, atoms, global_atoms, init_atom_table, set_atom_table_limit,
 };
 pub use bits::{
     BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,

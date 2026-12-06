@@ -6,6 +6,7 @@
 
 use crate::ERTS_PROC_LOCK_MAIN;
 use crate::bif_table::bif_args;
+use crate::db::IterSafety;
 use crate::db::match_spec::{MatchDialect, MatchProgram};
 use crate::db::{
     DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, Heir, InsertListInfo, Protection, TableOptions,
@@ -1449,13 +1450,18 @@ fn do_update_element(
     default: Option<Term>,
 ) -> Result<Term, EtsError> {
     let default = ets::default_object(tb, default)?;
-    match tb {
-        ets::TableGuard::Read(table) => {
-            table.update_element_shared(key, ops, default, p.heap_mut())
-        }
-        ets::TableGuard::Write(table) => table.update_element(key, ops, default, p.heap_mut()),
+    if !tb.is_set_status() {
+        // DB_ERROR_BADPARAM reaches the plain `BIF_ERROR(p, BADARG)` here.
+        return Err(EtsError::BadArg);
     }
-    .map(ets::boolean_term)
+    let meth = tb.common().meth;
+    let mut handle = std::mem::MaybeUninit::uninit();
+    let Some(handle) = (meth.db_lookup_dbterm)(tb, key, default, p.heap_mut(), &mut handle)? else {
+        return Ok(ets::boolean_term(false));
+    };
+    let cret = handle.do_update_element(ops);
+    (meth.db_finalize_dbterm)(cret.is_ok(), handle)?;
+    cret.map(|()| ets::boolean_term(true))
 }
 
 /// `ets:update_element/3`.
@@ -1501,6 +1507,9 @@ fn do_update_counter(
     default: Option<Term>,
 ) -> Result<Term, EtsError> {
     let default = ets::default_object(tb, default)?;
+    if !tb.is_set_status() {
+        return Err(EtsError::BadArgCause(atoms::TABLE_TYPE));
+    }
     let mut cell = std::mem::MaybeUninit::<[u64; 5]>::uninit();
     let cell = cell.as_mut_ptr().cast::<u64>();
     let (operations, return_list) =
@@ -1514,16 +1523,15 @@ fn do_update_counter(
         } else {
             (operation, true)
         };
+    let meth = tb.common().meth;
+    let mut handle = std::mem::MaybeUninit::uninit();
+    let Some(handle) = (meth.db_lookup_dbterm)(tb, key, default, p.heap_mut(), &mut handle)? else {
+        return Err(EtsError::BadArgCause(atoms::BADKEY));
+    };
     // HAlloc(p, ...) in do_update_counter: the process heap itself, no handle.
-    let heap = p.heap_mut();
-    match tb {
-        ets::TableGuard::Read(table) => {
-            table.update_counter_ops_shared(key, operations, return_list, default, heap)
-        }
-        ets::TableGuard::Write(table) => {
-            table.update_counter_ops(key, operations, return_list, default, heap)
-        }
-    }
+    let cret = handle.do_update_counter(operations, return_list, p.heap_mut());
+    (meth.db_finalize_dbterm)(cret.is_ok(), handle)?;
+    cret
 }
 
 /// `ets:update_counter/3`.
@@ -1960,18 +1968,75 @@ fn chunk_size(chunk: Term) -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
-/// `ets_select1(p, bif_ix, arg1)`, `ets_select_trap_1` and `ets_select_count_1`: continue a
-/// selection with the table, match program and cursor the continuation holds. `exp` is what
-/// `db_bif_fail` traps to.
-// Port of erts/emulator/beam/erl_db.c (ets_select1, ets_select_trap_1, ets_select_count_1),
-// OTP-29.1.1.
-fn ets_select_continue(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    arg1: Term,
-    count: bool,
-    exp: impl FnOnce() -> &'static arinsal_term::ExportEntry + Copy,
-) -> u64 {
+/// `DID_TRAP(P, Ret)`: the backend prepared a trap.
+// Port of erts/emulator/beam/erl_db.c (DID_TRAP), OTP-29.1.1.
+fn did_trap(p: &crate::CP<'_>, ret: &Result<Term, EtsError>) -> bool {
+    *ret == Ok(Term::NON_VALUE) && p.heap().abi.exc.freason == arinsal_term::exc::TRAP
+}
+
+/// The frame of a select that starts a traversal: `ITERATION_SAFETY`, `local_fix_table`
+/// around the backend call and `fix_table_locked` when the call traps.
+// Port of erts/emulator/beam/erl_db.c (ets_select2, ets_select3, ets_select1,
+// ets_select_count_2, ets_select_reverse_2, ets_select_reverse_3), OTP-29.1.1.
+fn ets_select_fixed(
+    p: &mut crate::CP<'_>,
+    tb: &ets::TableReadGuard<'_>,
+    select: impl FnOnce(
+        &mut crate::CP<'_>,
+        &ets::TableReadGuard<'_>,
+        IterSafety,
+    ) -> Result<Term, EtsError>,
+) -> Result<Term, EtsError> {
+    let caller = ets::c_p_id(p.process());
+    let safety = tb.iteration_safety(caller);
+    if safety == IterSafety::Unsafe {
+        tb.local_fix_hash();
+    }
+    let ret = select(p, tb, safety);
+    let fixed = if did_trap(p, &ret) && safety != IterSafety::Safe {
+        ets::fix_table(p, tb, tb.common(), caller)
+    } else {
+        Ok(())
+    };
+    if safety == IterSafety::Unsafe {
+        tb.local_unfix_hash();
+    }
+    fixed.and(ret)
+}
+
+/// `ets_select2(p, tb, tid, ms)`.
+// Port of erts/emulator/beam/erl_db.c (ets_select2), OTP-29.1.1.
+fn ets_select2(
+    p: &mut crate::CP<'_>,
+    tb: ets::TableReadGuard<'_>,
+    tid: Term,
+    ms: Term,
+    reverse: bool,
+) -> Result<Term, EtsError> {
+    ets_select_fixed(p, &tb, |p, tb, safety| {
+        (tb.common().meth.db_select)(p, tb, tid, ms, reverse, safety)
+    })
+}
+
+/// `ets_select3(p, tb, tid, ms, chunk_size)`.
+// Port of erts/emulator/beam/erl_db.c (ets_select3), OTP-29.1.1.
+fn ets_select3(
+    p: &mut crate::CP<'_>,
+    tb: ets::TableReadGuard<'_>,
+    tid: Term,
+    ms: Term,
+    chunk_size: usize,
+    reverse: bool,
+) -> Result<Term, EtsError> {
+    ets_select_fixed(p, &tb, |p, tb, safety| {
+        (tb.common().meth.db_select_chunk)(p, tb, tid, ms, chunk_size, reverse, safety)
+    })
+}
+
+/// `ets_select1(p, bif_ix, arg1)`: select/1, select_reverse/1, match/1 and match_object/1 with
+/// a page continuation.
+// Port of erts/emulator/beam/erl_db.c (ets_select1), OTP-29.1.1.
+fn ets_select1(c_p: *mut ProcessHeader, reg: *mut u64, bif_ix: usize, arg1: Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     if ets::end_of_table(arg1) {
         return bif_ret(Term::atom(atoms::EOT));
@@ -1979,10 +2044,41 @@ fn ets_select_continue(
     let Some(tid) = ets::select_continuation_tid(arg1) else {
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let tb = db_trap_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, exp);
-    let cret = ets::ets_select(p, tb.into_read(), arg1, None, false, count, |spec| {
-        MatchProgram::compile(spec).map(Some)
+    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, bif_ix).into_read();
+    let cret = ets_select_fixed(p, &tb, |p, tb, safety| {
+        let mut safety_copy = safety;
+        (tb.common().meth.db_select_continue)(p, tb, arg1, &mut safety_copy)
     });
+    tb.unlock();
+    db_switch_cret(c_p, reg, cret, bif_ix)
+}
+
+/// `ets_select_trap_1` and `ets_select_count_1`: resume a trapped select, and release the
+/// fixation of an unsafe traversal once it no longer traps.
+// Port of erts/emulator/beam/erl_db.c (ets_select_trap_1, ets_select_count_1), OTP-29.1.1.
+fn ets_select_trap(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    exp: fn() -> &'static arinsal_term::ExportEntry,
+    select_continue: impl FnOnce(&crate::db::DbTableMethod) -> crate::db::DbSelectContinue,
+) -> u64 {
+    let p = &mut crate::CP::bif_p(c_p);
+    let [a1] = bif_args::<1>(reg);
+    let Some(tid) = ets::select_continuation_tid(a1) else {
+        return crate::natives::bif::bif_badarg(c_p);
+    };
+    let tb = db_trap_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, exp).into_read();
+    let mut safety = IterSafety::Safe;
+    let mut cret = (select_continue(tb.common().meth))(p, &tb, a1, &mut safety);
+    if !did_trap(p, &cret) && safety != IterSafety::Safe {
+        let caller = ets::c_p_id(p.process());
+        let unfixed = ets::with_current_fixed_tables(p.process().psd(), |fixations| {
+            ets::TableReadGuard::unfix_table_read_locked(tb, caller, fixations)
+        });
+        cret = unfixed.and(cret);
+    } else {
+        tb.unlock();
+    }
     db_switch_cret_exp(c_p, reg, cret, exp)
 }
 
@@ -1991,32 +2087,22 @@ fn ets_select_continue(
 pub(crate) extern "C" fn ets_select_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select_continue(c_p, reg, arg1, false, || {
-        crate::bif_table::trap_export(BIF_IX)
-    })
+    ets_select1(c_p, reg, BIF_IX, arg1)
 }
 
 /// `ets:select/2`.
-// Port of erts/emulator/beam/erl_db.c (ets_select_2, ets_select2), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_db.c (ets_select_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_select_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((spec, 0)),
-        false,
-        false,
-        ms_compile,
-    );
+    let cret = ets_select2(p, tb.into_read(), tid, spec, false);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
 /// `ets:select/3`.
-// Port of erts/emulator/beam/erl_db.c (ets_select_3, ets_select3), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_db.c (ets_select_3), OTP-29.1.1.
 pub(crate) extern "C" fn ets_select_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select", 3);
     let p = &mut crate::CP::bif_p(c_p);
@@ -2026,15 +2112,7 @@ pub(crate) extern "C" fn ets_select_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
         db_unlock(tb);
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((spec, chunk)),
-        false,
-        false,
-        ms_compile,
-    );
+    let cret = ets_select3(p, tb.into_read(), tid, spec, chunk, false);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
@@ -2047,9 +2125,7 @@ pub(crate) extern "C" fn ets_select_reverse_1(
 ) -> u64 {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_reverse", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select_continue(c_p, reg, arg1, false, || {
-        crate::bif_table::trap_export(BIF_IX)
-    })
+    ets_select1(c_p, reg, BIF_IX, arg1)
 }
 
 /// `ets:select_reverse/2`.
@@ -2063,15 +2139,7 @@ pub(crate) extern "C" fn ets_select_reverse_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((spec, 0)),
-        true,
-        false,
-        ms_compile,
-    );
+    let cret = ets_select2(p, tb.into_read(), tid, spec, true);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
@@ -2090,16 +2158,18 @@ pub(crate) extern "C" fn ets_select_reverse_3(
         db_unlock(tb);
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((spec, chunk)),
-        true,
-        false,
-        ms_compile,
-    );
+    let cret = ets_select3(p, tb.into_read(), tid, spec, chunk, true);
     db_switch_cret(c_p, reg, cret, BIF_IX)
+}
+
+/// `[{Pattern, [], [Result]}]` in the BIF's temporary heap: the match specification of
+/// `ets:match/2,3` (`'$$'`) and `ets:match_object/2,3` (`'$_'`).
+// Port of erts/emulator/beam/erl_db.c (ets_match_2, ets_match_object_2), OTP-29.1.1.
+fn match_ms(buff: &mut [u64; 8], pattern: Term, result: arinsal_term::Atom) -> Term {
+    let hp = buff.as_mut_ptr();
+    let body = arinsal_term::cons_at(hp, Term::atom(result), Term::NIL);
+    let clause = arinsal_term::tuple3_at(hp.wrapping_add(2), pattern, Term::NIL, body);
+    arinsal_term::cons_at(hp.wrapping_add(6), clause, Term::NIL)
 }
 
 /// `ets:match/1`.
@@ -2107,9 +2177,7 @@ pub(crate) extern "C" fn ets_select_reverse_3(
 pub(crate) extern "C" fn ets_match_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select_continue(c_p, reg, arg1, false, || {
-        crate::bif_table::trap_export(BIF_IX)
-    })
+    ets_select1(c_p, reg, BIF_IX, arg1)
 }
 
 /// `ets:match/2`.
@@ -2119,15 +2187,9 @@ pub(crate) extern "C" fn ets_match_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, pattern] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((pattern, 0)),
-        false,
-        false,
-        |pattern| MatchProgram::from_pattern(pattern, false).map(Some),
-    );
+    let mut buff = [0; 8];
+    let ms = match_ms(&mut buff, pattern, atoms::DOLLARDOLLAR);
+    let cret = ets_select2(p, tb.into_read(), tid, ms, false);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
@@ -2142,15 +2204,9 @@ pub(crate) extern "C" fn ets_match_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         db_unlock(tb);
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((pattern, chunk)),
-        false,
-        false,
-        |pattern| MatchProgram::from_pattern(pattern, false).map(Some),
-    );
+    let mut buff = [0; 8];
+    let ms = match_ms(&mut buff, pattern, atoms::DOLLARDOLLAR);
+    let cret = ets_select3(p, tb.into_read(), tid, ms, chunk, false);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
@@ -2163,9 +2219,7 @@ pub(crate) extern "C" fn ets_match_object_1(
 ) -> u64 {
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "match_object", 1);
     let [arg1] = bif_args::<1>(reg);
-    ets_select_continue(c_p, reg, arg1, false, || {
-        crate::bif_table::trap_export(BIF_IX)
-    })
+    ets_select1(c_p, reg, BIF_IX, arg1)
 }
 
 /// `ets:match_object/2`.
@@ -2179,15 +2233,9 @@ pub(crate) extern "C" fn ets_match_object_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, pattern] = bif_args::<2>(reg);
     let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((pattern, 0)),
-        false,
-        false,
-        |pattern| MatchProgram::from_pattern(pattern, true).map(Some),
-    );
+    let mut buff = [0; 8];
+    let ms = match_ms(&mut buff, pattern, atoms::DOLLARUNDERSCORE);
+    let cret = ets_select2(p, tb.into_read(), tid, ms, false);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
@@ -2206,27 +2254,10 @@ pub(crate) extern "C" fn ets_match_object_3(
         db_unlock(tb);
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((pattern, chunk)),
-        false,
-        false,
-        |pattern| MatchProgram::from_pattern(pattern, true).map(Some),
-    );
+    let mut buff = [0; 8];
+    let ms = match_ms(&mut buff, pattern, atoms::DOLLARUNDERSCORE);
+    let cret = ets_select3(p, tb.into_read(), tid, ms, chunk, false);
     db_switch_cret(c_p, reg, cret, BIF_IX)
-}
-
-/// `db_select*` compiles the match specification; `[]` selects nothing.
-// Port of erts/emulator/beam/erl_db_hash.c (db_select_hash) and erl_db_tree.c
-// (db_select_tree_common), OTP-29.1.1.
-fn ms_compile(spec: Term) -> Result<Option<MatchProgram>, EtsError> {
-    if spec == Term::NIL {
-        Ok(None)
-    } else {
-        MatchProgram::compile(spec).map(Some)
-    }
 }
 
 /// `erlang:match_spec_test/3`.
@@ -2443,7 +2474,7 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
 }
 
 // Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
-pub(crate) fn scheduled_remove_sched_table(table: crate::db::OwnedTable) {
+pub(crate) fn scheduled_remove_sched_table(table: crate::db::DbTablePtr) {
     crate::erts_get_scheduler_data(|esdp| {
         let data = crate::erts_sched_registers(esdp);
         data.ets_tables
@@ -2477,17 +2508,40 @@ pub(crate) extern "C" fn ets_select_count_2(
     const BIF_IX: usize = crate::bif_table::bif_index("ets", "select_count", 2);
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
-    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX);
-    let cret = ets::ets_select(
-        p,
-        tb.into_read(),
-        tid,
-        Some((spec, 0)),
-        false,
-        true,
-        ms_compile,
-    );
+    let tb = db_bif_get_table!(c_p, reg, p, tid, DB_READ, DbLockKind::Read, BIF_IX).into_read();
+    let cret = ets_select_fixed(p, &tb, |p, tb, safety| {
+        (tb.common().meth.db_select_count)(p, tb, tid, spec, safety)
+    });
+    tb.unlock();
     db_switch_cret(c_p, reg, cret, BIF_IX)
+}
+
+/// The frame of `ets_internal_select_delete_2` and `ets_select_replace_2`: as
+/// [`ets_select_fixed`] under `LCK_WRITE_REC`.
+// Port of erts/emulator/beam/erl_db.c (ets_internal_select_delete_2, ets_select_replace_2),
+// OTP-29.1.1.
+fn ets_select_modify_fixed(
+    p: &mut crate::CP<'_>,
+    tb: &mut ets::TableGuard<'_>,
+    tid: Term,
+    pattern: Term,
+    select: crate::db::DbSelectModify,
+) -> Result<Term, EtsError> {
+    let caller = ets::c_p_id(p.process());
+    let safety = tb.iteration_safety(caller);
+    if safety == IterSafety::Unsafe {
+        tb.local_fix_hash();
+    }
+    let ret = select(p, tb, tid, pattern, safety);
+    let fixed = if did_trap(p, &ret) && safety != IterSafety::Safe {
+        ets::fix_table(p, tb, tb.common(), caller)
+    } else {
+        Ok(())
+    };
+    if safety == IterSafety::Unsafe {
+        tb.local_unfix_hash();
+    }
+    fixed.and(ret)
 }
 
 /// `ets:internal_select_delete/2`.
@@ -2501,17 +2555,8 @@ pub(crate) extern "C" fn ets_internal_select_delete_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
     let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
-    let cret = crate::erts_proc_sched_data(p, |p, esdp| {
-        ets::ets_select_modify(
-            p,
-            esdp,
-            &mut tb,
-            tid,
-            Some(spec),
-            crate::db::SelectModify::Delete,
-        )
-    })
-    .expect("ETS select runs on a normal scheduler");
+    let select = tb.common().meth.db_select_delete;
+    let cret = ets_select_modify_fixed(p, &mut tb, tid, spec, select);
     db_unlock(tb);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
@@ -2527,41 +2572,41 @@ pub(crate) extern "C" fn ets_select_replace_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [tid, spec] = bif_args::<2>(reg);
     let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
-    let cret = crate::erts_proc_sched_data(p, |p, esdp| {
-        ets::ets_select_modify(
-            p,
-            esdp,
-            &mut tb,
-            tid,
-            Some(spec),
-            crate::db::SelectModify::Replace,
-        )
-    })
-    .expect("ETS select runs on a normal scheduler");
+    let cret = if tb.table_type() == crate::db::TableType::Bag {
+        Err(EtsError::BadArgCause(atoms::TABLE_TYPE))
+    } else {
+        let select = tb.common().meth.db_select_replace;
+        ets_select_modify_fixed(p, &mut tb, tid, spec, select)
+    };
     db_unlock(tb);
     db_switch_cret(c_p, reg, cret, BIF_IX)
 }
 
-/// `ets_select_delete_trap_1` and `ets_select_replace_1`: continue a trapped
+/// `ets_select_delete_trap_1` and `ets_select_replace_1`: resume a trapped
 /// `ets:select_delete/2` or `ets:select_replace/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_delete_trap_1, ets_select_replace_1),
 // OTP-29.1.1.
-fn ets_select_modify_continue(
+fn ets_select_modify_trap(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    operation: crate::db::SelectModify,
     exp: fn() -> &'static arinsal_term::ExportEntry,
+    select_continue: impl FnOnce(&crate::db::DbTableMethod) -> crate::db::DbSelectModifyContinue,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let [continuation] = bif_args::<1>(reg);
-    let Some(tid) = ets::select_continuation_tid(continuation) else {
+    let [a1] = bif_args::<1>(reg);
+    let Some(tid) = ets::select_continuation_tid(a1) else {
         return crate::natives::bif::bif_badarg(c_p);
     };
     let mut tb = db_trap_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, exp);
-    let cret = crate::erts_proc_sched_data(p, |p, esdp| {
-        ets::ets_select_modify(p, esdp, &mut tb, continuation, None, operation)
-    })
-    .expect("ETS select runs on a normal scheduler");
+    let mut safety = IterSafety::Safe;
+    let mut cret = (select_continue(tb.common().meth))(p, &mut tb, a1, &mut safety);
+    if !did_trap(p, &cret) && safety != IterSafety::Safe {
+        let caller = ets::c_p_id(p.process());
+        let unfixed = ets::with_current_fixed_tables(p.process().psd(), |fixations| {
+            ets::unfix_table_locked(&mut tb, caller, fixations)
+        });
+        cret = unfixed.and(cret);
+    }
     db_unlock(tb);
     db_switch_cret_exp(c_p, reg, cret, exp)
 }
@@ -2573,12 +2618,9 @@ pub(crate) extern "C" fn ets_select_delete_trap_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    ets_select_modify_continue(
-        c_p,
-        reg,
-        crate::db::SelectModify::Delete,
-        ets_select_delete_trap_export,
-    )
+    ets_select_modify_trap(c_p, reg, ets_select_delete_trap_export, |meth| {
+        meth.db_select_delete_continue
+    })
 }
 
 /// Continue a trapped `ets:select_replace/2`.
@@ -2588,12 +2630,9 @@ pub(crate) extern "C" fn ets_replace_trap_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    ets_select_modify_continue(
-        c_p,
-        reg,
-        crate::db::SelectModify::Replace,
-        ets_replace_trap_export,
-    )
+    ets_select_modify_trap(c_p, reg, ets_replace_trap_export, |meth| {
+        meth.db_select_replace_continue
+    })
 }
 // Port of erts/emulator/beam/erl_db.c (ets_update_element_3/4), OTP-29.1.1.
 
@@ -2620,15 +2659,17 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
 /// Continue a trapped hash `ets:select`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_trap_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_select_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let [continuation] = bif_args::<1>(reg);
-    ets_select_continue(c_p, reg, continuation, false, ets_select_trap_export)
+    ets_select_trap(c_p, reg, ets_select_trap_export, |meth| {
+        meth.db_select_continue
+    })
 }
 
 /// Continue a trapped `ets:select_count/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_count_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_count_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let [continuation] = bif_args::<1>(reg);
-    ets_select_continue(c_p, reg, continuation, true, ets_count_trap_export)
+    ets_select_trap(c_p, reg, ets_count_trap_export, |meth| {
+        meth.db_select_count_continue
+    })
 }
 
 /// `CONTEXT_REDS * 10` list cells per pass of `ets:reverse/3`.

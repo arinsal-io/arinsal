@@ -8,7 +8,7 @@ use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_free};
 use crate::db::flxctr::FlxCtr;
 use crate::db::tree::TreeRoot;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_external::{EncodeError, erts_encode_ext_ets, erts_encode_ext_size_ets};
+use arinsal_external::{erts_encode_ext_ets, erts_encode_ext_size_ets};
 use arinsal_term::raw::{
     Tuple, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
 };
@@ -98,6 +98,19 @@ impl Drop for HeirData {
     }
 }
 
+impl super::DbUpdateTerm {
+    /// `handle->dbterm` and the update state around it.
+    #[inline(always)]
+    pub(in crate::db) fn record(&mut self) -> (&mut StoredTerm, &mut Self) {
+        let mut dbterm = self.dbterm;
+        // SAFETY: `db_lookup_dbterm` set `dbterm` to the record it holds under the bucket, base
+        // node or table write lock until `db_finalize_dbterm`, which alone replaces or unlinks
+        // the record. The record is a separate allocation, so it does not overlap `self`, and
+        // `&mut self` is the only path to it while the backend link is not used.
+        (unsafe { dbterm.as_mut() }, self)
+    }
+}
+
 /// A `DbTerm` expanded into the temporary allocator, with a private off-heap chain.
 pub(in crate::db) struct TmpDbTerm(NonNull<StoredTerm>);
 
@@ -184,10 +197,61 @@ impl StoredTerm {
     }
 }
 
-/// View the saved original tuple words while its row remains live.
-pub(in crate::db) fn saved_old_tpl(words: &[MaybeUninit<u64>]) -> &[u64] {
-    // SAFETY: the uncompressed resize path initialized exactly this prefix of old_tpl_dflt.
-    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
+/// `DbUpdateHandle.old_tpl`: the original tuple words `db_do_update_element` saves before the
+/// first resizing change of an uncompressed row. NULL stands for `old_tpl_dflt`, the
+/// handle's inline array, so the handle may move; any other value is the `ERTS_ALC_T_TMP` copy
+/// of a tuple too large for it.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle.old_tpl, old_tpl_dflt), OTP-29.1.1.
+pub(in crate::db) struct OldTpl(*mut u64);
+
+impl OldTpl {
+    /// No saved tuple.
+    pub(in crate::db) const NULL: Self = Self(std::ptr::null_mut());
+
+    /// Copy `original` into `old_tpl_dflt`, or into a new `ERTS_ALC_T_TMP` block.
+    // Port of erts/emulator/beam/erl_db_util.c (db_do_update_element), OTP-29.1.1.
+    #[inline]
+    pub(in crate::db) fn save(dflt: &mut [MaybeUninit<u64>; 8], original: &[u64]) -> Self {
+        if original.len() <= dflt.len() {
+            dflt[..original.len()].write_copy_of_slice(original);
+            return Self::NULL;
+        }
+        let bytes = size_of_val(original);
+        let block = erts_alloc_fnf(ErtsAlcType::TMP, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, bytes))
+            .cast::<u64>()
+            .as_ptr();
+        // SAFETY: the fresh, word-aligned block holds `original.len()` words and does not overlap
+        // the row the words are copied from.
+        unsafe { block.copy_from_nonoverlapping(original.as_ptr(), original.len()) };
+        Self(block)
+    }
+
+    /// The `len` saved words: `old_tpl_dflt` or the TMP block.
+    #[inline]
+    pub(in crate::db) fn words<'a>(
+        &'a self,
+        dflt: &'a [MaybeUninit<u64>; 8],
+        len: usize,
+    ) -> &'a [u64] {
+        let words = if self.0.is_null() {
+            dflt[..len].as_ptr().cast::<u64>()
+        } else {
+            self.0.cast_const()
+        };
+        // SAFETY: `save` initialized `len` words (the tuple header and its fields) in the
+        // inline array or in the TMP block, which lives until `free`.
+        unsafe { std::slice::from_raw_parts(words, len) }
+    }
+
+    /// `if (handle->old_tpl != handle->old_tpl_dflt) erts_free(ERTS_ALC_T_TMP, ..)`.
+    // Port of erts/emulator/beam/erl_db_util.c (db_finalize_resize), OTP-29.1.1.
+    #[inline]
+    pub(in crate::db) fn free(&mut self) {
+        if let Some(block) = NonNull::new(std::mem::replace(&mut self.0, std::ptr::null_mut())) {
+            erts_free(ErtsAlcType::TMP, block.cast());
+        }
+    }
 }
 
 /// Iterate the saved original tuple fields while its row remains live.
@@ -533,21 +597,18 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
     keypos: usize,
     expanded_words: usize,
     counters: Option<&FlxCtr>,
-) -> Result<(), EtsError> {
-    let tuple = Tuple::try_from(term).map_err(|_| EtsError::BadArg)?;
+) {
+    // `tuple_val(obj)`: every caller stores a validated tuple.
+    let tuple = Tuple::try_from(term).expect("db_store_term_comp of a tuple");
     let arity = tuple.arity();
     let key = tuple.get(keypos - 1).expect("validated key position");
     let key_words = size_object(key);
     let inline_words = arity + 2 + key_words;
     let mut encoded_bytes = 0;
-    let encode_error = |error| match error {
-        EncodeError::BadArg => EtsError::BadArg,
-        EncodeError::SystemLimit => EtsError::SystemLimit,
-    };
     for position in (1..=arity).rev() {
         let field = tuple.get(position - 1).expect("tuple field");
         if position != keypos && !field.is_immed() {
-            encoded_bytes += erts_encode_ext_size_ets(field).map_err(encode_error)?;
+            encoded_bytes += erts_encode_ext_size_ets(field);
         }
     }
     let payload_words = inline_words + encoded_bytes.div_ceil(size_of::<u64>());
@@ -583,8 +644,7 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
                 slot.write(field.word());
             } else {
                 slot.write((top.offset_from(tpl.cast()) as u64) << 2);
-                let bytes = erts_encode_ext_ets(field, top, &mut row.data.first_oh)
-                    .map_err(encode_error)?;
+                let bytes = erts_encode_ext_ets(field, top, &mut row.data.first_oh);
                 top = top.add(bytes);
             }
         }
@@ -597,7 +657,6 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
                 - encoded_bytes,
         );
     }
-    Ok(())
 }
 
 /// Store a caller's tuple in the contiguous payload used by shallow row and element copies.

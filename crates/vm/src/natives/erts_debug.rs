@@ -17,12 +17,11 @@ use crate::receive::{FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
 use crate::trace::{ErtsTraceSession, walk_sessions};
 use crate::{Pid, SchedulerType};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_etf::{BigInt, OwnedTerm};
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::{
-    ProcessHeap, Term, TermBuilder, atoms, copy_term,
+    HeapReservation, ProcessHeap, ProcessHeapHandle, Term, TermBuilder, atoms, copy_term,
     exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
-    from_owned, global_atoms, term_sequence, to_owned,
+    global_atoms, term_sequence,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -405,33 +404,15 @@ pub(crate) fn monitor_busy_dist_port(sender: Pid, spec: DistCid) {
     }
 }
 
-fn arg_name(term: Term) -> Option<String> {
-    global_atoms()
-        .text(term.as_atom()?)
-        .map(|text| text.to_string())
+fn arg_name(term: Term) -> Option<&'static str> {
+    global_atoms().text(term.as_atom()?)
 }
 
-fn owned_uint(value: &OwnedTerm) -> Option<u64> {
-    match value {
-        OwnedTerm::Int(value) => u64::try_from(*value).ok(),
-        OwnedTerm::BigInt(value) => value.to_u64(),
-        _ => None,
-    }
-}
-
-fn int(p: &mut crate::CP<'_>, value: usize) -> Term {
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .int_from_i128(value as i128)
-}
-
-fn list(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).list_from_slice(values)
-}
-
-fn tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .tuple(values)
-        .expect("the internal-state tuple arity fits a tuple header")
+/// Heap words required by `erts_bld_uint` / `erts_bld_uword` for an unsigned 64-bit value.
+// Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.
+#[inline]
+fn uint_words(value: u64) -> usize {
+    2 * usize::from(value > arinsal_term::MAX_SMALL as u64)
 }
 
 fn scheduler_type_atom(kind: SchedulerType) -> Term {
@@ -466,7 +447,7 @@ struct DirtyTestEnv {
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1431 (dirty_send_message), OTP-29.1.1.
-fn dirty_send_message(env: &DirtyTestEnv, heap: &mut ProcessHeap, to: Term, tag: Term) {
+fn dirty_send_message(env: &DirtyTestEnv, to: Term, tag: Term) {
     let (Some(to), Some(scheduler), Some(me)) = (
         Pid::from_term(to),
         env.scheduler.as_ref(),
@@ -474,17 +455,12 @@ fn dirty_send_message(env: &DirtyTestEnv, heap: &mut ProcessHeap, to: Term, tag:
     ) else {
         return;
     };
-    let Ok(message) =
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(heap)).tuple(&[tag, me])
-    else {
-        return;
-    };
-    if let Ok(message) = Message::copy_from(message) {
-        let _ = scheduler.send(env.pid, to, message);
-    }
+    let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(3);
+    let message = TermBuilder::new(&mut frag.fragment_mut()).tuple2(tag, me);
+    let _ = scheduler.send(env.pid, to, Message::from_message_buffer(message, frag));
 }
 
-/// Port of erts/emulator/beam/beam_debug.c:1248-1428 (dirty_test), OTP-29.1.1.
+/// Port of erts/emulator/beam/beam_debug.c:1230-1427 (dirty_test), OTP-29.1.1.
 fn dirty_test_body(
     env: &DirtyTestEnv,
     heap: &mut ProcessHeap,
@@ -492,12 +468,11 @@ fn dirty_test_body(
     operation: Term,
     value: Term,
 ) -> Result<Term, &'static str> {
-    let system_limit = |_| "system_limit";
-    match arg_name(operation).as_deref() {
-        Some("scheduler") if value == Term::atom(arinsal_term::atoms::TYPE) => {
+    match arg_name(operation) {
+        Some("scheduler") if value == Term::atom(atoms::TYPE) => {
             Ok(scheduler_type_atom(crate::current_scheduler_type()))
         }
-        Some("error") => match arg_name(value).as_deref() {
+        Some("error") => match arg_name(value) {
             Some("notsup") => Err("notsup"),
             Some("undef") => Err("undef"),
             Some("badarith") => Err("badarith"),
@@ -505,45 +480,38 @@ fn dirty_test_body(
             Some("system_limit") => Err("system_limit"),
             _ => Err("badarg"),
         },
+        // Port of erts/emulator/beam/beam_debug.c:1277-1294 (dirty_test, copy), OTP-29.1.1:
+        // copy `value` 1000 times, allocating each copy and cons cell directly via HAlloc.
         Some("copy") => {
-            let mut copies = Vec::with_capacity(1000);
+            let mut res = Term::NIL;
+            let mut alloc = ProcessHeapHandle(heap);
             for _ in 0..1000 {
-                copies.push(copy_term(value, &mut arinsal_term::ProcessHeapHandle(heap)));
+                let cpy = copy_term(value, &mut alloc);
+                res = TermBuilder::new(&mut alloc).cons(cpy, res);
             }
-            Ok(TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(heap))
-                .list_from_iter(copies.iter().copied()))
+            Ok(res)
         }
         Some("send") => {
-            dirty_send_message(env, heap, value, Term::atom(arinsal_term::atoms::OK));
-            Ok(Term::atom(arinsal_term::atoms::OK))
+            dirty_send_message(env, value, Term::atom(atoms::OK));
+            Ok(Term::atom(atoms::OK))
         }
         Some("wait") => {
-            let milliseconds = value.as_small().ok_or("badarg")?;
+            let milliseconds = arinsal_arith::big::to_i64(value).ok_or("badarg")?;
             ms_wait(milliseconds, busy);
-            Ok(Term::atom(arinsal_term::atoms::OK))
-        }
-        Some("reschedule") => {
-            let rounds = value
-                .as_small()
-                .filter(|rounds| *rounds >= 0)
-                .ok_or("badarg")?;
-            if rounds % 2 != 0 {
-                return Err("badarg");
-            }
-            Ok(Term::atom(arinsal_term::atoms::OK))
+            Ok(Term::atom(atoms::OK))
         }
         Some("ready_wait6_done") => {
-            dirty_send_message(env, heap, value, crate::atom_cache::put("ready"));
+            dirty_send_message(env, value, crate::atom_cache::put("ready"));
             ms_wait(6_000, false);
-            dirty_send_message(env, heap, value, crate::atom_cache::put("done"));
-            Ok(Term::atom(arinsal_term::atoms::OK))
+            dirty_send_message(env, value, crate::atom_cache::put("done"));
+            Ok(Term::atom(atoms::OK))
         }
         Some(op @ ("alive_waitexiting" | "alive_waitexitingonly")) => {
             let dirty_io = crate::current_scheduler_type() == SchedulerType::DirtyIo;
             if crate::dirty::current_process_exiting() {
                 return Err("badarg");
             }
-            dirty_send_message(env, heap, value, Term::atom(arinsal_term::atoms::ALIVE));
+            dirty_send_message(env, value, Term::atom(atoms::ALIVE));
             // Wait until dead.
             while !crate::dirty::current_process_exiting() {
                 if dirty_io {
@@ -553,19 +521,18 @@ fn dirty_test_body(
                 }
             }
             if op == "alive_waitexitingonly" {
-                return Ok(Term::atom(arinsal_term::atoms::OK));
+                return Ok(Term::atom(atoms::OK));
             }
             ms_wait(1000, false);
-            // Should still be able to allocate memory: a 9999-digit bignum of 4711 digits.
-            let big = BigInt::from_digits(vec![4711; 9_999], false);
-            let big = from_owned(
-                &OwnedTerm::BigInt(big),
-                &mut arinsal_term::ProcessHeapHandle(heap),
-            )
-            .map_err(system_limit)?;
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(heap))
-                .tuple(&[Term::atom(arinsal_term::atoms::OK), big])
-                .map_err(system_limit)
+            // Port of erts/emulator/beam/beam_debug.c:1412-1420 (dirty_test, alive_waitexiting),
+            // OTP-29.1.1: HAlloc a 10_000-word bignum (1 header + 9_999 digits of 4711) and a
+            // 3-word {ok, Big} tuple directly on the process heap/fragment.
+            let mut alloc = ProcessHeapHandle(heap);
+            let mut builder = TermBuilder::new(&mut alloc);
+            let big = builder
+                .pos_bignum_fill(9_999, |_| 4711)
+                .expect("9999 digits fits BIG_ARITY_MAX");
+            Ok(builder.tuple2(Term::atom(atoms::OK), big))
         }
         _ => Err("badarg"),
     }
@@ -590,8 +557,7 @@ fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
 pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [kind, arg1, arg2] = crate::bif_table::bif_args::<3>(reg);
     let mfa = crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_DIRTY_3).mfa();
-    let (sched_type, bif, function): (_, crate::bif_table::Bif, _) = match arg_name(kind).as_deref()
-    {
+    let (sched_type, bif, function): (_, crate::bif_table::Bif, _) = match arg_name(kind) {
         Some("normal") => return dirty_test(c_p, reg, "normal", arg1, arg2, i),
         Some("dirty_cpu") => (SchedulerType::DirtyCpu, erts_debug_dirty_cpu_2, "dirty_cpu"),
         Some("dirty_io") => (SchedulerType::DirtyIo, erts_debug_dirty_io_2, "dirty_io"),
@@ -648,17 +614,17 @@ fn dirty_test(
     i: u64,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    if arg_name(arg1).as_deref() == Some("reschedule") {
+    if arg_name(arg1) == Some("reschedule") {
         // Reschedule operation after decrement of two until we reach zero. Switch between
         // dirty scheduler types when 'n' is evenly divided by 4. If the initial value wasn't
         // evenly dividable by 2, throw badarg exception.
-        let Some(n) = arg2.as_small().filter(|n| *n >= 0) else {
+        let Some(n) = arinsal_arith::big::to_i64(arg2).filter(|n| *n >= 0) else {
             return crate::natives::bif::bif_badarg(c_p);
         };
         if n == 0 {
-            return crate::native_hooks::raw(Term::atom(arinsal_term::atoms::OK));
+            return crate::native_hooks::raw(Term::atom(atoms::OK));
         }
-        let eint = Term::small(n - 2).expect("reschedule count stays a small integer");
+        let eint = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_i64(n - 2);
         let next_type = if n % 4 != 0 {
             kind
         } else {
@@ -672,29 +638,31 @@ fn dirty_test(
             BIF_ERTS_DEBUG_DIRTY_3, BIF_ERTS_DEBUG_DIRTY_CPU_2, BIF_ERTS_DEBUG_DIRTY_IO_2,
             BIF_TABLE, trap_export,
         };
-        let (argv, bif_number, sched_type) = match next_type {
-            "dirty_io" => (
-                vec![arg1, eint],
-                BIF_ERTS_DEBUG_DIRTY_IO_2,
-                SchedulerType::DirtyIo,
-            ),
-            "dirty_cpu" => (
-                vec![arg1, eint],
-                BIF_ERTS_DEBUG_DIRTY_CPU_2,
-                SchedulerType::DirtyCpu,
-            ),
-            _ => (
-                vec![Term::atom(arinsal_term::atoms::NORMAL), arg1, eint],
-                BIF_ERTS_DEBUG_DIRTY_3,
-                SchedulerType::Normal,
-            ),
+        let mut argv = [Term::NIL; 3];
+        let (argc, bif_number, sched_type) = match next_type {
+            "dirty_io" => {
+                argv[0] = arg1;
+                argv[1] = eint;
+                (2, BIF_ERTS_DEBUG_DIRTY_IO_2, SchedulerType::DirtyIo)
+            }
+            "dirty_cpu" => {
+                argv[0] = arg1;
+                argv[1] = eint;
+                (2, BIF_ERTS_DEBUG_DIRTY_CPU_2, SchedulerType::DirtyCpu)
+            }
+            _ => {
+                argv[0] = Term::atom(atoms::NORMAL);
+                argv[1] = arg1;
+                argv[2] = eint;
+                (3, BIF_ERTS_DEBUG_DIRTY_3, SchedulerType::Normal)
+            }
         };
         let bif = &BIF_TABLE[bif_number];
         return crate::natives::bif::erts_schedule_bif(
             c_p,
             reg,
             argv.as_ptr(),
-            argv.len(),
+            argc,
             i,
             trap_export(bif_number).mfa(),
             bif.implementation,
@@ -740,7 +708,8 @@ pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     }))
 }
 
-/// Port of erts/emulator/beam/erl_bif_info.c:5678-5728, OTP-29.1.1.
+/// Port of erts/emulator/beam/erl_bif_info.c:5678-5729 (`gather_histograms_helper`) and
+/// erl_alloc_util.c (`gather_cinfo_reply`, `gather_ahist_reply`), OTP-29.1.1.
 pub(crate) fn gather_allocator_info(p: &mut crate::CP<'_>, arg: Term, carrier: bool) -> Term {
     const ALLOCATORS: [&str; 10] = [
         "temp_alloc",
@@ -754,212 +723,181 @@ pub(crate) fn gather_allocator_info(p: &mut crate::CP<'_>, arg: Term, carrier: b
         "binary_alloc",
         "driver_alloc",
     ];
-    let Ok(owned_arg) = to_owned(arg) else {
+    let Some((
+        6,
+        [
+            alloc_term,
+            aux_term,
+            width_term,
+            start_term,
+            flags_term,
+            reference,
+        ],
+    )) = crate::natives::raw::tuple_prefix::<6>(arg)
+    else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let OwnedTerm::Tuple(fields) = &owned_arg else {
+    let Some(allocator) = arg_name(alloc_term) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    if fields.len() != 6 {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    }
-    let OwnedTerm::Atom(allocator) = &fields[0] else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    if !ALLOCATORS.contains(&allocator.as_str()) {
+    if !ALLOCATORS.contains(&allocator) {
         return erts_bif_prep_error(p, EXC_BADARG);
     }
     let (Some(aux_id), Some(width), Some(start), Some(_flags)) = (
-        owned_signed(&fields[1]),
-        owned_signed(&fields[2]),
-        owned_signed(&fields[3]),
-        owned_signed(&fields[4]),
+        arinsal_arith::big::to_i64(aux_term),
+        arinsal_arith::big::to_i64(width_term),
+        arinsal_arith::big::to_i64(start_term),
+        arinsal_arith::big::to_i64(flags_term),
     ) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
     if !(0..11).contains(&aux_id) || !(1..=32).contains(&width) || start < 1 {
         return erts_bif_prep_error(p, EXC_BADARG);
     }
-    let OwnedTerm::Ref { .. } = &fields[5] else {
+    if reference.classify() != arinsal_term::TermKind::Ref {
         return erts_bif_prep_error(p, EXC_BADARG);
+    }
+    // erl_alloc_util.c (gather_cinfo_reply and gather_ahist_reply): size and build the reply
+    // directly into a message buffer, then queue from am_system.
+    let ref_sz = arinsal_term::size_object(reference);
+    let tuple_sz = if carrier { 3 } else { 4 };
+    let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(ref_sz + tuple_sz);
+    let message = {
+        let mut alloc = frag.fragment_mut();
+        let mut builder = TermBuilder::new(&mut alloc);
+        let copied_ref = builder
+            .copy_struct(reference, ref_sz)
+            .expect("message buffer sized for reference");
+        if carrier {
+            // OTP's default ETS allocator has no carrier records on this host.
+            builder.tuple2(copied_ref, Term::NIL)
+        } else {
+            builder.tuple3(copied_ref, Term::make_small(0), Term::NIL)
+        }
     };
-    let Ok(reference) = from_owned(
-        &fields[5],
-        &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
-    ) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT);
-    };
-    let message = if carrier {
-        // OTP's default ETS allocator has no carrier records on this host.
-        tuple(p, &[reference, Term::NIL])
-    } else {
-        tuple(p, &[reference, Term::small(0).unwrap(), Term::NIL])
-    };
-    // erl_alloc_util.c (gather_cinfo_reply and gather_ahist_reply): queue from am_system.
     let _ = crate::erl_process::erts_scheduler().send(
-        Term::atom(arinsal_term::atoms::SYSTEM),
+        Term::atom(atoms::SYSTEM),
         p.process()
             .self_pid()
             .expect("allocator info requester has a pid"),
-        Message::copy_from(message).expect("an allocator info reply is copyable"),
+        Message::from_message_buffer(message, frag),
     );
-    Term::small(1).unwrap()
+    Term::make_small(1)
 }
 
-fn owned_signed(value: &OwnedTerm) -> Option<i64> {
-    match value {
-        OwnedTerm::Int(value) => Some(*value),
-        OwnedTerm::BigInt(value) => value.to_i64(),
-        _ => None,
-    }
-}
-
+/// Port of erts/emulator/beam/erl_bif_info.c:4591-4928 (`erts_debug_get_internal_state_1`,
+/// tuple selectors), OTP-29.1.1.
 fn internal_state_tuple_get(
     p: &mut crate::CP<'_>,
     esdp: &crate::process::ErtsSchedulerData,
     selector: Term,
 ) -> Option<Term> {
-    if let Some(fields) = term_sequence(selector)
-        && let [name, value] = fields.as_slice()
-        && name.as_atom().and_then(|name| global_atoms().text(name)) == Some("atom")
-    {
-        // Port of erts/emulator/beam/erl_bif_info.c:4842-4855
-        // (erts_debug_get_internal_state_1, {atom, Ix}), OTP-29.1.1.
-        let Some(index) = crate::natives::raw::integer(*value)
-            .and_then(|value| value.to_u64())
-            .and_then(|value| usize::try_from(value).ok())
-        else {
-            return Some(erts_bif_prep_error(p, EXC_BADARG));
-        };
-        let table = global_atoms();
-        while index >= table.len() {
-            let size = table.len();
-            let name = format!("am{size:x}");
-            if table.intern(&name).is_err() {
-                return Some(erts_bif_prep_error(p, EXC_SYSTEM_LIMIT));
+    let (arity, fields) = crate::natives::raw::tuple_prefix::<3>(selector)?;
+    let name = arg_name(fields[0])?;
+    if arity == 3 {
+        return match name {
+            // Port of erts/emulator/beam/erl_bif_info.c:4920-4922, OTP-29.1.1.
+            "term_to_binary" => Some(crate::natives::external::erts_debug_term_to_binary(
+                p, fields[1], fields[2],
+            )),
+            // Port of erts/emulator/beam/erl_bif_info.c:4891-4911, OTP-29.1.1.
+            "check_time_config" => {
+                let valid_correction =
+                    fields[1] == Term::atom(atoms::TRUE) || fields[1] == Term::atom(atoms::FALSE);
+                let valid_mode = matches!(
+                    arg_name(fields[2]),
+                    Some("no_time_warp" | "single_time_warp" | "multi_time_warp")
+                );
+                (valid_correction && valid_mode).then(|| Term::atom(atoms::TRUE))
             }
-        }
-        return Some(Term::atom(arinsal_term::Atom(index as u32)));
-    }
-    if let Some(fields) = term_sequence(selector)
-        && let [name, value] = fields.as_slice()
-        && name.as_atom().and_then(|name| global_atoms().text(name)) == Some("internal_hash")
-    {
-        // Port of erts/emulator/beam/erl_bif_info.c:4834-4835, OTP-29.1.1.
-        let hash = arinsal_term::internal_hash(*value);
-        return Some(
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).int_from_u64(hash),
-        );
-    }
-    if let Some(fields) = term_sequence(selector)
-        && let [name, term, opts] = fields.as_slice()
-        && name.as_atom().and_then(|name| global_atoms().text(name)) == Some("term_to_binary")
-    {
-        // Port of erts/emulator/beam/erl_bif_info.c:4920-4921, OTP-29.1.1.
-        return Some(crate::natives::external::erts_debug_term_to_binary(
-            p, *term, *opts,
-        ));
-    }
-    let owned = to_owned(selector).ok()?;
-    let OwnedTerm::Tuple(fields) = &owned else {
-        return None;
-    };
-    if let [
-        OwnedTerm::Atom(name),
-        OwnedTerm::Atom(correction),
-        OwnedTerm::Atom(mode),
-    ] = fields.as_slice()
-        && name == "check_time_config"
-    {
-        let valid_correction = matches!(correction.as_str(), "true" | "false");
-        let valid_mode = matches!(
-            mode.as_str(),
-            "no_time_warp" | "single_time_warp" | "multi_time_warp"
-        );
-        return (valid_correction && valid_mode).then(|| Term::atom(arinsal_term::atoms::TRUE));
-    }
-    if let [OwnedTerm::Atom(name), first, second] = fields.as_slice()
-        && name == "make_unique_integer"
-    {
-        let (Some(first), Some(second)) = (owned_uint(first), owned_uint(second)) else {
-            return Some(erts_bif_prep_error(p, EXC_BADARG));
+            // Port of erts/emulator/beam/erl_bif_info.c:4912-4919, OTP-29.1.1.
+            "make_unique_integer" => {
+                let (Some(first), Some(second)) = (
+                    arinsal_arith::big::term_to_uint(fields[1]),
+                    arinsal_arith::big::term_to_uint(fields[2]),
+                ) else {
+                    return Some(erts_bif_prep_error(p, EXC_BADARG));
+                };
+                let value = crate::unique::debug_make_unique_integer(first, second);
+                Some(TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_i128(value))
+            }
+            _ => None,
         };
-        let value = crate::unique::debug_make_unique_integer(first, second);
-        return Some(
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .int_from_i128(value),
-        );
     }
-    if let [OwnedTerm::Atom(name), OwnedTerm::Atom(node)] = fields.as_slice()
-        && name == "connection_id"
-    {
-        let Some(dep) = crate::node_tables::find_dist_entry(node) else {
-            return Some(erts_bif_prep_error(p, EXC_BADARG));
-        };
-        let entry = dep.lock();
-        if !entry.connected {
-            return Some(erts_bif_prep_error(p, EXC_BADARG));
-        }
-        return Some(int(p, entry.connection_id as usize));
-    }
-    if let [OwnedTerm::Atom(name), _] = fields.as_slice()
-        && name == "native_record_def"
-    {
-        return arinsal_term::term_sequence(selector)
-            .and_then(|parts| parts.get(1).copied())
-            .and_then(Term::record_snapshot)
-            .map(|record| record.definition);
-    }
-    if let [OwnedTerm::Atom(name), OwnedTerm::Atom(mode)] = fields.as_slice()
-        && name == "node_and_dist_references"
-        && mode == "blocked"
-    {
-        if crate::erts_is_multi_scheduling_blocked() == "enabled" {
-            return Some(erts_bif_prep_error(p, EXC_BADARG));
-        }
-        return Some(node_and_dist_references(p));
-    }
-    let [OwnedTerm::Atom(name), value] = fields.as_slice() else {
+    if arity != 2 {
         return None;
-    };
-    let selector_value =
-        arinsal_term::term_sequence(selector).and_then(|parts| parts.get(1).copied());
-    match (name.as_str(), value) {
-        (
-            "process_status",
-            OwnedTerm::Pid {
-                id,
-                serial,
-                creation: 0,
-                node,
-            },
-        ) if node == "nonode@nohost" => {
-            let pid = crate::Pid::new(*id, *serial);
+    }
+    let value = fields[1];
+    match name {
+        // Port of erts/emulator/beam/erl_bif_info.c:4842-4852 ({atom, Ix}), OTP-29.1.1.
+        "atom" => {
+            let Some(index) = arinsal_arith::big::term_to_uint(value)
+                .and_then(|value| usize::try_from(value).ok())
+            else {
+                return Some(erts_bif_prep_error(p, EXC_BADARG));
+            };
+            let table = global_atoms();
+            while index >= table.len() {
+                let size = table.len();
+                let name = format!("am{size:x}");
+                if table.intern(&name).is_err() {
+                    return Some(erts_bif_prep_error(p, EXC_SYSTEM_LIMIT));
+                }
+            }
+            Some(Term::atom(arinsal_term::Atom(index as u32)))
+        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4834-4841 ({internal_hash, Term}), OTP-29.1.1.
+        "internal_hash" => {
+            let hash = arinsal_term::internal_hash(value);
+            Some(TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(hash))
+        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4609-4625 ({connection_id, Node}), OTP-29.1.1.
+        "connection_id" => {
+            let Some(node) = arg_name(value) else {
+                return Some(erts_bif_prep_error(p, EXC_BADARG));
+            };
+            let Some(dep) = crate::node_tables::find_dist_entry(node) else {
+                return Some(erts_bif_prep_error(p, EXC_BADARG));
+            };
+            let con_id = {
+                let entry = dep.lock();
+                if !entry.connected {
+                    return Some(erts_bif_prep_error(p, EXC_BADARG));
+                }
+                u64::from(entry.connection_id)
+            };
+            Some(TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(con_id))
+        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4881-4886 ({native_record_def, Rec}), OTP-29.1.1.
+        "native_record_def" => value.record_snapshot().map(|record| record.definition),
+        // Port of erts/emulator/beam/erl_bif_info.c:4595-4601, OTP-29.1.1.
+        "node_and_dist_references" if arg_name(value) == Some("blocked") => {
+            if crate::erts_is_multi_scheduling_blocked() == "enabled" {
+                return Some(erts_bif_prep_error(p, EXC_BADARG));
+            }
+            Some(node_and_dist_references(p))
+        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4602-4608 ({process_status, Pid}), OTP-29.1.1.
+        "process_status" => {
+            let pid = crate::Pid::from_term(value)?;
             if Some(pid) == p.process().self_pid() {
-                return Some(Term::atom(arinsal_term::atoms::RUNNING));
+                return Some(Term::atom(atoms::RUNNING));
             }
             // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_status), OTP-29.1.1.
             let status = if crate::process::process_alive(pid) {
                 crate::atom_cache::put(crate::process::remote_status(pid))
             } else {
-                Term::atom(arinsal_term::atoms::UNDEFINED)
+                Term::atom(atoms::UNDEFINED)
             };
             Some(status)
         }
-        (
-            "link_list",
-            OwnedTerm::Pid {
-                id,
-                serial,
-                creation: 0,
-                node,
-            },
-        ) if node == "nonode@nohost" => {
-            let pid = crate::Pid::new(*id, *serial);
+        // Port of erts/emulator/beam/erl_bif_info.c:4626-4664 ({link_list, Pid}), OTP-29.1.1.
+        "link_list" => {
+            let pid = crate::Pid::from_term(value)?;
             if Some(pid) != p.process().self_pid() {
                 return match remote_relations(p, esdp, pid) {
                     Some(relations) => Some(internal_link_list_from(p, &relations.links)),
-                    None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                    None => Some(Term::atom(atoms::UNDEFINED)),
                 };
             }
             match current_relations(p) {
@@ -967,16 +905,9 @@ fn internal_state_tuple_get(
                 None => Some(p.erts_bif_exited()),
             }
         }
-        (
-            "monitor_list",
-            OwnedTerm::Pid {
-                id,
-                serial,
-                creation: 0,
-                node,
-            },
-        ) if node == "nonode@nohost" => {
-            let pid = crate::Pid::new(*id, *serial);
+        // Port of erts/emulator/beam/erl_bif_info.c:4692-4735 ({monitor_list, Pid}), OTP-29.1.1.
+        "monitor_list" => {
+            let pid = crate::Pid::from_term(value)?;
             if Some(pid) != p.process().self_pid() {
                 return match remote_relations(p, esdp, pid) {
                     Some(relations) => Some(internal_monitor_list_from(
@@ -984,7 +915,7 @@ fn internal_state_tuple_get(
                         &relations.monitors,
                         &relations.monitored_by,
                     )),
-                    None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                    None => Some(Term::atom(atoms::UNDEFINED)),
                 };
             }
             match current_relations(p) {
@@ -996,22 +927,28 @@ fn internal_state_tuple_get(
                 None => Some(p.erts_bif_exited()),
             }
         }
-        ("channel_number", OwnedTerm::Atom(node)) if node == "nonode@nohost" => {
-            Some(Term::small(0).unwrap())
-        }
-        ("channel_number", OwnedTerm::Atom(node)) => {
-            let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
-                let entry = dep.lock();
-                entry.connected.then_some(entry.connection_id)
-            });
-            match channel {
-                Some(channel) => Some(int(p, channel as usize)),
-                None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        // Port of erts/emulator/beam/erl_bif_info.c:4751-4761 ({channel_number, Node}), OTP-29.1.1.
+        "channel_number" => match arg_name(value) {
+            Some("nonode@nohost") => Some(Term::make_small(0)),
+            Some(node) => {
+                let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
+                    let entry = dep.lock();
+                    entry.connected.then_some(u64::from(entry.connection_id))
+                });
+                match channel {
+                    Some(channel) => Some(
+                        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                            .int_from_u64(channel),
+                    ),
+                    None => Some(Term::atom(atoms::UNDEFINED)),
+                }
             }
-        }
-        ("channel_number", _) => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
-        ("dist_ctrl", OwnedTerm::Atom(node)) => {
-            let controller = crate::node_tables::find_dist_entry(node).and_then(|dep| {
+            None => Some(Term::atom(atoms::UNDEFINED)),
+        },
+        // Port of erts/emulator/beam/erl_bif_info.c:4802-4812 ({dist_ctrl, Node}), OTP-29.1.1.
+        "dist_ctrl" => {
+            let controller = arg_name(value).and_then(|node| {
+                let dep = crate::node_tables::find_dist_entry(node)?;
                 let entry = dep.lock();
                 entry.connected.then(|| {
                     entry
@@ -1020,105 +957,118 @@ fn internal_state_tuple_get(
                         .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))
                 })?
             });
-            Some(controller.unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)))
+            Some(controller.unwrap_or_else(|| Term::atom(atoms::UNDEFINED)))
         }
-        ("dist_ctrl", _) => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
-        ("reader_groups_map", OwnedTerm::Int(groups))
-            if (1..=i64::from(i32::MAX)).contains(groups) =>
-        {
-            Some(crate::natives::sys::reader_groups_map(p, *groups))
+        // Port of erts/emulator/beam/erl_bif_info.c:4824-4833 ({reader_groups_map, N}), OTP-29.1.1.
+        "reader_groups_map" => {
+            let groups = value.as_small()?;
+            if !(1..=i64::from(i32::MAX)).contains(&groups) {
+                return None;
+            }
+            Some(crate::natives::sys::reader_groups_map(p, groups))
         }
-        ("fake_scheduler_bindings", OwnedTerm::Atom(mode)) => {
+        // Port of erts/emulator/beam/erl_bif_info.c:4821-4823, OTP-29.1.1.
+        "fake_scheduler_bindings" => {
+            let mode = arg_name(value)?;
             Some(crate::natives::sys::fake_scheduler_bindings(p, mode))
         }
-        ("atom_out_cache_index", OwnedTerm::Atom(name)) => {
-            let index = global_atoms().get(name)?.0;
-            Some(int(p, index as usize % 2039))
+        // Port of erts/emulator/beam/erl_bif_info.c:4813-4820, OTP-29.1.1.
+        "atom_out_cache_index" => {
+            let atom = value.as_atom()?;
+            Some(Term::make_small(i64::from(atom.0 % 2039)))
         }
-        ("binary_info", OwnedTerm::Binary(bytes))
-            if selector_value.is_some_and(|term| {
-                term.classify() == arinsal_term::TermKind::Bitstring && bytes.len() > 64
-            }) =>
-        {
-            let size = int(p, bytes.len());
-            let binary_info = tuple(p, &[Term::atom(arinsal_term::atoms::BINARY), size]);
-            Some(tuple(
-                p,
-                &[
+        // Port of erts/emulator/beam/erl_bif_info.c:4762-4801 ({binary_info, Bin}), OTP-29.1.1.
+        "binary_info" => {
+            let view = arinsal_term::raw::BinRef::try_from(value).ok()?;
+            if let Some(owner) = arinsal_term::binary_owner(value) {
+                let orig_size = view.referenced_byte_size() as u64;
+                let nbytes = view.bit_len().div_ceil(8) as u64;
+                let flags = owner.flags().unwrap_or(0) as i64;
+                let heap_size = 3 + 5 + uint_words(orig_size) + uint_words(nbytes);
+                let mut hp = HeapReservation::new(p.heap_mut(), heap_size);
+                let mut builder = TermBuilder::new(&mut hp);
+                let orig_term = builder.int_from_u64(orig_size);
+                let bin_info = builder.tuple2(Term::atom(atoms::BINARY), orig_term);
+                let size_term = builder.int_from_u64(nbytes);
+                let res = builder.tuple4(
                     crate::atom_cache::put("refc_binary"),
-                    size,
-                    binary_info,
-                    Term::small(0).unwrap(),
-                ],
-            ))
+                    size_term,
+                    bin_info,
+                    Term::make_small(flags),
+                );
+                debug_assert_eq!(hp.cursor(), hp.limit());
+                Some(res)
+            } else {
+                Some(crate::atom_cache::put("heap_binary"))
+            }
         }
-        ("binary_info", OwnedTerm::Binary(_) | OwnedTerm::BitString { .. }) => {
-            Some(crate::atom_cache::put("heap_binary"))
-        }
-        ("magic_ref", _) => {
-            let Some(reference) = selector_value.filter(|term| term.is_magic_ref()) else {
-                return Some(Term::atom(arinsal_term::atoms::FALSE));
+        // Port of erts/emulator/beam/erl_bif_info.c:4853-4880 ({magic_ref, Ref}), OTP-29.1.1.
+        "magic_ref" => {
+            if !value.is_magic_ref() {
+                return Some(Term::atom(atoms::FALSE));
+            }
+            let Some(owner) = value.magic_owner() else {
+                return Some(Term::atom(atoms::FALSE));
             };
-            let Some(owner) = reference.magic_owner() else {
-                return Some(Term::atom(arinsal_term::atoms::FALSE));
-            };
-            let address = arinsal_term::MagicBin::as_ptr(&owner) as usize;
-            let references = owner.refc().saturating_sub(1);
-            let address = int(p, address);
-            let references = int(p, references);
-            Some(tuple(
-                p,
-                &[address, references, Term::atom(arinsal_term::atoms::TRUE)],
-            ))
+            let address = arinsal_term::MagicBin::as_ptr(&owner) as u64;
+            let references = owner.refc().saturating_sub(1) as u64;
+            let test_type = Term::atom(if owner.downcast_ref::<EmptyMagicRef>().is_some() {
+                atoms::TRUE
+            } else {
+                atoms::FALSE
+            });
+            let sz = 4 + uint_words(address) + uint_words(references);
+            let mut hp = HeapReservation::new(p.heap_mut(), sz);
+            let mut builder = TermBuilder::new(&mut hp);
+            let address_term = builder.int_from_u64(address);
+            let references_term = builder.int_from_u64(references);
+            let res = builder.tuple3(address_term, references_term, test_type);
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            Some(res)
         }
         _ => None,
     }
 }
 
-/// Port of erts/emulator/beam/erl_db.c:5765-5784 (`erts_ets_colliding_names`), OTP-29.1.1.
-fn colliding_names(p: &mut crate::CP<'_>, name: &str, count: u64) -> Term {
+/// Port of erts/emulator/beam/erl_db.c:5765-5785 (`erts_ets_colliding_names`), OTP-29.1.1.
+fn colliding_names(p: &mut crate::CP<'_>, name: arinsal_term::Atom, count: u64) -> Term {
     const META_NAME_TAB_MASK: u64 = 8191;
-    let Some(atom_index) = global_atoms().get(name).map(|atom| atom.0 as u64) else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let Ok(count) = usize::try_from(count) else {
+    let Ok(mut remaining) = usize::try_from(count) else {
         return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
     };
-    let mut terms = Vec::new();
-    if terms.try_reserve_exact(count).is_err() {
+    let Some(words) = remaining.checked_mul(2) else {
         return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
+    };
+    if remaining == 0 {
+        return Term::NIL;
     }
+    let atom_index = u64::from(name.0);
+    let mut hp = HeapReservation::new(p.heap_mut(), words);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut list = Term::NIL;
     let mut index = atom_index & META_NAME_TAB_MASK;
-    while terms.len() < count {
+    while remaining > 0 {
         if index != atom_index {
-            while global_atoms().len() as u64 <= index {
+            while (global_atoms().len() as u64) <= index {
                 let next = global_atoms().len();
                 let text = format!("am{next:x}");
                 if global_atoms().intern(&text).is_err() {
+                    drop(hp);
                     return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
                 }
             }
-            terms.push(Term::atom(arinsal_term::Atom(index as u32)));
+            list = builder.cons(Term::atom(arinsal_term::Atom(index as u32)), list);
+            remaining -= 1;
         }
         index += META_NAME_TAB_MASK + 1;
     }
-    terms.reverse();
-    list(p, &terms)
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    list
 }
 
-/// Port of erts_get_node_and_dist_references called by erl_bif_info.c:4354, OTP-29.1.1.
+/// Port of erts/emulator/beam/erl_node_tables.c:1282-1351 (`erts_get_node_and_dist_references`),
+/// called by erl_bif_info.c:4354, OTP-29.1.1.
 fn node_and_dist_references(p: &mut crate::CP<'_>) -> Term {
-    let local_node = Term::atom(arinsal_term::atoms::NONAME);
-    let system = Term::atom(arinsal_term::atoms::SYSTEM);
-    let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-    let system_reference = tuple(p, &[system, Term::small(1).unwrap()]);
-    let system_owner = tuple(p, &[system, undefined]);
-    let system_references = list(p, &[system_reference]);
-    let system_entry = tuple(p, &[system_owner, system_references]);
-    let local_reference = tuple(p, &[local_node, Term::small(0).unwrap()]);
-    let local_owners = list(p, &[system_entry]);
-    let node_ref_entry = tuple(p, &[local_reference, Term::small(1).unwrap(), local_owners]);
-    let mut node_reference_entries = vec![node_ref_entry];
     let (ets_identity_counts, timer_identity_counts) = {
         // erl_node_tables.c (setup_reference_table) visits BIF timers with thread progress
         // blocked so a remote cancel cannot free a message while it is being inspected.
@@ -1129,12 +1079,12 @@ fn node_and_dist_references(p: &mut crate::CP<'_>) -> Term {
                 data.ets_tables
                     .foreach_table(|table| table.count_external_identities(&mut ets_counts));
             });
-            for message in scheduler
-                .erts_debug_bif_timer_foreach(|message| arinsal_term::to_owned(message).ok())
-                .into_iter()
-                .flatten()
+            for identities in
+                scheduler.erts_debug_bif_timer_foreach(collect_term_external_identities)
             {
-                count_owned_external_identities(&message, &mut timer_counts);
+                for key in identities {
+                    *timer_counts.entry(key).or_insert(0) += 1;
+                }
             }
         }
         (ets_counts, timer_counts)
@@ -1146,128 +1096,161 @@ fn node_and_dist_references(p: &mut crate::CP<'_>) -> Term {
     for (key, count) in timer_identity_counts {
         counts.entry(key).or_insert([0, 0, 0])[2] = count;
     }
-    for ((node, creation), [ets_count, binary_count, timer_count]) in counts {
-        if ets_count == 0 && binary_count == 0 && timer_count == 0
-            || node == arinsal_term::atoms::NONAME
-        {
-            continue;
+    let external_entries: Vec<((arinsal_term::Atom, u32), [usize; 3])> = counts
+        .into_iter()
+        .filter(|&((node, _), [ets, bin, timer])| {
+            (ets != 0 || bin != 0 || timer != 0) && node != atoms::NONAME
+        })
+        .collect();
+
+    // Pass 1: size the entire reference table term (reference_table_term(NULL, NULL, &size)).
+    // Fixed structure: 52 words for local node_references + dist_references + outer 2-tuple.
+    let mut sz = 52usize;
+    for &((_, creation), [ets_count, binary_count, timer_count]) in &external_entries {
+        let total = (ets_count + binary_count + timer_count) as u64;
+        // {Node, Creation}(3) + {system, undefined}(3) + {OwnerId, Cats}(3) + [Owner](2)
+        // + {NodeId, Count, Owners}(4) + CONS(2) = 17 words, plus uints and category pairs.
+        sz += 17 + uint_words(u64::from(creation)) + uint_words(total);
+        for count in [ets_count, binary_count, timer_count] {
+            if count > 0 {
+                sz += 5 + uint_words(count as u64);
+            }
         }
-        let node_id = tuple(
-            p,
-            &[Term::atom(node), Term::small(i64::from(creation)).unwrap()],
-        );
-        let mut categories = Vec::new();
-        if ets_count > 0 {
-            let count_term = int(p, ets_count);
-            categories.push(tuple(
-                p,
-                &[Term::atom(arinsal_term::atoms::ETS), count_term],
-            ));
+    }
+
+    // Pass 2: HAlloc once and write all tuples and cons cells.
+    let local_node = Term::atom(atoms::NONAME);
+    let system = Term::atom(atoms::SYSTEM);
+    let undefined = Term::atom(atoms::UNDEFINED);
+    let mut hp = HeapReservation::new(p.heap_mut(), sz);
+    let mut builder = TermBuilder::new(&mut hp);
+
+    let system_reference = builder.tuple2(system, Term::make_small(1));
+    let system_owner = builder.tuple2(system, undefined);
+    let system_references = builder.cons(system_reference, Term::NIL);
+    let system_entry = builder.tuple2(system_owner, system_references);
+    let local_reference = builder.tuple2(local_node, Term::make_small(0));
+    let local_owners = builder.cons(system_entry, Term::NIL);
+    let node_ref_entry = builder.tuple3(local_reference, Term::make_small(1), local_owners);
+
+    let mut node_references = Term::NIL;
+    for &((node, creation), [ets_count, binary_count, timer_count]) in external_entries.iter().rev()
+    {
+        let creation_term = builder.int_from_u64(u64::from(creation));
+        let node_id = builder.tuple2(Term::atom(node), creation_term);
+        let mut categories = Term::NIL;
+        if timer_count > 0 {
+            let count_term = builder.int_from_u64(timer_count as u64);
+            let pair = builder.tuple2(crate::atom_cache::put("timer"), count_term);
+            categories = builder.cons(pair, categories);
         }
         if binary_count > 0 {
-            let count_term = int(p, binary_count);
-            categories.push(tuple(
-                p,
-                &[Term::atom(arinsal_term::atoms::BINARY), count_term],
-            ));
+            let count_term = builder.int_from_u64(binary_count as u64);
+            let pair = builder.tuple2(Term::atom(atoms::BINARY), count_term);
+            categories = builder.cons(pair, categories);
         }
-        if timer_count > 0 {
-            let count_term = int(p, timer_count);
-            categories.push(tuple(p, &[crate::atom_cache::put("timer"), count_term]));
+        if ets_count > 0 {
+            let count_term = builder.int_from_u64(ets_count as u64);
+            let pair = builder.tuple2(Term::atom(atoms::ETS), count_term);
+            categories = builder.cons(pair, categories);
         }
-        let count = ets_count + binary_count + timer_count;
-        let count_term = int(p, count);
-        let categories = list(p, &categories);
-        let owner_id = tuple(p, &[Term::atom(arinsal_term::atoms::SYSTEM), undefined]);
-        let owner = tuple(p, &[owner_id, categories]);
-        let owners = list(p, &[owner]);
-        node_reference_entries.push(tuple(p, &[node_id, count_term, owners]));
+        let count_term = builder.int_from_u64((ets_count + binary_count + timer_count) as u64);
+        let owner_id = builder.tuple2(system, undefined);
+        let owner = builder.tuple2(owner_id, categories);
+        let owners = builder.cons(owner, Term::NIL);
+        let entry = builder.tuple3(node_id, count_term, owners);
+        node_references = builder.cons(entry, node_references);
     }
-    let node_references = list(p, &node_reference_entries);
-    let node_owner = tuple(p, &[Term::atom(arinsal_term::atoms::NODE), local_reference]);
-    let node_reference = tuple(
-        p,
-        &[
-            Term::atom(arinsal_term::atoms::NODE),
-            Term::small(1).unwrap(),
-        ],
-    );
-    let node_owners = list(p, &[node_reference]);
-    let node_entry = tuple(p, &[node_owner, node_owners]);
-    let dist_references = list(p, &[system_entry, node_entry]);
-    let dist_entry = tuple(p, &[local_node, Term::small(2).unwrap(), dist_references]);
-    let dist_entries = list(p, &[dist_entry]);
-    let node_pair = tuple(
-        p,
-        &[crate::atom_cache::put("node_references"), node_references],
-    );
-    let dist_pair = tuple(
-        p,
-        &[crate::atom_cache::put("dist_references"), dist_entries],
-    );
-    tuple(p, &[node_pair, dist_pair])
+    node_references = builder.cons(node_ref_entry, node_references);
+
+    let node_owner = builder.tuple2(Term::atom(atoms::NODE), local_reference);
+    let node_reference = builder.tuple2(Term::atom(atoms::NODE), Term::make_small(1));
+    let node_owners = builder.cons(node_reference, Term::NIL);
+    let node_entry = builder.tuple2(node_owner, node_owners);
+    let dist_references = builder.cons(node_entry, Term::NIL);
+    let dist_references = builder.cons(system_entry, dist_references);
+    let dist_entry = builder.tuple3(local_node, Term::make_small(2), dist_references);
+    let dist_entries = builder.cons(dist_entry, Term::NIL);
+    let node_pair = builder.tuple2(crate::atom_cache::put("node_references"), node_references);
+    let dist_pair = builder.tuple2(crate::atom_cache::put("dist_references"), dist_entries);
+    let res = builder.tuple2(node_pair, dist_pair);
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
-fn count_owned_external_identities(
-    term: &OwnedTerm,
-    counts: &mut HashMap<(arinsal_term::Atom, u32), usize>,
-) {
+// Port of erts/emulator/beam/erl_node_tables.c (insert_term), OTP-29.1.1.
+fn collect_term_external_identities(term: Term) -> Vec<(arinsal_term::Atom, u32)> {
+    let mut found = Vec::new();
     let mut pending = vec![term];
     while let Some(term) = pending.pop() {
-        match term {
-            OwnedTerm::Pid { node, creation, .. }
-            | OwnedTerm::Port { node, creation, .. }
-            | OwnedTerm::Ref { node, creation, .. }
-                if node != "nonode@nohost" =>
-            {
-                if let Ok(node) = global_atoms().intern(node) {
-                    *counts.entry((node, *creation)).or_default() += 1;
+        match term.classify() {
+            arinsal_term::TermKind::Pid
+            | arinsal_term::TermKind::Port
+            | arinsal_term::TermKind::Ref => match term.identity() {
+                Some(arinsal_term::Identity::Pid { node, creation, .. })
+                | Some(arinsal_term::Identity::Port { node, creation, .. })
+                | Some(arinsal_term::Identity::Ref { node, creation, .. })
+                    if node != atoms::NONAME =>
+                {
+                    found.push((node, creation));
+                }
+                _ => {}
+            },
+            arinsal_term::TermKind::Tuple
+            | arinsal_term::TermKind::Record
+            | arinsal_term::TermKind::List => {
+                if let Some(elements) = term_sequence(term) {
+                    pending.extend(elements);
                 }
             }
-            OwnedTerm::Tuple(items) => pending.extend(items),
-            OwnedTerm::List { elems, tail } => {
-                pending.extend(elems);
-                pending.push(tail);
-            }
-            OwnedTerm::Map(pairs) => {
-                pending.extend(pairs.iter().flat_map(|(key, value)| [key, value]));
+            arinsal_term::TermKind::Map => {
+                if let Some(pairs) = arinsal_term::record_map_pairs(term) {
+                    pending.extend(pairs.into_iter().flat_map(|(key, value)| [key, value]));
+                }
             }
             _ => {}
         }
     }
+    found
 }
 
+/// Port of erts/emulator/beam/erl_bif_info.c:381-489 (`make_link_list`, `calc_lnk_size`,
+/// `make_one_lnk_element`), OTP-29.1.1.
 fn internal_link_list_from(p: &mut crate::CP<'_>, links: &[(crate::Pid, bool)]) -> Term {
-    let mut records = Vec::with_capacity(links.len());
-    for &(pid, unlinking) in links {
+    let mut sz = 0usize;
+    for &(pid, _) in links {
+        if pid.to_term().is_some() {
+            sz += 8 + uint_words(u64::from(pid.number()));
+        }
+    }
+    if sz == 0 {
+        return Term::NIL;
+    }
+    let tag = crate::atom_cache::put("erl_link");
+    let process_atom = Term::atom(atoms::PROCESS);
+    let linked = crate::atom_cache::put("linked");
+    let unlinking_atom = crate::atom_cache::put("unlinking");
+    let mut hp = HeapReservation::new(p.heap_mut(), sz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for &(pid, unlinking) in links.iter().rev() {
         let Some(pid_term) = pid.to_term() else {
             continue;
         };
-        let id = int(p, pid.number() as usize);
-        let state = if unlinking {
-            crate::atom_cache::put("unlinking")
-        } else {
-            crate::atom_cache::put("linked")
-        };
-        records.push(tuple(
-            p,
-            &[
-                crate::atom_cache::put("erl_link"),
-                Term::atom(arinsal_term::atoms::PROCESS),
-                pid_term,
-                state,
-                id,
-            ],
-        ));
+        let id = builder.int_from_u64(u64::from(pid.number()));
+        let state = if unlinking { unlinking_atom } else { linked };
+        let tup = builder.tuple5(tag, process_atom, pid_term, state, id);
+        res = builder.cons(tup, res);
     }
-    list(p, &records)
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
 /// The links and monitors of one process, copied out under its main lock.
 struct Relations {
     links: Vec<(crate::Pid, bool)>,
-    monitors: Vec<(u64, crate::Pid, Option<OwnedTerm>)>,
-    monitored_by: Vec<(u64, MonitorEntity, Option<OwnedTerm>)>,
+    monitors: Vec<(u64, crate::Pid, Term)>,
+    monitored_by: Vec<(u64, MonitorEntity, Term)>,
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c (do_make_one_mon_element), OTP-29.1.1.
@@ -1406,76 +1389,77 @@ fn current_relations(p: &mut crate::CP<'_>) -> Option<Relations> {
     (state & crate::psflg::EXITING == 0).then(|| Relations::of(p.process()))
 }
 
+/// Port of erts/emulator/beam/erl_bif_info.c:245-368 (`make_monitor_list`, `do_calc_mon_size`,
+/// `do_make_one_mon_element`), OTP-29.1.1.
 fn internal_monitor_list_from(
     p: &mut crate::CP<'_>,
-    origins: &[(u64, crate::Pid, Option<OwnedTerm>)],
-    targets: &[(u64, MonitorEntity, Option<OwnedTerm>)],
+    origins: &[(u64, crate::Pid, Term)],
+    targets: &[(u64, MonitorEntity, Term)],
 ) -> Term {
-    let mut records = Vec::with_capacity(origins.len() + targets.len());
-    for &(id, pid, ref tag) in origins {
-        let Some(pid) = pid.to_term() else {
-            continue;
-        };
-        let reference = crate::signals::reference(p, id);
-        let Ok(tag) = monitor_extra_term(p, tag.as_ref()) else {
-            return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
-        };
-        records.push(tuple(
-            p,
-            &[
-                crate::atom_cache::put("erl_monitor"),
-                Term::atom(arinsal_term::atoms::PROCESS),
-                crate::atom_cache::put("origin"),
-                reference,
-                pid,
-                tag,
-            ],
-        ));
+    // Pass 1 (do_calc_mon_size): 3 words for ordinary local ref + 9 words (TUPLE6 + CONS),
+    // plus 3 words for resource magic ref.
+    let mut sz = 0usize;
+    for &(_, pid, _) in origins {
+        if pid.to_term().is_some() {
+            sz += 3 + 9;
+        }
     }
-    for (id, entity, extra) in targets {
+    for (_, entity, _) in targets {
+        match entity {
+            MonitorEntity::Process(pid) => {
+                if pid.to_term().is_some() {
+                    sz += 3 + 9;
+                }
+            }
+            MonitorEntity::Resource(_) => {
+                sz += 3 + 3 + 9;
+            }
+        }
+    }
+    if sz == 0 {
+        return Term::NIL;
+    }
+
+    // Pass 2 (make_monitor_list / do_make_one_mon_element): HAlloc once and cons tail-to-head.
+    let tag = crate::atom_cache::put("erl_monitor");
+    let process_atom = Term::atom(atoms::PROCESS);
+    let resource_atom = crate::atom_cache::put("resource");
+    let origin_atom = crate::atom_cache::put("origin");
+    let target_atom = crate::atom_cache::put("target");
+    let mut hp = HeapReservation::new(p.heap_mut(), sz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for (id, entity, extra) in targets.iter().rev() {
         let (kind, term) = match entity {
             MonitorEntity::Process(pid) => {
                 let Some(pid) = pid.to_term() else { continue };
-                (Term::atom(arinsal_term::atoms::PROCESS), pid)
+                (process_atom, pid)
             }
-            MonitorEntity::Resource(owner) => {
-                let term = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                    .magic_ref(owner.clone());
-                (crate::atom_cache::put("resource"), term)
-            }
+            MonitorEntity::Resource(owner) => (resource_atom, builder.magic_ref(owner.clone())),
         };
-        let reference = crate::signals::reference(p, *id);
-        let Ok(extra) = monitor_extra_term(p, extra.as_ref()) else {
-            return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
-        };
-        records.push(tuple(
-            p,
-            &[
-                crate::atom_cache::put("erl_monitor"),
-                kind,
-                crate::atom_cache::put("target"),
-                reference,
-                term,
-                extra,
-            ],
-        ));
+        let reference = builder.local_ref(crate::unique::ordinary_ref_words(*id));
+        let tup = builder
+            .tuple(&[tag, kind, target_atom, reference, term, *extra])
+            .expect("6-tuple arity fits");
+        res = builder.cons(tup, res);
     }
-    list(p, &records)
+    for &(id, pid, extra) in origins.iter().rev() {
+        let Some(pid) = pid.to_term() else {
+            continue;
+        };
+        let reference = builder.local_ref(crate::unique::ordinary_ref_words(id));
+        let tup = builder
+            .tuple(&[tag, process_atom, origin_atom, reference, pid, extra])
+            .expect("6-tuple arity fits");
+        res = builder.cons(tup, res);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
-fn monitor_extra(data: crate::proc_create::ProcessMonitorRef<'_>) -> Option<OwnedTerm> {
-    // Port of erts/emulator/beam/erl_bif_info.c (do_make_one_mon_element), OTP-29.1.1.
-    data.name().map(|name| OwnedTerm::Atom(name.to_owned()))
-}
-
-fn monitor_extra_term(
-    p: &mut crate::CP<'_>,
-    extra: Option<&OwnedTerm>,
-) -> Result<Term, arinsal_term::TermError> {
-    extra
-        .map(|extra| from_owned(extra, &mut arinsal_term::ProcessHeapHandle(p.heap_mut())))
-        .transpose()
-        .map(|extra| extra.unwrap_or(Term::NIL))
+fn monitor_extra(data: crate::proc_create::ProcessMonitorRef<'_>) -> Term {
+    // Port of erts/emulator/beam/erl_bif_info.c:281-289 (do_make_one_mon_element), OTP-29.1.1.
+    data.name().map_or(Term::NIL, crate::atom_cache::put)
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:4339-4947, OTP-29.1.1.
@@ -1492,30 +1476,30 @@ pub(crate) fn internal_state_get(
     {
         return result;
     }
-    match arg_name(selector).as_deref() {
-        Some("reds_left") => int(p, p.heap().abi.fcalls.max(0) as usize),
-        Some("available_internal_state") => Term::atom(arinsal_term::atoms::TRUE),
-        Some("force_heap_frags" | "hashmap_collision_bonanza") => {
-            Term::atom(arinsal_term::atoms::FALSE)
-        }
+    match arg_name(selector) {
+        // Port of erts/emulator/beam/erl_bif_info.c:4350-4353 (reds_left), OTP-29.1.1.
+        Some("reds_left") => Term::make_small(i64::from(p.heap().abi.fcalls.max(0))),
+        Some("available_internal_state") => Term::atom(atoms::TRUE),
+        Some("force_heap_frags" | "hashmap_collision_bonanza") => Term::atom(atoms::FALSE),
         // Port of erl_bif_info.c:4503 (`ERTS_HAVE_TRY_CATCH && ERTS_SYS_SUSPEND_SIGNAL`).
         // erl_unix_sys.h defines ERTS_HAVE_TRY_CATCH only `!defined(__APPLE__)`.
         Some("scheduler_dump") => Term::atom(if cfg!(all(unix, not(target_vendor = "apple"))) {
-            arinsal_term::atoms::TRUE
+            atoms::TRUE
         } else {
-            arinsal_term::atoms::FALSE
+            atoms::FALSE
         }),
         Some("debugger_support") => Term::atom(if crate::trace_bp::debugger_supported() {
-            arinsal_term::atoms::TRUE
+            atoms::TRUE
         } else {
-            arinsal_term::atoms::FALSE
+            atoms::FALSE
         }),
-        Some("lc_graph" | "flxctr_memory_usage") => Term::atom(arinsal_term::atoms::NOTSUP),
-        Some("re_yield_coverage") => Term::atom(arinsal_term::atoms::UNDEFINED),
-        Some("dirty_gc_limit") => Term::small(131_072).unwrap(),
-        Some("max_atom_out_cache_index") => Term::small(2038).unwrap(),
+        Some("lc_graph" | "flxctr_memory_usage") => Term::atom(atoms::NOTSUP),
+        Some("re_yield_coverage") => Term::atom(atoms::UNDEFINED),
+        Some("dirty_gc_limit") => Term::make_small(131_072),
+        Some("max_atom_out_cache_index") => Term::make_small(2038),
+        // Port of erts/emulator/beam/erl_bif_info.c:4414-4424 (process_info_args), OTP-29.1.1.
         Some("process_info_args") => {
-            let names = [
+            const NAMES: [&str; 41] = [
                 "registered_name",
                 "current_function",
                 "initial_call",
@@ -1558,34 +1542,39 @@ pub(crate) fn internal_state_get(
                 "label",
                 "priority_messages",
             ];
-            let names = names
-                .iter()
-                .map(|name| crate::atom_cache::put(name))
-                .collect::<Vec<_>>();
-            list(p, &names)
+            let mut hp = HeapReservation::new(p.heap_mut(), 2 * NAMES.len());
+            let mut builder = TermBuilder::new(&mut hp);
+            let mut res = Term::NIL;
+            for &name in NAMES.iter().rev() {
+                res = builder.cons(crate::atom_cache::put(name), res);
+            }
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            res
         }
-        Some("DbTable_words") => tuple(
-            p,
-            &[
-                Term::small(crate::db::DB_TABLE_WORDS as i64).unwrap(),
-                Term::small(crate::db::raw::erts_ets_hash_sizeof_ext_segtab() as i64).unwrap(),
-            ],
+        // Port of erts/emulator/beam/erl_bif_info.c:4373-4379 (DbTable_words), OTP-29.1.1.
+        Some("DbTable_words") => TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).tuple2(
+            Term::make_small(crate::db::DB_TABLE_WORDS as i64),
+            Term::make_small(crate::db::raw::erts_ets_hash_sizeof_ext_segtab() as i64),
         ),
+        // Port of erts/emulator/beam/erl_bif_info.c:4380-4413 (check_io_debug), OTP-29.1.1.
         Some("check_io_debug") => {
             let stats = crate::check_io::debug_info();
-            tuple(
-                p,
-                &[
-                    Term::small(0).unwrap(),
-                    Term::small(stats.used_fds as i64).unwrap(),
-                    Term::small(stats.driver_selects as i64).unwrap(),
-                    Term::small(stats.nif_selects as i64).unwrap(),
-                ],
-            )
+            let used_fds = stats.used_fds as u64;
+            let driver_selects = stats.driver_selects as u64;
+            let nif_selects = stats.nif_selects as u64;
+            let sz =
+                5 + uint_words(used_fds) + uint_words(driver_selects) + uint_words(nif_selects);
+            let mut hp = HeapReservation::new(p.heap_mut(), sz);
+            let mut builder = TermBuilder::new(&mut hp);
+            let used_fds = builder.int_from_u64(used_fds);
+            let driver_selects = builder.int_from_u64(driver_selects);
+            let nif_selects = builder.int_from_u64(nif_selects);
+            let res = builder.tuple4(Term::make_small(0), used_fds, driver_selects, nif_selects);
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            res
         }
-        Some("mmap") => Term::atom(arinsal_term::atoms::UNDEFINED),
-        // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
-        // stack_check), OTP-29.1.1.
+        Some("mmap") => Term::atom(atoms::UNDEFINED),
+        // Port of erts/emulator/beam/erl_bif_info.c:4489-4503 (stack_check), OTP-29.1.1.
         Some("stack_check") => {
             use arinsal_alloc::ethr::stack_marker;
             let c = stack_marker();
@@ -1594,85 +1583,106 @@ pub(crate) fn internal_state_get(
             } else {
                 erts_check_stack_recursion_upwards(c, c)
             };
-
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .int_from_i128(size as i128)
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(size as u64)
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:4466-4468, OTP-29.1.1.
         Some("unique_monotonic_integer_state") => {
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .int_from_i128(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed) as i128)
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                .int_from_u64(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed))
         }
+        // Port of erts/emulator/beam/erl_bif_persistent.c:1549-1561
+        // (erts_debug_persistent_term_xtra_info), OTP-29.1.1: HAlloc(MAP_SZ(1)) + MAP1.
         Some("persistent_term") => {
-            let map = OwnedTerm::Map(vec![(OwnedTerm::atom("table"), OwnedTerm::Int(64))]);
-            let result = from_owned(&map, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()));
-            result.unwrap_or_else(|_| erts_bif_prep_error(p, EXC_SYSTEM_LIMIT))
+            let hp = p.heap_mut().alloc_halloc(6);
+            arinsal_term::map1_at(hp, crate::atom_cache::put("table"), Term::make_small(64))
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:4469-4488, OTP-29.1.1.
         Some("min_unique_monotonic_integer" | "min_unique_integer") => {
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .int_from_i128(-576_460_752_303_423_488)
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                .int_from_i64(-576_460_752_303_423_488)
         }
         // Port of erts/emulator/beam/erl_process.c:5538 (erts_debug_nbalance),
         // OTP-29.1.1.
         Some("nbalance") => {
             let checks = crate::erl_process::erts_scheduler_if_started()
                 .map_or(0, |scheduler| scheduler.balance_checks());
-
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .int_from_i128(i128::from(checks))
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(checks)
         }
         Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(p),
         Some("node_and_dist_references") => node_and_dist_references(p),
+        // Port of erts/emulator/beam/erl_bif_info.c:4454-4462 (erts_debug_get_internal_state_1,
+        // memory) and erts_memory, OTP-29.1.1.
         Some("memory") => {
-            // Port of erts/emulator/beam/erl_bif_info.c (get_internal_state_1), OTP-29.1.1.
             let mut result = None;
             crate::erl_process::erts_scheduler().with_thread_progress_blocked(|| {
                 let values = crate::natives::sys::memory_values();
-                let mut entries = Vec::with_capacity(values.len());
-                for (name, value) in values {
-                    let value = int(p, value as usize);
-                    entries.push(tuple(p, &[crate::atom_cache::put(name), value]));
+                let sz: usize = values.iter().map(|(_, value)| 5 + uint_words(*value)).sum();
+                let mut hp = HeapReservation::new(p.heap_mut(), sz);
+                let mut builder = TermBuilder::new(&mut hp);
+                let mut list = Term::NIL;
+                for &(name, value) in values.iter().rev() {
+                    let value_term = builder.int_from_u64(value);
+                    let pair = builder.tuple2(crate::atom_cache::put(name), value_term);
+                    list = builder.cons(pair, list);
                 }
-                result = Some(list(p, &entries));
+                debug_assert_eq!(hp.cursor(), hp.limit());
+                result = Some(list);
             });
             result.expect("thread progress block runs the memory request")
         }
+        // Port of erts/emulator/beam/erl_ptab.c (erts_debug_ptab_list), OTP-29.1.1:
+        // every element of the process table.
         Some("processes") => {
-            let processes = // Port of erts/emulator/beam/erl_ptab.c (erts_debug_ptab_list), OTP-29.1.1:
-                // every element of the process table.
-                crate::process::process_pids()
-                    .iter()
-                    .filter_map(|pid| pid.to_term())
-                    .collect::<Vec<_>>();
-            list(p, &processes)
+            let pids = crate::process::process_pids();
+            let count = pids.iter().filter(|pid| pid.to_term().is_some()).count();
+            if count == 0 {
+                return Term::NIL;
+            }
+            let mut hp = HeapReservation::new(p.heap_mut(), 2 * count);
+            let mut builder = TermBuilder::new(&mut hp);
+            let mut res = Term::NIL;
+            for pid in pids.iter().rev() {
+                if let Some(pid_term) = pid.to_term() {
+                    res = builder.cons(pid_term, res);
+                }
+            }
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            res
         }
-        Some("processes_bif_info") => tuple(
-            p,
-            &[
-                crate::atom_cache::put("ptab_list_bif_info"),
-                Term::small(40).unwrap(),
-                Term::small(1049).unwrap(),
-                Term::small(1000).unwrap(),
-                Term::small(25).unwrap(),
-                Term::small(1).unwrap(),
-                Term::small(10).unwrap(),
-                Term::small(40).unwrap(),
-                Term::small(75).unwrap(),
-                Term::small(0).unwrap(),
-            ],
-        ),
+        // Port of erts/emulator/beam/erl_ptab.c (erts_debug_ptab_list_bif_info), OTP-29.1.1.
+        Some("processes_bif_info") => {
+            let mut hp = HeapReservation::new(p.heap_mut(), 11);
+            let res = TermBuilder::new(&mut hp)
+                .tuple(&[
+                    crate::atom_cache::put("ptab_list_bif_info"),
+                    Term::make_small(40),
+                    Term::make_small(1049),
+                    Term::make_small(1000),
+                    Term::make_small(25),
+                    Term::make_small(1),
+                    Term::make_small(10),
+                    Term::make_small(40),
+                    Term::make_small(75),
+                    Term::make_small(0),
+                ])
+                .expect("10-tuple arity fits");
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            res
+        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4361-4372 (next_pid, next_port), OTP-29.1.1.
         Some("next_pid") => {
             let next = crate::erl_process::erts_scheduler_if_started()
                 .map(|scheduler| scheduler.test_next_process_id(false, 0));
             match next {
-                Some(next) => TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                    .int_from_i128(i128::from(next)),
-                None => Term::atom(arinsal_term::atoms::FALSE),
+                Some(next) => {
+                    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(next)
+                }
+                None => Term::atom(atoms::FALSE),
             }
         }
         Some("next_port") => {
-            let next = i128::from(crate::port::test_next_port_id(false, 0));
-
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).int_from_i128(next)
+            let next = crate::port::test_next_port_id(false, 0);
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_i64(next)
         }
         _ => erts_bif_prep_error(p, EXC_BADARG),
     }
@@ -1733,16 +1743,16 @@ pub(crate) fn internal_state_set(
     // code_mod_permission), OTP-29.1.1: a busy permission suspends the caller in
     // `erts_try_seize_code_mod_permission` and the BIF yields to its own export
     // (ERTS_BIF_YIELD2), retried once the holder hands the permission over.
-    if arg_name(selector).as_deref() == Some("code_mod_permission") {
-        if value == Term::atom(arinsal_term::atoms::FALSE) {
+    if arg_name(selector) == Some("code_mod_permission") {
+        if value == Term::atom(atoms::FALSE) {
             crate::code_ix::release_code_mod_permission();
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
-        if value != Term::atom(arinsal_term::atoms::TRUE) {
+        if value != Term::atom(atoms::TRUE) {
             return erts_bif_prep_error(p, EXC_BADARG);
         }
         if crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
         crate::bif_traps::vbump_all_reds(p);
         let trap =
@@ -1751,12 +1761,12 @@ pub(crate) fn internal_state_set(
         crate::natives::bif::erts_bif_prep_trap(p, reg, trap, &[selector, value]);
         return Term::NON_VALUE;
     }
-    if arg_name(selector).as_deref() == Some("wait") {
-        // Port of erts/emulator/beam/erl_bif_info.c:5260 and erl_process.c:2499
+    if arg_name(selector) == Some("wait") {
+        // Port of erts/emulator/beam/erl_bif_info.c:5248-5265 and erl_process.c:2499
         // (erts_debug_wait_completed), OTP-29.1.1: only one process at a time can wait; the
         // caller is suspended and the last thread to finish its wait resumes it, so `ok` is
         // returned to a process that schedule_out_process leaves out of the run queue.
-        let flags = match arg_name(value).as_deref() {
+        let flags = match arg_name(value) {
             Some("deallocations") => {
                 crate::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_DEALLOCATIONS
             }
@@ -1775,81 +1785,83 @@ pub(crate) fn internal_state_set(
             return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
         }
         // erl_bif_info.c:5260-5261: ERTS_BIF_YIELD_RETURN (ERTS_VBUMP_ALL_REDS).
-        return crate::natives::bif::erts_bif_prep_yield_return(
-            p,
-            Term::atom(arinsal_term::atoms::OK),
-        );
+        return crate::natives::bif::erts_bif_prep_yield_return(p, Term::atom(atoms::OK));
     }
-    match arg_name(selector).as_deref() {
+    match arg_name(selector) {
+        // Port of erts/emulator/beam/erl_bif_info.c:5066-5078 (reds_left), OTP-29.1.1.
         Some("reds_left") => {
-            let Some(reductions) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
+            let Some(reductions) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             if (0..=4000).contains(&reductions) {
                 p.heap_mut().abi.fcalls = reductions as i32;
             }
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
-        Some("block" | "sleep" | "block_scheduler") => {
-            let Some(milliseconds) = to_owned(value).ok().and_then(|term| owned_signed(&term))
-            else {
+        // Port of erts/emulator/beam/erl_bif_info.c:5079-5106 (block, sleep, block_scheduler),
+        // OTP-29.1.1.
+        Some(op @ ("block" | "sleep" | "block_scheduler")) => {
+            let Some(milliseconds) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             if milliseconds > 0 {
                 let duration = std::time::Duration::from_millis(milliseconds as u64);
-                if arg_name(selector).as_deref() == Some("block") {
+                if op == "block" {
                     crate::erts_thr_progress_block_for(esdp, duration);
                 } else {
                     std::thread::sleep(duration);
                 }
             }
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5228-5231 (test_long_gc_sleep), OTP-29.1.1.
         Some("test_long_gc_sleep") => {
-            let Some(milliseconds) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
+            let Some(milliseconds) = arinsal_arith::big::term_to_uint(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             TEST_LONG_GC_SLEEP.store(milliseconds, Ordering::Relaxed);
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5413
+        // (multizero_timeout_in_timeout), OTP-29.1.1: a timer callback that starts a zero timer
+        // callback from within a timer callback. erts passes the refc'd `Process *`; the pid
+        // reaches the same process or none.
         Some("multizero_timeout_in_timeout") => {
-            let Some(timeout) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
+            let Some(timeout) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5412, OTP-29.1.1: a
-            // timer callback that starts a zero timer callback from within a timer callback.
-            // erts passes the refc'd `Process *`; the pid reaches the same process or none.
             crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
                 timeout.max(0) as u64,
                 test_multizero_timeout_in_timeout,
                 p.process().pid().data() as usize,
             );
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
-        Some("next_pid") | Some("next_port") => {
-            let Some(next) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
+        // Port of erts/emulator/beam/erl_bif_info.c:5107-5123 (next_pid, next_port), OTP-29.1.1.
+        Some(op @ ("next_pid" | "next_port")) => {
+            let Some(next) = arinsal_arith::big::term_to_uint(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            let result = match arg_name(selector).as_deref() {
-                Some("next_pid") => crate::erl_process::erts_scheduler_if_started()
-                    .map(|scheduler| i128::from(scheduler.test_next_process_id(true, next))),
-                _ => Some(i128::from(crate::port::test_next_port_id(true, next))),
-            };
-            return match result {
-                Some(result) => {
-                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                        .int_from_i128(result)
-                }
-                None => Term::atom(arinsal_term::atoms::FALSE),
+            return match op {
+                "next_pid" => match crate::erl_process::erts_scheduler_if_started()
+                    .map(|scheduler| scheduler.test_next_process_id(true, next))
+                {
+                    Some(result) => {
+                        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(result)
+                    }
+                    None => Term::atom(atoms::FALSE),
+                },
+                _ => TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                    .int_from_i64(crate::port::test_next_port_id(true, next)),
             };
         }
         Some("force_gc") => {
             let Some(pid) = crate::Pid::from_term(value) else {
-                return Term::atom(arinsal_term::atoms::FALSE);
+                return Term::atom(atoms::FALSE);
             };
             let found = crate::process::process_alive(pid);
             if !found {
-                return Term::atom(arinsal_term::atoms::FALSE);
+                return Term::atom(atoms::FALSE);
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5124-5133 and
             // erts/emulator/beam/erl_gc.h:146-153, OTP-29.1.1. The target PID is only
@@ -1857,49 +1869,51 @@ pub(crate) fn internal_state_set(
             // the slice, the collection is the BIF epilogue's (erts_gc_after_bif_call_lhf).
             p.heap_mut().set_force_gc(true);
             crate::bif_traps::vbump_all_reds(p);
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5270-5273
+        // (unique_monotonic_integer_state), OTP-29.1.1.
         Some("unique_monotonic_integer_state") => {
-            let Some(state) = to_owned(value).ok().and_then(|term| {
-                owned_signed(&term)
-                    .map(|value| value as u64)
-                    .or_else(|| owned_uint(&term))
-            }) else {
+            let Some(state) = arinsal_arith::big::to_i64(value)
+                .map(|value| value as u64)
+                .or_else(|| arinsal_arith::big::term_to_uint(value))
+            else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             UNIQUE_MONOTONIC_INTEGER_STATE.store(state, Ordering::Relaxed);
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5206-5216 (re_loop_limit), OTP-29.1.1:
+        // `erts_re_set_loop_limit` owns the process-wide limit used by re_run/re_exec_trap.
         Some("re_loop_limit") => {
-            let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
+            let next = if value == Term::atom(atoms::DEFAULT) {
                 0
             } else {
-                let Some(value) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
+                let Some(limit) = arinsal_arith::big::term_to_uint(value) else {
                     return erts_bif_prep_error(p, EXC_BADARG);
                 };
-                value
+                limit
             };
-            // Port of erts_debug_set_internal_state_2 in erts/emulator/beam/erl_bif_info.c:
-            // `erts_re_set_loop_limit` owns the process-wide limit used by re_run/re_exec_trap.
             let previous = arinsal_re::set_max_loop_limit(next);
-            return int(p, previous as usize);
+            return TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(previous);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5195-5205 (binary_loop_limit), OTP-29.1.1.
         Some("binary_loop_limit") => {
-            let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
+            let next = if value == Term::atom(atoms::DEFAULT) {
                 0
             } else {
-                let Some(value) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
+                let Some(limit) = arinsal_arith::big::term_to_uint(value) else {
                     return erts_bif_prep_error(p, EXC_BADARG);
                 };
-                value
+                limit
             };
             let previous = BINARY_LOOP_LIMIT.swap(next, Ordering::Relaxed);
-            return int(p, previous as usize);
+            return TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(previous);
         }
         Some("unicode_loop_limit") => {
             // Port of erts/emulator/beam/erl_bif_info.c:5217-5227
             // (erts_debug_set_internal_state_2), OTP-29.1.1.
-            let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
+            let next = if value == Term::atom(atoms::DEFAULT) {
                 -1
             } else {
                 let Some(limit) = super::erl_bif_binary::term_to_uint(value) else {
@@ -1911,20 +1925,18 @@ pub(crate) fn internal_state_set(
             return Term::make_small(previous);
         }
         Some("gc_state")
-            if value == Term::atom(arinsal_term::atoms::TRUE)
-                || value == Term::atom(arinsal_term::atoms::FALSE) =>
+            if value == Term::atom(atoms::TRUE) || value == Term::atom(atoms::FALSE) =>
         {
-            let previous = p.set_gc_enabled(value == Term::atom(arinsal_term::atoms::TRUE));
-            return Term::atom(if previous {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            });
+            let previous = p.set_gc_enabled(value == Term::atom(atoms::TRUE));
+            return Term::atom(if previous { atoms::TRUE } else { atoms::FALSE });
         }
-        Some("inconsistent_heap") if value == Term::atom(arinsal_term::atoms::START) => {
+        // Port of erts/emulator/beam/erl_bif_info.c:5150-5183 (inconsistent_heap), OTP-29.1.1.
+        Some("inconsistent_heap") if value == Term::atom(atoms::START) => {
             p.set_gc_enabled(false);
             let index = p.heap().used_words();
-            let broken = tuple(p, &[Term::atom(arinsal_term::atoms::OK)]);
+            let broken = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                .tuple(&[Term::atom(atoms::OK)])
+                .expect("1-tuple arity fits");
             let base = p.heap().heap_bounds().0 as usize;
             let address = broken.tagged_word() & !7;
             let Some(word_index) = address
@@ -1951,36 +1963,27 @@ pub(crate) fn internal_state_set(
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             if !p.heap_mut().debug_write_heap_word(word_index, 1 << 6)
-                || !p.heap_mut().debug_write_heap_word(
-                    word_index + 1,
-                    Term::atom(arinsal_term::atoms::OK).tagged_word(),
-                )
+                || !p
+                    .heap_mut()
+                    .debug_write_heap_word(word_index + 1, Term::atom(atoms::OK).tagged_word())
             {
                 return erts_bif_prep_error(p, EXC_BADARG);
             }
             p.set_gc_enabled(true);
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
-        Some("debugger_support") if value == Term::atom(arinsal_term::atoms::TRUE) => {
+        Some("debugger_support") if value == Term::atom(atoms::TRUE) => {
             crate::trace_bp::enable_debugger_support();
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
-        Some("debugger_support") => return Term::atom(arinsal_term::atoms::BADARG),
+        Some("debugger_support") => return Term::atom(atoms::BADARG),
         Some("jit_asm_dump")
-            if value == Term::atom(arinsal_term::atoms::TRUE)
-                || value == Term::atom(arinsal_term::atoms::FALSE) =>
+            if value == Term::atom(atoms::TRUE) || value == Term::atom(atoms::FALSE) =>
         {
-            let previous = JIT_ASM_DUMP.swap(
-                value == Term::atom(arinsal_term::atoms::TRUE),
-                Ordering::Relaxed,
-            );
-            return Term::atom(if previous {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            });
+            let previous = JIT_ASM_DUMP.swap(value == Term::atom(atoms::TRUE), Ordering::Relaxed);
+            return Term::atom(if previous { atoms::TRUE } else { atoms::FALSE });
         }
-        Some("ets_force_split" | "ets_debug_random_split_join") => {
+        Some(op @ ("ets_force_split" | "ets_debug_random_split_join")) => {
             let Some([table, on]) = super::ets::tuple_items(value)
                 .as_deref()
                 .and_then(|items| <&[Term; 2]>::try_from(items).ok().copied())
@@ -1990,212 +1993,187 @@ pub(crate) fn internal_state_set(
             let Ok(table) = crate::raw::ets::tid2tab(table) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            let random = arg_name(selector).as_deref() == Some("ets_debug_random_split_join");
-            let enabled = on == Term::atom(arinsal_term::atoms::TRUE);
+            let random = op == "ets_debug_random_split_join";
+            let enabled = on == Term::atom(atoms::TRUE);
             // Port of erts/emulator/beam/erl_db.c (erts_ets_force_split,
             // erts_ets_debug_random_split_join), OTP-29.1.1.
             let changed = table.with(|table| {
-                let table = table.write();
                 if random {
-                    table.debug_random_split_join(enabled)
+                    crate::db::erts_ets_debug_random_split_join(table, enabled)
                 } else {
-                    table.debug_force_split(enabled)
+                    crate::db::erts_ets_force_split(table, enabled)
                 }
             });
             return if changed {
-                Term::atom(arinsal_term::atoms::OK)
+                Term::atom(atoms::OK)
             } else {
                 erts_bif_prep_error(p, EXC_BADARG)
             };
         }
-        Some("ets_force_trap") => return Term::atom(arinsal_term::atoms::NOTSUP),
-        Some("proc_sig_buffers") if value == Term::atom(arinsal_term::atoms::TRUE) => {
+        Some("ets_force_trap") => return Term::atom(atoms::NOTSUP),
+        Some("proc_sig_buffers") if value == Term::atom(atoms::TRUE) => {
             return Term::atom(
                 if p.process().message_queue_data() == crate::process::MessageQueueData::OffHeap
                     && p.process().force_parallel_signal_buffers()
                 {
-                    arinsal_term::atoms::TRUE
+                    atoms::TRUE
                 } else {
-                    arinsal_term::atoms::FALSE
+                    atoms::FALSE
                 },
             );
         }
-        Some("proc_sig_buffers") => return Term::atom(arinsal_term::atoms::NOTSUP),
+        Some("proc_sig_buffers") => return Term::atom(atoms::NOTSUP),
+        // Port of erts/emulator/beam/erl_bif_info.c:5232-5234 (abort), OTP-29.1.1:
+        // `erts_exit(ERTS_ABORT_EXIT, "%T\n", BIF_ARG_2)`.
         Some("abort") => {
-            let Ok(reason) = to_owned(value) else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            eprintln!("{reason}");
+            let mut text = Vec::new();
+            arinsal_term::printf_term::erts_printf_t(&mut text, value, -1);
+            eprintln!("{}", String::from_utf8_lossy(&text));
             std::process::abort();
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:4967-4974,5266-5269 (broken_halt), OTP-29.1.1:
+        // `erts_exit(ERTS_DUMP_EXIT, "%T", bif_arg_2)`.
         Some("broken_halt") => {
-            let Ok(reason) = to_owned(value) else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            eprintln!("{reason}");
+            let mut text = Vec::new();
+            arinsal_term::printf_term::erts_printf_t(&mut text, value, -1);
+            eprintln!("{}", String::from_utf8_lossy(&text));
             std::process::exit(1);
         }
         // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_set_internal_state_2,
         // "kill_dist_connection") and dist.c (erts_kill_dist_connection), OTP-29.1.1.
         Some("kill_dist_connection") => {
             let Some(node) = arg_name(value) else {
-                return Term::atom(arinsal_term::atoms::FALSE);
+                return Term::atom(atoms::FALSE);
             };
-            let Some(dep) = crate::node_tables::find_dist_entry(&node) else {
-                return Term::atom(arinsal_term::atoms::FALSE);
+            let Some(dep) = crate::node_tables::find_dist_entry(node) else {
+                return Term::atom(atoms::FALSE);
             };
             let connection_id = {
                 let entry = dep.lock();
                 if !entry.connected {
-                    return Term::atom(arinsal_term::atoms::FALSE);
+                    return Term::atom(atoms::FALSE);
                 }
                 entry.connection_id
             };
             crate::dist::kill_connection(&dep, connection_id);
-            return Term::atom(arinsal_term::atoms::TRUE);
+            return Term::atom(atoms::TRUE);
         }
-        Some("wait")
-            if [
-                "deallocations",
-                "timer_cancellations",
-                "aux_work",
-                "thread_progress",
-            ]
-            .iter()
-            .any(|name| value == crate::atom_cache::put(name)) =>
-        {
-            if value == crate::atom_cache::put("thread_progress") {
-                crate::erts_thr_progress_block_for(esdp, std::time::Duration::ZERO);
-            }
-            return Term::atom(arinsal_term::atoms::OK);
-        }
+        // Port of erts/emulator/beam/erl_bif_info.c:5184-5194 (colliding_names), OTP-29.1.1.
         Some("colliding_names") => {
-            let Ok(owned) = to_owned(value) else {
+            let Some((2, [name, count])) = crate::natives::raw::tuple_prefix::<2>(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            let OwnedTerm::Tuple(parts) = &owned else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            let [OwnedTerm::Atom(name), count] = parts.as_slice() else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            let Some(count) = owned_uint(count) else {
+            let (Some(name), Some(count)) =
+                (name.as_atom(), arinsal_arith::big::term_to_uint(count))
+            else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             return colliding_names(p, name, count);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5285-5295 (fill_heap), OTP-29.1.1:
+        // HeapWordsLeft is bounded by HEAP_LIMIT, which leaves the redzone free.
         Some("fill_heap") => {
-            let Some(fill_fullsweep) = to_owned(value).ok().and_then(|term| match &term {
-                OwnedTerm::Atom(name) if name == "true" => Some(true),
-                OwnedTerm::Atom(name) if name == "false" => Some(false),
-                _ => None,
-            }) else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            // Port of erts/emulator/beam/erl_bif_info.c (fill_heap): HeapWordsLeft is bounded
-            // by HEAP_LIMIT, which leaves the redzone free.
             let left = p.heap().words_left();
             if left > 1 {
-                let mut digits = vec![0; left - 1];
-                digits[left - 2] = 1;
-                let filler = BigInt::from_digits(digits, false);
-                if from_owned(&OwnedTerm::BigInt(filler), p.heap_mut()).is_err() {
-                    return erts_bif_prep_error(p, EXC_SYSTEM_LIMIT);
-                }
+                let hp = p.heap_mut().alloc_halloc(left);
+                p.heap_mut().write_filler(hp, left);
             }
-            if fill_fullsweep {
+            if value == Term::atom(atoms::TRUE) {
                 p.heap_mut().set_fullsweep_after(0);
             }
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5358-5367 (mbuf), OTP-29.1.1.
         Some("mbuf") => {
             return arinsal_term::copy_term(
                 value,
                 &mut arinsal_term::FragmentAlloc::new(p.heap_mut()),
             );
         }
-        Some("make") if value == Term::atom(arinsal_term::atoms::MAGIC_REF) => {
-            // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state):
-            // this probe creates a zero-payload magic binary.
+        // Port of erts/emulator/beam/erl_bif_info.c:5296-5310 (make, magic_ref), OTP-29.1.1:
+        // HAlloc(ERTS_MAGIC_REF_THING_SIZE + 3 + erts_bld_uword(bin_addr)) once.
+        Some("make") if value == Term::atom(atoms::MAGIC_REF) => {
             let owner = arinsal_term::MagicBin::with_erts_payload_size_and_refn(
                 EmptyMagicRef,
                 0,
                 crate::unique::ordinary_ref_words(p.process().next_ref()),
             );
-            let address = arinsal_term::MagicBin::as_ptr(&owner) as usize;
-            let reference = TermBuilder::new(p.heap_mut()).magic_ref(owner);
-            let address = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .int_from_i128(address as i128);
-            return tuple(p, &[reference, address]);
+            let address = arinsal_term::MagicBin::as_ptr(&owner) as u64;
+            let sz = 3 + 3 + uint_words(address);
+            let mut hp = HeapReservation::new(p.heap_mut(), sz);
+            let mut builder = TermBuilder::new(&mut hp);
+            let address_term = builder.int_from_u64(address);
+            let reference = builder.magic_ref(owner);
+            let res = builder.tuple2(reference, address_term);
+            debug_assert_eq!(hp.cursor(), hp.limit());
+            return res;
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5311-5334 (binary), OTP-29.1.1:
+        // allocate a zero-filled driver refc binary via erts_bin_drv_alloc_fnf and wrap it
+        // directly in a refc bitstring on the process heap.
         Some("binary") => {
-            let Some(size) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
+            let Some(size) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             let Ok(size) = usize::try_from(size) else {
-                return Term::atom(arinsal_term::atoms::FALSE);
+                return Term::atom(atoms::FALSE);
             };
-            let mut bytes = Vec::new();
-            if bytes.try_reserve_exact(size).is_err() {
-                return Term::atom(arinsal_term::atoms::FALSE);
+            let Some(bit_len) = size.checked_mul(8) else {
+                return Term::atom(atoms::FALSE);
+            };
+            let Some(mut binary) = arinsal_term::RefcBinary::drv_alloc_fnf(size) else {
+                return Term::atom(atoms::FALSE);
+            };
+            if let Some(bytes) = binary.bytes_mut_unique() {
+                bytes.fill(0);
             }
-            bytes.resize(size, 0);
-            return TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-                .binary(&bytes);
+            return TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                .refc_binary(binary, bit_len)
+                .expect("refc_binary bit_len matches allocated byte size");
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5274-5284 (node_tab_delayed_delete),
+        // OTP-29.1.1.
         Some("node_tab_delayed_delete") => {
-            let Some(timeout) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
+            let Some(timeout) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             crate::erts_thr_progress_block_for(esdp, std::time::Duration::ZERO);
             crate::node_tables::test_node_tab_delayed_delete(timeout);
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5368-5384 (remove_dflags), OTP-29.1.1.
         Some("remove_dflags") => {
-            let Some(flags) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
+            let Some(flags) = arinsal_arith::big::term_to_uint(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             if flags & crate::node_tables::DFLAG_DIST_MANDATORY != 0 {
                 return erts_bif_prep_error(p, EXC_BADARG);
             }
             crate::node_tables::test_remove_dflags(Some(flags));
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5445-5451 (process_uniq_counter), OTP-29.1.1.
         Some("process_uniq_counter") => {
-            let Some(counter) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
+            let Some(counter) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
             p.heap_mut().abi.uniq = counter;
-            return Term::atom(arinsal_term::atoms::OK);
+            return Term::atom(atoms::OK);
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:5452-5470 (proc_sig_block), OTP-29.1.1.
         Some("proc_sig_block") => {
-            let Ok(owned) = to_owned(value) else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            let OwnedTerm::Tuple(parts) = &owned else {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            };
-            let [
-                OwnedTerm::Pid {
-                    node,
-                    id,
-                    serial,
-                    creation: 0,
-                },
-                time,
-            ] = parts.as_slice()
+            let Some((2, [pid_term, time_term])) = crate::natives::raw::tuple_prefix::<2>(value)
             else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            let Some(milliseconds) = owned_signed(time) else {
+            let (Some(pid), Some(milliseconds)) = (
+                crate::Pid::from_term(pid_term),
+                arinsal_arith::big::to_i64(time_term),
+            ) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            if node != "nonode@nohost" {
-                return erts_bif_prep_error(p, EXC_BADARG);
-            }
-            let pid = crate::Pid::new(*id, *serial);
             if !crate::process::process_alive(pid) {
-                return Term::atom(arinsal_term::atoms::FALSE);
+                return Term::atom(atoms::FALSE);
             }
             return Term::atom(
                 if crate::erts_proc_sig_send_signal(
@@ -2205,20 +2183,15 @@ pub(crate) fn internal_state_set(
                 )
                 .is_ok()
                 {
-                    arinsal_term::atoms::TRUE
+                    atoms::TRUE
                 } else {
-                    arinsal_term::atoms::FALSE
+                    atoms::FALSE
                 },
             );
         }
         _ => {}
     }
     erts_bif_prep_error(p, EXC_BADARG)
-}
-
-#[allow(dead_code)]
-fn _keep_helpers_visible() {
-    let _ = arg_name as fn(Term) -> Option<String>;
 }
 
 // Port of erts/emulator/beam/beam_debug.c (erts_check_stack_recursion_downwards), OTP-29.1.1:

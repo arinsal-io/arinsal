@@ -1,11 +1,12 @@
 //! Port of erts/emulator/beam/erl_db_hash.c and erl_db_hash.h, OTP-29.1.1.
 
+use crate::db::HashDbTerm;
 use crate::db::db_alloc::{
     erts_db_alc_mem_update, erts_db_alloc, erts_db_free, erts_schedule_db_free,
 };
 use crate::db::ets_rwmtx_spin_count;
 use crate::db::flxctr::FlxCtr;
-use crate::db::hash::{HashBucket, HashNode};
+use crate::db::hash::{HashBucket, HashNode, HashStorage};
 use arinsal_alloc::ethread::{
     ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard,
 };
@@ -408,6 +409,10 @@ impl RemovedSegment {
 }
 
 pub(in crate::db) const NLOCKS_WITH_ITEM_COUNTERS: usize = 64;
+/// `LCK_AUTO_DEFAULT_NUMBER_OF_LOCKS` (`LCK_AUTO_MIN_LOCKS`).
+pub(in crate::db) const LCK_AUTO_DEFAULT_NUMBER_OF_LOCKS: usize = NLOCKS_WITH_ITEM_COUNTERS;
+/// `DB_HASH_LOCK_CNT` of erl_db_hash.h.
+pub(in crate::db) const DB_HASH_LOCK_CNT: usize = 64;
 pub(in crate::db) const LCK_AUTO_MAX_LOCKS: usize = 8192;
 const LCK_AUTO_MAX_LOCKS_FREQ_READ_RW_LOCKS: usize = 128;
 const LCK_AUTO_CONTENDED_STAT_CONTRIB: isize = 100;
@@ -720,6 +725,108 @@ pub(in crate::db) struct HashWriteLock<'a> {
 impl HashWriteLock<'_> {
     fn covers(&self, slot: usize) -> bool {
         slot & self.mask == self.index
+    }
+}
+
+/// erts `handle->bp` with `handle->u.hash.lck_ctr`: the bucket link of the record that
+/// `db_lookup_dbterm_hash` holds until `db_finalize_dbterm_hash`. On a fine-locked table the
+/// handle owns the WLOCK_HASH stripe; under the table write lock it keeps the exclusive borrow
+/// of the table storage it walked.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle.bp, DbUpdateHandle.u.hash),
+// OTP-29.1.1.
+pub(in crate::db) struct HashBp<'a> {
+    /// Taken by `release`.
+    owner: Option<HashBpReleased<'a>>,
+    /// `lck_ctr`: the stripe lock of a fine-locked table.
+    lck: Option<EthrRwMutexWriteGuard<'a>>,
+    link: NonNull<Option<HashDbTerm>>,
+}
+
+/// The table storage of a [`HashBp`], given back by `WUNLOCK_HASH`.
+pub(in crate::db) enum HashBpReleased<'a> {
+    Locked(&'a HashStorage),
+    Exclusive(&'a mut HashStorage),
+}
+
+impl<'a> HashBp<'a> {
+    /// Walk the bucket at `slot` under the held stripe `lock`; `find` returns the record link.
+    #[inline(always)]
+    pub(in crate::db) fn locked<R, E>(
+        storage: &'a HashStorage,
+        segtab: &'a Segtab,
+        slot: usize,
+        mut lock: HashWriteLock<'a>,
+        find: impl for<'x> FnOnce(
+            &'x mut HashBucket,
+        ) -> Result<Option<(&'x mut Option<HashDbTerm>, R)>, E>,
+    ) -> Result<Option<(Self, R)>, E> {
+        let found = find(segtab.bucket_mut(slot, &mut lock))?
+            .map(|(link, found)| (NonNull::from(link), found));
+        Ok(found.map(|(link, found)| {
+            (
+                Self {
+                    link,
+                    owner: Some(HashBpReleased::Locked(storage)),
+                    lck: lock._guard,
+                },
+                found,
+            )
+        }))
+    }
+
+    /// Walk the table storage held under the exclusive table lock; `find` returns the record
+    /// link.
+    #[inline(always)]
+    pub(in crate::db) fn exclusive<R, E>(
+        storage: &'a mut HashStorage,
+        find: impl for<'x> FnOnce(
+            &'x mut HashStorage,
+        ) -> Result<Option<(&'x mut Option<HashDbTerm>, R)>, E>,
+    ) -> Result<Option<(Self, R)>, E> {
+        let found = find(storage)?.map(|(link, found)| (NonNull::from(link), found));
+        Ok(found.map(|(link, found)| {
+            (
+                Self {
+                    link,
+                    owner: Some(HashBpReleased::Exclusive(storage)),
+                    lck: None,
+                },
+                found,
+            )
+        }))
+    }
+
+    /// `*handle->bp`.
+    #[inline(always)]
+    pub(in crate::db) fn link(&mut self) -> &mut Option<HashDbTerm> {
+        self.parts().0
+    }
+
+    /// `*handle->bp` and the table storage around it.
+    #[inline(always)]
+    pub(in crate::db) fn parts(&mut self) -> (&mut Option<HashDbTerm>, &HashStorage) {
+        let storage = match &self.owner {
+            Some(HashBpReleased::Locked(storage)) => *storage,
+            Some(HashBpReleased::Exclusive(storage)) => &**storage,
+            None => unreachable!("the record link is used before WUNLOCK_HASH"),
+        };
+        // SAFETY: the link is in a bucket of a segment allocated apart from `HashStorage`, so it
+        // does not overlap the storage view. The bucket stays exclusively ours while the stripe
+        // lock or the exclusive storage borrow is held, and `&mut self` is the only path to it.
+        (unsafe { self.link.as_mut() }, storage)
+    }
+
+    /// `WUNLOCK_HASH` of an update that leaves the table as it is.
+    #[inline(always)]
+    pub(in crate::db) fn unlock(&mut self) {
+        drop(self.lck.take());
+    }
+
+    /// `WUNLOCK_HASH`: end the link and give back the table storage.
+    #[inline(always)]
+    pub(in crate::db) fn release(&mut self) -> HashBpReleased<'a> {
+        drop(self.lck.take());
+        self.owner.take().expect("the record lock is released once")
     }
 }
 

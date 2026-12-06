@@ -98,11 +98,6 @@ fn erts_request_alloc_info(
     // the caller before aux workers build replies, so the intern order matches
     // the aux-thread-then-requester order and does not race.
     super::alloc_atoms::note_memory_internal(&names, only_sizes);
-    // `allocated_areas` runs after this reply is built and interns its labels then.
-    // Intern them first so `atom_space` matches the bytes added to `std_alloc`.
-    if internal {
-        super::alloc_atoms::note_allocated_areas();
-    }
     let sources = (only_sizes
         && names.iter().any(|name| {
             *name == "test_alloc" || arinsal_alloc::typed::allocator_names().contains(name)

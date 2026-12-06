@@ -10,7 +10,7 @@ use arinsal_alloc::ethread::{
 use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::Term;
 use arinsal_term::raw::BlockHeap;
-use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
+use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::ptr::NonNull;
@@ -170,10 +170,14 @@ impl Link {
         Self(AtomicPtr::new(ptr.cast()))
     }
 
-    pub(super) fn load<'a>(&'a self, _progress: &'a UnmanagedDelay<'_>) -> NodeRef<'a> {
+    /// The linked node. As in erl_db_catree.c, the reader holds no delay handle: ETS BIFs run
+    /// on managed scheduler threads, which pass no thread-progress point while they borrow the
+    /// table, and removed route and base nodes are freed only by a thread-progress later op.
+    pub(super) fn load<'a>(&'a self) -> NodeRef<'a> {
         let ptr = self.0.load(Ordering::Acquire);
-        // SAFETY: acquire pairs with publication, and thread progress keeps removed nodes
-        // allocated through this traversal. The linked node begins with its is_base_node flag.
+        // SAFETY: acquire pairs with publication, and the reader's managed thread passes no
+        // thread progress while it borrows the link, so a node unlinked meanwhile stays
+        // allocated (see above). The linked node begins with its is_base_node flag.
         unsafe {
             if *ptr {
                 NodeRef::Base(&*ptr.cast())

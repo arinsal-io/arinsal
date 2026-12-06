@@ -344,9 +344,13 @@ const MAGIC_REF_BYTES: usize = 3 * size_of::<u64>();
 
 /// Count the unversioned external bytes of a live compressed ETS field.
 // Port of erts/emulator/beam/external.c (erts_encode_ext_size_ets), OTP-29.1.1.
-pub fn erts_encode_ext_size_ets(term: Term) -> Result<usize, EncodeError> {
+pub fn erts_encode_ext_size_ets(term: Term) -> usize {
     let flags = TERM_TO_BINARY_DFLAGS | DFLAG_ETS_COMPRESSED;
-    Ok(encode_size_struct_int(None, flags, Some(term), None, None, 0, i64::MAX)?.result)
+    match encode_size_struct_int(None, flags, Some(term), None, None, 0, i64::MAX) {
+        Ok(size) => size.result,
+        // `ASSERT(res == ERTS_EXT_SZ_OK)`: ETS stores only terms the size pass accepts.
+        Err(error) => unreachable!("erts_encode_ext_size_ets: {error:?}"),
+    }
 }
 
 /// The flags and the compression level of a `term_to_binary/2` option list.

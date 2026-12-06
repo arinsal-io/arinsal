@@ -126,3 +126,29 @@ fn atom_limit_encoding_and_order_match_erl() {
     assert!(!ok, "arinsal should exit: {err}\n{out}");
     assert_eq!(err, erl_err);
 }
+
+const MEMORY_DELTA_PROBE: &str = "\
+M0 = erlang:memory([atom, atom_used]),\
+AA0 = [{K, V} || E <- erlang:system_info(allocated_areas), K <- [element(1, E)], K =:= atom_space orelse K =:= atom_table, V <- [element(2, E)]],\
+_ = [list_to_atom(\"atommem_diff_\" ++ integer_to_list(I)) || I <- lists:seq(1, 2048)],\
+M1 = erlang:memory([atom, atom_used]),\
+AA1 = [{K, V} || E <- erlang:system_info(allocated_areas), K <- [element(1, E)], K =:= atom_space orelse K =:= atom_table, V <- [element(2, E)]],\
+DAtom = proplists:get_value(atom, M1) - proplists:get_value(atom, M0),\
+DAtomUsed = proplists:get_value(atom_used, M1) - proplists:get_value(atom_used, M0),\
+DSpace = proplists:get_value(atom_space, AA1) - proplists:get_value(atom_space, AA0),\
+DTable = proplists:get_value(atom_table, AA1) - proplists:get_value(atom_table, AA0),\
+io:format(\"~p ~p ~p ~p~n\", [DAtom, DAtomUsed, DSpace, DTable]),\
+halt().\
+";
+
+#[test]
+fn atom_memory_delta_matches_erl() {
+    let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    assert!(arinsal.is_file(), "build target/debug/arinsal first");
+    let (erl_ok, erl_out, erl_err) =
+        run(Path::new("erl"), &["-noshell", "-eval", MEMORY_DELTA_PROBE]);
+    assert!(erl_ok, "erl failed: {erl_err}");
+    let (ok, out, err) = run(&arinsal, &["-noshell", "-eval", MEMORY_DELTA_PROBE]);
+    assert!(ok, "arinsal failed: {err}\n{out}");
+    assert_eq!(out, erl_out, "stderr {err}");
+}

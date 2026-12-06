@@ -156,3 +156,27 @@ fn port_info_memory_port_set_data_matches_erts() {
         "port_info memory after port_set_data/2 with links and monitors",
     );
 }
+
+#[test]
+fn port_info_memory_linebuf_matches_erts() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
+        eprintln!("erl unavailable; skipping port_info memory linebuf differential test");
+        return;
+    }
+    compare_boot_ports(
+        "Init = [begin P = open_port({spawn, \"cat\"}, [{line, N}]), unlink(P), \
+             M = erlang:port_info(P, memory), port_close(P), {N, M} \
+             end || N <- [1, 10, 50, 100, 101, 500]], \
+         P = open_port({spawn, \"cat\"}, [{line, 500}]), unlink(P), \
+         M0 = erlang:port_info(P, memory), \
+         port_command(P, lists:duplicate(250, $a)), \
+         port_command(P, lists:duplicate(250, $b)), \
+         port_command(P, \"\\n\"), \
+         receive {P, {data, {eol, L}}} when length(L) =:= 500 -> ok after 10000 -> exit(timeout) end, \
+         M1 = erlang:port_info(P, memory), \
+         link(P), M2 = erlang:port_info(P, memory), \
+         port_close(P), \
+         io:format(\"PTAB_PORTS ~p~n\", [{Init, M0, M1, M2}]), halt().",
+        "port_info memory counts LineBuf allocation and growth",
+    );
+}

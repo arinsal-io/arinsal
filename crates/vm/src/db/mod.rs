@@ -72,7 +72,7 @@ use catree::CATree;
 #[cfg(test)]
 use dbterm::TreePrefix;
 pub(in crate::db) use dbterm::{
-    DbTerm, DbUpdateHandle, HashDbTerm, HashPrefix, Prefix, StoredTerm, TreeDbTerm,
+    DbTerm, DbUpdateTerm, HashDbTerm, HashPrefix, Prefix, StoredTerm, TreeDbTerm,
 };
 use dbterm::{HASH_DBTERM_OFFSET, TREE_DBTERM_OFFSET};
 use flxctr::FlxCtr;
@@ -146,9 +146,13 @@ impl Tid {
     /// The table pointer of a live tid, without retaining its magic binary or the table.
     // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
     #[inline]
-    pub fn term_table(term: Term) -> Result<NonNull<DbTable>, EtsError> {
+    pub fn term_table(term: Term) -> Result<DbTablePtr, EtsError> {
         term.with_magic_payload::<TableReference, _>(|reference| {
-            reference.table.pointer().ok_or(EtsError::NoTable)
+            reference
+                .table
+                .pointer()
+                .map(DbTablePtr)
+                .ok_or(EtsError::NoTable)
         })
         .unwrap_or(Err(EtsError::BadArgCause(arinsal_term::atoms::TYPE)))
     }
@@ -161,20 +165,22 @@ impl Tid {
     }
 
     /// Resolve a retained magic binary's live table pointer (`btid2tab`).
-    pub fn table_pointer(&self) -> Option<NonNull<DbTable>> {
-        self.0.table_pointer()
+    pub fn table_pointer(&self) -> Option<DbTablePtr> {
+        self.0.table_pointer().map(DbTablePtr)
     }
 }
 
-/// A `DbTable *` that does not count a reference of its own: the table `ets_new_2` allocated,
-/// the owner-list head (`ERTS_PSD_ETS_OWNED_TABLES`), a deletion in progress, or a scheduled
-/// list removal. The table's `common.refc` held by its creator, list or deletion keeps it
-/// allocated; `schedule_free_dbtable` frees it after the last one is dropped.
-// Port of erts/emulator/beam/erl_db.c (`save_owned_table`, `delete_owned_table`), OTP-29.1.1.
+/// A `DbTable *`. It counts no reference of its own: the table stays allocated while a
+/// holder keeps it, either a `common.refc` reference (the creator, the owner list
+/// `ERTS_PSD_ETS_OWNED_TABLES`, a deletion in progress, a scheduled list removal) or the BIF
+/// that resolved it with `tid2tab`/`btid2tab`/the name table, until its scheduler reports
+/// thread progress.
+// Port of erts/emulator/beam/erl_db.c (`DbTable *tb` of the BIFs, `save_owned_table`,
+// `delete_owned_table`), OTP-29.1.1.
 #[derive(Clone, Copy)]
-pub struct OwnedTable(NonNull<DbTable>);
+pub struct DbTablePtr(NonNull<DbTable>);
 
-impl OwnedTable {
+impl DbTablePtr {
     /// The direct table pointer stored in `ERTS_PSD_ETS_OWNED_TABLES`.
     // Port of erts/emulator/beam/erl_db.c (`erts_db_process_exiting`), OTP-29.1.1.
     pub fn address(&self) -> usize {
@@ -228,6 +234,10 @@ const DB_NAMED_TABLE: u32 = 1 << 11;
 const DB_BUSY: u32 = 1 << 12;
 const DB_EXPLICIT_LOCK_GRANULARITY: u32 = 1 << 13;
 const DB_FINE_LOCKED_AUTO: u32 = 1 << 14;
+/// `erts_debug:set_internal_state(ets_force_split, ..)`.
+const DB_CATREE_FORCE_SPLIT: u32 = 1 << 31;
+/// `erts_debug:set_internal_state(ets_debug_random_split_join, ..)`.
+const DB_CATREE_DEBUG_RANDOM_SPLIT_JOIN: u32 = 1 << 30;
 const DB_PROTECTION: u32 = DB_PRIVATE | DB_PROTECTED | DB_PUBLIC;
 /// `what` of `db_get_table_aux`: the status bits a BIF needs (erl_db.h `DB_READ`, `DB_WRITE`,
 /// `DB_INFO`).
@@ -404,19 +414,6 @@ pub struct BigCounterOp {
     pub threshold: Option<(Term, Term)>,
 }
 
-/// Core table metadata for the VM's `ets:info` conversion.
-#[derive(Clone, Copy, Debug)]
-pub struct TableInfo {
-    /// OTP-compatible reported object count.
-    pub size: usize,
-    /// Number of distinct keys.
-    pub key_count: usize,
-    /// Number of active fixations.
-    pub fixed: usize,
-    /// Creation options, including owner and heir.
-    pub options: TableOptions,
-}
-
 /// Result of `lookup_element/4` before the VM applies table-specific list shape.
 pub enum ElementLookup {
     /// One value for set tables or several for bag tables.
@@ -515,7 +512,8 @@ impl StoredTerm {
     ) -> Result<(), EtsError> {
         let result = if compressed {
             let expanded_words = arinsal_term::size_object(term);
-            dbterm::store_term_comp(old, fresh, term, keypos, expanded_words, counters)
+            dbterm::store_term_comp(old, fresh, term, keypos, expanded_words, counters);
+            Ok(())
         } else {
             dbterm::store_term(old, fresh, term, counters)
         };
@@ -700,8 +698,8 @@ fn with_update_default<H: HeapAlloc, R>(
 
 // Port of erts/emulator/beam/erl_db.c (do_update_element) and erl_db_util.c
 // (db_do_update_element), OTP-29.1.1.
-fn update_element_record<P: Prefix>(
-    (object, handle): (&mut DbTerm<P>, &mut DbUpdateHandle),
+fn update_element_record(
+    (object, handle): (&mut StoredTerm, &mut DbUpdateTerm),
     updates: Term,
     tb: &DbTable,
 ) -> Result<(), EtsError> {
@@ -745,49 +743,6 @@ fn update_element_record<P: Prefix>(
         iter = cons.tail();
     }
     Ok(())
-}
-
-// Port of erts/emulator/beam/erl_db_catree.c (db_lookup_dbterm_catree, db_finalize_dbterm_catree).
-fn update_element_catree<H: HeapAlloc>(
-    tree: &CATree,
-    counters: &flxctr::FlxCtr,
-    key: Term,
-    updates: Term,
-    default: Option<Term>,
-    tb: &DbTable,
-    heap: &mut H,
-) -> Result<bool, EtsError> {
-    let progress = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
-    let Some(mut handle) = tree.db_lookup_dbterm(counters, key, default, tb, &progress, heap)?
-    else {
-        return Ok(false);
-    };
-    let result = update_element_record(handle.record(), updates, tb);
-    tree.db_finalize_dbterm(counters, handle, result.is_ok(), tb, &progress)
-        .and(result)
-        .map(|()| true)
-}
-
-// Port of erts/emulator/beam/erl_db.c (do_update_counter) and erl_db_catree.c
-// (db_lookup_dbterm_catree, db_finalize_dbterm_catree), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)]
-fn update_counter_catree<H: HeapAlloc>(
-    tree: &CATree,
-    counters: &flxctr::FlxCtr,
-    key: Term,
-    operations: Term,
-    return_list: bool,
-    default: Option<Term>,
-    tb: &DbTable,
-    heap: &mut H,
-) -> Result<Term, EtsError> {
-    let progress = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
-    let mut handle = tree
-        .db_lookup_dbterm(counters, key, default, tb, &progress, heap)?
-        .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?;
-    let result = update_counter_record(handle.record(), tb, operations, return_list, heap);
-    tree.db_finalize_dbterm(counters, handle, result.is_ok(), tb, &progress)
-        .and(result)
 }
 
 /// Size one uncompressed ETS tuple element from its start to the next top-level element.
@@ -985,83 +940,17 @@ impl TableReadGuard<'_> {
         self.db_table().table_type()
     }
 
+    /// `tb->common.status & (DB_SET | DB_ORDERED_SET | DB_CA_ORDERED_SET)`: at most one object
+    /// per key, as `do_update_counter` and `do_update_element` require.
+    #[inline(always)]
+    pub fn is_set_status(&self) -> bool {
+        self.common().r#type & (DB_SET | DB_ORDERED_SET | DB_CA_ORDERED_SET) != 0
+    }
+
     /// The one-based, immutable key position.
     #[inline]
     pub fn keypos(&self) -> usize {
         self.db_table().keypos()
-    }
-
-    fn options(&self) -> TableOptions {
-        TableOptions {
-            name: self.common().the_name(),
-            named_table: self.db_table().is_named(),
-            table_type: self.table_type(),
-            keypos: self.keypos(),
-            protection: self.protection(),
-            owner: self.owner(),
-            heir: self.heir(),
-            read_concurrency: self.read_concurrency(),
-            write_concurrency: self.write_concurrency(),
-            decentralized_counters: self.counters().is_decentralized(),
-            compressed: self.db_table().is_compressed(),
-        }
-    }
-
-    /// OTP-compatible object count, including hash counter wrap behavior.
-    pub fn len(&self) -> usize {
-        let tb = self.db_table();
-        if tb.is_tree_table() {
-            TreeRoot::count(&self.common().counters)
-        } else if tb.is_catree_table() {
-            self.catree().count(&self.common().counters)
-        } else {
-            // An unsigned view of the signed counter: erts reads it as Uint, so a counter pushed
-            // below zero by pseudo-deleted siblings (db_take_hash) wraps.
-            self.common().counters.read_approx(NITEMS_COUNTER_ID) as usize
-        }
-    }
-
-    /// Whether the table has no objects.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Set the CA-tree test split mode for one ETS table.
-    pub fn debug_force_split(&self, on: bool) -> bool {
-        if self.db_table().is_catree_table() {
-            self.catree().force_split(&self.common().counters, on);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Set the CA-tree randomized split/join test mode for one ETS table.
-    pub fn debug_random_split_join(&self, on: bool) -> bool {
-        if self.db_table().is_catree_table() {
-            self.catree().debug_random_split_join(on);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Return core table metadata. The VM adds memory and scheduler details.
-    pub fn info(&self) -> TableInfo {
-        let tb = self.db_table();
-        let key_count = if tb.is_tree_table() {
-            TreeRoot::count(&self.common().counters)
-        } else if tb.is_catree_table() {
-            self.catree().count(&self.common().counters)
-        } else {
-            self.hash().key_count(self.keypos())
-        };
-        TableInfo {
-            size: self.len(),
-            key_count,
-            fixed: self.fixed_count(),
-            options: self.options(),
-        }
     }
 
     /// The table's `common.counters` (`DbTable.common.counters`).
@@ -1130,7 +1019,9 @@ impl TableReadGuard<'_> {
             },
             atoms::SIZE => match counters {
                 Some(counters) => int_term(counters.size as usize, dst),
-                None => int_term(self.len(), dst),
+                // `(Uint) DB_GET_APPROX_NITEMS(tb)`: a hash counter pushed below zero by
+                // pseudo-deleted siblings (db_take_hash) wraps.
+                None => int_term(self.counters().read_approx(NITEMS_COUNTER_ID) as usize, dst),
             },
             atoms::MEMORY => match counters {
                 Some(counters) => {
@@ -1156,8 +1047,13 @@ impl TableReadGuard<'_> {
             }),
             atoms::DECENTRALIZED_COUNTERS => Ok(bool_term(self.counters().is_decentralized())),
             atoms::COMPRESSED => Ok(bool_term(self.db_table().is_compressed())),
-            // `db_print` (print_table) is not ported: `ets:info(T, data)` fails.
-            atoms::DATA => Err(EtsError::BadArg),
+            // For debugging purposes: print_table(ERTS_PRINT_STDOUT, NULL, true, tb).
+            atoms::DATA => {
+                let mut out = Vec::new();
+                self.print_table(common, &mut out, true);
+                crate::natives::sys::erts_print_stdout(&out);
+                Ok(Term::atom(atoms::TRUE))
+            }
             // `ERTS_IS_ATOM_STR("fixed", What)` and friends: erts has no `am_*` for the
             // debug items and compares the atom text.
             _ => match global_atoms().text(key) {
@@ -1268,29 +1164,14 @@ impl TableReadGuard<'_> {
         } else {
             {
                 let storage = self.hash();
-                let (lengths, kept_items) = storage.chain_lengths();
-                let sum: usize = lengths.iter().sum();
-                let square_sum: usize = lengths.iter().map(|length| length * length).sum();
-                // db_calc_stats_hash stores these moments as C floats, then
-                // erts widens them to Erlang floats. The inner chain deviation
-                // is float arithmetic; the expected deviation is double sqrt
-                // rounded back through float. Port of erl_db_hash.c, OTP-29.1.1.
-                let nactive = storage.nactive() as f32;
-                let average_f = sum as f32 / nactive;
-                let deviation = ((square_sum as f32 - average_f * sum as f32) / nactive) as f64;
-                let expected_f = (f64::from(average_f) * (1.0 - 1.0 / f64::from(nactive))).sqrt();
-                let average = f64::from(average_f);
-                let standard = f64::from(deviation.sqrt() as f32);
-                let expected = f64::from(expected_f as f32);
+                let stats = storage.db_calc_stats_hash();
                 let mut builder = TermBuilder::new(dst);
-                let avg = builder.float(average);
-                let standard = builder.float(standard);
-                let expected = builder.float(expected);
+                let avg = builder.float(f64::from(stats.avg_chain_len));
+                let standard = builder.float(f64::from(stats.std_dev_chain_len));
+                let expected = builder.float(f64::from(stats.std_dev_expected));
                 // nlocks is 1 without fine locking and DB_HASH_LOCK_CNT (64) when
                 // write_concurrency is true or auto. Port of erl_db_hash.c
                 // (db_create_hash) and erl_db_hash.h:54, OTP-29.1.1.
-                // Chain moments use db_calc_stats_hash's formula over these buckets.
-                // Placement can diverge from erts; that numeric gap is D2-style.
                 let locks = if self.write_concurrency() == WriteConcurrency::Disabled {
                     1
                 } else {
@@ -1301,12 +1182,52 @@ impl TableReadGuard<'_> {
                     avg,
                     standard,
                     expected,
-                    Term::small(*lengths.iter().min().unwrap_or(&0) as i64).unwrap(),
-                    Term::small(*lengths.iter().max().unwrap_or(&0) as i64).unwrap(),
-                    Term::small(kept_items as i64).unwrap(),
+                    Term::small(stats.min_chain_len as i64).unwrap(),
+                    Term::small(stats.max_chain_len as i64).unwrap(),
+                    Term::small(stats.kept_items as i64).unwrap(),
                     Term::small(locks).unwrap(),
                 ])?)
             }
+        }
+    }
+
+    /// The table header, the backend's `db_print` and the table information.
+    // Port of erts/emulator/beam/erl_db.c (print_table), OTP-29.1.1.
+    fn print_table(&self, common: &DbTableCommon, out: &mut Vec<u8>, show: bool) {
+        use std::io::Write;
+        let print = arinsal_term::printf_term::erts_printf_t;
+        let mut hf = VecHeap::new();
+        let tid = if self.db_table().is_named() {
+            Term::atom(common.the_name())
+        } else {
+            common.tid_term(&mut hf)
+        };
+        out.extend_from_slice(b"Table: ");
+        print(out, tid, -1);
+        out.extend_from_slice(b"\nName: ");
+        print(out, Term::atom(common.the_name()), -1);
+        out.push(b'\n');
+        (common.meth.db_print)(out, show, self);
+        let counters = self.counters();
+        let _ = writeln!(
+            out,
+            "Objects: {}",
+            counters.read_approx(NITEMS_COUNTER_ID) as i32
+        );
+        let memory = counters.read_approx(MEM_COUNTER_ID) as usize;
+        let _ = writeln!(out, "Words: {}", memory.div_ceil(size_of::<u64>()));
+        for (label, item) in [
+            ("Type", atoms::TYPE),
+            ("Protection", atoms::PROTECTION),
+            ("Compressed", atoms::COMPRESSED),
+            ("Write Concurrency", atoms::WRITE_CONCURRENCY),
+            ("Read Concurrency", atoms::READ_CONCURRENCY),
+        ] {
+            let _ = write!(out, "{label}: ");
+            if let Ok(value) = self.info_item(common, item, Term::NIL, &mut hf) {
+                print(out, value, -1);
+            }
+            out.push(b'\n');
         }
     }
 
@@ -1345,10 +1266,7 @@ impl DbTable {
 
 impl TableReadGuard<'_> {
     fn hash_resize_state(&self) -> Option<&AtomicUsize> {
-        (self.common().r#type & DB_FINE_LOCKED_AUTO != 0)
-            .then(|| self.db_table().hash_suffix())
-            .flatten()
-            .map(|hash| &hash.lock_array_resize_state)
+        self.db_table().hash_resize_state()
     }
 }
 
@@ -1357,63 +1275,6 @@ impl TableReadGuard<'_> {
     pub fn member_object(&self, object: Term) -> Result<bool, EtsError> {
         let key = key_of(object, self.keypos())?;
         Ok((self.common().meth.db_member)(self, key))
-    }
-}
-
-impl TableReadGuard<'_> {
-    /// Apply counter operations under the hash stripe or CA-tree base lock.
-    pub fn update_counter_ops_shared<H: HeapAlloc>(
-        &self,
-        key: Term,
-        operations: Term,
-        return_list: bool,
-        default: Option<Term>,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
-        let tb = self.db_table();
-        if self.table_type() == TableType::OrderedSet {
-            return update_counter_catree(
-                self.catree(),
-                &self.common().counters,
-                key,
-                operations,
-                return_list,
-                default,
-                tb,
-                dst,
-            );
-        }
-        if self.table_type() != TableType::Set {
-            return Err(EtsError::BadArgCause(arinsal_term::atoms::TABLE_TYPE));
-        }
-        let storage = self.hash();
-        let mut lck = None;
-        let resize_state = self.hash_resize_state();
-        let (result, finalized) = {
-            let Some(mut handle) = storage.db_lookup_dbterm_shared(
-                &self.common().counters,
-                &mut lck,
-                key,
-                default,
-                tb,
-                (&self.common().fix_count, resize_state),
-                dst,
-            )?
-            else {
-                return Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY));
-            };
-            let result = update_counter_record(handle.record(), tb, operations, return_list, dst);
-            let (status, finalized) = handle.finalize(result.is_ok(), tb);
-            (status.and(result), finalized)
-        };
-        drop(lck);
-        storage.db_finalize_dbterm_shared(
-            &self.common().counters,
-            finalized,
-            &self.common().fix_count,
-            resize_state,
-        );
-        result
     }
 }
 
@@ -1636,10 +1497,7 @@ impl TableWriteGuard<'_> {
 
 impl<'a> TableWriteGuard<'a> {
     fn hash_resize_state(&self) -> Option<&'a AtomicUsize> {
-        (self.common().r#type & DB_FINE_LOCKED_AUTO != 0)
-            .then(|| self.db_table().hash_suffix())
-            .flatten()
-            .map(|hash| &hash.lock_array_resize_state)
+        self.db_table().hash_resize_state()
     }
 
     /// Continue releasing the table's backend, without recreating it.
@@ -1890,211 +1748,6 @@ impl TableReadGuard<'_> {
     }
 }
 
-impl TableWriteGuard<'_> {
-    /// Apply tuple element replacements to a set object, or to `default` (with the
-    /// requested key) when the key is absent. Returns `false` for a missing key without default.
-    ///
-    /// Port of erts/emulator/beam/erl_db.c (do_update_element), OTP-29.1.1.
-    pub fn update_element<H: HeapAlloc>(
-        &mut self,
-        key: Term,
-        updates: Term,
-        default: Option<Term>,
-        heap: &mut H,
-    ) -> Result<bool, EtsError> {
-        let counters = &self.common().counters;
-        if !matches!(self.table_type(), TableType::Set | TableType::OrderedSet) {
-            // DB_ERROR_BADPARAM reaches the plain `BIF_ERROR(p, BADARG)` here.
-            return Err(EtsError::BadArg);
-        }
-        let tb = self.db_table();
-        let fixed = &self.common().fix_count;
-        if tb.is_hash_table() {
-            {
-                let storage = self.hash_mut();
-                let (result, finalized) = {
-                    let Some(mut handle) =
-                        storage.db_lookup_dbterm(counters, key, default, tb, fixed, heap)?
-                    else {
-                        return Ok(false);
-                    };
-                    let result = update_element_record(handle.record(), updates, tb);
-                    let (status, finalized) = handle.finalize(result.is_ok(), tb);
-                    (status.and(result), finalized)
-                };
-                storage.db_finalize_dbterm(counters, finalized, fixed, tb.keypos());
-                result.map(|_| true)
-            }
-        } else if tb.is_tree_table() {
-            {
-                let Some(mut handle) = self
-                    .tree_mut()
-                    .db_lookup_dbterm(counters, key, default, tb, heap)?
-                else {
-                    return Ok(false);
-                };
-                let result = update_element_record(handle.record(), updates, tb);
-                handle
-                    .db_finalize_dbterm(result.is_ok(), tb)
-                    .and(result)
-                    .map(|()| true)
-            }
-        } else {
-            update_element_catree(self.catree(), counters, key, updates, default, tb, heap)
-        }
-    }
-}
-
-impl TableReadGuard<'_> {
-    /// Apply tuple element replacements under the hash stripe or CA-tree base lock.
-    pub fn update_element_shared<H: HeapAlloc>(
-        &self,
-        key: Term,
-        updates: Term,
-        default: Option<Term>,
-        heap: &mut H,
-    ) -> Result<bool, EtsError> {
-        let tb = self.db_table();
-        let fixed = &self.common().fix_count;
-        match tb.table_type() {
-            TableType::Set => {
-                let storage = self.hash();
-                let mut lck = None;
-                let resize_state = self.hash_resize_state();
-                let (result, finalized) = {
-                    let Some(mut handle) = storage.db_lookup_dbterm_shared(
-                        &self.common().counters,
-                        &mut lck,
-                        key,
-                        default,
-                        tb,
-                        (fixed, resize_state),
-                        heap,
-                    )?
-                    else {
-                        return Ok(false);
-                    };
-                    let result = update_element_record(handle.record(), updates, tb);
-                    let (status, finalized) = handle.finalize(result.is_ok(), tb);
-                    (status.and(result), finalized)
-                };
-                drop(lck);
-                storage.db_finalize_dbterm_shared(
-                    &self.common().counters,
-                    finalized,
-                    fixed,
-                    resize_state,
-                );
-                result.map(|_| true)
-            }
-            TableType::OrderedSet if tb.is_catree_table() => update_element_catree(
-                self.catree(),
-                &self.common().counters,
-                key,
-                updates,
-                default,
-                tb,
-                heap,
-            ),
-            _ => Err(EtsError::BadArg),
-        }
-    }
-}
-
-impl TableWriteGuard<'_> {
-    /// Atomically apply arbitrary precision counter operations. A `None` entry is a
-    /// malformed operation or list tail; it fails without extended error information.
-    ///
-    /// Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
-    pub fn update_counter_big<H: HeapAlloc>(
-        &mut self,
-        key: Term,
-        operations: &[Option<BigCounterOp>],
-        default: Option<Term>,
-        dst: &mut H,
-    ) -> Result<smallvec::SmallVec<[Term; 4]>, EtsError> {
-        let mut heap = VecHeap::new();
-        let mut builder = TermBuilder::new(&mut heap);
-        let mut list = Term::NIL;
-        for operation in operations.iter().rev() {
-            let term = if let Some(op) = operation {
-                let position = i64::try_from(op.position)
-                    .ok()
-                    .and_then(Term::small)
-                    .unwrap_or_else(|| Term::small(0).expect("zero is a small integer"));
-                match op.threshold {
-                    Some((threshold, reset)) => {
-                        builder.tuple4(position, op.increment, threshold, reset)
-                    }
-                    None => builder.tuple2(position, op.increment),
-                }
-            } else {
-                Term::NIL
-            };
-            list = builder.cons(term, list);
-        }
-        let result = self.update_counter_ops(key, list, true, default, dst)?;
-        Ok(arinsal_term::term_sequence_small(result).expect("counter operations return a list"))
-    }
-
-    /// Apply counter operations and build the BIF result before unlocking the record.
-    #[inline(always)]
-    pub fn update_counter_ops<H: HeapAlloc>(
-        &mut self,
-        key: Term,
-        operations: Term,
-        return_list: bool,
-        default: Option<Term>,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
-        let counters = &self.common().counters;
-        let tb = self.db_table();
-        if !matches!(tb.table_type(), TableType::Set | TableType::OrderedSet) {
-            return Err(EtsError::BadArgCause(arinsal_term::atoms::TABLE_TYPE));
-        }
-        let fixed = &self.common().fix_count;
-        if tb.is_hash_table() {
-            {
-                let storage = self.hash_mut();
-                let (result, finalized) = {
-                    let Some(mut handle) =
-                        storage.db_lookup_dbterm(counters, key, default, tb, fixed, dst)?
-                    else {
-                        return Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY));
-                    };
-                    let result =
-                        update_counter_record(handle.record(), tb, operations, return_list, dst);
-                    let (status, finalized) = handle.finalize(result.is_ok(), tb);
-                    (status.and(result), finalized)
-                };
-                storage.db_finalize_dbterm(counters, finalized, fixed, tb.keypos());
-                result
-            }
-        } else if tb.is_tree_table() {
-            {
-                let mut handle = self
-                    .tree_mut()
-                    .db_lookup_dbterm(counters, key, default, tb, dst)?
-                    .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?;
-                let result =
-                    update_counter_record(handle.record(), tb, operations, return_list, dst);
-                handle.db_finalize_dbterm(result.is_ok(), tb).and(result)
-            }
-        } else {
-            update_counter_catree(
-                self.catree(),
-                counters,
-                key,
-                operations,
-                return_list,
-                default,
-                tb,
-                dst,
-            )
-        }
-    }
-}
-
 /// Access to the process-global ETS metadata and scheduler table lists.
 #[derive(Default)]
 pub struct Db;
@@ -2127,7 +1780,7 @@ impl SharedTable {
     fn new(
         mut options: TableOptions,
         refn: Option<[u32; 3]>,
-    ) -> Result<(Self, OwnedTable), EtsError> {
+    ) -> Result<(Self, DbTablePtr), EtsError> {
         if options.keypos == 0 {
             return Err(EtsError::BadArg);
         }
@@ -2139,8 +1792,8 @@ impl SharedTable {
             },
             refn,
         );
-        let (common, create) = DbTable::ets_new_common(options, magic.clone())?;
-        let table = raw::db_alloc_table(common, &create);
+        let (common, number_of_locks) = DbTable::ets_new_common(options, magic.clone())?;
+        let table = raw::db_alloc_table(common, number_of_locks);
         magic
             .downcast_ref::<TableReference>()
             .expect("a table tid magic binary has its indirection payload")
@@ -2201,13 +1854,6 @@ impl std::ops::Deref for SharedTable {
             .expect("a table lock requires a live magic indirection")
     }
 }
-/// The options `ets_new_2` hands to `db_create` besides the common part: erts keeps them in
-/// `tb->common.status` and `tb->hash.nlocks` before the call.
-pub(in crate::db) struct DbCreate {
-    pub(in crate::db) write_concurrency: WriteConcurrency,
-    pub(in crate::db) read_concurrency: bool,
-}
-
 /// `{Key, Objects}` for `db_*_lookup`, or `'$end_of_table'` without a key: the objects are the
 /// `db_get` result of the key, copied under the same table lock.
 // Port of erts/emulator/beam/erl_db_hash.c (db_copy_key_and_objects_hash) and erl_db_tree.c
@@ -2226,13 +1872,62 @@ fn db_key_and_objects(
         .map_err(|_| EtsError::BadArg)
 }
 
+/// The record `db_lookup_dbterm` holds for `update_counter`/`update_element` until
+/// `db_finalize_dbterm`: `tb`, the `dbterm`/`new_size`/`flags`/`old_tpl` part, then the `bp`
+/// and lock fields of the backend in `u`.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle), OTP-29.1.1.
+pub(crate) struct DbUpdateHandle<'h> {
+    pub(in crate::db) tb: &'h DbTable,
+    pub(in crate::db) update: DbUpdateTerm,
+    pub(in crate::db) u: DbUpdateU<'h>,
+}
+
+/// `DbUpdateHandle.u` with `bp`: the member of the table's backend.
+pub(in crate::db) enum DbUpdateU<'h> {
+    Hash(hash::HashDbHandle<'h>),
+    Tree(dbterm::TreeDbHandle<'h>),
+    /// The handle, with the tree for the base-node adaptation.
+    CATree(catree::CATreeDbHandle<'h>, &'h CATree),
+}
+
+impl DbUpdateHandle<'_> {
+    /// `handle->dbterm` and the update state around it.
+    #[inline(always)]
+    fn record(&mut self) -> (&mut StoredTerm, &mut DbUpdateTerm) {
+        self.update.record()
+    }
+
+    /// The verify and update loops of `do_update_element` on the held record.
+    // Port of erts/emulator/beam/erl_db.c (do_update_element), OTP-29.1.1.
+    pub(crate) fn do_update_element(&mut self, updates: Term) -> Result<(), EtsError> {
+        let tb = self.tb;
+        update_element_record(self.record(), updates, tb)
+    }
+
+    /// The verify and update loops of `do_update_counter` on the held record; the result is
+    /// built on the process heap.
+    // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn do_update_counter(
+        &mut self,
+        operations: Term,
+        return_list: bool,
+        heap: &mut crate::ProcessHeap,
+    ) -> Result<Term, EtsError> {
+        let tb = self.tb;
+        update_counter_record(self.record(), tb, operations, return_list, heap)
+    }
+}
+
 /// The backend operations a table reaches through `tb->common.meth`. Record operations that
 /// may change the table take the `db_lock` result, whose kind is `tb->common.is_thread_safe`.
 // Port of erts/emulator/beam/erl_db_util.h (DbTableMethod), OTP-29.1.1.
 pub(crate) struct DbTableMethod {
-    /// Build the backend member in the allocated table.
+    /// Build the backend member in the allocated table. The `usize` is the `number_of_locks`
+    /// that `ets_new_2` stores in `tb->hash.nlocks` before the call (0 unless
+    /// `debug_hash_fixed_number_of_locks`).
     pub(in crate::db) db_create:
-        fn(&mut std::mem::MaybeUninit<raw::DbTableSuffix>, &DbTableCommon, &DbCreate),
+        fn(&mut std::mem::MaybeUninit<raw::DbTableSuffix>, &DbTableCommon, usize),
     pub(crate) db_first: DbFirst,
     pub(crate) db_next: DbNext,
     pub(crate) db_last: DbFirst,
@@ -2254,6 +1949,22 @@ pub(crate) struct DbTableMethod {
         usize,
         &mut ProcessHeapHandle<'_>,
     ) -> Result<Option<Term>, EtsError>,
+    /// Start a select of up to `chunk_size` results per page (0: all); traps as the
+    /// backend's select continuation.
+    pub(crate) db_select_chunk: DbSelectChunk,
+    /// Print the backend part of `ets:info(T, data)` and of `db_info`; `show` adds the
+    /// objects.
+    pub(in crate::db) db_print: fn(&mut Vec<u8>, bool, &TableReadGuard<'_>),
+    pub(crate) db_select: DbSelect,
+    pub(crate) db_select_delete: DbSelectModify,
+    /// Resume a trapped select or the continuation of a page; a trap continuation's
+    /// safety replaces `*safety_p`.
+    pub(crate) db_select_continue: DbSelectContinue,
+    pub(crate) db_select_delete_continue: DbSelectModifyContinue,
+    pub(crate) db_select_count: DbSelectCount,
+    pub(crate) db_select_count_continue: DbSelectContinue,
+    pub(crate) db_select_replace: DbSelectModify,
+    pub(crate) db_select_replace_continue: DbSelectModifyContinue,
     pub(crate) db_take:
         fn(&mut TableGuard<'_>, Term, &mut ProcessHeapHandle<'_>) -> Result<Term, EtsError>,
     /// Store an object copied by `db_eterm_to_dbterm` under the exclusive table lock and
@@ -2276,8 +1987,58 @@ pub(crate) struct DbTableMethod {
     pub(crate) db_next_lookup: DbNextLookup,
     pub(crate) db_last_lookup: DbFirstLookup,
     pub(crate) db_prev_lookup: DbNextLookup,
+    /// Hold the record of `key` for an update, or of `obj` (the key put in) inserted when the
+    /// key is absent. `None` without `obj` when the key is absent.
+    pub(crate) db_lookup_dbterm: DbLookupDbterm,
+    /// Required after every `db_lookup_dbterm` that returned a handle. A new object of a
+    /// failed update (`ok` false) is removed again.
+    pub(crate) db_finalize_dbterm: fn(bool, &mut DbUpdateHandle<'_>) -> Result<(), EtsError>,
 }
 
+/// `db_lookup_dbterm(p, tb, key, obj, handle)`: the handle is the caller's uninitialized stack
+/// slot (`DbUpdateHandle handle;` in erl_db.c), the result the filled handle or `None` for a
+/// missing key. The slot is never dropped: `db_finalize_dbterm` releases what the handle holds.
+type DbLookupDbterm = for<'h, 'o> fn(
+    &'h mut TableGuard<'_>,
+    Term,
+    Option<Term>,
+    &mut crate::ProcessHeap,
+    &'o mut std::mem::MaybeUninit<DbUpdateHandle<'h>>,
+) -> Result<Option<&'o mut DbUpdateHandle<'h>>, EtsError>;
+
+/// `db_select_chunk(p, tb, tid, pattern, chunk_size, reverse, ret, safety)`.
+pub(crate) type DbSelectChunk = fn(
+    &mut crate::CP<'_>,
+    &TableReadGuard<'_>,
+    Term,
+    Term,
+    usize,
+    bool,
+    IterSafety,
+) -> Result<Term, EtsError>;
+/// `db_select(p, tb, tid, pattern, reverse, ret, safety)`.
+pub(crate) type DbSelect = fn(
+    &mut crate::CP<'_>,
+    &TableReadGuard<'_>,
+    Term,
+    Term,
+    bool,
+    IterSafety,
+) -> Result<Term, EtsError>;
+/// `db_select_count(p, tb, tid, pattern, ret, safety)`.
+pub(crate) type DbSelectCount =
+    fn(&mut crate::CP<'_>, &TableReadGuard<'_>, Term, Term, IterSafety) -> Result<Term, EtsError>;
+/// `db_select_continue(p, tb, continuation, ret, safety_p)` and `db_select_count_continue`.
+pub(crate) type DbSelectContinue =
+    fn(&mut crate::CP<'_>, &TableReadGuard<'_>, Term, &mut IterSafety) -> Result<Term, EtsError>;
+/// `db_select_delete`/`db_select_replace(p, tb, tid, pattern, ret, safety)` under
+/// `LCK_WRITE_REC`.
+pub(crate) type DbSelectModify =
+    fn(&mut crate::CP<'_>, &mut TableGuard<'_>, Term, Term, IterSafety) -> Result<Term, EtsError>;
+/// `db_select_delete_continue`/`db_select_replace_continue(p, tb, continuation, ret,
+/// safety_p)`.
+pub(crate) type DbSelectModifyContinue =
+    fn(&mut crate::CP<'_>, &mut TableGuard<'_>, Term, &mut IterSafety) -> Result<Term, EtsError>;
 /// `db_foreach_offheap(tb, func, arg)`: `func` with its `arg` is the closure.
 type DbForeachOffheap = fn(&TableReadGuard<'_>, &mut dyn FnMut(&StoredTerm));
 /// `db_delete_all_objects(p, tb, reds, nitems_holder_wb)`.
@@ -2310,6 +2071,16 @@ pub(in crate::db) static DB_HASH: DbTableMethod = DbTableMethod {
     db_erase: hash::db_erase_hash,
     db_erase_object: hash::db_erase_object_hash,
     db_slot: hash::db_slot_hash,
+    db_select_chunk: hash_select::db_select_chunk_hash,
+    db_select: hash_select::db_select_hash,
+    db_select_delete: hash_select::db_select_delete_hash,
+    db_select_continue: hash_select::db_select_continue_hash,
+    db_select_delete_continue: hash_select::db_select_delete_continue_hash,
+    db_select_count: hash_select::db_select_count_hash,
+    db_select_count_continue: hash_select::db_select_count_continue_hash,
+    db_select_replace: hash_select::db_select_replace_hash,
+    db_select_replace_continue: hash_select::db_select_replace_continue_hash,
+    db_print: hash::db_print_hash,
     db_take: hash::db_take_hash,
     db_put_dbterm: hash::db_put_dbterm_hash,
     db_delete_all_objects: hash::db_delete_all_objects_hash,
@@ -2323,6 +2094,8 @@ pub(in crate::db) static DB_HASH: DbTableMethod = DbTableMethod {
     db_first_lookup: hash::db_first_lookup_hash,
     db_next_lookup: hash::db_next_lookup_hash,
     db_last_lookup: hash::db_first_lookup_hash,
+    db_lookup_dbterm: hash::db_lookup_dbterm_hash,
+    db_finalize_dbterm: hash::db_finalize_dbterm_hash,
     db_prev_lookup: hash::db_next_lookup_hash,
 };
 
@@ -2341,6 +2114,16 @@ pub(in crate::db) static DB_TREE: DbTableMethod = DbTableMethod {
     db_erase: tree::db_erase_tree,
     db_erase_object: tree::db_erase_object_tree,
     db_slot: tree::db_slot_tree,
+    db_select_chunk: tree_select::db_select_chunk_tree_common,
+    db_select: tree_select::db_select_tree_common,
+    db_select_delete: tree_select::db_select_delete_tree_common,
+    db_select_continue: tree_select::db_select_continue_tree_common,
+    db_select_delete_continue: tree_select::db_select_delete_continue_tree_common,
+    db_select_count: tree_select::db_select_count_tree_common,
+    db_select_count_continue: tree_select::db_select_count_continue_tree_common,
+    db_select_replace: tree_select::db_select_replace_tree_common,
+    db_select_replace_continue: tree_select::db_select_replace_continue_tree_common,
+    db_print: tree::db_print_tree,
     db_take: tree::db_take_tree,
     db_put_dbterm: tree::db_put_dbterm_tree,
     db_delete_all_objects: tree::db_delete_all_objects_tree,
@@ -2354,6 +2137,8 @@ pub(in crate::db) static DB_TREE: DbTableMethod = DbTableMethod {
     db_first_lookup: tree::db_first_lookup_tree,
     db_next_lookup: tree::db_next_lookup_tree,
     db_last_lookup: tree::db_last_lookup_tree,
+    db_lookup_dbterm: tree::db_lookup_dbterm_tree,
+    db_finalize_dbterm: tree::db_finalize_dbterm_tree,
     db_prev_lookup: tree::db_prev_lookup_tree,
 };
 
@@ -2372,6 +2157,16 @@ pub(in crate::db) static DB_CATREE: DbTableMethod = DbTableMethod {
     db_erase: catree::db_erase_catree,
     db_erase_object: catree::db_erase_object_catree,
     db_slot: catree::db_slot_catree,
+    db_select_chunk: tree_select::db_select_chunk_tree_common,
+    db_select: tree_select::db_select_tree_common,
+    db_select_delete: tree_select::db_select_delete_tree_common,
+    db_select_continue: tree_select::db_select_continue_tree_common,
+    db_select_delete_continue: tree_select::db_select_delete_continue_tree_common,
+    db_select_count: tree_select::db_select_count_tree_common,
+    db_select_count_continue: tree_select::db_select_count_continue_tree_common,
+    db_select_replace: tree_select::db_select_replace_tree_common,
+    db_select_replace_continue: tree_select::db_select_replace_continue_tree_common,
+    db_print: catree::db_print_catree,
     db_take: catree::db_take_catree,
     db_put_dbterm: catree::db_put_dbterm_catree,
     db_delete_all_objects: catree::db_delete_all_objects_catree,
@@ -2385,6 +2180,8 @@ pub(in crate::db) static DB_CATREE: DbTableMethod = DbTableMethod {
     db_first_lookup: catree::db_first_lookup_catree,
     db_next_lookup: catree::db_next_lookup_catree,
     db_last_lookup: catree::db_last_lookup_catree,
+    db_lookup_dbterm: catree::db_lookup_dbterm_catree,
+    db_finalize_dbterm: catree::db_finalize_dbterm_catree,
     db_prev_lookup: catree::db_prev_lookup_catree,
 };
 
@@ -2476,9 +2273,25 @@ impl DbTableCommon {
     pub fn the_name(&self) -> Atom {
         raw::load_name(&self.the_name)
     }
+
+    /// `tb->common.status |= bit` or `&= ~bit`, under the table write lock.
+    pub(in crate::db) fn set_status_bit(&self, bit: u32, on: bool) {
+        let status = self.status.get();
+        self.status
+            .set(if on { status | bit } else { status & !bit });
+    }
 }
 
 impl DbTable {
+    /// `tb->hash.lock_array_resize_state` of a `DB_FINE_LOCKED_AUTO` hash table.
+    #[inline(always)]
+    pub(in crate::db) fn hash_resize_state(&self) -> Option<&AtomicUsize> {
+        (self.common().r#type & DB_FINE_LOCKED_AUTO != 0)
+            .then(|| self.hash_suffix())
+            .flatten()
+            .map(|hash| &hash.lock_array_resize_state)
+    }
+
     /// `tb->common`.
     #[inline(always)]
     pub(in crate::db) fn common(&self) -> &DbTableCommon {
@@ -2487,8 +2300,8 @@ impl DbTable {
 
     /// The `DbTable *` a deletion continues on; the deletion's refc keeps it.
     // Port of erts/emulator/beam/erl_db.c (ets_delete_1), OTP-29.1.1.
-    pub fn deleting_table(&self) -> OwnedTable {
-        OwnedTable::from_ref(self)
+    pub fn deleting_table(&self) -> DbTablePtr {
+        DbTablePtr::from_ref(self)
     }
 
     /// Drop the deletion's reference once `free_table_continue` has finished.
@@ -2506,7 +2319,7 @@ impl DbTable {
     /// Clear the indirection and drop the "alive" reference, returning the scheduler whose
     /// list still holds the table only on the first unlink.
     // Port of erts/emulator/beam/erl_db.c (tid_clear, delete_sched_table), OTP-29.1.1.
-    pub fn tid_clear(&self) -> Option<(usize, OwnedTable)> {
+    pub fn tid_clear(&self) -> Option<(usize, DbTablePtr)> {
         let reference = self
             .common()
             .btid
@@ -2516,7 +2329,7 @@ impl DbTable {
             raw::table_dec_refc(self, 1);
             (
                 arinsal_erts_process::unique::ref_numbers_thr_id(self.common().btid.id()),
-                OwnedTable::from_ref(self),
+                DbTablePtr::from_ref(self),
             )
         })
     }
@@ -2597,12 +2410,12 @@ impl DbTable {
         Ok(Some(named))
     }
 
-    /// The common part of a new table and the options its `db_create` reads.
+    /// The common part of a new table and the `number_of_locks` its `db_create` reads.
     // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
     fn ets_new_common(
         creation: TableOptions,
         btid: MagicBin,
-    ) -> Result<(DbTableCommon, DbCreate), EtsError> {
+    ) -> Result<(DbTableCommon, usize), EtsError> {
         let status = creation.status_bits();
         // Port of erts/emulator/beam/erl_db.c (ets_new_2: erts_flxctr_init with
         // `status & DB_FINE_LOCKED && is_decentralized_counters`), OTP-29.1.1.
@@ -2663,13 +2476,11 @@ impl DbTable {
             0,
             size_of::<DbTable>() + common.counters.nr_of_allocated_bytes(),
         );
-        Ok((
-            common,
-            DbCreate {
-                write_concurrency: creation.write_concurrency,
-                read_concurrency: creation.read_concurrency,
-            },
-        ))
+        let number_of_locks = match creation.write_concurrency {
+            WriteConcurrency::Fixed(count) => count,
+            _ => 0,
+        };
+        Ok((common, number_of_locks))
     }
 
     /// Service a pending auto hash lock-array adjustment before acquiring a BIF's table lock.
@@ -2709,6 +2520,37 @@ impl DbTable {
             old.free(&self.common().counters);
         }
     }
+}
+
+/// `erts_debug:set_internal_state(ets_force_split, {Tid, On})`; false unless a CA tree.
+// Port of erts/emulator/beam/erl_db.c (erts_ets_force_split), OTP-29.1.1.
+pub fn erts_ets_force_split(tb: &DbTable, on: bool) -> bool {
+    if tb.common().r#type & DB_CA_ORDERED_SET == 0 {
+        return false;
+    }
+    let table = tb.write();
+    if !table.is_detached() {
+        table.catree().force_split(table.common(), on);
+    }
+    table.unlock();
+    true
+}
+
+/// `erts_debug:set_internal_state(ets_debug_random_split_join, {Tid, On})`.
+// Port of erts/emulator/beam/erl_db.c (erts_ets_debug_random_split_join) and erl_db_catree.c
+// (db_catree_debug_random_split_join), OTP-29.1.1.
+pub fn erts_ets_debug_random_split_join(tb: &DbTable, on: bool) -> bool {
+    if tb.common().r#type & DB_CA_ORDERED_SET == 0 {
+        return false;
+    }
+    let table = tb.write();
+    if !table.is_detached() {
+        table
+            .common()
+            .set_status_bit(DB_CATREE_DEBUG_RANDOM_SPLIT_JOIN, on);
+    }
+    table.unlock();
+    true
 }
 
 impl Drop for DbTableCommon {
@@ -2776,7 +2618,7 @@ impl Db {
     /// ERTS_PROC_LOCK_STATUS.
     // Port of erts/emulator/beam/erl_db.c:628-650 (save_owned_table), OTP-29.1.1.
     pub fn save_owned_table(
-        first: &mut Option<OwnedTable>,
+        first: &mut Option<DbTablePtr>,
         table: &DbTable,
     ) -> Result<(), EtsError> {
         if let Some(head) = first.as_ref() {
@@ -2791,7 +2633,7 @@ impl Db {
             raw::table_inc_refc(table);
             table.common().owned.set_prev(Some(table));
             table.common().owned.set_next(Some(table));
-            *first = Some(OwnedTable::from_ref(table));
+            *first = Some(DbTablePtr::from_ref(table));
         }
         Ok(())
     }
@@ -2801,14 +2643,14 @@ impl Db {
     /// caller holds that process's ERTS_PROC_LOCK_STATUS.
     // Port of erts/emulator/beam/erl_db.c:652-680 (delete_owned_table), OTP-29.1.1.
     pub fn delete_owned_table(
-        first: &mut Option<OwnedTable>,
+        first: &mut Option<DbTablePtr>,
         table: &DbTable,
     ) -> Result<(), EtsError> {
         Self::delete_owned_table_for_table(first, table)
     }
 
     fn delete_owned_table_for_table(
-        first: &mut Option<OwnedTable>,
+        first: &mut Option<DbTablePtr>,
         table: &DbTable,
     ) -> Result<(), EtsError> {
         let prev = table.common().owned.prev().ok_or(EtsError::NoTable)?;
@@ -2828,7 +2670,7 @@ impl Db {
                 .as_ref()
                 .is_some_and(|head| std::ptr::eq(head.table(), table))
             {
-                *first = Some(OwnedTable::from_ref(next));
+                *first = Some(DbTablePtr::from_ref(next));
             }
         }
         table.common().owned.clear();

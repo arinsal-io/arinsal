@@ -1,8 +1,6 @@
 // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
 
-use crate::db::{
-    DbTable, DbTerm, DbUpdateHandle, EtsError, Prefix, db_add_counter, integer_is_negative,
-};
+use crate::db::{DbTable, DbUpdateTerm, EtsError, StoredTerm, db_add_counter, integer_is_negative};
 use arinsal_arith::big;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder};
@@ -68,8 +66,8 @@ impl CounterOps {
 // Port of erts/emulator/beam/erl_db.c (do_update_counter) and erl_db_util.c
 // (db_do_read_element, db_do_update_element, db_finalize_resize), OTP-29.1.1.
 #[inline(always)]
-pub(in crate::db) fn update_counter_record<P: Prefix, H: HeapAlloc>(
-    (object, handle): (&mut DbTerm<P>, &mut DbUpdateHandle),
+pub(in crate::db) fn update_counter_record<H: HeapAlloc>(
+    (object, handle): (&mut StoredTerm, &mut DbUpdateTerm),
     tb: &DbTable,
     operations: Term,
     return_list: bool,

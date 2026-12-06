@@ -454,7 +454,7 @@ pub(crate) struct ExitCont {
     /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
     pub(crate) timer_yield_state: Option<crate::BifTimerYieldState>,
     /// The deleting `DbTable` and its storage while `FREE_OWNED_TABLE` yields.
-    pub(crate) free_table: Option<crate::db::OwnedTable>,
+    pub(crate) free_table: Option<crate::db::DbTablePtr>,
     /// The exit phase to resume after a reduction or distribution yield.
     pub(crate) phase: ExitPhase,
     /// `trap_state->dep`: the `DistEntry` a distribution process held, taken at FREE and

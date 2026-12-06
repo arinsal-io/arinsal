@@ -186,6 +186,10 @@ impl ErtsAlcType {
     pub const LIST_TRAP: Self = Self::named("LIST_TRAP");
     /// Process structures (`ERTS_ALC_T_PROC`), a fixed-size type of fix_alloc.
     pub const PROC: Self = Self::named("PROC");
+    /// Process table (`ERTS_ALC_T_PROC_TABLE`), served by ll_alloc.
+    pub const PROC_TABLE: Self = Self::named("PROC_TABLE");
+    /// Port table (`ERTS_ALC_T_PORT_TABLE`), served by ll_alloc.
+    pub const PORT_TABLE: Self = Self::named("PORT_TABLE");
     /// Permanent preallocation data (`ERTS_ALC_T_PRE_ALLOC_DATA`).
     pub const PRE_ALLOC_DATA: Self = Self::named("PRE_ALLOC_DATA");
     /// Process monitor data (`ERTS_ALC_T_MONITOR`), a fixed-size type of fix_alloc.
@@ -288,6 +292,9 @@ impl ErtsAlcType {
     /// Process exit continuation (`ERTS_ALC_T_CONT_EXIT_TRAP`), served by sl_alloc.
     // Port of erts/emulator/beam/erl_alloc.types:290, OTP-29.1.1.
     pub const CONT_EXIT_TRAP: Self = Self::named("CONT_EXIT_TRAP");
+    /// Port `{line, N}` overflow buffer (`ERTS_ALC_T_LINEBUF`), served by std_alloc.
+    // Port of erts/emulator/beam/erl_alloc.types:228, OTP-29.1.1.
+    pub const LINEBUF: Self = Self::named("LINEBUF");
 
     const fn named(name: &str) -> Self {
         let mut i = 0;
@@ -2156,6 +2163,37 @@ pub fn erts_alloc_fnf_at(
     let base =
         allocator_for(allocation_type)?.alloc_thr_spec(allocation_type.fix_type_ix(), ix, bytes)?;
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
+}
+
+/// Assumed cache line size (`ERTS_CACHE_LINE_SIZE`, `erl_alloc.h:242`).
+pub const ERTS_CACHE_LINE_SIZE: usize = 64;
+
+/// Permanent aligned block from `allocation_type`'s allocator; never freed.
+// Port of erts/emulator/beam/erl_alloc.c:3073 (erts_alloc_permanent_aligned), OTP-29.1.1.
+pub fn erts_alloc_permanent_aligned(
+    allocation_type: ErtsAlcType,
+    size: usize,
+    alignment: usize,
+) -> std::ptr::NonNull<u8> {
+    debug_assert!(alignment.is_power_of_two());
+    let total = size
+        .checked_add(alignment - 1)
+        .unwrap_or_else(|| erts_alloc_enomem(allocation_type, usize::MAX));
+    let base = erts_alloc_fnf(allocation_type, total)
+        .unwrap_or_else(|_| erts_alloc_enomem(allocation_type, total))
+        .as_ptr();
+    let aligned = base.wrapping_add(base.align_offset(alignment));
+    debug_assert_eq!(aligned as usize & (alignment - 1), 0);
+    std::ptr::NonNull::new(aligned).expect("aligned permanent allocation is non-null")
+}
+
+/// Permanent cache-line-aligned block from `allocation_type`'s allocator; never freed.
+// Port of erts/emulator/beam/erl_alloc.h:237 (erts_alloc_permanent_cache_aligned), OTP-29.1.1.
+pub fn erts_alloc_permanent_cache_aligned(
+    allocation_type: ErtsAlcType,
+    size: usize,
+) -> std::ptr::NonNull<u8> {
+    erts_alloc_permanent_aligned(allocation_type, size, ERTS_CACHE_LINE_SIZE)
 }
 
 /// `erts_free(allocation_type, block)` dispatches to the type's allocator free entry.

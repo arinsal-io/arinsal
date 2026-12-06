@@ -196,19 +196,21 @@ impl PortTable {
         self.ids.layout().max()
     }
 
-    /// Bytes of the table's slot array and free identifier ring.
+    /// Bytes reported by `erts_ptab_mem_size(&erts_port)`.
     // Port of erts/emulator/beam/erl_ptab.c:349 (erts_ptab_mem_size), OTP-29.1.1.
     pub(crate) fn memory_bytes(&self) -> u64 {
-        (self.ids.process_slot_count() as usize * std::mem::size_of::<AtomicPtr<()>>()
-            + self.ids.free_id_bytes()) as u64
+        self.ids.mem_size() as u64
     }
 
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
     fn init_table(layout: PtabLayout, legacy: bool) -> Self {
         let ids = if legacy {
-            PtabIdRing::new_legacy_table(layout.max())
+            PtabIdRing::new_legacy_table(
+                arinsal_alloc::typed::ErtsAlcType::PORT_TABLE,
+                layout.max(),
+            )
         } else {
-            PtabIdRing::new_table(layout.max())
+            PtabIdRing::new_table(arinsal_alloc::typed::ErtsAlcType::PORT_TABLE, layout.max())
         };
         if let Some(pix) = ids.invalid_pix() {
             ids.process_slot_store(
@@ -2741,6 +2743,7 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
                 0
             };
             memory += handle.data.data_size();
+            memory += handle.linebuf_memory();
             bld_port_info_uint(heap.as_deref_mut(), words, memory)
         }
         "queue_size" => {

@@ -2,8 +2,7 @@
 //! OTP-29.1.1: the backend members that follow `DbTableCommon` in one table allocation.
 
 use super::super::{
-    CATree, DB_CA_ORDERED_SET, DB_ORDERED_SET, DbCreate, DbTable, DbTableCommon, HashStorage,
-    TreeRoot,
+    CATree, DB_CA_ORDERED_SET, DB_ORDERED_SET, DbTable, DbTableCommon, HashStorage, TreeRoot,
 };
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -37,7 +36,7 @@ impl DbTableSuffix {
     pub(in crate::db) fn db_create_hash(
         slot: &mut MaybeUninit<Self>,
         common: &DbTableCommon,
-        create: &DbCreate,
+        number_of_locks: usize,
     ) {
         let suffix = slot.write(Self {
             hash: ManuallyDrop::new(DbTableHash {
@@ -47,11 +46,8 @@ impl DbTableSuffix {
         });
         // SAFETY: the hash member was written just above.
         let hash = unsafe { &mut suffix.hash };
-        hash.storage.db_create_hash(
-            &common.counters,
-            create.write_concurrency,
-            create.read_concurrency,
-        );
+        hash.storage
+            .db_create_hash(&common.counters, common.r#type, number_of_locks);
     }
 
     /// `db_tree.db_create`.
@@ -59,7 +55,7 @@ impl DbTableSuffix {
     pub(in crate::db) fn db_create_tree(
         slot: &mut MaybeUninit<Self>,
         common: &DbTableCommon,
-        _create: &DbCreate,
+        _number_of_locks: usize,
     ) {
         slot.write(Self {
             tree: ManuallyDrop::new(TreeRoot::new(&common.counters)),
@@ -71,14 +67,10 @@ impl DbTableSuffix {
     pub(in crate::db) fn db_create_catree(
         slot: &mut MaybeUninit<Self>,
         common: &DbTableCommon,
-        create: &DbCreate,
+        _number_of_locks: usize,
     ) {
         slot.write(Self {
-            catree: ManuallyDrop::new(CATree::new(
-                common.keypos as usize,
-                create.read_concurrency,
-                &common.counters,
-            )),
+            catree: ManuallyDrop::new(CATree::new(common)),
         });
     }
 }
@@ -155,7 +147,8 @@ impl DbTable {
                 (*std::ptr::addr_of_mut!((*suffix).tree).cast::<TreeRoot>()).free_suffix(counters);
                 ManuallyDrop::drop(&mut (*suffix).tree);
             } else if r#type & DB_CA_ORDERED_SET != 0 {
-                (*std::ptr::addr_of_mut!((*suffix).catree).cast::<CATree>()).free_suffix(counters);
+                (*std::ptr::addr_of_mut!((*suffix).catree).cast::<CATree>())
+                    .free_suffix(self.common());
                 ManuallyDrop::drop(&mut (*suffix).catree);
             } else {
                 let hash = std::ptr::addr_of_mut!((*suffix).hash).cast::<DbTableHash>();

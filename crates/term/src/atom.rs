@@ -56,17 +56,6 @@ pub struct HashInfo {
     pub depth: i32,
 }
 
-/// Memory of the atom table, in bytes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AtomMemory {
-    /// Hash buckets and index slots (`atom_table_sz`).
-    pub table: u64,
-    /// Atom entry records.
-    pub entries: u64,
-    /// Atom text (`atom_space`).
-    pub text: u64,
-}
-
 /// `index_info` counters for the atom index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexInfo {
@@ -464,25 +453,27 @@ impl AtomTable {
         }
     }
 
-    /// Memory the table holds, split as erts accounts it: the hash and index tables
-    /// (`atom_table_sz`), the atom entries, and the atom text (`atom_space`).
-    // Port of erts/emulator/beam/atom.c (atom_table_sz, erts_atom_get_text_space_sizes) and
-    // index.c (index_table_sz), OTP-29.1.1.
-    pub fn memory(&self) -> AtomMemory {
+    /// Size of the atom index and hash table in bytes, excluding stored atom entries and text.
+    // Port of erts/emulator/beam/atom.c:368 (atom_table_sz), index.c:46 (index_table_sz),
+    // and hash.c:101 (hash_table_sz), OTP-29.1.1.
+    pub fn table_sz(&self) -> u64 {
         let guard = self.index.read();
-        let table = guard.hash().bucket_bytes() + self.index.seg_bytes();
-        let entries = self.index.num_entries() as usize * std::mem::size_of::<AtomRec>();
-        AtomMemory {
-            table: table as u64,
-            entries: entries as u64,
-            text: self.index.fun().atom_space.load(Ordering::Relaxed),
-        }
+        let slots = self.index.info().0 as usize;
+        let buckets = guard.hash().bucket_bytes();
+        let name_len = self.index.name().len() + 1;
+        // `sizeof(IndexTable) - sizeof(Hash) + sizeof(Hash) == sizeof(IndexTable)`.
+        (std::mem::size_of_val(&self.index)
+            + slots * std::mem::size_of::<usize>()
+            + buckets
+            + name_len) as u64
     }
 
-    /// Bytes of atom text stored so far (`atom_space` in `atom.c`).
-    pub fn text_space(&self) -> u64 {
+    /// Reserved and used bytes of atom text (`atom_space` in `atom.c`).
+    // Port of erts/emulator/beam/atom.c:436 (erts_atom_get_text_space_sizes), OTP-29.1.1.
+    pub fn text_space_sizes(&self) -> (u64, u64) {
         let _guard = self.index.read();
-        self.index.fun().atom_space.load(Ordering::Relaxed)
+        let space = self.index.fun().atom_space.load(Ordering::Relaxed);
+        (space, space)
     }
 
     /// Configured maximum, including predefined atoms.
@@ -883,5 +874,48 @@ mod tests {
         let limited = AtomTable::new(atoms::PREDEFINED.len());
         assert_eq!(limited.len(), atoms::PREDEFINED.len());
         assert_eq!(limited.limit(), atoms::PREDEFINED.len());
+    }
+
+    #[test]
+    fn typed_ll_alloc_and_memory_accounting() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_global_literals();
+        let ll_before_table = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
+        let ll_after_table = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        assert!(
+            ll_after_table > ll_before_table,
+            "atom table init should allocate ATOM_TABLE and ATOM blocks in ll_alloc"
+        );
+
+        let table_sz_before = table.table_sz();
+        let (res_before, used_before) = table.text_space_sizes();
+        assert_eq!(res_before, used_before);
+
+        // Add 2048 new atoms (exactly 2 index pages of 1024 slots).
+        let mut expected_text_delta = 0u64;
+        let hash_before = table.hash_info().size as usize;
+        for i in 0..2048 {
+            let name = format!("atommem_unit_{i:04}");
+            expected_text_delta += name.len() as u64;
+            table.intern(&name).unwrap();
+        }
+        let ll_after_atoms = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        assert!(
+            ll_after_atoms - ll_after_table >= 2048 * std::mem::size_of::<AtomRec>() as u64,
+            "ll_alloc blocks should include the 2048 AtomRec entries and 2 index pages"
+        );
+
+        let (res_after, used_after) = table.text_space_sizes();
+        assert_eq!(res_after - res_before, expected_text_delta);
+        assert_eq!(used_after - used_before, expected_text_delta);
+
+        let hash_after = table.hash_info().size as usize;
+        let expected_table_delta =
+            (2 * 1024 + (hash_after - hash_before)) * std::mem::size_of::<usize>();
+        assert_eq!(
+            table.table_sz() - table_sz_before,
+            expected_table_delta as u64
+        );
     }
 }

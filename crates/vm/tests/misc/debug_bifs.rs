@@ -19,7 +19,8 @@ const SOURCE: &str = r#"
          reader_group_maps/0,
          monitor_long_schedule/0, monitor_long_gc/0, monitor_long_message_queue/0,
          monitor_long_message_queue_cycle/0,
-         allocator_info/0]).
+         allocator_info/0,
+         internal_state_heap_terms/0]).
 
 map_layout() ->
     Flat = #{1 => 1, 2 => 2, 3 => 3},
@@ -413,6 +414,43 @@ allocator_info() ->
     Carriers = receive {Ref2, Values2} -> Values2 end,
     {Count1, Hist, Count2, Carriers}.
 
+internal_state_heap_terms() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    Pt = erts_debug:get_internal_state(persistent_term),
+    DrvBin = erts_debug:set_internal_state(binary, 10),
+    DrvBinInfo = erts_debug:get_internal_state({binary_info, DrvBin}),
+    {MRef, MAddr} = erts_debug:set_internal_state(make, magic_ref),
+    {MAddr2, MRefc, MEmpty} = erts_debug:get_internal_state({magic_ref, MRef}),
+    Atomics = atomics:new(1, []),
+    {_, _, AtomicsEmpty} = erts_debug:get_internal_state({magic_ref, Atomics}),
+    Colliding = erts_debug:set_internal_state(colliding_names, {foo, 3}),
+    Parent = self(),
+    Peer = spawn(fun() ->
+        register(debug_bifs_mon_peer, self()),
+        Parent ! peer_ready,
+        receive stop -> ok end
+    end),
+    receive peer_ready -> ok end,
+    true = link(Peer),
+    Mon = monitor(process, debug_bifs_mon_peer),
+    Links = [begin {erl_link, Type, is_pid(P), State, is_integer(Id)} end
+             || {erl_link, Type, P, State, Id} <- erts_debug:get_internal_state({link_list, self()}),
+                P =:= Peer],
+    OriginMons = [{Type, Dir, is_reference(R), P =:= Peer, Extra}
+                  || {erl_monitor, Type, Dir, R, P, Extra} <- erts_debug:get_internal_state({monitor_list, self()}),
+                     R =:= Mon],
+    TargetMons = [{Type, Dir, is_reference(R), P =:= self(), Extra}
+                  || {erl_monitor, Type, Dir, R, P, Extra} <- erts_debug:get_internal_state({monitor_list, Peer}),
+                     R =:= Mon],
+    true = demonitor(Mon, [flush]),
+    true = unlink(Peer),
+    Peer ! stop,
+    ok = erts_debug:set_internal_state(fill_heap, true),
+    AfterFill = lists:sum(lists:seq(1, 50)),
+    {Pt, DrvBinInfo, MAddr =:= MAddr2, MRefc, MEmpty, AtomicsEmpty,
+     length(Colliding), lists:all(fun is_atom/1, Colliding),
+     Links, OriginMons, TargetMons, AfterFill}.
+
 caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
 "#;
 
@@ -751,5 +789,15 @@ fn debug_bifs_allocator_info_matches_otp() {
         return;
     };
     let (expected, actual) = run(&reference, "allocator_info");
+    assert_reference(expected, actual);
+}
+
+#[test]
+fn internal_state_heap_terms_match_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping internal-state heap-terms test");
+        return;
+    };
+    let (expected, actual) = run(&reference, "internal_state_heap_terms");
     assert_reference(expected, actual);
 }

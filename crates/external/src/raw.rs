@@ -145,7 +145,7 @@ pub unsafe fn erts_encode_ext_ets(
     term: arinsal_term::Term,
     out: *mut u8,
     off_heap: &mut usize,
-) -> Result<usize, super::EncodeError> {
+) -> usize {
     let ep = Ep(out);
     let pass = super::enc_term_int(
         None,
@@ -158,8 +158,12 @@ pub unsafe fn erts_encode_ext_ets(
         Some(off_heap),
         &mut None,
         i64::MAX,
-    )?;
-    Ok(pass.ep.offset_from(ep))
+    );
+    match pass {
+        Ok(pass) => pass.ep.offset_from(ep),
+        // erts `enc_term` returns the end pointer: the size pass already accepted the term.
+        Err(error) => unreachable!("erts_encode_ext_ets: {error:?}"),
+    }
 }
 
 // Port of erts/emulator/beam/external.c (BITSTRING_DEF in both encode passes), OTP-29.1.1.

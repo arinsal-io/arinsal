@@ -577,23 +577,6 @@ impl MatchProgram {
         counts
     }
 
-    /// Compile an ETS `match` or `match_object` head without guards.
-    pub fn from_pattern(pattern: Term, whole_object: bool) -> Result<Self, EtsError> {
-        let mut heap = VecHeap::new();
-        let marker = Term::atom(
-            global_atoms()
-                .intern(if whole_object { "$_" } else { "$$" })
-                .map_err(|_| EtsError::BadArg)?,
-        );
-        // One heap for pattern and specification: the program keeps the pattern terms.
-        let pattern = copy_term(pattern, &mut heap);
-        let mut builder = TermBuilder::new(&mut heap);
-        let body = builder.list_from_iter([marker]);
-        let clause = builder.tuple(&[pattern, Term::NIL, body])?;
-        let spec = builder.list_from_iter([clause]);
-        Self::compile_in(heap, spec, dmc::DCOMP_TABLE, 0)
-    }
-
     /// Compile a match specification term, rejecting invalid or unsupported syntax.
     pub fn compile(specification: Term) -> Result<Self, EtsError> {
         Self::compile_with_flags(specification, dmc::DCOMP_TABLE)

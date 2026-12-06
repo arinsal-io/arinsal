@@ -1,20 +1,24 @@
 //! ETS hash storage with OTP's segmented linear-hash directory.
 //! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 
+use crate::ProcessHeap;
 use crate::db::db_alloc::erts_db_alc_mem_update;
 use crate::db::dbterm::db_free_term;
 use crate::db::flxctr::FlxCtr;
 use crate::db::raw::hash_table::{
-    EXT_SEGSZ as EXT_SEGMENT, FIRST_SEGSZ as FIRST_SEGMENT, HashLocks, HashReadLock, HashWriteLock,
+    DB_HASH_LOCK_CNT, EXT_SEGSZ as EXT_SEGMENT, FIRST_SEGSZ as FIRST_SEGMENT, HashBp,
+    HashBpReleased, HashLocks, HashReadLock, HashWriteLock, LCK_AUTO_DEFAULT_NUMBER_OF_LOCKS,
     LCK_AUTO_MAX_LOCKS, NLOCKS_WITH_ITEM_COUNTERS, RESIZE_GROW, RESIZE_NORMAL, RESIZE_SHRINK,
     Segtab,
 };
 use crate::db::raw::{FixedDeletionState, FixedDeletions};
 use crate::db::{
-    DbTable, EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd, NITEMS_COUNTER_ID, StoredTerm,
-    TableType, WriteConcurrency, with_update_default,
+    DB_FINE_LOCKED, DB_FINE_LOCKED_AUTO, DB_FREQ_READ, DbTable, DbUpdateHandle, DbUpdateTerm,
+    DbUpdateU, EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd, NITEMS_COUNTER_ID,
+    StoredTerm, TableType, with_update_default,
 };
 use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // Slot state in erl_db_hash.c (match_traverse, match_traverse_continue), OTP-29.1.1.
@@ -204,46 +208,31 @@ enum HashNewObject {
     Revived,
 }
 
-/// The held record of a hash table from `db_lookup_dbterm_hash` to `db_finalize_dbterm_hash`.
+/// `DbUpdateHandle.bp` with `u.hash.lck_ctr` and the `DB_NEW_OBJECT`/`DB_INC_TRY_GROW` flags:
+/// the held bucket link of a hash table from `db_lookup_dbterm_hash` to
+/// `db_finalize_dbterm_hash`. The fixation, counters and resize state are `handle->tb`'s.
 // Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle) and erl_db_hash.c
 // (db_lookup_dbterm_hash), OTP-29.1.1.
-pub(super) struct HashDbHandle<'b> {
-    /// erts `handle->bp`: the bucket link of the record.
-    link: &'b mut Option<HashDbTerm>,
+pub(in crate::db) struct HashDbHandle<'b> {
+    bp: HashBp<'b>,
     new: HashNewObject,
-    slot: usize,
-    fixed: &'b AtomicUsize,
-    fixdel: &'b FixedDeletions,
-    counters: &'b FlxCtr,
-    locks: &'b HashLocks,
-    update: super::DbUpdateHandle,
 }
 
-/// The table work `db_finalize_dbterm_hash` leaves for after the stripe unlock.
-#[must_use]
-pub(super) struct HashDbFinalized {
-    nitems: isize,
-    grow: bool,
-    shrink: bool,
-    free: Option<HashDbTerm>,
-}
-
+/// The bucket walk of `db_lookup_dbterm_hash`: the link of the live record with `key`, or of
+/// the `default` object linked in for it.
 // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
-    bucket: &'b mut HashBucket,
+fn lookup_dbterm_link<'x>(
+    bucket: &'x mut HashBucket,
+    locks: &HashLocks,
     key: Term,
     hash: u64,
-    slot: usize,
     tb: &DbTable,
     default: Option<Term>,
-    fixed: &'b AtomicUsize,
-    fixdel: &'b FixedDeletions,
-    counters: &'b FlxCtr,
-    locks: &'b HashLocks,
-    heap: &mut H,
-) -> Result<Option<HashDbHandle<'b>>, EtsError> {
+    counters: &FlxCtr,
+    heap: &mut ProcessHeap,
+) -> Result<Option<(&'x mut Option<HashDbTerm>, HashNewObject)>, EtsError> {
     let keypos = tb.keypos();
     let mut link = &mut bucket.head;
     while link
@@ -261,105 +250,329 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
         let Some(default) = default else {
             return Ok(None);
         };
-        with_update_default(heap, keypos, key, default, |object| {
-            if let Some(node) = link.as_mut() {
-                StoredTerm::replace_from_input(counters, node, object, tb.is_compressed(), keypos)?;
-                node.prefix.set_pseudo_deleted(false);
-                add_nitems(counters, locks, hash, 1);
-                return Ok(HashNewObject::Revived);
-            }
-            let mut node = StoredTerm::copy_for_table::<crate::db::HashPrefix>(
-                Some(counters),
-                object,
-                tb.is_compressed(),
-                keypos,
-            )?;
-            node.prefix.set_hvalue(hash);
-            *link = Some(node);
-            Ok(HashNewObject::Appended)
-        })?
+        link_default(link, locks, (key, hash), tb, default, counters, heap)?
+    };
+    Ok(Some((link, new)))
+}
+
+/// The `obj` branch of `db_lookup_dbterm_hash`: the default with `key` put in replaces the
+/// pseudo-deleted record at `link`, or is appended there.
+// Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn link_default(
+    link: &mut Option<HashDbTerm>,
+    locks: &HashLocks,
+    (key, hash): (Term, u64),
+    tb: &DbTable,
+    default: Term,
+    counters: &FlxCtr,
+    heap: &mut ProcessHeap,
+) -> Result<HashNewObject, EtsError> {
+    let keypos = tb.keypos();
+    with_update_default(heap, keypos, key, default, |object| {
+        if let Some(node) = link.as_mut() {
+            StoredTerm::replace_from_input(counters, node, object, tb.is_compressed(), keypos)?;
+            node.prefix.set_pseudo_deleted(false);
+            add_nitems(counters, locks, hash, 1);
+            return Ok(HashNewObject::Revived);
+        }
+        let mut node = StoredTerm::copy_for_table::<crate::db::HashPrefix>(
+            Some(counters),
+            object,
+            tb.is_compressed(),
+            keypos,
+        )?;
+        node.prefix.set_hvalue(hash);
+        *link = Some(node);
+        Ok(HashNewObject::Appended)
+    })
+}
+
+/// `db_lookup_dbterm` of `db_hash`: `WLOCK_HASH` (a no-op under the table write lock), then
+/// hold the record of `key`, or of `obj` linked in when the key is absent. The stripe stays
+/// locked in the handle until `db_finalize_dbterm_hash`.
+// Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn db_lookup_dbterm_hash<'h, 'o>(
+    tb: &'h mut TableGuard<'_>,
+    key: Term,
+    obj: Option<Term>,
+    heap: &mut ProcessHeap,
+    handle: &'o mut MaybeUninit<DbUpdateHandle<'h>>,
+) -> Result<Option<&'o mut DbUpdateHandle<'h>>, EtsError> {
+    let counters = &tb.common().counters;
+    let hash = ets_hash(key);
+    let (table, found) = match tb {
+        TableGuard::Read(guard) => {
+            let guard: &'h TableReadGuard<'_> = guard;
+            let table = guard.db_table();
+            let fixed = &guard.common().fix_count;
+            let storage = guard.hash();
+            let lock = storage
+                .locks
+                .write(hash as usize, guard.hash_resize_state(), || {
+                    fixed.load(Ordering::Acquire) != 0
+                });
+            let slot = storage.slot_index(hash);
+            let found = HashBp::locked(storage, &storage.segtab, slot, lock, |bucket| {
+                lookup_dbterm_link(
+                    bucket,
+                    &storage.locks,
+                    key,
+                    hash,
+                    table,
+                    obj,
+                    counters,
+                    heap,
+                )
+            })?;
+            (table, found)
+        }
+        TableGuard::Write(guard) => {
+            let table = guard.db_table();
+            let found = HashBp::exclusive(guard.hash_mut(), |storage| {
+                let slot = storage.slot_index(hash);
+                let HashStorage { segtab, locks, .. } = storage;
+                lookup_dbterm_link(
+                    segtab.bucket_exclusive(slot),
+                    locks,
+                    key,
+                    hash,
+                    table,
+                    obj,
+                    counters,
+                    heap,
+                )
+            })?;
+            (table, found)
+        }
+    };
+    let Some((mut bp, new)) = found else {
+        return Ok(None);
     };
     // Both the existing and new records reach Ldone in db_lookup_dbterm_hash.
-    let update = super::DbUpdateHandle::new(link.as_ref().expect("the handle holds its record"));
-    Ok(Some(HashDbHandle {
-        link,
-        new,
-        slot,
-        fixed,
-        fixdel,
-        counters,
-        locks,
+    let update = DbUpdateTerm::new(bp.link().as_mut().expect("the handle holds its record"));
+    Ok(Some(handle.write(DbUpdateHandle {
+        tb: table,
         update,
-    }))
+        u: DbUpdateU::Hash(HashDbHandle { bp, new }),
+    })))
+}
+
+/// `db_finalize_dbterm` of `db_hash`: account a successful update, or undo the default
+/// insertion of a failed one, then `WUNLOCK_HASH` and grow or shrink the table.
+// Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn db_finalize_dbterm_hash(
+    ok: bool,
+    handle: &mut DbUpdateHandle<'_>,
+) -> Result<(), EtsError> {
+    let DbUpdateHandle { tb, update, u } = handle;
+    let tb: &DbTable = tb;
+    let DbUpdateU::Hash(handle) = u else {
+        unreachable!("db_hash method on a hash table handle")
+    };
+    if handle.new == HashNewObject::No && !update.must_resize() {
+        handle.bp.unlock();
+        return Ok(());
+    }
+    handle.finalize_flags(ok, update, tb)
 }
 
 impl HashDbHandle<'_> {
-    /// erts `handle->dbterm`.
-    #[inline(always)]
-    fn dbterm(&mut self) -> &mut HashDbTerm {
-        self.link.as_mut().expect("the handle holds its record")
-    }
-
-    #[inline(always)]
-    pub(super) fn record(&mut self) -> (&mut HashDbTerm, &mut super::DbUpdateHandle) {
-        (
-            self.link.as_mut().expect("the handle holds its record"),
-            &mut self.update,
-        )
-    }
-
-    /// Account a successful update, or undo the default insertion of a failed one.
+    /// The `DB_NEW_OBJECT`, `DB_MUST_RESIZE` and `DB_INC_TRY_GROW` cases of
+    /// `db_finalize_dbterm_hash`.
     // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn finalize(
+    #[cold]
+    #[inline(never)]
+    fn finalize_flags(
         &mut self,
         ok: bool,
+        update: &mut DbUpdateTerm,
         tb: &DbTable,
-    ) -> (Result<(), EtsError>, HashDbFinalized) {
-        let mut finalized = HashDbFinalized {
-            nitems: 0,
-            grow: false,
-            shrink: false,
-            free: None,
-        };
+    ) -> Result<(), EtsError> {
         let mut result = Ok(());
-        if self.update.must_resize() && (ok || self.new == HashNewObject::No) {
-            let counters = self.counters;
-            let (row, update) = self.record();
-            match update.finalize_resize(row, tb, counters) {
-                Ok(old) => finalized.free = Some(old),
-                Err(error) => result = Err(error),
-            }
+        let mut free_me = None;
+        if update.must_resize() && (ok || self.new == HashNewObject::No) {
+            result = self
+                .finalize_resize(update, tb)
+                .map(|old| free_me = Some(old));
         }
-        if (ok && result.is_ok()) || self.new == HashNewObject::No {
-            if self.new == HashNewObject::Appended {
-                let hash = self.dbterm().prefix.hvalue();
-                add_nitems(self.counters, self.locks, hash, 1);
-                finalized.nitems = nitems_estimate(self.counters, self.locks, hash);
-                finalized.grow = true;
-            }
-            return (result, finalized);
+        update.free_tmp();
+        if self.new != HashNewObject::No && !(ok && result.is_ok()) {
+            self.erase_new_object(tb);
+            return result;
         }
-        let hash = self.dbterm().prefix.hvalue();
-        let fixed_count = || self.fixed.load(Ordering::Acquire);
-        if fixed_count() != 0
-            && add_fixed_deletion(self.fixdel, self.counters, self.slot, fixed_count, 0)
-        {
-            self.dbterm().prefix.set_pseudo_deleted(true);
+        if self.new == HashNewObject::Appended {
+            self.inc_try_grow(tb);
         } else {
-            let mut node = self
-                .link
-                .take()
-                .expect("the failed update inserted this row");
-            *self.link = node.prefix.next.take();
-            finalized.free = Some(node);
+            self.bp.unlock();
+        }
+        if let Some(old) = free_me {
+            free_term(&tb.common().counters, old);
+        }
+        result
+    }
+
+    /// `DB_MUST_RESIZE`: copy the updated record into a new block of its new size.
+    // Port of erts/emulator/beam/erl_db_util.c (db_finalize_resize), OTP-29.1.1.
+    fn finalize_resize(
+        &mut self,
+        update: &mut DbUpdateTerm,
+        tb: &DbTable,
+    ) -> Result<HashDbTerm, EtsError> {
+        let row = self
+            .bp
+            .link()
+            .as_mut()
+            .expect("the handle holds its record");
+        update.finalize_resize(row, tb, &tb.common().counters)
+    }
+
+    /// `DB_INC_TRY_GROW`: count the linked-in default, `WUNLOCK_HASH`, then grow.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
+    fn inc_try_grow(&mut self, tb: &DbTable) {
+        let common = tb.common();
+        let (fixed, counters) = (&common.fix_count, &common.counters);
+        let (link, storage) = self.bp.parts();
+        let hash = link
+            .as_ref()
+            .expect("the handle holds its record")
+            .prefix
+            .hvalue();
+        add_nitems(counters, &storage.locks, hash, 1);
+        let nitems = nitems_estimate(counters, &storage.locks, hash);
+        match self.bp.release() {
+            HashBpReleased::Locked(storage) => {
+                storage.grow_after_insert(counters, nitems, fixed, tb.hash_resize_state())
+            }
+            HashBpReleased::Exclusive(storage) => {
+                storage.maybe_grow(counters, fixed.load(Ordering::Acquire) != 0, tb.keypos())
+            }
+        }
+    }
+
+    /// `DB_NEW_OBJECT` of a failed update: remove the default again (pseudo-delete it in a
+    /// fixed table), `WUNLOCK_HASH`, then shrink.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
+    fn erase_new_object(&mut self, tb: &DbTable) {
+        let common = tb.common();
+        let (fixed, counters) = (&common.fix_count, &common.counters);
+        let (link, storage) = self.bp.parts();
+        let hash = link
+            .as_ref()
+            .expect("the handle holds its record")
+            .prefix
+            .hvalue();
+        let fixed_count = || fixed.load(Ordering::Acquire);
+        let mut free_me = None;
+        if fixed_count() != 0
+            && add_fixed_deletion(
+                &storage.fixdel,
+                counters,
+                storage.slot_index(hash),
+                fixed_count,
+                0,
+            )
+        {
+            link.as_mut()
+                .expect("the handle holds its record")
+                .prefix
+                .set_pseudo_deleted(true);
+        } else {
+            let mut node = link.take().expect("the failed update inserted this row");
+            *link = node.prefix.next.take();
+            free_me = Some(node);
         }
         if self.new == HashNewObject::Revived {
-            add_nitems(self.counters, self.locks, hash, -1);
+            add_nitems(counters, &storage.locks, hash, -1);
         }
-        finalized.nitems = nitems_estimate(self.counters, self.locks, hash);
-        finalized.shrink = true;
-        (result, finalized)
+        let nitems = nitems_estimate(counters, &storage.locks, hash);
+        match self.bp.release() {
+            HashBpReleased::Locked(storage) => {
+                storage.shrink_after_delete_shared(counters, nitems, fixed, tb.hash_resize_state())
+            }
+            HashBpReleased::Exclusive(storage) => {
+                storage.shrink_after_delete(counters, tb.keypos(), fixed_count() != 0)
+            }
+        }
+        if let Some(node) = free_me {
+            free_term(counters, node);
+        }
+    }
+}
+
+/// The result of `db_calc_stats_hash`.
+// Port of erts/emulator/beam/erl_db_hash.h (DbHashStats), OTP-29.1.1.
+pub(super) struct DbHashStats {
+    pub(super) avg_chain_len: f32,
+    pub(super) std_dev_chain_len: f32,
+    pub(super) std_dev_expected: f32,
+    pub(super) max_chain_len: usize,
+    pub(super) min_chain_len: usize,
+    pub(super) kept_items: usize,
+}
+
+/// `db_print` of `db_hash`: the chain statistics and, with `show`, every bucket.
+// Port of erts/emulator/beam/erl_db_hash.c (db_print_hash), OTP-29.1.1.
+pub(super) fn db_print_hash(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'_>) {
+    use std::io::Write;
+    let storage = tb.hash();
+    let _ = writeln!(out, "Buckets: {}", storage.nactive());
+    let stats = storage.db_calc_stats_hash();
+    let _ = writeln!(
+        out,
+        "Chain Length Avg: {:.6}",
+        f64::from(stats.avg_chain_len)
+    );
+    let _ = writeln!(out, "Chain Length Max: {}", stats.max_chain_len);
+    let _ = writeln!(out, "Chain Length Min: {}", stats.min_chain_len);
+    let _ = writeln!(
+        out,
+        "Chain Length Std Dev: {:.6}",
+        f64::from(stats.std_dev_chain_len)
+    );
+    let _ = writeln!(
+        out,
+        "Chain Length Expected Std Dev: {:.6}",
+        f64::from(stats.std_dev_expected)
+    );
+    if tb.is_fixed() {
+        let _ = writeln!(out, "Fixed: {}", stats.kept_items);
+    } else {
+        let _ = writeln!(out, "Fixed: false");
+    }
+    if !show {
+        return;
+    }
+    let keypos = tb.keypos();
+    let compressed = tb.db_table().is_compressed();
+    for slot in 0..storage.nactive() {
+        storage.with_bucket(slot, |bucket| {
+            let mut list = bucket.head.as_deref();
+            if list.is_none() {
+                return;
+            }
+            let _ = write!(out, "{slot}: [");
+            while let Some(node) = list {
+                if node.prefix.pseudo_deleted() {
+                    out.push(b'*');
+                }
+                if compressed {
+                    out.extend_from_slice(b"key=");
+                    arinsal_term::printf_term::erts_printf_t(out, node.key(keypos), -1);
+                } else {
+                    let obj = crate::db::raw::hash_table::uncompressed_dbterm_tuple(node);
+                    arinsal_term::printf_term::erts_printf_t(out, obj, -1);
+                }
+                list = node.prefix.next.as_deref();
+                if list.is_some() {
+                    out.push(b',');
+                }
+            }
+            out.extend_from_slice(b"]\n");
+        });
     }
 }
 
@@ -626,19 +839,20 @@ impl HashStorage {
 
     /// Initialize the member at its final address in the table allocation.
     // Port of erts/emulator/beam/erl_db_hash.c (db_create_hash), OTP-29.1.1.
-    pub(super) fn db_create_hash(
-        &mut self,
-        counters: &FlxCtr,
-        write_concurrency: WriteConcurrency,
-        read_concurrency: bool,
-    ) {
-        let nlocks = match write_concurrency {
-            WriteConcurrency::Disabled => 1,
-            WriteConcurrency::Enabled | WriteConcurrency::Auto => 64,
-            WriteConcurrency::Fixed(count) => {
-                let count = count.max(NLOCKS_WITH_ITEM_COUNTERS);
-                1 << (usize::BITS - count.leading_zeros() - 1)
-            }
+    pub(super) fn db_create_hash(&mut self, counters: &FlxCtr, r#type: u32, nlocks: usize) {
+        let nlocks = if r#type & DB_FINE_LOCKED == 0 {
+            // Used as the slot increment even without fine locking.
+            1
+        } else if r#type & DB_FINE_LOCKED_AUTO != 0 {
+            LCK_AUTO_DEFAULT_NUMBER_OF_LOCKS
+        } else {
+            let nlocks = if nlocks == 0 {
+                DB_HASH_LOCK_CNT
+            } else {
+                nlocks
+            };
+            // Round down to a power of two.
+            (1 << (usize::BITS - nlocks.leading_zeros() - 1)).max(NLOCKS_WITH_ITEM_COUNTERS)
         };
         self.segtab.init_in_place(counters);
         let mut nslots = FIRST_SEGMENT;
@@ -646,7 +860,7 @@ impl HashStorage {
             self.segtab.alloc_seg(counters, nslots);
             nslots += EXT_SEGMENT;
         }
-        self.locks = HashLocks::new(counters, nlocks, read_concurrency);
+        self.locks = HashLocks::new(counters, nlocks, r#type & DB_FREQ_READ != 0);
         *self.nactive.get_mut() = nslots;
         *self.szm.get_mut() = nslots.next_power_of_two() - 1;
         self.set_nslots(counters, nslots);
@@ -761,110 +975,6 @@ impl HashStorage {
     fn with_bucket<R>(&self, slot: usize, visit: impl FnOnce(&HashBucket) -> R) -> Option<R> {
         let lock = self.locks.read(slot);
         (slot < self.nactive()).then(|| visit(self.segtab.bucket(slot, &lock)))
-    }
-
-    /// `WLOCK_HASH` then `db_lookup_dbterm_hash` on a fine-locked table. The stripe stays
-    /// locked in `lck` until the caller drops it after [`HashDbHandle::finalize`].
-    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn db_lookup_dbterm_shared<'s: 'l, 'l, H: HeapAlloc>(
-        &'s self,
-        counters: &'s FlxCtr,
-        lck: &'l mut Option<HashWriteLock<'s>>,
-        key: Term,
-        default: Option<Term>,
-        tb: &DbTable,
-        (fixed, resize_state): (&'l AtomicUsize, Option<&AtomicUsize>),
-        heap: &mut H,
-    ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
-        let hash = ets_hash(key);
-        let guard = lck.insert(self.locks.write(hash as usize, resize_state, || {
-            fixed.load(Ordering::Acquire) != 0
-        }));
-        let slot = self.slot_index(hash);
-        db_lookup_dbterm_hash(
-            self.segtab.bucket_mut(slot, guard),
-            key,
-            hash,
-            slot,
-            tb,
-            default,
-            fixed,
-            &self.fixdel,
-            counters,
-            &self.locks,
-            heap,
-        )
-    }
-
-    /// `db_lookup_dbterm_hash` under the table write lock.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn db_lookup_dbterm<'l, H: HeapAlloc>(
-        &'l mut self,
-        counters: &'l FlxCtr,
-        key: Term,
-        default: Option<Term>,
-        tb: &DbTable,
-        fixed: &'l AtomicUsize,
-        heap: &mut H,
-    ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
-        let hash = ets_hash(key);
-        let slot = self.slot_index(hash);
-        db_lookup_dbterm_hash(
-            self.segtab.bucket_exclusive(slot),
-            key,
-            hash,
-            slot,
-            tb,
-            default,
-            fixed,
-            &self.fixdel,
-            counters,
-            &self.locks,
-            heap,
-        )
-    }
-
-    /// The tail of `db_finalize_dbterm_hash` after `WUNLOCK_HASH` on a fine-locked table.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn db_finalize_dbterm_shared(
-        &self,
-        counters: &FlxCtr,
-        finalized: HashDbFinalized,
-        fixed: &AtomicUsize,
-        resize_state: Option<&AtomicUsize>,
-    ) {
-        if finalized.grow {
-            self.grow_after_insert(counters, finalized.nitems, fixed, resize_state);
-        } else if finalized.shrink {
-            self.shrink_after_delete_shared(counters, finalized.nitems, fixed, resize_state);
-        }
-        if let Some(node) = finalized.free {
-            free_term(counters, node);
-        }
-    }
-
-    /// The tail of `db_finalize_dbterm_hash` under the table write lock.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn db_finalize_dbterm(
-        &mut self,
-        counters: &FlxCtr,
-        finalized: HashDbFinalized,
-        fixed: &AtomicUsize,
-        keypos: usize,
-    ) {
-        if finalized.grow {
-            self.maybe_grow(counters, fixed.load(Ordering::Acquire) != 0, keypos);
-        } else if finalized.shrink {
-            self.shrink_after_delete(counters, keypos, fixed.load(Ordering::Acquire) != 0);
-        }
-        if let Some(node) = finalized.free {
-            free_term(counters, node);
-        }
     }
 
     /// Keep the key's write stripe held through the complete bucket mutation.
@@ -1332,6 +1442,28 @@ impl HashStorage {
         })
     }
 
+    /// The chain statistics of the active buckets.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_calc_stats_hash), OTP-29.1.1.
+    pub(super) fn db_calc_stats_hash(&self) -> DbHashStats {
+        let (lengths, kept_items) = self.chain_lengths();
+        let sum: usize = lengths.iter().sum();
+        let sq_sum: usize = lengths.iter().map(|length| length * length).sum();
+        // The moments are C floats; the expected deviation is double `sqrt` stored in a float.
+        let nactive = self.nactive() as f32;
+        let avg_chain_len = sum as f32 / nactive;
+        let std_dev_chain_len = ((sq_sum as f32 - avg_chain_len * sum as f32) / nactive).sqrt();
+        let std_dev_expected =
+            (f64::from(avg_chain_len) * (1.0 - 1.0 / f64::from(nactive))).sqrt() as f32;
+        DbHashStats {
+            avg_chain_len,
+            std_dev_chain_len,
+            std_dev_expected,
+            max_chain_len: lengths.iter().copied().max().unwrap_or(0),
+            min_chain_len: lengths.iter().copied().min().unwrap_or(0),
+            kept_items,
+        }
+    }
+
     /// Chain length and number of pseudo-deleted objects of every bucket.
     // Port of erts/emulator/beam/erl_db_hash.c (db_calc_stats_hash), OTP-29.1.1.
     pub(super) fn chain_lengths(&self) -> (Vec<usize>, usize) {
@@ -1533,8 +1665,7 @@ impl HashStorage {
         counters: &FlxCtr,
         reds: &mut isize,
         fixed: bool,
-        write_concurrency: WriteConcurrency,
-        read_concurrency: bool,
+        r#type: u32,
         resize_state: Option<&AtomicUsize>,
     ) {
         if fixed {
@@ -1550,31 +1681,13 @@ impl HashStorage {
         self.free_table_continue(counters, reds);
         if *reds >= 0 {
             self.segtab = Segtab::new();
-            self.db_create_hash(counters, write_concurrency, read_concurrency);
+            let nlocks = self.lock_count();
+            self.db_create_hash(counters, r#type, nlocks);
             self.reset_nitems(counters);
             if let Some(state) = resize_state {
                 state.store(RESIZE_NORMAL, Ordering::Relaxed);
             }
         }
-    }
-
-    pub(super) fn key_count(&self, keypos: usize) -> usize {
-        let mut count = 0;
-        for slot in 0..self.nactive() {
-            let _ = self.with_bucket(slot, |bucket| {
-                let mut keys = Vec::new();
-                for object in (HashIter {
-                    next: bucket.head.as_deref(),
-                }) {
-                    let key = object.key(keypos);
-                    if !keys.iter().any(|&old| arinsal_term::exact_eq(old, key)) {
-                        keys.push(key);
-                        count += 1;
-                    }
-                }
-            });
-        }
-        count
     }
 }
 
@@ -2697,17 +2810,10 @@ pub(super) fn db_delete_all_objects_hash(
         *holder = TermBuilder::new(p).int_from_i128(nitems as i128);
     }
     let fixed = tb.is_fixed();
-    let write_concurrency = tb.write_concurrency();
-    let read_concurrency = tb.read_concurrency();
+    let r#type = tb.common().r#type;
     let resize_state = tb.hash_resize_state();
-    tb.hash_mut().delete_all_objects_continue(
-        counters,
-        reds,
-        fixed,
-        write_concurrency,
-        read_concurrency,
-        resize_state,
-    );
+    tb.hash_mut()
+        .delete_all_objects_continue(counters, reds, fixed, r#type, resize_state);
 }
 
 #[cfg(test)]
@@ -2723,7 +2829,11 @@ mod concurrent_tests {
         arinsal_alloc::ethread::erts_thr_late_init(2, 4);
         let counters = FlxCtr::new(true);
         let mut storage = HashStorage::new();
-        storage.db_create_hash(&counters, WriteConcurrency::Auto, true);
+        storage.db_create_hash(
+            &counters,
+            crate::db::DB_SET | DB_FINE_LOCKED | DB_FINE_LOCKED_AUTO | DB_FREQ_READ,
+            0,
+        );
         let bucket = std::ptr::from_mut(storage.segtab.bucket_exclusive(11));
         storage.add_items(&counters, 11, 3);
         let request = AtomicUsize::new(RESIZE_NORMAL);
@@ -2769,7 +2879,7 @@ mod concurrent_tests {
         arinsal_difftest::start_test_allocators();
         let counters = FlxCtr::new(false);
         let mut storage = HashStorage::new();
-        storage.db_create_hash(&counters, WriteConcurrency::Disabled, false);
+        storage.db_create_hash(&counters, crate::db::DB_SET, 0);
         let mem_before = counters.read_approx(crate::db::MEM_COUNTER_ID);
         let table_memory = || counters.read_approx(crate::db::MEM_COUNTER_ID) - mem_before;
         let misc_before = crate::db::erts_get_ets_misc_mem_size();
