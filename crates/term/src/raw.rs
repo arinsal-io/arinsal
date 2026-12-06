@@ -26,6 +26,112 @@ pub(crate) use erl_bits::{copy_bits_fwd, with_unaligned_binary_bytes};
 pub use erl_map::{HxNodeArray, hashmap_from_array};
 pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
 
+/// `ErtsCodePtr`: an instruction or continuation pointer into BEAM/BeamAsm code (`const void *`).
+// Port of erts/emulator/beam/sys.h:465 (`typedef const void *ErtsCodePtr`),
+// beam_code.h, and erl_term.h:1373-1383 (`_is_legal_cp`, `make_cp`, `is_CP`, `cp_val`),
+// OTP-29.1.1.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ErtsCodePtr(*const core::ffi::c_void);
+
+impl ErtsCodePtr {
+    /// Null code pointer (`NULL`).
+    pub const NULL: Self = Self(core::ptr::null());
+
+    /// Construct a code pointer from a raw code address.
+    #[inline(always)]
+    pub const fn from_addr(addr: usize) -> Self {
+        Self(addr as *const core::ffi::c_void)
+    }
+
+    /// Construct a code pointer from a raw C pointer (`const void *`).
+    #[inline(always)]
+    pub const fn from_ptr(ptr: *const core::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+
+    /// Raw C pointer representation (`ErtsCodePtr` in FFI).
+    #[inline(always)]
+    pub const fn as_ptr(self) -> *const core::ffi::c_void {
+        self.0
+    }
+
+    /// Numeric code address (`0` when null).
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Whether this code pointer is null.
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Non-null numeric address, or `None` when null.
+    #[inline(always)]
+    pub fn non_null_addr(self) -> Option<usize> {
+        let addr = self.addr();
+        (addr != 0).then_some(addr)
+    }
+
+    /// `_is_legal_cp`: whether the low two tag bits (`_CPMASK`) are zero so this code pointer
+    /// can be stored as a tagged CP word on an Erlang stack.
+    // Port of erts/emulator/beam/erl_term.h:1373 (`_is_legal_cp`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn is_legal_cp(self) -> bool {
+        is_cp(self.addr() as u64)
+    }
+
+    /// `make_cp(x)`: encode a legal continuation pointer as a stack `Term`.
+    // Port of erts/emulator/beam/erl_term.h:1374-1376 (`make_cp`) and erl_term.c:214, OTP-29.1.1.
+    #[inline(always)]
+    pub fn make_cp(self) -> Term {
+        debug_assert!(
+            self.is_legal_cp(),
+            "make_cp: unaligned code pointer {:p}",
+            self.0
+        );
+        Term(self.addr() as u64)
+    }
+
+    /// `cp_val(x)`: decode a stack `Term` carrying a CP back into an `ErtsCodePtr`.
+    // Port of erts/emulator/beam/erl_term.h:1381-1383 (`cp_val`) and erl_term.c:215, OTP-29.1.1.
+    #[inline(always)]
+    pub fn from_cp(word: Term) -> Self {
+        debug_assert!(is_cp(word.0), "cp_val: word {:#x} is not a CP", word.0);
+        Self::from_addr(word.0 as usize)
+    }
+}
+
+impl Default for ErtsCodePtr {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::NULL
+    }
+}
+
+/// `is_CP(x)`: whether a raw word has the continuation-pointer tag bits (`0b00`) used by erts.
+// Port of erts/emulator/beam/erl_term.h:1378-1379 (`is_CP`), OTP-29.1.1.
+#[inline(always)]
+pub const fn is_cp(word: u64) -> bool {
+    word & 3 == 0
+}
+
+/// `make_cp(x)`: encode a legal continuation pointer as a stack `Term`.
+// Port of erts/emulator/beam/erl_term.h:1374-1376 (`make_cp`) and erl_term.c:214, OTP-29.1.1.
+#[inline(always)]
+pub fn make_cp(ptr: ErtsCodePtr) -> Term {
+    ptr.make_cp()
+}
+
+/// `cp_val(x)`: decode a stack `Term` carrying a CP back into an `ErtsCodePtr`.
+// Port of erts/emulator/beam/erl_term.h:1381-1383 (`cp_val`) and erl_term.c:215, OTP-29.1.1.
+#[inline(always)]
+pub fn cp_val(word: Term) -> ErtsCodePtr {
+    ErtsCodePtr::from_cp(word)
+}
+
 impl ProcessHeap {
     /// Allocate `words`, with `extra` available if allocation needs a new fragment.
     // Port of erts/emulator/beam/erl_vm.h:154-160 (HAllocX), OTP-29.1.1.
@@ -1788,6 +1894,16 @@ pub fn boxed_header(term: Term) -> Option<u64> {
     (term.0 & 3 == 2).then(|| read_tagged(term.0, -2))
 }
 
+/// Word at `word_index` of a live boxed object (`0` is the header word).
+///
+/// Contract: `term` is a live boxed term (`term.0 & 3 == 2`) with at least
+/// `word_index + 1` initialized words.
+// Port of erts/emulator/beam/erl_term.h (`boxed_val(term)[word_index]`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn boxed_word(term: Term, word_index: usize) -> u64 {
+    read_tagged(term.0, (word_index * size_of::<u64>()) as i64 - 2)
+}
+
 /// `erts_msgq_eq_recv_mark_id__`: the same word, or two boxed things (internal refs or
 /// bignums) with the same header and data words.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2092-2120 (erts_msgq_eq_recv_mark_id__),
@@ -2398,6 +2514,17 @@ pub(crate) fn eq_array_words<'a>(left: u64, right: u64, count: usize) -> (&'a [u
             std::slice::from_raw_parts(right as *const u64, count),
         )
     }
+}
+
+/// Payload word slices `[1..=len]` of two live boxed objects (tuple elements or bignum digits).
+// Port of erts/emulator/beam/utils.c (eq, ARITYVAL_SUBTAG and BIG_SUBTAG), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn eq_boxed_payload_words<'a>(
+    left: Term,
+    right: Term,
+    len: usize,
+) -> (&'a [u64], &'a [u64]) {
+    eq_array_words(left.0.wrapping_add(6), right.0.wrapping_add(6), len)
 }
 
 /// Selects the term array of two map objects after matching their headers and sizes.
@@ -3190,5 +3317,36 @@ mod word_stack_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn erts_code_ptr_make_cp_and_cp_val_match_erl_term_h() {
+        use crate::{ErtsCodePtr, Term, cp_val, is_cp, make_cp};
+
+        assert_eq!(
+            std::mem::size_of::<ErtsCodePtr>(),
+            std::mem::size_of::<*const core::ffi::c_void>()
+        );
+        assert_eq!(
+            std::mem::align_of::<ErtsCodePtr>(),
+            std::mem::align_of::<*const core::ffi::c_void>()
+        );
+        assert!(ErtsCodePtr::NULL.is_null());
+        assert_eq!(ErtsCodePtr::NULL.non_null_addr(), None);
+        assert!(ErtsCodePtr::NULL.is_legal_cp());
+        assert_eq!(cp_val(make_cp(ErtsCodePtr::NULL)), ErtsCodePtr::NULL);
+
+        let aligned = ErtsCodePtr::from_addr(0x1004);
+        assert!(!aligned.is_null());
+        assert_eq!(aligned.non_null_addr(), Some(0x1004));
+        assert!(aligned.is_legal_cp());
+        let cp = make_cp(aligned);
+        assert!(is_cp(cp.tagged_word()));
+        assert_eq!(cp_val(cp), aligned);
+
+        let unaligned = ErtsCodePtr::from_addr(0x1001);
+        assert!(!unaligned.is_legal_cp());
+        assert!(!is_cp(0x1001));
+        assert!(!is_cp(Term::NIL.tagged_word()));
     }
 }

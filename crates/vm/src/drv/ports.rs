@@ -35,7 +35,7 @@ impl PortRunQueue {
 
     /// Port of erts/emulator/beam/erl_port.h:209-224 (erts_init_runq_port,
     /// erts_set_runq_port), OTP-29.1.1.
-    pub(crate) fn set(&self, queue: &crate::run_queue::ProcQueues) {
+    pub(crate) fn set(&self, queue: &crate::run_queue::ErtsRunQueue) {
         self.queue.store(
             std::ptr::from_ref(queue).cast_mut().cast(),
             Ordering::Relaxed,

@@ -32,7 +32,7 @@ pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
     // SAFETY: the scheduled process holds MAIN for the instruction pointer, current MFA,
     // NIF trap-wrapper slot and heap allocator fields used here.
     unsafe {
-        let i = (*p).heap.abi.i as usize;
+        let i = (*p).heap.abi.i.addr();
         let mut current = (*p).heap.abi.current;
         if current.is_null()
             && let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(i)
@@ -512,10 +512,7 @@ pub(crate) fn free_after_thread_progress(session: &ErtsTraceSession) {
         session.state.load(Ordering::Acquire),
         super::TRACE_SESSION_DEAD
     );
-    let runtime = session.runtime.expect("dynamic session has a runtime");
-    let scheduler = runtime
-        .scheduler()
-        .expect("session free is scheduled before scheduler shutdown");
+    let scheduler = crate::erl_process::erts_scheduler();
     let address = std::ptr::from_ref(session) as usize;
     let later_op = std::ptr::addr_of!(session.later_op).cast_mut();
     scheduler.erts_schedule_thr_prgr_later_op(free_session_later, address as *mut (), later_op);

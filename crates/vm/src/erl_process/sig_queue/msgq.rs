@@ -454,7 +454,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     /// Bytes charged for the inner queue, including any receive markers.
     // Port of erts/emulator/beam/erl_process_dump.c (erts_process_memory) and
     // erl_proc_sig_queue.c (erts_proc_sig_signal_size, ERTS_SIG_Q_OP_RECV_MARK), OTP-29.1.1.
-    pub(crate) fn memory_bytes(&mut self, runtime: &crate::process::Runtime) -> usize {
+    pub(crate) fn memory_bytes(&mut self) -> usize {
         let word = std::mem::size_of::<arinsal_term::Term>();
         let mut size = 0;
         let mut next = self.q().first;
@@ -468,7 +468,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
                 let message = OwnedSignal::<T>::message_words_mut_of(node);
                 if message.data.is_some() {
                     let words = if message.is_external() {
-                        crate::process::erts_msg_attached_data_size_aux(message, runtime)
+                        crate::process::erts_msg_attached_data_size_aux(message)
                     } else {
                         OwnedSignal::<T>::attached_heap_frag_size_of(node)
                     };

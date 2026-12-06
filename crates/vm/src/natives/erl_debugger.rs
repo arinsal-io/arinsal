@@ -7,7 +7,6 @@ use crate::module::ModuleInstance;
 use crate::natives::bif::{
     bif_error, erts_bif_prep_error, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
-use crate::process::Runtime;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{Term, TermKind, exc, from_owned, global_atoms, size_object, to_owned};
 use std::collections::BTreeMap;
@@ -298,9 +297,8 @@ fn register(p: &mut crate::CP<'_>, term: Term) -> Term {
     };
     let held = raw::debugger_rwlock();
     let result = if raw::debugger_pid().is_some_and(|old_pid| {
-        crate::erl_init::erts_globals()
-            .scheduler()
-            .is_ok_and(|scheduler| scheduler.erts_proc_lookup(old_pid))
+        crate::erl_process::erts_scheduler_if_started()
+            .is_some_and(|scheduler| scheduler.erts_proc_lookup(old_pid))
     }) {
         O::Tuple(vec![
             O::Atom("error".into()),
@@ -333,9 +331,8 @@ fn unregister(p: &mut crate::CP<'_>, term: Term, session: Term) -> Term {
 // Port of erts/emulator/beam/erl_debugger.c:191-204, OTP-29.1.1.
 fn whereis() -> Term {
     if let Some(pid) = raw::debugger_pid()
-        && crate::erl_init::erts_globals()
-            .scheduler()
-            .is_ok_and(|scheduler| scheduler.erts_proc_lookup(pid))
+        && crate::erl_process::erts_scheduler_if_started()
+            .is_some_and(|scheduler| scheduler.erts_proc_lookup(pid))
     {
         return Term::from(pid);
     }
@@ -346,7 +343,6 @@ fn whereis() -> Term {
 struct FinishLineBpInner {
     /// `finish_line_bp.process`.
     process: Option<crate::ProcRef>,
-    runtime: Option<&'static Runtime>,
     instance: Option<&'static ModuleInstance>,
     line: u32,
     enable: bool,
@@ -356,7 +352,6 @@ struct FinishLineBpInner {
 static FINISH_LINE_BP: raw::FinishBpState<FinishLineBpInner> =
     raw::FinishBpState::new(FinishLineBpInner {
         process: None,
-        runtime: None,
         instance: None,
         line: 0,
         enable: false,
@@ -367,7 +362,6 @@ static FINISH_LINE_BP: raw::FinishBpState<FinishLineBpInner> =
 struct FinishDebugBpInner {
     /// `finish_debug_bp.process`.
     process: Option<crate::ProcRef>,
-    runtime: Option<&'static Runtime>,
     functions: Vec<crate::trace_bp::BpFunction>,
     enabled: bool,
     stage: u32,
@@ -376,18 +370,17 @@ struct FinishDebugBpInner {
 static FINISH_DEBUG_BP: raw::FinishBpState<FinishDebugBpInner> =
     raw::FinishBpState::new(FinishDebugBpInner {
         process: None,
-        runtime: None,
         functions: Vec::new(),
         enabled: false,
         stage: 0,
     });
 
-fn schedule_barrier(runtime: &'static Runtime, barrier: &ErtsCodeBarrier, finisher: fn(*mut ())) {
-    match runtime.scheduler() {
-        Ok(_) => {
+fn schedule_barrier(barrier: &ErtsCodeBarrier, finisher: fn(*mut ())) {
+    match crate::erl_process::erts_scheduler_if_started() {
+        Some(_) => {
             crate::code_ix::erts_schedule_code_barrier(barrier, finisher, std::ptr::null_mut())
         }
-        Err(_) => finisher(std::ptr::null_mut()),
+        None => finisher(std::ptr::null_mut()),
     }
 }
 
@@ -397,7 +390,7 @@ fn yield_return(p: &mut crate::CP<'_>, result: Term) -> Term {
 
 /// Port of erts/emulator/beam/erl_debugger.c:276-315 (`line_breakpoint_finisher`).
 fn line_breakpoint_finisher(_ignored: *mut ()) {
-    let (first, runtime, kept) = FINISH_LINE_BP.with_pending(|inner| {
+    let (first, kept) = FINISH_LINE_BP.with_pending(|inner| {
         if inner.stage == 0 {
             inner.stage = 1;
             inner
@@ -407,27 +400,23 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
                 .code()
                 .native()
                 .set_line_breakpoint(inner.line, inner.enable);
-            return (true, inner.runtime, None);
+            return (true, None);
         }
-        (false, inner.runtime.take(), inner.process.take())
+        (false, inner.process.take())
     });
     if first {
-        if let Some(runtime) = runtime {
-            schedule_barrier(runtime, &FINISH_LINE_BP.barrier, line_breakpoint_finisher);
-        }
+        schedule_barrier(&FINISH_LINE_BP.barrier, line_breakpoint_finisher);
         return;
     }
-    if let Some(runtime) = runtime {
-        crate::code_ix::release_code_mod_permission();
-        if let Some(p) = kept {
-            crate::suspend::erts_resume_kept(runtime, p);
-        }
+    crate::code_ix::release_code_mod_permission();
+    if let Some(p) = kept {
+        crate::suspend::erts_resume_kept(p);
     }
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:206-266 (`debug_bp_finisher`).
 fn debug_bp_finisher(_ignored: *mut ()) {
-    let (stage, runtime) = FINISH_DEBUG_BP.with_pending(|inner| {
+    let stage = FINISH_DEBUG_BP.with_pending(|inner| {
         let stage = inner.stage;
         inner.stage += 1;
         match stage {
@@ -439,26 +428,22 @@ fn debug_bp_finisher(_ignored: *mut ()) {
             3 => crate::trace_bp::erts_free_breakpoints(),
             _ => {}
         }
-        (stage, inner.runtime)
+        stage
     });
     match stage {
         0..=2 => {
-            if let Some(runtime) = runtime {
-                schedule_barrier(runtime, &FINISH_DEBUG_BP.barrier, debug_bp_finisher);
-            }
+            schedule_barrier(&FINISH_DEBUG_BP.barrier, debug_bp_finisher);
         }
         _ => {
-            let (runtime, kept) = FINISH_DEBUG_BP.with_pending(|inner| {
+            let kept = FINISH_DEBUG_BP.with_pending(|inner| {
                 inner.functions.clear();
                 inner.stage = 0;
                 inner.enabled = false;
-                (inner.runtime.take(), inner.process.take())
+                inner.process.take()
             });
-            if let Some(runtime) = runtime {
-                crate::code_ix::release_code_mod_permission();
-                if let Some(p) = kept {
-                    crate::suspend::erts_resume_kept(runtime, p);
-                }
+            crate::code_ix::release_code_mod_permission();
+            if let Some(p) = kept {
+                crate::suspend::erts_resume_kept(p);
             }
         }
     }
@@ -484,7 +469,6 @@ fn breakpoint(p: &mut crate::CP<'_>, module: Term, line: Term, enable: Term) -> 
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
-    let runtime = crate::erl_init::erts_globals();
     if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
         return erts_bif_yield_ret(
             p,
@@ -532,7 +516,6 @@ fn breakpoint(p: &mut crate::CP<'_>, module: Term, line: Term, enable: Term) -> 
     }
     FINISH_LINE_BP.with_pending(|inner| {
         inner.process = Some(p.proc_ptr().erts_proc_inc_refc());
-        inner.runtime = Some(runtime);
         inner.instance = Some(instance);
         inner.line = line;
         inner.enable = enable;
@@ -658,8 +641,8 @@ fn stack_frames(p: &mut crate::CP<'_>, pid_term: Term, max_size: Term) -> Term {
     else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let runtime = crate::erl_init::erts_globals();
-    let Some(frames) = runtime.inspect_suspended(pid, |target| inspect_frames(target, max_size))
+    let Some(frames) =
+        crate::process::inspect_suspended(pid, |target| inspect_frames(target, max_size))
     else {
         return Term::atom(arinsal_term::atoms::RUNNING);
     };
@@ -688,8 +671,7 @@ fn peek_stack_frame_slot(
     ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let runtime = crate::erl_init::erts_globals();
-    let Some(value) = runtime.inspect_suspended(pid, |target| {
+    let Some(value) = crate::process::inspect_suspended(pid, |target| {
         inspect_frames(target, max_size)
             .iter()
             .find(|frame_info| frame_number(frame_info) == Some(frame))
@@ -708,8 +690,8 @@ fn xregs_count(p: &mut crate::CP<'_>, pid_term: Term) -> Term {
     let Some(pid) = inspect_pid(p.process(), pid_term) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let runtime = crate::erl_init::erts_globals();
-    let Some(count) = runtime.inspect_suspended(pid, crate::process::switched_out_live) else {
+    let Some(count) = crate::process::inspect_suspended(pid, crate::process::switched_out_live)
+    else {
         return Term::atom(arinsal_term::atoms::RUNNING);
     };
     Term::small(count as i64).unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))
@@ -729,8 +711,7 @@ fn peek_xreg(
     ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let runtime = crate::erl_init::erts_globals();
-    let Some(value) = runtime.inspect_suspended(pid, |target| {
+    let Some(value) = crate::process::inspect_suspended(pid, |target| {
         (register < crate::process::switched_out_live(target))
             .then(|| target.arg_reg()[register])
             .map(|term| limit_term(term, max_size))
@@ -763,7 +744,7 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
     // erts `c_p->i`.
     let mut current = process
         .native_pc()
-        .or_else(|| Some(process.heap.abi.i as usize).filter(|&pc| pc != 0))
+        .or_else(|| process.heap.abi.i.non_null_addr())
         .unwrap_or(0);
     // Only the top frame, the current pc, is not a return address.
     let mut current_is_return = false;
@@ -774,9 +755,10 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
     while let Some(word) = process.stack_get(stack_index) {
         stack_index += 1;
         let raw = word.tagged_word() as usize;
-        let normal_exit = raw == crate::beam_jit_main::beam_normal_exit();
+        let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
         reached_exit |= normal_exit;
-        let breakpoint_cleanup = raw == crate::beam_jit_main::beam_i_line_breakpoint_cleanup();
+        let breakpoint_cleanup =
+            raw == crate::beam_jit_main::beam_i_line_breakpoint_cleanup().addr();
         // A trace frame's return address is a CP like any other (erts `is_CP`), of no
         // function (erts_internal_fun_description_from_pc); its data words are its slots.
         let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
@@ -832,12 +814,13 @@ fn renumber_frames(frames: &mut [O]) {
 /// Function info of a native pc; a return address is moved back into its call instruction.
 // Port of erts/emulator/beam/erl_debugger.c:660-716 (stack_frame_fun_info), OTP-29.1.1.
 fn function_info_native(address: usize, is_return_address: bool) -> O {
-    if address == crate::beam_jit_main::beam_normal_exit() {
+    if address == crate::beam_jit_main::beam_normal_exit().addr() {
         // Port of erts/emulator/beam/erl_process.c:14938-14953
         // (erts_internal_fun_description_from_pc), OTP-29.1.1.
         return O::Atom("<terminate process normally>".into());
     }
-    if is_return_address && address == crate::beam_jit_main::beam_i_line_breakpoint_cleanup() {
+    if is_return_address && address == crate::beam_jit_main::beam_i_line_breakpoint_cleanup().addr()
+    {
         // Port of erts/emulator/beam/erl_process.c:14945-14946, OTP-29.1.1.
         return O::Atom("<breakpoint>".into());
     }
@@ -888,7 +871,7 @@ fn push_frame(
 ) {
     // erl_debugger.c stack_frame_fun_info: the current pc `beam_run_process` (a process
     // parked by `hibernate/3`) is the function in `rp->current`, without a location.
-    let info = if !return_address && address == crate::beam_jit_main::beam_run_process() {
+    let info = if !return_address && address == crate::beam_jit_main::beam_run_process().addr() {
         let mut fi = std::mem::MaybeUninit::uninit();
         let current = process.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
         fun_info(crate::beam_ranges::erts_set_current_function(
@@ -1001,9 +984,7 @@ fn notify_breakpoint_hit(p: &mut crate::CP<'_>, mfa: Term, line: Term, resume: T
     let Some(debugger) = raw::debugger_pid() else {
         return Term::atom(arinsal_term::atoms::NOPROC);
     };
-    let scheduler = crate::erl_init::erts_globals()
-        .scheduler()
-        .expect("debugger runs on a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     if !scheduler.erts_proc_lookup(debugger) {
         return Term::atom(arinsal_term::atoms::NOPROC);
     }
@@ -1033,7 +1014,6 @@ fn debug_breakpoint(p: &mut crate::CP<'_>, pattern: Term, enable: Term) -> Term 
     let Some((mfa, specified)) = crate::trace_bp::get_bp_mfa(pattern) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let runtime = crate::erl_init::erts_globals();
     if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
         return erts_bif_yield_ret(p, crate::bif_table::BIF_ERTS_DEBUG_BREAKPOINT_2, &trap_args);
     }
@@ -1047,7 +1027,6 @@ fn debug_breakpoint(p: &mut crate::CP<'_>, pattern: Term, enable: Term) -> Term 
     };
     FINISH_DEBUG_BP.with_pending(|inner| {
         inner.process = Some(p.proc_ptr().erts_proc_inc_refc());
-        inner.runtime = Some(runtime);
         inner.functions = functions;
         inner.enabled = enabled;
         inner.stage = 0;

@@ -77,8 +77,7 @@ impl crate::Process {
     pub unsafe fn erts_pause_bif_timers(&self, esdp: &crate::ErtsSchedulerData) {
         #[cfg(debug_assertions)]
         assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
-        esdp.run_queue
-            .pause_bif_timers(esdp, self, &mut self.lock_btm());
+        crate::pause_bif_timers(esdp, self, &mut self.lock_btm());
     }
 }
 
@@ -92,7 +91,7 @@ impl crate::ProcRef {
     pub unsafe fn erts_resume_paused_bif_timers(&self, esdp: &crate::ErtsSchedulerData) {
         #[cfg(debug_assertions)]
         assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
-        esdp.run_queue.resume_bif_timers(esdp, self.ptr());
+        crate::resume_bif_timers(esdp, self.ptr());
     }
 }
 
@@ -348,14 +347,8 @@ impl Scheduler {
     pub fn erts_debug_bif_timer_foreach<R>(&self, f: impl Fn(Term) -> R) -> Vec<R> {
         let mut results = Vec::new();
         self.with_thread_progress_blocked(|| {
-            for slot in self.inner.scheduler_data {
-                let esdp = slot.get();
-                // SAFETY: the thread-progress block waits for the scheduler, which installs
-                // its permanent service before registering. The block excludes service mutations.
-                let esdp = unsafe { esdp.as_ref() };
-                if let Some(service) = esdp.and_then(|esdp| esdp.timer_service()) {
-                    // SAFETY: every writer of the wheel and of BIF timer messages is either
-                    // this scheduler or a scheduler stopped by the thread progress block.
+            for esdp in crate::sched_data_key::erts_normal_schedulers() {
+                if let Some(service) = esdp.timer_service() {
                     results.extend(service.bif_timer_messages().into_iter().map(&f));
                 }
             }
@@ -1307,19 +1300,11 @@ pub(crate) fn handle_canceled_queue(
 
 // Port of erts/emulator/beam/erl_hl_timer.c:1769-1775 (queue_canceled_timer), OTP-29.1.1.
 pub(crate) fn queue_canceled_timer(
-    scheduler_data: &crate::SchedulerSlot,
+    target: &crate::ErtsSchedulerData,
     source_scheduler_no: usize,
     rsched_id: usize,
     timer: TimerPtr,
 ) -> bool {
-    let target = scheduler_data.get();
-    assert!(
-        !target.is_null(),
-        "the timer's scheduler data is initialized"
-    );
-    // SAFETY: the owner installs its permanent service before publishing any timer. Only the
-    // immutable service pointer and the queue's atomic tail are accessed remotely here.
-    let target = unsafe { &*target };
     let service = target
         .timer_service()
         .expect("canceled timers are owned by a normal scheduler");

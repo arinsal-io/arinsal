@@ -63,11 +63,11 @@ pub(crate) fn erts_enif_send_copy(
     try_heap: bool,
     queue: impl FnOnce(MessageNode, bool),
 ) -> usize {
-    let literals = arinsal_term::copy_literal_areas();
-    let words = if msg.is_pointer() {
-        arinsal_term::size_object_litopt(msg, &literals)
+    let (words, literals) = if msg.is_pointer() {
+        let literals = arinsal_term::copy_literal_areas();
+        (arinsal_term::size_object_litopt(msg, &literals), literals)
     } else {
-        0
+        (0, arinsal_term::LiteralAreas::empty())
     };
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     let mut state = rp.proc_state().load(std::sync::atomic::Ordering::Relaxed);

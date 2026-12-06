@@ -1,7 +1,7 @@
 // Port of erts/emulator/beam/erl_nif.c and erts/emulator/sys/common/erl_check_io.c.
 //! NIF entry points that call directly into emulator process, port, and poll structures.
 
-use arinsal_term::{Term, size_object};
+use arinsal_term::Term;
 use std::ffi::{c_int, c_void};
 use std::hint::black_box;
 use std::sync::atomic::Ordering;
@@ -62,10 +62,7 @@ pub extern "C" fn enif_send(
         let Some(to) = crate::Pid::from_term(receiver) else {
             return 0;
         };
-        let Some(runtime) = super::runtime() else {
-            return 0;
-        };
-        let Ok(scheduler) = runtime.scheduler() else {
+        let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
             return 0;
         };
         let tracee = arinsal_nif::env_tracee(env);
@@ -112,15 +109,18 @@ pub extern "C" fn enif_send(
             };
             let mut copy_sz = 0;
             if !msg_env.is_null() {
-                let mut token = undefined;
-                if !c_p.is_null() {
-                    // `SEQ_TRACE_TOKEN(c_p)`: NIL, or the token after its serial update.
-                    token = crate::seq_trace::on_send(c_p, receiver, msg);
-                    if token != Term::NIL {
-                        copy_sz += size_object(token);
-                        token = arinsal_nif::enif_make_copy(msg_env, token);
+                let token = if let Some(sender) = sender {
+                    // `SEQ_TRACE_TOKEN(c_p)`: NIL, or the token after its serial update,
+                    // copied once into `msg_env` (`make_copy(msg_env, stoken, &copy_sz)`).
+                    if crate::seq_trace::has_token(sender) {
+                        let stoken = crate::seq_trace::on_send(c_p, receiver, msg);
+                        arinsal_nif::make_copy_counted(msg_env, stoken, &mut copy_sz)
+                    } else {
+                        Term::NIL
                     }
-                }
+                } else {
+                    undefined
+                };
                 // `erts_create_message_from_nif_env`: the heap fragments of `msg_env` become
                 // the message and the environment keeps none.
                 let mut mp = crate::process::Message::from_nif_env(

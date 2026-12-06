@@ -109,7 +109,7 @@ impl crate::CP<'_> {
                 crate::port::demonitor_port(pid, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
-                crate::dist::demonitor_remote(crate::erl_init::erts_globals(), pid, origin);
+                crate::dist::demonitor_remote(pid, origin);
             }
             _ => {}
         }
@@ -226,11 +226,7 @@ impl crate::CP<'_> {
                 };
                 // erl_proc_sig_queue.c:6191-6196: decode a priority message before insertion.
                 cnt += 50;
-                if !erts_proc_sig_decode_dist(
-                    Some(crate::erl_init::erts_globals()),
-                    message.as_ptr(),
-                    true,
-                ) {
+                if !erts_proc_sig_decode_dist(message.as_ptr(), true) {
                     if prio_alias_deactivated {
                         self.prio_item_deleted(crate::receive::PrioItemType::Alias);
                     }
@@ -365,7 +361,7 @@ impl crate::CP<'_> {
         }
         match new_state.as_atom() {
             Some(arinsal_term::atoms::OFF_HEAP) => {
-                let scheduler = crate::erl_init::erts_globals().scheduler()?;
+                let scheduler = crate::erl_process::try_erts_scheduler()?;
                 let me = self
                     .process()
                     .self_pid()
@@ -380,7 +376,7 @@ impl crate::CP<'_> {
                 }
             }
             Some(arinsal_term::atoms::ON_HEAP) => {
-                let scheduler = crate::erl_init::erts_globals().scheduler()?;
+                let scheduler = crate::erl_process::try_erts_scheduler()?;
                 self.set_on_heap_msgq(scheduler);
                 let abi = &mut self.heap_mut().abi;
                 if abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {

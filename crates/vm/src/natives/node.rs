@@ -63,11 +63,10 @@ fn setnode(
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
-    let runtime = crate::erl_init::erts_globals();
     let Some(net_kernel) = crate::register::whereis_proc_str("net_kernel") else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Ok(scheduler) = runtime.scheduler() else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return erts_bif_prep_error(p, exc::EXC_UNDEF);
     };
     // erts_thr_progress_block() .. erts_thr_progress_unblock() (dist.c:5018,5058): no managed
@@ -129,7 +128,7 @@ fn setnode(
                 .unwrap_or(false)
         };
         if success {
-            let _ = crate::dist::send_nodes_monitor_events(std::mem::take(&mut events));
+            crate::dist::send_nodes_monitor_events(std::mem::take(&mut events));
         }
     });
     if !success {
@@ -345,14 +344,7 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
         Some(TRUE) => {
             let dep = node_tables::find_or_insert_dist_entry_atom(name);
             if node != local_node_term() {
-                let prepared = match crate::dist::dsig_prepare_locked(p, &dep, async_connect, true)
-                {
-                    Ok(prepared) => prepared,
-                    Err(freason) => {
-                        return erts_bif_prep_error(p, freason);
-                    }
-                };
-                match prepared {
+                match crate::dist::dsig_prepare_locked(p, &dep, async_connect, true) {
                     Ok(entry)
                         if async_connect || entry.state == node_tables::ConnState::Connected =>
                     {
@@ -427,9 +419,8 @@ pub(crate) extern "C" fn monitor_node_3(c_p: *mut ProcessHeader, reg: *mut u64, 
 
 fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:4309 (halt/2), OTP-29.1.1.
-    let (flush, flush_timeout) = match halt_options(p, options) {
-        Ok(opts) => opts,
-        Err(freason) => return erts_bif_prep_error(p, freason),
+    let Some((flush, flush_timeout)) = halt_options(p, options) else {
+        return Term::NON_VALUE;
     };
     let Some(code) = owned(code) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
@@ -491,26 +482,35 @@ fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
     )
 }
 
-fn halt_options(p: &mut crate::CP<'_>, options: Term) -> Result<(bool, Option<u32>), u64> {
+/// The option list of `halt/2`; `None` is its `BIF_ERROR`, with `p->freason` already set.
+// Port of erts/emulator/beam/bif.c (halt_2, option parsing), OTP-29.1.1.
+fn halt_options(p: &mut crate::CP<'_>, options: Term) -> Option<(bool, Option<u32>)> {
     let Some(options) = owned(options) else {
-        return Err(exc::EXC_BADARG);
+        erts_bif_prep_error(p, exc::EXC_BADARG);
+        return None;
     };
     let (elems, tail) = match &options {
-        OwnedTerm::Nil => return Ok((true, None)),
+        OwnedTerm::Nil => return Some((true, None)),
         OwnedTerm::List { elems, tail } => (elems, tail),
-        _ => return Err(badopt(p)),
+        _ => {
+            badopt(p);
+            return None;
+        }
     };
     if **tail != OwnedTerm::Nil {
-        return Err(badopt(p));
+        badopt(p);
+        return None;
     }
     let mut flush = true;
     let mut flush_timeout = None;
     for option in elems {
         let OwnedTerm::Tuple(parts) = option else {
-            return Err(badopt(p));
+            badopt(p);
+            return None;
         };
         if parts.len() != 2 {
-            return Err(badopt(p));
+            badopt(p);
+            return None;
         }
         match (&parts[0], &parts[1]) {
             (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
@@ -529,17 +529,19 @@ fn halt_options(p: &mut crate::CP<'_>, options: Term) -> Result<(bool, Option<u3
                 flush_timeout = Some(*value as u32)
             }
             (OwnedTerm::Atom(name), OwnedTerm::BigInt(value)) if name == "flush_timeout" => {
-                flush_timeout = Some(
-                    value
-                        .to_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| badopt(p))?,
-                )
+                let Some(timeout) = value.to_u64().and_then(|n| u32::try_from(n).ok()) else {
+                    badopt(p);
+                    return None;
+                };
+                flush_timeout = Some(timeout)
             }
-            _ => return Err(badopt(p)),
+            _ => {
+                badopt(p);
+                return None;
+            }
         }
     }
-    Ok((flush, flush_timeout))
+    Some((flush, flush_timeout))
 }
 
 fn mask_exit_code(value: &BigInt) -> i32 {
@@ -600,11 +602,11 @@ fn owned(term: Term) -> Option<OwnedTerm> {
     arinsal_term::to_owned(term).ok()
 }
 
-fn badopt(p: &mut crate::CP<'_>) -> u64 {
+fn badopt(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/bif.c:4395 (halt_2): p->fvalue = am_badopt;
     // BIF_ERROR(p, BADARG | EXF_HAS_EXT_INFO).
     p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::BADOPT));
-    exc::EXC_BADARG | exc::EXF_HAS_EXT_INFO
+    erts_bif_prep_error(p, exc::EXC_BADARG | exc::EXF_HAS_EXT_INFO)
 }
 
 #[cfg(test)]

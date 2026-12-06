@@ -3,7 +3,6 @@
 use crate::{BIN_REF, HAllocReservation, HeapAlloc, SUB_BITS, Term, TermBuilder, TermError};
 use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::{BIN_FLAG_MAGIC, BinaryBlock, binary_allocation_bytes};
-use std::sync::atomic::Ordering;
 
 /// The context cursor or active writer may modify this `SUB_BITS` object.
 pub const SUB_BITS_MUTABLE: u64 = 1;
@@ -293,49 +292,6 @@ fn owner_any(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
         let capacity = *header.add(3) as usize;
         let words = BINARY_HEADER_WORDS + capacity.div_ceil(8);
         Some((p, BinaryView::from_header(header, words)))
-    }
-}
-
-/// Visit a live writable BinRef or its `SUB_BITS` once per GC cycle. Active writers retain
-/// capacity; inactive writers shed spare bytes before the next cycle.
-///
-/// # Safety
-/// The collector must stop the owning process and hold no binary view while
-/// this function can reallocate the buffer.
-pub unsafe fn writable_gc_visit(term: Term) {
-    let bin_ref = if term.header().is_some_and(|h| h & 63 == SUB_BITS) {
-        // SAFETY: a live SUB_BITS keeps its original term in word four.
-        sub_bits_original(term)
-    } else {
-        term
-    };
-    if bin_ref.header().is_none_or(|h| h & 63 != BIN_REF) {
-        return;
-    }
-    // SAFETY: the caller supplies a live BinRef retained by this process.
-    unsafe {
-        let p = bin_ref.raw_ptr();
-        let header = *p.add(1) as *const u64;
-        if *header & BINARY_FLAG_WRITABLE == 0 {
-            return;
-        }
-        let capacity = *header.add(3) as usize;
-        let view = BinaryView::from_header(header, BINARY_HEADER_WORDS + capacity.div_ceil(8));
-        if view.has_flags(BINARY_FLAG_ACTIVE_WRITER) {
-            view.store(
-                0,
-                view.flags().unwrap_or(0) & !BINARY_FLAG_ACTIVE_WRITER,
-                Ordering::Relaxed,
-            );
-        } else if capacity.saturating_sub(view.apparent_size().unwrap_or(0)) >= 8 {
-            // SAFETY: GC has stopped this process; this live writable BinRef is its unique owner.
-            let mut allocation = BinaryBlock::borrow_from_view(view)
-                .expect("live writable Binary has allocator metadata");
-            if capacity.saturating_sub(view.apparent_size().unwrap_or(0)) >= 8 {
-                shrink_writable_binary(&mut allocation);
-                *p.cast_mut().add(1) = allocation.header_ptr() as u64;
-            }
-        }
     }
 }
 

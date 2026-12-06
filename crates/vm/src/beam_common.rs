@@ -103,7 +103,7 @@ pub extern "C" fn handle_error(
     if p.heap().abi.exc.freason & arinsal_term::exc::EXF_RESTORE_NFUNC != 0 {
         crate::erl_nfunc_sched::erts_nfunc_restore_error(p, &mut pc, reg, &mut bif_info);
     }
-    p.heap_mut().abi.i = pc as *const core::ffi::c_void;
+    p.heap_mut().abi.i = arinsal_term::ErtsCodePtr::from_addr(pc);
     // Port of erts/emulator/beam/beam_common.c:470-495 (handle_error: an EXF_ARGLIST Value
     // is `{Reason, Args[, ErrorInfo]}`), OTP-29.1.1.
     if p.heap().abi.exc.freason & exc::EXF_ARGLIST != 0 {
@@ -190,13 +190,7 @@ fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
             "Error in process ~p with exit value:~n~p~n"
         };
         args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), Term::from(pid), args);
-        crate::utils::send_error_term_to_logger(
-            crate::erl_init::erts_globals(),
-            pid,
-            p.heap().abi.group_leader,
-            format,
-            args,
-        );
+        crate::utils::send_error_term_to_logger(pid, p.heap().abi.group_leader, format, args);
     }
     if crate::calls::trace_boot_enabled() {
         eprintln!(

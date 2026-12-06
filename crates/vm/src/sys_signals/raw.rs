@@ -2,7 +2,6 @@
 // Port of erts/emulator/sys/unix/sys.c (`init_smp_sig_notify`), OTP-29.1.1.
 
 use crate::VmError;
-use crate::process::Runtime;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -10,7 +9,7 @@ static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 // Port of `init_smp_sig_notify` in erts/emulator/sys/unix/sys.c (`pipe(sig_notify_fds)`),
 // OTP-29.1.1. erts does not SET_CLOEXEC on this pipe.
-pub(super) fn init_dispatcher(runtime: &'static Runtime) -> Result<(), VmError> {
+pub(super) fn init_dispatcher() -> Result<(), VmError> {
     let mut fds = [-1; 2];
     // SAFETY: `pipe` writes two new descriptors into `fds` or returns -1.
     let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
@@ -33,7 +32,7 @@ pub(super) fn init_dispatcher(runtime: &'static Runtime) -> Result<(), VmError> 
     }
     if let Err(error) = std::thread::Builder::new()
         .name("erts_ssig_disp".into())
-        .spawn(move || signal_dispatcher_thread_func(fds[0], runtime))
+        .spawn(move || signal_dispatcher_thread_func(fds[0]))
     {
         SIGNAL_WRITE_FD.store(-1, Ordering::Relaxed);
         // SAFETY: dispatcher creation failed, so both pipe descriptors are still ours.
@@ -86,7 +85,7 @@ extern "C" fn signal_handler_impl(signum: libc::c_int) {
 }
 
 // Port of `signal_dispatcher_thread_func` in erts/emulator/sys/unix/sys.c.
-fn signal_dispatcher_thread_func(read_fd: RawFd, runtime: &'static Runtime) {
+fn signal_dispatcher_thread_func(read_fd: RawFd) {
     loop {
         let mut signum = 0i32;
         let mut offset = 0;
@@ -111,7 +110,7 @@ fn signal_dispatcher_thread_func(read_fd: RawFd, runtime: &'static Runtime) {
                 unsafe { libc::_exit(1) };
             }
         }
-        if !crate::sys_signals::dispatch_signal(runtime, signum) {
+        if !crate::sys_signals::dispatch_signal(signum) {
             // SAFETY: C treats unknown pipe values as a fatal dispatcher error.
             unsafe { libc::_exit(1) };
         }

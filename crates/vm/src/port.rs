@@ -534,20 +534,11 @@ impl Drop for Port {
 }
 
 impl Port {
-    /// The node's runtime-system tables: erts reaches `erts_port`, `erts_schedulers` and the
-    /// other tables as globals, which `erl_init` creates before any port exists.
-    #[inline]
-    pub(crate) fn runtime(&self) -> &'static crate::process::Runtime {
-        crate::erl_init::erts_runtime().expect("erl_init runs before any port is created")
-    }
-
     pub(crate) fn owner_pid(&self) -> Pid {
         Pid::from_data(self.connected())
     }
-    pub(crate) fn scheduler(&self) -> &'static Arc<Scheduler> {
-        self.runtime()
-            .scheduler()
-            .expect("ports are created after scheduler startup")
+    pub(crate) fn scheduler(&self) -> &'static Scheduler {
+        crate::erl_process::erts_scheduler()
     }
     pub(crate) fn port_name(&self) -> String {
         self.command_name().to_owned()
@@ -1397,7 +1388,6 @@ fn open_driver_port(
     io: DriverIoFlags,
     start: impl FnOnce() -> Result<Option<crate::spawn_drv::SysStart>, crate::drv::StartError>,
 ) -> Term {
-    let runtime = crate::erl_init::erts_globals();
     let caller = p.process().self_pid().expect("a port opener has a pid");
     let handle = make_driver_handle(caller, true, name, Arc::clone(&driver));
     let drv_port: &Port = &handle;
@@ -1427,7 +1417,6 @@ fn open_driver_port(
             && let Some(caller) = caller.to_term()
         {
             crate::trace::emit_port_event(
-                runtime,
                 port_id,
                 crate::trace::PORTS,
                 "open",
@@ -1450,7 +1439,7 @@ fn open_driver_port(
                 } else if driver.name_bytes() == b"udp_inet" {
                     crate::inet_udp::attach(&handle);
                 } else if matches!(driver.name_bytes(), b"tcp_inet" | b"tcp_inet6") {
-                    crate::inet_drv::attach(runtime, &handle);
+                    crate::inet_drv::attach(&handle);
                 }
             }
             drv_port.start(packed_pid(caller))?;
@@ -1479,7 +1468,6 @@ fn open_driver_port(
             && let Some(caller) = caller.to_term()
         {
             crate::trace::emit_port_event(
-                runtime,
                 port_id,
                 crate::trace::PORTS,
                 "getting_linked",
@@ -1487,7 +1475,7 @@ fn open_driver_port(
             );
         }
         let init_ack = driver.flags() & ERL_DRV_FLAG_USE_INIT_ACK != 0;
-        let reference = init_ack.then(|| runtime.next_ref());
+        let reference = init_ack.then(crate::unique::next_ref_id);
         if let Some(reference) = reference {
             handle.with_cold(|cold| cold.async_open = Some((reference, caller)));
             // Port of erts/emulator/beam/erl_bif_port.c (erts_internal_open_port_2,
@@ -1573,9 +1561,9 @@ fn port_table_layout(limit: Option<arinsal_args::Limit>) -> PtabLayout {
     PtabLayout::new(size.clamp(ERTS_MIN_PORTS, ERTS_MAX_PORTS) as u32)
 }
 
-/// `erts_send_error_to_logger_nogl` for `runtime`.
-pub(crate) fn log_error_for(runtime: &'static crate::process::Runtime, text: &str) {
-    crate::utils::send_error_to_logger_nogl(runtime, None, text);
+/// `erts_send_error_to_logger_nogl`.
+pub(crate) fn log_error_for(text: &str) {
+    crate::utils::send_error_to_logger_nogl(None, text);
 }
 
 fn erl_launcher(name: &str, executable: bool) -> bool {
@@ -1617,10 +1605,7 @@ fn notify_links_monitors(
         if link.view().unlinking() != 0 {
             continue;
         }
-        let linked = Pid::from_internal(link.view().other());
-        let node = Message::link_exit_signal(id, id, reason, None, Term::NIL);
-        let _ = crate::proc_queue_signal(None, id, linked, node);
-        drop(link);
+        crate::process::erts_proc_sig_send_link_exit(None, id, link, reason, Term::NIL);
     }
     // Port of io.c (monitor_port_exit): origin halves are demonitor signals; target halves
     // are DOWNs. The tree's drain follows erts' postorder foreach-delete traversal.
@@ -1629,45 +1614,22 @@ fn notify_links_monitors(
         let _ = crate::erts_proc_sig_send_from(id, target, crate::Signal::DemonitorOrigin(origin));
     }
     for target in targets {
-        let pid = Pid::from_internal(target.view().other());
-        if reason.is_pointer() {
-            let node = Message::monitor_down_signal(&target, id, reason);
-            let _ = crate::proc_queue_signal(None, id, pid, node);
-            drop(target);
-        } else {
-            // erts_proc_sig_send_monitor_down queues the target half for immediate reasons.
-            let _ = crate::erts_proc_sig_send_from(
-                id,
-                pid,
-                crate::Signal::MonitorDownHalf {
-                    half: target,
-                    reason,
-                },
-            );
-        }
+        crate::process::erts_proc_sig_send_monitor_down(None, id, target, reason);
     }
 }
 
-// Port of erts/emulator/beam/io.c (send_badsig), OTP-29.1.1.
-fn signal_badsig(handle: &Port, id: Term) {
+// Port of erts/emulator/beam/io.c:1247-1254 (send_badsig), OTP-29.1.1.
+fn send_badsig(handle: &Port, id: Term) {
     let connected = handle.owner_pid();
-    // erts_proc_sig_send_exit(&prt->common, id, ERTS_PORT_GET_CONNECTED(prt), am_badsig,
-    // NIL, 0, 0).
-    let node = Message::gen_exit_signal(
-        arinsal_term::message::sigtag::OP_EXIT,
+    crate::process::erts_proc_sig_send_exit(
+        None,
         id,
-        id,
-        Term::atom(arinsal_term::atoms::PORT),
-        false,
-        Term::NIL,
+        connected.into(),
         Term::atom(arinsal_term::atoms::BADSIG),
-        None,
         Term::NIL,
         false,
-        None,
         false,
     );
-    let _ = crate::proc_queue_signal(None, id, connected, node);
 }
 
 /// `SET_CLOEXEC(fd)`.
@@ -2123,7 +2085,6 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
 
 // Port of erts/emulator/beam/io.c:1508 (trace_port_receive command), OTP-29.1.1.
 pub(crate) fn trace_command_received(
-    runtime: &crate::process::Runtime,
     caller: Pid,
     id: Term,
     pieces: &[crate::drv::IoPiece<'_>],
@@ -2161,15 +2122,10 @@ pub(crate) fn trace_command_received(
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, command]) else {
         return;
     };
-    crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
+    crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
 }
 
-fn trace_port_receive_term(
-    runtime: &crate::process::Runtime,
-    caller: Pid,
-    id: Term,
-    message: Term,
-) {
+fn trace_port_receive_term(caller: Pid, id: Term, message: Term) {
     if !crate::trace::port_trace_enabled(id, crate::trace::RECEIVE) {
         return;
     }
@@ -2181,18 +2137,11 @@ fn trace_port_receive_term(
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, message]) else {
         return;
     };
-    crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
+    crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
 }
 
 /// `trace_port_receive(prt, caller, Name, Index, Data)` (erl_trace.c) without a process.
-fn trace_port_receive_indexed_rt(
-    runtime: &crate::process::Runtime,
-    caller: Pid,
-    id: Term,
-    name: &str,
-    index: u32,
-    data: &[u8],
-) {
+fn trace_port_receive_indexed_rt(caller: Pid, id: Term, name: &str, index: u32, data: &[u8]) {
     if !crate::trace::port_trace_enabled(id, crate::trace::RECEIVE) {
         return;
     }
@@ -2212,7 +2161,7 @@ fn trace_port_receive_indexed_rt(
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, message]) else {
         return;
     };
-    crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
+    crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
 }
 
 // Port of erts/emulator/beam/io.c:209 (kill_port), OTP-29.1.1.
@@ -2267,7 +2216,6 @@ pub(crate) fn erts_deliver_port_exit(
     send_closed: bool,
     drop_normal: bool,
 ) -> bool {
-    let runtime = handle.runtime();
     let id = handle.id();
     let modified_reason = if reason == Term::atom(arinsal_term::atoms::KILL) {
         Term::atom(arinsal_term::atoms::KILLED)
@@ -2300,8 +2248,7 @@ pub(crate) fn erts_deliver_port_exit(
     let lt_monitors = handle.lt_monitors.with(handle, |monitors| monitors.drain());
     release_port_name(handle);
     if let Some(dep) = handle.set_dist_entry(None) {
-        let _ = crate::dist::erts_do_net_exits_ctrl(
-            runtime,
+        crate::dist::erts_do_net_exits_ctrl(
             &dep,
             crate::natives::erts_debug::DistCid::Port(id),
             modified_reason,
@@ -2381,7 +2328,7 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
     }
     let id = handle.id();
     if bang && (to.is_none() || from != handle.owner_pid()) {
-        signal_badsig(handle, id);
+        send_badsig(handle, id);
         return false;
     }
     let Some(to) = to else { return false };
@@ -2410,7 +2357,7 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
         let mut heap = VecHeap::new();
         let message =
             TermBuilder::new(&mut heap).tuple2(Term::atom(arinsal_term::atoms::CONNECT), to.into());
-        trace_port_receive_term(handle.runtime(), from, id, message);
+        trace_port_receive_term(from, id, message);
     }
     if bang {
         handle.set_connected(to.data());
@@ -2503,7 +2450,6 @@ fn port_unlink(handle: &Port, operation: UnlinkOp) {
     handle.links.with(handle, |links| {
         if handle.is_alive() && links.get(from).is_some_and(|link| link.unlinking() == 0) {
             crate::trace::emit_port_event(
-                handle.runtime(),
                 handle.id(),
                 crate::trace::PORTS,
                 "getting_unlinked",
@@ -2593,12 +2539,7 @@ pub(crate) fn demonitor_port(
 
 /// Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command): `erts_port_output_async`
 /// of `data` on behalf of `from`; `false` when the port is gone.
-pub(crate) fn nif_port_command(
-    runtime: &'static crate::process::Runtime,
-    port: Term,
-    from: Pid,
-    data: Term,
-) -> bool {
+pub(crate) fn nif_port_command(port: Term, from: Pid, data: Term) -> bool {
     erts_port()
         .lookup_with_unmanaged_refc(port, |handle| {
             if !handle.valid_state(send_invalid_state()) {
@@ -2608,7 +2549,6 @@ pub(crate) fn nif_port_command(
                 return true;
             }
             crate::utils::send_error_to_logger_nogl(
-                runtime,
                 None,
                 &format!("Bad value on output port '{}'\n", handle.port_name()),
             );

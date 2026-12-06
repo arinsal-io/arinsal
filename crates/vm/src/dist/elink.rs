@@ -5,11 +5,10 @@
 //! (erts_proc_sig_send_dist_*, reply_dist_unlink_ack, erts_proc_sig_send_link_exit_noconnection),
 //! erl_process.c (erts_proc_exit_handle_link) and bif.c (link_opt, unlink_1), OTP-29.1.1.
 
-use super::{CtlHeap, DsigSend, badarg, dsig_send_ctl, local_pid_term};
+use super::{CtlHeap, DsigSend, dsig_send_ctl, local_pid_term};
 use crate::Process;
 use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
-use crate::process::Message;
 use crate::{Pid, Signal, plain_event_node};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, global_atoms};
@@ -64,7 +63,6 @@ pub(super) fn connection_of_handle(
 /// connection to `nodename` only if it is still connection `connection_id` (connected or
 /// pending). Never sets up a connection.
 pub(super) fn send_on_connection(
-    runtime: &crate::process::Runtime,
     nodename: u32,
     connection_id: u32,
     control: Term,
@@ -97,7 +95,7 @@ pub(super) fn send_on_connection(
             _ => return,
         }
     };
-    let _ = super::emit_control_message_on_entry(runtime, &dep, handle, control, payload);
+    let _ = super::emit_control_message_on_entry(&dep, handle, control, payload);
 }
 
 /// Whether the connection to `node` is up with this id (for a reply on the same connection).
@@ -114,16 +112,8 @@ pub(super) fn exit_payload_flag(nodename: u32) -> bool {
 }
 
 /// `erts_dsig_send_exit_tt(ctx, from, to, reason)` on connection `connection_id`.
-pub(super) fn send_exit(
-    runtime: &crate::process::Runtime,
-    nodename: u32,
-    connection_id: u32,
-    local: Pid,
-    remote: Term,
-    reason: Term,
-) {
+pub(super) fn send_exit(nodename: u32, connection_id: u32, local: Pid, remote: Term, reason: Term) {
     send_exit_from(
-        runtime,
         nodename,
         connection_id,
         local_pid_term(local),
@@ -137,7 +127,6 @@ pub(super) fn send_exit(
 /// target as the remote sent it (an old incarnation of this node included).
 // Port of erts/emulator/beam/dist.c (erts_dsig_send_exit_tt), OTP-29.1.1.
 pub(super) fn send_exit_from(
-    runtime: &crate::process::Runtime,
     nodename: u32,
     connection_id: u32,
     from: Term,
@@ -146,32 +135,21 @@ pub(super) fn send_exit_from(
     token: Option<Term>,
 ) {
     let mut ctl = CtlHeap::new();
-    let built = match (exit_payload_flag(nodename), token) {
-        (true, Some(token)) => ctl
-            .control(25, &[from, remote, token])
-            .map(|c| (c, Some(reason))),
-        (true, None) => ctl.control(24, &[from, remote]).map(|c| (c, Some(reason))),
-        (false, Some(token)) => ctl
-            .control(13, &[from, remote, token, reason])
-            .map(|c| (c, None)),
-        (false, None) => ctl.control(3, &[from, remote, reason]).map(|c| (c, None)),
+    let (control, payload) = match (exit_payload_flag(nodename), token) {
+        (true, Some(token)) => (ctl.control(25, &[from, remote, token]), Some(reason)),
+        (true, None) => (ctl.control(24, &[from, remote]), Some(reason)),
+        (false, Some(token)) => (ctl.control(13, &[from, remote, token, reason]), None),
+        (false, None) => (ctl.control(3, &[from, remote, reason]), None),
     };
-    if let Ok((control, payload)) = built {
-        send_on_connection(runtime, nodename, connection_id, control, payload);
-    }
+    send_on_connection(nodename, connection_id, control, payload);
 }
 
 /// Incoming `DOP_LINK` from the external `remote` to `to`: create the external link, put its
 /// dist half into the connection and queue its proc half to the local process; an old
 /// incarnation of this node or a dead process gets a `noproc` exit back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_LINK), OTP-29.1.1.
-pub(super) fn incoming_link(
-    runtime: &crate::process::Runtime,
-    handle: u64,
-    remote: Term,
-    to: Term,
-) -> Result<(), u64> {
-    let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
+pub(super) fn incoming_link(handle: u64, remote: Term, to: Term) -> Option<()> {
+    let (_node, connection_id, mld) = connection_of_handle(handle)?;
     if let Some(to) = Pid::from_term(to) {
         let (proc_half, dist_half) =
             Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
@@ -182,14 +160,13 @@ pub(super) fn incoming_link(
                 // Race: connection already down => send link exit.
                 send_link_exit_noconnection(dist_half);
             }
-            return Ok(());
+            return Some(());
         }
         // The dropped signal took the dist half out of the connection and released both.
         drop(not_inserted);
     }
     // Failed to send signal or old incarnation: reply noproc.
     send_exit_from(
-        runtime,
         mld.nodename,
         connection_id,
         to,
@@ -197,7 +174,7 @@ pub(super) fn incoming_link(
         Term::atom(arinsal_term::atoms::NOPROC),
         None,
     );
-    Ok(())
+    Some(())
 }
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link_exit_noconnection),
@@ -222,15 +199,12 @@ pub(super) fn queue_link_exit_noconnection(
     let from = view.external_pid().expect("distributed link pid");
     let local = view.external_local().expect("distributed link local pid");
     let from_tag = Term::atom(arinsal_term::Atom(dist.nodename));
-    let to = Pid::from_internal(local);
-    let node = Message::link_exit_signal(
+    crate::process::erts_proc_sig_send_link_exit_noconnection(
         from_tag,
         from,
-        Term::atom(arinsal_term::atoms::NOCONNECTION),
-        Some(dist.connection_id),
-        Term::NIL,
+        local,
+        dist.connection_id,
     );
-    let _ = crate::proc_queue_signal(None, from, to, node);
 }
 
 /// Send the connection-down signal for one detached link.
@@ -240,60 +214,17 @@ pub(super) fn link_connection_down(link: Link) -> isize {
     super::ERTS_MON_LNK_FIRE_REDS
 }
 
-/// Incoming `DOP_EXIT`/`DOP_PAYLOAD_EXIT` (`linked`) or `DOP_EXIT2`/`DOP_PAYLOAD_EXIT2` (also an
-/// exit `DOP_ALTACT_SIG_SEND`): `send_gen_exit_signal(NULL, dep->sysname, from, am_process, to,
-/// op, reason, dist_ext, hfrag, NIL, token, 0, 0, 0, prio)`. `to` is a pid or an alias of the
-/// process `pid`; `reason` is `THE_NON_VALUE` when `dist_ext` holds it encoded.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_link_exit and
-// erts_proc_sig_send_dist_exit), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
-pub(super) fn send_dist_exit(
-    sysname: arinsal_term::Atom,
-    from: Term,
-    to: Term,
-    pid: Pid,
-    linked: bool,
-    reason: Term,
-    dist_ext: Option<super::DistInput<'_>>,
-    token: Term,
-    prio: bool,
-) {
-    use arinsal_term::message::sigtag;
-    let alias = to.is_pointer();
-    let node = Message::gen_exit_signal(
-        if linked {
-            sigtag::OP_EXIT_LINKED
-        } else {
-            sigtag::OP_EXIT
-        },
-        Term::atom(sysname),
-        from,
-        Term::atom(arinsal_term::atoms::PROCESS),
-        alias,
-        if alias { to } else { Term::NIL },
-        reason,
-        dist_ext,
-        token,
-        false,
-        None,
-        prio,
-    );
-    // A dead process takes the signal along (dist.c: "Process not alive").
-    let _ = crate::proc_queue_signal(None, from, pid, node);
-}
-
 /// Incoming `DOP_UNLINK_ID` (`ack == false`) or `DOP_UNLINK_ID_ACK`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_unlink and
 // erts_proc_sig_send_dist_unlink_ack), OTP-29.1.1.
 pub(super) fn incoming_unlink(
-    runtime: &crate::process::Runtime,
     handle: u64,
     id: u64,
     remote: Term,
     to: Pid,
     ack: bool,
-) -> Result<(), u64> {
-    let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
+) -> Option<()> {
+    let (_node, connection_id, mld) = connection_of_handle(handle)?;
     let op = Box::new(crate::DistUnlinkOp {
         nodename: mld.nodename,
         connection_id,
@@ -309,38 +240,30 @@ pub(super) fn incoming_unlink(
     if let Err(error) = crate::proc_queue_signal(None, remote, to, plain_event_node(signal))
         && let Signal::DistUnlink(op) = error.into_parts().1.into_value().payload
     {
-        reply_dist_unlink_ack(runtime, &op);
+        reply_dist_unlink_ack(&op);
     }
-    Ok(())
+    Some(())
 }
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c (reply_dist_unlink_ack), OTP-29.1.1: the
 /// ack goes out only on the connection the unlink arrived on.
-pub(crate) fn reply_dist_unlink_ack(runtime: &crate::process::Runtime, op: &crate::DistUnlinkOp) {
+pub(crate) fn reply_dist_unlink_ack(op: &crate::DistUnlinkOp) {
     if op.id == 0 {
         return;
     }
     // erts_dsig_send_unlink_ack: {DOP_UNLINK_ID_ACK, Id, Local, Remote}.
     let mut ctl = CtlHeap::new();
     let remote = op.remote.term();
-    let Ok(id) = ctl.owned(&OwnedTerm::Int(op.id as i64)) else {
-        return;
-    };
-    if let Ok(control) = ctl.control(36, &[id, local_pid_term(op.local), remote]) {
-        send_on_connection(runtime, op.nodename, op.connection_id, control, None);
-    }
+    let id = ctl.owned(&OwnedTerm::Int(op.id as i64));
+    let control = ctl.control(36, &[id, local_pid_term(op.local), remote]);
+    send_on_connection(op.nodename, op.connection_id, control, None);
 }
 
 /// The `ERTS_LNK_TYPE_DIST_PROC` case of erts_proc_exit_handle_link: the local process `local`
 /// exits (or a link reached it while exiting, with `noproc`), so the remote end gets an exit
 /// signal over the connection the link was made on, unless an unlink is pending.
 // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_link), OTP-29.1.1.
-pub(crate) fn proc_exit_handle_link(
-    runtime: &crate::process::Runtime,
-    local: Pid,
-    link: Link,
-    reason: Term,
-) {
+pub(crate) fn proc_exit_handle_link(local: Pid, link: Link, reason: Term) {
     let view = link.view();
     let remote = view.external_pid();
     let unlinking = view.unlinking() != 0;
@@ -349,7 +272,7 @@ pub(crate) fn proc_exit_handle_link(
         .map(|dist| (dist.nodename, dist.connection_id));
     let deleted = link.dist_delete_other();
     if !unlinking && let (Some(remote), Some((nodename, connection_id))) = (remote, dist) {
-        send_exit(runtime, nodename, connection_id, local, remote, reason);
+        send_exit(nodename, connection_id, local, remote, reason);
     }
     link.release_external(deleted);
 }
@@ -375,11 +298,11 @@ pub(crate) fn proc_exit_handle_dist_link(
     let deleted = link.dist_delete_other();
     let mut reds_consumed = 0;
     if let Some(dep) = super::monitor_dist_entry(remote)
-        && let Ok(super::DsigPrepare::Connected {
+        && let super::DsigPrepare::Connected {
             connection_id: cid,
             dflags,
             ..
-        }) = super::dsig_prepare(p, &dep, false, true)
+        } = super::dsig_prepare(p, &dep, false, true)
         && Some(cid) == connection_id
     {
         // erts_dsig_send_exit_tt: DOP_PAYLOAD_EXIT with the reason as payload, or DOP_EXIT.
@@ -389,15 +312,12 @@ pub(crate) fn proc_exit_handle_dist_link(
                 .self_pid()
                 .expect("a distribution sender has a pid"),
         );
-        let built = if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
-            ctl.control(24, &[local, remote]).map(|c| (c, Some(reason)))
+        let (control, payload) = if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
+            (ctl.control(24, &[local, remote]), Some(reason))
         } else {
-            ctl.control(3, &[local, remote, reason]).map(|c| (c, None))
+            (ctl.control(3, &[local, remote, reason]), None)
         };
-        if let Ok((control, payload)) = built {
-            reds_consumed =
-                super::proc_exit_dist_send(p, &dep, cid, control, payload, reds, pectxt);
-        }
+        reds_consumed = super::proc_exit_dist_send(p, &dep, cid, control, payload, reds, pectxt);
     }
     link.release_external(deleted);
     reds_consumed
@@ -410,7 +330,7 @@ pub(super) fn link_external(
     dep: &node_tables::DistEntryRef,
     target: Term,
     priority: bool,
-) -> Result<Term, u64> {
+) -> Term {
     let remote = target;
     let me = p
         .process()
@@ -459,9 +379,9 @@ pub(super) fn link_external(
         _ => {}
     }
     if dist_half.is_none() && prepared.is_none() && !unlinking {
-        return Ok(Term::atom(arinsal_term::atoms::TRUE));
+        return Term::atom(arinsal_term::atoms::TRUE);
     }
-    match super::dsig_prepare(p, dep, true, true)? {
+    match super::dsig_prepare(p, dep, true, true) {
         super::DsigPrepare::NotAlive | super::DsigPrepare::NotConnected => {
             let mut dist_half = match (dist_half, prepared) {
                 (Some(dist_half), _) => dist_half,
@@ -506,17 +426,17 @@ pub(super) fn link_external(
             }
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
             let mut ctl = CtlHeap::new();
-            let control = ctl.control(1, &[local_pid_term(me), target])?;
-            if dsig_send_ctl(p, dep, connection_id, control)? == DsigSend::Yield {
-                return Ok(crate::natives::bif::erts_bif_prep_yield_return(
+            let control = ctl.control(1, &[local_pid_term(me), target]);
+            if dsig_send_ctl(p, dep, connection_id, control) == DsigSend::Yield {
+                return crate::natives::bif::erts_bif_prep_yield_return(
                     p,
                     Term::atom(arinsal_term::atoms::TRUE),
-                ));
+                );
             }
         }
         super::DsigPrepare::WouldSuspend => unreachable!("link allows suspension"),
     }
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
+    Term::atom(arinsal_term::atoms::TRUE)
 }
 
 /// `erts_link_tree_replace` of the proc half keyed by `remote` with `proc_half`, then the
@@ -536,14 +456,14 @@ pub(super) fn unlink_external(
     p: &mut crate::CP<'_>,
     dep: &node_tables::DistEntryRef,
     target: Term,
-) -> Result<Term, u64> {
+) -> Term {
     let id = p.process().next_ref();
     let (connection_id, was_priority) = {
         let Some(mut link) = p.links_mut().get_external_mut(target) else {
-            return Ok(Term::atom(arinsal_term::atoms::TRUE));
+            return Term::atom(arinsal_term::atoms::TRUE);
         };
         if link.view().unlinking() != 0 {
-            return Ok(Term::atom(arinsal_term::atoms::TRUE));
+            return Term::atom(arinsal_term::atoms::TRUE);
         }
         let was_priority = link.view().is_priority();
         link.set_priority(false);
@@ -581,7 +501,7 @@ pub(super) fn unlink_external(
         // erts_dsig_send_unlink: {DOP_UNLINK_ID, Id, Local, Remote}.
         let mut ctl = CtlHeap::new();
         let fields = [
-            ctl.owned(&OwnedTerm::Int(id as i64))?,
+            ctl.owned(&OwnedTerm::Int(id as i64)),
             local_pid_term(
                 p.process()
                     .self_pid()
@@ -589,13 +509,13 @@ pub(super) fn unlink_external(
             ),
             target,
         ];
-        let control = ctl.control(35, &fields)?;
-        if dsig_send_ctl(p, dep, cur_id, control)? == DsigSend::Yield {
-            return Ok(crate::natives::bif::erts_bif_prep_yield_return(
+        let control = ctl.control(35, &fields);
+        if dsig_send_ctl(p, dep, cur_id, control) == DsigSend::Yield {
+            return crate::natives::bif::erts_bif_prep_yield_return(
                 p,
                 Term::atom(arinsal_term::atoms::TRUE),
-            ));
+            );
         }
     }
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
+    Term::atom(arinsal_term::atoms::TRUE)
 }

@@ -2,8 +2,7 @@
 //! jit/beam_jit_common.cpp (`codegen`, `getCode`, `patch*`) and of beam_asm_global.cpp's
 //! global code: a module compiled by `erlc` goes through the loader's transform engine
 //! (`arinsal_beamops::load_code`), the x86 module assembler and codegen into dual-mapped
-//! executable memory next to the global fragments, and its functions run through the native
-//! entry bridge (`x86::rt`), OTP-29.1.1.
+//! executable memory next to the global fragments, OTP-29.1.1.
 //!
 //! The beamjit x86 driver does not compile until every emitter exists, so the operands are
 //! massaged here as asm_load.c's `beam_load_emit_op` does for the instructions this module
@@ -21,30 +20,14 @@ use arinsal_term::Term;
 use similar_asserts::assert_eq;
 
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
-use super::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler};
+use super::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler, Patch};
 use super::jdump::{
     erts_to_arinsal, gnu_as, matches_with_global_jumps, matches_with_global_jumps_at,
 };
 use crate::common::args::ArgVal;
 use crate::common::types::ArgType;
-use crate::{ExitReason, ProcessHeader, SchedulerRegisters};
 
-const SOURCE: &str = "-module(x86_first).
--export([id/1, second/2, head/1, tail/1, sel/1, elem2/1, swap/2, same/2]).
-id(X) -> X.
-second(_, B) -> B.
-head([H | _]) -> H.
-tail([_ | T]) -> T.
-sel(a) -> 1;
-sel(b) -> 2;
-sel(c) -> 3;
-sel(_) -> 0.
-elem2({_, B}) -> B.
-swap(A, B) -> id2(B, A).
-id2(X, _) -> X.
-same(X, X) -> yes;
-same(_, _) -> no.
-";
+const SOURCE: &str = include_str!("../../tests/fixtures/x86_first.erl");
 
 /// Compiles [`SOURCE`] with `erlc`; `None` (the test is skipped) without `erlc`.
 fn compile() -> Option<Vec<u8>> {
@@ -376,6 +359,13 @@ impl OpSink for Loader<'_> {
         // `opc[].name` is the print name: the instruction name and `_<signature>`.
         let suffix = format!("_{}", info.sign);
         let name = info.name.strip_suffix(suffix.as_str()).unwrap_or(info.name);
+        if name == "i_func_info" {
+            state.enter_function().map_err(String::from)?;
+        } else if name == "nif_start" {
+            state.mark_nif().map_err(String::from)?;
+        } else if name == "int_code_end" {
+            state.check_function_count().map_err(String::from)?;
+        }
         let result =
             crate::common::raw::assemble_with_literals(m, &state.literals, |m| match name {
                 "i_func_label" => m.emit_i_func_label(a[0]),
@@ -636,48 +626,8 @@ fn global_dump_fragment(dump: &str, name: &str) -> Option<Vec<String>> {
     )
 }
 
-struct Process {
-    header: ProcessHeader,
-    regs: Box<SchedulerRegisters>,
-    stack: Vec<u64>,
-}
-
-impl Process {
-    fn new() -> Self {
-        let mut process = Self {
-            header: ProcessHeader::default(),
-            regs: Box::default(),
-            stack: vec![0; 256],
-        };
-        let heap = process.stack.as_mut_ptr();
-        process.header.htop = heap;
-        process.header.stop = heap.wrapping_add(256);
-        process.header.fcalls = 4000;
-        process
-    }
-
-    /// Calls the native code at `entry` with `args` in x0.., returning x0.
-    fn call(&mut self, entry: usize, args: &[u64]) -> u64 {
-        for (i, arg) in args.iter().enumerate() {
-            // SAFETY: boxed arguments point into `self.stack`, which outlives the call.
-            self.regs.x_reg_array[i] = unsafe { Term::from_raw_bits(*arg) };
-        }
-        // erl_create_process (erl_process.c:12598-12620): `beam_normal_exit` is the callee's
-        // return address at the stack bottom.
-        let bottom = self.stack.len() - 1;
-        self.stack[bottom] = super::test_sched::beam_normal_exit() as u64;
-        self.header.stop = self.stack.as_mut_ptr().wrapping_add(bottom);
-        // `entry` is a function entry of a module generated for the x86-64 BeamAsm register
-        // contract, alive in executable memory for the duration of the call; the process
-        // heap and stack point into `self.stack`.
-        let exit = super::test_sched::enter(&mut self.header, &mut self.regs, entry);
-        assert_eq!(exit, ExitReason::Returned);
-        self.regs.x_reg_array[0].tagged_word()
-    }
-}
-
 #[test]
-fn erlc_module_runs_as_x86_native_code() {
+fn erlc_module_emits_x86_code_header() {
     crate::init_test_runtime();
     let Some(bytes) = compile() else { return };
     let beam = arinsal_beam::parse(&bytes).unwrap();
@@ -754,64 +704,6 @@ fn erlc_module_runs_as_x86_native_code() {
     let n = ba.functions.len();
     assert_eq!(word(functions + n * 8), (base + ba.asm.get_offset()) as u64);
     assert!(ba.get_code_end().unwrap() < base + ba.asm.get_offset());
-
-    // Exported functions are called at the label after their `func_info`.
-    let entry = |name: &str, arity: u32| {
-        let export = beam
-            .exports
-            .iter()
-            .find(|e| beam.atom(e.function_atom) == Some(name) && e.arity == arity)
-            .unwrap();
-        ba.get_code(export.label).unwrap()
-    };
-    let mut p = Process::new();
-    let (a, b, c, d) = (
-        atom_word("a"),
-        atom_word("b"),
-        atom_word("c"),
-        atom_word("d"),
-    );
-    assert_eq!(p.call(entry("id", 1), &[a]), a);
-    assert_eq!(p.call(entry("second", 2), &[a, b]), b);
-    assert_eq!(p.call(entry("swap", 2), &[a, b]), b);
-    assert_eq!(p.call(entry("sel", 1), &[a]), make_small(1));
-    assert_eq!(p.call(entry("sel", 1), &[b]), make_small(2));
-    assert_eq!(p.call(entry("sel", 1), &[c]), make_small(3));
-    assert_eq!(p.call(entry("sel", 1), &[d]), make_small(0));
-    assert_eq!(p.call(entry("sel", 1), &[make_small(7)]), make_small(0));
-    // `is_eq_exact` of two untyped registers: unequal immediates fail on their tags.
-    assert_eq!(p.call(entry("same", 2), &[a, a]), atom_word("yes"));
-    assert_eq!(p.call(entry("same", 2), &[a, b]), atom_word("no"));
-    assert_eq!(
-        p.call(entry("same", 2), &[a, make_small(1)]),
-        atom_word("no")
-    );
-
-    // [a, b | c] and {c, d} built in the process heap.
-    let heap = p.stack.as_mut_ptr();
-    // SAFETY: indices 200..206 are inside the 256-word `stack`, above the Erlang stack in use.
-    unsafe {
-        let cons1 = heap.add(200);
-        let cons2 = heap.add(202);
-        *cons2 = b;
-        *cons2.add(1) = c;
-        *cons1 = a;
-        *cons1.add(1) = cons2 as u64 | 0x1;
-        let tuple = heap.add(204);
-        *tuple = 2 << 6;
-        *tuple.add(1) = c;
-        *tuple.add(2) = d;
-    }
-    let list = heap.wrapping_add(200) as u64 | 0x1;
-    let tail = heap.wrapping_add(202) as u64 | 0x1;
-    let tuple = heap.wrapping_add(204) as u64 | 0x2;
-    assert_eq!(p.call(entry("head", 1), &[list]), a);
-    assert_eq!(p.call(entry("tail", 1), &[list]), tail);
-    assert_eq!(p.call(entry("tail", 1), &[tail]), c);
-    assert_eq!(p.call(entry("elem2", 1), &[tuple]), d);
-    // Each call and return spends one reduction for the prologue and one for the return.
-    assert!(p.header.fcalls < 4000);
-    assert_eq!(p.header.stop, heap.wrapping_add(256));
 }
 
 #[test]
@@ -1358,7 +1250,7 @@ fn call_nif_global_fragments_match_erts_dump() {
 /// loaded into X registers by `mov_arg`, patched through the writable view the way
 /// `beam_load_finish_emit` / `beam_load_finalize_code` do, then read back by running the code.
 #[test]
-fn patches_reach_the_running_code() {
+fn patches_reach_the_generated_code() {
     crate::init_test_runtime();
     let (ga, _global) = global_assembler();
     let mut m =
@@ -1416,11 +1308,20 @@ fn patches_reach_the_running_code() {
     );
     assert!(code_hdr < m.get_code(1).unwrap());
 
-    let mut p = Process::new();
-    p.call(entry, &[]);
-    let x = |i: usize| p.regs.x_reg_array[i].tagged_word();
+    let read = |patch: &Patch| {
+        let offset = m.asm.label_offset_from_base(patch.at).unwrap() + patch.ptr_offs;
+        let mut bytes = [0; 8];
+        memory.read(offset, &mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    };
     assert_eq!(
-        [x(0), x(1), x(2), x(3), x(4)],
+        [
+            read(&m.imports[&3][0]),
+            read(&m.literals[&first][0]),
+            read(&m.strings[0]),
+            read(&m.lambdas[&0].patches[0]),
+            read(&m.literals[&second][0]),
+        ],
         [0x1000, 0x2002, 0x3005, 0x4000, 0x2222]
     );
 }

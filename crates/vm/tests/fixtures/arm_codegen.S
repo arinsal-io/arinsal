@@ -1,0 +1,189 @@
+%% Generic instructions from spec/otp-29.1.1/genop.tab. The loader selects the
+%% ARM instructions in erts/emulator/beam/jit/arm/ops.tab.
+{module,arm_codegen}.
+{exports,[{exact,6},{pairs,6},{trim_pair,3},{trim_one,2},{trim_store,2},
+          {list_alias,1},{wide_tuple,1},{subtract,2},{tail_one,2},{tail_last,2},
+          {tail_middle,2},{tail_first,2},{tuple_pairs,1},{tuple_swap,2}]}.
+{attributes,[]}.
+{labels,32}.
+
+%% Distinct boxed terms take the runtime eq call with X4 and X5 live.
+{function,exact,6,2}.
+  {label,1}.
+    {func_info,{atom,arm_codegen},{atom,exact},6}.
+  {label,2}.
+    {test,is_eq_exact,{f,3},[{x,0},{x,1}]}.
+    {move,{atom,equal},{x,0}}.
+    {jump,{f,4}}.
+  {label,3}.
+    {move,{atom,different},{x,0}}.
+  {label,4}.
+    {test_heap,7,6}.
+    {put_tuple2,{x,0},{list,[{x,0},{x,1},{x,2},{x,3},{x,4},{x,5}]}}.
+    return.
+
+{function,pairs,6,6}.
+  {label,5}.
+    {func_info,{atom,arm_codegen},{atom,pairs},6}.
+  {label,6}.
+    {allocate_heap,2,9,6}.
+    {move,{x,2},{y,0}}.
+    {move,{x,3},{y,1}}.
+    {swap,{x,0},{x,1}}.
+    {swap,{y,0},{x,1}}.
+    {swap,{y,1},{y,0}}.
+    {move,{y,0},{x,2}}.
+    {move,{y,1},{x,3}}.
+    {move,{y,0},{x,6}}.
+    {move,{y,1},{x,7}}.
+    {put_tuple2,{x,0},{list,[{x,0},{x,1},{x,2},{x,3},{x,4},{x,5},{x,6},{x,7}]}}.
+    {deallocate,2}.
+    return.
+
+{function,trim_pair,3,8}.
+  {label,7}.
+    {func_info,{atom,arm_codegen},{atom,trim_pair},3}.
+  {label,8}.
+    {allocate_heap,3,4,3}.
+    {move,{x,0},{y,0}}.
+    {move,{x,1},{y,1}}.
+    {move,{x,2},{y,2}}.
+    {move,{y,0},{x,0}}.
+    {move,{y,1},{x,1}}.
+    {trim,2,1}.
+    {put_tuple2,{x,0},{list,[{x,0},{x,1},{y,0}]}}.
+    {deallocate,1}.
+    return.
+
+{function,trim_one,2,10}.
+  {label,9}.
+    {func_info,{atom,arm_codegen},{atom,trim_one},2}.
+  {label,10}.
+    {allocate_heap,2,3,2}.
+    {move,{x,0},{y,0}}.
+    {move,{x,1},{y,1}}.
+    {move,{y,0},{x,1}}.
+    {trim,1,1}.
+    {put_tuple2,{x,0},{list,[{x,1},{y,0}]}}.
+    {deallocate,1}.
+    return.
+
+{function,trim_store,2,12}.
+  {label,11}.
+    {func_info,{atom,arm_codegen},{atom,trim_store},2}.
+  {label,12}.
+    {allocate_heap,2,2,2}.
+    {init_yregs,{list,[{y,0}]}}.
+    {move,{x,1},{y,1}}.
+    {trim,1,1}.
+    {put_list,{y,0},{x,0},{x,0}}.
+    {deallocate,1}.
+    return.
+
+{function,list_alias,1,14}.
+  {label,13}.
+    {func_info,{atom,arm_codegen},{atom,list_alias},1}.
+  {label,14}.
+    {test,is_nonempty_list,{f,13},[{x,0}]}.
+    {allocate_heap,1,8,1}.
+    {get_list,{x,0},{y,0},{x,0}}.
+    {put_list,{y,0},{x,0},{x,1}}.
+    {put_tuple2,{x,0},{list,[{y,0},{x,0}]}}.
+    {put_tuple2,{x,0},{list,[{x,0},{x,1}]}}.
+    {deallocate,1}.
+    return.
+
+{function,wide_tuple,1,16}.
+  {label,15}.
+    {func_info,{atom,arm_codegen},{atom,wide_tuple},1}.
+  {label,16}.
+    {test,is_tuple,{f,15},[{x,0}]}.
+    {test,test_arity,{f,15},[{x,0},4096]}.
+    {get_tuple_element,{x,0},4095,{x,0}}.
+    return.
+
+{function,subtract,2,18}.
+  {label,17}.
+    {func_info,{atom,arm_codegen},{atom,subtract},2}.
+  {label,18}.
+    {allocate,2,2}.
+    {move,{x,0},{y,0}}.
+    {move,{x,1},{y,1}}.
+    {gc_bif,'-',{f,0},0,[{y,0},{y,1}],{x,0}}.
+    {gc_bif,'-',{f,0},1,[{y,1},{y,0}],{x,1}}.
+    {test_heap,3,2}.
+    {put_tuple2,{x,0},{list,[{x,0},{x,1}]}}.
+    {deallocate,2}.
+    return.
+
+{function,tail_one,2,20}.
+  {label,19}.
+    {func_info,{atom,arm_codegen},{atom,tail_one},2}.
+  {label,20}.
+    {allocate,1,2}.
+    {move,{x,0},{y,0}}.
+    {move,{y,0},{x,1}}.
+    {call_last,2,{f,28},1}.
+
+{function,tail_last,2,22}.
+  {label,21}.
+    {func_info,{atom,arm_codegen},{atom,tail_last},2}.
+  {label,22}.
+    {allocate,4,2}.
+    {init_yregs,{list,[{y,0},{y,1},{y,2}]}}.
+    {move,{x,0},{y,3}}.
+    {move,{y,3},{x,1}}.
+    {call_last,2,{f,28},4}.
+
+{function,tail_middle,2,24}.
+  {label,23}.
+    {func_info,{atom,arm_codegen},{atom,tail_middle},2}.
+  {label,24}.
+    {allocate,4,2}.
+    {init_yregs,{list,[{y,0},{y,2},{y,3}]}}.
+    {move,{x,0},{y,1}}.
+    {move,{y,1},{x,1}}.
+    {call_last,2,{f,28},4}.
+
+{function,tail_first,2,26}.
+  {label,25}.
+    {func_info,{atom,arm_codegen},{atom,tail_first},2}.
+  {label,26}.
+    {allocate,5,2}.
+    {init_yregs,{list,[{y,1},{y,2},{y,3},{y,4}]}}.
+    {move,{x,0},{y,0}}.
+    {move,{y,0},{x,1}}.
+    {call_last,2,{f,28},5}.
+
+{function,second,2,28}.
+  {label,27}.
+    {func_info,{atom,arm_codegen},{atom,second},2}.
+  {label,28}.
+    {move,{x,1},{x,0}}.
+    return.
+
+{function,tuple_pairs,1,30}.
+  {label,29}.
+    {func_info,{atom,arm_codegen},{atom,tuple_pairs},1}.
+  {label,30}.
+    {test,is_tuple,{f,29},[{x,0}]}.
+    {test,test_arity,{f,29},[{x,0},2]}.
+    {test_heap,5,1}.
+    {get_tuple_element,{x,0},0,{x,1}}.
+    {get_tuple_element,{x,0},1,{x,2}}.
+    {get_tuple_element,{x,0},0,{x,6}}.
+    {get_tuple_element,{x,0},1,{x,7}}.
+    {put_tuple2,{x,0},{list,[{x,1},{x,2},{x,6},{x,7}]}}.
+    return.
+
+{function,tuple_swap,2,32}.
+  {label,31}.
+    {func_info,{atom,arm_codegen},{atom,tuple_swap},2}.
+  {label,32}.
+    {test,is_tuple,{f,31},[{x,0}]}.
+    {test,test_arity,{f,31},[{x,0},2]}.
+    {get_tuple_element,{x,0},1,{x,2}}.
+    {swap,{x,1},{x,2}}.
+    {test_heap,3,3}.
+    {put_tuple2,{x,0},{list,[{x,1},{x,2}]}}.
+    return.

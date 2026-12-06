@@ -751,43 +751,59 @@ impl DarwinEvent {
         }
     }
 
-    /// Port of the Darwin `select` path in `wait__`,
-    /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn twait(self: Pin<&Self>, timeout: std::time::Duration) -> bool {
+    /// Port of the Darwin `select` path in `wait__` (including `restart_select` with
+    /// `ERTS_USE_PREMATURE_TIMEOUT`), erts/lib_src/pthread/ethr_event.c:540-663, OTP-29.1.1.
+    pub(crate) fn twait(self: Pin<&Self>, timeout: std::time::Duration) -> crate::WaitResult {
         let mut state = self.state.load(Ordering::SeqCst);
         if state == EVENT_ON {
-            return true;
+            return crate::WaitResult::Signaled;
         }
         if timeout.is_zero() {
-            return false;
+            return crate::WaitResult::TimedOut;
         }
 
+        let start = std::time::Instant::now();
         self.prepare_timed();
         // SAFETY: the sole waiter prepared both fields and they remain live with the event.
         let (fd, fdsets) = unsafe { ((*self.fd.get())[0], *self.fdsets.get()) };
-        drain_event_pipe(fd);
 
-        if state == EVENT_OFF_WAITER_SELECT {
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return crate::WaitResult::TimedOut;
+            }
+            drain_event_pipe(fd);
+
+            if state == EVENT_OFF_WAITER_SELECT {
+                state = self.state.load(Ordering::SeqCst);
+                if state == EVENT_ON {
+                    return crate::WaitResult::Signaled;
+                }
+            } else {
+                match self.state.compare_exchange(
+                    state,
+                    EVENT_OFF_WAITER_SELECT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => state = EVENT_OFF_WAITER_SELECT,
+                    Err(EVENT_ON) => return crate::WaitResult::Signaled,
+                    Err(actual) => assert_eq!(actual, state),
+                }
+            }
+
+            // SAFETY: the sole waiter owns the initialized fd sets across this select call.
+            let res = unsafe { DarwinEventFdSets::select(fdsets, fd, remaining) };
             state = self.state.load(Ordering::SeqCst);
             if state == EVENT_ON {
-                return true;
+                return crate::WaitResult::Signaled;
             }
-        } else {
-            match self.state.compare_exchange(
-                state,
-                EVENT_OFF_WAITER_SELECT,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {}
-                Err(EVENT_ON) => return true,
-                Err(actual) => assert_eq!(actual, state),
+            // ERTS_USE_PREMATURE_TIMEOUT: restart_select verifies elapsed >= timeout.
+            if res == crate::WaitResult::TimedOut {
+                continue;
             }
+            return res;
         }
-
-        // SAFETY: the sole waiter owns the initialized fd sets across this select call.
-        unsafe { DarwinEventFdSets::select(fdsets, fd, timeout) };
-        self.state.load(Ordering::SeqCst) == EVENT_ON
     }
 }
 
@@ -850,23 +866,30 @@ impl DarwinEventFdSets {
     }
 
     /// Port of the timeout conversion and `select` call in Darwin `wait__`,
-    /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    unsafe fn select(fdsets: *mut Self, fd: libc::c_int, timeout: std::time::Duration) {
+    /// erts/lib_src/pthread/ethr_event.c:556-644, OTP-29.1.1.
+    unsafe fn select(
+        fdsets: *mut Self,
+        fd: libc::c_int,
+        timeout: std::time::Duration,
+    ) -> crate::WaitResult {
         const MAX_SELECT_SECONDS: u128 = 31 * 24 * 60 * 60 - 1;
         const MICROS_PER_SECOND: u128 = 1_000_000;
 
         let timeout_us = timeout.as_nanos().div_ceil(1_000);
         let timeout_us = timeout_us - premature_timeout_us(timeout_us);
         let timeout_seconds = timeout_us / MICROS_PER_SECOND;
-        let timeout_us = if timeout_seconds <= MAX_SELECT_SECONDS {
-            timeout_us
+        let (tv_sec, tv_usec, select_timeout_res) = if timeout_seconds <= MAX_SELECT_SECONDS {
+            (
+                timeout_seconds,
+                timeout_us % MICROS_PER_SECOND,
+                crate::WaitResult::TimedOut,
+            )
         } else {
-            MAX_SELECT_SECONDS * MICROS_PER_SECOND
+            (MAX_SELECT_SECONDS, 0, crate::WaitResult::Interrupted)
         };
         let mut select_timeout = libc::timeval {
-            tv_sec: libc::time_t::try_from(timeout_us / MICROS_PER_SECOND)
-                .expect("31-day select timeout fits time_t"),
-            tv_usec: libc::suseconds_t::try_from(timeout_us % MICROS_PER_SECOND)
+            tv_sec: libc::time_t::try_from(tv_sec).expect("31-day select timeout fits time_t"),
+            tv_usec: libc::suseconds_t::try_from(tv_usec)
                 .expect("microsecond remainder fits suseconds_t"),
         };
 
@@ -883,11 +906,16 @@ impl DarwinEventFdSets {
             }
             libc::select(fd + 1, read, ptr::null_mut(), except, &mut select_timeout)
         };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                fatal_event_error_with("select", error);
+        if result == 0 {
+            select_timeout_res
+        } else {
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    fatal_event_error_with("select", error);
+                }
             }
+            crate::WaitResult::Interrupted
         }
     }
 }
@@ -1056,14 +1084,14 @@ impl FutexEvent {
         }
     }
 
-    /// `ethr_event_twait`: `wait__(e, 0, timeout)`; true on 0, false on ETIMEDOUT/EINTR.
-    pub(crate) fn twait(&self, timeout: std::time::Duration) -> bool {
+    /// `ethr_event_twait`: `wait__(e, 0, timeout)`.
+    pub(crate) fn twait(&self, timeout: std::time::Duration) -> crate::WaitResult {
         self.wait__(Some(timeout))
     }
 
     /// `wait__` with `spincount == 0`, the only count `ethr_event_wait`/`ethr_event_twait`
     /// pass: no spin, the timeout counted from the call on the monotonic clock.
-    fn wait__(&self, timeout: Option<std::time::Duration>) -> bool {
+    fn wait__(&self, timeout: Option<std::time::Duration>) -> crate::WaitResult {
         let timed = timeout.map(|timeout| (timeout, std::time::Instant::now()));
         let mut val;
         loop {
@@ -1081,7 +1109,7 @@ impl FutexEvent {
                         if val == FUTEX_EVENT_ON {
                             break;
                         }
-                        return false;
+                        return crate::WaitResult::TimedOut;
                     }
                     Some(futex::Timespec {
                         tv_sec: time.as_secs() as _,
@@ -1110,13 +1138,14 @@ impl FutexEvent {
                 ts.as_ref(),
             ) {
                 Ok(()) | Err(rustix::io::Errno::AGAIN) => {}
-                Err(rustix::io::Errno::TIMEDOUT | rustix::io::Errno::INTR) => return false,
+                Err(rustix::io::Errno::TIMEDOUT) => return crate::WaitResult::TimedOut,
+                Err(rustix::io::Errno::INTR) => return crate::WaitResult::Interrupted,
                 Err(error) => fatal_event_error_with("futex wait", error.into()),
             }
         }
         // return_event_on: ETHR_MEMBAR(ETHR_LoadLoad|ETHR_LoadStore).
         std::sync::atomic::fence(Ordering::Acquire);
-        true
+        crate::WaitResult::Signaled
     }
 }
 
@@ -1172,7 +1201,7 @@ pub fn erts_tse_wait(event: &super::ThreadEvent) -> libc::c_int {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if event.event().wait__(None) {
+        if event.event().wait__(None) == crate::WaitResult::Signaled {
             0
         } else {
             libc::EINTR
@@ -1569,9 +1598,9 @@ mod darwin_event_tests {
     fn timed_select_checks_a_pending_set_before_zero_timeout() {
         let event = std::pin::pin!(DarwinEvent::new());
         let event = event.as_ref();
-        assert!(!event.twait(Duration::ZERO));
+        assert_eq!(event.twait(Duration::ZERO), crate::WaitResult::TimedOut);
         event.signal();
-        assert!(event.twait(Duration::ZERO));
+        assert_eq!(event.twait(Duration::ZERO), crate::WaitResult::Signaled);
     }
 
     #[test]
@@ -1586,14 +1615,20 @@ mod darwin_event_tests {
             notifier_event.as_ref().signal();
         });
 
-        assert!(event.as_ref().twait(Duration::from_secs(1)));
+        assert_eq!(
+            event.as_ref().twait(Duration::from_secs(1)),
+            crate::WaitResult::Signaled
+        );
         notifier.join().expect("event notifier thread");
     }
 
     #[test]
     fn timed_select_returns_on_timeout() {
         let event = std::pin::pin!(DarwinEvent::new());
-        assert!(!event.as_ref().twait(Duration::from_millis(2)));
+        assert_eq!(
+            event.as_ref().twait(Duration::from_millis(2)),
+            crate::WaitResult::TimedOut
+        );
     }
 }
 
@@ -1607,13 +1642,13 @@ mod futex_event_tests {
     #[test]
     fn timed_wait_checks_a_pending_set_before_zero_timeout() {
         let event = FutexEvent::new();
-        assert!(!event.twait(Duration::ZERO));
+        assert_eq!(event.twait(Duration::ZERO), crate::WaitResult::TimedOut);
         event.signal();
-        assert!(event.twait(Duration::ZERO));
+        assert_eq!(event.twait(Duration::ZERO), crate::WaitResult::Signaled);
         // The event stays set until a reset, as ethr_event does.
-        assert!(event.twait(Duration::ZERO));
+        assert_eq!(event.twait(Duration::ZERO), crate::WaitResult::Signaled);
         event.reset();
-        assert!(!event.twait(Duration::ZERO));
+        assert_eq!(event.twait(Duration::ZERO), crate::WaitResult::TimedOut);
     }
 
     #[test]
@@ -1634,7 +1669,10 @@ mod futex_event_tests {
     #[test]
     fn timed_wait_returns_on_timeout() {
         let event = FutexEvent::new();
-        assert!(!event.twait(Duration::from_millis(2)));
+        assert_eq!(
+            event.twait(Duration::from_millis(2)),
+            crate::WaitResult::TimedOut
+        );
         assert_eq!(event.futex.load(Ordering::SeqCst), FUTEX_EVENT_OFF_WAITER);
     }
 }

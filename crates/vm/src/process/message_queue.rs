@@ -92,17 +92,14 @@ impl crate::CP<'_> {
 impl MessageQueue<'_> {
     /// Words the on-heap GC reserves for attached data in both private queues.
     // Port of erts/emulator/beam/erl_gc.c:606-642 (young_gen_usage), OTP-29.1.1.
-    pub(super) fn gc_attached_words(&mut self, runtime: &Runtime) -> usize {
-        let inner = self
-            .iter_mut()
-            .map(|message| gc_attached_words(message, runtime))
-            .sum::<usize>();
+    pub(super) fn gc_attached_words(&mut self) -> usize {
+        let inner = self.iter_mut().map(gc_attached_words).sum::<usize>();
         inner
             + self
                 .middle_queue()
                 .nodes()
                 .filter_map(MessageNode::message_mut_of)
-                .map(|message| gc_attached_words(message, runtime))
+                .map(gc_attached_words)
                 .sum::<usize>()
     }
 
@@ -142,11 +139,11 @@ impl MessageQueue<'_> {
     /// cached in its `edep->heap_size`.
     // Port of erts/emulator/beam/erl_bif_info.c:2032-2041 (total_heap_size) and
     // erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
-    pub(crate) fn attached_message_words(&mut self, runtime: &Runtime) -> usize {
+    pub(crate) fn attached_message_words(&mut self) -> usize {
         let external = self
             .iter_mut()
             .filter(|message| message.is_external() && message.data.is_some())
-            .map(|message| erts_msg_attached_data_size_aux(message, runtime))
+            .map(erts_msg_attached_data_size_aux)
             .fold(0, usize::saturating_add);
         self.with_inline_words()
             .filter(|(entry, _)| !entry.is_external())
@@ -232,7 +229,6 @@ impl MessageQueue<'_> {
     // OTP-29.1.1.
     pub(crate) fn prep_msgq_for_inspection(
         &mut self,
-        runtime: &Runtime,
         self_on_heap: bool,
     ) -> (raw::MessageInfoArray, usize) {
         let mut messages = raw::MessageInfoArray::new(self.len());
@@ -243,7 +239,7 @@ impl MessageQueue<'_> {
                 None => false,
                 Some(message) => {
                     if message.is_external()
-                        && !super::message::erts_proc_sig_decode_dist(Some(runtime), node, true)
+                        && !super::message::erts_proc_sig_decode_dist(node, true)
                     {
                         true
                     } else {
@@ -282,24 +278,21 @@ fn data_attached(message: &MessageWords) -> bool {
 /// `erts_msg_attached_data_size` of a message whose data is attached and not the node's
 /// combined fragment (the messages erl_gc.c young_gen_usage counts).
 // Port of erts/emulator/beam/erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
-fn gc_attached_words(message: &mut MessageWords, runtime: &Runtime) -> usize {
+fn gc_attached_words(message: &mut MessageWords) -> usize {
     if message.combined() || message.data.is_none() {
         return 0;
     }
     if !message.is_external() {
         return message.heap_frag_size();
     }
-    erts_msg_attached_data_size_aux(message, runtime)
+    erts_msg_attached_data_size_aux(message)
 }
 
 /// The attached size of an undecoded distribution message: the heap its payload decodes to
 /// (sized once into `edep->heap_size`), plus the token's words when it has a token.
 // Port of erts/emulator/beam/erl_message.c:593-619 (erts_msg_attached_data_size_aux),
 // OTP-29.1.1.
-pub(crate) fn erts_msg_attached_data_size_aux(
-    message: &mut MessageWords,
-    runtime: &Runtime,
-) -> usize {
+pub(crate) fn erts_msg_attached_data_size_aux(message: &mut MessageWords) -> usize {
     let this = message;
     // erl_message.c (erts_msg_attached_data_size_aux): `is_not_nil(ERL_MESSAGE_TOKEN(msg))`.
     let has_token = this.token != Term::NIL;
@@ -312,7 +305,7 @@ pub(crate) fn erts_msg_attached_data_size_aux(
     if external.heap_size < 0 {
         external.join_payload_fragments();
         external.heap_size =
-            crate::natives::external_dist::erts_decode_dist_ext_size(Some(runtime), external, true);
+            crate::natives::external_dist::erts_decode_dist_ext_size(external, true);
     }
     if external.heap_size < 0 {
         return 0;

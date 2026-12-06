@@ -13,13 +13,15 @@ use std::cell::UnsafeCell;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{
+    AtomicI32, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 
 use crate::drv::Port;
 use crate::drv::ports::raw::{PortList, PortPtr};
 use crate::erl_process::{PROC_QUEUES, Process, psflg, queue_index, try_change_runq_proc};
 use crate::proc_ref::ProcPtr;
-use crate::run_queue::ProcQueues;
+use crate::run_queue::ErtsRunQueue;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, fix_alloc_payload_at, fix_free_payload_at,
 };
@@ -33,21 +35,21 @@ pub(crate) fn port_ref(port: &PortPtr) -> &Port {
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_aligned_run_queues), OTP-29.1.1.
-static ERTS_ALIGNED_RUN_QUEUES: OnceLock<AtomicPtr<ProcQueues>> = OnceLock::new();
+static ERTS_ALIGNED_RUN_QUEUES: OnceLock<AtomicPtr<ErtsRunQueue>> = OnceLock::new();
 
 /// Allocate the permanent normal queues, then the dirty CPU and dirty I/O queues.
 // Port of erts/emulator/beam/erl_process.c (erts_init_scheduling) and erl_alloc.c
 // (erts_alloc_permanent_aligned), OTP-29.1.1.
 pub(crate) fn init_run_queues(normal: usize, utilization_balancing: bool, supervision: u64) {
     let count = normal + super::ERTS_NUM_DIRTY_RUNQS;
-    let alignment = align_of::<ProcQueues>();
-    let bytes = size_of::<ProcQueues>() * count + alignment - 1;
+    let alignment = align_of::<ErtsRunQueue>();
+    let bytes = size_of::<ErtsRunQueue>() * count + alignment - 1;
     let base = erts_alloc_fnf(ErtsAlcType::RUNQS, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::RUNQS, bytes))
         .as_ptr();
     let queues = base
         .wrapping_add(base.align_offset(alignment))
-        .cast::<ProcQueues>();
+        .cast::<ErtsRunQueue>();
     crate::balance::init_run_queue_counts(normal, supervision);
     for ix in 0..count {
         // SAFETY: rounding the base up leaves room for count aligned entries. Each entry is
@@ -55,7 +57,7 @@ pub(crate) fn init_run_queues(normal: usize, utilization_balancing: bool, superv
         unsafe {
             queues
                 .add(ix)
-                .write(ProcQueues::new(ix, utilization_balancing))
+                .write(ErtsRunQueue::new(ix, utilization_balancing))
         };
     }
     assert!(
@@ -66,7 +68,7 @@ pub(crate) fn init_run_queues(normal: usize, utilization_balancing: bool, superv
 
 /// The array indexed by `ERTS_RUNQ_IX`.
 #[inline]
-pub(crate) fn aligned_run_queues() -> &'static [ProcQueues] {
+pub(crate) fn aligned_run_queues() -> &'static [ErtsRunQueue] {
     let queues = ERTS_ALIGNED_RUN_QUEUES
         .get()
         .expect("run queues initialized");
@@ -75,13 +77,13 @@ pub(crate) fn aligned_run_queues() -> &'static [ProcQueues] {
     unsafe { std::slice::from_raw_parts(queues.load(Ordering::Relaxed), count) }
 }
 
-impl ProcQueues {
-    /// The normal scheduler or the first dirty scheduler that uses this queue.
-    #[inline]
-    pub(crate) fn scheduler(&self) -> &'static crate::SchedulerSlot {
+impl ErtsRunQueue {
+    /// The normal scheduler or the first dirty scheduler that uses this queue (`rq->scheduler`).
+    #[inline(always)]
+    pub(crate) fn scheduler(&self) -> &'static crate::ErtsSchedulerData {
         let scheduler = self.scheduler.load(Ordering::Relaxed);
         debug_assert!(!scheduler.is_null());
-        // SAFETY: init_scheduler_data links the queue to a permanent scheduler slot before
+        // SAFETY: init_scheduler_data links the queue to a permanent ErtsSchedulerData before
         // any thread runs or work is added to the run queue.
         unsafe { &*scheduler }
     }
@@ -110,18 +112,26 @@ pub(crate) fn migration_paths() -> &'static MigrationPaths {
     MPATHS.get().expect("migration path pool initialized")
 }
 
+/// `erts_get_migration_paths_managed()`: read `erts_migration_paths` on a managed
+/// scheduler thread without checking managed status.
+// Port of erts/emulator/beam/erl_process.h:2470-2474 (erts_get_migration_paths_managed), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_get_migration_paths_managed() -> &'static [crate::balance::MigrationPath] {
+    let block = ERTS_MIGRATION_PATHS.load(Ordering::Acquire);
+    debug_assert!(!block.is_null(), "migration paths initialized");
+    // SAFETY: startup publishes a valid block before managed threads start. Thread progress
+    // prevents reclamation until the managed reader's next progress point (retire_mpaths).
+    unsafe { std::slice::from_raw_parts(block_paths(block), crate::balance::no_run_queues()) }
+}
+
 /// A managed reader reaches the published block directly during its progress interval.
-// Port of erts/emulator/beam/erl_process.h:2470-2483 (erts_get_migration_paths_managed,
-// erts_get_migration_paths), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.h:2476-2483 (erts_get_migration_paths), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn erts_get_migration_paths() -> Option<&'static [crate::balance::MigrationPath]> {
     if !crate::thr_progress::is_managed_thread() {
         return None;
     }
-    let block = ERTS_MIGRATION_PATHS.load(Ordering::Acquire);
-    // SAFETY: startup publishes a valid block before managed threads start. Thread progress
-    // prevents reclamation until the reader's next progress point (retire_mpaths).
-    Some(unsafe { std::slice::from_raw_parts(block_paths(block), crate::balance::no_run_queues()) })
+    Some(erts_get_migration_paths_managed())
 }
 
 // The block header is the intrusive free/retired list node and carries the retirement point,
@@ -332,10 +342,10 @@ unsafe fn block_paths(block: *mut MigrationPathBlock) -> *mut crate::balance::Mi
 // Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc) and erl_port.h
 // (erts_get_runq_port), OTP-29.1.1.
 #[inline(always)]
-pub(in crate::erl_process) fn runq_from_ptr(rq: *mut ()) -> &'static ProcQueues {
+pub(in crate::erl_process) fn runq_from_ptr(rq: *mut ()) -> &'static ErtsRunQueue {
     // SAFETY: creation, binding, migration and evacuation publish only addresses of the
-    // process-wide permanent run queues, with the run queue's task type.
-    unsafe { &*rq.cast::<ProcQueues>() }
+    // process-wide permanent run queues.
+    unsafe { &*rq.cast::<ErtsRunQueue>() }
 }
 
 /// Allocate a Process proxy or reuse the one selected by this call to `erts_schedule`.
@@ -442,7 +452,7 @@ impl ProcPtr {
 
     /// `erts_try_change_runq_proc` on the process or proxy reached through its intrusive link.
     #[inline]
-    pub(crate) fn try_change_runq_proc(&self, rq: &ProcQueues) -> bool {
+    pub(crate) fn try_change_runq_proc(&self, rq: &ErtsRunQueue) -> bool {
         try_change_runq_proc(self.run_queue_word(), rq)
     }
 
@@ -510,18 +520,37 @@ impl MiscOpList {
 
     fn push_back(&mut self, node: Box<MiscOp>) {
         let node_ptr = Box::into_raw(node);
-        if self.last.is_null() {
-            // SAFETY: this pointer came from Box::into_raw and the list now owns that node.
-            self.first = Some(unsafe { Box::from_raw(node_ptr) });
-        } else {
-            // SAFETY: last points at the owned tail node in first; this list is exclusively
-            // accessed while the run-queue mutex is held.
-            // SAFETY: node_ptr came from Box::into_raw and is moved into the owned next link.
-            unsafe {
-                (*self.last).next = Some(Box::from_raw(node_ptr));
-            }
+        // SAFETY: node_ptr came from Box::into_raw and moves into the owned single-node list.
+        let first = Some(unsafe { Box::from_raw(node_ptr) });
+        self.append_list(MiscOpList {
+            first,
+            last: node_ptr,
+        });
+    }
+
+    fn take_all(&mut self) -> Option<MiscOpList> {
+        let first = self.first.take()?;
+        let last = std::mem::replace(&mut self.last, std::ptr::null_mut());
+        Some(MiscOpList {
+            first: Some(first),
+            last,
+        })
+    }
+
+    fn append_list(&mut self, other: MiscOpList) {
+        if other.first.is_none() {
+            return;
         }
-        self.last = node_ptr;
+        if self.last.is_null() {
+            *self = other;
+        } else {
+            // SAFETY: self.last points at the owned tail node in self.first; this list is
+            // exclusively accessed while the run-queue mutex is held.
+            unsafe {
+                (*self.last).next = other.first;
+            }
+            self.last = other.last;
+        }
     }
 
     fn detach_batch(&mut self, max: usize) -> Option<Box<MiscOp>> {
@@ -556,20 +585,157 @@ pub(crate) fn execute_misc_ops(mut ops: Option<Box<MiscOp>>) {
     }
 }
 
-/// The lists of one run queue.
-pub(crate) struct Lists {
-    prio: [RunPrioQueue; PROC_QUEUES],
-    ports: PortList,
-    misc: MiscOpList,
-    /// `rq->full_reds_history_sum`, guarded by `rq->mtx`.
-    // Port of erts/emulator/beam/erl_process.h:498, OTP-29.1.1.
-    pub(crate) full_reds_history_sum: i64,
-    /// `rq->full_reds_history`, guarded by `rq->mtx`.
-    // Port of erts/emulator/beam/erl_process.h:499, OTP-29.1.1.
-    pub(crate) full_reds_history: [i64; crate::balance::FULL_REDS_HISTORY_SIZE],
-    /// A dirty run queue: each entry stands for an `erts_proc_inc_refc` its enqueuer took,
-    /// which dropping the queue gives back.
-    counted: bool,
+/// Per-priority length and reduction counters (`ErtsRunQueueInfo`).
+// Port of erts/emulator/beam/erl_process.h:439-443 (`ErtsRunQueueInfo`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsRunQueueInfo {
+    pub(crate) len: AtomicI32,
+    pub(crate) max_len: AtomicI32,
+    pub(crate) reds: AtomicI64,
+}
+
+impl ErtsRunQueueInfo {
+    pub(crate) const fn new() -> Self {
+        Self {
+            len: AtomicI32::new(0),
+            max_len: AtomicI32::new(0),
+            reds: AtomicI64::new(0),
+        }
+    }
+}
+
+/// `rq->procs`: per-priority stats, intrusive queues, context switches and reductions.
+// Port of erts/emulator/beam/erl_process.h:476-483 (`ErtsRunQueue_.procs`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsRunQueueProcs {
+    pub(crate) prio_info: [ErtsRunQueueInfo; crate::balance::PROC_PRIO_LEVELS],
+    prio: UnsafeCell<[RunPrioQueue; PROC_QUEUES]>,
+    pub(crate) context_switches: AtomicU64,
+    pub(crate) reductions: AtomicU64,
+}
+
+// SAFETY: `prio` is only accessed through methods taking `&RawRqGuard` (proving `rq->mtx` is held).
+unsafe impl Send for ErtsRunQueueProcs {}
+// SAFETY: as above; all other fields are atomic.
+unsafe impl Sync for ErtsRunQueueProcs {}
+
+/// `rq->full_reds_history_sum` and `rq->full_reds_history[]`, guarded by `rq->mtx`.
+// Port of erts/emulator/beam/erl_process.h:498-499, OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct FullRedsHistory {
+    sum: UnsafeCell<i64>,
+    history: UnsafeCell<[i64; crate::balance::FULL_REDS_HISTORY_SIZE]>,
+}
+
+// SAFETY: accessed only while holding `rq->mtx` (`&RawRqGuard`).
+unsafe impl Send for FullRedsHistory {}
+// SAFETY: as above.
+unsafe impl Sync for FullRedsHistory {}
+
+impl FullRedsHistory {
+    pub(crate) fn new() -> Self {
+        // Port of erts/emulator/beam/erl_process.c:6160-6164 (erts_init_scheduling), OTP-29.1.1.
+        Self {
+            sum: UnsafeCell::new(
+                crate::balance::CHECK_BALANCE_REDS_PER_SCHED
+                    * crate::balance::FULL_REDS_HISTORY_SIZE as i64,
+            ),
+            history: UnsafeCell::new(
+                [crate::balance::CHECK_BALANCE_REDS_PER_SCHED;
+                    crate::balance::FULL_REDS_HISTORY_SIZE],
+            ),
+        }
+    }
+
+    pub(crate) fn sample(&self, _guard: &RawRqGuard<'_>, index: usize) -> (i64, i64) {
+        // SAFETY: `_guard` holds `rq->mtx`.
+        unsafe { (*self.sum.get(), (*self.history.get())[index]) }
+    }
+
+    pub(crate) fn set_sample(&self, _guard: &RawRqGuard<'_>, index: usize, sum: i64, change: i64) {
+        // SAFETY: `_guard` holds `rq->mtx`.
+        unsafe {
+            *self.sum.get() = sum;
+            (*self.history.get())[index] = change;
+        }
+    }
+}
+
+/// `rq->misc`: intrusive misc-op list, guarded by `rq->mtx`.
+// Port of erts/emulator/beam/erl_process.h:504-508 (`ErtsRunQueue_.misc`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsRunQueueMisc {
+    list: UnsafeCell<MiscOpList>,
+}
+
+// SAFETY: accessed only while holding `rq->mtx` (`&RawRqGuard`).
+unsafe impl Send for ErtsRunQueueMisc {}
+// SAFETY: as above.
+unsafe impl Sync for ErtsRunQueueMisc {}
+
+impl ErtsRunQueueMisc {
+    pub(crate) fn new() -> Self {
+        Self {
+            list: UnsafeCell::new(MiscOpList::default()),
+        }
+    }
+
+    fn with_list<R>(&self, _guard: &RawRqGuard<'_>, f: impl FnOnce(&mut MiscOpList) -> R) -> R {
+        // SAFETY: `_guard` holds `rq->mtx`, granting exclusive access to `rq->misc`.
+        f(unsafe { &mut *self.list.get() })
+    }
+
+    pub(crate) fn enqueue(&self, guard: &RawRqGuard<'_>, op: Box<MiscOp>) {
+        self.with_list(guard, |list| list.push_back(op));
+    }
+
+    pub(crate) fn is_empty(&self, guard: &RawRqGuard<'_>) -> bool {
+        self.with_list(guard, |list| list.is_empty())
+    }
+
+    pub(crate) fn detach_batch(&self, guard: &RawRqGuard<'_>, max: usize) -> Option<Box<MiscOp>> {
+        self.with_list(guard, |list| list.detach_batch(max))
+    }
+
+    pub(crate) fn take_all(&self, guard: &RawRqGuard<'_>) -> Option<MiscOpList> {
+        self.with_list(guard, |list| list.take_all())
+    }
+
+    pub(crate) fn append_list(&self, guard: &RawRqGuard<'_>, ops: MiscOpList) {
+        self.with_list(guard, |list| list.append_list(ops));
+    }
+}
+
+/// `rq->ports`: port priority info and intrusive port list, guarded by `rq->mtx`.
+// Port of erts/emulator/beam/erl_process.h:510-514 (`ErtsRunQueue_.ports`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsRunQueuePorts {
+    pub(crate) info: ErtsRunQueueInfo,
+    list: UnsafeCell<PortList>,
+}
+
+// SAFETY: `list` is accessed only while holding `rq->mtx` (`&RawRqGuard`); `info` is atomic.
+unsafe impl Send for ErtsRunQueuePorts {}
+// SAFETY: as above.
+unsafe impl Sync for ErtsRunQueuePorts {}
+
+impl ErtsRunQueuePorts {
+    pub(crate) fn new() -> Self {
+        Self {
+            info: ErtsRunQueueInfo::new(),
+            list: UnsafeCell::new(PortList::default()),
+        }
+    }
+
+    pub(crate) fn enqueue(&self, _guard: &RawRqGuard<'_>, port: PortPtr) {
+        // SAFETY: `_guard` holds `rq->mtx` and the port's IN_RUNQ state was claimed.
+        unsafe { (*self.list.get()).push_back(port) };
+    }
+
+    pub(crate) fn pop(&self, _guard: &RawRqGuard<'_>) -> Option<PortPtr> {
+        // SAFETY: `_guard` holds `rq->mtx`.
+        unsafe { (*self.list.get()).pop_front() }
+    }
 }
 
 /// `ErtsRunPrioQueue` and `ErtsStuckBoundProcesses` both hold intrusive process pointers.
@@ -655,42 +821,14 @@ impl ProcessChain {
     }
 }
 
-impl Lists {
-    /// `counted`: a dirty run queue, whose entries stand for a reference.
-    pub(crate) fn new(counted: bool) -> Self {
+impl ErtsRunQueueProcs {
+    pub(crate) fn new() -> Self {
         Self {
-            prio: std::array::from_fn(|_| RunPrioQueue::default()),
-            ports: PortList::default(),
-            misc: MiscOpList::default(),
-            // Port of erts/emulator/beam/erl_process.c:6160-6164 (erts_init_scheduling), OTP-29.1.1.
-            full_reds_history_sum: crate::balance::CHECK_BALANCE_REDS_PER_SCHED
-                * crate::balance::FULL_REDS_HISTORY_SIZE as i64,
-            full_reds_history: [crate::balance::CHECK_BALANCE_REDS_PER_SCHED;
-                crate::balance::FULL_REDS_HISTORY_SIZE],
-            counted,
+            prio_info: std::array::from_fn(|_| ErtsRunQueueInfo::new()),
+            prio: UnsafeCell::new(std::array::from_fn(|_| RunPrioQueue::default())),
+            context_switches: AtomicU64::new(0),
+            reductions: AtomicU64::new(0),
         }
-    }
-
-    pub(crate) fn enqueue_port(&mut self, port: PortPtr) {
-        // SAFETY: The owning run queue is locked and the port's IN_RUNQ state was claimed.
-        unsafe { self.ports.push_back(port) };
-    }
-
-    pub(crate) fn pop_port(&mut self) -> Option<PortPtr> {
-        // SAFETY: The owning run queue is locked.
-        unsafe { self.ports.pop_front() }
-    }
-
-    pub(crate) fn enqueue_misc_op(&mut self, op: Box<MiscOp>) {
-        self.misc.push_back(op);
-    }
-
-    pub(crate) fn misc_ops_is_empty(&self) -> bool {
-        self.misc.is_empty()
-    }
-
-    pub(crate) fn detach_misc_ops(&mut self, max: usize) -> Option<Box<MiscOp>> {
-        self.misc.detach_batch(max)
     }
 
     /// `enqueue_process(runq, prio, p)` without the length update: link `p` (a process or a
@@ -698,24 +836,30 @@ impl Lists {
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process) and :3940
     // (enqueue_process_internal), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr) {
+    pub(crate) fn enqueue_process(&self, _guard: &RawRqGuard<'_>, prio: usize, p: ProcPtr) {
         let schedule_count = if prio == crate::balance::PRIORITY_LOW {
             crate::balance::RESCHEDULE_LOW
         } else {
             1
         };
-        // SAFETY: the caller holds the run queue lock and owns this detached entry.
+        // SAFETY: `_guard` holds `rq->mtx` and owns this detached entry.
         unsafe {
             (&raw mut (*p.native_abi_ptr()).schedule_count).write(AtomicU8::new(schedule_count));
+            (*self.prio.get())[queue_index(prio)].push_back(p);
         }
-        self.prio[queue_index(prio)].push_back(p);
     }
 
     /// Read the head's state and unlink it. The caller accounts for the state word's priority.
     // Port of erts/emulator/beam/erl_process.c:4004 (dequeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr> {
-        let rpq = &mut self.prio[queue];
+    pub(crate) fn dequeue_process(
+        &self,
+        _guard: &RawRqGuard<'_>,
+        queue: usize,
+        state: &mut u32,
+    ) -> Option<ProcPtr> {
+        // SAFETY: `_guard` holds `rq->mtx`.
+        let rpq = unsafe { &mut (*self.prio.get())[queue] };
         let p = rpq.first?;
         *state = p.runq_state(Ordering::Relaxed);
         debug_assert_ne!(*state & psflg::IN_RUNQ, 0);
@@ -727,8 +871,9 @@ impl Lists {
     /// it still has to wait and is not alone. Returns whether it moved.
     // Port of erts/emulator/beam/erl_process.c:4041 (check_requeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn check_requeue_process(&mut self, queue: usize) -> bool {
-        let rpq = &mut self.prio[queue];
+    pub(crate) fn check_requeue_process(&self, _guard: &RawRqGuard<'_>, queue: usize) -> bool {
+        // SAFETY: `_guard` holds `rq->mtx`.
+        let rpq = unsafe { &mut (*self.prio.get())[queue] };
         let p = rpq.first.expect("occupied run queue");
         let count = p.schedule_count();
         let left = count.load(Ordering::Relaxed) - 1;
@@ -749,8 +894,14 @@ impl Lists {
 
     /// Unlink the first process at the requested priority that can change run queues.
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
-    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues) -> Option<ProcPtr> {
-        let rpq = &mut self.prio[queue_index(prio)];
+    pub(crate) fn immigrate(
+        &self,
+        _guard: &RawRqGuard<'_>,
+        prio: usize,
+        to: &ErtsRunQueue,
+    ) -> Option<ProcPtr> {
+        // SAFETY: `_guard` holds `rq->mtx`.
+        let rpq = unsafe { &mut (*self.prio.get())[queue_index(prio)] };
         let mut prev = None;
         let mut next = rpq.first;
         while let Some(p) = next {
@@ -768,16 +919,18 @@ impl Lists {
     /// Detach accepted process nodes into the chain used by `try_steal_task_from_victim`.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
     pub(crate) fn take_chain(
-        &mut self,
+        &self,
+        _guard: &RawRqGuard<'_>,
         queue: usize,
         mut max: usize,
-        to: &ProcQueues,
+        to: &ErtsRunQueue,
     ) -> ProcessChain {
         let mut chain = ProcessChain {
             queue,
             ..ProcessChain::default()
         };
-        let rpq = &mut self.prio[queue];
+        // SAFETY: `_guard` holds `rq->mtx`.
+        let rpq = unsafe { &mut (*self.prio.get())[queue] };
         let mut prev = None;
         let mut next = rpq.first;
         while let Some(p) = next.filter(|_| max > 0) {
@@ -804,11 +957,12 @@ impl Lists {
 
     /// Splice a detached chain at the tail of its priority queue.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn append_chain(&mut self, chain: ProcessChain) {
+    pub(crate) fn append_chain(&self, _guard: &RawRqGuard<'_>, chain: ProcessChain) {
         if chain.is_empty() {
             return;
         }
-        let rpq = &mut self.prio[chain.queue];
+        // SAFETY: `_guard` holds `rq->mtx`.
+        let rpq = unsafe { &mut (*self.prio.get())[chain.queue] };
         if let Some(last) = rpq.last {
             last.set_next(chain.procs.first);
         } else {
@@ -818,125 +972,60 @@ impl Lists {
     }
 }
 
-impl Drop for Lists {
-    fn drop(&mut self) {
-        for queue in 0..PROC_QUEUES {
-            let mut state = 0;
-            while let Some(p) = self.dequeue_process(queue, &mut state) {
-                let real = if state & psflg::PROXY != 0 {
-                    let real = p.proxy_real_proc();
-                    free_proxy_proc(p);
-                    real
-                } else {
-                    p
-                };
-                if self.counted {
-                    drop(real.adopt_dirty_runq_refc());
-                }
-            }
-        }
-    }
-}
-
 /// `rq->mtx`: an `erts_mtx_t` (`ethr_mutex`) using the platform pthread mutex implementation.
 // Port of erts/lib_src/common/ethr_mutex.c (`ethr_mutex_init`, `ethr_mutex_destroy`) and
 // erts/include/internal/ethr_mutex.h (`ethr_mutex_lock`, `ethr_mutex_trylock`, `ethr_mutex_unlock`),
 // OTP-29.1.1.
-// The lock is the first field of the run queue's own cache line, as `erts_mtx_t mtx` is the first
-// field of `ErtsRunQueue` (erl_process.h) inside the cache-line aligned `ErtsAlignedRunQueue`.
+// The lock is the first field of `ErtsRunQueue` (erl_process.h) inside `ErtsAlignedRunQueue`.
 #[repr(C)]
-pub(crate) struct RqMutex<T> {
+pub(crate) struct RawRqMutex {
     #[cfg(unix)]
-    raw: std::cell::UnsafeCell<libc::pthread_mutex_t>,
+    raw: UnsafeCell<libc::pthread_mutex_t>,
     #[cfg(not(unix))]
     raw: parking_lot::Mutex<()>,
-    data: std::cell::UnsafeCell<T>,
 }
 
-// SAFETY: access to `data` is only through a guard, which holds the lock.
-unsafe impl<T: Send> Send for RqMutex<T> {}
+// SAFETY: mutex operations synchronize concurrent threads.
+unsafe impl Send for RawRqMutex {}
 // SAFETY: as above.
-unsafe impl<T: Send> Sync for RqMutex<T> {}
+unsafe impl Sync for RawRqMutex {}
 
-/// The lock held; dropping it is `erts_mtx_unlock`.
-pub(crate) struct RqGuard<'a, T> {
-    mutex: &'a RqMutex<T>,
+/// Proof that `rq->mtx` is held; dropping it is `erts_mtx_unlock`.
+pub(crate) struct RawRqGuard<'a> {
+    mutex: &'a RawRqMutex,
 }
 
-// Port of erts/emulator/beam/erl_process.c:534 (ERTS_ATOMIC_FOREACH_RUNQ_X), OTP-29.1.1.
-// The locks are taken, sampled and later released in run-queue index order.
-pub(crate) fn atomic_foreach_runq<'a, A, R>(
-    queues: impl Iterator<Item = &'a super::ProcQueues> + Clone,
-    mut acc: A,
-    mut visit: impl FnMut(A, &super::ProcQueues) -> A,
-    finish: impl FnOnce(A) -> R,
-) -> R {
-    struct Unlock<'a, I: Iterator<Item = &'a super::ProcQueues>> {
-        remaining: I,
-        locked: usize,
-    }
-
-    impl<'a, I: Iterator<Item = &'a super::ProcQueues>> Drop for Unlock<'a, I> {
-        fn drop(&mut self) {
-            for rq in self.remaining.by_ref().take(self.locked) {
-                drop(RqGuard { mutex: &rq.lists });
-            }
-        }
-    }
-
-    let mut unlock = Unlock {
-        remaining: queues.clone(),
-        locked: 0,
-    };
-    for rq in queues {
-        std::mem::forget(rq.lists.lock());
-        unlock.locked += 1;
-        acc = visit(acc, rq);
-    }
-    finish(acc)
-}
-
-impl<T> RqMutex<T> {
-    pub(crate) fn new(data: T) -> Self {
+impl RawRqMutex {
+    pub(crate) const fn new() -> Self {
         // PTHREAD_MUTEX_INITIALIZER is POSIX-defined as `pthread_mutex_init(.., NULL)`, the call
-        // `ethr_mutex_init` makes. It is position independent until first locked, so the run
-        // queue can be moved into its final place; erts initialises in place in
-        // `erts_init_scheduling`.
+        // `ethr_mutex_init` makes.
         #[cfg(unix)]
-        let raw = std::cell::UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER);
+        let raw = UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER);
         #[cfg(not(unix))]
         let raw = parking_lot::Mutex::new(());
-        Self {
-            raw,
-            data: std::cell::UnsafeCell::new(data),
-        }
-    }
-
-    /// Initialize the protected fields before publishing the lock.
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
+        Self { raw }
     }
 
     /// `erts_mtx_lock`.
     #[inline]
-    pub(crate) fn lock(&self) -> RqGuard<'_, T> {
+    pub(crate) fn lock(&self) -> RawRqGuard<'_> {
         #[cfg(unix)]
         {
-            // SAFETY: `raw` was initialised in `new` and lives as long as `self`.
+            // SAFETY: `raw` was initialized in `new` and lives as long as `self`.
             let rc = unsafe { libc::pthread_mutex_lock(self.raw.get()) };
             assert_eq!(rc, 0, "pthread_mutex_lock");
         }
         #[cfg(not(unix))]
         std::mem::forget(self.raw.lock());
-        RqGuard { mutex: self }
+        RawRqGuard { mutex: self }
     }
 
     /// `erts_mtx_trylock`: `None` is EBUSY.
     #[inline]
-    pub(crate) fn try_lock(&self) -> Option<RqGuard<'_, T>> {
+    pub(crate) fn try_lock(&self) -> Option<RawRqGuard<'_>> {
         #[cfg(unix)]
         {
-            // SAFETY: `raw` was initialised in `new` and lives as long as `self`.
+            // SAFETY: `raw` was initialized in `new` and lives as long as `self`.
             let rc = unsafe { libc::pthread_mutex_trylock(self.raw.get()) };
             match rc {
                 0 => {}
@@ -946,35 +1035,20 @@ impl<T> RqMutex<T> {
         }
         #[cfg(not(unix))]
         std::mem::forget(self.raw.try_lock()?);
-        Some(RqGuard { mutex: self })
+        Some(RawRqGuard { mutex: self })
     }
 }
 
 #[cfg(unix)]
-impl<T> Drop for RqMutex<T> {
+impl Drop for RawRqMutex {
     fn drop(&mut self) {
-        // SAFETY: no guard exists (they borrow the mutex) and it was initialised in `new`.
+        // SAFETY: no guard exists (they borrow the mutex) and it was initialized in `new`.
         let rc = unsafe { libc::pthread_mutex_destroy(self.raw.get()) };
         assert_eq!(rc, 0, "pthread_mutex_destroy");
     }
 }
 
-impl<T> std::ops::Deref for RqGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: the guard holds the lock.
-        unsafe { &*self.mutex.data.get() }
-    }
-}
-
-impl<T> std::ops::DerefMut for RqGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: the guard holds the lock, exclusively.
-        unsafe { &mut *self.mutex.data.get() }
-    }
-}
-
-impl<T> Drop for RqGuard<'_, T> {
+impl Drop for RawRqGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -988,6 +1062,108 @@ impl<T> Drop for RqGuard<'_, T> {
         unsafe {
             self.mutex.raw.force_unlock();
         }
+    }
+}
+
+// Port of erts/emulator/beam/erl_process.c:534 (ERTS_ATOMIC_FOREACH_RUNQ_X), OTP-29.1.1.
+// The locks are taken, sampled and later released in run-queue index order.
+pub(crate) fn atomic_foreach_runq<'a, A, R>(
+    queues: impl Iterator<Item = &'a super::ErtsRunQueue> + Clone,
+    mut acc: A,
+    mut visit: impl FnMut(A, &super::ErtsRunQueue) -> A,
+    finish: impl FnOnce(A) -> R,
+) -> R {
+    struct Unlock<'a, I: Iterator<Item = &'a super::ErtsRunQueue>> {
+        remaining: I,
+        locked: usize,
+    }
+
+    impl<'a, I: Iterator<Item = &'a super::ErtsRunQueue>> Drop for Unlock<'a, I> {
+        fn drop(&mut self) {
+            for rq in self.remaining.by_ref().take(self.locked) {
+                drop(RawRqGuard { mutex: &rq.mtx });
+            }
+        }
+    }
+
+    let mut unlock = Unlock {
+        remaining: queues.clone(),
+        locked: 0,
+    };
+    for rq in queues {
+        std::mem::forget(rq.mtx.lock());
+        unlock.locked += 1;
+        acc = visit(acc, rq);
+    }
+    finish(acc)
+}
+
+/// `erts_mtx_t` paired with the data it protects (used by `mailbox::raw::PaddedBuffer`).
+// Port of erts/include/internal/ethr_mutex.h (`ethr_mutex`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct RqMutex<T> {
+    raw: RawRqMutex,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: access to `data` is only through a guard, which holds the lock.
+unsafe impl<T: Send> Send for RqMutex<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for RqMutex<T> {}
+
+/// The lock held; dropping it is `erts_mtx_unlock`.
+pub(crate) struct RqGuard<'a, T> {
+    _guard: RawRqGuard<'a>,
+    data: &'a UnsafeCell<T>,
+}
+
+impl<T> RqMutex<T> {
+    pub(crate) const fn new(data: T) -> Self {
+        Self {
+            raw: RawRqMutex::new(),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    /// Initialize the protected fields before publishing the lock.
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    /// `erts_mtx_lock`.
+    #[inline]
+    pub(crate) fn lock(&self) -> RqGuard<'_, T> {
+        RqGuard {
+            _guard: self.raw.lock(),
+            data: &self.data,
+        }
+    }
+
+    /// `erts_mtx_trylock`: `None` is EBUSY.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn try_lock(&self) -> Option<RqGuard<'_, T>> {
+        Some(RqGuard {
+            _guard: self.raw.try_lock()?,
+            data: &self.data,
+        })
+    }
+}
+
+impl<T> std::ops::Deref for RqGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `_guard` holds the lock.
+        unsafe { &*self.data.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for RqGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `_guard` holds the lock, exclusively.
+        unsafe { &mut *self.data.get() }
     }
 }
 

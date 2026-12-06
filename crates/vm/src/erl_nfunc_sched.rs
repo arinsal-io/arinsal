@@ -8,7 +8,7 @@ mod shadow;
 
 use crate::proc_create::raw::ErtsPSD;
 use arinsal_beamasm::common::beam_asm_h::{BEAM_ASM_NFUNC_SIZE, ErtsCodeInfo};
-use arinsal_term::{ErtsCodeMfa, Term};
+use arinsal_term::{ErtsCodeMfa, ErtsCodePtr, Term};
 pub(crate) use raw::{
     NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc, nfunc_argv, nfunc_at,
 };
@@ -56,8 +56,8 @@ const _: () = {
 
 impl ErtsNativeFunc {
     /// `&nep->trampoline.call_bif_nif`, the `c_p->i` of a scheduled call.
-    pub(crate) fn trampoline_i(&self) -> usize {
-        std::ptr::from_ref(&self.trampoline.call_bif_nif) as usize
+    pub(crate) fn trampoline_i(&self) -> ErtsCodePtr {
+        ErtsCodePtr::from_ptr(std::ptr::from_ref(&self.trampoline.call_bif_nif).cast())
     }
 }
 
@@ -112,7 +112,7 @@ pub(crate) fn erts_get_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: usize) -> 
 /// The process fields `erts_nfunc_schedule` writes: `c_p` on a normal scheduler, the dirty
 /// shadow process on a dirty one.
 pub(crate) struct UsedProc<'a> {
-    pub(crate) i: &'a mut *const core::ffi::c_void,
+    pub(crate) i: &'a mut ErtsCodePtr,
     pub(crate) arity: &'a mut u8,
     pub(crate) freason: &'a mut u64,
 }
@@ -155,7 +155,7 @@ pub(crate) fn erts_nfunc_schedule(
     // call_bif || call_nif
     nep.trampoline.call_bif_nif[..std::mem::size_of::<usize>()]
         .copy_from_slice(&instr.to_ne_bytes());
-    *used_proc.i = nep.trampoline_i() as *const _;
+    *used_proc.i = nep.trampoline_i();
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_setup_nfunc_rootset), OTP-29.1.1: the
@@ -211,7 +211,8 @@ pub(crate) fn erts_nfunc_restore_error(
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:
 /// `BeamIsOpCode(*c_p->i, op_call_nif_WWW)` for the dirty scheduler loop.
 pub(crate) fn i_is_call_nif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
-    nfunc_trap_wrapper(psd).is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i() == i)
+    nfunc_trap_wrapper(psd)
+        .is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i().addr() == i)
         && code_word(i) == arinsal_term::OP_CALL_NIF_WWW
 }
 
@@ -229,7 +230,8 @@ pub(crate) fn trampoline_codemfa(psd: &AtomicPtr<ErtsPSD>, i: usize) -> Option<*
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:
 /// `BeamIsOpCode(*c_p->i, op_call_bif_W)` for the dirty scheduler loop.
 pub(crate) fn i_is_call_bif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
-    nfunc_trap_wrapper(psd).is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i() == i)
+    nfunc_trap_wrapper(psd)
+        .is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i().addr() == i)
         && code_word(i) == arinsal_term::OP_CALL_BIF_W
 }
 

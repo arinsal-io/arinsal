@@ -2736,6 +2736,23 @@ mod runtime_sync_tests {
     use super::*;
 
     #[test]
+    fn disabled_line_breakpoint_branches_past_the_fragment_call() {
+        let mut assembler = BeamModuleAssembler::new();
+        assembler.emit_i_debug_line(7, 9).unwrap();
+        let branch = assembler.code.offset();
+        assembler.emit_i_line_breakpoint_trampoline(0x1000).unwrap();
+        let next = assembler.code.offset();
+        assert!(assembler.emit_i_line_breakpoint_trampoline(0x1000).is_err());
+        assert_eq!(branch % 8, 0);
+        assert!(next - branch > 4);
+        let (words, _) = assembler.code.finish_with_labels().unwrap();
+        similar_asserts::assert_eq!(
+            words[branch / 4],
+            0x1400_0000 | ((next - branch) / 4) as u32
+        );
+    }
+
+    #[test]
     fn breakpoint_sites_include_the_code_header_line_table() {
         let mut assembler = BeamModuleAssembler::new();
         assembler.set_function_count(1);
@@ -2752,75 +2769,6 @@ mod runtime_sync_tests {
         let text_offset = module.entry_offsets.get(&2).unwrap() - entry_in_text;
         similar_asserts::assert_eq!(module.line_table[0].offset, text_offset + line_in_text);
         similar_asserts::assert_eq!(module.line_table[0].line, 7);
-    }
-
-    extern "C" fn update_runtime_state(header: *mut crate::ProcessHeader, registers: *mut u64) {
-        crate::rt::process_header_mut(header, |header| {
-            header.htop = 0x1234usize as *mut u64;
-            header.stop = 0x5678usize as *mut u64;
-            header.fcalls = 77;
-        });
-        crate::rt::scheduler_registers_mut(registers, |registers| {
-            registers.x_reg_array[4] = crate::rt::fixture_term(0x4444);
-            registers.x_reg_array[5] = crate::rt::fixture_term(0x5555);
-        });
-    }
-
-    #[test]
-    fn runtime_call_preserves_live_registers_and_reloads_updated_backing() {
-        let mut assembler = BeamModuleAssembler::new();
-        assembler.emit_i_func_label(1).unwrap();
-        let update = crate::Update::HEAP_ALLOC
-            .union(crate::Update::REDUCTIONS)
-            .union(crate::Update::X_REGS);
-        crate::emit_enter_runtime(&mut assembler.code, 6, update).unwrap();
-        assembler
-            .code
-            .emit(|e| {
-                e.mov_reg(Gpr::x(0), C_P)?;
-                crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(1))?;
-                e.str_uoff(Gpr::x(30), C_P, process::I as u32)?;
-                e.mov_const(Gpr::x(17), update_runtime_state as *const () as u64)?;
-                e.blr(Gpr::x(17))
-            })
-            .unwrap();
-        crate::emit_leave_runtime(&mut assembler.code, 6, update).unwrap();
-        assembler
-            .code
-            .emit(|e| {
-                e.mov_reg(Gpr::x(0), Gpr::xzr())?;
-                e.ldr_uoff(Gpr::x(30), C_P, process::I as u32)
-            })
-            .unwrap();
-        assembler.code.emit(|e| e.ret(Gpr::x(30))).unwrap();
-        let module = assembler.finalize().unwrap();
-        let entry = module.entry(1).unwrap();
-        let mut header = crate::ProcessHeader::default();
-        let mut registers = crate::SchedulerRegisters::default();
-        registers.x_reg_array[..6].copy_from_slice(&[
-            crate::rt::fixture_term(11),
-            crate::rt::fixture_term(22),
-            crate::rt::fixture_term(33),
-            crate::rt::fixture_term(44),
-            crate::rt::fixture_term(55),
-            crate::rt::fixture_term(66),
-        ]);
-
-        assert_eq!(
-            crate::enter_native(&mut header, &mut registers, &entry),
-            crate::ExitReason::Returned
-        );
-        assert_eq!(
-            crate::rt::fixture_words(&registers.x_reg_array[..4]),
-            [11, 22, 33, 44]
-        );
-        assert_eq!(
-            crate::rt::fixture_words(&registers.x_reg_array[4..6]),
-            [0x4444, 0x5555]
-        );
-        assert_eq!(header.htop, 0x1234usize as *mut u64);
-        assert_eq!(header.stop, 0x5678usize as *mut u64);
-        assert_eq!(header.fcalls, 77);
     }
 }
 

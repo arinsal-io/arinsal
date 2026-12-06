@@ -9,11 +9,11 @@
 use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
+use similar_asserts::assert_eq;
 use std::path::PathBuf;
 use std::process::Command;
 
 const ERLANG_SOURCE: &str = include_str!("../../../beamjit/tests/fixtures/jit_xmem.erl");
-const ASM_SOURCE: &str = include_str!("../../../beamjit/tests/fixtures/jit_xmem_asm.S");
 
 fn run_both(reference: &RefErl, module: &str, beam: &[u8]) {
     reference.load(module, beam).unwrap();
@@ -29,10 +29,10 @@ fn run_both(reference: &RefErl, module: &str, beam: &[u8]) {
     ) = (&expected, &canonical)
     {
         for (want, got) in want.iter().zip(got) {
-            similar_asserts::assert_eq!(want, got, "{module}:run/0 case differs from erl");
+            assert_eq!(want, got, "{module}:run/0 case differs from erl");
         }
     }
-    similar_asserts::assert_eq!(
+    assert_eq!(
         expected,
         CallResult::Ok(canonical),
         "{module}:run/0 differs from erl"
@@ -59,10 +59,16 @@ fn extended_x_registers_in_assembly_match_erl() {
         eprintln!("erl unavailable; skipping jit_xmem_asm differential test");
         return;
     };
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jit_xmem_asm");
+    run_both(&reference, "jit_xmem_asm", &compile_xmem("jit_xmem_asm.S"));
+}
+
+fn compile_xmem(file: &str) -> Vec<u8> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("jit_xmem_asm-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let source = root.join("jit_xmem_asm.S");
-    std::fs::write(&source, ASM_SOURCE).unwrap();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../beamjit/tests/fixtures")
+        .join(file);
     let output = Command::new("erlc")
         .arg("-o")
         .arg(&root)
@@ -75,6 +81,69 @@ fn extended_x_registers_in_assembly_match_erl() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let beam = std::fs::read(root.join("jit_xmem_asm.beam")).unwrap();
-    run_both(&reference, "jit_xmem_asm", &beam);
+    let stem = file.rsplit_once('.').unwrap().0;
+    let beam = std::fs::read(root.join(format!("{stem}.beam"))).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    beam
+}
+
+/// Each family exercised by the differential tests must still address X6 or above.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn extended_x_fixtures_cover_op_families() {
+    use arinsal_beamops::TAG_X;
+
+    let erlang = compile_xmem("jit_xmem.erl");
+    let assembly = compile_xmem("jit_xmem_asm.S");
+    let _node = crate::common::node();
+    for (bytes, required) in [
+        (
+            erlang,
+            &[
+                "i_plus",
+                "i_bxor",
+                "put_tuple2",
+                "put_list",
+                "get_list",
+                "i_get_tuple_element",
+                "i_select_val_lins",
+                "i_bs_create_bin",
+                "update_record",
+                "case_end",
+                "load_two_xregs",
+            ][..],
+        ),
+        (
+            assembly,
+            &[
+                "swap",
+                "store_two_values",
+                "i_call_fun2",
+                "recv_marker_reserve",
+                "recv_marker_bind",
+                "recv_marker_use",
+                "raise",
+            ][..],
+        ),
+    ] {
+        let beam = arinsal_beam::parse(&bytes).unwrap();
+        let operations = arinsal_beamops::transform_module(&beam).unwrap();
+        let used: std::collections::BTreeSet<_> = operations
+            .iter()
+            .flatten()
+            .filter(|op| {
+                op.operands()
+                    .iter()
+                    .any(|operand| operand.ty == TAG_X && operand.reg_index() >= 6)
+            })
+            .map(|op| op.name())
+            .collect();
+        for name in required {
+            assert!(
+                used.contains(*name),
+                "{}: {name} does not use X6+ ({used:?})",
+                beam.module
+            );
+        }
+    }
 }

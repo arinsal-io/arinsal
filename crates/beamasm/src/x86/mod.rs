@@ -30,8 +30,4 @@ pub mod process_main;
 mod raw;
 #[allow(unsafe_code)]
 pub mod rt;
-#[cfg(test)]
-#[allow(unsafe_code)]
-mod test_sched;
-
 pub use beam_asm::*;

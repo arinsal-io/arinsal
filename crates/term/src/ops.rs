@@ -3,13 +3,14 @@
 use crate::FunRef;
 use crate::raw::estack::{ErtsEStack, read_size_word};
 use crate::raw::{
-    WStackDefault, WordStack, eq_array_words, eq_map_arrays, hashmap_iterator_init,
-    hashmap_iterator_next,
+    Cons, WStackDefault, WordStack, boxed_header, boxed_word, eq_array_words,
+    eq_boxed_payload_words, eq_map_arrays, fun_view, hashmap_iterator_init, hashmap_iterator_next,
+    record_view,
 };
 use crate::stack::{EStack, WStack};
 use crate::{
-    ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Identity,
-    MAP, NEG_BIG, POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
+    ARITY, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Identity, MAP,
+    NEG_BIG, POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
 };
 use smallvec::SmallVec;
 use std::mem::MaybeUninit;
@@ -1929,40 +1930,8 @@ fn hashmap_key_hash_order(left: Option<Term>, right: Option<Term>) -> isize {
     }
 }
 
-fn exact_number_eq(a: Term, b: Term) -> bool {
-    match (a.as_small(), b.as_small()) {
-        (Some(x), Some(y)) => return x == y,
-        (Some(_), None) | (None, Some(_)) => return false,
-        _ => {}
-    }
-    let (ah, bh) = (a.header().unwrap(), b.header().unwrap());
-    if ah & 63 != bh & 63 {
-        return false;
-    }
-    // SAFETY: both numeric headers describe initialized, live payload words.
-    unsafe {
-        let (ap, bp) = (a.raw_ptr(), b.raw_ptr());
-        let words = 1 + (ah >> 6) as usize;
-        ah == bh
-            && std::slice::from_raw_parts(ap.add(1), words - 1)
-                == std::slice::from_raw_parts(bp.add(1), words - 1)
-    }
-}
-fn exact_ref_eq(a: Term, b: Term) -> bool {
-    // Port of erts/emulator/beam/utils.c:1325-1405 (eq, REF_SUBTAG / EXTERNAL_REF_SUBTAG),
-    // OTP-29.1.1. Refs compare by ref numbers, not data words; an internal and an external
-    // ref are never equal.
-    let (ah, bh) = (a.header().unwrap(), b.header().unwrap());
-    if ah & 63 == crate::REF {
-        if bh & 63 != crate::REF {
-            return false;
-        }
-        // Local refs have three numbers: `alen == 3 && blen == 3` compares them directly.
-        return a.internal_ref_numbers() == b.internal_ref_numbers();
-    }
-    if bh & 63 != crate::EXTERNAL_REF {
-        return false;
-    }
+// Port of erts/emulator/beam/utils.c:1325-1405 (eq, EXTERNAL_REF_SUBTAG), OTP-29.1.1.
+fn exact_external_ref_eq(a: Term, b: Term) -> bool {
     let (an, ai, mut al) = crate::raw::external_ref_identity(a).unwrap();
     let (bn, bi, mut bl) = crate::raw::external_ref_identity(b).unwrap();
     // `common_len` compare, then the longer ref's tail must be zero.
@@ -2015,41 +1984,6 @@ fn exact_eq_mixed_map_layouts(left: Term, right: Term) -> Option<Vec<(Term, Term
     Some(values)
 }
 
-// Port of `primary_tag` and boxed-header dispatch in utils.c:1133-1190,
-// OTP-29.1.1. Matching the peer header here avoids classifying both terms.
-#[inline(always)]
-fn eq_kind_from_header(header: u64) -> Option<TermKind> {
-    Some(match header & 63 {
-        ARITY => TermKind::Tuple,
-        POS_BIG | NEG_BIG | FLOAT => TermKind::Number,
-        REF | EXTERNAL_REF => TermKind::Ref,
-        FUN => TermKind::Fun,
-        EXTERNAL_PORT => TermKind::Port,
-        EXTERNAL_PID => TermKind::Pid,
-        RECORD => TermKind::Record,
-        MAP => TermKind::Map,
-        HEAP_BITS | SUB_BITS => TermKind::Bitstring,
-        BIN_REF => TermKind::BinRef,
-        _ => return None,
-    })
-}
-
-#[inline(always)]
-fn eq_compound_kind(a: Term, b: Term) -> Option<TermKind> {
-    match a.0 & 3 {
-        1 if b.0 & 3 == 1 => Some(TermKind::List),
-        2 if b.0 & 3 == 2 => {
-            let header = a.header()?;
-            let kind = eq_kind_from_header(header)?;
-            if matches!(kind, TermKind::Tuple | TermKind::Record | TermKind::Number) {
-                return (b.header()? == header).then_some(kind);
-            }
-            (eq_kind_from_header(b.header()?)? == kind).then_some(kind)
-        }
-        _ => None,
-    }
-}
-
 /// What `term_array:` of `eq` decided about a pair of equally long arrays.
 enum EqScan {
     /// Every element is the same word: `goto pop_next`.
@@ -2060,9 +1994,24 @@ enum EqScan {
     Next(Term, Term),
 }
 
+#[inline(always)]
+fn eq_wstack<'s, 'd>(
+    pending: &'s mut Option<WordStack<'d>>,
+    default_slot: &mut Option<&'d mut WStackDefault>,
+) -> &'s mut WordStack<'d> {
+    pending.get_or_insert_with(|| {
+        WordStack::declare(default_slot.take().expect("wstack initialized once"))
+    })
+}
+
 // Port of erts/emulator/beam/utils.c:1488-1509 (eq, label term_array), OTP-29.1.1.
 #[inline(always)]
-fn eq_term_array(left: &[u64], right: &[u64], pending: &mut WordStack<'_>) -> EqScan {
+fn eq_term_array<'d>(
+    left: &[u64],
+    right: &[u64],
+    pending: &mut Option<WordStack<'d>>,
+    default_slot: &mut Option<&'d mut WStackDefault>,
+) -> EqScan {
     debug_assert_eq!(left.len(), right.len());
     let Some((offset, (&x, &y))) = left
         .iter()
@@ -2079,7 +2028,7 @@ fn eq_term_array(left: &[u64], right: &[u64], pending: &mut WordStack<'_>) -> Eq
     let next = offset + 1;
     if next < left.len() {
         // A word-aligned address has TAG_PRIMARY_HEADER, so pop_next recognizes the array.
-        pending.push3(
+        eq_wstack(pending, default_slot).push3(
             (left.len() - next) as u64,
             right.as_ptr().wrapping_add(next) as u64,
             left.as_ptr().wrapping_add(next) as u64,
@@ -2091,202 +2040,294 @@ fn eq_term_array(left: &[u64], right: &[u64], pending: &mut WordStack<'_>) -> Eq
 /// Port of erts/emulator/beam/utils.c:1125-1530 (eq), OTP-29.1.1.
 #[inline(never)]
 fn eq(a: Term, b: Term) -> bool {
+    if a == b {
+        return true;
+    }
     let mut default = WStackDefault::new();
-    let mut pending = WordStack::declare(&mut default);
+    let mut default_slot = Some(&mut default);
+    let mut pending: Option<WordStack<'_>> = None;
     let (mut a, mut b) = (a, b);
-    // `tailrecur:` compares first; `tailrecur_ne:` is the top of the inner loop.
-    let mut unequal = a != b;
     loop {
-        if unequal {
-            'ne: loop {
-                // Port of erts/emulator/beam/utils.c:1125-1190 (eq), OTP-29.1.1.
-                match a.0 & 3 {
-                    1 => {
-                        if b.0 & 3 != 1 {
-                            return false;
-                        }
-                        // Port of erts/emulator/beam/utils.c:1137-1161, OTP-29.1.1.
-                        // Equal list cells stay in this walk.
-                        loop {
-                            // SAFETY: the caller keeps both list cells live and stable.
-                            let (ah, at) = unsafe { a.cons_ref().unwrap() };
-                            // SAFETY: the caller keeps both list cells live and stable.
-                            let (bh, bt) = unsafe { b.cons_ref().unwrap() };
-                            if ah != bh {
-                                pending.push2(bt.bits(), at.bits());
-                                a = ah;
-                                b = bh;
-                                continue 'ne;
-                            }
-                            if at == bt {
-                                break 'ne;
-                            }
-                            a = at;
-                            b = bt;
-                            if at.0 & 3 != 1 || bt.0 & 3 != 1 {
-                                continue 'ne;
-                            }
-                        }
-                    }
-                    2 => {}
-                    // Two different words, one of them immediate: atoms, smalls, nil and
-                    // pids and ports of this node are canonical words.
-                    _ => return false,
-                }
-                // Boxed `a`: erts switches on the header, tuples first.
-                if let Some(header) = a.header()
-                    && header & 63 == ARITY
-                {
-                    // Port of utils.c:1166-1176: the headers, so the arities, must be equal.
-                    if b.header() != Some(header) {
+        // `tailrecur_ne:`
+        'ne: loop {
+            // Port of erts/emulator/beam/utils.c:1136-1484 (eq), OTP-29.1.1.
+            match a.0 & 3 {
+                1 => {
+                    let Some(mut ac) = Cons::list_val(a) else {
+                        unreachable!();
+                    };
+                    let Some(mut bc) = Cons::list_val(b) else {
                         return false;
-                    }
-                    // SAFETY: both tuple payloads remain live and stable.
-                    let (av, bv) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
-                    match eq_term_array(av.words(), bv.words(), &mut pending) {
-                        EqScan::Equal => break 'ne,
-                        EqScan::NotEqual => return false,
-                        EqScan::Next(x, y) => {
-                            a = x;
-                            b = y;
+                    };
+                    // Port of erts/emulator/beam/utils.c:1137-1161, OTP-29.1.1.
+                    // Equal list cells stay in this walk.
+                    loop {
+                        let (ah, at) = ac.pair();
+                        let (bh, bt) = bc.pair();
+                        if ah != bh {
+                            eq_wstack(&mut pending, &mut default_slot).push2(bt.bits(), at.bits());
+                            a = ah;
+                            b = bh;
                             continue 'ne;
                         }
-                    }
-                }
-                let Some(kind) = eq_compound_kind(a, b) else {
-                    return false;
-                };
-                match kind {
-                    TermKind::Number => {
-                        if !exact_number_eq(a, b) {
-                            return false;
-                        }
-                    }
-                    TermKind::Pid | TermKind::Port => {
-                        if !exact_external_pid_port_eq(a, b) {
-                            return false;
-                        }
-                    }
-                    TermKind::Ref => {
-                        if !exact_ref_eq(a, b) {
-                            return false;
-                        }
-                    }
-                    TermKind::Bitstring => {
-                        if !bits_eq(a, b) {
-                            return false;
-                        }
-                    }
-                    TermKind::Map => {
-                        if (a.is_flatmap() && b.is_hashmap_head())
-                            || (a.is_hashmap_head() && b.is_flatmap())
-                        {
-                            if crate::hamt::len(a) != crate::hamt::len(b) {
-                                return false;
-                            }
-                            let Some(values) = exact_eq_mixed_map_layouts(a, b) else {
-                                return false;
-                            };
-                            for (left_value, right_value) in values {
-                                pending.push2(right_value.bits(), left_value.bits());
-                            }
+                        if at == bt {
                             break 'ne;
                         }
-                        let Some((left, right)) = eq_map_arrays(a, b) else {
-                            return false;
+                        a = at;
+                        b = bt;
+                        let (Some(next_a), Some(next_b)) = (Cons::list_val(at), Cons::list_val(bt))
+                        else {
+                            continue 'ne;
                         };
-                        match eq_term_array(left, right, &mut pending) {
-                            EqScan::Equal => break 'ne,
-                            EqScan::NotEqual => return false,
-                            EqScan::Next(x, y) => {
-                                a = x;
-                                b = y;
-                                continue 'ne;
-                            }
-                        }
-                    }
-                    TermKind::Record => {
-                        // SAFETY: both record definitions and instances remain live.
-                        let (av, bv) =
-                            unsafe { (a.record_ref().unwrap(), b.record_ref().unwrap()) };
-                        if av.module() != bv.module()
-                            || av.name() != bv.name()
-                            || av.is_exported() != bv.is_exported()
-                            || av.len() != bv.len()
-                        {
-                            return false;
-                        }
-                        for i in 0..av.len() {
-                            let (ai, bi) =
-                                (av.sorted_index(i).unwrap(), bv.sorted_index(i).unwrap());
-                            if av.key(ai).unwrap() != bv.key(bi).unwrap() {
-                                return false;
-                            }
-                            pending
-                                .push2(bv.value(bi).unwrap().bits(), av.value(ai).unwrap().bits());
-                        }
-                    }
-                    TermKind::Fun => {
-                        // SAFETY: both fun entries are retained by their owning heaps.
-                        let (av, bv) = unsafe { (a.fun_ref().unwrap(), b.fun_ref().unwrap()) };
-                        match (av, bv) {
-                            (
-                                FunRef::Local {
-                                    entry: ae,
-                                    free_vars: af,
-                                },
-                                FunRef::Local {
-                                    entry: be,
-                                    free_vars: bf,
-                                },
-                            ) => {
-                                if ae.module != be.module
-                                    || ae.index != be.index
-                                    || ae.old_uniq != be.old_uniq
-                                    || af.len() != bf.len()
-                                {
-                                    return false;
-                                }
-                                match eq_term_array(af, bf, &mut pending) {
-                                    EqScan::Equal => {}
-                                    EqScan::NotEqual => return false,
-                                    EqScan::Next(x, y) => {
-                                        a = x;
-                                        b = y;
-                                        continue 'ne;
-                                    }
-                                }
-                            }
-                            (FunRef::Export { entry: ae }, FunRef::Export { entry: be }) => {
-                                if ae.module() != be.module()
-                                    || ae.function() != be.function()
-                                    || ae.arity() != be.arity()
-                                {
-                                    return false;
-                                }
-                            }
-                            _ => return false,
-                        }
-                    }
-                    _ => {
-                        if a.bits() != b.bits() {
-                            return false;
-                        }
+                        ac = next_a;
+                        bc = next_b;
                     }
                 }
-                break 'ne;
+                2 => {
+                    // Boxed `a`: read the header once and dispatch on its subtag.
+                    let Some(hdr) = boxed_header(a) else {
+                        unreachable!();
+                    };
+                    match hdr & 63 {
+                        ARITY => {
+                            if boxed_header(b) != Some(hdr) {
+                                return false;
+                            }
+                            let len = (hdr >> 6) as usize;
+                            if len == 0 {
+                                break 'ne;
+                            }
+                            let (left, right) = eq_boxed_payload_words(a, b, len);
+                            match eq_term_array(left, right, &mut pending, &mut default_slot) {
+                                EqScan::Equal => break 'ne,
+                                EqScan::NotEqual => return false,
+                                EqScan::Next(x, y) => {
+                                    a = x;
+                                    b = y;
+                                    continue 'ne;
+                                }
+                            }
+                        }
+                        REF => {
+                            // Port of erts/emulator/beam/utils.c:1356-1403 (REF_SUBTAG), OTP-29.1.1.
+                            let Some(bh) = boxed_header(b) else {
+                                return false;
+                            };
+                            if bh & 63 != REF {
+                                return false;
+                            }
+                            let a1 = boxed_word(a, 1);
+                            let b1 = boxed_word(b, 1);
+                            let a_magic = crate::is_magic_ref_thing_with_hdr(hdr, a1);
+                            let b_magic = crate::is_magic_ref_thing_with_hdr(bh, b1);
+                            if !a_magic && !b_magic {
+                                if a1 != b1 || boxed_word(a, 2) != boxed_word(b, 2) {
+                                    return false;
+                                }
+                                if hdr == bh {
+                                    if hdr == crate::PID_REF_THING_HEADER
+                                        && boxed_word(a, 3) != boxed_word(b, 3)
+                                    {
+                                        return false;
+                                    }
+                                } else {
+                                    let extra = if hdr == crate::PID_REF_THING_HEADER {
+                                        boxed_word(a, 3)
+                                    } else {
+                                        boxed_word(b, 3)
+                                    };
+                                    if extra != 0 {
+                                        return false;
+                                    }
+                                }
+                            } else {
+                                if a.internal_ref_numbers() != b.internal_ref_numbers() {
+                                    return false;
+                                }
+                                if hdr == crate::PID_REF_THING_HEADER && boxed_word(a, 3) != 0 {
+                                    return false;
+                                }
+                                if bh == crate::PID_REF_THING_HEADER && boxed_word(b, 3) != 0 {
+                                    return false;
+                                }
+                            }
+                        }
+                        EXTERNAL_REF => {
+                            let Some(bh) = boxed_header(b) else {
+                                return false;
+                            };
+                            if bh & 63 != EXTERNAL_REF || !exact_external_ref_eq(a, b) {
+                                return false;
+                            }
+                        }
+                        POS_BIG | NEG_BIG => {
+                            // Port of erts/emulator/beam/utils.c:1404-1421, OTP-29.1.1.
+                            if boxed_header(b) != Some(hdr) {
+                                return false;
+                            }
+                            let words = (hdr >> 6) as usize;
+                            let (left, right) = eq_boxed_payload_words(a, b, words);
+                            if left != right {
+                                return false;
+                            }
+                        }
+                        FLOAT => {
+                            // Port of erts/emulator/beam/utils.c:1422-1435, OTP-29.1.1.
+                            if boxed_header(b) != Some(hdr) || boxed_word(a, 1) != boxed_word(b, 1)
+                            {
+                                return false;
+                            }
+                        }
+                        HEAP_BITS | SUB_BITS => {
+                            let Some(bh) = boxed_header(b) else {
+                                return false;
+                            };
+                            if !matches!(bh & 63, HEAP_BITS | SUB_BITS) || !bits_eq(a, b) {
+                                return false;
+                            }
+                        }
+                        MAP => {
+                            let Some(bh) = boxed_header(b) else {
+                                return false;
+                            };
+                            if bh & 63 != MAP {
+                                return false;
+                            }
+                            if (a.is_flatmap() && b.is_hashmap_head())
+                                || (a.is_hashmap_head() && b.is_flatmap())
+                            {
+                                if crate::hamt::len(a) != crate::hamt::len(b) {
+                                    return false;
+                                }
+                                let Some(values) = exact_eq_mixed_map_layouts(a, b) else {
+                                    return false;
+                                };
+                                if !values.is_empty() {
+                                    let stack = eq_wstack(&mut pending, &mut default_slot);
+                                    for (left_value, right_value) in values {
+                                        stack.push2(right_value.bits(), left_value.bits());
+                                    }
+                                }
+                                break 'ne;
+                            }
+                            let Some((left, right)) = eq_map_arrays(a, b) else {
+                                return false;
+                            };
+                            match eq_term_array(left, right, &mut pending, &mut default_slot) {
+                                EqScan::Equal => break 'ne,
+                                EqScan::NotEqual => return false,
+                                EqScan::Next(x, y) => {
+                                    a = x;
+                                    b = y;
+                                    continue 'ne;
+                                }
+                            }
+                        }
+                        RECORD => {
+                            if boxed_header(b) != Some(hdr) {
+                                return false;
+                            }
+                            let (Some(av), Some(bv)) = (record_view(a), record_view(b)) else {
+                                return false;
+                            };
+                            if av.module() != bv.module()
+                                || av.name() != bv.name()
+                                || av.is_exported() != bv.is_exported()
+                                || av.len() != bv.len()
+                            {
+                                return false;
+                            }
+                            if !av.is_empty() {
+                                let stack = eq_wstack(&mut pending, &mut default_slot);
+                                for i in 0..av.len() {
+                                    let (ai, bi) =
+                                        (av.sorted_index(i).unwrap(), bv.sorted_index(i).unwrap());
+                                    if av.key(ai).unwrap() != bv.key(bi).unwrap() {
+                                        return false;
+                                    }
+                                    stack.push2(
+                                        bv.value(bi).unwrap().bits(),
+                                        av.value(ai).unwrap().bits(),
+                                    );
+                                }
+                            }
+                        }
+                        FUN => {
+                            let Some(bh) = boxed_header(b) else {
+                                return false;
+                            };
+                            if bh & 63 != FUN {
+                                return false;
+                            }
+                            let (Some(av), Some(bv)) = (fun_view(a), fun_view(b)) else {
+                                return false;
+                            };
+                            match (av, bv) {
+                                (
+                                    FunRef::Local {
+                                        entry: ae,
+                                        free_vars: af,
+                                    },
+                                    FunRef::Local {
+                                        entry: be,
+                                        free_vars: bf,
+                                    },
+                                ) => {
+                                    if ae.module != be.module
+                                        || ae.index != be.index
+                                        || ae.old_uniq != be.old_uniq
+                                        || af.len() != bf.len()
+                                    {
+                                        return false;
+                                    }
+                                    match eq_term_array(af, bf, &mut pending, &mut default_slot) {
+                                        EqScan::Equal => {}
+                                        EqScan::NotEqual => return false,
+                                        EqScan::Next(x, y) => {
+                                            a = x;
+                                            b = y;
+                                            continue 'ne;
+                                        }
+                                    }
+                                }
+                                (FunRef::Export { entry: ae }, FunRef::Export { entry: be }) => {
+                                    if ae.module() != be.module()
+                                        || ae.function() != be.function()
+                                        || ae.arity() != be.arity()
+                                    {
+                                        return false;
+                                    }
+                                }
+                                _ => return false,
+                            }
+                        }
+                        EXTERNAL_PID | EXTERNAL_PORT => {
+                            if boxed_header(b) != Some(hdr) || !exact_external_pid_port_eq(a, b) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                // Two different words, one of them immediate: atoms, smalls, nil and
+                // pids and ports of this node are canonical words.
+                _ => return false,
             }
+            break 'ne;
         }
         // `pop_next:`
         loop {
-            let Some(word) = pending.pop() else {
+            let Some(stack) = pending.as_mut() else {
+                return true;
+            };
+            let Some(word) = stack.pop() else {
                 return true;
             };
             if word & 3 == 0 {
-                let right = pending.pop_word();
-                let count = pending.pop_word() as usize;
+                let right = stack.pop_word();
+                let count = stack.pop_word() as usize;
                 let (left, right) = eq_array_words(word, right, count);
-                match eq_term_array(left, right, &mut pending) {
+                match eq_term_array(left, right, &mut pending, &mut default_slot) {
                     EqScan::Equal => continue,
                     EqScan::NotEqual => return false,
                     EqScan::Next(x, y) => {
@@ -2297,14 +2338,13 @@ fn eq(a: Term, b: Term) -> bool {
                 }
             } else {
                 a = Term(word);
-                b = Term(pending.pop_word());
+                b = Term(stack.pop_word());
                 if a == b {
                     continue;
                 }
                 break;
             }
         }
-        unequal = true;
     }
 }
 /// Erlang `==` for implemented types.

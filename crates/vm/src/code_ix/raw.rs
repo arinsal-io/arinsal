@@ -378,14 +378,6 @@ impl CodeRangeSlot {
     }
 }
 
-/// The live object `erts_schedule_thr_prgr_later_op` stored as `later_data`.
-pub(crate) fn later_data<'a, T>(data: *mut ()) -> &'a T {
-    debug_assert!(!data.is_null());
-    // SAFETY: `data` is the object the later-op caller stored; it stays alive until `func`
-    // returns (erts `lop->func(lop->data)`).
-    unsafe { &*data.cast() }
-}
-
 /// `erts_bin_release` of a `Binary *` stored as later-op `data`.
 pub(crate) fn magic_from_later_data(data: *mut ()) -> arinsal_term::MagicBin {
     debug_assert!(!data.is_null());

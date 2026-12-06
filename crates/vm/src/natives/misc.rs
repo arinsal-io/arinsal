@@ -114,19 +114,42 @@ pub(crate) fn profile_set(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         }
     }
     let previous = profile_get(p);
-    crate::erl_trace::set_system_profile(Some(target));
-    PROFILE_FLAGS.store(enabled, Ordering::Relaxed);
-    PROFILE_TIMESTAMP.store(timestamp_flag(timestamp), Ordering::Relaxed);
+    // Port of erts/emulator/beam/erl_bif_trace.c:3784-3837 (system_profile_2: unlock MAIN,
+    // erts_thr_progress_block, update system_profile + flags + active_sched snapshot,
+    // erts_thr_progress_unblock, lock MAIN), OTP-29.1.1.
+    let mut apply = Some(|| {
+        crate::erl_trace::set_system_profile(Some(target));
+        PROFILE_FLAGS.store(enabled, Ordering::Relaxed);
+        if enabled & PROFILE_SCHEDULER != 0 {
+            crate::erl_trace::erts_system_profile_setup_active_schedulers();
+        }
+        PROFILE_TIMESTAMP.store(timestamp_flag(timestamp), Ordering::Relaxed);
+    });
+    if crate::erts_get_scheduler_data(|esdp| {
+        crate::erts_thr_progress_block_with_main_released(esdp, || {
+            apply.take().expect("apply system_profile")();
+        });
+    })
+    .is_none()
+        && let Some(apply) = apply.take()
+    {
+        apply();
+    }
     previous
 }
 
-/// Build and queue a scheduler transition message without a process lock.
+/// Whether `system_profile` scheduler profiling is enabled (`erts_system_profile_flags.scheduler`).
+// Port of erts/emulator/beam/erl_process.c:2941,2951,7862,8101, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn profile_scheduler_enabled() -> bool {
+    PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_SCHEDULER != 0
+}
+
+/// Build and queue a scheduler transition message without a process lock, updating `active_sched`
+/// under `smq_mtx`.
 // Port of erts/emulator/beam/erl_trace.c:1957 (profile_scheduler), OTP-29.1.1.
-pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool, active_schedulers: u32) {
-    // erts reads the global flag and builds the message in a temporary message: no process, no
-    // process lock.
-    let flags = PROFILE_FLAGS.load(Ordering::Relaxed);
-    if flags & PROFILE_SCHEDULER == 0 {
+pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool) {
+    if !profile_scheduler_enabled() {
         return;
     }
     let Some(profile) = crate::erl_trace::get_system_profile() else {
@@ -135,20 +158,19 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool, active_sc
     let Some(target) = profile_target(&profile).and_then(crate::Pid::to_term) else {
         return;
     };
-    let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
-        return;
-    };
-    let Ok(message) = Message::system_message_owned(&O::Tuple(vec![
-        O::Atom("profile".into()),
-        O::Atom("scheduler".into()),
-        O::Int(scheduler_id as i64),
-        O::Atom(if active { "active" } else { "inactive" }.into()),
-        O::Int(active_schedulers as i64),
-        timestamp,
-    ])) else {
-        return;
-    };
-    crate::erl_trace::enqueue_sys_msg(crate::erl_trace::SysMsgType::Sysprof, None, target, message);
+    let ts_mode = profile_timestamp_mode();
+    crate::erl_trace::enqueue_profile_scheduler(target, active, |active_schedulers| {
+        let timestamp = profile_timestamp(ts_mode)?;
+        Message::system_message_owned(&O::Tuple(vec![
+            O::Atom("profile".into()),
+            O::Atom("scheduler".into()),
+            O::Int(scheduler_id as i64),
+            O::Atom(if active { "active" } else { "inactive" }.into()),
+            O::Int(active_schedulers as i64),
+            timestamp,
+        ]))
+        .ok()
+    });
 }
 
 /// Emit a port queue transition from the port task's runnable boundary.

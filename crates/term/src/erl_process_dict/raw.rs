@@ -1,26 +1,27 @@
 //! Port of erts/emulator/beam/erl_process_dict.c and erl_process_dict.h, OTP-29.1.1.
 
+use crate::Term;
 use arinsal_alloc::typed::{
     AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
     erts_realloc_enomem,
 };
-use arinsal_term::Term;
 use std::ptr::NonNull;
 
 /// The fixed part of `ProcDict`. The first Eterm starts at `data`.
 #[repr(C)]
-pub(super) struct ProcDictHeader {
-    pub(super) size_mask: u32,
-    pub(super) used_slots: u32,
-    pub(super) array_size: u32,
-    pub(super) split_position: u32,
-    pub(super) num_elements: usize,
+pub struct ProcDictHeader {
+    pub size_mask: u32,
+    pub used_slots: u32,
+    pub array_size: u32,
+    pub split_position: u32,
+    pub num_elements: usize,
     data: [Term; 0],
 }
 
 /// The process's owning pointer to a single variable-length dictionary block.
+/// `ProcDict *`: `p->dictionary` holds it in struct process.
 #[repr(transparent)]
-pub(crate) struct ProcDict(NonNull<ProcDictHeader>);
+pub struct ProcDict(NonNull<ProcDictHeader>);
 
 const DATA_OFFSET: usize = std::mem::offset_of!(ProcDictHeader, data);
 const _: () = assert!(size_of::<Option<ProcDict>>() == size_of::<usize>());
@@ -32,7 +33,7 @@ impl ProcDict {
     }
 
     // Port of ensure_array_size (initial allocation) and pd_hash_put (initial fields).
-    pub(super) fn new(initial_size: u32, array_size: u32) -> Self {
+    pub fn new(initial_size: u32, array_size: u32) -> Self {
         let bytes = Self::bytes(array_size);
         let pointer = erts_alloc_fnf(ErtsAlcType::PROC_DICT, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC_DICT, bytes))
@@ -70,7 +71,7 @@ impl ProcDict {
     }
 
     // Port of ensure_array_size (extension) and array_shrink.
-    pub(super) fn resize(&mut self, size: u32) {
+    pub fn resize(&mut self, size: u32) {
         let old_size = self.header().array_size;
         let new_bytes = Self::bytes(size);
         self.0 = erts_realloc(
@@ -86,40 +87,40 @@ impl ProcDict {
     }
 
     #[inline]
-    pub(super) fn header(&self) -> &ProcDictHeader {
+    pub fn header(&self) -> &ProcDictHeader {
         // SAFETY: this pointer owns a live, initialized header for the borrow.
         unsafe { self.0.as_ref() }
     }
 
     #[inline]
-    pub(super) fn header_mut(&mut self) -> &mut ProcDictHeader {
+    pub fn header_mut(&mut self) -> &mut ProcDictHeader {
         // SAFETY: the process owns the header exclusively during this borrow.
         unsafe { self.0.as_mut() }
     }
 
     /// The live term range (`ERTS_PD_START`/`ERTS_PD_SIZE`).
     #[inline]
-    pub(crate) fn buckets(&self) -> &[Term] {
+    pub fn buckets(&self) -> &[Term] {
         // SAFETY: all used slots lie in the initialized tail of the allocation.
         unsafe { std::slice::from_raw_parts(self.data(), self.header().used_slots as usize) }
     }
 
     /// The live term range, rewritten in place by GC.
     #[inline]
-    pub(crate) fn buckets_mut(&mut self) -> &mut [Term] {
+    pub fn buckets_mut(&mut self) -> &mut [Term] {
         // SAFETY: all used slots lie in the initialized tail, owned exclusively by the process.
         unsafe { std::slice::from_raw_parts_mut(self.data(), self.header().used_slots as usize) }
     }
 
     #[inline]
-    pub(super) fn set_bucket(&mut self, index: usize, term: Term) {
+    pub fn set_bucket(&mut self, index: usize, term: Term) {
         debug_assert!(index < self.header().array_size as usize);
         // SAFETY: index is in the array, including the spare slot written after reducing usedSlots.
         unsafe { self.data().add(index).write(term) };
     }
 
     /// `erts_dicts_mem_size` counts the complete allocation, including unused buckets.
-    pub(crate) fn memory_bytes(&self) -> usize {
+    pub fn memory_bytes(&self) -> usize {
         Self::bytes(self.header().array_size)
     }
 }
@@ -133,8 +134,8 @@ impl Drop for ProcDict {
 
 /// Read `tuple_val(tuple)[1..=2]` for a dictionary-owned pair.
 #[inline]
-pub(super) fn pair(tuple: Term) -> (Term, Term) {
-    debug_assert_eq!(arinsal_term::erl_term::tuple_arity(tuple), Some(2));
+pub fn pair(tuple: Term) -> (Term, Term) {
+    debug_assert_eq!(crate::erl_term::tuple_arity(tuple), Some(2));
     // SAFETY: the live bucket tuple has two initialized payload words on the process heap.
     let [key, value] = unsafe {
         tuple
@@ -149,7 +150,7 @@ pub(super) fn pair(tuple: Term) -> (Term, Term) {
 
 /// Read `CAR` and `CDR` of a dictionary-owned cons cell.
 #[inline]
-pub(super) fn cons(cell: Term) -> (Term, Term) {
+pub fn cons(cell: Term) -> (Term, Term) {
     debug_assert_eq!(cell.tagged_word() & 3, 1);
     // SAFETY: a live dictionary cons addresses two initialized term words.
     let [car, cdr] = unsafe { cell.raw_ptr().cast::<[Term; 2]>().read() };
@@ -158,7 +159,7 @@ pub(super) fn cons(cell: Term) -> (Term, Term) {
 
 // Port of pd_hash_put's destructive immediate assignment.
 #[inline]
-pub(super) fn set_value(tuple: Term, value: Term) {
+pub fn set_value(tuple: Term, value: Term) {
     debug_assert!(value.is_immed());
     // SAFETY: no result shares this dictionary-private tuple, and an immediate cannot point
     // from an old tuple to the young heap.
@@ -174,13 +175,13 @@ pub(super) fn set_value(tuple: Term, value: Term) {
 
 // Port of the destructive unlink in pd_hash_put and pd_hash_erase.
 #[inline]
-pub(super) fn set_cdr(cell: Term, next: Term) {
+pub fn set_cdr(cell: Term, next: Term) {
     // SAFETY: the dictionary owns the live cell and next is its successor's original CDR.
     unsafe { cell.raw_ptr().cast_mut().cast::<Term>().add(1).write(next) };
 }
 
 // Port of erts_dictionary_copy's ERTS_ALC_T_TMP sizing array.
-pub(super) fn copy_sizes(count: usize, mut sizes: impl Iterator<Item = usize>) -> AllocBlock {
+pub fn copy_sizes(count: usize, mut sizes: impl Iterator<Item = usize>) -> AllocBlock {
     let mut block = AllocBlock::new(ErtsAlcType::TMP, count)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, count * size_of::<usize>()));
     let base = block.as_mut_ptr();

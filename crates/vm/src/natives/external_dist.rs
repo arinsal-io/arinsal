@@ -68,12 +68,9 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal<&DistEntry>) -
 
 /// `bad_dist_ext`: a payload that does not decode takes the connection down.
 // Port of erts/emulator/beam/external.c (bad_dist_ext), OTP-29.1.1.
-fn bad_dist_ext(
-    runtime: Option<&crate::process::Runtime>,
-    edep: &ErtsDistExternal<impl AsRef<DistEntry>>,
-) {
-    if let (Some(runtime), Some(dep)) = (runtime, edep.dep.as_ref()) {
-        let _ = crate::dist::kill_connection(runtime, dep.as_ref(), edep.connection_id);
+fn bad_dist_ext(edep: &ErtsDistExternal<impl AsRef<DistEntry>>) {
+    if let Some(dep) = edep.dep.as_ref() {
+        crate::dist::kill_connection(dep.as_ref(), edep.connection_id);
     }
 }
 
@@ -83,7 +80,6 @@ fn bad_dist_ext(
 /// the first fragment.
 // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size), OTP-29.1.1.
 pub(crate) fn erts_decode_dist_ext_size(
-    runtime: Option<&crate::process::Runtime>,
     edep: &mut ErtsDistExternal<impl AsRef<DistEntry>>,
     kill_connection: bool,
 ) -> isize {
@@ -97,7 +93,7 @@ pub(crate) fn erts_decode_dist_ext_size(
         Some(words) => words as isize,
         None => {
             if kill_connection {
-                bad_dist_ext(runtime, edep);
+                bad_dist_ext(edep);
             }
             -1
         }
@@ -109,7 +105,6 @@ pub(crate) fn erts_decode_dist_ext_size(
 /// the caller undoing the factory (`erts_factory_undo`).
 // Port of erts/emulator/beam/external.c (erts_decode_dist_ext), OTP-29.1.1.
 pub(crate) fn erts_decode_dist_ext<H: arinsal_term::HeapAlloc + ?Sized>(
-    runtime: Option<&crate::process::Runtime>,
     fac: &mut HeapReservation<'_, H>,
     edep: &mut ErtsDistExternal<impl AsRef<DistEntry>>,
     kill_connection: bool,
@@ -122,7 +117,7 @@ pub(crate) fn erts_decode_dist_ext<H: arinsal_term::HeapAlloc + ?Sized>(
         }
         None => {
             if kill_connection {
-                bad_dist_ext(runtime, edep);
+                bad_dist_ext(edep);
             }
             None
         }
@@ -176,7 +171,7 @@ mod tests {
     }
 
     fn decode(edep: &mut ErtsDistExternal) -> Option<(Term, arinsal_term::message::NodeFragment)> {
-        let need = erts_decode_dist_ext_size(None, edep, false);
+        let need = erts_decode_dist_ext_size(edep, false);
         if need < 0 {
             return None;
         }
@@ -184,7 +179,7 @@ mod tests {
         let term = {
             let mut target = hfrag.fragment_mut();
             let mut fac = HeapReservation::new(&mut target, need as usize);
-            erts_decode_dist_ext(None, &mut fac, edep, false)?
+            erts_decode_dist_ext(&mut fac, edep, false)?
         };
         Some((term, hfrag))
     }
@@ -210,7 +205,6 @@ mod tests {
             drop(retained);
             if decode_payload {
                 assert!(crate::process::erts_proc_sig_decode_dist(
-                    None,
                     msg.as_ptr(),
                     true
                 ));
@@ -234,7 +228,7 @@ mod tests {
         // The first fragment has the control tuple and the first two bytes of a binary.
         let mut external = edep(&[104, 1, 97, 2, 109, 0, 0, 0, 5, 11, 12], &[], Some(&*dep));
         external.data.retain_binary();
-        let words = usize::try_from(erts_decode_dist_ext_size(None, &mut external, false)).unwrap();
+        let words = usize::try_from(erts_decode_dist_ext_size(&mut external, false)).unwrap();
         let mut sequences = crate::dist::raw::DistSeqTree::default();
         assert!(
             sequences

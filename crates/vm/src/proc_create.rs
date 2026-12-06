@@ -242,7 +242,7 @@ impl Process {
 
     /// Clear the resume words (`c_p->i`, `arity`, `current`) at a native entry.
     pub(crate) fn clear_native_resume(&mut self) {
-        self.heap.abi.i = std::ptr::null();
+        self.heap.abi.i = arinsal_term::ErtsCodePtr::NULL;
         self.heap.abi.arity = 0;
         self.heap.abi.current = std::ptr::null();
     }
@@ -265,7 +265,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.h (`Process.i`), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn native_pc(&self) -> Option<usize> {
-        (!self.heap.abi.i.is_null()).then_some(self.heap.abi.i as usize)
+        self.heap.abi.i.non_null_addr()
     }
     /// `p->u.initial` in the allocated process block.
     // Port of erts/emulator/beam/erl_process.h:1116 (struct process.u), OTP-29.1.1.
@@ -429,11 +429,6 @@ impl crate::CP<'_> {
     pub(crate) fn msgq(&mut self) -> process::MessageQueue<'_> {
         process::MessageQueue::new(&mut self.heap_mut().abi.sig_qs)
     }
-}
-
-pub(crate) fn native_continuation_term(address: usize) -> Term {
-    // SAFETY: The native range registry establishes that this raw word is a code address.
-    unsafe { Term::from_raw_bits(address as u64) }
 }
 
 /// Port of erts/emulator/beam/erl_db.c:2161-2330 (ets_insert_2_list_info), OTP-29.1.1: the state a

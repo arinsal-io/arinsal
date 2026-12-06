@@ -47,7 +47,7 @@ pub(crate) fn take_dirty_job(
         usize::from(raw::saved_arity(c_p)),
         "dirty job entry",
     );
-    let i = raw::code_i(c_p) as usize;
+    let i = raw::code_i(c_p).addr();
     let codemfa = nfunc::trampoline_codemfa(raw::psd(c_p), i)
         .expect("dirty execution starts at its native trampoline");
     raw::set_current(c_p, codemfa);

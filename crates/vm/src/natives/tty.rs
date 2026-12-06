@@ -45,7 +45,7 @@ pub(crate) fn break_requested() {
 /// effect, then clear the request. Runs on the standard aux thread.
 // Port of erts/emulator/sys/unix/sys.c:887 (erts_do_break_handling), OTP-29.1.1.
 pub(crate) fn erts_do_break_handling() {
-    let Some(scheduler) = crate::erl_init::erts_runtime().and_then(|rt| rt.scheduler().ok()) else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         crate::erts_set_break_requested(false);
         return;
     };

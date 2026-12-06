@@ -318,9 +318,7 @@ fn send_async_info(
     let Some(me) = p.process().self_pid() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let scheduler = crate::erl_init::erts_globals()
-        .scheduler()
-        .expect("BIF timer runs on a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     let envelope = Message::copy_from(message).expect("timer answer copies");
     let _ = scheduler.send(me, me, envelope);
     Term::atom(atoms::OK)

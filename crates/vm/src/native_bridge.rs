@@ -118,8 +118,9 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
             prev = ptr;
             return_address = word as usize;
             let frame = ptr.wrapping_add(CP_WORDS);
-            if return_address == beam_return_trace() || return_address == beam_exception_trace() {
-                if return_address == beam_exception_trace() {
+            let cp = arinsal_term::ErtsCodePtr::from_addr(return_address);
+            if cp == beam_return_trace() || cp == beam_exception_trace() {
+                if cp == beam_exception_trace() {
                     let mfa = crate::native_hooks::from_raw(
                         crate::raw::beam_common_ffi::read_word(frame, 0),
                     );
@@ -140,9 +141,9 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
                     crate::trace::release_return_frame(p);
                 }
                 ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
-            } else if return_address == beam_call_trace_return() {
+            } else if cp == beam_call_trace_return() {
                 ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
-            } else if return_address == beam_return_to_trace() {
+            } else if cp == beam_return_to_trace() {
                 let session =
                     crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(frame, 0));
                 have_return_to_trace |= crate::trace::mark_return_to_ref(p.process(), session);

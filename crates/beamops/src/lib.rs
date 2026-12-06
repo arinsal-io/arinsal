@@ -244,7 +244,7 @@ impl OpSink for Collect {
         if id == erts_tables::GENOP_I_FUNC_INFO_4 {
             state.enter_function().map_err(String::from)?;
         } else if id == erts_tables::GENOP_NIF_START_0 {
-            state.nif_start().map_err(String::from)?;
+            state.mark_nif().map_err(String::from)?;
         } else if id == erts_tables::GENOP_INT_CODE_END_0 {
             state.check_function_count().map_err(String::from)?;
         }

@@ -7,7 +7,6 @@
 //! sweep copies both heaps into a new young heap. Stack frame pointers into the
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
-use crate::bits::writable_gc_visit;
 use crate::hamt::{boxed_object_words, boxed_term_range};
 use crate::message::{erts_foreach_sig_privqs, erts_heap_altact_from_mut, erts_msg_mut};
 use crate::raw::heap_frag::{HeapFrag, MbufList};
@@ -578,102 +577,156 @@ impl Copier<'_> {
         );
     }
 
-    fn visit_writable_bins(to: &ProcessHeap) {
-        // Port of erts/emulator/beam/erl_gc.c:3149-3157 (wrt_bins traversal), OTP-29.1.1.
-        // Visit every live writable BinRef, including entries that stayed in the old heap.
-        let mut writable = to.abi.wrt_bins as *mut u64;
-        while !writable.is_null() {
-            // SAFETY: sweep_off_heap linked only retained, complete BinRef objects here.
-            unsafe {
-                let next = *writable.add(2) as *mut u64;
-                writable_gc_visit(Term::from_ptr(writable, 2));
-                writable = next;
-            }
-        }
-    }
-
-    /// Walk one off-heap list of the abandoned heap and build the new list in source order:
-    /// a forwarded thing is replaced by its copy, which carries the counted reference of the
-    /// original; a thing in the old generation stays in place when a minor collection leaves
-    /// it there; the rest is released. Returns the head of the new list. The overhead of a
-    /// thing that stays young is added to `bin_vheap`, of one in the old heap to
-    /// `p->bin_old_vheap`.
-    ///
-    /// The refc list keeps young things before old ones, so a minor collection links the
-    /// remaining tail at the first old thing without visiting it. The writable list is walked
-    /// whole, because writable binaries may live on the old heap.
-    // Port of erts/emulator/beam/erl_gc.c (sweep_off_heap), OTP-29.1.1.
-    fn sweep_off_heap_list(
-        &self,
-        to: &mut ProcessHeap,
-        bin_vheap: &mut u64,
-        source_head: usize,
-        writable: bool,
-        old_block: Area,
-    ) -> usize {
-        let mut head = 0usize;
-        let mut last = 0usize;
-        let mut source = source_head;
-        while source != 0 {
-            let ptr = source as *const u64;
-            let thing = crate::heap::load(ptr);
-            let next = crate::heap::load(ptr.wrapping_add(2)) as usize;
-            let keep = if thing & 3 == 2 {
-                let copy = (thing & !3) as usize;
-                let words = off_heap_node_overhead_words(copy);
-                if old_block.contains(copy) {
-                    to.abi.bin_old_vheap = to.abi.bin_old_vheap.saturating_add(words);
-                } else {
-                    *bin_vheap = bin_vheap.saturating_add(words);
-                }
-                Some(copy)
-            } else if !self.major && self.old.contains(source) {
-                Some(source)
-            } else {
-                release_off_heap_node(source);
-                None
-            };
-            if let Some(node) = keep {
-                if last == 0 {
-                    head = node;
-                } else {
-                    crate::heap::store((last as *mut u64).wrapping_add(2), node as u64);
-                }
-                last = node;
-                if !writable && node == source {
-                    // The rest of the list is on the old heap and needs no attention.
-                    return head;
-                }
-            }
-            source = next;
-        }
-        if last != 0 {
-            crate::heap::store((last as *mut u64).wrapping_add(2), 0);
-        }
-        head
-    }
-
-    /// Sweep `p->off_heap.first`, then `p->wrt_bins`, rebuilding both lists in place in the
-    /// process; `MSO(p).overhead` becomes the young overhead counted here. A full sweep also
-    /// resets `bin_old_vheap` and resizes `bin_old_vheap_sz` from the overhead before it.
+    /// Sweep `p->off_heap.first`, then `p->wrt_bins`, in place in the process. A writable
+    /// binary loses its active-writer mark or is shrunk; an emasculated one (its writer
+    /// pinned it, `intern.flags == 0`) moves onto the refc list. `MSO(p).overhead` becomes
+    /// the young overhead counted here and `bin_vheap_sz` is resized from it; a full sweep
+    /// also resets `bin_old_vheap` and resizes `bin_old_vheap_sz` from the overhead before it.
     // Port of erts/emulator/beam/erl_gc.c:2996-3289 (sweep_off_heap), OTP-29.1.1.
     fn sweep_off_heap(&mut self, to: &mut ProcessHeap) {
+        use crate::bits::{BINARY_FLAG_ACTIVE_WRITER, BINARY_FLAG_WRITABLE};
+        use crate::heap::{load, store};
         let mut bin_vheap = 0u64;
-        let old_block = if self.major {
+        let oheap = if self.major {
             Area::EMPTY
         } else {
-            let start = to.abi.old_heap as usize;
             Area {
-                start,
+                start: to.abi.old_heap as usize,
                 end: to.abi.old_hend as usize,
             }
         };
-        let refc_head = to.abi.off_heap.first;
-        to.abi.off_heap.first =
-            self.sweep_off_heap_list(to, &mut bin_vheap, refc_head, false, old_block);
-        let writable_head = to.abi.wrt_bins;
-        to.abi.wrt_bins =
-            self.sweep_off_heap_list(to, &mut bin_vheap, writable_head, true, old_block);
+        // `MSO(p).first` and `p->wrt_bins` are list slots like every `next` word, so the
+        // walk links through `prev` as erts does; both heads are only accessed through these.
+        let first = (&raw mut to.abi.off_heap.first).cast::<u64>();
+        let mut prev = first;
+        let mut ptr = load(first) as usize;
+        // The first part of the list resides on the (old) new heap: keep if moved, else deref.
+        while ptr != 0 {
+            let thing = load(ptr as *const u64);
+            if thing & 3 == 2 {
+                debug_assert!(!oheap.contains(ptr));
+                ptr = (thing & !3) as usize;
+                store(prev, ptr as u64);
+                let overhead = off_heap_node_overhead_words(ptr);
+                if oheap.contains(ptr) {
+                    to.abi.bin_old_vheap += overhead;
+                } else {
+                    bin_vheap += overhead;
+                }
+                prev = (ptr as *mut u64).wrapping_add(2);
+                ptr = load(prev) as usize;
+            } else if oheap.contains(ptr) {
+                // The rest of the list resides on the old heap and needs no attention
+                // during a minor gc.
+                break;
+            } else {
+                release_off_heap_node(ptr);
+                ptr = load((ptr as *const u64).wrapping_add(2)) as usize;
+                store(prev, ptr as u64);
+            }
+        }
+        let mut insert_old_here = prev;
+
+        // Writable binaries may reside on the old heap, so the whole wrt_bins list is
+        // traversed even during a minor gc.
+        let mut shrink_nactive = 0usize;
+        let mut shrink_ncandidates = 0usize;
+        let mut shrink_unresolved_end = 0usize;
+        let wrt_bins = (&raw mut to.abi.wrt_bins).cast::<u64>();
+        let mut prev = wrt_bins;
+        let mut br = load(wrt_bins) as usize;
+        while br != 0 {
+            let refc_binary = load((br as *const u64).wrapping_add(1)) as *mut u64;
+            let thing = load(br as *const u64);
+            let on_old_heap;
+            if thing & 3 == 2 {
+                debug_assert!(!oheap.contains(br));
+                br = (thing & !3) as usize;
+                store(prev, br as u64);
+                let overhead = off_heap_node_overhead_words(br);
+                on_old_heap = oheap.contains(br);
+                if on_old_heap {
+                    to.abi.bin_old_vheap += overhead;
+                } else {
+                    bin_vheap += overhead;
+                }
+            } else {
+                on_old_heap = oheap.contains(br);
+                if !on_old_heap {
+                    release_off_heap_node(br);
+                    br = load((br as *const u64).wrapping_add(2)) as usize;
+                    store(prev, br as u64);
+                    continue;
+                }
+            }
+            let flags = load(refc_binary);
+            if flags != 0 {
+                debug_assert!(flags & BINARY_FLAG_WRITABLE != 0);
+                // With one or more active writers, every writable binary without one shrinks
+                // to its apparent size; with none, all shrink but keep a margin that depends
+                // on their number. Candidates before the first active writer or before more
+                // than ERTS_INACT_WR_PB_LEAVE_LIMIT candidates are resolved after the walk.
+                if flags & BINARY_FLAG_ACTIVE_WRITER != 0 {
+                    store(refc_binary, flags & !BINARY_FLAG_ACTIVE_WRITER);
+                    shrink_nactive += 1;
+                    if shrink_unresolved_end == 0 {
+                        shrink_unresolved_end = br;
+                    }
+                } else {
+                    let orig_size = load(refc_binary.wrapping_add(3)) as usize;
+                    let used_size = load(refc_binary.wrapping_add(1)) as usize;
+                    // Allocators are 8-byte aligned: shrinking by less has no real effect.
+                    if orig_size - used_size >= 8 {
+                        if shrink_unresolved_end != 0 {
+                            shrink_writable_binary(br, 0);
+                        } else {
+                            if shrink_ncandidates >= ERTS_INACT_WR_PB_LEAVE_LIMIT {
+                                shrink_unresolved_end = br;
+                                shrink_writable_binary(br, 0);
+                            }
+                            shrink_ncandidates += 1;
+                        }
+                    }
+                }
+                prev = (br as *mut u64).wrapping_add(2);
+                br = load(prev) as usize;
+            } else {
+                // Emasculated: move to the regular off-heap list.
+                let next = load((br as *const u64).wrapping_add(2));
+                let br_next = (br as *mut u64).wrapping_add(2);
+                if on_old_heap {
+                    store(br_next, load(insert_old_here));
+                    store(insert_old_here, br as u64);
+                } else {
+                    store(br_next, load(first));
+                    store(first, br as u64);
+                    if insert_old_here == first {
+                        insert_old_here = br_next;
+                    }
+                }
+                br = next as usize;
+                store(prev, next);
+            }
+        }
+
+        // Unresolved shrink candidates left at the head of wrt_bins.
+        if shrink_ncandidates != 0 {
+            let leave_unused = if shrink_nactive != 0 {
+                0
+            } else if shrink_ncandidates <= ERTS_INACT_WR_PB_LEAVE_MUCH_LIMIT {
+                ERTS_INACT_WR_PB_LEAVE_MUCH_PERCENTAGE
+            } else if shrink_ncandidates <= ERTS_INACT_WR_PB_LEAVE_LIMIT {
+                ERTS_INACT_WR_PB_LEAVE_PERCENTAGE
+            } else {
+                0
+            };
+            let mut br = load(wrt_bins) as usize;
+            while br != shrink_unresolved_end {
+                shrink_writable_binary(br, leave_unused);
+                br = load((br as *const u64).wrapping_add(2)) as usize;
+            }
+        }
+
         if self.major {
             to.abi.bin_old_vheap = 0;
             to.abi.bin_old_vheap_sz = next_vheap_size(
@@ -682,7 +735,39 @@ impl Copier<'_> {
                 to.abi.min_vheap_size,
             );
         }
+        to.abi.bin_vheap_sz =
+            next_vheap_size(bin_vheap, to.abi.bin_vheap_sz, to.abi.min_vheap_size);
         to.abi.off_heap.overhead = bin_vheap;
+    }
+}
+
+// Port of erts/emulator/beam/erl_gc.c:48-51 (ERTS_INACT_WR_PB_LEAVE_*), OTP-29.1.1.
+const ERTS_INACT_WR_PB_LEAVE_MUCH_LIMIT: usize = 1;
+const ERTS_INACT_WR_PB_LEAVE_MUCH_PERCENTAGE: usize = 20;
+const ERTS_INACT_WR_PB_LEAVE_LIMIT: usize = 10;
+const ERTS_INACT_WR_PB_LEAVE_PERCENTAGE: usize = 10;
+
+/// Shrink the writable binary of the BinRef `br` to its apparent size plus
+/// `leave_unused` percent; `br->val` names the reallocated binary.
+// Port of erts/emulator/beam/erl_gc.c (shrink_writable_binary), OTP-29.1.1.
+fn shrink_writable_binary(br: usize, leave_unused: usize) {
+    let val = (br as *mut u64).wrapping_add(1);
+    let binary = crate::heap::load(val) as *const u64;
+    let orig_size = crate::heap::load(binary.wrapping_add(3)) as usize;
+    let mut new_size = crate::heap::load(binary.wrapping_add(1)) as usize;
+    debug_assert!(orig_size >= new_size);
+    new_size += (new_size * leave_unused) / 100;
+    // Allocators are 8-byte aligned: shrinking by less than 8 bytes has no real effect.
+    if new_size + 8 < orig_size {
+        // SAFETY: the collected process holds the only reference to its writable Binary,
+        // whose header names `orig_size` payload bytes.
+        let view = unsafe {
+            arinsal_alloc::raw::BinaryView::from_header(binary, 4 + orig_size.div_ceil(8))
+        };
+        let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
+            .expect("live writable Binary has allocator metadata");
+        allocation.realloc(new_size);
+        crate::heap::store(val, allocation.header_ptr() as u64);
     }
 }
 
@@ -1656,7 +1741,6 @@ impl ProcessHeap {
             self.abi.high_water = to_htop;
         }
         copier.sweep_off_heap(self);
-        Copier::visit_writable_bins(self);
         if major {
             // Port of erl_gc.c:2051-2057 (full_sweep_heaps): old space can be returned
             // as soon as the sweep rewrites its references, before copying the stack.
@@ -1689,11 +1773,6 @@ impl ProcessHeap {
         }
         // Port of erts/emulator/beam/erl_gc.c:203-217 (move_msgs_to_heap) as called at
         // erl_gc.c:1500-1501 and 1947-1948, OTP-29.1.1: after the copy, before the resize.
-        self.abi.bin_vheap_sz = next_vheap_size(
-            self.abi.off_heap.overhead,
-            self.abi.bin_vheap_sz,
-            self.abi.min_vheap_size,
-        );
         if move_msgs {
             let pre_overhead = self.abi.off_heap.overhead;
             self.erts_proc_sig_move_msgs_to_heap();

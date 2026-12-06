@@ -6,7 +6,6 @@
 
 use crate::Pid;
 use crate::drv::utils::{do_send_logger_message, do_send_to_logger};
-use crate::process::Runtime;
 use arinsal_term::{Term, atoms};
 
 /// Exact equality of two terms. Non-zero means equal.
@@ -20,40 +19,24 @@ pub extern "C" fn eq(a: u64, b: u64) -> i32 {
 
 /// Port of utils.c `erts_send_warning_to_logger_str`
 /// (`do_send_to_logger` with `erts_error_logger_warnings`, `warning` by default).
-pub(crate) fn send_warning_to_logger_str(
-    _runtime: &'static Runtime,
-    from: Pid,
-    gleader: Term,
-    text: &str,
-) {
+pub(crate) fn send_warning_to_logger_str(from: Pid, gleader: Term, text: &str) {
     do_send_to_logger(from.to_term(), gleader, Term::atom(atoms::WARNING), text);
 }
 
 /// Port of utils.c `erts_send_error_to_logger_str` with the caller's group leader.
-pub(crate) fn send_error_to_logger_str(
-    _runtime: &'static Runtime,
-    from: Pid,
-    gleader: Term,
-    text: &str,
-) {
+pub(crate) fn send_error_to_logger_str(from: Pid, gleader: Term, text: &str) {
     do_send_to_logger(from.to_term(), gleader, Term::atom(atoms::ERROR), text);
 }
 
 /// Port of utils.c `erts_send_error_to_logger_nogl`: no group leader; `from` is
 /// `erts_get_current_pid()`, `None` when a port or the scheduler runs it.
-pub(crate) fn send_error_to_logger_nogl(_runtime: &'static Runtime, from: Option<Pid>, text: &str) {
+pub(crate) fn send_error_to_logger_nogl(from: Option<Pid>, text: &str) {
     crate::drv::utils::send_error_to_logger_nogl(from.and_then(Pid::to_term), text);
 }
 
 /// Port of utils.c `erts_send_error_term_to_logger` (`do_send_term_to_logger`): `format` is
 /// the dsprintf buffer, `args` a list on the caller's live heap.
-pub(crate) fn send_error_term_to_logger(
-    _runtime: &'static Runtime,
-    from: Pid,
-    gleader: Term,
-    format: &str,
-    args: Term,
-) {
+pub(crate) fn send_error_term_to_logger(from: Pid, gleader: Term, format: &str, args: Term) {
     do_send_logger_message(
         from.to_term(),
         gleader,

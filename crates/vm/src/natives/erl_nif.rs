@@ -15,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use crate::{MsaccState, Pid, Scheduler, SchedulerType, erts_msacc_push_and_set_state};
+use crate::{MsaccState, Pid, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind};
@@ -129,8 +129,6 @@ pub(crate) struct ModuleNif {
     /// `ERTS_MOD_NIF_FLG_LOADING` until every function is published: callers then wait for
     /// the publication, as `call_nif_early` does.
     publishing: std::sync::atomic::AtomicBool,
-    /// The schedulers that run the aux work closing the library.
-    scheduler: Weak<Scheduler>,
     /// `finish` under `load_mtx`: the stubs of a load whose finishers have not all run.
     finish: raw::NifLoadFinish,
     /// `lib->barrier` of erl_nif.c: the later-op node of each load-nif code barrier.
@@ -179,7 +177,7 @@ impl arinsal_nif::LibraryRefs for ModuleRefs {
 // modification permission for it.
 fn close_dynlib(lib: Arc<ModuleNif>) {
     raw::uninstall_on_halt_callback(&lib);
-    let Some(scheduler) = lib.scheduler.upgrade() else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         lib.library.close();
         return;
     };
@@ -457,8 +455,8 @@ pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a
     }
 }
 
-fn runtime() -> Option<&'static crate::process::Runtime> {
-    crate::erl_init::erts_runtime()
+fn runtime_initialized() -> bool {
+    crate::erl_init::erts_is_initialized()
 }
 
 fn alloc(error: impl std::fmt::Debug) -> VmError {
@@ -1287,7 +1285,7 @@ fn erts_schedule_code_barrier(lib: &Arc<ModuleNif>, later_function: fn(*mut ()),
     // `erts_load_nif` holds a `refc` reference for the pending finisher; an `Arc` owns the
     // same lifetime while the code barrier carries its raw data pointer.
     let later_data = Arc::into_raw(Arc::clone(lib)) as *mut ();
-    match lib.scheduler.upgrade() {
+    match crate::erl_process::erts_scheduler_if_started() {
         Some(_) if size == 0 => {
             crate::code_ix::erts_schedule_code_barrier(&lib.barrier, later_function, later_data)
         }
@@ -1471,17 +1469,12 @@ fn load_image(
         Ok(code_infos) => code_infos,
         Err(message) => return error_reason(process, "bad_lib", &message),
     };
-    let scheduler = crate::erl_init::erts_globals()
-        .scheduler()
-        .ok()
-        .map_or_else(Weak::new, Arc::downgrade);
     // The library resolves `enif_schedule_nif` from this binary's dynamic symbols.
     std::hint::black_box(enif_schedule_nif as *const () as usize);
     let lib = Arc::new(ModuleNif {
         library: image.create_lib(),
         dynlib_refc: std::sync::atomic::AtomicUsize::new(1),
         publishing: std::sync::atomic::AtomicBool::new(true),
-        scheduler,
         finish: raw::NifLoadFinish::new(),
         barrier: crate::code_ix::ErtsCodeBarrier::new(),
     });
@@ -1636,13 +1629,12 @@ pub(super) fn is_process_alive(target: Term) -> bool {
     let Some(target) = Pid::from_term(target) else {
         return false;
     };
-    let Some(runtime) = runtime() else {
+    if !runtime_initialized() {
         return false;
-    };
-    runtime
-        .scheduler_if_started()
+    }
+    crate::erl_process::erts_scheduler_if_started()
         .is_some_and(|scheduler| scheduler.lookup(target))
-        && !crate::signals::has_begun_exit(runtime, target)
+        && !crate::signals::has_begun_exit(target)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name
@@ -1672,18 +1664,18 @@ pub(super) fn call_whereis(
 
 // Port of erts/emulator/beam/erl_nif.c:2340 (enif_is_port_alive).
 pub(super) fn port_alive(port: Term) -> bool {
-    runtime().is_some() && port.is_port() && crate::port::is_live(port)
+    runtime_initialized() && port.is_port() && crate::port::is_live(port)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command).
 pub(super) fn port_command(from: Option<Term>, port: Term, data: Term) -> bool {
-    let Some(runtime) = runtime() else {
+    if !runtime_initialized() {
         return false;
-    };
+    }
     let Some(from) = from.and_then(Pid::from_term) else {
         return false;
     };
-    crate::port::nif_port_command(runtime, port, from, data)
+    crate::port::nif_port_command(port, from, data)
 }
 
 /// `erlang:load_nif/2` rejects calls through apply; the instruction path is `i_load_nif`.

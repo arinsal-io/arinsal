@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/dist.c (dist_seq_rbt_* and sequence cleanup), OTP-29.1.1.
 //! See erts/emulator/beam/dist.h (DistSeqNode) for the inline heap-fragment layout.
 
-use super::{DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData, badarg};
+use super::{DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData};
 use crate::erl_rbtree::raw::{Links, Rbt, YieldState};
 use crate::natives::external_dist::erts_make_dist_ext_copy;
 use crate::node_tables::DistEntry;
@@ -52,7 +52,7 @@ pub(crate) fn decode_control(
     let control = {
         let (mut target, edep) = external.control_area();
         let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
-        crate::natives::external_dist::erts_decode_dist_ext(None, &mut factory, edep, false)?
+        crate::natives::external_dist::erts_decode_dist_ext(&mut factory, edep, false)?
     };
     external.close_control_area(ctl_len.max(NODE_WORDS));
     Some(control)
@@ -86,12 +86,10 @@ impl DistSeqTree {
         frag_id: u64,
         ctl_len: usize,
         edep: &mut ErtsDistExternal<&'dep DistEntry>,
-    ) -> Result<Option<DistInput<'dep>>, u64> {
+    ) -> Option<Option<DistInput<'dep>>> {
         let used = ctl_len.max(NODE_WORDS);
-        let continuations = usize::try_from(frag_id - 1).map_err(|_| badarg())?;
-        let words = dist_ext_words(continuations)
-            .and_then(|extra| used.checked_add(extra))
-            .ok_or_else(badarg)?;
+        let continuations = usize::try_from(frag_id - 1).ok()?;
+        let words = dist_ext_words(continuations).and_then(|extra| used.checked_add(extra))?;
         let mut hfrag = NodeFragment::new_message_buffer(words);
         hfrag.set_head_used(used);
         let node: NodePtr = into_message_buffer(hfrag).as_ptr().cast();
@@ -105,7 +103,7 @@ impl DistSeqTree {
         };
         if !duplicate.is_null() {
             free_message_buffer(node);
-            return Err(badarg());
+            return None;
         }
         let edep = erts_make_dist_ext_copy(edep);
         // SAFETY: the buffer reserves the descriptor and its continuations after the control.
@@ -114,7 +112,7 @@ impl DistSeqTree {
         unsafe {
             if frag_id > 1 {
                 (*node).cnt = (*node).cnt.wrapping_sub(1);
-                return Ok(None);
+                return Some(None);
             }
         }
         self.finish_fragment(seq_id, frag_id, None)
@@ -128,29 +126,29 @@ impl DistSeqTree {
         seq_id: u64,
         frag_id: u64,
         data: Option<ErtsDistExternalData>,
-    ) -> Result<Option<DistInput<'dep>>, u64> {
+    ) -> Option<Option<DistInput<'dep>>> {
         // SAFETY: the entry lock keeps every linked, initialized node live.
         let node = unsafe { self.0.lookup(|x| seq_id.cmp(&(*x).seq_id)) };
         if node.is_null() {
-            return Err(badarg());
+            return None;
         }
         // SAFETY: lookup found a live node, and the entry lock grants exclusive access.
         unsafe {
             if let Some(data) = data
                 && !(*ext(node).as_ptr()).set_fragment(frag_id, data)
             {
-                return Err(badarg());
+                return None;
             }
             if (*node).cnt as u64 != frag_id {
-                return Err(badarg());
+                return None;
             }
             (*node).cnt = (*node).cnt.wrapping_sub(1);
             if frag_id > 1 {
-                return Ok(None);
+                return Some(None);
             }
             self.0.delete(node);
             let ctl_len = (*node).ctl_len;
-            Ok(Some(DistInput::Fragmented {
+            Some(Some(DistInput::Fragmented {
                 ctl_len,
                 external: DistExtFragment::from_raw_parts(
                     from_message_buffer(NonNull::new_unchecked(node.cast())),

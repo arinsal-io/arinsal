@@ -1,124 +1,122 @@
-//! Raw thread-specific slot of `erts_sched_data_key`.
-// Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_data), OTP-29.1.1.
+//! Raw thread-specific slot of `erts_sched_data_key` and permanent cache-aligned
+//! `erts_aligned_scheduler_data` / `erts_aligned_dirty_*_scheduler_data` arrays.
+// Port of erts/emulator/beam/erl_process.h:752-760, 1869-1877 (`ErtsAlignedSchedulerData`,
+// `ERTS_SCHEDULER_IX`, `ERTS_DIRTY_CPU_SCHEDULER_IX`, `ERTS_DIRTY_IO_SCHEDULER_IX`,
+// `erts_get_scheduler_data`) and erl_process.c:6276-6316 (`erts_init_scheduling`), OTP-29.1.1.
 
 use crate::ErtsSchedulerData;
 use arinsal_erts_process::sched_data_key;
-use std::cell::{Cell, UnsafeCell};
-use std::mem::MaybeUninit;
+use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) use arinsal_erts_process::sched_data_key::Previous;
 
-/// A permanent cache-aligned entry of the normal or dirty scheduler data.
-// Port of erts/emulator/beam/erl_process.c (erts_aligned_scheduler_data,
-// erts_init_scheduling), OTP-29.1.1.
-#[repr(C, align(64))]
-pub(crate) struct SchedulerSlot {
-    data: UnsafeCell<MaybeUninit<ErtsSchedulerData>>,
-    initialized: AtomicBool,
+// SAFETY: `ErtsSchedulerData` entries live permanently in `erts_aligned_*scheduler_data`
+// initialized before any scheduler thread starts. Per-thread `Cell` fields are touched only
+// by the owning scheduler thread; cross-thread readers access only immutable pointers,
+// atomics, or thread-progress-protected fields.
+unsafe impl Sync for ErtsSchedulerData {}
+// SAFETY: constructed in `erts_init_scheduling` before being handed to its scheduler thread.
+unsafe impl Send for ErtsSchedulerData {}
+
+// Port of erts/emulator/beam/erl_process.h:757-759, OTP-29.1.1.
+static ERTS_ALIGNED_SCHEDULER_DATA: OnceLock<&'static [ErtsSchedulerData]> = OnceLock::new();
+static ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA: OnceLock<&'static [ErtsSchedulerData]> =
+    OnceLock::new();
+static ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA: OnceLock<&'static [ErtsSchedulerData]> =
+    OnceLock::new();
+
+/// Publish `erts_aligned_scheduler_data`, `erts_aligned_dirty_cpu_scheduler_data`, and
+/// `erts_aligned_dirty_io_scheduler_data` permanently in `erts_init_scheduling`, linking
+/// each run queue's `rq->scheduler` pointer and initializing each scheduler's random state.
+// Port of erts/emulator/beam/erl_process.c:6000-6087, 6276-6316 (`init_scheduler_data`,
+// `erts_init_scheduling`), OTP-29.1.1.
+pub(crate) fn erts_init_scheduler_data(
+    normal: Vec<ErtsSchedulerData>,
+    dirty_cpu: Vec<ErtsSchedulerData>,
+    dirty_io: Vec<ErtsSchedulerData>,
+) {
+    let normal: &'static [ErtsSchedulerData] = Box::leak(normal.into_boxed_slice());
+    for esdp in normal {
+        esdp.initialize_random_state();
+        esdp.runq().set_scheduler(esdp);
+    }
+    assert!(
+        ERTS_ALIGNED_SCHEDULER_DATA.set(normal).is_ok(),
+        "normal scheduler data is initialized once per OS process"
+    );
+
+    let dcpu_len = dirty_cpu.len();
+    let mut dirty_all = dirty_cpu;
+    dirty_all.extend(dirty_io);
+    let dirty_slice: &'static [ErtsSchedulerData] = Box::leak(dirty_all.into_boxed_slice());
+    let (dcpu, dio) = dirty_slice.split_at(dcpu_len);
+    for (ix, esdp) in dcpu.iter().enumerate() {
+        esdp.initialize_random_state();
+        if ix == 0 {
+            // erl_process.c:6015-6021: multi-scheduling block finds dirty scheduler 1 here.
+            esdp.runq().set_scheduler(esdp);
+        }
+    }
+    for (ix, esdp) in dio.iter().enumerate() {
+        esdp.initialize_random_state();
+        if ix == 0 {
+            esdp.runq().set_scheduler(esdp);
+        }
+    }
+    assert!(
+        ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA.set(dcpu).is_ok(),
+        "dirty CPU scheduler data is initialized once per OS process"
+    );
+    assert!(
+        ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA.set(dio).is_ok(),
+        "dirty I/O scheduler data is initialized once per OS process"
+    );
 }
 
-// Port of erts/emulator/beam/erl_process.c (erts_aligned_scheduler_data), OTP-29.1.1.
-static ALIGNED_SCHEDULER_DATA: OnceLock<&'static [SchedulerSlot]> = OnceLock::new();
+/// `erts_aligned_scheduler_data[0..erts_no_schedulers]`.
+#[inline(always)]
+pub(crate) fn erts_normal_schedulers() -> &'static [ErtsSchedulerData] {
+    ERTS_ALIGNED_SCHEDULER_DATA
+        .get()
+        .expect("normal scheduler data is initialized")
+}
 
-// SAFETY: the slot has permanent storage and is initialized once at boot. Cross-thread
-// reads use the immutable SSI pointer, atomics or thread-progress-protected fields.
-unsafe impl Sync for SchedulerSlot {}
+/// `erts_aligned_dirty_cpu_scheduler_data[0..erts_no_dirty_cpu_schedulers]`.
+#[inline(always)]
+pub(crate) fn erts_dirty_cpu_schedulers() -> &'static [ErtsSchedulerData] {
+    ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA
+        .get()
+        .expect("dirty CPU scheduler data is initialized")
+}
 
-impl SchedulerSlot {
-    /// Publish the permanent array allocated for the normal schedulers.
-    pub(crate) fn init_normal(count: usize) -> &'static [Self] {
-        let slots = Self::allocate(count);
-        assert!(
-            ALIGNED_SCHEDULER_DATA.set(slots).is_ok(),
-            "normal scheduler data is initialized once per OS process"
-        );
-        slots
-    }
+/// `erts_aligned_dirty_io_scheduler_data[0..erts_no_dirty_io_schedulers]`.
+#[inline(always)]
+pub(crate) fn erts_dirty_io_schedulers() -> &'static [ErtsSchedulerData] {
+    ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA
+        .get()
+        .expect("dirty I/O scheduler data is initialized")
+}
 
-    /// The process-wide array used by `ERTS_SCHEDULER_IX`.
-    pub(crate) fn normal_schedulers() -> &'static [Self] {
-        ALIGNED_SCHEDULER_DATA
-            .get()
-            .expect("normal scheduler data is initialized")
-    }
+/// `ERTS_SCHEDULER_IX(ix)`.
+// Port of erts/emulator/beam/erl_process.h:1869-1871, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_scheduler_ix(ix: usize) -> &'static ErtsSchedulerData {
+    &erts_normal_schedulers()[ix]
+}
 
-    pub(crate) fn allocate(count: usize) -> &'static [Self] {
-        Box::leak(
-            (0..count)
-                .map(|_| Self {
-                    data: UnsafeCell::new(MaybeUninit::uninit()),
-                    initialized: AtomicBool::new(false),
-                })
-                .collect(),
-        )
-    }
+/// `ERTS_DIRTY_CPU_SCHEDULER_IX(ix)`.
+// Port of erts/emulator/beam/erl_process.h:1872-1874, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_dirty_cpu_scheduler_ix(ix: usize) -> &'static ErtsSchedulerData {
+    &erts_dirty_cpu_schedulers()[ix]
+}
 
-    pub(crate) fn init(&'static self, data: ErtsSchedulerData) -> &'static ErtsSchedulerData {
-        debug_assert!(!self.initialized.load(Ordering::Relaxed));
-        let ptr = self.data.get().cast::<ErtsSchedulerData>();
-        // SAFETY: erts_init_scheduling initializes each slot once before any scheduler starts.
-        let esdp = unsafe {
-            ptr.write(data);
-            &*ptr
-        };
-        self.initialized.store(true, Ordering::Release);
-        esdp
-    }
-
-    pub(crate) fn get(&self) -> *const ErtsSchedulerData {
-        if self.initialized.load(Ordering::Acquire) {
-            self.data.get().cast()
-        } else {
-            std::ptr::null()
-        }
-    }
-
-    pub(crate) fn reductions(&self) -> u64 {
-        self.data()
-            .map_or(0, |esdp| esdp.common.reductions.load(Ordering::Relaxed))
-    }
-
-    /// `rq->scheduler->ssi` is immutable after `init_scheduler_data`.
-    pub(crate) fn ssi(&self) -> &'static arinsal_erts_process::ssi::ErtsSchedulerSleepInfo {
-        self.data().expect("initialized scheduler data").ssi
-    }
-
-    pub(crate) fn sched_type(&self) -> crate::SchedulerType {
-        self.data().expect("initialized scheduler data").sched_type
-    }
-
-    /// `read_dirty_sched_wall_time` reads only the dirty scheduler's atomic counters.
-    pub(crate) fn dirty_wall_time(&self) -> &crate::erl_process::DirtySchedulerWallTime {
-        match &self
-            .data()
-            .expect("initialized scheduler data")
-            .sched_wall_time
-        {
-            crate::erl_process::SchedulerWallTimeData::Dirty(wall_time) => wall_time,
-            crate::erl_process::SchedulerWallTimeData::Normal(_) => {
-                unreachable!("dirty scheduler data")
-            }
-        }
-    }
-
-    /// Entry of the thread created with this scheduler data in `erts_start_schedulers`.
-    pub(crate) fn run_normal(&'static self) {
-        let esdp = self.data().expect("initialized scheduler data");
-        crate::erl_process::worker_loop(esdp, esdp.worker.unwrap());
-    }
-
-    /// Entry of the dirty thread created with this scheduler data in `erts_start_schedulers`.
-    pub(crate) fn run_dirty(&'static self) {
-        crate::erl_process::dirty_scheduler_loop(self.data().expect("initialized scheduler data"));
-    }
-
-    pub(crate) fn data(&self) -> Option<&ErtsSchedulerData> {
-        // SAFETY: get acquired publication of this permanent slot. Cross-thread methods only
-        // read immutable or atomic fields. `run` is called once, by the owning scheduler.
-        unsafe { self.get().as_ref() }
-    }
+/// `ERTS_DIRTY_IO_SCHEDULER_IX(ix)`.
+// Port of erts/emulator/beam/erl_process.h:1875-1877, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_dirty_io_scheduler_ix(ix: usize) -> &'static ErtsSchedulerData {
+    &erts_dirty_io_schedulers()[ix]
 }
 
 pub(super) fn set(esdp: &ErtsSchedulerData) -> Previous {

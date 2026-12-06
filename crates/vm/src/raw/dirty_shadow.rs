@@ -60,7 +60,7 @@ pub(crate) fn shadow_process_link(proc: *mut Process) -> Option<ProcessLink> {
 pub(crate) fn bind_dirty_nif(
     shadow: *mut Process,
     env: &mut arinsal_nif::ErlNifEnv,
-    i: *const core::ffi::c_void,
+    i: arinsal_term::ErtsCodePtr,
 ) {
     // SAFETY: the dirty scheduler owns its shadow, whose address remains live until completion.
     unsafe {
@@ -127,7 +127,7 @@ pub(crate) fn dirty_bif_exception(c_p: &mut CP<'_>, freason: u64, fvalue: u64, f
 
 /// Store the dirty native call's continuation and live argument count with MAIN held.
 // Port of erts/emulator/beam/erl_nif.c:543-549 and bif.c:5842-5844, OTP-29.1.1.
-pub(crate) fn dirty_continuation(c_p: &mut CP<'_>, i: *const core::ffi::c_void, arity: u8) {
+pub(crate) fn dirty_continuation(c_p: &mut CP<'_>, i: arinsal_term::ErtsCodePtr, arity: u8) {
     // The profiler reads the aligned `i` word.
     let abi = &mut c_p.heap_mut().abi;
     abi.i = i;

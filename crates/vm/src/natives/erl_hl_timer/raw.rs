@@ -44,7 +44,7 @@ pub(crate) fn start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: us
 /// timers, so a request after that is dropped with the wheel.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
-    if let Some(scheduler) = crate::erl_init::erts_runtime().and_then(|rt| rt.scheduler().ok()) {
+    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
         scheduler.erts_start_timer_callback(timeout_ms, callback, arg);
     }
 }

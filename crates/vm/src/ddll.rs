@@ -268,10 +268,7 @@ fn do_load_driver_entry(
 
 /// Port of erl_bif_ddll.c (ddll_no_more_references), OTP-29.1.1.
 fn ddll_no_more_references(handle: &Arc<DeHandle>) {
-    let runtime = crate::erl_init::erts_runtime().expect("runtime outlives its misc operations");
-    let scheduler = runtime
-        .scheduler()
-        .expect("scheduler outlives its misc operations");
+    let scheduler = crate::erl_process::erts_scheduler();
     let mut list = driver_list_write();
     if !handle.no_more_references() {
         return;
@@ -497,8 +494,7 @@ pub(crate) fn try_load(p: &mut crate::CP<'_>, [path, name, options]: [Term; 3]) 
     let mut path = dir.trim_end_matches(['/', '\\']).as_bytes().to_vec();
     path.push(b'/');
     path.extend_from_slice(&name);
-    let runtime = crate::erl_init::erts_globals();
-    let scheduler = runtime.scheduler().expect("ddll runs on a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     let c_p = p.proc_ptr();
     let pid = c_p.pid().into();
     c_p.erts_proc_unlock_main();
@@ -656,8 +652,7 @@ fn try_load_locked(
 
 /// Port of erl_bif_ddll.c:489 (erl_ddll_try_unload_2).
 pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
-    let runtime = crate::erl_init::erts_globals();
-    let scheduler = runtime.scheduler().expect("ddll runs on a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     let c_p = p.proc_ptr();
     c_p.erts_proc_unlock_main();
     let (name, mut kill, mut monitor) = match unload_options(args) {
@@ -957,9 +952,7 @@ pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> 
     };
     let c_p = p.proc_ptr();
     let pid = c_p.pid();
-    let scheduler = crate::erl_init::erts_globals()
-        .scheduler()
-        .expect("ddll runs on a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     let mut list = driver_list_write();
     let driver = list.find(|driver| driver.name_bytes() == name);
     let (kind, tag) = match driver.as_ref().map(|driver| driver.handle()) {

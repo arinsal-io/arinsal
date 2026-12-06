@@ -168,7 +168,6 @@ impl crate::CP<'_> {
                 return true;
             }
             self.sig_cont_mut().change_mlenoffs(-1);
-            let runtime = crate::erl_init::erts_globals();
             let from = self.msgq().from_at(*cursor);
             let msgp = self
                 .msgq()
@@ -176,7 +175,7 @@ impl crate::CP<'_> {
                 .expect("the private-queue cursor names a message");
             let decoded = if MessageNode::message_words_of(msgp).is_external() {
                 cnt += 50;
-                super::message::erts_proc_sig_decode_dist(Some(runtime), msgp, false)
+                super::message::erts_proc_sig_decode_dist(msgp, false)
             } else {
                 true
             };
@@ -306,8 +305,7 @@ impl crate::CP<'_> {
                     cnt += 8;
                     self.trace_link_signal("getting_unlinked", remote);
                 }
-                let runtime = crate::erl_init::erts_globals();
-                crate::dist::reply_dist_unlink_ack(runtime, &op);
+                crate::dist::reply_dist_unlink_ack(&op);
                 cnt + 1
             }
             crate::Signal::DistUnlinkAck(op) => {
@@ -555,7 +553,6 @@ impl crate::CP<'_> {
         if !ignore && reason.is_non_value() {
             // This GEN_EXIT was received from another node, decode the exit reason.
             let decoded = super::message::erts_proc_sig_decode_dist_exit(
-                Some(crate::erl_init::erts_globals()),
                 tag,
                 MessageNode::gen_exit_fragment_of(signal),
             );
@@ -992,4 +989,456 @@ pub(crate) fn erts_proc_sig_new_unlink_id(uniq: &mut i64) -> u64 {
         *uniq = uniq.wrapping_add(1);
     }
     id
+}
+
+/// `send_gen_exit_signal`: allocate one combined `ErtsMessage` block with the copied token,
+/// `from`, reference, reason and prepared `{'EXIT', From, Reason}` /
+/// `{'DOWN', Ref, Type, From, Reason}` tuple followed by `ErtsExitSignalData` (and optional
+/// `ErtsDistExternal`), run sequential trace output when active, and queue via
+/// `proc_queue_signal`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:1627-1841 (send_gen_exit_signal), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
+fn send_gen_exit_signal(
+    mut sender: Option<&mut crate::CP<'_>>,
+    from_tag: Term,
+    from: Term,
+    from_type: Term,
+    to: Term,
+    op: u32,
+    reason: Term,
+    dist_ext: Option<crate::dist::DistInput<'_>>,
+    mut reference: Term,
+    token: Term,
+    normal_kills: bool,
+    connection_id: Option<u32>,
+    prio: bool,
+) {
+    use arinsal_term::message::{ExitSignalData, sigtag};
+
+    let mut extra = 0;
+    let pid = if let Some(pid) = Pid::from_term(to) {
+        pid
+    } else {
+        debug_assert!(reference == Term::NIL);
+        let Some(pid_data) = to.local_pid_ref_pid_data() else {
+            return;
+        };
+        reference = to;
+        extra |= sigtag::ALTACT_ALIAS;
+        Pid::from_data(pid_data)
+    };
+    if prio {
+        extra |= sigtag::ALTACT_PRIO;
+    }
+
+    debug_assert!(reason.is_non_value() == dist_ext.is_some());
+    debug_assert!(from_tag.is_immed());
+    debug_assert!(
+        from_type == Term::atom(arinsal_term::atoms::PROCESS)
+            || from_type == Term::atom(arinsal_term::atoms::PORT)
+    );
+
+    let has_token = token != Term::NIL;
+    let token_words = if has_token {
+        extra |= sigtag::ALTACT_TOKEN;
+        if token.is_immed() {
+            0
+        } else {
+            size_object(token)
+        }
+    } else {
+        0
+    };
+
+    let seq_trace = sender.is_some() && has_token;
+    if seq_trace && let Some(c_p) = sender.as_deref_mut() {
+        crate::seq_trace::update_serial(c_p.as_ptr());
+    }
+
+    let from_words = if from.is_immed() {
+        0
+    } else {
+        size_object(from)
+    };
+    let reference_words = if reference.is_immed() {
+        0
+    } else {
+        size_object(reference)
+    };
+    // `sizeof(ErtsSeqTokenExitSignalData)` with a token, else `sizeof(ErtsExitSignalData)`.
+    let tag = sigtag::make_tag(op, sigtag::TYPE_GEN_EXIT, extra);
+    let mut words = from_words + token_words + reference_words + ExitSignalData::words(tag);
+    let reason_words = if !reason.is_non_value() {
+        let reason_words = if reason.is_immed() {
+            0
+        } else {
+            size_object(reason)
+        };
+        words += reason_words + if op == sigtag::OP_MONITOR_DOWN { 6 } else { 4 };
+        reason_words
+    } else {
+        if let Some(crate::dist::DistInput::Stack(_)) = dist_ext {
+            words += arinsal_term::dist_ext::dist_ext_words(0).expect("descriptor size");
+        }
+        0
+    };
+
+    let mut node = MessageNode::new_gen_exit(tag, words);
+    node.set_from(from_tag);
+    let mut heap = node.heap_fragment().expect("GEN_EXIT has a fragment");
+    let s_token = if token_words == 0 {
+        token
+    } else {
+        arinsal_term::copy_struct(token, &mut heap, token_words)
+            .expect("exit fragment sized for token")
+    };
+    let s_from = if from_words == 0 {
+        from
+    } else {
+        arinsal_term::copy_struct(from, &mut heap, from_words)
+            .expect("exit fragment sized for sender")
+    };
+    let s_ref = if reference_words == 0 {
+        reference
+    } else {
+        arinsal_term::copy_struct(reference, &mut heap, reference_words)
+            .expect("exit fragment sized for reference")
+    };
+    let (s_message, s_reason) = if !reason.is_non_value() {
+        let s_reason = if reason_words == 0 {
+            reason
+        } else {
+            arinsal_term::copy_struct(reason, &mut heap, reason_words)
+                .expect("exit fragment sized for reason")
+        };
+        let s_message = if op == sigtag::OP_MONITOR_DOWN {
+            TermBuilder::new(&mut heap).tuple5(
+                Term::atom(arinsal_term::atoms::DOWN),
+                s_ref,
+                from_type,
+                s_from,
+                s_reason,
+            )
+        } else {
+            TermBuilder::new(&mut heap).tuple3(
+                Term::atom(arinsal_term::atoms::EXIT_2),
+                s_from,
+                s_reason,
+            )
+        };
+        (s_message, s_reason)
+    } else {
+        (Term::NON_VALUE, Term::NON_VALUE)
+    };
+    heap.set_exit_signal_data(
+        ExitSignalData {
+            message: s_message,
+            from: s_from,
+            reason: s_reason,
+            reference: if s_ref.is_pointer() {
+                s_ref
+            } else {
+                ExitSignalData::link(normal_kills, connection_id)
+            },
+        },
+        has_token.then_some(s_token),
+    );
+    match dist_ext {
+        None => {}
+        Some(crate::dist::DistInput::Stack(mut edep)) => heap.place_exit_dist_ext(
+            tag,
+            crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
+        ),
+        Some(crate::dist::DistInput::Fragmented { external, .. }) => {
+            heap.set_exit_dist_ext_hfrag(external);
+        }
+    }
+
+    if seq_trace && let Some(c_p) = sender.as_deref() {
+        crate::seq_trace::do_seq_trace_output(c_p.process(), pid, to, s_token, s_message);
+    }
+
+    // erl_proc_sig_queue.c:1833: ensure we're ordered relative to the sender entity if one
+    // exists, and not `from` as it may be a name instead of a pid.
+    let sender_ref = sender.as_deref().map(|c_p| c_p.process());
+    let order_by = if let Some(c_p) = sender_ref {
+        c_p.pid().into()
+    } else if from_tag.is_port() {
+        from_tag
+    } else {
+        from
+    };
+    let _ = crate::proc_queue_signal(sender_ref, order_by, pid, node);
+}
+
+/// Send an `ERTS_SIG_Q_OP_EXIT` signal from `from` to `to` (internal pid or alias ref).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2515-2538 (erts_proc_sig_send_exit), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_exit(
+    sender: Option<&mut crate::CP<'_>>,
+    from: Term,
+    to: Term,
+    reason: Term,
+    token: Term,
+    normal_kills: bool,
+    prio: bool,
+) {
+    debug_assert!(
+        sender
+            .as_deref()
+            .is_none_or(|c_p| Term::from(c_p.pid()) == from)
+    );
+    let (from_tag, from_type) = if from.is_immed() {
+        debug_assert!(from.is_pid() || from.is_port());
+        let from_type = if from.is_port() {
+            Term::atom(arinsal_term::atoms::PORT)
+        } else {
+            Term::atom(arinsal_term::atoms::PROCESS)
+        };
+        (from, from_type)
+    } else {
+        let Some(arinsal_term::Identity::Pid { node, .. }) = from.identity() else {
+            unreachable!("erts_proc_sig_send_exit: external from must be a pid");
+        };
+        (Term::atom(node), Term::atom(arinsal_term::atoms::PROCESS))
+    };
+    send_gen_exit_signal(
+        sender,
+        from_tag,
+        from,
+        from_type,
+        to,
+        sigtag::OP_EXIT,
+        reason,
+        None,
+        Term::NIL,
+        token,
+        normal_kills,
+        None,
+        prio,
+    );
+}
+
+/// Send a distributed `ERTS_SIG_Q_OP_EXIT` signal (`DOP_EXIT2*` / `DOP_ALTACT_SIG_SEND` exit).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2541-2550 (erts_proc_sig_send_dist_exit),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_dist_exit(
+    sysname: arinsal_term::Atom,
+    from: Term,
+    to: Term,
+    dist_ext: Option<crate::dist::DistInput<'_>>,
+    reason: Term,
+    token: Term,
+    prio: bool,
+) {
+    send_gen_exit_signal(
+        None,
+        Term::atom(sysname),
+        from,
+        Term::atom(arinsal_term::atoms::PROCESS),
+        to,
+        sigtag::OP_EXIT,
+        reason,
+        dist_ext,
+        Term::NIL,
+        token,
+        false,
+        None,
+        prio,
+    );
+}
+
+/// Send a distributed `ERTS_SIG_Q_OP_EXIT_LINKED` signal (`DOP_EXIT*`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2690-2705 (erts_proc_sig_send_dist_link_exit),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_dist_link_exit(
+    sysname: arinsal_term::Atom,
+    from: Term,
+    to: Term,
+    dist_ext: Option<crate::dist::DistInput<'_>>,
+    reason: Term,
+    token: Term,
+) {
+    send_gen_exit_signal(
+        None,
+        Term::atom(sysname),
+        from,
+        Term::atom(arinsal_term::atoms::PROCESS),
+        to,
+        sigtag::OP_EXIT_LINKED,
+        reason,
+        dist_ext,
+        Term::NIL,
+        token,
+        false,
+        None,
+        false,
+    );
+}
+
+/// Send a linked `noconnection` exit signal for a dropped distribution connection.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2553-2576
+// (erts_proc_sig_send_link_exit_noconnection), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_link_exit_noconnection(
+    from_tag: Term,
+    from: Term,
+    to: Term,
+    connection_id: u32,
+) {
+    send_gen_exit_signal(
+        None,
+        from_tag,
+        from,
+        Term::atom(arinsal_term::atoms::PROCESS),
+        to,
+        sigtag::OP_EXIT_LINKED,
+        Term::atom(arinsal_term::atoms::NOCONNECTION),
+        None,
+        Term::NIL,
+        Term::NIL,
+        false,
+        Some(connection_id),
+        false,
+    );
+}
+
+/// Send a local linked exit signal to `to`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2579-2598 (erts_proc_sig_send_link_exit),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_link_exit_to(
+    sender: Option<&mut crate::CP<'_>>,
+    from: Term,
+    to: Term,
+    reason: Term,
+    token: Term,
+) {
+    debug_assert!(
+        sender
+            .as_deref()
+            .is_none_or(|c_p| Term::from(c_p.pid()) == from)
+    );
+    debug_assert!(from.is_pid() || from.is_port());
+    let from_type = if from.is_port() {
+        Term::atom(arinsal_term::atoms::PORT)
+    } else {
+        Term::atom(arinsal_term::atoms::PROCESS)
+    };
+    send_gen_exit_signal(
+        sender,
+        from,
+        from,
+        from_type,
+        to,
+        sigtag::OP_EXIT_LINKED,
+        reason,
+        None,
+        Term::NIL,
+        token,
+        false,
+        None,
+        false,
+    );
+}
+
+/// Send a local linked exit signal and release the link half.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2579-2598 (erts_proc_sig_send_link_exit),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_link_exit(
+    sender: Option<&mut crate::CP<'_>>,
+    from: Term,
+    link: crate::monitor_link::Link,
+    reason: Term,
+    token: Term,
+) {
+    let to = link.view().other();
+    erts_proc_sig_send_link_exit_to(sender, from, to, reason, token);
+    drop(link);
+}
+
+/// Send a distributed `ERTS_SIG_Q_OP_MONITOR_DOWN` signal (`DOP_MONITOR_P_EXIT*`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2795-2811
+// (erts_proc_sig_send_dist_monitor_down), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_dist_monitor_down(
+    sysname: arinsal_term::Atom,
+    reference: Term,
+    from: Term,
+    to: Term,
+    dist_ext: Option<crate::dist::DistInput<'_>>,
+    reason: Term,
+) {
+    let node = Term::atom(sysname);
+    let mut heap = [0; 3];
+    let monitored = if from.as_atom().is_some() {
+        arinsal_term::tuple2_at(heap.as_mut_ptr(), from, node)
+    } else {
+        from
+    };
+    send_gen_exit_signal(
+        None,
+        node,
+        monitored,
+        Term::atom(arinsal_term::atoms::PROCESS),
+        to,
+        sigtag::OP_MONITOR_DOWN,
+        reason,
+        dist_ext,
+        reference,
+        Term::NIL,
+        false,
+        None,
+        false,
+    );
+}
+
+/// Send a local `ERTS_SIG_Q_OP_MONITOR_DOWN` signal: immediate reasons (and suspend monitors)
+/// reuse the target half directly; boxed reasons allocate one combined `GEN_EXIT` block and
+/// release the target half.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2814-2894 (erts_proc_sig_send_monitor_down),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_monitor_down(
+    sender: Option<&mut crate::CP<'_>>,
+    from: Term,
+    target: crate::proc_create::ProcessMonitor,
+    reason: Term,
+) {
+    let to = Pid::from_internal(target.view().other());
+    let is_suspend = target.view().kind() == crate::monitor_link::node_type::MONITOR_SUSPEND;
+    if reason.is_immed() || is_suspend {
+        let reason = if is_suspend {
+            Term::atom(arinsal_term::atoms::UNDEFINED)
+        } else {
+            reason
+        };
+        let signal = crate::proc_create::ProcessMonitorData::half_down_signal(target, reason);
+        let sender_ref = sender.as_deref().map(|c_p| c_p.process());
+        let _ = crate::proc_queue_signal(sender_ref, from, to, signal);
+        return;
+    }
+    let monitor = target.view();
+    let from_type = if from.is_port() {
+        Term::atom(arinsal_term::atoms::PORT)
+    } else {
+        Term::atom(arinsal_term::atoms::PROCESS)
+    };
+    let name = monitor.port_name();
+    let mut scratch = [0; 3];
+    let monitored = name.map_or(from, |name| {
+        let node = crate::atom_cache::put(crate::node_tables::this_node().0);
+        arinsal_term::tuple2_at(scratch.as_mut_ptr(), Term::atom(name), node)
+    });
+    send_gen_exit_signal(
+        sender,
+        from,
+        monitored,
+        from_type,
+        to.into(),
+        sigtag::OP_MONITOR_DOWN,
+        reason,
+        None,
+        monitor.reference_term(),
+        Term::NIL,
+        false,
+        None,
+        false,
+    );
+    drop(target);
 }

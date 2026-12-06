@@ -9,11 +9,13 @@ use crate::{ERTS_PROC_LOCK_MAIN, Pid, erts_pid2proc};
 use arinsal_term::raw::Cons;
 use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, atoms};
 
-pub(super) fn resolve(term: Term) -> Result<SessionRef, u64> {
+/// The session of a `system_monitor` argument; `None` is the `BADARG` of the BIF.
+// Port of erts/emulator/beam/erl_bif_trace.c (erts_internal_system_monitor_1/3), OTP-29.1.1.
+pub(super) fn resolve(term: Term) -> Option<SessionRef> {
     if term == Term::atom(atoms::LEGACY) {
-        Ok(reference(erts_trace_session_0()))
+        Some(reference(erts_trace_session_0()))
     } else {
-        term_to_session(term, false).ok_or_else(badarg)
+        term_to_session(term, false)
     }
 }
 
@@ -132,23 +134,23 @@ pub(super) fn set(
     session: &ErtsTraceSession,
     receiver: Term,
     mut list: Term,
-) -> Result<Term, u64> {
+) -> Term {
     if !matches!(list.classify(), TermKind::List | TermKind::Nil) {
-        return Err(badarg());
+        return badarg(p);
     }
     let tracer = match session.system_tracer() {
         Tracer::Default => None,
         Tracer::Pid(pid) => Some(pid),
-        _ => return Err(badarg()),
+        _ => return badarg(p),
     };
-    let mut result = Err(badarg());
+    let mut result = None;
     esdp.with_thread_progress_blocked(|| {
         result = (|| {
             let monitor = &session.system_monitor;
             let prev = monitor.settings();
             let (mut want, return_term) = if let Some(tracer) = tracer {
                 if receiver != Term::atom(atoms::SESSION) {
-                    return Err(badarg());
+                    return None;
                 }
                 (
                     Settings {
@@ -162,9 +164,9 @@ pub(super) fn set(
                     list = Term::NIL;
                     Term::NIL
                 } else {
-                    let pid = Pid::from_term(receiver).ok_or_else(badarg)?;
+                    let pid = Pid::from_term(receiver)?;
                     erts_pid2proc(esdp, p.proc_ptr(), ERTS_PROC_LOCK_MAIN, pid, 0, 0, |_| ())
-                        .map_err(|_| badarg())?;
+                        .ok()?;
                     receiver
                 };
                 (
@@ -176,15 +178,15 @@ pub(super) fn set(
                 )
             };
             while let Ok(cell) = Cons::try_from(list) {
-                apply_option(&mut want, cell.head()).ok_or_else(badarg)?;
+                apply_option(&mut want, cell.head())?;
                 list = cell.tail();
             }
             if list != Term::NIL {
-                return Err(badarg());
+                return None;
             }
             monitor.replace(prev, want);
-            Ok(return_term)
+            Some(return_term)
         })();
     });
-    result
+    result.unwrap_or_else(|| badarg(p))
 }

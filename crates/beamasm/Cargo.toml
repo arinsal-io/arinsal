@@ -6,15 +6,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[features]
-test-runtime-stubs = ["dep:arinsal_alloc"]
-
 [lints]
 workspace = true
 
 [dependencies]
 arinsal_a64 = { path = "../a64" }
-arinsal_alloc = { path = "../alloc", optional = true }
 arinsal_term = { path = "../term" }
 arinsal_beamops = { path = "../beamops" }
 arinsal_x64 = { path = "../x64" }
@@ -22,7 +18,7 @@ arinsal_x64 = { path = "../x64" }
 [dev-dependencies]
 arinsal_test_child.workspace = true
 arinsal_alloc = { path = "../alloc" }
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
-arinsal_beamasm = { path = ".", features = ["test-runtime-stubs"] }
 arinsal_beam.workspace = true
 similar-asserts = "2"
+
+arinsal_vm = { path = "../vm" }

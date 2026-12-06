@@ -64,7 +64,7 @@ ping() -> persistent_term:get(ol_sched, not_loaded).
         "path load via eval_scheduled"
     );
 
-    // A bare erlang:load_module/2 (`Vm::load_file`) leaves on_load code pending and the module
+    // A bare erlang:load_module/2 leaves on_load code pending and the module
     // uncallable (`undef` in erl too); code_server runs the on_load handshake
     // (code_server.erl handle_loader/schedule_on_load), so load through code:load_abs/1.
     let mut loaded = crate::common::node();

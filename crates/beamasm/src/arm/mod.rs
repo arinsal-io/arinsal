@@ -34,21 +34,6 @@ pub mod select;
 pub use beam_asm::*;
 pub use dump::{DumpError, write_global_note};
 
-#[cfg(any(test, feature = "test-runtime-stubs"))]
-#[allow(unsafe_code)]
-pub mod test_sched;
-
-/// Runs finalized generated code at `entry` for a byte test, through the test scheduler's
-/// generated `process_main` (see [`test_sched`]).
-#[cfg(any(test, feature = "test-runtime-stubs"))]
-pub fn enter_native(
-    header: &mut crate::ProcessHeader,
-    regs: &mut crate::SchedulerRegisters,
-    entry: &NativeEntry<'_>,
-) -> crate::ExitReason {
-    test_sched::enter(header, regs, entry.address())
-}
-
 /// A native function whose executable mapping is kept alive by this borrow.
 pub struct NativeEntry<'a> {
     pub(crate) memory: &'a arinsal_a64::exec::CodeMemory,

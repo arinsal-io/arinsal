@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 pub(crate) mod raw;
 use raw::{CodePermission, RANGES};
-pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
+pub(crate) use raw::{magic_from_later_data, magic_payload as raw_magic_payload};
 
 use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, psflg, pxsflg};
 pub(crate) use arinsal_term::code_ix::{erts_active_code_ix, erts_staging_code_ix};

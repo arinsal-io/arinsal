@@ -147,8 +147,7 @@ impl CP<'_> {
             && self.heap().abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ
                 != 0;
         let message_words = if on_heap_msgq {
-            MessageQueue::new(&mut self.heap_mut().abi.sig_qs)
-                .gc_attached_words(crate::erl_init::erts_globals())
+            MessageQueue::new(&mut self.heap_mut().abi.sig_qs).gc_attached_words()
         } else {
             0
         };
@@ -314,7 +313,7 @@ impl CP<'_> {
         if crate::current_scheduler_type().is_dirty() {
             return None;
         }
-        let size = Process::young_gen_usage(self.heap_mut(), crate::erl_init::erts_globals());
+        let size = Process::young_gen_usage(self.heap_mut());
         let major = self.heap().collection_is_major();
         if self.check_for_possibly_long_gc(size, major) {
             return Some(self.delay_garbage_collection(need, fcalls));
@@ -339,10 +338,10 @@ impl CP<'_> {
 
 impl Process {
     // Port of erts/emulator/beam/erl_gc.c:606 (young_gen_usage), OTP-29.1.1.
-    pub(crate) fn young_gen_usage(heap: &mut ProcessHeap, runtime: &Runtime) -> usize {
+    pub(crate) fn young_gen_usage(heap: &mut ProcessHeap) -> usize {
         let msg_words =
             if heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0 {
-                MessageQueue::new(&mut heap.abi.sig_qs).gc_attached_words(runtime)
+                MessageQueue::new(&mut heap.abi.sig_qs).gc_attached_words()
             } else {
                 0
             };
@@ -439,7 +438,7 @@ impl Process {
         in_native: impl Fn(usize) -> bool,
     ) -> bool {
         // Port of beam_bif_load.c:1164 (`ErtsInArea(rp->i, mod_start, mod_size)`), OTP-29.1.1.
-        if !heap.abi.i.is_null() && in_native(heap.abi.i as usize) {
+        if !heap.abi.i.is_null() && in_native(heap.abi.i.addr()) {
             return true;
         }
         for index in 0..heap.stack_words() {

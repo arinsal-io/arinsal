@@ -8,9 +8,9 @@ use arinsal_term::raw::{INVALID_HFRAG_PTR, cons_at, heap_only_alloc};
 use arinsal_term::{HeapFactory, ProcessHeap, Term, TermError, exact_eq, size_object, tuple2_at};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-mod raw;
-pub(crate) use raw::ProcDict;
-use raw::{cons, pair, set_cdr, set_value};
+pub(crate) use arinsal_term::erl_process_dict::ProcDict;
+use arinsal_term::erl_process_dict::raw::{cons, copy_sizes, pair, set_cdr, set_value};
+use arinsal_term::erl_process_dict::{is_boxed, is_list, make_hash};
 
 static INITIAL_SIZE: AtomicU32 = AtomicU32::new(8);
 
@@ -21,94 +21,6 @@ pub(crate) fn erts_pd_set_initial_size(size: u32) {
 }
 
 const UNDEFINED: Term = Term::atom(arinsal_term::atoms::UNDEFINED);
-
-// Port of erl_term.h (is_list, is_boxed), OTP-29.1.1. Boxed buckets are always pairs.
-#[inline]
-fn is_list(term: Term) -> bool {
-    term.tagged_word() & 3 == 1
-}
-
-#[inline]
-fn is_boxed(term: Term) -> bool {
-    term.tagged_word() & 3 == 2
-}
-
-// Port of erl_process_dict.c (MAKE_HASH), OTP-29.1.1.
-#[inline]
-fn make_hash(key: Term) -> u64 {
-    let word = key.tagged_word();
-    if word & 15 == 15 {
-        word >> 4
-    } else if let Some(atom) = key.as_atom() {
-        u64::from(atom.0)
-    } else {
-        arinsal_term::internal_hash(key)
-    }
-}
-
-impl ProcDict {
-    // Port of erl_process_dict.c (pd_hash_value_to_ix), OTP-29.1.1.
-    #[inline]
-    fn bucket_index_for_hash(&self, hash: u64) -> usize {
-        let header = self.header();
-        let mask = u64::from(header.size_mask);
-        let high = hash & mask;
-        if high >= u64::from(header.used_slots) {
-            (hash & (mask >> 1)) as usize
-        } else {
-            high as usize
-        }
-    }
-
-    /// Look up the dictionary key for a local BIF, native instruction or process inspection.
-    // Port of erl_process_dict.c (erts_pd_hash_get), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn get(&self, key: Term) -> Option<Term> {
-        self.get_with_hash(key, make_hash(key))
-    }
-
-    // Port of erl_process_dict.c (pd_hash_get_with_hval), OTP-29.1.1.
-    #[inline]
-    fn get_with_hash(&self, key: Term, hash: u64) -> Option<Term> {
-        let bucket = self.buckets()[self.bucket_index_for_hash(hash)];
-        if is_boxed(bucket) {
-            let (stored_key, value) = pair(bucket);
-            return exact_eq(stored_key, key).then_some(value);
-        }
-        let mut cell = bucket;
-        while cell != Term::NIL {
-            let (tuple, next) = cons(cell);
-            let (stored_key, value) = pair(tuple);
-            if exact_eq(stored_key, key) {
-                return Some(value);
-            }
-            cell = next;
-        }
-        None
-    }
-
-    /// The number of live key-value tuples.
-    pub(crate) fn len(&self) -> usize {
-        self.header().num_elements
-    }
-
-    // Port of the ascending bucket and head-to-tail list traversal in pd_hash_get_all.
-    fn tuples(&self) -> impl Iterator<Item = Term> + '_ {
-        self.buckets().iter().copied().flat_map(|mut bucket| {
-            std::iter::from_fn(move || {
-                if is_list(bucket) {
-                    let (tuple, next) = cons(bucket);
-                    bucket = next;
-                    Some(tuple)
-                } else if bucket != Term::NIL {
-                    Some(std::mem::replace(&mut bucket, Term::NIL))
-                } else {
-                    None
-                }
-            })
-        })
-    }
-}
 
 /// `erts_pd_hash_get`, also called by `i_get` without synchronizing HTOP.
 // Port of erl_process_dict.c (erts_pd_hash_get), OTP-29.1.1.
@@ -164,7 +76,7 @@ pub(crate) extern "C" fn get_keys_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
     let Some(dictionary) = c_p.process().dictionary() else {
         return term_word(Term::NIL);
     };
-    let mut hp = c_p.heap_mut().alloc_halloc(2 * dictionary.len());
+    let mut hp = c_p.heap_mut().alloc_halloc(2 * dictionary.num_elements());
     let mut result = Term::NIL;
     for tuple in dictionary.tuples() {
         result = cons_at(hp, pair(tuple).0, result);
@@ -223,7 +135,7 @@ fn pd_hash_get_all(c_p: &mut CP<'_>, keep_dict: bool) -> Term {
     };
     let mut hp = c_p
         .heap_mut()
-        .alloc_halloc(dictionary.len() * if keep_dict { 5 } else { 2 });
+        .alloc_halloc(dictionary.num_elements() * if keep_dict { 5 } else { 2 });
     let mut result = Term::NIL;
     for mut tuple in dictionary.tuples() {
         // A later put/2 can destructively replace the value in a retained dictionary tuple.
@@ -580,8 +492,8 @@ pub(crate) fn erts_dictionary_copy(
     reserve_size: usize,
 ) -> Result<Term, TermError> {
     let mut reserve = reserve_size;
-    let sizes = raw::copy_sizes(
-        dictionary.len(),
+    let sizes = copy_sizes(
+        dictionary.num_elements(),
         dictionary.tuples().map(|tuple| {
             let size = size_object(tuple) + 2;
             reserve += size;
@@ -644,7 +556,7 @@ mod tests {
             let key = Term::make_small(n);
             assert_eq!(pd_hash_put(&mut process.c_p(), key, key), UNDEFINED);
         }
-        assert_eq!(process.dictionary().as_ref().unwrap().len(), 2000);
+        assert_eq!(process.dictionary().as_ref().unwrap().num_elements(), 2000);
         for n in 1..=2000 {
             let key = Term::make_small(n);
             assert_eq!(pd_hash_get(&process, key), key);
@@ -654,7 +566,7 @@ mod tests {
             assert_eq!(pd_hash_erase(&mut process.c_p(), key), key);
         }
         let dictionary = process.dictionary().as_ref().unwrap();
-        assert_eq!(dictionary.len(), 0);
+        assert_eq!(dictionary.num_elements(), 0);
         assert!(dictionary.tuples().next().is_none());
     }
 

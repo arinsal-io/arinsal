@@ -1,14 +1,6 @@
-//! Runtime initialization and process operations ported from erl_init.c and erl_process.c.
+//! Process inspection and status helpers ported from erl_process.c and erl_ptab.c.
 
 use super::*;
-
-/// Shared interpreter and scheduler handles for a set of local processes.
-pub(crate) struct Runtime {
-    // Set once when the scheduler starts; read without a lock like erts' scheduler data.
-    /// Held for the VM lifetime (erts reads its scheduler data through globals / `esdp`, with no
-    /// per-process runtime refcount).
-    pub(super) scheduler: OnceLock<Arc<Scheduler>>,
-}
 
 /// Value and process info returned by a scheduler-backed entry process.
 pub struct ScheduledResult {
@@ -28,100 +20,66 @@ impl ScheduledResult {
     }
 }
 
-impl Runtime {
-    #[inline]
-    pub(crate) fn next_ref(&self) -> u64 {
-        crate::unique::next_ref_id()
+/// Read a suspended process while holding its main process lock.
+/// Port of erts/emulator/beam/erl_debugger.c:570-600, OTP-29.1.1.
+pub(crate) fn inspect_suspended<R>(pid: Pid, inspect: impl FnOnce(&Process) -> R) -> Option<R> {
+    if crate::suspend::suspend_total_of(pid) == 0 {
+        return None;
     }
-
-    /// The scheduler once it exists; unlike [`Runtime::scheduler`] a missing one builds no error.
-    #[inline]
-    pub(crate) fn scheduler_if_started(&self) -> Option<&Arc<Scheduler>> {
-        self.scheduler.get()
-    }
-
-    pub(crate) fn scheduler(&self) -> Result<&Arc<Scheduler>, VmError> {
-        self.scheduler
-            .get()
-            .ok_or_else(|| VmError::Unsupported("scheduler has stopped".into()))
-    }
-
-    /// Owned handle for the few callers that store the scheduler (ports, deferred replies).
-    pub(crate) fn scheduler_arc(&self) -> Result<Arc<Scheduler>, VmError> {
-        self.scheduler().cloned()
-    }
-
-    /// Read a suspended process while holding its main process lock.
-    /// Port of erts/emulator/beam/erl_debugger.c:570-600, OTP-29.1.1.
-    pub(crate) fn inspect_suspended<R>(
-        &self,
-        pid: Pid,
-        inspect: impl FnOnce(&Process) -> R,
-    ) -> Option<R> {
-        if self.suspend_total_of(pid) == 0 {
+    let scheduler = crate::erl_process::erts_scheduler_if_started()?;
+    scheduler.inspect_waiting(pid, |target| {
+        if crate::suspend::suspend_total_of(pid) == 0 {
             return None;
         }
-        let scheduler = self.scheduler().ok()?;
-        scheduler.inspect_waiting(pid, |target| {
-            if self.suspend_total_of(pid) == 0 {
-                return None;
-            }
-            Some(inspect(target))
-        })?
-    }
+        Some(inspect(target))
+    })?
+}
 
-    /// Live pids in this runtime's process table.
-    ///
-    /// Port of erts/emulator/beam/erl_ptab.c:1515 (`erts_ptab_processes_next`), OTP-29.1.1.
-    /// The process table is the set; spawn and exit do not maintain a second one.
-    pub(crate) fn process_pids(&self) -> Vec<Pid> {
-        let Ok(scheduler) = self.scheduler() else {
-            return Vec::new();
-        };
-        let max = arinsal_term::ptab::process_table_layout().max();
-        let mut pids = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let (batch, next) = scheduler.pids_in_table_range(index, max, 4096);
-            pids.extend(batch);
-            if next <= index || next >= max {
-                break;
-            }
-            index = next;
+/// Live pids in the node's process table.
+///
+/// Port of erts/emulator/beam/erl_ptab.c:1515 (`erts_ptab_processes_next`), OTP-29.1.1.
+/// The process table is the set; spawn and exit do not maintain a second one.
+pub(crate) fn process_pids() -> Vec<Pid> {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
+        return Vec::new();
+    };
+    let max = arinsal_term::ptab::process_table_layout().max();
+    let mut pids = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let (batch, next) = scheduler.pids_in_table_range(index, max, 4096);
+        pids.extend(batch);
+        if next <= index || next >= max {
+            break;
         }
-        pids
+        index = next;
     }
+    pids
+}
 
-    /// Whether `pid` is in the process table (`erts_proc_lookup`).
-    pub(crate) fn process_alive(&self, pid: Pid) -> bool {
-        self.scheduler()
-            .is_ok_and(|scheduler| scheduler.lookup(pid))
+/// Whether `pid` is in the process table (`erts_proc_lookup`).
+pub(crate) fn process_alive(pid: Pid) -> bool {
+    crate::erl_process::erts_scheduler_if_started().is_some_and(|scheduler| scheduler.lookup(pid))
+}
+
+/// Status of another process, derived from its scheduling state when asked.
+// Port of erts/emulator/beam/erl_process.c:9304 (erts_process_state2status), OTP-29.1.1:
+// erts reads the state word instead of having each process publish its status.
+pub(crate) fn remote_status(pid: Pid) -> &'static str {
+    let state = crate::erl_process::erts_scheduler_if_started()
+        .and_then(|scheduler| scheduler.with_proc_state(pid, |state| state.load(Ordering::Acquire)))
+        .unwrap_or(0);
+    if state & crate::psflg::EXITING != 0 {
+        return "exiting";
     }
-
-    /// Status of another process, derived from its scheduling state when asked.
-    // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_state2status), OTP-29.1.1:
-    // erts reads the state word instead of having each process publish its status.
-    pub(crate) fn remote_status(&self, pid: Pid) -> &'static str {
-        let state = self
-            .scheduler()
-            .ok()
-            .and_then(|scheduler| {
-                scheduler.with_proc_state(pid, |state| state.load(Ordering::Acquire))
-            })
-            .unwrap_or(0);
-        if state & crate::psflg::EXITING != 0 {
-            return "exiting";
-        }
-        if self.suspend_active(pid) {
-            return "suspended";
-        }
-        if state
-            & (crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS | crate::psflg::DIRTY_ACTIVE_SYS)
-            != 0
-        {
-            "runnable"
-        } else {
-            "waiting"
-        }
+    if crate::suspend::suspend_active(pid) {
+        return "suspended";
+    }
+    if state & (crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS | crate::psflg::DIRTY_ACTIVE_SYS)
+        != 0
+    {
+        "runnable"
+    } else {
+        "waiting"
     }
 }

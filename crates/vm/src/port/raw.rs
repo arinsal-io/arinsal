@@ -129,23 +129,15 @@ pub(super) fn publish_created_port(
 
 /// Create an OTP-shaped port timer whose head retains the port receiver.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_port_timer), OTP-29.1.1.
-pub(super) fn start_port_timer(
-    runtime: &'static crate::process::Runtime,
-    ms: i64,
-    owner: crate::drv::PortRef,
-) -> u64 {
-    let scheduler = runtime
-        .scheduler()
-        .expect("VM ports are created after scheduler startup");
+pub(super) fn start_port_timer(ms: i64, owner: crate::drv::PortRef) -> u64 {
+    let scheduler = crate::erl_process::erts_scheduler();
     let receiver = crate::drv::PortTimerReceiver::new(owner);
     scheduler.start_port_timer(ms, receiver)
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
-pub(super) fn read_port_timer(runtime: &crate::process::Runtime, timer: u64) -> i64 {
-    let scheduler = runtime
-        .scheduler()
-        .expect("VM ports are created after scheduler startup");
+pub(super) fn read_port_timer(timer: u64) -> i64 {
+    let scheduler = crate::erl_process::erts_scheduler();
     // SAFETY: Port::read_timer loads this pointer while holding its progress delay.
     unsafe { scheduler.read_port_timer(timer) }
 }

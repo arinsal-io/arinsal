@@ -5,9 +5,7 @@
 
 use crate::Process;
 use crate::dist::{DistSendResult, DsendContinue, DsigSendContext};
-use crate::natives::bif::{
-    bif_error, erts_bif_prep_error, erts_bif_prep_trap, erts_bif_prep_yield_return,
-};
+use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap, erts_bif_prep_yield_return};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{ExportEntry, Term, atoms, exc, global_atoms, to_owned};
@@ -66,35 +64,46 @@ pub(crate) extern "C" fn erts_internal_dist_spawn_request_4(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<4>(reg);
-    match dist_spawn_request(p, &args) {
-        Ok(value) => value.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+    dist_spawn_request(p, &args).word()
 }
 
-fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+/// `BIF_ERROR(BIF_P, BADARG)` of a BIF helper.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
+fn badarg(p: &mut crate::CP<'_>) -> Term {
+    erts_bif_prep_error(p, exc::EXC_BADARG)
+}
+
+fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     // Port of erts/emulator/beam/dist.c:5827 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
     let Some(node) = atom_name(args[0]) else {
-        return Err(exc::EXC_BADARG);
+        return badarg(p);
     };
     let local = crate::node_tables::this_node().0.to_owned();
     if node == local {
-        return Err(exc::EXC_BADARG);
+        return badarg(p);
     }
-    let mfa = owned(args[1])?;
+    let Some(mfa) = owned(args[1]) else {
+        return badarg(p);
+    };
     let OwnedTerm::Tuple(values) = &mfa else {
-        return Err(exc::EXC_BADARG);
+        return badarg(p);
     };
     if values.len() != 3
         || !matches!(&values[0], OwnedTerm::Atom(_))
         || !matches!(&values[1], OwnedTerm::Atom(_))
         || !matches!(&values[2], OwnedTerm::List { .. } | OwnedTerm::Nil)
     {
-        return Err(exc::EXC_BADARG);
+        return badarg(p);
     }
-    let options = owned(args[2])?;
-    let option_terms = crate::signals::list(args[2]).ok_or(exc::EXC_BADARG)?;
-    let kind = atom_name(args[3]).ok_or(exc::EXC_BADARG)?;
+    let Some(options) = owned(args[2]) else {
+        return badarg(p);
+    };
+    let Some(option_terms) = crate::signals::list(args[2]) else {
+        return badarg(p);
+    };
+    let Some(kind) = atom_name(args[3]) else {
+        return badarg(p);
+    };
     let mut tag = Term::atom(atoms::SPAWN_REPLY);
     let mut monitor_tag = None;
     let mut monitor = false;
@@ -121,11 +130,12 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
                     OwnedTerm::Tuple(pair) if pair.len() == 2 => match &pair[0] {
                         OwnedTerm::Atom(name) if name == "reply_tag" => {
                             if kind != "spawn_request" {
-                                return Err(exc::EXC_BADARG);
+                                return badarg(p);
                             }
-                            tag = crate::natives::proc::tuple2(original)
-                                .ok_or(exc::EXC_BADARG)?
-                                .1;
+                            let Some((_, value)) = crate::natives::proc::tuple2(original) else {
+                                return badarg(p);
+                            };
+                            tag = value;
                         }
                         OwnedTerm::Atom(name) if name == "reply" => match &pair[1] {
                             OwnedTerm::Atom(v) if v == "error_only" => {
@@ -145,37 +155,35 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
                                 no_error_msg = false;
                             }
                             _ if kind == "spawn_request" => badopt = true,
-                            _ => return Err(exc::EXC_BADARG),
+                            _ => return badarg(p),
                         },
                         OwnedTerm::Atom(name) if name == "monitor" => {
                             monitor = true;
-                            match crate::signals::spawn_monitor_options(
-                                crate::natives::proc::tuple2(original)
-                                    .ok_or(exc::EXC_BADARG)?
-                                    .1,
-                            ) {
+                            let Some((_, value)) = crate::natives::proc::tuple2(original) else {
+                                return badarg(p);
+                            };
+                            match crate::signals::spawn_monitor_options(value) {
                                 Some((down_tag, _, priority)) => {
                                     monitor_tag = down_tag;
                                     monitor_priority = priority;
                                 }
                                 None if kind == "spawn_request" => badopt = true,
-                                None => return Err(exc::EXC_BADARG),
+                                None => return badarg(p),
                             }
                             wire_opts.push(OwnedTerm::Atom("monitor".into()));
                         }
                         OwnedTerm::Atom(name) if name == "link" => {
-                            let priority = crate::natives::bif::erts_link_opts(
-                                crate::natives::proc::tuple2(original)
-                                    .ok_or(exc::EXC_BADARG)?
-                                    .1,
-                            );
+                            let Some((_, value)) = crate::natives::proc::tuple2(original) else {
+                                return badarg(p);
+                            };
+                            let priority = crate::natives::bif::erts_link_opts(value);
                             match priority {
                                 Some(priority) => {
                                     link = true;
                                     link_priority |= priority;
                                 }
                                 None if kind == "spawn_request" => badopt = true,
-                                None => return Err(exc::EXC_BADARG),
+                                None => return badarg(p),
                             }
                             wire_opts.push(OwnedTerm::Atom("link".into()));
                         }
@@ -185,7 +193,7 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
                 }
             }
         }
-        _ => return Err(exc::EXC_BADARG),
+        _ => return badarg(p),
     }
     let id = crate::unique::next_ref_id();
     let reference = crate::signals::reference(p, id);
@@ -197,21 +205,19 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
                 Term::atom(if monitor { atoms::TRUE } else { atoms::FALSE }),
             ],
         )
-        .map_err(|_| exc::EXC_UNDEF)?
     } else {
         reference
     };
     if badopt {
-        send_spawn_error(p, tag, reference, Term::atom(atoms::BADOPT), no_error_msg)?;
-        return Ok(result);
+        send_spawn_error(p, tag, reference, Term::atom(atoms::BADOPT), no_error_msg);
+        return result;
     }
-    let dep = crate::node_tables::find_or_insert_dist_entry_atom(
-        arinsal_term::global_atoms()
-            .intern(&node)
-            .map_err(|_| exc::EXC_BADARG)?,
-    );
+    let Ok(node_atom) = arinsal_term::global_atoms().intern(&node) else {
+        return badarg(p);
+    };
+    let dep = crate::node_tables::find_or_insert_dist_entry_atom(node_atom);
     let (connection_id, mld, connected, dflags) =
-        match crate::dist::dsig_prepare(p, &dep, true, true)? {
+        match crate::dist::dsig_prepare(p, &dep, true, true) {
             crate::dist::DsigPrepare::Connected {
                 connection_id,
                 mld,
@@ -225,16 +231,16 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
                     reference,
                     Term::atom(atoms::NOCONNECTION),
                     no_error_msg,
-                )?;
-                return Ok(result);
+                );
+                return result;
             }
             crate::dist::DsigPrepare::WouldSuspend => {
                 unreachable!("spawn request allows suspension")
             }
         };
     if connected && dflags & crate::node_tables::DFLAG_SPAWN == 0 {
-        send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg)?;
-        return Ok(result);
+        send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg);
+        return result;
     }
     let wire_options = if wire_opts.is_empty() {
         OwnedTerm::Nil
@@ -244,10 +250,13 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
             tail: Box::new(OwnedTerm::Nil),
         }
     };
+    let Some(arity) = list_owned_len(&values[2]) else {
+        return badarg(p);
+    };
     let mfa_control = OwnedTerm::tuple(vec![
         values[0].clone(),
         values[1].clone(),
-        OwnedTerm::Int(list_owned_len(&values[2]).ok_or(exc::EXC_BADARG)? as i64),
+        OwnedTerm::Int(arity as i64),
     ]);
     let me = p
         .process()
@@ -259,11 +268,11 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
         reference,
         crate::dist::local_pid_term(me),
         group_leader,
-        ctl.owned(&mfa_control)?,
-        ctl.owned(&wire_options)?,
+        ctl.owned(&mfa_control),
+        ctl.owned(&wire_options),
     ];
-    let control = ctl.control(29, &fields)?;
-    let spawn_args = ctl.owned(&values[2])?;
+    let control = ctl.control(29, &fields);
+    let spawn_args = ctl.owned(&values[2]);
     let mut oflags = crate::monitor_link::node_flag::SPAWN_PENDING;
     for (set, flag) in [
         (monitor, crate::monitor_link::node_flag::SPAWN_MONITOR),
@@ -311,20 +320,20 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
         true,
     );
     match sent {
-        Ok(DistSendResult::Queued | DistSendResult::NotConnected) => {}
-        Ok(DistSendResult::Yield) => {
-            return Ok(erts_bif_prep_yield_return(p, result));
+        DistSendResult::Queued | DistSendResult::NotConnected => {}
+        DistSendResult::Yield => {
+            return erts_bif_prep_yield_return(p, result);
         }
-        Ok(DistSendResult::Continue(ctx)) => {
+        DistSendResult::Continue(ctx) => {
             p.set_gc_enabled(false);
             let state = crate::dist::erts_dsend_export_trap_context(p, ctx);
             p.heap_mut().abi.fcalls = 0;
             let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
-            return Ok(Term::NON_VALUE);
+            return Term::NON_VALUE;
         }
-        Ok(DistSendResult::WouldSuspend) => unreachable!("spawn request allows suspension"),
-        Ok(DistSendResult::TooLarge) => {
+        DistSendResult::WouldSuspend => unreachable!("spawn request allows suspension"),
+        DistSendResult::TooLarge => {
             delete_pending_spawn_monitor(p, reference);
             send_spawn_error(
                 p,
@@ -332,14 +341,10 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64>
                 reference,
                 Term::atom(atoms::SYSTEM_LIMIT),
                 no_error_msg,
-            )?;
-        }
-        Err(error) => {
-            delete_pending_spawn_monitor(p, reference);
-            return Err(error);
+            );
         }
     }
-    Ok(result)
+    result
 }
 
 // Port of erts/emulator/beam/dist.c:5762 (spawn_request_yield_3), OTP-29.1.1.
@@ -356,31 +361,28 @@ extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         })
         .expect("distributed spawn continuation carries its send context");
     match outcome {
-        Ok(DsendContinue::Done) => {
+        DsendContinue::Done => {
             p.set_gc_enabled(true);
             result.word()
         }
-        Ok(DsendContinue::Yield { .. }) => {
+        DsendContinue::Yield { .. } => {
             p.set_gc_enabled(true);
             erts_bif_prep_yield_return(p, result).word()
         }
-        Ok(DsendContinue::Continue) => {
+        DsendContinue::Continue => {
             p.heap_mut().abi.fcalls = 0;
             let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             Term::NON_VALUE.word()
         }
-        Ok(DsendContinue::TooLarge) => {
+        DsendContinue::TooLarge => {
             p.set_gc_enabled(true);
             let reference = arinsal_term::erl_term::tuple_pair(result)
                 .map_or(result, |(reference, _)| reference);
             delete_pending_spawn_monitor(p, reference);
-            match send_spawn_error(p, tag, reference, Term::atom(atoms::SYSTEM_LIMIT), false) {
-                Ok(()) => result.word(),
-                Err(freason) => erts_bif_prep_error(p, freason).word(),
-            }
+            send_spawn_error(p, tag, reference, Term::atom(atoms::SYSTEM_LIMIT), false);
+            result.word()
         }
-        Err(_) => bif_error(c_p, exc::EXC_INTERNAL_ERROR),
     }
 }
 
@@ -408,8 +410,8 @@ fn atom_name(term: Term) -> Option<String> {
         .map(|name| name.to_string())
 }
 
-fn owned(term: Term) -> Result<OwnedTerm, u64> {
-    to_owned(term).map_err(|_| exc::EXC_BADARG)
+fn owned(term: Term) -> Option<OwnedTerm> {
+    to_owned(term).ok()
 }
 
 fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
@@ -426,10 +428,10 @@ fn send_spawn_error(
     reference: Term,
     reason: Term,
     no_error_msg: bool,
-) -> Result<(), u64> {
+) {
     if no_error_msg {
-        return Ok(());
+        return;
     }
     super::erl_process::erts_send_local_spawn_reply(p, None, tag, reference, reason, Term::NIL)
-        .map_err(|_| exc::EXC_UNDEF)
+        .expect("a spawn error reply to the running parent is queued");
 }

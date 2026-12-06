@@ -766,37 +766,30 @@ fn unaligned_binary_order_matches_otp() {
     std::fs::create_dir_all(&dir).unwrap();
     let beam_path = dir.join(format!("{MODULE}.beam"));
     std::fs::write(&beam_path, beam).unwrap();
-    {
-        let native = true;
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["unaligned_binary_order_matches_otp", "--nocapture"])
-            .env(CHILD, &beam_path)
-            .env("ARINSAL_BEAMASM_STATS", "1")
-            .output_polled()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{} run failed: {}",
-            if native { "BeamAsm" } else { "interpreter" },
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("RESULT:ok"),
-            "{} run did not return ok",
-            if native { "BeamAsm" } else { "interpreter" }
-        );
-        if native {
-            let stats = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                !stats.contains("native_functions=0"),
-                "BeamAsm did not compile any functions: {stats}"
-            );
-            assert!(
-                !stats.contains("native_calls=0"),
-                "BeamAsm did not execute native code: {stats}"
-            );
-        }
-    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["unaligned_binary_order_matches_otp", "--nocapture"])
+        .env(CHILD, &beam_path)
+        .env("ARINSAL_BEAMASM_STATS", "1")
+        .output_polled()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "BeamAsm run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("RESULT:ok"),
+        "BeamAsm run did not return ok"
+    );
+    let stats = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stats.contains("native_functions=0"),
+        "BeamAsm did not compile any functions: {stats}"
+    );
+    assert!(
+        !stats.contains("native_calls=0"),
+        "BeamAsm did not execute native code: {stats}"
+    );
 }
 
 #[test]
@@ -1374,7 +1367,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
     std::fs::create_dir_all(&dir).unwrap();
     let beam_path = dir.join("native_send_vm_test.beam");
     std::fs::write(&beam_path, beam).unwrap();
-    let run_child = |native: bool| {
+    let run_child = || {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "native_send_matches_otp_for_names_ports_and_tracing",
@@ -1386,8 +1379,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{} child failed ({:?}): stdout={} stderr={}",
-            if native { "native" } else { "interpreter" },
+            "native child failed ({:?}): stdout={} stderr={}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -1399,7 +1391,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
             .expect("child prints a result")
             .to_owned()
     };
-    let native = run_child(true);
+    let native = run_child();
     let expected = match expected {
         CallResult::Ok(term) => format!("{}", term),
         other => panic!("reference call failed: {other:?}"),
@@ -1443,7 +1435,7 @@ fn native_node_instruction_matches_otp() {
     std::fs::create_dir_all(&dir).unwrap();
     let beam_path = dir.join(format!("{MODULE}.beam"));
     std::fs::write(&beam_path, beam).unwrap();
-    let run_child = |native: bool| {
+    let run_child = || {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["native_node_instruction_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
@@ -1452,8 +1444,7 @@ fn native_node_instruction_matches_otp() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{} child failed ({:?}): stdout={} stderr={}",
-            if native { "native" } else { "interpreter" },
+            "native child failed ({:?}): stdout={} stderr={}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -1465,7 +1456,7 @@ fn native_node_instruction_matches_otp() {
             .expect("child prints a result")
             .to_owned()
     };
-    let native = run_child(true);
+    let native = run_child();
     assert_eq!(native, expected, "BeamAsm node result must match OTP");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1508,7 +1499,7 @@ fn native_build_stacktrace_matches_otp() {
     std::fs::create_dir_all(&dir).unwrap();
     let beam_path = dir.join(format!("{MODULE}.beam"));
     std::fs::write(&beam_path, beam).unwrap();
-    let run_child = |native: bool| {
+    let run_child = || {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["native_build_stacktrace_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
@@ -1517,8 +1508,7 @@ fn native_build_stacktrace_matches_otp() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{} child failed ({:?}): stdout={} stderr={}",
-            if native { "native" } else { "interpreter" },
+            "native child failed ({:?}): stdout={} stderr={}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -1530,7 +1520,7 @@ fn native_build_stacktrace_matches_otp() {
             .expect("child prints a result")
             .to_owned()
     };
-    let native = run_child(true);
+    let native = run_child();
     assert_eq!(native, expected, "BeamAsm stacktrace must match OTP");
     let _ = std::fs::remove_dir_all(dir);
 }

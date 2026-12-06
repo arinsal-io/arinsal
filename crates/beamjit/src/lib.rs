@@ -3,9 +3,6 @@
 //! jit/arm or jit/x86, the target-independent part (asm_load.c's operand massaging, the
 //! literals the load adds, beam_jit_main.cpp's shared types) is `beam_asm`, and the module
 //! assembler driver of the target is `arm` or `x86`, re-exported here as one facade.
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
-
 mod beam_asm;
 pub use beam_asm::*;
 

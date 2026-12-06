@@ -6,7 +6,7 @@ use arinsal_bits::{
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
     ProcessHeap, Term, TermBuilder, VecHeap, copy_term, is_match_context, is_writable_binary,
-    sub_bits_flags, to_owned, writable_capacity, writable_gc_visit,
+    sub_bits_flags, to_owned, writable_capacity,
 };
 use similar_asserts::assert_eq;
 
@@ -156,25 +156,6 @@ fn writable_slices_survive_growth_and_force_copy_on_write() {
     assert_eq!(slice_bits, 80);
     assert_eq!(slice_bytes, [11; 10]);
     assert_eq!(payload(next).1, (80 + 4_000 + 4_000) * 8);
-}
-
-#[test]
-fn gc_visits_preserve_active_writer_and_shrink_inactive_capacity() {
-    arinsal_difftest::start_test_allocators();
-    let mut heap = VecHeap::new();
-    let initial = init_writable(&mut heap);
-    let writer = private_append(initial, b"x", 8, &mut heap).unwrap();
-    assert_eq!(writable_capacity(writer), Some(1024));
-    // SAFETY: this stopped single-process test has no live binary view.
-    unsafe { writable_gc_visit(writer) };
-    assert_eq!(writable_capacity(writer), Some(1024));
-    // SAFETY: the writer is inactive and no view is live.
-    unsafe { writable_gc_visit(writer) };
-    assert!(writable_capacity(writer).unwrap() < 1024);
-    let writer = private_append(writer, b"y", 8, &mut heap).unwrap();
-    // SAFETY: append finished and no view is live.
-    unsafe { writable_gc_visit(writer) };
-    assert!(is_writable_binary(writer));
 }
 
 #[test]

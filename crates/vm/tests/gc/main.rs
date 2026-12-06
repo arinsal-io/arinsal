@@ -32,3 +32,4 @@ mod resume_gc_timing_differential;
 mod schedule_in_dirty_gc;
 mod schedule_in_gc_live;
 mod send_gc_after_bif_differential;
+mod writable_binary_sweep_differential;

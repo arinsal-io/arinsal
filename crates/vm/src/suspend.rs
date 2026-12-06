@@ -15,7 +15,7 @@ use arinsal_term::{Term, TermBuilder, size_object};
 use crate::Process;
 use crate::monitor_link::node_type;
 use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
-use crate::process::{Message, MessageNode, Runtime};
+use crate::process::{Message, MessageNode};
 
 mod raw;
 pub(crate) use raw::{activate, release};
@@ -25,10 +25,8 @@ const ACTIVE: usize = 1 << (usize::BITS - 1);
 const COUNT_MASK: usize = ACTIVE - 1;
 
 /// Whether `pid` is suspended, read from its state bit (cross-thread safe).
-pub(crate) fn suspended_bit(runtime: &Runtime, pid: Pid) -> bool {
-    runtime
-        .scheduler()
-        .ok()
+pub(crate) fn suspended_bit(pid: Pid) -> bool {
+    crate::erl_process::erts_scheduler_if_started()
         .and_then(|scheduler| {
             scheduler.with_proc_state(pid, |state| {
                 state.load(Ordering::Acquire) & psflg::SUSPENDED != 0
@@ -84,7 +82,7 @@ pub(crate) fn suspend_remote(
         });
     }
 
-    if let Ok(scheduler) = crate::erl_init::erts_globals().scheduler() {
+    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
         match scheduler.suspend_signal_free(
             target,
             |rp| rp.erts_pause_proc_timer(),
@@ -284,25 +282,20 @@ pub(crate) fn resume_self(p: &mut crate::CP<'_>) -> bool {
 // Port of erts/emulator/beam/erl_bif_persistent.c:1344-1349 (release_update_permission),
 // erl_debugger.c:306-312 (line_breakpoint_finisher) and beam_debug.c:250-257
 // (debug_bp_finisher), OTP-29.1.1.
-pub(crate) fn erts_resume_kept(runtime: &Runtime, p: crate::ProcRef) {
+pub(crate) fn erts_resume_kept(p: crate::ProcRef) {
     let mut status = p.lock_status();
     if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-        runtime
-            .scheduler()
-            .expect("a waiter is resumed under a running scheduler")
-            .erts_resume_process_locked(&p, &mut status);
+        crate::erl_process::erts_scheduler().erts_resume_process_locked(&p, &mut status);
     }
 }
 
-impl Runtime {
-    /// Whether `pid` is suspended (its state bit).
-    pub(crate) fn suspend_active(&self, pid: Pid) -> bool {
-        suspended_bit(self, pid)
-    }
+/// Whether `pid` is suspended (its state bit).
+pub(crate) fn suspend_active(pid: Pid) -> bool {
+    suspended_bit(pid)
+}
 
-    /// `1` while `pid` is suspended and `0` otherwise: callers test for zero, as erts tests the
-    /// state bit (`ERTS_PSFLG_SUSPENDED`); the count itself lives on the suspended process.
-    pub(crate) fn suspend_total_of(&self, pid: Pid) -> u32 {
-        u32::from(suspended_bit(self, pid))
-    }
+/// `1` while `pid` is suspended and `0` otherwise: callers test for zero, as erts tests the
+/// state bit (`ERTS_PSFLG_SUSPENDED`); the count itself lives on the suspended process.
+pub(crate) fn suspend_total_of(pid: Pid) -> u32 {
+    u32::from(suspended_bit(pid))
 }

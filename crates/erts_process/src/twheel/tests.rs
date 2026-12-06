@@ -159,7 +159,10 @@ fn random_set_cancel_and_jumps_match_a_model() {
                 let next = wheel.check_next_timeout_time(clock);
                 let min = deadline.iter().flatten().min().copied();
                 if let Some(min) = min {
-                    assert!(next <= min, "next timeout {next} after earliest {min}");
+                    assert!(
+                        next <= min * 1_000_000,
+                        "next timeout {next} after earliest {min}ms"
+                    );
                 }
             }
         }
@@ -172,18 +175,24 @@ fn random_set_cancel_and_jumps_match_a_model() {
 fn next_timeout_is_exact_in_the_soon_wheel_and_early_for_the_later_wheel() {
     let ts = timers(2);
     let wheel = wheel_at(0);
-    similar_asserts::assert_eq!(wheel.check_next_timeout_time(clock), CLKTCKS_WEEK);
+    similar_asserts::assert_eq!(
+        wheel.check_next_timeout_time(clock),
+        CLKTCKS_WEEK * 1_000_000
+    );
     similar_asserts::assert_eq!(wheel.next_timeout_time_nanos(), CLKTCKS_WEEK * 1_000_000);
     let later = 3 * i64::from(SOON_WHEEL_SIZE) + 77;
     wheel.set_timer(ts[0].as_ref(), record, id(0), later);
     let pre = wheel.check_next_timeout_time(clock);
-    similar_asserts::assert_eq!(pre, (later & LATER_WHEEL_POS_MASK) - LATER_WHEEL_SLOT_SIZE);
-    similar_asserts::assert_eq!(wheel.next_timeout_time_nanos(), pre * 1_000_000);
+    similar_asserts::assert_eq!(
+        pre,
+        ((later & LATER_WHEEL_POS_MASK) - LATER_WHEEL_SLOT_SIZE) * 1_000_000
+    );
+    similar_asserts::assert_eq!(wheel.next_timeout_time_nanos(), pre);
     wheel.set_timer(ts[1].as_ref(), record, id(1), 1234);
-    similar_asserts::assert_eq!(wheel.check_next_timeout_time(clock), 1234);
+    similar_asserts::assert_eq!(wheel.check_next_timeout_time(clock), 1_234_000_000);
     similar_asserts::assert_eq!(wheel.next_timeout_time_nanos(), 1_234_000_000);
     wheel.cancel_timer(ts[1].as_ref());
-    assert!(wheel.check_next_timeout_time(clock) <= later);
+    assert!(wheel.check_next_timeout_time(clock) <= later * 1_000_000);
     wheel.cancel_timer(ts[0].as_ref());
     similar_asserts::assert_eq!(wheel.nto.get(), 0);
 }

@@ -759,12 +759,12 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
         attab: attab.into_boxed_slice(),
         validation: None,
     };
-    let hsz = erts_decode_dist_ext_size(None, &mut ede, true);
+    let hsz = erts_decode_dist_ext_size(&mut ede, true);
     if hsz < 0 {
         return bif_badarg(c_p);
     }
     let mut factory = HeapReservation::new(p.heap_mut(), hsz as usize);
-    match erts_decode_dist_ext(None, &mut factory, &mut ede, true) {
+    match erts_decode_dist_ext(&mut factory, &mut ede, true) {
         Some(result) => crate::native_hooks::raw(result),
         None => bif_badarg(c_p),
     }

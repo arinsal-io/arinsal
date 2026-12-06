@@ -11,8 +11,8 @@ pub(crate) type CP<'a> = crate::CP<'a>;
 // Port of erts/emulator/beam/erl_process.h:687 (struct ErtsSchedulerData_), OTP-29.1.1.
 pub(crate) type ErtsSchedulerData = crate::ErtsSchedulerData;
 use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, size_object};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 
 mod executor;
 pub(crate) mod executor_run;
@@ -39,7 +39,10 @@ pub(crate) use sig_queue::{
     erts_proc_sig_send_rpc_request_prio,
 };
 mod spawn_eval;
-pub(crate) use self::spawn_eval::eval_carrier_args;
+pub(crate) use self::spawn_eval::{
+    erl_init_tables, erts_init_scheduling, erts_start_schedulers, eval_carrier_args,
+    schedule_spawn, spawn_mfa_unscheduled,
+};
 
 pub(crate) use self::executor::*;
 use self::gc::*;

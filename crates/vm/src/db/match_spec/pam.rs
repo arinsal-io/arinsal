@@ -553,9 +553,7 @@ fn run_program(
                 dmc::MATCH_RETURN => ret = pop!(),
                 // `print_process_info` of `c_p` into a binary.
                 dmc::MATCH_PROCESS_DUMP => {
-                    let dump = c_p
-                        .as_deref_mut()
-                        .and_then(|c_p| crate::natives::proc::process_dump(c_p).ok());
+                    let dump = c_p.as_deref_mut().map(crate::natives::proc::process_dump);
                     let Some(dump) = dump else { fail!() };
                     push_esp!(TermBuilder::new(build_proc!()).binary(&dump));
                 }

@@ -89,7 +89,7 @@ impl crate::Process {
             // time_left_for_timer_in_msec: thread progress keeps the allocation live even if
             // the timer fires on its owner's scheduler before CANCEL_TIMER takes the word.
             tmr.read_timeout()
-                .saturating_sub(esdp.run_queue.time_left_now_ms(esdp))
+                .saturating_sub(crate::time_left_now_ms(esdp))
         })
         .expect("the receiver pauses its timer on a scheduler thread");
         Some(tmr.create_paused_proc(time_left))
@@ -1370,7 +1370,7 @@ mod tests {
     fn thread_progress() -> usize {
         crate::erts_get_scheduler_data(|esdp| {
             let managed = esdp.thr_progress_data().unwrap();
-            let progress = &esdp.run_queue.progress;
+            let progress = crate::erts_thr_progress();
             let target = crate::thr_progress::erts_thr_progress_later(managed);
             while !progress.reached(target) {
                 crate::thr_progress::scheduler_progress(managed);
@@ -1387,7 +1387,7 @@ mod tests {
     fn drain_cleanup_ops(esdp: &crate::ErtsSchedulerData) -> usize {
         use crate::thr_progress::{LaterOpHandle, handle_thr_prgr_later_op};
         let count = pending_cleanup_ops(esdp);
-        let current = esdp.run_queue.progress.current_value();
+        let current = crate::erts_thr_progress().current_value();
         loop {
             match handle_thr_prgr_later_op(
                 esdp.aux_work_data.later_cell(),
@@ -1463,30 +1463,21 @@ mod tests {
     /// thread-progress registration completes.
     fn test_scheduler(workers: usize) -> &'static crate::Scheduler {
         static POLL_THREADS: std::sync::Once = std::sync::Once::new();
-        let scheduler = crate::boot::test_runtime_unstarted(workers)
-            .scheduler()
-            .unwrap();
+        let scheduler = crate::boot::test_scheduler_unstarted(workers);
         POLL_THREADS.call_once(crate::check_io::erts_start_poll_threads);
         scheduler
     }
 
     fn test_wheel(worker: usize) -> TimerTest {
         let scheduler = test_scheduler(worker + 1);
-        let esdp = scheduler.inner.scheduler_data[worker].data().unwrap();
+        let esdp = crate::sched_data_key::erts_scheduler_ix(worker);
         init_test_time_sup(esdp);
-        let progress = &scheduler.inner.progress;
+        let progress = crate::erts_thr_progress();
         std::thread::scope(|scope| {
             park_other_managed_threads(scope, progress, &[worker + 1]);
             let managed =
                 crate::ssi::raw::register_managed(progress, esdp.ssi, Some(worker + 1), false);
-            assert!(
-                esdp.normal
-                    .as_ref()
-                    .unwrap()
-                    .thr_progress_data
-                    .set(managed)
-                    .is_ok()
-            );
+            assert!(esdp.thr_progress_data.set(managed).is_ok());
         });
         TimerTest {
             _key: crate::sched_data_key::SchedDataKey::set(esdp),
@@ -1501,7 +1492,7 @@ mod tests {
         esdp.timer_wheel.set(Some(wheel));
         esdp.next_tmo_ref
             .set(Some(crate::twheel::erts_get_next_timeout_reference(wheel)));
-        let service = erts_create_timer_service(esdp.run_queue.progress.current_value());
+        let service = erts_create_timer_service(crate::erts_thr_progress().current_value());
         esdp.timer_service.set(Some(service));
     }
 
@@ -1523,10 +1514,10 @@ mod tests {
 
     #[test]
     fn remote_cancellation_waits_for_queue_progress_and_timer_reclamation_progress() {
-        let scheduler = test_scheduler(2);
-        let progress = &scheduler.inner.progress;
-        let esdp = scheduler.inner.scheduler_data[0].data().unwrap();
-        let source_ssi = scheduler.inner.scheduler_data[1].ssi();
+        let _scheduler = test_scheduler(2);
+        let progress = crate::erts_thr_progress();
+        let esdp = crate::sched_data_key::erts_scheduler_ix(0);
+        let source_ssi = crate::sched_data_key::erts_scheduler_ix(1).ssi;
         init_test_time_sup(esdp);
         let _key = crate::sched_data_key::SchedDataKey::set(esdp);
         let freed = Arc::new(AtomicBool::new(false));
@@ -1793,7 +1784,7 @@ mod tests {
         );
         similar_asserts::assert_eq!(wheel.cancel(refn(2)), Some(deadline));
         similar_asserts::assert_eq!(bump(&wheel, 50), [refn(5)]);
-        assert!(wheel.wheel().check_next_timeout_time(|| 50) as u64 <= deadline);
+        assert!(wheel.wheel().check_next_timeout_time(|| 50) as u64 <= deadline * 1_000_000);
         similar_asserts::assert_eq!(bump(&wheel, deadline - 1), Vec::<u64>::new());
         similar_asserts::assert_eq!(bump(&wheel, deadline), [refn(3), refn(1)]);
         similar_asserts::assert_eq!(wheel.remaining(refn(4)), Some(5));

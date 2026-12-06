@@ -87,7 +87,6 @@ fn select_val_sorts_the_values_and_splits_the_labels() {
         &beam,
         crate::BeamFileLiterals::read(&beam).unwrap(),
         BeamOpAllocator::new(),
-        None,
         0,
         crate::declared_bif_imports(&beam),
     )
@@ -124,7 +123,6 @@ fn jump_tab_fills_gaps_with_the_failure_label() {
         &beam,
         crate::BeamFileLiterals::read(&beam).unwrap(),
         BeamOpAllocator::new(),
-        None,
         0,
         crate::declared_bif_imports(&beam),
     )
@@ -150,7 +148,6 @@ fn map_key_sort_orders_keys_like_a_flatmap() {
         &beam,
         crate::BeamFileLiterals::read(&beam).unwrap(),
         BeamOpAllocator::new(),
-        None,
         0,
         crate::declared_bif_imports(&beam),
     )
@@ -195,7 +192,6 @@ fn new_small_map_lit_reuses_the_dynamic_key_tuple() {
         &beam,
         crate::BeamFileLiterals::read(&beam).unwrap(),
         BeamOpAllocator::new(),
-        None,
         0,
         crate::declared_bif_imports(&beam),
     )
@@ -227,7 +223,6 @@ fn registers_compare_without_their_type_index() {
         &beam,
         crate::BeamFileLiterals::read(&beam).unwrap(),
         BeamOpAllocator::new(),
-        None,
         0,
         crate::declared_bif_imports(&beam),
     )
@@ -261,7 +256,6 @@ fn bs_match_with_an_unknown_command_becomes_bad_bs_match() {
         &beam,
         crate::BeamFileLiterals::read(&beam).unwrap(),
         BeamOpAllocator::new(),
-        None,
         0,
         crate::declared_bif_imports(&beam),
     )

@@ -20,7 +20,7 @@ use arinsal_term::{
 use similar_asserts::assert_eq;
 
 fn process_with_heap(words: usize) -> crate::EmptyProcess {
-    crate::boot::test_runtime();
+    crate::boot::init_test_node();
     let mut process = crate::EmptyProcess::with_heap(ProcessHeap::with_words(words));
     process.set_arity_arg_reg(6);
     process

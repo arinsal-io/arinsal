@@ -28,22 +28,3 @@ pub(crate) fn line_breakpoint_prepare() -> usize {
 pub(crate) fn line_breakpoint_cleanup() -> usize {
     line_breakpoint_hit_cleanup as *const () as usize
 }
-
-#[cfg(test)]
-mod test_symbols {
-    #[unsafe(export_name = "erts_line_breakpoint_hit__prepare_call")]
-    pub extern "C" fn line_breakpoint_hit_prepare_call(
-        _header: *mut crate::ProcessHeader,
-        _pc: u64,
-        _live: u64,
-        _registers: *mut u64,
-        _stack: *mut u64,
-    ) -> u64 {
-        0
-    }
-
-    #[unsafe(export_name = "erts_line_breakpoint_hit__cleanup")]
-    pub extern "C" fn line_breakpoint_hit_cleanup(_registers: *mut u64, _stack: *mut u64) -> u64 {
-        0
-    }
-}
