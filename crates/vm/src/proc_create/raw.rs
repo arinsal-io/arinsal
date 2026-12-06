@@ -59,11 +59,13 @@ pub(crate) fn set_saved_calls(c_p: *mut Process, redsp: Option<&mut i32>, len: u
                     if (*c_p).heap.abi.flags & arinsal_term::pflags::F_DELAY_GC != 0 {
                         *reds = -1;
                     } else {
-                        (*c_p).heap.abi.fcalls = 0;
+                        // Port of erts/emulator/beam/bif.c:1949 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
+                        crate::natives::raw::erts_vbump_all_reds(c_p);
                     }
                 }
             } else {
-                (*c_p).heap.abi.fcalls = 0;
+                // Port of erts/emulator/beam/bif.c:1949 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
+                crate::natives::raw::erts_vbump_all_reds(c_p);
             }
         }
         old
@@ -144,7 +146,8 @@ pub(crate) use crate::erl_process_psd::{
     ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP, ERTS_PSD_DELAYED_GC_TASK_QS,
     ERTS_PSD_DIST_ENTRY, ERTS_PSD_ERROR_HANDLER, ERTS_PSD_ETS_FIXED_TABLES,
     ERTS_PSD_ETS_OWNED_TABLES, ERTS_PSD_NFUNC_TRAP_WRAPPER, ERTS_PSD_PRIO_Q_INFO,
-    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SIZE, ERTS_PSD_SYSMON_MSGQ_LEN_LOW, ErtsPSD,
+    ERTS_PSD_SAVED_CALLS_BUF, ERTS_PSD_SIZE, ERTS_PSD_SYSMON_MSGQ_LEN_LOW, ErtsPSD, erts_psd_get,
+    erts_psd_get_mut,
 };
 
 /// The raw slot pointer `erts_psd_get` returns, or null when the process has no PSD.
@@ -194,35 +197,6 @@ pub(crate) fn free_pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) {
     unsafe { ptr.cast::<PendingSuspend>().as_ptr().drop_in_place() };
     arinsal_alloc::typed::erts_free(arinsal_alloc::typed::ErtsAlcType::SIG_DATA, ptr.cast());
     erts_psd_set_ptr(psd, ERTS_PSD_PENDING_SUSPEND, std::ptr::null_mut());
-}
-
-/// Read one process-specific pointer (`erts_psd_get`).
-// Port of erts/emulator/beam/erl_process.h:2307-2325, OTP-29.1.1.
-pub(crate) fn erts_psd_get<T>(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> Option<&T> {
-    assert!(ix < ERTS_PSD_SIZE);
-    let psd = process_psd.load(Ordering::Acquire);
-    if psd.is_null() {
-        return None;
-    }
-    // SAFETY: the published PSD allocation lives until Process drop; the slot is only changed
-    // under its owning process lock, and the shared borrow prevents a local writer.
-    unsafe { (*psd).data[ix].load(Ordering::Acquire).cast::<T>().as_ref() }
-}
-
-/// Mutably read one process-specific pointer (`erts_psd_get`).
-// Port of erts/emulator/beam/erl_process.h:2307-2325, OTP-29.1.1.
-pub(crate) fn erts_psd_get_mut<T>(
-    process_psd: &mut AtomicPtr<ErtsPSD>,
-    ix: usize,
-) -> Option<&mut T> {
-    assert!(ix < ERTS_PSD_SIZE);
-    let psd = process_psd.load(Ordering::Acquire);
-    if psd.is_null() {
-        return None;
-    }
-    // SAFETY: the published PSD allocation lives until Process drop; `&mut Process` excludes
-    // other Rust access to this process and the returned reference is tied to that borrow.
-    unsafe { (*psd).data[ix].load(Ordering::Acquire).cast::<T>().as_mut() }
 }
 
 /// Replace an owned PSD value, returning its previous allocation.
@@ -809,39 +783,10 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     let young_words = unsafe {
         let objv = arg_reg_gc_root(c_p, live);
         let heap = &mut (*c_p).heap;
-        let mut fvalue = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
-        let mut ftrace = crate::native_hooks::from_raw(heap.abi.ftrace);
-        let mut group_leader = heap.abi.group_leader;
-        let mut parent = heap.abi.parent;
-        let mut seq_trace_token = heap.abi.seq_trace_token;
         let mut roots = arinsal_term::GcRootSet::new();
-        if let Some(dictionary) = &mut *crate::Process::dictionary_at(c_p) {
-            roots.push(dictionary.buckets_mut());
-        }
         roots.push_range(objv);
-        if seq_trace_token.is_pointer() {
-            roots.push_term(&mut seq_trace_token);
-        }
-        roots.push_term(&mut group_leader);
-        if !parent.is_immed() {
-            roots.push_term(&mut parent);
-        }
-        roots.push_term(&mut fvalue);
-        roots.push_term(&mut ftrace);
-        crate::receive::raw::put_recv_marker_refs(heap.abi.sig_qs.recv_mrk_blk, &mut roots);
-        if let Some(argv) = crate::erl_nfunc_sched::erts_setup_nfunc_rootset(erts_psd_get_mut(
-            &mut *crate::Process::psd_at(c_p),
-            ERTS_PSD_NFUNC_TRAP_WRAPPER,
-        )) {
-            roots.push(argv);
-        }
         heap.garbage_collect_literals(area, old_words, &mut roots);
         drop(roots);
-        heap.abi.exc.fvalue = fvalue.word();
-        heap.abi.ftrace = ftrace.word();
-        heap.abi.group_leader = group_leader;
-        heap.abi.parent = parent;
-        heap.abi.seq_trace_token = seq_trace_token;
         heap.used_words()
     };
     set_proc_state_gc(c_p, false);
@@ -928,7 +873,7 @@ pub(crate) fn handle_incoming(
 #[inline(always)]
 pub(crate) fn fetch_signals(c_p: &mut crate::CP<'_>) {
     let process = c_p.process();
-    let input = process.sig_inq();
+    let input = process;
     let mut msgq = input.lock_msgq();
     // SAFETY: the caller holds MAIN for c_p, which keeps the private queues live.
     unsafe {
@@ -936,7 +881,7 @@ pub(crate) fn fetch_signals(c_p: &mut crate::CP<'_>) {
             c_p.as_ptr(),
             input,
             process.trace_flags_word(),
-            input.msgq(&mut msgq),
+            input.sig_inq(&mut msgq),
         );
     }
 }
@@ -955,16 +900,13 @@ pub(crate) fn hibernate_mq_empty_after_fetch(c_p: *mut Process, clear_active: bo
     })
 }
 
-fn fetch_hibernate_messages(
-    c_p: *mut Process,
-    queue: &mut crate::SignalQueue<crate::Event>,
-) -> bool {
+fn fetch_hibernate_messages(c_p: *mut Process, queue: &mut crate::ErtsSignalInQueue) -> bool {
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
     // SAFETY: MAIN covers the private queue. The caller holds MSGQ and STATUS.
     unsafe {
         crate::process::sig_queue::raw::erts_proc_sig_fetch(
             c_p,
-            process.sig_inq(),
+            &process,
             process.trace_flags_word(),
             queue,
         );
@@ -986,7 +928,7 @@ pub(crate) fn execute_dirty_hibernate(c_p: *mut Process) {
     });
     if collect {
         set_process_fvalue(c_p, Term::NIL);
-        garbage_collect_hibernate_arg_reg(c_p, process_arity(c_p), true);
+        erts_garbage_collect_hibernate(c_p);
         process.with_msgq_status(|_| {
             debug_assert_eq!(
                 process.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
@@ -1005,10 +947,14 @@ pub(crate) fn fetch_exit_signals(c_p: &mut crate::CP<'_>) {
     // SAFETY: the exit continuation holds MAIN. The outer and private queues belong to
     // the same process, and the mutable projection is confined to the private fields.
     unsafe {
-        let input = process.sig_inq();
+        let input = process;
         let mut msgq = input.erts_proc_lock_msgq();
-        let queue = input.msgq(&mut msgq);
-        if let Some(args) = input.uninstall_buffers_locked(queue) {
+        let queue = input.sig_inq(&mut msgq);
+        if let Some(args) = crate::mailbox::erts_proc_sig_queue_flush_and_deinstall_buffers(
+            input.sig_inq_buffers(),
+            input.sig_inq_contention_counter(),
+            queue,
+        ) {
             crate::erl_process::erts_scheduler().schedule_later_op_args(args);
         }
         crate::process::sig_queue::raw::erts_proc_sig_fetch(
@@ -1140,7 +1086,7 @@ pub(crate) fn garbage_collect_hibernate_arg_reg(
         let heap = process.heap_mut();
         let flags = heap.abi.flags;
         heap.request_full_sweep();
-        let words = heap.used_words() + heap.mbuf_size() + arinsal_term::S_RESERVED;
+        let words = heap.used_words() + heap.mbuf_size() + arinsal_term::s_reserved();
         let deferred = process.check_for_possibly_long_gc(words, true);
         let heap = process.heap_mut();
         heap.abi.flags = flags;
@@ -1166,6 +1112,13 @@ pub(crate) fn garbage_collect_hibernate_arg_reg(
             fcalls,
         )
     }
+}
+
+/// Collect for hibernation and charge the resulting reductions to the process.
+// Port of erts/emulator/beam/erl_gc.c:1128-1133 (erts_garbage_collect_hibernate), OTP-29.1.1.
+pub(crate) fn erts_garbage_collect_hibernate(c_p: *mut Process) {
+    let stats = garbage_collect_hibernate_arg_reg(c_p, process_arity(c_p), true);
+    crate::CP::bif_p(c_p.cast()).bump_gc_reds(stats.reductions);
 }
 
 /// Copy the entry MFA for a process whose MAIN lock the caller holds.
@@ -1554,7 +1507,8 @@ fn yield_exit(c_p: *mut Process) {
     // SAFETY: MAIN covers the instruction pointer and FCALLS.
     unsafe {
         (*c_p).heap.abi.i = crate::beam_jit_main::beam_continue_exit();
-        (*c_p).heap.abi.fcalls = 0;
+        // Port of erts/emulator/beam/erl_process.c:14832 (BUMP_ALL_REDS), OTP-29.1.1.
+        crate::natives::bif::bump_all_reds(&mut crate::CP::bif_p(c_p.cast()));
     }
 }
 

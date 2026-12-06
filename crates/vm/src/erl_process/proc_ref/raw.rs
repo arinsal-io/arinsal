@@ -1,14 +1,17 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
 use super::{CP, ProcPtr, ProcRef};
 use crate::erl_process::{
-    ErtsTracerRefOwners, ErtsTracerRefs, Incoming, ProcSysTaskQs, Process, TraceMessageQueues,
+    ErtsTracerRefOwners, ErtsTracerRefs, ProcSysTaskQs, Process, TraceMessageQueues,
 };
 use crate::process_lock::ErtsProcLocks;
-use crate::process_lock::flags::{self, ErtsProcLock};
+use crate::process_lock::flags;
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
+use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
+use arinsal_term::erl_proc_sig_queue::{BufferArraySlot, ErtsSignalInQueue};
 use arinsal_term::{ErtsCodeMfa, NativeAbi};
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
@@ -247,11 +250,34 @@ impl Process {
             .cast()
     }
 
-    /// `p->sig_inq` and the adjacent buffer and lock fields.
+    /// The `struct process` the erl_process_lock.c functions take (`p->lock`, and
+    /// `p->common.id` for `ERTS_PID2PIXLOCK`).
     #[inline(always)]
-    pub fn sig_inq(&self) -> &Incoming {
-        // SAFETY: alloc_process initialized the queue and locks before publication.
-        unsafe { &*sig_inq_at(self.native_abi_ptr()) }
+    pub(crate) fn native_abi(&self) -> &NativeAbi {
+        // SAFETY: the initialized task contains its native prefix at the checked offset; it is
+        // shared like the task itself.
+        unsafe { &*self.native_abi_ptr() }
+    }
+
+    /// `p->sig_inq`, reached under `ERTS_PROC_LOCK_MSGQ` ([`Process::msgq`]).
+    #[inline(always)]
+    pub(crate) fn sig_inq_cell(&self) -> &UnsafeCell<ErtsSignalInQueue> {
+        // SAFETY: as `proc_lock`; the queue is a cell its lock bit guards.
+        unsafe { &(*self.native_abi_ptr()).sig_inq }
+    }
+
+    /// `p->sig_inq_buffers`.
+    #[inline(always)]
+    pub(crate) fn sig_inq_buffers(&self) -> &BufferArraySlot {
+        // SAFETY: as `proc_lock`; the slot is an atomic pointer.
+        unsafe { &(*self.native_abi_ptr()).sig_inq_buffers }
+    }
+
+    /// `p->sig_inq_contention_counter`.
+    #[inline(always)]
+    pub(crate) fn sig_inq_contention_counter(&self) -> &AtomicUsize {
+        // SAFETY: as `proc_lock`; the counter is atomic.
+        unsafe { &(*self.native_abi_ptr()).sig_inq_contention_counter }
     }
 
     /// The process state word (`c_p->state`, [`crate::psflg`]).
@@ -711,17 +737,20 @@ impl Process {
     // :13387 (erts_cleanup_empty_process: erts_proc_lock_fin), OTP-29.1.1.
     pub(crate) unsafe fn erts_proc_lock_fin(&mut self) {
         let abi = self.native_abi_mut();
+        // What an exit left in `p->sig_inq`, its sender buffers and `p->trace_msg_q`: erts
+        // empties them in erts_continue_exit_process (erts_proc_sig_cleanup_queues,
+        // erts_proc_sig_queue_flush_and_deinstall_buffers); a process freed before it ran
+        // never had any.
+        abi.sig_inq
+            .get_mut()
+            .erts_cleanup_messages::<crate::Event>();
+        abi.sig_inq_buffers.free_exclusive::<crate::Event>();
+        abi.trace_msg_q.get_mut().cleanup::<crate::Event>();
         // SAFETY: the caller owns the set-up prefix exclusively and drops it once.
         unsafe {
             abi.first_ref.get().cast::<ErtsTracerRefs>().drop_in_place();
-            let input = sig_inq_at(abi);
-            trace_msg_q_at(input).drop_in_place();
-            input.cast_mut().drop_in_place();
-            abi.sys_task_qs
-                .get()
-                .cast::<ProcSysTaskQs>()
-                .drop_in_place();
         }
+        drop(abi.sys_task_qs.get_mut().take());
     }
 }
 
@@ -820,12 +849,12 @@ pub(crate) fn erts_init_empty_process_at(
     build: impl for<'a> FnOnce(&'a mut MaybeUninit<Process>) -> &'a mut Process,
 ) -> &mut Process {
     let task = build(slot);
-    init_sig_inq(task.native_abi_mut(), arinsal_term::ptab::PTAB_INVALID_DATA);
+    let abi = task.native_abi_mut();
+    // `p->common.id = ERTS_INVALID_PID`, read by `ERTS_PID2PIXLOCK` in the lock functions.
+    abi.self_pid = arinsal_term::ptab::INVALID_PID.tagged_word();
+    init_sig_inq(abi);
     // `erts_proc_lock_init(p); erts_proc_unlock(p, ERTS_PROC_LOCKS_ALL);`
-    flags::erts_proc_unlock(
-        task.sig_inq().proc_lock(),
-        crate::process_lock::ERTS_PROC_LOCKS_ALL,
-    );
+    flags::erts_proc_unlock(task.native_abi(), crate::process_lock::ERTS_PROC_LOCKS_ALL);
     task.init_in_place();
     task
 }
@@ -845,43 +874,15 @@ pub(crate) unsafe fn erts_cleanup_empty_process_at(p: *mut Process) {
     }
 }
 
-/// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
-fn init_sig_inq(abi: &mut NativeAbi, pid_data: u64) {
-    let input = sig_inq_at(abi).cast_mut();
-    // SAFETY: the task was constructed at its final address and is unpublished.
-    // The block is uninitialized and matches Incoming's size and alignment.
-    unsafe {
-        input.write(Incoming::new(pid_data));
-        (*input).init_queue();
-    }
-}
-
-#[inline(always)]
-fn sig_inq_at(native: *const NativeAbi) -> *const Incoming {
-    const {
-        assert!(Incoming::NATIVE_SIZE == 112);
-        assert!(std::mem::align_of::<Incoming>() == 8);
-    }
-    native
-        .wrapping_byte_add(std::mem::offset_of!(NativeAbi, sig_inq_and_lock))
-        .cast()
-}
-
-/// `p->sig_inq` from its storage field alone, so the caller can borrow other fields of the same
-/// prefix (`p->sig_qs`) mutably while it holds the MSGQ lock.
-#[inline(always)]
-pub(crate) fn sig_inq_field(
-    storage: &std::cell::UnsafeCell<MaybeUninit<[usize; 14]>>,
-) -> &Incoming {
-    // SAFETY: `storage` is the `sig_inq_and_lock` field of a live prefix, which alloc_process
-    // initialized as the in-queue and locks before publication.
-    unsafe {
-        &*sig_inq_at(
-            std::ptr::from_ref(storage)
-                .byte_sub(std::mem::offset_of!(NativeAbi, sig_inq_and_lock))
-                .cast(),
-        )
-    }
+/// `erts_atomic_init_nob(&proc->sig_inq_buffers, NULL)` and `erts_proc_lock_init(proc)` (all
+/// locks locked), then `p->sig_inq.last =
+/// &p->sig_inq.first` at the struct's final address.
+// Port of erts/emulator/beam/erl_process.c:12159 (early_init_process_struct) and
+// erl_create_process (`p->sig_inq.last = &p->sig_inq.first`), OTP-29.1.1.
+fn init_sig_inq(abi: &mut NativeAbi) {
+    abi.sig_inq_buffers = BufferArraySlot::new();
+    abi.lock = arinsal_term::erl_process_lock::ErtsProcLock::new();
+    abi.sig_inq.get_mut().init();
 }
 
 /// Read `p->flags` while MAIN is held or when the last reference owns the allocation.
@@ -961,7 +962,7 @@ pub(crate) fn early_init_process_struct(task: &mut crate::Process, pid: crate::P
     abi.self_pid = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
     // Port of erts/emulator/beam/erl_process.c (early_init_process_struct), OTP-29.1.1.
     *abi.xstate.get_mut() = 0;
-    init_sig_inq(abi, pid.data());
+    init_sig_inq(abi);
 }
 
 /// `p->common.id`: the tagged pid word at `Process::COMMON_ID_OFFSET` from `c_p`, which is the
@@ -1050,34 +1051,6 @@ fn tracee_at(native: *const NativeAbi) -> *const TraceeCell<ErtsTracerRefs> {
     unsafe { &raw const (*native).first_ref }.cast()
 }
 
-fn trace_msg_q_at(input: *const Incoming) -> *mut TraceMessageQueues {
-    input
-        .wrapping_byte_add(std::mem::offset_of!(Incoming, trace_msg_q))
-        .cast_mut()
-        .cast()
-}
-
-fn sys_task_qs_at(native: *const NativeAbi) -> *mut ProcSysTaskQs {
-    native
-        .wrapping_byte_add(std::mem::offset_of!(NativeAbi, sys_task_qs))
-        .cast_mut()
-        .cast()
-}
-
-fn bif_timers_at(native: *const NativeAbi) -> *mut crate::erl_process::BifTimerTree {
-    native
-        .wrapping_byte_add(std::mem::offset_of!(NativeAbi, bif_timers))
-        .cast_mut()
-        .cast()
-}
-
-fn paused_bif_timers_at(native: *const NativeAbi) -> *mut crate::erl_process::PausedBifTimersPtr {
-    native
-        .wrapping_byte_add(std::mem::offset_of!(NativeAbi, paused_bif_timers))
-        .cast_mut()
-        .cast()
-}
-
 fn snapshot_tracee(tracee: &TraceeCell<ErtsTracerRefs>) -> ErtsTracerRefOwners {
     // SAFETY: callers hold TRACE, which excludes structural writers. Snapshots own their data.
     unsafe {
@@ -1096,10 +1069,9 @@ impl Process {
     #[inline(always)]
     pub(crate) fn sys_task_qs<'s>(&self, status: &'s mut StatusLock<'_>) -> &'s mut ProcSysTaskQs {
         status.check_owner(self);
-        const { assert!(size_of::<ProcSysTaskQs>() == size_of::<*mut ()>()) };
-        // SAFETY: `status` holds this process's STATUS bit, which protects the word; the guard
-        // is mutably borrowed for `'s`. `ProcSysTaskQs` is the nullable pointer the word holds.
-        unsafe { &mut *sys_task_qs_at(self.native_abi_ptr()) }
+        // SAFETY: `status` holds this process's STATUS bit, which protects the field; the guard
+        // is mutably borrowed for `'s`.
+        unsafe { &mut *(*self.native_abi_ptr()).sys_task_qs.get() }
     }
 
     /// `p->bif_timers`, under BTM.
@@ -1109,7 +1081,7 @@ impl Process {
     pub(crate) fn bif_timers<'s>(
         &self,
         btm: &'s mut BtmLock<'_>,
-    ) -> &'s mut crate::erl_process::BifTimerTree {
+    ) -> crate::erl_process::BifTimerTree<'s> {
         self.btm_fields(btm).0
     }
 
@@ -1121,40 +1093,36 @@ impl Process {
         &self,
         btm: &'s mut BtmLock<'_>,
     ) -> (
-        &'s mut crate::erl_process::BifTimerTree,
-        &'s mut crate::erl_process::PausedBifTimersPtr,
+        crate::erl_process::BifTimerTree<'s>,
+        crate::erl_process::PausedBifTimersPtr<'s>,
     ) {
         btm.check_owner(self);
-        const {
-            assert!(size_of::<crate::erl_process::BifTimerTree>() == size_of::<*mut ()>());
-            assert!(size_of::<crate::erl_process::PausedBifTimersPtr>() == size_of::<*mut ()>());
-        };
+        let abi = self.native_abi_ptr();
         // SAFETY: `btm` holds this process's BTM lock bit, which protects both words; they are
-        // disjoint, and the guard is mutably borrowed for `'s`. Each type is the nullable
-        // pointer its word holds.
+        // disjoint, and the guard is mutably borrowed for `'s`.
         unsafe {
             (
-                &mut *bif_timers_at(self.native_abi_ptr()),
-                &mut *paused_bif_timers_at(self.native_abi_ptr()),
+                crate::erl_process::BifTimerTree::new(&mut *(*abi).bif_timers.get()),
+                crate::erl_process::PausedBifTimersPtr::new(&mut *(*abi).paused_bif_timers.get()),
             )
         }
     }
 
     /// `p->paused_bif_timers` read by the exiting process, which needs no BTM: see
     /// `continue_exit_timers`.
-    pub(crate) fn paused_bif_timers_ptr(&self) -> *mut crate::erl_process::PausedBifTimersPtr {
-        paused_bif_timers_at(self.native_abi_ptr())
+    pub(crate) fn paused_bif_timers_ptr(&self) -> *mut *mut ErtsPausedBifTimers {
+        self.native_abi().paused_bif_timers.get()
     }
 
     /// `p->bif_timers` of a process past the point where any other thread may take its BTM:
     /// see `continue_exit_timers`.
-    pub(crate) fn bif_timers_ptr(&self) -> *mut crate::erl_process::BifTimerTree {
-        bif_timers_at(self.native_abi_ptr())
+    pub(crate) fn bif_timers_ptr(&self) -> *mut *mut ErtsBifTimers {
+        self.native_abi().bif_timers.get()
     }
 
     /// `erts_proc_lock(p, ERTS_PROC_LOCK_STATUS)`.
     pub fn lock_status(&self) -> StatusLock<'_> {
-        ErtsProcLockGuard::lock(self.sig_inq().proc_lock())
+        ErtsProcLockGuard::lock(self.native_abi())
     }
 
     /// `p->common.tracee.first_ref` as the list owned by this process.
@@ -1173,18 +1141,18 @@ impl Process {
         trace.check_owner(self);
         // SAFETY: `trace` holds this process's TRACE bit, which protects the word; the guard is
         // mutably borrowed for `'s`. `TraceMessageQueues` is the nullable chain pointer.
-        unsafe { &mut *trace_msg_q_at(self.sig_inq()) }
+        unsafe { &mut *(*self.native_abi_ptr()).trace_msg_q.get() }
     }
 
     /// `erts_proc_lock(p, ERTS_PROC_LOCK_TRACE)` for `p->trace_msg_q`.
     pub(crate) fn lock_trace(&self) -> TraceLock<'_> {
-        ErtsProcLockGuard::lock(self.sig_inq().proc_lock())
+        ErtsProcLockGuard::lock(self.native_abi())
     }
 
     /// `erts_proc_lock(p, ERTS_PROC_LOCK_BTM)` for `p->bif_timers` and `p->paused_bif_timers`.
     #[inline(always)]
     pub(crate) fn lock_btm(&self) -> BtmLock<'_> {
-        ErtsProcLockGuard::lock(self.sig_inq().proc_lock())
+        ErtsProcLockGuard::lock(self.native_abi())
     }
 
     /// Take over the locks `erts_proc_lock_init` left held by this, the creating thread: MAIN
@@ -1195,15 +1163,18 @@ impl Process {
     // locked, `erts_proc_lc_trylock(p, ERTS_PROC_LOCKS_ALL, 1)`) and erl_process.c:12454
     // (erl_create_process: `locks = ERTS_PROC_LOCKS_ALL`), OTP-29.1.1.
     pub(crate) fn adopt_init_locks(&self) -> MainLock<'_> {
-        let lock = self.sig_inq().proc_lock();
-        debug_assert_eq!(lock.flags_read(), crate::process_lock::ERTS_PROC_LOCKS_ALL);
+        let p = self.native_abi();
+        debug_assert_eq!(
+            p.lock.flags_read(),
+            crate::process_lock::ERTS_PROC_LOCKS_ALL
+        );
         #[cfg(debug_assertions)]
         for bit in (0..ErtsProcLocks::BITS).map(|bit| 1 << bit) {
             if crate::process_lock::ERTS_PROC_LOCKS_ALL_MINOR & bit != 0 {
-                lc_record_lock(lock, bit);
+                lc_record_lock(p, bit);
             }
         }
-        MainLock::locked(lock)
+        MainLock::locked(p)
     }
 
     /// `erts_proc_unlock(p, locks)` of minor bits the creator holds without a guard since
@@ -1215,21 +1186,21 @@ impl Process {
         if locks == 0 {
             return;
         }
-        let lock = self.sig_inq().proc_lock();
+        let p = self.native_abi();
         #[cfg(debug_assertions)]
         for bit in (0..ErtsProcLocks::BITS).map(|bit| 1 << bit) {
             if locks & bit != 0 {
-                lc_record_unlock(lock, bit);
+                lc_record_unlock(p, bit);
             }
         }
-        flags::erts_proc_unlock(lock, locks);
+        flags::erts_proc_unlock(p, locks);
     }
 
     /// Whether this thread holds the lock bits `locks` of this process, as in
     /// `erts_proc_lc_my_proc_locks`.
     #[cfg(debug_assertions)]
     pub(crate) fn lc_owns(&self, locks: ErtsProcLocks) -> bool {
-        let lock = std::ptr::from_ref(self.sig_inq().proc_lock()).cast::<()>();
+        let lock = std::ptr::from_ref(self.native_abi()).cast::<()>();
         (0..ErtsProcLocks::BITS)
             .map(|bit| 1 << bit)
             .filter(|bit| locks & bit != 0)
@@ -1263,18 +1234,18 @@ impl Process {
     #[inline]
     pub(crate) fn schedule_out_locks(&self) {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        let lck = self.sig_inq().proc_lock();
-        flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
+        let p = self.native_abi();
+        flags::erts_proc_lock(p, ERTS_PROC_LOCKS_SCHEDULE_OUT);
         // SAFETY: TRACE protects the queue and this borrow ends before any lock release.
-        if !unsafe { &*trace_msg_q_at(self.sig_inq()) }.is_empty() {
-            flags::erts_proc_unlock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
+        if !unsafe { &*(*self.native_abi_ptr()).trace_msg_q.get() }.is_empty() {
+            flags::erts_proc_unlock(p, ERTS_PROC_LOCKS_SCHEDULE_OUT);
             crate::erl_process::erl_trace::schedule_flush_trace_messages(self, true);
-            flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
+            flags::erts_proc_lock(p, ERTS_PROC_LOCKS_SCHEDULE_OUT);
         }
         #[cfg(debug_assertions)]
         {
-            lc_record_lock(lck, crate::process_lock::ERTS_PROC_LOCK_STATUS);
-            lc_record_lock(lck, crate::process_lock::ERTS_PROC_LOCK_TRACE);
+            lc_record_lock(p, crate::process_lock::ERTS_PROC_LOCK_STATUS);
+            lc_record_lock(p, crate::process_lock::ERTS_PROC_LOCK_TRACE);
         }
     }
 
@@ -1284,12 +1255,12 @@ impl Process {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
         #[cfg(debug_assertions)]
         {
-            let lck = self.sig_inq().proc_lock();
-            lc_record_unlock(lck, crate::process_lock::ERTS_PROC_LOCK_TRACE);
-            lc_record_unlock(lck, crate::process_lock::ERTS_PROC_LOCK_STATUS);
+            let p = self.native_abi();
+            lc_record_unlock(p, crate::process_lock::ERTS_PROC_LOCK_TRACE);
+            lc_record_unlock(p, crate::process_lock::ERTS_PROC_LOCK_STATUS);
         }
         let locks = main.into_unlocked_by_caller() | ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        flags::erts_proc_unlock(self.sig_inq().proc_lock(), locks);
+        flags::erts_proc_unlock(self.native_abi(), locks);
     }
 
     // Port of erts/emulator/beam/erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
@@ -1382,7 +1353,8 @@ fn lc_is_owned<L>(lock: *const L, bit: ErtsProcLocks) -> bool {
 // erts_proc_lock / erts_proc_unlock), OTP-29.1.1.
 #[must_use = "the lock bit is released when the guard drops"]
 pub struct ErtsProcLockGuard<'p, const BIT: ErtsProcLocks> {
-    lock: &'p ErtsProcLock,
+    /// The process whose `p->lock` bit is held.
+    p: &'p NativeAbi,
     _thread: PhantomData<*mut ()>,
 }
 
@@ -1398,39 +1370,39 @@ pub type BtmLock<'p> = ErtsProcLockGuard<'p, { crate::process_lock::ERTS_PROC_LO
 pub type TraceLock<'p> = ErtsProcLockGuard<'p, { crate::process_lock::ERTS_PROC_LOCK_TRACE }>;
 
 impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
-    /// `erts_proc_lock(p, BIT)` on the lock word `lock`.
+    /// `erts_proc_lock(p, BIT)`.
     #[inline(always)]
-    pub(crate) fn lock(lock: &'p ErtsProcLock) -> Self {
-        flags::erts_proc_lock(lock, BIT);
-        Self::locked(lock)
+    pub(crate) fn lock(p: &'p NativeAbi) -> Self {
+        flags::erts_proc_lock(p, BIT);
+        Self::locked(p)
     }
 
-    /// `erts_proc_trylock(p, BIT)` on the lock word `lock`.
+    /// `erts_proc_trylock(p, BIT)`.
     #[inline(always)]
-    pub(crate) fn try_lock(lock: &'p ErtsProcLock) -> Option<Self> {
-        flags::erts_proc_trylock(lock, BIT).then(|| Self::locked(lock))
+    pub(crate) fn try_lock(p: &'p NativeAbi) -> Option<Self> {
+        flags::erts_proc_trylock(p, BIT).then(|| Self::locked(p))
     }
 
     /// Keep `BIT` held after this guard ends, on this thread: `erts_schedule` returns the
     /// process with MAIN held, a receive keeps MSGQ across the JIT's loop.
     #[inline(always)]
     pub(crate) fn keep_locked(self) -> HeldLock<BIT> {
-        let lock = std::ptr::from_ref(self.lock);
+        let p = std::ptr::from_ref(self.p);
         std::mem::forget(self);
-        HeldLock { lock }
+        HeldLock { p }
     }
 
-    /// The guard of `BIT` on `lock`, which `held` (from [`Self::keep_locked`] on the same
-    /// lock word) proves this thread holds.
+    /// The guard of `BIT` of `p`, which `held` (from [`Self::keep_locked`] on the same
+    /// process) proves this thread holds.
     #[inline(always)]
-    pub(crate) fn resume(lock: &'p ErtsProcLock, held: HeldLock<BIT>) -> Self {
+    pub(crate) fn resume(p: &'p NativeAbi, held: HeldLock<BIT>) -> Self {
         assert!(
-            std::ptr::eq(held.lock, lock),
+            std::ptr::eq(held.p, p),
             "a kept process lock resumes on its own process"
         );
-        debug_assert_eq!(lock.flags_read() & BIT, BIT);
+        debug_assert_eq!(p.lock.flags_read() & BIT, BIT);
         Self {
-            lock,
+            p,
             _thread: PhantomData,
         }
     }
@@ -1438,13 +1410,13 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
     /// The guard of `BIT`, which the caller just took together with other locks of the same
     /// process in one `erts_proc_lock(p, locks)` / `erts_proc_trylock`.
     #[inline(always)]
-    pub(crate) fn locked(lock: &'p ErtsProcLock) -> Self {
+    pub(crate) fn locked(p: &'p NativeAbi) -> Self {
         const { assert!(BIT.count_ones() == 1) };
-        debug_assert_eq!(lock.flags_read() & BIT, BIT);
+        debug_assert_eq!(p.lock.flags_read() & BIT, BIT);
         #[cfg(debug_assertions)]
-        lc_record_lock(lock, BIT);
+        lc_record_lock(p, BIT);
         Self {
-            lock,
+            p,
             _thread: PhantomData,
         }
     }
@@ -1454,53 +1426,53 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
     #[inline(always)]
     pub(crate) fn into_unlocked_by_caller(self) -> ErtsProcLocks {
         #[cfg(debug_assertions)]
-        lc_record_unlock(self.lock, BIT);
+        lc_record_unlock(self.p, BIT);
         std::mem::forget(self);
         BIT
     }
 
     /// `erts_proc_unlock(p, BIT)` of a bit [`Self::keep_locked`] kept held on this thread
     /// across a boundary no guard or token spans (the receive's MSGQ across generated code).
-    pub(crate) fn unlock_kept(lock: &ErtsProcLock) {
+    pub(crate) fn unlock_kept(p: &NativeAbi) {
         #[cfg(debug_assertions)]
-        lc_record_unlock(lock, BIT);
-        flags::erts_proc_unlock(lock, BIT);
+        lc_record_unlock(p, BIT);
+        flags::erts_proc_unlock(p, BIT);
     }
 
     /// `erts_proc_unlock(c_p, BIT)` inside erts_proc_safelock, of a bit `c_p` holds without a
     /// guard here; [`Self::safelock_relock`] retakes it.
     // Port of erts/emulator/beam/erl_process_lock.c:690-711 (proc_safelock), OTP-29.1.1.
-    pub(crate) fn safelock_unlock(lock: &ErtsProcLock) {
+    pub(crate) fn safelock_unlock(p: &NativeAbi) {
         #[cfg(debug_assertions)]
-        lc_record_unlock(lock, BIT);
-        flags::erts_proc_unlock(lock, BIT);
+        lc_record_unlock(p, BIT);
+        flags::erts_proc_unlock(p, BIT);
     }
 
     /// `erts_proc_lock(c_p, BIT)` inside erts_proc_safelock.
-    pub(crate) fn safelock_relock(lock: &ErtsProcLock) {
-        flags::erts_proc_lock(lock, BIT);
+    pub(crate) fn safelock_relock(p: &NativeAbi) {
+        flags::erts_proc_lock(p, BIT);
         #[cfg(debug_assertions)]
-        lc_record_lock(lock, BIT);
+        lc_record_lock(p, BIT);
     }
 
-    /// Whether the guard holds a bit of the lock word `lock`.
+    /// Whether the guard holds a lock bit of `p`.
     #[inline(always)]
-    pub(crate) fn is_of(&self, lock: &ErtsProcLock) -> bool {
-        std::ptr::eq(self.lock, lock)
+    pub(crate) fn is_of(&self, p: &NativeAbi) -> bool {
+        std::ptr::eq(self.p, p)
     }
 
-    /// Assert that the guard holds a bit of `p`'s own lock word.
+    /// Assert that the guard holds a lock bit of `p`.
     #[inline(always)]
     pub(crate) fn check_owner(&self, p: &Process) {
-        debug_assert!(std::ptr::eq(self.lock, p.sig_inq().proc_lock()));
+        debug_assert!(std::ptr::eq(self.p, p.native_abi()));
     }
 }
 
 impl<const BIT: ErtsProcLocks> Drop for ErtsProcLockGuard<'_, BIT> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
-        lc_record_unlock(self.lock, BIT);
-        flags::erts_proc_unlock(self.lock, BIT);
+        lc_record_unlock(self.p, BIT);
+        flags::erts_proc_unlock(self.p, BIT);
     }
 }
 
@@ -1513,7 +1485,7 @@ impl<const BIT: ErtsProcLocks> Drop for ErtsProcLockGuard<'_, BIT> {
 /// process with ERTS_PROC_LOCK_MAIN held), OTP-29.1.1.
 #[must_use = "the lock stays held until it is resumed"]
 pub(crate) struct HeldLock<const BIT: ErtsProcLocks> {
-    lock: *const ErtsProcLock,
+    p: *const NativeAbi,
 }
 
 /// MAIN held past its guard.
@@ -1542,7 +1514,7 @@ pub(crate) fn current_process_held(
     // schedule-in takes the main lock and cleared just before the schedule-out releases it, both
     // on this thread, so the lock is held here.
     let held = HeldMainLock {
-        lock: std::ptr::from_ref(current.sig_inq().proc_lock()),
+        p: std::ptr::from_ref(current.native_abi()),
     };
     (current, held)
 }
@@ -1564,22 +1536,22 @@ pub(crate) fn release_process(data: *mut ()) {
 mod tests {
     use super::MainLock;
     use crate::process_lock::ERTS_PROC_LOCK_MAIN as MAIN;
-    use crate::process_lock::flags::ErtsProcLock;
     use similar_asserts::assert_eq;
 
     #[test]
     fn pid2proc_safelock_rejects_another_threads_main_lock() {
-        let word = ErtsProcLock::new(0);
+        let heap = arinsal_term::ProcessHeap::empty_process();
+        let word = &heap.abi;
         crate::process_lock::flags::erts_proc_unlock(
-            &word,
+            word,
             crate::process_lock::ERTS_PROC_LOCKS_ALL,
         );
-        let guard = MainLock::lock(&word);
-        assert!(super::lc_is_owned(&word, MAIN));
+        let guard = MainLock::lock(word);
+        assert!(super::lc_is_owned(word, MAIN));
         std::thread::scope(|scope| {
             let attempted_unlock = scope.spawn(|| {
-                assert!(!super::lc_is_owned(&word, MAIN));
-                MainLock::safelock_unlock(&word);
+                assert!(!super::lc_is_owned(word, MAIN));
+                MainLock::safelock_unlock(word);
             });
             let panic = attempted_unlock
                 .join()
@@ -1589,9 +1561,9 @@ mod tests {
                 Some("process lock is held by this thread")
             );
         });
-        assert!(super::lc_is_owned(&word, MAIN));
-        assert!(MainLock::try_lock(&word).is_none());
+        assert!(super::lc_is_owned(word, MAIN));
+        assert!(MainLock::try_lock(word).is_none());
         drop(guard);
-        assert!(!super::lc_is_owned(&word, MAIN));
+        assert!(!super::lc_is_owned(word, MAIN));
     }
 }

@@ -361,11 +361,14 @@ fn system_info_light_name(key: Term) -> Option<&'static str> {
 /// `%s` is `:fp` when `erts_frame_layout == ERTS_FRAME_LAYOUT_FP_RA`.
 // Port of erts/emulator/beam/erl_bif_info.c:115-120 and :521, OTP-29.1.1.
 fn system_version_jit_tag() -> &'static str {
-    // x86-64 erts defines `NATIVE_ERLANG_STACK` and emits `RA` frames without `+JPperf fp`.
+    // x86-64 erts defines `NATIVE_ERLANG_STACK` and appends `:fp` under `ERTS_FRAME_LAYOUT_FP_RA`.
     // ARM erts does not define `NATIVE_ERLANG_STACK` (16-byte SP alignment).
     #[cfg(target_arch = "x86_64")]
     {
-        "jit:ns"
+        match arinsal_beamasm::beam_asm::erts_frame_layout() {
+            arinsal_beamasm::beam_asm::FrameLayout::FpRa => "jit:ns:fp",
+            arinsal_beamasm::beam_asm::FrameLayout::Ra => "jit:ns",
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

@@ -467,6 +467,36 @@ fn emulator_acceptance_matches_otp_for_representative_flags() {
 }
 
 #[test]
+fn parses_jpperf_flags() {
+    use arinsal_args::{
+        BEAMASM_PERF_DISABLED, BEAMASM_PERF_DUMP, BEAMASM_PERF_ENABLED, BEAMASM_PERF_FP,
+        BEAMASM_PERF_MAP,
+    };
+    let env = environment();
+
+    let default = parse(&["erl"], &env).unwrap();
+    assert_eq!(default.emulator.jit_perf_support, BEAMASM_PERF_DISABLED);
+
+    let fp = parse(&["erl", "+JPperf", "fp"], &env).unwrap();
+    assert_eq!(fp.emulator.jit_perf_support, BEAMASM_PERF_FP);
+
+    let map_no_fp = parse(&["erl", "+JPperf", "map", "+JPperf", "no_fp"], &env).unwrap();
+    assert_eq!(map_no_fp.emulator.jit_perf_support, BEAMASM_PERF_MAP);
+
+    let dump = parse(&["erl", "+JPperf", "dump"], &env).unwrap();
+    assert_eq!(dump.emulator.jit_perf_support, BEAMASM_PERF_DUMP);
+
+    let on_off = parse(&["erl", "+JPperf", "true", "+JPperf", "false"], &env).unwrap();
+    assert_eq!(on_off.emulator.jit_perf_support, BEAMASM_PERF_DISABLED);
+
+    let enabled = parse(&["erl", "+JPperf", "true"], &env).unwrap();
+    assert_eq!(enabled.emulator.jit_perf_support, BEAMASM_PERF_ENABLED);
+
+    let bad = parse(&["erl", "+JPperf", "bogus"], &env);
+    assert!(matches!(bad, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JPperf")));
+}
+
+#[test]
 fn scheduler_polling_flag_is_a_boolean() {
     let launch = parse(&["erl", "+IOs", "false"], &environment()).unwrap();
     assert_eq!(launch.emulator.scheduler_polling, Some(false));

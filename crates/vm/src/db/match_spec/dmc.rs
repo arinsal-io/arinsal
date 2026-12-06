@@ -1544,7 +1544,7 @@ pub(super) fn db_match_compile(
             stack_need: dmc.stack_need.max(0) as usize,
             text: dmc.text,
         }),
-        Err(_) if dmc.system_limit => Err(EtsError::Term(TermError::SystemLimit)),
+        Err(_) if dmc.system_limit => Err(EtsError::SystemLimit),
         Err(_) => Err(EtsError::BadArg),
     }
 }

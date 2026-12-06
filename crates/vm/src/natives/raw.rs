@@ -315,14 +315,15 @@ pub(crate) fn nfunc_psd<'a>(
     unsafe { &mut *crate::Process::psd_at(c_p) }
 }
 
-/// The continuation in the RA-layout Erlang stack frame above the scheduled NIF.
+/// The continuation in the Erlang stack frame above the scheduled NIF.
 // Port of erts/emulator/beam/erl_nif.c:383 (schedule, erts_inspect_frame), OTP-29.1.1.
 pub(super) fn nfunc_caller(c_p: *mut crate::Process) -> usize {
     // SAFETY: the normal or dirty caller holds real MAIN and the current frame is live.
     unsafe {
         let abi = &raw const (*c_p).heap.abi;
-        if (*abi).stop < (*abi).hend {
-            (*abi).stop.read() as usize
+        let cp_size = arinsal_term::erts_cp_size();
+        if (*abi).stop.wrapping_add(cp_size) <= (*abi).hend {
+            (*abi).stop.add(cp_size - 1).read() as usize
         } else {
             0
         }

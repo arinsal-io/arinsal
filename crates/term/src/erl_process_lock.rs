@@ -7,16 +7,34 @@
 //! enqueue_waiter, dequeue_waiter, try_aquire, transfer_locks, in_order_locks, wait_for_locks,
 //! erts_proc_lock_failed, erts_proc_unlock_failed), OTP-29.1.1.
 
-use super::{ERTS_PROC_LOCK_MAX_BIT, ERTS_PROC_LOCKS_ALL, ErtsProcLocks};
-use crate::thr_progress::ThreadEvent;
-use crate::thr_progress::raw::{
+use crate::heap::NativeAbi;
+use arinsal_thr_progress::ThreadEvent;
+use arinsal_thr_progress::raw::{
     erts_tse_fetch, erts_tse_reset, erts_tse_return, erts_tse_set, erts_tse_wait,
     proc_lock_waiter_load,
 };
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
+/// `ErtsProcLocks`.
+pub type ErtsProcLocks = u32;
+
+/// `ERTS_PROC_LOCK_MAIN`.
+pub const ERTS_PROC_LOCK_MAIN: ErtsProcLocks = 1 << 0;
+/// `ERTS_PROC_LOCK_MSGQ`.
+pub const ERTS_PROC_LOCK_MSGQ: ErtsProcLocks = 1 << 1;
+/// `ERTS_PROC_LOCK_BTM`.
+pub const ERTS_PROC_LOCK_BTM: ErtsProcLocks = 1 << 2;
+/// `ERTS_PROC_LOCK_STATUS`.
+pub const ERTS_PROC_LOCK_STATUS: ErtsProcLocks = 1 << 3;
+/// `ERTS_PROC_LOCK_TRACE`.
+pub const ERTS_PROC_LOCK_TRACE: ErtsProcLocks = 1 << ERTS_PROC_LOCK_MAX_BIT;
+/// `ERTS_PROC_LOCK_MAX_BIT`.
+pub const ERTS_PROC_LOCK_MAX_BIT: u32 = 4;
+/// `ERTS_PROC_LOCKS_ALL`.
+pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = (1 << (ERTS_PROC_LOCK_MAX_BIT + 1)) - 1;
+
 /// `ERTS_PROC_LOCK_WAITER_SHIFT`: the waiter bit of lock `L` is `L << SHIFT`.
-pub(crate) const ERTS_PROC_LOCK_WAITER_SHIFT: u32 = ERTS_PROC_LOCK_MAX_BIT + 1;
+pub const ERTS_PROC_LOCK_WAITER_SHIFT: u32 = ERTS_PROC_LOCK_MAX_BIT + 1;
 /// `ERTS_PIX_LOCKS_BITS`.
 const ERTS_PIX_LOCKS_BITS: u32 = 10;
 /// `ERTS_NO_OF_PIX_LOCKS`.
@@ -48,7 +66,7 @@ static AUX_THR_PROC_LOCK_SPIN_COUNT: AtomicI32 = AtomicI32::new(0);
 
 /// `erts_init_proc_lock(cpus)`: the spin counts of a contended process lock.
 // Port of erts/emulator/beam/erl_process_lock.c:115-157 (erts_init_proc_lock), OTP-29.1.1.
-pub(crate) fn erts_init_proc_lock(cpus: Option<usize>, no_schedulers: usize) {
+pub fn erts_init_proc_lock(cpus: Option<usize>, no_schedulers: usize) {
     let (spin, aux) = match cpus {
         Some(cpus) if cpus > 1 => (
             ERTS_PROC_LOCK_SPIN_COUNT_BASE
@@ -68,44 +86,41 @@ pub(crate) fn erts_init_proc_lock(cpus: Option<usize>, no_schedulers: usize) {
 
 /// `erts_proc_lock_t`: the lock bits and waiter bits of every process lock in one word, and
 /// the circular waiter queue of each lock (`queue[lock_ix]` is the first waiter,
-/// `queue[lock_ix]->prev` the last).
-///
-/// `pix` is `ERTS_PID2PIXLOCK(p->common.id)`'s index, taken from the pid when the process is
-/// created: the word sits in the process struct, where `common.id` (in the task prefix) is
-/// not reachable from every lock site; it fills the padding after `flags`.
+/// `queue[lock_ix]->prev` the last). The pix lock guarding the queues is
+/// `ERTS_PID2PIXLOCK(p->common.id)`, so the lock functions take the process.
 #[derive(Debug)]
 #[repr(C)]
-pub(crate) struct ErtsProcLock {
+pub struct ErtsProcLock {
     flags: AtomicU32,
-    pix: u32,
     queue: [AtomicPtr<ThreadEvent>; ERTS_PROC_LOCK_MAX_BIT as usize + 1],
+}
+
+/// `ERTS_PID2PIXLOCK(PID)`: `&erts_pix_locks[internal_pid_data(PID) & (ERTS_NO_OF_PIX_LOCKS - 1)]`.
+// Port of erts/emulator/beam/erl_process_lock.h (ERTS_PID2PIXLOCK) and erl_term.h
+// (internal_pid_data: `pid >> _TAG_IMMED1_SIZE`), OTP-29.1.1.
+#[inline]
+fn erts_pid2pixlock(pid: u64) -> &'static parking_lot::Mutex<()> {
+    const TAG_IMMED1_SIZE: u32 = 4;
+    &ERTS_PIX_LOCKS[(pid >> TAG_IMMED1_SIZE) as usize & (ERTS_NO_OF_PIX_LOCKS - 1)].0
 }
 
 /// `ERTS_PROC_LOCK_FLGS_*_` with ERTS_PROC_LOCK_ATOMIC_IMPL.
 impl ErtsProcLock {
-    /// The lock word of the process with pid data `pid_data` (`internal_pid_data`), every
-    /// queue empty and every lock held by the creating thread ("We always start with all
-    /// locks locked").
+    /// The lock word with every queue empty and every lock held by the creating thread ("We
+    /// always start with all locks locked").
     // Port of erts/emulator/beam/erl_process_lock.c:1031-1092 (erts_proc_lock_init),
     // OTP-29.1.1.
-    pub(crate) const fn new(pid_data: u64) -> Self {
-        // ERTS_PID2PIXLOCK: `internal_pid_data(PID) & ((1 << ERTS_PIX_LOCKS_BITS) - 1)`.
-        let pix = (pid_data as usize & (ERTS_NO_OF_PIX_LOCKS - 1)) as u32;
+    pub const fn new() -> Self {
         Self {
             flags: AtomicU32::new(ERTS_PROC_LOCKS_ALL),
-            pix,
             queue: [const { AtomicPtr::new(std::ptr::null_mut()) };
                 ERTS_PROC_LOCK_MAX_BIT as usize + 1],
         }
     }
 
-    fn pix_lock(&self) -> &'static parking_lot::Mutex<()> {
-        &ERTS_PIX_LOCKS[self.pix as usize].0
-    }
-
     /// `ERTS_PROC_LOCK_FLGS_READ_`.
     #[inline(always)]
-    pub(crate) fn flags_read(&self) -> ErtsProcLocks {
+    pub fn flags_read(&self) -> ErtsProcLocks {
         self.flags.load(Ordering::Relaxed)
     }
 
@@ -142,12 +157,19 @@ impl ErtsProcLock {
     }
 }
 
+impl Default for ErtsProcLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// `erts_proc_raw_trylock__(p, locks)`: 0 when every lock in `locks` was taken, else the
 /// flags read, at least one of which is in `locks`; takes none then.
 // Port of erts/emulator/beam/erl_process_lock.h:595-620 (erts_proc_raw_trylock__),
 // OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_proc_raw_trylock(lck: &ErtsProcLock, locks: ErtsProcLocks) -> ErtsProcLocks {
+pub fn erts_proc_raw_trylock(p: &NativeAbi, locks: ErtsProcLocks) -> ErtsProcLocks {
+    let lck = &p.lock;
     let mut expct_lflgs = 0;
     loop {
         let lflgs = lck.flags_cmpxchg_acqb(expct_lflgs | locks, expct_lflgs);
@@ -162,45 +184,46 @@ pub(crate) fn erts_proc_raw_trylock(lck: &ErtsProcLock, locks: ErtsProcLocks) ->
     }
 }
 
-/// `erts_proc_lock__(p, pix_lck, locks)`.
+/// `erts_proc_lock(p, locks)`: `erts_proc_lock__(p, ERTS_PID2PIXLOCK(p->common.id), locks)`.
 // Port of erts/emulator/beam/erl_process_lock.h:663-726 (erts_proc_lock__), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_proc_lock(lck: &ErtsProcLock, locks: ErtsProcLocks) {
+pub fn erts_proc_lock(p: &NativeAbi, locks: ErtsProcLocks) {
     debug_assert_eq!(locks & !ERTS_PROC_LOCKS_ALL, 0);
-    let old_lflgs = erts_proc_raw_trylock(lck, locks);
+    let old_lflgs = erts_proc_raw_trylock(p, locks);
     if old_lflgs != 0 {
-        erts_proc_lock_failed(lck, locks, old_lflgs);
+        erts_proc_lock_failed(p, erts_pid2pixlock(p.self_pid), locks, old_lflgs);
     }
 }
 
-/// `erts_proc_trylock__(p, pix_lck, locks)`: whether every lock in `locks` was taken.
+/// `erts_proc_trylock(p, locks)` (`erts_proc_trylock__`): whether every lock in `locks` was taken.
 // Port of erts/emulator/beam/erl_process_lock.h:824-893 (erts_proc_trylock__), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_proc_trylock(lck: &ErtsProcLock, locks: ErtsProcLocks) -> bool {
+pub fn erts_proc_trylock(p: &NativeAbi, locks: ErtsProcLocks) -> bool {
     debug_assert_eq!(locks & !ERTS_PROC_LOCKS_ALL, 0);
-    erts_proc_raw_trylock(lck, locks) == 0
+    erts_proc_raw_trylock(p, locks) == 0
 }
 
 /// `erts_proc_lock_wait_until_released(p, locks)`: return once none of `locks` is held at the
 /// time of the call; a held one is taken and released again, which waits for its holder.
 // Port of erts/emulator/beam/erl_process_lock.h:988-1004 (erts_proc_lock_wait_until_released,
 // ERTS_PROC_LOCK_ATOMIC_IMPL), OTP-29.1.1.
-pub(crate) fn erts_proc_lock_wait_until_released(lck: &ErtsProcLock, locks: ErtsProcLocks) {
+pub fn erts_proc_lock_wait_until_released(p: &NativeAbi, locks: ErtsProcLocks) {
     // ETHR_MEMBAR(ETHR_StoreLoad | ETHR_LoadLoad): the caller's stores (the signal in its buffer,
     // the state bits) are ordered before the read of the lock flags.
     std::sync::atomic::fence(Ordering::SeqCst);
     // ERTS_PROC_LOCK_FLGS_READ_ACQB_.
-    if lck.flags.load(Ordering::Acquire) & locks != 0 {
-        erts_proc_lock(lck, locks);
-        erts_proc_unlock(lck, locks);
+    if p.lock.flags.load(Ordering::Acquire) & locks != 0 {
+        erts_proc_lock(p, locks);
+        erts_proc_unlock(p, locks);
     }
 }
 
-/// `erts_proc_unlock__(p, pix_lck, locks)`: release every lock in `locks` nobody waits for;
+/// `erts_proc_unlock(p, locks)` (`erts_proc_unlock__(p, ERTS_PID2PIXLOCK(p->common.id), ..)`): release every lock in `locks` nobody waits for;
 /// the others are transferred to their first waiter.
 // Port of erts/emulator/beam/erl_process_lock.h:735-822 (erts_proc_unlock__), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_proc_unlock(lck: &ErtsProcLock, locks: ErtsProcLocks) {
+pub fn erts_proc_unlock(p: &NativeAbi, locks: ErtsProcLocks) {
+    let lck = &p.lock;
     let mut old_lflgs = lck.flags_read();
     debug_assert_eq!(locks & !ERTS_PROC_LOCKS_ALL, 0);
     debug_assert_eq!(locks, old_lflgs & locks);
@@ -214,7 +237,7 @@ pub(crate) fn erts_proc_unlock(lck: &ErtsProcLock, locks: ErtsProcLocks) {
             continue;
         }
         if want_lflgs & locks != 0 {
-            erts_proc_unlock_failed(lck, want_lflgs & locks);
+            erts_proc_unlock_failed(p, erts_pid2pixlock(p.self_pid), want_lflgs & locks);
         }
         return;
     }
@@ -308,10 +331,11 @@ fn try_aquire(lck: &ErtsProcLock, wtr: &'static ThreadEvent) {
 /// pix lock held, which it releases (erts' only caller passes `unlock` 1).
 // Port of erts/emulator/beam/erl_process_lock.c:282-369 (transfer_locks), OTP-29.1.1.
 fn transfer_locks(
-    lck: &ErtsProcLock,
+    p: &NativeAbi,
     trnsfr_lcks: ErtsProcLocks,
     pix_guard: parking_lot::MutexGuard<'_, ()>,
 ) {
+    let lck = &p.lock;
     let mut wake: Option<&'static ThreadEvent> = None;
     let mut unset_waiter: ErtsProcLocks = 0;
     for lock_no in 0..=ERTS_PROC_LOCK_MAX_BIT {
@@ -371,11 +395,17 @@ fn in_order_locks(in_use: ErtsProcLocks, need_locks: ErtsProcLocks) -> ErtsProcL
 /// Take the locks one at a time in lock order and sleep on the lowest one that is busy until
 /// every needed lock was transferred to this thread.
 // Port of erts/emulator/beam/erl_process_lock.c:393-472 (wait_for_locks), OTP-29.1.1.
-fn wait_for_locks(lck: &ErtsProcLock, locks: ErtsProcLocks, need_locks: ErtsProcLocks) {
+fn wait_for_locks(
+    p: &NativeAbi,
+    pixlck: &'static parking_lot::Mutex<()>,
+    locks: ErtsProcLocks,
+    need_locks: ErtsProcLocks,
+) {
+    let lck = &p.lock;
     let wtr = erts_tse_fetch();
     wtr.waiter.uflgs.store(need_locks, Ordering::Relaxed);
     debug_assert_eq!(need_locks & !ERTS_PROC_LOCKS_ALL, 0);
-    let pix_guard = lck.pix_lock().lock();
+    let pix_guard = pixlck.lock();
     try_aquire(lck, wtr);
     if wtr.waiter.uflgs.load(Ordering::Relaxed) == 0 {
         drop(pix_guard);
@@ -403,7 +433,13 @@ fn wait_for_locks(lck: &ErtsProcLock, locks: ErtsProcLocks, need_locks: ErtsProc
 // Port of erts/emulator/beam/erl_process_lock.c:474-547 (erts_proc_lock_failed), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn erts_proc_lock_failed(lck: &ErtsProcLock, locks: ErtsProcLocks, old_lflgs: ErtsProcLocks) {
+fn erts_proc_lock_failed(
+    p: &NativeAbi,
+    pixlck: &'static parking_lot::Mutex<()>,
+    locks: ErtsProcLocks,
+    old_lflgs: ErtsProcLocks,
+) {
+    let lck = &p.lock;
     let mut until_yield = ERTS_PROC_LOCK_SPIN_UNTIL_YIELD;
     let thr_spin_count = if arinsal_alloc::ethread::erts_thr_get_main_status() {
         PROC_LOCK_SPIN_COUNT.load(Ordering::Relaxed)
@@ -420,7 +456,7 @@ fn erts_proc_lock_failed(lck: &ErtsProcLock, locks: ErtsProcLocks, old_lflgs: Er
             let spun_out = spin_count <= 0;
             spin_count -= 1;
             if spun_out {
-                wait_for_locks(lck, locks, need_locks);
+                wait_for_locks(p, pixlck, locks, need_locks);
                 return;
             }
             std::hint::spin_loop();
@@ -452,15 +488,19 @@ fn erts_proc_lock_failed(lck: &ErtsProcLock, locks: ErtsProcLocks, old_lflgs: Er
 // OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn erts_proc_unlock_failed(lck: &ErtsProcLock, wait_locks: ErtsProcLocks) {
-    let pix_guard = lck.pix_lock().lock();
-    transfer_locks(lck, wait_locks, pix_guard);
+fn erts_proc_unlock_failed(
+    p: &NativeAbi,
+    pixlck: &'static parking_lot::Mutex<()>,
+    wait_locks: ErtsProcLocks,
+) {
+    let pix_guard = pixlck.lock();
+    transfer_locks(p, wait_locks, pix_guard);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process_lock::{ERTS_PROC_LOCK_MAIN, ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS};
+
     use similar_asserts::assert_eq;
 
     #[test]
@@ -473,13 +513,15 @@ mod tests {
 
     #[test]
     fn uncontended_lock_sets_and_unlock_clears_the_bits() {
-        let lck = ErtsProcLock::new(0);
+        let heap = crate::ProcessHeap::empty_process();
+        let p = &heap.abi;
+        let lck = &p.lock;
         assert_eq!(lck.flags_read(), ERTS_PROC_LOCKS_ALL, "erts_proc_lock_init");
-        erts_proc_unlock(&lck, ERTS_PROC_LOCKS_ALL);
-        erts_proc_lock(&lck, ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ);
+        erts_proc_unlock(p, ERTS_PROC_LOCKS_ALL);
+        erts_proc_lock(p, ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ);
         assert_eq!(lck.flags_read(), ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ);
         assert!(!erts_proc_trylock(
-            &lck,
+            p,
             ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_STATUS
         ));
         assert_eq!(
@@ -487,28 +529,30 @@ mod tests {
             ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ,
             "a failed trylock takes none"
         );
-        erts_proc_unlock(&lck, ERTS_PROC_LOCK_MSGQ);
+        erts_proc_unlock(p, ERTS_PROC_LOCK_MSGQ);
         assert_eq!(lck.flags_read(), ERTS_PROC_LOCK_MAIN);
-        erts_proc_unlock(&lck, ERTS_PROC_LOCK_MAIN);
+        erts_proc_unlock(p, ERTS_PROC_LOCK_MAIN);
         assert_eq!(lck.flags_read(), 0);
     }
 
     #[test]
     fn contended_locks_are_transferred_to_sleeping_waiters() {
         // Spin count 0: every contended lock goes straight to wait_for_locks.
-        let lck = ErtsProcLock::new(0);
-        erts_proc_unlock(&lck, ERTS_PROC_LOCKS_ALL);
+        let heap = crate::ProcessHeap::empty_process();
+        let p = &heap.abi;
+        let lck = &p.lock;
+        erts_proc_unlock(p, ERTS_PROC_LOCKS_ALL);
         let counter = std::sync::atomic::AtomicUsize::new(0);
         let both = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS;
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..2000 {
-                        erts_proc_lock(&lck, both);
+                        erts_proc_lock(p, both);
                         let seen = counter.load(Ordering::Relaxed);
                         counter.store(seen + 1, Ordering::Relaxed);
-                        erts_proc_unlock(&lck, ERTS_PROC_LOCK_STATUS);
-                        erts_proc_unlock(&lck, ERTS_PROC_LOCK_MAIN);
+                        erts_proc_unlock(p, ERTS_PROC_LOCK_STATUS);
+                        erts_proc_unlock(p, ERTS_PROC_LOCK_MAIN);
                     }
                 });
             }

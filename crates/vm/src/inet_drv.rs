@@ -184,18 +184,42 @@ pub(crate) fn am() -> &'static InetAtoms {
 /// ERL_DRV_FLAG_SOFT_BUSY` (erts/emulator/drivers/common/inet_drv.c).
 const DRIVER_FLAGS: i32 = (1 << 0) | (1 << 1);
 
-/// The linked-in `tcp_inet` driver. A port of it is a port like any other driver's:
-/// process signals run as immediate calls or port tasks, `driver_select` readiness and
-/// the port timer schedule port tasks that a scheduler executes with the port locked.
+/// The linked-in `tcp_inet` driver, added to the driver list by `inet_init`. A port of it
+/// is a port like any other driver's: process signals run as immediate calls or port
+/// tasks, `driver_select` readiness and the port timer schedule port tasks that a scheduler
+/// executes with the port locked.
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c (`tcp_inet_driver_entry`), OTP-29.1.1.
-pub(crate) fn driver() -> Arc<crate::drv::Driver> {
-    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
-    Arc::clone(
-        DRIVER.get_or_init(|| {
-            crate::drv::Driver::native("tcp_inet", DRIVER_FLAGS, Arc::new(TcpInet))
-        }),
-    )
+pub(crate) static TCP_INET_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
+    name: "tcp_inet",
+    flags: DRIVER_FLAGS,
+    init: None,
+    driver: &TcpInet,
+};
+
+/// `inet_driver_entry`: the dummy `inet` driver of `driver_tab`. Its `init` adds the TCP
+/// and UDP drivers and then removes the dummy.
+// Port of erts/emulator/drivers/common/inet_drv.c:1636-1661 (inet_driver_entry), OTP-29.1.1.
+pub(crate) static INET_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
+    name: "inet",
+    flags: 0,
+    init: Some(inet_init),
+    driver: &Inet,
+};
+
+/// The callbacks of `inet_driver_entry`: none.
+struct Inet;
+
+impl crate::drv::NativeDriver for Inet {}
+
+// Port of erts/emulator/drivers/common/inet_drv.c:4597-4689 (inet_init), OTP-29.1.1.
+fn inet_init() -> i32 {
+    crate::drv::io::add_driver_entry(crate::drv::DriverEntry::Native(&TCP_INET_DRIVER_ENTRY));
+    crate::drv::io::add_driver_entry(crate::drv::DriverEntry::Native(
+        &crate::inet_udp::UDP_INET_DRIVER_ENTRY,
+    ));
+    crate::drv::io::remove_driver_entry(crate::drv::DriverEntry::Native(&INET_DRIVER_ENTRY));
+    0
 }
 
 /// The callbacks of `tcp_inet_driver_entry`.

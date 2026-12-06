@@ -25,6 +25,25 @@ static UPDATE_TABLE_PERMISSION: UpdatePermission = UpdatePermission::new(UpdateP
 });
 static THR_PROG_OP: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
 
+/// `sizeof(TrapData)`, the magic binary payload of `alloc_trap_data`.
+const TRAP_DATA_SIZE: usize = 40;
+/// `sizeof(ErtsPersistentTermPutCommonContext)`.
+const PUT_COMMON_CONTEXT_SIZE: usize = 136;
+/// `sizeof(ErtsPersistentTermErase1Context)`.
+const ERASE_1_CONTEXT_SIZE: usize = 128;
+
+/// `erts_create_magic_binary(c_size, ...)` and `erts_mk_magic_ref`: the magic binary takes its
+/// reference number from the scheduler, and `c_size` is the erts structure it stands for.
+// Port of erl_bif_persistent.c (alloc_trap_data, put_common, persistent_term_erase_1).
+fn magic_state<T>(p: &mut crate::CP<'_>, state: T, c_size: usize) -> Term
+where
+    T: arinsal_term::MagicPayload,
+{
+    let state =
+        MagicBin::with_erts_payload_size_and_refn(state, c_size, crate::unique::next_ref_words());
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(state)
+}
+
 /// Initialize the private exports of the persistent-term BIFs.
 // Port of erl_bif_persistent.c (erts_init_bif_persistent_term).
 pub(crate) fn init_trap_exports() {
@@ -156,8 +175,7 @@ pub(crate) extern "C" fn persistent_term_get_0(
         return bif::bif_yield(p, crate::bif_table::BIF_PERSISTENT_TERM_GET_0, &[]);
     }
     let state = TrapData::new(true);
-    let mref =
-        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::new(state));
+    let mref = magic_state(p, state, TRAP_DATA_SIZE);
     continue_get_all(p, mref, Term::NIL).word()
 }
 
@@ -183,7 +201,8 @@ fn continue_get_all(p: &mut crate::CP<'_>, mref: Term, result: Term) -> Term {
             bump_reductions(p, bump_reds);
             return result;
         }
-        p.heap_mut().abi.fcalls = 0;
+        // Port of erts/emulator/beam/erl_bif_persistent.c:353,820 (BUMP_ALL_REDS), OTP-29.1.1.
+        bif::bump_all_reds(p);
         bif::erts_bif_prep_trap_ret(
             p,
             GET_ALL_EXPORT
@@ -265,8 +284,7 @@ pub(crate) extern "C" fn persistent_term_info_0(
     }
     // Unlike get/0, OTP leaves got_update_permission clear in info/0.
     let state = TrapData::new(false);
-    let mref =
-        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::new(state));
+    let mref = magic_state(p, state, TRAP_DATA_SIZE);
     do_info(p, mref).word()
 }
 
@@ -289,7 +307,8 @@ fn do_info(p: &mut crate::CP<'_>, mref: Term) -> Term {
             state.memory += bucket.bytes();
         }
         if state.remaining != 0 {
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/erl_bif_persistent.c:599,916 (BUMP_ALL_REDS), OTP-29.1.1.
+            bif::bump_all_reds(p);
             return bif::erts_bif_prep_trap_ret(
                 p,
                 INFO_EXPORT.get().expect("info_trap export initialized"),
@@ -374,8 +393,7 @@ fn put_common(p: &mut crate::CP<'_>, key: Term, term: Term, new: Term) -> Term {
     }) {
         return result;
     }
-    let mref = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-        .magic_ref(MagicBin::new(PutState::default()));
+    let mref = magic_state(p, PutState::default(), PUT_COMMON_CONTEXT_SIZE);
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
         return yield_to(p, put_export(), &[key, term, new]);
     }
@@ -410,7 +428,9 @@ fn put_copy(
     match context.step(budget) {
         Poll::Pending => {
             p.set_gc_enabled(false);
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/erl_bif_persistent.c:290 (TRAPPING_COPY_TABLE: BUMP_ALL_REDS),
+            // OTP-29.1.1.
+            bif::bump_all_reds(p);
             bif::erts_bif_prep_trap_ret(p, put_export(), &[mref, term, new])
         }
         Poll::Ready(update) => {
@@ -472,8 +492,7 @@ pub(crate) extern "C" fn persistent_term_erase_1(
     }) {
         return result.word();
     }
-    let mref = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-        .magic_ref(MagicBin::new(EraseState::default()));
+    let mref = magic_state(p, EraseState::default(), ERASE_1_CONTEXT_SIZE);
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
         return yield_to(p, erase_export(), &[key]).word();
     }
@@ -503,7 +522,9 @@ fn erase_copy(
     match context.step(budget) {
         Poll::Pending => {
             p.set_gc_enabled(false);
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/erl_bif_persistent.c:290 (TRAPPING_COPY_TABLE: BUMP_ALL_REDS),
+            // OTP-29.1.1.
+            bif::bump_all_reds(p);
             bif::erts_bif_prep_trap_ret(p, erase_export(), &[mref])
         }
         Poll::Ready(update) => {

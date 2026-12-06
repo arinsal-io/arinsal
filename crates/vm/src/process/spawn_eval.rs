@@ -46,7 +46,7 @@ pub(crate) fn spawn_mfa_unscheduled(
     let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
     let heap_words = arinsal_term::spawned_heap_words(
         arg_size
-            .saturating_add(arinsal_term::S_RESERVED)
+            .saturating_add(arinsal_term::s_reserved())
             .saturating_add(group_leader_words),
         min_heap,
     );
@@ -177,7 +177,7 @@ impl Vm {
             .saturating_add(2 * arity);
         let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
         let heap_words = arinsal_term::spawned_heap_words(
-            arg_size.saturating_add(arinsal_term::S_RESERVED),
+            arg_size.saturating_add(arinsal_term::s_reserved()),
             min_heap,
         );
         let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
@@ -471,14 +471,6 @@ pub(crate) fn erts_init_scheduling(
         config.workers as u32,
         config.dirty_cpu_schedulers as u32,
         config.dirty_io_schedulers as u32,
-    );
-    // Port of erts/emulator/beam/erl_cpu_topology.c:1705-1708 (max_main_threads) and
-    // ethr_mutex.c:151-166 (ethr_mutex_lib_late_init): the table locks' spin count grows
-    // with the number of main threads, the schedulers on configured CPUs.
-    crate::db::rwmtx::set_main_threads(
-        config
-            .workers
-            .min(arinsal_alloc::cpuinfo::cpu_info().configured.max(1)),
     );
     Scheduler::init_scheduling(config, online, dirty_cpu_online)
 }

@@ -103,6 +103,9 @@ impl ErtsAlcType {
     pub const SL_MPATHS: Self = Self::named("SL_MPATHS");
     /// Short-lived waiters for a code permission (`ERTS_ALC_T_CODE_IX_LOCK_Q`).
     pub const CODE_IX_LOCK_Q: Self = Self::named("CODE_IX_LOCK_Q");
+    /// Prepared module code and loader tables (`ERTS_ALC_T_PREPARED_CODE`, erl_alloc.types),
+    /// served by sl_alloc.
+    pub const PREPARED_CODE: Self = Self::named("PREPARED_CODE");
     /// Heap fragments (`ERTS_ALC_T_HEAP_FRAG`).
     pub const HEAP_FRAG: Self = Self::named("HEAP_FRAG");
     /// Reference counted binaries (`ERTS_ALC_T_BINARY`).
@@ -1812,6 +1815,11 @@ fn apply_allocator_start_option(
             if let Some(sbct) = parse_sbct_kilobytes(value) {
                 util.sbct = sbct;
             }
+        }
+        "atags" => {
+            let enabled = value != "false";
+            spec.atags = enabled;
+            util.atags = enabled;
         }
         "e" if alloc_char == 'Z' => spec.enabled = value == "true",
         "t" if alloc_char != 'I' => {

@@ -146,10 +146,13 @@ pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     }
 
     // `BIF_P->stop = BIF_P->hend - CP_SIZE`; `return_trace_frames = 0`; `catches = 0`.
-    let keep = arinsal_term::CP_WORDS;
+    let keep = arinsal_term::erts_cp_size();
     let words = p.heap().stack_words();
     if words >= keep {
         p.heap_mut().release_stack(words - keep);
+    }
+    if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
+        p.heap_mut().abi.frame_pointer = p.heap().abi.stop;
     }
     p.heap_mut().abi.return_trace_frames = 0;
     p.heap_mut().abi.catches = 0;
@@ -242,6 +245,13 @@ pub(crate) fn bump_reds(
     } else {
         remaining.max(-crate::process::CONTEXT_REDS)
     };
+}
+
+/// `BUMP_ALL_REDS(p)`: consume the rest of the process's reduction budget.
+// Port of erts/emulator/beam/bif.h:80-83 (BUMP_ALL_REDS), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn bump_all_reds(c_p: &mut crate::CP<'_>) {
+    c_p.heap_mut().abi.fcalls = 0;
 }
 
 /// `bump_reductions/1`: `BIF_RET2(am_true, min(reds, CONTEXT_REDS))`.
@@ -903,7 +913,8 @@ fn send_yield_continue(
     mut ctx: crate::dist::DsigSendContext,
     return_term: Term,
 ) -> Term {
-    p.heap_mut().abi.fcalls = 0;
+    // Port of erts/emulator/beam/bif.c:2789,2898 (BUMP_ALL_REDS), OTP-29.1.1.
+    bump_all_reds(p);
     p.set_gc_enabled(false);
     ctx.set_return_term(return_term);
     let state = crate::dist::erts_dsend_export_trap_context(p, ctx);
@@ -957,8 +968,8 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
             bif_system_limit(c_p)
         }
         crate::dist::DsendContinue::Continue => {
-            // BUMP_ALL_REDS(BIF_P); BIF_TRAP1(&dsend_continue_trap_export, BIF_P, BIF_ARG_1).
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/bif.c:2830 (BUMP_ALL_REDS), OTP-29.1.1.
+            bump_all_reds(p);
             p.set_gc_enabled(false);
             bif_trap_export(p, crate::bif_traps::dsend_continue_export(), &[context])
         }

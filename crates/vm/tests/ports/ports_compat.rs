@@ -127,3 +127,32 @@ fn port_info_memory_and_locking_match_erts() {
         "port_info memory and locking",
     );
 }
+
+#[test]
+fn port_info_memory_port_set_data_matches_erts() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
+        eprintln!("erl unavailable; skipping port_info memory port_set_data differential test");
+        return;
+    }
+    compare_boot_ports(
+        "P = open_port({spawn, \"cat\"}, []), unlink(P), \
+         {memory, M0} = erlang:port_info(P, memory), \
+         true = erlang:port_set_data(P, 42), \
+         {memory, MImmed} = erlang:port_info(P, memory), \
+         true = erlang:port_set_data(P, {a, b}), \
+         {memory, MSmall} = erlang:port_info(P, memory), \
+         true = erlang:port_set_data(P, lists:seq(1, 1000)), \
+         {memory, MLarge} = erlang:port_info(P, memory), \
+         link(P), \
+         {memory, MLargeLink} = erlang:port_info(P, memory), \
+         R = erlang:monitor(port, P), \
+         {memory, MLargeMon} = erlang:port_info(P, memory), \
+         erlang:demonitor(R), unlink(P), \
+         true = erlang:port_set_data(P, undefined), \
+         {memory, MReset} = erlang:port_info(P, memory), \
+         io:format(\"PTAB_PORTS ~p~n\", [[M0, MImmed, MSmall > 0, MLarge - MSmall, \
+             MLargeLink - MLarge, MLargeMon - MLarge, MReset]]), \
+         port_close(P), halt().",
+        "port_info memory after port_set_data/2 with links and monitors",
+    );
+}

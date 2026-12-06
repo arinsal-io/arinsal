@@ -67,8 +67,9 @@ impl IolistState {
     }
 
     /// `L_yield`: `BUMP_ALL_REDS`, `reds_left = 0`, keep the cursor.
+    // Port of erts/emulator/beam/erl_iolist.c:283,643 (L_yield), OTP-29.1.1.
     fn yield_pass(&mut self, p: &mut crate::CP<'_>, obj: Term) {
-        p.heap_mut().abi.fcalls = 0;
+        crate::natives::bif::bump_all_reds(p);
         self.reds_left = 0;
         self.obj = obj;
     }

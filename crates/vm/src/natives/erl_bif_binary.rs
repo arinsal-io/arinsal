@@ -1290,7 +1290,8 @@ fn binary_find(
         }
     }
     p.set_gc_enabled(false);
-    p.heap_mut().abi.fcalls = 0;
+    // Port of erts/emulator/beam/erl_bif_binary.c:1569,1627 (BUMP_ALL_REDS), OTP-29.1.1.
+    crate::natives::bif::bump_all_reds(p);
     bif_trap_export(p, binary_find_trap_export(), &[subject, mref, pat_term])
 }
 
@@ -1521,7 +1522,8 @@ fn continue_longest_common(
     let mut reds = save_reds;
     loop {
         if reds < 0 {
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/erl_bif_binary.c:2110 (BUMP_ALL_REDS), OTP-29.1.1.
+            crate::natives::bif::bump_all_reds(p);
             let mut handle = ProcessHeapHandle(p.heap_mut());
             let mut builder = TermBuilder::new(&mut handle);
             let index = Term::small(binary_index as i64).expect("a small index");

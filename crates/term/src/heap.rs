@@ -1613,6 +1613,130 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     }
 }
 
+/// The erts process state word bits (`ERTS_PSFLG_*`).
+// Port of erts/emulator/beam/erl_process.h:1231-1340, OTP-29.1.1.
+pub mod psflg {
+    /// `ERTS_PSFLGS_ZERO_BIT_OFFSET`: three two-bit priority fields precede the flags.
+    const ZERO_BIT_OFFSET: u32 = 3 * 2;
+    const fn bit(n: u32) -> u32 {
+        1 << (ZERO_BIT_OFFSET + n)
+    }
+    /// `ERTS_PSFLG_IN_PRQ_MAX`/`HIGH`/`NORMAL`/`LOW`: the process has an entry in that priority
+    /// queue (its own struct or a proxy).
+    pub const IN_PRQ_MAX: u32 = bit(0);
+    /// See [`IN_PRQ_MAX`].
+    pub const IN_PRQ_HIGH: u32 = bit(1);
+    /// See [`IN_PRQ_MAX`].
+    pub const IN_PRQ_NORMAL: u32 = bit(2);
+    /// See [`IN_PRQ_MAX`].
+    pub const IN_PRQ_LOW: u32 = bit(3);
+    /// The `IN_PRQ_*` bit of queue 0 (max priority); queue `q` is this shifted left by `q`.
+    pub const IN_PRQ_OFFSET_BIT: u32 = IN_PRQ_MAX;
+    /// `ERTS_PSFLGS_PRIO_MASK`: one two-bit priority field.
+    pub const PRIO_MASK: u32 = 3;
+    /// `ERTS_PSFLGS_ACT_PRIO_OFFSET`: the actual priority, the user priority possibly elevated
+    /// by pending system tasks.
+    pub const ACT_PRIO_OFFSET: u32 = 0;
+    /// `ERTS_PSFLGS_ACT_PRIO_MASK`.
+    pub const ACT_PRIO_MASK: u32 = PRIO_MASK << ACT_PRIO_OFFSET;
+    /// `ERTS_PSFLGS_USR_PRIO_OFFSET`: the priority `process_flag(priority, _)` set.
+    pub const USR_PRIO_OFFSET: u32 = 2;
+    /// `ERTS_PSFLGS_USR_PRIO_MASK`.
+    pub const USR_PRIO_MASK: u32 = PRIO_MASK << USR_PRIO_OFFSET;
+    /// `ERTS_PSFLGS_GET_ACT_PRIO`.
+    pub const fn act_prio(state: u32) -> u32 {
+        (state >> ACT_PRIO_OFFSET) & PRIO_MASK
+    }
+    /// `ERTS_PSFLGS_GET_USR_PRIO`.
+    pub const fn usr_prio(state: u32) -> u32 {
+        (state >> USR_PRIO_OFFSET) & PRIO_MASK
+    }
+    /// `ERTS_PSFLGS_GET_PRQ_PRIO`.
+    pub const fn prq_prio(state: u32) -> u32 {
+        (state >> PRQ_PRIO_OFFSET) & PRIO_MASK
+    }
+    /// `ERTS_PSFLGS_IN_PRQ_MASK`.
+    pub const IN_PRQ_MASK: u32 = IN_PRQ_MAX | IN_PRQ_HIGH | IN_PRQ_NORMAL | IN_PRQ_LOW;
+    /// `ERTS_PSFLGS_IN_PRQ_MASK_OFFSET`: the first `IN_PRQ_*` bit.
+    pub const IN_PRQ_OFFSET: u32 = ZERO_BIT_OFFSET;
+    /// `ERTS_PSFLGS_PRQ_PRIO_OFFSET`: the priority queue the process struct itself is in.
+    pub const PRQ_PRIO_OFFSET: u32 = 4;
+    /// `ERTS_PSFLGS_PRQ_PRIO_MASK`.
+    pub const PRQ_PRIO_MASK: u32 = 3 << PRQ_PRIO_OFFSET;
+    /// `ERTS_PSFLG_FREE`.
+    pub const FREE: u32 = bit(4);
+    /// `ERTS_PSFLG_EXITING`.
+    pub const EXITING: u32 = bit(5);
+    /// `ERTS_PSFLG_MSG_SIG_IN_Q`: message signals in the outer signal queue.
+    pub const MSG_SIG_IN_Q: u32 = bit(6);
+    /// `ERTS_PSFLG_ACTIVE`.
+    pub const ACTIVE: u32 = bit(7);
+    /// `ERTS_PSFLG_IN_RUNQ`.
+    pub const IN_RUNQ: u32 = bit(8);
+    /// `ERTS_PSFLG_RUNNING`.
+    pub const RUNNING: u32 = bit(9);
+    /// `ERTS_PSFLG_SUSPENDED`.
+    pub const SUSPENDED: u32 = bit(10);
+    /// `ERTS_PSFLG_GC`: the process is being garbage collected (read by
+    /// `erts_process_state2status`).
+    pub const GC: u32 = bit(11);
+    /// `ERTS_PSFLG_SYS_TASKS`: system tasks are queued on the process.
+    pub const SYS_TASKS: u32 = bit(12);
+    /// `ERTS_PSFLG_NMSG_SIG_IN_Q`: non-message signals in the outer signal queue.
+    pub const NMSG_SIG_IN_Q: u32 = bit(13);
+    /// `ERTS_PSFLG_ACTIVE_SYS`.
+    pub const ACTIVE_SYS: u32 = bit(14);
+    /// `ERTS_PSFLG_RUNNING_SYS`.
+    pub const RUNNING_SYS: u32 = bit(15);
+    /// `ERTS_PSFLG_PROXY`: the struct is a proxy entry, never set on a process struct.
+    pub const PROXY: u32 = bit(16);
+    /// `ERTS_PSFLG_DELAYED_SYS`: delayed (GC) system tasks while GC is disabled.
+    pub const DELAYED_SYS: u32 = bit(17);
+    /// `ERTS_PSFLG_OFF_HEAP_MSGQ`: the message queue is off heap, so a sender builds each
+    /// message in a combined node instead of trying the receiver's heap
+    /// (erl_message.c erts_alloc_message_heap_state).
+    pub const OFF_HEAP_MSGQ: u32 = bit(18);
+    /// `ERTS_PSFLG_SIG_Q`: unhandled signals in the middle signal queue.
+    pub const SIG_Q: u32 = bit(19);
+    /// `ERTS_PSFLG_SIG_IN_Q`: either kind of signal in the outer signal queue.
+    pub const SIG_IN_Q: u32 = MSG_SIG_IN_Q | NMSG_SIG_IN_Q;
+    /// `ERTS_PSFLG_DIRTY_CPU_PROC`: the process has work for a dirty CPU scheduler.
+    pub const DIRTY_CPU_PROC: u32 = bit(20);
+    /// `ERTS_PSFLG_DIRTY_IO_PROC`: the process has work for a dirty I/O scheduler.
+    pub const DIRTY_IO_PROC: u32 = bit(21);
+    /// `ERTS_PSFLG_DIRTY_ACTIVE_SYS`: the process waits for a dirty scheduler to run a system
+    /// task (the dirty GC).
+    pub const DIRTY_ACTIVE_SYS: u32 = bit(22);
+    /// `ERTS_PSFLG_DIRTY_RUNNING_SYS`: a dirty scheduler executes a system task of the process.
+    pub const DIRTY_RUNNING_SYS: u32 = bit(24);
+    /// `ERTS_PSFLGS_DIRTY_WORK`.
+    pub const DIRTY_WORK: u32 = DIRTY_CPU_PROC | DIRTY_IO_PROC | DIRTY_ACTIVE_SYS;
+    /// `ERTS_PSFLG_DIRTY_RUNNING`: the process executes on a dirty scheduler.
+    pub const DIRTY_RUNNING: u32 = bit(23);
+    /// `ERTS_PSFLGS_VOLATILE_HEAP`.
+    pub const VOLATILE_HEAP: u32 = EXITING | DIRTY_RUNNING | DIRTY_RUNNING_SYS;
+
+    /// The initial state of a new process at priority `prio`: user and actual priority.
+    // Port of erts/emulator/beam/erl_process.c:12511 (erl_create_process), OTP-29.1.1.
+    pub const fn initial(prio: u32) -> u32 {
+        (prio << USR_PRIO_OFFSET) | (prio << ACT_PRIO_OFFSET)
+    }
+}
+
+/// Extra process-state bits on `p->xstate` besides the dirty-run-queue `IN_PRQ` bits.
+// Port of erts/emulator/beam/erl_process.h:1390-1415, OTP-29.1.1.
+pub mod pxsflg {
+    /// `ERTS_PXSFLG_MAYBE_SELF_SIGS`: outstanding signals from this process to itself.
+    // Port of erts/emulator/beam/erl_process.h:1404-1406, OTP-29.1.1.
+    pub const MAYBE_SELF_SIGS: u32 = 1 << 8;
+    /// A code modification permission was handed off to this process.
+    pub const HANDOVER_CODE_MOD_PERM: u32 = 1 << 9;
+    /// A code staging permission was handed off to this process.
+    pub const HANDOVER_CODE_STAGE_PERM: u32 = 1 << 10;
+    /// The process is collecting garbage.
+    pub const GC: u32 = 1 << 11;
+}
+
 /// The `c_p->flags` bits (`F_*`).
 // Port of erts/emulator/beam/erl_process.h:1630-1656 (F_*), OTP-29.1.1.
 pub mod pflags {
@@ -1874,7 +1998,7 @@ pub struct NativeAbi {
     /// `p->bif_timers`: the root of the BIF timers aimed at the process, under
     /// `ERTS_PROC_LOCK_BTM`.
     // Port of erts/emulator/beam/erl_process.h (`Process.bif_timers`), OTP-29.1.1.
-    pub bif_timers: UnsafeCell<*mut ()>,
+    pub bif_timers: UnsafeCell<*mut crate::erl_hl_timer::ErtsBifTimers>,
     /// `p->dictionary`: nullable `ProcDict *`, under MAIN.
     pub dictionary: UnsafeCell<Option<crate::erl_process_dict::ProcDict>>,
     /// `seq_trace_clock`: the process's next sequential trace serial is based on this clock.
@@ -1928,8 +2052,9 @@ pub struct NativeAbi {
     pub bin_old_vheap_sz: u64,
     /// `p->bin_old_vheap`: old virtual binary heap usage, in words.
     pub bin_old_vheap: u64,
-    /// `p->sys_task_qs`: nullable queue-set pointer under STATUS.
-    pub sys_task_qs: UnsafeCell<*mut ()>,
+    /// `p->sys_task_qs`: the system task queues, NULL while none is queued, under
+    /// `ERTS_PROC_LOCK_STATUS`.
+    pub sys_task_qs: UnsafeCell<Option<crate::erl_process_sys_task::SysTaskQsRef>>,
     /// `p->dirty_sys_tasks`: nullable task-list head under MAIN.
     pub dirty_sys_tasks: *mut (),
     /// `p->state`: `ERTS_PSFLG_*` bits. Generated code loads this word from `c_p`.
@@ -1937,10 +2062,17 @@ pub struct NativeAbi {
     /// `p->xstate`: `ERTS_PXSFLG_*` bits for dirty queues, signals, and code permissions.
     // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
     pub xstate: AtomicU32,
-    /// Storage for `sig_inq_contention_counter`, `sig_inq`, `sig_inq_buffers`,
-    /// `trace_msg_q` and `lock`. The VM initializes their message-specific types
-    /// in place before publishing the process.
-    pub sig_inq_and_lock: UnsafeCell<std::mem::MaybeUninit<[usize; 14]>>,
+    /// `p->sig_inq_contention_counter`: contended MSGQ acquisitions by senders, under MSGQ.
+    pub sig_inq_contention_counter: std::sync::atomic::AtomicUsize,
+    /// `p->sig_inq`: the outer signal queue, under `ERTS_PROC_LOCK_MSGQ`.
+    pub sig_inq: UnsafeCell<crate::erl_proc_sig_queue::ErtsSignalInQueue>,
+    /// `p->sig_inq_buffers`: the sender buffers, NULL while not installed.
+    pub sig_inq_buffers: crate::erl_proc_sig_queue::BufferArraySlot,
+    /// `p->trace_msg_q`: trace messages waiting for a busy receiver, under
+    /// `ERTS_PROC_LOCK_TRACE`.
+    pub trace_msg_q: UnsafeCell<crate::erl_proc_sig_queue::TraceMessageQueues>,
+    /// `p->lock`: every lock bit, waiter bit and waiter queue of the process.
+    pub lock: crate::erl_process_lock::ErtsProcLock,
     /// `p->scheduler_data`: the normal scheduler running the process, set and cleared by
     /// `erts_schedule`; the VM reads it through its typed view.
     pub scheduler_data: UnsafeCell<*const ()>,
@@ -1949,7 +2081,7 @@ pub struct NativeAbi {
     /// `p->paused_bif_timers`: nullable, set while a suspend holds the BIF timers, under
     /// `ERTS_PROC_LOCK_BTM`.
     // Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
-    pub paused_bif_timers: UnsafeCell<*mut ()>,
+    pub paused_bif_timers: UnsafeCell<*mut crate::erl_hl_timer::ErtsPausedBifTimers>,
     /// The prefix is shared memory, as erts' `Process *`: other threads write `refc`, `all_trace_flags`,
     /// `state`, `xstate`, `timer`, `next`, `run_queue`, `schedule_count` and `rcount` while the
     /// process's own thread holds MAIN and a `&mut` to the process. `!Unpin` takes the
@@ -2063,12 +2195,17 @@ impl Default for NativeAbi {
             // BIN_VH_MIN_SIZE`, `bin_old_vheap = 0`).
             bin_old_vheap_sz: 46_422,
             bin_old_vheap: 0,
-            sys_task_qs: UnsafeCell::new(std::ptr::null_mut()),
+            sys_task_qs: UnsafeCell::new(None),
             dirty_sys_tasks: std::ptr::null_mut(),
             state: AtomicU32::new(0),
             // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
             xstate: AtomicU32::new(0),
-            sig_inq_and_lock: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            sig_inq_contention_counter: std::sync::atomic::AtomicUsize::new(0),
+            sig_inq: UnsafeCell::new(crate::erl_proc_sig_queue::ErtsSignalInQueue::new_unbound()),
+            sig_inq_buffers: crate::erl_proc_sig_queue::BufferArraySlot::new(),
+            trace_msg_q: UnsafeCell::new(crate::erl_proc_sig_queue::TraceMessageQueues::new()),
+            // `erts_proc_lock_init(p)` with the pid of the table slot, at alloc_process.
+            lock: crate::erl_process_lock::ErtsProcLock::new(),
             scheduler_data: UnsafeCell::new(std::ptr::null()),
             run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             paused_bif_timers: UnsafeCell::new(std::ptr::null_mut()),
@@ -2149,7 +2286,11 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, next) == 296);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, sys_task_qs) == 608);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_and_lock) == 632);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_contention_counter) == 632);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq) == 640);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_buffers) == 680);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, trace_msg_q) == 688);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, lock) == 696);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, dictionary) == 408);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, psd) == 576);
@@ -2212,26 +2353,118 @@ impl FrameLayout {
     pub const WORDS: usize = 2;
 }
 
-/// Number of words reserved for a default BeamAsm continuation pointer.
+/// Erlang stack frame layout (`ErtsFrameLayout`).
+// Port of erts/emulator/beam/erl_vm.h:70-86, OTP-29.1.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ErtsFrameLayout {
+    /// Each frame holds only its return address (`ERTS_FRAME_LAYOUT_RA`).
+    Ra = 0,
+    /// Each frame holds a frame pointer and the return address (`ERTS_FRAME_LAYOUT_FP_RA`).
+    FpRa = 1,
+}
+
+#[cfg(target_arch = "x86_64")]
+static ERTS_FRAME_LAYOUT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(ErtsFrameLayout::Ra as u8);
+
+#[cfg(target_arch = "x86_64")]
+static ERTS_REDZONE_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(S_REDZONE * 8);
+
+/// Returns the active Erlang stack frame layout (`erts_frame_layout`).
+// Port of erts/emulator/beam/erl_vm.h:80-86, OTP-29.1.1.
+#[inline(always)]
+pub fn erts_frame_layout() -> ErtsFrameLayout {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match ERTS_FRAME_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => ErtsFrameLayout::Ra,
+            _ => ErtsFrameLayout::FpRa,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ErtsFrameLayout::Ra
+    }
+}
+
+/// Sets the active Erlang stack frame layout (`erts_frame_layout`) during `beamasm_init`.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:276-289 (beamasm_init), OTP-29.1.1.
+pub fn set_erts_frame_layout(layout: ErtsFrameLayout) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ERTS_FRAME_LAYOUT.store(layout as u8, std::sync::atomic::Ordering::Relaxed);
+        let redzone_bytes = match layout {
+            ErtsFrameLayout::Ra => S_REDZONE * 8,
+            ErtsFrameLayout::FpRa => (S_REDZONE * 2) * 8,
+        };
+        ERTS_REDZONE_BYTES.store(redzone_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        assert_eq!(layout, ErtsFrameLayout::Ra);
+    }
+}
+
+/// Number of words reserved for a default (`ERTS_FRAME_LAYOUT_RA`) continuation pointer.
 pub const CP_WORDS: usize = 1;
-/// Stack redzone that runtime heap allocators must leave for native calls.
+/// Stack redzone words under the default `ERTS_FRAME_LAYOUT_RA` layout.
 // Port of erts/emulator/beam/erl_vm.h:108-110, OTP-29.1.1, BEAMAsm AArch64.
 pub const S_REDZONE: usize = CP_WORDS * 3;
-/// Minimum free gap kept between the young heap and Erlang stack.
+/// Minimum free gap kept between the young heap and Erlang stack under `ERTS_FRAME_LAYOUT_RA`.
 // Port of erts/emulator/beam/erl_vm.h:120, OTP-29.1.1.
 pub const S_RESERVED: usize = CP_WORDS + S_REDZONE;
-/// Off-heap owners of temporary inline storage.
-#[derive(Default)]
-pub(crate) struct OffHeapLists {
-    pub(crate) off_heap_first: usize,
-    pub(crate) wrt_bins: usize,
-    pub(crate) overhead: u64,
+
+/// Words a return address (and optional frame pointer) takes in an Erlang frame (`CP_SIZE` /
+/// `erts_cp_size`).
+// Port of erts/emulator/beam/erl_vm.h:82-86,330-338 (erts_cp_size), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_cp_size() -> usize {
+    match erts_frame_layout() {
+        ErtsFrameLayout::Ra => 1,
+        ErtsFrameLayout::FpRa => 2,
+    }
 }
+
+/// Runtime stack redzone in bytes (`S_REDZONE * sizeof(Eterm)`), for `HEAP_LIMIT`.
+// Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn s_redzone_bytes() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ERTS_REDZONE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        S_REDZONE * 8
+    }
+}
+
+/// Runtime stack redzone (`S_REDZONE = CP_SIZE * 3`), accounting for `erts_frame_layout`.
+// Port of erts/emulator/beam/erl_vm.h:106-110, OTP-29.1.1.
+#[inline(always)]
+pub fn s_redzone() -> usize {
+    erts_cp_size() * 3
+}
+
+/// Runtime minimum free gap between young heap and Erlang stack (`S_RESERVED = CP_SIZE + S_REDZONE`).
+// Port of erts/emulator/beam/erl_vm.h:117, OTP-29.1.1.
+#[inline(always)]
+pub fn s_reserved() -> usize {
+    erts_cp_size() + s_redzone()
+}
+/// Off-heap owners of temporary inline storage (`ErlOffHeap`).
+// Port of erts/emulator/beam/erl_message.h (`ErlOffHeap`), OTP-29.1.1.
+#[repr(transparent)]
+#[derive(Default)]
+pub(crate) struct OffHeapLists(pub(crate) ErlOffHeap);
+
+const _: () = assert!(std::mem::size_of::<OffHeapLists>() == std::mem::size_of::<ErlOffHeap>());
 
 impl Drop for OffHeapLists {
     fn drop(&mut self) {
-        crate::gc::release_off_heap_chain(self.off_heap_first);
-        crate::gc::release_off_heap_chain(self.wrt_bins);
+        crate::gc::release_off_heap_chain(self.0.first);
     }
 }
 
@@ -2394,7 +2627,7 @@ impl ProcessHeap {
     pub fn nif_phony_process() -> std::mem::ManuallyDrop<Self> {
         static PHONY_HEAP: [u64; 32] = [0; 32];
         let start = PHONY_HEAP.as_ptr().cast_mut();
-        let end = start.wrapping_add(S_REDZONE);
+        let end = start.wrapping_add(s_redzone());
         let mut process = Self::empty_fields();
         process.abi.self_pid = crate::ptab::INVALID_PID.tagged_word();
         process.abi.heap = start;
@@ -3426,9 +3659,7 @@ pub struct VecHeap {
     // Each chunk reserves its full capacity up front and never grows past it, so words
     // handed out stay put; only words actually allocated are initialized.
     chunks: Vec<HeapChunk>,
-    off_heap_first: usize,
-    wrt_bins: usize,
-    overhead: u64,
+    off_heap: ErlOffHeap,
     used: usize,
     total_used: usize,
     chunk_words: usize,
@@ -3448,9 +3679,7 @@ impl VecHeap {
         let words = words.max(1);
         Self {
             chunks: Vec::new(),
-            off_heap_first: 0,
-            wrt_bins: 0,
-            overhead: 0,
+            off_heap: ErlOffHeap::default(),
             used: 0,
             total_used: 0,
             chunk_words: words,
@@ -3465,11 +3694,8 @@ impl VecHeap {
             crate::validate::forget_stable_range(chunk.as_ptr() as usize);
             drop(chunk);
         }
-        crate::gc::release_off_heap_chain(self.off_heap_first);
-        crate::gc::release_off_heap_chain(self.wrt_bins);
-        self.off_heap_first = 0;
-        self.wrt_bins = 0;
-        self.overhead = 0;
+        crate::gc::release_off_heap_chain(self.off_heap.first);
+        self.off_heap = ErlOffHeap::default();
         self.used = 0;
         self.total_used = 0;
         let literal = self.chunk_words & LITERAL_HEAP_BIT;
@@ -3522,7 +3748,6 @@ impl VecHeap {
         roots: impl Iterator<Item = &'a mut Term>,
     ) -> crate::LiteralAreaOwner {
         assert!(!self.is_literal_area());
-        assert_eq!(self.wrt_bins, 0);
         let mut fragments = self.chunks.iter().map(|chunk| match chunk {
             HeapChunk::Ordinary(words) => (words.as_ptr() as usize, words.len()),
             HeapChunk::Literal(_) => unreachable!("loader fragments use ordinary heap storage"),
@@ -3530,7 +3755,7 @@ impl VecHeap {
         crate::gc::move_literals(
             self.total_used,
             &mut fragments,
-            &mut self.off_heap_first,
+            &mut self.off_heap.first,
             roots,
         )
     }
@@ -3543,8 +3768,7 @@ impl Default for VecHeap {
 }
 impl Drop for VecHeap {
     fn drop(&mut self) {
-        crate::gc::release_off_heap_chain(self.off_heap_first);
-        crate::gc::release_off_heap_chain(self.wrt_bins);
+        crate::gc::release_off_heap_chain(self.off_heap.first);
         #[cfg(any(feature = "validate-terms", debug_assertions, test))]
         for chunk in &self.chunks {
             crate::validate::forget_stable_range(chunk.as_ptr() as usize);
@@ -3587,21 +3811,16 @@ impl HeapAlloc for VecHeap {
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
-        writable: bool,
+        _writable: bool,
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        let head = if writable {
-            &mut self.wrt_bins
-        } else {
-            &mut self.off_heap_first
-        };
-        store(bin_ref.wrapping_add(2), *head as u64);
-        *head = bin_ref as usize;
+        store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
+        self.off_heap.first = bin_ref as usize;
         if let Some(owner) = owner {
             owner.transfer_to_bin_ref(bin_ref);
         }
-        self.overhead = self.overhead.saturating_add(overhead_words);
+        self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
     fn add_bin_vheap(&mut self, _words: u64) {}
     fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
@@ -3611,10 +3830,15 @@ impl HeapAlloc for VecHeap {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.off_heap_first, thing, node);
+        link_node_thing(&mut self.off_heap.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(&mut self.off_heap_first, &mut self.overhead, thing, owner);
+        link_magic_thing(
+            &mut self.off_heap.first,
+            &mut self.off_heap.overhead,
+            thing,
+            owner,
+        );
     }
     fn supports_magic(&self) -> bool {
         true
@@ -3630,9 +3854,7 @@ pub struct TemporaryHeap {
     block: AllocBlock,
     capacity: usize,
     used: usize,
-    off_heap_first: usize,
-    wrt_bins: usize,
-    overhead: u64,
+    off_heap: ErlOffHeap,
 }
 
 impl TemporaryHeap {
@@ -3650,9 +3872,7 @@ impl TemporaryHeap {
             block,
             capacity: words,
             used: 0,
-            off_heap_first: 0,
-            wrt_bins: 0,
-            overhead: 0,
+            off_heap: ErlOffHeap::default(),
         })
     }
 
@@ -3696,9 +3916,8 @@ impl TemporaryHeap {
 
 impl Drop for TemporaryHeap {
     fn drop(&mut self) {
-        self.block.as_mut_slice()[0] = self.off_heap_first as u64;
-        crate::gc::release_off_heap_chain(self.off_heap_first);
-        crate::gc::release_off_heap_chain(self.wrt_bins);
+        self.block.as_mut_slice()[0] = self.off_heap.first as u64;
+        crate::gc::release_off_heap_chain(self.off_heap.first);
         #[cfg(any(feature = "validate-terms", debug_assertions, test))]
         crate::validate::forget_stable_range(self.block.as_mut_ptr() as usize);
     }
@@ -3722,21 +3941,16 @@ impl HeapAlloc for TemporaryHeap {
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
-        writable: bool,
+        _writable: bool,
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        let head = if writable {
-            &mut self.wrt_bins
-        } else {
-            &mut self.off_heap_first
-        };
-        store(bin_ref.wrapping_add(2), *head as u64);
-        *head = bin_ref as usize;
+        store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
+        self.off_heap.first = bin_ref as usize;
         if let Some(owner) = owner {
             owner.transfer_to_bin_ref(bin_ref);
         }
-        self.overhead = self.overhead.saturating_add(overhead_words);
+        self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
 
     fn add_bin_vheap(&mut self, _words: u64) {}
@@ -3750,11 +3964,16 @@ impl HeapAlloc for TemporaryHeap {
     }
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.off_heap_first, thing, node);
+        link_node_thing(&mut self.off_heap.first, thing, node);
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(&mut self.off_heap_first, &mut self.overhead, thing, owner);
+        link_magic_thing(
+            &mut self.off_heap.first,
+            &mut self.off_heap.overhead,
+            thing,
+            owner,
+        );
     }
 
     fn supports_magic(&self) -> bool {
@@ -3879,14 +4098,13 @@ impl LiteralArea {
     // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_put), OTP-29.1.1.
     pub fn finish(mut self) -> crate::LiteralAreaOwner {
         assert_eq!(self.heap.chunks.len(), 1);
-        assert_eq!(self.heap.wrt_bins, 0);
         let Some(HeapChunk::Literal(chunk)) = self.heap.chunks.pop() else {
             unreachable!("literal allocation has a literal-area header");
         };
         crate::LiteralAreaOwner::from_chunk(
             chunk,
             self.heap.total_used,
-            std::mem::take(&mut self.heap.off_heap_first),
+            std::mem::take(&mut self.heap.off_heap.first),
         )
     }
 }

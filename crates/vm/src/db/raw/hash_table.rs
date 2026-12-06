@@ -3,14 +3,18 @@
 use crate::db::db_alloc::{
     erts_db_alc_mem_update, erts_db_alloc, erts_db_free, erts_schedule_db_free,
 };
+use crate::db::ets_rwmtx_spin_count;
 use crate::db::flxctr::FlxCtr;
 use crate::db::hash::{HashBucket, HashNode};
-use crate::db::rwmtx::RwMtx;
+use arinsal_alloc::ethread::{
+    ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard,
+};
 use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::Term;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::cell::UnsafeCell;
 use std::mem::size_of;
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
@@ -420,17 +424,37 @@ pub(in crate::db) const RESIZE_SHRINK: usize = 2;
 struct HashLockAndCounter {
     nitems: AtomicIsize,
     lck_stat: AtomicIsize,
-    lock: RwMtx,
+    lock: ErtsRwMtx,
+}
+
+impl HashLockAndCounter {
+    // Port of erl_db_hash.c (db_create_hash, db_hash_adapt_number_of_locks: the
+    // `erts_rwmtx_init_opt` of a slot lock), OTP-29.1.1.
+    fn init_lock(frequent_read: bool) -> ErtsRwMtx {
+        let mut options = EthrRwMutexOptions::default();
+        if frequent_read {
+            options.kind = EthrRwMutexType::FrequentRead;
+        }
+        options.main_spincount = ets_rwmtx_spin_count();
+        ErtsRwMtx::with_options(options)
+    }
+
+    /// The lock inside its array slot, which never moves while the table lives.
+    #[inline(always)]
+    fn pinned(&self) -> Pin<&ErtsRwMtx> {
+        // SAFETY: the slot lives in the table's lock array until `free`.
+        unsafe { Pin::new_unchecked(&self.lock) }
+    }
 }
 
 // Port of erl_db_hash.c (wlock_after_failed_trylock), OTP-29.1.1.
-fn wlock_after_failed_trylock(
-    entry: &HashLockAndCounter,
+fn wlock_after_failed_trylock<'a>(
+    entry: &'a HashLockAndCounter,
     count: usize,
     state: &AtomicUsize,
     fixed: impl FnOnce() -> bool,
-) {
-    entry.lock.write_lock();
+) -> EthrRwMutexWriteGuard<'a> {
+    let guard = entry.pinned().write();
     let stat = entry.lck_stat.load(Ordering::Relaxed) + LCK_AUTO_CONTENDED_STAT_CONTRIB;
     entry.lck_stat.store(stat, Ordering::Relaxed);
     if stat > LCK_AUTO_GROW_LIMIT && !fixed() {
@@ -440,6 +464,7 @@ fn wlock_after_failed_trylock(
             entry.lck_stat.store(0, Ordering::Relaxed);
         }
     }
+    guard
 }
 
 const LOCK_SLOT_SIZE: usize = size_of::<HashLockAndCounter>().next_multiple_of(64);
@@ -479,11 +504,7 @@ impl HashLocks {
             unsafe {
                 slots.as_ptr().add(index).write(FineLockSlot {
                     entry: HashLockAndCounter {
-                        lock: if frequent_read {
-                            RwMtx::new_freq_read()
-                        } else {
-                            RwMtx::new()
-                        },
+                        lock: HashLockAndCounter::init_lock(frequent_read),
                         nitems: AtomicIsize::new(nitems(index)),
                         lck_stat: AtomicIsize::new(0),
                     },
@@ -492,7 +513,7 @@ impl HashLocks {
                 erts_db_alc_mem_update(
                     counters,
                     0,
-                    (*slots.as_ptr().add(index)).entry.lock.erts_rwmtx_size(),
+                    (*slots.as_ptr().add(index)).entry.lock.reader_array_size(),
                 );
             };
         }
@@ -532,7 +553,7 @@ impl HashLocks {
         if let Some(slots) = self.slots.take() {
             let entries = self.entries(slots);
             for entry in entries {
-                erts_db_alc_mem_update(counters, entry.entry.lock.erts_rwmtx_size(), 0);
+                erts_db_alc_mem_update(counters, entry.entry.lock.reader_array_size(), 0);
             }
             erts_db_alc_mem_update(counters, self.count * LOCK_SLOT_SIZE, 0);
             Self::free_array(slots, self.count);
@@ -611,12 +632,14 @@ impl HashLocks {
     pub(in crate::db) fn read(&self, hash: usize) -> HashReadLock<'_> {
         let mask = self.count() - 1;
         let index = hash & mask;
-        let lock = self.slots.map(|slots| {
-            let lock = &self.entries(slots)[index].entry.lock;
-            lock.read_lock();
-            lock
-        });
-        HashReadLock { lock, mask, index }
+        let guard = self
+            .slots
+            .map(|slots| self.entries(slots)[index].entry.pinned().read());
+        HashReadLock {
+            _guard: guard,
+            mask,
+            index,
+        }
     }
 
     /// Acquire `WLOCK_HASH_GET_LCK_AND_CTR`. A coarse table is already exclusively locked.
@@ -631,10 +654,10 @@ impl HashLocks {
         let count = self.count();
         let mask = count - 1;
         let index = hash & mask;
-        let lock = self.slots.map(|slots| {
+        let guard = self.slots.map(|slots| {
             let entry = &self.entries(slots)[index].entry;
             if let Some(state) = resize_state {
-                if entry.lock.try_write_lock() {
+                if let Some(guard) = entry.pinned().try_write() {
                     let stat =
                         entry.lck_stat.load(Ordering::Relaxed) + LCK_AUTO_UNCONTENDED_STAT_CONTRIB;
                     entry.lck_stat.store(stat, Ordering::Relaxed);
@@ -647,15 +670,19 @@ impl HashLocks {
                             entry.lck_stat.store(0, Ordering::Relaxed);
                         }
                     }
+                    guard
                 } else {
-                    wlock_after_failed_trylock(entry, count, state, fixed);
+                    wlock_after_failed_trylock(entry, count, state, fixed)
                 }
             } else {
-                entry.lock.write_lock();
+                entry.pinned().write()
             }
-            &entry.lock
         });
-        HashWriteLock { lock, mask, index }
+        HashWriteLock {
+            _guard: guard,
+            mask,
+            index,
+        }
     }
 }
 
@@ -669,9 +696,10 @@ impl Drop for HashLocks {
     }
 }
 
-/// A held bucket read lock; a coarse table needs no separate bucket lock.
+/// A held bucket read lock; a coarse table needs no separate bucket lock. Dropping it is
+/// `RUNLOCK_HASH` (erl_db_hash.c:501).
 pub(in crate::db) struct HashReadLock<'a> {
-    lock: Option<&'a RwMtx>,
+    _guard: Option<EthrRwMutexReadGuard<'a>>,
     mask: usize,
     index: usize,
 }
@@ -682,19 +710,9 @@ impl HashReadLock<'_> {
     }
 }
 
-impl Drop for HashReadLock<'_> {
-    // Port of erts/emulator/beam/erl_db_hash.c:501 (RUNLOCK_HASH), OTP-29.1.1.
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(lock) = self.lock {
-            lock.read_unlock();
-        }
-    }
-}
-
-/// A held bucket write lock.
+/// A held bucket write lock. Dropping it is `WUNLOCK_HASH` (erl_db_hash.c:508).
 pub(in crate::db) struct HashWriteLock<'a> {
-    lock: Option<&'a RwMtx>,
+    _guard: Option<EthrRwMutexWriteGuard<'a>>,
     mask: usize,
     index: usize,
 }
@@ -705,16 +723,6 @@ impl HashWriteLock<'_> {
     }
 }
 
-impl Drop for HashWriteLock<'_> {
-    // Port of erts/emulator/beam/erl_db_hash.c:508 (WUNLOCK_HASH), OTP-29.1.1.
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(lock) = self.lock {
-            lock.write_unlock();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,18 +730,30 @@ mod tests {
 
     #[test]
     fn write_statistics_request_growth_and_shrink_when_unfixed() {
+        // The slot locks are ethread rwmutexes, whose type `ethr_rwmutex_init_opt` settles from
+        // the late-init topology, as `erl_start` orders it.
+        arinsal_alloc::ethread::erts_thr_init();
         arinsal_difftest::start_test_allocators();
+        arinsal_alloc::ethread::erts_thr_late_init(2, 4);
         let counters = FlxCtr::new(false);
         let mut locks = HashLocks::new(&counters, 64, false);
         let state = AtomicUsize::new(RESIZE_NORMAL);
         let entry = &locks.entries(locks.slots.unwrap())[0].entry;
         entry.lck_stat.store(LCK_AUTO_GROW_LIMIT, Ordering::Relaxed);
-        wlock_after_failed_trylock(entry, locks.count(), &state, || true);
-        entry.lock.write_unlock();
+        drop(wlock_after_failed_trylock(
+            entry,
+            locks.count(),
+            &state,
+            || true,
+        ));
         assert_eq!(state.load(Ordering::Relaxed), RESIZE_NORMAL);
 
-        wlock_after_failed_trylock(entry, locks.count(), &state, || false);
-        entry.lock.write_unlock();
+        drop(wlock_after_failed_trylock(
+            entry,
+            locks.count(),
+            &state,
+            || false,
+        ));
         assert_eq!(state.load(Ordering::Relaxed), RESIZE_GROW);
 
         locks.replace(&counters, 128, false).free(&counters);

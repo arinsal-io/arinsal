@@ -652,7 +652,7 @@ fn create_child(
             let size = arinsal_term::size_object_litopt(args, &literals);
             arg_size.set(size);
             let heap_need = size
-                .saturating_add(arinsal_term::S_RESERVED)
+                .saturating_add(arinsal_term::s_reserved())
                 .saturating_add(group_leader_words);
             Ok(arinsal_term::spawned_heap_words(heap_need, min_heap))
         },
@@ -832,15 +832,15 @@ fn request_system_task(
     }
     let op = match req_type.as_atom() {
         Some(atoms::GARBAGE_COLLECT) => match arg0.as_atom() {
-            Some(atoms::MAJOR) => crate::signals::RemoteOp::CollectMajor,
-            Some(atoms::MINOR) => crate::signals::RemoteOp::CollectMinor,
+            Some(atoms::MAJOR) => crate::signals::ErtsProcSysTaskType::CollectMajor,
+            Some(atoms::MINOR) => crate::signals::ErtsProcSysTaskType::CollectMinor,
             _ => return badarg(p),
         },
         Some(atoms::CHECK_PROCESS_CODE) if arg0.as_atom().is_some() => {
-            crate::signals::RemoteOp::CheckProcessCode
+            crate::signals::ErtsProcSysTaskType::CheckProcessCode
         }
         Some(_) if req_type == crate::atom_cache::put("system_task_test") => {
-            crate::signals::RemoteOp::SystemTaskTest
+            crate::signals::ErtsProcSysTaskType::SystemTaskTest
         }
         _ => return badarg(p),
     };

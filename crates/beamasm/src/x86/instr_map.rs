@@ -371,7 +371,7 @@ impl BeamModuleAssembler {
         assert_eq!(arg_word(size)?, args.len() as u64);
         self.asm.mov_imm(ARG3, arg_word(live)?)?;
         self.asm.mov_imm(ARG4, args.len() as u64)?;
-        self.embed_vararg_rodata(args, ARG5, super::beam_asm::CP_SIZE as u32)?;
+        self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32)?;
         let fragment = self.ga_get(GlobalLabels::NewMapShared)?;
         self.asm.fragment_call_abs(fragment)?;
         self.mov_arg_from_reg(dst, RET)
@@ -632,7 +632,7 @@ impl BeamModuleAssembler {
             self.mov_arg_to_mem(get_x_ref(live as u32, 8), src, ARG1)?;
             self.asm.mov_imm(ARG3, live)?;
             self.asm.mov_imm(ARG4, args.len() as u64)?;
-            self.embed_vararg_rodata(args, ARG5, super::beam_asm::CP_SIZE as u32)?;
+            self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32)?;
             let fragment = self.ga_get(GlobalLabels::UpdateMapAssocShared)?;
             self.asm.fragment_call_abs(fragment)?;
         }
@@ -664,7 +664,7 @@ impl BeamModuleAssembler {
             self.mov_arg_to_mem(get_x_ref(live as u32, 8), src, ARG1)?;
             self.asm.mov_imm(ARG3, live)?;
             self.asm.mov_imm(ARG4, args.len() as u64)?;
-            self.embed_vararg_rodata(args, ARG5, super::beam_asm::CP_SIZE as u32)?;
+            self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32)?;
             if fail != 0 {
                 let fragment = self.ga_get(GlobalLabels::UpdateMapExactGuardShared)?;
                 self.asm.fragment_call_abs(fragment)?;

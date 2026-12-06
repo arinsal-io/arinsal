@@ -15,23 +15,7 @@ const _: () = assert!(FUNC_INFO_BYTES == 40);
 // Port of erts/emulator/beam/code_ix.h:104-125 (ErtsCodeInfo, BEAMASM), OTP-29.1.1.
 pub const BREAKPOINT_FLAG_OFFSET: usize = core::mem::size_of::<usize>() - 1;
 
-/// Number of bytes emitted at a function's first label for tracing and NIF loading.
-// Port of erts/emulator/beam/jit/beam_asm.h:124-130 (BEAM_ASM_FUNC_PROLOGUE_SIZE), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub const BEAM_ASM_FUNC_PROLOGUE_SIZE: usize = 12;
-/// Number of bytes emitted at a function's first label for tracing and NIF loading.
-// Port of erts/emulator/beam/jit/beam_asm.h:124-130 (BEAM_ASM_FUNC_PROLOGUE_SIZE), OTP-29.1.1.
-#[cfg(not(target_arch = "aarch64"))]
-pub const BEAM_ASM_FUNC_PROLOGUE_SIZE: usize = 8;
-
-/// Size in bytes of an `ErtsNativeFunc`/`call_nif` prologue (`call_bif_nif`).
-// Port of erts/emulator/beam/jit/beam_asm.h:132-137 (BEAM_ASM_NFUNC_SIZE), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub const BEAM_ASM_NFUNC_SIZE: usize = BEAM_ASM_FUNC_PROLOGUE_SIZE + 4;
-/// Size in bytes of an `ErtsNativeFunc`/`call_nif` prologue (`call_bif_nif`).
-// Port of erts/emulator/beam/jit/beam_asm.h:132-137 (BEAM_ASM_NFUNC_SIZE), OTP-29.1.1.
-#[cfg(not(target_arch = "aarch64"))]
-pub const BEAM_ASM_NFUNC_SIZE: usize = BEAM_ASM_FUNC_PROLOGUE_SIZE + 8;
+pub use arinsal_term::erl_nfunc_sched::{BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_ASM_NFUNC_SIZE};
 
 /// `enum erts_asm_bp_flag`: what the breakpoint trampoline of a function does.
 // Port of erts/emulator/beam/jit/beam_asm.h:172-178 (erts_asm_bp_flag), OTP-29.1.1.

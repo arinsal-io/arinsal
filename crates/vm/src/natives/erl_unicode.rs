@@ -11,6 +11,7 @@ mod raw;
 use crate::Process;
 use crate::natives::bif::bif_badarg;
 use crate::natives::bif::bif_trap_export;
+use crate::natives::bif::bump_all_reds;
 use crate::natives::bif::erts_bif_prep_trap;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
@@ -782,7 +783,7 @@ fn build_utf8_return(
             let leftover_bin = binary(p, leftover);
             rest_term = cons(p, leftover_bin, rest_term);
         }
-        p.heap_mut().abi.fcalls = 0;
+        bump_all_reds(p);
         let pos_term =
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(pos as u64);
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
@@ -1097,7 +1098,7 @@ fn finalize_list_to_list(
                 num_resulting_chars: num_resulting_chars - num_built,
                 state,
             };
-            p.heap_mut().abi.fcalls = 0;
+            bump_all_reds(p);
             let mref = make_magic_bin_for_restart(p, rc);
             return bif_trap_export(
                 p,
@@ -1184,7 +1185,7 @@ fn build_list_return(
             let rest_bin = binary(p, leftover);
             rest_term = cons(p, rest_bin, rest_term);
         }
-        p.heap_mut().abi.fcalls = 0;
+        bump_all_reds(p);
         let rc = RestartContext {
             bytes,
             num_processed_bytes: 0,
@@ -1293,7 +1294,7 @@ fn do_bif_utf8_to_list(
         if state == ERTS_UTF8_ANALYZE_MORE {
             let epos = make_integer(p, num_bytes_to_process);
             let enumchar = make_integer(p, num_resulting_chars);
-            p.heap_mut().abi.fcalls = 0;
+            bump_all_reds(p);
             return bif_trap_export(
                 p,
                 characters_to_list_trap_3_export(),
@@ -1328,7 +1329,7 @@ fn do_bif_utf8_to_list(
                     list,
                 ])
                 .expect("HAlloc");
-            p.heap_mut().abi.fcalls = 0;
+            bump_all_reds(p);
             return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple]);
         }
         list

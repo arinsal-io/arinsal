@@ -33,7 +33,6 @@ pub mod register {
     /// `E_saved`: holds `E` across a runtime call that does not publish the stack.
     pub const E_SAVED: Gp = enc::RBP;
     /// `frame_pointer` under `ERLANG_FRAME_POINTERS` (Linux), used by the `FP_RA` layout.
-    #[cfg(target_os = "linux")]
     pub const FRAME_POINTER: Gp = enc::RBP;
     /// `c_p`: the current process.
     pub const C_P: Gp = enc::R13;
@@ -96,7 +95,9 @@ pub mod register {
     pub const RETB: Gp = enc::AL;
 }
 
-use register::{ACTIVE_CODE_IX, ARG1, ARG1D, ARG6, C_P, E, E_SAVED, FCALLS, HTOP, REGISTERS, RET};
+use register::{
+    ACTIVE_CODE_IX, ARG1, ARG1D, ARG6, C_P, E, E_SAVED, FCALLS, FRAME_POINTER, HTOP, REGISTERS, RET,
+};
 
 /// Bytes `runtime_call` reserves below the arguments for the callee: Win64's shadow space.
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:497-529 (runtime_call), OTP-29.1.1.
@@ -106,27 +107,9 @@ pub const RUNTIME_CALL_SHADOW_SPACE: i32 = 4 * 8;
 #[cfg(not(windows))]
 pub const RUNTIME_CALL_SHADOW_SPACE: i32 = 0;
 
-/// Erlang stack frame layout, erts `ErtsFrameLayout`.
-// Port of erts/emulator/beam/erl_vm.h:70-86, OTP-29.1.1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameLayout {
-    /// Each frame holds only its return address (`ERTS_FRAME_LAYOUT_RA`).
-    Ra,
-    /// Each frame holds a frame pointer and the return address (`ERTS_FRAME_LAYOUT_FP_RA`).
-    FpRa,
-}
-
-/// The frame layout native code is emitted for.
-///
-/// erts hardcodes `ERTS_FRAME_LAYOUT_RA` without `ERLANG_FRAME_POINTERS` (every x86-64
-/// target but Linux). On Linux `beamasm_init` picks `FP_RA` only for `+JPperf fp`; without it
-/// the layout is `RA`, the only one this port emits.
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:276-289 (beamasm_init), OTP-29.1.1.
-pub const FRAME_LAYOUT: FrameLayout = FrameLayout::Ra;
-
-/// Words a return address takes in an Erlang frame (`CP_SIZE` for the `RA` layout).
-// Port of erts/emulator/beam/erl_vm.h:85 (CP_SIZE), OTP-29.1.1.
-pub const CP_SIZE: usize = 1;
+pub use arinsal_term::{
+    ErtsFrameLayout as FrameLayout, erts_cp_size, erts_frame_layout, set_erts_frame_layout,
+};
 
 /// `_TAG_PRIMARY_MASK`.
 // Port of erts/emulator/beam/erl_term.h:72-79, OTP-29.1.1.
@@ -468,18 +451,23 @@ impl BeamAssembler {
         self.emit(|e| e.lea(reg, get_scheduler_reg_ref(offset, 8)))
     }
 
-    /// `emit_enter_frame()`. Under the `RA` layout ([`FRAME_LAYOUT`]) an Erlang frame is only
-    /// its return address, pushed by the `call`, so nothing is emitted.
+    /// `emit_enter_frame()`. Under `RA` an Erlang frame is only its return address, pushed by
+    /// the `call`, so nothing is emitted; under `FP_RA`, pushes and links `frame_pointer`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:669-680 (emit_enter_frame), OTP-29.1.1.
     pub fn emit_enter_frame(&mut self) -> Result<(), AsmError> {
-        const { assert!(matches!(FRAME_LAYOUT, FrameLayout::Ra)) };
+        if erts_frame_layout() == FrameLayout::FpRa {
+            self.emit(|e| e.push_r(FRAME_POINTER))?;
+            self.emit(|e| e.mov_rr(FRAME_POINTER, E))?;
+        }
         Ok(())
     }
 
-    /// `emit_leave_frame()`: nothing under the `RA` layout, see [`Self::emit_enter_frame`].
+    /// `emit_leave_frame()`: nothing under `RA`; `leave` under `FP_RA`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:682-690 (emit_leave_frame), OTP-29.1.1.
     pub fn emit_leave_frame(&mut self) -> Result<(), AsmError> {
-        const { assert!(matches!(FRAME_LAYOUT, FrameLayout::Ra)) };
+        if erts_frame_layout() == FrameLayout::FpRa {
+            self.emit(|e| e.leave())?;
+        }
         Ok(())
     }
 
@@ -660,38 +648,59 @@ impl BeamAssembler {
         }
     }
 
-    /// `emit_enter_runtime<Spec>()` for the `RA` frame layout with `NATIVE_ERLANG_STACK`:
+    /// `emit_enter_runtime<Spec>()` with `NATIVE_ERLANG_STACK`:
     /// publishes what `Spec` names and switches to the runtime stack.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:699-816 (emit_enter_runtime),
     // OTP-29.1.1.
     pub fn emit_enter_runtime(&mut self, spec: Update) -> Result<(), AsmError> {
-        const { assert!(matches!(FRAME_LAYOUT, FrameLayout::Ra)) };
         assert!(!spec.contains(Update::CODE_INDEX));
         let avx = Self::has_cpu_feature(CpuFeature::Avx);
         let (xmm0, xmm1) = (enc::Xmm(0), enc::Xmm(1));
-        if spec.contains(Update::HEAP_ALLOC) {
-            // Both heap and stack with one 16-byte store, as gcc -O3 does.
-            let htop_stop = enc::xmmword_ptr(C_P, process::HTOP);
-            if avx {
-                self.emit(|e| e.vmovq_xr(xmm1, HTOP))?;
-                self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, E, 1))?;
-                self.emit(|e| e.vmovdqu_mx(htop_stop, xmm0))?;
+        if erts_frame_layout() == FrameLayout::Ra {
+            if spec.contains(Update::HEAP_ALLOC) {
+                // Both heap and stack with one 16-byte store, as gcc -O3 does.
+                let htop_stop = enc::xmmword_ptr(C_P, process::HTOP);
+                if avx {
+                    self.emit(|e| e.vmovq_xr(xmm1, HTOP))?;
+                    self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, E, 1))?;
+                    self.emit(|e| e.vmovdqu_mx(htop_stop, xmm0))?;
+                } else {
+                    self.emit(|e| e.movq_xr(xmm0, HTOP))?;
+                    self.emit(|e| e.movq_xr(xmm1, E))?;
+                    self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1))?;
+                    self.emit(|e| e.movups_mx(htop_stop, xmm0))?;
+                }
             } else {
-                self.emit(|e| e.movq_xr(xmm0, HTOP))?;
-                self.emit(|e| e.movq_xr(xmm1, E))?;
-                self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1))?;
-                self.emit(|e| e.movups_mx(htop_stop, xmm0))?;
+                if spec.contains(Update::HEAP) {
+                    self.emit(|e| e.mov_mr(process_ref(process::HTOP, 8), HTOP))?;
+                }
+                if spec.contains(Update::STACK) {
+                    self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E))?;
+                }
+            }
+            if !spec.contains(Update::STACK) {
+                self.emit(|e| e.mov_rr(E_SAVED, E))?;
             }
         } else {
+            if spec.contains(Update::STACK) {
+                const { assert!(process::FRAME_POINTER - process::STOP == 8) };
+                let stop_fp = enc::xmmword_ptr(C_P, process::STOP);
+                if avx {
+                    self.emit(|e| e.vmovq_xr(xmm1, E))?;
+                    self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, FRAME_POINTER, 1))?;
+                    self.emit(|e| e.vmovdqu_mx(stop_fp, xmm0))?;
+                } else {
+                    self.emit(|e| e.movq_xr(xmm0, E))?;
+                    self.emit(|e| e.movq_xr(xmm1, FRAME_POINTER))?;
+                    self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1))?;
+                    self.emit(|e| e.movups_mx(stop_fp, xmm0))?;
+                }
+            } else {
+                self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E))?;
+            }
             if spec.contains(Update::HEAP) {
                 self.emit(|e| e.mov_mr(process_ref(process::HTOP, 8), HTOP))?;
             }
-            if spec.contains(Update::STACK) {
-                self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E))?;
-            }
-        }
-        if !spec.contains(Update::STACK) {
-            self.emit(|e| e.mov_rr(E_SAVED, E))?;
         }
         if spec.contains(Update::REDUCTIONS) {
             self.emit(|e| e.mov_mr(process_ref(process::FCALLS, 4), FCALLS))?;
@@ -846,16 +855,22 @@ impl BeamAssembler {
         self.emit(|e| e.jmp_r(ARG6))
     }
 
-    /// `emit_leave_runtime<Spec>()` for the `RA` frame layout with `NATIVE_ERLANG_STACK`:
+    /// `emit_leave_runtime<Spec>()` with `NATIVE_ERLANG_STACK`:
     /// back to the Erlang stack and reload what `Spec` names.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:818-868 (emit_leave_runtime),
     // OTP-29.1.1.
     pub fn emit_leave_runtime(&mut self, spec: Update) -> Result<(), AsmError> {
-        const { assert!(matches!(FRAME_LAYOUT, FrameLayout::Ra)) };
-        if spec.contains(Update::STACK) {
-            self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)))?;
+        if erts_frame_layout() == FrameLayout::Ra {
+            if spec.contains(Update::STACK) {
+                self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)))?;
+            } else {
+                self.emit(|e| e.mov_rr(E, E_SAVED))?;
+            }
         } else {
-            self.emit(|e| e.mov_rr(E, E_SAVED))?;
+            self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)))?;
+            if spec.contains(Update::STACK) {
+                self.emit(|e| e.mov_rm(FRAME_POINTER, process_ref(process::FRAME_POINTER, 8)))?;
+            }
         }
         if spec.contains(Update::HEAP) {
             self.emit(|e| e.mov_rm(HTOP, process_ref(process::HTOP, 8)))?;
@@ -1269,5 +1284,30 @@ mod tests {
             };
             assert_eq!(bytes(|a| a.emit_enter_runtime(spec)), expected, "{lines:?}");
         }
+    }
+
+    #[test]
+    fn frame_layout_fp_ra_emits_frame_pointer_instructions() {
+        assert_eq!(erts_frame_layout(), FrameLayout::Ra);
+        assert_eq!(erts_cp_size(), 1);
+        assert!(bytes(|a| a.emit_enter_frame()).is_empty());
+        assert!(bytes(|a| a.emit_leave_frame()).is_empty());
+
+        set_erts_frame_layout(FrameLayout::FpRa);
+        assert_eq!(erts_frame_layout(), FrameLayout::FpRa);
+        assert_eq!(erts_cp_size(), 2);
+        // `push rbp; mov rbp, rsp` (55 48 89 e5)
+        assert_eq!(bytes(|a| a.emit_enter_frame()), &[0x55, 0x48, 0x89, 0xe5]);
+        // `leave` (c9)
+        assert_eq!(bytes(|a| a.emit_leave_frame()), &[0xc9]);
+        // `emit_leave_runtime(STACK)` reloads both `stop` and `frame_pointer` from `c_p`.
+        let leave_stack = bytes(|a| a.emit_leave_runtime(Update::STACK));
+        let leave_none = bytes(|a| a.emit_leave_runtime(Update::NONE));
+        assert!(leave_stack.len() > leave_none.len());
+        // `test_yield_return_offset` grows by 4 bytes (size of `push rbp; mov rbp, rsp`).
+        let fp_offset = super::super::beam_asm_global::test_yield_return_offset();
+        set_erts_frame_layout(FrameLayout::Ra);
+        let ra_offset = super::super::beam_asm_global::test_yield_return_offset();
+        assert_eq!(fp_offset, ra_offset + 4);
     }
 }

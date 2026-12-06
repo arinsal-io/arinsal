@@ -22,7 +22,7 @@ use crate::inet_drv::{
 use crate::process::Message;
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const REQ_OPEN: i64 = 1;
@@ -96,17 +96,16 @@ const INFINITY: u32 = 0xffff_ffff;
 /// `driver_flags` of `udp_inet_driver_entry`: `ERL_DRV_FLAG_USE_PORT_LOCKING`.
 const DRIVER_FLAGS: i32 = 1 << 0;
 
-/// The linked-in `udp_inet` driver; see [`inet_drv::driver`].
+/// The linked-in `udp_inet` driver, added to the driver list by `inet_init`; see
+/// [`crate::inet_drv::TCP_INET_DRIVER_ENTRY`].
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c (`udp_inet_driver_entry`), OTP-29.1.1.
-pub(crate) fn driver() -> Arc<crate::drv::Driver> {
-    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
-    Arc::clone(
-        DRIVER.get_or_init(|| {
-            crate::drv::Driver::native("udp_inet", DRIVER_FLAGS, Arc::new(UdpInet))
-        }),
-    )
-}
+pub(crate) static UDP_INET_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
+    name: "udp_inet",
+    flags: DRIVER_FLAGS,
+    init: None,
+    driver: &UdpInet,
+};
 
 /// The callbacks of `udp_inet_driver_entry`.
 struct UdpInet;

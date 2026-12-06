@@ -12,8 +12,33 @@
 mod raw;
 
 use raw::TaskLists;
-pub(crate) use raw::init_proc_sys_task_queues_alloc;
-pub use raw::{DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, SysTask, SysTaskQsRef};
+pub use raw::{
+    DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, SysTask, SysTaskQsRef,
+    init_proc_sys_task_queues_alloc,
+};
+
+/// `ErtsProcSysTaskType`: what a queued system task does.
+// Port of erts/emulator/beam/erl_process.c:456-467 (ErtsProcSysTaskType), OTP-29.1.1.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum ErtsProcSysTaskType {
+    /// Fullsweep collection.
+    CollectMajor,
+    /// Generational collection.
+    CollectMinor,
+    /// Check whether the target still has a direct reference to old module code.
+    CheckProcessCode,
+    /// `ERTS_PSTT_CLA`: the collection phase after `ERTS_SIG_Q_OP_CLA` scanned the queue.
+    CopyLiteralArea,
+    /// `ERTS_PSTT_FTMQ`: deliver pending tracer NIF messages without a reply.
+    FlushTraceMessages,
+    /// `ERTS_PSTT_ETS_FREE_FIXATION`: remove a detached `DbFixation` from the target PSD list.
+    FreeEtsFixation,
+    /// `ERTS_PSTT_PRIO_SIG`: elevate priority until the target handles its signals.
+    PrioSig,
+    /// `erts_internal:request_system_task/3,4` `system_task_test` (erts `ERTS_PSTT_TEST`).
+    SystemTaskTest,
+}
 
 /// `MAX_BIT`, `HIGH_BIT`, `NORMAL_BIT`, `LOW_BIT`: bit `1 << prio` of a `qmask`.
 pub const MAX_BIT: u32 = 1 << 0;

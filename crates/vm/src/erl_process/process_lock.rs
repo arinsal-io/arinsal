@@ -9,31 +9,18 @@
 //! message queue. A reader of a tracer reference can hold any process lock, and a writer
 //! must hold all of them.
 
-pub(crate) mod flags;
+pub(crate) use arinsal_term::erl_process_lock as flags;
 
-use super::{ErtsSchedulerData, Event, Pid, Process, Scheduler, SignalFreeError, erts_proc};
+use super::{ErtsSchedulerData, Pid, Process, Scheduler, SignalFreeError, erts_proc};
 use crate::mailbox::psflg;
 use crate::proc_ref::ProcRef;
-use crate::sig_queue::SignalQueue;
+use crate::sig_queue::ErtsSignalInQueue;
 use std::sync::atomic::Ordering;
 
-/// `ErtsProcLocks`.
-pub type ErtsProcLocks = u32;
-
-/// `ERTS_PROC_LOCK_MAIN`.
-pub const ERTS_PROC_LOCK_MAIN: ErtsProcLocks = 1 << 0;
-/// `ERTS_PROC_LOCK_MSGQ`.
-pub const ERTS_PROC_LOCK_MSGQ: ErtsProcLocks = 1 << 1;
-/// `ERTS_PROC_LOCK_BTM`.
-pub const ERTS_PROC_LOCK_BTM: ErtsProcLocks = 1 << 2;
-/// `ERTS_PROC_LOCK_STATUS`.
-pub const ERTS_PROC_LOCK_STATUS: ErtsProcLocks = 1 << 3;
-/// `ERTS_PROC_LOCK_TRACE`.
-pub const ERTS_PROC_LOCK_TRACE: ErtsProcLocks = 1 << ERTS_PROC_LOCK_MAX_BIT;
-/// `ERTS_PROC_LOCK_MAX_BIT`.
-pub(crate) const ERTS_PROC_LOCK_MAX_BIT: u32 = 4;
-/// `ERTS_PROC_LOCKS_ALL`.
-pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = (1 << (ERTS_PROC_LOCK_MAX_BIT + 1)) - 1;
+pub use arinsal_term::erl_process_lock::{
+    ERTS_PROC_LOCK_BTM, ERTS_PROC_LOCK_MAIN, ERTS_PROC_LOCK_MAX_BIT, ERTS_PROC_LOCK_MSGQ,
+    ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE, ERTS_PROC_LOCKS_ALL, ErtsProcLocks,
+};
 pub(crate) const ERTS_PROC_LOCKS_ALL_MINOR: ErtsProcLocks =
     ERTS_PROC_LOCKS_ALL & !ERTS_PROC_LOCK_MAIN;
 pub(crate) const ERTS_PROC_LOCKS_SCHEDULE_OUT: ErtsProcLocks =
@@ -77,7 +64,7 @@ impl<'p> ProcLocksHeld<'p> {
 
     /// The guards of `locks`, just taken in one operation on the lock word.
     fn guards_locked(&mut self, locks: ErtsProcLocks) {
-        let lock = self.p.sig_inq().proc_lock();
+        let lock = self.p.native_abi();
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
             self.main = Some(super::MainLock::locked(lock));
         }
@@ -104,7 +91,7 @@ impl<'p> ProcLocksHeld<'p> {
     /// `p->sig_inq` empty, with MSGQ held here.
     fn msgq_is_empty(&mut self) -> bool {
         let msgq = self.msgq.as_mut().expect("MSGQ held");
-        self.p.sig_inq().msgq(msgq).is_empty()
+        self.p.sig_inq(msgq).is_empty()
     }
 
     /// `p->sig_qs.cont == NULL`, with MAIN held here.
@@ -117,7 +104,7 @@ impl<'p> ProcLocksHeld<'p> {
     // Port of erts/emulator/beam/erl_process_lock.h:663-726 (erts_proc_lock__), OTP-29.1.1.
     fn lock(&mut self, locks: ErtsProcLocks) {
         if locks != 0 {
-            flags::erts_proc_lock(self.p.sig_inq().proc_lock(), locks);
+            flags::erts_proc_lock(self.p.native_abi(), locks);
             self.guards_locked(locks);
         }
     }
@@ -126,7 +113,7 @@ impl<'p> ProcLocksHeld<'p> {
     // Port of erts/emulator/beam/erl_process_lock.h:595-620 (erts_proc_raw_trylock__),
     // OTP-29.1.1.
     fn try_lock(&mut self, locks: ErtsProcLocks) -> bool {
-        if locks != 0 && !flags::erts_proc_trylock(self.p.sig_inq().proc_lock(), locks) {
+        if locks != 0 && !flags::erts_proc_trylock(self.p.native_abi(), locks) {
             return false;
         }
         self.guards_locked(locks);
@@ -157,7 +144,7 @@ impl<'p> ProcLocksHeld<'p> {
             held |= self.main.take().map_or(0, |g| g.into_unlocked_by_caller());
         }
         if held != 0 {
-            flags::erts_proc_unlock(self.p.sig_inq().proc_lock(), held);
+            flags::erts_proc_unlock(self.p.native_abi(), held);
         }
     }
 }
@@ -302,13 +289,13 @@ impl Side<'_, '_> {
             Side::CurrentProcess(p) => {
                 assert_eq!(locks & (ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM), 0);
                 if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                    super::MainLock::safelock_relock(p.sig_inq().proc_lock());
+                    super::MainLock::safelock_relock(p.native_abi());
                 }
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                    super::StatusLock::safelock_relock(p.sig_inq().proc_lock());
+                    super::StatusLock::safelock_relock(p.native_abi());
                 }
                 if locks & ERTS_PROC_LOCK_TRACE != 0 {
-                    super::TraceLock::safelock_relock(p.sig_inq().proc_lock());
+                    super::TraceLock::safelock_relock(p.native_abi());
                 }
             }
             Side::Other(held) => held.lock(locks),
@@ -319,13 +306,13 @@ impl Side<'_, '_> {
         match self {
             Side::CurrentProcess(p) => {
                 if locks & ERTS_PROC_LOCK_TRACE != 0 {
-                    super::TraceLock::safelock_unlock(p.sig_inq().proc_lock());
+                    super::TraceLock::safelock_unlock(p.native_abi());
                 }
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                    super::StatusLock::safelock_unlock(p.sig_inq().proc_lock());
+                    super::StatusLock::safelock_unlock(p.native_abi());
                 }
                 if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                    super::MainLock::safelock_unlock(p.sig_inq().proc_lock());
+                    super::MainLock::safelock_unlock(p.native_abi());
                 }
             }
             Side::Other(held) => held.unlock(locks),
@@ -702,11 +689,11 @@ impl Process {
     /// Fetch messages while holding MSGQ and STATUS together under the caller's MAIN.
     // Port of erts/emulator/beam/beam_common.c:1588 (erts_hibernate) and
     // erl_process.c:11182 (erts_execute_dirty_system_task), OTP-29.1.1.
-    pub fn with_msgq_status<R>(&self, body: impl FnOnce(&mut SignalQueue<Event>) -> R) -> R {
+    pub fn with_msgq_status<R>(&self, body: impl FnOnce(&mut ErtsSignalInQueue) -> R) -> R {
         let locks = ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_STATUS;
         let mut held = ProcLocksHeld::new(self);
         held.lock(locks);
-        let result = body(self.sig_inq().msgq(held.msgq.as_mut().expect("MSGQ held")));
+        let result = body(self.sig_inq(held.msgq.as_mut().expect("MSGQ held")));
         held.unlock(locks);
         result
     }

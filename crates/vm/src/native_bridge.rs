@@ -21,14 +21,11 @@ fn perf_map_file() -> Option<&'static File> {
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:470-501 (JitPerfMap), OTP-29.1.1.
 fn open_perf_map() -> Option<File> {
     let flags = arinsal_args::active_emulator_flags();
-    let mut enabled = false;
+    let enabled = (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_MAP) != 0;
     let mut directory = PathBuf::from("/tmp");
     for flag in &flags.ignored {
-        match (flag.name.as_str(), flag.value.as_deref()) {
-            ("+JPperf", Some("true" | "map")) => enabled = true,
-            ("+JPperf", Some("false")) => enabled = false,
-            ("+JPperfdirectory", Some(path)) => directory = PathBuf::from(path),
-            _ => {}
+        if let ("+JPperfdirectory", Some(path)) = (flag.name.as_str(), flag.value.as_deref()) {
+            directory = PathBuf::from(path);
         }
     }
     if !enabled {
@@ -98,7 +95,7 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
         BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ, BEAM_RETURN_TO_TRACE_FRAME_SZ,
         BEAM_RETURN_TRACE_FRAME_SZ,
     };
-    use arinsal_term::{CP_WORDS, is_cp};
+    use arinsal_term::is_cp;
 
     let mut ptr = p.heap().abi.stop;
     let stack_start = p.heap().abi.hend;
@@ -116,8 +113,9 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
             ptr = ptr.wrapping_add(1);
         } else if is_cp(word) {
             prev = ptr;
-            return_address = word as usize;
-            let frame = ptr.wrapping_add(CP_WORDS);
+            let (ra, frame) = crate::raw::beam_common_ffi::erts_inspect_frame(ptr);
+            return_address = ra;
+            let frame = frame.cast_mut();
             let cp = arinsal_term::ErtsCodePtr::from_addr(return_address);
             if cp == beam_return_trace() || cp == beam_exception_trace() {
                 if cp == beam_exception_trace() {
@@ -140,16 +138,16 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
                 } else {
                     crate::trace::release_return_frame(p);
                 }
-                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
+                ptr = frame.wrapping_add(BEAM_RETURN_TRACE_FRAME_SZ);
             } else if cp == beam_call_trace_return() {
-                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
+                ptr = frame.wrapping_add(BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
             } else if cp == beam_return_to_trace() {
                 let session =
                     crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(frame, 0));
                 have_return_to_trace |= crate::trace::mark_return_to_ref(p.process(), session);
-                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TO_TRACE_FRAME_SZ);
+                ptr = frame.wrapping_add(BEAM_RETURN_TO_TRACE_FRAME_SZ);
             } else {
-                ptr = ptr.wrapping_add(CP_WORDS);
+                ptr = frame;
             }
         } else {
             ptr = ptr.wrapping_add(1);

@@ -353,11 +353,25 @@ pub fn active_allocator_options() -> ActiveAllocatorOptions {
         .clone()
 }
 
+/// `BEAMASM_PERF_DUMP`: `+JPperf dump`.
+// Port of erts/emulator/beam/jit/beam_asm.h:41-50 (enum beamasm_perf_flags), OTP-29.1.1.
+pub const BEAMASM_PERF_DUMP: u32 = 1 << 0;
+/// `BEAMASM_PERF_MAP`: `+JPperf map`.
+pub const BEAMASM_PERF_MAP: u32 = 1 << 1;
+/// `BEAMASM_PERF_FP`: `+JPperf fp` (enables `ERTS_FRAME_LAYOUT_FP_RA` on Linux).
+pub const BEAMASM_PERF_FP: u32 = 1 << 2;
+/// `BEAMASM_PERF_ENABLED`: `+JPperf true`.
+pub const BEAMASM_PERF_ENABLED: u32 = BEAMASM_PERF_DUMP | BEAMASM_PERF_MAP | BEAMASM_PERF_FP;
+/// `BEAMASM_PERF_DISABLED`: default / `+JPperf false`.
+pub const BEAMASM_PERF_DISABLED: u32 = 0;
+
 /// Parsed emulator options; `None` means the emulator keeps its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmulatorFlags {
     /// `+JDdump` writes AsmJit-format x86 emitter output beside loaded modules.
     pub jit_asm_dump: bool,
+    /// `+JPperf` bitmask (`erts_jit_perf_support`, `BEAMASM_PERF_*`).
+    pub jit_perf_support: u32,
     /// `+D` enables the debugger BIFs.
     pub debugger_support: bool,
     /// `+Dibpl` selects line breakpoint instrumentation for subsequently loaded modules.
@@ -1606,6 +1620,23 @@ fn parse_emulator_flag(
                     )));
                 }
             };
+        }
+        // Port of erts/emulator/beam/erl_init.c:1742-1762 (+JPperf), OTP-29.1.1.
+        "+JPperf" => {
+            let value = value(true, &mut consumed)?.unwrap();
+            match value.as_str() {
+                "true" => out.jit_perf_support |= BEAMASM_PERF_ENABLED,
+                "false" => out.jit_perf_support &= !BEAMASM_PERF_ENABLED,
+                "dump" => out.jit_perf_support |= BEAMASM_PERF_DUMP,
+                "map" => out.jit_perf_support |= BEAMASM_PERF_MAP | BEAMASM_PERF_FP,
+                "fp" => out.jit_perf_support |= BEAMASM_PERF_FP,
+                "no_fp" => out.jit_perf_support &= !BEAMASM_PERF_FP,
+                _ => {
+                    return Err(ArgsError::ErlDiagnostic(format!(
+                        "bad +JPperf support flag {value}"
+                    )));
+                }
+            }
         }
         "+Dibpl" => {
             let v = value(true, &mut consumed)?.unwrap();

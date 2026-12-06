@@ -542,7 +542,7 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
     let mut encoded_bytes = 0;
     let encode_error = |error| match error {
         EncodeError::BadArg => EtsError::BadArg,
-        EncodeError::SystemLimit => EtsError::Term(arinsal_term::TermError::SystemLimit),
+        EncodeError::SystemLimit => EtsError::SystemLimit,
     };
     for position in (1..=arity).rev() {
         let field = tuple.get(position - 1).expect("tuple field");

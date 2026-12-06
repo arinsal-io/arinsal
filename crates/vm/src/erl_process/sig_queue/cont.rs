@@ -17,7 +17,8 @@ use arinsal_term::ErtsSignalPrivQueues;
 
 use super::raw;
 use super::{
-    InqField, NextField, NodePtr, OwnedSignal, RecvMarker, Sig, SignalHost, SignalNode, SignalQueue,
+    ErtsSignalInQueue, InqField, NextField, NodePtr, OwnedSignal, RecvMarker, Sig, SignalHost,
+    SignalNode,
 };
 
 /// `ErtsSavedNMSignals` for one call to `erts_proc_sig_handle_incoming`.
@@ -43,15 +44,15 @@ impl<T: SignalHost> SavedNMSignals<T> {
     pub fn push(&mut self, signal: OwnedSignal<T>) {
         debug_assert!(arinsal_term::message::sigtag::is_signal(signal.tag()));
         let node = raw::into_node(signal);
-        raw::store_next(raw::next_field(node), None);
+        Sig::store_next(Sig::next_field(node), None);
         Sig::set_mlenoffs(node, 0);
-        Sig::set_specific(node, std::ptr::null_mut());
+        Sig::set_specific(node, InqField::NULL);
         if let Some(first) = self.first {
             let previous = self.last.map_or(first, |node| {
-                raw::load_next(raw::next_field(node)).expect("the delayed chain has a tail")
+                Sig::load_next(Sig::next_field(node)).expect("the delayed chain has a tail")
             });
-            let next = raw::next_field(previous);
-            raw::store_next(next, Some(node));
+            let next = Sig::next_field(previous);
+            Sig::store_next(next, Some(node));
             Sig::set_specific(previous, next);
             self.last = Some(previous);
         } else {
@@ -64,7 +65,7 @@ impl<T: SignalHost> Drop for SavedNMSignals<T> {
     fn drop(&mut self) {
         let mut node = self.first;
         while let Some(current) = node {
-            node = raw::take_next(current);
+            node = Sig::take_next(current);
             drop(raw::owned_signal::<T>(current));
         }
     }
@@ -116,7 +117,7 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
         let mut next = queue.nmsigs_next;
         let mut nmsigs = 0;
         while !next.is_null() {
-            let sig = raw::load_next(next).expect("nmsigs.next names a signal");
+            let sig = Sig::load_next(next).expect("nmsigs.next names a signal");
             len += Sig::mlenoffs(sig) + 1;
             nmsigs += 1;
             if len > max_sigs || nmsigs > max_nmsigs {
@@ -156,7 +157,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     pub fn init_in_place(&mut self) {
         let q = self.q_mut();
         debug_assert!(q.cont.is_none(), "the middle queue is anchored while empty");
-        q.cont_last = &raw mut q.cont;
+        q.cont_last = InqField::head(&mut q.cont);
     }
 
     /// `!c_p->sig_qs.cont`.
@@ -175,7 +176,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
 
     /// `&c_p->sig_qs.cont`.
     pub fn first_field(&mut self) -> NextField {
-        NextField(&raw mut self.q_mut().cont)
+        NextField(InqField::head(&mut self.q_mut().cont))
     }
 
     /// `c_p->sig_qs.nmsigs.next`.
@@ -188,13 +189,13 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     #[inline]
     pub fn next_nm_sig(&self) -> Option<(NextField, NonNull<SignalNode<T>>)> {
         let field = self.next_non_message()?;
-        let sig = raw::load_next(field.0).expect("nmsigs.next names a signal");
+        let sig = Sig::load_next(field.0).expect("nmsigs.next names a signal");
         Some((field, raw::typed(sig)))
     }
 
     /// Whether the receive tracing cursor names an already-handled receive marker.
     pub fn handled_marker_at(&self, at: NextField) -> bool {
-        raw::load_next(at.0).is_some_and(raw::handled_marker)
+        Sig::load_next(at.0).is_some_and(raw::handled_marker)
     }
 
     /// Read the next non-message signal's tag and add the run before it to `mq_len`.
@@ -218,7 +219,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     pub fn account_message_run(&mut self) {
         let q = self.q_mut();
         let count = if let Some(sig) = (!q.nmsigs_next.is_null())
-            .then(|| raw::load_next(q.nmsigs_next).expect("nmsigs.next names a signal"))
+            .then(|| Sig::load_next(q.nmsigs_next).expect("nmsigs.next names a signal"))
         {
             let count = Sig::mlenoffs(sig);
             Sig::set_mlenoffs(sig, 0);
@@ -237,7 +238,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if q.nmsigs_next.is_null() {
             q.mlenoffs += amount;
         } else {
-            let sig = raw::load_next(q.nmsigs_next).expect("nmsigs.next names a signal");
+            let sig = Sig::load_next(q.nmsigs_next).expect("nmsigs.next names a signal");
             Sig::set_mlenoffs(sig, Sig::mlenoffs(sig) + amount);
         }
     }
@@ -252,8 +253,8 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_msg_tracing).
     pub fn remove_message(&mut self, field: NextField) {
         let q = self.q_mut();
-        let node = raw::load_next(field.0).expect("the message being traced");
-        let next = raw::next_field(node);
+        let node = Sig::load_next(field.0).expect("the message being traced");
+        let next = Sig::next_field(node);
         if q.cont_last == next {
             q.cont_last = field.0;
         }
@@ -263,8 +264,8 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if q.nmsigs_last == next {
             q.nmsigs_last = field.0;
         }
-        let following = raw::take_next(node);
-        raw::store_next(field.0, following);
+        let following = Sig::take_next(node);
+        Sig::store_next(field.0, following);
         drop(raw::owned_signal::<T>(node));
     }
 
@@ -277,7 +278,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         traced: bool,
     ) {
         let node = raw::into_node(message);
-        self.insert_messages(field, node, raw::next_field(node), 1, traced);
+        self.insert_messages(field, node, Sig::next_field(node), 1, traced);
     }
 
     /// Link the prepared nodedown messages as one batch at the former signal position.
@@ -285,7 +286,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     pub(crate) fn insert_converted_messages(
         &mut self,
         field: NextField,
-        messages: &mut SignalQueue<T>,
+        messages: &mut ErtsSignalInQueue,
         traced: bool,
     ) {
         debug_assert!(!messages.has_non_messages());
@@ -305,9 +306,9 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         traced: bool,
     ) {
         let q = self.q_mut();
-        let following = raw::load_next(field.0);
-        raw::store_next(next, following);
-        raw::store_next(field.0, Some(first));
+        let following = Sig::load_next(field.0);
+        Sig::store_next(next, following);
+        Sig::store_next(field.0, Some(first));
         if q.cont_last == field.0 {
             q.cont_last = next;
         }
@@ -348,7 +349,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     ) {
         let node: NodePtr = sig.cast();
         let q = self.q_mut();
-        debug_assert_eq!(raw::load_next(q.nmsigs_next), Some(node));
+        debug_assert_eq!(Sig::load_next(q.nmsigs_next), Some(node));
         q.nmsigs_next = Sig::specific(node);
         OwnedSignal::<T>::convert_to_message_of(sig, words);
         self.inc_converted_msgs_len(1, traced);
@@ -369,7 +370,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         let sig: NodePtr = sig.cast();
         let q = self.q_mut();
         let field = q.nmsigs_next;
-        debug_assert_eq!(raw::load_next(field), Some(sig));
+        debug_assert_eq!(Sig::load_next(field), Some(sig));
         marker.prev_next = field;
         marker.in_msgq = 1;
         q.nmsigs_next = Sig::specific(sig);
@@ -384,7 +385,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if !q.nmsigs_next.is_null() {
             return false;
         }
-        q.nmsigs_last = std::ptr::null_mut();
+        q.nmsigs_last = InqField::NULL;
         true
     }
 
@@ -396,7 +397,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     pub fn splice_to_inner(&mut self, traced: Option<NextField>) {
         let qs = self.qs.as_ptr();
         let q = self.q_mut();
-        let cont = &raw mut q.cont;
+        let cont = InqField::head(&mut q.cont);
         let inner = raw::privq_inner_mut(qs);
         if inner.save == cont {
             inner.save = inner.last;
@@ -409,7 +410,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
                 // queue and its last link already points to NULL.
                 if q.cont_last != cont {
                     raw::set_marker_prev_next(q.cont, inner.last);
-                    raw::store_next(inner.last, q.cont);
+                    Sig::store_next(inner.last, q.cont);
                     inner.last = q.cont_last;
                     q.cont_last = cont;
                     q.cont = None;
@@ -421,10 +422,10 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
             return;
         }
         raw::set_marker_prev_next(q.cont, inner.last);
-        raw::store_next(inner.last, q.cont);
+        Sig::store_next(inner.last, q.cont);
         inner.last = boundary;
-        q.cont = raw::load_next(boundary);
-        raw::store_next(boundary, None);
+        q.cont = Sig::load_next(boundary);
+        Sig::store_next(boundary, None);
         if q.nmsigs_next == boundary {
             q.nmsigs_next = cont;
         }
@@ -450,17 +451,17 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         let sig: NodePtr = sig.cast();
         let q = self.q_mut();
         let field = q.nmsigs_next;
-        debug_assert_eq!(raw::load_next(field), Some(sig));
-        let next = raw::next_field(sig);
+        debug_assert_eq!(Sig::load_next(field), Some(sig));
+        let next = Sig::next_field(sig);
         q.nmsigs_next = Sig::specific(sig);
-        let following = raw::load_next(next);
+        let following = Sig::load_next(next);
         let link = if let Some(marker) = last {
             let node = marker.signal();
             marker.prev_next = field;
             marker.in_msgq = 1;
             marker.in_sigq = 1;
-            raw::store_next(field, Some(node));
-            raw::next_field(node)
+            Sig::store_next(field, Some(node));
+            Sig::next_field(node)
         } else {
             field
         };
@@ -473,7 +474,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if q.nmsigs_last == next {
             q.nmsigs_last = link;
         }
-        raw::store_next(link, following);
+        Sig::store_next(link, following);
         raw::owned_signal(sig)
     }
 
@@ -502,7 +503,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         let q = self.q_mut();
         debug_assert!(!q.cont_last.is_null(), "the middle queue is anchored");
         if nmsig {
-            Sig::set_specific(node, std::ptr::null_mut());
+            Sig::set_specific(node, InqField::NULL);
             if q.nmsigs_last.is_null() {
                 debug_assert!(q.nmsigs_next.is_null());
                 q.nmsigs_next = q.cont_last;
@@ -517,8 +518,8 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         } else {
             q.mlenoffs += 1;
         }
-        raw::store_next(q.cont_last, Some(node));
-        q.cont_last = raw::next_field(node);
+        Sig::store_next(q.cont_last, Some(node));
+        q.cont_last = Sig::next_field(node);
     }
 
     /// Restore delayed non-message signals at the front of the middle queue.
@@ -532,13 +533,13 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         let lsig = match last {
             None => first,
             Some(node) => {
-                raw::load_next(raw::next_field(node)).expect("the delayed chain has a tail")
+                Sig::load_next(Sig::next_field(node)).expect("the delayed chain has a tail")
             }
         };
         let q = self.q_mut();
-        let cont_field: InqField = &raw mut q.cont;
-        let last_next = raw::next_field(lsig);
-        raw::store_next(last_next, q.cont);
+        let cont_field: InqField = InqField::head(&mut q.cont);
+        let last_next = Sig::next_field(lsig);
+        Sig::store_next(last_next, q.cont);
         let next = if q.nmsigs_next == cont_field {
             last_next
         } else {
@@ -548,7 +549,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if q.nmsigs_last.is_null() {
             q.nmsigs_last = match last {
                 None => cont_field,
-                Some(node) => raw::next_field(node),
+                Some(node) => Sig::next_field(node),
             };
         } else if q.nmsigs_last == cont_field {
             q.nmsigs_last = last_next;
@@ -570,8 +571,8 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     fn pop_front_node(&mut self) -> Option<NodePtr> {
         let q = self.q_mut();
         let sig = q.cont?;
-        let cont_field: InqField = &raw mut q.cont;
-        let sig_next = raw::next_field(sig);
+        let cont_field: InqField = InqField::head(&mut q.cont);
+        let sig_next = Sig::next_field(sig);
         if arinsal_term::message::sigtag::is_signal(Sig::tag(sig)) {
             if raw::handled_marker(sig) {
                 debug_assert_ne!(q.nmsigs_next, cont_field);
@@ -598,9 +599,9 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if q.nmsigs_next.is_null() {
             // The last non-message signal is gone (erts clears `nmsigs.last` when handling
             // stops with no next non-message signal).
-            q.nmsigs_last = std::ptr::null_mut();
+            q.nmsigs_last = InqField::NULL;
         }
-        q.cont = raw::take_next(sig);
+        q.cont = Sig::take_next(sig);
         Some(sig)
     }
 
@@ -615,7 +616,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1366-1433 (erts_proc_sig_fetch__: the
     // middle-queue branches), OTP-29.1.1.
     #[inline]
-    pub fn append(&mut self, other: &mut SignalQueue<T>) -> bool {
+    pub fn append(&mut self, other: &mut ErtsSignalInQueue) -> bool {
         let Some(first) = other.first_node() else {
             return false;
         };
@@ -624,7 +625,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
             q.mlenoffs += other.mlenoffs;
             true
         } else {
-            let nmsig = raw::load_next(other.nmsigs_next).expect("nmsigs.next names a signal");
+            let nmsig = Sig::load_next(other.nmsigs_next).expect("nmsigs.next names a signal");
             Sig::set_mlenoffs(nmsig, Sig::mlenoffs(nmsig) + q.mlenoffs);
             q.mlenoffs = other.mlenoffs;
             let next = other.relink_head(other.nmsigs_next, q.cont_last);
@@ -640,7 +641,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
             q.nmsigs_last = other.relink_head(other.nmsigs_last, q.cont_last);
             set_sig_q
         };
-        raw::store_next(q.cont_last, Some(first));
+        Sig::store_next(q.cont_last, Some(first));
         q.cont_last = other.last;
         other.reset();
         set_sig_q
@@ -652,12 +653,12 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     pub fn clear(&mut self) {
         let q = self.q_mut();
         let mut node = q.cont.take();
-        q.cont_last = &raw mut q.cont;
-        q.nmsigs_next = std::ptr::null_mut();
-        q.nmsigs_last = std::ptr::null_mut();
+        q.cont_last = InqField::head(&mut q.cont);
+        q.nmsigs_next = InqField::NULL;
+        q.nmsigs_last = InqField::NULL;
         q.mlenoffs = 0;
         while let Some(current) = node {
-            node = raw::take_next(current);
+            node = Sig::take_next(current);
             if !RecvMarker::is_marker_node(current) {
                 drop(raw::owned_signal::<T>(current));
             }
@@ -669,7 +670,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     #[cfg(test)]
     pub(crate) fn nm_chain(&self) -> (Vec<NodePtr>, bool) {
         let q = self.q();
-        let (mut out, mut field, mut last) = (Vec::new(), q.nmsigs_next, std::ptr::null_mut());
+        let (mut out, mut field, mut last) = (Vec::new(), q.nmsigs_next, InqField::NULL);
         while !field.is_null() {
             let node = raw::deref_field(field).expect("a chained field names a signal");
             out.push(node);
@@ -691,7 +692,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         let mut next = self.q().cont;
         std::iter::from_fn(move || {
             let node = next?;
-            next = raw::load_next(raw::next_field(node));
+            next = Sig::load_next(Sig::next_field(node));
             Some(raw::typed(node))
         })
     }

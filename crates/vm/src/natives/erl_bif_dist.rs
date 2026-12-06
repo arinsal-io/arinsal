@@ -327,7 +327,8 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         DistSendResult::Continue(ctx) => {
             p.set_gc_enabled(false);
             let state = crate::dist::erts_dsend_export_trap_context(p, ctx);
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/dist.c:6149 (BUMP_ALL_REDS), OTP-29.1.1.
+            crate::natives::bif::bump_all_reds(p);
             let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             return Term::NON_VALUE;
@@ -370,7 +371,8 @@ extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             erts_bif_prep_yield_return(p, result).word()
         }
         DsendContinue::Continue => {
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/dist.c:5784 (BUMP_ALL_REDS), OTP-29.1.1.
+            crate::natives::bif::bump_all_reds(p);
             let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             Term::NON_VALUE.word()

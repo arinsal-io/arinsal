@@ -93,10 +93,10 @@ fn ets_table_id_binary_memory_matches_erts() {
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
-/// Loads a beam file already held by the caller and tells whether `memory(binary)` grew by at
-/// least the literal's 200000 bytes. The file is read before the first reading, so the beam binary
-/// itself is counted on both sides; deallocations are awaited as in `table_id/0`. (erl grows by
-/// 200704, Arinsal by 201224: the per-binary overhead differs.)
+/// Loads a beam file already held by the caller and returns the exact `memory(binary)` delta
+/// (literal binary plus the prepared `LoaderState` magic binary). The file is read before the
+/// first reading, so the beam binary itself is counted on both sides; deallocations are awaited
+/// as in `table_id/0`.
 const LITERAL_PROBE_SOURCE: &str = r#"
 -module(bin_accounting_literal_probe).
 -export([run/1]).
@@ -110,7 +110,7 @@ run(Path) ->
     Before = erlang:memory(binary),
     {module, bin_accounting_literal} = code:load_binary(bin_accounting_literal, File, Beam),
     After = erlang:memory(binary),
-    After - Before >= 200000.
+    After - Before.
 "#;
 
 #[test]

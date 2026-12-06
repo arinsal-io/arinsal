@@ -277,7 +277,8 @@ fn return_ttb_state(
             .tuple(&[term, opts, mref, bix])
             .expect("reserved state tuple")
     };
-    p.heap_mut().abi.fcalls = 0;
+    // Port of erts/emulator/beam/external.c:2484 (RETURN_STATE: BUMP_ALL_REDS), OTP-29.1.1.
+    crate::natives::bif::bump_all_reds(p);
     result
 }
 
@@ -586,7 +587,8 @@ fn b2t_exit_exported(
     if first_call {
         p.set_gc_enabled(false);
     }
-    p.heap_mut().abi.fcalls = 0;
+    // Port of erts/emulator/beam/external.c:2138 (binary_to_term_int: BUMP_ALL_REDS), OTP-29.1.1.
+    crate::natives::bif::bump_all_reds(p);
     bif_trap_export(p, binary_to_term_trap_export(), &[mref])
 }
 

@@ -336,32 +336,12 @@ fn named_on_this_node(target: Term, local_node: Option<Atom>) -> Option<Atom> {
     (Some(node) == local_node).then_some(name)
 }
 
-/// Port of the `ErtsProcSysTaskType` operations in erl_process.c, OTP-29.1.1.
-#[repr(u32)]
-#[derive(Clone, Copy)]
-pub enum RemoteOp {
-    /// Fullsweep collection.
-    CollectMajor,
-    /// Generational collection.
-    CollectMinor,
-    /// Check whether the target still has a direct reference to old module code.
-    CheckProcessCode,
-    /// `ERTS_PSTT_CLA`: the collection phase after `ERTS_SIG_Q_OP_CLA` scanned the queue.
-    CopyLiteralArea,
-    /// `ERTS_PSTT_FTMQ`: deliver pending tracer NIF messages without a reply.
-    FlushTraceMessages,
-    /// `ERTS_PSTT_ETS_FREE_FIXATION`: remove a detached `DbFixation` from the target PSD list.
-    FreeEtsFixation,
-    /// `ERTS_PSTT_PRIO_SIG`: elevate priority until the target handles its signals.
-    PrioSig,
-    /// `erts_internal:request_system_task/3,4` `system_task_test` (erts `ERTS_PSTT_TEST`).
-    SystemTaskTest,
-}
+pub use arinsal_term::erl_process_sys_task::ErtsProcSysTaskType;
 
 /// `schedule_generic_sys_task(..., ERTS_PSTT_FTMQ, -1, NIL, NIL)`.
 // Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
 pub(crate) fn flush_trace_messages_task() -> SysTask {
-    SysTask::new_generic(RemoteOp::FlushTraceMessages, [Term::NIL; 2])
+    SysTask::new_generic(ErtsProcSysTaskType::FlushTraceMessages, [Term::NIL; 2])
 }
 
 /// The system tasks of one process, per priority: erts' `ErtsProcSysTaskQs`. `p->sys_task_qs`
@@ -417,10 +397,12 @@ pub(crate) fn submit_sys_task(
     let signal = task.requester() == c_proc.pid().into()
         && matches!(
             task.ty(),
-            RemoteOp::CollectMajor | RemoteOp::CollectMinor | RemoteOp::CheckProcessCode
+            ErtsProcSysTaskType::CollectMajor
+                | ErtsProcSysTaskType::CollectMinor
+                | ErtsProcSysTaskType::CheckProcessCode
         );
     let mut fail_state = psflg::EXITING;
-    if matches!(task.ty(), RemoteOp::CheckProcessCode) {
+    if matches!(task.ty(), ErtsProcSysTaskType::CheckProcessCode) {
         // If the process should start executing dirty code it is important that this task is
         // aborted.
         fail_state |= psflg::DIRTY_RUNNING;
@@ -563,7 +545,7 @@ fn dispatch_system_task(
     target: Pid,
     operation: Term,
 ) -> Term {
-    let RemoteOp::CheckProcessCode = task.ty() else {
+    let ErtsProcSysTaskType::CheckProcessCode = task.ty() else {
         unreachable!("non-dispatchable system task");
     };
     debug_assert!(task.requester().is_immed());
@@ -606,7 +588,7 @@ pub(crate) fn erts_schedule_ets_free_fixation(
 ) {
     crate::schedule_generic_sys_task(esdp, target, None, || {
         SysTask::new_generic(
-            RemoteOp::FreeEtsFixation,
+            ErtsProcSysTaskType::FreeEtsFixation,
             [SysTask::pointer_arg(address), Term::NIL],
         )
     });
@@ -639,7 +621,7 @@ pub(crate) fn elevate_sig_handling_prio(
             }
             let scheduled = crate::schedule_generic_sys_task(esdp, target, Some(min_prio), || {
                 SysTask::new_generic(
-                    RemoteOp::PrioSig,
+                    ErtsProcSysTaskType::PrioSig,
                     [Term::atom(arinsal_term::atoms::FALSE), Term::NIL],
                 )
             });
@@ -671,10 +653,10 @@ fn run_request(
 
     use std::sync::atomic::Ordering;
     let p = &mut crate::CP::bif_p(c_p.cast());
-    if matches!(pending.ty(), RemoteOp::FlushTraceMessages) {
+    if matches!(pending.ty(), ErtsProcSysTaskType::FlushTraceMessages) {
         return p.process().erts_flush_trace_messages(esdp);
     }
-    if matches!(pending.ty(), RemoteOp::PrioSig) {
+    if matches!(pending.ty(), ErtsProcSysTaskType::PrioSig) {
         if pending.arg(0) == Term::atom(arinsal_term::atoms::FALSE) {
             raw::fetch_signals(&mut crate::CP::bif_p(c_p.cast()));
             pending.set_arg(0, Term::atom(arinsal_term::atoms::TRUE));
@@ -692,7 +674,7 @@ fn run_request(
         }
         return sig_reds;
     }
-    if matches!(pending.ty(), RemoteOp::FreeEtsFixation) {
+    if matches!(pending.ty(), ErtsProcSysTaskType::FreeEtsFixation) {
         return raw::execute_free_fixation(c_p, pending.arg(0).word() as usize);
     }
     // Port of erts/emulator/beam/erl_process.c:10829-10833 and 10878-10895 (execute_sys_tasks,
@@ -701,21 +683,23 @@ fn run_request(
     if raw::process_flags_word(c_p) & F_DISABLE_GC != 0
         && matches!(
             pending.ty(),
-            RemoteOp::CollectMajor | RemoteOp::CollectMinor | RemoteOp::CopyLiteralArea
+            ErtsProcSysTaskType::CollectMajor
+                | ErtsProcSysTaskType::CollectMinor
+                | ErtsProcSysTaskType::CopyLiteralArea
         )
     {
         // Only ERTS_PSTT_GC_MAJOR/MINOR charge a reduction for saving the task.
         let cost = i32::from(matches!(
             pending.ty(),
-            RemoteOp::CollectMajor | RemoteOp::CollectMinor
+            ErtsProcSysTaskType::CollectMajor | ErtsProcSysTaskType::CollectMinor
         ));
         raw::save_gc_task(c_p, pending, priority);
         return cost;
     }
-    let major = matches!(pending.ty(), RemoteOp::CollectMajor);
+    let major = matches!(pending.ty(), ErtsProcSysTaskType::CollectMajor);
     if matches!(
         pending.ty(),
-        RemoteOp::CollectMajor | RemoteOp::CollectMinor
+        ErtsProcSysTaskType::CollectMajor | ErtsProcSysTaskType::CollectMinor
     ) && (!*minor_gc || (!*major_gc && major))
         && raw::process_flags_word(c_p) & F_HIBERNATED == 0
     {
@@ -738,7 +722,7 @@ fn run_request(
     // already estimated that a normal-scheduler scan is too expensive. erts moves it
     // directly to dirty system execution, where `F_DIRTY_CHECK_CLA` scans without a
     // second maximum-reductions check.
-    if matches!(pending.ty(), RemoteOp::CopyLiteralArea) {
+    if matches!(pending.ty(), ErtsProcSysTaskType::CopyLiteralArea) {
         if pending.arg(0) == Term::atom(arinsal_term::atoms::TRUE) {
             raw::set_process_flag(c_p, F_DIRTY_CHECK_CLA, true);
             raw::save_dirty_task(c_p, pending);
@@ -760,7 +744,7 @@ fn run_request(
         return gc_reds
             + notify_sys_task_executed(c_p, esdp, pending, Term::atom(arinsal_term::atoms::OK));
     }
-    if matches!(pending.ty(), RemoteOp::CheckProcessCode) {
+    if matches!(pending.ty(), ErtsProcSysTaskType::CheckProcessCode) {
         let module = pending
             .arg(0)
             .as_atom()
@@ -799,8 +783,10 @@ pub(crate) fn execute_dirty_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerDat
     let mut tasks = raw::take_dirty_tasks(c_p);
     while let Some(pending) = tasks.pop() {
         let result = match pending.ty() {
-            RemoteOp::CopyLiteralArea => arinsal_term::atoms::OK,
-            RemoteOp::CollectMajor | RemoteOp::CollectMinor => arinsal_term::atoms::TRUE,
+            ErtsProcSysTaskType::CopyLiteralArea => arinsal_term::atoms::OK,
+            ErtsProcSysTaskType::CollectMajor | ErtsProcSysTaskType::CollectMinor => {
+                arinsal_term::atoms::TRUE
+            }
             _ => unreachable!("invalid dirty system task"),
         };
         notify_sys_task_executed(c_p, esdp, pending, Term::atom(result));
@@ -1072,15 +1058,15 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
             }
         };
         let result = match pending.ty() {
-            RemoteOp::PrioSig => {
+            ErtsProcSysTaskType::PrioSig => {
                 p.process().exit_permanent_sys_task_priority(priority);
                 arinsal_term::atoms::FALSE
             }
-            RemoteOp::FlushTraceMessages => {
+            ErtsProcSysTaskType::FlushTraceMessages => {
                 reds -= p.process().erts_flush_trace_messages(esdp);
                 arinsal_term::atoms::TRUE
             }
-            RemoteOp::CopyLiteralArea => arinsal_term::atoms::OK,
+            ErtsProcSysTaskType::CopyLiteralArea => arinsal_term::atoms::OK,
             _ => arinsal_term::atoms::FALSE,
         };
         reds -= notify_sys_task_executed(c_p, esdp, pending, Term::atom(result));

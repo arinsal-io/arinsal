@@ -2752,8 +2752,11 @@ impl BeamGlobalAssembler {
         // `safe_fragment_call`; we never return to it.
         a.emit(|e| e.pop_r(ARG2))?;
         a.emit(|e| e.and_ri(ARG2, -8))?;
-        // NATIVE_ERLANG_STACK with the RA frame layout: the CP is the whole frame.
+        // NATIVE_ERLANG_STACK: fake a call frame whose return address is the aligned CP.
         a.emit(|e| e.push_r(ARG2))?;
+        if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
+            a.emit(|e| e.push_r(super::beam_asm::register::FRAME_POINTER))?;
+        }
 
         a.mov_imm(ARG4, 0)?;
         a.jmp(raise_exception_shared)

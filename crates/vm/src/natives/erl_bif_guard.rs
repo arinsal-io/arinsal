@@ -84,7 +84,8 @@ fn trapping_length(p: &mut crate::CP<'_>, args: &mut [Term]) -> LengthOutcome {
         };
         args[1] = accumulator;
         p.heap_mut().abi.exc.freason = arinsal_term::exc::TRAP;
-        p.heap_mut().abi.fcalls = 0;
+        // Port of erts/emulator/beam/erl_bif_guard.c:300 (BUMP_ALL_REDS), OTP-29.1.1.
+        crate::natives::bif::bump_all_reds(p);
         return LengthOutcome::Trap;
     }
     if *cursor != Term::NIL {

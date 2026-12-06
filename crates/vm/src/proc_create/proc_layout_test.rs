@@ -30,7 +30,6 @@ fn process_allocation_layout() {
     eprintln!("{:<36} {:>8} {:>8}", "Field", "OTP", "Arinsal");
 
     let common_data = offset_of!(Process, heap.abi.ptab_data);
-    let sig_inq = offset_of!(Process, heap.abi.sig_inq_and_lock);
     let placed = native_fields! {
         "common.id", self_pid => 0;
         "common.refc", refc => 8;
@@ -98,9 +97,13 @@ fn process_allocation_layout() {
         "xstate", xstate => 628;
         "scheduler_data", scheduler_data => 744;
         "run_queue", run_queue => 752;
+        "sig_inq_contention_counter", sig_inq_contention_counter => 632;
+        "sig_inq", sig_inq => 640;
+        "sig_inq_buffers", sig_inq_buffers => 680;
+        "trace_msg_q", trace_msg_q => 688;
+        "lock", lock => 696;
         "paused_bif_timers", paused_bif_timers => 760;
     };
-    // Incoming::NATIVE_SIZE checks these offsets inside the native overlay.
     let overlays = [
         (
             "common.u.alive.started_interval",
@@ -119,11 +122,6 @@ fn process_allocation_layout() {
             Process::LT_MONITORS_OFFSET,
         ),
         ("common.u.alive.monitors", 56, Process::MONITORS_OFFSET),
-        ("sig_inq_contention_counter", 632, sig_inq),
-        ("sig_inq", 640, sig_inq + 8),
-        ("sig_inq_buffers", 680, sig_inq + 48),
-        ("trace_msg_q", 688, sig_inq + 56),
-        ("lock", 696, sig_inq + 64),
     ];
     for (field, otp, arinsal) in placed.into_iter().chain(overlays) {
         eprintln!("{field:<36} {otp:>8} {arinsal:>8}");

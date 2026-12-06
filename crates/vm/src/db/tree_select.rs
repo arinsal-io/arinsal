@@ -155,10 +155,10 @@ impl TableWriteGuard<'_> {
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
         let tb = self.db_table();
         let counters = &self.common().counters;
-        let roots = match self.storage_mut() {
-            StorageMut::Ordered(root) => (Some(root), None),
-            StorageMut::CATree(tree) => (None, Some(&*tree)),
-            StorageMut::Hash(_) => return Err(EtsError::BadArg),
+        let roots = if tb.is_tree_table() {
+            (Some(self.tree_mut()), None)
+        } else {
+            (None, Some(&*self.catree_mut()))
         };
         TableReadGuard::db_select_modify_tree_common(
             c_p,
@@ -183,12 +183,9 @@ impl TableReadGuard<'_> {
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
-        let Storage::CATree(tree) = self.storage() else {
-            return Err(EtsError::BadArg);
-        };
         Self::db_select_modify_tree_common(
             c_p,
-            (None, Some(tree)),
+            (None, Some(self.catree())),
             &self.common().counters,
             self.db_table(),
             matcher,
@@ -317,7 +314,17 @@ impl TableReadGuard<'_> {
         match keys {
             TreeKeys::Impossible => return Ok(end),
             TreeKeys::Bound(key) => {
-                self.try_for_matching(key, |object| visit(object).map(|_| ()))?;
+                // A bound key visits at most the object stored under it.
+                if self.db_table().is_tree_table() {
+                    if let Some(object) = self.tree().get(&self.common().counters, key, keypos) {
+                        visit(object)?;
+                    }
+                } else {
+                    self.catree()
+                        .with_matching(&self.common().counters, key, |object| {
+                            object.map_or(Ok(false), &mut visit)
+                        })?;
+                }
                 return Ok(end);
             }
             _ => {}
@@ -339,10 +346,10 @@ impl TableReadGuard<'_> {
             }
             Ok(stop)
         };
-        match self.storage() {
-            Storage::Ordered(root) => {
+        if self.db_table().is_tree_table() {
+            {
                 Node::scan_with_stack(
-                    root,
+                    self.tree(),
                     &self.common().counters,
                     backwards,
                     (after, start),
@@ -350,15 +357,15 @@ impl TableReadGuard<'_> {
                     &mut step,
                 )?;
             }
-            Storage::CATree(tree) => {
-                tree.scan(
+        } else {
+            {
+                self.catree().scan(
                     &self.common().counters,
                     backwards,
                     (after, start),
                     &mut step,
                 )?;
             }
-            Storage::Hash(_) => return Err(EtsError::BadArg),
         }
         Ok(end)
     }

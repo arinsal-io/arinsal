@@ -17,113 +17,12 @@ use std::sync::atomic::AtomicPtr;
 
 pub(crate) mod raw;
 
-// Port of erts/emulator/beam/erl_message.h:322 (ERTS_RECV_MARKER_BLOCK_SIZE)
-// and erl_proc_sig_queue.h:276 (ERTS_RECV_MARKER_PASS_MAX), OTP-29.1.1.
-const MARKER_SLOTS: usize = 8;
-const MARKER_PASS_MAX: i8 = 4;
+pub(crate) use arinsal_term::erl_proc_sig_queue::ReceiveMarkers;
+use arinsal_term::erl_proc_sig_queue::{
+    ERTS_RECV_MARKER_BLOCK_SIZE as MARKER_SLOTS, ERTS_RECV_MARKER_PASS_MAX as MARKER_PASS_MAX,
+};
 
 type Marker = RecvMarker;
-
-/// `ErtsRecvMarkerBlock`: the receive markers of a process, allocated when the first is.
-// Port of erts/emulator/beam/erl_message.h:324-332 (ErtsRecvMarkerBlock), OTP-29.1.1.
-#[repr(C)]
-pub(crate) struct ReceiveMarkers {
-    refs: [Term; MARKER_SLOTS],
-    marker: [Marker; MARKER_SLOTS],
-    free_ix: i8,
-    used_ix: i8,
-    unused: i8,
-    pending_set_save_ix: i8,
-    set_save_ix: i8,
-}
-
-impl ReceiveMarkers {
-    /// A block with marker 0 available and the rest on the free list.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:4102 (recv_marker_alloc_block),
-    // OTP-29.1.1.
-    fn new_block() -> Self {
-        let mut blk = Self {
-            refs: [Term::atom(arinsal_term::atoms::FREE); MARKER_SLOTS],
-            marker: Default::default(),
-            free_ix: 1,
-            used_ix: 0,
-            unused: 0,
-            pending_set_save_ix: -1,
-            set_save_ix: -1,
-        };
-        blk.marker[0].next_ix = 0;
-        blk.marker[0].prev_ix = 0;
-        for ix in 1..MARKER_SLOTS {
-            blk.marker[ix].next_ix = if ix == MARKER_SLOTS - 1 {
-                -1
-            } else {
-                ix as i8 + 1
-            };
-        }
-        blk
-    }
-
-    /// The index of the marker at `addr`.
-    fn ix_of(&self, addr: usize) -> usize {
-        let base = self.marker.as_ptr() as usize;
-        let ix = (addr - base) / std::mem::size_of::<Marker>();
-        debug_assert!(ix < MARKER_SLOTS && std::ptr::from_ref(&self.marker[ix]) as usize == addr);
-        ix
-    }
-
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
-    fn find(&self, id: Term) -> Option<usize> {
-        self.refs
-            .iter()
-            .position(|&term| arinsal_term::raw::eq_recv_mark_id(term, id))
-    }
-
-    /// `ERTS_PROC_SIG_RECV_MARK_CLEAR_PENDING_SET_SAVE__`.
-    fn clear_pending_set_save(&mut self) {
-        if self.pending_set_save_ix >= 0 {
-            let ix = self.pending_set_save_ix as usize;
-            debug_assert!(self.marker[ix].in_msgq == 0 && self.marker[ix].set_save != 0);
-            self.marker[ix].set_save = 0;
-            self.pending_set_save_ix = -1;
-        }
-    }
-
-    /// Return marker `ix` to the free list; `true` when it was the last allocated marker and
-    /// the block is to be freed.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3999 (recv_marker_deallocate),
-    // OTP-29.1.1.
-    fn deallocate(&mut self, ix: usize) -> bool {
-        debug_assert_eq!(self.marker[ix].mark_type, RECV_MARKER_TYPE_RECV);
-        let nix = self.marker[ix].next_ix;
-        if nix as usize == ix {
-            return true;
-        }
-        let pix = self.marker[ix].prev_ix;
-        if self.refs[ix] == Term::atom(arinsal_term::atoms::UNDEFINED) {
-            self.unused -= 1;
-        }
-        self.marker[pix as usize].next_ix = nix;
-        self.marker[nix as usize].prev_ix = pix;
-        if self.used_ix as usize == ix {
-            self.used_ix = nix;
-        }
-        self.marker[ix].next_ix = self.free_ix;
-        self.free_ix = ix as i8;
-        self.refs[ix] = Term::atom(arinsal_term::atoms::FREE);
-        false
-    }
-
-    #[cfg(any(test, feature = "pf-mem-counters"))]
-    pub(crate) fn len(&self) -> usize {
-        self.refs
-            .iter()
-            .filter(|&&term| {
-                term != Term::atom(arinsal_term::atoms::FREE)
-                    && term != Term::atom(arinsal_term::atoms::UNDEFINED)
-            })
-            .count()
-    }
-}
 
 /// `sig_qs.flags` bits of the prio queue (erl_process.h:1675-1677).
 pub(crate) const FS_PRIO_MQ_SAVE: u32 = 1 << 16;
@@ -1124,9 +1023,16 @@ mod tests {
             process
                 .c_p()
                 .bind_receive_marker(marker, Term::atom(arinsal_term::atoms::UNDEFINED));
-            let live = process
-                .recv_marker_block()
-                .map_or(0, |markers| markers.len());
+            let live = process.recv_marker_block().map_or(0, |markers| {
+                markers
+                    .refs
+                    .iter()
+                    .filter(|&&term| {
+                        term != Term::atom(arinsal_term::atoms::FREE)
+                            && term != Term::atom(arinsal_term::atoms::UNDEFINED)
+                    })
+                    .count()
+            });
             assert!(live <= MARKER_SLOTS);
             process.c_p().remove_message();
         }

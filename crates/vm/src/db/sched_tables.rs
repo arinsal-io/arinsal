@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler table lists), OTP-29.1.1.
 
 use super::{DbTable, SharedTable, count_external_identities, raw};
-use arinsal_term::{Atom, HeapAlloc, Term, TermBuilder, VecHeap};
+use arinsal_term::{Atom, HeapAlloc, Term, TermBuilder};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -207,12 +207,18 @@ impl DbTable {
     /// Count external pid, port, and reference terms retained by this table's objects.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_offheap), OTP-29.1.1.
     pub fn count_external_identities(&self, counts: &mut HashMap<(Atom, u32), usize>) {
-        let table = self.write();
-        let mut heap = VecHeap::new();
-        if let Ok(objects) = table.tab2list(&mut heap) {
-            for object in objects {
-                count_external_identities(object, counts);
-            }
-        }
+        let table = self.read();
+        let keypos = table.keypos();
+        let offset = if self.is_tree_table() || self.is_catree_table() {
+            super::TREE_DBTERM_OFFSET
+        } else {
+            super::HASH_DBTERM_OFFSET
+        };
+        (self.common().meth.db_foreach_offheap)(&table, &mut |object| {
+            let _ = object.with_term_for_filter(keypos, offset, |term, _| {
+                count_external_identities(term, counts);
+                Ok(())
+            });
+        });
     }
 }

@@ -34,11 +34,10 @@ pub(crate) fn printable_return_address(p: *const ProcessHeader, e: *const u64) -
     let mut scanner = e;
     debug_assert!(arinsal_term::is_cp(read_word(scanner, 0)));
     while scanner.addr() < stack_bottom.addr() {
-        // `erts_inspect_frame` in the RA layout reads the CP at frame[0].
-        let return_address = read_word(scanner, 0) as usize;
+        let (return_address, frame) = erts_inspect_frame(scanner);
         debug_assert!(arinsal_term::is_cp(return_address as u64));
         if let Some(kind) = crate::trace::TraceFrameKind::of(return_address) {
-            scanner = scanner.wrapping_add(arinsal_term::CP_WORDS + kind.data_words());
+            scanner = frame.wrapping_add(kind.data_words());
         } else {
             return return_address;
         }
@@ -46,6 +45,21 @@ pub(crate) fn printable_return_address(p: *const ProcessHeader, e: *const u64) -
 
     debug_assert!(false, "No continuation pointer on the process stack");
     0
+}
+
+/// Inspects an Erlang stack frame header, returning `(return_address, frame_body)`.
+// Port of erts/emulator/beam/beam_common.h:306-318 (erts_inspect_frame), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_inspect_frame(frame: *const u64) -> (usize, *const u64) {
+    debug_assert!(arinsal_term::is_cp(read_word(frame, 0)));
+    match arinsal_term::erts_frame_layout() {
+        arinsal_term::ErtsFrameLayout::Ra => (read_word(frame, 0) as usize, frame.wrapping_add(1)),
+        arinsal_term::ErtsFrameLayout::FpRa => {
+            let fp = read_word(frame, 0) as usize;
+            debug_assert!(fp == 0 || frame.addr() < fp);
+            (read_word(frame, 1) as usize, frame.wrapping_add(2))
+        }
+    }
 }
 
 /// `void copy_in_registers(Process *c_p, Eterm *reg)`: process_main's schedule-in load of

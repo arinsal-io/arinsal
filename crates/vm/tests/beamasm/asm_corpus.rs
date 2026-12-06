@@ -287,7 +287,7 @@ fn beamasm_compile_time_per_module() {
 }
 
 /// The process-wide fragments (`ga`), built once as the VM builds them.
-fn global_assembler() -> &'static BeamGlobalAssembler {
+pub(super) fn global_assembler() -> &'static BeamGlobalAssembler {
     GLOBAL_ASSEMBLER.get_or_init(|| {
         BeamGlobalAssembler::new(ProcessOffsets {
             state: arinsal_vm::PROCESS_STATE_OFFSET as u32,

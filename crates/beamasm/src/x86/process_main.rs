@@ -148,6 +148,12 @@ impl BeamGlobalAssembler {
                 a.emit(|e| e.mov_rm(ARG3, start_time))?;
             }
             a.bind(schedule)?;
+            if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
+                // Kill the current frame pointer so misc jobs during `erts_schedule` are not
+                // attributed to the function we were scheduled out of (process_main.cpp:234).
+                use super::beam_asm::register::FRAME_POINTER;
+                a.emit(|e| e.sub_rr(FRAME_POINTER, FRAME_POINTER))?;
+            }
             a.mov_imm(ARG1, 0)?;
             a.emit(|e| e.mov_rr(ARG2, C_P))?;
             a.runtime_call(addr(super::rt::erts_schedule as *const ()))?;

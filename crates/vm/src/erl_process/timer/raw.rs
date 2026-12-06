@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 use crate::drv::{Port, PortTimerReceiver};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
+use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
 use arinsal_term::message::{HeapFragment, NodeFragment, from_message_buffer, into_message_buffer};
 use arinsal_term::{Atom, Term};
 
@@ -53,13 +54,13 @@ impl crate::Process {
         // SAFETY: BTM was held when EXITING was set. Insertion and unlink check EXITING
         // under BTM before borrowing these fields, and pause/resume require MAIN.
         unsafe {
-            let tree = &mut *self.bif_timers_ptr();
+            let mut tree = BifTimerTree::new(&mut *self.bif_timers_ptr());
             if !tree.is_empty()
-                && !crate::erl_process::erts_cancel_bif_timers(esdp, tree, reds, yield_state)
+                && !crate::erl_process::erts_cancel_bif_timers(esdp, &mut tree, reds, yield_state)
             {
                 return false;
             }
-            if (*self.paused_bif_timers_ptr()).get().is_some() {
+            if !(*self.paused_bif_timers_ptr()).is_null() {
                 // erl_hl_timer.c (erts_destroy_paused_bif_timers).
                 let mut btm = self.lock_btm();
                 self.btm_fields(&mut btm).1.destroy();
@@ -1519,10 +1520,10 @@ pub(crate) struct PausedBifTimers {
     list: *mut PausedBifTimerNode,
 }
 
-/// `p->paused_bif_timers`: null, or the [`PausedBifTimers`] block a suspend allocated.
+/// `p->paused_bif_timers`, borrowed exclusively: null, or the [`PausedBifTimers`] block a
+/// suspend allocated.
 // Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
-#[repr(transparent)]
-pub(crate) struct PausedBifTimersPtr(*mut PausedBifTimers);
+pub(crate) struct PausedBifTimersPtr<'r>(&'r mut *mut ErtsPausedBifTimers);
 
 fn paused_timer_alloc<T>(value: T) -> *mut T {
     let size = size_of::<T>();
@@ -1544,11 +1545,18 @@ fn paused_timer_free<T>(block: *mut T) -> T {
     value
 }
 
-impl PausedBifTimersPtr {
-    /// The block while a suspend holds the timers.
+impl<'r> PausedBifTimersPtr<'r> {
+    /// The field `p->paused_bif_timers` as its owner borrows it.
+    pub(crate) fn new(field: &'r mut *mut ErtsPausedBifTimers) -> Self {
+        Self(field)
+    }
+
+    /// The block while a suspend holds the timers; erl_hl_timer.c completes
+    /// `ErtsPausedBifTimers` as [`PausedBifTimers`].
     pub(crate) fn get(&mut self) -> Option<&mut PausedBifTimers> {
-        // SAFETY: a non-null field owns its block; the `&mut` borrow comes from the BTM lock.
-        unsafe { self.0.as_mut() }
+        // SAFETY: a non-null field owns its block, a `PausedBifTimers` from `create`; the
+        // `&mut` borrow comes from the BTM lock.
+        unsafe { (*self.0).cast::<PausedBifTimers>().as_mut() }
     }
 
     /// The first pause: `erts_alloc(ERTS_ALC_T_PAUSED_TIMER, sizeof(ErtsPausedBifTimers))` with
@@ -1556,10 +1564,11 @@ impl PausedBifTimersPtr {
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers), OTP-29.1.1.
     pub(crate) fn create(&mut self) -> &mut PausedBifTimers {
         debug_assert!(self.0.is_null());
-        self.0 = paused_timer_alloc(PausedBifTimers {
+        *self.0 = paused_timer_alloc(PausedBifTimers {
             count: 1,
             list: std::ptr::null_mut(),
-        });
+        })
+        .cast();
         self.get().expect("just allocated")
     }
 
@@ -1567,8 +1576,8 @@ impl PausedBifTimersPtr {
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_destroy_paused_bif_timers, and the end of
     // erts_resume_paused_bif_timers), OTP-29.1.1.
     pub(crate) fn destroy(&mut self) {
-        let block = std::mem::replace(&mut self.0, std::ptr::null_mut());
-        let mut paused = paused_timer_free(block);
+        let block = std::mem::replace(self.0, std::ptr::null_mut());
+        let mut paused = paused_timer_free(block.cast::<PausedBifTimers>());
         while paused.pop().is_some() {}
     }
 }
@@ -1619,19 +1628,36 @@ pub(crate) struct PausedBtm {
     pub(crate) sid: usize,
 }
 
-/// An `erl_rbtree.h` tree of BIF timers; `I` names the instance (its link field). Transparent
-/// over the root, as the `ErtsBifTimers *` field of the process struct.
-#[repr(transparent)]
-pub(crate) struct Rbt<I: RbtInstance> {
-    root: Cell<*mut BifTimerNode>,
-    _instance: std::marker::PhantomData<I>,
+/// An `erl_rbtree.h` tree of BIF timers; `I` names the instance (its link field). As the
+/// `proc_btm_rbt_*(&p->bif_timers, ...)` / `btm_rbt_*(&srv->btm_tree, ...)` calls, it works on
+/// the `ErtsBifTimers *` root word its owner keeps, borrowed exclusively for `'r`.
+pub(crate) struct Rbt<'r, I: RbtInstance> {
+    root: &'r Cell<*mut ErtsBifTimers>,
+    _instance: PhantomData<(I, &'r mut *mut ErtsBifTimers)>,
 }
 
 /// `Process.bif_timers`, protected by `ERTS_PROC_LOCK_BTM`.
-pub(crate) type BifTimerTree = Rbt<ProcBtmRbt>;
+pub(crate) type BifTimerTree<'r> = Rbt<'r, ProcBtmRbt>;
 
 /// `srv->btm_tree`: the active BIF timers of one timer service by `refn`.
-pub(crate) type BtmTree = Rbt<BtmRbt>;
+pub(crate) type BtmTree<'r> = Rbt<'r, BtmRbt>;
+
+/// The `srv->btm_tree` root word of one timer service.
+#[derive(Default)]
+pub(crate) struct BtmTreeRoot(Cell<*mut ErtsBifTimers>);
+
+// SAFETY: the root and node links are touched only by the scheduler owning the service.
+unsafe impl Send for BtmTreeRoot {}
+
+impl BtmTreeRoot {
+    /// `&srv->btm_tree` as the tree its `btm_rbt_*` calls work on.
+    pub(crate) fn tree(&self) -> BtmTree<'_> {
+        Rbt {
+            root: &self.0,
+            _instance: PhantomData,
+        }
+    }
+}
 
 /// Stack cursor for one invocation of the process BIF-timer tree destruction walk.
 #[derive(Clone, Copy, Default)]
@@ -1677,20 +1703,25 @@ impl BifTimerYieldState {
 // unprocessed timer node that remains linked in the process tree.
 unsafe impl Send for BifTimerYieldState {}
 
-// SAFETY: the root and node links are only accessed under ERTS_PROC_LOCK_BTM (`Process.btm`) or
-// by the owning scheduler (btm).
-unsafe impl<I: RbtInstance> Send for Rbt<I> {}
-
-impl<I: RbtInstance> Default for Rbt<I> {
-    fn default() -> Self {
+impl<'r, I: RbtInstance> Rbt<'r, I> {
+    /// The tree rooted at `root`, as `&p->bif_timers` is passed to `proc_btm_rbt_*`.
+    pub(crate) fn new(root: &'r mut *mut ErtsBifTimers) -> Self {
         Self {
-            root: Cell::new(std::ptr::null_mut()),
-            _instance: std::marker::PhantomData,
+            root: Cell::from_mut(root),
+            _instance: PhantomData,
         }
     }
-}
 
-impl<I: RbtInstance> Rbt<I> {
+    /// The root node: erl_hl_timer.c completes `ErtsBifTimers` as the timer whose links are
+    /// in its `btm` part.
+    fn root(&self) -> *mut BifTimerNode {
+        self.root.get().cast()
+    }
+
+    fn set_root(&self, node: *mut BifTimerNode) {
+        self.root.set(node.cast());
+    }
+
     pub(crate) fn insert(&mut self, node: Pin<&mut BifTimerNode>) {
         // SAFETY: the caller owns a pinned timer node for the duration of insertion.
         let node = unsafe { Pin::get_unchecked_mut(node) as *mut BifTimerNode };
@@ -1733,7 +1764,7 @@ impl<I: RbtInstance> Rbt<I> {
         I::init_empty_tnode(node);
 
         let mut parent_node = std::ptr::null_mut();
-        let mut cursor = self.root.get();
+        let mut cursor = self.root();
         while !cursor.is_null() {
             parent_node = cursor;
             cursor = if refn_is_lt(node_key(node), node_key(cursor)) {
@@ -1747,7 +1778,7 @@ impl<I: RbtInstance> Rbt<I> {
         I::set_right(node, std::ptr::null_mut());
         I::set_red(node, true);
         if parent_node.is_null() {
-            self.root.set(node);
+            self.set_root(node);
         } else if refn_is_lt(node_key(node), node_key(parent_node)) {
             I::set_left(parent_node, node);
         } else {
@@ -1814,7 +1845,7 @@ impl<I: RbtInstance> Rbt<I> {
     // Port of erts/emulator/beam/erl_rbtree.h (rbt_lookup) as erl_hl_timer.c instantiates it
     // for proc_btm, OTP-29.1.1.
     fn lookup(&self, key: [u32; 3]) -> Option<*mut BifTimerNode> {
-        let mut x = self.root.get();
+        let mut x = self.root();
         while !x.is_null() {
             let x_key = node_key(x);
             if x_key == key {
@@ -1832,7 +1863,7 @@ impl<I: RbtInstance> Rbt<I> {
     /// `proc_btm_rbt_foreach` handing out the node pointers, for a worklist.
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_foreach), OTP-29.1.1.
     fn for_each_node(&self, mut op: impl FnMut(*mut BifTimerNode)) {
-        let mut node = self.root.get();
+        let mut node = self.root();
         if node.is_null() {
             return;
         }
@@ -1904,7 +1935,7 @@ impl<I: RbtInstance> Rbt<I> {
                 }
             }
         }
-        I::set_red(self.root.get(), false);
+        I::set_red(self.root(), false);
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_insert), OTP-29.1.1.
@@ -1916,7 +1947,7 @@ impl<I: RbtInstance> Rbt<I> {
         let p = I::parent(x);
         I::set_parent(y, p);
         if p.is_null() {
-            self.root.set(y);
+            self.set_root(y);
         } else if x == I::left(p) {
             I::set_left(p, y);
         } else {
@@ -1935,7 +1966,7 @@ impl<I: RbtInstance> Rbt<I> {
         let p = I::parent(x);
         I::set_parent(y, p);
         if p.is_null() {
-            self.root.set(y);
+            self.set_root(y);
         } else if x == I::right(p) {
             I::set_right(p, y);
         } else {
@@ -1949,7 +1980,7 @@ impl<I: RbtInstance> Rbt<I> {
     fn transplant(&self, old: *mut BifTimerNode, new: *mut BifTimerNode) {
         let p = I::parent(old);
         if p.is_null() {
-            self.root.set(new);
+            self.set_root(new);
         } else if old == I::left(p) {
             I::set_left(p, new);
         } else {
@@ -1960,7 +1991,7 @@ impl<I: RbtInstance> Rbt<I> {
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_delete), OTP-29.1.1.
     fn delete_fixup(&self, mut node: *mut BifTimerNode, mut p: *mut BifTimerNode) {
-        while node != self.root.get() && !I::is_red(node) {
+        while node != self.root() && !I::is_red(node) {
             if p.is_null() {
                 break;
             }
@@ -1988,7 +2019,7 @@ impl<I: RbtInstance> Rbt<I> {
                     I::set_red(p, false);
                     I::set_red(I::right(sibling), false);
                     self.rotate_left(p);
-                    node = self.root.get();
+                    node = self.root();
                     p = std::ptr::null_mut();
                 }
             } else {
@@ -2015,7 +2046,7 @@ impl<I: RbtInstance> Rbt<I> {
                     I::set_red(p, false);
                     I::set_red(I::left(sibling), false);
                     self.rotate_right(p);
-                    node = self.root.get();
+                    node = self.root();
                     p = std::ptr::null_mut();
                 }
             }
@@ -2024,10 +2055,10 @@ impl<I: RbtInstance> Rbt<I> {
     }
 }
 
-impl Rbt<ProcBtmRbt> {
+impl Rbt<'_, ProcBtmRbt> {
     /// Whether `p->bif_timers` has a root to destroy.
     pub(crate) fn is_empty(&self) -> bool {
-        self.root.get().is_null()
+        self.root().is_null()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2050,7 +2081,7 @@ impl Rbt<ProcBtmRbt> {
             debug_assert!(state.up);
             state.x.cast::<BifTimerNode>()
         } else {
-            self.root.get()
+            self.root()
         };
         if x.is_null() {
             return reds;
@@ -2063,7 +2094,7 @@ impl Rbt<ProcBtmRbt> {
             let p = P::parent(x);
             reds -= op(TimerPtr::of_bif_node(x), reds);
             if p.is_null() {
-                self.root.set(std::ptr::null_mut());
+                self.set_root(std::ptr::null_mut());
                 state.x = std::ptr::null_mut();
                 state.up = false;
                 return if reds <= 0 { 1 } else { reds };
@@ -2083,7 +2114,7 @@ impl Rbt<ProcBtmRbt> {
                     let p = P::parent(x);
                     reds -= op(TimerPtr::of_bif_node(x), reds);
                     if p.is_null() {
-                        self.root.set(std::ptr::null_mut());
+                        self.set_root(std::ptr::null_mut());
                         state.x = std::ptr::null_mut();
                         state.up = false;
                         return if reds <= 0 { 1 } else { reds };
@@ -2123,7 +2154,7 @@ impl Rbt<ProcBtmRbt> {
                 let p = P::parent(x);
                 reds -= op(TimerPtr::of_bif_node(x), reds);
                 if p.is_null() {
-                    self.root.set(std::ptr::null_mut());
+                    self.set_root(std::ptr::null_mut());
                     state.x = std::ptr::null_mut();
                     state.up = false;
                     return if reds <= 0 { 1 } else { reds };
@@ -2180,7 +2211,7 @@ impl Rbt<ProcBtmRbt> {
     /// Traverse each timer without an auxiliary stack.
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_foreach), OTP-29.1.1.
     pub(crate) fn for_each(&self, mut op: impl FnMut(u64)) {
-        let mut node = self.root.get();
+        let mut node = self.root();
         if node.is_null() {
             return;
         }
@@ -2435,7 +2466,7 @@ mod tests {
     }
 
     fn validate_tree(tree: &BifTimerTree) {
-        let root = tree.root.get();
+        let root = tree.root();
         assert!(!P::is_red(root));
         assert_eq!(P::parent(root), std::ptr::null_mut());
         let count = validate(root, None, None).1;
@@ -2455,7 +2486,8 @@ mod tests {
 
     #[test]
     fn intrusive_process_tree_insert_delete_fixups_preserve_invariants() {
-        let mut tree = BifTimerTree::default();
+        let mut root = std::ptr::null_mut();
+        let mut tree = BifTimerTree::new(&mut root);
         let mut nodes = (1..=2_000)
             .map(|key| Box::pin(BifTimerNode::new([key, 0, 0], Term::NIL)))
             .collect::<Vec<_>>();
@@ -2479,7 +2511,8 @@ mod tests {
     #[test]
     fn process_tree_destroy_walk_resumes_at_the_saved_post_order_cursor() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut tree = BifTimerTree::default();
+        let mut root = std::ptr::null_mut();
+        let mut tree = BifTimerTree::new(&mut root);
         // exit_cancel reads the containing timer's `roflgs`: the nodes live in timers.
         let timers = (1..=127u64)
             .map(|key| bif_timer(key, 100, key as usize % 8 + 1, 0))
@@ -2490,7 +2523,7 @@ mod tests {
         }
 
         let mut expected = Vec::new();
-        post_order(tree.root.get(), &mut expected);
+        post_order(tree.root(), &mut expected);
         let mut actual = Vec::new();
         let mut cancel = |timer: TimerPtr| {
             let key = timer.refn_value();
@@ -2537,7 +2570,8 @@ mod tests {
                 timer
             })
             .collect::<Vec<_>>();
-        let mut tree = BifTimerTree::default();
+        let mut root = std::ptr::null_mut();
+        let mut tree = BifTimerTree::new(&mut root);
         for timer in &timers {
             tree.insert(timer.btm_mut());
         }

@@ -20,7 +20,7 @@ use arinsal_term::message::{MessageData, MessageWords, NodeFragment, OwnedSignal
 use arinsal_term::{Term, atoms};
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
-use raw::BtmTree;
+use raw::BtmTreeRoot;
 pub(crate) use raw::{
     BifTimerTree, PausedBifTimers, PausedBifTimersPtr, TimerPtr, handle_canceled_queue,
     queue_canceled_timer,
@@ -709,7 +709,7 @@ pub(crate) struct TimerService {
     /// `srv->time_tree`: representative timer nodes too far ahead for the wheel.
     time_tree: TimerTree,
     /// `srv->btm_tree`: the BIF timers started with a reference, by `refn`.
-    btm_tree: BtmTree,
+    btm_tree: BtmTreeRoot,
     next_timeout: Cell<Option<TimerPtr>>,
     yielding: ErtsYieldingTimeoutState,
     /// Wheel node set at the earliest time-tree timeout.
@@ -722,7 +722,7 @@ pub(crate) fn erts_create_timer_service(current: u64) -> &'static TimerService {
     let service = Box::leak(Box::new(TimerService {
         canceled_queue: CanceledTimerQueue::new(),
         time_tree: TimerTree::new(),
-        btm_tree: BtmTree::default(),
+        btm_tree: BtmTreeRoot::default(),
         next_timeout: Cell::new(None),
         yielding: ErtsYieldingTimeoutState {
             root: Cell::new(None),
@@ -763,10 +763,10 @@ impl TimerService {
         );
         // init_btm_specifics: `btm_rbt_insert(&esdp->timer_service->btm_tree, tmr)`.
         debug_assert!(
-            self.btm_tree.lookup_timer(refn).is_none(),
+            self.btm_tree.tree().lookup_timer(refn).is_none(),
             "duplicate timer ref"
         );
-        self.btm_tree.insert_timer(index);
+        self.btm_tree.tree().insert_timer(index);
         self.set_timer(esdp, index, tw_bif_timer_timeout, position.pos);
         index
     }
@@ -986,7 +986,7 @@ fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, in
         }
         drop(index.btm().take_buffer());
     }
-    service.btm_tree.delete_timer(index);
+    service.btm_tree.tree().delete_timer(index);
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (hlt_proc_timeout), OTP-29.1.1.
@@ -1013,9 +1013,9 @@ fn proc_timeout_common(index: TimerPtr) -> bool {
             {
                 return false;
             }
-            process.sig_inq().take_receive_lock();
+            process.take_receive_lock();
             let state = process.proc_state().load(Ordering::Acquire);
-            process.sig_inq().release_receive_lock();
+            process.release_receive_lock();
             if state & (crate::psflg::ACTIVE | crate::psflg::EXITING) == 0 {
                 process.schedule_process(Some(state), 0);
             }
@@ -1125,7 +1125,7 @@ impl TimerService {
     /// The BIF timer of `refn` while still set: in `btm_tree` (`btm_rbt_lookup`) until it
     /// times out or its cancel is cleaned up.
     fn lookup_bif_timer(&self, refn: [u32; 3]) -> Option<TimerPtr> {
-        self.btm_tree.lookup_timer(refn)
+        self.btm_tree.tree().lookup_timer(refn)
     }
 
     /// Inserts the timer's process-tree node under the receiver's BTM lock.
@@ -1157,7 +1157,7 @@ impl TimerService {
         esdp: &crate::ErtsSchedulerData,
         index: TimerPtr,
     ) {
-        self.btm_tree.delete_timer(index);
+        self.btm_tree.tree().delete_timer(index);
         drop(index.btm().take_buffer());
         self.cancel_timer(esdp, index);
         index.destroy();
@@ -1186,7 +1186,7 @@ impl TimerService {
         if !cancel {
             return Some(remaining);
         }
-        self.btm_tree.delete_timer(index);
+        self.btm_tree.tree().delete_timer(index);
         if unlinked {
             let last = index.get().release_reference();
             debug_assert!(!last, "the wheel still retains the timer");
@@ -1210,7 +1210,7 @@ impl TimerService {
     ) {
         debug_assert_eq!(Some(index.sid() - 1), esdp.worker);
         if index.is_bif_timer() {
-            self.btm_tree.delete_timer(index);
+            self.btm_tree.tree().delete_timer(index);
         }
         if index.wheel_active() {
             self.cancel_timer(esdp, index);
@@ -1225,7 +1225,7 @@ impl TimerService {
     // message is reported), OTP-29.1.1.
     pub(crate) fn bif_timer_messages(&self) -> Vec<Term> {
         let mut messages = Vec::new();
-        self.btm_tree.for_each_timer(|index| {
+        self.btm_tree.tree().for_each_timer(|index| {
             let node = index.btm().get_ref();
             if node.is_active() {
                 messages.push(node.message());
@@ -1675,7 +1675,11 @@ mod tests {
         {
             let process = process.ptr();
             let mut btm = process.lock_btm();
-            TimerService::link_bif_target(timer, process.inc_refc(), process.bif_timers(&mut btm));
+            TimerService::link_bif_target(
+                timer,
+                process.inc_refc(),
+                &mut process.bif_timers(&mut btm),
+            );
         }
         let copied = timer.btm().message();
         assert_ne!(copied, message);
@@ -1683,7 +1687,6 @@ mod tests {
 
         wheel.bump_timers(10);
         let node = process
-            .sig_inq()
             .fetch_first(process.proc_state())
             .0
             .expect("timer message");

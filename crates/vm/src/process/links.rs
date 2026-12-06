@@ -127,7 +127,7 @@ impl crate::CP<'_> {
         let nodedown = Term::atom(arinsal_term::atoms::NODEDOWN);
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let state = self.heap().abi.state.load(Ordering::Relaxed);
-        let mut messages = crate::SignalQueue::new_unbound();
+        let mut messages = crate::ErtsSignalInQueue::new_unbound();
         messages.init();
         for _ in 0..count {
             let message =

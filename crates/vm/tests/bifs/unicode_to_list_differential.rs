@@ -58,3 +58,59 @@ reds(A, E) ->
         .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+#[test]
+fn unicode_trap_reductions_match_otp() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(unicode_trap_reductions_diff).
+-export([run/0]).
+
+measure(Prep, Fun) ->
+    Parent = self(),
+    spawn_opt(fun() ->
+        In = Prep(),
+        erlang:yield(),
+        {reductions, R0} = process_info(self(), reductions),
+        _ = Fun(In),
+        {reductions, R1} = process_info(self(), reductions),
+        Parent ! {done, R1 - R0}
+    end, [{min_heap_size, 2000000}, {min_bin_vheap_size, 2000000}]),
+    receive {done, Delta} -> Delta end.
+
+run() ->
+    Sizes = [1000, 30000, 100000],
+    [begin
+        AsciiList = fun() -> lists:duplicate(N, $a) end,
+        AsciiBin = fun() -> binary:copy(<<"a">>, N) end,
+        Utf8List = fun() -> lists:duplicate(N, 16#e9) end,
+        Utf8Bin = fun() -> binary:copy(<<16#e9/utf8>>, N) end,
+        Latin1Bin = fun() -> binary:copy(<<233>>, N) end,
+        {N, [
+            {c2l_1_ascii_list, measure(AsciiList, fun(In) -> unicode:characters_to_list(In) end)},
+            {c2l_1_ascii_bin, measure(AsciiBin, fun(In) -> unicode:characters_to_list(In) end)},
+            {c2l_1_utf8_bin, measure(Utf8Bin, fun(In) -> unicode:characters_to_list(In) end)},
+            {c2l_2_utf8_list, measure(AsciiList, fun(In) -> unicode:characters_to_list(In, utf8) end)},
+            {c2l_2_latin1_bin, measure(Latin1Bin, fun(In) -> unicode:characters_to_list(In, latin1) end)},
+            {c2b_1_ascii_list, measure(AsciiList, fun(In) -> unicode:characters_to_binary(In) end)},
+            {c2b_1_utf8_list, measure(Utf8List, fun(In) -> unicode:characters_to_binary(In) end)},
+            {c2b_2_utf8_list, measure(AsciiList, fun(In) -> unicode:characters_to_binary(In, utf8) end)},
+            {c2b_2_latin1_list, measure(Utf8List, fun(In) -> unicode:characters_to_binary(In, latin1) end)},
+            {c2b_2_latin1_bin, measure(Latin1Bin, fun(In) -> unicode:characters_to_binary(In, latin1) end)}
+        ]}
+    end || N <- Sizes].
+"#;
+    let beam = reference
+        .compile_named("unicode_trap_reductions_diff", source, &[])
+        .unwrap();
+    reference
+        .load("unicode_trap_reductions_diff", &beam)
+        .unwrap();
+    let expected = reference.call("unicode_trap_reductions_diff", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("unicode_trap_reductions_diff", "run", &[], 1)
+        .unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}

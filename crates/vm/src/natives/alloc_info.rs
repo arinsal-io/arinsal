@@ -107,7 +107,7 @@ fn erts_request_alloc_info(
         && names.iter().any(|name| {
             *name == "test_alloc" || arinsal_alloc::typed::allocator_names().contains(name)
         }))
-    .then(|| MemorySources::gather(p.process()));
+    .then(MemorySources::gather);
     let configured = arinsal_args::active_allocator_options();
     let allocators = names
         .into_iter()

@@ -6,11 +6,10 @@
 //! unlinked by `fetch_sys_task`, spliced by `erts_set_gc_state`, and the `dirty_sys_tasks`
 //! list of `save_dirty_task`), OTP-29.1.1.
 
-use super::ErtsProcSysTaskQs;
-use crate::signals::RemoteOp;
+use super::{ErtsProcSysTaskQs, ErtsProcSysTaskType};
+use crate::{ErlOffHeap, Term, copy_struct, raw::BlockHeap, size_object};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_term::{ErlOffHeap, Term, copy_struct, raw::BlockHeap, size_object};
 use std::mem::MaybeUninit;
 use std::ptr::{NonNull, null_mut};
 use std::sync::OnceLock;
@@ -24,7 +23,7 @@ pub const ERTS_MAX_PROC_SYS_TASK_ARGS: usize = 2;
 pub struct ErtsProcSysTask {
     next: *mut ErtsProcSysTask,
     prev: *mut ErtsProcSysTask,
-    ty: RemoteOp,
+    ty: ErtsProcSysTaskType,
     prio: Term,
     requester: Term,
     reply_tag: Term,
@@ -37,7 +36,7 @@ pub struct ErtsProcSysTask {
 
 impl ErtsProcSysTask {
     /// `st->type`.
-    pub fn ty(&self) -> RemoteOp {
+    pub fn ty(&self) -> ErtsProcSysTaskType {
         self.ty
     }
     /// `st->prio`: the priority atom of a `request_system_task` task, `NIL` otherwise.
@@ -87,7 +86,7 @@ impl SysTask {
     // Port of erts/emulator/beam/erl_process.c (request_system_task, erts_schedule_cla_gc,
     // schedule_generic_sys_task), OTP-29.1.1.
     pub fn new(
-        ty: RemoteOp,
+        ty: ErtsProcSysTaskType,
         prio: Term,
         requester: Term,
         reply_tag: Term,
@@ -146,7 +145,7 @@ impl SysTask {
     /// ERTS_PROC_SYS_TASK_SIZE(0))` with `NIL` requester, reply tag and request id, and `arg0`,
     /// `arg1` stored as they are (immediates, or a pointer word from [`Self::pointer_arg`]).
     // Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
-    pub fn new_generic(ty: RemoteOp, arg: [Term; ERTS_MAX_PROC_SYS_TASK_ARGS]) -> Self {
+    pub fn new_generic(ty: ErtsProcSysTaskType, arg: [Term; ERTS_MAX_PROC_SYS_TASK_ARGS]) -> Self {
         Self::alloc(
             ErtsProcSysTask {
                 next: null_mut(),
@@ -409,7 +408,7 @@ const PROC_SYS_TASK_QUEUES_PREALC_SZ: usize = if cfg!(debug_assertions) {
 /// `init_proc_sys_task_queues_alloc()`, run by `erts_init_scheduling` after thread progress is
 /// set up.
 // Port of erts/emulator/beam/erl_process.c:6102 (erts_init_scheduling), OTP-29.1.1.
-pub(crate) fn init_proc_sys_task_queues_alloc(schedulers: usize) {
+pub fn init_proc_sys_task_queues_alloc(schedulers: usize) {
     let pool = SspaPool::new(
         size_of::<ErtsProcSysTaskQs>(),
         PROC_SYS_TASK_QUEUES_PREALC_SZ,
@@ -472,7 +471,7 @@ impl SysTaskQsRef {
     }
 
     /// The pointer stored in `ERTS_PSD_DELAYED_GC_TASK_QS`.
-    pub(crate) fn into_raw(self) -> *mut ErtsProcSysTaskQs {
+    pub fn into_raw(self) -> *mut ErtsProcSysTaskQs {
         let qs = self.0.as_ptr();
         std::mem::forget(self);
         qs
@@ -480,7 +479,7 @@ impl SysTaskQsRef {
 
     /// # Safety
     /// `qs` came from [`Self::into_raw`] and is handed over to the caller.
-    pub(crate) unsafe fn from_raw(qs: *mut ErtsProcSysTaskQs) -> Self {
+    pub unsafe fn from_raw(qs: *mut ErtsProcSysTaskQs) -> Self {
         // SAFETY: the caller hands over a live block.
         Self(unsafe { NonNull::new_unchecked(qs) })
     }

@@ -46,6 +46,9 @@ const ALIGN: usize = 8;
 /// Allocated block header size (`ABLK_HDR_SZ = offsetof(Block_t, u)` = 8 B on 64-bit).
 /// Port of erts/emulator/beam/erl_alloc_util.c:202 (`ABLK_HDR_SZ`), OTP-29.1.1.
 pub(crate) const BLOCK_HEADER: usize = WORD;
+/// Allocation origin tag size (`sizeof(alcu_atag_t) == sizeof(UWord[2])` = 16 B on 64-bit).
+/// Port of erts/emulator/beam/erl_alloc_util.c:169,213,816 (`BLK_ATAG_SZ`), OTP-29.1.1.
+const ATAG_SIZE: usize = 2 * WORD;
 const FOOTER: usize = WORD;
 const ALLOCATOR_COUNT: usize = 11;
 const FREE: usize = 1;
@@ -344,6 +347,8 @@ pub struct AllocUtilOptions {
     pub acful: usize,
     /// Minimum free block size retained in the pool (`acfml`).
     pub acfml: usize,
+    /// Reserve per-block allocation origin tag (`BLK_ATAG_SZ = sizeof(alcu_atag_t)`).
+    pub atags: bool,
 }
 
 impl Default for AllocUtilOptions {
@@ -366,6 +371,7 @@ impl Default for AllocUtilOptions {
             acnl: 0,
             acfml: 0,
             cpool: None,
+            atags: false,
         }
     }
 }
@@ -1288,7 +1294,7 @@ impl AllctrState {
     // Port of erts/emulator/beam/erl_alloc_util.c (do_erts_alcu_alloc), OTP-29.1.1.
     #[inline]
     pub(crate) fn alloc_block(&mut self, size: usize) -> Result<usize, AllocError> {
-        let block_size = block_size(size, self.strategy)?;
+        let block_size = block_size(size, self.strategy, self.options.atags)?;
         if block_size >= self.sbct() {
             return self.alloc_sbc(block_size);
         }
@@ -1982,7 +1988,7 @@ impl AllctrState {
                 return Err(AllocError::InvalidAllocation);
             }
             let crr = self.crr(blk_to_sbc(blk));
-            let new_block_size = block_size(size, self.strategy)?;
+            let new_block_size = block_size(size, self.strategy, self.options.atags)?;
             let used_size = SBC_HEADER
                 .checked_add(BLOCK_HEADER)
                 .and_then(|used| used.checked_add(size))
@@ -2034,7 +2040,7 @@ impl AllctrState {
                 });
         }
 
-        let new_block_size = block_size(size, self.strategy)?;
+        let new_block_size = block_size(size, self.strategy, self.options.atags)?;
         if sbc {
             let old_block_size = header & SBC_BLK_SZ_MASK;
             if old_block_size == 0 {
@@ -2086,7 +2092,7 @@ impl AllctrState {
             return Err(AllocError::InvalidAllocation);
         }
         let crr = self.crr(ablk_to_mbc(blk, header));
-        let block_size = block_size(size, self.strategy)?;
+        let block_size = block_size(size, self.strategy, self.options.atags)?;
         if busy.is_some() {
             // A pooled carrier cannot be used for the new block while it is BUSY.
             let new_blk = self.alloc_mbc_blk(block_size)?;
@@ -4513,9 +4519,11 @@ fn align_to_unit(n: usize, unit: usize) -> Result<usize, AllocError> {
         .map(|v| v & !(unit - 1))
         .ok_or(AllocError::Overflow)
 }
-fn block_size(n: usize, strategy: Strategy) -> Result<usize, AllocError> {
+// Port of erts/emulator/beam/erl_alloc_util.c:213-218 (`BLK_ATAG_SZ`, `UMEMSZ2BLKSZ`), OTP-29.1.1.
+fn block_size(n: usize, strategy: Strategy, atags: bool) -> Result<usize, AllocError> {
+    let overhead = BLOCK_HEADER + if atags { ATAG_SIZE } else { 0 };
     align_up(
-        BLOCK_HEADER
+        overhead
             .checked_add(n)
             .ok_or(AllocError::Overflow)?
             .max(min_block_size(strategy)),
@@ -4544,6 +4552,16 @@ mod tests {
         similar_asserts::assert_eq!(MBC_HEADER, 352);
         similar_asserts::assert_eq!(AOFF_MBC_HEADER, 424);
         similar_asserts::assert_eq!(AOFF_ROOT_WORD * WORD, 408);
+        similar_asserts::assert_eq!(ATAG_SIZE, 2 * WORD);
+        similar_asserts::assert_eq!(
+            block_size(200_032, Strategy::BestFit, false).unwrap(),
+            200_040
+        );
+        similar_asserts::assert_eq!(
+            block_size(200_032, Strategy::BestFit, true).unwrap(),
+            200_056
+        );
+        similar_asserts::assert_eq!(block_size(16, Strategy::BestFit, true).unwrap(), 64);
     }
     #[test]
     fn aoff_carrier_header_holds_block_root_and_order() {
@@ -4829,7 +4847,7 @@ mod tests {
         allocator.free(small).unwrap();
         allocator.free(fitting).unwrap();
         similar_asserts::assert_eq!(
-            allocator.choose_free(block_size(400, Strategy::GoodFit).unwrap()),
+            allocator.choose_free(block_size(400, Strategy::GoodFit, false).unwrap()),
             Some(fitting_offset)
         );
         allocator.validate().unwrap();

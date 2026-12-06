@@ -481,11 +481,18 @@ fn mfa_address(mfa: &'static ErtsCodeMfa) -> u64 {
     std::ptr::from_ref(mfa) as u64
 }
 
-/// `TEST_YIELD_RETURN_OFFSET` for the `RA` frame layout without code allocation tags
+/// `TEST_YIELD_RETURN_OFFSET` without code allocation tags
 /// (`erts_alcu_enable_code_atags` is an undocumented `+M` option Arinsal does not have).
-// Port of erts/emulator/beam/jit/x86/instr_common.cpp:3199-3202, OTP-29.1.1.
-pub const TEST_YIELD_RETURN_OFFSET: u32 =
-    crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE as u32 + 16;
+// Port of erts/emulator/beam/jit/x86/instr_common.cpp:3200-3203, OTP-29.1.1.
+pub fn test_yield_return_offset() -> u32 {
+    crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE as u32
+        + 16
+        + if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
+            4
+        } else {
+            0
+        }
+}
 
 impl BeamGlobalAssembler {
     /// The labels of every fragment declared up front, so global functions can refer to each
@@ -735,15 +742,13 @@ impl BeamGlobalAssembler {
         // ARG3 to words needed, cancelling the S_RESERVED of the GC check (the GC adds it).
         a.emit(|e| e.sub_rr(ARG3, HTOP))?;
         a.emit(|e| e.shr_ri(ARG3, 3))?;
-        a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, -(arinsal_term::S_RESERVED as i32))))?;
+        a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, -(arinsal_term::s_reserved() as i32))))?;
         // Our return address in c_p->i, to tell where we crashed during GC.
-        const {
-            assert!(matches!(
-                super::beam_asm::FRAME_LAYOUT,
-                super::beam_asm::FrameLayout::Ra
-            ))
+        let ra_disp = match super::beam_asm::erts_frame_layout() {
+            super::beam_asm::FrameLayout::Ra => 0,
+            super::beam_asm::FrameLayout::FpRa => 8,
         };
-        a.emit(|e| e.mov_rm(RET, qword_ptr(arinsal_x64::enc::RSP, 0)))?;
+        a.emit(|e| e.mov_rm(RET, qword_ptr(arinsal_x64::enc::RSP, ra_disp)))?;
         a.emit(|e| e.mov_mr(process_ref(process::I, 8), RET))?;
         a.emit_enter_runtime(Update::STACK.union(Update::HEAP))?;
         a.emit(|e| e.mov_rr(ARG1, C_P))?;
@@ -782,12 +787,9 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.pop_r(ARG2))?;
         a.emit(|e| e.and_ri(ARG2, !CPMASK))?;
         a.emit(|e| e.push_r(ARG2))?;
-        const {
-            assert!(matches!(
-                super::beam_asm::FRAME_LAYOUT,
-                super::beam_asm::FrameLayout::Ra
-            ))
-        };
+        if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
+            a.emit(|e| e.push_r(super::beam_asm::register::FRAME_POINTER))?;
+        }
         let label = self.label(GlobalLabels::RaiseExceptionShared);
         self.asm.jmp(label)
     }
@@ -850,7 +852,7 @@ impl BeamGlobalAssembler {
     // (emit_i_test_yield_shared), OTP-29.1.1.
     pub fn emit_i_test_yield_shared(&mut self) -> Result<(), AsmError> {
         let mfa_offset =
-            -(TEST_YIELD_RETURN_OFFSET as i32) - core::mem::size_of::<ErtsCodeMfa>() as i32;
+            -(test_yield_return_offset() as i32) - core::mem::size_of::<ErtsCodeMfa>() as i32;
         let arity_offset = core::mem::offset_of!(ErtsCodeMfa, arity) as i32;
         let a = &mut self.asm;
         a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, mfa_offset)))?;

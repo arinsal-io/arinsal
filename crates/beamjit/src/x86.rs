@@ -15,7 +15,7 @@
 
 use crate::beam_asm::{CompileError, beam_load_emit_op, with_transform_arena};
 use arinsal_beam::BeamFile;
-use arinsal_beamasm::beam_asm::AsmError;
+use arinsal_beamasm::beam_asm::{AsmError, FrameLayout, set_erts_frame_layout};
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 use arinsal_beamasm::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler};
 use arinsal_beamasm::common::args::ArgVal;
@@ -73,12 +73,17 @@ pub struct BeamAsmStubs {
 ///
 /// `offsets` are the VM's `offsetof(Process, ...)` values the fragments compile in
 /// (`arinsal_vm::PROCESS_STATE_OFFSET`, `PROCESS_SIGQ_SAVE_OFFSET`, `ERTS_MESSAGE_TERM_OFFSET`).
-pub fn beamasm_init(offsets: ProcessOffsets, dump: bool) -> Result<BeamAsm, AsmError> {
+pub fn beamasm_init(
+    offsets: ProcessOffsets,
+    dump: bool,
+    frame_layout: FrameLayout,
+) -> Result<BeamAsm, AsmError> {
     use arinsal_beamops::beam_opcodes::{
         op_continue_exit, op_i_apply_only, op_i_call_trace_return, op_i_return_to_trace,
         op_normal_exit, op_return_trace,
     };
     use arinsal_term::{Term, atoms};
+    set_erts_frame_layout(frame_layout);
     let mut bga = BeamGlobalAssembler::new_with_logger(offsets, dump)?;
     let global_code = bga.codegen()?;
     let operands = [

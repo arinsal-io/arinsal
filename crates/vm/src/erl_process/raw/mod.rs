@@ -7,7 +7,6 @@ use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, Ordering};
 
 // Port of erts/emulator/beam/erl_gc.c:198-201 (dirty_gc), OTP-29.1.1.
 struct DirtyGc {
@@ -87,42 +86,21 @@ impl DerefMut for SchdlrSspndLocked {
 }
 
 // Port of erts/emulator/beam/erl_process.c:196 (schdlr_sspnd), OTP-29.1.1.
-static SCHDLR_SSPND: OnceLock<AtomicPtr<()>> = OnceLock::new();
-
-pub(super) fn init_scheduler_suspend(state: ErtsSchedSuspend) {
-    let ptr = std::ptr::from_mut(Box::leak(Box::new(state))).cast();
-    assert!(SCHDLR_SSPND.set(AtomicPtr::new(ptr)).is_ok());
-}
+static SCHDLR_SSPND: ErtsSchedSuspend = ErtsSchedSuspend::new();
 
 pub(super) fn schdlr_sspnd() -> &'static ErtsSchedSuspend {
-    let state = SCHDLR_SSPND
-        .get()
-        .expect("scheduler suspend state initialized");
-    // SAFETY: the single runtime installed a permanent ErtsSchedSuspend at startup. Its mutex serializes all access to the process lists and counts.
-    unsafe { &*state.load(Ordering::Relaxed).cast::<ErtsSchedSuspend>() }
+    &SCHDLR_SSPND
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:84-86 (dirty signal handlers), OTP-29.1.1.
-static ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS: OnceLock<AtomicPtr<()>> = OnceLock::new();
+static ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS: OnceLock<DirtySignalHandlers> = OnceLock::new();
 
 pub(super) fn init_dirty_signal_handlers(handlers: DirtySignalHandlers) {
-    let ptr = std::ptr::from_mut(Box::leak(Box::new(handlers))).cast();
-    assert!(
-        ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS
-            .set(AtomicPtr::new(ptr))
-            .is_ok()
-    );
+    assert!(ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.set(handlers).is_ok());
 }
 
 pub(super) fn dirty_signal_handlers() -> Option<&'static DirtySignalHandlers> {
-    let handlers = ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.get()?;
-    // SAFETY: startup published a permanent block . Its three
-    // references keep the dirty-system-process targets live for the lifetime of the runtime.
-    Some(unsafe {
-        &*handlers
-            .load(Ordering::Relaxed)
-            .cast::<DirtySignalHandlers>()
-    })
+    ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.get()
 }
 
 // Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_set_reader_group), OTP-29.1.1.

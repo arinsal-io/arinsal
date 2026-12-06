@@ -43,7 +43,7 @@ pub(crate) fn erts_hibernate(p: &mut crate::CP<'_>, regs: &mut [Term], arity: us
     // clear `ERTS_PSFLG_ACTIVE`. Fetch returns `sig_qs.mq_len`.
     if raw::hibernate_mq_empty_after_fetch(p, false) {
         raw::set_process_fvalue(p, Term::NIL);
-        raw::garbage_collect_hibernate_arg_reg(p, arity, true);
+        raw::erts_garbage_collect_hibernate(p);
         raw::hibernate_mq_empty_after_fetch(p, true);
     }
 
@@ -157,7 +157,11 @@ pub extern "C" fn handle_error(
         );
         let handler = crate::native_bridge::next_catch(p, reg);
         if handler != 0 {
-            p.heap_mut().abi.stop = p.heap().abi.stop.wrapping_add(arinsal_term::CP_WORDS);
+            if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
+                let saved_fp = crate::raw::beam_common_ffi::read_word(p.heap().abi.stop, 0);
+                p.heap_mut().abi.frame_pointer = saved_fp as *mut u64;
+            }
+            p.heap_mut().abi.stop = p.heap().abi.stop.wrapping_add(arinsal_term::erts_cp_size());
             p.heap_mut().abi.ftrace = Term::NIL.word();
             return handler;
         }

@@ -3,7 +3,7 @@
 
 use super::super::{
     CATree, DB_CA_ORDERED_SET, DB_ORDERED_SET, DbCreate, DbTable, DbTableCommon, HashStorage,
-    Storage, StorageMut, TreeRoot,
+    TreeRoot,
 };
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -100,50 +100,44 @@ impl DbTable {
         Some(unsafe { &*std::ptr::addr_of!((*self.suffix_ptr()).hash).cast::<DbTableHash>() })
     }
 
-    /// The live backend member, read under the table lock.
-    ///
-    /// # Safety
-    /// The caller holds the table lock for reading or writing and the backend was not released.
-    #[inline]
-    pub(in crate::db) unsafe fn storage_locked(&self) -> Storage<'_> {
-        let suffix = self.suffix_ptr();
-        let r#type = self.common().r#type;
-        // SAFETY: `common.type` selects the member initialized by `DbTable::new`; the caller's
-        // lock excludes the writer that holds `storage_mut_locked`.
-        unsafe {
-            if r#type & DB_ORDERED_SET != 0 {
-                Storage::Ordered(&*std::ptr::addr_of!((*suffix).tree).cast::<TreeRoot>())
-            } else if r#type & DB_CA_ORDERED_SET != 0 {
-                Storage::CATree(&*std::ptr::addr_of!((*suffix).catree).cast::<CATree>())
-            } else {
-                let hash = std::ptr::addr_of!((*suffix).hash).cast::<DbTableHash>();
-                Storage::Hash(&*std::ptr::addr_of!((*hash).storage))
-            }
-        }
+    /// `IS_HASH_TABLE(tb->common.type)`: the `hash` member is the live one.
+    #[inline(always)]
+    pub(in crate::db) fn is_hash_table(&self) -> bool {
+        self.common().r#type & (DB_ORDERED_SET | DB_CA_ORDERED_SET) == 0
     }
 
-    /// The live backend member, written under the exclusive table lock.
-    ///
-    /// # Safety
-    /// The caller holds the table write lock, no other reference into the backend member is
-    /// live, and the backend was not released.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(in crate::db) unsafe fn storage_mut_locked(&self) -> StorageMut<'_> {
-        let suffix = self.suffix_ptr();
-        let r#type = self.common().r#type;
-        // SAFETY: as `storage_locked`; the write lock makes this the only access. The hash
-        // projection excludes `lock_array_resize_state`, which stays shared.
-        unsafe {
-            if r#type & DB_ORDERED_SET != 0 {
-                StorageMut::Ordered(&mut *std::ptr::addr_of_mut!((*suffix).tree).cast::<TreeRoot>())
-            } else if r#type & DB_CA_ORDERED_SET != 0 {
-                StorageMut::CATree(&mut *std::ptr::addr_of_mut!((*suffix).catree).cast::<CATree>())
-            } else {
-                let hash = std::ptr::addr_of_mut!((*suffix).hash).cast::<DbTableHash>();
-                StorageMut::Hash(&mut *std::ptr::addr_of_mut!((*hash).storage))
-            }
-        }
+    /// `IS_TREE_TABLE(tb->common.type)`.
+    #[inline(always)]
+    pub(in crate::db) fn is_tree_table(&self) -> bool {
+        self.common().r#type & DB_ORDERED_SET != 0
+    }
+
+    /// `IS_CATREE_TABLE(tb->common.type)`.
+    #[inline(always)]
+    pub(in crate::db) fn is_catree_table(&self) -> bool {
+        self.common().r#type & DB_CA_ORDERED_SET != 0
+    }
+
+    /// `&tb->hash`: the hash member's storage, behind `lock_array_resize_state`. Every union
+    /// member starts at the suffix, and `ManuallyDrop` keeps its member's layout.
+    #[inline(always)]
+    pub(in crate::db) fn hash_ptr(&self) -> *mut HashStorage {
+        self.suffix_ptr()
+            .cast::<u8>()
+            .wrapping_add(std::mem::offset_of!(DbTableHash, storage))
+            .cast()
+    }
+
+    /// `&tb->tree`.
+    #[inline(always)]
+    pub(in crate::db) fn tree_ptr(&self) -> *mut TreeRoot {
+        self.suffix_ptr().cast()
+    }
+
+    /// `&tb->catree`.
+    #[inline(always)]
+    pub(in crate::db) fn catree_ptr(&self) -> *mut CATree {
+        self.suffix_ptr().cast()
     }
 
     /// Drop the backend member and overlay `release.data` on it. Only the common prefix stays

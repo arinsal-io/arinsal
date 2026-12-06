@@ -2,8 +2,10 @@
 //!
 //! Port of erts/emulator/beam/erl_bif_unique.c and erl_bif_unique.h, OTP-29.1.1.
 
+mod raw;
+
+use raw::{UniqueDataRead, init_unique_data, next_global_val1, unique_data_read};
 use std::cell::Cell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,7 +36,7 @@ impl Default for SchedRefUnique {
     fn default() -> Self {
         Self {
             thr_id: Cell::new(0),
-            ref_n: Cell::new(initial_ref()),
+            ref_n: Cell::new(REF_INIT_VALUE.load(Ordering::Relaxed)),
             unique_n: Cell::new(0),
         }
     }
@@ -67,6 +69,7 @@ impl SchedRefUnique {
     }
 
     /// Advance this scheduler's unique-integer counter.
+    #[inline(always)]
     pub fn bump_unique(&self, positive: bool) -> i128 {
         let value = self.unique_n.get();
         self.unique_n.set(value.wrapping_add(1));
@@ -74,25 +77,36 @@ impl SchedRefUnique {
             u64::from(self.thr_id.get()),
             value,
             positive,
-            unique_layout(),
+            unique_data_read(),
         )
     }
 }
 
+// Port of erts/emulator/beam/erl_bif_unique.c:41-44, 68 (`global_reference`, `ref_init_value`),
+// OTP-29.1.1.
+#[repr(C, align(64))]
+struct GlobalReference {
+    count: AtomicU64,
+}
+
+static GLOBAL_REFERENCE: GlobalReference = GlobalReference {
+    count: AtomicU64::new(0),
+};
+static REF_INIT_VALUE: AtomicU64 = AtomicU64::new(0);
+
 // Port of erts/emulator/beam/erl_bif_unique.c (`init_reference`), OTP-29.1.1.
-fn initial_ref() -> u64 {
-    static INIT: OnceLock<u64> = OnceLock::new();
-    *INIT.get_or_init(|| {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let mut value = elapsed.as_secs();
-        let micros = elapsed.subsec_micros();
-        value |= u64::from(micros) << 32;
-        value = value.wrapping_mul(268_438_039);
-        value = value.wrapping_add(u64::from(micros));
-        value & VALUE_MASK
-    })
+fn init_reference() {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut value = elapsed.as_secs();
+    let micros = elapsed.subsec_micros();
+    value |= u64::from(micros) << 32;
+    value = value.wrapping_mul(268_438_039);
+    value = value.wrapping_add(u64::from(micros));
+    let init = value & VALUE_MASK;
+    REF_INIT_VALUE.store(init, Ordering::Relaxed);
+    GLOBAL_REFERENCE.count.store(init, Ordering::Relaxed);
 }
 
 fn ref_key(thr_id: u32, value: u64) -> u64 {
@@ -157,41 +171,25 @@ pub fn next_ref_id() -> u64 {
 #[cold]
 #[inline(never)]
 fn global_ref_words() -> [u32; 3] {
-    let value = global_ref_counter()
+    let value = GLOBAL_REFERENCE
+        .count
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
     set_ref_numbers(0, value)
 }
 
-fn global_ref_counter() -> &'static AtomicU64 {
-    static GLOBAL: OnceLock<AtomicU64> = OnceLock::new();
-    GLOBAL.get_or_init(|| AtomicU64::new(initial_ref()))
-}
-
-#[repr(align(64))]
-struct UniqueLayout {
-    left_shift: u32,
-    right_shift: u32,
-    mask: u64,
-}
-
-static UNIQUE_LAYOUT: OnceLock<UniqueLayout> = OnceLock::new();
-const DEFAULT_LAYOUT: UniqueLayout = layout_for(5);
 static NORMAL_SCHEDULERS: AtomicU64 = AtomicU64::new(1);
 
-/// Set the node's scheduler counts at startup, before starting its scheduler threads.
-// Port of erts/emulator/beam/erl_bif_unique.c (`init_unique_integer`), OTP-29.1.1.
+/// Set the node's scheduler counts and initialize reference/unique-integer state once at startup,
+/// before starting its scheduler threads.
+// Port of erts/emulator/beam/erl_bif_unique.c (`erts_bif_unique_init`, `init_unique_integer`),
+// OTP-29.1.1.
 pub fn init_unique_scheduler_count(normal: u32, dirty_cpu: u32, dirty_io: u32) {
-    UNIQUE_LAYOUT.get_or_init(|| {
-        NORMAL_SCHEDULERS.store(u64::from(normal.max(1)), Ordering::Relaxed);
-        let max = u64::from(normal) + u64::from(dirty_cpu) + u64::from(dirty_io);
-        layout_for(max.max(1).ilog2() + 1)
-    });
-    assert_eq!(
-        normal.max(1),
-        normal_scheduler_count(),
-        "configured scheduler count is fixed at startup"
-    );
+    NORMAL_SCHEDULERS.store(u64::from(normal.max(1)), Ordering::Relaxed);
+    init_reference();
+    let val0_max = u64::from(normal) + u64::from(dirty_cpu) + u64::from(dirty_io);
+    let bits = val0_max.max(1).ilog2() + 1;
+    init_unique_data(bits);
 }
 
 /// Configured normal scheduler count used to number dirty schedulers.
@@ -201,38 +199,20 @@ pub fn normal_scheduler_count() -> u32 {
     NORMAL_SCHEDULERS.load(Ordering::Relaxed) as u32
 }
 
-#[inline]
-fn unique_layout() -> &'static UniqueLayout {
-    UNIQUE_LAYOUT.get().unwrap_or(&DEFAULT_LAYOUT)
-}
-
-const fn layout_for(bits: u32) -> UniqueLayout {
-    UniqueLayout {
-        left_shift: bits,
-        right_shift: 64 - bits,
-        mask: (1_u64 << bits) - 1,
-    }
-}
-
 /// Next non-monotonic unique integer on the current scheduler.
 // Port of erts/emulator/beam/erl_bif_unique.c (`unique_integer_bif`,
 // `bld_unique_integer_term`), OTP-29.1.1.
 #[inline]
 pub fn next_unique_integer(positive: bool) -> i128 {
-    crate::sched_data_key::with_head(|esdp| esdp.ref_unique.bump_unique(positive)).unwrap_or_else(
-        || {
-            let unique = GLOBAL_UNIQUE
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1);
-            combine_unique(0, unique, positive, unique_layout())
-        },
-    )
+    crate::sched_data_key::with_head(|esdp| esdp.ref_unique.bump_unique(positive))
+        .unwrap_or_else(|| combine_unique(0, next_global_val1(), positive, unique_data_read()))
 }
 
 // Port of erts/emulator/beam/erl_bif_unique.c (bld_unique_integer_term), OTP-29.1.1.
-fn combine_unique(thr_id: u64, unique: u64, positive: bool, layout: &UniqueLayout) -> i128 {
-    let mut low = thr_id | unique.wrapping_shl(layout.left_shift);
-    let mut high = unique.wrapping_shr(layout.right_shift) & layout.mask;
+#[inline(always)]
+fn combine_unique(thr_id: u64, unique: u64, positive: bool, data: &UniqueDataRead) -> i128 {
+    let mut low = thr_id | unique.wrapping_shl(data.left_shift);
+    let mut high = unique.wrapping_shr(data.right_shift) & data.mask;
     if positive {
         low = low.wrapping_add(1);
         if low == 0 {
@@ -252,16 +232,26 @@ fn combine_unique(thr_id: u64, unique: u64, positive: bool, layout: &UniqueLayou
 /// The integer produced by `erts_debug:get_internal_state({make_unique_integer, Val0, Val1})`.
 // Port of erts/emulator/beam/erl_bif_unique.c (`erts_debug_make_unique_integer`), OTP-29.1.1.
 pub fn debug_make_unique_integer(val0: u64, val1: u64) -> i128 {
-    combine_unique(val0, val1, false, unique_layout())
+    combine_unique(val0, val1, false, unique_data_read())
 }
 
-static MONOTONIC: AtomicU64 = AtomicU64::new(0);
-static GLOBAL_UNIQUE: AtomicU64 = AtomicU64::new(u64::MAX);
+#[repr(C, align(64))]
+struct RawUniqueMonotonicInteger {
+    value: AtomicU64,
+}
+
+// Port of erts/emulator/beam/erl_bif_unique.c:648-653 (`raw_unique_monotonic_integer`),
+// OTP-29.1.1.
+static RAW_UNIQUE_MONOTONIC_INTEGER: RawUniqueMonotonicInteger = RawUniqueMonotonicInteger {
+    value: AtomicU64::new(0),
+};
 
 /// Return the raw counter value shared by monotonic integers and port unlink ids.
 // Port of erts/emulator/beam/erl_bif_unique.c (erts_raw_get_unique_monotonic_integer), OTP-29.1.1.
 pub fn raw_get_unique_monotonic_integer() -> u64 {
-    MONOTONIC.fetch_add(1, Ordering::SeqCst)
+    RAW_UNIQUE_MONOTONIC_INTEGER
+        .value
+        .fetch_add(1, Ordering::SeqCst)
 }
 
 /// Next strictly monotonic unique integer, as `erlang:unique_integer([monotonic])`.
@@ -283,7 +273,7 @@ mod tests {
 
     #[test]
     fn debug_unique_integer_follows_the_layout_width() {
-        let build = |bits, val0, val1| combine_unique(val0, val1, false, &layout_for(bits));
+        let build = |bits, val0, val1| combine_unique(val0, val1, false, &raw::layout_for(bits));
         assert_eq!(build(5, 0, 1), MIN_SMALL + 32);
         assert_eq!(build(6, 0, 1), MIN_SMALL + 64);
         assert_eq!(build(6, 3, 0), MIN_SMALL + 3);

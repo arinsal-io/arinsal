@@ -26,12 +26,17 @@ resume(Pid) ->
     Pid ! {go, self(), 42},
     receive {roots, Roots} -> Roots end.
 
+%% The Y registers of the waiting frame, as the backtrace prints them.
 inspect() ->
     Pid = start(),
     Roots = resume(Pid),
     {stack_size, StackWords} = process_info(Pid, stack_size),
+    {backtrace, Backtrace} = process_info(Pid, backtrace),
     Pid ! stop,
-    {Roots, StackWords}.
+    Ys = [binary_to_integer(Value)
+          || <<"y(", _/binary>> = Line <- binary:split(Backtrace, <<"\n">>, [global]),
+             [_, Value] <- [binary:split(Line, <<" ">>, [global, trim_all])]],
+    {Roots, StackWords, Ys}.
 "#;
 
 fn compile_fixture() -> Vec<u8> {
@@ -67,9 +72,25 @@ fn allocate_heap_initializes_the_scheduled_frame_after_gc() {
     let CallResult::Ok(OwnedTerm::Tuple(result)) = &expected else {
         panic!("OTP did not report the scheduled roots and stack");
     };
-    let [roots, OwnedTerm::Int(stack_words)] = result.as_slice() else {
+    let [
+        roots,
+        OwnedTerm::Int(stack_words),
+        OwnedTerm::List {
+            elems: y_registers, ..
+        },
+    ] = result.as_slice()
+    else {
         panic!("unexpected OTP result {result:?}");
     };
+    // init_yregs writes a run of four Y registers with the all-ones word, the small integer -1.
+    let y_registers: Vec<Term> = y_registers
+        .iter()
+        .map(|value| match value {
+            OwnedTerm::Int(value) => Term::small(*value).unwrap(),
+            other => panic!("unexpected Y register {other:?}"),
+        })
+        .collect();
+    assert_eq!(y_registers, vec![Term::small(-1).unwrap(); 4]);
     assert_eq!(
         roots,
         &OwnedTerm::Tuple(
@@ -104,8 +125,8 @@ fn allocate_heap_initializes_the_scheduled_frame_after_gc() {
             assert!(heap.abi.heap <= htop && htop <= stop);
             assert!(heap.heap_limit_words() >= 32768);
             assert_eq!(stop, heap.abi.hend.wrapping_sub(*stack_words as usize));
-            for slot in 0..4 {
-                assert_eq!(heap.stack_get(slot), Some(Term::NIL), "Y{slot}");
+            for (slot, expected) in y_registers.iter().enumerate() {
+                assert_eq!(heap.stack_get(slot), Some(*expected), "Y{slot}");
             }
         })
         .expect("the child is waiting in the allocated frame");

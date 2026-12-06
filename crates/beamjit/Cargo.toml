@@ -28,3 +28,6 @@ arinsal_loader.workspace = true
 
 [build-dependencies]
 arinsal_beamops = { path = "../beamops" }
+
+[dev-dependencies]
+arinsal_term_test_symbols = { path = "../term_test_symbols" }

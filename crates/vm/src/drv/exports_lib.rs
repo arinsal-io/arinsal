@@ -499,12 +499,12 @@ export! {
     /// Port of io.c:7626 (add_driver_entry): the init result is ignored for drivers
     /// added by drivers, as in erts.
     fn add_driver_entry(entry: *mut c_void) {
-        crate::drv::io::add_driver_entry(entry.cast());
+        crate::drv::io::add_driver_entry(crate::drv::DriverEntry::C(entry.cast()));
     }
 
     /// Port of io.c:7684 (remove_driver_entry).
     fn remove_driver_entry(entry: *mut c_void) -> c_int {
-        crate::drv::io::remove_driver_entry(entry as usize)
+        crate::drv::io::remove_driver_entry(crate::drv::DriverEntry::C(entry.cast()))
     }
 
     /// Port of io.c:7438 (driver_system_info).

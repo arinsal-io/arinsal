@@ -53,12 +53,7 @@ pub(super) fn bump_reds(p: &mut crate::CP<'_>, reds: usize) {
     p.heap_mut().abi.fcalls = p.heap().abi.fcalls.wrapping_sub(reds as i32).max(0);
 }
 
-/// `BUMP_ALL_REDS(p)`.
-// Port of erts/emulator/beam/bif.h (BUMP_ALL_REDS), OTP-29.1.1.
-#[inline(always)]
-fn bump_all_reds(p: &mut crate::CP<'_>) {
-    p.heap_mut().abi.fcalls = 0;
-}
+use crate::natives::bif::bump_all_reds;
 
 /// `erts_create_magic_binary` and `erts_mk_magic_ref` for a trap context.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state, subtract_create_trap_state), OTP-29.1.1.

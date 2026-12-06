@@ -18,9 +18,15 @@ pub(crate) struct ErtsProcList<E> {
     first: Option<NonNull<Node<E>>>,
 }
 
+impl<E> ErtsProcList<E> {
+    pub(crate) const fn new() -> Self {
+        Self { first: None }
+    }
+}
+
 impl<E> Default for ErtsProcList<E> {
     fn default() -> Self {
-        Self { first: None }
+        Self::new()
     }
 }
 

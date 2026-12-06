@@ -7,6 +7,8 @@
 //! collector walks the process table.
 // Port of erts/emulator/beam/erl_bif_persistent.c and beam_bif_load.c, OTP-29.1.1.
 mod raw;
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
@@ -15,8 +17,6 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::task::Poll;
 
-#[cfg(test)]
-use arinsal_term::TermBuilder;
 use arinsal_term::{LiteralAreaOwner, Term, TermError, exact_eq, internal_hash};
 pub use raw::{Bucket, TableRef};
 use raw::{
@@ -47,16 +47,11 @@ pub fn init_global_store(schedulers: usize) -> &'static Store {
 const INITIAL_SIZE: usize = 8;
 const LOAD_FACTOR: usize = 50;
 impl TableRef {
-    fn entries(self) -> impl Iterator<Item = (usize, Bucket)> {
-        (0..self.allocated()).filter_map(move |index| self.bucket(index).map(|item| (index, item)))
-    }
-
     // Port of erts/emulator/beam/erl_bif_persistent.c:46 (MUST_GROW), OTP-29.1.1
     fn must_grow(self) -> bool {
         100 * self.len() >= LOAD_FACTOR * self.allocated()
     }
 
-    // Port of erts/emulator/beam/erl_bif_persistent.c:47 (MUST_SHRINK), OTP-29.1.1
     // Port of erts/emulator/beam/erl_bif_persistent.c:47 (MUST_SHRINK), OTP-29.1.1
     fn must_shrink(self) -> bool {
         200 * self.len() <= LOAD_FACTOR * self.allocated() && self.allocated() > INITIAL_SIZE
@@ -207,7 +202,8 @@ impl TableUpdate {
     }
 }
 
-struct Writer {
+/// The `release_literal_areas` fields only the literal area collector changes.
+struct Collector {
     /// `release_literal_areas.block_state`.
     block_state: RlaBlockState,
     /// `release_literal_areas.wait_sched_ix`.
@@ -256,18 +252,19 @@ pub enum RlaSwitch {
     Wait,
 }
 
-/// A process-independent persistent-term table.
+/// The persistent-term hash table (`the_hash_table`) and the literal areas waiting for release.
 ///
-/// Reads load the table pointer with acquire and do not pin an epoch. Writers
-/// serialize, clone the table, and publish it atomically. The previous table is
-/// freed only after thread progress, the same window erts uses for
-/// `erts_schedule_thr_prgr_later_op`. Term pointers returned by reads stay
-/// valid through the VM protocol described in this module.
+/// `get` reads the active table with no lock. Updates are the persistent_term BIFs': the process
+/// holding update permission builds a [`PutContext`] or [`EraseContext`], stages the result with
+/// [`Store::schedule_update`], and [`Store::table_updater`] publishes it after thread progress.
+/// The replaced table or literal is deleted by [`Store::scheduled_deleter`] after a further
+/// thread progress, so a term pointer returned by `get` stays valid until the reading process
+/// yields.
 pub struct Store {
     table: AtomicPtr<HashTable>,
     fast_update: FastUpdate,
     delete_queue: DeleteQueue,
-    writer: Mutex<Writer>,
+    collector: Mutex<Collector>,
     retired: ReleaseLiteralAreaQueue,
     /// `release_literal_areas.bc`: one aligned counter pair per normal scheduler.
     block_counters: Box<[AlignedReleaseLiteralAreaBlockCounters]>,
@@ -281,9 +278,12 @@ pub struct Store {
 }
 
 impl Store {
-    fn lock_writer(&self) -> std::sync::MutexGuard<'_, Writer> {
-        self.writer.lock().expect("persistent-term writer poisoned")
+    fn lock_collector(&self) -> std::sync::MutexGuard<'_, Collector> {
+        self.collector
+            .lock()
+            .expect("literal area collector state poisoned")
     }
+
     /// Create an empty store.
     pub fn new() -> Self {
         Self::new_with_schedulers(1)
@@ -296,7 +296,7 @@ impl Store {
             table: AtomicPtr::new(Table::initial(INITIAL_SIZE).into_raw()),
             fast_update: FastUpdate::default(),
             delete_queue: DeleteQueue::default(),
-            writer: Mutex::new(Writer {
+            collector: Mutex::new(Collector {
                 block_state: RlaBlockState::None,
                 wait_sched_ix: 0,
                 block_area: None,
@@ -325,13 +325,12 @@ impl Store {
     }
     /// Return the stored value pointer, with no copy or lock.
     #[inline]
-    // Port of erts/emulator/beam/erl_bif_persistent.c:358 (persistent_term_get), OTP-29.1.1
+    // Port of erts/emulator/beam/erl_bif_persistent.c:359 (persistent_term_get), OTP-29.1.1
     pub fn get(&self, key: Term) -> Option<Term> {
-        // Port of erts/emulator/beam/erl_bif_persistent.c:358 (`erts_atomic_read_nob`
-        // of `the_hash_table`), OTP-29.1.1. The load is not pinned: `publish` does
-        // not destroy the previous table until `reclaim_old_tables`, which runs
-        // only after thread progress or when this `Store` is dropped. `get` does
-        // not yield, so it cannot overlap that reclaim.
+        // Port of erts/emulator/beam/erl_bif_persistent.c:361 (`erts_atomic_read_nob`
+        // of `the_hash_table`), OTP-29.1.1. The load is not pinned: `scheduled_deleter`
+        // frees a replaced table only after thread progress, and `get` does not yield, so
+        // it cannot overlap that free.
         self.active_table()
             .lookup(key)
             .1
@@ -342,33 +341,7 @@ impl Store {
         TableRef::from_ptr(self.table.load(Ordering::Acquire))
     }
 
-    /// Insert or replace a value. An exactly equal value is a no-op.
-    // Port of erts/emulator/beam/erl_bif_persistent.c:314 (persistent_term_put_2), OTP-29.1.1
-    pub fn put(&self, key: Term, value: Term) -> Result<(), TermError> {
-        self.put_inner(key, value, false).map(|_| ())
-    }
-    /// Insert only if absent. Equal existing values also succeed, as in erts.
-    /// Return false for an existing unequal value.
-    // Port of erts/emulator/beam/erl_bif_persistent.c:319 (persistent_term_put_new_2), OTP-29.1.1
-    pub fn put_new(&self, key: Term, value: Term) -> Result<bool, TermError> {
-        self.put_inner(key, value, true)
-    }
-    fn put_inner(&self, key: Term, value: Term, only_new: bool) -> Result<bool, TermError> {
-        let _writer = self.lock_writer();
-        match self.prepare_put(key, value, only_new) {
-            Ok(Some(mut context)) => {
-                let Poll::Ready(update) = context.step(&mut CopyBudget::from_reds(usize::MAX / 64))
-                else {
-                    unreachable!("whole-table copy fits an unlimited budget");
-                };
-                self.publish_synchronously(update?);
-                Ok(true)
-            }
-            Ok(None) => Ok(true),
-            Err(PutNewConflict) => Ok(false),
-        }
-    }
-
+    // Port of erts/emulator/beam/erl_bif_persistent.c:695-735 (put_common), OTP-29.1.1.
     fn prepare_put(
         &self,
         key: Term,
@@ -395,20 +368,9 @@ impl Store {
             copy,
         }))
     }
-    /// Remove a key; return whether it existed.
-    // Port of erts/emulator/beam/erl_bif_persistent.c:417 (persistent_term_erase_1), OTP-29.1.1
-    pub fn erase(&self, key: Term) -> bool {
-        let _writer = self.lock_writer();
-        let Some(mut context) = self.prepare_erase(key) else {
-            return false;
-        };
-        let Poll::Ready(update) = context.step(&mut CopyBudget::from_reds(usize::MAX / 64)) else {
-            unreachable!("whole-table copy fits an unlimited budget");
-        };
-        self.publish_synchronously(update);
-        true
-    }
 
+    // Port of erts/emulator/beam/erl_bif_persistent.c:473-478 (persistent_term_erase_1),
+    // OTP-29.1.1.
     fn prepare_erase(&self, key: Term) -> Option<EraseContext> {
         let table = self.active_table();
         let (entry_index, bucket) = table.lookup(key);
@@ -429,20 +391,16 @@ impl Store {
         })
     }
 
-    /// Atomically erase all persistent terms, as `erts_internal:erase_persistent_terms/0`.
-    // Port of erts/emulator/beam/erl_bif_persistent.c:1142 (mark_for_deletion), OTP-29.1.1
-    pub fn clear(&self) {
-        let _writer = self.lock_writer();
-        self.publish_synchronously(self.prepare_clear());
-    }
-
+    // Port of erts/emulator/beam/erl_bif_persistent.c:560-563
+    // (erts_internal_erase_persistent_terms_0), OTP-29.1.1.
     fn prepare_clear(&self) -> TableUpdate {
         let old = self.active_table();
         old.mark_for_deletion(0, old.allocated());
         TableUpdate::copied(Table::initial(INITIAL_SIZE))
     }
+
     fn retire(&self, old: Stored) -> bool {
-        // Port of erts/emulator/beam/erl_bif_persistent.c:1229 (delete_tuple), OTP-29.1.1
+        // Port of erts/emulator/beam/erl_bif_persistent.c:1293 (delete_tuple), OTP-29.1.1
         if old.value().is_pointer() {
             // Port of erts/emulator/beam/erl_bif_persistent.c (delete_tuple queues the
             // literal area with erts_queue_release_literals), OTP-29.1.1.
@@ -460,59 +418,14 @@ impl Store {
         self.retired.push(area);
         self.retired_generation.fetch_add(1, Ordering::Release);
     }
-    fn publish_synchronously(&self, update: TableUpdate) {
-        let next = self.stage_update(update);
-        if let Some(old) = self.apply_update(next) {
-            self.delete_queue.append(old);
-        }
-    }
-
-    /// Drop old allocations queued by synchronous calls on a standalone store.
-    ///
-    /// Call only after thread progress (every scheduler has left `get`) or from
-    /// `Drop`, when no reader can still hold a queued pointer.
-    pub fn reclaim_old_tables(&self) {
-        let pending = self.delete_queue.drain();
-        for op in pending {
-            op.delete(|literal| {
-                self.retire(literal);
-            });
-        }
-    }
-    /// Snapshot count and allocated bytes, including the table and live areas.
-    // Port of erts/emulator/beam/erl_bif_persistent.c:569 (persistent_term_info_0), OTP-29.1.1
-    pub fn info(&self) -> (usize, usize) {
-        let table = self.active_table();
-        // Port of erts/emulator/beam/erl_bif_persistent.c:970 (memory), OTP-29.1.1
-        let bytes = table.bytes()
-            + table
-                .entries()
-                .map(|(_, tuple)| tuple.bytes())
-                .sum::<usize>();
-        (table.len(), bytes)
-    }
-
-    /// Bytes attributed to the hash table itself (`ERTS_ALC_T_PERSISTENT_TERM`).
-    // Port of erts/emulator/beam/erl_bif_persistent.c (memory), OTP-29.1.1.
-    pub fn table_bytes(&self) -> usize {
-        self.active_table().bytes()
-    }
-    /// Visit a consistent snapshot of all key/value pairs.
-    pub fn for_each(&self, mut visit: impl FnMut(Term, Term)) {
-        let table = self.active_table();
-        for (_, tuple) in table.entries() {
-            let (key, value) = tuple.pair();
-            visit(key, value);
-        }
-    }
     /// Advance `erts_literal_area_collector_release_area_switch_0` to its next yield, trap, or
     /// return. The caller performs the thread-progress and process-trap actions for the result.
     // Port of erts/emulator/beam/beam_bif_load.c:1794-1952
     // (erts_literal_area_collector_release_area_switch_0), OTP-29.1.1.
     pub fn collector_switch(&self) -> RlaSwitch {
-        let mut writer = self.lock_writer();
+        let mut collector = self.lock_collector();
         loop {
-            let (wait_ix, first_sched_ix) = match writer.block_state {
+            let (wait_ix, first_sched_ix) = match collector.block_state {
                 RlaBlockState::None => {
                     let old_area = raw::take_copy_literal_area();
                     let new_area = self.retired.switch_area();
@@ -520,9 +433,9 @@ impl Store {
                     if let Some(old_area) = old_area {
                         let block_ix = self.block_ix.load(Ordering::Relaxed);
                         self.block_ix.store(1 - block_ix, Ordering::Relaxed);
-                        writer.block_state = RlaBlockState::SwitchedIx;
-                        debug_assert!(writer.block_area.is_none());
-                        writer.block_area = Some(old_area);
+                        collector.block_state = RlaBlockState::SwitchedIx;
+                        debug_assert!(collector.block_area.is_none());
+                        collector.block_area = Some(old_area);
                     }
                     if !had_old_area && !new_area {
                         return RlaSwitch::Done;
@@ -532,7 +445,7 @@ impl Store {
                 RlaBlockState::SwitchedIx => (1 - self.block_ix.load(Ordering::Relaxed), 0),
                 RlaBlockState::Waiting => {
                     let wait_ix = 1 - self.block_ix.load(Ordering::Relaxed);
-                    let sched_ix = writer.wait_sched_ix;
+                    let sched_ix = collector.wait_sched_ix;
                     // Restore the collector's increment before retrying the old-index scan.
                     self.block_counters[sched_ix].counter[wait_ix].fetch_add(1, Ordering::Relaxed);
                     (wait_ix, sched_ix)
@@ -559,8 +472,8 @@ impl Store {
                     continue;
                 }
 
-                writer.wait_sched_ix = sched_ix;
-                writer.block_state = RlaBlockState::Waiting;
+                collector.wait_sched_ix = sched_ix;
+                collector.block_state = RlaBlockState::Waiting;
                 // A newly queued area is handled before the old block area is released.
                 if arinsal_term::raw::copy_literal_area_ptr().is_null()
                     && self.retired.switch_area()
@@ -570,8 +483,8 @@ impl Store {
                 return RlaSwitch::Wait;
             }
 
-            writer.block_state = RlaBlockState::None;
-            drop(writer.block_area.take());
+            collector.block_state = RlaBlockState::None;
+            drop(collector.block_area.take());
             self.retired_len.fetch_sub(1, Ordering::AcqRel);
             self.freed.fetch_add(1, Ordering::Relaxed);
             #[cfg(debug_assertions)]
@@ -620,109 +533,14 @@ impl Default for Store {
 }
 impl Drop for Store {
     fn drop(&mut self) {
-        self.reclaim_old_tables();
+        // No reader is left: the queued deletions run without waiting for thread progress.
+        for op in self.delete_queue.drain() {
+            op.delete(|literal| {
+                self.retire(literal);
+            });
+        }
         let current = self.active_table();
         current.mark_for_deletion(0, current.allocated());
         DeleteOp::table(Table::from_raw(current.as_ptr())).delete(drop);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arinsal_term::VecHeap;
-
-    #[test]
-    fn the_collector_activates_queued_areas_in_order_and_releases_on_the_next_switch() {
-        arinsal_difftest::start_test_allocators();
-        let store = Store::new();
-        let key = Term::small(2).unwrap();
-        let mut heap = VecHeap::new();
-        let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
-        store.put(key, value).unwrap();
-        let persistent_literal = store.get(key).unwrap();
-        store.put(key, key).unwrap();
-        store.reclaim_old_tables();
-        let mut area = VecHeap::new();
-        let mut literal = TermBuilder::new(&mut area)
-            .tuple(&[Term::small(23).unwrap()])
-            .unwrap();
-        let area = area.move_literals(std::iter::once(&mut literal));
-        let module_area = area.as_ptr();
-        store.retire_module_area(area);
-        similar_asserts::assert_eq!(store.retired_count(), 2);
-
-        similar_asserts::assert_eq!(
-            store.collector_switch(),
-            RlaSwitch::Publish { new_area: true }
-        );
-        let first = arinsal_term::raw::copy_literal_area_ptr();
-        assert!(!first.is_null());
-        assert!(first != module_area);
-        assert!(arinsal_term::copy_literal_areas().has_purge_area());
-        assert!(arinsal_term::copy_literal_areas().keeps(literal.tagged_word() & !7));
-        assert!(!arinsal_term::copy_literal_areas().keeps(persistent_literal.tagged_word() & !7));
-        assert!(arinsal_term::copy_literal_areas().contains(persistent_literal));
-        similar_asserts::assert_eq!(
-            store.collector_switch(),
-            RlaSwitch::Publish { new_area: true }
-        );
-        similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), module_area);
-        assert!(arinsal_term::copy_literal_areas().contains(literal));
-        assert!(!arinsal_term::copy_literal_areas().contains(persistent_literal));
-        assert!(arinsal_term::copy_literal_areas().has_purge_area());
-        assert!(!arinsal_term::copy_literal_areas().keeps(literal.tagged_word() & !7));
-        assert!(store.has_retired());
-        similar_asserts::assert_eq!(
-            store.collector_switch(),
-            RlaSwitch::Publish { new_area: false }
-        );
-        similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
-        assert!(!store.has_retired());
-        assert!(arinsal_term::raw::copy_literal_area_ptr().is_null());
-        assert!(!arinsal_term::copy_literal_areas().has_purge_area());
-        similar_asserts::assert_eq!(store.freed_literal_areas(), 2);
-    }
-
-    #[test]
-    fn immediate_values_need_no_collection() {
-        arinsal_difftest::start_test_allocators();
-        let store = Store::new();
-        let key = Term::small(1).unwrap();
-        store.put(key, Term::small(5).unwrap()).unwrap();
-        assert!(store.erase(key));
-        store.reclaim_old_tables();
-        assert!(!store.has_retired());
-        similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
-    }
-
-    #[test]
-    fn retired_storage_drops_after_the_switch_and_thread_progress() {
-        arinsal_difftest::start_test_allocators();
-        let store = Store::new();
-        let key = Term::small(1).unwrap();
-        let mut heap = VecHeap::new();
-        let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
-        store.put(key, value).unwrap();
-        store.put(key, Term::small(2).unwrap()).unwrap();
-        assert!(
-            !store.has_retired(),
-            "publication precedes thread-progress deletion"
-        );
-        store.reclaim_old_tables();
-        similar_asserts::assert_eq!(
-            store.collector_switch(),
-            RlaSwitch::Publish { new_area: true }
-        );
-        assert!(!arinsal_term::raw::copy_literal_area_ptr().is_null());
-        similar_asserts::assert_eq!(store.freed_literal_areas(), 0);
-        similar_asserts::assert_eq!(
-            store.collector_switch(),
-            RlaSwitch::Publish { new_area: false }
-        );
-        assert!(arinsal_term::raw::copy_literal_area_ptr().is_null());
-        similar_asserts::assert_eq!(store.freed_literal_areas(), 0);
-        similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
-        similar_asserts::assert_eq!(store.freed_literal_areas(), 1);
     }
 }

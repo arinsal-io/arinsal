@@ -28,7 +28,7 @@ pub use named_table::{RenameNameLocks, init_db, meta_name_tab_lookup};
 pub(in crate::db) use named_table::{insert_named_tab, meta_name_tab_lock, remove_named_tab};
 pub(in crate::db) use suffix::DbTableSuffix;
 pub(super) use table_lock::db_init_rwlock;
-pub use table_lock::{TableReadGuard, TableWriteGuard};
+pub use table_lock::{TableGuard, TableReadGuard, TableWriteGuard};
 
 pub(in crate::db) fn load_name(name: &AtomicU64) -> Atom {
     // SAFETY: ets_new_2 and ets_rename_2 store only tagged atom terms.
@@ -55,7 +55,8 @@ impl Db {
         mut owner_tables: impl FnMut(&DbTable, bool) -> Result<(), EtsError>,
     ) -> Result<Tid, EtsError> {
         debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
-        let (shared, table) = SharedTable::new(options, Some(refn))?;
+        let (shared, tb) = SharedTable::new(options, Some(refn))?;
+        let table = tb.table();
         tables.save_sched_table(table);
         let tid = Tid(shared);
         let unlink = |tables: &SchedulerTables, cursor: &mut EtsAllCursor| {
@@ -213,10 +214,7 @@ pub(in crate::db) fn free_stopped_table(table: &DbTable) {
 /// Allocate a `DbTable` (`erts_db_alloc(ERTS_ALC_T_DB_TABLE, ...)`), write its common part and
 /// let `common.meth->db_create` build the backend member in place; `free_dbtable` frees it.
 // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
-pub(in crate::db) fn db_alloc_table(
-    common: DbTableCommon,
-    create: &super::DbCreate,
-) -> &'static DbTable {
+pub(in crate::db) fn db_alloc_table(common: DbTableCommon, create: &super::DbCreate) -> OwnedTable {
     const { assert!(align_of::<DbTable>() <= align_of::<usize>()) };
     let size = size_of::<DbTable>();
     let allocation = erts_alloc_fnf(ErtsAlcType::DB_TABLE, size)
@@ -235,8 +233,9 @@ pub(in crate::db) fn db_alloc_table(
         let suffix = &mut *std::ptr::addr_of_mut!((*table).suffix)
             .cast::<std::mem::MaybeUninit<DbTableSuffix>>();
         (common.meth.db_create)(suffix, common, create);
-        allocation.as_ref()
     }
+    // The initial `common.refc` (alive + deletion) keeps the allocation until `free_dbtable`.
+    OwnedTable(allocation)
 }
 
 // SAFETY: `release` is written after the last reference was dropped. Fixation state is
@@ -368,8 +367,9 @@ impl OwnedTable {
 
     /// The table this `DbTable *` names.
     pub fn table(&self) -> &DbTable {
-        // SAFETY: an `OwnedTable` is built from a table a refc holder keeps (owner list,
-        // deletion, scheduler list removal); its holder drops it before that reference goes.
+        // SAFETY: an `OwnedTable` is built from a table a refc holder keeps (creation, owner
+        // list, deletion, scheduler list removal); its holder drops it before that reference
+        // goes.
         unsafe { self.0.as_ref() }
     }
 }

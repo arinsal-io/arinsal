@@ -1,12 +1,11 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (receive marker block), OTP-29.1.1.
 
 use super::{Marker, ReceiveMarkers};
+use crate::OwnedSignal;
 use crate::Process;
 use crate::process::{MessageNode, MessageNodePtr};
-use crate::{NodePtr, OwnedSignal};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_term::GcRootSet;
-use arinsal_term::message::ErtsMessageRef;
+use arinsal_term::message::{ErtsMessageRef, InqField};
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 
@@ -51,40 +50,27 @@ pub(crate) fn recv_marker_free_block(slot: &mut *mut c_void) {
     }
 }
 
-// Port of erts/emulator/beam/erl_gc.c (setup_rootset), OTP-29.1.1.
-pub(crate) fn put_recv_marker_refs(slot: *mut c_void, roots: &mut GcRootSet<'_>) {
-    // SAFETY: the process owns the block throughout collection under MAIN. The collector
-    // only borrows these reference words, in the allocation separate from the queue header.
-    if let Some(block) = unsafe { slot.cast::<ReceiveMarkers>().as_mut() } {
-        roots.push(&mut block.refs);
-    }
-}
-
 impl crate::CP<'_> {
     /// Remove the matched message under MAIN and leave the receive.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1091-1171 (beam_jit_remove_message)
     // and erl_proc_sig_queue.h:2366-2382 (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
     #[inline]
     pub(crate) fn remove_message(&mut self) {
-        let save =
-            std::ptr::with_exposed_provenance_mut::<Option<NodePtr>>(self.heap().abi.sig_qs.save);
-        // SAFETY: MAIN covers the private queue. The instruction matched the message at save.
-        let node = unsafe { *save }.expect("the matched message is at save");
+        // SAFETY: `sig_qs.save` names the private queue's head or a live node's `next` word.
+        let save = unsafe { InqField::from_exposed_addr(self.heap().abi.sig_qs.save) };
+        // MAIN covers the private queue. The instruction matched the message at save.
+        let node = ErtsMessageRef::load_next(save).expect("the matched message is at save");
         let typed: MessageNodePtr = node.cast();
         let message = MessageNode::message_words_of(typed);
         crate::seq_trace::remove_message_token(self, message.token, message.term);
 
-        // SAFETY: save is still the next field naming node. MAIN keeps these links exclusive.
-        let next = unsafe {
-            let next = *ErtsMessageRef::next_field(node);
-            *save = next;
-            next
-        };
+        // save is still the next field naming node. MAIN keeps these links exclusive.
+        let next = ErtsMessageRef::load_next(ErtsMessageRef::next_field(node));
+        ErtsMessageRef::store_next(save, next);
         self.heap_mut().abi.sig_qs.mq_len -= 1;
         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
         if let Some(next) = next {
-            // SAFETY: next has just been linked at save under MAIN.
-            unsafe { Marker::set_prev_next_at(next, save) };
+            Marker::set_prev_next_at(next, save);
         } else {
             self.heap_mut().abi.sig_qs.last = self.heap().abi.sig_qs.save;
         }

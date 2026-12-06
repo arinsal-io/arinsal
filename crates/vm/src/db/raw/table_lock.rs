@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_db.c (db_init_lock, db_lock, db_unlock, free_dbtable).
 
 use super::super::{
-    DbTable, DbTableCommon, Storage, StorageMut, db_lock_free, ets_rwmtx_spin_count,
+    CATree, DbTable, DbTableCommon, HashStorage, TreeRoot, db_lock_free, ets_rwmtx_spin_count,
 };
 use arinsal_alloc::ethread::raw::{
     erts_rwmtx_rlock, erts_rwmtx_runlock, erts_rwmtx_rwlock, erts_rwmtx_rwunlock,
@@ -97,15 +97,38 @@ impl DbTable {
 }
 
 impl<'a> TableReadGuard<'a> {
-    pub(in crate::db) fn db_table(&self) -> &'a DbTable {
+    /// `tb`: the locked `DbTable *`.
+    pub fn db_table(&self) -> &'a DbTable {
         self.table
     }
 
-    #[inline]
-    pub(in crate::db) fn storage(&self) -> Storage<'_> {
-        // SAFETY: this guard holds the table lock for reading or writing, and a table whose
-        // backend was released is never locked by a guard that reaches its storage.
-        unsafe { self.table.storage_locked() }
+    /// `&tb->hash` of a `db_hash` table.
+    #[inline(always)]
+    pub(in crate::db) fn hash(&self) -> &HashStorage {
+        assert!(self.table.is_hash_table(), "db_hash method on a hash table");
+        // SAFETY: this guard holds the table lock for reading or writing, which excludes the
+        // writer of `hash_mut`; `common.type` selects the hash member, and a table whose backend
+        // was released is never locked by a guard.
+        unsafe { &*self.table.hash_ptr() }
+    }
+
+    /// `&tb->tree` of a `db_tree` table.
+    #[inline(always)]
+    pub(in crate::db) fn tree(&self) -> &TreeRoot {
+        assert!(self.table.is_tree_table(), "db_tree method on a tree table");
+        // SAFETY: as `hash`.
+        unsafe { &*self.table.tree_ptr() }
+    }
+
+    /// `&tb->catree` of a `db_catree` table.
+    #[inline(always)]
+    pub(in crate::db) fn catree(&self) -> &CATree {
+        assert!(
+            self.table.is_catree_table(),
+            "db_catree method on a CA tree table"
+        );
+        // SAFETY: as `hash`; the CA tree is never borrowed mutably under a shared table lock.
+        unsafe { &*self.table.catree_ptr() }
     }
 
     pub(in crate::db) fn heir_data(&self) -> &crate::db::dbterm::HeirData {
@@ -142,11 +165,38 @@ impl<'a> TableReadGuard<'a> {
 }
 
 impl<'a> TableWriteGuard<'a> {
-    #[inline]
-    pub(in crate::db) fn storage_mut(&mut self) -> StorageMut<'_> {
+    /// `&tb->hash` of a `db_hash` table under the exclusive table lock.
+    #[inline(always)]
+    pub(in crate::db) fn hash_mut(&mut self) -> &mut HashStorage {
+        assert!(
+            self.db_table().is_hash_table(),
+            "db_hash method on a hash table"
+        );
         // SAFETY: the exclusive guard is the only access to the backend member, and `&mut self`
-        // keeps every `storage` view of this guard dead while the result lives.
-        unsafe { self.table.table.storage_mut_locked() }
+        // keeps every shared view of this guard dead while the result lives.
+        unsafe { &mut *self.table.table.hash_ptr() }
+    }
+
+    /// `&tb->tree` of a `db_tree` table under the exclusive table lock.
+    #[inline(always)]
+    pub(in crate::db) fn tree_mut(&mut self) -> &mut TreeRoot {
+        assert!(
+            self.db_table().is_tree_table(),
+            "db_tree method on a tree table"
+        );
+        // SAFETY: as `hash_mut`.
+        unsafe { &mut *self.table.table.tree_ptr() }
+    }
+
+    /// `&tb->catree` of a `db_catree` table under the exclusive table lock.
+    #[inline(always)]
+    pub(in crate::db) fn catree_mut(&mut self) -> &mut CATree {
+        assert!(
+            self.db_table().is_catree_table(),
+            "db_catree method on a CA tree table"
+        );
+        // SAFETY: as `hash_mut`.
+        unsafe { &mut *self.table.table.catree_ptr() }
     }
 
     /// Release the table write lock at `db_unlock`.
@@ -187,5 +237,61 @@ impl Drop for TableWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.rwunlock();
+    }
+}
+
+/// The table locked by `db_lock(tb, kind)`: `Write` when `tb->common.is_thread_safe` (an
+/// exclusive `LCK_WRITE`, or `LCK_WRITE_REC` on a table without fine locking), `Read` for
+/// `LCK_READ` and for `LCK_WRITE_REC` on a fine-locked table, whose backend locks its own
+/// buckets or base nodes.
+// Port of erts/emulator/beam/erl_db.c (db_lock, db_is_exclusive), OTP-29.1.1.
+pub enum TableGuard<'a> {
+    /// A shared `rlock` of `common.rwlock`.
+    Read(TableReadGuard<'a>),
+    /// The exclusive `rwlock` of `common.rwlock`.
+    Write(TableWriteGuard<'a>),
+}
+
+impl<'a> std::ops::Deref for TableGuard<'a> {
+    type Target = TableReadGuard<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Read(table) => table,
+            Self::Write(table) => table,
+        }
+    }
+}
+
+impl<'a> TableGuard<'a> {
+    /// `tb->common` of the locked table.
+    pub fn common(&self) -> &'a DbTableCommon {
+        match self {
+            Self::Read(table) => table.common(),
+            Self::Write(table) => table.common(),
+        }
+    }
+
+    /// The read guard of a table locked with `LCK_READ`.
+    pub fn into_read(self) -> TableReadGuard<'a> {
+        match self {
+            Self::Read(table) => table,
+            Self::Write(_) => panic!("the table is not read-locked"),
+        }
+    }
+
+    /// The write guard of a table locked with `LCK_WRITE`.
+    pub fn into_write(self) -> TableWriteGuard<'a> {
+        match self {
+            Self::Write(table) => table,
+            Self::Read(_) => panic!("the table is not write-locked"),
+        }
+    }
+
+    pub fn write_guard(&mut self) -> &mut TableWriteGuard<'a> {
+        match self {
+            Self::Write(table) => table,
+            Self::Read(_) => panic!("cannot mutably access a read-locked ETS table"),
+        }
     }
 }
