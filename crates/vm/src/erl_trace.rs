@@ -52,6 +52,12 @@ pub(crate) fn erts_get_system_logger() -> Term {
 /// Replace the default error logger destination.
 // Port of erl_trace.c (erts_set_system_logger), OTP-29.1.1.
 pub(crate) fn erts_set_system_logger(logger: Term) -> Term {
+    if logger != Term::atom(arinsal_term::atoms::LOGGER)
+        && logger != Term::atom(arinsal_term::atoms::UNDEFINED)
+        && logger.as_pid().is_none()
+    {
+        return Term::NON_VALUE;
+    }
     Term::from_immed_word(SYSTEM_LOGGER.swap(logger.word(), Ordering::Relaxed))
         .expect("system_logger is an atom or pid")
 }
