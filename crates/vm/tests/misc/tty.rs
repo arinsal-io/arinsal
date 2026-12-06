@@ -89,7 +89,7 @@ chars() ->
     register(tty_parent, self()),
     State = prim_tty:init(#{input => disabled, output => raw}),
     {prim_tty:sizeof_wchar(),
-     [prim_tty:wcswidth(Text) || Text <- [<<"A">>, <<"\n">>, <<"😀">>]],
+     [prim_tty:wcswidth(Text) || Text <- [<<"A">>, <<"\n">>, <<16#1F600:32/native>>]],
      prim_tty:unicode(State)}.
 termcap() ->
     ok = prim_tty:load(),
@@ -501,7 +501,7 @@ fn public_width_and_badarg_match_erl() {
     let _lock = stdio();
     let chars = erl_term(
         &[],
-        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), {prim_tty:sizeof_wchar(), [prim_tty:wcswidth(Text) || Text <- [<<\"A\">>, <<\"\\n\">>, <<\"😀\">>]], prim_tty:unicode(S)} end",
+        "begin ok = prim_tty:load(), register(tty_parent, self()), S = prim_tty:init(#{input => disabled, output => raw}), {prim_tty:sizeof_wchar(), [prim_tty:wcswidth(Text) || Text <- [<<\"A\">>, <<\"\\n\">>, <<16#1F600:32/native>>]], prim_tty:unicode(S)} end",
     );
     let bad = erl_term(
         &[],
