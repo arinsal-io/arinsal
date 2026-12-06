@@ -23,13 +23,14 @@ static FORKER_PORT: OnceLock<arinsal_term::Term> = OnceLock::new();
 /// `ERTS_FORKER_DRV_CONTROL_MAGIC_NUMBER` (sys.h).
 const FORKER_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x050a_7800;
 
-/// `forker_driver_entry`.
-fn driver() -> Arc<crate::drv::Driver> {
-    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
-    Arc::clone(
-        DRIVER.get_or_init(|| crate::drv::Driver::native("spawn_forker", 0, Arc::new(Forker))),
-    )
-}
+/// `forker_driver_entry`, set up as `forker_driver` by `erts_init_io`.
+// Port of erts/emulator/sys/unix/sys_drivers.c:284-309 (forker_driver_entry), OTP-29.1.1.
+pub(crate) static FORKER_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
+    name: "spawn_forker",
+    flags: 0,
+    init: None,
+    driver: &Forker,
+};
 
 /// The forker port's driver data: `forker_fd` and the `first_call` of forker_control.
 struct ForkerData {
@@ -40,20 +41,21 @@ struct ForkerData {
 /// Port of sys_drivers.c:170 (erl_sys_late_init): open the forker port, `forker_start`
 /// starting `erl_child_setup`. The node's first port, so its id is zero.
 pub(crate) fn open_forker() -> Result<(), VmError> {
-    let id = crate::port::open_sys_driver_port(driver(), "forker", |port| {
-        // Port of sys_drivers.c:1589 (forker_start).
-        // erts never waits for erl_child_setup: it exits on end of file of its socket when
-        // the node's OS process ends.
-        let fd = crate::child_setup::start()
-            .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?
-            .into_raw_fd();
-        sys::set_nonblocking(fd);
-        port.start_native(Arc::new(ForkerData {
-            fd,
-            first_call: AtomicBool::new(true),
-        }));
-        Ok(())
-    })?;
+    let id =
+        crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker", |port| {
+            // Port of sys_drivers.c:1589 (forker_start).
+            // erts never waits for erl_child_setup: it exits on end of file of its socket when
+            // the node's OS process ends.
+            let fd = crate::child_setup::start()
+                .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?
+                .into_raw_fd();
+            sys::set_nonblocking(fd);
+            port.start_native(Arc::new(ForkerData {
+                fd,
+                first_call: AtomicBool::new(true),
+            }));
+            Ok(())
+        })?;
     FORKER_PORT
         .set(id)
         .map_err(|_| VmError::Unsupported("forker port already open".into()))

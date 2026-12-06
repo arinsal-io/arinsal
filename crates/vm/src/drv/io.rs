@@ -1,16 +1,18 @@
 //! Port of erts/emulator/beam/io.c, OTP-29.1.1.
-//! The driver list and the dynamic handles defined in global.h.
+//! The driver list, the static drivers of `erts_init_io` and the dynamic handles defined
+//! in global.h.
 
 mod raw;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
 use arinsal_term::Term;
 
-use crate::drv::{Driver, ERL_DE_LOAD_ERROR_FAILED_INIT, ErlDrvEntry, dl_close};
+use crate::drv::{Driver, DriverEntry, ERL_DE_LOAD_ERROR_FAILED_INIT, dl_close};
 pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock};
-pub use raw::{DriverListRead, DriverListWrite, driver_list_read, driver_list_write};
+pub use raw::{
+    DriverListRead, DriverListWrite, DriverPtr, HandlePtr, driver_list_read, driver_list_write,
+};
 
 /// `ERL_DE_*` (global.h).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +60,7 @@ pub struct ProcEntry {
 
 /// Fields of `DE_Handle` protected by the driver list lock (global.h).
 pub struct HandleState {
+    /// `dh->handle`: the library from `erts_sys_ddll_open`.
     library: usize,
     /// Load users and monitor waiters in insertion order, newest first.
     pub procs: Option<Box<ProcEntry>>,
@@ -71,19 +74,22 @@ pub struct HandleState {
     pub reload: Option<(Vec<u8>, Vec<u8>, u32)>,
 }
 
-/// `DE_Handle` (global.h). It stays alive across a reload and is shared by the
-/// driver entry and any scheduled `ddll_no_more_references` operation.
+/// `DE_Handle` (global.h). It stays alive across a reload; `ddll_no_more_references`
+/// frees it once `refc` drops to zero for an unload or a failed reload.
 pub struct DeHandle {
     state: ListCell<HandleState>,
+    /// `dh->refc`: processes, ports and jobs referencing the driver, plus one for a
+    /// scheduled `ddll_no_more_references` that was overtaken by a new reference.
     refc: AtomicIsize,
+    /// `dh->port_count`.
     port_count: AtomicI32,
 }
 
 impl DeHandle {
     /// Allocate the handle for a new library load.
     // Port of erl_bif_ddll.c (load_driver_entry), OTP-29.1.1.
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+    pub fn alloc() -> HandlePtr {
+        HandlePtr::alloc(Self {
             state: ListCell::new(HandleState {
                 library: 0,
                 procs: None,
@@ -97,12 +103,12 @@ impl DeHandle {
         })
     }
 
-    /// `erts_ddll_increment_port_count`.
+    /// `erts_ddll_increment_port_count`, with the list locked.
     pub fn increment_port_count(&self) {
         self.port_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `erts_ddll_decrement_port_count`.
+    /// `erts_ddll_decrement_port_count`, with the list locked.
     pub fn decrement_port_count(&self) {
         let old = self.port_count.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(old > 0);
@@ -140,6 +146,7 @@ impl DeHandle {
     }
 
     /// Release the queued operation's revival reference under the list write lock.
+    /// True when no reference is left and the handle is to be unloaded.
     // Port of erl_bif_ddll.c (ddll_no_more_references), OTP-29.1.1.
     pub fn no_more_references(&self) -> bool {
         self.refc.load(Ordering::Acquire) == 0 || self.dereference()
@@ -152,38 +159,134 @@ impl DeHandle {
     }
 }
 
-/// Install the linked-in drivers at `erts_init_io`, in driver table order.
-// Port of erts/emulator/beam/io.c (erts_init_io, erts_add_driver_entry), OTP-29.1.1.
-pub fn init_static_drivers(drivers: impl IntoIterator<Item = Arc<Driver>>) {
-    raw::with_driver_entry_lock(|list| {
-        for driver in drivers {
-            list.insert(driver);
-        }
-    });
+/// `ErtsStaticDriver` (global.h): an entry of `driver_tab`.
+struct ErtsStaticDriver {
+    de: DriverEntry,
+    taint: bool,
 }
 
-// Port of erts/emulator/beam/io.c (add_driver_entry, erts_add_driver_entry), OTP-29.1.1.
-pub(crate) fn add_driver_entry(entry: *const ErlDrvEntry) {
+/// `driver_tab`, as `utils/make_driver_tab` generates it for `DRV_OBJS = inet_drv
+/// ram_file_drv` and no static driver libraries.
+// Port of erts/emulator/utils/make_driver_tab (driver_tab.c), OTP-29.1.1.
+fn driver_tab() -> [ErtsStaticDriver; 2] {
+    // A reference to the constant entry is promoted to a static, as the C entry is one.
+    let ram_file: &'static crate::drv::ErlDrvEntry =
+        &crate::drv::ram_file_drv::RAM_FILE_DRIVER_ENTRY;
+    [
+        ErtsStaticDriver {
+            de: DriverEntry::Native(&crate::inet_drv::INET_DRIVER_ENTRY),
+            taint: false,
+        },
+        ErtsStaticDriver {
+            de: DriverEntry::C(ram_file),
+            taint: false,
+        },
+    ]
+}
+
+/// `fd_driver` of io.c.
+static FD_DRIVER: raw::StaticDriver = raw::StaticDriver::new();
+/// `spawn_driver` of io.c.
+static SPAWN_DRIVER: raw::StaticDriver = raw::StaticDriver::new();
+/// `forker_driver` of io.c.
+static FORKER_DRIVER: raw::StaticDriver = raw::StaticDriver::new();
+
+/// `&fd_driver`.
+pub(crate) fn fd_driver() -> DriverPtr {
+    FD_DRIVER.get()
+}
+
+/// `&spawn_driver`.
+pub(crate) fn spawn_driver() -> DriverPtr {
+    SPAWN_DRIVER.get()
+}
+
+/// `&forker_driver`.
+pub(crate) fn forker_driver() -> DriverPtr {
+    FORKER_DRIVER.get()
+}
+
+/// Set up `fd_driver`, `spawn_driver` and `forker_driver`, then add the drivers of
+/// `driver_tab` in order, with the list write-locked and the recursion flag set.
+// Port of erts/emulator/beam/io.c (erts_init_io), OTP-29.1.1.
+pub(crate) fn init_static_drivers() {
     raw::with_driver_entry_lock(|list| {
-        if let Ok((driver, init)) = Driver::linked(entry) {
-            list.insert(Arc::clone(&driver));
-            if !raw::init_driver(&driver, init) {
-                list.unlink(&driver);
+        for (slot, de) in [
+            (&FD_DRIVER, &crate::spawn_drv::FD_DRIVER_ENTRY),
+            (&SPAWN_DRIVER, &crate::spawn_drv::SPAWN_DRIVER_ENTRY),
+            (
+                &FORKER_DRIVER,
+                &crate::spawn_drv::forker::FORKER_DRIVER_ENTRY,
+            ),
+        ] {
+            let (driver, init) =
+                Driver::init_driver(DriverEntry::Native(de), None).expect("static driver entry");
+            slot.set(DriverPtr::alloc(driver));
+            if let Some(init) = init {
+                init.call();
             }
         }
+        for dp in driver_tab() {
+            erts_add_driver_entry(list, dp.de, None, dp.taint);
+        }
     });
 }
 
-// Port of erts/emulator/beam/io.c (remove_driver_entry), OTP-29.1.1.
-pub(crate) fn remove_driver_entry(entry: usize) -> i32 {
+/// Allocate a driver for `de`, add it to the head of the list and run the entry's
+/// `init`; a failing `init` takes the head off again. The caller holds the write lock
+/// and has set the recursion flag when the entry may add or remove entries itself.
+// Port of erts/emulator/beam/io.c (erts_add_driver_entry, init_driver), OTP-29.1.1.
+pub(crate) fn erts_add_driver_entry(
+    list: &mut DriverListWrite,
+    de: DriverEntry,
+    handle: Option<HandlePtr>,
+    taint: bool,
+) -> i32 {
+    let Some((driver, init)) = Driver::init_driver(de, handle) else {
+        return ERL_DE_LOAD_ERROR_FAILED_INIT;
+    };
+    let name_atom = driver.name_atom();
+    let dp = DriverPtr::alloc(driver);
+    list.insert(dp);
+    // `init` may remove this entry (inet_init removes the dummy inet driver), so `dp` is
+    // read again only when `init` failed.
+    let err = init.map_or(0, |init| init.call());
+    if taint {
+        crate::ddll::add_taint(
+            arinsal_term::global_atoms()
+                .text(name_atom)
+                .expect("interned driver name"),
+        );
+    }
+    if err != 0 {
+        list.pop_through(dp);
+        raw::erts_destroy_driver(dp);
+    }
+    err
+}
+
+/// `add_driver_entry`: the result of the entry's `init` is ignored.
+// Port of erts/emulator/beam/io.c (add_driver_entry), OTP-29.1.1.
+pub(crate) fn add_driver_entry(de: DriverEntry) {
     raw::with_driver_entry_lock(|list| {
-        let Some(driver) = list.find(|driver| driver.entry_addr() == entry && entry != 0) else {
+        erts_add_driver_entry(list, de, None, false);
+    });
+}
+
+/// `remove_driver_entry`: `1` when removed, `0` when not listed, `-1` for a
+/// dynamically loaded driver.
+// Port of erts/emulator/beam/io.c (remove_driver_entry), OTP-29.1.1.
+pub(crate) fn remove_driver_entry(de: DriverEntry) -> i32 {
+    let entry = de.addr();
+    raw::with_driver_entry_lock(|list| {
+        let Some(dp) = list.find(|driver| driver.entry_addr() == entry) else {
             return 0;
         };
-        if driver.handle().is_some() {
+        if dp.handle().is_some() {
             return -1;
         }
-        list.unlink(&driver);
+        list.unlink(dp);
+        raw::erts_destroy_driver(dp);
         1
     })
 }
@@ -196,18 +299,22 @@ pub fn driver_name_atom(name: &[u8]) -> arinsal_term::Atom {
         .expect("driver name atom")
 }
 
+/// Run a C entry's `init`.
+pub(crate) fn call_c_init(init: crate::drv::InitFn) -> i32 {
+    raw::call_init(init)
+}
+
 impl DriverListWrite {
-    /// Open the library, then add its driver to the head before running entry init.
-    // Port of erts/emulator/beam/erl_bif_ddll.c (do_load_driver_entry) and
-    // io.c (erts_add_driver_entry), OTP-29.1.1.
-    pub fn load_driver_entry(
+    /// Open the library, then add its driver to the head of the list before running the
+    /// entry's `init`. `Ok` or the load error code.
+    // Port of erts/emulator/beam/erl_bif_ddll.c (do_load_driver_entry), OTP-29.1.1.
+    pub fn do_load_driver_entry(
         &mut self,
-        handle: &Arc<DeHandle>,
+        handle: HandlePtr,
         path: &[u8],
         name: &[u8],
-    ) -> Result<(), (i32, bool)> {
-        let (driver, library, init) =
-            Driver::load(path, name, Arc::clone(handle)).map_err(|error| (error, false))?;
+    ) -> Result<(), i32> {
+        let (library, entry) = crate::drv::sys_ddll_load(path, name)?;
         handle.refc.store(0, Ordering::Relaxed);
         handle.port_count.store(0, Ordering::Relaxed);
         let state = self.state_mut(handle);
@@ -216,29 +323,29 @@ impl DriverListWrite {
         state.flags = 0;
         state.status = Status::Ok;
 
-        self.insert(Arc::clone(&driver));
-        if !raw::init_driver(&driver, init) {
-            self.unlink(&driver);
+        if erts_add_driver_entry(self, DriverEntry::C(entry), Some(handle), true) != 0 {
             let state = self.state_mut(handle);
             state.full_path = None;
             state.library = 0;
             dl_close(library);
-            return Err((ERL_DE_LOAD_ERROR_FAILED_INIT, true));
+            return Err(ERL_DE_LOAD_ERROR_FAILED_INIT);
         }
         Ok(())
     }
 
-    /// Unlink the entry for this exact handle, invoke finish, and close its library.
+    /// Unlink the driver of this handle, invoke its `finish`, close its library and free
+    /// the driver. The driver's name.
     // Port of erts/emulator/beam/erl_bif_ddll.c (do_unload_driver_entry), OTP-29.1.1.
-    pub fn unload_driver_entry(&mut self, handle: &Arc<DeHandle>) -> arinsal_term::Atom {
+    pub fn do_unload_driver_entry(&mut self, handle: HandlePtr) -> arinsal_term::Atom {
         let driver = self
-            .find(|driver| driver.handle().is_some_and(|dh| Arc::ptr_eq(dh, handle)))
+            .find(|driver| driver.handle() == Some(handle))
             .expect("deferred unload owns a linked driver handle");
-        self.unlink(&driver);
-        let name = driver_name_atom(driver.name_bytes());
+        self.unlink(driver);
+        let name = driver.name_atom();
         driver.finish();
         let library = std::mem::take(&mut self.state_mut(handle).library);
         dl_close(library);
+        raw::erts_destroy_driver(driver);
         name
     }
 }

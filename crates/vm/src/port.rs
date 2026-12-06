@@ -1262,7 +1262,7 @@ pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
     };
     open_driver_port(
         p,
-        crate::spawn_drv::driver(),
+        crate::drv::io::spawn_driver(),
         name,
         DriverIoFlags {
             msgq: limits
@@ -1335,7 +1335,7 @@ const ERL_DRV_FLAG_USE_PORT_LOCKING: i32 = 1 << 0;
 /// driver, with the state flags erl_bif_port.c:1140 sets after `start`.
 fn start_dyn_driver(
     p: &mut crate::CP<'_>,
-    driver: Arc<crate::drv::Driver>,
+    driver: crate::drv::io::DriverPtr,
     name: String,
     io: DriverIoFlags,
 ) -> Term {
@@ -1349,7 +1349,7 @@ fn start_dyn_driver(
 /// opened it, so nothing links to it and `start` is the driver's own `attach`. The port id.
 // Port of erts/emulator/beam/io.c:542 (erts_open_driver), OTP-29.1.1.
 pub(crate) fn open_sys_driver_port(
-    driver: Arc<crate::drv::Driver>,
+    driver: crate::drv::io::DriverPtr,
     name: &str,
     start: impl FnOnce(&crate::drv::Port) -> Result<(), VmError>,
 ) -> Result<Term, VmError> {
@@ -1383,13 +1383,13 @@ pub(crate) fn open_sys_driver_port(
 
 fn open_driver_port(
     p: &mut crate::CP<'_>,
-    driver: Arc<crate::drv::Driver>,
+    driver: crate::drv::io::DriverPtr,
     name: String,
     io: DriverIoFlags,
     start: impl FnOnce() -> Result<Option<crate::spawn_drv::SysStart>, crate::drv::StartError>,
 ) -> Term {
     let caller = p.process().self_pid().expect("a port opener has a pid");
-    let handle = make_driver_handle(caller, true, name, Arc::clone(&driver));
+    let handle = make_driver_handle(caller, true, name, driver);
     let drv_port: &Port = &handle;
     // Port of io.c:318 and io.c:683: drivers without ERL_DRV_FLAG_NO_BUSY_MSGQ have a busy
     // port_id message queue; open_port limits are set before `start`.
@@ -1532,11 +1532,7 @@ pub(crate) fn erts_init_io(no_schedulers: usize) {
     arinsal_term::ptab::set_port_table_layout(layout);
     let legacy = flags.legacy_port_table;
     assert!(ERTS_PORT.set(PortTable::init_table(layout, legacy)).is_ok());
-    crate::drv::io::init_static_drivers([
-        crate::inet_drv::driver(),
-        crate::inet_udp::driver(),
-        crate::drv::Driver::ram_file_entry(),
-    ]);
+    crate::drv::io::init_static_drivers();
 }
 
 // Port of erts/emulator/beam/erl_init.c (erl_start) and io.c (erts_init_io), OTP-29.1.1.
@@ -1699,7 +1695,7 @@ fn make_driver_handle(
     owner: Pid,
     linked: bool,
     name: String,
-    driver: Arc<crate::drv::Driver>,
+    driver: crate::drv::io::DriverPtr,
 ) -> crate::drv::PortRef {
     let port = crate::drv::Port::new(driver, name.into_boxed_str(), owner, linked);
     let runq = crate::erts_get_scheduler_data(|esdp| esdp.runq())
@@ -1733,7 +1729,7 @@ fn start_fd(p: &mut crate::CP<'_>, input_fd: RawFd, output_fd: RawFd, opts: &Por
     };
     open_driver_port(
         p,
-        crate::spawn_drv::fd_driver(),
+        crate::drv::io::fd_driver(),
         format!("{input_fd}/{output_fd}"),
         DriverIoFlags {
             msgq: limits

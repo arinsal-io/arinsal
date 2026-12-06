@@ -418,7 +418,7 @@ pub(crate) fn create_port(
     if !scheduler.lookup(owner) {
         return None;
     }
-    let driver = Arc::clone(creator.driver());
+    let driver = creator.drv_ptr();
     let list = crate::drv::io::driver_list_read();
     if !list.driver_ok(&driver) {
         return None;
@@ -429,7 +429,7 @@ pub(crate) fn create_port(
     }
     drop(list);
     let parallelism = creator.sched_flags() & crate::drv::port_task::PTS_FLG_PARALLELISM != 0;
-    let handle = make_driver_handle(owner, true, name.to_owned(), Arc::clone(&driver));
+    let handle = make_driver_handle(owner, true, name.to_owned(), driver);
     let drv_port = handle.arc();
     let port = raw::publish_created_port(creator, &drv_port, || {
         drv_port.set_parallelism(parallelism);

@@ -91,7 +91,9 @@ use std::sync::{Arc, OnceLock, Weak};
 pub use binary::ErlDrvBinary;
 pub use ext::{BUSY_MSGQ_DISABLED, ErlDrvMonitor, InitAck};
 use linebuf::LineBuf;
-pub use native::{NativeDriver, SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE};
+pub use native::{
+    NativeDriver, NativeEntry, SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE,
+};
 pub(crate) use select::{ErtsResource, nif_select};
 pub(crate) use threads::PdlRef;
 
@@ -261,20 +263,60 @@ pub(crate) struct Callbacks {
     process_exit: Option<extern "C" fn(DrvData, *mut ErlDrvMonitor)>,
 }
 
-/// Linked-in or dynamically loaded `erts_driver_t` (io.c, global.h).
+/// `erts_driver_t` (global.h): a linked-in or dynamically loaded driver on `driver_list`,
+/// or one of the static drivers of `erts_init_io`. Drivers are allocated by
+/// `erts_add_driver_entry` and freed by `remove_driver_entry` or, for a dynamically loaded
+/// driver, by `ddll_no_more_references`; ports refer to them through [`io::DriverPtr`].
 pub struct Driver {
+    /// `next` and `prev`, protected by `erts_driver_list_lock`.
     links: io::ListCell<io::DriverLinks>,
+    name_atom: arinsal_term::Atom,
     name: Box<[u8]>,
     flags: i32,
     pub(crate) callbacks: Callbacks,
-    handle: Option<Arc<io::DeHandle>>,
+    handle: Option<io::HandlePtr>,
     /// `drv->lock`: the driver lock of drivers without `ERL_DRV_FLAG_USE_PORT_LOCKING`
     /// (io.c:7567), allocated apart from the driver as `ERTS_ALC_T_DRIVER_LOCK`.
     lock: Option<std::pin::Pin<Box<ports::raw::PortMtx>>>,
-    /// Address of the `ErlDrvEntry` (`erts_driver_t.entry`).
+    /// Address of the entry (`erts_driver_t.entry`), to match `remove_driver_entry`.
     entry_addr: usize,
-    /// Callbacks of a driver written in Rust (no entry).
-    pub(crate) native: Option<Arc<dyn NativeDriver>>,
+    /// Callbacks of a driver written in Rust (no C entry).
+    pub(crate) native: Option<&'static dyn NativeDriver>,
+}
+
+/// `ErlDrvEntry *de` as `init_driver` reads it: a C entry, or an entry written in Rust.
+#[derive(Clone, Copy)]
+pub(crate) enum DriverEntry {
+    /// An entry of a loaded library or one a driver registers with `add_driver_entry`.
+    C(*const ErlDrvEntry),
+    /// A linked-in entry whose callbacks are a [`NativeDriver`].
+    Native(&'static NativeEntry),
+}
+
+impl DriverEntry {
+    /// The entry's address, as `remove_driver_entry` compares `dp->entry`.
+    pub(crate) fn addr(self) -> usize {
+        match self {
+            Self::C(entry) => entry as usize,
+            Self::Native(entry) => std::ptr::from_ref(entry) as usize,
+        }
+    }
+}
+
+/// The `init` callback of an entry.
+pub(crate) enum EntryInit {
+    C(InitFn),
+    Native(fn() -> i32),
+}
+
+impl EntryInit {
+    /// `(*de->init)()`.
+    pub(crate) fn call(self) -> i32 {
+        match self {
+            Self::C(init) => io::call_c_init(init),
+            Self::Native(init) => init(),
+        }
+    }
 }
 
 fn dl_errcodes() -> &'static Mutex<Vec<String>> {
@@ -375,138 +417,121 @@ pub(crate) fn dl_close(handle: usize) -> i32 {
     find_errcode(&last_dlerror().unwrap_or_default())
 }
 
+/// Open the library and check its entry: `erts_sys_ddll_open`,
+/// `erts_sys_ddll_load_driver_init` and the version and name checks of
+/// `do_load_driver_entry`. The library and entry, or the load error code with the library
+/// closed again. `path` excludes the `.so` extension.
+// Port of erts/emulator/beam/erl_bif_ddll.c:1466 (do_load_driver_entry), OTP-29.1.1.
+pub(crate) fn sys_ddll_load(path: &[u8], name: &[u8]) -> Result<(usize, *const ErlDrvEntry), i32> {
+    ensure_exports();
+    let handle = dl_open(path)?;
+    let fail = |code: i32| {
+        dl_close(handle);
+        Err(code)
+    };
+    // Port of erl_unix_sys_ddll.c:226 (erts_sys_ddll_load_driver_init).
+    let init = match dl_sym(handle, c"driver_init").or_else(|_| dl_sym(handle, c"_driver_init")) {
+        Ok(init) if !init.is_null() => init,
+        _ => return fail(ERL_DE_LOAD_ERROR_NO_INIT),
+    };
+    // SAFETY: `driver_init` has the DRIVER_INIT signature `ErlDrvEntry *(void)`.
+    let init: unsafe extern "C" fn() -> *const ErlDrvEntry = unsafe { std::mem::transmute(init) };
+    // SAFETY: the library is loaded; driver_init returns static entry data or NULL.
+    let entry_ptr = unsafe { init() };
+    let Some(entry) = mem::deref(entry_ptr).copied() else {
+        return fail(ERL_DE_LOAD_ERROR_FAILED_INIT);
+    };
+    if entry.extended_marker as u32 != layout::ERL_DRV_EXTENDED_MARKER as u32
+        || i64::from(entry.major_version) < layout::ERL_DRV_MIN_REQUIRED_MAJOR_VERSION_ON_LOAD
+        || layout::ERL_DRV_EXTENDED_MAJOR_VERSION < i64::from(entry.major_version)
+        || (layout::ERL_DRV_EXTENDED_MAJOR_VERSION == i64::from(entry.major_version)
+            && layout::ERL_DRV_EXTENDED_MINOR_VERSION < i64::from(entry.minor_version))
+    {
+        return fail(ERL_DE_LOAD_ERROR_INCORRECT_VERSION);
+    }
+    if entry.driver_name.is_null() {
+        return fail(ERL_DE_LOAD_ERROR_BAD_NAME);
+    }
+    // SAFETY: driver_name is a NUL-terminated static string of the loaded library.
+    let entry_name = unsafe { CStr::from_ptr(entry.driver_name) }.to_bytes();
+    if entry_name != name {
+        return fail(ERL_DE_LOAD_ERROR_BAD_NAME);
+    }
+    Ok((handle, entry_ptr))
+}
+
 impl Driver {
-    /// Port of erts/emulator/beam/erl_bif_ddll.c:1499 (do_load_driver_entry) and
-    /// io.c:7554 (init_driver), OTP-29.1.1. `path` excludes the `.so` extension.
-    pub(crate) fn load(
-        path: &[u8],
-        name: &[u8],
-        ddll: Arc<io::DeHandle>,
-    ) -> Result<(Arc<Driver>, usize, Option<InitFn>), i32> {
-        ensure_exports();
-        let handle = dl_open(path)?;
-        let fail = |code: i32| {
-            dl_close(handle);
-            Err(code)
+    /// The fields `init_driver` sets from the entry, and the entry's `init` for the
+    /// caller to run once the driver is listed. `None` for a C entry that cannot be read.
+    // Port of erts/emulator/beam/io.c:7554 (init_driver), OTP-29.1.1.
+    pub(crate) fn init_driver(
+        de: DriverEntry,
+        handle: Option<io::HandlePtr>,
+    ) -> Option<(Self, Option<EntryInit>)> {
+        let (name, flags, callbacks, native, init) = match de {
+            DriverEntry::C(entry_ptr) => {
+                let entry = mem::deref(entry_ptr).copied()?;
+                let name = mem::cstr(entry.driver_name)?.to_bytes();
+                let callbacks = Callbacks {
+                    start: entry.start,
+                    stop: entry.stop,
+                    finish: entry.finish,
+                    output: entry.output,
+                    outputv: entry.outputv,
+                    control: entry.control,
+                    call: entry.call,
+                    ready_input: entry.ready_input,
+                    ready_output: entry.ready_output,
+                    timeout: entry.timeout,
+                    ready_async: entry.ready_async,
+                    flush: entry.flush,
+                    stop_select: entry.stop_select,
+                    process_exit: entry.process_exit,
+                };
+                (
+                    name,
+                    entry.driver_flags,
+                    callbacks,
+                    None,
+                    entry.init.map(EntryInit::C),
+                )
+            }
+            DriverEntry::Native(entry) => (
+                entry.name.as_bytes(),
+                entry.flags,
+                Callbacks::default(),
+                Some(entry.driver),
+                entry.init.map(EntryInit::Native),
+            ),
         };
-        // Port of erl_unix_sys_ddll.c:226 (erts_sys_ddll_load_driver_init).
-        let init = match dl_sym(handle, c"driver_init").or_else(|_| dl_sym(handle, c"_driver_init"))
-        {
-            Ok(init) if !init.is_null() => init,
-            _ => return fail(ERL_DE_LOAD_ERROR_NO_INIT),
-        };
-        // SAFETY: `driver_init` has the DRIVER_INIT signature `ErlDrvEntry *(void)`.
-        let init: unsafe extern "C" fn() -> *const ErlDrvEntry =
-            unsafe { std::mem::transmute(init) };
-        // SAFETY: the library is loaded; driver_init returns static entry data or NULL.
-        let entry_ptr = unsafe { init() };
-        let Some(entry) = mem::deref(entry_ptr).copied() else {
-            return fail(ERL_DE_LOAD_ERROR_FAILED_INIT);
-        };
-        if entry.extended_marker as u32 != layout::ERL_DRV_EXTENDED_MARKER as u32
-            || i64::from(entry.major_version) < layout::ERL_DRV_MIN_REQUIRED_MAJOR_VERSION_ON_LOAD
-            || layout::ERL_DRV_EXTENDED_MAJOR_VERSION < i64::from(entry.major_version)
-            || (layout::ERL_DRV_EXTENDED_MAJOR_VERSION == i64::from(entry.major_version)
-                && layout::ERL_DRV_EXTENDED_MINOR_VERSION < i64::from(entry.minor_version))
-        {
-            return fail(ERL_DE_LOAD_ERROR_INCORRECT_VERSION);
-        }
-        if entry.driver_name.is_null() {
-            return fail(ERL_DE_LOAD_ERROR_BAD_NAME);
-        }
-        // SAFETY: driver_name is a NUL-terminated static string of the loaded library.
-        let entry_name = unsafe { CStr::from_ptr(entry.driver_name) }.to_bytes();
-        if entry_name != name {
-            return fail(ERL_DE_LOAD_ERROR_BAD_NAME);
-        }
-        Ok((
-            Self::from_entry(entry_ptr as usize, entry, name.into(), Some(ddll)),
-            handle,
-            entry.init,
-        ))
-    }
-
-    /// Port of erts/emulator/beam/io.c:7554 (init_driver) for an entry that is
-    /// not in a library: one registered by `add_driver_entry`.
-    pub(crate) fn linked(
-        entry_ptr: *const ErlDrvEntry,
-    ) -> Result<(Arc<Driver>, Option<InitFn>), i32> {
-        let entry = mem::deref(entry_ptr)
-            .copied()
-            .ok_or(ERL_DE_LOAD_ERROR_FAILED_INIT)?;
-        let name = mem::cstr(entry.driver_name).ok_or(ERL_DE_LOAD_ERROR_BAD_NAME)?;
-        Ok((
-            Self::from_entry(entry_ptr as usize, entry, name.to_bytes().into(), None),
-            entry.init,
-        ))
-    }
-
-    // Port of erts/emulator/beam/io.c (init_driver), OTP-29.1.1.
-    fn from_entry(
-        entry_addr: usize,
-        entry: ErlDrvEntry,
-        name: Box<[u8]>,
-        handle: Option<Arc<io::DeHandle>>,
-    ) -> Arc<Self> {
-        let flags = entry.driver_flags;
-        Arc::new(Self {
+        let driver = Self {
             links: io::ListCell::new(io::DriverLinks::default()),
-            name,
+            name_atom: io::driver_name_atom(name),
+            name: name.into(),
             flags,
-            callbacks: Callbacks {
-                start: entry.start,
-                stop: entry.stop,
-                finish: entry.finish,
-                output: entry.output,
-                outputv: entry.outputv,
-                control: entry.control,
-                call: entry.call,
-                ready_input: entry.ready_input,
-                ready_output: entry.ready_output,
-                timeout: entry.timeout,
-                ready_async: entry.ready_async,
-                flush: entry.flush,
-                stop_select: entry.stop_select,
-                process_exit: entry.process_exit,
-            },
+            callbacks,
             handle,
             lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0)
                 .then(|| Box::pin(ports::raw::PortMtx::new())),
-            entry_addr,
-            native: None,
-        })
-    }
-
-    /// `ram_file_driver_entry` from erts/emulator/drivers/common/ram_file_drv.c.
-    pub fn ram_file_entry() -> Arc<Self> {
-        static ENTRY: OnceLock<Arc<Driver>> = OnceLock::new();
-        Arc::clone(ENTRY.get_or_init(|| {
-            Arc::new(Self {
-                links: io::ListCell::new(io::DriverLinks::default()),
-                name: b"ram_file_drv".as_slice().into(),
-                flags: 0,
-                callbacks: Callbacks {
-                    start: Some(ram_file_drv::raw::rfile_start),
-                    stop: Some(ram_file_drv::raw::rfile_stop),
-                    output: Some(ram_file_drv::raw::rfile_command),
-                    ..Callbacks::default()
-                },
-                handle: None,
-                lock: Some(Box::pin(ports::raw::PortMtx::new())),
-                entry_addr: 0,
-                native: None,
-            })
-        }))
+            entry_addr: de.addr(),
+            native,
+        };
+        Some((driver, init))
     }
 
     /// The entry's dynamic handle. Linked-in entries have no handle.
-    pub fn handle(&self) -> Option<&Arc<io::DeHandle>> {
-        self.handle.as_ref()
+    pub fn handle(&self) -> Option<io::HandlePtr> {
+        self.handle
     }
 
-    /// Address of the driver's `ErlDrvEntry`, to match `remove_driver_entry`.
+    /// Address of the driver's entry, to match `remove_driver_entry`.
     pub fn entry_addr(&self) -> usize {
         self.entry_addr
+    }
+
+    /// `drv->name_atom`.
+    pub fn name_atom(&self) -> arinsal_term::Atom {
+        self.name_atom
     }
 
     /// Driver name for diagnostics.
@@ -675,8 +700,8 @@ pub struct Port {
     queue: PortLocked<Option<std::pin::Pin<Box<ErtsIOQueue>>>>,
     /// `open_port` name (`prt->name`), initialized by `create_port`.
     name: Box<str>,
-    /// `prt->drv_ptr`.
-    driver: Arc<Driver>,
+    /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
+    driver: io::DriverPtr,
     drv_data: AtomicUsize,
     os_pid: AtomicI64,
     state: AtomicU32,
@@ -857,7 +882,7 @@ impl Port {
     // Port of erts/emulator/beam/io.c:352 (create_port, the allocation and field init),
     // OTP-29.1.1.
     pub(crate) fn new(
-        driver: Arc<Driver>,
+        driver: io::DriverPtr,
         name: Box<str>,
         owner: crate::Pid,
         linked: bool,
@@ -983,8 +1008,13 @@ impl Port {
     }
 
     /// The port's driver.
-    pub fn driver(&self) -> &Arc<Driver> {
+    pub fn driver(&self) -> &Driver {
         &self.driver
+    }
+
+    /// `prt->drv_ptr`.
+    pub fn drv_ptr(&self) -> io::DriverPtr {
+        self.driver
     }
 
     /// Caller during a callback as pid data, zero otherwise (`prt->caller`).
