@@ -607,7 +607,6 @@ pub struct DarwinEvent {
     condition: UnsafeCell<libc::pthread_cond_t>,
     fd: UnsafeCell<[libc::c_int; 2]>,
     fdsets: UnsafeCell<*mut DarwinEventFdSets>,
-    pinned: std::marker::PhantomPinned,
 }
 
 // SAFETY: the pin prevents moving pthread state while live; no borrow of the pipe escapes.
@@ -647,15 +646,15 @@ impl Default for DarwinEvent {
 
 #[cfg(target_os = "macos")]
 impl DarwinEvent {
-    /// Port of `ethr_event_init`, erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub fn new() -> Self {
+    /// Port of `ethr_event_init`, erts/lib_src/pthread/ethr_event.c, OTP-29.1.1. The pthread
+    /// objects are statically initialized, so the event may move until its first wait.
+    pub const fn new() -> Self {
         Self {
             state: AtomicI32::new(EVENT_OFF),
             mutex: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
             condition: UnsafeCell::new(libc::PTHREAD_COND_INITIALIZER),
             fd: UnsafeCell::new([-1; 2]),
             fdsets: UnsafeCell::new(ptr::null_mut()),
-            pinned: std::marker::PhantomPinned,
         }
     }
 
