@@ -120,7 +120,7 @@ impl PutContext {
             self.entry_index = self.hash_table.lookup(self.key).0;
             next = Some(table);
         }
-        let entry = Stored::copy_tuple(self.key, self.term)?;
+        let entry = Stored::copy_tuple(self.key, self.term);
 
         if let Some(table) = next {
             self.hash_table.add_entry();

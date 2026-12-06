@@ -96,10 +96,10 @@ fn copy_shared_honours_copy_literals() {
     let (literal, outer) = fixture(&mut area, &mut source);
     let mut shared_heap = VecHeap::new();
     let literals = LiteralAreas::empty();
-    let shared = copy_shared(outer, &mut shared_heap, false, &literals).unwrap();
+    let shared = copy_shared(outer, &mut shared_heap, false, &literals);
     similar_asserts::assert_eq!(element(shared, 1), literal);
     let mut copied_heap = VecHeap::new();
-    let copied = copy_shared(outer, &mut copied_heap, true, &literals).unwrap();
+    let copied = copy_shared(outer, &mut copied_heap, true, &literals);
     let inner = element(copied, 1);
     assert!(!inner.is_literal());
     // As in erts, copied literals are not shared: each occurrence gets its own copy.
@@ -118,32 +118,6 @@ fn literal_membership_uses_reserved_range_after_drop() {
     let address = literal.tagged_word() & !7;
     drop(area);
     assert!(LiteralAreas::empty().is_literal(address));
-}
-
-/// Copying multiple roots through the same shared-copy traversal preserves their aliases.
-#[test]
-fn shared_copy_cache_reuses_earlier_roots() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    use arinsal_term::{ProcessHeap, SharedCopyCache, copy_term_preserving_sharing_with_cache};
-    let mut source = VecHeap::new();
-    let mut builder = TermBuilder::new(&mut source);
-    let shared = builder.list_from_slice(&[small(1), small(2)]);
-    let roots: Vec<Term> = (0..50)
-        .map(|n| builder.tuple(&[shared, small(n)]).unwrap())
-        .collect();
-    let mut heap = ProcessHeap::with_words(64);
-    let mut cache = SharedCopyCache::default();
-    let mut copies = Vec::new();
-    for root in &roots {
-        let mut target = arinsal_term::FragmentAlloc::new(&mut heap);
-        copies
-            .push(copy_term_preserving_sharing_with_cache(*root, &mut target, &mut cache).unwrap());
-    }
-    // The list is copied once; every copy aliases the first copy's list.
-    let first = element(copies[0], 1);
-    assert!(copies.iter().all(|copy| element(*copy, 1) == first));
-    similar_asserts::assert_eq!(cons(first).0, small(1));
 }
 
 #[test]

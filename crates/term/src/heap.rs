@@ -4077,9 +4077,15 @@ impl LiteralArea {
     pub fn builder(&mut self) -> TermBuilder<'_, VecHeap> {
         TermBuilder::new(&mut self.heap)
     }
-    /// Copy a term and all of its children into this unpublished area.
+    /// Copy a term and all of its children into this unpublished area, preserving sharing and
+    /// copying the literals it references.
     pub fn copy_from(&mut self, term: Term) -> Result<Term, TermError> {
-        crate::copy_term_preserving_sharing(term, &mut self.heap)
+        Ok(crate::copy_shared(
+            term,
+            &mut self.heap,
+            true,
+            &crate::LiteralAreas::empty(),
+        ))
     }
     /// Number of initialized words in this area.
     pub fn used_words(&self) -> usize {
