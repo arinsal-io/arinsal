@@ -4,8 +4,13 @@
 
 Arinsal is an experimental research project and a drop-in replacement for the
 Erlang Run-Time System (ERTS). It runs the same `.beam` files and OTP libraries
-without changes, so Erlang and Elixir code runs as is. The compatibility target
-is Erlang/OTP 29.1.1.
+without changes, so Erlang and Elixir code runs as is. The Erlang/OTP release
+it targets is listed in [versioning](docs/versions.md).
+
+**Status: alpha.** Many OTP test cases pass, but it is not yet a complete
+replacement for ERTS; see [compatibility status](docs/status.md). Security
+reports: [SECURITY.md](SECURITY.md). More: [documentation](docs/README.md),
+[versioning](docs/versions.md), [installation](docs/install.md).
 
 ## Install
 
@@ -14,20 +19,17 @@ Install Arinsal with [asdf](https://asdf-vm.com):
 ```sh
 asdf plugin add arinsal https://github.com/arinsal-io/asdf-arinsal.git
 asdf install arinsal latest
+asdf set arinsal latest
 ```
 
-Then use it in place of Erlang in `.tool-versions`:
-
-```text
-arinsal 29.1.1-1
-elixir 1.20.4-otp-29
-```
+This puts an `arinsal` line in `.tool-versions` in place of `erlang`; keep your
+`elixir` line built for the same OTP major release.
 
 Arinsal provides `erl`, `erlc` and `escript`, so Erlang and Elixir tools use it
-as is. To go back to ERTS, replace the `arinsal` line with `erlang 29.1.1`.
+as is. To go back to ERTS, replace the `arinsal` line with the matching `erlang` version.
 
 Each release has two builds. The default build is for servers. The `-wx` build
-(for example `29.1.1-1-wx`) also includes wx and observer for desktop use; it needs
+(version suffix `-wx`) also includes wx and observer for desktop use; it needs
 the wxWidgets libraries on Linux.
 
 ## Platforms

@@ -129,6 +129,11 @@ fn system_info_build_constants() {
     println!("cargo:rustc-env=ARINSAL_OTP_VERSION={otp_version}");
     println!("cargo:rustc-env=ARINSAL_OTP_RELEASE={otp_release}");
     println!("cargo:rustc-env=ARINSAL_ERTS_VERSION={erts_version}");
+    println!("cargo:rerun-if-env-changed=ARINSAL_RELEASE_VERSION");
+    // Release builds name the release (<OTP>-<revision>); other builds are <OTP>-dev.
+    let version =
+        env::var("ARINSAL_RELEASE_VERSION").unwrap_or_else(|_| format!("{otp_version}-dev"));
+    println!("cargo:rustc-env=ARINSAL_VERSION={version}");
     println!(
         "cargo:rustc-env=ARINSAL_BUILD_TYPE={}",
         if env::var("PROFILE").as_deref() == Ok("debug") {
