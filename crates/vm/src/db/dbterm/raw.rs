@@ -309,7 +309,8 @@ impl DbTreeStack {
 
 /// One acquisition of the static stack, or an owned dynamic stack when the static stack is busy.
 pub(in crate::db) struct DbTreeStackGuard<'a> {
-    table: &'a TreeRoot,
+    /// The table whose static stack this may be; `None` for a CA tree, which has none.
+    table: Option<&'a TreeRoot>,
     /// `tb->common.counters`, charged for a dynamic stack.
     counters: &'a crate::db::flxctr::FlxCtr,
     stack: NonNull<DbTreeStack>,
@@ -328,7 +329,7 @@ impl TreeRoot {
             return None;
         }
         Some(DbTreeStackGuard {
-            table: self,
+            table: Some(self),
             counters,
             stack: NonNull::new(self.static_stack.get()).expect("inline tree stack"),
         })
@@ -342,6 +343,15 @@ impl TreeRoot {
         if let Some(stack) = self.get_static_stack(counters) {
             return stack;
         }
+        DbTreeStackGuard::dynamic(counters)
+    }
+}
+
+impl<'a> DbTreeStackGuard<'a> {
+    /// `get_any_stack` without a static stack to take (`stack_container == NULL`, a CA tree, or
+    /// a busy one): a `DB_STK` block from `ets_alloc` for this call.
+    // Port of erts/emulator/beam/erl_db_tree.c:97-111 (get_any_stack), OTP-29.1.1.
+    pub(in crate::db) fn dynamic(counters: &'a crate::db::flxctr::FlxCtr) -> Self {
         let stack =
             erts_db_alloc(ErtsAlcType::DB_STK, counters, DYNAMIC_STACK_BYTES).cast::<DbTreeStack>();
         let array = stack.as_ptr().wrapping_add(1).cast();
@@ -354,7 +364,7 @@ impl TreeRoot {
             });
         }
         DbTreeStackGuard {
-            table: self,
+            table: None,
             counters,
             stack,
         }
@@ -380,8 +390,10 @@ impl std::ops::DerefMut for DbTreeStackGuard<'_> {
 impl Drop for DbTreeStackGuard<'_> {
     // Port of erts/emulator/beam/erl_db_tree.c (release_stack), OTP-29.1.1.
     fn drop(&mut self) {
-        if self.stack.as_ptr() == self.table.static_stack.get() {
-            self.table.is_stack_busy.store(0, Ordering::Release);
+        if let Some(table) = self.table
+            && self.stack.as_ptr() == table.static_stack.get()
+        {
+            table.is_stack_busy.store(0, Ordering::Release);
         } else {
             erts_db_free(
                 ErtsAlcType::DB_STK,

@@ -1130,14 +1130,17 @@ pub(crate) fn insert_list(
                     check_cursor = tail;
                 }
             }
+            // ets_insert_2_list_from_p_heap: db_put straight from the heap, so an object whose key
+            // is in the table overwrites the stored one in place.
             let mut insert_cursor = objects;
             while let Some((object, tail)) = list_next(insert_cursor) {
-                // ets_insert_2_list_from_p_heap consumes one iteration before db_put.
+                // One iteration, then db_put's consumed_reds: 1 for a set or an ordered_set (only
+                // a bag's key chain walk adds to it).
                 loops -= 1;
-                let prepared = DbTable::prepare_object(table_type, compressed, keypos, object)
+                table
+                    .insert_term(object, false)
                     .map_err(|error| err(p.heap_mut(), error))?;
-                let extra_reds = table.insert_prepared_counted(prepared);
-                loops -= 1 + extra_reds as isize;
+                loops -= 1;
                 insert_cursor = tail;
             }
             Ok(true)

@@ -3,8 +3,8 @@
 use super::{DbTable, EtsError, HeapAlloc, StoredTerm, Term, TreeDbTerm, cmp};
 use crate::db::dbterm::db_free_term;
 use crate::db::dbterm::{
-    DbTreeStack, Link as AvlLink, TreeDbHandle, join_trees, put_dbterm_tree, split_tree,
-    tree_linkout,
+    DbTreeStack, DbTreeStackGuard, Link as AvlLink, StackStorage, TreeDbHandle, join_trees,
+    put_dbterm_tree, split_tree, tree_linkout,
 };
 use crate::db::flxctr::FlxCtr;
 use crate::db::match_spec::cmp_partly_bound;
@@ -599,12 +599,30 @@ impl CATree {
         &self,
         counters: &FlxCtr,
         operation: SelectModify,
+        bounds: (Option<Term>, Option<Term>, Option<Term>),
+        evaluate: impl FnMut(&StoredTerm) -> Result<Option<SelectModifyAction>, EtsError>,
+    ) -> Result<TreeModifyEnd, EtsError> {
+        if operation == SelectModify::Replace {
+            // db_select_replace_tree_common takes get_any_stack(tb, NULL), a CA tree having no
+            // static stack; db_select_delete_tree_common recurses without one.
+            let mut stack = DbTreeStackGuard::dynamic(counters);
+            self.traverse_modify_using(&mut *stack, counters, operation, bounds, evaluate)
+        } else {
+            let mut slots = DbTreeStack::inline_storage();
+            let mut stack = DbTreeStack::with_inline(&mut slots);
+            self.traverse_modify_using(&mut stack, counters, operation, bounds, evaluate)
+        }
+    }
+
+    fn traverse_modify_using<S: StackStorage>(
+        &self,
+        stack: &mut DbTreeStack<S>,
+        counters: &FlxCtr,
+        operation: SelectModify,
         (bound, after, partial): (Option<Term>, Option<Term>, Option<Term>),
         mut evaluate: impl FnMut(&StoredTerm) -> Result<Option<SelectModifyAction>, EtsError>,
     ) -> Result<TreeModifyEnd, EtsError> {
         let progress = erts_thr_progress_unmanaged_delay();
-        let mut slots = DbTreeStack::inline_storage();
-        let mut stack = DbTreeStack::with_inline(&mut slots);
         let mut end = TreeModifyEnd::new(bound.is_some());
         let mut iter = RootIterator::new(self, counters, &progress, false);
         if let Some(key) = bound {
@@ -623,7 +641,7 @@ impl CATree {
             let (root, search) = iter.write_root();
             stack.reset();
             let done = crate::db::dbterm::raw_select::traverse_modify(
-                (root, &mut stack),
+                (root, &mut *stack),
                 counters,
                 (self.keypos, operation),
                 (bound, resume, upper),
@@ -1011,10 +1029,15 @@ impl CATree {
                 };
             }
         }
-        let mut slots = DbTreeStack::inline_storage();
-        let mut stack = DbTreeStack::with_inline(&mut slots);
+        // slot_search takes get_any_stack(tb, NULL) on reaching the first nonempty root, a CA tree
+        // having no static stack.
+        let mut stack: Option<DbTreeStackGuard<'_>> = None;
         let mut search: Option<SavedKey> = None;
         let result = iter.find_map(false, |_, root| {
+            if root.is_none() && stack.is_none() {
+                return None;
+            }
+            let stack = stack.get_or_insert_with(|| DbTreeStackGuard::dynamic(counters));
             let visited = stack.slot();
             let found = if let Some(last) = &search {
                 stack.find_next(root, last.term(), self.keypos).is_some()
@@ -1041,7 +1064,11 @@ impl CATree {
         match result {
             Some(object) => object.map(Some),
             // slot_search can report EOT only after visiting a nonempty root.
-            None if search.is_some() && stack.slot() == index => Ok(None),
+            None if search.is_some()
+                && stack.as_ref().is_some_and(|stack| stack.slot() == index) =>
+            {
+                Ok(None)
+            }
             None => Err(EtsError::BadArg),
         }
     }
@@ -1058,8 +1085,8 @@ impl CATree {
     where
         F: FnMut(&StoredTerm) -> Result<bool, EtsError>,
     {
-        let mut slots = DbTreeStack::inline_storage();
-        let mut stack = DbTreeStack::with_inline(&mut slots);
+        // db_select*_tree_common: get_any_stack(tb, NULL), a CA tree having no static stack.
+        let mut stack = DbTreeStackGuard::dynamic(counters);
         let progress = erts_thr_progress_unmanaged_delay();
         let mut iter = RootIterator::new(self, counters, &progress, true);
         if after.is_some() {
@@ -1076,7 +1103,7 @@ impl CATree {
             stack.reset();
             if Node::scan_with_stack_using(
                 iter.root(),
-                &mut stack,
+                &mut *stack,
                 reverse,
                 (&mut last_key, partial.take()),
                 self.keypos,

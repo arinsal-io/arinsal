@@ -21,7 +21,9 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 mod raw;
-pub(in crate::db) use raw::{TmpDbTerm, copy_ets_tuple, store_term, store_term_comp};
+pub(in crate::db) use raw::{
+    DbTreeStackGuard, TmpDbTerm, copy_ets_tuple, store_term, store_term_comp,
+};
 pub(in crate::db) mod raw_select;
 
 /// Row state of `DbUpdateHandle` from `db_lookup_dbterm` to `db_finalize_dbterm`.
