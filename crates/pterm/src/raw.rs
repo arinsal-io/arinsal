@@ -3,9 +3,9 @@
 use super::{EraseContext, PutContext, PutNewConflict, Store, TableUpdate, lookup_hash};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{
-    LiteralAreaOwner, Term, TermError, copy_term_preserving_sharing, exact_eq,
+    LiteralAreaOwner, ShCopy, Term, copy_literal_areas, copy_shared_calculate, copy_shared_perform,
+    exact_eq,
     raw::{BlockHeap, cleanup_off_heap},
-    size_object_preserving_sharing,
 };
 use arinsal_thr_progress::raw::ErtsThrPrgrLaterOp;
 use std::mem::{MaybeUninit, size_of};
@@ -57,12 +57,18 @@ impl Bucket {
 pub(super) struct Stored(Bucket);
 
 impl Stored {
-    // Port of erl_bif_persistent.c (put_common, copy_shared_calculate/copy_shared_perform).
-    pub(super) fn copy_tuple(key: Term, value: Term) -> Result<Self, TermError> {
-        let heap = [2 << 6, key.tagged_word(), value.tagged_word()];
-        // SAFETY: the local array is a live two-tuple for sizing and copying.
-        let tuple = unsafe { Term::from_raw_bits(heap.as_ptr().addr() as u64 | 2) };
-        let words = size_object_preserving_sharing(tuple);
+    // Port of erts/emulator/beam/erl_bif_persistent.c:736-759 (put_common: INITIALIZE_SHCOPY,
+    // copy_literals = 1, copy_shared_calculate, ERTS_ALC_T_LITERAL area, copy_shared_perform),
+    // OTP-29.1.1.
+    pub(super) fn copy_tuple(key: Term, value: Term) -> Self {
+        let mut heap = [2 << 6, key.tagged_word(), value.tagged_word()];
+        let mut info = ShCopy::new(true, copy_literal_areas());
+        // SAFETY: the local array is a live two-tuple whose elements are terms of the calling
+        // process, which nothing else reads or moves until the perform below restores them.
+        let (tuple, words) = unsafe {
+            let tuple = Term::from_raw_bits(heap.as_mut_ptr().addr() as u64 | 2);
+            (tuple, copy_shared_calculate(tuple, &mut info))
+        };
         let bytes = size_of::<LiteralArea>() + words * size_of::<u64>();
         let area = allocate(ErtsAlcType::LITERAL, bytes).cast::<LiteralArea>();
         let start = area.as_ptr().wrapping_add(1).cast::<u64>();
@@ -70,24 +76,19 @@ impl Stored {
         let destination =
             unsafe { std::slice::from_raw_parts_mut(start.cast::<MaybeUninit<u64>>(), words) };
         let mut copy = BlockHeap::over_uninit(destination);
-        let term = match copy_term_preserving_sharing(tuple, &mut copy) {
-            Ok(term) => term,
-            Err(error) => {
-                drop(copy);
-                erts_free(ErtsAlcType::LITERAL, area.cast());
-                return Err(error);
-            }
-        };
-        // SAFETY: the header belongs to the allocation just filled with the literal tuple.
-        unsafe {
+        // SAFETY: `tuple` and `info` come from the calculation above, with nothing run on the
+        // term since; the header belongs to the allocation the copy fills.
+        let term = unsafe {
+            let term = copy_shared_perform(tuple, words, &mut info, &mut copy);
             area.as_ptr().write(LiteralArea {
                 off_heap: copy.into_off_heap(),
                 end: start.add(words),
             });
-        }
+            term
+        };
         debug_assert_eq!(term.tagged_word(), start.addr() as u64 | 2);
         arinsal_term::validate::note_stable_range(start.addr(), words * size_of::<u64>());
-        Ok(Self(Bucket(term)))
+        Self(Bucket(term))
     }
 
     fn into_bucket(self) -> Bucket {

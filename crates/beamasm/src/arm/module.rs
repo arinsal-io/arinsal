@@ -2745,6 +2745,8 @@ mod runtime_sync_tests {
         assert!(assembler.emit_i_line_breakpoint_trampoline(0x1000).is_err());
         assert_eq!(branch % 8, 0);
         assert!(next - branch > 4);
+        // The fragment call goes through a dispatch stub, bound when the stubs are flushed.
+        assembler.flush_dispatch_fragments().unwrap();
         let (words, _) = assembler.code.finish_with_labels().unwrap();
         similar_asserts::assert_eq!(
             words[branch / 4],

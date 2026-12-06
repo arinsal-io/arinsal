@@ -18,13 +18,14 @@ start() ->
         Parent ! ready,
         receive {go, Reply, V} ->
             jit_register_roots:alloc(Reply, {V,0}, {V,1}, {V,2}, {V,3}, {V,4}, {V,5}, {V,6})
+        after 10000 -> no_go
         end
     end),
-    receive ready -> Pid end.
+    receive ready -> Pid after 10000 -> exit({no_ready, Pid}) end.
 
 resume(Pid) ->
     Pid ! {go, self(), 42},
-    receive {roots, Roots} -> Roots end.
+    receive {roots, Roots} -> Roots after 10000 -> exit({no_roots, Pid}) end.
 
 %% The Y registers of the waiting frame, as the backtrace prints them.
 inspect() ->
@@ -137,21 +138,24 @@ const CATCH_SOURCE: &str = r#"
 -export([start/0, resume/1, finish/1, run/0]).
 -compile(nowarn_deprecated_catch).
 
+%% start/0 and resume/1 may run in different processes: the child replies to the one that
+%% resumed it.
 start() ->
     Parent = self(),
     Pid = spawn(fun() ->
         Value = catch begin
             Parent ! ready,
-            receive {go, Input} -> throw(Input) end
+            receive {go, Resumer, Input} -> throw({Resumer, Input}) after 10000 -> no_go end
         end,
-        Parent ! {caught, Value},
-        receive stop -> ok end
+        {From, Caught} = Value,
+        From ! {caught, Caught},
+        receive stop -> ok after 10000 -> ok end
     end),
-    receive ready -> Pid end.
+    receive ready -> Pid after 10000 -> exit({no_ready, Pid}) end.
 
 resume(Pid) ->
-    Pid ! {go, 77},
-    receive {caught, Value} -> Value end.
+    Pid ! {go, self(), 77},
+    receive {caught, Value} -> Value after 10000 -> exit({not_caught, Pid}) end.
 
 finish(Pid) -> Pid ! stop.
 
