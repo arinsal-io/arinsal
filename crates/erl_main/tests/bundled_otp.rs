@@ -29,15 +29,8 @@ fn otp_root() -> PathBuf {
         .expect("reference OTP is required; set ARINSAL_OTP_ROOT or put erl on PATH")
 }
 
-fn timeout_program() -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| directory.join("timeout"))
-        .find(|candidate| candidate.is_file())
-        .expect("timeout must be installed to bound child processes")
-}
-
 fn timed(command: Command, seconds: &str) -> Output {
-    let mut timeout = Command::new(timeout_program());
+    let mut timeout = arinsal_difftest::child::timeout();
     timeout
         .arg(seconds)
         .arg(command.get_program())
@@ -146,7 +139,7 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
     );
 
     let reference_erl = source_root.join("bin/erl");
-    let mut reference = Command::new(timeout_program());
+    let mut reference = arinsal_difftest::child::timeout();
     reference
         .args(["60", reference_erl.to_str().unwrap(), "-noshell", "-eval"])
         .arg(&expression)
@@ -156,7 +149,7 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
         .current_dir("/tmp");
     let expected = reference.output().expect("run reference erl under timeout");
 
-    let mut actual_command = Command::new(timeout_program());
+    let mut actual_command = arinsal_difftest::child::timeout();
     actual_command
         .args(["60", arinsal.to_str().unwrap(), "-noshell", "-eval"])
         .arg(&expression)
@@ -197,7 +190,7 @@ fn release_bundle_boots_without_erl_and_matches_otp() {
     assert_eq!(String::from_utf8(actual.stdout).unwrap(), normalized);
     assert_eq!(actual.stderr, expected.stderr);
 
-    let mut override_command = Command::new(timeout_program());
+    let mut override_command = arinsal_difftest::child::timeout();
     override_command
         .args(["60", arinsal.to_str().unwrap(), "-noshell", "-eval"])
         .arg(&expression)

@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -9,7 +9,7 @@ enum Input {
 }
 
 fn run(program: &str, input: Input) -> Output {
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.arg("15s").arg(program);
     command.stdin(match input {
         Input::Null => Stdio::null(),
@@ -62,7 +62,7 @@ fn assert_matches_otp(input: Input) {
 }
 
 fn run_file(program: &str, path: &std::path::Path) -> Output {
-    Command::new("timeout")
+    arinsal_difftest::child::timeout()
         .arg("15s")
         .arg(program)
         .stdin(Stdio::from(std::fs::File::open(path).unwrap()))

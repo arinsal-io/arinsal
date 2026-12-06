@@ -15,6 +15,7 @@ name = "arinsal_alloc"
 version = "0.0.0"
 dependencies = [
  "arinsal_erts_process",
+ "arinsal_test_child",
  "arinsal_thr_progress",
  "libc",
  "parking_lot",
@@ -54,6 +55,7 @@ version = "0.0.0"
 dependencies = [
  "arinsal_etf",
  "arinsal_spec",
+ "arinsal_test_child",
  "flate2",
  "thiserror",
 ]
@@ -69,6 +71,7 @@ dependencies = [
  "arinsal_beamops",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_test_child",
  "arinsal_x64",
  "similar-asserts",
 ]
@@ -132,6 +135,7 @@ dependencies = [
  "arinsal_etf",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_test_child",
  "libc",
  "proptest",
  "thiserror",
@@ -415,6 +419,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_erts_process",
  "arinsal_etf",
+ "arinsal_test_child",
  "arrayvec",
  "num-bigint",
  "proptest",
@@ -428,6 +433,10 @@ version = "0.0.0"
 dependencies = [
  "arinsal_term",
 ]
+
+[[package]]
+name = "arinsal_test_child"
+version = "0.0.0"
 
 [[package]]
 name = "arinsal_thr_progress"

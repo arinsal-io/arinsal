@@ -5,7 +5,7 @@
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
-pub mod child;
+pub use arinsal_test_child as child;
 mod codec;
 pub mod gens;
 pub use arinsal_alloc::typed::start_test_allocators;

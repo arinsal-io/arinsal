@@ -20,5 +20,6 @@ rustix = { version = "1.1.5", features = ["process", "thread"] }
 sysctl = "0.7.1"
 
 [dev-dependencies]
+arinsal_test_child.workspace = true
 proptest.workspace = true
 similar-asserts = "2"

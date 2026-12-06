@@ -4,7 +4,7 @@ use arinsal_term_test_symbols as _;
 // The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
 mod common;
 
-use std::{cell::RefCell, collections::HashMap, process::Command, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
@@ -867,7 +867,7 @@ fn native_is_tuple_of_arity_ff() {
 
 fn erlang_type_matrix() -> Option<Vec<Vec<bool>>> {
     let eval = r#"Port=open_port({spawn,"/usr/bin/true"},[]),Values=[1,1 bsl 80,1.0,guard_alpha,true,false,[],[1],{guard_alpha},{guard_beta,1},#{guard_alpha=>1},<<16#a5>>,<<5:3>>,self(),Port,make_ref(),fun(X)->X end,fun erlang:node/0],Ps=[fun erlang:is_integer/1,fun erlang:is_atom/1,fun erlang:is_list/1,fun(V)->is_list(V) andalso V=/=[] end,fun(V)->V=:=[] end,fun erlang:is_tuple/1,fun(V)->is_tuple(V) andalso tuple_size(V)=:=1 end,fun(V)->is_tuple(V) andalso tuple_size(V)=:=1 andalso element(1,V)=:=guard_alpha end,fun erlang:is_boolean/1,fun erlang:is_binary/1,fun erlang:is_bitstring/1,fun erlang:is_float/1,fun erlang:is_number/1,fun erlang:is_pid/1,fun erlang:is_port/1,fun erlang:is_reference/1,fun erlang:is_map/1,fun erlang:is_function/1,fun(V)->is_function(V,1) end],io:format("~w",[[[P(V)||V<-Values]||P<-Ps]]),halt()."#;
-    let output = match Command::new("timeout")
+    let output = match arinsal_test_child::timeout()
         .args(["30", "erl", "-noshell", "-eval", eval])
         .output()
     {

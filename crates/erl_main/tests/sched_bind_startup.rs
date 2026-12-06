@@ -36,7 +36,7 @@ fn startup_bind_type_binds_schedulers_as_otp() {
             let mut command = arinsal_difftest::reference::erl().unwrap();
             run(&mut command, &flags)
         };
-        let mut command = Command::new("timeout");
+        let mut command = arinsal_difftest::child::timeout();
         command.arg("30").arg(env!("CARGO_BIN_EXE_arinsal"));
         let actual = run(&mut command, &flags);
         assert!(actual.status.success(), "{flags:?}: {actual:?}");
