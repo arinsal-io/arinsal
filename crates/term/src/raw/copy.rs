@@ -1204,7 +1204,17 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                             }
                         } else {
                             if hdr & 63 == SUB_BITS {
-                                pin_writable_binary(obj, ptr, shtable.start());
+                                // erts_pin_writable_binary (copy.c:1288-1289) for a sub-bits
+                                // over a BinRef, with the original's header unmarked for the
+                                // call.
+                                let underlying = (*ptr.add(4) - 2) as *mut u64;
+                                let marked = *underlying;
+                                let orig_hdr = unmarked_header!(marked, shtable.start());
+                                if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
+                                    *underlying = orig_hdr;
+                                    crate::bits::writable_finalize(Term(obj));
+                                    *underlying = marked;
+                                }
                             }
                             *ptr = (hdr - (hdr & 3)) + BOXED_VISITED;
                             match hdr & 63 {
@@ -1278,25 +1288,6 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
     bits.stack.into_info(&mut info.bitstore);
     shtable.into_info(&mut info.shtable);
     sum + info.literal_size
-}
-
-/// `erts_pin_writable_binary` for a sub-bits whose original is a BinRef, with the headers it
-/// reads unmarked for the call.
-// Port of erts/emulator/beam/copy.c:1288-1289, OTP-29.1.1.
-unsafe fn pin_writable_binary(obj: u64, ptr: *mut u64, shtable: *const u64) {
-    // SAFETY: `ptr` is the unmarked live sub-bits `obj`; its original is a live boxed object
-    // this traversal owns, restored to its marked word after the call.
-    unsafe {
-        let underlying = (*ptr.add(4) - 2) as *mut u64;
-        let marked = *underlying;
-        let orig_hdr = unmarked_header!(marked, shtable);
-        if orig_hdr & HEADER_SUBTAG_MASK != BIN_REF {
-            return;
-        }
-        *underlying = orig_hdr;
-        crate::bits::writable_finalize(Term(obj));
-        *underlying = marked;
-    }
 }
 
 /// Copy object "obj" preserving sharing. Second half: copy and restore the object.
@@ -1686,7 +1677,50 @@ pub fn size_shared(obj: Term) -> usize {
                         && hdr & 3 == TAG_PRIMARY_HEADER
                     {
                         *ptr = (hdr - (hdr & 3)) + BOXED_VISITED;
-                        size_shared_children(hdr, ptr, &mut sum, &mut queue, true);
+                        match hdr & 63 {
+                            ARITY | RECORD => {
+                                let arity = (hdr >> 6) as usize;
+                                sum += arity + 1;
+                                for index in 1..=arity {
+                                    let child = *ptr.add(index);
+                                    if !is_const(child) {
+                                        queue.put(child);
+                                    }
+                                }
+                            }
+                            FUN => {
+                                let num_free = ((hdr >> 16) & 255) as usize;
+                                sum += 2 + num_free;
+                                for index in 0..num_free {
+                                    let child = *ptr.add(2 + index);
+                                    if !is_const(child) {
+                                        queue.put(child);
+                                    }
+                                }
+                            }
+                            BIN_REF => sum += ((hdr >> 6) as usize) + 1,
+                            SUB_BITS => {
+                                let orig = *ptr.add(4);
+                                if *((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
+                                    queue.put(orig);
+                                    sum += ERL_SUB_BITS_SIZE;
+                                } else {
+                                    let window = (*ptr.add(3)).wrapping_sub(*ptr.add(2));
+                                    sum += heap_bits_words(window as usize);
+                                }
+                            }
+                            MAP => {
+                                let words = crate::boxed_object_words(hdr, ptr);
+                                sum += words;
+                                for index in crate::hamt::child_range(hdr, words) {
+                                    let child = *ptr.add(index);
+                                    if !is_const(child) {
+                                        queue.put(child);
+                                    }
+                                }
+                            }
+                            _ => sum += ((hdr >> 6) as usize) + 1,
+                        }
                     }
                 }
                 3 => {}
@@ -1739,7 +1773,7 @@ pub fn size_shared(obj: Term) -> usize {
                         };
                         if !clean {
                             if !is_const(head) {
-                                queue.put(head);
+                                queue.put_unchecked(head);
                             }
                             obj = tail;
                             continue;
@@ -1755,7 +1789,44 @@ pub fn size_shared(obj: Term) -> usize {
                         debug_assert_eq!(hdr & 3, BOXED_VISITED);
                         let hdr = (hdr - BOXED_VISITED) + TAG_PRIMARY_HEADER;
                         *ptr = hdr;
-                        size_shared_children(hdr, ptr, &mut sum, &mut queue, false);
+                        match hdr & 63 {
+                            ARITY | RECORD => {
+                                for index in 1..=(hdr >> 6) as usize {
+                                    let child = *ptr.add(index);
+                                    if !is_const(child) {
+                                        queue.put_unchecked(child);
+                                    }
+                                }
+                            }
+                            FUN => {
+                                for index in 0..((hdr >> 16) & 255) as usize {
+                                    let child = *ptr.add(2 + index);
+                                    if !is_const(child) {
+                                        queue.put_unchecked(child);
+                                    }
+                                }
+                            }
+                            SUB_BITS => {
+                                let orig = *ptr.add(4);
+                                if *((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
+                                    queue.put_unchecked(orig);
+                                }
+                            }
+                            MAP => {
+                                let words = crate::boxed_object_words(hdr, ptr);
+                                // copy.c:607 adds a HAMT node's words again in this pass.
+                                if (hdr >> 6) & 3 != 0 {
+                                    sum += words;
+                                }
+                                for index in crate::hamt::child_range(hdr, words) {
+                                    let child = *ptr.add(index);
+                                    if !is_const(child) {
+                                        queue.put_unchecked(child);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 3 => {}
@@ -1771,71 +1842,6 @@ pub fn size_shared(obj: Term) -> usize {
         }
     }
     sum
-}
-
-/// The boxed cases of both `size_shared` loops: the counting loop adds the object's words,
-/// the cleanup loop only queues its children, except for HAMT nodes, whose words it adds a
-/// second time (copy.c:607).
-// Port of erts/emulator/beam/copy.c:383-479 and copy.c:546-622, OTP-29.1.1.
-#[inline(always)]
-unsafe fn size_shared_children(
-    hdr: u64,
-    ptr: *const u64,
-    sum: &mut usize,
-    queue: &mut ErtsEQueue<'_, DEF_EQUEUE_SIZE>,
-    counting: bool,
-) {
-    let mut add = |words: usize| {
-        if counting {
-            *sum += words;
-        }
-    };
-    let mut put = |child: u64| {
-        if !is_const(child) {
-            queue.put(child);
-        }
-    };
-    // SAFETY: `ptr` is the live boxed object `hdr` describes, with its header marked.
-    unsafe {
-        match hdr & 63 {
-            ARITY | RECORD => {
-                let arity = (hdr >> 6) as usize;
-                add(arity + 1);
-                for index in 1..=arity {
-                    put(*ptr.add(index));
-                }
-            }
-            FUN => {
-                let num_free = ((hdr >> 16) & 255) as usize;
-                add(2 + num_free);
-                for index in 0..num_free {
-                    put(*ptr.add(2 + index));
-                }
-            }
-            BIN_REF => add(((hdr >> 6) as usize) + 1),
-            SUB_BITS => {
-                let orig = *ptr.add(4);
-                if *((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
-                    put(orig);
-                    add(ERL_SUB_BITS_SIZE);
-                } else {
-                    add(heap_bits_words(
-                        (*ptr.add(3)).wrapping_sub(*ptr.add(2)) as usize
-                    ));
-                }
-            }
-            MAP => {
-                let words = crate::boxed_object_words(hdr, ptr);
-                if counting || (hdr >> 6) & 3 != 0 {
-                    *sum += words;
-                }
-                for index in crate::hamt::child_range(hdr, words) {
-                    put(*ptr.add(index));
-                }
-            }
-            _ => add(((hdr >> 6) as usize) + 1),
-        }
-    }
 }
 
 #[cfg(test)]
