@@ -1,5 +1,4 @@
 use arinsal_nif::static_nif_image;
-use arinsal_term_test_symbols as _;
 
 #[test]
 fn entry_matches_the_otp_static_nif_table() {

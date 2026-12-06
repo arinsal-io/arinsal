@@ -2359,7 +2359,10 @@ mod concurrent_tests {
 
     #[test]
     fn adaptive_hash_locks_keep_bucket_addresses_and_item_counters() {
+        // The fine locks are frequent-read rwlocks, sized by the late-init topology as in erts.
+        arinsal_alloc::ethread::erts_thr_init();
         arinsal_difftest::start_test_allocators();
+        arinsal_alloc::ethread::erts_thr_late_init(2, 4);
         let counters = FlxCtr::new(true);
         let mut storage = HashStorage::new();
         storage.db_create_hash(&counters, WriteConcurrency::Auto, true);

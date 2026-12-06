@@ -18,7 +18,6 @@ libc = "0.2.175"
 rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
 arinsal_difftest.workspace = true
 arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

@@ -296,9 +296,9 @@ fn call_nif_stub_layout() {
     let immhi = (adr >> 5) & 0x7_ffff;
     let imm = (((immhi << 2) | immlo) << 11) as i32 >> 11;
     assert_eq!(imm, -((BEAM_ASM_NFUNC_SIZE + 24) as i32));
-    // Then `br x17` ends the sequence within the 64 code bytes.
+    // Then `br x14` (SUPER_TMP, beam_asm.hpp:172) ends the sequence within the 64 code bytes.
     let br = (dispatch + 4..code + NIF_STUB_CODE_BYTES)
         .step_by(4)
-        .find(|&offset| insn(offset) == 0xd61f_0220);
+        .find(|&offset| insn(offset) == 0xd61f_01c0);
     assert!(br.is_some());
 }

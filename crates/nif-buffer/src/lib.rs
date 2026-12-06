@@ -1,8 +1,6 @@
 //! OTP 29.1.1 `prim_buffer` NIF library.
 //!
 //! Each buffer is an `enif` resource containing its binary accumulator, I/O queue, and lock.
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 // Port of erts/emulator/nifs/common/prim_buffer_nif.c, OTP-29.1.1.
 
 mod raw;

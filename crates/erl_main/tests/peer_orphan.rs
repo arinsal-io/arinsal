@@ -53,11 +53,19 @@ fn kill_exact(pid: u32, signal: &str) {
     assert!(status.success(), "could not send {signal} to pid {pid}");
 }
 
+/// Whether `pid` still runs. A process that exited stays a zombie, which `kill -0` still finds,
+/// until its parent reaps it; an orphan's parent is init, and the init of a container (PID 1 of
+/// a CI job container is `tail -f /dev/null`) may never reap it.
 fn pid_exists(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .is_ok_and(|status| status.success())
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && !String::from_utf8_lossy(&output.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+        })
 }
 
 fn wait_for_exit(pid: u32, duration: Duration) -> bool {
