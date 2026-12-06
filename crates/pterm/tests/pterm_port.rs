@@ -1,4 +1,8 @@
 use arinsal_term_test_symbols as _;
+
+mod common;
+
+use common::Updater;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -44,12 +48,13 @@ fn info_fields(result: CallResult) -> (i64, i64) {
 fn get_is_lock_free_under_concurrent_put() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let key = Term::small(9001).unwrap();
     let mut source = VecHeap::new();
     let initial = TermBuilder::new(&mut source)
         .tuple(&[Term::small(0).unwrap(), Term::small(0).unwrap()])
         .unwrap();
-    store.put(key, initial).unwrap();
+    updater.put(key, initial).unwrap();
 
     let start = Arc::new(Barrier::new(9));
     let finished = AtomicBool::new(false);
@@ -75,7 +80,7 @@ fn get_is_lock_free_under_concurrent_put() {
             let term = TermBuilder::new(&mut source)
                 .tuple(&[Term::small(value).unwrap(), Term::small(-value).unwrap()])
                 .unwrap();
-            store.put(key, term).unwrap();
+            updater.put(key, term).unwrap();
         }
         finished.store(true, Ordering::Release);
     });
@@ -86,17 +91,18 @@ fn get_is_lock_free_under_concurrent_put() {
 fn erase_keeps_old_value_alive_for_readers() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let key = Term::small(41).unwrap();
     let mut source = VecHeap::new();
     let value = TermBuilder::new(&mut source)
         .tuple(&[Term::small(17).unwrap(), Term::small(23).unwrap()])
         .unwrap();
-    store.put(key, value).unwrap();
+    updater.put(key, value).unwrap();
     let reader_value = store.get(key).unwrap();
 
-    assert!(store.erase(key));
+    assert!(updater.erase(key));
     similar_asserts::assert_eq!(pair(reader_value), (17, 23));
-    store.reclaim_old_tables();
+    updater.thread_progress();
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
@@ -118,15 +124,16 @@ fn erase_keeps_old_value_alive_for_readers() {
 fn a_blocker_holds_the_release_of_the_active_area() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
     let key = Term::atom(arinsal_term::atoms::TRUE);
     let value = builder
         .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
         .unwrap();
-    store.put(key, value).unwrap();
-    assert!(store.erase(key));
-    store.reclaim_old_tables();
+    updater.put(key, value).unwrap();
+    assert!(updater.erase(key));
+    updater.thread_progress();
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
@@ -210,16 +217,17 @@ fn info_matches_erl() {
     arinsal_difftest::start_test_allocators();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
-    let baseline = store.info();
+    let mut updater = Updater::new(&store);
+    let baseline = common::info(&store);
     let ref_baseline = info_fields(reference.call("persistent_term", "info", &[]));
     let key = Term::small(81).unwrap();
-    store.put(key, Term::small(82).unwrap()).unwrap();
+    updater.put(key, Term::small(82).unwrap()).unwrap();
     reference.call(
         "persistent_term",
         "put",
         &[OwnedTerm::Int(81), OwnedTerm::Int(82)],
     );
-    let actual = store.info();
+    let actual = common::info(&store);
     let expected = info_fields(reference.call("persistent_term", "info", &[]));
     similar_asserts::assert_eq!(
         actual.0 as i64 - baseline.0 as i64,
@@ -255,12 +263,13 @@ fn put_same_value_is_noop_like_erl() {
     arinsal_difftest::start_test_allocators();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let key = Term::small(101).unwrap();
     let value = Term::small(102).unwrap();
-    store.put(key, value).unwrap();
-    let after_first = store.info();
-    store.put(key, value).unwrap();
-    similar_asserts::assert_eq!(store.info(), after_first);
+    updater.put(key, value).unwrap();
+    let after_first = common::info(&store);
+    updater.put(key, value).unwrap();
+    similar_asserts::assert_eq!(common::info(&store), after_first);
 
     let args = [OwnedTerm::Int(101), OwnedTerm::Int(102)];
     similar_asserts::assert_eq!(
@@ -282,8 +291,9 @@ fn put_same_value_is_noop_like_erl() {
 fn release_get_10k_entries_reports_ns_per_op() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     for index in 0..10_000 {
-        store
+        updater
             .put(Term::small(index).unwrap(), Term::small(index + 1).unwrap())
             .unwrap();
     }
@@ -302,4 +312,101 @@ fn release_get_10k_entries_reports_ns_per_op() {
     if !cfg!(debug_assertions) {
         assert!(ns <= 30, "get latency {ns} ns/op exceeds 30 ns/op");
     }
+}
+
+#[test]
+fn the_collector_activates_queued_areas_in_order_and_releases_on_the_next_switch() {
+    arinsal_difftest::start_test_allocators();
+    let store = Store::new();
+    let mut updater = Updater::new(&store);
+    let key = Term::small(2).unwrap();
+    let mut heap = VecHeap::new();
+    let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
+    updater.put(key, value).unwrap();
+    let persistent_literal = store.get(key).unwrap();
+    updater.put(key, key).unwrap();
+    updater.thread_progress();
+    let mut area = VecHeap::new();
+    let mut literal = TermBuilder::new(&mut area)
+        .tuple(&[Term::small(23).unwrap()])
+        .unwrap();
+    let area = area.move_literals(std::iter::once(&mut literal));
+    let module_area = area.as_ptr();
+    store.retire_module_area(area);
+    similar_asserts::assert_eq!(store.retired_count(), 2);
+
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
+    let first = arinsal_term::raw::copy_literal_area_ptr();
+    assert!(!first.is_null());
+    assert!(first != module_area);
+    assert!(arinsal_term::copy_literal_areas().has_purge_area());
+    assert!(arinsal_term::copy_literal_areas().keeps(literal.tagged_word() & !7));
+    assert!(!arinsal_term::copy_literal_areas().keeps(persistent_literal.tagged_word() & !7));
+    assert!(arinsal_term::copy_literal_areas().contains(persistent_literal));
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
+    similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), module_area);
+    assert!(arinsal_term::copy_literal_areas().contains(literal));
+    assert!(!arinsal_term::copy_literal_areas().contains(persistent_literal));
+    assert!(arinsal_term::copy_literal_areas().has_purge_area());
+    assert!(!arinsal_term::copy_literal_areas().keeps(literal.tagged_word() & !7));
+    assert!(store.has_retired());
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
+    assert!(!store.has_retired());
+    assert!(arinsal_term::raw::copy_literal_area_ptr().is_null());
+    assert!(!arinsal_term::copy_literal_areas().has_purge_area());
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 2);
+}
+
+#[test]
+fn immediate_values_need_no_collection() {
+    arinsal_difftest::start_test_allocators();
+    let store = Store::new();
+    let mut updater = Updater::new(&store);
+    let key = Term::small(1).unwrap();
+    updater.put(key, Term::small(5).unwrap()).unwrap();
+    assert!(updater.erase(key));
+    updater.thread_progress();
+    assert!(!store.has_retired());
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
+}
+
+#[test]
+fn retired_storage_drops_after_the_switch_and_thread_progress() {
+    arinsal_difftest::start_test_allocators();
+    let store = Store::new();
+    let mut updater = Updater::new(&store);
+    let key = Term::small(1).unwrap();
+    let mut heap = VecHeap::new();
+    let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
+    updater.put(key, value).unwrap();
+    updater.put(key, Term::small(2).unwrap()).unwrap();
+    assert!(
+        !store.has_retired(),
+        "publication precedes thread-progress deletion"
+    );
+    updater.thread_progress();
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: true }
+    );
+    assert!(!arinsal_term::raw::copy_literal_area_ptr().is_null());
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 0);
+    similar_asserts::assert_eq!(
+        store.collector_switch(),
+        RlaSwitch::Publish { new_area: false }
+    );
+    assert!(arinsal_term::raw::copy_literal_area_ptr().is_null());
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 0);
+    similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
+    similar_asserts::assert_eq!(store.freed_literal_areas(), 1);
 }

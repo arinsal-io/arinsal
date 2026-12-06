@@ -334,6 +334,11 @@ pub(super) struct HashTable {
     delete_op: DeleteNode,
 }
 
+// `offsetof(HashTable, term)` and `sizeof(OldLiteral)` on 64-bit: `info/0` and the cleanup
+// sizes given to thread progress count them.
+const _: () = assert!(size_of::<HashTable>() == 96);
+const _: () = assert!(size_of::<OldLiteral>() == 72);
+
 #[repr(C)]
 enum DeleteType {
     Tuple,
@@ -519,7 +524,7 @@ impl DeleteQueue {
         }
     }
 
-    /// Standalone stores supply reader quiescence explicitly and have no registered later ops.
+    /// Every queued op, for a store dropped with no reader left.
     pub(super) fn drain(&self) -> DeleteList {
         let mut queue = self.0.lock().unwrap();
         DeleteList(std::mem::take(&mut *queue).head)

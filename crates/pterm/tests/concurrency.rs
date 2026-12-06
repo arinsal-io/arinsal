@@ -1,4 +1,8 @@
 use arinsal_term_test_symbols as _;
+
+mod common;
+
+use common::Updater;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -44,12 +48,13 @@ fn finish_unblocked_areas(store: &Store) {
 fn eight_readers_and_one_hundred_thousand_updates() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let key = Term::small(7).unwrap();
     let mut source = VecHeap::new();
     let initial = TermBuilder::new(&mut source)
         .tuple(&[Term::small(0).unwrap(), Term::small(0).unwrap()])
         .unwrap();
-    store.put(key, initial).unwrap();
+    updater.put(key, initial).unwrap();
     let start = Arc::new(Barrier::new(9));
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -72,7 +77,7 @@ fn eight_readers_and_one_hundred_thousand_updates() {
             let value = TermBuilder::new(&mut source)
                 .tuple(&[Term::small(i).unwrap(), Term::small(-i).unwrap()])
                 .unwrap();
-            store.put(key, value).unwrap();
+            updater.put(key, value).unwrap();
         }
         similar_asserts::assert_eq!(
             store.retired_count(),
@@ -80,7 +85,7 @@ fn eight_readers_and_one_hundred_thousand_updates() {
             "old values stay readable until thread progress"
         );
     });
-    store.reclaim_old_tables();
+    updater.thread_progress();
     similar_asserts::assert_eq!(
         store.retired_count(),
         100_000,
@@ -97,8 +102,9 @@ fn eight_readers_and_one_hundred_thousand_updates() {
 fn get_latency_nanoseconds_per_operation() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let key = Term::small(99).unwrap();
-    store.put(key, Term::small(123).unwrap()).unwrap();
+    updater.put(key, Term::small(123).unwrap()).unwrap();
     let iterations = 2_000_000;
     let begin = Instant::now();
     let mut checksum = 0_i64;
@@ -125,15 +131,16 @@ fn get_latency_nanoseconds_per_operation() {
 fn vm_test_double_copies_then_acknowledges_each_area() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
+    let mut updater = Updater::new(&store);
     let key = Term::small(1).unwrap();
     let mut source = VecHeap::new();
     let old = TermBuilder::new(&mut source)
         .tuple(&[Term::small(17).unwrap(), Term::small(23).unwrap()])
         .unwrap();
-    store.put(key, old).unwrap();
+    updater.put(key, old).unwrap();
     let borrowed = store.get(key).unwrap();
-    store.put(key, Term::small(99).unwrap()).unwrap();
-    store.reclaim_old_tables();
+    updater.put(key, Term::small(99).unwrap()).unwrap();
+    updater.thread_progress();
     similar_asserts::assert_eq!(store.retired_count(), 1);
     similar_asserts::assert_eq!(
         store.collector_switch(),
