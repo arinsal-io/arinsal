@@ -786,7 +786,7 @@ impl DarwinEvent {
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 ) {
-                    Ok(_) => state = EVENT_OFF_WAITER_SELECT,
+                    Ok(_) => {}
                     Err(EVENT_ON) => return crate::WaitResult::Signaled,
                     Err(actual) => assert_eq!(actual, state),
                 }
