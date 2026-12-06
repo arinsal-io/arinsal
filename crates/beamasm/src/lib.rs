@@ -7,7 +7,7 @@
 
 #![deny(unsafe_code)]
 #[cfg(test)]
-use arinsal_term_test_symbols as _;
+use arinsal_vm as _;
 
 pub mod common;
 pub use arinsal_term::exc;
@@ -215,18 +215,6 @@ impl Default for SchedulerRegisters {
     }
 }
 
-/// BeamAsm register assignments on arm64.
-/// Native execution outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitReason {
-    /// Native code returned with reductions remaining.
-    Returned,
-    /// Native code returned after exhausting reductions.
-    Yield,
-    /// Native execution is unavailable on this target architecture.
-    Unsupported,
-}
-
 // ProcessHeader is a fixed prefix copied from the OTP Process offsets used by BeamAsm.
 const _: () = {
     assert!(core::mem::offset_of!(ProcessHeader, self_pid) == 0);
@@ -254,7 +242,15 @@ const _: () = {
 
 #[cfg(test)]
 pub(crate) fn init_test_runtime() {
-    arinsal_alloc::typed::start_test_allocators();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Port of erts/emulator/beam/erl_init.c (erl_sys_pre_init -> erts_alloc_init ->
+        // erts_thr_late_init -> erl_init_atoms -> erts_init_node_tables), OTP-29.1.1.
+        arinsal_alloc::ethread::erts_thr_init();
+        arinsal_alloc::typed::start_test_allocators();
+        arinsal_alloc::ethread::erts_thr_late_init(1, 1);
+        arinsal_term::init_global_literals();
+        arinsal_term::init_atom_table();
+        arinsal_vm::erts_init_node_tables();
+    });
 }

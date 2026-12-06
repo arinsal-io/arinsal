@@ -60,9 +60,8 @@ pub(crate) fn ets_new_2(
     esdp: &crate::ErtsSchedulerData,
     name: Term,
     mut options: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     use arinsal_term::atoms;
-    let rt = crate::erl_init::erts_globals();
     let caller_pid = p.process().self_pid().ok_or_else(badarg)?;
     let mut opts = TableOptions {
         name: name.as_atom().ok_or_else(badarg)?,
@@ -123,12 +122,12 @@ pub(crate) fn ets_new_2(
                             _ => {
                                 let fixed = tuple_items(*value).ok_or_else(badarg)?;
                                 let [option, count] = fixed.as_slice() else {
-                                    return Err(badarg());
+                                    return Err(EtsError::BadArg);
                                 };
                                 if option.as_atom()
                                     != Some(arinsal_term::atoms::DEBUG_HASH_FIXED_NUMBER_OF_LOCKS)
                                 {
-                                    return Err(badarg());
+                                    return Err(EtsError::BadArg);
                                 }
                                 let count = count
                                     .as_small()
@@ -162,23 +161,21 @@ pub(crate) fn ets_new_2(
                     {
                         decentralized_counters = Some(boolean(*value)?);
                     }
-                    _ => return Err(badarg()),
+                    _ => return Err(EtsError::BadArg),
                 }
             }
         }
         options = tail;
     }
     if options != Term::NIL {
-        return Err(badarg());
+        return Err(EtsError::BadArg);
     }
     if let Some(enabled) = decentralized_counters {
         opts.decentralized_counters = enabled;
     }
     if let Some((heir_pid, pid, gift)) = heir
-        && let Some(started_interval) = rt
-            .scheduler()
-            .expect("ETS runs on a scheduler")
-            .heir_started_interval(heir_pid)
+        && let Some(started_interval) =
+            crate::erl_process::erts_scheduler().heir_started_interval(heir_pid)
     {
         opts.heir = Some(Heir {
             started_interval,
@@ -208,8 +205,8 @@ pub(crate) fn ets_new_2(
         },
     )
     .map_err(|error| match error {
-        EtsError::NameTaken => badarg_cause(p.heap_mut(), arinsal_term::atoms::ALREADY_EXISTS),
-        error => err(p.heap_mut(), error),
+        EtsError::NameTaken => EtsError::BadArgCause(arinsal_term::atoms::ALREADY_EXISTS),
+        error => error,
     })?;
     p.heap_mut()
         .set_flag(arinsal_term::pflags::F_USING_DB, true);
@@ -229,7 +226,7 @@ pub(crate) fn ets_give_away(
     target: Term,
     new_owner: Term,
     gift: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     let p = &mut crate::CP::bif_p(caller_header);
     let c_p = p.proc_ptr();
     let mut give = |recipient: Option<&crate::Process>| {
@@ -253,7 +250,6 @@ pub(crate) fn ets_give_away(
             send_ets_transfer_message(esdp, recipient, shared, caller, gift)?;
             Ok(Term::atom(arinsal_term::atoms::TRUE))
         })
-        .map_err(|error| err(p.heap_mut(), error))
     };
     if let Some(to) = Pid::from_term(new_owner) {
         match crate::erts_pid2proc(
@@ -305,28 +301,18 @@ fn send_ets_transfer_message(
     .map_err(|_| EtsError::BadArg)
 }
 
-/// `BIF_ERROR(BIF_P, BADARG)` (`freason__` of `erl_db.c`).
-pub(crate) fn badarg() -> u64 {
-    arinsal_term::exc::EXC_BADARG
+/// `goto badarg` of an `erl_db.c` BIF: `freason__ = BADARG`, mapped by `db_bif_fail`.
+pub(crate) fn badarg() -> EtsError {
+    EtsError::BadArg
 }
 /// `p->fvalue = EXI_*` of `db_get_table_aux` / `handle_lacking_permission`; the local
 /// `freason__` is `BADARG | EXF_HAS_EXT_INFO`, which `db_bif_fail` stores in `p->freason`.
 // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
-pub(crate) fn badarg_cause(heap: &mut ProcessHeap, cause: arinsal_term::Atom) -> u64 {
+fn badarg_cause(heap: &mut ProcessHeap, cause: arinsal_term::Atom) -> u64 {
     heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(cause));
     arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO
 }
 
-/// `BIF_ERROR(BIF_P, SYSTEM_LIMIT)` (`DB_ERROR_SYSRES`).
-pub(crate) fn system_limit() -> u64 {
-    arinsal_term::exc::EXC_SYSTEM_LIMIT
-}
-pub(crate) fn binary_info_err(heap: &mut ProcessHeap, error: EtsError) -> u64 {
-    match error {
-        EtsError::Term(arinsal_term::TermError::SystemLimit) => system_limit(),
-        error => err(heap, error),
-    }
-}
 pub(crate) fn list_next(term: Term) -> Option<(Term, Term)> {
     // SAFETY: every caller keeps the source list on the active process heap while traversing it.
     unsafe { term.cons_ref() }
@@ -334,24 +320,27 @@ pub(crate) fn list_next(term: Term) -> Option<(Term, Term)> {
 pub(crate) fn end_of_table(term: Term) -> bool {
     term.as_atom() == Some(arinsal_term::atoms::EOT)
 }
-fn boolean(term: Term) -> Result<bool, u64> {
+fn boolean(term: Term) -> Result<bool, EtsError> {
     match term.as_atom() {
         Some(value) if value == arinsal_term::atoms::TRUE => Ok(true),
         Some(value) if value == arinsal_term::atoms::FALSE => Ok(false),
-        _ => Err(badarg()),
+        _ => Err(EtsError::BadArg),
     }
 }
-pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> u64 {
+/// The `freason__` a failed ETS BIF hands to `db_bif_fail`, with `p->fvalue` for its cause.
+// Port of erts/emulator/beam/erl_db.c (db_get_table_aux, db_bif_fail, DB_ERROR_*), OTP-29.1.1.
+pub(crate) fn db_error_freason(heap: &mut ProcessHeap, error: EtsError) -> u64 {
     match error {
         EtsError::NoTable => badarg_cause(heap, arinsal_term::atoms::ID),
         EtsError::BadArgCause(cause) => badarg_cause(heap, cause),
-        EtsError::BadArg | EtsError::NameTaken => badarg(),
-        EtsError::Unsupported(_) => badarg(),
+        EtsError::BadArg | EtsError::NameTaken | EtsError::Unsupported(_) => {
+            arinsal_term::exc::EXC_BADARG
+        }
         // Port of erts/emulator/beam/erl_db.c (`db_get_table` sets `*freason_p = TRAP`), OTP-29.1.1.
         EtsError::Busy => arinsal_term::exc::TRAP,
         // Port of erts/emulator/beam/erl_db.c (DB_ERROR_SYSRES -> SYSTEM_LIMIT), OTP-29.1.1.
-        EtsError::Term(arinsal_term::TermError::SystemLimit) => system_limit(),
-        EtsError::Term(_) => badarg(),
+        EtsError::Term(arinsal_term::TermError::SystemLimit) => arinsal_term::exc::EXC_SYSTEM_LIMIT,
+        EtsError::Term(_) => arinsal_term::exc::EXC_BADARG,
     }
 }
 
@@ -634,8 +623,8 @@ fn with_table<R>(
 pub(crate) fn db_get_info_table(
     p: &mut crate::CP<'_>,
     target: Term,
-    body: impl FnOnce(TableReadGuard<'_>, &mut crate::CP<'_>) -> Result<Term, u64>,
-) -> Result<Term, u64> {
+    body: impl FnOnce(TableReadGuard<'_>, &mut crate::CP<'_>) -> Result<Term, EtsError>,
+) -> Result<Term, EtsError> {
     let result = with_table(p, target, false, |shared, name, p| {
         let table = shared.read();
         if name.is_some_and(|name| shared.name() != name) || table.is_detached() {
@@ -649,7 +638,7 @@ pub(crate) fn db_get_info_table(
     match result {
         Ok(result) => result,
         Err(EtsError::NoTable) => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
-        Err(error) => Err(err(p.heap_mut(), error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -823,25 +812,31 @@ pub(crate) fn direct_caller(process: &Process) -> Option<Term> {
 
 /// `ets:lookup/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_lookup_2, db_get_table_aux), OTP-29.1.1.
-pub(crate) fn ets_lookup_2(p: &mut crate::CP<'_>, target: Term, key: Term) -> Result<Term, u64> {
-    let result = db_get_read_table(p, target, move |table, p| {
+pub(crate) fn ets_lookup_2(
+    p: &mut crate::CP<'_>,
+    target: Term,
+    key: Term,
+) -> Result<Term, EtsError> {
+    db_get_read_table(p, target, move |table, p| {
         let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
         let result = table.lookup_list(key, &mut heap);
         table.unlock();
         result
-    });
-    result.map_err(|error| err(p.heap_mut(), error))
+    })
 }
 
 /// `ets:member/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_member_2, db_get_table_aux), OTP-29.1.1.
-pub(crate) fn ets_member_2(p: &mut crate::CP<'_>, target: Term, key: Term) -> Result<Term, u64> {
-    let result = db_get_read_table(p, target, move |table, _| {
+pub(crate) fn ets_member_2(
+    p: &mut crate::CP<'_>,
+    target: Term,
+    key: Term,
+) -> Result<Term, EtsError> {
+    db_get_read_table(p, target, move |table, _| {
         let found = table.member(key);
         table.unlock();
         Ok(boolean_term(found))
-    });
-    result.map_err(|error| err(p.heap_mut(), error))
+    })
 }
 
 /// `ets:lookup_element/3`.
@@ -851,8 +846,8 @@ pub(crate) fn ets_lookup_element_3(
     target: Term,
     key: Term,
     position: Term,
-) -> Result<Term, u64> {
-    lookup_element_result(p, target, key, position).map_err(|error| err(p.heap_mut(), error))
+) -> Result<Term, EtsError> {
+    lookup_element_result(p, target, key, position)
 }
 
 /// `ets:lookup_element/4`.
@@ -863,10 +858,10 @@ pub(crate) fn ets_lookup_element_4(
     key: Term,
     position: Term,
     default: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     match lookup_element_result(p, target, key, position) {
         Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY)) => Ok(default),
-        result => result.map_err(|error| err(p.heap_mut(), error)),
+        result => result,
     }
 }
 
@@ -897,15 +892,18 @@ fn check_table_id(
 
 /// `ets:delete/2` through the table lock and the storage's key-level write lock.
 // Port of erts/emulator/beam/erl_db.c (ets_delete_2), OTP-29.1.1.
-pub(crate) fn ets_delete_2(p: &mut crate::CP<'_>, target: Term, key: Term) -> Result<Term, u64> {
-    let result = db_get_write_table(p, target, db_lock_write_rec, |table, _| {
+pub(crate) fn ets_delete_2(
+    p: &mut crate::CP<'_>,
+    target: Term,
+    key: Term,
+) -> Result<Term, EtsError> {
+    db_get_write_table(p, target, db_lock_write_rec, |table, _| {
         match table {
             TableGuard::Read(table) => table.delete_key_shared(key),
             TableGuard::Write(table) => table.delete_key(key),
         }
         Ok(Term::atom(arinsal_term::atoms::TRUE))
-    });
-    result.map_err(|error| err(p.heap_mut(), error))
+    })
 }
 
 // Port of erts/emulator/beam/erl_db.c (db_lock, LCK_WRITE_REC), OTP-29.1.1.
@@ -919,7 +917,7 @@ pub(crate) fn db_lock_write_rec(table: &crate::db::DbTable) -> TableGuard<'_> {
 
 /// `ets:take/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_take_2), OTP-29.1.1.
-pub(crate) fn ets_take_2(p: &mut crate::CP<'_>, target: Term, key: Term) -> Result<Term, u64> {
+pub(crate) fn ets_take_2(p: &mut crate::CP<'_>, target: Term, key: Term) -> Result<Term, EtsError> {
     let values = db_get_write_table(
         p,
         target,
@@ -937,8 +935,7 @@ pub(crate) fn ets_take_2(p: &mut crate::CP<'_>, target: Term, key: Term) -> Resu
                 TableGuard::Write(table) => table.take(key, &mut heap),
             }
         },
-    )
-    .map_err(|error| err(p.heap_mut(), error))?;
+    )?;
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     Ok(output_list(&mut heap, values))
 }
@@ -949,8 +946,8 @@ pub(crate) fn insert_object<const NEW: bool>(
     p: &mut crate::CP<'_>,
     target: Term,
     object: Option<Term>,
-) -> Result<Term, u64> {
-    let result = db_get_write_table(
+) -> Result<Term, EtsError> {
+    db_get_write_table(
         p,
         target,
         |shared| {
@@ -970,8 +967,7 @@ pub(crate) fn insert_object<const NEW: bool>(
             };
             Ok(boolean_term(!NEW || inserted))
         },
-    );
-    result.map_err(|error| err(p.heap_mut(), error))
+    )
 }
 
 /// `ets:insert/2` and `ets:insert_new/2` with a list of two or more objects.
@@ -987,7 +983,7 @@ pub(crate) fn insert_list(
     target: Term,
     objects: Term,
     state: Option<&MagicBin>,
-) -> Result<ListInsert, u64> {
+) -> Result<ListInsert, EtsError> {
     const ITERATIONS_PER_RED: isize = 8;
     let initial = p.heap().abi.fcalls.max(0) as isize;
     let mut loops = initial * ITERATIONS_PER_RED;
@@ -1022,8 +1018,7 @@ pub(crate) fn insert_list(
                     count: 0,
                 },
             })
-        })
-        .map_err(|error| err(p.heap_mut(), error))?,
+        })?,
     };
     let save_state = |btid, progress| {
         // Port of erl_db.c (ets_insert_2_list_driver): make the trap binary once.
@@ -1066,7 +1061,7 @@ pub(crate) fn insert_list(
             // A helper may have completed the insert before the table was deleted.
             let result = info.return_value.load(AtomicOrdering::Acquire);
             if result == Term::NON_VALUE.tagged_word() {
-                return Err(badarg_cause(p.heap_mut(), arinsal_term::atoms::ID));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::ID));
             }
             return Ok(ListInsert::Value(boolean_term(
                 result == boolean_term(true).tagged_word(),
@@ -1078,9 +1073,9 @@ pub(crate) fn insert_list(
             p,
             &btid,
             target,
-            |_, _| Err(badarg()),
+            |_, _| Err(EtsError::BadArg),
         ) {
-            Err(arinsal_term::exc::TRAP) => trap(btid, EtsInsert::Check { cursor, count }),
+            Err(EtsError::Busy) => trap(btid, EtsInsert::Check { cursor, count }),
             result => result,
         };
     // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_check), OTP-29.1.1: the
@@ -1116,15 +1111,12 @@ pub(crate) fn insert_list(
         && checked as isize <= loops
     {
         // Enough reductions to insert straight from the heap.
-        let result = with_list_insert_table(p, &btid, target, |table, p| {
+        let result = with_list_insert_table(p, &btid, target, |table, _| {
             let mut check_cursor = objects;
             if insert_new {
                 while let Some((object, tail)) = list_next(check_cursor) {
                     loops -= 1;
-                    if table
-                        .member_object(object)
-                        .map_err(|error| err(p.heap_mut(), error))?
-                    {
+                    if table.member_object(object)? {
                         return Ok(false);
                     }
                     check_cursor = tail;
@@ -1137,16 +1129,14 @@ pub(crate) fn insert_list(
                 // One iteration, then db_put's consumed_reds: 1 for a set or an ordered_set (only
                 // a bag's key chain walk adds to it).
                 loops -= 1;
-                table
-                    .insert_term(object, false)
-                    .map_err(|error| err(p.heap_mut(), error))?;
+                table.insert_term(object, false)?;
                 loops -= 1;
                 insert_cursor = tail;
             }
             Ok(true)
         });
         return match result {
-            Err(arinsal_term::exc::TRAP) => trap(
+            Err(EtsError::Busy) => trap(
                 btid,
                 EtsInsert::Check {
                     cursor,
@@ -1171,8 +1161,7 @@ pub(crate) fn insert_list(
         if loops <= 0 {
             return trap(btid, EtsInsert::Copy { cursor, prepared });
         }
-        let object = DbTable::prepare_object(table_type, compressed, keypos, object)
-            .map_err(|error| err(p.heap_mut(), error))?;
+        let object = DbTable::prepare_object(table_type, compressed, keypos, object)?;
         prepared.push(object);
         cursor = tail;
     }
@@ -1208,7 +1197,7 @@ pub(crate) fn insert_list(
         Ok(ControlFlow::Continue(owner))
     });
     match result {
-        Err(arinsal_term::exc::TRAP) => trap(btid, EtsInsert::Copy { cursor, prepared }),
+        Err(EtsError::Busy) => trap(btid, EtsInsert::Copy { cursor, prepared }),
         Err(error) => Err(error),
         Ok(ControlFlow::Break(yes)) => done(p, loops, yes),
         Ok(ControlFlow::Continue(owner)) => Ok(ListInsert::Trap(owner)),
@@ -1221,9 +1210,9 @@ fn with_list_insert_table<R>(
     p: &mut crate::CP<'_>,
     btid: &Tid,
     target: Term,
-    body: impl FnOnce(&mut TableWriteGuard<'_>, &mut crate::CP<'_>) -> Result<R, u64>,
-) -> Result<R, u64> {
-    let result = crate::raw::ets::btid2tab(btid)
+    body: impl FnOnce(&mut TableWriteGuard<'_>, &mut crate::CP<'_>) -> Result<R, EtsError>,
+) -> Result<R, EtsError> {
+    crate::raw::ets::btid2tab(btid)
         .map(|table| {
             table.with(|shared| {
                 let mut table = shared.write();
@@ -1233,11 +1222,10 @@ fn with_list_insert_table<R>(
                 }
                 access?;
                 check_table_id(shared, &table, target.as_atom())?;
-                Ok(body(&mut table, p))
+                body(&mut table, p)
             })
         })
-        .unwrap_or(Err(EtsError::NoTable));
-    result.map_err(|error| err(p.heap_mut(), error))?
+        .unwrap_or(Err(EtsError::NoTable))
 }
 
 /// The btid and local variables saved by `ets_insert_2_list_info` across a yield.
@@ -1305,20 +1293,19 @@ pub(crate) fn match_spec_test(
     against: Term,
     specification: Term,
     dialect: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     let dialect = match dialect.as_atom() {
         Some(value) if Some(value) == Some(arinsal_term::atoms::TABLE) => MatchDialect::Table,
         Some(value) if Some(value) == Some(arinsal_term::atoms::TRACE) => MatchDialect::Trace,
-        _ => return Err(badarg()),
+        _ => return Err(EtsError::BadArg),
     };
     crate::db::match_spec::match_spec_test(p, against, specification, dialect)
-        .map_err(|error| err(p.heap_mut(), error))
 }
 
 /// Compile a table match specification into a reference-counted program.
 // Port of erts/emulator/beam/erl_db.c (ets_match_spec_compile_1), OTP-29.1.1.
-pub(crate) fn ets_match_spec_compile(p: &mut crate::CP<'_>, spec: Term) -> Result<Term, u64> {
-    let program = MatchProgram::compile(spec).map_err(|error| err(p.heap_mut(), error))?;
+pub(crate) fn ets_match_spec_compile(p: &mut crate::CP<'_>, spec: Term) -> Result<Term, EtsError> {
+    let program = MatchProgram::compile(spec)?;
     Ok(program.reference(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())))
 }
 
@@ -1335,9 +1322,9 @@ pub(crate) fn ets_match_spec_run_r(
     mut objects: Term,
     compiled: Term,
     mut accumulator: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     if objects != Term::NIL && objects.classify() != TermKind::List {
-        return Err(badarg());
+        return Err(EtsError::BadArg);
     }
     let program = MatchProgram::from_reference(compiled).ok_or_else(badarg)?;
     direct_caller(p.process()).ok_or_else(badarg)?;
@@ -1352,10 +1339,7 @@ pub(crate) fn ets_match_spec_run_r(
                 &[objects, compiled, accumulator],
             ));
         }
-        if let Some(value) = program
-            .run(p, object)
-            .map_err(|error| err(p.heap_mut(), error))?
-        {
+        if let Some(value) = program.run(p, object)? {
             accumulator = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
                 .cons(value, accumulator);
         }
@@ -1363,7 +1347,7 @@ pub(crate) fn ets_match_spec_run_r(
         count += 1;
     }
     if objects != Term::NIL {
-        return Err(badarg());
+        return Err(EtsError::BadArg);
     }
     bump_direct(p, count);
     Ok(accumulator)
@@ -1386,7 +1370,7 @@ pub(crate) fn ets_delete_1(
     p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     target: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     let caller = direct_caller(p.process()).ok_or_else(badarg)?;
     let caller_pid = p.process().pid();
     let initial = p.heap().abi.fcalls.max(0) as isize;
@@ -1421,8 +1405,7 @@ pub(crate) fn ets_delete_1(
         reds -= free_table_fixations(p.process().psd(), esdp, caller_pid, &mut table) as isize;
         crate::natives::erl_db::tid_clear(esdp, shared);
         Ok(shared.deleting_table())
-    })
-    .map_err(|error| err(p.heap_mut(), error))?;
+    })?;
     free_table_continue(p.process(), &deleting, &mut reds);
     if reds < 0 {
         let state = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
@@ -1445,7 +1428,7 @@ pub(crate) fn ets_internal_delete_all_2(
     p: &mut crate::CP<'_>,
     target: Term,
     count: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     let initial = p.heap().abi.fcalls.max(0) as isize;
     let mut reds = initial;
     let (holder, continued_tid) = db_get_write_table(
@@ -1473,8 +1456,7 @@ pub(crate) fn ets_internal_delete_all_2(
             };
             Ok((holder, Some(tid)))
         },
-    )
-    .map_err(|error| err(p.heap_mut(), error))?;
+    )?;
     if let Some(tid) = continued_tid {
         bump_direct(p, isize::MAX);
         return Ok(crate::natives::bif::erts_bif_prep_trap_ret(
@@ -1495,14 +1477,13 @@ pub(crate) fn fix_table(
     table: &TableReadGuard<'_>,
     common: &crate::db::DbTableCommon,
     caller: Term,
-) -> Result<(), u64> {
+) -> Result<(), EtsError> {
     let inserted = with_current_fixed_tables(p.process().psd(), |fixations| {
         crate::erts_proc_sched_data_ref(p.process(), |esdp| {
             table.fix_table_locked(common, caller, esdp, fixations)
         })
         .expect("ETS fixation runs on a scheduler")
-    })
-    .map_err(|error| err(p.heap_mut(), error))?;
+    })?;
     if inserted {
         p.heap_mut()
             .set_flag(arinsal_term::pflags::F_USING_DB, true);
@@ -1533,7 +1514,7 @@ fn ets_select(
     reverse: bool,
     count: bool,
     compile: impl FnOnce(Term) -> Result<Option<MatchProgram>, EtsError>,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     use crate::db::IterSafety;
     use select_chunk::{HashSelectContext, TreeSelectContext};
     let caller = direct_caller(p.process()).ok_or_else(badarg)?;
@@ -1545,7 +1526,7 @@ fn ets_select(
     } else {
         None
     };
-    let empty_result = |chunked: bool| -> Result<Term, u64> {
+    let empty_result = |chunked: bool| -> Result<Term, EtsError> {
         if chunked {
             Ok(Term::atom(arinsal_term::atoms::EOT))
         } else if count {
@@ -1566,7 +1547,7 @@ fn ets_select(
                         .ok_or_else(badarg)?,
                     None => 0,
                 };
-                let Some(program) = compile(spec).map_err(|error| err(p.heap_mut(), error))? else {
+                let Some(program) = compile(spec)? else {
                     return empty_result(chunk > 0);
                 };
                 Some((program, chunk))
@@ -1601,8 +1582,7 @@ fn ets_select(
                     // ets_select_trap_1 releases the process fixation before db_unlock.
                     with_current_fixed_tables(p.process().psd(), |fixations| {
                         TableReadGuard::unfix_table_read_locked(table, caller, fixations)
-                    })
-                    .map_err(|error| err(p.heap_mut(), error))?;
+                    })?;
                 }
                 result
             } else {
@@ -1625,8 +1605,7 @@ fn ets_select(
                 db_select_tree(p, &table, target, &context, count)
             }
         })())
-    })
-    .map_err(|error| err(p.heap_mut(), error))?
+    })?
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_select_hash, db_select_continue_hash,
@@ -1638,7 +1617,7 @@ fn db_select_hash(
     context: &select_chunk::HashSelectContext,
     count: bool,
     caller: Term,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     use crate::db::{HASH_SELECT_ITERATIONS, IterSafety};
 
     let program = &context.program;
@@ -1678,7 +1657,7 @@ fn db_select_hash(
         table.local_unfix_hash();
     }
     fixation?;
-    let (end, matches, got) = scan.map_err(|error| err(p.heap_mut(), error))?;
+    let (end, matches, got) = scan?;
     let visited = HASH_SELECT_ITERATIONS - end.iterations_left;
     let eot = Term::atom(arinsal_term::atoms::EOT);
     if let Some(slot) = end.trap_slot {
@@ -1758,7 +1737,7 @@ fn db_select_tree(
     target: Term,
     context: &select_chunk::TreeSelectContext,
     count: bool,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     use crate::db::TREE_SELECT_ITERATIONS;
 
     let program = &context.program;
@@ -1776,8 +1755,7 @@ fn db_select_tree(
             context.last_key,
             (chunk, context.got, context.accum),
         )
-    }
-    .map_err(|error| err(p.heap_mut(), error))?;
+    }?;
     bump_direct(p, TREE_SELECT_ITERATIONS - end.iterations_left);
     let page_full = chunk > 0 && got == chunk;
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
@@ -1844,7 +1822,7 @@ fn db_select_tree(
     if end.key_bound {
         return TermBuilder::new(&mut heap)
             .tuple(&[accum, eot])
-            .map_err(|_| badarg());
+            .map_err(|_| EtsError::BadArg);
     }
     Ok(crate::natives::bif::erts_bif_prep_trap_ret(
         p,
@@ -1864,7 +1842,7 @@ pub(crate) fn ets_select_modify(
     target: Term,
     specification: Option<Term>,
     operation: crate::db::SelectModify,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     use crate::db::{IterSafety, ScanPosition, SelectModify};
     let continuing = specification.is_none();
     let continuation = if continuing {
@@ -1877,7 +1855,7 @@ pub(crate) fn ets_select_modify(
     let result = db_get_write_table(p, target, db_lock_write_rec, |table, p| {
         Ok((|| {
             if operation == SelectModify::Replace && table.table_type() == TableType::Bag {
-                return Err(badarg_cause(p.heap_mut(), arinsal_term::atoms::TABLE_TYPE));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::TABLE_TYPE));
             }
 
             let hash = table.is_hash();
@@ -1904,8 +1882,7 @@ pub(crate) fn ets_select_modify(
                     if specification == Term::NIL {
                         return Term::small(0).ok_or_else(badarg);
                     }
-                    let program = MatchProgram::compile(specification)
-                        .map_err(|error| err(p.heap_mut(), error))?;
+                    let program = MatchProgram::compile(specification)?;
                     (
                         program,
                         None,
@@ -1957,12 +1934,11 @@ pub(crate) fn ets_select_modify(
                             scheduler_reductions,
                             total,
                         ),
-                    }
-                    .map_err(|error| err(p.heap_mut(), error))?;
+                    }?;
                     if end.trap_slot.is_some() && !continuing && safety != IterSafety::Safe {
                         fix_table(p, table, table.common(), caller)?;
                     }
-                    Ok::<_, u64>((end, changed))
+                    Ok::<_, EtsError>((end, changed))
                 })();
                 if local_fix {
                     let TableGuard::Read(table) = table else {
@@ -1986,8 +1962,7 @@ pub(crate) fn ets_select_modify(
                     TableGuard::Write(table) => {
                         table.tree_modify_cycle(p, &program, operation, tree_after)
                     }
-                }
-                .map_err(|error| err(p.heap_mut(), error))?;
+                }?;
                 let changed = end.changed;
                 (
                     end.resume_key.map(ScanPosition::After),
@@ -2048,8 +2023,7 @@ pub(crate) fn ets_select_modify(
             if continuing && hash && safety != IterSafety::Safe {
                 with_current_fixed_tables(p.process().psd(), |process_fixations| {
                     unfix_table_locked(table, caller, process_fixations)
-                })
-                .map_err(|error| err(p.heap_mut(), error))?;
+                })?;
             }
             Ok(
                 TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
@@ -2057,7 +2031,7 @@ pub(crate) fn ets_select_modify(
             )
         })())
     });
-    result.map_err(|error| err(p.heap_mut(), error))?
+    result?
 }
 
 /// Resume selection with the continuation's table and match program.
@@ -2066,7 +2040,7 @@ pub(crate) fn ets_select1(
     p: &mut crate::CP<'_>,
     continuation: Term,
     count: bool,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     ets_select(p, continuation, None, false, count, |spec| {
         MatchProgram::compile(spec).map(Some)
     })
@@ -2081,7 +2055,7 @@ pub(crate) fn ets_select2(
     chunk: Option<Term>,
     reverse: bool,
     count: bool,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     ets_select(p, table, Some((spec, chunk)), reverse, count, |spec| {
         if spec == Term::NIL {
             Ok(None)
@@ -2099,7 +2073,7 @@ pub(crate) fn ets_match(
     pattern: Term,
     chunk: Option<Term>,
     objects: bool,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     ets_select(p, table, Some((pattern, chunk)), false, false, |pattern| {
         MatchProgram::from_pattern(pattern, objects).map(Some)
     })
@@ -2127,7 +2101,7 @@ pub(crate) fn info_counters(
     p: &mut crate::CP<'_>,
     esdp: &crate::ErtsSchedulerData,
     args: &[Term],
-) -> Result<Option<Term>, u64> {
+) -> Result<Option<Term>, EtsError> {
     use crate::raw::ets::{schedule_snapshot, snapshot_result_of, suspend_until_thr_prg};
     let am_memory = Some(arinsal_term::atoms::MEMORY);
     let key = match args {
@@ -2211,14 +2185,13 @@ pub(crate) fn info_counters(
         };
         let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
         let node = Term::atom(arinsal_term::atoms::NONAME);
-        let value = match key {
+        match key {
             Some(key) => {
                 let common = table.common();
                 table.info_item_with_counters(common, key, node, &mut heap, Some(counters))
             }
             None => table.info_list_with_counters(table.common(), node, &mut heap, Some(counters)),
-        };
-        value.map_err(|error| err(p.heap_mut(), error))
+        }
     })
     .map(Some)
 }
@@ -2231,7 +2204,7 @@ pub(crate) fn ets_update_element(
     key: Term,
     operations: Term,
     default: Option<Term>,
-) -> Result<Term, u64> {
+) -> Result<Term, EtsError> {
     let result = db_get_write_table(p, target, db_lock_write_rec, |table, p| {
         let default = default_object(table, default)?;
         match table {
@@ -2243,9 +2216,7 @@ pub(crate) fn ets_update_element(
             }
         }
     });
-    result
-        .map(boolean_term)
-        .map_err(|error| err(p.heap_mut(), error))
+    result.map(boolean_term)
 }
 
 /// Verify and apply counter operations through the table's write-record lock.
@@ -2256,8 +2227,8 @@ pub(crate) fn ets_update_counter(
     key: Term,
     operation: Term,
     default: Option<Term>,
-) -> Result<Term, u64> {
-    let result = db_get_write_table(
+) -> Result<Term, EtsError> {
+    db_get_write_table(
         p,
         target,
         db_lock_write_rec,
@@ -2288,6 +2259,5 @@ pub(crate) fn ets_update_counter(
                 }
             }
         },
-    );
-    result.map_err(|error| err(p.heap_mut(), error))
+    )
 }

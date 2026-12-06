@@ -279,7 +279,10 @@ pub extern "C" fn beam_jit_take_receive_lock(header: *mut ProcessHeader) {
 /// `beam_jit_wait_locked` after taking the receive lock.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1203-1206, OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_wait_unlocked(header: *mut ProcessHeader, resume: usize) {
+pub extern "C" fn beam_jit_wait_unlocked(
+    header: *mut ProcessHeader,
+    resume: arinsal_term::ErtsCodePtr,
+) {
     beam_jit_take_receive_lock(header);
     beam_jit_wait_locked(header, resume);
 }
@@ -289,7 +292,7 @@ pub extern "C" fn beam_jit_wait_unlocked(header: *mut ProcessHeader, resume: usi
 pub extern "C" fn beam_jit_wait_timeout(
     header: *mut ProcessHeader,
     timeout: u64,
-    next: usize,
+    next: arinsal_term::ErtsCodePtr,
 ) -> i32 {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1208-1222
     // (beam_jit_wait_timeout), OTP-29.1.1: timeout setup updates process wait state but does
@@ -413,7 +416,7 @@ mod tests {
             crate::trace::TraceFrameKind::ReturnToTrace,
             crate::trace::TraceFrameKind::CallTraceReturn,
         ] {
-            let mut stack = vec![kind.address() as u64];
+            let mut stack = vec![arinsal_term::make_cp(kind.address()).tagged_word()];
             stack.resize(1 + kind.data_words(), 0);
             stack.push(continuation);
             let process = P {
@@ -440,9 +443,10 @@ mod tests {
         let _: extern "C" fn(*mut P, i32, *mut u64, *mut u64, u32) -> i32 =
             super::beam_jit_remove_message;
         let _: extern "C" fn(*mut P) = super::beam_jit_take_receive_lock;
-        let _: extern "C" fn(*mut P, usize) = super::beam_jit_wait_locked;
-        let _: extern "C" fn(*mut P, usize) = super::beam_jit_wait_unlocked;
-        let _: extern "C" fn(*mut P, u64, usize) -> i32 = super::beam_jit_wait_timeout;
+        let _: extern "C" fn(*mut P, arinsal_term::ErtsCodePtr) = super::beam_jit_wait_locked;
+        let _: extern "C" fn(*mut P, arinsal_term::ErtsCodePtr) = super::beam_jit_wait_unlocked;
+        let _: extern "C" fn(*mut P, u64, arinsal_term::ErtsCodePtr) -> i32 =
+            super::beam_jit_wait_timeout;
         let _: extern "C" fn(*mut P) = super::beam_jit_timeout;
         let _: extern "C" fn(*mut P) = super::beam_jit_timeout_locked;
         let _: extern "C" fn(u64, *mut f64) -> i32 = crate::big::big_to_double;
@@ -555,11 +559,10 @@ pub extern "C" fn beam_jit_decode_dist(
         Some(msgp as usize),
         "loop_rec decodes the message at the save pointer"
     );
-    let runtime = crate::erl_init::erts_globals();
     let decoded = p
         .msgq()
         .peek_node()
-        .is_some_and(|msgp| crate::process::erts_proc_sig_decode_dist(Some(runtime), msgp, false));
+        .is_some_and(|msgp| crate::process::erts_proc_sig_decode_dist(msgp, false));
     if !decoded {
         // A corrupt distribution message that we weren't able to decode; remove it...
         // (erts_msgq_unlink_msg, then erts_cleanup_messages).

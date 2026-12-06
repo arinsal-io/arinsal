@@ -2,7 +2,7 @@
 mod raw;
 
 use super::{bif, sys};
-use crate::{ProcRef, process::Runtime, psflg};
+use crate::{ProcRef, psflg};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::{CopyBudget, EraseContext, PutContext, TableUpdate};
 use arinsal_term::{
@@ -83,14 +83,13 @@ impl UpdatePermission {
     }
 
     // Port of erl_bif_persistent.c (release_update_permission).
-    fn release(&'static self, runtime: &Runtime, release_updater: bool) {
+    fn release(&'static self, release_updater: bool) {
         let mut state = self.lock();
         debug_assert!(state.updater.is_some());
         let resume = |p: &ProcRef| {
             let mut status = p.lock_status();
             if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-                let scheduler = runtime.scheduler().expect("persistent-term scheduler");
-                scheduler.erts_resume_process_locked(p, &mut status);
+                crate::erl_process::erts_scheduler().erts_resume_process_locked(p, &mut status);
             }
         };
         if release_updater {
@@ -113,14 +112,14 @@ struct TrapData {
     idx: usize,
     remaining: usize,
     memory: usize,
-    update_permission: Option<&'static Runtime>,
+    update_permission: bool,
 }
 
 arinsal_term::magic_payload!(TrapData => cleanup_trap_data);
 arinsal_term::exclusive_magic_payload!(TrapData);
 
 impl TrapData {
-    fn new(update_permission: Option<&'static Runtime>) -> Self {
+    fn new(update_permission: bool) -> Self {
         let table = raw::trap_table();
         Self {
             remaining: table.len(),
@@ -132,8 +131,8 @@ impl TrapData {
     }
 
     fn release_update_permission(&mut self) {
-        if let Some(runtime) = self.update_permission.take() {
-            UPDATE_TABLE_PERMISSION.release(runtime, false);
+        if std::mem::take(&mut self.update_permission) {
+            UPDATE_TABLE_PERMISSION.release(false);
         }
     }
 }
@@ -156,7 +155,7 @@ pub(crate) extern "C" fn persistent_term_get_0(
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
         return bif::bif_yield(p, crate::bif_table::BIF_PERSISTENT_TERM_GET_0, &[]);
     }
-    let state = TrapData::new(Some(crate::erl_init::erts_globals()));
+    let state = TrapData::new(true);
     let mref =
         TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::new(state));
     continue_get_all(p, mref, Term::NIL).word()
@@ -265,7 +264,7 @@ pub(crate) extern "C" fn persistent_term_info_0(
         return bif::bif_yield(p, crate::bif_table::BIF_PERSISTENT_TERM_INFO_0, &[]);
     }
     // Unlike get/0, OTP leaves got_update_permission clear in info/0.
-    let state = TrapData::new(None);
+    let state = TrapData::new(false);
     let mref =
         TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::new(state));
     do_info(p, mref).word()
@@ -299,7 +298,7 @@ fn do_info(p: &mut crate::CP<'_>, mref: Term) -> Term {
         }
         let count = state.table.len();
         let memory = state.table.bytes() + state.memory;
-        UPDATE_TABLE_PERMISSION.release(crate::erl_init::erts_globals(), false);
+        UPDATE_TABLE_PERMISSION.release(false);
         bump_reductions(p, bump_reds);
         let mut heap = ProcessHeapHandle(p.heap_mut());
         let count = TermBuilder::new(&mut heap).int_from_i128(count as i128);
@@ -319,7 +318,7 @@ fn do_info(p: &mut crate::CP<'_>, mref: Term) -> Term {
 #[derive(Default)]
 struct PutState {
     context: Option<PutContext>,
-    permission: Option<&'static Runtime>,
+    permission: bool,
 }
 
 arinsal_term::magic_payload!(PutState => persistent_term_put_common_bin_dtor);
@@ -329,8 +328,8 @@ impl Drop for PutState {
     // Port of erl_bif_persistent.c (persistent_term_put_common_bin_dtor).
     fn drop(&mut self) {
         drop(self.context.take());
-        if let Some(runtime) = self.permission.take() {
-            UPDATE_TABLE_PERMISSION.release(runtime, false);
+        if std::mem::take(&mut self.permission) {
+            UPDATE_TABLE_PERMISSION.release(false);
         }
     }
 }
@@ -377,24 +376,23 @@ fn put_common(p: &mut crate::CP<'_>, key: Term, term: Term, new: Term) -> Term {
     }
     let mref = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .magic_ref(MagicBin::new(PutState::default()));
-    let runtime = crate::erl_init::erts_globals();
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
         return yield_to(p, put_export(), &[key, term, new]);
     }
     let context = match raw::put_context(key, term, new == Term::atom(atoms::TRUE)) {
         Ok(Some(context)) => context,
         Ok(None) => {
-            UPDATE_TABLE_PERMISSION.release(runtime, false);
+            UPDATE_TABLE_PERMISSION.release(false);
             return Term::atom(atoms::OK);
         }
         Err(_) => {
-            UPDATE_TABLE_PERMISSION.release(runtime, false);
+            UPDATE_TABLE_PERMISSION.release(false);
             return bif::erts_bif_prep_error(p, exc::EXC_BADARG);
         }
     };
     mref.with_magic_payload_mut::<PutState, _>(|state| {
         state.context = Some(context);
-        state.permission = Some(runtime);
+        state.permission = true;
         put_copy(p, state, &mut budget, mref, term, new)
     })
     .expect("put_common has its context magic reference")
@@ -417,14 +415,14 @@ fn put_copy(
         }
         Poll::Ready(update) => {
             state.context = None;
-            let runtime = state
-                .permission
-                .take()
-                .expect("put_common update permission");
+            assert!(
+                std::mem::take(&mut state.permission),
+                "put_common update permission"
+            );
             match update {
                 Ok(update) => publish(p, update, budget.reductions(), Term::atom(atoms::OK)),
                 Err(_) => {
-                    UPDATE_TABLE_PERMISSION.release(runtime, false);
+                    UPDATE_TABLE_PERMISSION.release(false);
                     bif::erts_bif_prep_error(p, exc::EXC_SYSTEM_LIMIT)
                 }
             }
@@ -442,7 +440,7 @@ fn put_export() -> &'static ExportEntry {
 #[derive(Default)]
 struct EraseState {
     context: Option<EraseContext>,
-    permission: Option<&'static Runtime>,
+    permission: bool,
 }
 
 arinsal_term::magic_payload!(EraseState => persistent_term_erase_1_ctx_bin_dtor);
@@ -452,8 +450,8 @@ impl Drop for EraseState {
     // Port of erl_bif_persistent.c (persistent_term_erase_1_ctx_bin_dtor).
     fn drop(&mut self) {
         drop(self.context.take());
-        if let Some(runtime) = self.permission.take() {
-            UPDATE_TABLE_PERMISSION.release(runtime, false);
+        if std::mem::take(&mut self.permission) {
+            UPDATE_TABLE_PERMISSION.release(false);
         }
     }
 }
@@ -476,17 +474,16 @@ pub(crate) extern "C" fn persistent_term_erase_1(
     }
     let mref = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .magic_ref(MagicBin::new(EraseState::default()));
-    let runtime = crate::erl_init::erts_globals();
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
         return yield_to(p, erase_export(), &[key]).word();
     }
     let Some(context) = raw::erase_context(key) else {
-        UPDATE_TABLE_PERMISSION.release(runtime, false);
+        UPDATE_TABLE_PERMISSION.release(false);
         return Term::atom(atoms::FALSE).word();
     };
     mref.with_magic_payload_mut::<EraseState, _>(|state| {
         state.context = Some(context);
-        state.permission = Some(runtime);
+        state.permission = true;
         erase_copy(p, state, &mut budget, mref)
     })
     .expect("persistent_term_erase has its context magic reference")
@@ -511,7 +508,7 @@ fn erase_copy(
         }
         Poll::Ready(update) => {
             state.context = None;
-            state.permission = None;
+            state.permission = false;
             publish(p, update, budget.reductions(), Term::atom(atoms::TRUE))
         }
     }
@@ -560,9 +557,8 @@ fn publish(p: &mut crate::CP<'_>, update: TableUpdate, reds: usize, result: Term
 
 // Port of erl_bif_persistent.c (table_updater).
 fn table_updater(data: *mut ()) {
-    let runtime = crate::erl_init::erts_runtime().expect("persistent-term runtime");
     raw::table_updater(data);
-    UPDATE_TABLE_PERMISSION.release(runtime, true);
+    UPDATE_TABLE_PERMISSION.release(true);
 }
 
 // Port of erl_bif_persistent.c (scheduled_deleter, delete_tuple) and beam_bif_load.c

@@ -82,8 +82,8 @@ impl ErtsResource {
 
 /// `erts_send_error_to_logger_nogl` for the NIF select paths.
 fn nif_log_error(text: &str) {
-    if let Some(runtime) = crate::erl_init::erts_runtime() {
-        crate::port::log_error_for(runtime, text);
+    if crate::erl_init::erts_is_initialized() {
+        crate::port::log_error_for(text);
     }
 }
 
@@ -149,8 +149,7 @@ pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
     let (Some(pid), Some(mp)) = (e.pid, e.mp) else {
         return;
     };
-    let scheduler = crate::erl_init::erts_runtime()
-        .and_then(crate::process::Runtime::scheduler_if_started)
+    let scheduler = crate::erl_process::erts_scheduler_if_started()
         .expect("readiness delivery follows scheduler initialization");
     // `ERL_MESSAGE_TERM(e->mp) == THE_NON_VALUE`, word 2 of the node, tells a select
     // signal from a message.

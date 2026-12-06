@@ -120,7 +120,6 @@ pub(crate) fn reached_max_heap_size(
 // g_proc_sched. Port of erl_gc.c:3756 (error_logger report in `reached_max_heap_size`),
 // OTP-29.1.1.
 fn report_max_heap(c_p: &mut CP<'_>, limit: MaxHeap, used: u64, gc_info: Term) {
-    let runtime = crate::erl_init::erts_globals();
     let Some(self_pid) = c_p.process().self_pid() else {
         return;
     };
@@ -163,5 +162,5 @@ fn report_max_heap(c_p: &mut CP<'_>, limit: MaxHeap, used: u64, gc_info: Term) {
         stacktrace,
     ]);
     let args = TermBuilder::new(&mut heap).list_from_iter(args);
-    crate::utils::send_error_term_to_logger(runtime, self_pid, group_leader, &format, args);
+    crate::utils::send_error_term_to_logger(self_pid, group_leader, &format, args);
 }

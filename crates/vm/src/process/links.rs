@@ -174,7 +174,6 @@ impl crate::CP<'_> {
             .reason
             .is_non_value()
             || super::message::erts_proc_sig_decode_dist_exit(
-                Some(crate::erl_init::erts_globals()),
                 tag,
                 MessageNode::gen_exit_fragment_of(signal),
             );

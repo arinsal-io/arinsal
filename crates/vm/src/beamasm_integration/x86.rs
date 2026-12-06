@@ -1,5 +1,5 @@
-//! The x86 side of the VM's BeamAsm load: the loader environment of the x86 module assembler
-//! and the module instance it produces.
+//! The x86 side of the VM's BeamAsm load: module assembly, patching, and the
+//! module instance it produces.
 // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finish_emit, beam_load_finalize_code),
 // erts/emulator/beam/jit/beam_jit_main.cpp (beamasm_codegen, beamasm_patch_*) and
 // erts/emulator/beam/jit/beam_asm.h (erts_asm_bp_set_flag, erts_asm_bp_unset_flag),
@@ -15,6 +15,9 @@ use arinsal_beamjit::CodeMemory;
 use arinsal_term::{Term, global_atoms};
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
+
+#[cfg(test)]
+mod tests;
 
 /// `ERTS_DEBUGGER_LINE_BREAKPOINTS`.
 // Port of erts/emulator/beam/erl_debugger.h:27, OTP-29.1.1.

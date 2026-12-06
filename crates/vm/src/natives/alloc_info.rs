@@ -4,13 +4,12 @@
 //! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info), OTP-29.1.1.
 
 use super::MemorySources;
+use crate::ProcRef;
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret};
-use crate::{ProcRef, Scheduler};
 use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats, Strategy};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
 use arinsal_term::{Term, global_atoms};
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 #[path = "alloc_info/raw.rs"]
@@ -79,7 +78,6 @@ struct ErtsAllocInfoReq {
     requester: usize,
     only_sizes: bool,
     internal: bool,
-    scheduler: Arc<Scheduler>,
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
@@ -115,9 +113,6 @@ fn erts_request_alloc_info(
         .into_iter()
         .map(|name| (name, super::allocator_reply_spec(name, &configured)))
         .collect::<Vec<_>>();
-    let scheduler = crate::erl_init::erts_globals()
-        .scheduler()
-        .expect("allocator info BIF runs on a scheduler");
     let (proc, requester) =
         crate::erts_get_scheduler_data(|esdp| (crate::erts_current_proc_ref(esdp), esdp.no()))
             .expect("allocator info BIF runs on a normal scheduler");
@@ -131,7 +126,6 @@ fn erts_request_alloc_info(
         requester,
         only_sizes,
         internal,
-        scheduler: Arc::clone(scheduler),
     };
     raw::request_replies(aux_threads - 1, request);
     Term::atom(arinsal_term::atoms::TRUE)
@@ -155,9 +149,7 @@ fn send_alloc_info_reply(request: &ErtsAllocInfoReq) {
         data,
     ]);
     let message = super::Message::from_owned(&reply).expect("allocator info reply encodes on heap");
-    let _ = request
-        .scheduler
-        .erts_queue_system_message(&request.proc, message);
+    let _ = crate::erl_process::erts_scheduler().erts_queue_system_message(&request.proc, message);
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.

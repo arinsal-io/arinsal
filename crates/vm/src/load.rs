@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::code_ix::erts_active_code_ix;
-use crate::module::{erts_get_module, erts_put_module, module_table_sz};
+use crate::module::{erts_put_module, module_table_sz};
 use arinsal_term::global_atoms;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -270,40 +270,6 @@ pub(crate) fn erts_finish_loading(staging: &crate::code_ix::Staging, prepared: P
         catches,
         on_load,
     );
-}
-
-impl Vm {
-    /// Loads a BEAM file as `erlang:load_module/2` run by a process of the node, so the code is
-    /// committed after a code barrier, without running its on_load code. A module that is
-    /// already loaded, or pending on_load, is left as it is. Returns the native code header address.
-    pub fn load_file(&mut self, path: &std::path::Path) -> Result<usize, VmError> {
-        let bytes = std::fs::read(path).map_err(|error| VmError::Load(error.to_string()))?;
-        let name = arinsal_beam::read(&bytes)
-            .map_err(|e| VmError::Load(e.to_string()))?
-            .module;
-        let instance = || {
-            let module = erts_get_module(&name, erts_active_code_ix())?;
-            let instance = module.curr().or_else(|| module.on_load())?;
-            Some(instance.code().native().code_header())
-        };
-        if let Some(id) = instance() {
-            return Ok(id);
-        }
-        // erts load_module receives the binary as a BIF argument; there is no process here,
-        // so the argument is built on a plain heap the eval copies from, as boot does for
-        // erl_first_process_otp's arguments.
-        let mut input_heap = arinsal_term::VecHeap::new();
-        let binary =
-            arinsal_term::from_owned(&arinsal_etf::OwnedTerm::Binary(bytes), &mut input_heap)
-                .map_err(|error| VmError::Load(format!("{name}: {error:?}")))?;
-        let result = self.eval_scheduled(
-            "erlang",
-            "load_module",
-            &[crate::atom_cache::put(&name), binary],
-            1,
-        )?;
-        instance().ok_or_else(|| VmError::Load(format!("{name}: {}", result.text())))
-    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 
 use crate::Pid;
 use crate::Process;
-use crate::natives::bif::{bif_error, erts_bif_prep_error, erts_bif_yield_ret};
+use crate::natives::bif::{erts_bif_prep_error, erts_bif_yield_ret};
 use crate::natives::external_dist::{ErtsDistExternal, ErtsDistExternalData};
 use crate::node_tables::{self, DistState};
 use crate::process::{Message, MessageNode};
@@ -57,10 +57,10 @@ pub(crate) fn init_dist_dflags_record() {
 }
 
 /// Port of erts/emulator/beam/dist.c:5543 (erts_internal_get_dflags_0), OTP-29.1.1.
-fn get_dflags(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+fn get_dflags(p: &mut crate::CP<'_>) -> Term {
     let mask = !node_tables::test_remove_dflags(None);
     if mask == u64::MAX {
-        return Ok(arinsal_term::global_dflags_record());
+        return arinsal_term::global_dflags_record();
     }
     tuple(
         p,
@@ -76,58 +76,59 @@ fn get_dflags(p: &mut crate::CP<'_>) -> Result<Term, u64> {
 }
 
 /// Port of erts/emulator/beam/dist.c:5571 (erts_internal_get_creation_0), OTP-29.1.1.
-fn get_creation() -> Result<Term, u64> {
+fn get_creation() -> Term {
     let creation = node_tables::this_node().1;
     if creation == 0 {
-        Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
+        Term::atom(arinsal_term::atoms::UNDEFINED)
     } else {
-        Ok(integer(u64::from(creation)))
+        integer(u64::from(creation))
     }
 }
 
 /// Port of erts/emulator/beam/dist.c:5588 (erts_internal_new_connection_1), OTP-29.1.1.
-fn new_connection(p: &mut crate::CP<'_>, node: Term) -> Result<Term, u64> {
-    let OwnedTerm::Atom(ref name) = owned(node)? else {
-        return Err(badarg());
+fn new_connection(p: &mut crate::CP<'_>, node: Term) -> Term {
+    let Some(OwnedTerm::Atom(ref name)) = owned(node) else {
+        return badarg(p);
     };
-    let (conn_id, entry_ref) = node_tables::lock()
-        .new_connection(name)
-        .ok_or_else(badarg)?;
+    let Some((conn_id, entry_ref)) = node_tables::lock().new_connection(name) else {
+        return badarg(p);
+    };
     let reference = crate::signals::reference(p, entry_ref);
     tuple(p, vec![integer(u64::from(conn_id)), reference])
 }
 
 /// Port of erts/emulator/beam/dist.c:5693 (erts_internal_abort_pending_connection_2), OTP-29.1.1.
-fn abort_pending_connection(node: Term, dhandle: Term) -> Result<Term, u64> {
-    let OwnedTerm::Atom(ref name) = owned(node)? else {
-        return Err(badarg());
+fn abort_pending_connection(p: &mut crate::CP<'_>, node: Term, dhandle: Term) -> Term {
+    let Some(OwnedTerm::Atom(ref name)) = owned(node) else {
+        return badarg(p);
     };
-    let (conn_id, entry_ref) = parse_dhandle(dhandle)?;
-    let result = abort_pending_connection_locally(
-        crate::erl_init::erts_globals(),
-        name,
-        conn_id,
-        entry_ref,
-    )?;
-    Ok(boolean(result.ok_or_else(badarg)?))
+    let Some((conn_id, entry_ref)) = parse_dhandle(dhandle) else {
+        return badarg(p);
+    };
+    match abort_pending_connection_locally(name, conn_id, entry_ref) {
+        Some(result) => boolean(result),
+        None => badarg(p),
+    }
 }
 
-fn parse_dhandle(term: Term) -> Result<(u32, u64), u64> {
+/// The `{ConnId, Ref}` of a dhandle; `None` is the `BADARG` of the BIF that took it.
+// Port of erts/emulator/beam/dist.c (erts_dhandle_to_dist_entry), OTP-29.1.1.
+fn parse_dhandle(term: Term) -> Option<(u32, u64)> {
     let OwnedTerm::Tuple(ref parts) = owned(term)? else {
-        return Err(badarg());
+        return None;
     };
     if parts.len() != 2 {
-        return Err(badarg());
+        return None;
     }
-    let conn_id = as_u32(&parts[0]).ok_or_else(badarg)?;
+    let conn_id = as_u32(&parts[0])?;
     let OwnedTerm::Ref { ids, .. } = &parts[1] else {
-        return Err(badarg());
+        return None;
     };
     if ids.len() < 2 {
-        return Err(badarg());
+        return None;
     }
     let entry_ref = u64::from(ids[0]) | (u64::from(ids[1]) << 32);
-    Ok((conn_id, entry_ref))
+    Some((conn_id, entry_ref))
 }
 
 /// The argument of `setup_connection_distctrl`.
@@ -143,12 +144,12 @@ pub(crate) struct SetupConnDistCtrl {
 
 // Port of erts/emulator/beam/dist.c:5127 (erts_internal_create_dist_channel_3), OTP-29.1.1:
 // failures are returned as the atoms `badarg` / `system_limit`, which erlang:setnode/3 raises.
-fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
+fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let caller = p
         .process()
         .self_pid()
         .expect("a distribution controller has a pid");
-    let badarg_res = Ok(Term::atom(arinsal_term::atoms::BADARG));
+    let badarg_res = Term::atom(arinsal_term::atoms::BADARG);
     // `net_kernel` must be the true net_kernel (ERTS_PROC_GET_DIST_ENTRY == this entry).
     let Some(net_kernel) = global_atoms()
         .get("net_kernel")
@@ -160,7 +161,7 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
         return badarg_res;
     }
     // Node name...
-    let OwnedTerm::Atom(ref node) = owned(args[0])? else {
+    let Some(OwnedTerm::Atom(ref node)) = owned(args[0]) else {
         return badarg_res;
     };
     if !node.contains('@') {
@@ -169,12 +170,12 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
     // Distribution controller...
     let port_controller = if args[1].is_port() {
         Some(args[1])
-    } else if let OwnedTerm::Pid { .. } = owned(args[1])? {
+    } else if let Some(OwnedTerm::Pid { .. }) = owned(args[1]) {
         None
     } else {
         return badarg_res;
     };
-    let OwnedTerm::Tuple(ref options) = owned(args[2])? else {
+    let Some(OwnedTerm::Tuple(ref options)) = owned(args[2]) else {
         return badarg_res;
     };
     if options.len() != 2 {
@@ -198,7 +199,7 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
         }
         match node_tables::find_dist_entry(node) {
             Some(dep) => dep,
-            None => return Ok(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT)),
+            None => return Term::atom(arinsal_term::atoms::SYSTEM_LIMIT),
         }
     };
     let (res_tag, res) = match port_controller {
@@ -281,7 +282,7 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
                 caller,
                 &net_kernel,
                 busy_limit,
-            )? {
+            ) {
                 crate::port::erts_port().lookup_raw(port_id, |port| {
                     port.set_dist_entry(None);
                 });
@@ -302,7 +303,7 @@ fn suspend_nodeup(
     p: &mut crate::CP<'_>,
     entry: &mut node_tables::NodeEntry,
     args: &[Term],
-) -> Result<Term, u64> {
+) -> Term {
     debug_assert!(entry.suspended_nodeup.is_none());
     p.process().erts_suspend();
     entry.suspended_nodeup = Some(
@@ -311,11 +312,11 @@ fn suspend_nodeup(
         })
         .expect("a distribution controller runs on a scheduler"),
     );
-    Ok(erts_bif_yield_ret(
+    erts_bif_yield_ret(
         p,
         crate::bif_table::BIF_ERTS_INTERNAL_CREATE_DIST_CHANNEL_3,
         args,
-    ))
+    )
 }
 
 /// `BUMP_REDS(p, gc)` (bif.h): charge `reds` to the running BIF's process.
@@ -333,8 +334,8 @@ fn promote_pending(entry: &mut node_tables::NodeEntry) {
 }
 
 /// Commit a pending connection to controller `ctrlr`: notify net_kernel, then connect the entry,
-/// output what was queued while pending and send the nodeup messages. `false` when net_kernel is
-/// gone. The entry lock is released.
+/// output what was queued while pending and send the nodeup messages. `false` (`success == 0`)
+/// when net_kernel is gone. The entry lock is released.
 // Port of erts/emulator/beam/dist.c:5385 (setup_connection_epiloge_rwunlock), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn setup_connection_epiloge_rwunlock(
@@ -348,14 +349,16 @@ fn setup_connection_epiloge_rwunlock(
     setup_pid: Pid,
     net_kernel: &crate::ProcRef,
     busy_limit: u64,
-) -> Result<bool, u64> {
+) -> bool {
     // Notify net_kernel about the new dist controller...
-    notify_dist_ctrlr(c_p, net_kernel, ctrlr, node, setup_pid)?;
+    if !notify_dist_ctrlr(c_p, net_kernel, ctrlr, node, setup_pid) {
+        return false;
+    }
     entry.creation = creation;
     let visible = flags & 0x01 != 0; // DFLAG_PUBLISHED
     let owner = match port_id {
         Some(_) => setup_pid,
-        None => Pid::from_term(ctrlr).ok_or_else(badarg)?,
+        None => Pid::from_term(ctrlr).expect("a process controller is an internal pid"),
     };
     let handle = port_id.map_or_else(
         || NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
@@ -406,8 +409,8 @@ fn setup_connection_epiloge_rwunlock(
     node_tables::inc_no_nodes();
     let nodeup_events =
         node_tables::NodeTables::nodes_monitor_events("nodeup", &sysname, conn_id, visible, None);
-    send_nodes_monitor_events(nodeup_events)?;
-    Ok(true)
+    send_nodes_monitor_events(nodeup_events);
+    true
 }
 
 /// Make the calling process `c_p` the controller of the pending connection in `arg` and return
@@ -467,7 +470,7 @@ fn setup_connection_distctrl(
         &scdcp.net_kernel,
         busy_limit,
     );
-    if !matches!(connected, Ok(true)) {
+    if !connected {
         crate::proc_create::raw::set_process_dist_entry(c_p, None);
         return badarg_res;
     }
@@ -483,13 +486,16 @@ fn setup_connection_distctrl(
     dhandle
 }
 
+/// The `{dist_ctrlr, Ctrlr, Node, SetupPid}` message to net_kernel; `false` when net_kernel is
+/// exiting (`success = 0` of `setup_connection_epiloge_rwunlock`).
+// Port of erts/emulator/beam/dist.c:5385 (setup_connection_epiloge_rwunlock), OTP-29.1.1.
 fn notify_dist_ctrlr(
     c_p: *mut Process,
     net_kernel: &crate::ProcRef,
     ctrlr: Term,
     node: Term,
     setup_pid: Pid,
-) -> Result<(), u64> {
+) -> bool {
     // erts builds the notification for net_kernel (erts_alloc_message_heap(net_kernel)), not
     // on c_p's heap: this also runs as an rpc while c_p is dirty.
     let mut heap = arinsal_term::message::MessageHeapBlock::with_words(
@@ -502,24 +508,19 @@ fn notify_dist_ctrlr(
             Term::atom(arinsal_term::atoms::DIST_CTRLR),
             ctrlr,
             node,
-            setup_pid.to_term().ok_or_else(badarg)?,
+            setup_pid
+                .to_term()
+                .expect("a distribution setup pid is representable"),
         ])
-        .map_err(|_| badarg())?;
+        .expect("the dist_ctrlr tuple fits its message heap");
     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
         crate::erts_queue_system_message(esdp, net_kernel, Message::from_heap_block(msg, heap))
     })
-    .map_err(|_| undef())?;
-    Ok(())
+    .is_ok()
 }
 
+// Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1), OTP-29.1.1.
 pub(crate) fn get_data(p: &mut crate::CP<'_>, handle: Term) -> Term {
-    match get_data_body(p, handle) {
-        Ok(value) => value,
-        Err(freason) => erts_bif_prep_error(p, freason),
-    }
-}
-
-fn get_data_body(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
     // Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1): the buffer is finalized for
     // the connection's flags when taken (erts_encode_ext_dist_header_finalize); senders
     // suspended on the busy queue resume once it is below half the busy limit.
@@ -531,10 +532,8 @@ fn get_data_body(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
         .process()
         .self_pid()
         .expect("a distribution controller has a pid");
-    let bytes = with_dhandle(handle, caller, true, |state| {
-        let Some(mut packet) = state.output.pop_front() else {
-            return Ok(None);
-        };
+    let Some(bytes) = with_dhandle(handle, caller, true, |state| {
+        let mut packet = state.output.pop_front()?;
         let obufsize = packet.size() as u64;
         let finalize = erts_encode_ext_dist_header_finalize(
             &mut packet,
@@ -545,7 +544,7 @@ fn get_data_body(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
         if reds < 0 {
             // Finalize needs to be restarted: the buffer stays first in the queue.
             state.output.push_front(packet);
-            return Ok(Some(None));
+            return Some(None);
         }
         state.pending_bytes = state.pending_bytes.saturating_sub(obufsize);
         state.written = state.written.saturating_add(1);
@@ -555,30 +554,31 @@ fn get_data_body(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
         } else {
             Default::default()
         };
-        Ok(Some(Some((
+        Some(Some((
             packet,
             state.get_size,
             finalize,
             state.handle,
             resume,
-        ))))
-    })?;
+        )))
+    }) else {
+        return badarg(p);
+    };
     let Some(bytes) = bytes else {
-        return Ok(Term::atom(arinsal_term::atoms::NONE));
+        return Term::atom(arinsal_term::atoms::NONE);
     };
     let Some((packet, sized, finalize, conn_handle, resume)) = bytes else {
         // ERTS_BIF_YIELD1(BIF_TRAP_EXPORT(BIF_dist_ctrl_get_data_1), BIF_P, BIF_ARG_1).
-        return Ok(erts_bif_yield_ret(
+        return erts_bif_yield_ret(
             p,
             crate::bif_table::BIF_ERLANG_DIST_CTRL_GET_DATA_1,
             &[handle],
-        ));
+        );
     };
-    let runtime = crate::erl_init::erts_globals();
     if let DistHeaderFinalize::SpawnNotSupported(ctl) = finalize {
         transcode_spawn_notsup(conn_handle, &ctl);
     }
-    let resumed = resume_dist_senders(runtime, resume);
+    let resumed = resume_dist_senders(resume);
     reds -= resumed as i64 * ERTS_PORT_REDS_DIST_CMD_RESUMED;
     bump_reds(p, i32::try_from(initial_reds - reds).unwrap_or(i32::MAX));
     let size = packet.size();
@@ -600,10 +600,12 @@ fn get_data_body(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
     }
     let list = builder.list_from_slice(&parts);
     if sized {
-        let size = Term::small(size as i64).ok_or_else(badarg)?;
-        builder.tuple(&[size, list]).map_err(|_| badarg())
+        let size = Term::small(size as i64).expect("a packet size is a small");
+        builder
+            .tuple(&[size, list])
+            .expect("the reserved words hold the {Size, IOVec} tuple")
     } else {
-        Ok(list)
+        list
     }
 }
 
@@ -613,47 +615,55 @@ const ERTS_PORT_REDS_DIST_CMD_RESUMED: i64 = 5;
 /// `ERL_REFC_BITS_SIZE` (erl_bits.h): the heap words of a BinRef and its SubBits.
 pub(crate) const ERL_REFC_BITS_SIZE: usize = 3 + 5;
 
+// Port of erts/emulator/beam/dist.c (dist_ctrl_put_data_2), OTP-29.1.1.
 pub(crate) fn put_data(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Term {
-    match put_data_body(p, handle, data) {
-        Ok(value) => value,
-        Err(freason) => erts_bif_prep_error(p, freason),
-    }
-}
-
-fn put_data_body(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Result<Term, u64> {
-    let data = owned(data)?;
+    let Some(data) = owned(data) else {
+        return badarg(p);
+    };
     let bytes = match &data {
         OwnedTerm::Binary(bytes) => bytes.clone(),
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems
-            .iter()
-            .map(|item| as_u32(item).filter(|byte| *byte <= 255).map(|v| v as u8))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(badarg)?,
+        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => {
+            let Some(bytes) = elems
+                .iter()
+                .map(|item| as_u32(item).filter(|byte| *byte <= 255).map(|v| v as u8))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return badarg(p);
+            };
+            bytes
+        }
         OwnedTerm::Nil => Vec::new(),
-        _ => return Err(badarg()),
+        _ => return badarg(p),
     };
     // Port of erts/emulator/beam/dist.c (dist_ctrl_put_data_2), OTP-29.1.1: an empty
     // binary is a tick; the rest goes to erts_net_message, whose header decode and fragment
     // reassembly are shared with the port controller.
     if bytes.is_empty() {
-        return Ok(Term::atom(arinsal_term::atoms::OK));
+        return Term::atom(arinsal_term::atoms::OK);
     }
-    let (connection_id, entry_ref) = parse_dhandle(handle)?;
-    let dep = node_tables::lock()
-        .dep_by_dhandle(connection_id, entry_ref)
-        .ok_or_else(badarg)?;
+    let Some((connection_id, entry_ref)) = parse_dhandle(handle) else {
+        return badarg(p);
+    };
+    let Some(dep) = node_tables::lock().dep_by_dhandle(connection_id, entry_ref) else {
+        return badarg(p);
+    };
     let (handle_id, packet) = {
         let mut entry = dep.lock();
         if entry.connection_id != connection_id || entry.state != node_tables::ConnState::Connected
         {
-            return Err(badarg());
+            drop(entry);
+            return badarg(p);
         }
         let node_tables::NodeEntry {
             dist, sequences, ..
         } = &mut *entry;
-        let state = dist.as_mut().ok_or_else(badarg)?;
+        let Some(state) = dist.as_mut() else {
+            drop(entry);
+            return badarg(p);
+        };
         if Some(state.input_handler) != p.process().self_pid() {
-            return Err(badarg());
+            drop(entry);
+            return badarg(p);
         }
         state.read = state.read.saturating_add(1);
         let packet = arinsal_etf::decode_dist_packet_indexed(
@@ -672,23 +682,24 @@ fn put_data_body(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Result<Term
             },
         )
         .ok()
-        .map(|packet| reassemble_fragment(sequences, state.flags, packet, &dep, connection_id));
+        .and_then(|packet| {
+            reassemble_fragment(sequences, state.flags, packet, &dep, connection_id)
+        });
         (state.handle, packet)
     };
-    let runtime = crate::erl_init::erts_globals();
     let packet = match packet {
-        Some(Ok(Some(packet))) => packet,
+        Some(Some(packet)) => packet,
         // A fragment of a signal still being reassembled.
-        Some(Ok(None)) => return Ok(Term::atom(arinsal_term::atoms::OK)),
+        Some(None) => return Term::atom(arinsal_term::atoms::OK),
         // dist.c erts_net_message `data_error`: erts_kill_dist_connection.
-        Some(Err(_)) | None => {
-            let _ = kill_connection(runtime, &dep, connection_id);
-            return Ok(Term::atom(arinsal_term::atoms::OK));
+        None => {
+            kill_connection(&dep, connection_id);
+            return Term::atom(arinsal_term::atoms::OK);
         }
     };
     // Decode failures are ignored here; erts_net_message takes the connection down.
-    erts_net_message(runtime, handle_id, &dep, connection_id, packet);
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    erts_net_message(handle_id, &dep, connection_id, packet);
+    Term::atom(arinsal_term::atoms::OK)
 }
 
 /// The seq_trace token `term` of a `*_TT` control tuple (`None`: the operation has none,
@@ -696,11 +707,11 @@ fn put_data_body(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Result<Term
 /// token stays in the decoded control message.
 // Port of erts/emulator/beam/dist.c (erts_net_message, `token = tuple[N]` / `token = NIL`),
 // OTP-29.1.1.
-fn dist_token(term: Option<Term>) -> Result<Term, u64> {
+fn dist_token(term: Option<Term>) -> Option<Term> {
     match term {
-        None => Ok(Term::NIL),
-        Some(term) if term == Term::NIL || crate::seq_trace::is_token(term) => Ok(term),
-        Some(_) => Err(badarg()),
+        None => Some(Term::NIL),
+        Some(term) if term == Term::NIL || crate::seq_trace::is_token(term) => Some(term),
+        Some(_) => None,
     }
 }
 
@@ -815,34 +826,27 @@ fn dist_ext(
 /// `data_error`: `erts_kill_dist_connection`).
 // Port of erts/emulator/beam/dist.c (erts_net_message), OTP-29.1.1.
 fn erts_net_message(
-    runtime: &'static crate::process::Runtime,
     handle: u64,
     dep: &node_tables::DistEntry,
     connection_id: u32,
     packet: DistInput<'_>,
 ) {
-    if net_message(runtime, handle, dep, packet).is_err() {
-        let _ = kill_connection(runtime, dep, connection_id);
+    if net_message(handle, dep, packet).is_none() {
+        kill_connection(dep, connection_id);
     }
 }
 
-/// The body of [`erts_net_message`]; an error is an invalid signal.
-fn net_message(
-    runtime: &'static crate::process::Runtime,
-    handle: u64,
-    dep: &node_tables::DistEntry,
-    mut edep: DistInput<'_>,
-) -> Result<(), u64> {
+/// The body of [`erts_net_message`]; `None` is `erts_net_message`'s `-1`: an invalid signal.
+fn net_message(handle: u64, dep: &node_tables::DistEntry, mut edep: DistInput<'_>) -> Option<()> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let mut tmp_ctl;
     let arg = match &mut edep {
         DistInput::Stack(edep) => {
-            let ctl_len = usize::try_from(erts_decode_dist_ext_size(None, edep, false))
-                .map_err(|_| badarg())?;
+            let ctl_len = usize::try_from(erts_decode_dist_ext_size(edep, false)).ok()?;
             tmp_ctl = NodeFragment::new_message_buffer(ctl_len);
             let mut target = tmp_ctl.fragment_mut();
             let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
-            let arg = erts_decode_dist_ext(None, &mut factory, edep, false);
+            let arg = erts_decode_dist_ext(&mut factory, edep, false);
             edep.heap_size = -1;
             arg
         }
@@ -851,28 +855,24 @@ fn net_message(
             external.heap_size = -1;
             arg
         }
-    }
-    .ok_or_else(badarg)?;
-    let tuple = arinsal_term::raw::Tuple::try_from(arg).map_err(|_| badarg())?;
+    }?;
+    let tuple = arinsal_term::raw::Tuple::try_from(arg).ok()?;
     // `tuple[1..=arity]`, `parts[0]` being `tuple[1]`.
     let parts: Vec<Term> = (0..tuple.arity()).filter_map(|i| tuple.get(i)).collect();
-    let Some(op) = parts.first().and_then(|op| op.as_small()) else {
-        return Err(badarg());
-    };
-    net_message_dispatch(runtime, handle, dep, op, &parts, edep)
+    let op = parts.first().and_then(|op| op.as_small())?;
+    net_message_dispatch(handle, dep, op, &parts, edep)
 }
 
 /// The `switch (type)` of [`erts_net_message`] over the decoded control tuple `parts`
 /// (`parts[i]` is erts' `tuple[i + 1]`).
 // Port of erts/emulator/beam/dist.c (erts_net_message), OTP-29.1.1.
 fn net_message_dispatch(
-    runtime: &'static crate::process::Runtime,
     handle: u64,
     dep: &node_tables::DistEntry,
     op: i64,
     parts: &[Term],
     edep: DistInput<'_>,
-) -> Result<(), u64> {
+) -> Option<()> {
     const FLG_PRIO: u64 = 1 << 0;
     const FLG_TOKEN: u64 = 1 << 1;
     const FLG_ALIAS: u64 = 1 << 2;
@@ -881,27 +881,27 @@ fn net_message_dispatch(
     let arity = parts.len();
     // `is_external_pid(from) && dep == external_pid_dist_entry(from)`.
     let dep_pid = |term: Term| ctl_external_pid(term).filter(|sysname| *sysname == dep.sysname);
-    let sched = runtime.scheduler().map_err(|_| undef())?;
+    let sched = crate::erl_process::erts_scheduler();
     match op {
         // DOP_LINK {1, From, To}
         1 => {
             if arity != 3 {
-                return Err(badarg());
+                return None;
             }
             let (from, to) = (parts[1], parts[2]);
-            dep_pid(from).ok_or_else(badarg)?;
+            dep_pid(from)?;
             if ctl_external_pid(to).is_some() && !ctl_is_this_node(to) {
-                return Err(badarg());
+                return None;
             }
-            elink::incoming_link(runtime, handle, from, to)?;
+            elink::incoming_link(handle, from, to)?;
         }
         // DOP_UNLINK: the new link protocol is mandatory as of OTP 26.
-        4 => return Err(badarg()),
+        4 => return None,
         // DOP_GROUP_LEADER {7, Leader, Member}.
         // Port of erts/emulator/beam/dist.c:2872 (erts_net_message), OTP-29.1.1.
         7 => {
             if arity != 3 || !ctl_is_pid(parts[1]) || !ctl_is_pid(parts[2]) {
-                return Err(badarg());
+                return None;
             }
             if let Some(to) = ctl_internal_pid(parts[2]) {
                 let (node, _) = crate::erts_sig_group_leader(parts[1], Term::NIL, Term::NIL);
@@ -911,66 +911,68 @@ fn net_message_dispatch(
         // DOP_UNLINK_ID {35, Id, From, To}, DOP_UNLINK_ID_ACK {36, Id, From, To}
         35 | 36 => {
             if arity != 4 {
-                return Err(badarg());
+                return None;
             }
-            let id = ctl_u64(parts[1]).ok_or_else(badarg)?;
+            let id = ctl_u64(parts[1])?;
             if op == 35 && id == 0 {
-                return Err(badarg());
+                return None;
             }
-            dep_pid(parts[2]).ok_or_else(badarg)?;
+            dep_pid(parts[2])?;
             // erts tests `erts_this_dist_entry == external_pid_dist_entry(from)` here, which
             // never holds for a pid of `dep`; an external `to` is an invalid message.
-            let to = ctl_internal_pid(parts[3]).ok_or_else(badarg)?;
-            elink::incoming_unlink(runtime, handle, id, parts[2], to, op == 36)?;
+            let to = ctl_internal_pid(parts[3])?;
+            elink::incoming_unlink(handle, id, parts[2], to, op == 36)?;
         }
         // DOP_MONITOR_P {19, Watcher, Watched, Ref}, DOP_DEMONITOR_P {20, ..}
         19 | 20 => {
             if arity != 4 {
-                return Err(badarg());
+                return None;
             }
             let (watcher, watched, reference) = (parts[1], parts[2], parts[3]);
             if op == 19 {
-                dep_pid(watcher).ok_or_else(badarg)?;
+                dep_pid(watcher)?;
                 if !ctl_is_ref(reference) {
-                    return Err(badarg());
+                    return None;
                 }
-                emon::incoming_monitor(runtime, handle, watcher, watched, reference)?;
+                emon::incoming_monitor(handle, watcher, watched, reference)?;
             } else {
                 if !ctl_is_ref(reference) {
-                    return Err(badarg());
+                    return None;
                 }
-                dep_pid(watcher).ok_or_else(badarg)?;
+                dep_pid(watcher)?;
                 emon::incoming_demonitor(handle, watcher, watched, reference)?;
             }
         }
         // DOP_REG_SEND {6, From, '', ToName}, DOP_REG_SEND_TT {16, From, '', ToName, Token}
         6 | 16 => {
             if (op == 16 && arity != 5) || (op == 6 && arity != 4) {
-                return Err(badarg());
+                return None;
             }
             let (from, to) = (parts[1], parts[3]);
             if !ctl_is_pid(from) {
-                return Err(badarg());
+                return None;
             }
-            let name = to.as_atom().ok_or_else(badarg)?;
-            crate::register::erts_whereis_process(name, |rp| {
+            let name = to.as_atom()?;
+            if crate::register::erts_whereis_process(name, |rp| {
                 let token = dist_token((op == 16).then(|| parts[4]))?;
                 crate::process::erts_queue_dist_message(sched, rp, edep, token, from);
-                Ok::<_, u64>(())
-            })
-            .transpose()?;
+                Some(())
+            }) == Some(None)
+            {
+                return None;
+            }
         }
         // DOP_SEND {2, '', To}, DOP_SEND_SENDER {22, From, To}, DOP_SEND_TT {12, '', To, Token},
         // DOP_SEND_SENDER_TT {23, From, To, Token}
         2 | 22 | 12 | 23 => {
             let tt = matches!(op, 12 | 23);
             if arity != if tt { 4 } else { 3 } {
-                return Err(badarg());
+                return None;
             }
             let token = dist_token(tt.then(|| parts[3]))?;
             let to = parts[2];
             if !ctl_is_pid(to) {
-                return Err(badarg());
+                return None;
             }
             // `erts_proc_lookup(to)`: an external pid names no local process.
             if let Some(pid) = ctl_internal_pid(to) {
@@ -984,54 +986,62 @@ fn net_message_dispatch(
         // DOP_ALIAS_SEND {33, From, Alias}, DOP_ALIAS_SEND_TT {34, From, Alias, Token}
         33 | 34 => {
             if arity != if op == 34 { 4 } else { 3 } {
-                return Err(badarg());
+                return None;
             }
             let token = dist_token((op == 34).then(|| parts[3]))?;
             let to = parts[2];
             if !ctl_is_ref(to) {
-                return Err(badarg());
+                return None;
             }
-            erts_proc_sig_send_dist_altact_msg(parts[1], to, edep, token, false)?;
+            erts_proc_sig_send_dist_altact_msg(parts[1], to, edep, token, false);
         }
         // DOP_ALTACT_SIG_SEND {37, Flags, SenderPid, To} | {37, Flags, SenderPid, To, Token}
         37 => {
             if arity < 4 {
-                return Err(badarg());
+                return None;
             }
-            let flags = ctl_altact_flags(parts[1]).ok_or_else(badarg)?;
+            let flags = ctl_altact_flags(parts[1])?;
             let from = parts[2];
             if !ctl_is_pid(from) {
-                return Err(badarg());
+                return None;
             }
             let mut to = parts[3];
             let token = if flags & FLG_TOKEN == 0 {
                 Term::NIL
             } else if arity < 5 {
-                return Err(badarg());
+                return None;
             } else {
                 dist_token(Some(parts[4]))?
             };
             if flags & FLG_ALIAS != 0 {
                 if !ctl_is_ref(to) || flags & FLG_NAME != 0 {
-                    return Err(badarg());
+                    return None;
                 }
             } else if flags & FLG_NAME != 0 {
-                let name = to.as_atom().ok_or_else(badarg)?;
+                let name = to.as_atom()?;
                 match crate::register::whereis_proc(None, name) {
                     Some(pid) => to = Term::from(pid),
                     // No such process registered; drop message.
-                    None => return Ok(()),
+                    None => return Some(()),
                 }
             } else if !ctl_is_pid(to) {
-                return Err(badarg());
+                return None;
             }
             let prio = flags & FLG_PRIO != 0;
             if flags & FLG_EXIT != 0 {
                 // erts_proc_sig_send_dist_exit(dep, from, to, edep, ede_hfrag, THE_NON_VALUE,
                 // token, prio).
-                erts_proc_sig_send_dist_exit(from, to, edep, token, prio);
+                crate::process::erts_proc_sig_send_dist_exit(
+                    edep.dist_entry().sysname,
+                    from,
+                    to,
+                    Some(edep),
+                    Term::NON_VALUE,
+                    token,
+                    prio,
+                );
             } else {
-                erts_proc_sig_send_dist_altact_msg(from, to, edep, token, prio)?;
+                erts_proc_sig_send_dist_altact_msg(from, to, edep, token, prio);
             }
         }
         // DOP_MONITOR_P_EXIT {21, Watched, Watcher, Ref, Reason},
@@ -1039,54 +1049,39 @@ fn net_message_dispatch(
         // erts_proc_sig_send_dist_monitor_down.
         21 | 28 => {
             if arity != if op == 28 { 4 } else { 5 } {
-                return Err(badarg());
+                return None;
             }
             let (watched, watcher, reference) = (parts[1], parts[2], parts[3]);
             if !ctl_is_ref(reference) {
-                return Err(badarg());
+                return None;
             }
             let watched_pid = ctl_external_pid(watched);
             if watched_pid.is_none() && watched.as_atom().is_none() {
-                return Err(badarg());
+                return None;
             }
             let Some(watcher) = ctl_internal_pid(watcher) else {
                 if ctl_external_pid(watcher).is_some() && ctl_is_this_node(watcher) {
                     // Monitored process not alive.
-                    return Ok(());
+                    return Some(());
                 }
-                return Err(badarg());
+                return None;
             };
             // erts_proc_sig_send_dist_monitor_down(dep, ref, watched, watcher, edep, hfrag,
             // reason): `{Name, Node}` for a name, then send_gen_exit_signal with
             // ERTS_SIG_Q_OP_MONITOR_DOWN; the watcher finds the origin half by reference.
-            let node = Term::atom(dep.sysname);
-            let mut heap = [0; 3];
-            let monitored = if watched.as_atom().is_some() {
-                arinsal_term::tuple2_at(heap.as_mut_ptr(), watched, node)
-            } else {
-                watched
-            };
             let (reason, dist_ext) = if op == 21 {
                 (parts[4], None)
             } else {
                 (Term::NON_VALUE, Some(edep))
             };
-            let signal = Message::gen_exit_signal(
-                arinsal_term::message::sigtag::OP_MONITOR_DOWN,
-                node,
-                monitored,
-                Term::atom(arinsal_term::atoms::PROCESS),
-                false,
+            crate::process::erts_proc_sig_send_dist_monitor_down(
+                dep.sysname,
                 reference,
-                reason,
+                watched,
+                watcher.into(),
                 dist_ext,
-                Term::NIL,
-                false,
-                None,
-                false,
+                reason,
             );
-            // A dead watcher drops it ("Process not alive").
-            let _ = crate::proc_queue_signal(None, watched, watcher, signal);
         }
         // DOP_EXIT {3, From, To, Reason}, DOP_EXIT_TT {13, From, To, Token, Reason},
         // DOP_PAYLOAD_EXIT {24, From, To}, DOP_PAYLOAD_EXIT_TT {25, From, To, Token}:
@@ -1099,24 +1094,21 @@ fn net_message_dispatch(
                 _ => 4,
             };
             if arity != expected {
-                return Err(badarg());
+                return None;
             }
             let token = dist_token(matches!(op, 13 | 25).then(|| parts[3]))?;
-            dep_pid(parts[1]).ok_or_else(badarg)?;
-            let to = ctl_internal_pid(parts[2]).ok_or_else(badarg)?;
+            dep_pid(parts[1])?;
+            let to = ctl_internal_pid(parts[2])?;
             // erts_proc_sig_send_dist_link_exit(dep, from, to, edep, hfrag, reason, token).
             let sysname = dep.sysname;
             let (reason, dist_ext) = dist_exit_reason(op < 24, parts, edep);
-            elink::send_dist_exit(
+            crate::process::erts_proc_sig_send_dist_link_exit(
                 sysname,
                 parts[1],
                 to.into(),
-                to,
-                true,
-                reason,
                 dist_ext,
+                reason,
                 token,
-                false,
             );
         }
         // DOP_EXIT2 {8, ..}, DOP_EXIT2_TT {18, ..}, DOP_PAYLOAD_EXIT2 {26, ..},
@@ -1129,30 +1121,28 @@ fn net_message_dispatch(
                 _ => 4,
             };
             if arity != expected {
-                return Err(badarg());
+                return None;
             }
             let token = dist_token(matches!(op, 18 | 27).then(|| parts[3]))?;
             let from = parts[1];
-            dep_pid(from).ok_or_else(badarg)?;
+            dep_pid(from)?;
             let to = parts[2];
             let Some(to) = ctl_internal_pid(to) else {
                 if ctl_external_pid(to).is_some() && ctl_is_this_node(to) {
                     // Old incarnation of this node.
-                    return Ok(());
+                    return Some(());
                 }
-                return Err(badarg());
+                return None;
             };
             // erts_proc_sig_send_dist_exit(dep, from, to, edep, hfrag, reason, token, 0).
             let sysname = dep.sysname;
             let (reason, dist_ext) = dist_exit_reason(op < 24, parts, edep);
-            elink::send_dist_exit(
+            crate::process::erts_proc_sig_send_dist_exit(
                 sysname,
                 from,
                 to.into(),
-                to,
-                false,
-                reason,
                 dist_ext,
+                reason,
                 token,
                 false,
             );
@@ -1162,21 +1152,21 @@ fn net_message_dispatch(
         // list in the payload.
         29 | 30 => {
             if arity != if op == 30 { 7 } else { 6 } {
-                return Err(badarg());
+                return None;
             }
-            handle_spawn_request(runtime, handle, parts, edep)?;
+            handle_spawn_request(handle, parts, edep)?;
         }
         // DOP_SPAWN_REPLY {31, ReqId, To, Flags, Result}, DOP_SPAWN_REPLY_TT {32, .., Token}.
         31 | 32 => {
             if arity != if op == 32 { 6 } else { 5 } {
-                return Err(badarg());
+                return None;
             }
             let token = dist_token(parts.get(5).copied())?;
-            dist_spawn_reply(runtime, dep, handle, parts, token)?;
+            dist_spawn_reply(dep, handle, parts, token)?;
         }
-        _ => return Err(badarg()),
+        _ => return None,
     }
-    Ok(())
+    Some(())
 }
 
 /// The reason of a `DOP_EXIT*` / `DOP_EXIT2*` signal: the last control element, copied into
@@ -1209,7 +1199,7 @@ fn erts_proc_sig_send_dist_altact_msg(
     edep: DistInput<'_>,
     token: Term,
     prio: bool,
-) -> Result<(), u64> {
+) {
     use arinsal_term::message::sigtag;
     let mut extra = 0;
     if prio {
@@ -1222,7 +1212,7 @@ fn erts_proc_sig_send_dist_altact_msg(
         (ctl_internal_pid(to), false)
     };
     let Some(pid) = pid else {
-        return Ok(());
+        return;
     };
     let has_token = token != Term::NIL;
     if has_token {
@@ -1257,39 +1247,6 @@ fn erts_proc_sig_send_dist_altact_msg(
         ),
     };
     let _ = crate::proc_queue_signal(None, from, pid, signal);
-    Ok(())
-}
-
-/// `erts_proc_sig_send_dist_exit(dep, from, to, edep, hfrag, THE_NON_VALUE, token, prio)` of a
-/// `DOP_ALTACT_SIG_SEND` with `ERTS_DOP_ALTACT_SIG_FLG_EXIT`: `to` is a pid or an alias; a
-/// target that names no local process drops it.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_exit), OTP-29.1.1.
-fn erts_proc_sig_send_dist_exit(
-    from: Term,
-    to: Term,
-    edep: DistInput<'_>,
-    token: Term,
-    prio: bool,
-) {
-    let pid = if ctl_is_ref(to) {
-        ctl_alias_pid(to)
-    } else {
-        ctl_internal_pid(to)
-    };
-    let Some(pid) = pid else {
-        return;
-    };
-    elink::send_dist_exit(
-        edep.dist_entry().sysname,
-        from,
-        to,
-        pid,
-        false,
-        Term::NON_VALUE,
-        Some(edep),
-        token,
-        prio,
-    );
 }
 
 /// The key of a reference with numbers `ids` (in ETF order).
@@ -1320,12 +1277,12 @@ pub(crate) fn dsig_prepare(
     dep: &node_tables::DistEntryRef,
     connect: bool,
     suspend: bool,
-) -> Result<DsigPrepare, u64> {
-    let entry = match dsig_prepare_locked(p, dep, connect, suspend)? {
+) -> DsigPrepare {
+    let entry = match dsig_prepare_locked(p, dep, connect, suspend) {
         Ok(entry) => entry,
-        Err(result) => return Ok(result),
+        Err(result) => return result,
     };
-    Ok(match entry.mld.clone() {
+    match entry.mld.clone() {
         Some(mld) => DsigPrepare::Connected {
             connection_id: entry.connection_id,
             mld,
@@ -1333,7 +1290,7 @@ pub(crate) fn dsig_prepare(
             dflags: entry.dflags(),
         },
         None => DsigPrepare::NotConnected,
-    })
+    }
 }
 
 /// `erts_dsig_prepare` with `ERTS_DSP_RLOCK`: the success result keeps the entry locked.
@@ -1343,9 +1300,9 @@ pub(crate) fn dsig_prepare_locked<'d>(
     dep: &'d node_tables::DistEntryRef,
     connect: bool,
     suspend: bool,
-) -> Result<Result<parking_lot::MutexGuard<'d, node_tables::NodeEntry>, DsigPrepare>, u64> {
+) -> Result<parking_lot::MutexGuard<'d, node_tables::NodeEntry>, DsigPrepare> {
     if !node_tables::is_alive() {
-        return Ok(Err(DsigPrepare::NotAlive));
+        return Err(DsigPrepare::NotAlive);
     }
     loop {
         use node_tables::ConnState::{Connected, Exiting, Idle, Pending};
@@ -1353,18 +1310,18 @@ pub(crate) fn dsig_prepare_locked<'d>(
         match entry.state {
             Connected | Pending => {
                 if !suspend && entry.dist.as_ref().is_some_and(|state| state.busy) {
-                    return Ok(Err(DsigPrepare::WouldSuspend));
+                    return Err(DsigPrepare::WouldSuspend);
                 }
-                return Ok(Ok(entry));
+                return Ok(entry);
             }
-            Exiting => return Ok(Err(DsigPrepare::NotConnected)),
-            Idle if !connect => return Ok(Err(DsigPrepare::NotConnected)),
+            Exiting => return Err(DsigPrepare::NotConnected),
+            Idle if !connect => return Err(DsigPrepare::NotConnected),
             Idle => entry.set_pending(),
         };
         let (conn_id, entry_ref) = (entry.connection_id, entry.entry_ref);
         drop(entry);
-        if !notify_auto_connect(p, dep, conn_id, entry_ref)? {
-            return Ok(Err(DsigPrepare::NotAlive));
+        if !notify_auto_connect(p, dep, conn_id, entry_ref) {
+            return Err(DsigPrepare::NotAlive);
         }
     }
 }
@@ -1376,10 +1333,10 @@ fn dsig_send_ctl(
     dep: &node_tables::DistEntryRef,
     connection_id: u32,
     control: Term,
-) -> Result<DsigSend, u64> {
-    match queue_outgoing_with_options(p, dep, connection_id, control, None, true, false)? {
-        DistSendResult::Queued | DistSendResult::NotConnected => Ok(DsigSend::Ok),
-        DistSendResult::Yield => Ok(DsigSend::Yield),
+) -> DsigSend {
+    match queue_outgoing_with_options(p, dep, connection_id, control, None, true, false) {
+        DistSendResult::Queued | DistSendResult::NotConnected => DsigSend::Ok,
+        DistSendResult::Yield => DsigSend::Yield,
         result => unreachable!("invalid dsig_send_ctl result: {result:?}"),
     }
 }
@@ -1392,9 +1349,9 @@ pub(crate) fn dsig_send_group_leader(
     connection_id: u32,
     leader: Term,
     remote: Term,
-) -> Result<DistSendResult, u64> {
+) -> DistSendResult {
     let mut ctl = CtlHeap::new();
-    let control = ctl.control(7, &[leader, remote])?;
+    let control = ctl.control(7, &[leader, remote]);
     queue_outgoing_with_options(p, dep, connection_id, control, None, true, false)
 }
 
@@ -1422,7 +1379,7 @@ pub(crate) fn queue_outgoing_with_options(
     message: Option<Term>,
     suspend: bool,
     trap: bool,
-) -> Result<DistSendResult, u64> {
+) -> DistSendResult {
     let initial_reds = dsig_initial_reds(p.process());
     let mut reds = initial_reds;
     let result = erts_dsig_send_init(p, dep, conn_id, control, message, suspend, trap, &mut reds);
@@ -1444,7 +1401,7 @@ fn erts_dsig_send_init(
     suspend: bool,
     trap: bool,
     reds: &mut i64,
-) -> Result<DistSendResult, u64> {
+) -> DistSendResult {
     let sender = p
         .process()
         .self_pid()
@@ -1456,7 +1413,7 @@ fn erts_dsig_send_init(
             node_tables::ConnState::Connected | node_tables::ConnState::Pending
         )
     {
-        return Ok(DistSendResult::NotConnected);
+        return DistSendResult::NotConnected;
     }
 
     if entry.connected
@@ -1464,7 +1421,7 @@ fn erts_dsig_send_init(
     {
         // Port of erts/emulator/beam/dist.c:3280, OTP-29.1.1.
         if !suspend && state.busy {
-            return Ok(DistSendResult::WouldSuspend);
+            return DistSendResult::WouldSuspend;
         }
         // erts_dsig_send with `ctx->no_trap = !trap` and `ctx->no_suspend = !suspend`, for a
         // port or a process controller alike: the encode phases run on the sender's
@@ -1480,30 +1437,32 @@ fn erts_dsig_send_init(
             no_trap: !trap,
             return_term: Term::NIL,
         };
-        match res.map_err(|_| badarg())? {
-            DsigEncodeResult::TooLarge => return Ok(DistSendResult::TooLarge),
+        // The encoder's only failure on a heap term is the size limit.
+        match res.unwrap_or(DsigEncodeResult::TooLarge) {
+            DsigEncodeResult::TooLarge => return DistSendResult::TooLarge,
             DsigEncodeResult::Continue => {
                 // erts_dsend_export_trap_context.
                 encode.export(Some(&state.acmp));
                 send_ctx.encode = Some(Box::new(encode));
-                return Ok(DistSendResult::Continue(send_ctx));
+                return DistSendResult::Continue(send_ctx);
             }
             DsigEncodeResult::Send => send_ctx.fragments = encode.take_obufs().into(),
         }
         drop(entry);
-        return Ok(match dsig_send(p, &mut send_ctx, sender, reds) {
+        return match dsig_send(p, &mut send_ctx, sender, reds) {
             DsigSend::Continue => DistSendResult::Continue(send_ctx),
             DsigSend::Ok => DistSendResult::Queued,
             DsigSend::Yield => DistSendResult::Yield,
-        });
+        };
     }
 
     // Pending (or Connected without a controller yet): encoded with DFLAG_PENDING_CONNECT
     // and buffered until the channel is up.
-    let signal = node_tables::encode_pending(control, message, dsig_from(Some(sender)))
-        .map_err(|_| badarg())?;
+    let Ok(signal) = node_tables::encode_pending(control, message, dsig_from(Some(sender))) else {
+        return DistSendResult::TooLarge;
+    };
     entry.pending_out.push_back(signal);
-    Ok(DistSendResult::Queued)
+    DistSendResult::Queued
 }
 
 /// The deferred exit state of `ErtsProcExitContext` that the dist exit handlers write:
@@ -1530,24 +1489,23 @@ pub(crate) fn proc_exit_dist_send(
     reds: i32,
     pectxt: &mut ProcExitDistYield<'_>,
 ) -> i32 {
-    let runtime = crate::erl_init::erts_globals();
     match dsig_send_exit_from_proc(p, dep, connection_id, control, message, reds) {
-        Ok((DistSendResult::Queued | DistSendResult::NotConnected, consumed)) => consumed,
-        Ok((DistSendResult::Yield, _)) => {
+        (DistSendResult::Queued | DistSendResult::NotConnected, consumed) => consumed,
+        (DistSendResult::Yield, _) => {
             *pectxt.yield_ = true;
             reds
         }
-        Ok((DistSendResult::WouldSuspend, _)) => {
+        (DistSendResult::WouldSuspend, _) => {
             unreachable!("an exit signal is prepared with no_suspend = 0")
         }
-        Ok((DistSendResult::Continue(send), _)) => {
+        (DistSendResult::Continue(send), _) => {
             *pectxt.dist_state = erts_dsend_export_trap_context(p, send);
             *pectxt.yield_ = true;
             reds
         }
-        // ERTS_DSIG_SEND_TOO_LRG; the encoder's only failure on a heap term is the size limit.
-        Ok((DistSendResult::TooLarge, _)) | Err(_) => {
-            let _ = kill_connection(runtime, dep, connection_id);
+        // ERTS_DSIG_SEND_TOO_LRG.
+        (DistSendResult::TooLarge, _) => {
+            kill_connection(dep, connection_id);
             reds
         }
     }
@@ -1567,7 +1525,7 @@ pub(crate) fn dsig_send_exit_from_proc(
     control: Term,
     message: Option<Term>,
     reds: i32,
-) -> Result<(DistSendResult, i32), u64> {
+) -> (DistSendResult, i32) {
     let initial_reds = i64::from(reds) * DSIG_LOOP_FACTOR;
     let mut ctx_reds = initial_reds;
     let result = erts_dsig_send_init(
@@ -1582,7 +1540,7 @@ pub(crate) fn dsig_send_exit_from_proc(
     );
     dsig_bump_reds(p, initial_reds, ctx_reds);
     let consumed = i64::from(reds) - ctx_reds / DSIG_LOOP_FACTOR;
-    Ok((result?, consumed.clamp(0, i64::from(i32::MAX)) as i32))
+    (result, consumed.clamp(0, i64::from(i32::MAX)) as i32)
 }
 
 /// Port of erts/emulator/beam/dist.c:5713 (erts_auto_connect), OTP-29.1.1. Without a
@@ -1593,48 +1551,44 @@ fn notify_auto_connect(
     dep: &node_tables::DistEntry,
     conn_id: u32,
     entry_ref: u64,
-) -> Result<bool, u64> {
-    let runtime = crate::erl_init::erts_globals();
+) -> bool {
     let Some(net_kernel) = crate::register::whereis_proc_str("net_kernel") else {
-        let node = global_atoms().text(dep.sysname).ok_or_else(badarg)?;
-        abort_pending_connection_locally(runtime, node, conn_id, entry_ref)?;
-        return Ok(false);
+        let node = global_atoms()
+            .text(dep.sysname)
+            .expect("a dist entry names an atom");
+        abort_pending_connection_locally(node, conn_id, entry_ref);
+        return false;
     };
     // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, Ref} handle.
     let mut heap = arinsal_term::VecHeap::with_initial_chunk_words(16);
-    let conn = Term::small(i64::from(conn_id)).ok_or_else(badarg)?;
+    let conn = Term::small(i64::from(conn_id)).expect("a connection id is a small");
     let mut builder = TermBuilder::new(&mut heap);
     let dref = builder.local_ref(crate::unique::ordinary_ref_words(entry_ref));
-    let dhandle = builder.tuple(&[conn, dref]).map_err(|_| badarg())?;
+    let dhandle = builder
+        .tuple(&[conn, dref])
+        .expect("the auto_connect heap holds the dhandle");
     let msg = builder
-        .tuple(&[atom_term("auto_connect")?, Term::atom(dep.sysname), dhandle])
-        .map_err(|_| badarg())?;
+        .tuple(&[atom_term("auto_connect"), Term::atom(dep.sysname), dhandle])
+        .expect("the auto_connect heap holds the message");
     let sender = p
         .process()
         .self_pid()
         .expect("a distribution sender has a pid");
-    let message = Message::copy_from(msg).map_err(|_| undef())?;
-    crate::erts_proc_sched_data_ref(p.process(), |esdp| {
+    let message = Message::copy_from(msg).expect("the auto_connect message is copyable");
+    // A net_kernel that exited since the lookup drops the message (erts_queue_message).
+    let _ = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
         crate::erts_send_message(esdp, sender, net_kernel, message)
     })
-    .expect("a distribution sender runs on a scheduler")
-    .map_err(|_| undef())?;
-    Ok(true)
+    .expect("a distribution sender runs on a scheduler");
+    true
 }
 
 /// Abort a pending connection and release its links, monitors and spawn requests.
 // Port of erts/emulator/beam/dist.c:5681 (abort_pending_connection), OTP-29.1.1.
-fn abort_pending_connection_locally(
-    runtime: &'static crate::process::Runtime,
-    node: &str,
-    conn_id: u32,
-    entry_ref: u64,
-) -> Result<Option<bool>, u64> {
-    let Some((result, mld)) = node_tables::abort_pending(node, conn_id, entry_ref) else {
-        return Ok(None);
-    };
-    schedule_con_monitor_link_seq_cleanup(runtime, mld, raw::DistSeqTree::default(), None)?;
-    Ok(Some(result))
+fn abort_pending_connection_locally(node: &str, conn_id: u32, entry_ref: u64) -> Option<bool> {
+    let (result, mld) = node_tables::abort_pending(node, conn_id, entry_ref)?;
+    schedule_con_monitor_link_seq_cleanup(mld, raw::DistSeqTree::default(), None);
+    Some(result)
 }
 
 /// `net_kernel` exited: kill every distribution controller port, abort the pending
@@ -1642,11 +1596,7 @@ fn abort_pending_connection_locally(
 /// last controller is gone.
 // Port of erts/emulator/beam/dist.c:922 (erts_do_net_exits, `dep == erts_this_dist_entry`
 // branch and the final dec_no_nodes), OTP-29.1.1.
-pub(crate) fn net_kernel_exited(
-    p: &mut crate::CP<'_>,
-    runtime: &'static crate::process::Runtime,
-    reason: Term,
-) -> Result<(), u64> {
+pub(crate) fn net_kernel_exited(p: &mut crate::CP<'_>, reason: Term) {
     let no_network = global_atoms().intern("no_network").ok();
     let nd_reason = if reason.as_atom().is_some() && reason.as_atom() == no_network {
         "no_network"
@@ -1669,37 +1619,35 @@ pub(crate) fn net_kernel_exited(
         }
         (dist_ctrl, pending)
     };
-    let reason_term = Term::atom(global_atoms().intern(nd_reason).map_err(|_| badarg())?);
+    let reason_term = Term::atom(
+        global_atoms()
+            .intern(nd_reason)
+            .expect("the nodedown reason atom fits the atom table"),
+    );
     for cid in dist_ctrl {
         match cid {
-            (None, pid) => schedule_kill_dist_ctrl_proc(runtime, pid)?,
+            (None, pid) => schedule_kill_dist_ctrl_proc(pid),
+            // erts_port_exit(NULL, ERTS_PORT_SIG_FLG_FORCE_SCHED, prt, ...): a port that is
+            // gone needs no exit.
             (Some(port), _) => {
-                if !crate::port::exit_port(p, port, reason_term) {
-                    return Err(badarg());
-                }
+                crate::port::exit_port(p, port, reason_term);
             }
         }
     }
     for (name, conn_id, entry_ref) in pending {
-        abort_pending_connection_locally(runtime, &name, conn_id, entry_ref)?;
+        abort_pending_connection_locally(&name, conn_id, entry_ref);
     }
     node_tables::set_nodedown_reason(nd_reason);
-    node_tables::dec_no_nodes(runtime);
-    Ok(())
+    node_tables::dec_no_nodes();
 }
 
 /// Ingest one length-delimited distribution packet from a DistCtrlr inet port.
 ///
 /// Port of erts/emulator/beam/dist.c:2017 (erts_net_message), OTP-29.1.1.
-pub(crate) fn ingest_port_data(
-    runtime: &'static crate::process::Runtime,
-    dep: &node_tables::DistEntry,
-    port_id: Term,
-    bytes: &[u8],
-) -> Result<(), u64> {
+pub(crate) fn ingest_port_data(dep: &node_tables::DistEntry, port_id: Term, bytes: &[u8]) {
     // A zero-length body is a distribution tick (packet header length 0).
     if bytes.is_empty() {
-        return Ok(());
+        return;
     }
     // The port's own `ERTS_PRTSD_DIST_ENTRY` reference: only the entry lock is taken.
     let (handle, connection_id, packet) = {
@@ -1708,10 +1656,9 @@ pub(crate) fn ingest_port_data(
         let node_tables::NodeEntry {
             dist, sequences, ..
         } = &mut *entry;
-        let state = dist
-            .as_mut()
-            .filter(|state| state.port_id == Some(port_id))
-            .ok_or_else(badarg)?;
+        let Some(state) = dist.as_mut().filter(|state| state.port_id == Some(port_id)) else {
+            return;
+        };
         state.read = state.read.saturating_add(1);
         let packet = arinsal_etf::decode_dist_packet_indexed(
             bytes,
@@ -1729,21 +1676,18 @@ pub(crate) fn ingest_port_data(
             },
         )
         .ok()
-        .map(|packet| reassemble_fragment(sequences, state.flags, packet, dep, connection_id));
+        .and_then(|packet| reassemble_fragment(sequences, state.flags, packet, dep, connection_id));
         (state.handle, connection_id, packet)
     };
     match packet {
-        Some(Ok(Some(packet))) => {
-            erts_net_message(runtime, handle, dep, connection_id, packet);
+        Some(Some(packet)) => {
+            erts_net_message(handle, dep, connection_id, packet);
         }
         // A fragment of a signal still being reassembled.
-        Some(Ok(None)) => {}
+        Some(None) => {}
         // dist.c erts_net_message `data_error`: erts_kill_dist_connection.
-        Some(Err(_)) | None => {
-            let _ = kill_connection(runtime, dep, connection_id);
-        }
+        None => kill_connection(dep, connection_id),
     }
-    Ok(())
 }
 
 /// Distribution input over the current packet or reassembled in a message heap buffer.
@@ -1778,31 +1722,30 @@ fn reassemble_fragment<'dep>(
     packet: arinsal_etf::DistributionPacket,
     dep: &'dep node_tables::DistEntry,
     connection_id: u32,
-) -> Result<Option<DistInput<'dep>>, u64> {
+) -> Option<Option<DistInput<'dep>>> {
     use crate::natives::external_dist::erts_decode_dist_ext_size;
     match &packet.header {
         DistributionHeader::Start {
             sequence_id: None,
             fragment_id: None,
             ..
-        } => Ok(Some(DistInput::Stack(dist_ext(packet, dep, connection_id)))),
+        } => Some(Some(DistInput::Stack(dist_ext(packet, dep, connection_id)))),
         DistributionHeader::Start {
             sequence_id: Some(sequence_id),
             fragment_id: Some(fragment_id),
             ..
         } if *fragment_id > 0 => {
             if flags & node_tables::DFLAG_FRAGMENTS == 0 {
-                return Err(badarg());
+                return None;
             }
             let sequence_id = *sequence_id;
             let fragment_id = *fragment_id;
             if sequence_id == 0 {
-                return Ok(Some(DistInput::Stack(dist_ext(packet, dep, connection_id))));
+                return Some(Some(DistInput::Stack(dist_ext(packet, dep, connection_id))));
             }
             let mut edep = dist_ext(packet, dep, connection_id);
             edep.data.retain_binary();
-            let ctl_len = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false))
-                .map_err(|_| badarg())?;
+            let ctl_len = usize::try_from(erts_decode_dist_ext_size(&mut edep, false)).ok()?;
             sequences.start(sequence_id, fragment_id, ctl_len, &mut edep)
         }
         DistributionHeader::Continuation {
@@ -1810,7 +1753,7 @@ fn reassemble_fragment<'dep>(
             fragment_id,
         } => {
             if flags & node_tables::DFLAG_FRAGMENTS == 0 {
-                return Err(badarg());
+                return None;
             }
             sequences.finish_fragment(
                 *sequence_id,
@@ -1820,7 +1763,7 @@ fn reassemble_fragment<'dep>(
                 )),
             )
         }
-        _ => Err(badarg()),
+        _ => None,
     }
 }
 
@@ -1830,20 +1773,14 @@ fn reassemble_fragment<'dep>(
 // Port of erts/emulator/beam/dist.c (erts_do_net_exits), OTP-29.1.1.
 pub(crate) fn erts_do_net_exits(
     p: &mut crate::CP<'_>,
-    runtime: &'static crate::process::Runtime,
     dep: &node_tables::DistEntryRef,
     pid: Pid,
     reason: Term,
-) -> Result<(), u64> {
+) {
     if node_tables::erts_this_dist_entry().is_some_and(|this| this.ptr_eq(dep)) {
-        net_kernel_exited(p, runtime, reason)
+        net_kernel_exited(p, reason)
     } else {
-        erts_do_net_exits_ctrl(
-            runtime,
-            dep,
-            crate::natives::erts_debug::DistCid::Pid(pid),
-            reason,
-        )
+        erts_do_net_exits_ctrl(dep, crate::natives::erts_debug::DistCid::Pid(pid), reason)
     }
 }
 
@@ -1855,11 +1792,10 @@ pub(crate) fn erts_do_net_exits(
 // Port of erts/emulator/beam/dist.c:922 (erts_do_net_exits, "Call from distribution
 // controller (port/process)"), OTP-29.1.1.
 pub(crate) fn erts_do_net_exits_ctrl(
-    runtime: &'static crate::process::Runtime,
     dep: &node_tables::DistEntryRef,
     cid: crate::natives::erts_debug::DistCid,
     mut reason: Term,
-) -> Result<(), u64> {
+) {
     use crate::natives::erts_debug::DistCid;
     if matches!(cid, DistCid::Pid(_))
         && let Ok(tpl) = arinsal_term::raw::Tuple::try_from(reason)
@@ -1873,7 +1809,7 @@ pub(crate) fn erts_do_net_exits_ctrl(
     let nodedown_reason = if reason == Term::atom(arinsal_term::atoms::NORMAL) {
         OwnedTerm::atom("connection_closed")
     } else {
-        owned(reason)?
+        owned(reason).expect("a nodedown reason converts to an owned term")
     };
     if let DistCid::Port(port_id) = cid {
         // A scheduled dist command task is aborted (erts_port_task_abort(&dep->dist_cmd));
@@ -1900,7 +1836,7 @@ pub(crate) fn erts_do_net_exits_ctrl(
             DistCid::Pid(pid) => state.port_id.is_none() && state.owner == pid,
         });
         if !current {
-            return Ok(());
+            return;
         }
         entry.state = node_tables::ConnState::Exiting;
         let dist = entry.mld.take();
@@ -1915,11 +1851,10 @@ pub(crate) fn erts_do_net_exits_ctrl(
         entry.pending_nodedown = true;
         (dist, seq, nodedown, suspendees)
     };
-    schedule_con_monitor_link_seq_cleanup(runtime, dist, seq, Some(nodedown))?;
-    resume_dist_senders(runtime, suspendees);
+    schedule_con_monitor_link_seq_cleanup(dist, seq, Some(nodedown));
+    resume_dist_senders(suspendees);
     // Port of erts/emulator/beam/dist.c:1114 (erts_do_net_exits: dec_no_nodes).
-    node_tables::dec_no_nodes(runtime);
-    Ok(())
+    node_tables::dec_no_nodes();
 }
 
 /// Detached distribution lists and trees with the cursor of the current phase.
@@ -1957,15 +1892,14 @@ struct DistNodeDown {
 
 // Port of erts/emulator/beam/dist.c (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
 fn schedule_con_monitor_link_seq_cleanup(
-    runtime: &'static crate::process::Runtime,
     dist: Option<Arc<crate::monitor_link::MonLnkDist>>,
     seq: raw::DistSeqTree,
     nodedown: Option<DistNodeDown>,
-) -> Result<(), u64> {
+) {
     if dist.is_none() && nodedown.is_none() && seq.is_empty() {
-        return Ok(());
+        return;
     }
-    let scheduler = runtime.scheduler().map_err(|_| undef())?;
+    let scheduler = crate::erl_process::erts_scheduler();
     let sched = arinsal_erts_process::current_normal_scheduler().map_or(1, |ix| ix + 1);
     use ErtsConMonLnkSeqCleanupState::{Links, NodeMonitors};
     let (state, connection_id) = match &dist {
@@ -1980,18 +1914,13 @@ fn schedule_con_monitor_link_seq_cleanup(
         nodedown,
     });
     scheduler.erts_schedule_misc_aux_work(sched, move || {
-        con_monitor_link_seq_cleanup(runtime, sched, cleanup);
+        con_monitor_link_seq_cleanup(sched, cleanup);
     });
-    Ok(())
 }
 
 // Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.
-fn con_monitor_link_seq_cleanup(
-    runtime: &'static crate::process::Runtime,
-    sched: usize,
-    mut cleanup: raw::CmlCleanup,
-) {
-    let Ok(scheduler) = runtime.scheduler() else {
+fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return;
     };
     let cleanup_state = cleanup.state_mut();
@@ -2063,7 +1992,7 @@ fn con_monitor_link_seq_cleanup(
                         visible,
                         Some(reason),
                     );
-                    let _ = send_nodes_monitor_events(events);
+                    send_nodes_monitor_events(events);
                     let waiter = {
                         let mut entry = dep.lock();
                         entry.pending_nodedown = false;
@@ -2084,7 +2013,7 @@ fn con_monitor_link_seq_cleanup(
         cleanup_state.state = next;
     }
     scheduler.erts_schedule_misc_aux_work(sched, move || {
-        con_monitor_link_seq_cleanup(runtime, sched, cleanup);
+        con_monitor_link_seq_cleanup(sched, cleanup);
     });
 }
 
@@ -2093,17 +2022,13 @@ fn con_monitor_link_seq_cleanup(
 /// (`killed`) and so runs `erts_do_net_exits`.
 // Port of erts/emulator/beam/dist.c (erts_kill_dist_connection, kill_connection),
 // OTP-29.1.1.
-pub(crate) fn kill_connection(
-    runtime: &crate::process::Runtime,
-    dep: &node_tables::DistEntry,
-    connection_id: u32,
-) -> Result<bool, u64> {
+pub(crate) fn kill_connection(dep: &node_tables::DistEntry, connection_id: u32) {
     let mut entry = dep.lock();
     if !entry.connected
         || entry.connection_id != connection_id
         || entry.state != node_tables::ConnState::Connected
     {
-        return Ok(false);
+        return;
     }
     entry.state = node_tables::ConnState::Exiting;
     let cid = entry
@@ -2113,10 +2038,9 @@ pub(crate) fn kill_connection(
     drop(entry);
     match cid {
         Some((Some(port_id), _)) => flush_port_output(port_id),
-        Some((None, pid)) => schedule_kill_dist_ctrl_proc(runtime, pid)?,
+        Some((None, pid)) => schedule_kill_dist_ctrl_proc(pid),
         None => {}
     }
-    Ok(true)
 }
 
 /// `kill_dist_ctrl_proc`: a `kill` exit signal from the init process (`erts_init_process_id`)
@@ -2124,46 +2048,36 @@ pub(crate) fn kill_connection(
 // Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
 fn kill_dist_ctrl_proc(pid: Pid) {
     let init = crate::erl_init::erts_init_process_id();
-    // erts_proc_sig_send_exit(NULL, erts_init_process_id, pid, am_kill, NIL, 0, 0).
-    let node = Message::gen_exit_signal(
-        arinsal_term::message::sigtag::OP_EXIT,
+    crate::process::erts_proc_sig_send_exit(
+        None,
         init,
-        init,
-        Term::atom(arinsal_term::atoms::PROCESS),
-        false,
-        Term::NIL,
+        pid.into(),
         Term::atom(arinsal_term::atoms::KILL),
-        None,
         Term::NIL,
         false,
-        None,
         false,
     );
-    let _ = crate::proc_queue_signal(None, init, pid, node);
 }
 
 /// `schedule_kill_dist_ctrl_proc`: [`kill_dist_ctrl_proc`] as misc aux work of the calling
 /// normal scheduler (scheduler 1 from any other thread).
 // Port of erts/emulator/beam/dist.c:905-917 (schedule_kill_dist_ctrl_proc), OTP-29.1.1.
-fn schedule_kill_dist_ctrl_proc(runtime: &crate::process::Runtime, pid: Pid) -> Result<(), u64> {
+fn schedule_kill_dist_ctrl_proc(pid: Pid) {
     let sched_ix = match crate::current_scheduler_type() {
         crate::SchedulerType::Normal => arinsal_erts_process::current_normal_scheduler(),
         _ => None,
     }
     .map_or(0, |ix| ix + 1);
-    runtime
-        .scheduler()
-        .map_err(|_| undef())?
+    crate::erl_process::erts_scheduler()
         .erts_schedule_misc_aux_work(sched_ix, move || kill_dist_ctrl_proc(pid));
-    Ok(())
 }
 
-pub(crate) fn send_nodes_monitor_events(
-    events: Vec<node_tables::NodesMonitorEvent>,
-) -> Result<(), u64> {
+// Port of erts/emulator/beam/dist.c (send_nodes_mon_msgs), OTP-29.1.1.
+pub(crate) fn send_nodes_monitor_events(events: Vec<node_tables::NodesMonitorEvent>) {
     for event in events {
         let mut heap = arinsal_term::VecHeap::new();
-        let term = arinsal_term::from_owned(&event.message, &mut heap).map_err(|_| undef())?;
+        let term = arinsal_term::from_owned(&event.message, &mut heap)
+            .expect("a nodes monitor message converts to a term");
         let words = arinsal_term::size_object(term);
         let signal = crate::Signal::PersistentMonitorMessage {
             key: event.key,
@@ -2190,7 +2104,6 @@ pub(crate) fn send_nodes_monitor_events(
             node,
         );
     }
-    Ok(())
 }
 
 /// `ERTS_DIST_SPAWN_FLAG_LINK` (dist.h:185) in the flags of DOP_SPAWN_REPLY.
@@ -2203,38 +2116,36 @@ const DIST_SPAWN_FLAG_MONITOR: u64 = 1 << 1;
 ///
 /// Port of erts/emulator/beam/dist.c:3017-3124 (DOP_SPAWN_REPLY), OTP-29.1.1.
 fn dist_spawn_reply(
-    runtime: &crate::process::Runtime,
     dep: &node_tables::DistEntry,
     handle: u64,
     parts: &[Term],
     token: Term,
-) -> Result<(), u64> {
+) -> Option<()> {
     let (reference, parent, flags_term, result) = (parts[1], parts[2], parts[3], parts[4]);
     let Some(parent_pid) = ctl_internal_pid(parent) else {
         if ctl_external_pid(parent).is_some() && ctl_is_this_node(parent) {
             // Old incarnation of this node.
-            return Ok(());
+            return Some(());
         }
-        return Err(badarg());
+        return None;
     };
     let parent = parent_pid;
     if !ctl_is_internal_ref(reference) {
         if ctl_is_ref(reference) && ctl_is_this_node(reference) {
             // Old incarnation of this node.
-            return Ok(());
+            return Some(());
         }
-        return Err(badarg());
+        return None;
     }
     let flags = flags_term
         .as_small()
-        .and_then(|flags| u64::try_from(flags).ok())
-        .ok_or_else(badarg)?;
+        .and_then(|flags| u64::try_from(flags).ok())?;
     if flags >= 1 << 27 {
-        return Err(badarg());
+        return None;
     }
     let remote_child = ctl_external_pid(result);
     if remote_child.is_none() && result.as_atom().is_none() {
-        return Err(badarg());
+        return None;
     }
     let mld = if flags & DIST_SPAWN_FLAG_LINK != 0 {
         let entry = dep.lock();
@@ -2243,14 +2154,14 @@ fn dist_spawn_reply(
             .as_ref()
             .is_none_or(|state| state.handle != handle)
         {
-            return Ok(());
+            return Some(());
         }
         entry.mld.clone()
     } else {
         None
     };
     let (link, uninserted) = if remote_child.is_some() && flags & DIST_SPAWN_FLAG_LINK != 0 {
-        let mld = mld.as_ref().ok_or_else(badarg)?;
+        let mld = mld.as_ref()?;
         let (proc_half, dist_half) = crate::monitor_link::Link::create_external(
             crate::monitor_link::node_type::LINK_DIST_PROC,
             parent.into(),
@@ -2281,7 +2192,7 @@ fn dist_spawn_reply(
             let link = MessageNode::take_dist_spawn_reply_link_of(signal.raw_header().cast());
             drop(signal);
             if remote_child.is_some() && flags & DIST_SPAWN_FLAG_MONITOR != 0 {
-                spawn_reply_demonitor(runtime, dep, handle, parent, result, reference);
+                spawn_reply_demonitor(dep, handle, parent, result, reference);
             }
             if let Some(link) = link {
                 if let Some(dist_half) = uninserted {
@@ -2294,11 +2205,11 @@ fn dist_spawn_reply(
             if flags & DIST_SPAWN_FLAG_LINK != 0
                 && let Some(mld) = mld
             {
-                dist_pend_spawn_exit_save_child_result(runtime, result, reference, &mld);
+                dist_pend_spawn_exit_save_child_result(result, reference, &mld);
             }
         }
     }
-    Ok(())
+    Some(())
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply),
@@ -2333,8 +2244,7 @@ pub(crate) fn spawn_reply_abandoned(
     let Some(dep) = monitor_dist_entry(result).filter(|dep| dep.sysname.0 == dist.nodename) else {
         return;
     };
-    let Ok(DsigPrepare::Connected { connection_id, .. }) = dsig_prepare(p, &dep, false, true)
-    else {
+    let DsigPrepare::Connected { connection_id, .. } = dsig_prepare(p, &dep, false, true) else {
         return;
     };
     if connection_id != dist.connection_id {
@@ -2354,15 +2264,7 @@ pub(crate) fn spawn_reply_abandoned(
     } else {
         None
     };
-    elink::send_exit_from(
-        crate::erl_init::erts_globals(),
-        dist.nodename,
-        connection_id,
-        from,
-        result,
-        reason,
-        token,
-    );
+    elink::send_exit_from(dist.nodename, connection_id, from, result, reason, token);
 }
 
 /// A `DOP_SPAWN_REQUEST[_TT]` queued toward a pending connection whose peer turned out not to
@@ -2389,26 +2291,24 @@ fn transcode_spawn_notsup(handle: u64, ctl: &[u8]) {
         validation: None,
     };
     // This node encoded the control message, so it decodes.
-    let Ok(hsz) = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false)) else {
+    let Ok(hsz) = usize::try_from(erts_decode_dist_ext_size(&mut edep, false)) else {
         return;
     };
     let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(hsz);
     let ctl_msg = {
         let mut target = heap.fragment_mut();
         let mut factory = arinsal_term::HeapReservation::new(&mut target, hsz);
-        erts_decode_dist_ext(None, &mut factory, &mut edep, false)
+        erts_decode_dist_ext(&mut factory, &mut edep, false)
     };
     let Some(tuple) = ctl_msg.and_then(|ctl| arinsal_term::raw::Tuple::try_from(ctl).ok()) else {
         return;
     };
-    let (Some(reference), Some(parent), Ok(notsup)) = (
-        tuple.get(1),
-        tuple.get(2).and_then(ctl_internal_pid),
-        atom_term("notsup"),
-    ) else {
+    let (Some(reference), Some(parent)) = (tuple.get(1), tuple.get(2).and_then(ctl_internal_pid))
+    else {
         return;
     };
-    let Ok(token) = dist_token(tuple.get(6)) else {
+    let notsup = atom_term("notsup");
+    let Some(token) = dist_token(tuple.get(6)) else {
         return;
     };
     let _ = erts_proc_sig_send_dist_spawn_reply(
@@ -2444,7 +2344,6 @@ fn spawn_target<'a>(
 /// Port of erts/emulator/beam/dist.c:552-640 (dist_pend_spawn_exit_save_child_result),
 /// OTP-29.1.1: erts_resume after `dist->mtx` is released.
 fn dist_pend_spawn_exit_save_child_result(
-    runtime: &crate::process::Runtime,
     result: Term,
     reference: Term,
     dist: &std::sync::Arc<crate::monitor_link::MonLnkDist>,
@@ -2495,7 +2394,7 @@ fn dist_pend_spawn_exit_save_child_result(
         new_mdp = Some(target);
     }
     if let Some(proc) = resume
-        && let Ok(scheduler) = runtime.scheduler()
+        && let Some(scheduler) = crate::erl_process::erts_scheduler_if_started()
     {
         scheduler.erts_resume_process(proc);
     }
@@ -2609,7 +2508,6 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
     exit: &mut crate::proc_create::ExitCont,
 ) -> i32 {
     use crate::monitor_link::node_flag;
-    let runtime = crate::erl_init::erts_globals();
     let parent = p
         .process()
         .self_pid()
@@ -2633,10 +2531,8 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
             let connection_id = spawn_target(omon.view()).dist().connection_id;
             if let Some(dep) = monitor_dist_entry(result) {
                 let mut ctl = CtlHeap::new();
-                let control = ctl
-                    .control(20, &[local_pid_term(parent), result, reference])
-                    .expect("demonitor control tuple");
-                elink::send_on_connection(runtime, dep.sysname.0, connection_id, control, None);
+                let control = ctl.control(20, &[local_pid_term(parent), result, reference]);
+                elink::send_on_connection(dep.sysname.0, connection_id, control, None);
             }
         }
         if let Some(link) = MessageNode::take_dist_spawn_reply_link_of(node) {
@@ -2648,13 +2544,7 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
             } else {
                 exit.reason
             };
-            Process::erts_proc_exit_handle_link(
-                p.as_ptr(),
-                runtime,
-                link,
-                reason,
-                &mut exit.dist_links,
-            );
+            Process::erts_proc_exit_handle_link(p.as_ptr(), link, reason, &mut exit.dist_links);
         }
     }
     match target {
@@ -2668,7 +2558,6 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
 /// DOP_DEMONITOR of a child spawned for a parent that no longer takes the reply.
 // Port of erts/emulator/beam/dist.c:3092-3101 (erts_dsig_send_demonitor), OTP-29.1.1.
 fn spawn_reply_demonitor(
-    runtime: &crate::process::Runtime,
     dep: &node_tables::DistEntry,
     handle: u64,
     parent: Pid,
@@ -2676,10 +2565,8 @@ fn spawn_reply_demonitor(
     reference: Term,
 ) {
     let mut ctl = CtlHeap::new();
-    let Ok(control) = ctl.control(20, &[local_pid_term(parent), child, reference]) else {
-        return;
-    };
-    let _ = emit_control_message_on_entry(runtime, dep, handle, control, None);
+    let control = ctl.control(20, &[local_pid_term(parent), child, reference]);
+    let _ = emit_control_message_on_entry(dep, handle, control, None);
 }
 
 /// The MONITORS phase of an exiting parent meets a pending-spawn origin monitor: move the
@@ -2756,7 +2643,6 @@ pub(crate) enum PendSpawnExit {
 /// `dist->mtx`, so a reply cannot slip between test and suspend. The monitor being waited
 /// for stays first in the tree (erts: `wait_pend_spawn_monitor`).
 pub(crate) fn pend_spawn_exit(
-    runtime: &crate::process::Runtime,
     parent: Pid,
     reason: Term,
     mut suspend: Option<&mut dyn FnMut() -> crate::SuspendedProcess>,
@@ -2815,14 +2701,7 @@ pub(crate) fn pend_spawn_exit(
                 reason
             };
             // erts_dsig_send_exit_tt when `dist->connection_id` is still the connection's.
-            elink::send_exit(
-                runtime,
-                dist.nodename,
-                dist.connection_id,
-                parent,
-                item,
-                reason,
-            );
+            elink::send_exit(dist.nodename, dist.connection_id, parent, item, reason);
         }
         match target_half {
             Some(target) => crate::proc_create::ProcessMonitor::release_both(omon, target),
@@ -2875,47 +2754,41 @@ fn spawn_opts_want_link(options: &OwnedTerm) -> bool {
 // external.c (erts_decode_dist_ext), OTP-29.1.1.
 fn decode_spawn_arguments(
     edep: &mut ErtsDistExternal<impl AsRef<node_tables::DistEntry>>,
-) -> Result<OwnedTerm, u64> {
+) -> Option<OwnedTerm> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
-    let need =
-        usize::try_from(erts_decode_dist_ext_size(None, edep, false)).map_err(|_| badarg())?;
+    let need = usize::try_from(erts_decode_dist_ext_size(edep, false)).ok()?;
     let mut hfrag = NodeFragment::new_message_buffer(need);
     let mut target = hfrag.fragment_mut();
     let mut factory = arinsal_term::HeapReservation::new(&mut target, need);
-    let arguments = erts_decode_dist_ext(None, &mut factory, edep, false).ok_or_else(badarg)?;
-    to_owned(arguments).map_err(|_| badarg())
+    let arguments = erts_decode_dist_ext(&mut factory, edep, false)?;
+    to_owned(arguments).ok()
 }
 
 // Port of erts/emulator/beam/dist.c:2885 (erts_net_message, DOP_SPAWN_REQUEST), OTP-29.1.1.
-fn handle_spawn_request(
-    runtime: &'static crate::process::Runtime,
-    handle: u64,
-    parts: &[Term],
-    mut edep: DistInput<'_>,
-) -> Result<(), u64> {
+fn handle_spawn_request(handle: u64, parts: &[Term], mut edep: DistInput<'_>) -> Option<()> {
     let (ref_term, from_term, gl, mfa, opts) = (parts[1], parts[2], parts[3], parts[4], parts[5]);
     if !ctl_is_ref(ref_term) || ctl_is_internal_ref(ref_term) {
-        return Err(badarg());
+        return None;
     }
-    ctl_external_pid(from_term).ok_or_else(badarg)?;
+    ctl_external_pid(from_term)?;
     if !ctl_is_pid(gl) {
-        return Err(badarg());
+        return None;
     }
-    let mfa = arinsal_term::raw::Tuple::try_from(mfa).map_err(|_| badarg())?;
+    let mfa = arinsal_term::raw::Tuple::try_from(mfa).ok()?;
     if mfa.arity() != 3 {
-        return Err(badarg());
+        return None;
     }
     let (Some(module), Some(function), Some(arity)) = (
         mfa.get(0).and_then(Term::as_atom),
         mfa.get(1).and_then(Term::as_atom),
         mfa.get(2).and_then(Term::as_small),
     ) else {
-        return Err(badarg());
+        return None;
     };
     let (Some(mod_name), Some(fun_name)) =
         (global_atoms().text(module), global_atoms().text(function))
     else {
-        return Err(badarg());
+        return None;
     };
     // The argument list, the payload (erts decodes it on the child's heap in
     // erts_internal:dist_spawn_init from `so.edep`).
@@ -2927,31 +2800,30 @@ fn handle_spawn_request(
             decode_spawn_arguments(&mut **external)?
         }
     };
-    let options = &to_owned(opts).map_err(|_| badarg())?;
+    let options = &to_owned(opts).ok()?;
     if Some(arity as u64) != list_owned_len(&arguments).map(|n| n as u64) {
-        return Err(badarg());
+        return None;
     }
     let monitor = spawn_opts_want_monitor(options);
     let link = spawn_opts_want_link(options);
     let arg_list = match &arguments {
         OwnedTerm::Nil => Vec::new(),
         OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems.clone(),
-        _ => return Err(badarg()),
+        _ => return None,
     };
-    let (_, _, mld) = elink::connection_of_handle(handle).ok_or_else(badarg)?;
+    let (_, _, mld) = elink::connection_of_handle(handle)?;
     let monitor_origin =
         monitor.then(|| crate::proc_create::DistOrigin::new(from_term, ref_term, mld.clone()));
     let child_to_schedule = if spawn_opts_acceptable(options) {
-        runtime
-            .spawn_mfa_unscheduled(
-                (mod_name, fun_name),
-                &arg_list,
-                link.then_some(&mld),
-                monitor_origin,
-                from_term,
-                gl,
-            )
-            .ok()
+        crate::process::spawn_mfa_unscheduled(
+            (mod_name, fun_name),
+            &arg_list,
+            link.then_some(&mld),
+            monitor_origin,
+            from_term,
+            gl,
+        )
+        .ok()
     } else {
         None
     };
@@ -2967,56 +2839,46 @@ fn handle_spawn_request(
         0
     };
     // Port of erts/emulator/beam/dist.c:1875-1898 (erts_dsig_send_spawn_reply), OTP-29.1.1.
-    let send_reply = || {
+    let reply_result = {
         let mut ctl = CtlHeap::new();
         let fields = [
             ref_term,
             from_term,
-            Term::small(flags).ok_or_else(badarg)?,
+            Term::small(flags).expect("spawn reply flags are a small"),
             result,
         ];
-        let reply = ctl.control(31, &fields)?;
-        emit_control_message_on_handle(runtime, handle, reply, None)
+        let reply = ctl.control(31, &fields);
+        emit_control_message_on_handle(handle, reply, None)
     };
-    let reply_result = send_reply();
     // erl_create_process: `schedule_process(p, state, 0)` whatever the reply's outcome.
     if let Some(child) = child_to_schedule {
-        runtime.schedule_spawn(child).map_err(|_| undef())?;
+        crate::process::schedule_spawn(child)
+            .expect("a spawned child is scheduled on a started scheduler");
     }
     reply_result
 }
 
-fn emit_control_message_on_handle(
-    runtime: &crate::process::Runtime,
-    handle: u64,
-    control: Term,
-    message: Option<Term>,
-) -> Result<(), u64> {
-    let dep = node_tables::lock()
-        .dep_by_handle(handle)
-        .ok_or_else(badarg)?;
-    emit_control_message_on_entry(runtime, &dep, handle, control, message)
+/// `erts_dsig_send_*` of a control message on the connection with `handle`; `None` when the
+/// connection is gone.
+fn emit_control_message_on_handle(handle: u64, control: Term, message: Option<Term>) -> Option<()> {
+    let dep = node_tables::lock().dep_by_handle(handle)?;
+    emit_control_message_on_entry(&dep, handle, control, message)
 }
 
 /// Encode and queue a control message on `dep`'s connection while it still has `handle`;
 /// only the entry lock is taken.
 pub(crate) fn emit_control_message_on_entry(
-    runtime: &crate::process::Runtime,
     dep: &node_tables::DistEntry,
     handle: u64,
     control: Term,
     message: Option<Term>,
-) -> Result<(), u64> {
+) -> Option<()> {
     let mut entry = dep.lock();
-    let state = entry
-        .dist
-        .as_mut()
-        .filter(|state| state.handle == handle)
-        .ok_or_else(badarg)?;
+    let state = entry.dist.as_mut().filter(|state| state.handle == handle)?;
     let kick = dsig_send_no_proc_locked(state, control, message)?;
     drop(entry);
-    dist_cmd_kick(runtime, kick);
-    Ok(())
+    dist_cmd_kick(kick);
+    Some(())
 }
 
 /// The `is_external_pid` arm of `link_opt` for a pid of another node: `erts_dsig_prepare` with
@@ -3028,7 +2890,7 @@ pub(crate) fn link_remote(
     dep: &node_tables::DistEntryRef,
     target: Term,
     priority: bool,
-) -> Result<Term, u64> {
+) -> Term {
     elink::link_external(p, dep, target, priority)
 }
 
@@ -3039,7 +2901,7 @@ pub(crate) fn unlink_remote(
     p: &mut crate::CP<'_>,
     dep: &node_tables::DistEntryRef,
     target: Term,
-) -> Result<Term, u64> {
+) -> Term {
     elink::unlink_external(p, dep, target)
 }
 
@@ -3053,12 +2915,12 @@ pub(crate) fn exit2_remote(
     target: Term,
     reason: Term,
     prio: bool,
-) -> Result<DistSendResult, u64> {
+) -> DistSendResult {
     if let DsigPrepare::Connected {
         connection_id,
         dflags,
         ..
-    } = dsig_prepare(p, dep, true, true)?
+    } = dsig_prepare(p, dep, true, true)
     {
         let mut ctl = CtlHeap::new();
         if let Some((control, payload)) = dsig_send_exit2_ctl(
@@ -3072,7 +2934,7 @@ pub(crate) fn exit2_remote(
             target,
             reason,
             prio,
-        )? {
+        ) {
             return queue_outgoing_with_options(
                 p,
                 dep,
@@ -3084,7 +2946,7 @@ pub(crate) fn exit2_remote(
             );
         }
     }
-    Ok(DistSendResult::Queued)
+    DistSendResult::Queued
 }
 
 /// The control message and payload of `erts_dsig_send_exit2`: `DOP_ALTACT_SIG_SEND` with
@@ -3098,7 +2960,7 @@ fn dsig_send_exit2_ctl(
     remote: Term,
     reason: Term,
     prio: bool,
-) -> Result<Option<(Term, Option<Term>)>, u64> {
+) -> Option<(Term, Option<Term>)> {
     const ERTS_DOP_ALTACT_SIG_FLG_PRIO: i64 = 1 << 0;
     const ERTS_DOP_ALTACT_SIG_FLG_ALIAS: i64 = 1 << 2;
     const ERTS_DOP_ALTACT_SIG_FLG_EXIT: i64 = 1 << 4;
@@ -3111,21 +2973,18 @@ fn dsig_send_exit2_ctl(
         if prio {
             fs |= ERTS_DOP_ALTACT_SIG_FLG_PRIO;
         }
-        let flags = Term::small(fs).ok_or_else(badarg)?;
-        return Ok(Some((
-            ctl.control(37, &[flags, local, remote])?,
-            Some(reason),
-        )));
+        let flags = Term::small(fs).expect("altact flags are a small");
+        return Some((ctl.control(37, &[flags, local, remote]), Some(reason)));
     }
     if alias {
         // Not supported by the receiver node; drop it.
-        return Ok(None);
+        return None;
     }
-    Ok(Some(if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
-        (ctl.control(26, &[local, remote])?, Some(reason))
+    Some(if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
+        (ctl.control(26, &[local, remote]), Some(reason))
     } else {
-        (ctl.control(8, &[local, remote, reason])?, None)
-    }))
+        (ctl.control(8, &[local, remote, reason]), None)
+    })
 }
 
 /// The `remote_process` arm of `monitor/2,3` (bif.c `monitor`): an external pid or
@@ -3136,7 +2995,7 @@ pub(crate) fn monitor_remote(
     p: &mut crate::CP<'_>,
     args: &[Term],
     dep: node_tables::DistEntryRef,
-) -> Result<Term, u64> {
+) -> Term {
     let caller = p
         .process()
         .self_pid()
@@ -3144,10 +3003,12 @@ pub(crate) fn monitor_remote(
     let target = args[1];
     let named = name_node_tuple(target);
     // Port of dist.c:1528 (erts_dsig_send_monitor), OTP-29.1.1.
-    let (tag, alias_mode, priority) = crate::signals::monitor_options(args).ok_or_else(badarg)?;
+    let Some((tag, alias_mode, priority)) = crate::signals::monitor_options(args) else {
+        return badarg(p);
+    };
     // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg.
     if named.is_some() && !node_tables::is_alive() {
-        return Err(badarg());
+        return badarg(p);
     }
     let id = crate::unique::next_ref_id();
     let reference = if alias_mode.is_some() {
@@ -3158,7 +3019,7 @@ pub(crate) fn monitor_remote(
     // DOP_MONITOR_P ToProc is a pid or registered name atom (not {Name,Node}).
     let wire_target = named.map_or(target, |(name, _)| Term::atom(name));
     let name = named.map_or(Term::NIL, |(name, _)| Term::atom(name));
-    let prepared = dsig_prepare(p, &dep, true, true)?;
+    let prepared = dsig_prepare(p, &dep, true, true);
     let dist = match &prepared {
         DsigPrepare::Connected { mld, .. } => mld.clone(),
         DsigPrepare::NotAlive | DsigPrepare::NotConnected => {
@@ -3186,14 +3047,12 @@ pub(crate) fn monitor_remote(
     if let DsigPrepare::Connected { connection_id, .. } = prepared {
         let mut ctl = CtlHeap::new();
         let fields = [local_pid_term(caller), wire_target, reference];
-        let control = ctl.control(19, &fields)?;
-        if dsig_send_ctl(p, &dep, connection_id, control)? == DsigSend::Yield {
-            return Ok(crate::natives::bif::erts_bif_prep_yield_return(
-                p, reference,
-            ));
+        let control = ctl.control(19, &fields);
+        if dsig_send_ctl(p, &dep, connection_id, control) == DsigSend::Yield {
+            return crate::natives::bif::erts_bif_prep_yield_return(p, reference);
         }
     }
-    Ok(reference)
+    reference
 }
 
 /// Resolve the remote branch of `monitor` to the distribution entry `bif.c` uses.
@@ -3224,19 +3083,19 @@ impl CtlHeap {
 
     /// Place a datum Arinsal keeps as an [`OwnedTerm`] (a monitor reference, a spawn tag, a
     /// seq_trace token, a stored exit reason) on the control heap.
-    pub(crate) fn owned(&mut self, term: &OwnedTerm) -> Result<Term, u64> {
-        from_owned(term, &mut self.0).map_err(|_| badarg())
+    pub(crate) fn owned(&mut self, term: &OwnedTerm) -> Term {
+        from_owned(term, &mut self.0).expect("a control message datum converts to a term")
     }
 
     /// An external pid term.
     /// The control tuple `{Op, Fields...}` (`TUPLEn(ctx->ctl_heap, make_small(DOP_*), ...)`).
-    pub(crate) fn control(&mut self, op: i64, fields: &[Term]) -> Result<Term, u64> {
+    pub(crate) fn control(&mut self, op: i64, fields: &[Term]) -> Term {
         let mut tuple = Vec::with_capacity(fields.len() + 1);
-        tuple.push(Term::small(op).ok_or_else(badarg)?);
+        tuple.push(Term::small(op).expect("a DOP_* code is a small"));
         tuple.extend_from_slice(fields);
         TermBuilder::new(&mut self.0)
             .tuple(&tuple)
-            .map_err(|_| badarg())
+            .expect("the control heap holds the control tuple")
     }
 }
 
@@ -3272,7 +3131,7 @@ pub(crate) fn erts_dsig_send_msg(
     message: Term,
     suspend: bool,
     prio: bool,
-) -> Result<DistSendResult, u64> {
+) -> DistSendResult {
     let token = dsig_send_msg_token(p, dflags, full_to, message);
     let mut ctl = CtlHeap::new();
     let control = dsig_send_msg_ctl(
@@ -3286,7 +3145,7 @@ pub(crate) fn erts_dsig_send_msg(
         remote,
         token,
         prio,
-    )?;
+    );
     queue_outgoing_with_options(p, dep, connection_id, control, Some(message), suspend, true)
 }
 
@@ -3303,7 +3162,7 @@ fn dsig_send_msg_ctl(
     remote: Term,
     token: Option<Term>,
     prio: bool,
-) -> Result<Term, u64> {
+) -> Term {
     const ERTS_DOP_ALTACT_SIG_FLG_PRIO: i64 = 1 << 0;
     const ERTS_DOP_ALTACT_SIG_FLG_TOKEN: i64 = 1 << 1;
     const ERTS_DOP_ALTACT_SIG_FLG_ALIAS: i64 = 1 << 2;
@@ -3326,12 +3185,16 @@ fn dsig_send_msg_ctl(
         }
         (
             37,
-            vec![Term::small(fs).ok_or_else(badarg)?, sender, remote],
+            vec![
+                Term::small(fs).expect("altact flags are a small"),
+                sender,
+                remote,
+            ],
         )
     } else if name {
         (
             if token.is_some() { 16 } else { 6 },
-            vec![sender, atom_term("")?, remote],
+            vec![sender, atom_term(""), remote],
         )
     } else if alias {
         (if token.is_some() { 34 } else { 33 }, vec![sender, remote])
@@ -3340,7 +3203,7 @@ fn dsig_send_msg_ctl(
     } else {
         (
             if token.is_some() { 12 } else { 2 },
-            vec![atom_term("")?, remote],
+            vec![atom_term(""), remote],
         )
     };
     fields.extend(token);
@@ -3348,11 +3211,12 @@ fn dsig_send_msg_ctl(
 }
 
 /// An atom term (`am_*`) for a control message.
-fn atom_term(name: &str) -> Result<Term, u64> {
-    global_atoms()
-        .intern(name)
-        .map(Term::atom)
-        .map_err(|_| badarg())
+fn atom_term(name: &str) -> Term {
+    Term::atom(
+        global_atoms()
+            .intern(name)
+            .expect("a control message atom fits the atom table"),
+    )
 }
 
 /// The part of `ErtsDSigSendContext` that outlives the encode: the fragments not yet in the
@@ -3411,8 +3275,8 @@ impl DsigSendContext {
     }
 
     /// `erts_kill_dist_connection(ctx->dep, ctx->connection_id)` of a send that is too large.
-    pub(crate) fn kill_connection(&self, runtime: &crate::process::Runtime) {
-        let _ = kill_connection(runtime, &self.dep, self.connection_id);
+    pub(crate) fn kill_connection(&self) {
+        kill_connection(&self.dep, self.connection_id);
     }
 }
 
@@ -3499,7 +3363,7 @@ fn dsig_send(
     } else {
         drop(entry);
     }
-    dist_cmd_kick(crate::erl_init::erts_globals(), kick);
+    dist_cmd_kick(kick);
     let resume = resume.is_some_and(|plp| {
         // erts_resume(ctx->c_p, ERTS_PROC_LOCK_MAIN); erts_proclist_destroy(plp). The caller
         // still yields as if it suspended.
@@ -3575,20 +3439,18 @@ fn dsig_send_enqueue_locked(
 }
 
 /// Run the [`DistCmdKick`] of a send.
-fn dist_cmd_kick(runtime: &crate::process::Runtime, kick: DistCmdKick) {
+fn dist_cmd_kick(kick: DistCmdKick) {
     match kick {
         DistCmdKick::Port(port_id) => flush_port_output(port_id),
-        DistCmdKick::Notify(pid) => notify_dist_data(runtime, pid),
+        DistCmdKick::Notify(pid) => notify_dist_data(pid),
         DistCmdKick::None => (),
     }
 }
 
 /// `notify_dist_data`: an empty `dist_data` message from the system to the controller.
 // Port of erts/emulator/beam/dist.c:3191 (notify_dist_data), OTP-29.1.1.
-fn notify_dist_data(runtime: &crate::process::Runtime, pid: Pid) {
-    let scheduler = runtime
-        .scheduler_if_started()
-        .expect("a distribution controller runs on a scheduler");
+fn notify_dist_data(pid: Pid) {
+    let scheduler = crate::erl_process::erts_scheduler();
     // The controller can exit between releasing the entry lock and looking up the pid.
     let _ = scheduler.send(
         Term::atom(arinsal_term::atoms::SYSTEM),
@@ -3616,13 +3478,13 @@ fn dsig_send_no_proc_locked(
     state: &mut node_tables::DistState,
     control: Term,
     message: Option<Term>,
-) -> Result<DistCmdKick, u64> {
+) -> Option<DistCmdKick> {
     let mut encode = DsigEncode::new(control, message, state.flags, dsig_from(None));
     let mut obufs: VecDeque<_> = node_tables::encode_no_trap(&mut encode, Some(&state.acmp))
-        .map_err(|_| badarg())?
+        .ok()?
         .into();
     let mut reds = 0;
-    Ok(dsig_send_enqueue_locked(
+    Some(dsig_send_enqueue_locked(
         state, &mut obufs, &mut reds, true, true,
     ))
 }
@@ -3650,7 +3512,7 @@ pub(crate) fn dsend_continue(
     p: &mut crate::CP<'_>,
     ctx: &mut DsigSendContext,
     sender: Pid,
-) -> Result<DsendContinue, u64> {
+) -> DsendContinue {
     // erts_dsig_send from ctx->phase on `ctx->reds = ERTS_BIF_REDS_LEFT(c_p) *
     // TERM_TO_BINARY_LOOP_FACTOR`, bumped on the process at `done`.
     let initial_reds = dsig_initial_reds(p.process());
@@ -3666,24 +3528,28 @@ fn dsend_continue_phases(
     ctx: &mut DsigSendContext,
     sender: Pid,
     reds: &mut i64,
-) -> Result<DsendContinue, u64> {
+) -> DsendContinue {
     if let Some(encode) = ctx.encode.as_mut() {
-        match encode.step(None, reds, ctx.no_trap).map_err(|_| badarg())? {
-            DsigEncodeResult::Continue => return Ok(DsendContinue::Continue),
-            DsigEncodeResult::TooLarge => return Ok(DsendContinue::TooLarge),
+        // The encoder's only failure on a heap term is the size limit.
+        match encode
+            .step(None, reds, ctx.no_trap)
+            .unwrap_or(DsigEncodeResult::TooLarge)
+        {
+            DsigEncodeResult::Continue => return DsendContinue::Continue,
+            DsigEncodeResult::TooLarge => return DsendContinue::TooLarge,
             DsigEncodeResult::Send => {
                 ctx.fragments = encode.take_obufs().into();
                 ctx.encode = None;
             }
         }
     }
-    Ok(match dsig_send(p, ctx, sender, reds) {
+    match dsig_send(p, ctx, sender, reds) {
         DsigSend::Ok => DsendContinue::Done,
         DsigSend::Yield => DsendContinue::Yield {
             no_suspend: ctx.no_suspend,
         },
         DsigSend::Continue => DsendContinue::Continue,
-    })
+    }
 }
 
 /// Schedule the dist command task that drains the entry's queued buffers into its port.
@@ -3763,11 +3629,7 @@ fn port_is_busy(handle: &crate::port::Port) -> bool {
 /// when everything queued has been written and the port is not busy, senders suspended on
 /// the busy entry are resumed. Returns the reductions used, `initial_reds - reds`.
 // Port of erts/emulator/beam/dist.c (erts_dist_command), OTP-29.1.1.
-pub(crate) fn dist_cmd(
-    runtime: &crate::process::Runtime,
-    port: &crate::port::Port,
-    initial_reds: i32,
-) -> i32 {
+pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
     let port_id = port.id();
     let initial = i64::from(initial_reds);
     let mut reds = initial - ERTS_PORT_REDS_DIST_CMD_START;
@@ -3935,7 +3797,7 @@ pub(crate) fn dist_cmd(
             }
         }
     };
-    let resumed = resume_dist_senders(runtime, resumed);
+    let resumed = resume_dist_senders(resumed);
     reds -= resumed as i64 * ERTS_PORT_REDS_DIST_CMD_RESUMED;
     if again {
         flush_port_output(port_id);
@@ -3959,14 +3821,11 @@ fn get_suspended_on_de(entry: &mut node_tables::NodeEntry) -> crate::ErtsProcLis
 
 /// `erts_resume_processes`: returns how many were resumed.
 // Port of erts/emulator/beam/erl_process.c:9413 (erts_resume_processes), OTP-29.1.1.
-fn resume_dist_senders(runtime: &crate::process::Runtime, senders: crate::ErtsProcList) -> usize {
+fn resume_dist_senders(senders: crate::ErtsProcList) -> usize {
     if senders.is_empty() {
         return 0;
     }
-    runtime
-        .scheduler()
-        .expect("a dist entry outlives the scheduler")
-        .erts_resume_processes(senders)
+    crate::erl_process::erts_scheduler().erts_resume_processes(senders)
 }
 
 /// `erts_dist_port_not_busy`: the connection's port left the busy state (io.c set_busy_port);
@@ -3984,67 +3843,97 @@ pub(crate) fn name_node_tuple(target: Term) -> Option<(Atom, Atom)> {
     Some((name.as_atom()?, node.as_atom()?))
 }
 
-fn get_data_notification(process: &Process, handle: Term) -> Result<Term, u64> {
-    let caller = process
+// Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_notification_1), OTP-29.1.1.
+fn get_data_notification(p: &mut crate::CP<'_>, handle: Term) -> Term {
+    let caller = p
+        .process()
         .self_pid()
         .expect("a distribution controller has a pid");
-    let handler = with_dhandle(handle, caller, true, |state| {
+    let Some(handler) = with_dhandle(handle, caller, true, |state| {
         if state.output.is_empty() {
             state.notify = true;
-            Ok(None)
+            None
         } else {
-            Ok(Some(state.owner))
+            Some(state.owner)
         }
-    })?;
+    }) else {
+        return badarg(p);
+    };
     if let Some(handler) = handler {
-        let message =
-            Message::copy_from(Term::atom(arinsal_term::atoms::DIST_DATA)).map_err(|_| undef())?;
-        crate::erts_proc_sched_data_ref(process, |esdp| {
+        let message = Message::copy_from(Term::atom(arinsal_term::atoms::DIST_DATA))
+            .expect("the dist_data message is copyable");
+        // A controller that exited drops the message.
+        let _ = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
             crate::erts_send_message(esdp, caller, handler, message)
         })
-        .expect("a distribution controller runs on a scheduler")
-        .map_err(|_| undef())?;
+        .expect("a distribution controller runs on a scheduler");
     }
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    Term::atom(arinsal_term::atoms::OK)
 }
 
-fn input_handler(caller: Pid, handle: Term, handler: Term) -> Result<Term, u64> {
-    let handler = Pid::from_term(handler).ok_or_else(badarg)?;
-    with_dhandle(handle, caller, true, |state| {
+// Port of erts/emulator/beam/dist.c (dist_ctrl_input_handler_2), OTP-29.1.1.
+fn input_handler(p: &mut crate::CP<'_>, handle: Term, handler: Term) -> Term {
+    let Some(caller) = caller_pid(p.process()) else {
+        return badarg(p);
+    };
+    let Some(handler) = Pid::from_term(handler) else {
+        return badarg(p);
+    };
+    if with_dhandle(handle, caller, true, |state| {
         state.input_handler = handler;
-        Ok(())
-    })?;
-    Ok(Term::atom(arinsal_term::atoms::OK))
-}
-
-fn get_opt(caller: Pid, handle: Term, option: Term) -> Result<Term, u64> {
-    if atom_name(option).as_deref() != Some("get_size") {
-        return Err(badarg());
+    })
+    .is_none()
+    {
+        return badarg(p);
     }
-    let value = with_dhandle(handle, caller, true, |state| Ok(state.get_size))?;
-    Ok(boolean(value))
+    Term::atom(arinsal_term::atoms::OK)
 }
 
-fn set_opt(caller: Pid, handle: Term, option: Term, value: Term) -> Result<Term, u64> {
+// Port of erts/emulator/beam/dist.c (dist_ctrl_get_opt_2), OTP-29.1.1.
+fn get_opt(p: &mut crate::CP<'_>, handle: Term, option: Term) -> Term {
+    let Some(caller) = caller_pid(p.process()) else {
+        return badarg(p);
+    };
     if atom_name(option).as_deref() != Some("get_size") {
-        return Err(badarg());
+        return badarg(p);
+    }
+    match with_dhandle(handle, caller, true, |state| state.get_size) {
+        Some(value) => boolean(value),
+        None => badarg(p),
+    }
+}
+
+// Port of erts/emulator/beam/dist.c (dist_ctrl_set_opt_3), OTP-29.1.1.
+fn set_opt(p: &mut crate::CP<'_>, handle: Term, option: Term, value: Term) -> Term {
+    let Some(caller) = caller_pid(p.process()) else {
+        return badarg(p);
+    };
+    if atom_name(option).as_deref() != Some("get_size") {
+        return badarg(p);
     }
     let Some(value) = boolean_value(value) else {
-        return Err(badarg());
+        return badarg(p);
     };
-    let previous = with_dhandle(handle, caller, true, |state| {
+    match with_dhandle(handle, caller, true, |state| {
         let previous = state.get_size;
         state.get_size = value;
-        Ok(previous)
-    })?;
-    Ok(boolean(previous))
+        previous
+    }) {
+        Some(previous) => boolean(previous),
+        None => badarg(p),
+    }
 }
 
-fn get_stat(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
-    let caller = p.process().self_pid().ok_or_else(badarg)?;
-    let (read, written, pending) = with_dhandle(handle, caller, false, |state| {
-        Ok((state.read, state.written, state.pending_bytes))
-    })?;
+// Port of erts/emulator/beam/dist.c (dist_get_stat_1), OTP-29.1.1.
+fn get_stat(p: &mut crate::CP<'_>, handle: Term) -> Term {
+    let Some(caller) = caller_pid(p.process()) else {
+        return badarg(p);
+    };
+    let Some((read, written, pending)) = with_dhandle(handle, caller, false, |state| {
+        (state.read, state.written, state.pending_bytes)
+    }) else {
+        return badarg(p);
+    };
     tuple(
         p,
         vec![
@@ -4056,26 +3945,27 @@ fn get_stat(p: &mut crate::CP<'_>, handle: Term) -> Result<Term, u64> {
     )
 }
 
+/// `erts_dhandle_to_dist_entry` and the controller check of the `dist_ctrl_*` BIFs: `None` is
+/// the `BADARG` of the BIF.
+// Port of erts/emulator/beam/dist.c (erts_dhandle_to_dist_entry, dist_ctrl_* BIFs), OTP-29.1.1.
 fn with_dhandle<R>(
     handle: Term,
     caller: Pid,
     require_owner: bool,
-    f: impl FnOnce(&mut DistState) -> Result<R, u64>,
-) -> Result<R, u64> {
+    f: impl FnOnce(&mut DistState) -> R,
+) -> Option<R> {
     let (conn_id, entry_ref) = parse_dhandle(handle)?;
-    let dep = node_tables::lock()
-        .dep_by_dhandle(conn_id, entry_ref)
-        .ok_or_else(badarg)?;
+    let dep = node_tables::lock().dep_by_dhandle(conn_id, entry_ref)?;
     let mut entry = dep.lock();
-    let state = entry.dist.as_mut().ok_or_else(badarg)?;
+    let state = entry.dist.as_mut()?;
     if require_owner && state.owner != caller {
-        return Err(badarg());
+        return None;
     }
-    f(state)
+    Some(f(state))
 }
 
-fn owned(term: Term) -> Result<OwnedTerm, u64> {
-    to_owned(term).map_err(|_| badarg())
+fn owned(term: Term) -> Option<OwnedTerm> {
+    to_owned(term).ok()
 }
 
 fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
@@ -4086,10 +3976,10 @@ fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
     }
 }
 
-fn tuple(p: &mut crate::CP<'_>, values: Vec<Term>) -> Result<Term, u64> {
+fn tuple(p: &mut crate::CP<'_>, values: Vec<Term>) -> Term {
     TermBuilder::new(p.heap_mut())
         .tuple(&values)
-        .map_err(|_| badarg())
+        .expect("a BIF result tuple fits the heap")
 }
 
 fn atom_name(term: Term) -> Option<String> {
@@ -4125,20 +4015,10 @@ fn as_u64(term: &OwnedTerm) -> Option<u64> {
 fn as_u32(term: &OwnedTerm) -> Option<u32> {
     as_u64(term).and_then(|value| u32::try_from(value).ok())
 }
-fn badarg() -> u64 {
-    arinsal_term::exc::EXC_BADARG
-}
-
-fn undef() -> u64 {
-    arinsal_term::exc::EXC_UNDEF
-}
-
-#[inline(always)]
-fn dist_bif_ret(c_p: *mut arinsal_beamasm::ProcessHeader, result: Result<Term, u64>) -> u64 {
-    match result {
-        Ok(value) => value.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+/// `BIF_ERROR(BIF_P, BADARG)` of a BIF helper: `THE_NON_VALUE` with `freason = BADARG`.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
+fn badarg(p: &mut crate::CP<'_>) -> Term {
+    erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
 }
 
 /// `node/0`: `erts_this_node->sysname`.
@@ -4167,8 +4047,8 @@ pub(crate) extern "C" fn node_1(
     }
 }
 
-fn caller_pid(process: &Process) -> Result<Pid, u64> {
-    process.self_pid().ok_or_else(badarg)
+fn caller_pid(process: &Process) -> Option<Pid> {
+    process.self_pid()
 }
 
 /// `erlang:dist_get_stat/1`.
@@ -4180,7 +4060,7 @@ pub(crate) extern "C" fn dist_get_stat_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    dist_bif_ret(c_p, get_stat(p, handle))
+    get_stat(p, handle).word()
 }
 
 /// `erlang:dist_ctrl_get_opt/2`.
@@ -4192,10 +4072,7 @@ pub(crate) extern "C" fn dist_ctrl_get_opt_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, option] = crate::bif_table::bif_args::<2>(reg);
-    dist_bif_ret(
-        c_p,
-        caller_pid(p.process()).and_then(|pid| get_opt(pid, handle, option)),
-    )
+    get_opt(p, handle, option).word()
 }
 
 /// `erlang:dist_ctrl_set_opt/3`.
@@ -4207,10 +4084,7 @@ pub(crate) extern "C" fn dist_ctrl_set_opt_3(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, option, value] = crate::bif_table::bif_args::<3>(reg);
-    dist_bif_ret(
-        c_p,
-        caller_pid(p.process()).and_then(|pid| set_opt(pid, handle, option, value)),
-    )
+    set_opt(p, handle, option, value).word()
 }
 
 /// `erts_internal:get_dflags/0`.
@@ -4221,17 +4095,17 @@ pub(crate) extern "C" fn erts_internal_get_dflags_0(
     _i: u64,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    dist_bif_ret(c_p, get_dflags(p))
+    get_dflags(p).word()
 }
 
 /// `erts_internal:get_creation/0`.
 // Port of erts/emulator/beam/dist.c:5571 (erts_internal_get_creation_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_get_creation_0(
-    c_p: *mut arinsal_beamasm::ProcessHeader,
+    _c_p: *mut arinsal_beamasm::ProcessHeader,
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    dist_bif_ret(c_p, get_creation())
+    get_creation().word()
 }
 
 /// `erts_internal:new_connection/1`.
@@ -4243,7 +4117,7 @@ pub(crate) extern "C" fn erts_internal_new_connection_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [node] = crate::bif_table::bif_args::<1>(reg);
-    dist_bif_ret(c_p, new_connection(p, node))
+    new_connection(p, node).word()
 }
 
 /// `erts_internal:abort_pending_connection/2`.
@@ -4253,8 +4127,9 @@ pub(crate) extern "C" fn erts_internal_abort_pending_connection_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
+    let p = &mut crate::CP::bif_p(c_p);
     let [node, dhandle] = crate::bif_table::bif_args::<2>(reg);
-    dist_bif_ret(c_p, abort_pending_connection(node, dhandle))
+    abort_pending_connection(p, node, dhandle).word()
 }
 
 /// `erts_internal:create_dist_channel/3`.
@@ -4266,7 +4141,7 @@ pub(crate) extern "C" fn erts_internal_create_dist_channel_3(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    dist_bif_ret(c_p, create_channel(p, &args))
+    create_channel(p, &args).word()
 }
 
 /// `net_kernel:dflag_unicode_io/1`.
@@ -4302,10 +4177,7 @@ pub(crate) extern "C" fn dist_ctrl_input_handler_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, handler] = crate::bif_table::bif_args::<2>(reg);
-    dist_bif_ret(
-        c_p,
-        caller_pid(p.process()).and_then(|pid| input_handler(pid, handle, handler)),
-    )
+    input_handler(p, handle, handler).word()
 }
 
 /// `erlang:dist_ctrl_get_data_notification/1`.
@@ -4317,7 +4189,7 @@ pub(crate) extern "C" fn dist_ctrl_get_data_notification_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    dist_bif_ret(c_p, get_data_notification(p.process(), handle))
+    get_data_notification(p, handle).word()
 }
 
 #[cfg(test)]

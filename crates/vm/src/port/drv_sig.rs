@@ -177,10 +177,7 @@ fn port_reply_source(port: Option<&Port>) -> (&'static Scheduler, Term) {
 }
 
 fn port_signal_scheduler() -> &'static Scheduler {
-    crate::erl_init::erts_runtime()
-        .expect("port signals run after runtime startup")
-        .scheduler()
-        .expect("port signals run after scheduler startup")
+    crate::erl_process::erts_scheduler()
 }
 
 // Port of erts/emulator/beam/io.c:1132 (port_sched_op_reply), OTP-29.1.1.
@@ -277,7 +274,7 @@ fn call_driver_output(
     data: CommandData,
 ) {
     if bang && from != handle.owner_pid() {
-        signal_badsig(handle, handle.id());
+        send_badsig(handle, handle.id());
         return;
     }
     // io.c:1506 and :1379: trace_port_receive under prt->lock, before the driver callback.
@@ -291,7 +288,7 @@ fn call_driver_output(
             CommandData::Flat(_) => None,
         };
         let tracer = if bang { from } else { caller.unwrap_or(from) };
-        trace_command_received(handle.runtime(), tracer, handle.id(), &views, segments);
+        trace_command_received(tracer, handle.id(), &views, segments);
     }
     let caller_data = caller.map_or(INVALID_CALLER, caller_data);
     match data {
@@ -553,7 +550,6 @@ pub(crate) fn control(
     op: u32,
     bytes: smallvec::SmallVec<[u8; 256]>,
 ) -> Term {
-    let runtime = crate::erl_init::erts_globals();
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(
@@ -564,7 +560,7 @@ pub(crate) fn control(
             (CONTEXT_REDS / 10) as u32,
         ) {
             Ok(imm) => {
-                let reply = call_driver_control(runtime, drv, caller, op, &bytes);
+                let reply = call_driver_control(drv, caller, op, &bytes);
                 drop(imm);
                 let Some(reply) = reply else {
                     return Term::atom(arinsal_term::atoms::BADARG);
@@ -627,7 +623,7 @@ fn port_sig_control(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigD
             return REDS_CONTROL;
         }
         let caller = Pid::from_data(data.caller);
-        if let Some(result) = call_driver_control(port.runtime(), port, caller, *command, &bytes) {
+        if let Some(result) = call_driver_control(port, caller, *command, &bytes) {
             let scheduler = port.scheduler();
             scheduler.with_proc_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
@@ -650,14 +646,13 @@ fn port_sig_control(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigD
 /// Port of erts/emulator/beam/io.c:4018 (call_driver_control) with its receive trace,
 /// the `{Port, {control, Reply}}` send trace and long_schedule accounting.
 fn call_driver_control(
-    runtime: &'static crate::process::Runtime,
     drv: &Port,
     caller: Pid,
     op: u32,
     bytes: &[u8],
 ) -> Option<crate::drv::ControlReply> {
     let id = drv.id();
-    trace_port_receive_indexed_rt(runtime, caller, id, "control", op, bytes);
+    trace_port_receive_indexed_rt(caller, id, "control", op, bytes);
     let started = std::time::Instant::now();
     let reply = drv.control(op, bytes, caller_data(caller));
     crate::natives::erts_debug::after_port_task(
@@ -829,7 +824,7 @@ fn call_driver_call(
     op: u32,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    trace_port_receive_indexed_rt(handle.runtime(), caller, handle.id(), "call", op, bytes);
+    trace_port_receive_indexed_rt(caller, handle.id(), "call", op, bytes);
     let reply = drv.call(op, bytes, caller_data(caller))?;
     if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
         let mut heap = VecHeap::new();
@@ -965,7 +960,7 @@ fn deliver_exit(
         return false;
     }
     if bang && from != handle.owner_pid() {
-        signal_badsig(handle, id);
+        send_badsig(handle, id);
         return true;
     }
     if broken_link
@@ -977,7 +972,7 @@ fn deliver_exit(
         return false;
     }
     if trace_close {
-        trace_close_receive(handle.runtime(), id, from);
+        trace_close_receive(id, from);
     }
     // io.c:3841 (erts_deliver_port_exit): links and monitors first, then
     // terminate_port runs `stop`, whose output still reaches the connected process.
@@ -985,7 +980,7 @@ fn deliver_exit(
 }
 
 /// `trace_port_receive(prt, from, am_close)` (io.c:2196).
-fn trace_close_receive(runtime: &crate::process::Runtime, id: Term, from: Pid) {
+fn trace_close_receive(id: Term, from: Pid) {
     let Some(caller) = from.to_term() else {
         return;
     };
@@ -993,7 +988,7 @@ fn trace_close_receive(runtime: &crate::process::Runtime, id: Term, from: Pid) {
     if let Ok(event) =
         TermBuilder::new(&mut heap).tuple(&[caller, Term::atom(arinsal_term::atoms::CLOSE)])
     {
-        crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
+        crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
     }
 }
 
@@ -1245,13 +1240,12 @@ pub(super) fn bad_port_signal(
 fn badsig_received(port: &Port, flags: u32, current_pid: Option<Pid>) {
     if flags & SIG_BAD_OUTPUT != 0 {
         crate::utils::send_error_to_logger_nogl(
-            port.runtime(),
             current_pid,
             &format!("Bad value on output port '{}'\n", port.port_name()),
         );
     }
     if flags & SIG_BANG != 0 {
-        signal_badsig(port, port.id());
+        send_badsig(port, port.id());
     }
 }
 
@@ -1306,7 +1300,7 @@ fn port_link_signal(port: &Port, pid: Pid, link: crate::monitor_link::Link) {
         .with(port, |links| links.lookup_insert(link))
         .is_ok()
     {
-        trace_link(port.runtime(), port.id(), pid, "getting_linked");
+        trace_link(port.id(), pid, "getting_linked");
     }
 }
 
@@ -1320,14 +1314,13 @@ fn port_sig_link(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData)
     if op == SigOp::Exec && state & SFLGS_INVALID_LOOKUP == 0 {
         port_link_signal(port.expect("executing link signal has a port"), pid, link);
     } else {
-        let node = Message::link_exit_signal(
-            *port_id,
-            *port_id,
-            Term::atom(atoms::NOPROC),
+        crate::process::erts_proc_sig_send_link_exit(
             None,
+            *port_id,
+            link,
+            Term::atom(atoms::NOPROC),
             Term::NIL,
         );
-        let _ = crate::proc_queue_signal(None, *port_id, pid, node);
     }
     REDS_LINK
 }
@@ -1558,8 +1551,8 @@ pub(crate) fn demonitor_now(
 }
 
 /// `trace_port(prt, am_getting_linked | am_getting_unlinked, Pid, F_TRACE_PORTS)`.
-fn trace_link(runtime: &crate::process::Runtime, id: Term, pid: Pid, what: &str) {
+fn trace_link(id: Term, pid: Pid, what: &str) {
     if let Some(pid_term) = pid.to_term() {
-        crate::trace::emit_port_event(runtime, id, crate::trace::PORTS, what, &[pid_term]);
+        crate::trace::emit_port_event(id, crate::trace::PORTS, what, &[pid_term]);
     }
 }

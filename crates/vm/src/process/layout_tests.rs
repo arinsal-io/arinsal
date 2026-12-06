@@ -14,8 +14,8 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
     use crate::{Priority, psflg};
     use std::sync::atomic::Ordering;
 
-    let runtime = crate::boot::test_runtime();
-    let scheduler = runtime.scheduler().unwrap();
+    crate::boot::init_test_node();
+    let scheduler = crate::erl_process::erts_scheduler();
     let mut child = scheduler
         .spawn_unscheduled_handle(Priority::Normal)
         .unwrap();
@@ -203,8 +203,8 @@ fn trace_frame_kinds_round_trip_through_their_return_addresses() {
         TraceFrameKind::ReturnToTrace,
         TraceFrameKind::CallTraceReturn,
     ] {
-        assert_eq!(TraceFrameKind::of(kind.address()), Some(kind));
-        assert_eq!(TraceFrameKind::of(kind.address() + 4), None);
+        assert_eq!(TraceFrameKind::of(kind.address().addr()), Some(kind));
+        assert_eq!(TraceFrameKind::of(kind.address().addr() + 4), None);
     }
 }
 
@@ -217,8 +217,8 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     let stub = crate::trace::TraceFrameKind::ReturnTrace.address();
     assert!(process.heap.reserve_stack(4));
     let words = [
-        crate::proc_create::native_continuation_term(stub),
-        crate::proc_create::native_continuation_term(0x4468),
+        arinsal_term::make_cp(stub),
+        arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(0x4468)),
         Term::atom(arinsal_term::atoms::TRUE),
         Term::atom(arinsal_term::atoms::DEFAULT),
     ];
@@ -294,7 +294,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     );
 
     // The process itself is in the module (`rp->i`): erts returns before looking at ftrace.
-    process.heap.abi.i = 0x7000 as *const std::ffi::c_void;
+    process.heap.abi.i = arinsal_term::ErtsCodePtr::from_addr(0x7000);
     install(&mut process.c_p(), 0x4500, 0, &[]);
     let live = process.heap.abi.ftrace;
     assert!(Process::check_code_roots(
@@ -303,7 +303,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     ));
     assert_eq!(process.heap.abi.ftrace, live);
 
-    process.heap.abi.i = std::ptr::null();
+    process.heap.abi.i = arinsal_term::ErtsCodePtr::NULL;
     process.heap.abi.ftrace = 0;
     process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
     assert!(!Process::check_code_roots(&mut process.heap, |_| false));

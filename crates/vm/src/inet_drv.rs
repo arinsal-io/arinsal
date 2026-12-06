@@ -10,7 +10,7 @@
 
 use crate::Pid;
 use crate::drv::{CommandPiece, ControlBytes, ControlReply, NativeDriver, Port};
-use crate::process::{Message, MessageNode, Runtime};
+use crate::process::{Message, MessageNode};
 use arinsal_packet::{
     HttpPacket, HttpUri, Packet, PacketOptions, PacketResult, PacketState, PacketType,
     parse_with_state,
@@ -346,8 +346,8 @@ pub(crate) fn set_nosigpipe(fd: RawFd) {
 
 /// Install the driver state of a `tcp_inet` port (`tcp_inet_start` /
 /// `tcp_inet_copy` for `driver_create_port`).
-pub(crate) fn attach(runtime: &'static Runtime, port: &crate::drv::PortRef) {
-    let sock = Arc::new(Sock::new(port.id(), runtime, port));
+pub(crate) fn attach(port: &crate::drv::PortRef) {
+    let sock = Arc::new(Sock::new(port.id(), port));
     port.start_native(sock);
 }
 
@@ -1243,7 +1243,7 @@ fn try_accept(inner: &Inner) -> Option<Result<OwnedFd, i32>> {
 }
 
 fn install_accepted(listen: &Arc<Sock>, fd: OwnedFd, caller: Pid, aref: u16) {
-    let runtime = listen.runtime();
+    let _ = listen.id;
     let name = listen.handle().port_name();
     let mut fd = Some(fd);
     // Port of erts/emulator/drivers/common/inet_drv.c:11829-11839 (tcp_inet_copy), OTP-29.1.1.
@@ -1278,7 +1278,7 @@ fn install_accepted(listen: &Arc<Sock>, fd: OwnedFd, caller: Pid, aref: u16) {
                 ..Inner::default()
             }
         };
-        let sock = Arc::new(Sock::with_inner(port.id(), runtime, port, born));
+        let sock = Arc::new(Sock::with_inner(port.id(), port, born));
         port.start_native(sock);
     });
     let Some(port) = created else {
@@ -3145,7 +3145,6 @@ const _: () = assert!(std::mem::size_of::<Sock>() <= 368);
 
 pub(crate) struct Sock {
     id: Term,
-    runtime: &'static Runtime,
     handle: crate::drv::WeakPortRef,
     /// `tcp_inet_stop` ran: the port no longer has socket data.
     stopped: AtomicBool,
@@ -3165,28 +3164,18 @@ impl Sock {
         self.inner.lock().sendq.size()
     }
 
-    fn new(id: Term, runtime: &'static Runtime, port: &crate::drv::PortRef) -> Self {
-        Self::with_inner(id, runtime, port, Inner::default())
+    fn new(id: Term, port: &crate::drv::PortRef) -> Self {
+        Self::with_inner(id, port, Inner::default())
     }
 
-    fn with_inner(
-        id: Term,
-        runtime: &'static Runtime,
-        handle: &crate::drv::PortRef,
-        inner: Inner,
-    ) -> Self {
+    fn with_inner(id: Term, handle: &crate::drv::PortRef, inner: Inner) -> Self {
         Self {
             id,
-            runtime,
             handle: handle.downgrade(),
             stopped: AtomicBool::new(false),
             inner: Mutex::new(inner),
             io: Mutex::new(()),
         }
-    }
-
-    fn runtime(&self) -> &'static Runtime {
-        self.runtime
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -4281,7 +4270,7 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
             .and_then(|handle| handle.dist_entry())
             .filter(|dep| crate::node_tables::dep_controls_port(dep, sock.id))
     {
-        let _ = crate::dist::ingest_port_data(sock.runtime(), &dep, sock.id, bytes);
+        crate::dist::ingest_port_data(&dep, sock.id, bytes);
         return None;
     }
     let out = match out {

@@ -1,6 +1,5 @@
-//! Loading and registration for the incremental BeamAsm compiler: the export entries and
-//! dispatch targets every backend shares. The backend's own module environment lives in
-//! `arm` (jit/arm); the code pointers of the global code in [`crate::beam_jit_main`].
+//! Loading and registration for the BeamAsm compiler: the shared helpers every backend uses
+//! alongside the global code pointers in [`crate::beam_jit_main`].
 //! Port of erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
 
 // Port of erts/emulator/beam/export.c:59-72 (export_hash, export_cmp), OTP-29.1.1: exports
@@ -38,10 +37,7 @@ pub(crate) fn line_breakpoint_export() -> Option<&'static arinsal_term::ExportEn
     crate::export::find_function(&mfa, crate::code_ix::erts_active_code_ix())
 }
 
-/// `stp->bif_imports[i]->f` of every import of the module being prepared: the BIF function of
-/// the import's export in the active export table, zero when it has no BIF number. The
-/// prepare only reads the table; the imports' exports are made by the finalize
-/// (`erts_export_put` of [`publish_module`]).
+/// Inserts or fetches the global `ErlFunEntry` for one lambda during `beam_load_finalize_code`.
 // Port of erts/emulator/beam/erl_fun.c:270-296 (erts_fun_entry_put), OTP-29.1.1.
 fn put_lambda(
     module: arinsal_term::Atom,

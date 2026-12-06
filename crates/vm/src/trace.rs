@@ -121,13 +121,13 @@ impl TraceFrameKind {
             Self::CallTraceReturn,
         ]
         .into_iter()
-        .find(|&kind| address == kind.address())
+        .find(|&kind| address == kind.address().addr())
     }
 
     /// The return address that marks this kind of frame.
     // Port of erts/emulator/beam/erl_vm.h:314-319 (`BeamIsReturn*` compares `w` with the
     // `beam_*` CPs `beamasm_init` takes from the `erts_beamasm` module), OTP-29.1.1.
-    pub(crate) fn address(self) -> usize {
+    pub(crate) fn address(self) -> arinsal_term::ErtsCodePtr {
         match self {
             Self::ReturnTrace => crate::beam_jit_main::beam_return_trace(),
             Self::ExceptionTrace => crate::beam_jit_main::beam_exception_trace(),
@@ -149,14 +149,16 @@ impl TraceFrameKind {
 /// `make_cp(&info->mfa.module)`: the MFA of the function at `function_pc`.
 // Port of erts/emulator/beam/beam_bp.c:1253, OTP-29.1.1.
 fn return_trace_mfa_term(function_pc: usize) -> Term {
-    crate::proc_create::native_continuation_term(
+    arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(
         function_pc.saturating_sub(core::mem::size_of::<arinsal_term::ErtsCodeMfa>()),
-    )
+    ))
 }
 
 /// The function entry that follows the `ErtsCodeMFA` stored as a CP in a return_trace frame.
 pub(crate) fn function_pc_from_mfa_word(word: Term) -> usize {
-    (word.tagged_word() as usize).wrapping_add(core::mem::size_of::<arinsal_term::ErtsCodeMfa>())
+    arinsal_term::cp_val(word)
+        .addr()
+        .wrapping_add(core::mem::size_of::<arinsal_term::ErtsCodeMfa>())
 }
 
 /// `session->weak_id` of a trace frame: `am_default` for the legacy session, else a small.
@@ -223,9 +225,7 @@ fn trace_flags_word(process: &Process, pid: Pid) -> u32 {
     if process.self_pid() == Some(pid) {
         return process.erts_trace_flags();
     }
-    crate::erl_init::erts_globals()
-        .scheduler()
-        .ok()
+    crate::erl_process::erts_scheduler_if_started()
         .and_then(|scheduler| scheduler.erts_proc_trace_flags(pid))
         .unwrap_or(0)
 }
@@ -280,9 +280,7 @@ fn tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
     if process.self_pid() == Some(pid) {
         return process.snapshot_tracee();
     }
-    crate::erl_init::erts_globals()
-        .scheduler()
-        .ok()
+    crate::erl_process::erts_scheduler_if_started()
         .and_then(|scheduler| scheduler.erts_proc_tracee(pid))
         .unwrap_or_default()
 }
@@ -307,12 +305,10 @@ fn tracee_ref(process: &Process, session: u64, pid: Pid) -> Option<TracerRefSnap
 /// default tracer NIF. Module tracers answer through their own callbacks where they are called.
 // Port of erts/emulator/beam/erl_trace.c:3374-3390 (erts_is_tracer_enabled) and
 // erts/emulator/nifs/common/erl_tracer_nif.c (enabled), OTP-29.1.1.
-fn tracer_exists(runtime: &crate::process::Runtime, tracer: &Tracer) -> bool {
+fn tracer_exists(tracer: &Tracer) -> bool {
     match tracer {
         Tracer::Default | Tracer::Module { .. } => true,
-        Tracer::Pid(pid) => runtime
-            .scheduler()
-            .ok()
+        Tracer::Pid(pid) => crate::erl_process::erts_scheduler_if_started()
             .is_some_and(|scheduler| scheduler.lookup(*pid)),
         Tracer::Port(id) => crate::port::is_live(*id),
     }
@@ -325,8 +321,7 @@ fn tracer_exists(runtime: &crate::process::Runtime, tracer: &Tracer) -> bool {
 fn enabled_tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
     let refs = tracee_refs(process, pid);
     let (live, dead): (Vec<_>, Vec<_>) = refs.into_iter().partition(|tracer_ref| {
-        trace_session_alive(tracer_ref)
-            && tracer_exists(crate::erl_init::erts_globals(), &tracer_ref.tracer)
+        trace_session_alive(tracer_ref) && tracer_exists(&tracer_ref.tracer)
     });
     if !dead.is_empty() && process.self_pid() == Some(pid) {
         process.change_own_tracee::<_>(F_SENSITIVE, |refs| {
@@ -468,6 +463,8 @@ pub(crate) fn set_save_calls(
 
 /// Records a call in the buffer of `process`, unless it is sensitive.
 // Port of erts/emulator/beam/erl_trace.c:1409 (save_calls), OTP-29.1.1.
+#[cold]
+#[inline(never)]
 pub(crate) fn save_call(p: &mut crate::CP<'_>, call: SavedCall) {
     if p.process()
         .self_pid()
@@ -564,7 +561,6 @@ struct NewTracing {
 pub(crate) struct ErtsTraceSession {
     ref_count: AtomicUsize,
     destroy_pending: AtomicBool,
-    runtime: Option<&'static crate::process::Runtime>,
     later_op: crate::ErtsThrPrgrLaterOp,
     state: AtomicU32,
     tracer: std::sync::RwLock<Tracer>,
@@ -594,20 +590,10 @@ impl ErtsTraceSession {
         self.tracer.read().unwrap().clone()
     }
 
-    /// Runtime owning a dynamic trace session and its cleaner.
-    pub(crate) fn runtime(&self) -> &'static crate::process::Runtime {
-        self.runtime.expect("dynamic trace session has a runtime")
-    }
-
-    fn create(
-        runtime: &'static crate::process::Runtime,
-        tracer: Tracer,
-        name_atom: arinsal_term::Atom,
-    ) -> Box<Self> {
+    fn create(tracer: Tracer, name_atom: arinsal_term::Atom) -> Box<Self> {
         Box::new(Self {
             ref_count: AtomicUsize::new(1),
             destroy_pending: AtomicBool::new(false),
-            runtime: Some(runtime),
             later_op: crate::ErtsThrPrgrLaterOp::new(),
             state: AtomicU32::new(TRACE_SESSION_ALIVE),
             tracer: std::sync::RwLock::new(tracer),
@@ -629,7 +615,6 @@ impl ErtsTraceSession {
         Self {
             ref_count: AtomicUsize::new(0),
             destroy_pending: AtomicBool::new(false),
-            runtime: None,
             later_op: crate::ErtsThrPrgrLaterOp::new(),
             state: AtomicU32::new(TRACE_SESSION_ALIVE),
             tracer: std::sync::RwLock::new(Tracer::Default),
@@ -709,16 +694,13 @@ pub(crate) fn session_object(session: u64) -> Option<raw::SessionRef> {
 /// Add a cleared session to `erts_trace_cleaner_wait_list` and wake the system cleaner.
 // Port of erts/emulator/beam/erl_bif_trace.c:553-599 (smp_bp_finisher and
 // send_trace_cleaner_notification), OTP-29.1.1.
-pub(crate) fn finish_destroy_session(runtime: &crate::process::Runtime, session: &raw::SessionRef) {
+pub(crate) fn finish_destroy_session(session: &raw::SessionRef) {
     ERTS_TRACE_CLEANER_LISTS.push_wait(session);
     let cleaner = ERTS_TRACE_CLEANER.get().expect("trace cleaner is running");
     let notify = global_atoms().intern("notify").expect("trace cleaner atom");
     let mut message = crate::erts_alloc_message_term(Term::atom(notify));
     message.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-    let _ = runtime
-        .scheduler()
-        .expect("trace cleaner scheduler")
-        .erts_queue_message(cleaner, 0, message);
+    let _ = crate::erl_process::erts_scheduler().erts_queue_message(cleaner, 0, message);
 }
 
 /// Release the previous cleaner round, then take the sessions that finished breakpoint clearing.
@@ -857,7 +839,6 @@ pub(crate) fn start_trace(
         process
             .erts_change_proc_tracee(esdp, pid, F_SENSITIVE, |tracee, locks, refs| {
                 start_tracee(
-                    crate::erl_init::erts_globals(),
                     session,
                     tracee.pid().into(),
                     refs,
@@ -876,7 +857,6 @@ pub(crate) fn start_trace(
 // Port of erts/emulator/beam/erl_bif_trace.c:824-888 (start_trace), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // The process address and held locks accompany its tracee.
 pub(crate) fn start_tracee(
-    runtime: &crate::process::Runtime,
     session: &raw::SessionRef,
     id: Term,
     refs: &mut TracerRefs,
@@ -889,7 +869,7 @@ pub(crate) fn start_tracee(
         && let Some(reference) = refs
             .iter()
             .find(|reference| reference.session.key() == session.key() && reference.flags() != 0)
-        && traced_by_other(runtime, id, &reference.tracer, tracer)
+        && traced_by_other(id, &reference.tracer, tracer)
     {
         return false;
     }
@@ -933,7 +913,6 @@ fn apply_session_change(
 /// Configure flags on a port in one trace session.
 // Port of erts/emulator/beam/erl_bif_trace.c:826-888 (start_trace port ref), OTP-29.1.1.
 pub(crate) fn start_port_trace(
-    runtime: &crate::process::Runtime,
     session: &raw::SessionRef,
     port: &crate::port::Port,
     how_on: bool,
@@ -942,16 +921,7 @@ pub(crate) fn start_port_trace(
 ) -> Option<bool> {
     port.is_alive().then(|| {
         change_port_tracer_refs(port, |refs| {
-            start_tracee(
-                runtime,
-                session,
-                port.id(),
-                refs,
-                how_on,
-                flags,
-                tracer,
-                None,
-            )
+            start_tracee(session, port.id(), refs, how_on, flags, tracer, None)
         })
     })
 }
@@ -1015,13 +985,12 @@ pub(crate) fn port_closed(handle: &crate::port::Port) {
 // that finds the tracer dead deletes the tracer ref of a port), OTP-29.1.1.
 // erl_bif_trace.c:1688 (trace_info_tracee): `erts_id2port_sflgs(.., INVALID_LOOKUP)`.
 fn live_port_entry(session: u64, port: Term) -> Option<Entry> {
-    let runtime = crate::erl_init::erts_globals();
     crate::port::erts_port()
         .id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             let found = port_handle_tracee_refs(handle)
                 .into_iter()
                 .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
-            if trace_session_alive(&found) && tracer_exists(runtime, &found.tracer) {
+            if trace_session_alive(&found) && tracer_exists(&found.tracer) {
                 return Some(Entry {
                     flags: found.flags,
                     tracer: found.tracer,
@@ -1055,14 +1024,8 @@ pub(crate) fn port_tracer(session: u64, port: Term) -> Option<Tracer> {
 
 /// Emit a port event to its configured trace-session destinations.
 // Port of erts/emulator/beam/erl_trace.c:1998-2053 (trace_port_open and trace_port), OTP-29.1.1.
-pub(crate) fn emit_port_event(
-    runtime: &crate::process::Runtime,
-    port: Term,
-    class: u64,
-    name: &str,
-    fields: &[Term],
-) {
-    let Ok(scheduler) = runtime.scheduler() else {
+pub(crate) fn emit_port_event(port: Term, class: u64, name: &str, fields: &[Term]) {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return;
     };
     crate::port::erts_port().lookup_raw(port, |handle| {
@@ -1231,12 +1194,7 @@ pub(crate) fn port_session_refs(port: Term) -> Vec<(String, i64)> {
 
 /// Whether `pid` is already traced in `session` by a live tracer other than `tracer`.
 // Port of erts/emulator/beam/erl_bif_trace.c:853-863 (start_trace), OTP-29.1.1.
-fn traced_by_other(
-    runtime: &crate::process::Runtime,
-    id: Term,
-    current: &Tracer,
-    tracer: &Tracer,
-) -> bool {
+fn traced_by_other(id: Term, current: &Tracer, tracer: &Tracer) -> bool {
     let same = match (current, tracer) {
         (Tracer::Default, Tracer::Default) => true,
         (Tracer::Pid(a), Tracer::Pid(b)) => a == b,
@@ -1256,9 +1214,8 @@ fn traced_by_other(
     }
     match current {
         Tracer::Default => false,
-        Tracer::Pid(tracer) => runtime
-            .scheduler()
-            .is_ok_and(|scheduler| scheduler.lookup(*tracer)),
+        Tracer::Pid(tracer) => crate::erl_process::erts_scheduler_if_started()
+            .is_some_and(|scheduler| scheduler.lookup(*tracer)),
         Tracer::Port(id) => crate::port::is_live(*id),
         Tracer::Module { module, state } => module_tracer_alive(module, state, Some(id)),
     }
@@ -1482,9 +1439,8 @@ fn trace_action_flags(value: Term) -> Option<(u64, Option<Tracer>)> {
 fn match_trace_tracer_alive(tracee: Pid, tracer: &Tracer) -> bool {
     match tracer {
         Tracer::Default => true,
-        Tracer::Pid(pid) => crate::erl_init::erts_globals()
-            .scheduler()
-            .is_ok_and(|scheduler| scheduler.lookup(*pid)),
+        Tracer::Pid(pid) => crate::erl_process::erts_scheduler_if_started()
+            .is_some_and(|scheduler| scheduler.lookup(*pid)),
         Tracer::Port(port) => crate::port::is_live(*port),
         Tracer::Module { module, state } => module_tracer_alive(module, state, tracee.to_term()),
     }
@@ -1749,10 +1705,7 @@ fn get_new_p_tracing_from_session(
         let tracing = new_tracing.read().unwrap();
         (tracing.flags, tracing.tracer.clone())
     };
-    if tracer
-        .as_ref()
-        .is_some_and(|tracer| !tracer_exists(crate::erl_init::erts_globals(), tracer))
-    {
+    if tracer.as_ref().is_some_and(|tracer| !tracer_exists(tracer)) {
         *new_tracing.write().unwrap() = NewTracing::default();
         return (0, None);
     }
@@ -1960,9 +1913,9 @@ pub(crate) fn do_session_breakpoint(
                 [
                     // Port of beam_bp.c:1144 (`make_cp(erts_codeinfo_to_code(prev_info))`).
                     prev.map_or(Term::NIL, |prev| {
-                        crate::proc_create::native_continuation_term(
+                        arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(
                             prev + core::mem::size_of::<arinsal_term::ErtsCodeInfo>(),
-                        )
+                        ))
                     }),
                     Term::small(i64::from(bp_flags & acc_flags)).unwrap_or(Term::NIL),
                     session_weak_id_term(hit.session),
@@ -2295,10 +2248,8 @@ fn push_trace_frame(
     if !p.heap_mut().reserve_stack(frame_words) {
         return Err(VmError::Unsupported("native trace stack limit".into()));
     }
-    p.heap_mut().stack_set(
-        0,
-        crate::proc_create::native_continuation_term(kind.address()),
-    );
+    p.heap_mut()
+        .stack_set(0, arinsal_term::make_cp(kind.address()));
     for (offset, word) in data.iter().take(kind.data_words()).enumerate() {
         p.heap_mut().stack_set(1 + offset, *word);
     }
@@ -2781,10 +2732,7 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
 // Port of erts/emulator/beam/erl_trace.c (trace_send, trace_send_session), OTP-29.1.1.
 #[cold]
 pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
-    let (probe, runtime) = (
-        crate::CP::bif_p(c_p.cast()).proc_ptr(),
-        crate::erl_init::erts_globals(),
-    );
+    let probe = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let tracee = probe.process();
     let id = tracee.pid().into();
     raw::for_each_tracer_ref(tracee, |reference| {
@@ -2817,10 +2765,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
         };
         let delay = crate::erts_thr_progress_unmanaged_delay();
         let missing = if let Some(pid) = Pid::from_term(to) {
-            !runtime
-                .scheduler()
-                .expect("send tracing runs with a process table")
-                .erts_proc_lookup(pid)
+            !crate::erl_process::erts_scheduler().erts_proc_lookup(pid)
         } else {
             arinsal_term::raw::pid_node_name(to).is_some()
                 && arinsal_term::raw::external_dist_entry_addr(to)
@@ -3048,7 +2993,6 @@ fn emit_filtered_without_ctx(
 /// `tracee_is_c_p`: the traced process is `process` itself (erts `send_to_tracer_nif(p,
 /// &p->common, ...)` passes the same `Process *` as `c_p` and as the tracee).
 fn deliver(c_p: &mut crate::CP<'_>, tracee_is_c_p: bool, tracer: &Tracer, event: TraceEvent<'_>) {
-    let runtime = crate::erl_init::erts_globals();
     let process = c_p.process();
     // Receive, process and port tracing pass c_p == NULL (erl_trace.c).
     let c_p = (event.class & (RECEIVE | PROCS | PORTS | RUNNING_PORTS) == 0
@@ -3062,7 +3006,7 @@ fn deliver(c_p: &mut crate::CP<'_>, tracee_is_c_p: bool, tracer: &Tracer, event:
             .filter(|tracee| tracee.pid() == pid)
         {
             send_to_tracer_nif(c_p, Some(tracee), tracer, event);
-        } else if let Ok(scheduler) = runtime.scheduler() {
+        } else if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
             scheduler.with_proc_lookup(pid, |tracee| {
                 send_to_tracer_nif(c_p, Some(tracee), tracer, event);
             });
@@ -3269,7 +3213,7 @@ fn tracer_trace_callback(flags: u64) -> Option<&'static str> {
 pub(crate) fn create_session(name: arinsal_term::Atom, tracer: Tracer) -> (raw::SessionRef, i64) {
     let session = erts_trace_session_list_lock().insert_after_head(
         erts_trace_session_0(),
-        ErtsTraceSession::create(crate::erl_init::erts_globals(), tracer, name),
+        ErtsTraceSession::create(tracer, name),
     );
     let weak_id = session.weak_id();
     (session, weak_id)

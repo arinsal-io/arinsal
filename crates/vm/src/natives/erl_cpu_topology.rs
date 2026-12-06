@@ -419,7 +419,7 @@ fn topology_term(
 /// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology), OTP-29.1.1.
 pub(crate) fn set_cpu_topology(p: &mut crate::CP<'_>, value: Term) -> Term {
-    let Ok(scheduler) = crate::erl_init::erts_globals().scheduler() else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let mut data = write_topology();
@@ -482,8 +482,7 @@ pub(crate) fn bind_schedulers(p: &mut crate::CP<'_>, value: Term) -> Term {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
         let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
-        let runtime = crate::erl_init::erts_globals();
-        let Ok(scheduler) = runtime.scheduler() else {
+        let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
         let mut data = write_topology();

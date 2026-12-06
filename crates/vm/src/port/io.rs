@@ -6,18 +6,16 @@ use super::*;
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_execute), OTP-29.1.1.
 pub(crate) fn dist_command(port: &crate::drv::Port, initial_reds: i32) -> i32 {
-    crate::dist::dist_cmd(port.runtime(), port, initial_reds)
+    crate::dist::dist_cmd(port, initial_reds)
 }
 
 // Port of erts/emulator/beam/erl_trace.c:2299-2324 (trace_sched_ports_where), OTP-29.1.1.
 pub(crate) fn trace_sched_port(port: &crate::drv::Port, scheduled_in: bool, where_: Option<&str>) {
-    let runtime = port.runtime();
     if !crate::trace::port_trace_enabled(port.id(), crate::trace::RUNNING_PORTS) {
         return;
     }
     let where_term = where_.map_or_else(|| Term::small(0).unwrap(), crate::atom_cache::put);
     crate::trace::emit_port_event(
-        runtime,
         port.id(),
         crate::trace::RUNNING_PORTS,
         if scheduled_in { "in" } else { "out" },
@@ -144,8 +142,8 @@ pub(crate) fn unlink_connected(port: &crate::drv::Port) {
 }
 
 // Port of erts/emulator/beam/utils.c (erts_send_error_to_logger_nogl), OTP-29.1.1.
-pub(crate) fn log_error(port: &crate::drv::Port, text: &str) {
-    crate::utils::send_error_to_logger_nogl(port.runtime(), None, text);
+pub(crate) fn log_error(_port: &crate::drv::Port, text: &str) {
+    crate::utils::send_error_to_logger_nogl(None, text);
 }
 
 pub(crate) fn ddll_reference(port: &crate::drv::Port) {
@@ -153,7 +151,7 @@ pub(crate) fn ddll_reference(port: &crate::drv::Port) {
 }
 
 pub(crate) fn ddll_dereference(port: &crate::drv::Port) {
-    if let Ok(scheduler) = port.runtime().scheduler() {
+    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
         crate::ddll::dereference_referenced(scheduler, port.driver());
     }
 }
@@ -272,10 +270,8 @@ pub(crate) fn deliver_term(
 }
 
 pub(crate) fn trace_timeout(port: &crate::drv::Port) {
-    let runtime = port.runtime();
     // Port of erts/emulator/beam/erl_port_task.c:1770, OTP-29.1.1.
     crate::trace::emit_port_event(
-        runtime,
         port.id(),
         crate::trace::RECEIVE,
         "receive",
@@ -302,20 +298,17 @@ pub(crate) fn profile_runnable_port(port: &crate::drv::Port, active: bool) {
 
 // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
 pub(crate) fn start_port_timer(ms: i64, port: crate::drv::PortRef) -> u64 {
-    raw::start_port_timer(port.runtime(), ms, port)
+    raw::start_port_timer(ms, port)
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer), OTP-29.1.1.
-pub(crate) fn cancel_port_timer(port: &crate::drv::Port, handle: u64) {
-    port.runtime()
-        .scheduler()
-        .expect("VM ports are created after scheduler startup")
-        .cancel_port_timer(handle);
+pub(crate) fn cancel_port_timer(_port: &crate::drv::Port, handle: u64) {
+    crate::erl_process::erts_scheduler().cancel_port_timer(handle);
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
-pub(crate) fn read_port_timer(port: &crate::drv::Port, handle: u64) -> i64 {
-    raw::read_port_timer(port.runtime(), handle)
+pub(crate) fn read_port_timer(_port: &crate::drv::Port, handle: u64) -> i64 {
+    raw::read_port_timer(handle)
 }
 
 pub(crate) fn release_port(port: &crate::drv::Port) {
@@ -420,8 +413,7 @@ pub(crate) fn create_port(
     if arinsal_erts_process::erts_get_scheduler_id() == 0 {
         return None;
     }
-    let runtime = creator.runtime();
-    let scheduler = runtime.scheduler().ok()?;
+    let scheduler = crate::erl_process::erts_scheduler_if_started()?;
     let owner = Pid::from_data(owner);
     if !scheduler.lookup(owner) {
         return None;

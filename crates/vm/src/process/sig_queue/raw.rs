@@ -185,7 +185,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
             &mut (*c_p).heap.abi.sig_qs,
             &mut *crate::Process::psd_at(c_p),
         );
-        let runtime = crate::erl_init::erts_globals();
         let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
         let noproc = Term::atom(NOPROC);
         let limit = *reds * SIG_REDS_CNT_FACTOR;
@@ -204,7 +203,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => crate::natives::sys::handle_cla_exiting(
                             &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
-                            runtime,
                             process.pid(),
                             signal,
                         ),
@@ -250,13 +248,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     let link =
                         crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
                     // erl_proc_sig_queue.c:7364 uses a local exit context with am_noproc.
-                    Process::erts_proc_exit_handle_link(
-                        c_p,
-                        runtime,
-                        link,
-                        noproc,
-                        &mut Default::default(),
-                    );
+                    Process::erts_proc_exit_handle_link(c_p, link, noproc, &mut Default::default());
                     continue;
                 }
                 // The in-flight unlink node becomes the acknowledgement, or is freed as-is.
@@ -288,8 +280,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 Signal::Monitor { half } => {
                     // The exit callback runs with noproc as its reason (erl_proc_sig_queue.c:7351).
                     Process::erts_proc_exit_handle_monitor(
-                        runtime,
-                        &process,
+                        c_p,
                         half,
                         noproc,
                         &mut Default::default(),
@@ -301,14 +292,13 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
                         Process::erts_proc_exit_handle_link(
                             c_p,
-                            runtime,
                             link,
                             noproc,
                             &mut Default::default(),
                         );
                     }
                 }
-                Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(runtime, &op),
+                Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(&op),
                 Signal::PortLink(port) => crate::port::owner_exit(process.pid(), noproc, &[port]),
                 Signal::ProcessInfo(request) => {
                     crate::signals::reply_request_failure(esdp, &process, &request);
@@ -372,10 +362,7 @@ unsafe fn erts_proc_sig_fetch__(
     unsafe {
         let state = &(*c_p).heap.abi.state;
         if buffers && let Some(args) = input.flush_buffers_locked(queue) {
-            crate::erl_init::erts_globals()
-                .scheduler()
-                .expect("a running process has a scheduler")
-                .schedule_later_op_args(args);
+            crate::erl_process::erts_scheduler().schedule_later_op_args(args);
         }
         let (spliced, set) = if queue.is_empty() {
             if state.load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
@@ -435,14 +422,11 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
 unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
-    let runtime = crate::erl_init::erts_globals();
     // SAFETY: the live target holds MAIN for the pending request.
     let sender = unsafe { (*c_p).heap.abi.self_pid };
     let (requester, reply) =
         crate::suspend::sync_reply_node(node, crate::native_hooks::from_raw(sender), state);
-    let scheduler = runtime
-        .scheduler()
-        .expect("a running process has a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     match scheduler.send_node(requester, reply) {
         Ok(()) | Err(crate::Error::NoProcess) => {}
         Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),

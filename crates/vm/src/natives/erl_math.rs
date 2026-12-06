@@ -10,17 +10,25 @@ mod raw;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermBuilder, TermKind, exc};
 
-fn number_to_double(term: Term) -> Result<f64, u64> {
+/// The double of a number argument; `None` is the `BIF_ERROR(p, BADARG | BADARITH)` of
+/// `math_call_*`, with `p->freason` already set.
+// Port of erts/emulator/beam/erl_math.c (math_call_1: get_double / big_to_double), OTP-29.1.1.
+fn number_to_double(p: &mut crate::CP<'_>, term: Term) -> Option<f64> {
     if let Some(value) = term.as_small() {
-        return Ok(value as f64);
+        return Some(value as f64);
     }
     if let Some(value) = arinsal_term::raw::float_value(term) {
-        return Ok(value);
+        return Some(value);
     }
     if term.classify() != TermKind::Number {
-        return Err(exc::EXC_BADARG);
+        p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
+        return None;
     }
-    arinsal_arith::number_to_f64(term).map_err(|_| exc::EXC_BADARITH)
+    let value = arinsal_arith::number_to_f64(term).ok();
+    if value.is_none() {
+        p.heap_mut().abi.exc.freason = exc::EXC_BADARITH;
+    }
+    value
 }
 
 fn float_result(p: &mut crate::CP<'_>, value: f64) -> Term {
@@ -37,12 +45,8 @@ fn float_result(p: &mut crate::CP<'_>, value: f64) -> Term {
 // Port of erts/emulator/beam/erl_math.c (math_call_1), OTP-29.1.1.
 fn math_call_1(p: &mut crate::CP<'_>, function: fn(f64) -> f64, argument: Term) -> Term {
     // Port of erts/emulator/sys/unix/erl_unix_sys.h (`ERTS_FP_CHECK_INIT`): a no-op on Unix.
-    let value = match number_to_double(argument) {
-        Ok(value) => value,
-        Err(freason) => {
-            p.heap_mut().abi.exc.freason = freason;
-            return Term::NON_VALUE;
-        }
+    let Some(value) = number_to_double(p, argument) else {
+        return Term::NON_VALUE;
     };
     float_result(p, function(value))
 }
@@ -64,14 +68,12 @@ fn math_call_2(
     first: Term,
     second: Term,
 ) -> Term {
-    let (first, second) =
-        match number_to_double(first).and_then(|first| Ok((first, number_to_double(second)?))) {
-            Ok(values) => values,
-            Err(freason) => {
-                p.heap_mut().abi.exc.freason = freason;
-                return Term::NON_VALUE;
-            }
-        };
+    let Some(first) = number_to_double(p, first) else {
+        return Term::NON_VALUE;
+    };
+    let Some(second) = number_to_double(p, second) else {
+        return Term::NON_VALUE;
+    };
     float_result(p, function(first, second))
 }
 

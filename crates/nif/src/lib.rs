@@ -579,11 +579,14 @@ impl ErlNifEnv {
     }
 
     /// Detach the independent environment's `heap_frag` chain for `erts_create_message_from_nif_env`.
+    // Port of erts/emulator/beam/erl_nif.c:815-841 (erts_create_message_from_nif_env), OTP-29.1.1.
     pub fn take_message_heap(&mut self) -> Option<arinsal_term::message::NodeFragment> {
         assert!(self.process_pid().is_none());
         self.heap.flush_env();
         let fragment = arinsal_term::message::NodeFragment::from_nif_process(self.heap.proc_mut());
-        self.heap.heap_frag = ptr::null_mut();
+        // `MBUF(&menv->phony_proc)` is now empty; reset `heap_frag`, `hp`, `hp_end` so no cursor
+        // dangles into the transferred fragment.
+        self.heap.cache_env();
         fragment
     }
     /// `erts_pre_nif`: bind an environment to the process heap `p` (`env->proc`) and cache
@@ -700,11 +703,25 @@ pub fn cache_env(env: *mut ErlNifEnv) {
 }
 
 /// Take the message heap chain from a process-independent environment.
+// Port of erts/emulator/beam/erl_nif.c:815-841 (erts_create_message_from_nif_env), OTP-29.1.1.
 pub fn take_message_heap(env: *mut ErlNifEnv) -> Option<arinsal_term::message::NodeFragment> {
     if env.is_null() {
         return None;
     }
     raw::deref_mut(env).take_message_heap()
+}
+
+/// `make_copy(dst_env, src_term, &copy_sz)`: size `src_term` once, add the words to `copy_sz`,
+/// and copy it into `dst_env`.
+// Port of erts/emulator/beam/erl_nif.c:843-858 (make_copy), OTP-29.1.1.
+pub fn make_copy_counted(dst_env: *mut ErlNifEnv, src_term: Term, copy_sz: &mut usize) -> Term {
+    if src_term.is_immed() {
+        return src_term;
+    }
+    let sz = arinsal_term::size_object(src_term);
+    *copy_sz += sz;
+    arinsal_term::copy_struct(src_term, &mut raw::deref_mut(dst_env).heap, sz)
+        .expect("a live term has a valid copy layout")
 }
 /// Module name and argument term passed to the load callback.
 pub struct LoadInfo<'a> {

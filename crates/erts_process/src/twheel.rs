@@ -259,14 +259,19 @@ impl TimerWheel {
         self.next_timeout_time.set(pos.saturating_mul(1_000_000));
     }
 
-    /// Port of erts/emulator/beam/time.c (erts_check_next_timeout_time), OTP-29.1.1. `clock`
+    /// Port of erts/emulator/beam/time.c:754 (`erts_check_next_timeout_time`), OTP-29.1.1:
+    /// returns `tiw->next_timeout_time` in native monotonic units (nanoseconds). `clock`
     /// reads the monotonic time in clock ticks; it is read only when the wheel is empty.
     pub fn check_next_timeout_time(&self, clock: impl FnOnce() -> i64) -> i64 {
+        debug_assert_eq!(
+            self.next_timeout_time.get(),
+            self.next_timeout_pos.get().saturating_mul(1_000_000)
+        );
         if self.true_next_timeout_time.get() {
-            return self.next_timeout_pos.get();
+            return self.next_timeout_time.get();
         }
         if self.next_timeout_pos.get() > self.pos.get() + i64::from(SOON_WHEEL_SIZE) {
-            return self.next_timeout_pos.get();
+            return self.next_timeout_time.get();
         }
         self.find_next_timeout(clock)
     }
@@ -381,7 +386,7 @@ impl TimerWheel {
         }
         self.set_next_timeout_pos(min_timeout_pos);
         self.true_next_timeout_time.set(true_min_timeout);
-        min_timeout_pos
+        self.next_timeout_time.get()
     }
 
     // Port of erts/emulator/beam/time.c (insert_timer_into_slot), OTP-29.1.1.

@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::proc_create::raw::{self, ErtsPSD};
-use arinsal_term::message::sigtag;
 
 impl Process {
     /// Process exit up to the release of owned ETS tables.
@@ -82,7 +81,6 @@ impl Process {
     // ERTS_CONTINUE_EXIT_LINKS .. ERTS_CONTINUE_EXIT_LT_MONITORS), OTP-29.1.1.
     pub(crate) fn exit_links_and_monitors(
         c_p: *mut Process,
-        runtime: &'static Runtime,
         trap_state: &mut crate::proc_create::ExitCont,
         reds: &mut i32,
     ) -> bool {
@@ -92,7 +90,7 @@ impl Process {
             // erl_monitor_link.c (erts_link_tree_foreach_delete_yielding).
             let dist_links = &mut trap_state.dist_links;
             if !rbt_foreach_delete_yielding(&mut trap_state.links, reds, |link, _| {
-                Self::erts_proc_exit_handle_link(c_p, runtime, link, reason, dist_links)
+                Self::erts_proc_exit_handle_link(c_p, link, reason, dist_links)
             }) {
                 return false;
             }
@@ -104,8 +102,7 @@ impl Process {
             // erl_monitor_link.c (erts_monitor_tree_foreach_delete_yielding).
             if !rbt_foreach_delete_yielding(&mut trap_state.monitors, reds, |monitor, _| {
                 Self::erts_proc_exit_handle_monitor(
-                    runtime,
-                    &crate::CP::bif_p(c_p.cast()).proc_ptr(),
+                    c_p,
                     monitor,
                     reason,
                     pend_spawn_monitors,
@@ -122,8 +119,7 @@ impl Process {
         let dist_monitors = &mut trap_state.dist_monitors;
         while let Some(monitor) = trap_state.lt_monitors.next() {
             *reds -= Self::erts_proc_exit_handle_monitor(
-                runtime,
-                &crate::CP::bif_p(c_p.cast()).proc_ptr(),
+                c_p,
                 monitor,
                 reason,
                 pend_spawn_monitors,
@@ -147,8 +143,7 @@ impl Process {
     /// target with a non-immediate reason to `dist_monitors`.
     // Port of erts/emulator/beam/erl_process.c:13798 (erts_proc_exit_handle_monitor), OTP-29.1.1.
     pub(super) fn erts_proc_exit_handle_monitor(
-        runtime: &'static Runtime,
-        c_p: &crate::Process,
+        c_p: *mut Process,
         monitor: crate::proc_create::ProcessMonitor,
         reason: Term,
         pend_spawn_monitors: &mut crate::proc_create::MonitorTree,
@@ -164,47 +159,49 @@ impl Process {
             crate::node_tables::erts_monitor_nodes_delete(monitor);
             return 1;
         }
+        let mut p = crate::CP::bif_p(c_p.cast());
         if monitor.view().is_target() {
             let half = monitor.view();
             if kind == node_type::MONITOR_RESOURCE {
-                Self::erts_proc_exit_resource_monitor(c_p, monitor);
+                Self::erts_proc_exit_resource_monitor(p.process(), monitor);
                 return 1;
             }
             if kind == node_type::MONITOR_SUSPEND {
-                crate::suspend::send_suspend_down(c_p, monitor);
+                crate::suspend::send_suspend_down(p.process(), monitor);
                 return 1;
             }
             if kind == node_type::MONITOR_PORT {
                 let reference = half.reference_term();
-                crate::port::fire_port_monitor(c_p, half.other(), reference);
+                crate::port::fire_port_monitor(p.process(), half.other(), reference);
                 return 1;
             }
             // ERTS_MON_TYPE_DIST_PROC: an immediate reason goes out at once without a process
             // (erts_dsig_prepare(.., NULL, ..)); any other waits for DIST_MONITORS.
             if half.info().external_origin().is_some() {
                 if reason.is_immed() {
-                    crate::dist::proc_exit_handle_target(runtime, c_p.pid(), monitor, reason);
+                    crate::dist::proc_exit_handle_target(p.pid(), monitor, reason);
                 } else {
                     dist_monitors.insert(monitor);
                 }
                 return 1;
             }
-            Self::erts_proc_sig_send_monitor_down(c_p, monitor, reason);
+            let from = Term::from(p.pid());
+            crate::process::erts_proc_sig_send_monitor_down(Some(&mut p), from, monitor, reason);
             return 1;
         }
         if kind == node_type::MONITOR_SUSPEND {
-            crate::signals::erts_proc_sig_send_demonitor(c_p, monitor);
+            crate::signals::erts_proc_sig_send_demonitor(p.process(), monitor);
             return 1;
         }
         match monitor.state() {
             Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                crate::signals::erts_proc_sig_send_demonitor(c_p, monitor);
+                crate::signals::erts_proc_sig_send_demonitor(p.process(), monitor);
             }
             Some(crate::proc_create::OriginMonitor::Port {
                 port_id: Some(port_id),
                 ..
             }) => {
-                crate::port::demonitor_port(c_p.pid(), port_id, monitor);
+                crate::port::demonitor_port(p.pid(), port_id, monitor);
             }
             // Port of erts/emulator/beam/erl_process.c:13931-13935
             // (erts_proc_exit_handle_monitor, ERTS_ML_FLG_SPAWN_PENDING) with dist.c:665
@@ -227,7 +224,7 @@ impl Process {
                 } else {
                     1
                 };
-                crate::dist::demonitor_remote(runtime, c_p.pid(), monitor);
+                crate::dist::demonitor_remote(p.pid(), monitor);
                 return cost;
             }
             _ => {}
@@ -245,30 +242,6 @@ impl Process {
         c_p.erts_proc_lock_main();
     }
 
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down),
-    // OTP-29.1.1.
-    fn erts_proc_sig_send_monitor_down(
-        c_p: &crate::Process,
-        target: crate::proc_create::ProcessMonitor,
-        reason: Term,
-    ) {
-        let to = Pid::from_internal(target.view().other());
-        if reason.is_pointer() {
-            let node = Message::monitor_down_signal(&target, c_p.pid().into(), reason);
-            let _ = crate::erts_proc_sig_send_signal_node(c_p, to, node, sigtag::OP_MONITOR_DOWN);
-            drop(target);
-        } else {
-            let _ = crate::erts_proc_sig_send_signal(
-                c_p,
-                to,
-                crate::Signal::MonitorDownHalf {
-                    half: target,
-                    reason,
-                },
-            );
-        }
-    }
-
     /// One link of an exiting process: a link of its tree, with the exit reason, or a link
     /// signal still queued, with `noproc`. The link is released when this returns, except a
     /// dist link with a non-immediate reason, which waits in `dist_links` for DIST_LINKS;
@@ -276,12 +249,11 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:14068 (erts_proc_exit_handle_link), OTP-29.1.1.
     pub(crate) fn erts_proc_exit_handle_link(
         c_p: *mut Process,
-        runtime: &'static Runtime,
         node: crate::monitor_link::Link,
         reason: Term,
         dist_links: &mut crate::proc_create::LinkTree,
     ) -> i32 {
-        let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
+        let mut p = crate::CP::bif_p(c_p.cast());
         if node.view().is_external() {
             if node.view().kind() == crate::monitor_link::node_type::LINK_DIST_PROC
                 && node.view().unlinking() == 0
@@ -289,7 +261,7 @@ impl Process {
             {
                 dist_links.insert(node);
             } else {
-                crate::dist::proc_exit_handle_link(runtime, process.pid(), node, reason);
+                crate::dist::proc_exit_handle_link(p.pid(), node, reason);
             }
             return 1;
         }
@@ -297,16 +269,12 @@ impl Process {
             return 1;
         }
         if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
-            crate::port::owner_exit(process.pid(), reason, &[node.view().other()]);
+            crate::port::owner_exit(p.pid(), reason, &[node.view().other()]);
             return 1;
         }
-        let pid = Pid::from_internal(node.view().other());
-        let from = Term::from(process.pid());
-        let token = crate::proc_create::raw::exit_seq_trace(c_p, pid, reason);
-        let signal = Message::link_exit_signal(from, from, reason, None, token);
-        let _ =
-            crate::erts_proc_sig_send_signal_node(&process, pid, signal, sigtag::OP_EXIT_LINKED);
-        drop(node);
+        let from = Term::from(p.pid());
+        let token = p.heap().abi.seq_trace_token;
+        crate::process::erts_proc_sig_send_link_exit(Some(&mut p), from, node, reason, token);
         1
     }
 }
@@ -330,7 +298,6 @@ impl crate::CP<'_> {
             let mut reds = self.heap().abi.fcalls.max(0);
             // continue_dist_send:
             if trap_state.dist_state != Term::NIL {
-                let runtime = crate::erl_init::erts_globals();
                 let me = self
                     .process()
                     .self_pid()
@@ -340,9 +307,9 @@ impl crate::CP<'_> {
                     .with_magic_payload_mut::<crate::bif_traps::TrapContext<crate::dist::DsigSendContext>, _>(
                         |send| {
                             let result = crate::dist::dsend_continue(self, &mut send.0, me);
-                            if matches!(result, Ok(crate::dist::DsendContinue::TooLarge) | Err(_)) {
+                            if matches!(result, crate::dist::DsendContinue::TooLarge) {
                                 // ERTS_DSIG_SEND_TOO_LRG: erts_kill_dist_connection.
-                                send.0.kill_connection(runtime);
+                                send.0.kill_connection();
                             }
                             result
                         },
@@ -351,13 +318,12 @@ impl crate::CP<'_> {
                 // erts_dsig_send bumps reductions on the process in the ctx.
                 reds = self.heap().abi.fcalls.max(0);
                 match result {
-                    Ok(crate::dist::DsendContinue::Yield { .. }) => {
+                    crate::dist::DsendContinue::Yield { .. } => {
                         trap_state.dist_state = Term::NIL;
                         return false;
                     }
-                    Ok(crate::dist::DsendContinue::Continue) => return false,
-                    Ok(crate::dist::DsendContinue::Done | crate::dist::DsendContinue::TooLarge)
-                    | Err(_) => {}
+                    crate::dist::DsendContinue::Continue => return false,
+                    crate::dist::DsendContinue::Done | crate::dist::DsendContinue::TooLarge => {}
                 }
                 trap_state.dist_state = Term::NIL;
                 if reds <= 0 {
@@ -462,7 +428,7 @@ impl CP<'_> {
             abi.exc.freason = arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
             // KILL_CATCHES(c_p): handle_error finds no catch.
             abi.catches = 0;
-            abi.i = crate::beam_jit_main::beam_exit() as *const core::ffi::c_void;
+            abi.i = crate::beam_jit_main::beam_exit();
         });
     }
 }

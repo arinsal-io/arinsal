@@ -224,6 +224,19 @@ impl Default for ThreadEvent {
     }
 }
 
+/// Outcome of a timed thread-event wait (`ethr_event_twait` return codes `0`, `ETIMEDOUT`,
+/// `EINTR`).
+// Port of erts/lib_src/pthread/ethr_event.c (`wait__`), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitResult {
+    /// Event was set (`0`).
+    Signaled,
+    /// Timeout expired (`ETIMEDOUT`).
+    TimedOut,
+    /// Interrupted or spurious wakeup (`EINTR`); caller recomputes remaining timeout and retries.
+    Interrupted,
+}
+
 impl ThreadEvent {
     /// Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
     pub fn new() -> Self {
@@ -277,8 +290,9 @@ impl ThreadEvent {
     }
 
     /// Port of `ethr_event_twait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    /// Returns true when set (0), false on `ETIMEDOUT`/`EINTR`; the event stays set.
-    pub fn twait(&self, timeout: std::time::Duration) -> bool {
+    /// Returns [`WaitResult::Signaled`] (`0`), [`WaitResult::TimedOut`] (`ETIMEDOUT`), or
+    /// [`WaitResult::Interrupted`] (`EINTR`); the event stays set.
+    pub fn twait(&self, timeout: std::time::Duration) -> WaitResult {
         self.event().twait(timeout)
     }
 }

@@ -383,14 +383,12 @@ pub(crate) fn sys_index(priority: Priority) -> usize {
 // Port of erts/emulator/beam/erl_nif.c:2323 (enif_is_process_alive: erts_proc_lookup),
 // OTP-29.1.1: erts removes an exiting process from the process table while its dirty NIF
 // still runs; this scheduler keeps the entry until the NIF returns, so exit start decides.
-pub(crate) fn has_begun_exit(runtime: &crate::process::Runtime, pid: Pid) -> bool {
-    proc_is_exiting_runtime(runtime, pid)
+pub(crate) fn has_begun_exit(pid: Pid) -> bool {
+    proc_is_exiting_runtime(pid)
 }
 
-fn proc_is_exiting_runtime(runtime: &crate::process::Runtime, pid: Pid) -> bool {
-    runtime
-        .scheduler()
-        .ok()
+fn proc_is_exiting_runtime(pid: Pid) -> bool {
+    crate::erl_process::erts_scheduler_if_started()
         .and_then(|scheduler| {
             scheduler.with_proc_state(pid, |state| {
                 state.load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING != 0
@@ -1479,8 +1477,8 @@ live() ->
         use std::{sync::atomic::Ordering, time::Duration};
 
         crate::Vm::request_eval_plus_s(1);
-        let runtime = crate::boot::test_runtime();
-        let scheduler = runtime.scheduler().unwrap();
+        crate::boot::init_test_node();
+        let scheduler = crate::erl_process::erts_scheduler();
         let requester = scheduler
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
@@ -1500,7 +1498,7 @@ live() ->
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let sender_pid = sender.pid();
-        let scheduler_ref = scheduler.clone();
+        let scheduler_ref = scheduler;
         let (tx, rx) = std::sync::mpsc::channel();
         scheduler.erts_schedule_misc_aux_work(1, move || {
             crate::erts_get_scheduler_data(|esdp| {

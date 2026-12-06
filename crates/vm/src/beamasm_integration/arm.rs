@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(test)]
+mod tests;
+
 /// The arm `beamasm_init`: the shared fragments and the `erts_beamasm` stub module, whose code pointers
 /// are published as erts' `beam_*` globals.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.

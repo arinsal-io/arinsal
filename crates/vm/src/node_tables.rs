@@ -14,7 +14,7 @@ use arinsal_term::{HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(crate) const DFLAG_FRAGMENTS: u64 = 0x0080_0000;
 pub(crate) const DFLAG_EXIT_PAYLOAD: u64 = 0x0040_0000;
@@ -329,17 +329,14 @@ pub(crate) struct NodesMonitorEvent {
 
 /// Install or remove an origin monitor keyed by the node monitor options word.
 // Port of erts/emulator/beam/dist.c:6732 (erts_monitor_nodes), OTP-29.1.1.
-pub(crate) fn erts_monitor_nodes(
-    p: &mut crate::CP<'_>,
-    on: Term,
-    options: Term,
-) -> Result<Term, u64> {
+pub(crate) fn erts_monitor_nodes(p: &mut crate::CP<'_>, on: Term, options: Term) -> Term {
+    use crate::natives::bif::erts_bif_prep_error;
     use arinsal_term::atoms;
-    let badarg = || arinsal_term::exc::EXC_BADARG;
+    let badarg = |p: &mut crate::CP<'_>| erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     let enabled = match on.as_atom() {
         Some(atoms::TRUE) => true,
         Some(atoms::FALSE) => false,
-        _ => return Err(badarg()),
+        _ => return badarg(p),
     };
     let mut opts = 0;
     if options != Term::NIL {
@@ -351,9 +348,10 @@ pub(crate) fn erts_monitor_nodes(
             ("node_type", NODES_MON_VISIBLE | NODES_MON_HIDDEN),
             ("nodedown_reason", NODES_MON_DOWN_REASON),
         ] {
-            let Some(option) =
-                arinsal_maps::get(options, crate::atom_cache::put(name)).map_err(|_| badarg())?
-            else {
+            let Ok(option) = arinsal_maps::get(options, crate::atom_cache::put(name)) else {
+                return badarg(p);
+            };
+            let Some(option) = option else {
                 continue;
             };
             count += 1;
@@ -367,16 +365,16 @@ pub(crate) fn erts_monitor_nodes(
                     } else if atom == crate::atom_cache::put("all").as_atom().expect("atom") {
                         opts |= value;
                     } else {
-                        return Err(badarg());
+                        return badarg(p);
                     }
                 }
                 ("connection_id" | "nodedown_reason", Some(atoms::TRUE)) => opts |= value,
                 ("connection_id" | "nodedown_reason", Some(atoms::FALSE)) => {}
-                _ => return Err(badarg()),
+                _ => return badarg(p),
             }
         }
-        if arinsal_maps::size(options).map_err(|_| badarg())? != count {
-            return Err(badarg());
+        if arinsal_maps::size(options).ok() != Some(count) {
+            return badarg(p);
         }
     }
     let key = Term::make_small(opts);
@@ -397,7 +395,7 @@ pub(crate) fn erts_monitor_nodes(
         0
     };
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    Ok(arinsal_term::TermBuilder::new(&mut heap).int_from_u64(old as u64))
+    arinsal_term::TermBuilder::new(&mut heap).int_from_u64(old as u64)
 }
 
 /// Remove the target half of an origin node monitor and release both halves.
@@ -456,7 +454,7 @@ static NEXT_CONN_SEED: AtomicU32 = AtomicU32::new(1);
 
 /// Initializes `erts_dist_table`, which owns each allocation until `try_delete_dist_entry`.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
-pub(crate) fn erts_init_node_tables() {
+pub fn erts_init_node_tables() {
     raw::init_dist_table();
 }
 
@@ -606,19 +604,15 @@ pub(crate) fn inc_no_nodes() {
 
 /// Port of erts/emulator/beam/dist.c:875 (dec_no_nodes), OTP-29.1.1: the last one schedules
 /// `set_node_not_alive` on the calling scheduler.
-pub(crate) fn dec_no_nodes(runtime: &crate::process::Runtime) {
+pub(crate) fn dec_no_nodes() {
     if NO_NODES.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
-    let Ok(scheduler) = runtime.scheduler() else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return;
     };
     let ix = scheduler.current_run_queue() + 1;
-    let scheduler = Arc::clone(scheduler);
-    scheduler.erts_schedule_misc_aux_work(ix, {
-        let scheduler = Arc::clone(&scheduler);
-        move || set_node_not_alive(&scheduler)
-    });
+    scheduler.erts_schedule_misc_aux_work(ix, move || set_node_not_alive(scheduler));
 }
 
 /// Remember the nodedown reason of this node (`nodedown.reason`).
@@ -647,7 +641,7 @@ fn set_node_not_alive(scheduler: &crate::Scheduler) {
             true,
             reason.as_deref().map(OwnedTerm::atom),
         );
-        let _ = crate::dist::send_nodes_monitor_events(events);
+        crate::dist::send_nodes_monitor_events(events);
     });
 }
 

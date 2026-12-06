@@ -150,7 +150,7 @@ mod export_trap_tests {
         process.copy_in_registers(&mut reg);
 
         similar_asserts::assert_eq!(
-            process.heap.abi.i as usize,
+            process.heap.abi.i,
             crate::beam_jit_main::beam_bif_export_trap()
         );
         similar_asserts::assert_eq!(

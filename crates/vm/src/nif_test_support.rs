@@ -46,9 +46,9 @@ fn bindir() -> PathBuf {
 /// and process table exist and no scheduler thread runs. One runtime per OS process, as erts.
 // Port of erts/emulator/beam/erl_init.c (erl_start: early_init, erts_sys_env_init, erl_init),
 // OTP-29.1.1.
-pub(crate) fn erl_init_runtime(workers: usize) -> &'static crate::process::Runtime {
-    static RUNTIME: OnceLock<&'static crate::process::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
+pub(crate) fn erl_init_test_scheduler(workers: usize) -> &'static crate::Scheduler {
+    static SCHEDULER: OnceLock<&'static crate::Scheduler> = OnceLock::new();
+    SCHEDULER.get_or_init(|| {
         let root = otp_root();
         crate::boot::early_init(workers, 1).expect("early_init");
         let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
@@ -72,11 +72,10 @@ pub(crate) fn erl_init_runtime(workers: usize) -> &'static crate::process::Runti
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ]);
-        let (vm, runtime) =
-            crate::erl_init::erl_init(root, workers, counts, false, false).expect("erl_init");
+        let vm = crate::erl_init::erl_init(root, workers, counts, false, false).expect("erl_init");
         // The node's tables live as long as the OS process, as erts never frees them.
         Box::leak(Box::new(vm));
-        runtime
+        crate::erl_process::erts_scheduler()
     })
 }
 
@@ -85,9 +84,8 @@ pub(crate) fn erl_init_runtime(workers: usize) -> &'static crate::process::Runti
 pub fn start_nif_test_scheduler() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        erl_init_runtime(1)
-            .erts_start_schedulers()
-            .expect("erts_start_schedulers");
+        let _ = erl_init_test_scheduler(1);
+        crate::process::erts_start_schedulers().expect("erts_start_schedulers");
     });
 }
 

@@ -150,9 +150,7 @@ pub(crate) fn set_system_tracer(p: &mut crate::CP<'_>, value: Term) -> Term {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     if let Some(pid) = Pid::from_term(value)
-        && !crate::erl_init::erts_globals()
-            .scheduler()
-            .ok()
+        && !crate::erl_process::erts_scheduler_if_started()
             .is_some_and(|scheduler| scheduler.lookup(pid))
     {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
@@ -258,46 +256,37 @@ fn on_receive(p: &mut crate::CP<'_>, token: Term, message: Term) {
     );
 }
 
-/// A link exit signal sent by an exiting process: a send of `{'EXIT', From, Reason}`. Returns
-/// the token the signal carries (`SEQ_TRACE_TOKEN(c_p)`).
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1700-1703,1827,1844-1870
-// (send_gen_exit_signal, do_seq_trace_output), OTP-29.1.1.
-pub(crate) fn on_exit_signal(p: &mut crate::CP<'_>, to: Pid, reason: Term) -> Term {
-    let from = crate::native_hooks::from_raw(p.heap().abi.self_pid);
-    update_serial(p.as_ptr());
-    let token = token_of(p.process());
-    let owned = |term: Option<Term>| {
-        term.and_then(|term| to_owned(term).ok())
-            .unwrap_or_else(|| OwnedTerm::atom("undefined"))
-    };
-    let message = OwnedTerm::tuple(vec![
-        OwnedTerm::atom("EXIT"),
-        owned(Some(from)),
-        owned(Some(reason)),
-    ]);
-    crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-        crate::erts_proc_lookup_raw(esdp, to, |receiver| {
-            let receiver = receiver.proc_ref();
-            let _msgq = receiver.sig_inq().lock_msgq();
-            if receiver
-                .proc_state()
-                .load(std::sync::atomic::Ordering::Relaxed)
-                & crate::psflg::EXITING
+/// Emit the sequential trace send event for an exit signal prepared by `send_gen_exit_signal`,
+/// taking the receiver's MSGQ lock and checking `!ERTS_PROC_IS_EXITING(rp)`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:1844-1872 (do_seq_trace_output), OTP-29.1.1.
+pub(crate) fn do_seq_trace_output(
+    c_p: &Process,
+    to_pid: Pid,
+    to: Term,
+    token: Term,
+    message: Term,
+) {
+    let message = to_owned(message).unwrap_or_else(|_| OwnedTerm::atom("undefined"));
+    let receiver = to_owned(to).unwrap_or_else(|_| term_of(to_pid));
+    crate::erts_proc_sched_data_ref(c_p, |esdp| {
+        crate::erts_proc_lookup_raw(esdp, to_pid, |rp| {
+            let rp = rp.proc_ref();
+            let _msgq = rp.sig_inq().lock_msgq();
+            if rp.proc_state().load(std::sync::atomic::Ordering::Relaxed) & crate::psflg::EXITING
                 == 0
             {
                 emit(
-                    receiver,
+                    rp,
                     token,
                     SeqEvent {
                         kind: "send",
-                        receiver: term_of(to),
+                        receiver,
                         info: message,
                     },
                 );
             }
         });
     });
-    token
 }
 
 /// The parent's side of a spawn with a token: bump the parent's serial and copy its token to

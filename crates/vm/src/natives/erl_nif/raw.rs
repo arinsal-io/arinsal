@@ -75,9 +75,7 @@ pub(super) fn load_callbacks(
         if let Some(upgrade) = library.upgrade_callback() {
             let saved = previous.priv_data();
             let mut veto = 0;
-            let scheduler = crate::erl_init::erts_globals()
-                .scheduler()
-                .expect("the process loading a NIF has a scheduler");
+            let scheduler = crate::erl_process::erts_scheduler();
             scheduler.with_thread_progress_blocked(|| {
                 let mut env = erts_pre_nif(c_p, lib, std::ptr::null());
                 // SAFETY: thread progress is blocked with the caller's MAIN retaken. Both slots

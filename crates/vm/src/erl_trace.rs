@@ -151,6 +151,40 @@ pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, (term
     );
 }
 
+/// Snapshot the current active scheduler count under `smq_mtx` while thread progress is blocked.
+// Port of erts/emulator/beam/erl_trace.c:399 (erts_system_profile_setup_active_schedulers),
+// OTP-29.1.1.
+pub(crate) fn erts_system_profile_setup_active_schedulers() {
+    let active = crate::erl_process::erts_active_schedulers();
+    SYS_MESSAGE_QUEUE.lock().set_active_sched(active);
+}
+
+/// Update `active_sched`, build the `{profile, scheduler, ...}` tuple, and enqueue it under one
+/// `smq_mtx` critical section so active counts stay strictly ordered in the profiler mailbox.
+// Port of erts/emulator/beam/erl_trace.c:1957-1993 (profile_scheduler), OTP-29.1.1.
+pub(crate) fn enqueue_profile_scheduler(
+    to: Term,
+    active: bool,
+    build: impl FnOnce(usize) -> Option<SysMsg>,
+) {
+    let mut locked = SYS_MESSAGE_QUEUE.lock();
+    let count = locked.update_active_sched(active);
+    let Some((term, heap)) = build(count) else {
+        return;
+    };
+    locked.push(
+        SysMsgQ {
+            ty: SysMsgType::Sysprof,
+            session: None,
+            from: Term::NIL,
+            to,
+            term,
+            heap,
+        },
+        None,
+    );
+}
+
 /// Queue a monitor event under the trace-session list read lock.
 // Port of erl_trace.c (monitor_generic, enqueue_sys_msg), OTP-29.1.1.
 pub(crate) fn enqueue_sysmon(

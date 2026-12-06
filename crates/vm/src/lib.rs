@@ -101,6 +101,7 @@ mod native_records;
 mod natives;
 pub use bif_table::has_function as bif_table_has_function;
 pub use native_bridge::install_crash_dump;
+pub use node_tables::erts_init_node_tables;
 
 /// Retain the emulator's NIF C ABI exports for dynamic NIF symbol resolution.
 pub fn ensure_nif_exports() {
@@ -170,17 +171,20 @@ mod boot_loop1_shared_tests {
             )
             .unwrap();
         let mut vm = crate::boot::test_node();
-        let path =
-            std::env::temp_dir().join(format!("boot_loop1_shared-{}.beam", std::process::id()));
-        std::fs::write(&path, beam).unwrap();
-        let loaded = vm.load_file(&path);
-        std::fs::remove_file(path).unwrap();
-        let id = loaded.unwrap();
+        let mut heap = arinsal_term::VecHeap::new();
+        let code =
+            arinsal_term::from_owned(&arinsal_etf::OwnedTerm::Binary(beam), &mut heap).unwrap();
+        let name = crate::atom_cache::put("boot_loop1_shared");
+        // erlang.erl:load_module/2 invokes erts_internal:prepare_loading/2 and erlang:finish_loading/1.
+        let loaded = vm
+            .eval_scheduled("erlang", "load_module", &[name, code], 1)
+            .unwrap();
+        assert_eq!(loaded.text(), "{module,boot_loop1_shared}");
         let ix = crate::code_ix::erts_active_code_ix();
         let entry = crate::module::erts_get_module("boot_loop1_shared", ix).unwrap();
         let code = entry.curr().unwrap().code();
         assert_eq!(code.module.name, "boot_loop1_shared");
-        assert_eq!(code.native().code_header(), id);
+        assert_ne!(code.native().code_header(), 0);
     }
 }
 

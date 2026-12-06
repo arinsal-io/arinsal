@@ -36,7 +36,7 @@ pub(crate) fn erts_process_memory(p: &mut crate::CP<'_>) -> usize {
         size += p.heap().capacity_words() * word;
     }
     size += p.heap().old_heap_words() * word;
-    size += p.msgq().memory_bytes(crate::erl_init::erts_globals());
+    size += p.msgq().memory_bytes();
     size += p.process().arg_reg_bytes();
     if !p
         .process()

@@ -1850,8 +1850,9 @@ pub struct NativeAbi {
     /// Maximum heap size in machine words with the three `MAX_HEAP_SIZE_*` flags.
     // Port of erts/emulator/beam/erl_process.h (`Process.max_heap_size`), OTP-29.1.1.
     pub max_heap_size: u64,
-    /// Next instruction or native code pointer.
-    pub i: *const core::ffi::c_void,
+    /// Next instruction or native code pointer (`ErtsCodePtr i`).
+    // Port of erts/emulator/beam/erl_process.h (`ErtsCodePtr i`), OTP-29.1.1.
+    pub i: crate::ErtsCodePtr,
     /// Number of active catch tags in the process stack.
     pub catches: usize,
     /// Active return and exception trace frames on the process stack.
@@ -1874,9 +1875,8 @@ pub struct NativeAbi {
     /// `ERTS_PROC_LOCK_BTM`.
     // Port of erts/emulator/beam/erl_process.h (`Process.bif_timers`), OTP-29.1.1.
     pub bif_timers: UnsafeCell<*mut ()>,
-    /// `p->dictionary`: nullable `ProcDict *`, under MAIN; the VM reads it through its typed
-    /// view.
-    pub dictionary: UnsafeCell<*mut ()>,
+    /// `p->dictionary`: nullable `ProcDict *`, under MAIN.
+    pub dictionary: UnsafeCell<Option<crate::erl_process_dict::ProcDict>>,
     /// `seq_trace_clock`: the process's next sequential trace serial is based on this clock.
     pub seq_trace_clock: u64,
     /// `seq_trace_lastcnt`: serial of the last sequential trace token received.
@@ -1920,9 +1920,8 @@ pub struct NativeAbi {
     pub msg_frag: Option<std::ptr::NonNull<u8>>,
     /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
     pub mbuf_sz: usize,
-    /// `p->psd`: nullable `ErtsPSD *`, allocated when a PSD value is first stored; the VM reads
-    /// it through its typed view.
-    pub psd: std::sync::atomic::AtomicPtr<()>,
+    /// `p->psd`: nullable `ErtsPSD *`, allocated when a PSD value is first stored.
+    pub psd: std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>,
     /// `p->bin_vheap_sz`: young virtual binary heap block size.
     pub bin_vheap_sz: u64,
     /// `p->bin_old_vheap_sz`: old virtual binary heap block size.
@@ -2022,7 +2021,7 @@ impl Default for NativeAbi {
             min_heap_size: 233,
             min_vheap_size: 46_422,
             max_heap_size: 0,
-            i: std::ptr::null(),
+            i: crate::ErtsCodePtr::NULL,
             catches: 0,
             return_trace_frames: 0,
             reds: 0,
@@ -2032,7 +2031,7 @@ impl Default for NativeAbi {
             uniq: 0,
             sig_qs: ErtsSignalPrivQueues::default(),
             bif_timers: UnsafeCell::new(std::ptr::null_mut()),
-            dictionary: UnsafeCell::new(std::ptr::null_mut()),
+            dictionary: UnsafeCell::new(None),
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
             seq_trace_token: Term::NIL,
@@ -6812,7 +6811,7 @@ mod heap_block_tests {
         let mut heap = ProcessHeap::with_words(64);
         heap.abi.self_pid = 0x1234;
         heap.abi.fcalls = 3882;
-        heap.abi.i = 0x1111_usize as *const core::ffi::c_void;
+        heap.abi.i = crate::ErtsCodePtr::from_addr(0x1111);
         heap.abi.current = 0x2222_usize as *const core::ffi::c_void;
         heap.abi.flags = pflags::F_FORCE_GC;
         heap.abi.def_arg_reg[5] = Term(4000);
@@ -6823,7 +6822,7 @@ mod heap_block_tests {
         heap.clear_for_exit();
         similar_asserts::assert_eq!(heap.abi.self_pid, 0x1234);
         similar_asserts::assert_eq!(heap.abi.fcalls, 3882);
-        similar_asserts::assert_eq!(heap.abi.i, 0x1111_usize as *const core::ffi::c_void);
+        similar_asserts::assert_eq!(heap.abi.i, crate::ErtsCodePtr::from_addr(0x1111));
         similar_asserts::assert_eq!(heap.abi.current, 0x2222_usize as *const core::ffi::c_void);
         similar_asserts::assert_eq!(heap.abi.flags, pflags::F_FORCE_GC);
         similar_asserts::assert_eq!(heap.abi.def_arg_reg[5].tagged_word(), 4000);

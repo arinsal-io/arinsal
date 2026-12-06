@@ -10,8 +10,11 @@
 mod raw;
 
 pub use arinsal_erts_process::erts_get_scheduler_id;
-pub(crate) use raw::SchedulerSlot;
 pub use raw::{ProcSchedData, SchedDataAddr};
+pub(crate) use raw::{
+    erts_dirty_cpu_scheduler_ix, erts_dirty_cpu_schedulers, erts_dirty_io_scheduler_ix,
+    erts_dirty_io_schedulers, erts_init_scheduler_data, erts_normal_schedulers, erts_scheduler_ix,
+};
 
 use crate::ErtsSchedulerData;
 

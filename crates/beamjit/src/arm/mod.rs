@@ -1314,7 +1314,7 @@ impl OpSink for ModuleCompiler<'_> {
                 function.entry_label = as_u32(operands.first()).unwrap_or(0);
             }
         } else if id == erts_tables::GENOP_NIF_START_0 {
-            state.nif_start().map_err(String::from)?;
+            state.mark_nif().map_err(String::from)?;
             if let Some(function) = self.compiled.last_mut() {
                 function.nif_stub = true;
             }

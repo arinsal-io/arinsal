@@ -332,16 +332,22 @@ impl OpSink for Loader<'_> {
             self.ba
                 .set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
         }
-        if info.name.starts_with("i_func_info")
-            && let Some(name_op) = operands.get(2).filter(|op| op.ty == TAG_A)
-            && let Some(arity_op) = operands.get(3).filter(|op| op.ty == TAG_U)
-        {
-            let function = arinsal_term::global_atoms()
-                .text(arinsal_term::Atom(name_op.val as u32))
-                .unwrap_or("?");
-            let module = self.beam.module.as_str();
-            let arity = arity_op.val;
-            self.function = format!("{module}:{function}/{arity}");
+        if info.name.starts_with("i_func_info") {
+            state.enter_function().map_err(String::from)?;
+            if let Some(name_op) = operands.get(2).filter(|op| op.ty == TAG_A)
+                && let Some(arity_op) = operands.get(3).filter(|op| op.ty == TAG_U)
+            {
+                let function = arinsal_term::global_atoms()
+                    .text(arinsal_term::Atom(name_op.val as u32))
+                    .unwrap_or("?");
+                let module = self.beam.module.as_str();
+                let arity = arity_op.val;
+                self.function = format!("{module}:{function}/{arity}");
+            }
+        } else if info.name == "nif_start" {
+            state.mark_nif().map_err(String::from)?;
+        } else if info.name == "int_code_end" {
+            state.check_function_count().map_err(String::from)?;
         }
         let start = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
         crate::common::raw::assemble_with_literals(self.ba, &state.literals, |ba| {

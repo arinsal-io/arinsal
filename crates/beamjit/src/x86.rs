@@ -399,8 +399,6 @@ pub struct PreparedCode<'a> {
     pub debug_location_index: Vec<Option<u32>>,
     /// `load_hdr`: the prepared code header (`coverage_mode`, `line_coverage_len`, ...).
     pub load_hdr: BeamCodeHeader,
-    /// `load_hdr->are_nifs`: the functions declared `-nifs()`.
-    pub are_nifs: Option<Vec<u8>>,
     /// `coverage`: byte flags or word counters, at a stable address the code counts into.
     pub coverage: Option<Box<[u64]>>,
     /// `line_coverage_valid`.
@@ -509,7 +507,6 @@ pub fn beam_load_prepare_emit<'a>(
         func_line: has_lines.then(|| vec![0; beam.code.function_count as usize]),
         debug_location_index: vec![None; beam.debug_items().map_or(0, |items| items.len())],
         load_hdr,
-        are_nifs: None,
         coverage,
         line_coverage_valid,
         loc_index_to_cover_id,
@@ -640,16 +637,10 @@ impl PreparedCode<'_> {
                 }
             }
             op_nif_start => {
-                state.nif_start()?;
-                let n = self.function_number as usize;
-                if n == 0 {
-                    return Err(emit_err("nif_start outside a function".into()));
-                }
+                state.mark_nif()?;
                 if let Some(function) = self.functions.last_mut() {
                     function.nif_stub = true;
                 }
-                let function_count = self.beam.code.function_count as usize;
-                self.are_nifs.get_or_insert_with(|| vec![0; function_count])[n - 1] = 1;
             }
             op_call_bif_mfa_aaI => {
                 let module = operands[0].val as u32;

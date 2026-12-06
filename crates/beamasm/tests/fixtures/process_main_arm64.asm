@@ -34,9 +34,9 @@
 0080: 4b160116 sub w22, w8, w22
 0084: aa1503e0 mov x0, x21
 0088: 91010261 add x1, x19, #0x40
-008c: -------- mov x8, =copy_in_registers/copy_out_registers
-0090: -------- movk x8, =copy_in_registers/copy_out_registers
-0094: -------- movk x8, =copy_in_registers/copy_out_registers
+008c: -------- mov x8, =copy_out_registers
+0090: -------- movk x8, =copy_out_registers
+0094: -------- movk x8, =copy_out_registers
 0098: d63f0100 blr x8
 009c: 2a1603e2 mov w2, w22
 00a0: f9604668 ldr x8, [x19, #16520]
@@ -72,9 +72,9 @@
 0118: f9204268 str x8, [x19, #16512]
 011c: aa1503e0 mov x0, x21
 0120: 91010261 add x1, x19, #0x40
-0124: -------- mov x8, =copy_in_registers/copy_out_registers
-0128: -------- movk x8, =copy_in_registers/copy_out_registers
-012c: -------- movk x8, =copy_in_registers/copy_out_registers
+0124: -------- mov x8, =copy_in_registers
+0128: -------- movk x8, =copy_in_registers
+012c: -------- movk x8, =copy_in_registers
 0130: d63f0100 blr x8
 0134: b9407ab6 ldr w22, [x21, #120]
 0138: f9005eb6 str x22, [x21, #184]

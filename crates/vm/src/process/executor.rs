@@ -103,7 +103,7 @@ impl crate::CP<'_> {
     // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process), OTP-29.1.1.
     pub(crate) fn set_run_process_entry(&mut self) -> Result<(), VmError> {
         let abi = &mut self.heap_mut().abi;
-        abi.i = crate::beam_jit_main::beam_run_process() as *const _;
+        abi.i = crate::beam_jit_main::beam_run_process();
         abi.arity = 3;
         Ok(())
     }
@@ -155,9 +155,7 @@ impl crate::CP<'_> {
         if !heap.reserve_stack(1)
             || !heap.stack_set(
                 0,
-                crate::proc_create::native_continuation_term(
-                    crate::beam_jit_main::beam_normal_exit(),
-                ),
+                arinsal_term::make_cp(crate::beam_jit_main::beam_normal_exit()),
             )
         {
             return Err(VmError::Unsupported("new process stack".into()));

@@ -239,7 +239,6 @@ pub(crate) fn handle_cla(
         let node = p.sig_cont_mut().remove_nm_sig(node, None);
         destroy_adj_msgq_yield_markers(&mut p.msgq(), &mut progress);
         send_cla_reply(
-            crate::erl_init::erts_globals(),
             p.process().self_pid().expect("a running process has a pid"),
             node,
             Term::atom(arinsal_term::atoms::OK),
@@ -307,7 +306,6 @@ pub(crate) fn handle_cla(
     };
     destroy_adj_msgq_yield_markers(&mut p.msgq(), &mut progress);
     send_cla_reply(
-        crate::erl_init::erts_globals(),
         p.process().self_pid().expect("a running process has a pid"),
         node,
         Term::atom(result),
@@ -438,12 +436,7 @@ fn destroy_adj_msgq_yield_markers(
 /// at once as the reply (`send_cla_reply(c_p, sig, c_p->common.id, req_id_cpy, am_ok)`).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_cla_request) and
 // beam_bif_load.c (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
-pub(crate) fn erts_proc_sig_send_cla_request(
-    runtime: &crate::process::Runtime,
-    sender: &crate::Process,
-    to: Pid,
-    req_id: Term,
-) {
+pub(crate) fn erts_proc_sig_send_cla_request(sender: &crate::Process, to: Pid, req_id: Term) {
     use arinsal_term::message::sigtag;
     let requester = sender.pid();
     let req_id_sz = arinsal_term::size_object(req_id);
@@ -472,7 +465,6 @@ pub(crate) fn erts_proc_sig_send_cla_request(
     if let Err(error) = crate::erts_proc_sig_send_signal_node(sender, to, node, sigtag::OP_ADJ_MSGQ)
     {
         send_cla_reply(
-            runtime,
             requester,
             error.into_node(),
             Term::atom(arinsal_term::atoms::OK),
@@ -483,12 +475,7 @@ pub(crate) fn erts_proc_sig_send_cla_request(
 /// The CLA signal becomes the reply `{copy_literals, ReqId, Result}` to its requester: the
 /// tuple is built in the room left in its heap fragment, and the node is the message.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_cla_reply), OTP-29.1.1.
-fn send_cla_reply(
-    runtime: &crate::process::Runtime,
-    sender: Pid,
-    mut node: MessageNode,
-    result: Term,
-) {
+fn send_cla_reply(sender: Pid, mut node: MessageNode, result: Term) {
     debug_assert!(result.is_immed());
     node.clear_next();
     let Signal::LiteralAreaCopy(cla) = &node.payload else {
@@ -509,9 +496,7 @@ fn send_cla_reply(
         token: Term::atom(arinsal_term::atoms::UNDEFINED),
     });
     node.set_from(sender.into());
-    let scheduler = runtime
-        .scheduler()
-        .expect("a running process has a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     match scheduler.send_node(requester, node) {
         Ok(()) | Err(crate::Error::NoProcess) => {}
         Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
@@ -522,7 +507,6 @@ fn send_cla_reply(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla: exiting), OTP-29.1.1.
 pub(crate) fn handle_cla_exiting(
     entries: &mut MessageQueue<'_>,
-    runtime: &crate::process::Runtime,
     sender: Pid,
     mut node: MessageNode,
 ) {
@@ -530,7 +514,7 @@ pub(crate) fn handle_cla_exiting(
         unreachable!("CLA exit handling consumes the request");
     };
     destroy_adj_msgq_yield_markers(entries, &mut copy.yield_data);
-    send_cla_reply(runtime, sender, node, Term::atom(arinsal_term::atoms::OK));
+    send_cla_reply(sender, node, Term::atom(arinsal_term::atoms::OK));
 }
 
 /// Collect the active literal area and return the system task's reduction cost.
@@ -871,9 +855,7 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
         // Port of erts/emulator/beam/erl_bif_info.c:3515, OTP-29.1.1.
         Some("ets_count") => Some(non_neg(
             p,
-            crate::erl_init::erts_globals()
-                .scheduler()
-                .ok()
+            crate::erl_process::erts_scheduler_if_started()
                 .map(|scheduler| scheduler.erts_ets_table_count())
                 .unwrap_or(0) as u64,
         )),
@@ -1150,9 +1132,7 @@ fn allocator_names(p: &mut crate::CP<'_>) -> Term {
 
 // Port of erts/emulator/beam/erl_bif_info.c:2943 (system_info process_count), OTP-29.1.1.
 fn process_count() -> usize {
-    crate::erl_init::erts_globals()
-        .scheduler_if_started()
-        .map_or(1, |scheduler| scheduler.process_count())
+    crate::erl_process::erts_scheduler_if_started().map_or(1, |scheduler| scheduler.process_count())
 }
 
 pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
@@ -1161,8 +1141,7 @@ pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
     let dump = match selector {
         "info" => format!("Arinsal emulator\nProcesses: {}\n", process_count()),
         "procs" => {
-            let runtime = crate::erl_init::erts_globals();
-            let pids = runtime.process_pids();
+            let pids = crate::process::process_pids();
             let mut dump = String::new();
             for pid in pids {
                 use std::fmt::Write as _;
@@ -2318,8 +2297,7 @@ impl MemorySources {
             atom: global_atoms().memory(),
             code: crate::load::code_table_bytes(),
             persistent_table: process.persistent_terms().table_bytes() as u64,
-            process_table: crate::erl_init::erts_globals()
-                .scheduler()
+            process_table: crate::erl_process::erts_scheduler_if_started()
                 .map_or(0, |scheduler| scheduler.process_table_bytes()),
             port_table: crate::port::erts_port().memory_bytes(),
         }
@@ -2959,12 +2937,11 @@ pub(super) fn cpu_groups_term(p: &mut crate::CP<'_>, pairs: Vec<(i32, i32)>) -> 
 // Port of erts/emulator/beam/bif.c (system_flag_2: `erts_send_warning_to_logger_str` with
 // the caller's group leader), OTP-29.1.1.
 fn send_deprecation_warning(p: &mut crate::CP<'_>, text: &str) {
-    let runtime = crate::erl_init::erts_globals();
     let Some(pid) = p.process().self_pid() else {
         return;
     };
     let group_leader = p.heap().abi.group_leader;
-    crate::utils::send_warning_to_logger_str(runtime, pid, group_leader, text);
+    crate::utils::send_warning_to_logger_str(pid, group_leader, text);
 }
 
 fn warn_deprecated_scheduler_bind(p: &mut crate::CP<'_>) {

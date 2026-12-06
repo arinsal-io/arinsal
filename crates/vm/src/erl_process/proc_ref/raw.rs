@@ -154,35 +154,27 @@ impl Process {
     pub(crate) const SCHEDULER_DATA_OFFSET: usize =
         std::mem::offset_of!(Process, heap.abi.scheduler_data);
 
-    /// `&p->dictionary` from the process address: `Option<ProcDict>` is the nullable
-    /// `ProcDict *` word.
+    /// `&p->dictionary` from the process address: the typed field of struct process.
     #[inline(always)]
     pub(crate) fn dictionary_at(
         p: *const Process,
     ) -> *mut Option<crate::natives::erl_process_dict::ProcDict> {
-        const {
-            assert!(
-                std::mem::size_of::<Option<crate::natives::erl_process_dict::ProcDict>>()
-                    == std::mem::size_of::<*mut ()>()
-            );
-        }
-        p.cast_mut()
-            .wrapping_byte_add(Self::DICTIONARY_OFFSET)
-            .cast()
+        // SAFETY: `p` addresses a live process block; the projection reads nothing.
+        std::cell::UnsafeCell::raw_get(unsafe { &raw const (*p).heap.abi.dictionary })
     }
 
     /// `&p->psd` from the process address.
     #[inline(always)]
     pub(crate) fn psd_at(p: *const Process) -> *mut AtomicPtr<crate::proc_create::raw::ErtsPSD> {
-        p.cast_mut().wrapping_byte_add(Self::PSD_OFFSET).cast()
+        // SAFETY: `p` addresses a live process block; the projection reads nothing.
+        unsafe { &raw mut (*p.cast_mut()).heap.abi.psd }
     }
 
     /// `p->dictionary`, read by the MAIN holder or the single owner.
     #[inline(always)]
     pub(crate) fn dictionary(&self) -> &Option<crate::natives::erl_process_dict::ProcDict> {
-        // SAFETY: the word is a nullable `ProcDict *` (the `Option` niche), initialized null by
-        // the prefix and written only under MAIN, which the reader holds or excludes.
-        unsafe { &*Self::dictionary_at(self) }
+        // SAFETY: the field is written only under MAIN, which the reader holds or excludes.
+        unsafe { &*self.heap.abi.dictionary.get() }
     }
 
     /// `p->dictionary` of a process held mutably.
@@ -190,23 +182,19 @@ impl Process {
     pub(crate) fn dictionary_mut(
         &mut self,
     ) -> &mut Option<crate::natives::erl_process_dict::ProcDict> {
-        // SAFETY: as for `dictionary`; `&mut self` excludes every other reference.
-        unsafe { &mut *Self::dictionary_at(self) }
+        self.heap.abi.dictionary.get_mut()
     }
 
-    /// `p->psd`: the atomic `ErtsPSD *` word.
+    /// `p->psd`: the atomic `ErtsPSD *` word, readable from any thread.
     #[inline(always)]
     pub(crate) fn psd(&self) -> &AtomicPtr<crate::proc_create::raw::ErtsPSD> {
-        // SAFETY: `AtomicPtr<T>` has the layout of `AtomicPtr<()>` for sized `T`, and the word
-        // is atomic, so a shared view from any thread is sound.
-        unsafe { &*Self::psd_at(self) }
+        &self.heap.abi.psd
     }
 
     /// `p->psd` of a process held mutably.
     #[inline(always)]
     pub(crate) fn psd_mut(&mut self) -> &mut AtomicPtr<crate::proc_create::raw::ErtsPSD> {
-        // SAFETY: as for `psd`; `&mut self` excludes every other reference.
-        unsafe { &mut *Self::psd_at(self) }
+        &mut self.heap.abi.psd
     }
 
     /// `&p->scheduler_data` from the process address: `ProcSchedData` is a transparent
@@ -678,7 +666,7 @@ impl Process {
     /// Flush postponed trace messages with MAIN held.
     // Port of erts/emulator/beam/erl_trace.c (erts_flush_trace_messages), OTP-29.1.1.
     pub fn erts_flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
-        esdp.run_queue.flush_trace_messages(self, esdp.local())
+        crate::erl_process::erl_trace::flush_trace_messages(self, esdp.as_normal())
     }
 }
 
@@ -1024,25 +1012,14 @@ pub(crate) fn code_location(process: &Process) -> (usize, usize) {
     )
 }
 
-/// `p->psd`: the task's `AtomicPtr<ErtsPSD>` field at `Process::PSD_OFFSET` from `c_p`, reached
-/// without the main lock (erts reads `p->psd` with `erts_atomic_read_nob` under whatever lock
-/// the slot needs).
+/// `p->psd`, reached without the main lock (erts reads `p->psd` with
+/// `erts_atomic_read_nob` under whatever lock the slot needs).
 ///
 /// Port of erts/emulator/beam/erl_process.h:2307-2325 (erts_psd_get: `p->psd`), OTP-29.1.1.
 pub(crate) fn psd(
     process: &Process,
 ) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
-    let offset = crate::Process::PSD_OFFSET;
-    let psd = std::ptr::from_ref(process)
-        .cast::<u8>()
-        .wrapping_add(offset)
-        .cast::<std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>>();
-    // SAFETY: the task is the first member of the process struct (asserted above) and its
-    // implementation declares an `AtomicPtr<ErtsPSD>` field at `PSD_OFFSET`, written in place
-    // before publication. The field is only accessed atomically (its slots too), so a shared
-    // reference to it is valid for as long as `process` is borrowed, as `common_id` and the
-    // prefix state word are read by other threads.
-    Some(unsafe { &*psd })
+    Some(&process.heap.abi.psd)
 }
 
 /// `Process.common.tracee.first_ref`. Any process lock protects a read, and all protect a write.
@@ -1284,14 +1261,14 @@ impl Process {
 
     // Port of erts/emulator/beam/erl_process.c:9726-9735 (erts_schedule), OTP-29.1.1.
     #[inline]
-    pub(crate) fn schedule_out_locks(&self, esdp: &crate::ErtsSchedulerData) {
+    pub(crate) fn schedule_out_locks(&self) {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
         let lck = self.sig_inq().proc_lock();
         flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
         // SAFETY: TRACE protects the queue and this borrow ends before any lock release.
         if !unsafe { &*trace_msg_q_at(self.sig_inq()) }.is_empty() {
             flags::erts_proc_unlock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
-            esdp.run_queue.schedule_flush_trace_messages(self, true);
+            crate::erl_process::erl_trace::schedule_flush_trace_messages(self, true);
             flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
         }
         #[cfg(debug_assertions)]

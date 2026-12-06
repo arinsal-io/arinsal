@@ -113,35 +113,40 @@ fn finish(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     trap_export: impl FnOnce() -> &'static arinsal_term::ExportEntry,
-    result: Result<arinsal_term::Term, u64>,
+    result: Result<arinsal_term::Term, EtsError>,
 ) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(freason) => db_bif_fail(c_p, reg, freason, trap_export),
+        Err(error) => db_bif_fail(c_p, reg, error, trap_export),
     }
 }
 
 /// `BIF_RET` / `BIF_ERROR` of an ETS body that does not lock a table (cannot busy-trap).
 #[inline(always)]
-fn finish_no_trap(c_p: *mut ProcessHeader, result: Result<arinsal_term::Term, u64>) -> u64 {
+fn finish_no_trap(c_p: *mut ProcessHeader, result: Result<arinsal_term::Term, EtsError>) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(freason) => crate::natives::bif::bif_error(c_p, freason),
+        Err(error) => {
+            let freason = ets::db_error_freason(crate::CP::bif_p(c_p).heap_mut(), error);
+            crate::natives::bif::bif_error(c_p, freason)
+        }
     }
 }
 
-/// `db_bif_fail`: if `freason == TRAP`, `ERTS_BIF_PREP_TRAP(BIF_TRAP_EXPORT(bix), p, arity)`;
-/// otherwise `p->freason = freason; return THE_NON_VALUE`. A cause the failure names is
-/// already in `p->fvalue`.
+/// `db_bif_fail(p, freason__, ..)`: the typed code (`DB_ERROR_*`, the `freason__` of the BIF) is
+/// mapped to `freason`; if it is `TRAP`, `ERTS_BIF_PREP_TRAP(BIF_TRAP_EXPORT(bix), p, arity)`;
+/// otherwise `p->freason = freason; return THE_NON_VALUE`. A cause the failure names goes
+/// to `p->fvalue`.
 // Port of erts/emulator/beam/erl_db.c:102-115 (db_bif_fail) and bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
 fn db_bif_fail(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    freason: u64,
+    error: EtsError,
     trap_export: impl FnOnce() -> &'static arinsal_term::ExportEntry,
 ) -> u64 {
+    let freason = ets::db_error_freason(crate::CP::bif_p(c_p).heap_mut(), error);
     if freason == arinsal_term::exc::TRAP {
         return db_bif_fail_trap(c_p, reg, trap_export());
     }
@@ -197,10 +202,10 @@ fn ets_insert_2_list_driver<const NEW: bool>(
     match ets::insert_list(p, NEW, tid, objects, state.as_ref()) {
         Ok(ets::ListInsert::Value(value)) => crate::native_hooks::raw(value),
         Ok(ets::ListInsert::Trap(owner)) => trap_list(p, NEW, tid, owner, state.map(|_| list)),
-        Err(freason) => {
+        Err(error) => {
             // `ERTS_BIF_ERROR_TRAPPED2(p, freason, BIF_TRAP_EXPORT(bix), ctx->tid, ctx->list)`.
             crate::bif_table::set_bif_arg(reg, 1, objects);
-            db_bif_fail(c_p, reg, freason, || {
+            db_bif_fail(c_p, reg, error, || {
                 crate::bif_table::trap_export(insert_bif_number(NEW))
             })
         }
@@ -430,8 +435,7 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
         let mut heap = ProcessHeapHandle(p.heap_mut());
         let binaries = table.lookup_binary_info(x[1], &mut heap)?;
         Ok(TermBuilder::new(&mut heap).list_from_iter(binaries))
-    })
-    .map_err(|error| ets::binary_info_err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -454,8 +458,7 @@ pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64,
         Ok(table
             .raw_first(&mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -474,8 +477,7 @@ pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         Ok(table
             .raw_next(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -518,8 +520,7 @@ pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         Ok(table
             .slot(slot, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -538,8 +539,7 @@ pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         Ok(table
             .edge(false, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -558,8 +558,7 @@ pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         Ok(table
             .edge(true, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -581,8 +580,7 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         Ok(table
             .next(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -604,8 +602,7 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         Ok(table
             .prev(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -649,11 +646,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
                 return Ok(if named { x[1] } else { x[0] });
             }
         }
-    })()
-    .map_err(|error| match error {
-        EtsError::NameTaken => ets::badarg(),
-        error => ets::err(p.heap_mut(), error),
-    });
+    })();
     finish(
         c_p,
         reg,
@@ -694,9 +687,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         ets::db_get_info_table(p, x[0], |table, p| {
             let key = x[1].as_atom().ok_or_else(ets::badarg)?;
             let mut heap = ProcessHeapHandle(p.heap_mut());
-            table
-                .info_item(table.common(), key, Term::atom(atoms::NONAME), &mut heap)
-                .map_err(|error| ets::err(&mut *heap.0, error))
+            table.info_item(table.common(), key, Term::atom(atoms::NONAME), &mut heap)
         })
     })
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
@@ -766,9 +757,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
             }
             let heir = heir.map(|heir| {
                 heir.and_then(|(pid, pid_term, data)| {
-                    crate::erl_init::erts_globals()
-                        .scheduler()
-                        .expect("ETS runs on a scheduler")
+                    crate::erl_process::erts_scheduler()
                         .heir_started_interval(pid)
                         .map(|started_interval| Heir {
                             pid: pid_term,
@@ -781,8 +770,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
             table.write_guard().set_access_options(protection, heir)?;
             Ok(Term::atom(atoms::TRUE))
         },
-    )
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    );
     finish(
         c_p,
         reg,
@@ -820,8 +808,7 @@ pub(crate) extern "C" fn ets_first_lookup_1(
             None => Ok(Term::atom(atoms::EOT)),
             Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
         }
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -841,8 +828,7 @@ pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u6
             None => Ok(Term::atom(atoms::EOT)),
             Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
         }
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -865,8 +851,7 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
             None => Ok(Term::atom(atoms::EOT)),
             Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
         }
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -889,8 +874,7 @@ pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
             None => Ok(Term::atom(atoms::EOT)),
             Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
         }
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,
@@ -913,8 +897,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
         if x[1] == Term::atom(atoms::TRUE) {
             ets::db_get_read_table(p, x[0], |table, p| {
                 Ok(ets::fix_table(p, &table, table.common(), caller))
-            })
-            .map_err(|error| ets::err(p.heap_mut(), error))??;
+            })??;
         } else {
             ets::db_get_table(p, x[0], false, ets::db_lock_write_rec, |_, table, p| {
                 if x[1] != Term::atom(atoms::FALSE) {
@@ -923,8 +906,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
                 ets::with_current_fixed_tables(p.process().psd(), |process_fixations| {
                     ets::unfix_table_locked(table, caller, process_fixations)
                 })
-            })
-            .map_err(|error| ets::err(p.heap_mut(), error))?;
+            })?;
         }
         Ok(Term::atom(atoms::TRUE))
     })();
@@ -951,8 +933,7 @@ pub(crate) extern "C" fn ets_delete_object_2(
             ets::TableGuard::Write(table) => table.delete_object(x[1])?,
         }
         Ok(Term::atom(atoms::TRUE))
-    })
-    .map_err(|error| ets::err(p.heap_mut(), error));
+    });
     finish(
         c_p,
         reg,

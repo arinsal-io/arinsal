@@ -12,9 +12,9 @@
 
 use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MIN_SIZE};
 use crate::erl_process::{ERTS_DEFAULT_SPO_FLAGS, SPO_ASYNC_DIST, SPO_OFF_HEAP_MSGQ};
-use crate::natives::bif::{bif_badarg, bif_error};
+use crate::natives::bif::{bif_badarg, erts_bif_prep_error};
 use crate::proc_create::AliasMode;
-use crate::process::{MaxHeap, Message, Runtime};
+use crate::process::{MaxHeap, Message};
 use crate::{Pid, Priority};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
@@ -134,7 +134,6 @@ pub(crate) enum ParseResult {
 // Port of erts/emulator/beam/erl_process.c:12222 (erts_parse_spawn_opts), OTP-29.1.1.
 pub(crate) fn erts_parse_spawn_opts(
     sop: &mut ErlSpawnOpts,
-    runtime: &Runtime,
     opts_list: Term,
     mut tag: Option<&mut Term>,
     message_opt: bool,
@@ -164,7 +163,7 @@ pub(crate) fn erts_parse_spawn_opts(
                 priority: false,
             });
         } else if let Some((key, val)) = crate::natives::proc::tuple2(arg) {
-            if !parse_tuple_option(sop, runtime, key, val, tag.as_deref_mut(), message_opt) {
+            if !parse_tuple_option(sop, key, val, tag.as_deref_mut(), message_opt) {
                 bad = true;
             }
         } else {
@@ -187,7 +186,6 @@ pub(crate) fn erts_parse_spawn_opts(
 /// One `{Key, Value}` option of `erts_parse_spawn_opts`; `false` is `result = -1`.
 fn parse_tuple_option(
     sop: &mut ErlSpawnOpts,
-    runtime: &Runtime,
     arg: Term,
     val: Term,
     tag: Option<&mut Term>,
@@ -250,9 +248,7 @@ fn parse_tuple_option(
     } else if arg == atom(atoms::SCHEDULER) && val.as_small().is_some() {
         sop.use_args = true;
         let scheduler = val.as_small().unwrap_or(-1);
-        let schedulers = runtime
-            .scheduler()
-            .ok()
+        let schedulers = crate::erl_process::erts_scheduler_if_started()
             .map_or(0, |scheduler| scheduler.scheduler_count());
         if scheduler < 0 || schedulers < scheduler as usize {
             return false;
@@ -513,7 +509,7 @@ pub(crate) fn erts_send_local_spawn_reply(
             .map_err(|error| VmError::Unsupported(format!("spawn reply: {error:?}")))?
     };
     let mut envelope = Message::copy_from(message)?;
-    let scheduler = crate::erl_init::erts_globals().scheduler()?;
+    let scheduler = crate::erl_process::try_erts_scheduler()?;
     let sent = if let Some(child) = child {
         if token != Term::NIL {
             // `token_copy = copy_struct(token, ...)`, traced as sent, then
@@ -544,8 +540,7 @@ fn create_child(
     let (module, function, args) = call;
     // `p->u.initial`: the spawned MFA, or `so->mfa` of a spawn_request.
     let (m, f, arity) = so.mfa.unwrap_or(mfa);
-    let runtime = crate::erl_init::erts_globals();
-    let scheduler = runtime.scheduler()?;
+    let scheduler = crate::erl_process::try_erts_scheduler()?;
     let parent_probe = p.proc_ptr();
     // `SPO_USE_ARGS`: the parsed values; otherwise H_MIN_SIZE, BIN_VH_MIN_SIZE, H_MAX_SIZE and
     // erts_max_gen_gcs.
@@ -688,7 +683,6 @@ fn create_child(
         // alloc_process logs this before setting SYSTEM_LIMIT when the process table is full.
         Err(crate::SpawnInitError::Table(_)) => {
             crate::utils::send_error_to_logger_str(
-                runtime,
                 parent_pid,
                 group_leader,
                 "Too many processes\n",
@@ -784,10 +778,7 @@ pub(crate) extern "C" fn erts_internal_request_system_task_3(
 ) -> u64 {
     let [target, priority, operation] = crate::bif_table::bif_args::<3>(reg);
     let requester = crate::CP::bif_p(c_p.cast()).proc_ptr().pid().into();
-    match request_system_task(c_p.cast(), requester, target, priority, operation) {
-        Ok(term) => term.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+    request_system_task(c_p.cast(), requester, target, priority, operation).word()
 }
 
 /// `erts_internal:request_system_task/4`.
@@ -798,10 +789,7 @@ pub(crate) extern "C" fn erts_internal_request_system_task_4(
     _i: u64,
 ) -> u64 {
     let [requester, target, priority, operation] = crate::bif_table::bif_args::<4>(reg);
-    match request_system_task(c_p.cast(), requester, target, priority, operation) {
-        Ok(term) => term.word(),
-        Err(freason) => bif_error(c_p, freason),
-    }
+    request_system_task(c_p.cast(), requester, target, priority, operation).word()
 }
 
 /// Queue one `ErtsProcSysTask` request and send its result to `requester`.
@@ -812,15 +800,15 @@ fn request_system_task(
     target: Term,
     priority: Term,
     operation: Term,
-) -> Result<Term, u64> {
-    let badarg = || arinsal_term::exc::EXC_BADARG;
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p.cast());
+    let badarg = |p: &mut crate::CP<'_>| erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     let target_pid = Pid::from_term(target);
     if target_pid.is_none()
         && !crate::dist::ctl_external_pid(target)
             .is_some_and(|node| node == arinsal_term::this_node().0)
     {
-        return Err(badarg());
+        return badarg(p);
     }
     let priority = match priority.as_atom() {
         Some(atoms::INHERIT) => crate::Priority::from_index(crate::psflg::usr_prio(
@@ -832,21 +820,21 @@ fn request_system_task(
         Some(atoms::HIGH) => crate::Priority::High,
         Some(atoms::NORMAL) => crate::Priority::Normal,
         Some(atoms::LOW) => crate::Priority::Low,
-        _ => return Err(badarg()),
+        _ => return badarg(p),
     };
     let Some((arity, [req_type, req_id, arg0, arg1])) =
         crate::natives::raw::tuple_prefix::<4>(operation)
     else {
-        return Err(badarg());
+        return badarg(p);
     };
     if !(2..=2 + crate::ERTS_MAX_PROC_SYS_TASK_ARGS).contains(&arity) {
-        return Err(badarg());
+        return badarg(p);
     }
     let op = match req_type.as_atom() {
         Some(atoms::GARBAGE_COLLECT) => match arg0.as_atom() {
             Some(atoms::MAJOR) => crate::signals::RemoteOp::CollectMajor,
             Some(atoms::MINOR) => crate::signals::RemoteOp::CollectMinor,
-            _ => return Err(badarg()),
+            _ => return badarg(p),
         },
         Some(atoms::CHECK_PROCESS_CODE) if arg0.as_atom().is_some() => {
             crate::signals::RemoteOp::CheckProcessCode
@@ -854,7 +842,7 @@ fn request_system_task(
         Some(_) if req_type == crate::atom_cache::put("system_task_test") => {
             crate::signals::RemoteOp::SystemTaskTest
         }
-        _ => return Err(badarg()),
+        _ => return badarg(p),
     };
     let arg = [
         if arity >= 3 { arg0 } else { Term::NON_VALUE },
@@ -868,7 +856,5 @@ fn request_system_task(
         req_id,
         arg,
     );
-    Ok(crate::signals::submit_sys_task(
-        c_p, target_pid, priority, task, operation,
-    ))
+    crate::signals::submit_sys_task(c_p, target_pid, priority, task, operation)
 }

@@ -14,6 +14,8 @@ pub mod erl_code_staged;
 mod erl_init;
 mod erl_init_nif_atoms;
 pub mod erl_iolist;
+pub mod erl_process_dict;
+pub mod erl_process_psd;
 pub mod erl_term;
 pub mod exc;
 mod fun;
@@ -59,8 +61,7 @@ pub use bits::{
     BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
     binary_memory_bytes, binary_owner, binary_span, bitstring_magic_binary, is_match_context,
     is_writable_binary, match_position, set_match_position, sub_bits_flags, writable_bytes_mut,
-    writable_capacity, writable_extend_private, writable_finalize, writable_gc_visit,
-    writable_resize_private,
+    writable_capacity, writable_extend_private, writable_finalize, writable_resize_private,
 };
 pub use copy::{
     SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
@@ -119,12 +120,7 @@ pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_
 pub use literal::{ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas};
 pub use literal_decode::decode_literal;
 pub use magic::{magic_handle, magic_handle_owner};
-/// Whether a word has the continuation-pointer tag bits used by erts.
-// Port of erts/emulator/beam/erl_term.h:1375-1379 (`is_CP`), OTP-29.1.1.
-#[inline]
-pub const fn is_cp(word: u64) -> bool {
-    word & 3 == 0
-}
+pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
     ERL_NODE_SYSNAME_OFFSET, ErlNode, Node, erts_this_node_addr, find_node_refc,

@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{Event, Inner, Local, Pid, ProcRef, Process, Scheduler, erts_proc, mailbox::psflg};
+use super::{
+    ErtsSchedulerData, Event, Pid, ProcRef, Process, Scheduler, erts_proc, erts_thr_progress,
+    mailbox::psflg, schedule_generic_sys_task_inner,
+};
 use crate::sig_queue::SignalQueue;
 use arinsal_term::Term;
 
@@ -151,8 +154,7 @@ impl Scheduler {
             let mut messages = SignalQueue::new_unbound();
             messages.init();
             messages.push_back_node(message);
-            self.inner
-                .queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
+            queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
             return;
         }
         // erl_nif.c (enif_send): `ERL_MESSAGE_TOKEN(mp) = am_undefined`.
@@ -163,123 +165,110 @@ impl Scheduler {
         } else {
             tracee.trace_msg_q(&mut queue).insert(receiver, message);
             drop(queue);
-            self.inner.schedule_flush_trace_messages(tracee, false);
+            schedule_flush_trace_messages(tracee, false);
         }
     }
 }
 
-impl Inner {
-    // Port of erts/emulator/beam/erl_process.c:11705 (erts_schedule_flush_trace_messages),
-    // OTP-29.1.1. Dirty-running tracees are also serviced by ordinary scheduler 1's aux work.
-    pub(crate) fn schedule_flush_trace_messages(&self, tracee: &Process, force_on_proc: bool) {
-        let pid = tracee.pid();
-        let state = tracee.proc_state();
-        const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
-        if force_on_proc || state.load(Ordering::Relaxed) & DIRTY_RUNNING == 0 {
-            self.schedule_generic_sys_task(pid, None, crate::signals::flush_trace_messages_task);
-            if force_on_proc || state.load(Ordering::SeqCst) & DIRTY_RUNNING == 0 {
-                return;
-            }
+// Port of erts/emulator/beam/erl_process.c:11705 (erts_schedule_flush_trace_messages),
+// OTP-29.1.1. Dirty-running tracees are also serviced by ordinary scheduler 1's aux work.
+pub(crate) fn schedule_flush_trace_messages(tracee: &Process, force_on_proc: bool) {
+    let pid = tracee.pid();
+    let state = tracee.proc_state();
+    const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
+    if force_on_proc || state.load(Ordering::Relaxed) & DIRTY_RUNNING == 0 {
+        schedule_generic_sys_task_inner(pid, None, crate::signals::flush_trace_messages_task);
+        if force_on_proc || state.load(Ordering::SeqCst) & DIRTY_RUNNING == 0 {
+            return;
         }
-        raw::schedule_flush_dirty_trace_messages(pid);
     }
+    raw::schedule_flush_dirty_trace_messages(pid);
+}
 
-    // Port of erts/emulator/beam/erl_message.c:528-560 (erts_queue_proc_message[s]), OTP-29.1.1.
-    fn queue_trace_messages<'a>(
-        &self,
-        sender: Option<Pid>,
-        target: &'a crate::ProcRef,
-        messages: &mut SignalQueue<crate::Event>,
-        num_msgs: usize,
-        msgq: Option<crate::MsgqLock<'a>>,
-        local: Option<&Local>,
-    ) {
-        if sender == Some(target.pid()) {
-            target.set_maybe_self_sigs();
-        }
-        let pending = if msgq.is_some() && sender.is_some() {
-            super::with_pending_slot(local, |slot| slot.take_for(target.id())).flatten()
-        } else {
-            local.and_then(|local| local.pending_signal.take_for(target.id()))
-        };
-        let mut chain;
-        let messages = if let Some(pending) = pending {
-            chain = SignalQueue::new_unbound();
-            chain.init();
-            chain.push_back_node(pending);
-            chain.append(messages);
-            &mut chain
-        } else {
-            messages
-        };
-        let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
-        let nonmsg = messages.has_non_messages();
-        match target
-            .sig_inq()
-            .queue_messages(target.proc_state(), from, messages, num_msgs, msgq)
-        {
-            Some(state) if nonmsg => target.erts_proc_notify_new_sig(state, psflg::ACTIVE),
-            Some(_) => target.erts_proc_notify_new_message(0),
-            None if nonmsg => {
-                // erl_message.c::queue_messages restores the prepended pending signal
-                // before cleaning up the messages to an exiting receiver.
-                let pending = messages
-                    .pop_front_signal()
-                    .expect("prepended pending signal");
-                let previous =
-                    super::with_pending_slot(local, |slot| slot.replace(target.pid(), pending))
-                        .expect("a pending signal belongs to a normal scheduler");
-                debug_assert!(previous.is_none());
-            }
-            None => {}
-        }
+// Port of erts/emulator/beam/erl_message.c:528-560 (erts_queue_proc_message[s]), OTP-29.1.1.
+fn queue_trace_messages<'a>(
+    sender: Option<Pid>,
+    target: &'a crate::ProcRef,
+    messages: &mut SignalQueue<crate::Event>,
+    num_msgs: usize,
+    msgq: Option<crate::MsgqLock<'a>>,
+    esdp: Option<&ErtsSchedulerData>,
+) {
+    if sender == Some(target.pid()) {
+        target.set_maybe_self_sigs();
     }
+    let pending = if msgq.is_some() && sender.is_some() {
+        super::with_pending_slot(esdp, |slot| slot.take_for(target.id())).flatten()
+    } else {
+        esdp.and_then(|esdp| esdp.pending_signal.take_for(target.id()))
+    };
+    let mut chain;
+    let messages = if let Some(pending) = pending {
+        chain = SignalQueue::new_unbound();
+        chain.init();
+        chain.push_back_node(pending);
+        chain.append(messages);
+        &mut chain
+    } else {
+        messages
+    };
+    let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
+    let nonmsg = messages.has_non_messages();
+    match target
+        .sig_inq()
+        .queue_messages(target.proc_state(), from, messages, num_msgs, msgq)
+    {
+        Some(state) if nonmsg => target.erts_proc_notify_new_sig(state, psflg::ACTIVE),
+        Some(_) => target.erts_proc_notify_new_message(0),
+        None if nonmsg => {
+            // erl_message.c::queue_messages restores the prepended pending signal
+            // before cleaning up the messages to an exiting receiver.
+            let pending = messages
+                .pop_front_signal()
+                .expect("prepended pending signal");
+            let previous =
+                super::with_pending_slot(esdp, |slot| slot.replace(target.pid(), pending))
+                    .expect("a pending signal belongs to a normal scheduler");
+            debug_assert!(previous.is_none());
+        }
+        None => {}
+    }
+}
 
-    pub(crate) fn flush_trace_messages(&self, tracee: &Process, local: Option<&Local>) -> i32 {
-        raw::flush(tracee, |receiver, messages, num_msgs| {
-            let queue = |target: &crate::ProcRef| {
-                if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
-                    return false;
-                }
-                self.queue_trace_messages(
-                    Some(tracee.pid()),
-                    target,
-                    messages,
-                    num_msgs,
-                    None,
-                    local,
-                );
-                true
-            };
-            if crate::thr_progress::is_managed_thread_of(&self.progress) {
-                erts_proc()
-                    .with_live_managed(receiver, queue)
-                    .unwrap_or(false)
-            } else {
-                erts_proc().with_live(receiver, queue).unwrap_or(false)
+pub(crate) fn flush_trace_messages(tracee: &Process, esdp: Option<&ErtsSchedulerData>) -> i32 {
+    raw::flush(tracee, |receiver, messages, num_msgs| {
+        let queue = |target: &crate::ProcRef| {
+            if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
+                return false;
             }
-        })
-    }
+            queue_trace_messages(Some(tracee.pid()), target, messages, num_msgs, None, esdp);
+            true
+        };
+        if crate::thr_progress::is_managed_thread_of(erts_thr_progress()) {
+            erts_proc()
+                .with_live_managed(receiver, queue)
+                .unwrap_or(false)
+        } else {
+            erts_proc().with_live(receiver, queue).unwrap_or(false)
+        }
+    })
 }
 
 // Port of erts/emulator/beam/erl_process.c:11684 (flush_dirty_trace_messages), OTP-29.1.1.
 fn flush_dirty_trace_messages(arg: *mut std::ffi::c_void) {
     let pid = Pid::from_pixdata(arg.addr() as u64 >> 4);
-    crate::erts_get_scheduler_data(|esdp| {
-        let inner = &esdp.run_queue;
-        if let Some(proc) = erts_proc().lookup(pid) {
-            let _main = proc.lock_main();
-            if proc.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-                inner.flush_trace_messages(&proc, None);
-            }
+    if let Some(proc) = erts_proc().lookup(pid) {
+        let _main = proc.lock_main();
+        if proc.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+            flush_trace_messages(&proc, None);
         }
-    });
+    }
 }
 
 impl Process {
     /// Drain `p->trace_msg_q` with MAIN held.
     // Port of erts/emulator/beam/erl_nif.c (erts_flush_trace_messages), OTP-29.1.1.
     pub fn flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
-        esdp.run_queue.flush_trace_messages(self, esdp.local())
+        flush_trace_messages(self, esdp.as_normal())
     }
 }

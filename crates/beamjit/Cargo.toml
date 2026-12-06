@@ -28,9 +28,3 @@ arinsal_loader.workspace = true
 
 [build-dependencies]
 arinsal_beamops = { path = "../beamops" }
-
-[dev-dependencies]
-arinsal_difftest.workspace = true
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
-similar-asserts = "2"
-arinsal_beamasm = { path = "../beamasm", features = ["test-runtime-stubs"] }

@@ -141,6 +141,7 @@ run1() ->
         {exit3_badopt, catching(fun() -> M:exit(Dead, x, [bad]) end)},
         {exit_bad, catching(fun() -> M:exit(foo, x) end)},
         {exit_ref, catching(fun() -> M:exit(make_ref(), x) end)},
+        {exit_magic_ref, catching(fun() -> M:exit(atomics:new(1, []), x) end)},
         {exit_signal2_self, outcome(fun() ->
             process_flag(trap_exit, true), true = M:exit_signal(self(), boom), exit(msgs()) end)},
         {exit_signal2_self_untrapped, outcome(fun() ->

@@ -116,7 +116,6 @@ impl<'a> LoaderState<'a> {
             beam,
             literals,
             BeamOpAllocator::default(),
-            None,
             debugger_flags,
             bif_imports,
         )
@@ -162,17 +161,17 @@ impl<'a> LoaderState<'a> {
         Ok(self.function_number)
     }
 
-    /// `op_nif_start` in `beam_load_emit_op`: marks the current function a NIF. The first one
-    /// allocates `are_nifs`; until then every function counts as one (`i_nif_padding`).
-    // Port of erts/emulator/beam/jit/asm_load.c:650-660 (beam_load_emit_op, op_nif_start),
+    /// Records `op_nif_start` for the current function (`stp->load_hdr->are_nifs[stp->function_number - 1] = 1`).
+    // Port of erts/emulator/beam/jit/asm_load.c:651-661 (beam_load_emit_op, op_nif_start),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn nif_start(&mut self) -> Result<(), Box<str>> {
+    pub fn mark_nif(&mut self) -> Result<(), Box<str>> {
+        let n = self.function_number;
         let count = self.beam.code.function_count as usize;
-        let Some(index) = self.function_number.checked_sub(1).filter(|&i| i < count) else {
-            return Err("nif_start outside a function".into());
-        };
-        self.are_nifs.get_or_insert_with(|| vec![false; count])[index] = true;
+        if n == 0 || n > count {
+            return Err(err_nif_start_outside_function());
+        }
+        self.are_nifs.get_or_insert_with(|| vec![false; count])[n - 1] = true;
         Ok(())
     }
 
@@ -211,7 +210,6 @@ impl<'a> LoaderState<'a> {
         beam: &'a BeamFile,
         literals: BeamFileLiterals,
         ops: BeamOpAllocator,
-        are_nifs: Option<Vec<bool>>,
         debugger_flags: u64,
         bif_imports: Vec<Option<BifImport>>,
     ) -> Option<Self> {
@@ -259,7 +257,7 @@ impl<'a> LoaderState<'a> {
             lambda_literals,
             literals,
             may_load_nif,
-            are_nifs,
+            are_nifs: None,
             function_number: 0,
             debugger_flags,
             atoms,
@@ -323,6 +321,12 @@ fn err_too_many_functions(count: usize) -> Box<str> {
 #[inline(never)]
 fn err_too_few_functions(seen: usize, count: usize) -> Box<str> {
     format!("too few functions ({seen}) in module (header said {count})").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_nif_start_outside_function() -> Box<str> {
+    "nif_start outside a function".into()
 }
 
 #[cold]

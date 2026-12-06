@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 // Port of erts/emulator/beam/dist.c (erts_processes_monitoring_nodes, nodes_monitor_info), OTP-29.1.1.
 pub(crate) fn erts_processes_monitoring_nodes(p: &mut crate::CP<'_>) -> Term {
     use super::{NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_VISIBLE};
-    let Ok(scheduler) = crate::erl_init::erts_globals().scheduler() else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
     };
     let mut result = Term::NIL;

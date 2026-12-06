@@ -116,10 +116,10 @@ fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
     let stack_start = p.heap.abi.hend;
     // beamasm_init publishes these continuations before schedulers start. As in erts,
     // the frame comparisons use those same addresses for the entire walk.
-    let return_trace = beam_return_trace();
-    let exception_trace = beam_exception_trace();
-    let call_trace_return = beam_call_trace_return();
-    let return_to_trace = beam_return_to_trace();
+    let return_trace = beam_return_trace().addr();
+    let exception_trace = beam_exception_trace().addr();
+    let call_trace_return = beam_call_trace_return().addr();
+    let return_to_trace = beam_return_to_trace().addr();
     while ptr < stack_start && trace.depth() < max_depth {
         let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
         if arinsal_term::is_cp(word) {
@@ -448,7 +448,7 @@ fn erts_build_stacktrace(
     );
     let trace = crate::raw::stacktrace::StackTrace::initialize_temporary(&mut trace, max_depth);
     if include_i && max_depth > 0 {
-        let i = c_p.heap().abi.i as usize;
+        let i = c_p.heap().abi.i.addr();
         if i != 0 {
             trace.push(i);
         }

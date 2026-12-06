@@ -1232,15 +1232,9 @@ mod tests {
                     value = (value & !(0xffff << shift)) | (imm(chunk).unwrap() << shift);
                     end += 1;
                 }
-                // Stubs with the same body may share one address (merged functions).
-                let names = symbols
-                    .iter()
-                    .filter(|(_, a)| *a as u64 == value)
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if !names.is_empty() {
-                    let name = &names;
+                if let Some((name, _)) =
+                    symbols.iter().find(|(_, address)| *address as u64 == value)
+                {
                     for (i, (offset, _)) in lines[index..end].iter().enumerate() {
                         let op = if i == 0 { "mov" } else { "movk" };
                         out.push((*offset, "--------".into(), format!("{op} {reg}, ={name}")));

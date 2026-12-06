@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn identifiers_round_trip() {
-        crate::boot::test_runtime();
+        crate::boot::init_test_node();
         let pid = mk_pid((7 << 28) | 5);
         assert_eq!(pid_data(pid), Some((7 << 28) | 5));
         assert_eq!(port_id(pid), None);

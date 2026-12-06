@@ -23,6 +23,8 @@ struct State {
     local: *mut ErtsSysMsgQ,
     free: *mut ErtsSysMsgQ,
     wait: bool,
+    /// `active_sched` in `erl_trace.c:396`, guarded by `smq_mtx`.
+    active_sched: usize,
 }
 
 pub(in crate::erl_trace) struct SysMessageQueue {
@@ -45,6 +47,7 @@ pub(in crate::erl_trace) static SYS_MESSAGE_QUEUE: SysMessageQueue = SysMessageQ
         local: ptr::null_mut(),
         free: ptr::null_mut(),
         wait: false,
+        active_sched: 0,
     }),
     pool: UnsafeCell::new([const { MaybeUninit::uninit() }; PRE_ALLOCATED]),
 };
@@ -108,6 +111,23 @@ impl QueueLock {
 
     pub(in crate::erl_trace) fn signal(&self) {
         self.queue.cnd().signal();
+    }
+
+    // Port of erts/emulator/beam/erl_trace.c:399 (erts_system_profile_setup_active_schedulers),
+    // OTP-29.1.1.
+    pub(in crate::erl_trace) fn set_active_sched(&mut self, count: usize) {
+        self.state().active_sched = count;
+    }
+
+    // Port of erts/emulator/beam/erl_trace.c:1970-1980 (profile_scheduler), OTP-29.1.1.
+    pub(in crate::erl_trace) fn update_active_sched(&mut self, active: bool) -> usize {
+        let state = self.state();
+        if active {
+            state.active_sched = state.active_sched.wrapping_add(1);
+        } else {
+            state.active_sched = state.active_sched.wrapping_sub(1);
+        }
+        state.active_sched
     }
 
     // Port of erl_trace.c (enqueue_sys_msg_unlocked), OTP-29.1.1.

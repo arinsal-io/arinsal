@@ -20,7 +20,6 @@ use crate::module::{
 use crate::natives::bif::{
     erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
-use crate::process::Runtime;
 use crate::psflg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
@@ -221,8 +220,8 @@ impl PurgeState {
     }
 
     // Port of erts/emulator/beam/beam_bif_load.c:2010-2059 (finalize_purge_operation), OTP-29.1.1.
-    fn finish(&'static self, runtime: &Runtime) {
-        let scheduler = runtime.scheduler().expect("purge has a scheduler");
+    fn finish(&'static self) {
+        let scheduler = crate::erl_process::erts_scheduler();
         let mut inner = self.lock();
         inner.module = None;
         for pid in inner.sprocs.drain(..) {
@@ -622,7 +621,6 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
 
 // Port of erts/emulator/beam/beam_load.c:372-414 (beam_load_report_error), OTP-29.1.1.
 fn report_beam_load_error(p: &Process, module: &str, reason: BeamLoadReason) {
-    let runtime = crate::erl_init::erts_globals();
     let Some(pid) = p.self_pid() else {
         return;
     };
@@ -631,7 +629,7 @@ fn report_beam_load_error(p: &Process, module: &str, reason: BeamLoadReason) {
         "beam/beam_load.c({}): Error loading module {}:\n  {}\n",
         reason.line, module, reason.text
     );
-    crate::utils::send_error_to_logger_str(runtime, pid, group_leader, &text);
+    crate::utils::send_error_to_logger_str(pid, group_leader, &text);
 }
 
 #[derive(Clone, Copy)]
@@ -797,10 +795,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     };
     if blocking {
         let mut result = Term::NIL;
-        crate::erl_init::erts_globals()
-            .scheduler()
-            .expect("a BIF runs on a scheduler")
-            .with_thread_progress_blocked(|| result = finalize(p));
+        crate::erl_process::erts_scheduler().with_thread_progress_blocked(|| result = finalize(p));
         return result;
     }
     finalize(p)
@@ -861,7 +856,7 @@ pub(crate) fn check_process_code(
     let in_native = |address| native.contains_code(address);
     // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
     // the current instruction pointer is checked after the two fixed reductions.
-    if !heap.abi.i.is_null() && in_native(heap.abi.i as usize) {
+    if !heap.abi.i.is_null() && in_native(heap.abi.i.addr()) {
         return (true, 2);
     }
     // Port of erts/emulator/beam/beam_bif_load.c (check_process_code:
@@ -970,11 +965,9 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Term {
             // The logger call may create export stubs: the staging area is aborted first, so
             // they go to the active tables.
             staging.abort();
-            let runtime = crate::erl_init::erts_globals();
             let pid = p.process().self_pid().expect("delete_module has a caller");
             let group_leader = p.heap().abi.group_leader;
             crate::utils::send_error_to_logger_str(
-                runtime,
                 pid,
                 group_leader,
                 &format!(
@@ -1004,10 +997,7 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Term {
     };
     if blocking {
         let mut result = Term::NIL;
-        crate::erl_init::erts_globals()
-            .scheduler()
-            .expect("a BIF runs on a scheduler")
-            .with_thread_progress_blocked(|| result = finalize(p));
+        crate::erl_process::erts_scheduler().with_thread_progress_blocked(|| result = finalize(p));
         return result;
     }
     finalize(p)
@@ -1015,7 +1005,6 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Term {
 
 // Port of erts/emulator/beam/beam_bif_load.c:2112-2330 (erts_internal_purge_module_2), OTP-29.1.1.
 fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term {
-    let runtime = crate::erl_init::erts_globals();
     let state = erts_purge_state();
     match phase {
         "prepare" | "prepare_on_load" => {
@@ -1055,14 +1044,11 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
             if !state.has_pending_funs() {
                 release_code_stage_permission();
             }
-            runtime
-                .scheduler()
-                .expect("a BIF runs on a scheduler")
-                .erts_schedule_thr_prgr_later_op(
-                    resume_purger,
-                    runtime as *const Runtime as *mut (),
-                    PURGER_LOP_DATA.as_list_node(),
-                );
+            crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
+                resume_purger,
+                std::ptr::null_mut(),
+                PURGER_LOP_DATA.as_list_node(),
+            );
             crate::suspend::suspend_self(p);
             erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE))
         }
@@ -1071,18 +1057,15 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
                 return purge_badarg(p, state);
             }
             if state.abort_prepare(erts_active_code_ix()) {
-                runtime
-                    .scheduler()
-                    .expect("a BIF runs on a scheduler")
-                    .erts_schedule_thr_prgr_later_op(
-                        finalize_purge_abort,
-                        runtime as *const Runtime as *mut (),
-                        PURGER_LOP_DATA.as_list_node(),
-                    );
+                crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
+                    finalize_purge_abort,
+                    std::ptr::null_mut(),
+                    PURGER_LOP_DATA.as_list_node(),
+                );
                 crate::suspend::suspend_self(p);
                 return erts_bif_prep_yield_return(p, Term::atom(atoms::FALSE));
             }
-            state.finish(runtime);
+            state.finish();
             Term::atom(atoms::FALSE)
         }
         "complete" => {
@@ -1113,7 +1096,7 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
             if state.has_pending_funs() {
                 release_code_stage_permission();
             }
-            state.finish(runtime);
+            state.finish();
             if let Some(area) = literals {
                 p.process().persistent_terms().retire_module_area(area);
                 crate::erts_proc_sched_data_ref(p.process(), |esdp| {
@@ -1136,22 +1119,17 @@ fn purge_badarg(p: &mut crate::CP<'_>, state: &'static PurgeState) -> Term {
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2064 (resume_purger), OTP-29.1.1.
-fn resume_purger(data: *mut ()) {
-    let runtime = crate::code_ix::later_data::<Runtime>(data);
+fn resume_purger(_data: *mut ()) {
     let purger = ERTS_CODE_PURGER.get().expect("the system purger");
-    runtime
-        .scheduler()
-        .expect("purge has a scheduler")
-        .erts_resume_process(purger.clone());
+    crate::erl_process::erts_scheduler().erts_resume_process(purger.clone());
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2074 (finalize_purge_abort), OTP-29.1.1.
 fn finalize_purge_abort(data: *mut ()) {
-    let runtime = crate::code_ix::later_data::<Runtime>(data);
     let state = erts_purge_state();
     state.abort_finalize(erts_active_code_ix());
     release_code_stage_permission();
-    state.finish(runtime);
+    state.finish();
     resume_purger(data);
 }
 
@@ -1173,9 +1151,7 @@ fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Term
     let staging = crate::code_ix::erts_start_staging_code_ix(0);
     let ix = staging.ix();
     let blocking = !crate::trace_bp::on_load_patterns_of().is_empty();
-    let scheduler = crate::erl_init::erts_globals()
-        .scheduler()
-        .expect("a BIF runs on a scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     let finalize = || {
         let entry = erts_get_module(&module, ix).expect("module with pending on_load code");
         entry.finish_on_load();
@@ -1309,15 +1285,11 @@ fn release_area_switch(p: &mut crate::CP<'_>) -> Term {
         arinsal_pterm::RlaSwitch::Publish { new_area } => {
             // publish_new_info (beam_bif_load.c:1830-1861): resume after thread progress, so
             // every scheduler has observed the new area and block index before scanning.
-            let runtime = crate::erl_init::erts_globals();
-            runtime
-                .scheduler()
-                .expect("a BIF runs on a scheduler")
-                .erts_schedule_thr_prgr_later_op(
-                    rla_resume,
-                    runtime as *const Runtime as *mut (),
-                    LATER_LITERAL_AREA_SWITCH.as_list_node(),
-                );
+            crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
+                rla_resume,
+                std::ptr::null_mut(),
+                LATER_LITERAL_AREA_SWITCH.as_list_node(),
+            );
             crate::suspend::suspend_self(p);
             if new_area {
                 // `ERTS_BIF_YIELD_RETURN(BIF_P, am_true)`.
@@ -1341,23 +1313,18 @@ fn release_area_switch(p: &mut crate::CP<'_>) -> Term {
 
 /// Resume the collector when `publish_new_info` passes thread progress.
 // Port of erts/emulator/beam/beam_bif_load.c:1610 (`rla_resume`), OTP-29.1.1.
-fn rla_resume(data: *mut ()) {
-    let runtime = crate::code_ix::later_data::<Runtime>(data);
+fn rla_resume(_data: *mut ()) {
     let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
         .expect("the system collector");
-    runtime
-        .scheduler()
-        .expect("collector has a scheduler")
+    crate::erl_process::erts_scheduler()
         .erts_resume_process_locked(collector, &mut collector.lock_status());
 }
 
 /// Wake the literal collector after the last blocker of an old block index exits.
 // Port of erts/emulator/beam/beam_bif_load.c:1684-1724 (wakeup_literal_area_collector), OTP-29.1.1.
-pub(crate) fn unblock_release_literal_area(runtime: &'static Runtime) {
-    let scheduler = runtime
-        .scheduler()
-        .expect("literal release unblocks after scheduler initialization");
+pub(crate) fn unblock_release_literal_area() {
+    let scheduler = crate::erl_process::erts_scheduler();
     let sched_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
     scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
 }
@@ -1378,7 +1345,6 @@ fn wakeup_literal_area_collector() {
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
 fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
     use crate::proc_create::raw;
-    let runtime = crate::erl_init::erts_globals();
     let p = &mut crate::CP::bif_p(c_p.cast());
     let requester = p.pid();
     if !ERTS_LITERAL_AREA_COLLECTOR
@@ -1395,12 +1361,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
     raw::with_proc_sched_data(c_p, |esdp| {
         let how = how.as_atom();
         if how == Some(atoms::INIT) {
-            crate::natives::sys::erts_proc_sig_send_cla_request(
-                runtime,
-                p.process(),
-                target,
-                req_id,
-            );
+            crate::natives::sys::erts_proc_sig_send_cla_request(p.process(), target, req_id);
         } else if matches!(how, Some(atoms::CHECK_GC | atoms::NEED_GC)) {
             // Port of erts/emulator/beam/erl_process.c (erts_schedule_cla_gc), OTP-29.1.1.
             let check = Term::atom(if how == Some(atoms::CHECK_GC) {

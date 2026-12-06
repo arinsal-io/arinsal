@@ -110,7 +110,7 @@ impl BalanceUpdate {
 
     /// `erts_mtx_lock(&balance_info.update_mtx)`.
     pub(super) fn lock(&self) -> BalanceLocked<'_> {
-        // SAFETY: the scheduler creates Balance in an Arc, which never moves it.
+        // SAFETY: `BalanceInfo` lives permanently in `BALANCE_INFO`, so `update_mtx` never moves.
         let update_mtx = unsafe { Pin::new_unchecked(&self.update_mtx) };
         BalanceLocked {
             _held: update_mtx.lock(),

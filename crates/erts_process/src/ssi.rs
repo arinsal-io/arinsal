@@ -8,10 +8,10 @@
 
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
-use std::time::Instant;
+use std::time::Duration;
 
 use crate::erl_poll::ErtsPollThread;
-use arinsal_thr_progress::ThreadEvent;
+use arinsal_thr_progress::{ThreadEvent, WaitResult};
 
 pub mod raw;
 
@@ -253,21 +253,13 @@ pub fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
     }
 }
 
-/// `erts_tse_twait(ssi->event, timeout)` repeated while it returns EINTR, as `scheduler_wait`
-/// does: returns when the event is set or `deadline` passes. The event checks a pending set
-/// before treating a zero timeout as expired, as `wait__` does.
-// Port of erts/emulator/beam/erl_process.c (scheduler_wait) and
-// erts/lib_src/pthread/ethr_event.c (wait__), OTP-29.1.1.
-pub fn tse_twait_until(ssi: &ErtsSchedulerSleepInfo, deadline: Instant) {
-    loop {
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        if ssi.event.twait(timeout) {
-            return;
-        }
-        if Instant::now() >= deadline {
-            return;
-        }
-    }
+/// `erts_tse_twait(ssi->event, timeout)`: timed wait on `ssi->event` for `timeout_ns`
+/// nanoseconds, returning [`WaitResult::Signaled`], [`WaitResult::TimedOut`], or
+/// [`WaitResult::Interrupted`] (`EINTR`).
+// Port of erts/emulator/beam/erl_process.c:3602 (scheduler_wait) and
+// erts/lib_src/pthread/ethr_event.c (ethr_event_twait), OTP-29.1.1.
+pub fn tse_twait(ssi: &ErtsSchedulerSleepInfo, timeout_ns: u64) -> WaitResult {
+    ssi.event.twait(Duration::from_nanos(timeout_ns))
 }
 
 const ERTS_SSI_FLGS_SUSPENDED_WAIT: u32 =
@@ -344,17 +336,35 @@ fn sched_set_suspended_sleeptype(ssi: &ErtsSchedulerSleepInfo) -> u32 {
 }
 
 /// `suspend_scheduler_sleep`: sleep on `ssi->event` until a wake clears the suspended wait
-/// flags. A dirty scheduler (`normal_sched == 0`) passes no deadline and waits without a
-/// timeout; a normal one waits until its next timer at most.
-// Port of erts/emulator/beam/erl_process.c:7742 (suspend_scheduler_sleep), OTP-29.1.1.
-pub fn suspend_scheduler_sleep(ssi: &ErtsSchedulerSleepInfo, timeout_time: Option<Instant>) {
+/// flags. A dirty scheduler (`normal_sched == 0`) passes `None` and waits without a timeout;
+/// a normal one passes `Some((initial_time, timeout_time))` in native monotonic nanoseconds
+/// and retries only on `EINTR` (`WaitResult::Interrupted`), recomputing `timeout` from
+/// `get_time`.
+// Port of erts/emulator/beam/erl_process.c:7742-7787 (suspend_scheduler_sleep), OTP-29.1.1.
+pub fn suspend_scheduler_sleep(
+    ssi: &ErtsSchedulerSleepInfo,
+    timeout: Option<(u64, u64)>,
+    mut get_time: impl FnMut() -> u64,
+) {
     let flgs = sched_spin_suspended(ssi, ERTS_SCHED_SUSPEND_SLEEP_SPINCOUNT);
     if flgs == ERTS_SSI_FLGS_SUSPENDED_WAIT {
         let flgs = sched_set_suspended_sleeptype(ssi);
         if flgs == ERTS_SSI_FLGS_SUSPENDED_WAIT | ERTS_SSI_FLG_TSE_SLEEPING {
-            match timeout_time {
+            match timeout {
                 None => ssi.event.wait(),
-                Some(deadline) => tse_twait_until(ssi, deadline),
+                Some((initial_time, timeout_time)) => {
+                    let mut current_time = initial_time;
+                    loop {
+                        let timeout_ns = timeout_time.saturating_sub(current_time);
+                        if tse_twait(ssi, timeout_ns) != WaitResult::Interrupted {
+                            break;
+                        }
+                        current_time = get_time();
+                        if current_time >= timeout_time {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

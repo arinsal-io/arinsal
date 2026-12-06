@@ -3,18 +3,16 @@
 //! Port of erts/emulator/beam/erl_msacc.c (erts_msacc_request, reply_msacc), OTP-29.1.1.
 
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    ErtsSchedulerData, Inner, MessageNode, MsAccAction, MsAccSnapshot, Pid,
+    ErtsSchedulerData, MessageNode, MsAccAction, MsAccSnapshot, Pid, erts_queue_message_pid,
     erts_schedule_multi_misc_aux_work, erts_send_message, ssi,
 };
 use crate::msacc;
 
 struct ErtsMsAccReq<F> {
     refc: AtomicUsize,
-    inner: Arc<Inner>,
     requester: Pid,
     action: Option<MsAccAction>,
     make_reply: F,
@@ -33,7 +31,6 @@ where
     let managed = ssi::erts_no_aux_work_threads() as usize;
     let ptr = Box::into_raw(Box::new(ErtsMsAccReq {
         refc: AtomicUsize::new(managed),
-        inner: Arc::clone(&esdp.run_queue),
         requester,
         action,
         make_reply,
@@ -77,9 +74,7 @@ where
     };
     let mut reply = (request.make_reply)(snapshot);
     reply.set_from(request.requester.into());
-    let _ = request
-        .inner
-        .erts_queue_message(request.requester, reply, None);
+    let _ = erts_queue_message_pid(request.requester, reply, None);
     if request.refc.fetch_sub(1, Ordering::AcqRel) == 1 {
         // SAFETY: all recipients finished using the request; this thread owns the box.
         drop(unsafe { Box::from_raw(ptr) });

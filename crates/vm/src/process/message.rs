@@ -167,177 +167,6 @@ impl Message {
         Some(node)
     }
 
-    /// `send_gen_exit_signal`: one combined block with the token, `from`, the reference (a
-    /// DOWN's `u.ref` or the alias the signal is sent to), the reason and the prepared
-    /// `{'EXIT', From, Reason}` / `{'DOWN', Ref, Type, From, Reason}`, then
-    /// `ErtsExitSignalData`. A reason from another node (`reason` is `THE_NON_VALUE`) is kept
-    /// encoded: the `ErtsDistExternal` copy after `ErtsExitSignalData`, or the fragmented
-    /// message's buffer as `hfrag.next`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
-    pub(crate) fn gen_exit_signal(
-        op: u32,
-        from_tag: Term,
-        from: Term,
-        from_type: Term,
-        alias: bool,
-        reference: Term,
-        reason: Term,
-        dist_ext: Option<crate::dist::DistInput<'_>>,
-        token: Term,
-        normal_kills: bool,
-        connection_id: Option<u32>,
-        prio: bool,
-    ) -> MessageNode {
-        use arinsal_term::message::{ExitSignalData, sigtag};
-
-        debug_assert!(reason.is_non_value() == dist_ext.is_some());
-        debug_assert!(!alias || reference.is_pointer());
-        let mut extra = 0;
-        if alias {
-            extra |= sigtag::ALTACT_ALIAS;
-        }
-        if prio {
-            extra |= sigtag::ALTACT_PRIO;
-        }
-        if token != Term::NIL {
-            extra |= sigtag::ALTACT_TOKEN;
-        }
-        let from_words = size_object(from);
-        let token_words = size_object(token);
-        let reference_words = size_object(reference);
-        // `sizeof(ErtsSeqTokenExitSignalData)` with a token, else `sizeof(ErtsExitSignalData)`.
-        let tag = sigtag::make_tag(op, sigtag::TYPE_GEN_EXIT, extra);
-        let mut words = from_words + token_words + reference_words + ExitSignalData::words(tag);
-        let reason_words = if !reason.is_non_value() {
-            let reason_words = size_object(reason);
-            words += reason_words + if op == sigtag::OP_MONITOR_DOWN { 6 } else { 4 };
-            reason_words
-        } else {
-            if let Some(crate::dist::DistInput::Stack(_)) = dist_ext {
-                words += arinsal_term::dist_ext::dist_ext_words(0).expect("descriptor size");
-            }
-            0
-        };
-        let mut node = MessageNode::new_gen_exit(tag, words);
-        node.set_from(from_tag);
-        let mut heap = node.heap_fragment().expect("GEN_EXIT has a fragment");
-        let token = arinsal_term::copy_struct(token, &mut heap, token_words)
-            .expect("exit fragment sized for token");
-        let from = arinsal_term::copy_struct(from, &mut heap, from_words)
-            .expect("exit fragment sized for sender");
-        let reference = arinsal_term::copy_struct(reference, &mut heap, reference_words)
-            .expect("exit fragment sized for reference");
-        let (message, reason) = if !reason.is_non_value() {
-            let reason = arinsal_term::copy_struct(reason, &mut heap, reason_words)
-                .expect("exit fragment sized for reason");
-            let message = if op == sigtag::OP_MONITOR_DOWN {
-                TermBuilder::new(&mut heap).tuple5(
-                    Term::atom(arinsal_term::atoms::DOWN),
-                    reference,
-                    from_type,
-                    from,
-                    reason,
-                )
-            } else {
-                TermBuilder::new(&mut heap).tuple3(
-                    Term::atom(arinsal_term::atoms::EXIT_2),
-                    from,
-                    reason,
-                )
-            };
-            (message, reason)
-        } else {
-            (Term::NON_VALUE, Term::NON_VALUE)
-        };
-        heap.set_exit_signal_data(
-            ExitSignalData {
-                message,
-                from,
-                reason,
-                reference: if reference.is_pointer() {
-                    reference
-                } else {
-                    ExitSignalData::link(normal_kills, connection_id)
-                },
-            },
-            (extra & sigtag::ALTACT_TOKEN != 0).then_some(token),
-        );
-        match dist_ext {
-            None => {}
-            Some(crate::dist::DistInput::Stack(mut edep)) => heap.place_exit_dist_ext(
-                tag,
-                crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
-            ),
-            Some(crate::dist::DistInput::Fragmented { external, .. }) => {
-                heap.set_exit_dist_ext_hfrag(external);
-            }
-        }
-        node
-    }
-
-    /// Prepare a DOWN with a boxed reason before releasing its target monitor.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down),
-    // OTP-29.1.1.
-    pub(crate) fn monitor_down_signal(
-        target: &crate::proc_create::ProcessMonitor,
-        from: Term,
-        reason: Term,
-    ) -> MessageNode {
-        let monitor = target.view();
-        let from_type = if from.is_port() {
-            arinsal_term::atoms::PORT
-        } else {
-            arinsal_term::atoms::PROCESS
-        };
-        let name = monitor.port_name();
-        let mut scratch = [0; 3];
-        let monitored = name.map_or(from, |name| {
-            let node = crate::atom_cache::put(crate::node_tables::this_node().0);
-            arinsal_term::tuple2_at(scratch.as_mut_ptr(), Term::atom(name), node)
-        });
-        Self::gen_exit_signal(
-            arinsal_term::message::sigtag::OP_MONITOR_DOWN,
-            from,
-            monitored,
-            Term::atom(from_type),
-            false,
-            monitor.reference_term(),
-            reason,
-            None,
-            Term::NIL,
-            false,
-            None,
-            false,
-        )
-    }
-
-    /// Prepare a linked EXIT message and its signal data in one allocation.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link_exit and
-    // erts_proc_sig_send_link_exit_noconnection), OTP-29.1.1.
-    pub(crate) fn link_exit_signal(
-        from_tag: Term,
-        from: Term,
-        reason: Term,
-        connection_id: Option<u32>,
-        token: Term,
-    ) -> MessageNode {
-        Self::gen_exit_signal(
-            arinsal_term::message::sigtag::OP_EXIT_LINKED,
-            from_tag,
-            from,
-            Term::atom(arinsal_term::atoms::PROCESS),
-            false,
-            Term::NIL,
-            reason,
-            None,
-            token,
-            false,
-            connection_id,
-            false,
-        )
-    }
-
     /// The message of a send to an on-heap receiver that could not take it on its heap:
     /// `erts_alloc_message(0, NULL)` (a message reference) plus `new_message_buffer(sz)` as
     /// `data.heap_frag`, then `copy_struct` into the buffer. `words` is
@@ -734,14 +563,13 @@ pub(crate) fn erts_queue_dist_message(
 /// is killed and the caller removes the message).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_decode_dist(
-    runtime: Option<&Runtime>,
     msgp: super::message_queue::MessageNodePtr,
     _force_off_heap: bool,
 ) -> bool {
     let Some(edep) = MessageNode::message_words_mut_of(msgp).dist_ext_mut() else {
         return false;
     };
-    let Some((msg, hfrag)) = decode_dist_ext_buffer(runtime, edep, 0) else {
+    let Some((msg, hfrag)) = decode_dist_ext_buffer(edep, 0) else {
         return false;
     };
     MessageNode::set_decoded_dist_of(msgp, msg, hfrag);
@@ -753,7 +581,6 @@ pub(crate) fn erts_proc_sig_decode_dist(
 /// bad signal.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
 fn decode_dist_ext_buffer(
-    runtime: Option<&Runtime>,
     edep: &mut arinsal_term::dist_ext::ExternalHeader,
     extra: usize,
 ) -> Option<(Term, arinsal_term::message::NodeFragment)> {
@@ -762,7 +589,7 @@ fn decode_dist_ext_buffer(
         edep.heap_size
     } else {
         edep.join_payload_fragments();
-        let need = erts_decode_dist_ext_size(runtime, edep, true);
+        let need = erts_decode_dist_ext_size(edep, true);
         if need < 0 {
             // bad signal; remove it...
             return None;
@@ -774,7 +601,7 @@ fn decode_dist_ext_buffer(
     let msg = {
         let mut target = hfrag.fragment_mut();
         let mut factory = arinsal_term::HeapReservation::new(&mut target, need);
-        erts_decode_dist_ext(runtime, &mut factory, edep, true)
+        erts_decode_dist_ext(&mut factory, edep, true)
     };
     // erts_factory_undo: the buffer is freed with `hfrag`.
     Some((msg?, hfrag))
@@ -787,18 +614,15 @@ fn decode_dist_ext_buffer(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist, non-message
 // signal), OTP-29.1.1.
 pub(super) fn erts_proc_sig_decode_dist_exit(
-    runtime: Option<&Runtime>,
     tag: usize,
     mut fragment: arinsal_term::message::FragmentMut<'_>,
 ) -> bool {
     use arinsal_term::message::sigtag;
     let data = exit_signal_data(&fragment);
     let down = sigtag::op(tag) == sigtag::OP_MONITOR_DOWN;
-    let Some((msg, mut hfrag)) = decode_dist_ext_buffer(
-        runtime,
-        fragment.exit_dist_ext(tag),
-        if down { 6 } else { 4 },
-    ) else {
+    let Some((msg, mut hfrag)) =
+        decode_dist_ext_buffer(fragment.exit_dist_ext(tag), if down { 6 } else { 4 })
+    else {
         return false;
     };
     let message = {

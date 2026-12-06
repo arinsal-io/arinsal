@@ -87,9 +87,8 @@ pub(crate) fn erts_flush_exit() -> ! {
 
     arinsal_nif::erts_nif_execute_on_halt();
     crate::drv::flush_async_exit();
-    let scheduler = erts_runtime()
-        .and_then(|runtime| runtime.scheduler().ok())
-        .expect("an orderly halt has a scheduler");
+    let scheduler =
+        crate::erl_process::erts_scheduler_if_started().expect("an orderly halt has a scheduler");
     crate::natives::nif::erts_nif_wait_calls(scheduler.dirty_nif_halt_info());
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
@@ -203,34 +202,19 @@ pub(crate) fn set_erts_backtrace_depth(n: usize) -> usize {
     ERTS_BACKTRACE_DEPTH.swap(n, Ordering::Relaxed)
 }
 
-/// The node's runtime-system tables that `erl_init` (erl_init.c) creates once per OS process:
-/// the process and port tables (`erts_proc`, `erts_port`), `erts_schedulers`, the
-/// registered-name table (register.c `process_reg`), the trap exports and the statistics
-/// state. erts keeps each as its own global; here they are still fields of one
-/// [`crate::process::Runtime`] that lives until `erts_exit`.
-static ERTS_RUNTIME: std::sync::OnceLock<&'static crate::process::Runtime> =
-    std::sync::OnceLock::new();
+/// Whether `erl_init` has initialized the runtime-system tables in this OS process.
+// Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
+static ERTS_INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The runtime-system tables, once `erl_init` built them.
-pub(crate) fn erts_runtime() -> Option<&'static crate::process::Runtime> {
-    ERTS_RUNTIME.get().copied()
-}
-
-/// The runtime-system tables of a node whose `erl_init` has run: what a process, port or
-/// scheduler reaches through the globals of erl_process.c (`erts_proc`, `erts_schedulers`,
-/// ...). Each of those exists only after `erl_init`, as in erts, which has no per-process
-/// pointer to them.
+/// Whether `erl_init` has run in this OS process.
 #[inline(always)]
-pub(crate) fn erts_globals() -> &'static crate::process::Runtime {
-    ERTS_RUNTIME
-        .get()
-        .copied()
-        .expect("erl_init built the runtime-system tables")
+pub(crate) fn erts_is_initialized() -> bool {
+    ERTS_INITIALIZED.load(Ordering::Acquire)
 }
 
 /// `erl_init` (erl_init.c): initialises the runtime system in one ordered sequence on the
 /// main thread, before any module is loaded and before any scheduler thread exists. Returns
-/// the `Vm` handle that loads code and the runtime-system tables.
+/// the `Vm` handle that loads code.
 // Port of erts/emulator/beam/erl_init.c:248 (erl_init), OTP-29.1.1.
 pub(crate) fn erl_init(
     root: std::path::PathBuf,
@@ -238,9 +222,9 @@ pub(crate) fn erl_init(
     scheduler_counts: (usize, usize, usize, usize),
     debugger_support: bool,
     line_breakpoints: bool,
-) -> Result<(crate::Vm, &'static crate::process::Runtime), crate::VmError> {
+) -> Result<crate::Vm, crate::VmError> {
     use crate::VmError;
-    if ERTS_RUNTIME.get().is_some() {
+    if ERTS_INITIALIZED.swap(true, Ordering::AcqRel) {
         return Err(VmError::Unsupported(
             "erl_init: the runtime system is already initialised".into(),
         ));
@@ -271,14 +255,11 @@ pub(crate) fn erl_init(
     crate::module::init_module_table();
     crate::register::init_register_table();
     // init_db.
-    let runtime = crate::process::Runtime::erl_init_tables(workers);
-    ERTS_RUNTIME
-        .set(runtime)
-        .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;
+    crate::process::erl_init_tables(workers);
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
-    runtime.erts_init_scheduling(workers, scheduler_counts)?;
+    let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
     // Must be after erts_init_scheduling and before the trace list lock is initialized.
-    crate::natives::erl_cpu_topology::erts_init_cpu_topology(runtime.scheduler()?)?;
+    crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
     init_heap_defaults();
     crate::natives::erl_debugger::erts_init_debugger();
     // Port of erts/emulator/beam/erl_init.c (erl_start, erl_init -> erts_beam_bif_load_init).
@@ -302,7 +283,7 @@ pub(crate) fn erl_init(
     crate::spawn_drv::open_forker()?;
     // Port of erl_init.c:327 (erl_init -> erl_nif_init), OTP-29.1.1.
     crate::natives::erl_nif::erl_nif_init();
-    Ok((vm, runtime))
+    Ok(vm)
 }
 
 /// Release root used by `open_port({spawn, ...})` children.

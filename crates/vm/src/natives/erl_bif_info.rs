@@ -880,9 +880,7 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
 ) -> u64 {
     let [target] = crate::bif_table::bif_args::<1>(reg);
     if let Some(pid) = Pid::from_term(target) {
-        let is_system = crate::erl_init::erts_globals()
-            .scheduler()
-            .ok()
+        let is_system = crate::erl_process::erts_scheduler_if_started()
             .and_then(|scheduler| scheduler.static_flags(pid))
             .is_some_and(|flags| flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0);
         return crate::native_hooks::raw(Term::atom(if is_system {

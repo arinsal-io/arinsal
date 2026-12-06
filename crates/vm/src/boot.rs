@@ -114,7 +114,7 @@ pub fn erl_start(
     // Port of erl_init.c:1281 (early_init -> erl_sys_args -> erts_sys_env_init), OTP-29.1.1:
     // after erts_thr_late_init, since sysenv_rwmtx is an ethread rwmutex.
     crate::erl_osenv::erts_sys_env_init(initial_env);
-    let (mut vm, runtime) = crate::erl_init::erl_init(
+    let mut vm = crate::erl_init::erl_init(
         root.to_path_buf(),
         workers,
         counts,
@@ -123,7 +123,7 @@ pub fn erl_start(
     )?;
     // Port of erts/emulator/sys/unix/sys.c (erts_sys_unix_later_init) and erl_init.c
     // (init_break_handler): the signal dispatcher and dispositions exist before init runs.
-    crate::sys_signals::install_boot_signals(runtime)?;
+    crate::sys_signals::install_boot_signals()?;
 
     load_preloaded(&erts_ebin)?;
 
@@ -139,10 +139,10 @@ pub fn erl_start(
     let init = global_atoms()
         .intern("init")
         .map_err(|error| VmError::Load(format!("cannot intern init: {error:?}")))?;
-    let init_pid = vm.erl_first_process_otp(runtime, Term::atom(init), boot_list)?;
+    let init_pid = vm.erl_first_process_otp(Term::atom(init), boot_list)?;
     crate::erl_init::set_erts_init_process_id(init_pid);
-    vm.erl_system_processes_otp(runtime)?;
-    runtime.erts_start_schedulers()?;
+    vm.erl_system_processes_otp()?;
+    crate::process::erts_start_schedulers()?;
     Ok(vm)
 }
 
@@ -400,30 +400,32 @@ pub(crate) fn test_init_atoms() {
     });
 }
 
-/// The runtime of this test process's node ([`test_node`]), booted on first use: every
-/// process belongs to a runtime, so a unit test that builds one needs the node first.
-/// The runtime of this test process after `erl_init`, before `erts_start_schedulers`: a
+/// The scheduler of this test process after `erl_init`, before `erts_start_schedulers`: a
 /// process struct a test creates is only ever moved by the test itself.
 #[cfg(test)]
-pub(crate) fn test_runtime_unstarted(workers: usize) -> &'static crate::process::Runtime {
-    crate::nif_test_support::erl_init_runtime(workers)
+pub(crate) fn test_scheduler_unstarted(workers: usize) -> &'static crate::Scheduler {
+    crate::nif_test_support::erl_init_test_scheduler(workers)
 }
 
 /// A process that no process table entry holds, on this test process's node (erl_init.c's
 /// `parent`: `erts_init_empty_process` after `erl_init`).
 #[cfg(test)]
 pub(crate) fn test_empty_process() -> crate::EmptyProcess {
-    test_runtime();
+    init_test_node();
     crate::EmptyProcess::new()
 }
 
+/// Boot the in-process test node if `erl_init` has not yet run.
 #[cfg(test)]
-pub(crate) fn test_runtime() -> &'static crate::process::Runtime {
-    if let Some(runtime) = crate::erl_init::erts_runtime() {
-        return runtime;
+pub(crate) fn init_test_node() {
+    if crate::erl_init::erts_is_initialized() {
+        return;
     }
     drop(test_node());
-    crate::erl_init::erts_runtime().expect("test node runs erl_init")
+    assert!(
+        crate::erl_init::erts_is_initialized(),
+        "test node runs erl_init"
+    );
 }
 
 /// The node of this test process, started as `arinsal -noshell -noinput` ([`erl_start`]) and

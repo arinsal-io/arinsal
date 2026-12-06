@@ -4,6 +4,7 @@
 //! build time) fills them once, before `init_emulator` installs the BIF exports; the rest of
 //! the VM reads them and never names a backend item.
 
+use arinsal_term::ErtsCodePtr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:56-65 (the `ErtsCodePtr` globals declared
@@ -101,21 +102,21 @@ pub(crate) fn publish(ptrs: &BeamCodePtrs) {
 }
 
 /// `beam_run_process`: where a process scheduled in for the first time enters `apply/3`.
-pub(crate) fn beam_run_process() -> usize {
-    BEAM_RUN_PROCESS.load(Ordering::Relaxed)
+pub(crate) fn beam_run_process() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_RUN_PROCESS.load(Ordering::Relaxed))
 }
 
 /// `beam_continue_exit`: where a process whose exit yielded (`p->u.terminate`) resumes; it
 /// calls `erts_continue_exit_process` and goes to `do_schedule`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:59 (beam_continue_exit), OTP-29.1.1.
-pub(crate) fn beam_continue_exit() -> usize {
-    BEAM_CONTINUE_EXIT.load(Ordering::Relaxed)
+pub(crate) fn beam_continue_exit() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_CONTINUE_EXIT.load(Ordering::Relaxed))
 }
 
 /// `beam_normal_exit`: the continuation pointer at the bottom of every process stack
 /// (erl_create_process, erts_hibernate); returning to it exits the process with `normal`.
-pub(crate) fn beam_normal_exit() -> usize {
-    BEAM_NORMAL_EXIT.load(Ordering::Relaxed)
+pub(crate) fn beam_normal_exit() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_NORMAL_EXIT.load(Ordering::Relaxed))
 }
 
 /// `beam_export_trampoline`: the address of an export without code.
@@ -129,41 +130,41 @@ pub(crate) fn beam_save_calls_export() -> usize {
 }
 
 /// `beam_i_line_breakpoint_cleanup`: the return address of a line breakpoint hit.
-pub(crate) fn beam_i_line_breakpoint_cleanup() -> usize {
-    BEAM_I_LINE_BREAKPOINT_CLEANUP.load(Ordering::Relaxed)
+pub(crate) fn beam_i_line_breakpoint_cleanup() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_I_LINE_BREAKPOINT_CLEANUP.load(Ordering::Relaxed))
 }
 
 /// `beam_exit`: where a process that `erts_set_self_exiting` made exiting continues; it
 /// terminates through `handle_error` with its catches killed.
-pub(crate) fn beam_exit() -> usize {
-    BEAM_EXIT.load(Ordering::Relaxed)
+pub(crate) fn beam_exit() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_EXIT.load(Ordering::Relaxed))
 }
 
 /// `beam_bif_export_trap`: where `ERTS_BIF_PREP_TRAP` leaves a trapping process; on
 /// schedule-in it calls the trap export named by `c_p->current`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:60,393 (beam_bif_export_trap), OTP-29.1.1.
-pub(crate) fn beam_bif_export_trap() -> usize {
-    BEAM_BIF_EXPORT_TRAP.load(Ordering::Relaxed)
+pub(crate) fn beam_bif_export_trap() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_BIF_EXPORT_TRAP.load(Ordering::Relaxed))
 }
 
 /// `beam_exception_trace`: the CP of an exception_trace frame (`op_return_trace`).
-pub(crate) fn beam_exception_trace() -> usize {
-    BEAM_EXCEPTION_TRACE.load(Ordering::Relaxed)
+pub(crate) fn beam_exception_trace() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_EXCEPTION_TRACE.load(Ordering::Relaxed))
 }
 
 /// `beam_return_trace`: the CP of a return_trace frame (`op_return_trace`).
-pub(crate) fn beam_return_trace() -> usize {
-    BEAM_RETURN_TRACE.load(Ordering::Relaxed)
+pub(crate) fn beam_return_trace() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_RETURN_TRACE.load(Ordering::Relaxed))
 }
 
 /// `beam_return_to_trace`: the CP of a return_to frame (`op_i_return_to_trace`).
-pub(crate) fn beam_return_to_trace() -> usize {
-    BEAM_RETURN_TO_TRACE.load(Ordering::Relaxed)
+pub(crate) fn beam_return_to_trace() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_RETURN_TO_TRACE.load(Ordering::Relaxed))
 }
 
 /// `beam_call_trace_return`: the CP of a call time/memory frame (`op_i_call_trace_return`).
-pub(crate) fn beam_call_trace_return() -> usize {
-    BEAM_CALL_TRACE_RETURN.load(Ordering::Relaxed)
+pub(crate) fn beam_call_trace_return() -> ErtsCodePtr {
+    ErtsCodePtr::from_addr(BEAM_CALL_TRACE_RETURN.load(Ordering::Relaxed))
 }
 
 /// `beamasm_init()`: the global code of the backend, generated once per OS process.

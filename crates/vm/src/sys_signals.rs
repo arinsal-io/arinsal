@@ -3,14 +3,14 @@
 //! Port of erts/emulator/sys/unix/sys.c (signal delivery), OTP-29.1.1.
 
 use crate::VmError;
-use crate::process::{Message, Runtime};
+use crate::process::Message;
 use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
 mod raw;
 
 /// Port of `erts_sys_unix_later_init` and `init_break_handler` in
 /// erts/emulator/sys/unix/sys.c: install the dispatcher before any handled disposition.
-pub(crate) fn install_boot_signals(runtime: &'static Runtime) -> Result<(), VmError> {
-    raw::init_dispatcher(runtime)?;
+pub(crate) fn install_boot_signals() -> Result<(), VmError> {
+    raw::init_dispatcher()?;
 
     // Port of erts_sys_unix_later_init. sys_signal ignores sigaction's return value.
     raw::set_disposition(libc::SIGTERM, raw::signal_handler());
@@ -39,7 +39,7 @@ pub(crate) fn erts_set_signal(signal: Term, action: Term) -> Result<bool, VmErro
     if action != Term::atom(arinsal_term::atoms::DEFAULT)
         && action != Term::atom(arinsal_term::atoms::IGNORE)
     {
-        raw::init_dispatcher(crate::erl_init::erts_globals())?;
+        raw::init_dispatcher()?;
     }
     let handler = if action == Term::atom(arinsal_term::atoms::IGNORE) {
         libc::SIG_IGN
@@ -102,14 +102,14 @@ fn signum_to_signal_name(signum: i32) -> Option<&'static str> {
 }
 
 // Port of `signal_dispatcher_thread_func` in erts/emulator/sys/unix/sys.c.
-pub(super) fn dispatch_signal(runtime: &'static Runtime, signum: i32) -> bool {
+pub(super) fn dispatch_signal(signum: i32) -> bool {
     if signum == 0 {
         return true;
     }
     if signum == libc::SIGINT {
         crate::natives::tty::break_requested();
     } else if let Some(name) = signum_to_signal_name(signum) {
-        signal_notify_requested(runtime, name);
+        signal_notify_requested(name);
     } else {
         return false;
     }
@@ -120,11 +120,11 @@ pub(super) fn dispatch_signal(runtime: &'static Runtime, signum: i32) -> bool {
 // straight into the receiver as `erts_queue_message(.., am_system)` (erl_message.c), from the
 // signal dispatcher thread; as the sender is no process, the receiver's own pid is not a self
 // sender (no `ERTS_PXSFLG_MAYBE_SELF_SIGS`).
-fn signal_notify_requested(runtime: &Runtime, signal: &str) {
+fn signal_notify_requested(signal: &str) {
     let Some(pid) = crate::register::whereis_proc_str("erl_signal_server") else {
         return;
     };
-    let Ok(scheduler) = runtime.scheduler() else {
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return;
     };
     let mut heap = ProcessHeap::with_words(8);

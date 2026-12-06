@@ -56,13 +56,28 @@ fn unsigned_word(term: Term) -> Option<usize> {
     usize::try_from(integer(term)?.to_u64()?).ok()
 }
 
+/// `term_to_UWord`: on failure `*up` is the `freason` (`BADARG` or `SYSTEM_LIMIT`) the caller
+/// hands to `BIF_ERROR`.
 // Port of erts/emulator/beam/big.c (term_to_UWord), OTP-29.1.1.
-fn term_to_uword(term: Term) -> Result<usize, u64> {
-    let value = integer(term).ok_or(exc::EXC_BADARG)?;
+fn term_to_uword(term: Term, up: &mut u64) -> bool {
+    let Some(value) = integer(term) else {
+        *up = exc::EXC_BADARG;
+        return false;
+    };
     if value.is_negative() {
-        return Err(exc::EXC_BADARG);
+        *up = exc::EXC_BADARG;
+        return false;
     }
-    usize::try_from(value.to_u64().ok_or(exc::EXC_SYSTEM_LIMIT)?).map_err(|_| exc::EXC_SYSTEM_LIMIT)
+    match value.to_u64() {
+        Some(value) => {
+            *up = value;
+            true
+        }
+        None => {
+            *up = exc::EXC_SYSTEM_LIMIT;
+            false
+        }
+    }
 }
 
 fn signed_value(term: Term) -> Option<i64> {
@@ -100,16 +115,22 @@ fn new_magic_ref<T: arinsal_term::MagicPayload>(
 pub(crate) extern "C" fn atomics_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [count, opts] = crate::bif_table::bif_args::<2>(reg);
-    let count = match term_to_uword(count) {
-        Ok(count) => count,
-        Err(reason) => return bif_error(c_p, reason),
+    let mut count_word = 0;
+    if !term_to_uword(count, &mut count_word) {
+        return bif_error(c_p, count_word);
+    }
+    let Ok(count) = usize::try_from(count_word) else {
+        return bif_system_limit(c_p);
     };
     if count == 0 {
         return bif_badarg(c_p);
     }
-    let opts = match term_to_uword(opts) {
-        Ok(opts) => opts,
-        Err(reason) => return bif_error(c_p, reason),
+    let mut opts_word = 0;
+    if !term_to_uword(opts, &mut opts_word) {
+        return bif_error(c_p, opts_word);
+    }
+    let Ok(opts) = usize::try_from(opts_word) else {
+        return bif_system_limit(c_p);
     };
     let signed = opts & OPT_SIGNED != 0;
     let Some(payload_size) = count
@@ -395,9 +416,12 @@ fn new_counter_array(arity: usize, slots: usize) -> Option<MagicBin> {
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
 fn counters_new(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
-    let count = match term_to_uword(x[0]) {
-        Ok(count) => count,
-        Err(reason) => return erts_bif_prep_error(p, reason),
+    let mut count_word = 0;
+    if !term_to_uword(x[0], &mut count_word) {
+        return erts_bif_prep_error(p, count_word);
+    }
+    let Ok(count) = usize::try_from(count_word) else {
+        return erts_bif_prep_error(p, exc::EXC_SYSTEM_LIMIT);
     };
     if count == 0 {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
