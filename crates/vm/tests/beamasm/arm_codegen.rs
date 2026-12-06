@@ -271,7 +271,7 @@ make(A, B) -> fun(X) -> {X,A,B} end.
 ordinary(F, X) -> {F(X), X}.
 tail(F, X) -> F(X).
 add(X) -> X+1.
-export_call(X) -> F = fun ?MODULE:add/1, F(X).
+export_call(X) -> F = fun arm_funs:add/1, F(X).
 run(A,B) ->
     F = make(A,B),
     {arity,Arity} = erlang:fun_info(F,arity),
