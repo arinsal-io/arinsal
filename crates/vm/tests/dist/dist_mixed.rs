@@ -1357,21 +1357,24 @@ fn dist_monitor_node_registrations_belong_to_one_connection() {
     let _serial = serial_test();
     let expression = r#"
         N = distclean_monitor_controller@localhost,
-        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        %% Hidden: after a visible nodeup rpc and global_name_server send to N, and when that
+        %% lands after a stop it auto-connects, so the next accept_pending gets ok_pending or
+        %% nok_pending (net_kernel:setup_check) instead of ok.
+        Flags = element(2, erts_internal:get_dflags()),
         Parent = self(),
         Start = fun() ->
             Controller = spawn(fun() ->
                 %% dist_util:do_mark_pending/4 gives net_kernel the owner that
                 %% setnode/3 will name in its dist_ctrlr notification.
                 Kernel = whereis(net_kernel),
-                Kernel ! {self(), {accept_pending, node(), N, normal}},
+                Kernel ! {self(), {accept_pending, node(), N, hidden}},
                 receive {Kernel, {accept_pending, ok}} -> ok
                 after 10000 -> exit(no_pending_connection) end,
                 D = erlang:setnode(N, self(), {Flags, 1}),
                 ok = erlang:dist_ctrl_input_handler(D, self()),
                 %% dist_util:mark_nodeup/3 completes the kernel handshake.
                 Address = {net_address, undefined, "localhost", tcp, inet},
-                Kernel ! {self(), {nodeup, N, Address, normal, false}},
+                Kernel ! {self(), {nodeup, N, Address, hidden, false}},
                 receive {Kernel, inserted, _} -> ok
                 after 10000 -> exit(no_inserted_connection) end,
                 Parent ! {controller_ready, self()},
@@ -1386,7 +1389,7 @@ fn dist_monitor_node_registrations_belong_to_one_connection() {
                 {nodedown, N, #{connection_id := _}} -> Count
             after 10000 -> exit(no_global_nodedown) end
         end,
-        ok = net_kernel:monitor_nodes(true, #{connection_id => true}),
+        ok = net_kernel:monitor_nodes(true, #{connection_id => true, node_type => all}),
         First = Start(),
         true = erlang:monitor_node(N, true),
         true = erlang:monitor_node(N, true, []),
