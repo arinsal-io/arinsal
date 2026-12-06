@@ -3,8 +3,6 @@
 //! [`prim_file_nif_init`] returns the library's `ErlNifEntry` (`ERL_NIF_INIT(prim_file, ...)`),
 //! which the emulator's `erts_static_nif_tab` lists; `erlang:load_nif/2` from `prim_file` binds
 //! it through the same path as a dynamic library. File handles are `efile` resources.
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 // Port of erts/emulator/nifs/common/prim_file_nif.c and
 // erts/emulator/nifs/unix/unix_prim_file.c, OTP-29.1.1.
 

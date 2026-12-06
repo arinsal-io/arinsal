@@ -19,6 +19,8 @@ static FIXTURE: OnceLock<Mutex<(ProcessHeap, Term, Term)>> = OnceLock::new();
 
 fn fixture() -> (u64, u64) {
     arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let fixture = FIXTURE.get_or_init(|| {
         let mut heap = ProcessHeap::with_words(128);
         let module = global_atoms().intern("record_native_test").unwrap();
@@ -184,6 +186,8 @@ fn native_record_accessibility() {
 /// A record of `module` that is not exported, kept alive in a leaked heap for the test.
 fn private_record(module: &str) -> u64 {
     arinsal_alloc::typed::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
     let heap = Box::leak(Box::new(ProcessHeap::with_words(64)));
     let record = TermBuilder::new(heap)
         .native_record(
