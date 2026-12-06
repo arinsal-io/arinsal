@@ -268,7 +268,7 @@ fn compare_system_version(expected: &arinsal_etf::OwnedTerm, actual: &arinsal_et
     let actual = owned_charlist(actual);
     let arinsal_label = format!(
         "[arinsal {}] ",
-        option_env!("ARINSAL_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        env!("ARINSAL_VERSION")
     );
     let expected_suffix = expected
         .split_once("[source] ")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one vendored OTP suite against OTP and Arinsal and update RESULTS.md."""
+"""Run one vendored OTP suite against OTP and Arinsal and update the results table (tmp/otp_suites/RESULTS.md, not tracked)."""
 
 from __future__ import annotations
 
@@ -19,8 +19,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "tools/otp_suites"
 OTP = ROOT / "third_party/otp"
 HELPERS = OTP / "lib/common_test/test_server"
-RESULTS = TOOLS / "RESULTS.md"
-RESULTS_BEAMASM = TOOLS / "RESULTS_BEAMASM.md"
+RESULTS_DIR = ROOT / "tmp/otp_suites"
+RESULTS = RESULTS_DIR / "RESULTS.md"
+RESULTS_BEAMASM = RESULTS_DIR / "RESULTS_BEAMASM.md"
 PILOT = "big tuple map binary bs_match_bin bs_match_int bs_match_misc bs_match_tail bs_construct bs_utf fun exception guard receive ref num_bif list_bif float op small hash persistent_term atomics counters unique".split()
 
 
@@ -350,6 +351,7 @@ def update_table(name: str, erl: dict[str, tuple[str, str]], arin: dict[str, tup
                 detail = f"{detail}; suite-level: {suite_failure}"
         entries.append(f"| `{name}_SUITE` | {len(cases)} | {eok}/{len(cases)} | {aok}/{len(cases)} | {len(mismatch)} | {arin_rc} | {detail.replace('|', '&#124;')} |")
     import fcntl
+    results_path.parent.mkdir(parents=True, exist_ok=True)
     # Parallel suite runs update the same table; serialise the read-modify-write.
     lock = open(str(results_path) + ".lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)

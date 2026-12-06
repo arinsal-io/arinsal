@@ -44,7 +44,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--version") => println!(
             "arinsal {} (OTP {}, ERTS {})",
-            option_env!("ARINSAL_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            env!("ARINSAL_VERSION"),
             env!("ARINSAL_OTP_VERSION"),
             env!("ARINSAL_ERTS_VERSION"),
         ),
