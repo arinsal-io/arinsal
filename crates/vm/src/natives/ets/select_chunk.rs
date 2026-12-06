@@ -279,7 +279,7 @@ pub(super) fn tree_continuation<H: HeapAlloc>(
     end_condition: Term,
     (list, got): (Term, usize),
 ) -> Option<Term> {
-    let key = copy_term(key.term(), heap).ok()?;
+    let key = copy_term(key.term(), heap);
     TermBuilder::new(heap)
         .tuple(&[
             tid,
@@ -304,7 +304,7 @@ pub(super) fn tree_count_continuation<H: HeapAlloc>(
     end_condition: Term,
     got: usize,
 ) -> Option<Term> {
-    let key = copy_term(key.term(), heap).ok()?;
+    let key = copy_term(key.term(), heap);
     let got = TermBuilder::new(heap).int_from_i128(got as i128);
     TermBuilder::new(heap)
         .tuple(&[tid, key, end_condition, reference, got])

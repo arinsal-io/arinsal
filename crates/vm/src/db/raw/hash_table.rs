@@ -605,27 +605,16 @@ impl HashLocks {
         std::mem::replace(self, new)
     }
 
-    /// Acquire `RLOCK_HASH`. Only a frequent-read bucket lock consults the reader group.
+    /// Acquire `RLOCK_HASH`. Only a frequent-read bucket lock consults the reader group, inside
+    /// `read_lock`.
     #[inline(always)]
     pub(in crate::db) fn read(&self, hash: usize) -> HashReadLock<'_> {
-        self.read_lock(hash, |lock| lock.calling_reader_group())
-    }
-
-    /// Acquire `RLOCK_HASH` with the scheduler's known reader group.
-    #[inline(always)]
-    pub(in crate::db) fn read_at(&self, hash: usize, group: usize) -> HashReadLock<'_> {
-        self.read_lock(hash, |_| group)
-    }
-
-    #[inline(always)]
-    fn read_lock(&self, hash: usize, group: impl FnOnce(&RwMtx) -> usize) -> HashReadLock<'_> {
         let mask = self.count() - 1;
         let index = hash & mask;
         let lock = self.slots.map(|slots| {
             let lock = &self.entries(slots)[index].entry.lock;
-            let group = group(lock);
-            lock.read_lock(group);
-            (lock, group)
+            lock.read_lock();
+            lock
         });
         HashReadLock { lock, mask, index }
     }
@@ -682,7 +671,7 @@ impl Drop for HashLocks {
 
 /// A held bucket read lock; a coarse table needs no separate bucket lock.
 pub(in crate::db) struct HashReadLock<'a> {
-    lock: Option<(&'a RwMtx, usize)>,
+    lock: Option<&'a RwMtx>,
     mask: usize,
     index: usize,
 }
@@ -697,8 +686,8 @@ impl Drop for HashReadLock<'_> {
     // Port of erts/emulator/beam/erl_db_hash.c:501 (RUNLOCK_HASH), OTP-29.1.1.
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some((lock, group)) = self.lock {
-            lock.read_unlock(group);
+        if let Some(lock) = self.lock {
+            lock.read_unlock();
         }
     }
 }

@@ -330,7 +330,7 @@ pub(crate) struct NodesMonitorEvent {
 /// Install or remove an origin monitor keyed by the node monitor options word.
 // Port of erts/emulator/beam/dist.c:6732 (erts_monitor_nodes), OTP-29.1.1.
 pub(crate) fn erts_monitor_nodes(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     on: Term,
     options: Term,
 ) -> Result<Term, u64> {
@@ -381,22 +381,22 @@ pub(crate) fn erts_monitor_nodes(
     }
     let key = Term::make_small(opts);
     let old = if enabled {
-        let pid = process.self_pid().expect("node monitor owner");
-        let (mut origin, target) = process
-            .monitors
+        let pid = p.process().self_pid().expect("node monitor owner");
+        let (mut origin, target) = p
+            .monitors_mut()
             .nodes_monitor_lookup_create(pid.into(), key);
         if let Some(target) = target {
             raw::lock_nodes_monitors().insert(target);
         }
         origin.increment_nodes_monitor()
-    } else if let Some(origin) = process.monitors.remove(key) {
+    } else if let Some(origin) = p.monitors_mut().remove(key) {
         let old = origin.view().nodes_monitor_count();
         erts_monitor_nodes_delete(origin);
         old
     } else {
         0
     };
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     Ok(arinsal_term::TermBuilder::new(&mut heap).int_from_u64(old as u64))
 }
 

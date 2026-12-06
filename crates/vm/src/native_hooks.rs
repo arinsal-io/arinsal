@@ -2,8 +2,7 @@
 // Ports of erts/emulator/beam/utils.c and beam_common.c, OTP-29.1.1.
 
 use arinsal_arith::ArithError;
-use arinsal_term::{Term, cmp, cmp_compound};
-use std::cmp::Ordering;
+use arinsal_term::{Term, cmp_compound, global_atoms};
 
 pub(crate) fn raw(term: Term) -> u64 {
     // SAFETY: Every value crossing this hook ABI is a tagged BEAM term.
@@ -15,31 +14,22 @@ pub(crate) fn from_raw(raw: u64) -> Term {
     unsafe { Term::from_raw_bits(raw) }
 }
 
-fn order_bits(order: Ordering) -> i32 {
-    match order {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-
 /// Atom order. The shared fragment only calls this when both operands are atoms.
 // Port of erts/emulator/beam/erl_utils.h:193 (erts_cmp_atoms), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_cmp_atoms(a: u64, b: u64) -> i32 {
-    order_bits(cmp(from_raw(a), from_raw(b)))
+    let (a, b) = (from_raw(a), from_raw(b));
+    global_atoms().cmp_atoms(
+        a.as_atom().expect("erts_cmp_atoms operand is an atom"),
+        b.as_atom().expect("erts_cmp_atoms operand is an atom"),
+    ) as i32
 }
 
 /// Arithmetic term order (`exact == 0`) or exact term order, with an equality-only mode.
 // Port of erts/emulator/beam/utils.c:1658 (erts_cmp_compound), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_cmp_compound(a: u64, b: u64, exact: i32, eq_only: i32) -> isize {
-    order_bits(cmp_compound(
-        from_raw(a),
-        from_raw(b),
-        exact != 0,
-        eq_only != 0,
-    )) as isize
+    cmp_compound(from_raw(a), from_raw(b), exact != 0, eq_only != 0)
 }
 
 /// Resolves a `bif.tab` utility BIF function to its stable export MFA.

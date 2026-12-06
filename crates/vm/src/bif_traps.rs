@@ -1,7 +1,6 @@
 //! Resumable BIF calls and their private continuation exports.
 // Port of erts/emulator/beam/bif.c (erts_init_trap_export and ERTS_BIF_YIELD), OTP-29.1.1.
 
-use super::*;
 use arinsal_term::{ExportEntry, global_atoms};
 use std::sync::OnceLock;
 
@@ -114,22 +113,22 @@ pub(crate) fn dsend_continue_export() -> &'static ExportEntry {
 /// `ERTS_VBUMP_ALL_REDS`: the rest of the slice is given up without being the process's own
 /// work. The scheduler leaves the process at the next reduction check, and `virtual_reds`
 /// keeps the given-up amount out of the process's reduction count.
-pub(crate) fn vbump_all_reds(process: &mut Process) {
-    crate::natives::raw::erts_vbump_all_reds(std::ptr::from_mut(process));
+pub(crate) fn vbump_all_reds(c_p: &mut crate::CP<'_>) {
+    crate::natives::raw::erts_vbump_all_reds(c_p.as_ptr());
 }
 
 #[cfg(test)]
 mod export_trap_tests {
     use super::*;
     use arinsal_etf::OwnedTerm;
+    use arinsal_term::Term;
     use arinsal_term::TermBuilder;
 
     /// A collection between the trap and its resume must keep the trapped arguments: they are
     /// live X registers (erts `reg[0..n]`), and the export is read back from `c_p->current`.
     #[test]
     fn export_trap_arguments_survive_a_collection_while_trapped() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let tuple = TermBuilder::new(&mut process.heap)
             .tuple(&[Term::small(7).unwrap(), Term::small(8).unwrap()])
             .unwrap();
@@ -138,15 +137,15 @@ mod export_trap_tests {
         let entry = crate::signals::flush_monitor_messages_export();
         let args = [tuple, false_atom, true_atom];
         let mut reg = vec![Term::NIL; 8];
-        crate::natives::bif::erts_bif_prep_trap(&mut process, &mut reg, entry, &args);
+        crate::natives::bif::erts_bif_prep_trap(&mut process.c_p(), &mut reg, entry, &args);
         assert!(process.heap.gc_enabled(), "export traps keep GC enabled");
 
         // A collection while the process is scheduled out (copy_out_registers, then
         // copy_in_registers at the next schedule-in): the saved X registers are the roots.
         let live = usize::from(process.heap.abi.arity);
         similar_asserts::assert_eq!(live, args.len());
-        process.copy_out_registers(&reg);
-        crate::proc_create::raw::collect_arg_reg(&mut process, live);
+        process.c_p().copy_out_registers(&reg);
+        crate::proc_create::raw::collect_arg_reg(&mut *process, live);
         reg.fill(Term::NIL);
         process.copy_in_registers(&mut reg);
 

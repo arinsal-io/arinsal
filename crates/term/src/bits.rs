@@ -19,15 +19,13 @@ pub fn binary_memory_bytes() -> u64 {
 }
 
 // Port of erts/emulator/beam/erl_bits.c:72 (GROW_PROC_BIN_SIZE), OTP-29.1.1.
-fn grow_proc_binary_size(size: usize) -> Result<usize, TermError> {
+// An oversize result is rejected by `erts_bin_nrml_alloc` (`IS_BINARY_SIZE_OK`), which ends
+// the node, so the arithmetic saturates and the allocation reports it.
+fn grow_proc_binary_size(size: usize) -> usize {
     if size <= 1 << 24 {
-        size.checked_mul(2).ok_or(TermError::SystemLimit)
+        size.saturating_mul(2)
     } else {
-        let grown = (1.2 * size as f64) as usize;
-        if grown < size {
-            return Err(TermError::SystemLimit);
-        }
-        Ok(grown)
+        (1.2 * size as f64) as usize
     }
 }
 
@@ -40,11 +38,11 @@ fn append_unit_aligned(position: usize, unit: usize) -> bool {
     }
 }
 
-fn resize_writable_binary(allocation: &mut BinaryBlock, new_len: usize) -> Result<(), TermError> {
+fn resize_writable_binary(allocation: &mut BinaryBlock, new_len: usize) {
     // Port of erts/emulator/beam/erl_binary.h:350 (erts_bin_realloc), OTP-29.1.1.
     let old_capacity = allocation.size();
     let new_capacity = if new_len > old_capacity {
-        grow_proc_binary_size(new_len)?
+        grow_proc_binary_size(new_len)
     } else {
         old_capacity
     };
@@ -53,17 +51,15 @@ fn resize_writable_binary(allocation: &mut BinaryBlock, new_len: usize) -> Resul
     }
     allocation.set_flag_bits(BINARY_FLAG_ACTIVE_WRITER);
     allocation.set_apparent_size(new_len);
-    Ok(())
 }
 
-pub(crate) fn shrink_writable_binary(allocation: &mut BinaryBlock) -> Result<(), TermError> {
+pub(crate) fn shrink_writable_binary(allocation: &mut BinaryBlock) {
     // Port of erts/emulator/beam/erl_bits.c:2053 (erts_pin_writable_binary), OTP-29.1.1.
     let new_capacity = allocation.apparent_size();
     if allocation.size().saturating_sub(new_capacity) >= 8 {
         allocation.realloc(new_capacity);
         allocation.set_apparent_size(new_capacity);
     }
-    Ok(())
 }
 
 /// A refcounted binary owner with the same allocation shape as an erts `Binary`. Cloning is
@@ -159,29 +155,21 @@ pub struct WritableBinary {
 
 impl WritableBinary {
     // Port of erts/emulator/beam/erl_binary.h:309 (erts_bin_nrml_alloc), OTP-29.1.1.
-    fn new(bytes: &[u8], capacity: usize, apparent_size: usize) -> Result<Self, TermError> {
+    fn new(bytes: &[u8], capacity: usize, apparent_size: usize) -> Self {
         Self::from_parts(bytes, &[], capacity, apparent_size)
     }
 
-    fn from_parts(
-        prefix: &[u8],
-        suffix: &[u8],
-        capacity: usize,
-        apparent_size: usize,
-    ) -> Result<Self, TermError> {
-        let len = prefix
-            .len()
-            .checked_add(suffix.len())
-            .ok_or(TermError::SystemLimit)?;
-        Self::from_prefix_suffix(prefix, suffix, len, capacity, apparent_size)
+    fn from_parts(prefix: &[u8], suffix: &[u8], capacity: usize, apparent_size: usize) -> Self {
+        Self::from_prefix_suffix(
+            prefix,
+            suffix,
+            prefix.len() + suffix.len(),
+            capacity,
+            apparent_size,
+        )
     }
 
-    fn from_prefix(
-        prefix: &[u8],
-        len: usize,
-        capacity: usize,
-        apparent_size: usize,
-    ) -> Result<Self, TermError> {
+    fn from_prefix(prefix: &[u8], len: usize, capacity: usize, apparent_size: usize) -> Self {
         Self::from_prefix_suffix(prefix, &[], len, capacity, apparent_size)
     }
 
@@ -191,24 +179,24 @@ impl WritableBinary {
         len: usize,
         capacity: usize,
         apparent_size: usize,
-    ) -> Result<Self, TermError> {
-        if prefix.len().saturating_add(suffix.len()) > len {
-            return Err(TermError::BadArg);
-        }
+    ) -> Self {
+        debug_assert!(prefix.len() + suffix.len() <= len);
         let capacity = capacity.max(len);
         let mut allocation = BinaryBlock::new(
             capacity,
             BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
             apparent_size,
         );
-        let output = allocation.bytes_mut_unique().ok_or(TermError::BadArg)?;
+        let output = allocation
+            .bytes_mut_unique()
+            .expect("a fresh Binary has one reference");
         // Port of erts/emulator/beam/erl_bits.c:1899-1917, OTP-29.1.1: the
         // allocator leaves spare Binary capacity uninitialized; only visible
         // prefix and suffix bytes are copied or emitted.
         output[..prefix.len()].copy_from_slice(prefix);
         output[prefix.len()..prefix.len() + suffix.len()].copy_from_slice(suffix);
         allocation.set_apparent_size(apparent_size);
-        Ok(Self { allocation })
+        Self { allocation }
     }
     /// Current logical length in bytes.
     pub fn len(&self) -> usize {
@@ -344,7 +332,7 @@ pub unsafe fn writable_gc_visit(term: Term) {
             let mut allocation = BinaryBlock::borrow_from_view(view)
                 .expect("live writable Binary has allocator metadata");
             if capacity.saturating_sub(view.apparent_size().unwrap_or(0)) >= 8 {
-                shrink_writable_binary(&mut allocation).expect("binary shrink is valid");
+                shrink_writable_binary(&mut allocation);
                 *p.cast_mut().add(1) = allocation.header_ptr() as u64;
             }
         }
@@ -400,7 +388,7 @@ pub fn writable_finalize(term: Term) {
             let mut allocation = BinaryBlock::borrow_from_view(binary)
                 .expect("live writable Binary has allocator metadata");
             if capacity.saturating_sub(binary.apparent_size().unwrap_or(0)) >= 8 {
-                shrink_writable_binary(&mut allocation).expect("binary shrink is valid");
+                shrink_writable_binary(&mut allocation);
             }
             *bin_ref.cast_mut().add(1) = allocation.header_ptr() as u64;
             *term.raw_ptr().add(1).cast_mut() = allocation.header_ptr().wrapping_add(4) as u64;
@@ -655,7 +643,7 @@ fn prepare_private_append(
         // erl_bits.c:72 (GROW_PROC_BIN_SIZE), OTP-29.1.1.
         let mut allocation = BinaryBlock::borrow_from_view(binary)
             .expect("live writable Binary has allocator metadata");
-        resize_writable_binary(&mut allocation, new_bits.div_ceil(8))?;
+        resize_writable_binary(&mut allocation, new_bits.div_ceil(8));
         *bin_ref.cast_mut().add(1) = allocation.header_ptr() as u64;
         *term.raw_ptr().add(1).cast_mut() = (allocation.header_ptr().wrapping_add(4) as u64 & !3)
             | SUB_BITS_MUTABLE
@@ -678,17 +666,12 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Err(TermError::BadArg);
         }
         let binary =
-            WritableBinary::from_prefix(prefix, prefix.len(), capacity, visible_bits.div_ceil(8))?;
+            WritableBinary::from_prefix(prefix, prefix.len(), capacity, visible_bits.div_ceil(8));
         Ok(self.install_writable_binary(binary, visible_bits, visible_bits, true))
     }
 
     /// Build a writable off-heap bitstring with an initial capacity in bytes.
-    pub fn writable_binary(
-        &mut self,
-        bytes: &[u8],
-        bit_len: usize,
-        capacity: usize,
-    ) -> Result<Term, TermError> {
+    pub fn writable_binary(&mut self, bytes: &[u8], bit_len: usize, capacity: usize) -> Term {
         self.writable_binary_with_allocation(
             bytes,
             bit_len,
@@ -706,7 +689,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         bit_len: usize,
         capacity: usize,
         apparent_size_bits: usize,
-    ) -> Result<Term, TermError> {
+    ) -> Term {
         self.writable_binary_with_allocation(bytes, bit_len, capacity, apparent_size_bits, false)
     }
 
@@ -718,7 +701,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         bit_len: usize,
         capacity: usize,
         apparent_size_bits: usize,
-    ) -> Result<Term, TermError> {
+    ) -> Term {
         self.writable_binary_with_allocation(bytes, bit_len, capacity, apparent_size_bits, true)
     }
 
@@ -726,15 +709,9 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
     ///
     /// The `Vec` is only the source of those bytes. Storage is an allocator block,
     /// same as [`TermBuilder::writable_binary`].
-    pub fn writable_from_vec(
-        &mut self,
-        mut bytes: Vec<u8>,
-        bit_len: usize,
-    ) -> Result<Term, TermError> {
+    pub fn writable_from_vec(&mut self, mut bytes: Vec<u8>, bit_len: usize) -> Term {
         let count = bit_len.div_ceil(8);
-        if count > bytes.len() {
-            return Err(TermError::BadArg);
-        }
+        debug_assert!(count <= bytes.len());
         bytes.truncate(count);
         let capacity = bytes.capacity().max(count);
         let apparent = capacity.saturating_mul(8).max(bit_len);
@@ -772,7 +749,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         if bit_len > isize::MAX as usize {
             return Err(TermError::SystemLimit);
         }
-        let binary = WritableBinary::from_parts(prefix, suffix, capacity, count)?;
+        let binary = WritableBinary::from_parts(prefix, suffix, capacity, count);
         Ok(self.install_writable_binary(binary, bit_len, bit_len, false))
     }
 
@@ -791,7 +768,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Err(TermError::BadArg);
         }
         let visible_bytes = visible_bits / 8;
-        let binary = WritableBinary::from_prefix(prefix, visible_bytes, capacity, visible_bytes)?;
+        let binary = WritableBinary::from_prefix(prefix, visible_bytes, capacity, visible_bytes);
         Ok(self.install_writable_binary(binary, visible_bits, visible_bits, false))
     }
 
@@ -819,7 +796,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Err(TermError::BadArg);
         }
         let visible_bytes = visible_bits.div_ceil(8);
-        let mut binary = WritableBinary::from_prefix(&[], visible_bytes, capacity, visible_bytes)?;
+        let mut binary = WritableBinary::from_prefix(&[], visible_bytes, capacity, visible_bytes);
         if prefix_bits != 0 {
             let output = binary
                 .allocation
@@ -848,25 +825,18 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         capacity: usize,
         apparent_size_bits: usize,
         fragment_only: bool,
-    ) -> Result<Term, TermError> {
-        if bit_len > bytes.len().saturating_mul(8) || bit_len > isize::MAX as usize {
-            return Err(TermError::BadArg);
-        }
-        if apparent_size_bits < bit_len || apparent_size_bits > isize::MAX as usize {
-            return Err(TermError::BadArg);
-        }
+    ) -> Term {
         let count = bit_len.div_ceil(8);
-        if apparent_size_bits.div_ceil(8) > capacity.max(count) {
-            return Err(TermError::BadArg);
-        }
+        debug_assert!(bit_len <= bytes.len().saturating_mul(8));
+        debug_assert!(bit_len <= apparent_size_bits);
+        debug_assert!(apparent_size_bits.div_ceil(8) <= capacity.max(count));
         let mut initial = bytes[..count].to_vec();
         if !bit_len.is_multiple_of(8) && count > 0 {
             initial[count - 1] &= 0xff << (8 - bit_len % 8);
         }
-        let binary = WritableBinary::new(&initial, capacity, apparent_size_bits.div_ceil(8))?;
-        Ok(self
-            .install_writable_binary(binary, bit_len, apparent_size_bits, fragment_only)
-            .0)
+        let binary = WritableBinary::new(&initial, capacity, apparent_size_bits.div_ceil(8));
+        self.install_writable_binary(binary, bit_len, apparent_size_bits, fragment_only)
+            .0
     }
 
     fn install_writable_binary(
@@ -961,7 +931,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             .checked_add(extra_bits)
             .ok_or(TermError::SystemLimit)?;
         let total_bytes = total_bits.div_ceil(8);
-        let capacity = grow_proc_binary_size(total_bytes)?.max(256);
+        let capacity = grow_proc_binary_size(total_bytes).max(256);
         let mut allocation = BinaryBlock::new(
             capacity,
             BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
@@ -1070,7 +1040,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             let (header, data, grew) = if new_len > old_capacity {
                 let mut allocation = BinaryBlock::borrow_from_view(binary)
                     .expect("live writable Binary has allocator metadata");
-                resize_writable_binary(&mut allocation, new_len)?;
+                resize_writable_binary(&mut allocation, new_len);
                 (
                     allocation.header_ptr(),
                     allocation.header_ptr().wrapping_add(4).cast::<u8>(),
@@ -1111,7 +1081,7 @@ mod private_append_checked {
         let mut heap = VecHeap::new();
         let expected = [0xa5; 8];
         let term = {
-            let mut output = UninitBitstringWithAddress::allocate_bits(&mut heap, 64).unwrap();
+            let mut output = UninitBitstringWithAddress::allocate_bits(&mut heap, 64);
             let term = output.term();
             output.with_bytes_mut(|bytes| bytes.copy_from_slice(&expected));
             term
@@ -1123,7 +1093,7 @@ mod private_append_checked {
 
         let expected = [0x5a; 65];
         let term = {
-            let mut output = UninitBitstringWithAddress::allocate_bits(&mut heap, 520).unwrap();
+            let mut output = UninitBitstringWithAddress::allocate_bits(&mut heap, 520);
             let term = output.term();
             output.with_bytes_mut(|bytes| bytes.copy_from_slice(&expected));
             term
@@ -1135,9 +1105,7 @@ mod private_append_checked {
     fn extend_keeps_the_writer_and_grows_the_visible_length() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
-        let bin = TermBuilder::new(&mut heap)
-            .writable_binary(b"ab", 16, 64)
-            .unwrap();
+        let bin = TermBuilder::new(&mut heap).writable_binary(b"ab", 16, 64);
         similar_asserts::assert_eq!(writable_extend_private(bin, 24).unwrap(), true);
         similar_asserts::assert_eq!(BinRef::try_from(bin).unwrap().bit_len(), 24);
     }
@@ -1146,9 +1114,7 @@ mod private_append_checked {
     fn extend_from_a_non_byte_cursor() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
-        let bin = TermBuilder::new(&mut heap)
-            .writable_binary(&[0xf0], 4, 64)
-            .unwrap();
+        let bin = TermBuilder::new(&mut heap).writable_binary(&[0xf0], 4, 64);
         similar_asserts::assert_eq!(writable_extend_private(bin, 12).unwrap(), true);
         similar_asserts::assert_eq!(BinRef::try_from(bin).unwrap().bit_len(), 12);
     }
@@ -1157,9 +1123,7 @@ mod private_append_checked {
     fn extend_grows_a_tight_buffer() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
-        let bin = TermBuilder::new(&mut heap)
-            .writable_binary(b"ab", 16, 2)
-            .unwrap();
+        let bin = TermBuilder::new(&mut heap).writable_binary(b"ab", 16, 2);
         similar_asserts::assert_eq!(writable_extend_private(bin, 24).unwrap(), true);
         similar_asserts::assert_eq!(BinRef::try_from(bin).unwrap().bit_len(), 24);
     }

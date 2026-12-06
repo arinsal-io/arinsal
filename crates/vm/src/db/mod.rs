@@ -555,7 +555,7 @@ impl StoredTerm {
                 let size = self.decoded_element_words(index, offset)?;
                 return self.decode_element(index, offset, &mut HeapReservation::new(dst, size));
             }
-            return Ok(copy_term(element, dst)?);
+            return Ok(copy_term(element, dst));
         }
         if !element.is_pointer() || element.is_literal() {
             return Ok(element);
@@ -1422,7 +1422,7 @@ impl TableReadGuard<'_> {
             atoms::OWNER => Ok(self.owner()),
             // Port of erts/emulator/beam/erl_db.c (table_info), OTP-29.1.1.
             atoms::HEIR => match self.heir() {
-                Some(heir) => Ok(copy_term(heir.pid, dst)?),
+                Some(heir) => Ok(copy_term(heir.pid, dst)),
                 None => Ok(Term::atom(atoms::NONE)),
             },
             atoms::SIZE => match counters {
@@ -1435,7 +1435,7 @@ impl TableReadGuard<'_> {
                 }
                 None => int_term(self.memory_words(), dst),
             },
-            atoms::NODE => Ok(copy_term(node, dst)?),
+            atoms::NODE => Ok(copy_term(node, dst)),
             atoms::NAMED_TABLE => Ok(bool_term(self.db_table().is_named())),
             atoms::READ_CONCURRENCY => Ok(bool_term(self.read_concurrency())),
             atoms::WRITE_CONCURRENCY if self.protection() == Protection::Private => {
@@ -1546,7 +1546,7 @@ impl TableReadGuard<'_> {
             let value = self.info_item_with_counters(common, name, node, dst, counters)?;
             items.push(TermBuilder::new(dst).tuple(&[Term::atom(name), value])?);
         }
-        Ok(TermBuilder::new(dst).list_from_iter(items)?)
+        Ok(TermBuilder::new(dst).list_from_iter(items))
     }
 
     fn stats_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
@@ -1701,13 +1701,8 @@ impl TableWriteGuard<'_> {
 impl TableReadGuard<'_> {
     /// Look up the key in an object without copying the object into table storage.
     pub fn member_object(&self, object: Term) -> Result<bool, EtsError> {
-        self.member_object_at(object, arinsal_term::current_reader_group())
-    }
-
-    /// Look up the key in an object in reader group `group`.
-    pub fn member_object_at(&self, object: Term, group: usize) -> Result<bool, EtsError> {
         let key = key_of(object, self.keypos())?;
-        Ok(self.member_at(key, group))
+        Ok(self.member(key))
     }
 }
 
@@ -1858,12 +1853,7 @@ impl TableReadGuard<'_> {
     /// Look up one already prepared key without copying the object.
     // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2_dbterm_list_has_member), OTP-29.1.1.
     pub fn member_prepared(&self, prepared: &PreparedObject) -> bool {
-        self.member_prepared_at(prepared, arinsal_term::current_reader_group())
-    }
-
-    /// Look up one prepared key in reader group `group`.
-    pub fn member_prepared_at(&self, prepared: &PreparedObject, group: usize) -> bool {
-        self.member_hashed(prepared.stored.key(self.keypos()), prepared.hash, group)
+        self.member_hashed(prepared.stored.key(self.keypos()), prepared.hash)
     }
 }
 
@@ -2053,7 +2043,7 @@ impl TableWriteGuard<'_> {
     /// on return means the slice ran out). Returns whether the table is usable again.
     // Port of erts/emulator/beam/erl_db.c (delete_all_objects_continue) and
     // :2161-2200 (ets_insert_2_list_continuation), OTP-29.1.1.
-    pub fn continue_busy(&mut self, reds: &mut isize, group: usize) -> bool {
+    pub fn continue_busy(&mut self, reds: &mut isize) -> bool {
         let common = self.common();
         if common.status.get() & (DB_DELETE | DB_BUSY) != DB_BUSY {
             return true;
@@ -2077,7 +2067,7 @@ impl TableWriteGuard<'_> {
                     info.continuation_state.set(Some(ctx));
                     return false;
                 }
-                if self.member_prepared_at(&ctx.pending[index], group) {
+                if self.member_prepared(&ctx.pending[index]) {
                     ctx.member_cursor = None;
                     ctx.destroy_copied = true;
                     break;
@@ -2144,14 +2134,9 @@ impl TableReadGuard<'_> {
     // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2_dbterm_list_has_member),
     // OTP-29.1.1.
     pub fn any_member_prepared(&self, prepared: &[PreparedObject]) -> bool {
-        self.any_member_prepared_at(prepared, arinsal_term::current_reader_group())
-    }
-
-    /// Whether any prepared key is present, in reader group `group`.
-    pub fn any_member_prepared_at(&self, prepared: &[PreparedObject], group: usize) -> bool {
         prepared
             .iter()
-            .any(|object| self.member_hashed(object.stored.key(self.keypos()), object.hash, group))
+            .any(|object| self.member_hashed(object.stored.key(self.keypos()), object.hash))
     }
 }
 
@@ -2197,30 +2182,15 @@ impl TableWriteGuard<'_> {
 
     /// Insert only if every key is absent. Returns `false` without mutation otherwise.
     pub fn insert_new(&mut self, objects: &[Term]) -> Result<bool, EtsError> {
-        self.insert_new_at(objects, arinsal_term::current_reader_group())
-    }
-
-    /// Insert only if every key is absent, using reader group `group` for key checks.
-    pub fn insert_new_at(&mut self, objects: &[Term], group: usize) -> Result<bool, EtsError> {
-        self.insert_new_mode(objects, objects.len() == 1, group)
+        self.insert_new_mode(objects, objects.len() == 1)
     }
 
     /// Insert the list form of `ets:insert_new/2`; OTP dispatches a one-element list as one object.
     pub fn insert_new_list(&mut self, objects: &[Term]) -> Result<bool, EtsError> {
-        self.insert_new_list_at(objects, arinsal_term::current_reader_group())
+        self.insert_new_mode(objects, objects.len() == 1)
     }
 
-    /// Insert the list form of `ets:insert_new/2` in reader group `group`.
-    pub fn insert_new_list_at(&mut self, objects: &[Term], group: usize) -> Result<bool, EtsError> {
-        self.insert_new_mode(objects, objects.len() == 1, group)
-    }
-
-    fn insert_new_mode(
-        &mut self,
-        objects: &[Term],
-        single: bool,
-        group: usize,
-    ) -> Result<bool, EtsError> {
+    fn insert_new_mode(&mut self, objects: &[Term], single: bool) -> Result<bool, EtsError> {
         // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2), OTP-29.1.1.
         if single {
             return self.insert_term(objects[0], true);
@@ -2229,7 +2199,7 @@ impl TableWriteGuard<'_> {
             key_of(object, self.keypos())?;
         }
         for &object in objects {
-            if self.member_at(key_of(object, self.keypos())?, group) {
+            if self.member(key_of(object, self.keypos())?) {
                 return Ok(false);
             }
         }
@@ -2292,18 +2262,8 @@ impl TableReadGuard<'_> {
 
     /// Copy all objects at a key into the caller's heap.
     pub fn lookup<H: HeapAlloc>(&self, key: Term, dst: &mut H) -> Result<Vec<Term>, EtsError> {
-        self.lookup_at(key, arinsal_term::current_reader_group(), dst)
-    }
-
-    /// Copy all objects at a key in reader group `group`.
-    pub fn lookup_at<H: HeapAlloc>(
-        &self,
-        key: Term,
-        group: usize,
-        dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
         let mut objects = Vec::new();
-        self.lookup_into_at(key, group, dst, &mut objects)?;
+        self.lookup_into(key, dst, &mut objects)?;
         Ok(objects)
     }
 
@@ -2314,19 +2274,8 @@ impl TableReadGuard<'_> {
         dst: &mut H,
         objects: &mut Vec<Term>,
     ) -> Result<(), EtsError> {
-        self.lookup_into_at(key, arinsal_term::current_reader_group(), dst, objects)
-    }
-
-    /// Copy objects at a key into caller-owned result storage in reader group `group`.
-    pub fn lookup_into_at<H: HeapAlloc>(
-        &self,
-        key: Term,
-        group: usize,
-        dst: &mut H,
-        objects: &mut Vec<Term>,
-    ) -> Result<(), EtsError> {
         objects.clear();
-        self.lookup_hashed_into(key, ets_hash(key), group, dst, objects)
+        self.lookup_hashed_into(key, ets_hash(key), dst, objects)
     }
 
     /// Copy all objects at a key into the caller's heap as an ETS result list, consing each
@@ -2335,16 +2284,6 @@ impl TableReadGuard<'_> {
     // OTP-29.1.1: the bucket chain is walked in order and every match is consed in front of
     // the result, which is the reversed chain order `lookup` returns.
     pub fn lookup_list<H: HeapAlloc>(&self, key: Term, dst: &mut H) -> Result<Term, EtsError> {
-        self.lookup_list_at(key, arinsal_term::current_reader_group(), dst)
-    }
-
-    /// `lookup_list` in reader group `group`, the scheduler id of the caller.
-    pub fn lookup_list_at<H: HeapAlloc>(
-        &self,
-        key: Term,
-        group: usize,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
         let keypos = self.keypos();
         match self.storage() {
             Storage::Ordered(root) => Ok(match root.get(&self.common().counters, key, keypos) {
@@ -2355,15 +2294,16 @@ impl TableReadGuard<'_> {
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
                 if self.table_type() == TableType::Set {
-                    return storage.with_objects_hash_at(hash, group, |mut objects| match objects
-                        .find(|object| {
+                    return storage.with_objects_hash(hash, |mut objects| {
+                        match objects.find(|object| {
                             object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key)
                         }) {
-                        Some(object) => object.copy_cons(keypos, HASH_DBTERM_OFFSET, dst),
-                        None => Ok(Term::NIL),
+                            Some(object) => object.copy_cons(keypos, HASH_DBTERM_OFFSET, dst),
+                            None => Ok(Term::NIL),
+                        }
                     });
                 }
-                storage.with_objects_hash_at(hash, group, |objects| {
+                storage.with_objects_hash(hash, |objects| {
                     let sizing = objects;
                     let size = sizing
                         .filter(|object| {
@@ -2391,16 +2331,6 @@ impl TableReadGuard<'_> {
         key: Term,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
-        self.lookup_one_at(key, arinsal_term::current_reader_group(), dst)
-    }
-
-    /// `lookup_one` in reader group `group`.
-    pub fn lookup_one_at<H: HeapAlloc>(
-        &self,
-        key: Term,
-        group: usize,
-        dst: &mut H,
-    ) -> Result<Option<Term>, EtsError> {
         let keypos = self.keypos();
         match self.storage() {
             Storage::Ordered(root) => root
@@ -2410,7 +2340,7 @@ impl TableReadGuard<'_> {
             Storage::CATree(tree) => tree.lookup_one(&self.common().counters, key, dst),
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
-                storage.with_objects_hash_at(hash, group, |mut objects| {
+                storage.with_objects_hash(hash, |mut objects| {
                     objects
                         .find(|object| {
                             object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key)
@@ -2426,7 +2356,6 @@ impl TableReadGuard<'_> {
         &self,
         key: Term,
         hash: u64,
-        group: usize,
         dst: &mut H,
         objects: &mut Vec<Term>,
     ) -> Result<(), EtsError> {
@@ -2442,7 +2371,7 @@ impl TableReadGuard<'_> {
             }
             Storage::Hash(storage) => {
                 let first = objects.len();
-                storage.with_objects_hash_at(hash, group, |bucket| {
+                storage.with_objects_hash(hash, |bucket| {
                     for object in bucket {
                         if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {
                             objects.push(object.copy_out(keypos, HASH_DBTERM_OFFSET, dst)?);
@@ -2458,19 +2387,14 @@ impl TableReadGuard<'_> {
 
     /// Check whether a key is present.
     pub fn member(&self, key: Term) -> bool {
-        self.member_at(key, arinsal_term::current_reader_group())
+        self.member_hashed(key, ets_hash(key))
     }
 
-    /// `member` in reader group `group`, the scheduler id of the caller.
-    pub fn member_at(&self, key: Term, group: usize) -> bool {
-        self.member_hashed(key, ets_hash(key), group)
-    }
-
-    fn member_hashed(&self, key: Term, hash: u64, group: usize) -> bool {
+    fn member_hashed(&self, key: Term, hash: u64) -> bool {
         let keypos = self.keypos();
         match self.storage() {
             Storage::Ordered(root) => root.get(&self.common().counters, key, keypos).is_some(),
-            Storage::Hash(storage) => storage.with_objects_hash_at(hash, group, |objects| {
+            Storage::Hash(storage) => storage.with_objects_hash(hash, |objects| {
                 objects.into_iter().any(|object| {
                     object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key)
                 })
@@ -2523,28 +2447,17 @@ impl TableReadGuard<'_> {
         position: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.lookup_element_list_at(key, position, arinsal_term::current_reader_group(), dst)
-    }
-
-    /// `lookup_element_list` in reader group `group`.
-    pub fn lookup_element_list_at<H: HeapAlloc>(
-        &self,
-        key: Term,
-        position: usize,
-        group: usize,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
         if position == 0 {
             return Err(EtsError::BadArg);
         }
         let Storage::Hash(storage) = self.storage() else {
             let values = self.lookup_element(key, position, dst)?;
-            return Ok(TermBuilder::new(dst).list_from_iter(values)?);
+            return Ok(TermBuilder::new(dst).list_from_iter(values));
         };
         let hash = ets_hash(key);
         let mut list = Term::NIL;
         let mut found = false;
-        storage.with_objects_hash_at(hash, group, |objects| {
+        storage.with_objects_hash(hash, |objects| {
             for object in objects {
                 if object.prefix.hvalue() == hash && exact_eq(object.key(self.keypos()), key) {
                     found = true;
@@ -2571,24 +2484,13 @@ impl TableReadGuard<'_> {
         position: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.lookup_element_one_at(key, position, arinsal_term::current_reader_group(), dst)
-    }
-
-    /// `lookup_element_one` in reader group `group`.
-    pub fn lookup_element_one_at<H: HeapAlloc>(
-        &self,
-        key: Term,
-        position: usize,
-        group: usize,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
         if position == 0 {
             return Err(EtsError::BadArg);
         }
         match self.storage() {
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
-                storage.with_objects_hash_at(hash, group, |mut objects| {
+                storage.with_objects_hash(hash, |mut objects| {
                     objects
                         .find(|object| {
                             object.prefix.hvalue() == hash
@@ -2620,7 +2522,7 @@ impl TableReadGuard<'_> {
             return Err(EtsError::BadArg);
         }
         if !self.member(key) {
-            return Ok(ElementLookup::Default(copy_term(default, dst)?));
+            return Ok(ElementLookup::Default(copy_term(default, dst)));
         }
         Ok(ElementLookup::Values(
             self.lookup_element(key, position, dst)?,
@@ -2769,7 +2671,7 @@ impl TableReadGuard<'_> {
         if let Storage::Hash(storage) = self.storage() {
             return storage
                 .raw_first(self.keypos())
-                .map(|key| Ok(copy_term(key, dst)?))
+                .map(|key| Ok(copy_term(key, dst)))
                 .transpose();
         }
         self.edge(false, dst)
@@ -2783,7 +2685,7 @@ impl TableReadGuard<'_> {
         if let Storage::Hash(storage) = self.storage() {
             return storage
                 .raw_next(key, self.keypos())?
-                .map(|key| Ok(copy_term(key, dst)?))
+                .map(|key| Ok(copy_term(key, dst)))
                 .transpose();
         }
         // The tree methods use db_next_tree/db_next_catree: a deleted key is not an error.
@@ -2830,16 +2732,6 @@ impl TableReadGuard<'_> {
 impl TableWriteGuard<'_> {
     /// Return and remove all objects at a key.
     pub fn take<H: HeapAlloc>(&mut self, key: Term, dst: &mut H) -> Result<Vec<Term>, EtsError> {
-        self.take_at(key, arinsal_term::current_reader_group(), dst)
-    }
-
-    /// Return and remove all objects at a key in reader group `group`.
-    pub fn take_at<H: HeapAlloc>(
-        &mut self,
-        key: Term,
-        group: usize,
-        dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
         let counters = &self.common().counters;
         let fixed = self.is_fixed();
         let keypos = self.keypos();
@@ -2855,7 +2747,7 @@ impl TableWriteGuard<'_> {
                 dst,
             );
         }
-        let result = self.lookup_at(key, group, dst)?;
+        let result = self.lookup(key, dst)?;
         self.delete_key(key);
         Ok(result)
     }
@@ -2876,7 +2768,7 @@ impl TableReadGuard<'_> {
                 match root.slot_search(&self.common().counters, index + 1) {
                     dbterm::SlotSearch::Found(object) => {
                         let object = object.copy_out(self.keypos(), TREE_DBTERM_OFFSET, dst)?;
-                        Ok(Some(TermBuilder::new(dst).list_from_iter([object])?))
+                        Ok(Some(TermBuilder::new(dst).list_from_iter([object])))
                     }
                     dbterm::SlotSearch::EndOfTable => Ok(None),
                     dbterm::SlotSearch::Out => Err(EtsError::BadArg),
@@ -2886,7 +2778,7 @@ impl TableReadGuard<'_> {
                 let Some(object) = tree.nth(&self.common().counters, index, dst)? else {
                     return Ok(None);
                 };
-                Ok(Some(TermBuilder::new(dst).list_from_iter([object])?))
+                Ok(Some(TermBuilder::new(dst).list_from_iter([object])))
             }
             Storage::Hash(storage) => {
                 if !storage.is_valid_slot(index) {
@@ -2901,7 +2793,7 @@ impl TableReadGuard<'_> {
                     Ok::<_, EtsError>(())
                 })?;
                 objects.reverse();
-                Ok(Some(TermBuilder::new(dst).list_from_iter(objects)?))
+                Ok(Some(TermBuilder::new(dst).list_from_iter(objects)))
             }
         }
     }
@@ -2918,8 +2810,7 @@ impl TableReadGuard<'_> {
         };
         Ok(root
             .find_next_prev(&self.common().counters, key, false, self.keypos())
-            .map(|object| copy_term(object.key(self.keypos()), dst))
-            .transpose()?)
+            .map(|object| copy_term(object.key(self.keypos()), dst)))
     }
 
     fn hash_next<H: HeapAlloc>(&self, key: Term, dst: &mut H) -> Result<Option<Term>, EtsError> {
@@ -2934,7 +2825,7 @@ impl TableReadGuard<'_> {
             if !found {
                 found = exact_eq(object.key(keypos), key);
             } else if next.is_none() && !deleted && !exact_eq(object.key(keypos), key) {
-                next = Some(copy_term(object.key(keypos), dst)?);
+                next = Some(copy_term(object.key(keypos), dst));
             }
             Ok::<_, EtsError>(())
         })?;
@@ -2944,9 +2835,7 @@ impl TableReadGuard<'_> {
         if let Some(next) = next {
             return Ok(Some(next));
         }
-        Ok(storage
-            .with_first_from_slot(slot + 1, |object| copy_term(object.key(keypos), dst))
-            .transpose()?)
+        Ok(storage.with_first_from_slot(slot + 1, |object| copy_term(object.key(keypos), dst)))
     }
 
     /// Ordered predecessor of any key.
@@ -2961,8 +2850,7 @@ impl TableReadGuard<'_> {
         };
         Ok(root
             .find_next_prev(&self.common().counters, key, true, self.keypos())
-            .map(|object| copy_term(object.key(self.keypos()), dst))
-            .transpose()?)
+            .map(|object| copy_term(object.key(self.keypos()), dst)))
     }
 
     /// First or last key in an ordered table.
@@ -2974,12 +2862,12 @@ impl TableReadGuard<'_> {
             let Storage::Hash(storage) = self.storage() else {
                 unreachable!();
             };
-            return Ok(storage
-                .with_first_from_slot(0, |object| copy_term(object.key(self.keypos()), dst))
-                .transpose()?);
+            return Ok(
+                storage.with_first_from_slot(0, |object| copy_term(object.key(self.keypos()), dst))
+            );
         };
         root.edge(&self.common().counters, last)
-            .map(|object| Ok(copy_term(object.key(self.keypos()), dst)?))
+            .map(|object| Ok(copy_term(object.key(self.keypos()), dst)))
             .transpose()
     }
 
@@ -4230,7 +4118,7 @@ mod stored_size_tests {
         let list = {
             let mut builder = TermBuilder::new(&mut source);
             let items: Vec<Term> = (0..40).map(|i| Term::small(i).unwrap()).collect();
-            builder.list_from_slice(&items).unwrap()
+            builder.list_from_slice(&items)
         };
         let object = TermBuilder::new(&mut source)
             .tuple(&[Term::small(1).unwrap(), list])
@@ -4286,13 +4174,14 @@ mod stored_size_tests {
         object!("immediates", true, |b| b
             .tuple(&[Term::small(7).unwrap(), Term::NIL])
             .unwrap());
-        object!("list", true, |b| b
-            .list_from_slice(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-            .unwrap());
+        object!("list", true, |b| b.list_from_slice(&[
+            Term::small(1).unwrap(),
+            Term::small(2).unwrap()
+        ]));
         object!("float", true, |b| b.float(1.5));
         object!("bignum", true, |b| b.int_from_i128(1 << 100));
-        object!("heap binary", true, |b| b.binary(b"abc").unwrap());
-        object!("refc binary", true, |b| b.binary(&[7u8; 200]).unwrap());
+        object!("heap binary", true, |b| b.binary(b"abc"));
+        object!("refc binary", true, |b| b.binary(&[7u8; 200]));
         object!("ordinary reference", true, |b| b.local_ref([1, 2, 3]));
         object!("flatmap", true, |b| {
             let inner = b.tuple(&[Term::small(5).unwrap()]).unwrap();
@@ -4301,9 +4190,7 @@ mod stored_size_tests {
         });
         object!("nested", true, |b| {
             let inner = b.tuple(&[Term::small(5).unwrap(), Term::NIL]).unwrap();
-            let list = b
-                .list_from_slice(&[inner, Term::small(9).unwrap()])
-                .unwrap();
+            let list = b.list_from_slice(&[inner, Term::small(9).unwrap()]);
             b.tuple(&[list, inner]).unwrap()
         });
         object!("empty tuple", true, |b| b.tuple(&[]).unwrap());

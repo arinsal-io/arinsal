@@ -31,23 +31,23 @@ pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
 /// `F_HIBERNATE_SCHED`.
 // Port of erts/emulator/beam/beam_common.c:1568-1602 (`erts_hibernate`), OTP-29.1.1.
-pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize) {
+pub(crate) fn erts_hibernate(p: &mut crate::CP<'_>, regs: &mut [Term], arity: usize) {
     // `if (arity <= max_default_arg_reg && c_p->arg_reg != c_p->def_arg_reg)` free it.
-    c_p.hibernate_shrink_arg_reg(arity);
-    c_p.heap.abi.arity = arity as u8;
-    c_p.copy_out_registers(regs);
+    p.hibernate_shrink_arg_reg(arity);
+    p.heap_mut().abi.arity = arity as u8;
+    p.copy_out_registers(regs);
 
-    let c_p = std::ptr::from_mut(c_p);
+    let p = p.as_ptr();
     use crate::proc_create::raw;
     // `erts_proc_lock(MSGQ|STATUS)`; `if (!erts_proc_sig_fetch(c_p))` collect and maybe
     // clear `ERTS_PSFLG_ACTIVE`. Fetch returns `sig_qs.mq_len`.
-    if raw::hibernate_mq_empty_after_fetch(c_p, false) {
-        raw::set_process_fvalue(c_p, Term::NIL);
-        raw::garbage_collect_hibernate_arg_reg(c_p, arity, true);
-        raw::hibernate_mq_empty_after_fetch(c_p, true);
+    if raw::hibernate_mq_empty_after_fetch(p, false) {
+        raw::set_process_fvalue(p, Term::NIL);
+        raw::garbage_collect_hibernate_arg_reg(p, arity, true);
+        raw::hibernate_mq_empty_after_fetch(p, true);
     }
 
-    raw::set_process_flag(c_p, arinsal_term::pflags::F_HIBERNATE_SCHED, true);
+    raw::set_process_flag(p, arinsal_term::pflags::F_HIBERNATE_SCHED, true);
 }
 
 fn term(raw: u64) -> Term {
@@ -58,27 +58,27 @@ fn raw(value: Term) -> u64 {
     crate::native_hooks::raw(value)
 }
 
-pub(crate) fn set_map_error(process: &mut Process, error: MapError) -> u64 {
+pub(crate) fn set_map_error(p: &mut crate::CP<'_>, error: MapError) -> u64 {
     match error {
         MapError::Badmap(map) => {
-            process.heap.abi.exc.freason = exc::EXC_BADMAP;
-            process.heap.abi.exc.fvalue = raw(map);
+            p.heap_mut().abi.exc.freason = exc::EXC_BADMAP;
+            p.heap_mut().abi.exc.fvalue = raw(map);
         }
         MapError::Badkey(key) => {
-            process.heap.abi.exc.freason = exc::EXC_BADKEY;
-            process.heap.abi.exc.fvalue = raw(key);
+            p.heap_mut().abi.exc.freason = exc::EXC_BADKEY;
+            p.heap_mut().abi.exc.fvalue = raw(key);
         }
         MapError::Badarg(value) => {
-            process.heap.abi.exc.freason = exc::EXC_BADARG;
-            process.heap.abi.exc.fvalue = raw(value);
+            p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
+            p.heap_mut().abi.exc.fvalue = raw(value);
         }
     }
     Term::NON_VALUE.tagged_word()
 }
 
-fn set_system_limit(process: &mut Process) -> u64 {
-    process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
-    process.heap.abi.exc.fvalue = raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
+fn set_system_limit(p: &mut crate::CP<'_>) -> u64 {
+    p.heap_mut().abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
+    p.heap_mut().abi.exc.fvalue = raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
     Term::NON_VALUE.tagged_word()
 }
 
@@ -93,38 +93,38 @@ pub extern "C" fn handle_error(
     reg: *mut u64,
     bif_mfa: *const arinsal_term::ErtsCodeMfa,
 ) -> usize {
-    let process = crate::raw::beam_common_ffi::process_mut(c_p);
-    let mut value = term(process.heap.abi.exc.fvalue);
+    let p = &mut crate::CP::bif_p(c_p);
+    let mut value = term(p.heap().abi.exc.fvalue);
     let mut args = Term::atom(atoms::TRUE);
-    debug_assert_ne!(process.heap.abi.exc.freason, exc::TRAP);
+    debug_assert_ne!(p.heap().abi.exc.freason, exc::TRAP);
 
     let (mut pc, mut bif_info) = (pc, bif_mfa as usize as u64);
     // Port of erts/emulator/beam/beam_common.c:458-459 (handle_error), OTP-29.1.1.
-    if process.heap.abi.exc.freason & arinsal_term::exc::EXF_RESTORE_NFUNC != 0 {
-        crate::erl_nfunc_sched::erts_nfunc_restore_error(process, &mut pc, reg, &mut bif_info);
+    if p.heap().abi.exc.freason & arinsal_term::exc::EXF_RESTORE_NFUNC != 0 {
+        crate::erl_nfunc_sched::erts_nfunc_restore_error(p, &mut pc, reg, &mut bif_info);
     }
-    process.heap.abi.i = pc as *const core::ffi::c_void;
+    p.heap_mut().abi.i = pc as *const core::ffi::c_void;
     // Port of erts/emulator/beam/beam_common.c:470-495 (handle_error: an EXF_ARGLIST Value
     // is `{Reason, Args[, ErrorInfo]}`), OTP-29.1.1.
-    if process.heap.abi.exc.freason & exc::EXF_ARGLIST != 0 {
+    if p.heap().abi.exc.freason & exc::EXF_ARGLIST != 0 {
         let tuple = arinsal_term::raw::Tuple::try_from(value).expect("EXF_ARGLIST tuple");
         value = tuple.get(0).expect("EXF_ARGLIST reason");
         args = tuple.get(1).expect("EXF_ARGLIST arguments");
         match tuple.arity() {
             2 => {}
             3 => {
-                debug_assert_ne!(process.heap.abi.exc.freason & exc::EXF_HAS_EXT_INFO, 0);
-                process.heap.abi.exc.fvalue = raw(tuple.get(2).expect("error/3 information"));
+                debug_assert_ne!(p.heap().abi.exc.freason & exc::EXF_HAS_EXT_INFO, 0);
+                p.heap_mut().abi.exc.fvalue = raw(tuple.get(2).expect("error/3 information"));
             }
             arity => unreachable!("EXF_ARGLIST tuple arity {arity}"),
         }
     }
     // Port of erts/emulator/beam/beam_common.c:505-507 (handle_error: save_stacktrace when
     // EXF_SAVETRACE is set), OTP-29.1.1.
-    if process.heap.abi.exc.freason & exc::EXF_SAVETRACE != 0 {
+    if p.heap().abi.exc.freason & exc::EXF_SAVETRACE != 0 {
         // `save_stacktrace(c_p, pc, reg, bif_mfa, Args)`.
         crate::stacktrace::save_stacktrace(
-            process,
+            p,
             pc,
             reg,
             bif_info as *const arinsal_term::ErtsCodeMfa,
@@ -133,37 +133,37 @@ pub extern "C" fn handle_error(
     }
     // Port of erts/emulator/beam/beam_common.c:509-515 (handle_error: throws that are not
     // caught are turned into 'nocatch' errors), OTP-29.1.1.
-    if process.heap.abi.exc.freason & exc::EXF_THROWN != 0 && process.heap.abi.catches == 0 {
-        value = process
-            .heap
+    if p.heap().abi.exc.freason & exc::EXF_THROWN != 0 && p.heap().abi.catches == 0 {
+        value = p
+            .heap_mut()
             .halloc_tuple2(Term::atom(arinsal_term::atoms::NOCATCH), value);
-        process.heap.abi.exc.freason = exc::EXC_ERROR;
+        p.heap_mut().abi.exc.freason = exc::EXC_ERROR;
     }
     // Port of erts/emulator/beam/beam_common.c:517-525 (handle_error: expand the error term,
     // stabilize the flags with PRIMARY_EXCEPTION, clear fvalue), OTP-29.1.1.
-    value = crate::native_helpers::expand_error_value(process, process.heap.abi.exc.freason, value);
-    process.heap.abi.exc.freason = exc::primary_exception(process.heap.abi.exc.freason);
-    process.heap.abi.exc.fvalue = Term::NIL.word();
-    if (process.heap.abi.catches > 0 || process.heap.abi.return_trace_frames > 0)
-        && process.heap.abi.exc.freason & exc::EXF_PANIC == 0
+    value = crate::native_helpers::expand_error_value(p, p.heap().abi.exc.freason, value);
+    p.heap_mut().abi.exc.freason = exc::primary_exception(p.heap().abi.exc.freason);
+    p.heap_mut().abi.exc.fvalue = Term::NIL.word();
+    if (p.heap().abi.catches > 0 || p.heap().abi.return_trace_frames > 0)
+        && p.heap().abi.exc.freason & exc::EXF_PANIC == 0
     {
         // `handle_error` publishes the exception registers before `next_catch` can trace a
         // frame, so every exception event reads the same class and reason as the handler.
         crate::raw::beam_common_ffi::write_error_registers(
             reg,
             value,
-            term(process.heap.abi.ftrace),
-            process.heap.abi.exc.freason,
+            term(p.heap().abi.ftrace),
+            p.heap().abi.exc.freason,
         );
-        let handler = crate::native_bridge::next_catch(process, reg);
+        let handler = crate::native_bridge::next_catch(p, reg);
         if handler != 0 {
-            process.heap.abi.stop = process.heap.abi.stop.wrapping_add(arinsal_term::CP_WORDS);
-            process.heap.abi.ftrace = Term::NIL.word();
+            p.heap_mut().abi.stop = p.heap().abi.stop.wrapping_add(arinsal_term::CP_WORDS);
+            p.heap_mut().abi.ftrace = Term::NIL.word();
             return handler;
         }
-        assert_eq!(process.heap.abi.catches, 0, "Catch not found");
+        assert_eq!(p.heap().abi.catches, 0, "Catch not found");
     }
-    terminate_proc(process, value);
+    terminate_proc(p, value);
     0
 }
 
@@ -172,28 +172,28 @@ pub extern "C" fn handle_error(
 /// generated code goes to `do_schedule` once `handle_error` returns NULL.
 // Port of erts/emulator/beam/beam_common.c:685-725 (terminate_proc), OTP-29.1.1.
 #[inline(never)]
-fn terminate_proc(process: &mut Process, mut value: Term) {
-    let freason = process.heap.abi.exc.freason;
+fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
+    let freason = p.heap().abi.exc.freason;
     if crate::native_helpers::get_exc_class(freason) == exc::Class::Error {
-        value = add_stacktrace_term(process, value, term(process.heap.abi.ftrace));
+        value = add_stacktrace_term(p, value, term(p.heap().abi.ftrace));
     }
-    process.heap.abi.ftrace = Term::NIL.word();
+    p.heap_mut().abi.ftrace = Term::NIL.word();
 
     if freason & exc::EXF_LOG != 0 {
-        let pid = process.self_pid().expect("terminate_proc has a pid");
-        let mut args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), value, Term::NIL);
+        let pid = p.process().self_pid().expect("terminate_proc has a pid");
+        let mut args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), value, Term::NIL);
         let format = if crate::node_tables::is_alive() {
             let node = Term::atom(arinsal_term::this_node().0);
-            args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), node, args);
+            args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), node, args);
             "Error in process ~p on node ~p with exit value:~n~p~n"
         } else {
             "Error in process ~p with exit value:~n~p~n"
         };
-        args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), Term::from(pid), args);
+        args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), Term::from(pid), args);
         crate::utils::send_error_term_to_logger(
-            process.runtime,
+            crate::erl_init::erts_globals(),
             pid,
-            process.heap.abi.group_leader,
+            p.heap().abi.group_leader,
             format,
             args,
         );
@@ -201,10 +201,10 @@ fn terminate_proc(process: &mut Process, mut value: Term) {
     if crate::calls::trace_boot_enabled() {
         eprintln!(
             "arinsal boot: process {:?} exited: {value:?}",
-            process.self_pid()
+            p.process().self_pid()
         );
     }
-    process.erts_do_exit_process(value);
+    p.erts_do_exit_process(value);
 }
 
 /// Finds the error-handler export and builds its three arguments in the X registers.
@@ -220,25 +220,25 @@ pub extern "C" fn call_error_handler_abi(
     let Some(mfa) = crate::raw::beam_common_ffi::code_mfa(mfa_pointer as usize as u64) else {
         return 0;
     };
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let registers = crate::proc_create::raw::registers_at(reg);
     let Some(function) = term(func).as_atom() else {
         return 0;
     };
-    call_error_handler_core(process, registers, mfa, mfa_pointer, function)
+    call_error_handler_core(p, registers, mfa, mfa_pointer, function)
 }
 
 /// Implements the lookup and argument setup shared with the current ARM trampoline ABI.
 // Port of erts/emulator/beam/beam_common.c:1308-1345 (call_error_handler), OTP-29.1.1.
 pub(crate) fn call_error_handler_core(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     mfa: (arinsal_term::Atom, arinsal_term::Atom, u32),
     mfa_pointer: *const arinsal_term::ErtsCodeMfa,
     function: arinsal_term::Atom,
 ) -> usize {
     let handler = crate::proc_create::raw::erts_psd_get_term(
-        &process.psd,
+        p.process().psd(),
         crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
     )
     .and_then(Term::as_atom)
@@ -248,25 +248,20 @@ pub(crate) fn call_error_handler_core(
         crate::export::find_function(&mfa_template, crate::code_ix::erts_active_code_ix())
     else {
         if !mfa_pointer.is_null() {
-            process.heap.abi.current = mfa_pointer.cast();
+            p.heap_mut().abi.current = mfa_pointer.cast();
         }
-        process.heap.abi.exc.freason = exc::EXC_UNDEF;
+        p.heap_mut().abi.exc.freason = exc::EXC_UNDEF;
         return 0;
     };
     let arity = mfa.2 as usize;
     if registers.x_reg_array.len() < arity {
-        set_system_limit(process);
+        set_system_limit(p);
         return 0;
     }
-    process.ensure_objv(arity.saturating_mul(2), &mut registers.x_reg_array[..arity]);
+    p.ensure_objv(arity.saturating_mul(2), &mut registers.x_reg_array[..arity]);
     let args: smallvec::SmallVec<[Term; 8]> =
         smallvec::SmallVec::from_slice(&registers.x_reg_array[..arity]);
-    let Ok(args) =
-        TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).list_from_iter(args)
-    else {
-        set_system_limit(process);
-        return 0;
-    };
+    let args = TermBuilder::new(&mut crate::ProcessHeapHandle(p.heap_mut())).list_from_iter(args);
     registers.x_reg_array[0] = Term::atom(mfa.0);
     registers.x_reg_array[1] = Term::atom(mfa.1);
     registers.x_reg_array[2] = args;
@@ -294,16 +289,16 @@ pub(crate) fn erts_is_builtin(module: Term, function: Term, arity: i32) -> bool 
 }
 
 // Port of erts/emulator/beam/beam_common.c:731-735 (add_stacktrace), OTP-29.1.1.
-fn add_stacktrace_term(process: &mut Process, value: Term, exception: Term) -> Term {
-    let trace = crate::stacktrace::build_stacktrace(process, exception);
-    process.heap.halloc_tuple2(value, trace)
+fn add_stacktrace_term(p: &mut crate::CP<'_>, value: Term, exception: Term) -> Term {
+    let trace = crate::stacktrace::build_stacktrace(p, exception);
+    p.heap_mut().halloc_tuple2(value, trace)
 }
 
 /// Adds the symbolic stacktrace to an error value.
 #[unsafe(no_mangle)]
 pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    raw(add_stacktrace_term(process, term(value), term(exception)))
+    let p = &mut crate::CP::bif_p(c_p);
+    raw(add_stacktrace_term(p, term(value), term(exception)))
 }
 
 /// Restores the primary exception bits from a saved stacktrace.
@@ -381,7 +376,7 @@ mod tests {
         let expected = reference
             .eval("[maps:get(rt_b,#{rt_a=>1,rt_b=>2}),maps:get(rt_b,#{rt_a=>1,rt_b=>2}),maps:get(rt_b,#{rt_a=>1,rt_b=>2}),maps:get(rt_a,#{rt_a=>3,rt_b=>2}),maps:get(rt_b,#{rt_a=>3,rt_b=>4}),maps:get(rt_a,#{rt_a=>5,rt_b=>4}),maps:get(rt_b,#{rt_a=>5,rt_b=>6}),maps:get(rt_b,#{rt_a=>5,rt_b=>6}),maps:get(rt_a,#{rt_a=>5,rt_b=>6})]")
             .unwrap();
-        let mut process = crate::Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let atoms = arinsal_term::global_atoms();
         let key_a = Term::atom(atoms.intern("rt_a").unwrap());
         let key_b = Term::atom(atoms.intern("rt_b").unwrap());
@@ -548,8 +543,7 @@ mod tests {
             panic!("reference returned {expected:?}");
         };
 
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| Term::small(value).unwrap();
@@ -625,7 +619,7 @@ mod tests {
         let arinsal_difftest::CallResult::Ok(expected) = expected else {
             panic!("reference returned {expected:?}");
         };
-        let mut process = Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| Term::small(value).unwrap();
@@ -691,7 +685,7 @@ mod tests {
         let expected = reference
             .eval("maps:to_list(maps:from_list([{I,I}||I<-lists:seq(1,33)]++[{1,99}]))")
             .unwrap();
-        let mut process = Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| raw(Term::small(value).unwrap());

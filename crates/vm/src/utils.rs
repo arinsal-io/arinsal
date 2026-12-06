@@ -59,7 +59,7 @@ pub(crate) fn send_error_term_to_logger(
         gleader,
         Term::atom(atoms::ERROR),
         format,
-        |_| Ok(args),
+        |_| args,
     );
 }
 

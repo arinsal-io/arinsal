@@ -207,6 +207,13 @@ impl ErtsAlcType {
     pub const NODE_ENTRY: Self = Self::named("NODE_ENTRY");
     /// Per-thread microstate accounting records (`ERTS_ALC_T_MSACC`).
     pub const MSACC: Self = Self::named("MSACC");
+    /// Paused BIF timers and their list header (`ERTS_ALC_T_PAUSED_TIMER`).
+    pub const PAUSED_TIMER: Self = Self::named("PAUSED_TIMER");
+    /// The ETS match pseudo process (`ERTS_ALC_T_DB_MS_PSDO_PROC`).
+    pub const DB_MS_PSDO_PROC: Self = Self::named("DB_MS_PSDO_PROC");
+    /// A match program's run heap larger than the pseudo process's default one
+    /// (`ERTS_ALC_T_DB_MS_RUN_HEAP`).
+    pub const DB_MS_RUN_HEAP: Self = Self::named("DB_MS_RUN_HEAP");
     /// BIF timer tree yield continuations (`ERTS_ALC_T_BTM_YIELD_STATE`).
     pub const BTM_YIELD_STATE: Self = Self::named("BTM_YIELD_STATE");
     /// Distribution table buckets (`ERTS_ALC_T_DIST_TABLE`).

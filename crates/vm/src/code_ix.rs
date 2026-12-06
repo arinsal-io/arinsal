@@ -16,7 +16,6 @@ pub(crate) mod raw;
 use raw::{CodePermission, RANGES};
 pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
 
-use crate::Process;
 use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, psflg, pxsflg};
 pub(crate) use arinsal_term::code_ix::{erts_active_code_ix, erts_staging_code_ix};
 use arinsal_term::code_ix::{set_active_code_ix, the_staging_code_index};
@@ -27,11 +26,11 @@ impl CodePermission {
     // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
     fn try_seize(
         &'static self,
-        c_p: Option<&Process>,
+        c_p: Option<crate::ProcPtr>,
         aux_func: Option<ErtsMiscAuxWorkFunction>,
         aux_arg: usize,
     ) -> bool {
-        let probe = c_p.map(|p| p.signal_probe().expect("code permission has a caller"));
+        let probe = c_p;
         if let Some(probe) = probe {
             let xstate = probe.proc_xstate();
             if xstate.load(Ordering::Relaxed) & self.handover_flag != 0 {
@@ -40,7 +39,7 @@ impl CodePermission {
             }
         }
         self.with_lock(|perm, queue| {
-            let owner = probe.map_or(std::ptr::null_mut(), |probe| probe.process_ptr().into_raw());
+            let owner = probe.map_or(std::ptr::null_mut(), |probe| probe.into_raw());
             if !perm.seized {
                 perm.owner = owner;
                 perm.aux_func = aux_func;
@@ -93,7 +92,7 @@ impl CodePermission {
                             .is_ok()
                         {
                             perm.seized = true;
-                            perm.owner = crate::erl_process::ProcPtr::of(&process).into_raw();
+                            perm.owner = process.ptr().into_raw();
                         }
                         process.erts_resume_locked(&mut status);
                     }
@@ -121,7 +120,7 @@ static CODE_STAGE_PERMISSION: CodePermission =
 
 /// Seize code modification permission or suspend the caller in its FIFO.
 // Port of erts/emulator/beam/code_ix.c:378 (erts_try_seize_code_mod_permission), OTP-29.1.1.
-pub(crate) fn try_seize_code_mod_permission(c_p: &Process) -> bool {
+pub(crate) fn try_seize_code_mod_permission(c_p: crate::ProcPtr) -> bool {
     CODE_MOD_PERMISSION.try_seize(Some(c_p), None, 0)
 }
 
@@ -139,7 +138,7 @@ pub(crate) fn release_code_mod_permission() {
 
 /// Seize code staging permission or suspend the caller in its FIFO.
 // Port of erts/emulator/beam/code_ix.c:393 (erts_try_seize_code_stage_permission), OTP-29.1.1.
-pub(crate) fn try_seize_code_stage_permission(c_p: &mut Process) -> bool {
+pub(crate) fn try_seize_code_stage_permission(c_p: crate::ProcPtr) -> bool {
     CODE_STAGE_PERMISSION.try_seize(Some(c_p), None, 0)
 }
 
@@ -151,7 +150,7 @@ pub(crate) fn release_code_stage_permission() {
 
 /// Seize staging and modification permissions before starting a load.
 // Port of erts/emulator/beam/code_ix.c:407 (erts_try_seize_code_load_permission), OTP-29.1.1.
-pub(crate) fn try_seize_code_load_permission(c_p: &mut Process) -> bool {
+pub(crate) fn try_seize_code_load_permission(c_p: crate::ProcPtr) -> bool {
     if !try_seize_code_stage_permission(c_p) {
         return false;
     }

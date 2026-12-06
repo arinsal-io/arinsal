@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 /// Walk the running process's tracer refs under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:704-714 (trace_sched), OTP-29.1.1.
 pub(crate) fn for_each_tracer_ref(
-    tracee: &crate::erl_process::Process,
+    tracee: &crate::Process,
     remove: impl FnMut(&super::TracerRef) -> bool,
 ) {
     // SAFETY: schedule and send tracing hold tracee MAIN. The callback marks flags, asks the
@@ -41,7 +41,8 @@ pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
             (*p).heap.abi.current = current;
         }
         let (module, function, arity) = if current.is_null() {
-            let (module, function, arity) = crate::erl_nfunc_sched::trampoline_mfa(&(*p).psd, i)?;
+            let (module, function, arity) =
+                crate::erl_nfunc_sched::trampoline_mfa(&*crate::Process::psd_at(p), i)?;
             let atoms = arinsal_term::global_atoms();
             (
                 atoms.intern(module).ok()?,
@@ -65,7 +66,7 @@ pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
 // Port of erts/emulator/beam/beam_common.c (next_catch) and erl_trace.c
 // (get_tracer_ref_from_weak_id), OTP-29.1.1.
 pub(super) fn with_tracee_refs<R>(
-    probe: crate::SignalProbe,
+    probe: &crate::Process,
     read: impl FnOnce(&super::TracerRefs) -> R,
 ) -> R {
     // SAFETY: these trace handlers and next_catch run under the tracee's MAIN lock. The callbacks

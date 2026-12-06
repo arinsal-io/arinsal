@@ -7,8 +7,6 @@ use arinsal_term::{ErtsPTabAlive, NativeAbi, ProcessHeap};
 use similar_asserts::assert_eq;
 use std::mem::{align_of, offset_of, size_of};
 
-type Allocation = crate::erl_process::Process;
-
 #[test]
 fn process_allocation_layout() {
     macro_rules! native_fields {
@@ -19,15 +17,15 @@ fn process_allocation_layout() {
 
     assert_eq!(offset_of!(Process, heap.abi), 0);
     assert_eq!(size_of::<NativeAbi>(), 768);
-    assert_eq!(align_of::<Allocation>(), 8);
+    assert_eq!(align_of::<Process>(), 8);
     assert_eq!(size_of::<ErtsPTabAlive>(), 40);
-    assert_eq!(size_of::<Allocation>(), Allocation::ALLOCATION_SIZE);
+    assert_eq!(size_of::<Process>(), Process::ALLOCATION_SIZE);
+    assert_eq!(size_of::<Process>(), 768);
     eprintln!(
-        "sizeof(Process): OTP 768, Arinsal {} (native prefix {}, heap {}, VM process {})",
-        size_of::<Allocation>(),
+        "sizeof(Process): OTP 768, Arinsal {} (native prefix {}, heap {})",
+        size_of::<Process>(),
         size_of::<NativeAbi>(),
         size_of::<ProcessHeap>(),
-        size_of::<Process>(),
     );
     eprintln!("{:<36} {:>8} {:>8}", "Field", "OTP", "Arinsal");
 
@@ -69,6 +67,8 @@ fn process_allocation_layout() {
         "next", next => 296;
         "uniq", uniq => 304;
         "sig_qs", sig_qs => 312;
+        "bif_timers", bif_timers => 400;
+        "dictionary", dictionary => 408;
         "seq_trace_clock", seq_trace_clock => 416;
         "seq_trace_lastcnt", seq_trace_lastcnt => 424;
         "seq_trace_token", seq_trace_token => 432;
@@ -83,16 +83,22 @@ fn process_allocation_layout() {
         "old_htop", old_htop => 504;
         "old_heap", old_heap => 512;
         "off_heap", off_heap => 520;
+        "wrt_bins", wrt_bins => 536;
         "mbuf", mbuf => 544;
         "live_hf_end", live_hf_end => 552;
         "msg_frag", msg_frag => 560;
         "mbuf_sz", mbuf_sz => 568;
+        "psd", psd => 576;
         "bin_vheap_sz", bin_vheap_sz => 584;
+        "bin_old_vheap_sz", bin_old_vheap_sz => 592;
+        "bin_old_vheap", bin_old_vheap => 600;
         "sys_task_qs", sys_task_qs => 608;
         "dirty_sys_tasks", dirty_sys_tasks => 616;
         "state", state => 624;
         "xstate", xstate => 628;
+        "scheduler_data", scheduler_data => 744;
         "run_queue", run_queue => 752;
+        "paused_bif_timers", paused_bif_timers => 760;
     };
     // Incoming::NATIVE_SIZE checks these offsets inside the native overlay.
     let overlays = [
@@ -106,6 +112,13 @@ fn process_allocation_layout() {
             32,
             common_data + offset_of!(ErtsPTabAlive, reg),
         ),
+        ("common.u.alive.links", 40, Process::LINKS_OFFSET),
+        (
+            "common.u.alive.lt_monitors",
+            48,
+            Process::LT_MONITORS_OFFSET,
+        ),
+        ("common.u.alive.monitors", 56, Process::MONITORS_OFFSET),
         ("sig_inq_contention_counter", 632, sig_inq),
         ("sig_inq", 640, sig_inq + 8),
         ("sig_inq_buffers", 680, sig_inq + 48),
@@ -115,44 +128,5 @@ fn process_allocation_layout() {
     for (field, otp, arinsal) in placed.into_iter().chain(overlays) {
         eprintln!("{field:<36} {otp:>8} {arinsal:>8}");
         assert_eq!(arinsal, otp, "{field}");
-    }
-
-    let out_of_slot = [
-        ("common.u.alive.links", 40, offset_of!(Process, links)),
-        (
-            "common.u.alive.lt_monitors",
-            48,
-            offset_of!(Process, lt_monitors),
-        ),
-        ("common.u.alive.monitors", 56, offset_of!(Process, monitors)),
-        ("bif_timers", 400, Allocation::BIF_TIMERS_OFFSET),
-        ("dictionary", 408, offset_of!(Process, dictionary)),
-        ("psd", 576, offset_of!(Process, psd)),
-        ("scheduler_data", 744, offset_of!(Process, scheduler_data)),
-        (
-            "paused_bif_timers",
-            760,
-            Allocation::PAUSED_BIF_TIMERS_OFFSET,
-        ),
-    ];
-    for (field, otp, arinsal) in out_of_slot {
-        eprintln!("{field:<36} {otp:>8} {arinsal:>8}  out of slot");
-    }
-    for (field, otp) in [
-        ("wrt_bins", 536),
-        ("bin_old_vheap_sz", 592),
-        ("bin_old_vheap", 600),
-    ] {
-        eprintln!("{field:<36} {otp:>8}  ProcessHeap owner tail");
-    }
-    for (field, arinsal) in [
-        ("stats", offset_of!(Process, stats)),
-        ("runtime", offset_of!(Process, runtime)),
-        ("signal_probe", offset_of!(Process, signal_probe)),
-        ("inbox", offset_of!(Process, inbox)),
-        ("timer_pause", offset_of!(Process, timer_pause)),
-        ("TaskCell.initialized", Allocation::INITIALIZED_OFFSET),
-    ] {
-        eprintln!("{field:<36} {:>8} {arinsal:>8}", "none");
     }
 }

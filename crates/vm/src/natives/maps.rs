@@ -1,6 +1,5 @@
 //! Port of erts/emulator/beam/erl_map.c (erts_internal_map_next_3), OTP-29.1.1.
 
-use crate::Process;
 use arinsal_term::{
     HeapAlloc, HeapReservation, Term, TermBuilder, TermKind, Tuple3Chain, WStack, atoms,
 };
@@ -162,14 +161,14 @@ fn chunk_len(reductions: i32, map_size: usize) -> usize {
 /// Port of erts/emulator/beam/erl_map.c:3790-4130 (hashmap branch of erts_internal_map_next_3),
 /// OTP-29.1.1. `HAlloc` uses a fragment on shortage, keeping the node pointers valid.
 fn hamt_next(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     path: Term,
     map: Term,
     map_size: usize,
     list_mode: bool,
     acc: Term,
 ) -> Result<Term, MapNextError> {
-    let mut elems = chunk_len(process.heap.abi.fcalls, map_size);
+    let mut elems = chunk_len(p.heap().abi.fcalls, map_size);
     let digits = path_digits(path)?;
     if digits.is_zero_small && elems > MAP_SMALL_MAP_LIMIT {
         elems = MAP_SMALL_MAP_LIMIT;
@@ -220,7 +219,7 @@ fn hamt_next(
     // Iterator terms are {K,V,Next} (4 words), list terms a pair plus a cons cell (5 words).
     let words_per_elem = if list_mode { 5 } else { 4 };
     let orig_elems = elems;
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     let mut region = HeapReservation::new(&mut heap, words_per_elem * elems);
     let mut chain = Tuple3Chain::new();
     let mut res = acc;
@@ -362,14 +361,14 @@ fn hamt_next(
     } else {
         chain.finish(NONE)
     };
-    process.heap.abi.fcalls -= (4 * (orig_elems as i64 - elems as i64)) as i32;
+    p.heap_mut().abi.fcalls -= (4 * (orig_elems as i64 - elems as i64)) as i32;
     Ok(result)
 }
 
 /// Port of erts/emulator/beam/erl_map.c:3709-3738 (flatmap branch), OTP-29.1.1.
 #[inline(always)]
 fn flat_next(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     path: Term,
     map: arinsal_maps::CheckedFlatMap,
     list_mode: bool,
@@ -383,7 +382,7 @@ fn flat_next(
     if (n as i64) < index {
         return Err(badarg());
     }
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     Ok(arinsal_maps::flatmap_next_checked(
         map, n, list_mode, acc, &mut heap,
     ))
@@ -391,14 +390,14 @@ fn flat_next(
 
 /// Port of erts/emulator/beam/erl_map.c:3655-3706, OTP-29.1.1.
 fn ordered_next(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     mut path: Term,
     map: arinsal_maps::CheckedMap,
 ) -> Result<Term, MapNextError> {
-    let fcalls = process.heap.abi.fcalls;
+    let fcalls = p.heap().abi.fcalls;
     let orig_elems = (fcalls / ORDERED_ITER_FACTOR).max(1) as usize;
     let mut elems = orig_elems;
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     let mut region = HeapReservation::new(&mut heap, 4 * elems + 2);
     let mut builder = TermBuilder::new(&mut region);
     let mut chain = Tuple3Chain::new();
@@ -425,14 +424,14 @@ fn ordered_next(
         return Err(badarg());
     };
     drop(region);
-    process.heap.abi.fcalls = fcalls;
+    p.heap_mut().abi.fcalls = fcalls;
     Ok(result)
 }
 
 /// `erts_internal:map_next/3`.
 /// Port of erts/emulator/beam/erl_map.c:3636 (erts_internal_map_next_3), OTP-29.1.1.
 pub(crate) fn map_next(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     [path, map, mode]: [Term; 3],
 ) -> Result<Term, MapNextError> {
     let map = arinsal_maps::checked_map(map).map_err(|_| badarg())?;
@@ -442,14 +441,12 @@ pub(crate) fn map_next(
         return Err(badarg());
     }
     if iterator && (path.classify() == TermKind::List || path == Term::NIL) {
-        return ordered_next(process, path, map);
+        return ordered_next(p, path, map);
     }
     match map.kind() {
         arinsal_maps::CheckedMapKind::Hashmap(map) => {
-            hamt_next(process, path, map.term(), map.size(), list_mode, mode)
+            hamt_next(p, path, map.term(), map.size(), list_mode, mode)
         }
-        arinsal_maps::CheckedMapKind::Flatmap(map) => {
-            flat_next(process, path, map, list_mode, mode)
-        }
+        arinsal_maps::CheckedMapKind::Flatmap(map) => flat_next(p, path, map, list_mode, mode),
     }
 }

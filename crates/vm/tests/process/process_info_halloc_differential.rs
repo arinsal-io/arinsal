@@ -255,7 +255,7 @@ fn process_info_memory_counts_the_process_allocation_and_queue() {
     let heap_bytes = otp_heaps.map(|heap| heap * word);
     // The first two samples have just a process struct and a heap.
     let otp_process = otp_memory[0] - heap_bytes[0];
-    let vm_process = std::mem::size_of::<arinsal_vm::erl_process::Process>() as i64;
+    let vm_process = std::mem::size_of::<arinsal_vm::Process>() as i64;
     similar_asserts::assert_eq!(otp_memory[1], otp_process + heap_bytes[1]);
     let queue_bytes = otp_memory[2] - otp_process - heap_bytes[2];
     // ERTS charges an ErtsRecvMarker, an ErtsMessage, and the three words of {pending, Pid}.

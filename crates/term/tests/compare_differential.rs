@@ -3,7 +3,6 @@ mod test_support;
 
 use arinsal_etf::decode;
 use arinsal_term::{VecHeap, cmp, cmp_exact, exact_eq, from_owned, loose_eq};
-use std::cmp::Ordering;
 use std::process::Command;
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -21,12 +20,8 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
 #[path = "support/mod.rs"]
 mod support;
 
-fn sign(order: Ordering) -> i8 {
-    match order {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
+fn sign(order: isize) -> i8 {
+    order.signum() as i8
 }
 
 #[test]

@@ -1083,10 +1083,7 @@ pub(super) fn area_literal_copy(
 ) {
     area_literal_words(fragment, |address, term| {
         if in_area(term) {
-            store(
-                address as usize,
-                crate::copy_term_infallible(term, dest).word(),
-            );
+            store(address as usize, crate::copy_term(term, dest).word());
         }
     });
 }

@@ -20,42 +20,7 @@ pub(super) fn first_is_receive_marker(process: &Process) -> bool {
     .is_some_and(Marker::is_marker_node)
 }
 
-impl Process {
-    /// Remove the matched message under MAIN and leave the receive.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1091-1171 (beam_jit_remove_message)
-    // and erl_proc_sig_queue.h:2366-2382 (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn remove_message(&mut self) {
-        let save =
-            std::ptr::with_exposed_provenance_mut::<Option<NodePtr>>(self.heap.abi.sig_qs.save);
-        // SAFETY: MAIN covers the private queue. The instruction matched the message at save.
-        let node = unsafe { *save }.expect("the matched message is at save");
-        let typed: MessageNodePtr = node.cast();
-        let message = MessageNode::message_words_of(typed);
-        crate::seq_trace::remove_message_token(self, message.token, message.term);
-
-        // SAFETY: save is still the next field naming node. MAIN keeps these links exclusive.
-        let next = unsafe {
-            let next = *ErtsMessageRef::next_field(node);
-            *save = next;
-            next
-        };
-        self.heap.abi.sig_qs.mq_len -= 1;
-        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
-        if let Some(next) = next {
-            // SAFETY: next has just been linked at save under MAIN.
-            unsafe { Marker::set_prev_next_at(next, save) };
-        } else {
-            self.heap.abi.sig_qs.last = self.heap.abi.sig_qs.save;
-        }
-        self.msgq_set_save_first();
-        self.cancel_receive_timer();
-        // SAFETY: the queue owned node and it is now fully unlinked.
-        let node = unsafe { OwnedSignal::from_raw(typed) };
-        self.erts_save_message_in_proc(node);
-        self.set_delay_gc(false);
-    }
-}
+impl Process {}
 
 pub(super) fn recv_marker_block(slot: &*mut c_void) -> Option<&ReceiveMarkers> {
     // SAFETY: the queue slot owns the initialized block whenever it is non-null.
@@ -92,5 +57,42 @@ pub(crate) fn put_recv_marker_refs(slot: *mut c_void, roots: &mut GcRootSet<'_>)
     // only borrows these reference words, in the allocation separate from the queue header.
     if let Some(block) = unsafe { slot.cast::<ReceiveMarkers>().as_mut() } {
         roots.push(&mut block.refs);
+    }
+}
+
+impl crate::CP<'_> {
+    /// Remove the matched message under MAIN and leave the receive.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1091-1171 (beam_jit_remove_message)
+    // and erl_proc_sig_queue.h:2366-2382 (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn remove_message(&mut self) {
+        let save =
+            std::ptr::with_exposed_provenance_mut::<Option<NodePtr>>(self.heap().abi.sig_qs.save);
+        // SAFETY: MAIN covers the private queue. The instruction matched the message at save.
+        let node = unsafe { *save }.expect("the matched message is at save");
+        let typed: MessageNodePtr = node.cast();
+        let message = MessageNode::message_words_of(typed);
+        crate::seq_trace::remove_message_token(self, message.token, message.term);
+
+        // SAFETY: save is still the next field naming node. MAIN keeps these links exclusive.
+        let next = unsafe {
+            let next = *ErtsMessageRef::next_field(node);
+            *save = next;
+            next
+        };
+        self.heap_mut().abi.sig_qs.mq_len -= 1;
+        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
+        if let Some(next) = next {
+            // SAFETY: next has just been linked at save under MAIN.
+            unsafe { Marker::set_prev_next_at(next, save) };
+        } else {
+            self.heap_mut().abi.sig_qs.last = self.heap().abi.sig_qs.save;
+        }
+        self.msgq_set_save_first();
+        self.cancel_receive_timer();
+        // SAFETY: the queue owned node and it is now fully unlinked.
+        let node = unsafe { OwnedSignal::from_raw(typed) };
+        self.erts_save_message_in_proc(node);
+        self.set_delay_gc(false);
     }
 }

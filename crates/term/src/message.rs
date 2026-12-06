@@ -2478,7 +2478,7 @@ pub fn copy_message_literals(
     let mut buffer = NodeFragment::new_message_buffer(size);
     let mut dest = buffer.fragment_mut();
     if in_area(*term) {
-        *term = crate::copy_term_infallible(*term, &mut dest);
+        *term = crate::copy_term(*term, &mut dest);
     }
     current = first;
     while !current.is_null() {

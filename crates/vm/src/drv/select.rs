@@ -125,10 +125,10 @@ fn prepare_select_msg(
     let select_fd = (mode & READ != 0).then_some(fd);
     let mp = crate::process::Message::nif_select_node(select_fd, words, |heap| {
         if custom {
-            return arinsal_term::copy_term(msg, heap).ok();
+            return Some(arinsal_term::copy_term(msg, heap));
         }
         let resource = arinsal_nif::resource_term(resource.data(), heap)?;
-        let reference = arinsal_term::copy_term(msg, heap).ok()?;
+        let reference = arinsal_term::copy_term(msg, heap);
         let atoms = arinsal_term::global_atoms();
         let tag = Term::atom(atoms.intern("select").ok()?);
         let event = Term::atom(atoms.intern(event_atom).ok()?);

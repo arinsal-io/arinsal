@@ -149,16 +149,24 @@ impl Process {
         mp
     }
 
+    /// Charge the sender one reduction per `ERTS_MSG_COPY_WORDS_PER_REDUCTION` words copied,
+    /// at most one slice. A process sending to itself with an on-heap queue copies nothing.
+    // Port of erts/emulator/beam/erl_message.c (erts_send_message, the `BUMP_REDS` after
+    // `erts_queue_proc_message`), OTP-29.1.1.
+    /// A new reference id from the running scheduler's `ErtsSchedulerData`.
+    // Port of erts/emulator/beam/erl_bif_unique.h:170-177 (`erts_sched_make_ref_in_array`),
+    // OTP-29.1.1.
+    #[inline]
+    pub(crate) fn next_ref(&self) -> u64 {
+        crate::unique::next_ref_id()
+    }
+}
+
+impl crate::CP<'_> {
     /// Send an alternative-action signal for an internal reference or a priority send.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
     #[cold]
-    pub(crate) fn erts_proc_sig_send_altact_msg(
-        &mut self,
-        c_p: &crate::erl_process::Process,
-        to: Term,
-        value: Term,
-        priority: bool,
-    ) {
+    pub(crate) fn erts_proc_sig_send_altact_msg(&mut self, to: Term, value: Term, priority: bool) {
         let (pid, alias) = if let Some(pid) = Pid::from_term(to) {
             (pid, Term::NIL)
         } else if let Some(data) = to.local_pid_ref_pid_data() {
@@ -167,11 +175,16 @@ impl Process {
             return;
         };
         let alias_words = size_object(alias);
-        let sender = c_p.pid();
+        let sender = self.pid();
         crate::erts_proc_sched_data(self, |process, esdp| {
             crate::erts_proc_lookup(esdp, pid, |receiver| {
-                let token = if crate::seq_trace::has_token(process) {
-                    crate::seq_trace::on_send(&raw mut *process, to, value)
+                let current = if std::ptr::eq(process.process(), &**receiver.proc_ref()) {
+                    Some(process.as_ptr())
+                } else {
+                    None
+                };
+                let token = if crate::seq_trace::has_token(process.process()) {
+                    crate::seq_trace::on_send(process.as_ptr(), to, value)
                 } else {
                     Term::NIL
                 };
@@ -210,7 +223,7 @@ impl Process {
                         info,
                     );
                     let _ = crate::erts_proc_sig_send_signal_node(
-                        c_p,
+                        process.process(),
                         pid,
                         node,
                         sigtag::OP_ALTACT_MSG,
@@ -218,11 +231,6 @@ impl Process {
                 };
                 let mut state = receiver.state();
                 let off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
-                let current = if std::ptr::eq(c_p, &**receiver.proc_ref()) {
-                    Some(std::ptr::from_mut(&mut *process))
-                } else {
-                    None
-                };
                 let allocated = super::message::erts_alloc_message_heap_state(
                     receiver.proc_ref(),
                     current,
@@ -273,15 +281,14 @@ impl Process {
     pub(crate) fn erts_send_message(
         &mut self,
         esdp: &crate::ErtsSchedulerData,
-        c_p: &crate::erl_process::Process,
         receiver: &crate::RawProc<'_>,
         receiver_locks: ErtsProcLocks,
         value: Term,
     ) {
-        let (token, token_words) = if crate::seq_trace::has_token(self) {
+        let (token, token_words) = if crate::seq_trace::has_token(self.process()) {
             std::hint::cold_path();
             let stoken =
-                crate::seq_trace::on_send(&raw mut *self, receiver.proc_ref().pid().into(), value);
+                crate::seq_trace::on_send(self.as_ptr(), receiver.proc_ref().pid().into(), value);
             let stoken_words = if stoken.is_pointer() {
                 size_object(stoken)
             } else {
@@ -293,24 +300,25 @@ impl Process {
         };
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
-                &self.heap,
+                self.heap(),
                 &[value],
                 &[],
                 "send_counted value",
             );
-            arinsal_term::validate::check_deep_if_active(&self.heap, value, "send_counted value");
+            arinsal_term::validate::check_deep_if_active(self.heap(), value, "send_counted value");
         }
         // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1: a process
         // that sends to itself, with no sequential trace token and an on-heap message queue,
         // queues the term itself. It is neither sized nor copied, and no reductions are bumped
         // for its size.
         let mut state = receiver.state();
-        let sender = c_p.pid();
+        let sender = self.pid();
+        let me = self.process();
         let shares_own_term = receiver_locks & ERTS_PROC_LOCK_MAIN != 0
             && token == Term::NIL
             && state & crate::psflg::OFF_HEAP_MSGQ == 0;
         let (envelope, words) = if shares_own_term {
-            let mut node = Self::message_node(sender, value);
+            let mut node = Process::message_node(sender, value);
             node.message_words_mut().set_token(Term::NIL);
             (node, 0)
         } else {
@@ -323,7 +331,7 @@ impl Process {
                 0
             };
             let current = if receiver_locks & ERTS_PROC_LOCK_MAIN != 0 {
-                Some(std::ptr::from_mut(&mut *self))
+                Some(self.as_ptr())
             } else {
                 None
             };
@@ -344,7 +352,7 @@ impl Process {
                     );
                     let _ = crate::erts_queue_proc_message(
                         esdp,
-                        c_p,
+                        me,
                         receiver.proc_ref(),
                         receiver_locks | ERTS_PROC_LOCK_MAIN,
                         node,
@@ -388,26 +396,9 @@ impl Process {
             };
             (node, words)
         };
-        let _ = crate::erts_queue_proc_message(
-            esdp,
-            c_p,
-            receiver.proc_ref(),
-            receiver_locks,
-            envelope,
-        );
+        let _ =
+            crate::erts_queue_proc_message(esdp, me, receiver.proc_ref(), receiver_locks, envelope);
         self.bump_send_reds(words);
-    }
-
-    /// Charge the sender one reduction per `ERTS_MSG_COPY_WORDS_PER_REDUCTION` words copied,
-    /// at most one slice. A process sending to itself with an on-heap queue copies nothing.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message, the `BUMP_REDS` after
-    // `erts_queue_proc_message`), OTP-29.1.1.
-    /// A new reference id from the running scheduler's `ErtsSchedulerData`.
-    // Port of erts/emulator/beam/erl_bif_unique.h:170-177 (`erts_sched_make_ref_in_array`),
-    // OTP-29.1.1.
-    #[inline]
-    pub(crate) fn next_ref(&self) -> u64 {
-        crate::unique::next_ref_id()
     }
 
     fn bump_send_reds(&mut self, words: usize) {
@@ -415,6 +406,7 @@ impl Process {
             return;
         }
         let reds = (words / ERTS_MSG_COPY_WORDS_PER_REDUCTION).min(CONTEXT_REDS as usize) as i32;
-        crate::natives::bif::bump_reds(&mut self.heap.abi.fcalls, &self.psd, reds);
+        let (heap, _, psd) = self.rootset_mut();
+        crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, reds);
     }
 }

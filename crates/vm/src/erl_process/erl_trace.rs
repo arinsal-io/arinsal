@@ -143,7 +143,7 @@ impl Scheduler {
         let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
         message.set_from(from);
         let mut queue = tracee.lock_trace();
-        let pending = queue.for_receiver(receiver);
+        let pending = tracee.trace_msg_q(&mut queue).for_receiver(receiver);
         if pending.is_none()
             && let Some(msgq) = target.sig_inq().try_lock_msgq()
         {
@@ -161,7 +161,7 @@ impl Scheduler {
         if let Some(messages) = pending {
             messages.push_back_node(message);
         } else {
-            queue.insert(receiver, message);
+            tracee.trace_msg_q(&mut queue).insert(receiver, message);
             drop(queue);
             self.inner.schedule_flush_trace_messages(tracee, false);
         }
@@ -191,7 +191,7 @@ impl Inner {
         target: &'a crate::ProcRef,
         messages: &mut SignalQueue<crate::Event>,
         num_msgs: usize,
-        msgq: Option<crate::ProcLockGuard<'a, SignalQueue<crate::Event>>>,
+        msgq: Option<crate::MsgqLock<'a>>,
         local: Option<&Local>,
     ) {
         if sender == Some(target.pid()) {

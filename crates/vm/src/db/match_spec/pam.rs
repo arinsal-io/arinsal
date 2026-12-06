@@ -2,51 +2,12 @@
 //!
 //! Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 
-use super::dmc::{self, GuardBif};
-use super::{MatchContext, bool_term, float_bits, is_float_term};
+use super::dmc;
+use super::raw::{ErtsMatchPseudoProcess, Esdp};
+use super::{bool_term, float_bits, is_float_term};
 use super::{cons, tuple_view};
-use crate::db::EtsError;
-use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, exact_eq};
-
-/// The match pseudo process: heap, evaluation stack and variable table, reused per thread.
-pub(crate) struct PamState {
-    pub heap: VecHeap,
-    stack: Box<[u64]>,
-    variables: Vec<Term>,
-}
-
-impl PamState {
-    pub fn new(stack_need: usize, num_bindings: usize) -> Self {
-        Self {
-            // Port of erl_db_util.c:431-455 (ERTS_DEFAULT_MS_HEAP_SIZE and
-            // match-pseudo-process cleanup), OTP-29.1.1.
-            heap: VecHeap::with_initial_chunk_words(128),
-            stack: vec![Term::NIL.word(); stack_need.max(1)].into_boxed_slice(),
-            variables: vec![Term::NIL; num_bindings],
-        }
-    }
-
-    /// Size the stack for another program, as `get_match_pseudo_process` does when the
-    /// thread's process is reused. A state made by `new` for the program needs no call.
-    pub fn prepare(&mut self, stack_need: usize, num_bindings: usize) {
-        if self.stack.len() < stack_need {
-            let mut stack = Vec::from(std::mem::take(&mut self.stack));
-            stack.resize(stack_need, Term::NIL.word());
-            self.stack = stack.into_boxed_slice();
-        }
-        if self.variables.len() != num_bindings {
-            self.variables.resize(num_bindings, Term::NIL);
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_db_util.c (cleanup_match_pseudo_process), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn cleanup_match_pseudo_process(&mut self) {
-        if self.heap.used_words() != 0 {
-            self.heap.reset(128);
-        }
-    }
-}
+use crate::db::{EtsError, StoredTerm};
+use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, copy_term, exact_eq};
 
 /// `am_EXIT`, the result of a failed guard BIF under `catch`. `EXIT_2` is the atom `EXIT`;
 /// the generated `EXIT` is `exit`.
@@ -54,58 +15,106 @@ const fn exit_atom() -> Term {
     Term::atom(arinsal_term::atoms::EXIT_2)
 }
 
-// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall0, matchCall1),
-// OTP-29.1.1. Process-dependent BIFs take their values from the caller's match context.
-fn call_bif<C: MatchContext>(
-    bif: &GuardBif,
-    args: &[Term],
-    heap: &mut VecHeap,
-    context: &C,
-) -> Term {
-    match (bif.name, bif.arity) {
-        ("node", 0) => context.node_name().unwrap_or(Term::NON_VALUE),
-        ("node", 1) => context.node_of(args[0]).unwrap_or(Term::NON_VALUE),
-        _ => (bif.function)(args, heap),
-    }
-}
-
 /// `dpm_array_to_list`.
-fn array_to_list(array: &[Term], heap: &mut VecHeap) -> Result<Term, EtsError> {
-    Ok(TermBuilder::new(heap).list_from_slice(array)?)
+fn array_to_list(array: &[Term], heap: &mut ProcessHeap) -> Result<Term, EtsError> {
+    Ok(TermBuilder::new(heap).list_from_slice(array))
 }
 
 /// Result of a successful run.
 pub(super) struct Outcome {
     pub value: Term,
-    /// A `matchReturn` ran: `{message, X}` or the table body's result.
-    pub returned: bool,
+    /// `*return_flags`: `MATCH_SET_RETURN_TRACE` / `MATCH_SET_EXCEPTION_TRACE` bits.
+    pub return_flags: u32,
 }
+
+/// `MATCH_SET_RETURN_TRACE`: return trace requested.
+// Port of erts/emulator/beam/global.h, OTP-29.1.1.
+pub(crate) const MATCH_SET_RETURN_TRACE: u32 = 0x1;
+/// `MATCH_SET_EXCEPTION_TRACE`: exception trace requested.
+pub(crate) const MATCH_SET_EXCEPTION_TRACE: u32 = 0x4;
+
+/// `seq_trace_fake`: the value of one token component, for `erlang:match_spec_test/3`.
+// Port of erts/emulator/beam/erl_db_util.c (seq_trace_fake), OTP-29.1.1.
+fn seq_trace_fake(c_p: &mut crate::CP<'_>, arg1: Term) -> Term {
+    let result = crate::seq_trace::info(c_p, arg1);
+    match tuple_view(result) {
+        Some(tuple) if tuple.len() == 2 => tuple.get(1).expect("element 2"),
+        _ => result,
+    }
+}
+
+/// `ERTS_PAM_TMP_RESULT`: the result is consumed before the pseudo process is cleaned up.
+// Port of erts/emulator/beam/global.h (enum erts_pam_run_flags), OTP-29.1.1.
+pub(crate) const ERTS_PAM_TMP_RESULT: u32 = 1;
+/// `ERTS_PAM_COPY_RESULT`: the body builds its result on `c_p`.
+pub(crate) const ERTS_PAM_COPY_RESULT: u32 = 2;
+/// `ERTS_PAM_IGNORE_TRACE_SILENT`: `{silent, _}` changes nothing (`erlang:match_spec_test/3`).
+pub(crate) const ERTS_PAM_IGNORE_TRACE_SILENT: u32 = 4;
 
 /// Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 ///
+/// The guard BIFs run with `c_p = psp`, the pseudo process, which `esdp->current_process` names
+/// for the run (:2256, :3138). After `matchCatch` under `ERTS_PAM_COPY_RESULT` the program
+/// builds on `c_p` (`build_proc = c_p`, :3100) and `esdp->current_process` is `c_p`.
+///
 /// `term` is the object for table programs; `array` holds the call arguments for trace
-/// programs. Returns `None` when no clause matched (`THE_NON_VALUE`). Results live in
-/// `state.heap`.
-pub(super) fn db_prog_match<C: MatchContext>(
+/// programs. `dbterm` is the stored object `term` is the tuple of (`ERTS_PAM_CONTIGUOUS_TUPLE`
+/// of `db_match_dbterm_uncompressed`). Returns `None` when no clause matched
+/// (`THE_NON_VALUE`).
+#[allow(clippy::too_many_arguments)] // The arguments of erts db_prog_match.
+#[inline(always)]
+pub(super) fn db_prog_match(
+    c_p: Option<&mut crate::CP<'_>>,
+    self_: Term,
+    esdp: Esdp,
     program: *const u64,
-    state: &mut PamState,
-    term: Term,
+    mpsp: &mut ErtsMatchPseudoProcess,
+    (num_bindings, trace_session): (usize, u64),
+    (term, dbterm): (Term, Option<&StoredTerm>),
     array: &[Term],
-    context: &C,
+    in_flags: u32,
+) -> Result<Option<Outcome>, EtsError> {
+    debug_assert!(c_p.is_some() || in_flags & ERTS_PAM_COPY_RESULT == 0);
+    let current_scheduled = esdp.current_process();
+    let psp = mpsp.proc_ptr();
+    let outcome = run_program(
+        (c_p, self_),
+        (esdp, psp),
+        program,
+        mpsp,
+        (num_bindings, trace_session),
+        (term, dbterm),
+        array,
+        in_flags,
+    );
+    // `if (esdp) esdp->current_process = current_scheduled;`
+    esdp.set_current_process(current_scheduled);
+    outcome
+}
+
+/// The instruction loop of [`db_prog_match`], apart so that the error returns of the Rust
+/// operations leave `esdp->current_process` to the caller to restore.
+#[allow(clippy::too_many_arguments)] // The arguments of erts db_prog_match.
+#[inline(always)]
+fn run_program(
+    (mut c_p, self_): (Option<&mut crate::CP<'_>>, Term),
+    (esdp, psp): (Esdp, crate::erl_process::ProcPtr),
+    program: *const u64,
+    mpsp: &mut ErtsMatchPseudoProcess,
+    (num_bindings, trace_session): (usize, u64),
+    (term, dbterm): (Term, Option<&StoredTerm>),
+    array: &[Term],
+    in_flags: u32,
 ) -> Result<Option<Outcome>, EtsError> {
     let arity = array.len();
-    let PamState {
-        heap,
-        stack,
-        variables,
-    } = state;
+    let copy_result = in_flags & ERTS_PAM_COPY_RESULT != 0;
+    let (heap, variables, stack_base) = mpsp.parts(num_bindings);
     // Port of erts/emulator/beam/erl_db_util.c (db_prog_match): the pseudo-process retains
     // its variable and stack arrays across objects, and matchBind initializes each binding.
     let true_term = bool_term(true);
     let false_term = bool_term(false);
     let fail_term = exit_atom();
     let mut start = 0;
-    let stack_base = stack.as_mut_ptr();
     'restart: loop {
         let mut pc = program.wrapping_add(start);
         let term_root = term;
@@ -113,9 +122,12 @@ pub(super) fn db_prog_match<C: MatchContext>(
         let mut esp = stack_base;
         let mut sp = stack_base.cast::<*const u64>();
         let mut ret = true_term;
-        let mut returned = false;
+        let mut return_flags = 0u32;
         let mut do_catch = false;
         let mut fail_label = -1_isize;
+        let mut build_on_c_p = false;
+        // `esdp->current_process = psp;`
+        esdp.set_current_process(Some(psp));
         // `FAIL()`: leave the instruction loop with `false`.
         let success = 'exec: loop {
             let op = super::raw::word_at(pc);
@@ -156,6 +168,15 @@ pub(super) fn db_prog_match<C: MatchContext>(
                     super::raw::term_at(esp)
                 }};
             }
+            // `build_proc`: the pseudo process, `c_p` once `matchCatch` switched to it.
+            macro_rules! build_proc {
+                () => {
+                    match c_p.as_deref_mut() {
+                        Some(c_p) if build_on_c_p => c_p.heap_mut(),
+                        _ => &mut *heap,
+                    }
+                };
+            }
             macro_rules! bif_result {
                 ($call:expr) => {{
                     let result = $call;
@@ -188,7 +209,7 @@ pub(super) fn db_prog_match<C: MatchContext>(
                 }
                 dmc::MATCH_ARRAY_BIND => {
                     let n = operand!() as usize;
-                    variables[n] = array_to_list(array, heap)?
+                    variables[n] = array_to_list(array, build_proc!())?
                 }
                 dmc::MATCH_TUPLE => {
                     let n = operand!() as usize;
@@ -322,22 +343,30 @@ pub(super) fn db_prog_match<C: MatchContext>(
                 }
                 dmc::MATCH_SKIP => ep = ep.wrapping_add(1),
                 // Here come the guard and body instructions.
-                dmc::MATCH_PUSH_C => push_esp!(super::raw::term(operand!())),
+                dmc::MATCH_PUSH_C => {
+                    let constant = super::raw::term(operand!());
+                    if copy_result && do_catch && !constant.is_immed() {
+                        push_esp!(copy_term(constant, build_proc!()));
+                    } else {
+                        push_esp!(constant);
+                    }
+                }
                 dmc::MATCH_CONS_A => {
                     let tail = pop!();
                     let head = top_esp!();
-                    *head = TermBuilder::new(heap).cons(*head, tail);
+                    *head = TermBuilder::new(build_proc!()).cons(*head, tail);
                 }
                 dmc::MATCH_CONS_B => {
                     let head = pop!();
                     let tail = top_esp!();
-                    *tail = TermBuilder::new(heap).cons(head, *tail);
+                    *tail = TermBuilder::new(build_proc!()).cons(head, *tail);
                 }
                 dmc::MATCH_MK_TUPLE => {
                     let n = operand!() as usize;
                     let base_esp = esp.wrapping_sub(n);
                     super::raw::reverse_terms(base_esp, n);
-                    let tuple = TermBuilder::new(heap).tuple(super::raw::terms(base_esp, n))?;
+                    let tuple =
+                        TermBuilder::new(build_proc!()).tuple(super::raw::terms(base_esp, n))?;
                     esp = base_esp;
                     push_esp!(tuple);
                 }
@@ -354,7 +383,7 @@ pub(super) fn db_prog_match<C: MatchContext>(
                             fail!();
                         }
                     }
-                    let map = TermBuilder::new(heap)
+                    let map = TermBuilder::new(build_proc!())
                         .flatmap_with_key_tuple_usort(keys_term, super::raw::terms(base_esp, n))?;
                     esp = base_esp;
                     push_esp!(map);
@@ -372,51 +401,83 @@ pub(super) fn db_prog_match<C: MatchContext>(
                     let mut random =
                         || arinsal_erts_process::sched_random::erts_sched_local_random(0);
                     push_esp!(
-                        TermBuilder::new(heap)
+                        TermBuilder::new(build_proc!())
                             .flatmap_from_pairs_with_random(&pairs, &mut random)?
                     );
                 }
                 dmc::MATCH_CALL0 => {
-                    let bif = super::raw::guard_bif(operand!());
-                    let value = bif_result!(call_bif(bif, &[], heap, context));
+                    let bif = super::raw::guard_entry(operand!());
+                    let mut bif_args = [0u64; 3];
+                    let value = bif_result!(super::raw::call_bif(
+                        bif,
+                        build_proc!(),
+                        bif_args.as_mut_ptr()
+                    ));
                     push_esp!(value);
                 }
                 dmc::MATCH_CALL1 => {
-                    let bif = super::raw::guard_bif(operand!());
-                    let a = *top_esp!();
-                    let value = bif_result!(call_bif(bif, &[a], heap, context));
+                    let bif = super::raw::guard_entry(operand!());
+                    let value = bif_result!(super::raw::call_bif(
+                        bif,
+                        build_proc!(),
+                        esp.wrapping_sub(1)
+                    ));
                     *top_esp!() = value;
                 }
                 dmc::MATCH_CALL2 => {
                     let bif = super::raw::guard_entry(operand!());
-                    let args = [
-                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
-                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
+                    let mut bif_args = [
+                        super::raw::bif_arg_at(esp.wrapping_sub(1)).word(),
+                        super::raw::bif_arg_at(esp.wrapping_sub(2)).word(),
+                        0,
                     ];
-                    let value = bif_result!(bif(&args, heap));
+                    let value = bif_result!(super::raw::call_bif(
+                        bif,
+                        build_proc!(),
+                        bif_args.as_mut_ptr()
+                    ));
                     esp = esp.wrapping_sub(1);
                     super::raw::write_term(esp.wrapping_sub(1), value);
                 }
                 dmc::MATCH_CALL3 => {
                     let bif = super::raw::guard_entry(operand!());
-                    let args = [
-                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
-                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
-                        super::raw::bif_arg_at(esp.wrapping_sub(3)),
+                    let mut bif_args = [
+                        super::raw::bif_arg_at(esp.wrapping_sub(1)).word(),
+                        super::raw::bif_arg_at(esp.wrapping_sub(2)).word(),
+                        super::raw::bif_arg_at(esp.wrapping_sub(3)).word(),
                     ];
-                    let value = bif_result!(bif(&args, heap));
+                    let value = bif_result!(super::raw::call_bif(
+                        bif,
+                        build_proc!(),
+                        bif_args.as_mut_ptr()
+                    ));
                     esp = esp.wrapping_sub(2);
                     super::raw::write_term(esp.wrapping_sub(1), value);
                 }
-                // Results are copied to the caller's heap when the run ends, so both variants
-                // of matchPushV(Result) read the variable.
-                dmc::MATCH_PUSH_V_RESULT | dmc::MATCH_PUSH_V => {
+                dmc::MATCH_PUSH_V_RESULT => {
+                    let n = operand!() as usize;
+                    if copy_result {
+                        // Build copy on callers heap.
+                        variables[n] = copy_term(variables[n], build_proc!());
+                    }
+                    push_esp!(variables[n]);
+                }
+                dmc::MATCH_PUSH_V => {
                     let n = operand!() as usize;
                     push_esp!(variables[n]);
                 }
-                dmc::MATCH_PUSH_EXPR => push_esp!(term),
+                dmc::MATCH_PUSH_EXPR => {
+                    if copy_result {
+                        push_esp!(match dbterm {
+                            Some(stored) => stored.copy_uncompressed(build_proc!())?,
+                            None => copy_term(term, build_proc!()),
+                        });
+                    } else {
+                        push_esp!(term);
+                    }
+                }
                 dmc::MATCH_PUSH_ARRAY_AS_LIST | dmc::MATCH_PUSH_ARRAY_AS_LIST_U => {
-                    push_esp!(array_to_list(array, heap)?);
+                    push_esp!(array_to_list(array, build_proc!())?);
                 }
                 dmc::MATCH_TRUE => {
                     if pop!() != true_term {
@@ -484,129 +545,187 @@ pub(super) fn db_prog_match<C: MatchContext>(
                     let n = operand!() as usize;
                     pc = pc.wrapping_add(n);
                 }
-                dmc::MATCH_SELF => match context.self_pid() {
-                    Some(pid) => push_esp!(pid),
-                    None => fail!(),
-                },
+                // `*esp++ = self->common.id;`
+                dmc::MATCH_SELF => push_esp!(self_),
                 dmc::MATCH_WASTE => {
                     pop!();
                 }
-                dmc::MATCH_RETURN => {
-                    ret = pop!();
-                    returned = true;
+                dmc::MATCH_RETURN => ret = pop!(),
+                // `print_process_info` of `c_p` into a binary.
+                dmc::MATCH_PROCESS_DUMP => {
+                    let dump = c_p
+                        .as_deref_mut()
+                        .and_then(|c_p| crate::natives::proc::process_dump(c_p).ok());
+                    let Some(dump) = dump else { fail!() };
+                    push_esp!(TermBuilder::new(build_proc!()).binary(&dump));
                 }
-                dmc::MATCH_PROCESS_DUMP => match context.trace_operation("process_dump", &[]) {
-                    Ok(value) => push_esp!(value),
-                    Err(_) => fail!(),
-                },
+                // Debugging, not for production: `erts_printf("%T\n", esp[-1])`.
                 dmc::MATCH_DISPLAY => {
-                    let value = *top_esp!();
-                    match context.trace_operation("display", &[value]) {
-                        Ok(result) => *top_esp!() = result,
-                        Err(_) => fail!(),
-                    }
+                    let _ = crate::natives::sys::display_match_spec(*top_esp!());
+                    *top_esp!() = true_term;
                 }
-                dmc::MATCH_SET_RETURN_TRACE => match context.trace_operation("return_trace", &[]) {
-                    Ok(value) => push_esp!(value),
-                    Err(_) => fail!(),
-                },
+                dmc::MATCH_SET_RETURN_TRACE => {
+                    return_flags |= MATCH_SET_RETURN_TRACE;
+                    push_esp!(true_term);
+                }
                 dmc::MATCH_SET_EXCEPTION_TRACE => {
-                    match context.trace_operation("exception_trace", &[]) {
-                        Ok(value) => push_esp!(value),
-                        Err(_) => fail!(),
-                    }
+                    return_flags |= MATCH_SET_EXCEPTION_TRACE;
+                    push_esp!(true_term);
                 }
-                dmc::MATCH_IS_SEQ_TRACE => match context.trace_operation("is_seq_trace", &[]) {
-                    Ok(value) => push_esp!(value),
-                    Err(_) => fail!(),
+                dmc::MATCH_IS_SEQ_TRACE => match c_p.as_deref() {
+                    Some(c_p) => push_esp!(bool_term(crate::seq_trace::has_token(c_p.process()))),
+                    None => fail!(),
                 },
-                // Both read the token through the context; the fake one is the test dialect's.
+                // `matchSetSeqToken`: `erts_seq_trace(c_p, esp[-1], esp[-2], 0)`;
+                // `matchSetSeqTokenFake`: `seq_trace_fake(c_p, esp[-1])`.
                 dmc::MATCH_SET_SEQ_TOKEN | dmc::MATCH_SET_SEQ_TOKEN_FAKE => {
-                    let args = [
-                        super::raw::term_at(esp.wrapping_sub(1)),
-                        super::raw::term_at(esp.wrapping_sub(2)),
-                    ];
+                    let item = super::raw::term_at(esp.wrapping_sub(1));
+                    let value = super::raw::term_at(esp.wrapping_sub(2));
+                    let Some(c_p) = c_p.as_deref_mut() else {
+                        fail!()
+                    };
+                    let t = if op == dmc::MATCH_SET_SEQ_TOKEN {
+                        match c_p.process().self_pid() {
+                            Some(pid) => {
+                                crate::seq_trace::erts_seq_trace(c_p, pid, (item, value), false)
+                            }
+                            None => Term::NON_VALUE,
+                        }
+                    } else {
+                        seq_trace_fake(c_p, item)
+                    };
                     esp = esp.wrapping_sub(1);
                     super::raw::write_term(
                         esp.wrapping_sub(1),
-                        context
-                            .trace_operation("set_seq_token", &args)
-                            .unwrap_or(fail_term),
+                        if t.is_non_value() { fail_term } else { t },
                     );
                 }
-                dmc::MATCH_GET_SEQ_TOKEN => match context.trace_operation("get_seq_token", &[]) {
-                    Ok(value) => push_esp!(value),
-                    Err(_) => fail!(),
+                dmc::MATCH_GET_SEQ_TOKEN => match c_p
+                    .as_deref()
+                    .map(|c_p| crate::seq_trace::token_of(c_p.process()))
+                {
+                    Some(token) if token == Term::NIL => push_esp!(Term::NIL),
+                    Some(token) => push_esp!(copy_term(token, build_proc!())),
+                    None => fail!(),
                 },
+                // `matchEnableTrace`/`matchDisableTrace`: `esp[-1]` is the flag.
                 dmc::MATCH_ENABLE_TRACE | dmc::MATCH_DISABLE_TRACE => {
-                    let name = if op == dmc::MATCH_ENABLE_TRACE {
-                        "enable_trace"
-                    } else {
-                        "disable_trace"
-                    };
-                    let flag = *top_esp!();
-                    *top_esp!() = context.trace_operation(name, &[flag]).unwrap_or(fail_term);
+                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let ok = crate::trace::match_enable_disable_trace(
+                        c_p.proc_ptr(),
+                        trace_session,
+                        *top_esp!(),
+                        None,
+                        op == dmc::MATCH_ENABLE_TRACE,
+                    );
+                    *top_esp!() = if ok { true_term } else { fail_term };
                 }
+                // `matchEnableTrace2`/`matchDisableTrace2`: `esp[-1]` is the target and
+                // `esp[-2]` the flag.
                 dmc::MATCH_ENABLE_TRACE2 | dmc::MATCH_DISABLE_TRACE2 => {
-                    let name = if op == dmc::MATCH_ENABLE_TRACE2 {
-                        "enable_trace"
-                    } else {
-                        "disable_trace"
-                    };
-                    let args = [
-                        super::raw::term_at(esp.wrapping_sub(1)),
-                        super::raw::term_at(esp.wrapping_sub(2)),
-                    ];
+                    let target = super::raw::term_at(esp.wrapping_sub(1));
+                    let flag = super::raw::term_at(esp.wrapping_sub(2));
+                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let ok = crate::trace::match_enable_disable_trace(
+                        c_p.proc_ptr(),
+                        trace_session,
+                        flag,
+                        Some(target),
+                        op == dmc::MATCH_ENABLE_TRACE2,
+                    );
                     esp = esp.wrapping_sub(1);
                     super::raw::write_term(
                         esp.wrapping_sub(1),
-                        context.trace_operation(name, &args).unwrap_or(fail_term),
+                        if ok { true_term } else { fail_term },
                     );
                 }
-                dmc::MATCH_CALLER => match context.trace_operation("caller", &[]) {
-                    Ok(value) => push_esp!(value),
-                    Err(_) => fail!(),
-                },
-                dmc::MATCH_CALLER_LINE => match context.trace_operation("caller_line", &[]) {
-                    Ok(value) => push_esp!(value),
-                    Err(_) => fail!(),
-                },
-                dmc::MATCH_CURRENT_STACKTRACE => {
-                    let depth = pop!();
-                    match context.trace_operation("current_stacktrace", &[depth]) {
-                        Ok(value) => push_esp!(value),
-                        Err(_) => fail!(),
+                // `matchCaller`: `{M, F, A}` of the return address at `c_p->stop[0]`.
+                dmc::MATCH_CALLER => {
+                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    match crate::trace::match_caller(c_p.process()) {
+                        None => push_esp!(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                        Some(caller) => push_esp!(TermBuilder::new(build_proc!()).tuple3(
+                            caller.module,
+                            caller.function,
+                            caller.arity
+                        )),
                     }
+                }
+                // `matchCallerLine`: `{M, F, A, {File, Line} | undefined}`.
+                dmc::MATCH_CALLER_LINE => {
+                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    match crate::trace::match_caller(c_p.process()) {
+                        None => push_esp!(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                        Some(caller) => {
+                            let mut builder = TermBuilder::new(build_proc!());
+                            let location = match caller.location {
+                                None => Term::atom(arinsal_term::atoms::UNDEFINED),
+                                Some((file, line)) => builder.tuple2(file, line),
+                            };
+                            push_esp!(builder.tuple4(
+                                caller.module,
+                                caller.function,
+                                caller.arity,
+                                location
+                            ))
+                        }
+                    }
+                }
+                // `matchCurrentStacktrace`: `erts_save_stacktrace` of `c_p` to `esp[-1]` frames.
+                dmc::MATCH_CURRENT_STACKTRACE => {
+                    let depth = pop!()
+                        .as_small()
+                        .and_then(|depth| usize::try_from(depth).ok());
+                    let (Some(c_p), Some(depth)) = (c_p.as_deref_mut(), depth) else {
+                        fail!()
+                    };
+                    let trace = crate::stacktrace::build(c_p, depth);
+                    push_esp!(if build_on_c_p {
+                        trace
+                    } else {
+                        copy_term(trace, &mut *heap)
+                    });
                 }
                 dmc::MATCH_SILENT => {
                     let value = pop!();
-                    let _ = context.trace_operation("silent", &[value]);
+                    if in_flags & ERTS_PAM_IGNORE_TRACE_SILENT == 0 {
+                        let Some(c_p) = c_p.as_deref() else { fail!() };
+                        crate::trace::match_silent(c_p.process(), trace_session, value);
+                    }
                 }
-                dmc::MATCH_TRACE2 => {
-                    let args = [
+                // `matchTrace2`: `esp[-1]` disables and `esp[-2]` enables.
+                dmc::MATCH_TRACE2 | dmc::MATCH_TRACE3 => {
+                    let flags = (
                         super::raw::term_at(esp.wrapping_sub(1)),
                         super::raw::term_at(esp.wrapping_sub(2)),
-                    ];
-                    esp = esp.wrapping_sub(1);
-                    super::raw::write_term(
-                        esp.wrapping_sub(1),
-                        context.trace_operation("trace", &args).unwrap_or(fail_term),
                     );
-                }
-                dmc::MATCH_TRACE3 => {
-                    let args = [
-                        super::raw::term_at(esp.wrapping_sub(1)),
-                        super::raw::term_at(esp.wrapping_sub(2)),
-                        super::raw::term_at(esp.wrapping_sub(3)),
-                    ];
-                    esp = esp.wrapping_sub(2);
+                    // `matchTrace3`: `esp[-1]` is the tracee, then the flags.
+                    let (flags, target, popped) = if op == dmc::MATCH_TRACE3 {
+                        (
+                            (flags.1, super::raw::term_at(esp.wrapping_sub(3))),
+                            Some(flags.0),
+                            2,
+                        )
+                    } else {
+                        (flags, None, 1)
+                    };
+                    let Some(c_p) = c_p.as_deref() else { fail!() };
+                    let result =
+                        crate::trace::match_trace(c_p.proc_ptr(), trace_session, flags, target);
+                    esp = esp.wrapping_sub(popped);
                     super::raw::write_term(
                         esp.wrapping_sub(1),
-                        context.trace_operation("trace", &args).unwrap_or(fail_term),
+                        result.map_or(fail_term, bool_term),
                     );
                 }
                 // Match success, now build the result.
-                dmc::MATCH_CATCH => do_catch = true,
+                dmc::MATCH_CATCH => {
+                    do_catch = true;
+                    if copy_result && let Some(c_p) = c_p.as_deref() {
+                        build_on_c_p = true;
+                        esdp.set_current_process(Some(c_p.proc_ptr()));
+                    }
+                }
                 dmc::MATCH_HALT => break 'exec true,
                 _ => fail!(),
             }
@@ -614,11 +733,15 @@ pub(super) fn db_prog_match<C: MatchContext>(
         if success {
             return Ok(Some(Outcome {
                 value: ret,
-                returned,
+                return_flags,
             }));
         }
         if fail_label >= 0 {
-            // We failed during a "TryMeElse": restart with the next match program.
+            // We failed during a "TryMeElse": restart with the next match program, after
+            // `cleanup_match_pseudo_process(mpsp, true)`.
+            if heap.has_mbuf_or_off_heap() {
+                heap.erts_cleanup_empty_process();
+            }
             start = fail_label as usize;
             continue 'restart;
         }

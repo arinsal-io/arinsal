@@ -21,7 +21,10 @@ use arinsal_term::{Term, atoms};
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
 use raw::BtmTree;
-pub(crate) use raw::{BifTimerTree, TimerPtr, handle_canceled_queue, queue_canceled_timer};
+pub(crate) use raw::{
+    BifTimerTree, PausedBifTimers, PausedBifTimersPtr, TimerPtr, handle_canceled_queue,
+    queue_canceled_timer,
+};
 
 const TREE_FLAGS: usize = raw::TIME_RBT_FLAGS;
 const RED: usize = raw::TIME_RBT_RED;
@@ -51,7 +54,7 @@ pub(crate) fn erts_hl_timer_init(schedulers: usize) {
     raw::init_bif_timer_pre_alloc(schedulers);
 }
 
-impl crate::erl_process::Process {
+impl crate::ProcRef {
     /// Arm the running process's receive timer at `timeout_pos`. A receive that is already
     /// in the sleep queue keeps its original timer.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term,
@@ -64,26 +67,94 @@ impl crate::erl_process::Process {
         let service = esdp
             .timer_service()
             .expect("a receive timer has a normal scheduler");
-        let tmr = service.insert_proc(esdp, position, crate::ProcPtr::of(self));
+        let tmr = service.insert_proc(esdp, position, self.ptr());
         timer.store(tmr, Ordering::Release);
     }
 }
 
-/// Read the time left on the process's started timer while holding MAIN on a scheduler.
-// Port of erts/emulator/beam/erl_hl_timer.c:984 (time_left_for_timer_in_msec) and
-// :1029 (create_paused_proc_timer), OTP-29.1.1.
-pub(crate) fn time_left_for_proc_timer(timer: &std::sync::atomic::AtomicU64) -> Option<u64> {
-    crate::erts_get_scheduler_data(|esdp| {
-        let word = timer.load(Ordering::Acquire);
-        if !super::is_wheel_timer(word) {
+impl crate::Process {
+    // Port of erts/emulator/beam/erl_hl_timer.c:1029 (create_paused_proc_timer), OTP-29.1.1.
+    fn create_paused_proc_timer(&self) -> Option<TimerPtr> {
+        let itmr = self.receive_timer().load(Ordering::Relaxed);
+        if itmr == 0 || itmr == super::PTMR_TIMEDOUT {
             return None;
         }
-        // Thread progress keeps the allocation live even if the timer fires
-        // on its owner's scheduler before CANCEL_TIMER takes the handle.
-        let deadline = TimerPtr::from_word(word).read_timeout();
-        Some(deadline.saturating_sub(esdp.run_queue.time_left_now_ms(esdp)))
-    })
-    .expect("the receiver pauses its timer on a scheduler thread")
+        let tmr = TimerPtr::from_word(itmr);
+        if tmr.is_paused() {
+            // The process timer was already paused, reuse the paused timer.
+            tmr.paused_proc_inc();
+            return None;
+        }
+        let time_left = crate::erts_get_scheduler_data(|esdp| {
+            // time_left_for_timer_in_msec: thread progress keeps the allocation live even if
+            // the timer fires on its owner's scheduler before CANCEL_TIMER takes the word.
+            tmr.read_timeout()
+                .saturating_sub(esdp.run_queue.time_left_now_ms(esdp))
+        })
+        .expect("the receiver pauses its timer on a scheduler thread");
+        Some(tmr.create_paused_proc(time_left))
+    }
+}
+
+impl crate::CP<'_> {
+    /// One more active suspend holds the receive timer: the first one replaces a set timer in
+    /// `c_p->common.timer` with a paused copy that keeps the time it had left, and cancels it;
+    /// a nested one counts on the paused copy. A timer that already fired stays fired.
+    // Port of erts/emulator/beam/erl_hl_timer.c:2849 (erts_pause_proc_timer), OTP-29.1.1.
+    pub(crate) fn erts_pause_proc_timer(&mut self) {
+        #[cfg(debug_assertions)]
+        assert!(
+            self.process()
+                .lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN)
+        );
+        let Some(pptmr) = self.process().create_paused_proc_timer() else {
+            return;
+        };
+        self.cancel_receive_timer();
+        self.process()
+            .receive_timer()
+            .store(pptmr.to_word(), Ordering::Relaxed);
+    }
+
+    /// The last resume of the suspends that paused the receive timer sets it again with the
+    /// time it had left.
+    // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer), OTP-29.1.1.
+    pub(crate) fn erts_resume_paused_proc_timer(&mut self) {
+        #[cfg(debug_assertions)]
+        assert!(
+            self.process()
+                .lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN)
+        );
+        let timer = self.process().receive_timer().load(Ordering::Relaxed);
+        if timer == 0 || timer == super::PTMR_TIMEDOUT {
+            return;
+        }
+        let pptmr = TimerPtr::from_word(timer);
+        debug_assert!(pptmr.is_paused());
+        let Some(tmo) = pptmr.paused_proc_dec() else {
+            return;
+        };
+        self.process().receive_timer().store(0, Ordering::Relaxed);
+        self.erts_set_proc_timer_uword(tmo);
+        pptmr.paused_proc_timer_dec_refc();
+    }
+
+    // Port of erts/emulator/beam/erl_hl_timer.c:2809 (erts_set_proc_timer_uword), OTP-29.1.1.
+    fn erts_set_proc_timer_uword(&mut self, tmo: u64) {
+        use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
+        debug_assert_eq!(self.process().receive_timer().load(Ordering::Relaxed), 0);
+        if tmo == 0 {
+            self.heap_mut().abi.flags |= F_TIMO;
+        } else {
+            let pos = crate::receive_timeout_pos(tmo);
+            self.heap_mut().abi.flags |= F_INSLPQUEUE;
+            let c_p = &*self;
+            crate::erts_proc_sched_data_ref(self.process(), |esdp| {
+                c_p.proc_ptr().erts_set_proc_timer_term(esdp, pos)
+            })
+            .expect("a suspended process resumes on a scheduler thread");
+        }
+    }
 }
 
 /// The `time_rbt_*` instance of `erl_rbtree.h`, with every node embedded in its timer.
@@ -1072,10 +1143,10 @@ impl TimerService {
     // Port of erts/emulator/beam/erl_hl_timer.c (create_paused_bif_timer), OTP-29.1.1.
     pub(crate) fn create_paused_bif_timer(
         index: TimerPtr,
-        paused: &mut super::PausedBifTimers,
+        paused: &mut PausedBifTimers,
         now: impl FnOnce() -> u64,
     ) {
-        paused.list.push(PausedBifTimer::new(index, now));
+        paused.push(PausedBifTimer::new(index, now));
     }
 
     /// setup_bif_timer discarded a timer before it published a receiver-tree reference.
@@ -1175,6 +1246,17 @@ impl TimerService {
             wheel.debug_foreach(callback, |_, _| wheel_timer = true);
         }
         wheel_timer || self.time_tree.root.get().is_some() || self.yielding.root.get().is_some()
+    }
+}
+
+impl crate::CP<'_> {
+    /// `erts_cancel_proc_timer(c_p)`: take the word, leave the receive and release the timer
+    /// (a live one through its owner, a paused one by its reference).
+    // Port of erts/emulator/beam/erl_hl_timer.c:2832 (erts_cancel_proc_timer), OTP-29.1.1.
+    pub(crate) fn erts_cancel_proc_timer(&mut self) {
+        use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
+        crate::erts_cancel_proc_timer(self.process().receive_timer());
+        self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
     }
 }
 
@@ -1584,10 +1666,7 @@ mod tests {
     #[test]
     fn bif_timer_queues_its_existing_buffer_on_a_message_reference() {
         let wheel = test_wheel(0);
-        let pid = wheel
-            .scheduler
-            .spawn(crate::Process::new(crate::boot::test_runtime_unstarted(1)))
-            .unwrap();
+        let pid = wheel.scheduler.spawn().unwrap();
         let process = wheel.scheduler.erts_proc_lookup_ref(pid).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let message = Term::local_ref(&mut heap, ordinary_ref_words(refn(2)));
@@ -1603,9 +1682,9 @@ mod tests {
             message,
         );
         {
-            let process = crate::ProcPtr::of(&process);
+            let process = process.ptr();
             let mut btm = process.lock_btm();
-            TimerService::link_bif_target(timer, process.inc_refc(), &mut btm.tree);
+            TimerService::link_bif_target(timer, process.inc_refc(), process.bif_timers(&mut btm));
         }
         let copied = timer.btm().message();
         assert_ne!(copied, message);

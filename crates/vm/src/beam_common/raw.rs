@@ -1,11 +1,10 @@
 //! Port of erts/emulator/beam/beam_common.c (native map instructions), OTP-29.1.1.
 
 use super::{raw, set_map_error, term};
-use crate::{Process, ProcessHeapHandle};
+use crate::ProcessHeapHandle;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_maps::{MapError, erts_hashmap_insert, flatmap_key_cmp};
 use arinsal_term::{HeapFactory, Term, exact_eq, global_empty_tuple, raw::Tuple};
-use std::cmp::Ordering;
 
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
@@ -28,13 +27,13 @@ fn get_term(data: *const u64, index: usize, reg: *const u64, stack: *const u64) 
 // Port of erts/emulator/beam/beam_common.c:1888-1890 (HeapWordsLeft and GC), OTP-29.1.1.
 #[inline(always)]
 fn ensure_heap(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     registers: &mut SchedulerRegisters,
     need: usize,
     live: usize,
 ) {
-    if process.heap.words_left() < need {
-        process.ensure_objv(need, &mut registers.x_reg_array[..live]);
+    if p.heap().words_left() < need {
+        p.ensure_objv(need, &mut registers.x_reg_array[..live]);
     }
 }
 
@@ -48,16 +47,14 @@ pub extern "C" fn erts_gc_new_map(
     n: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = (
-        crate::proc_create::raw::process_from_header(c_p),
-        crate::proc_create::raw::registers_at(reg),
-    );
-    new_map(process, registers, reg, live as usize, n as usize, data)
+    let p = &mut crate::CP::bif_p(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
+    new_map(p, registers, reg, live as usize, n as usize, data)
 }
 
 // Port of erts/emulator/beam/beam_common.c:1864-1923 (erts_gc_new_map), OTP-29.1.1.
 fn new_map(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     registers: &mut SchedulerRegisters,
     reg: *const u64,
     live: usize,
@@ -66,20 +63,20 @@ fn new_map(
 ) -> u64 {
     let pairs = n / 2;
     if pairs > MAP_SMALL_MAP_LIMIT {
-        ensure_heap(process, registers, n, live);
-        let start = process.heap.abi.htop;
-        let stack = process.heap.abi.stop;
+        ensure_heap(p, registers, n, live);
+        let start = p.heap().abi.htop;
+        let stack = p.heap().abi.stop;
         // SAFETY: the heap-space check leaves n writable words at HTOP. The loader
         // supplied n operands and valid register indexes. Each pair is now a leaf cons.
         let leaves = unsafe {
             for i in 0..n {
                 start.add(i).write(get_term(data, i, reg, stack));
             }
-            process.heap.abi.htop = start.add(n);
+            p.heap_mut().abi.htop = start.add(n);
             std::slice::from_raw_parts(start.cast::<[Term; 2]>(), pairs)
         };
-        let mut factory = HeapFactory::proc_init(&mut process.heap);
-        let mut heap = factory.open(&mut process.heap);
+        let mut factory = HeapFactory::proc_init(p.heap_mut());
+        let mut heap = factory.open(p.heap_mut());
         // SAFETY: the leaves are committed young-heap conses, owned by the map's process.
         let map = unsafe {
             arinsal_term::raw::hashmap_from_array(leaves, &mut heap, &mut || {
@@ -87,13 +84,13 @@ fn new_map(
             })
         };
         factory.park(heap);
-        factory.close(&mut process.heap);
+        factory.close(p.heap_mut());
         return raw(map);
     }
 
-    ensure_heap(process, registers, n + 4, live);
-    let mut thp = process.heap.abi.htop;
-    let stack = process.heap.abi.stop;
+    ensure_heap(p, registers, n + 4, live);
+    let mut thp = p.heap().abi.htop;
+    let stack = p.heap().abi.stop;
     // SAFETY: the checked heap tail holds the key tuple (unless empty), map header and values.
     // Operand loads are from the live register file or the loader vector for this instruction.
     unsafe {
@@ -116,7 +113,7 @@ fn new_map(
             mhp.write(get_term(data, 2 * i + 1, reg, stack));
             mhp = mhp.add(1);
         }
-        process.heap.abi.htop = mhp;
+        p.heap_mut().abi.htop = mhp;
         mp as u64 | 2
     }
 }
@@ -131,16 +128,14 @@ pub extern "C" fn erts_gc_new_small_map_lit(
     live: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = (
-        crate::proc_create::raw::process_from_header(c_p),
-        crate::proc_create::raw::registers_at(reg),
-    );
+    let p = &mut crate::CP::bif_p(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let n = Tuple::try_from(term(keys_literal))
         .expect("loader supplied a literal key tuple")
         .arity();
-    ensure_heap(process, registers, n + 4, live as usize);
-    let mp = process.heap.abi.htop;
-    let stack = process.heap.abi.stop;
+    ensure_heap(p, registers, n + 4, live as usize);
+    let mp = p.heap().abi.htop;
+    let stack = p.heap().abi.stop;
     // SAFETY: the checked heap tail holds the map header and n values. The tuple is a literal
     // and survives GC, and the loader supplied one operand per tuple entry.
     unsafe {
@@ -151,7 +146,7 @@ pub extern "C" fn erts_gc_new_small_map_lit(
         for i in 0..n {
             mhp.add(i).write(get_term(data, i, reg, stack));
         }
-        process.heap.abi.htop = mhp.add(n);
+        p.heap_mut().abi.htop = mhp.add(n);
         mp as u64 | 2
     }
 }
@@ -166,18 +161,16 @@ pub extern "C" fn erts_gc_update_map_assoc(
     n: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = (
-        crate::proc_create::raw::process_from_header(c_p),
-        crate::proc_create::raw::registers_at(reg),
-    );
+    let p = &mut crate::CP::bif_p(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let live = live as usize;
     let n = n as usize;
     let num_updates = n / 2;
     let mut map = registers.x_reg_array[live];
     if !map.is_flatmap() {
         debug_assert!(map.is_hashmap_head());
-        let stack = process.heap.abi.stop;
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let stack = p.heap().abi.stop;
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         for i in 0..num_updates {
             let key = term(get_term(data, 2 * i, reg, stack));
             let value = term(get_term(data, 2 * i + 1, reg, stack));
@@ -192,16 +185,16 @@ pub extern "C" fn erts_gc_update_map_assoc(
     // SAFETY: the flatmap tag establishes a live map and the size field is in word one.
     let mut num_old = unsafe { map.raw_ptr().add(1).read() as usize };
     if num_old == 0 {
-        return new_map(process, registers, reg, live, n, data);
+        return new_map(p, registers, reg, live, n, data);
     }
     let need = 2 * (num_old + num_updates) + 1 + MAP_HEADER_FLATMAP_SZ;
-    if process.heap.words_left() < need {
-        process.ensure_objv(need, &mut registers.x_reg_array[..=live]);
+    if p.heap().words_left() < need {
+        p.ensure_objv(need, &mut registers.x_reg_array[..=live]);
         map = registers.x_reg_array[live];
     }
 
-    let mp = process.heap.abi.htop;
-    let stack = process.heap.abi.stop;
+    let mp = p.heap().abi.htop;
+    let stack = p.heap().abi.stop;
     // SAFETY: the checked heap tail holds the pessimistic layout. The old map and the
     // register operands are live after GC. No collection occurs before the finished
     // cursors are committed, and the loader supplied a nonempty sorted update vector.
@@ -223,11 +216,11 @@ pub extern "C" fn erts_gc_update_map_assoc(
         loop {
             let key = old_keys.read();
             let order = if key == new_key {
-                Ordering::Equal
+                0
             } else {
                 flatmap_key_cmp(term(key), term(new_key))
             };
-            if order == Ordering::Less {
+            if order < 0 {
                 kp.write(key);
                 hp.write(old_vals.read());
                 kp = kp.add(1);
@@ -238,7 +231,7 @@ pub extern "C" fn erts_gc_update_map_assoc(
             } else {
                 let value = get_term(data, next + 1, reg, stack);
                 hp.write(value);
-                if order == Ordering::Greater {
+                if order > 0 {
                     kp.write(new_key);
                     changed_keys = true;
                 } else {
@@ -279,7 +272,7 @@ pub extern "C" fn erts_gc_update_map_assoc(
                 hp.write(old_vals.add(i).read());
                 hp = hp.add(1);
             }
-            process.heap.abi.htop = hp;
+            p.heap_mut().abi.htop = hp;
             return res;
         } else {
             for i in 0..num_old {
@@ -297,13 +290,13 @@ pub extern "C" fn erts_gc_update_map_assoc(
         let size = hp.offset_from_unsigned(mp.add(MAP_HEADER_FLATMAP_SZ));
         mp.add(1).write(size as u64);
         tuple.write((size as u64) << 6);
-        process.heap.abi.htop = kp;
+        p.heap_mut().abi.htop = kp;
         if size > MAP_SMALL_MAP_LIMIT {
             let keys = std::slice::from_raw_parts(tuple.add(1).cast::<Term>(), size);
             let values =
                 std::slice::from_raw_parts(mp.add(MAP_HEADER_FLATMAP_SZ).cast::<Term>(), size);
-            let mut factory = HeapFactory::proc_init(&mut process.heap);
-            let mut heap = factory.open(&mut process.heap);
+            let mut factory = HeapFactory::proc_init(p.heap_mut());
+            let mut heap = factory.open(p.heap_mut());
             let map = arinsal_term::hashmap_from_ks_and_vs_with_random(
                 keys,
                 values,
@@ -311,7 +304,7 @@ pub extern "C" fn erts_gc_update_map_assoc(
                 &mut || arinsal_erts_process::sched_random::erts_sched_local_random(0),
             );
             factory.park(heap);
-            factory.close(&mut process.heap);
+            factory.close(p.heap_mut());
             return raw(map);
         }
         res
@@ -328,26 +321,24 @@ pub extern "C" fn erts_gc_update_map_exact(
     n: u64,
     data: *const u64,
 ) -> u64 {
-    let (process, registers) = (
-        crate::proc_create::raw::process_from_header(c_p),
-        crate::proc_create::raw::registers_at(reg),
-    );
+    let p = &mut crate::CP::bif_p(c_p);
+    let registers = crate::proc_create::raw::registers_at(reg);
     let live = live as usize;
     let mut left = n as usize / 2;
     let mut map = registers.x_reg_array[live];
     if !map.is_flatmap() {
         if !map.is_hashmap_head() {
-            return set_map_error(process, MapError::Badmap(map));
+            return set_map_error(p, MapError::Badmap(map));
         }
-        let stack = process.heap.abi.stop;
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let stack = p.heap().abi.stop;
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         for i in 0..left {
             let key = term(get_term(data, 2 * i, reg, stack));
             let value = term(get_term(data, 2 * i + 1, reg, stack));
             // SAFETY: we checked the HAMT head tag, and a successful update preserves it.
             match unsafe { erts_hashmap_insert(map, key, value, true, &mut heap) } {
                 Ok(updated) => map = updated,
-                Err(error) => return set_map_error(process, error),
+                Err(error) => return set_map_error(p, error),
             }
         }
         return raw(map);
@@ -356,17 +347,17 @@ pub extern "C" fn erts_gc_update_map_exact(
     // SAFETY: the flatmap tag establishes a live map and the size field is in word one.
     let num_old = unsafe { map.raw_ptr().add(1).read() as usize };
     if num_old == 0 {
-        let key = term(get_term(data, 0, reg, process.heap.abi.stop));
-        return set_map_error(process, MapError::Badkey(key));
+        let key = term(get_term(data, 0, reg, p.heap().abi.stop));
+        return set_map_error(p, MapError::Badkey(key));
     }
     let need = num_old + MAP_HEADER_FLATMAP_SZ;
-    if process.heap.words_left() < need {
-        process.ensure_objv(need, &mut registers.x_reg_array[..=live]);
+    if p.heap().words_left() < need {
+        p.ensure_objv(need, &mut registers.x_reg_array[..=live]);
         map = registers.x_reg_array[live];
     }
 
-    let mp = process.heap.abi.htop;
-    let stack = process.heap.abi.stop;
+    let mp = p.heap().abi.htop;
+    let stack = p.heap().abi.stop;
     // SAFETY: the checked heap tail holds the complete flatmap header and values. The GC
     // rooted the original map and live operands, and none of these writes can trigger GC.
     unsafe {
@@ -399,13 +390,13 @@ pub extern "C" fn erts_gc_update_map_exact(
                     for j in i + 1..num_old {
                         hp.add(j).write(old_vals.add(j).read());
                     }
-                    process.heap.abi.htop = hp.add(num_old);
+                    p.heap_mut().abi.htop = hp.add(num_old);
                     return mp as u64 | 2;
                 }
                 next += 2;
                 new_key = term(get_term(data, next, reg, stack));
             }
         }
-        set_map_error(process, MapError::Badkey(new_key))
+        set_map_error(p, MapError::Badkey(new_key))
     }
 }

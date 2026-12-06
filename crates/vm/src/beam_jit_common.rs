@@ -63,17 +63,17 @@ pub extern "C" fn beam_jit_build_argument_list(
     regs: *const u64,
     arity: i32,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::raw::jit_ffi::reg_words(regs, arity as usize);
     let args: smallvec::SmallVec<[Term; 8]> = args
         .iter()
         .map(|&w| crate::native_hooks::from_raw(w))
         .collect();
     // HAlloc cannot fail in erts.
-    arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-        .list_from_iter(args)
-        .map(crate::native_hooks::raw)
-        .unwrap_or_else(|_| crate::erts_exit(1))
+    crate::native_hooks::raw(
+        arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(p.heap_mut()))
+            .list_from_iter(args),
+    )
 }
 
 /// `const Export *beam_jit_handle_unloaded_fun(Process *c_p, Eterm *reg, int arity,
@@ -88,7 +88,7 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
     fun_thing: u64,
     code_ix: u32,
 ) -> usize {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let registers = crate::proc_create::raw::registers_at(reg);
     let fun = crate::native_hooks::from_raw(fun_thing);
     let Some(arinsal_term::FunRef::Local { entry, .. }) = crate::native_hooks::fun_view(fun) else {
@@ -101,10 +101,10 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
         .load(std::sync::atomic::Ordering::Acquire)
         != 0
     {
-        return pending_purge_lambda(process, registers, entry.module, fun, arity as u32);
+        return pending_purge_lambda(p, registers, entry.module, fun, arity as u32);
     }
     unloaded_fun_error_handler(
-        process,
+        p,
         registers,
         entry.module,
         fun,
@@ -119,7 +119,7 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_handle_unloaded_fun),
 // OTP-29.1.1.
 fn unloaded_fun_error_handler(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     module: arinsal_term::Atom,
     fun: Term,
@@ -136,28 +136,28 @@ fn unloaded_fun_error_handler(
         .is_some()
     {
         // The module is loaded without the fun: never the error handler (it would loop).
-        process.heap.abi.current = std::ptr::null();
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_BADFUN;
-        process.heap.abi.exc.fvalue = crate::native_hooks::raw(fun);
+        p.heap_mut().abi.current = std::ptr::null();
+        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_BADFUN;
+        p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(fun);
         return 0;
     }
     let handler = crate::proc_create::raw::erts_psd_get_term(
-        &process.psd,
+        p.process().psd(),
         crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
     )
     .and_then(Term::as_atom)
     .unwrap_or(arinsal_term::atoms::ERROR_HANDLER);
     let Ok(undefined_lambda) = arinsal_term::global_atoms().intern("undefined_lambda") else {
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
+        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
     let mfa = crate::export::export_template((handler, undefined_lambda, 3));
     let Some(handler_export) = crate::export::find_function(&mfa, code_ix) else {
-        process.heap.abi.current = std::ptr::null();
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
+        p.heap_mut().abi.current = std::ptr::null();
+        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
-    lambda_handler_call(process, registers, handler_export, module, fun, arity)
+    lambda_handler_call(p, registers, handler_export, module, fun, arity)
 }
 
 /// The call of a fun in code being purged: the caller suspends until the purge completes or
@@ -166,40 +166,41 @@ fn unloaded_fun_error_handler(
 // (erts_suspend_process_on_pending_purge_lambda) and jit/beam_jit_common.cpp
 // (beam_jit_handle_unloaded_fun, `fe->pend_purge_address`), OTP-29.1.1.
 fn pending_purge_lambda(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     module: arinsal_term::Atom,
     fun: Term,
     arity: u32,
 ) -> usize {
     if let Some(name) = arinsal_term::global_atoms().text(module)
-        && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(process, name)
+        && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(p, name)
     {
         // ERTS_VBUMP_ALL_REDS: the callee's reduction check leaves the scheduler.
-        if process.heap.abi.fcalls > 0 {
-            process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
+        if p.heap().abi.fcalls > 0 {
+            p.process()
+                .add_sched_virtual_reds(p.heap().abi.fcalls as u32);
         }
-        process.heap.abi.fcalls = 0;
+        p.heap_mut().abi.fcalls = 0;
     }
     let (Ok(purger), Ok(function)) = (
         arinsal_term::global_atoms().intern("erts_code_purger"),
         arinsal_term::global_atoms().intern("pending_purge_lambda"),
     ) else {
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
+        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
     let Some(export) = crate::export::active_export_entry((purger, function, 3)) else {
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
+        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
         return 0;
     };
-    lambda_handler_call(process, registers, export, module, fun, arity)
+    lambda_handler_call(p, registers, export, module, fun, arity)
 }
 
 /// X0..X3 = Module, Fun, Args, [] for `handler(Module, Fun, Args)` and its address.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_handle_unloaded_fun: the
 // argument list and `reg[0..3]`), OTP-29.1.1.
 fn lambda_handler_call(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     registers: &mut arinsal_beamasm::SchedulerRegisters,
     handler_export: &arinsal_term::ExportEntry,
     module: arinsal_term::Atom,
@@ -209,10 +210,10 @@ fn lambda_handler_call(
     let arity = arity as usize;
     // The fun is rooted above the arguments while the list is built.
     registers.x_reg_array[arity] = fun;
-    process.ensure_objv(arity * 2, &mut registers.x_reg_array[..arity + 1]);
+    p.ensure_objv(arity * 2, &mut registers.x_reg_array[..arity + 1]);
     let fun = registers.x_reg_array[arity];
     let list = beam_jit_build_argument_list(
-        std::ptr::from_mut(process).cast(),
+        p.as_ptr().cast(),
         registers.x_reg_array.as_ptr().cast(),
         arity as i32,
     );
@@ -232,14 +233,14 @@ pub extern "C" fn beam_jit_remove_message(
     e: *mut u64,
     active_code_ix: u32,
 ) -> i32 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1087-1089 (beam_jit_remove_message),
     // OTP-29.1.1.
     if active_code_ix as usize == crate::code_ix::ERTS_SAVE_CALLS_CODE_IX {
-        crate::trace::save_call(process, crate::trace::SavedCall::Receive);
+        crate::trace::save_call(p, crate::trace::SavedCall::Receive);
     }
-    process.remove_message();
-    remove_message_leave_reds(process, fcalls, htop, e)
+    p.remove_message();
+    remove_message_leave_reds(p, fcalls, htop, e)
 }
 
 /// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1173-1180 (beam_jit_remove_message),
@@ -250,26 +251,20 @@ pub extern "C" fn beam_jit_remove_message(
 /// generated code keeps HTOP and E in registers and passes them by value; `c_p->htop` and
 /// `c_p->stop` are not current here.
 fn remove_message_leave_reds(
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     fcalls: i32,
     htop: *mut u64,
     e: *mut u64,
 ) -> i32 {
     const REDS_LEFT_BEFORE_GC: i32 = 5;
-    if crate::raw::gc_ffi::is_gc_desired_at(process.native_header(), htop, e)
+    if crate::raw::gc_ffi::is_gc_desired_at(p.as_ptr().cast(), htop, e)
         && fcalls > REDS_LEFT_BEFORE_GC
     {
-        process.add_sched_virtual_reds((fcalls - REDS_LEFT_BEFORE_GC) as u32);
+        p.process()
+            .add_sched_virtual_reds((fcalls - REDS_LEFT_BEFORE_GC) as u32);
         return REDS_LEFT_BEFORE_GC;
     }
     fcalls
-}
-
-/// The process's signal queue handle, set when the process was created.
-fn receive_probe(process: &crate::Process) -> &crate::SignalProbe {
-    process
-        .signal_probe()
-        .expect("erl_create_process set the process's signal probe")
 }
 
 /// Takes the receive lock (`ERTS_PROC_LOCKS_MSG_RECEIVE`), for a wait not reached from the
@@ -299,33 +294,32 @@ pub extern "C" fn beam_jit_wait_timeout(
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1208-1222
     // (beam_jit_wait_timeout), OTP-29.1.1: timeout setup updates process wait state but does
     // not access the process heap or stack cursors.
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 
-    if process.heap.abi.flags & (F_INSLPQUEUE | F_TIMO) == 0 {
+    if p.heap().abi.flags & (F_INSLPQUEUE | F_TIMO) == 0 {
         let value = crate::native_hooks::from_raw(timeout);
         if value == Term::small(0).expect("small zero") {
-            receive_probe(process).release_receive_lock();
+            p.process().release_receive_lock();
             return 0; // RET_next
         } else if value == Term::atom(arinsal_term::atoms::INFINITY) {
-            process.heap.abi.flags |= F_TIMO;
+            p.heap_mut().abi.flags |= F_TIMO;
         } else {
             // Port of erts/emulator/beam/erl_hl_timer.c:2786-2806 (erts_set_proc_timer_term).
             let Some(ms) = value.as_small().and_then(|ms| u32::try_from(ms).ok()) else {
-                receive_probe(process).release_receive_lock();
-                process.heap.abi.exc.freason = arinsal_term::exc::EXC_TIMEOUT_VALUE;
-                process.msgq_set_save_first();
+                p.process().release_receive_lock();
+                p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_TIMEOUT_VALUE;
+                p.msgq_set_save_first();
                 return 2; // RET_badarg
             };
             let pos = crate::receive_timeout_pos(u64::from(ms));
-            process.heap.abi.flags |= F_INSLPQUEUE;
-            let c_p = crate::proc_create::raw::bif_process_fields(header.cast());
-            crate::erts_proc_sched_data_ref(process, |esdp| {
-                c_p.erts_set_proc_timer_term(esdp, pos);
+            p.heap_mut().abi.flags |= F_INSLPQUEUE;
+            crate::erts_proc_sched_data_ref(p.process(), |esdp| {
+                p.proc_ptr().erts_set_proc_timer_term(esdp, pos);
             })
             .expect("native code runs on its scheduler");
             // No X register is live while the process waits in receive.
-            crate::proc_create::raw::set_receive_timeout_next(process, next);
+            crate::proc_create::raw::set_receive_timeout_next(p, next);
         }
     }
     1 // RET_wait
@@ -336,17 +330,17 @@ pub extern "C" fn beam_jit_wait_timeout(
 pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1242-1251
     // (beam_jit_timeout), OTP-29.1.1: timeout cleanup does not access heap or stack cursors.
-    let process = crate::proc_create::raw::process_from_header(header);
-    process.timeout();
+    let p = &mut crate::CP::bif_p(header);
+    p.timeout();
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1246-1248 (beam_jit_timeout),
     // OTP-29.1.1.
-    if crate::trace::saves_calls(&process.psd) {
-        crate::trace::save_call(process, crate::trace::SavedCall::Timeout);
+    if crate::trace::saves_calls(p.process().psd()) {
+        crate::trace::save_call(p, crate::trace::SavedCall::Timeout);
     }
     // `trace_receive(c_p, am_clock_service, am_timeout)` reports the timeout here.
-    if crate::trace::is_self_traced_fl(process, crate::trace::RECEIVE) {
+    if crate::trace::is_self_traced_fl(p.process(), crate::trace::RECEIVE) {
         crate::trace::trace_receive(
-            process,
+            p.process(),
             Term::atom(arinsal_term::atoms::CLOCK_SERVICE),
             Term::atom(arinsal_term::atoms::TIMEOUT),
         );
@@ -378,8 +372,7 @@ mod tests {
     #[test]
     fn beam_jit_call_bif_runs_the_body_and_gc_epilogue() {
         let _node = crate::boot::test_node();
-        let mut process = crate::Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let value =
             arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
                 .tuple(&[
@@ -390,7 +383,6 @@ mod tests {
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         registers.x_reg_array[0] = value;
         process.heap.set_force_gc(true);
-        let collections_before = process.stats.gc.collections;
         let instruction = 0x1234_5678;
 
         let result = super::beam_jit_call_bif(
@@ -406,7 +398,8 @@ mod tests {
             crate::native_hooks::from_raw(result).classify(),
             arinsal_term::TermKind::Tuple
         );
-        assert!(process.stats.gc.collections > collections_before);
+        // erl_gc.c:934 (garbage_collect): `FLAGS(p) &= ~F_FORCE_GC` once it collected.
+        assert!(!process.heap.force_gc());
     }
 
     #[test]
@@ -522,11 +515,11 @@ pub extern "C" fn beam_jit_load_nif(
     i: usize,
     reg: *mut u64,
 ) -> BeamJitNifLoadRet {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    if !crate::code_ix::try_seize_code_mod_permission(process) {
+    let p = &mut crate::CP::bif_p(c_p);
+    if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
         // Yield and try again.
-        process.heap.abi.current = std::ptr::null();
-        process.heap.abi.arity = 2;
+        p.heap_mut().abi.current = std::ptr::null();
+        p.heap_mut().abi.arity = 2;
         return BeamJitNifLoadRet::Yield;
     }
     let path = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 0));
@@ -556,25 +549,21 @@ pub extern "C" fn beam_jit_decode_dist(
     c_p: *mut ProcessHeader,
     msgp: *mut arinsal_beamasm::ErtsMessage,
 ) -> *mut arinsal_beamasm::ErtsMessage {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     debug_assert_eq!(
-        process
-            .inbox
-            .entries
-            .peek_node()
-            .map(|node| node.as_ptr() as usize),
+        p.msgq().peek_node().map(|node| node.as_ptr() as usize),
         Some(msgp as usize),
         "loop_rec decodes the message at the save pointer"
     );
-    let runtime = process.runtime;
-    let decoded =
-        process.inbox.entries.peek_node().is_some_and(|msgp| {
-            crate::process::erts_proc_sig_decode_dist(Some(runtime), msgp, false)
-        });
+    let runtime = crate::erl_init::erts_globals();
+    let decoded = p
+        .msgq()
+        .peek_node()
+        .is_some_and(|msgp| crate::process::erts_proc_sig_decode_dist(Some(runtime), msgp, false));
     if !decoded {
         // A corrupt distribution message that we weren't able to decode; remove it...
         // (erts_msgq_unlink_msg, then erts_cleanup_messages).
-        drop(process.inbox.entries.unlink_at_save());
+        drop(p.msgq().unlink_at_save());
         return std::ptr::null_mut();
     }
     msgp
@@ -590,11 +579,11 @@ pub extern "C" fn beam_jit_int128_to_big(
     low: u64,
     high: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let digits = [low, high];
     // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
     // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.
-    arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(&mut process.heap))
+    arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(p.heap_mut()))
         .int_from_digits(&digits, sign != 0)
         .map(crate::native_hooks::raw)
         .unwrap_or(arinsal_term::THE_NON_VALUE)

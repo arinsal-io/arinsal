@@ -52,7 +52,7 @@ impl BeamFileLiterals {
         if let Some(lines) = &beam.lines {
             let mut temporary = VecHeap::new();
             let term = TermBuilder::new(&mut temporary)
-                .string_to_list_with_tail(&beam.module, arinsal_term::global_erl_file_suffix())?;
+                .string_to_list_with_tail(&beam.module, arinsal_term::global_erl_file_suffix());
             let default = self.add_deduplicated(term)?;
             self.line_names.push(default);
             for name in &lines.names {
@@ -60,7 +60,7 @@ impl BeamFileLiterals {
                     default
                 } else {
                     let mut temporary = VecHeap::new();
-                    let term = TermBuilder::new(&mut temporary).string_to_list(name)?;
+                    let term = TermBuilder::new(&mut temporary).string_to_list(name);
                     self.add_deduplicated(term)?
                 };
                 self.line_names.push(index);
@@ -137,7 +137,7 @@ impl BeamFileLiterals {
         {
             return Ok(!(at as i64));
         }
-        let term = arinsal_term::copy_term(term, &mut self.heap)?;
+        let term = arinsal_term::copy_term(term, &mut self.heap);
         Ok(self.push(term))
     }
 

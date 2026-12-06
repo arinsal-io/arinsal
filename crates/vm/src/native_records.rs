@@ -52,26 +52,24 @@ impl Definition {
 
 // Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record,
 // erl_update_native_record, erl_get_local_record_field, erl_get_record_field), OTP-29.1.1.
-fn report(process: &mut Process, failure: Failure) {
+fn report(p: &mut crate::CP<'_>, failure: Failure) {
     let (reason, value) = match failure {
         Failure::BadRecord(value) => (exc::EXC_BADRECORD, value),
         Failure::BadField(module, name, field) => {
-            let value =
-                crate::natives::erl_record::field_id(process, module, name, Term::atom(field));
+            let value = crate::natives::erl_record::field_id(p, module, name, Term::atom(field));
             (exc::EXC_BADFIELD, value)
         }
         Failure::NoValue(module, name, field) => {
-            let value =
-                crate::natives::erl_record::field_id(process, module, name, Term::atom(field));
+            let value = crate::natives::erl_record::field_id(p, module, name, Term::atom(field));
             (exc::EXC_NOVALUE, value)
         }
         Failure::SystemLimit => {
-            process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
+            p.heap_mut().abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
             return;
         }
     };
-    process.heap.abi.exc.freason = reason;
-    process.heap.abi.exc.fvalue = native_hooks::raw(value);
+    p.heap_mut().abi.exc.freason = reason;
+    p.heap_mut().abi.exc.fvalue = native_hooks::raw(value);
 }
 
 /// Make the live X registers and the staged operands collector roots; the registers between
@@ -104,7 +102,7 @@ fn exported_definition(id: Term) -> Option<Term> {
 }
 
 fn create_record(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     x: &mut [Term],
     id: Term,
     (live, count, base): (usize, usize, usize),
@@ -120,7 +118,7 @@ fn create_record(
     let defaults = term_sequence(defaults).ok_or(Failure::SystemLimit)?;
     let top = base + count;
     stage_roots(x, live, base, top).ok_or(Failure::SystemLimit)?;
-    process.ensure_objv(2 + definition.keys.len(), &mut x[..top]);
+    p.ensure_objv(2 + definition.keys.len(), &mut x[..top]);
     let pairs = staged_pairs(x, base, count);
     let mut values = Vec::with_capacity(definition.keys.len());
     let mut next = 0;
@@ -147,11 +145,11 @@ fn create_record(
     if let Some(field) = missing {
         return Err(Failure::NoValue(definition.module, definition.name, field));
     }
-    Ok(TermBuilder::new(&mut process.heap).native_record_instance(definition_term, &values))
+    Ok(TermBuilder::new(p.heap_mut()).native_record_instance(definition_term, &values))
 }
 
 fn update_record(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     x: &mut [Term],
     source: Term,
     (live, count, base): (usize, usize, usize),
@@ -166,7 +164,7 @@ fn update_record(
     }
     x[source_slot] = source;
     stage_roots(x, live, base, top).ok_or(Failure::SystemLimit)?;
-    process.ensure_objv(2 + snapshot.fields.len(), &mut x[..top]);
+    p.ensure_objv(2 + snapshot.fields.len(), &mut x[..top]);
     let source = x[source_slot];
     let snapshot = source.record_snapshot().ok_or(Failure::BadRecord(source))?;
     let definition = Definition::parse(snapshot.definition).ok_or(Failure::SystemLimit)?;
@@ -186,7 +184,7 @@ fn update_record(
         let field = field.as_atom().unwrap_or(definition.name);
         return Err(Failure::BadField(definition.module, definition.name, field));
     }
-    Ok(TermBuilder::new(&mut process.heap).native_record_instance(snapshot.definition, &values))
+    Ok(TermBuilder::new(p.heap_mut()).native_record_instance(snapshot.definition, &values))
 }
 
 /// Port of the x86 `GetSource` operands in erl_record.c's native record helpers.
@@ -235,7 +233,7 @@ pub extern "C" fn erl_get_record_elements(
     count: usize,
     elements: *const u64,
 ) -> bool {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let registers = crate::proc_create::raw::registers_at(reg);
     let Some(operands) = crate::raw::runtime_ffi::RuntimeOperandArray::from_raw(elements, count)
     else {
@@ -254,8 +252,11 @@ pub extern "C" fn erl_get_record_elements(
         requests,
         |index, key, value| {
             let descriptor = operands.get(index * 2)?;
-            let requested =
-                crate::raw::runtime_ffi::get_source(descriptor, &registers.x_reg_array, process)?;
+            let requested = crate::raw::runtime_ffi::get_source(
+                descriptor,
+                &registers.x_reg_array,
+                p.process(),
+            )?;
             if requested != key {
                 return Some(false);
             }
@@ -264,7 +265,7 @@ pub extern "C" fn erl_get_record_elements(
                 destination,
                 value,
                 &mut registers.x_reg_array,
-                &mut process.heap,
+                p.heap_mut(),
             ))
         },
     )
@@ -305,7 +306,7 @@ fn create_native_record(
     elements: *const u64,
     external: bool,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let registers = crate::proc_create::raw::registers_at(reg);
     let Ok(live) = usize::try_from(live) else {
         return native_hooks::raw(Term::NON_VALUE);
@@ -313,7 +314,7 @@ fn create_native_record(
     if !count.is_multiple_of(2) {
         return native_hooks::raw(Term::NON_VALUE);
     }
-    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, process) else {
+    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, p.process()) else {
         return native_hooks::raw(Term::NON_VALUE);
     };
     let Some(end) = live.checked_add(count) else {
@@ -324,7 +325,7 @@ fn create_native_record(
     };
     staged.copy_from_slice(&values);
     match create_record(
-        process,
+        p,
         &mut registers.x_reg_array,
         native_hooks::from_raw(definition),
         (live, count, live),
@@ -332,7 +333,7 @@ fn create_native_record(
     ) {
         Ok(record) => native_hooks::raw(record),
         Err(failure) => {
-            report(process, failure);
+            report(p, failure);
             native_hooks::raw(Term::NON_VALUE)
         }
     }
@@ -348,7 +349,7 @@ pub extern "C" fn erl_update_native_record(
     count: usize,
     elements: *const u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let registers = crate::proc_create::raw::registers_at(reg);
     let Ok(live) = usize::try_from(live) else {
         return native_hooks::raw(Term::NON_VALUE);
@@ -356,7 +357,7 @@ pub extern "C" fn erl_update_native_record(
     if count == 0 || !count.is_multiple_of(2) {
         return native_hooks::raw(Term::NON_VALUE);
     }
-    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, process) else {
+    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, p.process()) else {
         return native_hooks::raw(Term::NON_VALUE);
     };
     let Some(end) = live.checked_add(count) else {
@@ -367,14 +368,14 @@ pub extern "C" fn erl_update_native_record(
     };
     staged.copy_from_slice(&values);
     match update_record(
-        process,
+        p,
         &mut registers.x_reg_array,
         native_hooks::from_raw(source),
         (live, count, live),
     ) {
         Ok(record) => native_hooks::raw(record),
         Err(failure) => {
-            report(process, failure);
+            report(p, failure);
             native_hooks::raw(Term::NON_VALUE)
         }
     }
@@ -405,7 +406,7 @@ pub extern "C" fn erl_get_record_field(
 /// Port of erts/emulator/beam/erl_record.c:470-578 (erl_get_local_record_field,
 /// erl_get_record_field), OTP-29.1.1.
 fn get_field(header: *mut ProcessHeader, source: u64, id: u64, field: u64, local: bool) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let source = native_hooks::from_raw(source);
     let id = native_hooks::from_raw(id);
     let Some(field) = native_hooks::from_raw(field).as_atom() else {
@@ -448,7 +449,7 @@ fn get_field(header: *mut ProcessHeader, source: u64, id: u64, field: u64, local
     match outcome {
         Ok(value) => native_hooks::raw(value),
         Err(failure) => {
-            report(process, failure);
+            report(p, failure);
             0
         }
     }

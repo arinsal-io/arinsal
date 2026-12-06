@@ -448,9 +448,9 @@ fn subtract_term_cmp(a: Term, b: Term) -> i64 {
 
 /// Insert the RHS prefix that fits the remaining reductions.
 // Port of erl_bif_lists.c:813 (subtract_set_build), OTP-29.1.1.
-pub(super) fn subtract_set_build(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+pub(super) fn subtract_set_build(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const INSERTIONS_PER_RED: usize = 16;
-    let budget = INSERTIONS_PER_RED * bif_reds_left(process);
+    let budget = INSERTIONS_PER_RED * bif_reds_left(p);
     let mut insertions = 0;
     context.u.with_set(|tree| {
         while insertions < budget
@@ -463,15 +463,15 @@ pub(super) fn subtract_set_build(process: &mut crate::Process, context: &Subtrac
             insertions += 1;
         }
     });
-    bump_reds(process, insertions / INSERTIONS_PER_RED);
+    bump_reds(p, insertions / INSERTIONS_PER_RED);
     i32::from(context.iterator.get() == Term::NIL)
 }
 
 /// Retain unmatched LHS elements and splice the rest once the RHS is exhausted.
 // Port of erl_bif_lists.c:869 (subtract_set_finish), OTP-29.1.1.
-pub(super) fn subtract_set_finish(process: &mut crate::Process, context: &SubtractContext) -> i32 {
+pub(super) fn subtract_set_finish(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     const CHECKS_PER_RED: usize = 8;
-    let budget = CHECKS_PER_RED * bif_reds_left(process);
+    let budget = CHECKS_PER_RED * bif_reds_left(p);
     let mut checks = 0;
     context.u.with_set(|tree| {
         while checks < budget
@@ -481,13 +481,13 @@ pub(super) fn subtract_set_finish(process: &mut crate::Process, context: &Subtra
             let next = cell.tail();
             let node = tree.lookup(value);
             if node.is_null() {
-                subtract_add_to_result(process, context, value);
+                subtract_add_to_result(p, context, value);
             } else {
                 let remaining = context.rhs_remaining.get() - 1;
                 context.rhs_remaining.set(remaining);
                 if remaining == 0 {
                     set_result_cdr(context.result_cdr.get(), next);
-                    bump_reds(process, checks / CHECKS_PER_RED);
+                    bump_reds(p, checks / CHECKS_PER_RED);
                     return 1;
                 }
                 // SAFETY: lookup found a live node and the set is borrowed exclusively.
@@ -498,7 +498,7 @@ pub(super) fn subtract_set_finish(process: &mut crate::Process, context: &Subtra
             checks += 1;
         }
         set_result_cdr(context.result_cdr.get(), Term::NIL);
-        bump_reds(process, checks / CHECKS_PER_RED);
+        bump_reds(p, checks / CHECKS_PER_RED);
         i32::from(!is_list(context.iterator.get()))
     })
 }
@@ -535,7 +535,10 @@ mod subtract_tree_tests {
                 ] {
                     if !child.is_null() {
                         assert!(current.is_red == 0 || (*child).is_red == 0);
-                        assert_eq!(cmp_compound((*child).key, current.key, true, false), order);
+                        assert_eq!(
+                            cmp_compound((*child).key, current.key, true, false).cmp(&0),
+                            order
+                        );
                     }
                 }
                 let (left_black, left_nodes) = walk(current.left, node);

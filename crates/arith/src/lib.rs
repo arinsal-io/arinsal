@@ -114,8 +114,7 @@ pub fn reduction_charge(operation: &str, args: &[Term]) -> u32 {
         "band" | "bor" | "bxor" => linear(left_words.max(right_words) + 2),
         "div" | "rem" => {
             // Port of erts/emulator/beam/erl_arith.c:1208-1213 (big_ucomp branch), OTP-29.1.1.
-            if arinsal_term::integer_magnitude_cmp(left, right) != Some(std::cmp::Ordering::Greater)
-            {
+            if arinsal_term::integer_magnitude_cmp(left, right) != Some(1) {
                 0
             } else {
                 quadratic(left_words.saturating_sub(right_words) + 1, right_words)
@@ -197,7 +196,7 @@ pub fn int_div_rem_reduction_charge(a: Term, b: Term) -> u32 {
     let (Some(left_words), Some(right_words)) = (integer_words(a), integer_words(b)) else {
         return 0;
     };
-    if arinsal_term::integer_magnitude_cmp(a, b) != Some(std::cmp::Ordering::Greater) {
+    if arinsal_term::integer_magnitude_cmp(a, b) != Some(1) {
         return 0;
     }
     mul_reduction_charge_words(left_words.saturating_sub(right_words) + 1, right_words)
@@ -676,14 +675,10 @@ pub fn integer_to_binary<H: HeapAlloc + ?Sized>(
     if let Some(value) = int.as_small() {
         let mut buf = [MaybeUninit::uninit(); 128];
         let digits = big::sint_to_buf(value, radix, &mut buf);
-        return TermBuilder::new(&mut HeapProxy(heap))
-            .binary(digits)
-            .map_err(construction_error);
+        return Ok(TermBuilder::new(&mut HeapProxy(heap)).binary(digits));
     }
     let s = text(int, base)?;
-    TermBuilder::new(&mut HeapProxy(heap))
-        .binary(s.as_bytes())
-        .map_err(construction_error)
+    Ok(TermBuilder::new(&mut HeapProxy(heap)).binary(s.as_bytes()))
 }
 
 /// `list_to_integer(List, Base)`.
@@ -722,9 +717,7 @@ pub fn integer_to_binary_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H)
     if let Some(value) = int.as_small() {
         let mut buf = [MaybeUninit::uninit(); 128];
         let digits = big::sint_to_buf(value, 10, &mut buf);
-        return TermBuilder::new(&mut HeapProxy(heap))
-            .binary(digits)
-            .map_err(construction_error);
+        return Ok(TermBuilder::new(&mut HeapProxy(heap)).binary(digits));
     }
     integer_to_binary(int, Term::small(10).unwrap(), heap)
 }

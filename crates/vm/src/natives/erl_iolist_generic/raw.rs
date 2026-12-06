@@ -37,7 +37,7 @@ pub(super) fn get_bitstring(obj: Term, start: &mut usize, size: &mut usize) -> b
 #[inline(always)]
 pub(super) fn generic_iolist_copy<const UNIT: usize>(
     copy: &mut CopyState,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     threshold: usize,
 ) -> IolistAction {
     if copy.iolist.reds_left <= 0 {
@@ -50,8 +50,7 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
     // Port of erts/emulator/beam/erl_iolist.c:454 (generic_iolist_copy), OTP-29.1.1.
     estack.change_allocator(ErtsAlcType::SAVED_ESTACK);
     estack.restore(&mut copy.iolist.estack);
-    let (stopped, yield_count) =
-        copy_pass::<UNIT>(copy, process, threshold, init, start, &mut estack);
+    let (stopped, yield_count) = copy_pass::<UNIT>(copy, p, threshold, init, start, &mut estack);
     let CopyState {
         iolist,
         vec,
@@ -62,13 +61,13 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
     match stopped {
         None => {
             if threshold < NO_VEC {
-                vec_enqueue(vec, *to_base, *to_offset, process, Term::NIL);
+                vec_enqueue(vec, *to_base, *to_offset, p, Term::NIL);
             }
-            iolist.finish_reds(process, init, yield_count);
+            iolist.finish_reds(p, init, yield_count);
             IolistAction::Ok
         }
         Some(obj) => {
-            iolist.yield_pass(process, obj);
+            iolist.yield_pass(p, obj);
             estack.save(&mut iolist.estack);
             IolistAction::Yield
         }
@@ -79,7 +78,7 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
 #[inline(always)]
 fn copy_pass<const UNIT: usize>(
     copy: &mut CopyState,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     threshold: usize,
     init: i32,
     start: Term,
@@ -141,7 +140,7 @@ fn copy_pass<const UNIT: usize>(
                         break 'pass Some(obj);
                     }
                 } else {
-                    vec_enqueue(vec, *to_base, offset, process, obj);
+                    vec_enqueue(vec, *to_base, offset, p, obj);
                 }
             } else if Cons::try_from(obj).is_ok() {
                 estack.push(tail);
@@ -158,7 +157,7 @@ fn copy_pass<const UNIT: usize>(
                     break 'pass Some(obj);
                 }
             } else {
-                vec_enqueue(vec, *to_base, offset, process, obj);
+                vec_enqueue(vec, *to_base, offset, p, obj);
             }
         }
     };
@@ -167,19 +166,13 @@ fn copy_pass<const UNIT: usize>(
 }
 
 // Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy_vec_enqueue), OTP-29.1.1.
-fn vec_enqueue(
-    vec: &mut Vec2,
-    to_base: usize,
-    to_offset: usize,
-    process: &mut crate::Process,
-    obj: Term,
-) {
+fn vec_enqueue(vec: &mut Vec2, to_base: usize, to_offset: usize, p: &mut crate::CP<'_>, obj: Term) {
     if vec.vec_start < to_offset {
         // SAFETY: the BinRef owns the common copy buffer, and the walk has initialized the
         // pending interval before publishing it as a vector element.
         let sub = unsafe {
             arinsal_term::raw::iolist_iovec_sub_bits(
-                &mut ProcessHeapHandle(&mut process.heap),
+                &mut ProcessHeapHandle(p.heap_mut()),
                 vec.bin_ref,
                 to_base,
                 vec.vec_start,
@@ -187,11 +180,11 @@ fn vec_enqueue(
             )
         };
         vec.vec_start = to_offset;
-        vec_enqueue(vec, to_base, to_offset, process, sub);
+        vec_enqueue(vec, to_base, to_offset, p, sub);
     }
     if obj != Term::NIL {
         vec.vec_tail
-            .push(&mut ProcessHeapHandle(&mut process.heap), obj, 0)
+            .push(&mut ProcessHeapHandle(p.heap_mut()), obj, 0)
             .expect("HAlloc");
     }
 }

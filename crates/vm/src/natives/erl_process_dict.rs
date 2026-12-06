@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_process_dict.c, OTP-29.1.1.
 
+use crate::CP;
 use crate::Process;
 use crate::native_hooks::{from_raw, raw as term_word};
 use arinsal_beamasm::ProcessHeader;
@@ -113,20 +114,20 @@ impl ProcDict {
 // Port of erl_process_dict.c (erts_pd_hash_get), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_pd_hash_get(c_p: *mut ProcessHeader, key: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    term_word(pd_hash_get(process, from_raw(key)))
+    let c_p = crate::CP::bif_p(c_p);
+    term_word(pd_hash_get(c_p.process(), from_raw(key)))
 }
 
 /// Dictionary lookup with the hash computed when loading the native instruction.
 // Port of erl_process_dict.c (erts_pd_hash_get_with_hx), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_pd_hash_get_with_hx(c_p: *mut ProcessHeader, hx: u64, key: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let c_p = crate::CP::bif_p(c_p);
     let key = from_raw(key);
     debug_assert_eq!(make_hash(key), hx);
     term_word(
-        process
-            .dictionary
+        c_p.process()
+            .dictionary()
             .as_ref()
             .and_then(|dictionary| dictionary.get_with_hash(key, hx))
             .unwrap_or(UNDEFINED),
@@ -135,7 +136,7 @@ pub extern "C" fn erts_pd_hash_get_with_hx(c_p: *mut ProcessHeader, hx: u64, key
 
 fn pd_hash_get(process: &Process, key: Term) -> Term {
     process
-        .dictionary
+        .dictionary()
         .as_ref()
         .and_then(|dictionary| dictionary.get(key))
         .unwrap_or(UNDEFINED)
@@ -144,26 +145,26 @@ fn pd_hash_get(process: &Process, key: Term) -> Term {
 /// `get/0`.
 // Port of erl_process_dict.c (get_0), OTP-29.1.1.
 pub(crate) extern "C" fn get_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    term_word(pd_hash_get_all(process, true))
+    let mut c_p = crate::CP::bif_p(c_p);
+    term_word(pd_hash_get_all(&mut c_p, true))
 }
 
 /// `get/1`.
 // Port of erl_process_dict.c (get_1), OTP-29.1.1.
 pub(crate) extern "C" fn get_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let c_p = crate::CP::bif_p(c_p);
     let [key] = crate::bif_table::bif_args::<1>(reg);
-    term_word(pd_hash_get(process, key))
+    term_word(pd_hash_get(c_p.process(), key))
 }
 
 /// `get_keys/0`.
 // Port of erl_process_dict.c (get_keys_0, pd_hash_get_all_keys), OTP-29.1.1.
 pub(crate) extern "C" fn get_keys_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let Some(dictionary) = &process.dictionary else {
+    let mut c_p = crate::CP::bif_p(c_p);
+    let Some(dictionary) = c_p.process().dictionary() else {
         return term_word(Term::NIL);
     };
-    let mut hp = process.heap.alloc_halloc(2 * dictionary.len());
+    let mut hp = c_p.heap_mut().alloc_halloc(2 * dictionary.len());
     let mut result = Term::NIL;
     for tuple in dictionary.tuples() {
         result = cons_at(hp, pair(tuple).0, result);
@@ -175,16 +176,16 @@ pub(crate) extern "C" fn get_keys_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
 /// `get_keys/1`.
 // Port of erl_process_dict.c (get_keys_1, pd_hash_get_keys), OTP-29.1.1.
 pub(crate) extern "C" fn get_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut c_p = crate::CP::bif_p(c_p);
     let [value] = crate::bif_table::bif_args::<1>(reg);
-    let Some(dictionary) = &process.dictionary else {
+    let Some(dictionary) = c_p.process().dictionary() else {
         return term_word(Term::NIL);
     };
     let mut result = Term::NIL;
     for tuple in dictionary.tuples() {
         let (key, stored) = pair(tuple);
         if exact_eq(stored, value) {
-            result = cons_at(process.heap.alloc_halloc(2), key, result);
+            result = cons_at(c_p.heap_mut().alloc_halloc(2), key, result);
         }
     }
     term_word(result)
@@ -193,35 +194,35 @@ pub(crate) extern "C" fn get_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `put/2`.
 // Port of erl_process_dict.c (put_2), OTP-29.1.1.
 pub(crate) extern "C" fn put_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut c_p = crate::CP::bif_p(c_p);
     let [key, value] = crate::bif_table::bif_args::<2>(reg);
-    term_word(pd_hash_put(process, key, value))
+    term_word(pd_hash_put(&mut c_p, key, value))
 }
 
 /// `erase/0`.
 // Port of erl_process_dict.c (erase_0, pd_hash_erase_all), OTP-29.1.1.
 pub(crate) extern "C" fn erase_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = pd_hash_get_all(process, false);
-    process.dictionary = None;
+    let mut c_p = crate::CP::bif_p(c_p);
+    let result = pd_hash_get_all(&mut c_p, false);
+    *c_p.dictionary_mut() = None;
     term_word(result)
 }
 
 /// `erase/1`.
 // Port of erl_process_dict.c (erase_1), OTP-29.1.1.
 pub(crate) extern "C" fn erase_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let mut c_p = crate::CP::bif_p(c_p);
     let [key] = crate::bif_table::bif_args::<1>(reg);
-    term_word(pd_hash_erase(process, key))
+    term_word(pd_hash_erase(&mut c_p, key))
 }
 
 // Port of erl_process_dict.c (pd_hash_get_all), OTP-29.1.1.
-fn pd_hash_get_all(process: &mut Process, keep_dict: bool) -> Term {
-    let Some(dictionary) = &process.dictionary else {
+fn pd_hash_get_all(c_p: &mut CP<'_>, keep_dict: bool) -> Term {
+    let Some(dictionary) = c_p.process().dictionary() else {
         return Term::NIL;
     };
-    let mut hp = process
-        .heap
+    let mut hp = c_p
+        .heap_mut()
         .alloc_halloc(dictionary.len() * if keep_dict { 5 } else { 2 });
     let mut result = Term::NIL;
     for mut tuple in dictionary.tuples() {
@@ -238,8 +239,8 @@ fn pd_hash_get_all(process: &mut Process, keep_dict: bool) -> Term {
 }
 
 // Port of erl_process_dict.c (pd_hash_put), OTP-29.1.1.
-fn pd_hash_put(process: &mut Process, mut key: Term, mut value: Term) -> Term {
-    let dictionary = process.dictionary.get_or_insert_with(|| {
+fn pd_hash_put(c_p: &mut CP<'_>, mut key: Term, mut value: Term) -> Term {
+    let dictionary = c_p.dictionary_mut().get_or_insert_with(|| {
         let initial_size = INITIAL_SIZE.load(Ordering::Relaxed);
         ProcDict::new(initial_size, next_array_size(initial_size))
     });
@@ -286,14 +287,15 @@ fn pd_hash_put(process: &mut Process, mut key: Term, mut value: Term) -> Term {
         }
     }
 
-    if process.heap.heap_words_left() < needed {
+    if c_p.heap().heap_words_left() < needed {
         let mut roots = [key, value, old_value];
-        collect(process, needed, &mut roots);
+        collect(c_p, needed, &mut roots);
         [key, value, old_value] = roots;
-        old = process.dictionary.as_ref().unwrap().buckets()[index];
+        old = c_p.process().dictionary().as_ref().unwrap().buckets()[index];
     }
-    let dictionary = process.dictionary.as_mut().unwrap();
-    let tuple = tuple2_at(heap_only_alloc(&mut process.heap.abi.htop, 3), key, value);
+    let (heap, dictionary, _) = c_p.rootset_mut();
+    let dictionary = dictionary.as_mut().unwrap();
+    let tuple = tuple2_at(heap_only_alloc(&mut heap.abi.htop, 3), key, value);
     if old == Term::NIL {
         dictionary.set_bucket(index, tuple);
     } else if is_boxed(old) {
@@ -301,24 +303,24 @@ fn pd_hash_put(process: &mut Process, mut key: Term, mut value: Term) -> Term {
             dictionary.set_bucket(index, tuple);
             return old_value;
         }
-        let hp = heap_only_alloc(&mut process.heap.abi.htop, 4);
+        let hp = heap_only_alloc(&mut heap.abi.htop, 4);
         let tail = cons_at(hp, old, Term::NIL);
         dictionary.set_bucket(index, cons_at(hp.wrapping_add(2), tuple, tail));
     } else {
-        let hp = heap_only_alloc(&mut process.heap.abi.htop, 2);
+        let hp = heap_only_alloc(&mut heap.abi.htop, 2);
         dictionary.set_bucket(index, cons_at(hp, tuple, dictionary.buckets()[index]));
     }
     let header = dictionary.header_mut();
     header.num_elements += usize::from(new_key);
     if header.used_slots as usize <= header.num_elements {
-        grow(process);
+        grow(c_p);
     }
     old_value
 }
 
 // Port of erl_process_dict.c (pd_hash_erase), OTP-29.1.1.
-fn pd_hash_erase(process: &mut Process, key: Term) -> Term {
-    let Some(dictionary) = &mut process.dictionary else {
+fn pd_hash_erase(c_p: &mut CP<'_>, key: Term) -> Term {
+    let Some(dictionary) = c_p.dictionary_mut() else {
         return UNDEFINED;
     };
     let index = dictionary.bucket_index_for_hash(make_hash(key));
@@ -358,16 +360,16 @@ fn pd_hash_erase(process: &mut Process, key: Term) -> Term {
     let initial_size = INITIAL_SIZE.load(Ordering::Relaxed);
     let header = dictionary.header();
     if header.used_slots > initial_size && (header.used_slots / 2) as usize > header.num_elements {
-        shrink(process, initial_size, &mut result);
+        shrink(c_p, initial_size, &mut result);
     }
     result
 }
 
 // Port of erl_gc.c (erts_garbage_collect), OTP-29.1.1.
 #[cold]
-fn collect(process: &mut Process, needed: usize, roots: &mut [Term]) {
-    let stats = process.collect_heap_roots_objv(INVALID_HFRAG_PTR, roots, &mut [], needed);
-    process.bump_gc_reds(stats.reductions);
+fn collect(c_p: &mut CP<'_>, needed: usize, roots: &mut [Term]) {
+    let stats = c_p.collect_heap_roots_objv(INVALID_HFRAG_PTR, roots, &mut [], needed);
+    c_p.bump_gc_reds(stats.reductions);
 }
 
 fn list_words(mut list: Term) -> usize {
@@ -390,9 +392,9 @@ fn collapse_bucket(list: Term) -> Term {
 }
 
 // Port of erl_process_dict.c (grow), OTP-29.1.1.
-fn grow(process: &mut Process) {
+fn grow(c_p: &mut CP<'_>) {
     const MAX_HASH: u32 = 1_342_177_280;
-    let dictionary = process.dictionary.as_mut().unwrap();
+    let dictionary = c_p.dictionary_mut().as_mut().unwrap();
     let header = dictionary.header();
     let range = header.used_slots;
     let steps = ((range / 4) & 0xf).max(1);
@@ -417,11 +419,12 @@ fn grow(process: &mut Process) {
             needed += list_words(bucket);
         }
     }
-    if process.heap.heap_words_left() < needed {
-        collect(process, needed, &mut []);
+    if c_p.heap().heap_words_left() < needed {
+        collect(c_p, needed, &mut []);
     }
 
-    let dictionary = process.dictionary.as_mut().unwrap();
+    let (heap, dictionary, _) = c_p.rootset_mut();
+    let dictionary = dictionary.as_mut().unwrap();
     let mut home_size = range - dictionary.header().split_position;
     for _ in 0..steps {
         let header = dictionary.header_mut();
@@ -442,7 +445,7 @@ fn grow(process: &mut Process) {
                 dictionary.set_bucket(position, Term::NIL);
             }
         } else {
-            let mut hp = heap_only_alloc(&mut process.heap.abi.htop, list_words(bucket));
+            let mut hp = heap_only_alloc(&mut heap.abi.htop, list_words(bucket));
             let (mut low, mut high) = (Term::NIL, Term::NIL);
             while bucket != Term::NIL {
                 let (tuple, next) = cons(bucket);
@@ -461,11 +464,17 @@ fn grow(process: &mut Process) {
 }
 
 // Port of erl_process_dict.c (shrink), OTP-29.1.1.
-fn shrink(process: &mut Process, initial_size: u32, result: &mut Term) {
-    let range = process.dictionary.as_ref().unwrap().header().used_slots;
+fn shrink(c_p: &mut CP<'_>, initial_size: u32, result: &mut Term) {
+    let range = c_p
+        .process()
+        .dictionary()
+        .as_ref()
+        .unwrap()
+        .header()
+        .used_slots;
     let steps = (range * 3 / 10).min(range - initial_size);
     for _ in 0..steps {
-        let dictionary = process.dictionary.as_mut().unwrap();
+        let dictionary = c_p.dictionary_mut().as_mut().unwrap();
         let header = dictionary.header_mut();
         if header.split_position == 0 {
             debug_assert!(header.used_slots.is_power_of_two());
@@ -487,26 +496,25 @@ fn shrink(process: &mut Process, initial_size: u32, result: &mut Term) {
                 } else {
                     4
                 };
-                if process.heap.heap_words_left() < needed {
-                    collect(process, needed, std::slice::from_mut(result));
-                    let buckets = process.dictionary.as_ref().unwrap().buckets();
+                if c_p.heap().heap_words_left() < needed {
+                    collect(c_p, needed, std::slice::from_mut(result));
+                    let buckets = c_p.process().dictionary().as_ref().unwrap().buckets();
                     high = buckets[high_index];
                     low = buckets[low_index];
                 }
-                let merged = merge_buckets(&mut process.heap, low, high, needed);
-                process
-                    .dictionary
+                let merged = merge_buckets(c_p.heap_mut(), low, high, needed);
+                c_p.dictionary_mut()
                     .as_mut()
                     .unwrap()
                     .set_bucket(low_index, merged);
             }
         }
-        let dictionary = process.dictionary.as_mut().unwrap();
+        let dictionary = c_p.dictionary_mut().as_mut().unwrap();
         dictionary.header_mut().used_slots -= 1;
         dictionary.set_bucket(high_index, Term::NIL);
     }
 
-    let dictionary = process.dictionary.as_mut().unwrap();
+    let dictionary = c_p.dictionary_mut().as_mut().unwrap();
     let header = dictionary.header();
     if header.used_slots <= header.array_size / 4 {
         let size = next_array_size(header.used_slots * 3 / 2);
@@ -631,22 +639,21 @@ mod tests {
     #[test]
     fn dictionary_integers_survive_grow_and_shrink() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         for n in 1..=2000 {
             let key = Term::make_small(n);
-            assert_eq!(pd_hash_put(&mut process, key, key), UNDEFINED);
+            assert_eq!(pd_hash_put(&mut process.c_p(), key, key), UNDEFINED);
         }
-        assert_eq!(process.dictionary.as_ref().unwrap().len(), 2000);
+        assert_eq!(process.dictionary().as_ref().unwrap().len(), 2000);
         for n in 1..=2000 {
             let key = Term::make_small(n);
             assert_eq!(pd_hash_get(&process, key), key);
         }
         for n in 1..=2000 {
             let key = Term::make_small(n);
-            assert_eq!(pd_hash_erase(&mut process, key), key);
+            assert_eq!(pd_hash_erase(&mut process.c_p(), key), key);
         }
-        let dictionary = process.dictionary.as_ref().unwrap();
+        let dictionary = process.dictionary().as_ref().unwrap();
         assert_eq!(dictionary.len(), 0);
         assert!(dictionary.tuples().next().is_none());
     }
@@ -654,27 +661,26 @@ mod tests {
     #[test]
     fn dictionary_get_all_copies_pairs_and_erase_all_reuses_them() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         let key = Term::make_small(1);
         let before = Term::make_small(10);
         let after = Term::make_small(11);
-        assert_eq!(pd_hash_put(&mut process, key, before), UNDEFINED);
-        let stored = process.dictionary.as_ref().unwrap().buckets()[1];
+        assert_eq!(pd_hash_put(&mut process.c_p(), key, before), UNDEFINED);
+        let stored = process.dictionary().as_ref().unwrap().buckets()[1];
 
         let htop = process.heap.abi.htop;
-        let got = cons(pd_hash_get_all(&mut process, true)).0;
+        let got = cons(pd_hash_get_all(&mut process.c_p(), true)).0;
         assert_eq!(process.heap.abi.htop, htop.wrapping_add(5));
         assert!(
             got.tagged_word() != stored.tagged_word(),
             "get/0 exposed the dictionary's private tuple"
         );
-        assert_eq!(pd_hash_put(&mut process, key, after), before);
+        assert_eq!(pd_hash_put(&mut process.c_p(), key, after), before);
         assert_eq!(pair(got), (key, before));
 
         let htop = process.heap.abi.htop;
-        let erased = cons(pd_hash_get_all(&mut process, false)).0;
-        process.dictionary = None;
+        let erased = cons(pd_hash_get_all(&mut process.c_p(), false)).0;
+        *process.dictionary_mut() = None;
         assert_eq!(process.heap.abi.htop, htop.wrapping_add(2));
         assert_eq!(erased.tagged_word(), stored.tagged_word());
         assert_eq!(pair(erased), (key, after));

@@ -4,19 +4,16 @@
 //! erl_process_lock.h (ERTS_PROC_LOCK_*), OTP-29.1.1.
 //!
 //! The lock bits and their order are erts', all in one word (`p->lock`, [`flags`]). MAIN guards
-//! the task cell, MSGQ the outer signal queue, BTM the BIF timers, STATUS the STATUS slots of
+//! the process struct fields of the running process, MSGQ the outer signal queue, BTM the BIF timers, STATUS the STATUS slots of
 //! the process-specific data (erl_process.h `ERTS_PSD_*_GET_LOCKS`) and TRACE the tracer
 //! message queue. A reader of a tracer reference can hold any process lock, and a writer
 //! must hold all of them.
 
 pub(crate) mod flags;
 
-use super::{
-    ErtsSchedulerData, Event, Pid, ProcBtm, Process, Scheduler, SignalFreeError, erts_proc,
-};
+use super::{ErtsSchedulerData, Event, Pid, Process, Scheduler, SignalFreeError, erts_proc};
 use crate::mailbox::psflg;
-use crate::proc_ref::raw::ProcLockGuard;
-use crate::proc_ref::{ProcRef, SignalProbe, TaskCell};
+use crate::proc_ref::ProcRef;
 use crate::sig_queue::SignalQueue;
 use std::sync::atomic::Ordering;
 
@@ -59,11 +56,11 @@ pub enum Pid2ProcError {
 /// The locks held on one process other than `c_p`.
 pub(crate) struct ProcLocksHeld<'p> {
     p: &'p Process,
-    main: Option<ProcLockGuard<'p, TaskCell>>,
-    msgq: Option<ProcLockGuard<'p, SignalQueue<Event>>>,
-    btm: Option<ProcLockGuard<'p, ProcBtm>>,
-    status: Option<ProcLockGuard<'p, crate::ProcStatus>>,
-    trace: Option<ProcLockGuard<'p, super::TraceMessageQueues>>,
+    main: Option<super::MainLock<'p>>,
+    msgq: Option<super::MsgqLock<'p>>,
+    btm: Option<super::BtmLock<'p>>,
+    status: Option<super::StatusLock<'p>>,
+    trace: Option<super::TraceLock<'p>>,
 }
 
 impl<'p> ProcLocksHeld<'p> {
@@ -80,22 +77,40 @@ impl<'p> ProcLocksHeld<'p> {
 
     /// The guards of `locks`, just taken in one operation on the lock word.
     fn guards_locked(&mut self, locks: ErtsProcLocks) {
-        let (p, lock) = (self.p, self.p.sig_inq().proc_lock());
+        let lock = self.p.sig_inq().proc_lock();
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
-            self.main = Some(p.cell.guard_locked(lock, ERTS_PROC_LOCK_MAIN));
+            self.main = Some(super::MainLock::locked(lock));
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
-            self.msgq = Some(p.sig_inq().msgq_guard_locked());
+            self.msgq = Some(super::MsgqLock::locked(lock));
         }
         if locks & ERTS_PROC_LOCK_BTM != 0 {
-            self.btm = Some(p.btm.guard_locked(lock, ERTS_PROC_LOCK_BTM));
+            self.btm = Some(super::BtmLock::locked(lock));
         }
         if locks & ERTS_PROC_LOCK_STATUS != 0 {
-            self.status = Some(p.status().guard_locked(lock, ERTS_PROC_LOCK_STATUS));
+            self.status = Some(super::StatusLock::locked(lock));
         }
         if locks & ERTS_PROC_LOCK_TRACE != 0 {
-            self.trace = Some(p.trace_msg_q().guard_locked(lock, ERTS_PROC_LOCK_TRACE));
+            self.trace = Some(super::TraceLock::locked(lock));
         }
+    }
+
+    /// `p` with its MAIN held here: its MAIN fields as `c_p`'s. `p` is the allocation
+    /// pointer of the process whose locks this holds (erts `Process *`).
+    fn c_p<'a>(&'a mut self, p: &'a ProcRef) -> crate::CP<'a> {
+        crate::CP::new(p, self.main.as_mut().expect("MAIN held"))
+    }
+
+    /// `p->sig_inq` empty, with MSGQ held here.
+    fn msgq_is_empty(&mut self) -> bool {
+        let msgq = self.msgq.as_mut().expect("MSGQ held");
+        self.p.sig_inq().msgq(msgq).is_empty()
+    }
+
+    /// `p->sig_qs.cont == NULL`, with MAIN held here.
+    fn sig_qs_cont_is_empty(&self) -> bool {
+        self.p
+            .sig_qs_cont_is_empty(self.main.as_ref().expect("MAIN held"))
     }
 
     /// `erts_proc_lock(p, locks)`: every lock in one operation on the lock word.
@@ -156,7 +171,7 @@ impl Scheduler {
         &self,
         pid: Pid,
         fail_state: u32,
-        body: impl FnOnce(&mut crate::Process, u32) -> R,
+        body: impl FnOnce(&mut crate::CP<'_>, u32) -> R,
     ) -> Result<R, SignalFreeError> {
         let fail_state = fail_state | psflg::SIG_Q | psflg::SIG_IN_Q;
         erts_proc()
@@ -173,12 +188,8 @@ impl Scheduler {
                 }
                 let current = state.load(Ordering::Relaxed);
                 if current & fail_state != 0
-                    || !held.msgq.as_ref().expect("MSGQ held").is_empty()
-                    || !held
-                        .main
-                        .as_ref()
-                        .expect("MAIN held")
-                        .sig_qs_cont_is_empty()
+                    || !held.msgq_is_empty()
+                    || !held.sig_qs_cont_is_empty()
                 {
                     held.unlock(locks);
                     return Err(if current & psflg::FREE != 0 {
@@ -188,10 +199,7 @@ impl Scheduler {
                     });
                 }
                 held.unlock(ERTS_PROC_LOCK_MSGQ);
-                Ok(body(
-                    held.main.as_mut().expect("MAIN held").task_mut(),
-                    current,
-                ))
+                Ok(body(&mut held.c_p(p), current))
             })
             .unwrap_or(Err(SignalFreeError::NoProcess))
     }
@@ -202,8 +210,8 @@ impl Scheduler {
     pub(crate) fn suspend_signal_free(
         &self,
         pid: Pid,
-        pause_receive_timer: impl FnOnce(&mut crate::Process),
-        activate_monitor: impl FnOnce(&mut crate::Process),
+        pause_receive_timer: impl FnOnce(&mut crate::CP<'_>),
+        activate_monitor: impl FnOnce(&mut crate::CP<'_>),
     ) -> Result<(), SignalFreeError> {
         let p = erts_proc().lookup(pid).ok_or(SignalFreeError::NoProcess)?;
         let state = p.proc_state();
@@ -229,12 +237,8 @@ impl Scheduler {
         }
         let mut current = state.load(Ordering::Acquire);
         if current & (fail | psflg::FREE) != 0
-            || !held.msgq.as_ref().expect("MSGQ held").is_empty()
-            || !held
-                .main
-                .as_ref()
-                .expect("MAIN held")
-                .sig_qs_cont_is_empty()
+            || !held.msgq_is_empty()
+            || !held.sig_qs_cont_is_empty()
         {
             held.unlock(all);
             return Err(if current & psflg::FREE != 0 {
@@ -275,12 +279,11 @@ impl Scheduler {
             }
         }
         *p.rcount_mut(held.status.as_mut().expect("STATUS held")) += 1;
-        let task = held.main.as_mut().expect("MAIN held").task_mut();
-        pause_receive_timer(task);
+        pause_receive_timer(&mut held.c_p(&p));
         let btm = held.btm.as_mut().expect("BTM held");
-        crate::erts_get_scheduler_data(|esdp| self.inner.pause_bif_timers(esdp, btm))
+        crate::erts_get_scheduler_data(|esdp| self.inner.pause_bif_timers(esdp, &p, btm))
             .expect("suspend runs on a scheduler thread");
-        activate_monitor(task);
+        activate_monitor(&mut held.c_p(&p));
         held.unlock(keep);
         Ok(())
     }
@@ -299,16 +302,13 @@ impl Side<'_, '_> {
             Side::CurrentProcess(p) => {
                 assert_eq!(locks & (ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM), 0);
                 if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                    p.cell
-                        .safelock_relock(p.sig_inq().proc_lock(), ERTS_PROC_LOCK_MAIN);
+                    super::MainLock::safelock_relock(p.sig_inq().proc_lock());
                 }
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                    p.status()
-                        .safelock_relock(p.sig_inq().proc_lock(), ERTS_PROC_LOCK_STATUS);
+                    super::StatusLock::safelock_relock(p.sig_inq().proc_lock());
                 }
                 if locks & ERTS_PROC_LOCK_TRACE != 0 {
-                    p.trace_msg_q()
-                        .safelock_relock(p.sig_inq().proc_lock(), ERTS_PROC_LOCK_TRACE);
+                    super::TraceLock::safelock_relock(p.sig_inq().proc_lock());
                 }
             }
             Side::Other(held) => held.lock(locks),
@@ -319,16 +319,13 @@ impl Side<'_, '_> {
         match self {
             Side::CurrentProcess(p) => {
                 if locks & ERTS_PROC_LOCK_TRACE != 0 {
-                    p.trace_msg_q()
-                        .safelock_unlock(p.sig_inq().proc_lock(), ERTS_PROC_LOCK_TRACE);
+                    super::TraceLock::safelock_unlock(p.sig_inq().proc_lock());
                 }
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                    p.status()
-                        .safelock_unlock(p.sig_inq().proc_lock(), ERTS_PROC_LOCK_STATUS);
+                    super::StatusLock::safelock_unlock(p.sig_inq().proc_lock());
                 }
                 if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                    p.cell
-                        .safelock_unlock(p.sig_inq().proc_lock(), ERTS_PROC_LOCK_MAIN);
+                    super::MainLock::safelock_unlock(p.sig_inq().proc_lock());
                 }
             }
             Side::Other(held) => held.unlock(locks),
@@ -462,40 +459,48 @@ fn erts_proc_is_exiting(p: &Process) -> bool {
 /// Look up `pid`, take its requested locks in erts lock order, and lend the process and
 /// its held lock mask to `body`. The task is available when this call acquired MAIN.
 /// Pass `0` when a dirty call runs with MAIN released. Dirty signal handling with MAIN
-/// acquired passes `ERTS_PROC_LOCK_MAIN` for the target it acts as.
+/// acquired passes `ERTS_PROC_LOCK_MAIN` for the target it acts as. `c_p` is the caller's
+/// bare `Process *`: the caller keeps using its own process in `body`.
 // Port of erts/emulator/beam/erl_process_lock.c:824-971 (erts_pid2proc_opt), OTP-29.1.1.
-pub fn erts_pid2proc_opt<R>(
+pub(crate) fn erts_pid2proc_opt<R>(
     esdp: &ErtsSchedulerData,
-    c_p: &Process,
+    c_p: crate::ProcPtr,
     c_p_have_locks: ErtsProcLocks,
     pid: Pid,
     pid_need_locks: ErtsProcLocks,
     flags: u32,
-    body: impl FnOnce(Option<&mut crate::Process>, &ProcRef, ErtsProcLocks) -> R,
+    body: impl FnOnce(Option<&mut crate::CP<'_>>, &ProcRef, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
     pid2proc_opt(
         esdp,
-        Some(&crate::ProcPtr::of(c_p)),
+        Some(&c_p),
         c_p_have_locks,
         pid,
         pid_need_locks,
         flags,
-        |proc, held, locks| body(held.main.as_mut().map(|cell| cell.task_mut()), proc, locks),
+        |proc, held, locks| {
+            if held.main.is_some() {
+                body(Some(&mut held.c_p(proc)), proc, locks)
+            } else {
+                body(None, proc, locks)
+            }
+        },
     )
 }
 
-/// Look up a process with the requested locks and lend its `Process *`.
-// Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt), OTP-29.1.1.
-pub fn erts_pid2proc<R>(
+/// Look up a process with the requested locks and lend its `Process *`. `c_p` is the caller's
+/// bare `Process *`, as in erts: the caller keeps using its own process in `body`.
+// Port of erts/emulator/beam/erl_process_lock.h (erts_pid2proc) and erl_process_lock.c
+// (erts_pid2proc_opt), OTP-29.1.1.
+pub(crate) fn erts_pid2proc<R>(
     esdp: &ErtsSchedulerData,
-    c_p: &Process,
+    c_p: crate::ProcPtr,
     c_p_locks: ErtsProcLocks,
     pid: Pid,
     target_locks: ErtsProcLocks,
     flags: u32,
     body: impl FnOnce(&Process) -> R,
 ) -> Result<R, Pid2ProcError> {
-    let c_p = crate::ProcPtr::of(c_p);
     pid2proc_opt(
         esdp,
         Some(&c_p),
@@ -514,7 +519,7 @@ pub(crate) fn pid2proc_btm<R>(
     esdp: &ErtsSchedulerData,
     c_p: Option<&ProcRef>,
     pid: Pid,
-    body: impl FnOnce(ProcRef, &mut ProcBtm) -> R,
+    body: impl FnOnce(ProcRef, &mut super::BtmLock<'_>) -> R,
 ) -> Result<R, Pid2ProcError> {
     let c_p_locks = if c_p.is_some() {
         ERTS_PROC_LOCK_MAIN
@@ -546,14 +551,14 @@ fn pid2proc_opt<R>(
     #[cfg(debug_assertions)]
     if c_p_have_locks & ERTS_PROC_LOCK_MAIN != 0 {
         assert!(
-            c_p.is_some_and(|p| p.cell.is_owned()),
+            c_p.is_some_and(|p| p.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN)),
             "c_p MAIN must be held by this thread"
         );
     }
     #[cfg(debug_assertions)]
     if c_p_have_locks & ERTS_PROC_LOCK_STATUS != 0 {
         assert!(
-            c_p.is_some_and(|p| p.status().is_owned()),
+            c_p.is_some_and(|p| p.lc_owns(ERTS_PROC_LOCK_STATUS)),
             "c_p STATUS must be held by this thread"
         );
     }
@@ -648,17 +653,7 @@ pub(crate) fn erts_proc_safelock_main<R>(
     result
 }
 
-impl SignalProbe {
-    /// Change the running process's tracer references while holding its MAIN lock.
-    // Port of erts/emulator/beam/erl_trace.c (delete_tracer_ref), OTP-29.1.1.
-    pub fn erts_change_own_tracee<R>(
-        &self,
-        sensitive: u32,
-        change: impl FnOnce(&mut crate::ErtsTracerRefs) -> R,
-    ) -> R {
-        self.process().change_own_tracee(sensitive, change)
-    }
-
+impl ProcRef {
     /// Change a tracee's refs with MAIN on the caller and ALL on the tracee.
     // Port of erts/emulator/beam/erl_bif_trace.c:853 (start_trace), OTP-29.1.1.
     pub fn erts_change_proc_tracee<R>(
@@ -668,7 +663,7 @@ impl SignalProbe {
         sensitive: u32,
         change: impl FnOnce(&ProcRef, ErtsProcLocks, &mut crate::ErtsTracerRefs) -> R,
     ) -> Result<R, Pid2ProcError> {
-        let current = self.process_ptr();
+        let current = self.ptr();
         pid2proc_opt(
             esdp,
             Some(&current),
@@ -690,7 +685,7 @@ impl SignalProbe {
         pid: Pid,
         body: impl FnOnce(&Process) -> R,
     ) -> Result<R, Pid2ProcError> {
-        let current = self.process_ptr();
+        let current = self.ptr();
         pid2proc_opt(
             esdp,
             Some(&current),
@@ -707,14 +702,11 @@ impl Process {
     /// Fetch messages while holding MSGQ and STATUS together under the caller's MAIN.
     // Port of erts/emulator/beam/beam_common.c:1588 (erts_hibernate) and
     // erl_process.c:11182 (erts_execute_dirty_system_task), OTP-29.1.1.
-    pub fn with_msgq_status<R>(
-        &self,
-        body: impl FnOnce(&mut ProcLockGuard<'_, SignalQueue<Event>>) -> R,
-    ) -> R {
+    pub fn with_msgq_status<R>(&self, body: impl FnOnce(&mut SignalQueue<Event>) -> R) -> R {
         let locks = ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_STATUS;
         let mut held = ProcLocksHeld::new(self);
         held.lock(locks);
-        let result = body(held.msgq.as_mut().expect("MSGQ held"));
+        let result = body(self.sig_inq().msgq(held.msgq.as_mut().expect("MSGQ held")));
         held.unlock(locks);
         result
     }
@@ -757,10 +749,10 @@ impl Process {
         {
             let required = crate::erl_process_psd::erts_psd_required_locks(ix);
             let mut held = 0;
-            if self.cell.is_owned() {
+            if self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN) {
                 held |= ERTS_PROC_LOCK_MAIN;
             }
-            if self.status().is_owned() {
+            if self.lc_owns(ERTS_PROC_LOCK_STATUS) {
                 held |= ERTS_PROC_LOCK_STATUS;
             }
             debug_assert!(
@@ -787,7 +779,10 @@ impl Process {
     // erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
     pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) -> bool {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned(), "written under the main lock");
+        assert!(
+            self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN),
+            "written under the main lock"
+        );
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
         let old = self.erts_trace_flags() & sensitive != 0;
@@ -808,7 +803,10 @@ impl Process {
         change: impl FnOnce(&mut crate::ErtsTracerRefs) -> R,
     ) -> R {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned(), "written under the main lock");
+        assert!(
+            self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN),
+            "written under the main lock"
+        );
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
         let result = self.change_tracee_locked(sensitive, change);
@@ -825,7 +823,10 @@ impl Process {
         silent: bool,
     ) {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned(), "written under the main lock");
+        assert!(
+            self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN),
+            "written under the main lock"
+        );
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
         reference.set_mark(flag, silent);

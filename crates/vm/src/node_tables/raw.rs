@@ -18,15 +18,15 @@ use std::sync::atomic::Ordering;
 
 /// Build the debug view of the global `monitor_nodes` subscription list.
 // Port of erts/emulator/beam/dist.c (erts_processes_monitoring_nodes, nodes_monitor_info), OTP-29.1.1.
-pub(crate) fn erts_processes_monitoring_nodes(process: &mut crate::Process) -> Term {
+pub(crate) fn erts_processes_monitoring_nodes(p: &mut crate::CP<'_>) -> Term {
     use super::{NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_VISIBLE};
-    let Ok(scheduler) = process.runtime.scheduler() else {
-        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_UNDEF);
+    let Ok(scheduler) = crate::erl_init::erts_globals().scheduler() else {
+        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
     };
     let mut result = Term::NIL;
     scheduler.with_thread_progress_blocked(|| {
         let monitors = lock_nodes_monitors();
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
         let mut builder = arinsal_term::TermBuilder::new(&mut heap);
         for monitor in monitors.iter() {
             // SAFETY: thread progress is blocked and the subscription list mutex is held.

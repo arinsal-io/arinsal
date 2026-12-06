@@ -1132,8 +1132,8 @@ arinsal_term::magic_payload!(FindHolder => bf_context_destructor);
 
 /// `get_reds`: the loop iterations this call may run.
 // Port of erts/emulator/beam/erl_bif_binary.c (get_reds), OTP-29.1.1.
-fn get_reds(process: &crate::Process) -> usize {
-    let reds = (process.heap.abi.fcalls.max(0) as usize).saturating_mul(SEARCH_LOOP_FACTOR);
+fn get_reds(p: &crate::CP<'_>) -> usize {
+    let reds = (p.heap().abi.fcalls.max(0) as usize).saturating_mul(SEARCH_LOOP_FACTOR);
     let limit = crate::natives::erts_debug::binary_loop_limit() as usize;
     if limit != 0 && limit < reds {
         return limit;
@@ -1148,9 +1148,9 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [pattern] = crate::bif_table::bif_args::<1>(reg);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     match compile_pattern_result(&mut heap, pattern) {
         Ok(result) => crate::native_hooks::raw(result),
         Err(error) => find_error(c_p, error),
@@ -1175,7 +1175,7 @@ fn binary_find(
     kind: BinarySearchKind,
     arity: usize,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (subject, pattern_arg, options) = if arity == 3 {
         let [subject, pattern, options] = crate::bif_table::bif_args::<3>(reg);
         (subject, pattern, options)
@@ -1233,7 +1233,7 @@ fn binary_find(
         global,
         result: None,
     };
-    let initial = get_reds(process);
+    let initial = get_reds(p);
     let (done, work) = match search.search(pattern, initial) {
         Ok(stepped) => stepped,
         Err(error) => return find_error(c_p, error),
@@ -1248,9 +1248,9 @@ fn binary_find(
     };
     let result_can_trap = global && matches != 0 && matches * result_factor >= initial - work;
     if done && !result_can_trap {
-        return match search.build_result(&mut process.heap, initial, work) {
+        return match search.build_result(p.heap_mut(), initial, work) {
             Ok((Some(result), work)) => {
-                charge(process, work / SEARCH_LOOP_FACTOR);
+                charge(p, work / SEARCH_LOOP_FACTOR);
                 crate::native_hooks::raw(result)
             }
             Ok((None, _)) => unreachable!("result fit the remaining reductions"),
@@ -1264,7 +1264,7 @@ fn binary_find(
         crate::unique::next_ref_words(),
     );
     let (mref, pat_term) = {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         let mut builder = TermBuilder::new(&mut heap);
         let pat_term = owned_pattern.map_or(pat_term, |bin| builder.magic_ref(bin));
         (builder.magic_ref(bin), pat_term)
@@ -1273,7 +1273,7 @@ fn binary_find(
         let result = mref
             .with_magic_payload_mut::<FindHolder, _>(|holder| {
                 let search = holder.0.as_mut().expect("active binary find context");
-                let result = search.build_result(&mut process.heap, initial, work);
+                let result = search.build_result(p.heap_mut(), initial, work);
                 if !matches!(result, Ok((None, _))) {
                     holder.0 = None;
                 }
@@ -1282,20 +1282,16 @@ fn binary_find(
             .expect("binary find magic binary");
         match result {
             Ok((Some(result), work)) => {
-                charge(process, work / SEARCH_LOOP_FACTOR);
+                charge(p, work / SEARCH_LOOP_FACTOR);
                 return crate::native_hooks::raw(result);
             }
             Ok((None, _)) => {}
             Err(error) => return find_error(c_p, error),
         }
     }
-    process.set_gc_enabled(false);
-    process.heap.abi.fcalls = 0;
-    bif_trap_export(
-        process,
-        binary_find_trap_export(),
-        &[subject, mref, pat_term],
-    )
+    p.set_gc_enabled(false);
+    p.heap_mut().abi.fcalls = 0;
+    bif_trap_export(p, binary_find_trap_export(), &[subject, mref, pat_term])
 }
 
 /// `binary:match/2`.
@@ -1331,9 +1327,9 @@ pub(crate) extern "C" fn binary_split_3(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `erlang:binary_find_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_find_trap), OTP-29.1.1.
 pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [subject, mref, pat_term] = crate::bif_table::bif_args::<3>(reg);
-    let initial = get_reds(process);
+    let initial = get_reds(p);
     let Some(pattern) = raw::magic_ref(pat_term).and_then(SearchPattern::from_binary) else {
         return bif_badarg(c_p);
     };
@@ -1341,7 +1337,7 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
         .with_magic_payload_mut::<FindHolder, _>(|holder| {
             let search = holder.0.as_mut()?;
             // `ctx->pat_bin = pat_bin`.
-            let result = search.step(pattern, &mut process.heap, initial);
+            let result = search.step(pattern, p.heap_mut(), initial);
             if !matches!(result, Ok((None, _))) {
                 holder.0 = None;
             }
@@ -1350,19 +1346,17 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
         .flatten();
     match stepped {
         Some(Ok((Some(value), work))) => {
-            process.set_gc_enabled(true);
-            charge(process, work / SEARCH_LOOP_FACTOR);
+            p.set_gc_enabled(true);
+            charge(p, work / SEARCH_LOOP_FACTOR);
             crate::native_hooks::raw(value)
         }
         Some(Err(error)) => {
-            process.set_gc_enabled(true);
+            p.set_gc_enabled(true);
             find_error(c_p, error)
         }
-        Some(Ok((None, _))) => bif_trap_export(
-            process,
-            binary_find_trap_export(),
-            &[subject, mref, pat_term],
-        ),
+        Some(Ok((None, _))) => {
+            bif_trap_export(p, binary_find_trap_export(), &[subject, mref, pat_term])
+        }
         None => bif_badarg(c_p),
     }
 }
@@ -1370,10 +1364,8 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
 // ---- first / last / at / referenced_byte_size / longest_common_* / copy / *_unsigned --------
 
 /// `erts_new_binary_from_data`.
-fn binary(process: &mut crate::Process, bytes: &[u8]) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .binary(bytes)
-        .expect("HAlloc")
+fn binary(p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).binary(bytes)
 }
 
 fn small_term(value: usize) -> Term {
@@ -1461,14 +1453,13 @@ pub(crate) extern "C" fn binary_referenced_byte_size_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Ok(view) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
     };
     let size = view.referenced_byte_size();
-    let value =
-        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(size as u64);
+    let value = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(size as u64);
     crate::native_hooks::raw(value)
 }
 
@@ -1478,8 +1469,8 @@ const COMMON_LOOP_FACTOR: usize = 10;
 const COMMON_STRIDE_BITS: usize = 64 * 8;
 
 /// `get_reds(p, COMMON_LOOP_FACTOR)`.
-fn common_reds(process: &crate::Process) -> usize {
-    let reds = (process.heap.abi.fcalls.max(0) as usize).saturating_mul(COMMON_LOOP_FACTOR);
+fn common_reds(p: &crate::CP<'_>) -> usize {
+    let reds = (p.heap().abi.fcalls.max(0) as usize).saturating_mul(COMMON_LOOP_FACTOR);
     let limit = crate::natives::erts_debug::binary_loop_limit() as usize;
     if limit != 0 && limit < reds {
         return limit;
@@ -1512,7 +1503,7 @@ fn longest_common_bits(
 fn continue_longest_common(
     c_p: *mut ProcessHeader,
     _i: u64,
-    process: &mut crate::Process,
+    p: &mut crate::CP<'_>,
     suffix: bool,
     binaries: Term,
     mut binary_index: usize,
@@ -1526,12 +1517,12 @@ fn continue_longest_common(
     if items.len() != count || binary_index == 0 || binary_index >= count {
         return bif_badarg(c_p);
     }
-    let save_reds = common_reds(process) as i64;
+    let save_reds = common_reds(p) as i64;
     let mut reds = save_reds;
     loop {
         if reds < 0 {
-            process.heap.abi.fcalls = 0;
-            let mut handle = ProcessHeapHandle(&mut process.heap);
+            p.heap_mut().abi.fcalls = 0;
+            let mut handle = ProcessHeapHandle(p.heap_mut());
             let mut builder = TermBuilder::new(&mut handle);
             let index = Term::small(binary_index as i64).expect("a small index");
             let size = builder.int_from_u64(smallest_size as u64);
@@ -1541,7 +1532,7 @@ fn continue_longest_common(
             } else {
                 binary_longest_prefix_trap_export()
             };
-            return bif_trap_export(process, export, &[binaries, index, size, pos]);
+            return bif_trap_export(p, export, &[binaries, index, size, pos]);
         }
         let mut stride = (smallest_size - position).min(COMMON_STRIDE_BITS);
         let mut reference = [0u8; 64];
@@ -1583,7 +1574,7 @@ fn continue_longest_common(
         }
     }
     charge(
-        process,
+        p,
         ((save_reds - reds) / COMMON_LOOP_FACTOR as i64).max(0) as usize,
     );
     crate::native_hooks::raw(small_term(position / 8))
@@ -1592,7 +1583,7 @@ fn continue_longest_common(
 /// `start_longest_common`.
 // Port of erts/emulator/beam/erl_bif_binary.c (start_longest_common), OTP-29.1.1.
 fn longest_common(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [list] = crate::bif_table::bif_args::<1>(reg);
     let mut smallest_size = usize::MAX;
     let mut binaries = Vec::new();
@@ -1613,14 +1604,14 @@ fn longest_common(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) 
     if smallest_size == 0 || binaries.len() == 1 {
         return crate::native_hooks::raw(small_term(smallest_size / 8));
     }
-    let tuple = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+    let tuple = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .tuple(&binaries)
         .expect("HAlloc");
-    continue_longest_common(c_p, i, process, suffix, tuple, 1, smallest_size, 0)
+    continue_longest_common(c_p, i, p, suffix, tuple, 1, smallest_size, 0)
 }
 
 fn longest_common_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: bool) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [binaries, index, size, position] = crate::bif_table::bif_args::<4>(reg);
     let to_uint = |term: Term| term.as_small().and_then(|n| usize::try_from(n).ok());
     let (Some(index), Some(size), Some(position)) =
@@ -1628,7 +1619,7 @@ fn longest_common_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, suffix: b
     else {
         return bif_badarg(c_p);
     };
-    continue_longest_common(c_p, i, process, suffix, binaries, index, size, position)
+    continue_longest_common(c_p, i, p, suffix, binaries, index, size, position)
 }
 
 /// `erlang:binary_longest_prefix_trap/4`.
@@ -1681,7 +1672,7 @@ fn little_endian(order: Option<Term>) -> Option<bool> {
 
 // Port of erts/emulator/beam/erl_bif_binary.c (do_encode_unsigned), OTP-29.1.1.
 fn encode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
@@ -1712,7 +1703,7 @@ fn encode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 
     if !little {
         bytes.reverse();
     }
-    let result = binary(process, &bytes);
+    let result = binary(p, &bytes);
     crate::native_hooks::raw(result)
 }
 
@@ -1736,13 +1727,13 @@ pub(crate) extern "C" fn binary_encode_unsigned_2(
 
 // Port of erts/emulator/beam/erl_bif_binary.c (do_decode_unsigned), OTP-29.1.1.
 fn decode_unsigned(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_arg_vec(reg, arity);
     let Some(little) = little_endian(args.get(1).copied()) else {
         return bif_badarg(c_p);
     };
     let value = with_binary_input(args[0], |bytes| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         let mut builder = TermBuilder::new(&mut heap);
         if little {
             builder.int_from_bytes(bytes, false)
@@ -1824,8 +1815,8 @@ fn copy_loop(
 }
 
 /// `get_reds` for the copy loops.
-fn copy_reds(process: &crate::Process) -> usize {
-    let reds = (process.heap.abi.fcalls.max(0) as usize).saturating_mul(BITSTRING_COPY_LOOP_FACTOR);
+fn copy_reds(p: &crate::CP<'_>) -> usize {
+    let reds = (p.heap().abi.fcalls.max(0) as usize).saturating_mul(BITSTRING_COPY_LOOP_FACTOR);
     let limit = crate::natives::erts_debug::binary_loop_limit() as usize;
     if limit != 0 && limit < reds {
         return limit;
@@ -1836,7 +1827,7 @@ fn copy_reds(process: &crate::Process) -> usize {
 /// `do_binary_copy`.
 // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_copy), OTP-29.1.1.
 fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (bin, count) = if arity == 1 {
         let [bin] = crate::bif_table::bif_args::<1>(reg);
         (bin, Some(1))
@@ -1853,22 +1844,19 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize)
     }
     let source_len = bits / 8;
     if count == 0 || source_len == 0 {
-        let empty = binary(process, &[]);
+        let empty = binary(p, &[]);
         return crate::native_hooks::raw(empty);
     }
     if count >= usize::MAX / bits {
         return bif_system_limit(c_p);
     }
     let target_bits = bits * count;
-    let max_copy_bits = copy_reds(process);
+    let max_copy_bits = copy_reds(p);
     // `erts_new_bitstring(p, cbs.target_size, &cbs.target_bytes)`.
     let (result, copied) = {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        let Ok(mut output) =
-            arinsal_term::raw::UninitBitstringWithAddress::allocate_bits(&mut heap, target_bits)
-        else {
-            return bif_system_limit(c_p);
-        };
+        let mut heap = ProcessHeapHandle(p.heap_mut());
+        let mut output =
+            arinsal_term::raw::UninitBitstringWithAddress::allocate_bits(&mut heap, target_bits);
         let result = output.term();
         let copied = output.with_bytes_mut(|destination| {
             binary_copy_loop(view, destination, 0, max_copy_bits.min(target_bits))
@@ -1877,18 +1865,15 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize)
     };
     if copied < target_bits {
         // `ERTS_BIF_YIELD3(binary_copy_trap_export, bin, result, copied_bits)`.
-        crate::bif_traps::vbump_all_reds(process);
+        crate::bif_traps::vbump_all_reds(p);
         let copied_term =
-            TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(copied as u64);
-        return bif_trap_export(
-            process,
-            binary_copy_trap_export(),
-            &[bin, result, copied_term],
-        );
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(copied as u64);
+        return bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied_term]);
     }
+    let (heap, _, psd) = p.rootset_mut();
     bump_reds(
-        &mut process.heap.abi.fcalls,
-        &process.psd,
+        &mut heap.abi.fcalls,
+        psd,
         (target_bits / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize) as i32,
     );
     crate::native_hooks::raw(result)
@@ -1907,7 +1892,7 @@ pub(crate) extern "C" fn binary_copy_2(c_p: *mut ProcessHeader, reg: *mut u64, i
 /// `erlang:binary_copy_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_trap), OTP-29.1.1.
 pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [bin, result, copied_term] = crate::bif_table::bif_args::<3>(reg);
     let (Some(copied_bits), Ok(target)) = (
         copied_term.as_small().and_then(|n| usize::try_from(n).ok()),
@@ -1916,7 +1901,7 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
         return bif_badarg(c_p);
     };
     let target_size = target.bit_len();
-    let max_copy_bits = copy_reds(process);
+    let max_copy_bits = copy_reds(p);
     let initial_target_offset = copied_bits;
     let mut trap_offset = target_size;
     if (usize::MAX - max_copy_bits) < initial_target_offset
@@ -1928,29 +1913,26 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
         return bif_badarg(c_p);
     };
     if copied == target_size {
+        let (heap, _, psd) = p.rootset_mut();
         bump_reds(
-            &mut process.heap.abi.fcalls,
-            &process.psd,
+            &mut heap.abi.fcalls,
+            psd,
             ((copied - initial_target_offset) / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize)
                 as i32,
         );
         return crate::native_hooks::raw(result);
     }
-    crate::bif_traps::vbump_all_reds(process);
+    crate::bif_traps::vbump_all_reds(p);
     let copied_term =
-        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(copied as u64);
-    bif_trap_export(
-        process,
-        binary_copy_trap_export(),
-        &[bin, result, copied_term],
-    )
+        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(copied as u64);
+    bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied_term])
 }
 
 /// `binary_part/2,3` and `binary:part/2,3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (erts_binary_part, binary_part_2, binary_part_3),
 // OTP-29.1.1.
 fn binary_part(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (bin, mut position, mut length) = if arity == 2 {
         let [bin, range] = crate::bif_table::bif_args::<2>(reg);
         let pair = arinsal_term::erl_term::tuple_arity(range)
@@ -1989,8 +1971,8 @@ fn binary_part(c_p: *mut ProcessHeader, reg: *mut u64, arity: usize) -> u64 {
     ) else {
         return bif_badarg(c_p);
     };
-    let result = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .sub_binary_bif(bin, start, length);
+    let result =
+        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).sub_binary_bif(bin, start, length);
     match result {
         Ok(value) => crate::native_hooks::raw(value),
         Err(arinsal_term::TermError::BadArg) => bif_badarg(c_p),

@@ -17,9 +17,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::raw::{self, PrivQInner};
-use super::{
-    InqField, NodePtr, OwnedSignal, Sig, SigCont, SigContToken, SignalHost, SignalNode, SignalQueue,
-};
+use super::{InqField, NodePtr, OwnedSignal, Sig, SigCont, SignalHost, SignalNode, SignalQueue};
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::message::MessageWords;
 
@@ -188,43 +186,36 @@ impl Eq for YieldAdjMsgQ {}
 
 /// The message queue (`sig_qs.first`/`last`/`save`/`mq_len`).
 ///
-/// The words live in `ErtsSignalPrivQueues` of the process prefix (`p->sig_qs`, inline in the
-/// process struct as in erts), which [`MessageQueueList::bind`] names once the block is placed.
-/// A handle, not a second copy of the list.
-pub struct MessageQueueList<T: SignalHost> {
-    bound: *mut ErtsSignalPrivQueues,
-    _values: PhantomData<T>,
+/// The words are the process struct's own (`p->sig_qs`, inline in the process struct as in
+/// erts): this is a borrow of them made from `&mut c_p->sig_qs` where a queue operation runs,
+/// as erts' `erts_msgq_*` operations read `c_p->sig_qs`. There is no second copy and no
+/// pointer to them kept in the process.
+pub struct MessageQueueList<'a, T: SignalHost> {
+    qs: NonNull<ErtsSignalPrivQueues>,
+    _values: PhantomData<(&'a mut ErtsSignalPrivQueues, T)>,
 }
 
-// SAFETY: the list owns its nodes like a `Vec` owns its values; `last` and `save` only name
-// fields of the list or of its nodes. `bound` is either null or the process prefix.
-unsafe impl<T: SignalHost + Send> Send for MessageQueueList<T> {}
+impl<'a, T: SignalHost> MessageQueueList<'a, T> {
+    /// The message queue in `qs` (`c_p->sig_qs`).
+    #[inline(always)]
+    pub fn new(qs: &'a mut ErtsSignalPrivQueues) -> Self {
+        Self::from_bound(NonNull::from(qs))
+    }
 
-impl<T: SignalHost> Default for MessageQueueList<T> {
-    /// A queue not yet placed: erts' process block before erl_create_process sets
-    /// `last = save = &first`. It holds no words until [`MessageQueueList::bind`].
-    fn default() -> Self {
+    #[inline(always)]
+    pub(super) fn from_bound(qs: NonNull<ErtsSignalPrivQueues>) -> Self {
         Self {
-            bound: std::ptr::null_mut(),
+            qs,
             _values: PhantomData,
         }
     }
 }
 
-impl<T: SignalHost> Drop for MessageQueueList<T> {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
-impl<T: SignalHost> MessageQueueList<T> {
+impl<T: SignalHost> MessageQueueList<'_, T> {
     /// Unlink the inner queue before freeing the blocks that own its marker nodes.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_cleanup_queues),
     // OTP-29.1.1.
     pub fn clear(&mut self) {
-        if self.bound.is_null() {
-            return;
-        }
         let q = self.q_mut();
         let mut node = q.first.take();
         q.last = &raw mut q.first;
@@ -248,34 +239,17 @@ impl<T: SignalHost> MessageQueueList<T> {
     }
 
     fn qs(&self) -> *const ErtsSignalPrivQueues {
-        debug_assert!(
-            !self.bound.is_null(),
-            "message queue used before it is bound"
-        );
-        self.bound
+        self.qs.as_ptr()
     }
 
     fn qs_mut(&mut self) -> *mut ErtsSignalPrivQueues {
-        debug_assert!(
-            !self.bound.is_null(),
-            "message queue used before it is bound"
-        );
-        self.bound
+        self.qs.as_ptr()
     }
 
-    /// Bind this handle to live `c_p->sig_qs` in the process prefix.
-    pub fn bind(&mut self, qs: &mut ErtsSignalPrivQueues) {
-        debug_assert!(self.bound.is_null(), "bind_erts_prefix binds a queue once");
-        self.bound = qs;
-    }
-
-    /// Borrow the middle queue of these same private queues.
+    /// The middle queue of these same private queues.
     // Port of erts/emulator/beam/erl_message.h (ERTS_FOREACH_SIG_PRIVQS), OTP-29.1.1.
-    pub fn middle_queue<'a>(&'a mut self, token: &'a mut SigContToken) -> SigCont<'a, T> {
-        SigCont::from_bound(
-            NonNull::new(self.qs_mut()).expect("bound private queues"),
-            token,
-        )
+    pub fn middle_queue(&mut self) -> SigCont<'_, T> {
+        SigCont::from_bound(self.qs)
     }
 
     /// `sig_qs.flags`.
@@ -286,6 +260,11 @@ impl<T: SignalHost> MessageQueueList<T> {
     /// `sig_qs.flags`, mutably.
     pub fn flags_mut(&mut self) -> &mut u32 {
         raw::privq_flags_mut(self.qs_mut())
+    }
+
+    /// `sig_qs.recv_mrk_blk`, the receive marker block slot.
+    pub fn recv_mrk_blk_mut(&mut self) -> &mut *mut std::ffi::c_void {
+        raw::privq_recv_mrk_blk_mut(self.qs_mut())
     }
 
     /// Anchor the queue where it stays: `last = save = &first`.
@@ -558,20 +537,19 @@ impl<T: SignalHost> MessageQueueList<T> {
     pub fn splice_fetched(
         &mut self,
         incoming: &mut SignalQueue<T>,
-        cont: &mut SigCont<'_, T>,
         trace_flags: &AtomicU32,
     ) -> (bool, u32) {
         use crate::erl_process::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
 
         debug_assert!(!incoming.is_empty());
         if !incoming.has_non_messages()
-            && cont.is_empty()
+            && self.middle_queue().is_empty()
             && trace_flags.load(Ordering::Acquire) & (F_SENSITIVE | F_TRACE_RECEIVE)
                 != F_TRACE_RECEIVE
         {
             self.append(incoming);
             (true, 0)
-        } else if cont.append(incoming) {
+        } else if self.middle_queue().append(incoming) {
             (false, crate::psflg::SIG_Q)
         } else {
             (false, 0)
@@ -752,8 +730,7 @@ impl<T: SignalHost> MessageQueueList<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (insert_prio_q_marker,
     // remove_prio_q_marker), OTP-29.1.1: save may be in the handled part of cont.
     fn move_middleq_fields(&mut self, from: InqField, to: InqField) {
-        let qs = NonNull::new(self.qs_mut()).expect("bound private queues");
-        let cont = raw::privq_cont_mut(qs);
+        let cont = raw::privq_cont_mut(self.qs);
         if cont.nmsigs_next == from {
             cont.nmsigs_next = to;
         }
@@ -798,7 +775,7 @@ mod tests {
         Val(value).into_node()
     }
 
-    fn values(list: &MessageQueueList<V>) -> Vec<u32> {
+    fn values(list: &MessageQueueList<'_, V>) -> Vec<u32> {
         list.iter().map(|v| V::of(v).0).collect()
     }
 
@@ -806,8 +783,7 @@ mod tests {
     fn save_pointer_follows_push_unlink_and_splice() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
-        let mut list = MessageQueueList::<V>::default();
-        list.bind(&mut qs);
+        let mut list = MessageQueueList::<V>::new(&mut qs);
         list.init_in_place();
         assert!(list.peek().is_none());
         list.push_back(node(1));
@@ -845,6 +821,7 @@ mod tests {
         assert!(list.is_empty());
         list.push_back(node(7));
         assert_eq!((list.len(), list.peek().map(Val::of)), (1, Some(Val(7))));
+        list.clear();
     }
 
     #[test]
@@ -852,8 +829,7 @@ mod tests {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut markers: Box<[RecvMarker; 2]> = Box::default();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
-        let mut list = MessageQueueList::<V>::default();
-        list.bind(&mut qs);
+        let mut list = MessageQueueList::<V>::new(&mut qs);
         list.init_in_place();
         list.push_back(node(1));
         let [first_marker, second_marker] = &mut *markers;
@@ -897,10 +873,10 @@ mod tests {
         list.remove_marker(second_marker);
         assert_eq!((list.last_field(), list.len()), (first, 0));
         assert!(list.is_empty());
-        // A queue dropped with a marker in it leaves the marker to its block.
+        // A queue cleared with a marker in it leaves the marker to its block.
         list.push_back_marker(second_marker.signal());
         list.push_back(node(3));
-        drop(list);
+        list.clear();
     }
 
     #[test]
@@ -911,8 +887,7 @@ mod tests {
         // END.prev_next, then the prio message before END.
         let mut markers: Box<[RecvMarker; 2]> = Box::default();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
-        let mut list = MessageQueueList::<V>::default();
-        list.bind(&mut qs);
+        let mut list = MessageQueueList::<V>::new(&mut qs);
         list.init_in_place();
         list.push_back(node(1));
         let [end, cont] = &mut *markers;
@@ -930,5 +905,6 @@ mod tests {
         assert!(list.marker_at(list.save_field()).is_some());
         assert!(list.peek().is_none());
         assert_eq!(values(&list), [1]);
+        list.clear();
     }
 }

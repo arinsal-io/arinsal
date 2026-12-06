@@ -4,7 +4,6 @@
 //! ptab_list_continue), OTP-29.1.1. Each invocation keeps its table walk in a magic binary and
 //! resumes through the ordinary `erlang:ptab_list_continue/2` bif_table export.
 
-use crate::Process;
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
@@ -228,17 +227,11 @@ pub(crate) extern "C" fn ptab_list_continue_2(
     _i: u64,
 ) -> u64 {
     let [mut accumulator, mut magic_ref] = bif_args::<2>(reg);
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let reds_left = process.heap.abi.fcalls.max(0) as u32;
+    let p = &mut crate::CP::bif_p(c_p);
+    let reds_left = p.heap().abi.fcalls.max(0) as u32;
     let result = magic_ref.with_magic_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
         let state = &mut state.0;
-        ptab_list_bif_engine(
-            process,
-            state,
-            &mut accumulator,
-            Some(&mut magic_ref),
-            reds_left,
-        )
+        ptab_list_bif_engine(p, state, &mut accumulator, Some(&mut magic_ref), reds_left)
     });
     let Some(result) = result else {
         return fail(c_p, TermError::BadArg);
@@ -255,17 +248,13 @@ pub(crate) extern "C" fn ptab_list_continue_2(
         return crate::native_hooks::raw(accumulator);
     }
 
-    crate::bif_traps::vbump_all_reds(process);
-    bif_trap_export(
-        process,
-        ptab_list_continue_export(),
-        &[accumulator, magic_ref],
-    )
+    crate::bif_traps::vbump_all_reds(p);
+    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
 }
 
 fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, processes: bool) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let reds_left = process.heap.abi.fcalls.max(0) as u32;
+    let p = &mut crate::CP::bif_p(c_p);
+    let reds_left = p.heap().abi.fcalls.max(0) as u32;
 
     let ptab = if processes {
         PtabListTable::Processes
@@ -281,7 +270,7 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, processes: bool) -
     let done = if reds_left < MIN_START_REDS {
         false
     } else {
-        match run_state(process, &state, &mut accumulator, reds_left) {
+        match run_state(p, &state, &mut accumulator, reds_left) {
             Ok(done) => done,
             Err(error) => return fail(c_p, error),
         }
@@ -290,33 +279,29 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, processes: bool) -
         return crate::native_hooks::raw(accumulator);
     }
 
-    let magic_ref = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .magic_ref(MagicBin::clone(&state));
-    crate::bif_traps::vbump_all_reds(process);
+    let magic_ref =
+        TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::clone(&state));
+    crate::bif_traps::vbump_all_reds(p);
     set_bif_arg(reg, 0, accumulator);
-    bif_trap_export(
-        process,
-        ptab_list_continue_export(),
-        &[accumulator, magic_ref],
-    )
+    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
 }
 
 fn run_state(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     state: &MagicBin,
     accumulator: &mut Term,
     reds_left: u32,
 ) -> Result<bool, TermError> {
     state
         .with_payload_mut::<TrapContext<PtabListBifData>, _>(|state| {
-            ptab_list_bif_engine(process, &mut state.0, accumulator, None, reds_left)
+            ptab_list_bif_engine(p, &mut state.0, accumulator, None, reds_left)
         })
         .ok_or(TermError::BadArg)?
 }
 
 // Port of erts/emulator/beam/erl_ptab.c (ptab_list_bif_engine), OTP-29.1.1.
 fn ptab_list_bif_engine(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     state: &mut PtabListBifData,
     accumulator: &mut Term,
     magic_ref: Option<&mut Term>,
@@ -353,7 +338,7 @@ fn ptab_list_bif_engine(
             }
             PtabListBifState::BuildingResult => {
                 let (done, reds) = build_ptab_result(
-                    process,
+                    p,
                     &mut state.pid,
                     accumulator,
                     magic_ref.as_deref_mut(),
@@ -377,7 +362,7 @@ fn ptab_list_bif_engine(
                 state.pid_sz = 0;
                 state.tix = 0;
                 state.ptab.take();
-                bump_reds(process, charged_reds);
+                bump_reds(p, charged_reds);
                 return Ok(true);
             }
         };
@@ -392,14 +377,14 @@ fn ptab_list_bif_engine(
             }
         }
     }
-    bump_reds(process, charged_reds);
+    bump_reds(p, charged_reds);
     Ok(false)
 }
 
 /// Builds result cons cells from highest table indexes to lowest, as `ptab_list_bif_engine` does.
 // Port of erts/emulator/beam/erl_ptab.c (BUILDING_RESULT), OTP-29.1.1.
 fn build_ptab_result(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     terms: &mut Vec<Term>,
     accumulator: &mut Term,
     magic_ref: Option<&mut Term>,
@@ -416,26 +401,23 @@ fn build_ptab_result(
         magic_ref.as_deref().copied().unwrap_or(Term::NIL),
     ];
     let live = if magic_ref.is_some() { 2 } else { 1 };
-    process.ensure_objv(conses.saturating_mul(2), &mut objv[..live]);
+    p.ensure_objv(conses.saturating_mul(2), &mut objv[..live]);
     *accumulator = objv[0];
     if let Some(magic_ref) = magic_ref {
         *magic_ref = objv[1];
     }
     let start = terms.len() - conses;
-    let built = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+    let built = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .reserve_cons_list(conses)
-        .and_then(|builder| {
-            builder.prepend_exact_with_tail(terms[start..].iter().rev().copied(), *accumulator)
-        })
-        .map_err(|_| TermError::SystemLimit)?;
+        .prepend_exact_with_tail(terms[start..].iter().rev().copied(), *accumulator);
     terms.truncate(start);
     *accumulator = built;
     Ok((terms.is_empty(), (conses / CONSES_PER_RED) as u32))
 }
 
-fn bump_reds(process: &mut Process, reductions: u32) {
-    process.heap.abi.fcalls = process
-        .heap
+fn bump_reds(p: &mut crate::CP<'_>, reductions: u32) {
+    p.heap_mut().abi.fcalls = p
+        .heap_mut()
         .abi
         .fcalls
         .saturating_sub(reductions.min(i32::MAX as u32) as i32)

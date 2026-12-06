@@ -584,9 +584,7 @@ mod tests {
     fn budget_ends_output_with_ellipsis() {
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);
-        let list = builder
-            .list_from_iter((1..=10).map(|n| Term::small(n).unwrap()))
-            .unwrap();
+        let list = builder.list_from_iter((1..=10).map(|n| Term::small(n).unwrap()));
         assert_eq!(text(list, i32::MAX), "[1,2,3,4,5,6,7,8,9,10]");
         assert_eq!(text(list, 4), "[1,2,3,... ");
     }

@@ -3,7 +3,9 @@
 //! reduction-bounded yielding, and hash-sorted bulk HAMT construction.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
-use super::{LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, key_cmp, term};
+use super::{
+    LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, cmp_flatmap_keys, term,
+};
 use crate::raw::{ConsCursor, HamtCursor, HashmapMergeFrame, merge_collision_node, top_frame};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::HxNodeArray;
@@ -201,7 +203,7 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
     // erts_validate_and_sort_flatmap uses the same insertion sort over parallel arrays.
     for ix in 1..size {
         let mut jx = ix;
-        while jx > 0 && super::flatmap_key_cmp(block[1 + jx], block[jx]) == Ordering::Less {
+        while jx > 0 && super::flatmap_key_cmp(block[1 + jx], block[jx]) < 0 {
             block.swap(1 + jx, jx);
             block.swap(values_at + jx, values_at + jx - 1);
             jx -= 1;
@@ -261,11 +263,11 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
         let mut outputs = keys_output.iter_mut().zip(values_output.iter_mut());
         while i1 < n1 && i2 < n2 {
             let c = if ks1[i1] == ks2[i2] {
-                Ordering::Equal
+                0
             } else {
-                key_cmp(term(ks1[i1]), term(ks2[i2]))
+                cmp_flatmap_keys(term(ks1[i1]), term(ks2[i2]))
             };
-            match c {
+            match c.cmp(&0) {
                 Ordering::Equal => {
                     let (key_output, value_output) = outputs.next().expect("merge output capacity");
                     key_output.write(ks2[i2]);
@@ -734,7 +736,7 @@ pub fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term 
 
     for index in 1..size {
         let mut at = index;
-        while at > 0 && key_cmp(keys[at], keys[at - 1]) == Ordering::Less {
+        while at > 0 && cmp_flatmap_keys(keys[at], keys[at - 1]) < 0 {
             keys.swap(at, at - 1);
             values.swap(at, at - 1);
             at -= 1;

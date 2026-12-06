@@ -44,7 +44,7 @@ fn otp_crypto_callbacks_match_erl() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let path_bin = builder.binary(path_text.as_bytes()).unwrap();
+    let path_bin = builder.binary(path_text.as_bytes());
     let false_atom = Term::atom(global_atoms().get("false").unwrap());
     let info = builder
         .tuple(&[Term::small(302).unwrap(), path_bin, false_atom])
@@ -62,10 +62,10 @@ fn otp_crypto_callbacks_match_erl() {
     let aes = Term::atom(global_atoms().intern("aes_128_ctr").unwrap());
     let yes = Term::atom(global_atoms().get("true").unwrap());
     let mut builder = TermBuilder::new(&mut heap);
-    let abc = builder.binary(b"abc").unwrap();
-    let key = builder.binary(&[0; 16]).unwrap();
-    let iv = builder.binary(&[0; 16]).unwrap();
-    let hmac_key = builder.binary(b"key").unwrap();
+    let abc = builder.binary(b"abc");
+    let key = builder.binary(&[0; 16]);
+    let iv = builder.binary(&[0; 16]);
+    let hmac_key = builder.binary(b"key");
     let mut actual = Vec::new();
     let mut output_heap = ProcessHeap::with_words(4096);
     for (name, args) in [

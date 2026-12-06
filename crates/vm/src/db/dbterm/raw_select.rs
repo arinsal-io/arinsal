@@ -6,7 +6,6 @@ use crate::db::catree::SelectModifyAction;
 use crate::db::flxctr::FlxCtr;
 use crate::db::{EtsError, NITEMS_COUNTER_ID, SavedKey, SelectModify, StoredTerm, TreeModifyEnd};
 use arinsal_term::{Term, cmp};
-use std::cmp::Ordering;
 use std::ptr::NonNull;
 
 // Port of erts/emulator/beam/erl_db_tree.c (find_node2), OTP-29.1.1.
@@ -20,9 +19,9 @@ fn find_bound<S: StackStorage>(
     while let Some(node) = link.as_ref() {
         stack.push(node);
         link = match cmp(key, node.key(keypos)) {
-            Ordering::Less => &node.prefix.left,
-            Ordering::Greater => &node.prefix.right,
-            Ordering::Equal => return Some(node.ptr),
+            res if res < 0 => &node.prefix.left,
+            res if res > 0 => &node.prefix.right,
+            _ => return Some(node.ptr),
         };
     }
     None

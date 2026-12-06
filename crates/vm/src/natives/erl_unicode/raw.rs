@@ -2,7 +2,6 @@
 //! characters_to_utf8_trap, mk_utf8_result_bin), OTP-29.1.1.
 
 use super::{BuildState, do_build_utf8};
-use crate::Process;
 use arinsal_term::Term;
 use arinsal_term::raw::{binary_payload, erts_shrink_binary_term};
 use std::mem::MaybeUninit;
@@ -11,7 +10,7 @@ use std::mem::MaybeUninit;
 /// temporary UTF-8 buffer of `characters_to_list`.
 #[inline(always)]
 pub(super) fn build_utf8(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     input: Term,
     address: usize,
     capacity: usize,
@@ -23,7 +22,7 @@ pub(super) fn build_utf8(
     // the output during this call. MaybeUninit permits a partially filled destination.
     let target =
         unsafe { std::slice::from_raw_parts_mut(address as *mut MaybeUninit<u8>, capacity) };
-    do_build_utf8(process, input, state, target, latin1)
+    do_build_utf8(p, input, state, target, latin1)
 }
 
 /// Recover `bytes` and `size` from the first argument of `characters_to_utf8_trap`.

@@ -40,9 +40,9 @@ pub(crate) extern "C" fn dist_ctrl_get_data_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    crate::dist::get_data(process, handle).word()
+    crate::dist::get_data(p, handle).word()
 }
 
 /// `erlang:dist_ctrl_put_data/2` decodes and delivers a packet from the controller.
@@ -52,9 +52,9 @@ pub(crate) extern "C" fn dist_ctrl_put_data_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [handle, data] = crate::bif_table::bif_args::<2>(reg);
-    crate::dist::put_data(process, handle, data).word()
+    crate::dist::put_data(p, handle, data).word()
 }
 
 /// `erts_internal:dist_spawn_request/4` validates options and sends the remote spawn request.
@@ -64,15 +64,15 @@ pub(crate) extern "C" fn erts_internal_dist_spawn_request_4(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<4>(reg);
-    match dist_spawn_request(process, &args) {
+    match dist_spawn_request(p, &args) {
         Ok(value) => value.word(),
         Err(freason) => bif_error(c_p, freason),
     }
 }
 
-fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64> {
+fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Result<Term, u64> {
     // Port of erts/emulator/beam/dist.c:5827 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
     let Some(node) = atom_name(args[0]) else {
         return Err(exc::EXC_BADARG);
@@ -188,10 +188,10 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
         _ => return Err(exc::EXC_BADARG),
     }
     let id = crate::unique::next_ref_id();
-    let reference = crate::signals::reference(process, id);
+    let reference = crate::signals::reference(p, id);
     let result = if kind == "spawn_opt" {
         crate::natives::proc::make_tuple(
-            process,
+            p,
             &[
                 reference,
                 Term::atom(if monitor { atoms::TRUE } else { atoms::FALSE }),
@@ -202,13 +202,7 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
         reference
     };
     if badopt {
-        send_spawn_error(
-            process,
-            tag,
-            reference,
-            Term::atom(atoms::BADOPT),
-            no_error_msg,
-        )?;
+        send_spawn_error(p, tag, reference, Term::atom(atoms::BADOPT), no_error_msg)?;
         return Ok(result);
     }
     let dep = crate::node_tables::find_or_insert_dist_entry_atom(
@@ -217,7 +211,7 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
             .map_err(|_| exc::EXC_BADARG)?,
     );
     let (connection_id, mld, connected, dflags) =
-        match crate::dist::dsig_prepare(process, &dep, true, true)? {
+        match crate::dist::dsig_prepare(p, &dep, true, true)? {
             crate::dist::DsigPrepare::Connected {
                 connection_id,
                 mld,
@@ -226,7 +220,7 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
             } => (connection_id, mld, connected, dflags),
             crate::dist::DsigPrepare::NotAlive | crate::dist::DsigPrepare::NotConnected => {
                 send_spawn_error(
-                    process,
+                    p,
                     tag,
                     reference,
                     Term::atom(atoms::NOCONNECTION),
@@ -239,13 +233,7 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
             }
         };
     if connected && dflags & crate::node_tables::DFLAG_SPAWN == 0 {
-        send_spawn_error(
-            process,
-            tag,
-            reference,
-            Term::atom(atoms::NOTSUP),
-            no_error_msg,
-        )?;
+        send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg)?;
         return Ok(result);
     }
     let wire_options = if wire_opts.is_empty() {
@@ -261,10 +249,11 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
         values[1].clone(),
         OwnedTerm::Int(list_owned_len(&values[2]).ok_or(exc::EXC_BADARG)? as i64),
     ]);
-    let me = process
+    let me = p
+        .process()
         .self_pid()
         .expect("a distributed spawn has a caller");
-    let group_leader = process.heap.abi.group_leader;
+    let group_leader = p.heap().abi.group_leader;
     let mut ctl = crate::dist::CtlHeap::new();
     let fields = [
         reference,
@@ -305,15 +294,15 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
     );
     origin.set_dist(mld.clone());
     origin.add_flags(oflags);
-    process.monitors.insert(origin);
+    p.monitors_mut().insert(origin);
     if let Err(target) = mld.monitor_insert(target) {
         crate::dist::send_monitor_down_noconnection(target);
     }
     if monitor_priority {
-        process.prio_item_added(crate::receive::PrioItemType::Monitor);
+        p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
     let sent = crate::dist::queue_outgoing_with_options(
-        process,
+        p,
         &dep,
         connection_id,
         control,
@@ -324,26 +313,21 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
     match sent {
         Ok(DistSendResult::Queued | DistSendResult::NotConnected) => {}
         Ok(DistSendResult::Yield) => {
-            return Ok(erts_bif_prep_yield_return(process, result));
+            return Ok(erts_bif_prep_yield_return(p, result));
         }
         Ok(DistSendResult::Continue(ctx)) => {
-            process.set_gc_enabled(false);
-            let state = crate::dist::erts_dsend_export_trap_context(process, ctx);
-            process.heap.abi.fcalls = 0;
-            let regs = crate::beam_common::erts_proc_sched_x_reg_array(process);
-            erts_bif_prep_trap(
-                process,
-                regs,
-                spawn_request_yield_export(),
-                &[state, result, tag],
-            );
+            p.set_gc_enabled(false);
+            let state = crate::dist::erts_dsend_export_trap_context(p, ctx);
+            p.heap_mut().abi.fcalls = 0;
+            let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
+            erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             return Ok(Term::NON_VALUE);
         }
         Ok(DistSendResult::WouldSuspend) => unreachable!("spawn request allows suspension"),
         Ok(DistSendResult::TooLarge) => {
-            delete_pending_spawn_monitor(process, reference);
+            delete_pending_spawn_monitor(p, reference);
             send_spawn_error(
-                process,
+                p,
                 tag,
                 reference,
                 Term::atom(atoms::SYSTEM_LIMIT),
@@ -351,7 +335,7 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
             )?;
         }
         Err(error) => {
-            delete_pending_spawn_monitor(process, reference);
+            delete_pending_spawn_monitor(p, reference);
             return Err(error);
         }
     }
@@ -360,50 +344,40 @@ fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, u64>
 
 // Port of erts/emulator/beam/dist.c:5762 (spawn_request_yield_3), OTP-29.1.1.
 extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [state, result, tag] = crate::bif_table::bif_args::<3>(reg);
-    let sender = process
+    let sender = p
+        .process()
         .self_pid()
         .expect("distributed spawn runs as a process");
     let outcome = state
         .with_magic_payload_mut::<crate::bif_traps::TrapContext<DsigSendContext>, _>(|ctx| {
-            crate::dist::dsend_continue(process, &mut ctx.0, sender)
+            crate::dist::dsend_continue(p, &mut ctx.0, sender)
         })
         .expect("distributed spawn continuation carries its send context");
     match outcome {
         Ok(DsendContinue::Done) => {
-            process.set_gc_enabled(true);
+            p.set_gc_enabled(true);
             result.word()
         }
         Ok(DsendContinue::Yield { .. }) => {
-            process.set_gc_enabled(true);
-            erts_bif_prep_yield_return(process, result).word()
+            p.set_gc_enabled(true);
+            erts_bif_prep_yield_return(p, result).word()
         }
         Ok(DsendContinue::Continue) => {
-            process.heap.abi.fcalls = 0;
-            let regs = crate::beam_common::erts_proc_sched_x_reg_array(process);
-            erts_bif_prep_trap(
-                process,
-                regs,
-                spawn_request_yield_export(),
-                &[state, result, tag],
-            );
+            p.heap_mut().abi.fcalls = 0;
+            let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
+            erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             Term::NON_VALUE.word()
         }
         Ok(DsendContinue::TooLarge) => {
-            process.set_gc_enabled(true);
+            p.set_gc_enabled(true);
             let reference = arinsal_term::erl_term::tuple_pair(result)
                 .map_or(result, |(reference, _)| reference);
-            delete_pending_spawn_monitor(process, reference);
-            match send_spawn_error(
-                process,
-                tag,
-                reference,
-                Term::atom(atoms::SYSTEM_LIMIT),
-                false,
-            ) {
+            delete_pending_spawn_monitor(p, reference);
+            match send_spawn_error(p, tag, reference, Term::atom(atoms::SYSTEM_LIMIT), false) {
                 Ok(()) => result.word(),
-                Err(freason) => erts_bif_prep_error(process, freason).word(),
+                Err(freason) => erts_bif_prep_error(p, freason).word(),
             }
         }
         Err(_) => bif_error(c_p, exc::EXC_INTERNAL_ERROR),
@@ -412,15 +386,17 @@ extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 
 // Port of erts/emulator/beam/dist.c (spawn_request_yield_3 and
 // erts_internal_dist_spawn_request_4, ERTS_DSIG_SEND_TOO_LRG), OTP-29.1.1.
-fn delete_pending_spawn_monitor(process: &mut Process, reference: Term) {
-    if let Some(origin) = process.monitors.remove(reference) {
+fn delete_pending_spawn_monitor(p: &mut crate::CP<'_>, reference: Term) {
+    if let Some(origin) = p.monitors_mut().remove(reference) {
         if origin.view().prio_ml() {
-            Process::prio_item_deleted(
-                &mut process.inbox,
-                &mut process.psd,
-                &mut process.heap.abi.sig_qs.recv_mrk_blk,
-                crate::receive::PrioItemType::Monitor,
-            );
+            {
+                let (heap, _, psd) = p.rootset_mut();
+                Process::prio_item_deleted(
+                    &mut heap.abi.sig_qs,
+                    psd,
+                    crate::receive::PrioItemType::Monitor,
+                );
+            };
         }
         crate::dist::release_origin(origin);
     }
@@ -445,7 +421,7 @@ fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
 }
 
 fn send_spawn_error(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     tag: Term,
     reference: Term,
     reason: Term,
@@ -454,13 +430,6 @@ fn send_spawn_error(
     if no_error_msg {
         return Ok(());
     }
-    super::erl_process::erts_send_local_spawn_reply(
-        process,
-        None,
-        tag,
-        reference,
-        reason,
-        Term::NIL,
-    )
-    .map_err(|_| exc::EXC_UNDEF)
+    super::erl_process::erts_send_local_spawn_reply(p, None, tag, reference, reason, Term::NIL)
+        .map_err(|_| exc::EXC_UNDEF)
 }

@@ -48,8 +48,8 @@ fn terms() -> Terms {
     let tuple = b.tuple(&[Term::atom(alpha_atom)]).unwrap();
     let pair = b.tuple(&[Term::atom(beta), one]).unwrap();
     let list = b.cons(one, Term::NIL);
-    let binary = b.binary(&[0xa5]).unwrap();
-    let bitstring = b.bitstring(&[0xa0], 3).unwrap();
+    let binary = b.binary(&[0xa5]);
+    let bitstring = b.bitstring(&[0xa0], 3);
     let map = b
         .flatmap_from_pairs(&[(Term::atom(alpha_atom), one)])
         .unwrap();
@@ -1016,8 +1016,8 @@ fn shape_fixture() -> ShapeFixture {
     let list1 = b.cons(one, Term::NIL);
     let list_c = b.cons(c, Term::NIL);
     let list_11 = b.cons(one, list1);
-    let bin_empty = b.binary(&[]).unwrap();
-    let bin_one = b.binary(&[0xa5]).unwrap();
+    let bin_empty = b.binary(&[]);
+    let bin_one = b.binary(&[0xa5]);
     ShapeFixture {
         _heap: heap,
         c,

@@ -14,7 +14,7 @@ pub fn send_error_to_logger_nogl(from: Option<Term>, text: &str) {
 /// `do_send_to_logger`: use format `~s~n` and the text as its single argument.
 pub fn do_send_to_logger(from: Option<Term>, gleader: Term, tag: Term, text: &str) {
     do_send_logger_message(from, gleader, tag, "~s~n", |builder| {
-        let text = builder.string_to_list(text)?;
+        let text = builder.string_to_list(text);
         builder.list_from_iter([text])
     });
 }
@@ -25,7 +25,7 @@ pub fn do_send_logger_message(
     gleader: Term,
     tag: Term,
     format: &str,
-    args: impl FnOnce(&mut TermBuilder<ProcessHeap>) -> Result<Term, TermError>,
+    args: impl FnOnce(&mut TermBuilder<ProcessHeap>) -> Term,
 ) {
     // `ts = ERTS_MONOTONIC_TO_USEC(erts_os_system_time())`.
     let ts: i64 = std::time::SystemTime::now()
@@ -36,8 +36,8 @@ pub fn do_send_logger_message(
     let mut heap = ProcessHeap::with_words(format.len() * 2 + 512);
     let event = (|| {
         let mut builder = TermBuilder::new(&mut heap);
-        let format = builder.string_to_list(format)?;
-        let args = args(&mut builder)?;
+        let format = builder.string_to_list(format);
+        let args = args(&mut builder);
         let time = Term::small(ts).ok_or(TermError::SystemLimit)?;
         let el_tag = if tag == atom("info") {
             atom("info_msg")

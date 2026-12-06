@@ -1,45 +1,19 @@
 //! Match specification compilation and execution, independent of ETS storage.
 //! Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
-use crate::db::{EtsError, StoredTerm, arithmetic_error, integer_is_negative};
+use crate::db::{EtsError, StoredTerm};
 use arinsal_arith::big;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    Atom, HeapAlloc, Identity, MAX_SMALL, MIN_SMALL, MagicBin, Term, TermBuilder, TermKind,
-    VecHeap, cmp, copy_term, exact_eq, global_atoms, to_owned,
+    Atom, HeapAlloc, Identity, MagicBin, Term, TermBuilder, TermKind, VecHeap, cmp, copy_term,
+    global_atoms, to_owned,
 };
-use std::cell::Cell;
-use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 mod dmc;
 mod pam;
-pub(crate) use pam::PamState;
+pub(crate) use pam::{MATCH_SET_EXCEPTION_TRACE, MATCH_SET_RETURN_TRACE};
+pub(crate) use raw::ErtsMatchPseudoProcess;
 mod raw;
-
-// Port of erts/emulator/beam/erl_db_util.c (trace_control_word), OTP-29.1.1.
-static TRACE_CONTROL_WORD: AtomicU32 = AtomicU32::new(0);
-
-/// Read the emulator trace control word.
-// Port of erts/emulator/beam/erl_db_util.c (db_get_trace_control_word), OTP-29.1.1.
-pub fn trace_control_word() -> Term {
-    Term::small(i64::from(TRACE_CONTROL_WORD.load(AtomicOrdering::Acquire))).unwrap()
-}
-
-/// Set the emulator trace control word and return its previous value.
-// Port of erts/emulator/beam/erl_db_util.c (db_set_trace_control_word), OTP-29.1.1.
-pub fn set_trace_control_word(new: Term) -> Result<Term, EtsError> {
-    let value =
-        u32::try_from(new.as_small().ok_or(EtsError::BadArg)?).map_err(|_| EtsError::BadArg)?;
-    let old = TRACE_CONTROL_WORD.swap(value, AtomicOrdering::Release);
-    Ok(Term::small(i64::from(old)).unwrap())
-}
-
-// Port of erts/emulator/beam/erl_db_util.c (db_set_trace_control_word_fake_1), OTP-29.1.1.
-fn set_trace_control_word_fake(new: Term) -> Result<Term, EtsError> {
-    u32::try_from(new.as_small().ok_or(EtsError::BadArg)?).map_err(|_| EtsError::BadArg)?;
-    Ok(trace_control_word())
-}
 
 /// One clause of the specification as written, kept for the key analysis.
 struct Clause {
@@ -86,7 +60,9 @@ struct MatchProg {
     clauses: Vec<Clause>,
     num_bindings: usize,
     stack_need: usize,
-    trace: bool,
+    /// `prog->trace_session`: the key of the session the trace operations of the program act
+    /// in, `0` for a program of no session.
+    trace_session: u64,
 }
 
 const _: () = assert!(std::mem::size_of::<MatchProg>() == 56);
@@ -94,72 +70,15 @@ const _: () = assert!(std::mem::size_of::<MatchProg>() == 56);
 // Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
 arinsal_term::magic_payload!(MatchProg => erts_db_match_prog_destructor);
 
-/// Match pseudo-process state kept for one whole table traversal.
+/// The match pseudo process taken for one whole table traversal.
 // Port of erts/emulator/beam/erl_db_hash.c (match_traverse reuses the process
 // match state for each DbTerm), OTP-29.1.1.
 pub(in crate::db) struct MatchRunner<'a> {
-    _program: &'a MatchProg,
+    program: &'a MatchProg,
     text: *const u64,
-    state: Option<Box<pam::PamState>>,
-}
-
-// Port of erts/emulator/beam/erl_db_util.c (get_match_pseudo_process), OTP-29.1.1.
-thread_local! {
-    static MATCH_PSEUDO_PROCESS_KEY: Cell<Option<Box<pam::PamState>>> = const { Cell::new(None) };
-}
-
-impl Drop for MatchRunner<'_> {
-    fn drop(&mut self) {
-        let mut state = Some(self.state.take().expect("live match pseudo process"));
-        crate::erl_process::erts_get_scheduler_data(|esdp| {
-            esdp.match_pseudo_process().set(state.take());
-        });
-        if let Some(state) = state {
-            MATCH_PSEUDO_PROCESS_KEY.set(Some(state));
-        }
-    }
-}
-
-/// Process and tracing values supplied by the VM when a match program runs.
-pub trait MatchContext {
-    /// Process identifier returned by `self/0`.
-    fn self_pid(&self) -> Option<Term> {
-        None
-    }
-
-    /// Local node name returned by `node/0`.
-    fn node_name(&self) -> Option<Term> {
-        None
-    }
-
-    /// Resolve the node owning a pid, port, or reference.
-    fn node_of(&self, term: Term) -> Option<Term> {
-        let node = match term.identity()? {
-            arinsal_term::Identity::Pid { node, .. }
-            | arinsal_term::Identity::Port { node, .. }
-            | arinsal_term::Identity::Ref { node, .. } => node,
-        };
-        Some(Term::atom(node))
-    }
-
-    /// Execute a tracing-only match-spec operation.
-    fn trace_operation(&self, _name: &str, _arguments: &[Term]) -> Result<Term, EtsError> {
-        Err(EtsError::Unsupported("trace match specification context"))
-    }
-
-    /// Flags collected by a tracing match-spec test run.
-    fn trace_flags(&self) -> Vec<Term> {
-        Vec::new()
-    }
-}
-
-impl MatchContext for () {}
-
-pub(in crate::db) struct EmptyContext;
-impl MatchContext for EmptyContext {
-    fn node_name(&self) -> Option<Term> {
-        Some(Term::atom(arinsal_term::atoms::NONAME))
-    }
+    mpsp: raw::MatchPseudoProcessPtr,
+    /// `*return_flags` of the last run.
+    return_flags: u32,
 }
 
 /// Match-spec dialect selected by `erlang:match_spec_test/3`.
@@ -172,85 +91,63 @@ pub enum MatchDialect {
 }
 
 /// Execute a match spec with the `erlang:match_spec_test/3` return shape.
-pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
+pub fn match_spec_test(
+    c_p: &mut crate::CP<'_>,
     against: Term,
     specification: Term,
     dialect: MatchDialect,
-    dst: &mut H,
-    context: &C,
 ) -> Result<Term, EtsError> {
-    struct TestContext<'a, C> {
-        inner: &'a C,
-        flags: Cell<u8>,
-    }
-    impl<C: MatchContext> MatchContext for TestContext<'_, C> {
-        fn self_pid(&self) -> Option<Term> {
-            self.inner.self_pid()
-        }
-        fn node_name(&self) -> Option<Term> {
-            self.inner.node_name()
-        }
-        fn node_of(&self, term: Term) -> Option<Term> {
-            self.inner.node_of(term)
-        }
-        fn trace_operation(&self, name: &str, arguments: &[Term]) -> Result<Term, EtsError> {
-            match name {
-                "message" => Ok(arguments[0]),
-                "set_seq_token" => Ok(truth(true)),
-                "caller" | "caller_line" => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
-                "return_trace" => {
-                    self.flags.set(self.flags.get() | 1);
-                    Ok(truth(true))
-                }
-                "exception_trace" => {
-                    self.flags.set(self.flags.get() | 2);
-                    Ok(truth(true))
-                }
-                _ => self
-                    .inner
-                    .trace_operation(name, arguments)
-                    .or_else(|_| Ok(truth(true))),
-            }
-        }
-        fn trace_flags(&self) -> Vec<Term> {
-            let mut flags = self.inner.trace_flags();
-            if self.flags.get() & 1 != 0 {
-                flags.push(Term::atom(arinsal_term::atoms::RETURN_TRACE));
-            }
-            if self.flags.get() & 2 != 0 {
-                flags.push(Term::atom(arinsal_term::atoms::EXCEPTION_TRACE));
-            }
-            flags
-        }
-    }
     if dialect == MatchDialect::Trace
         && !matches!(against.classify(), TermKind::List | TermKind::Nil)
     {
         return Err(EtsError::BadArg);
     }
     let cflags = test_cflags(dialect == MatchDialect::Trace);
-    let lint_res = db_match_set_lint(specification, cflags, dst)?;
+    let lint_res = db_match_set_lint(
+        specification,
+        cflags,
+        &mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()),
+    )?;
     let program = match MatchProgram::compile_with_flags(specification, cflags) {
         Ok(program) => program,
         Err(_) => {
             return Ok(
-                TermBuilder::new(dst).tuple(&[Term::atom(arinsal_term::atoms::ERROR), lint_res])?
+                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
+                    .tuple(&[Term::atom(arinsal_term::atoms::ERROR), lint_res])?,
             );
         }
     };
-    let test_context = TestContext {
-        inner: context,
-        flags: Cell::new(0),
-    };
-    let result = program
-        .run_with_context(against, dst, &test_context)?
-        .unwrap_or_else(|| truth(false));
-    let flags = test_context
-        .trace_flags()
-        .into_iter()
-        .map(|flag| copy_term(flag, dst))
-        .collect::<Result<Vec<_>, _>>()?;
-    let flags = TermBuilder::new(dst).list_from_iter(flags)?;
+    let mut ret_flags = 0;
+    let result = match dialect {
+        MatchDialect::Trace => {
+            let arguments = proper_list(against)?;
+            // `save_cp = p->stop[0]; p->stop[0] = NIL;` so that `{caller}` is `undefined`.
+            let saved = c_p.heap().stack_get(0);
+            c_p.heap_mut().stack_set(0, Term::NIL);
+            let result = program.run_trace(
+                c_p,
+                &arguments,
+                pam::ERTS_PAM_IGNORE_TRACE_SILENT,
+                &mut ret_flags,
+            );
+            if let Some(saved) = saved {
+                c_p.heap_mut().stack_set(0, saved);
+            }
+            result?
+        }
+        MatchDialect::Table => program.run_ets(c_p, against, &mut ret_flags)?,
+    }
+    .unwrap_or_else(|| truth(false));
+    let dst = &mut arinsal_term::ProcessHeapHandle(c_p.heap_mut());
+    let mut flags = Term::NIL;
+    if ret_flags & pam::MATCH_SET_EXCEPTION_TRACE != 0 {
+        flags = TermBuilder::new(&mut *dst)
+            .cons(Term::atom(arinsal_term::atoms::EXCEPTION_TRACE), flags);
+    }
+    if ret_flags & pam::MATCH_SET_RETURN_TRACE != 0 {
+        flags =
+            TermBuilder::new(&mut *dst).cons(Term::atom(arinsal_term::atoms::RETURN_TRACE), flags);
+    }
     Ok(TermBuilder::new(dst).tuple(&[
         Term::atom(arinsal_term::atoms::OK),
         result,
@@ -385,12 +282,8 @@ fn is_match_variable(term: Term) -> bool {
     })
 }
 
-fn sign(order: Ordering) -> i32 {
-    order as i32
-}
-
 /// Port of erts/emulator/beam/erl_db_tree.c (do_cmp_partly_bound), OTP-29.1.1.
-fn do_cmp_partly_bound(a: Term, b: Term, done: &mut bool) -> i32 {
+fn do_cmp_partly_bound(a: Term, b: Term, done: &mut bool) -> isize {
     if is_match_variable(a) {
         *done = true;
         return 0;
@@ -403,7 +296,7 @@ fn do_cmp_partly_bound(a: Term, b: Term, done: &mut bool) -> i32 {
             let (mut a, mut b) = (a, b);
             loop {
                 let (Some((ah, at)), Some((bh, bt))) = (cons(a), cons(b)) else {
-                    return sign(cmp(a, b));
+                    return cmp(a, b);
                 };
                 let j = do_cmp_partly_bound(ah, bh, done);
                 if j != 0 || *done {
@@ -421,7 +314,7 @@ fn do_cmp_partly_bound(a: Term, b: Term, done: &mut bool) -> i32 {
         }
         TermKind::Tuple if b.classify() == TermKind::Tuple => {
             let (Some(at), Some(bt)) = (tuple_view(a), tuple_view(b)) else {
-                return sign(cmp(a, b));
+                return cmp(a, b);
             };
             if at.len() != bt.len() {
                 return if at.len() < bt.len() { -1 } else { 1 };
@@ -434,19 +327,19 @@ fn do_cmp_partly_bound(a: Term, b: Term, done: &mut bool) -> i32 {
             }
             0
         }
-        _ => sign(cmp(a, b)),
+        _ => cmp(a, b),
     }
 }
 
 /// Port of erts/emulator/beam/erl_db_tree.c (cmp_partly_bound), OTP-29.1.1.
-pub(in crate::db) fn cmp_partly_bound(partly_bound_key: Term, bound_key: Term) -> i32 {
+pub(in crate::db) fn cmp_partly_bound(partly_bound_key: Term, bound_key: Term) -> isize {
     do_cmp_partly_bound(partly_bound_key, bound_key, &mut false)
 }
 
 /// Shared walk of `do_partly_bound_can_match_lesser/greater`; `lesser` picks the direction.
 // Port of erts/emulator/beam/erl_db_tree.c and :4059, OTP-29.1.1.
 fn do_partly_bound_can_match(a: Term, b: Term, lesser: bool, done: &mut bool) -> bool {
-    let want = |order: i32| if lesser { order < 0 } else { order > 0 };
+    let want = |order: isize| if lesser { order < 0 } else { order > 0 };
     if is_match_variable(a) {
         *done = true;
         return !is_match_variable(b);
@@ -495,7 +388,7 @@ fn do_partly_bound_can_match(a: Term, b: Term, lesser: bool, done: &mut bool) ->
         }
         _ => {
             // Differing tags and same-tag scalars both reduce to CMP.
-            let order = sign(cmp(a, b));
+            let order = cmp(a, b);
             if order != 0 {
                 *done = true;
             }
@@ -631,25 +524,19 @@ impl MatchProgram {
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (get_match_pseudo_process), OTP-29.1.1.
-    pub(in crate::db) fn runner(&self) -> MatchRunner<'_> {
+    pub(in crate::db) fn runner(&self, c_p: Option<&crate::Process>) -> MatchRunner<'_> {
         let program = self.data();
-        let mut state =
-            crate::erl_process::erts_get_scheduler_data(|esdp| esdp.match_pseudo_process().take())
-                .flatten()
-                .or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
-                .unwrap_or_else(|| {
-                    Box::new(pam::PamState::new(program.stack_need, program.num_bindings))
-                });
-        state.prepare(program.stack_need, program.num_bindings);
+        let mpsp = raw::get_match_pseudo_process(c_p, program.num_bindings + program.stack_need);
         let text = self
             .0
             .trailing_ptr::<MatchProg>(8)
             .expect("match program words")
             .cast::<u64>();
         MatchRunner {
-            _program: program,
+            program,
             text,
-            state: Some(state),
+            mpsp,
+            return_flags: 0,
         }
     }
 
@@ -699,12 +586,12 @@ impl MatchProgram {
                 .map_err(|_| EtsError::BadArg)?,
         );
         // One heap for pattern and specification: the program keeps the pattern terms.
-        let pattern = copy_term(pattern, &mut heap)?;
+        let pattern = copy_term(pattern, &mut heap);
         let mut builder = TermBuilder::new(&mut heap);
-        let body = builder.list_from_iter([marker])?;
+        let body = builder.list_from_iter([marker]);
         let clause = builder.tuple(&[pattern, Term::NIL, body])?;
-        let spec = builder.list_from_iter([clause])?;
-        Self::compile_in(heap, spec, dmc::DCOMP_TABLE)
+        let spec = builder.list_from_iter([clause]);
+        Self::compile_in(heap, spec, dmc::DCOMP_TABLE, 0)
     }
 
     /// Compile a match specification term, rejecting invalid or unsupported syntax.
@@ -713,10 +600,13 @@ impl MatchProgram {
     }
 
     /// Compile a tracing match specification, including effectful trace forms.
-    pub fn compile_trace(specification: Term) -> Result<Self, EtsError> {
-        Self::compile_with_flags(
+    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace), OTP-29.1.1:
+    // `session` is `prog->trace_session`.
+    pub fn compile_trace(specification: Term, session: u64) -> Result<Self, EtsError> {
+        Self::compile_with_session(
             specification,
             dmc::DCOMP_TRACE | dmc::DCOMP_CALL_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS,
+            session,
         )
     }
 
@@ -726,26 +616,44 @@ impl MatchProgram {
     /// effectful trace forms.
     // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace flags),
     // OTP-29.1.1; `check_trace` in the compiler enforces them.
-    pub fn compile_trace_event(specification: Term, receive: bool) -> Result<Self, EtsError> {
-        Self::compile_with_flags(
+    pub fn compile_trace_event(
+        specification: Term,
+        receive: bool,
+        session: u64,
+    ) -> Result<Self, EtsError> {
+        Self::compile_with_session(
             specification,
             if receive {
                 dmc::DCOMP_TRACE
             } else {
                 dmc::DCOMP_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS
             },
+            session,
         )
     }
 
     fn compile_with_flags(specification: Term, cflags: u32) -> Result<Self, EtsError> {
+        Self::compile_with_session(specification, cflags, 0)
+    }
+
+    fn compile_with_session(
+        specification: Term,
+        cflags: u32,
+        session: u64,
+    ) -> Result<Self, EtsError> {
         let mut heap = VecHeap::new();
-        let specification = copy_term(specification, &mut heap)?;
-        Self::compile_in(heap, specification, cflags)
+        let specification = copy_term(specification, &mut heap);
+        Self::compile_in(heap, specification, cflags, session)
     }
 
     /// Compile a specification that already lives in `heap`, which the program then owns.
     // Port of erts/emulator/beam/erl_db_util.c (db_match_set_compile), OTP-29.1.1.
-    fn compile_in(mut heap: VecHeap, specification: Term, cflags: u32) -> Result<Self, EtsError> {
+    fn compile_in(
+        mut heap: VecHeap,
+        specification: Term,
+        cflags: u32,
+        trace_session: u64,
+    ) -> Result<Self, EtsError> {
         let trace = cflags & dmc::DCOMP_TRACE != 0;
         if specification.classify() != TermKind::List {
             return Err(EtsError::BadArg);
@@ -839,7 +747,7 @@ impl MatchProgram {
             clauses,
             num_bindings: compiled.num_bindings,
             stack_need: compiled.stack_need,
-            trace,
+            trace_session,
         };
         Ok(Self(raw::make_match_program(payload, &compiled.text)))
     }
@@ -858,43 +766,70 @@ impl MatchProgram {
         Some(Self(owner))
     }
 
-    /// Run the first matching clause and copy its result into the caller's heap.
-    pub fn run<H: HeapAlloc>(&self, object: Term, dst: &mut H) -> Result<Option<Term>, EtsError> {
-        self.run_with_context(object, dst, &EmptyContext)
+    /// Run the first matching clause; its result is built on `c_p`.
+    pub fn run(&self, c_p: &mut crate::CP<'_>, object: Term) -> Result<Option<Term>, EtsError> {
+        self.run_ets(c_p, object, &mut 0)
     }
 
     /// Run `ets:match_spec_run/2` over a list of objects.
-    pub fn run_many<H: HeapAlloc>(
+    pub fn run_many(
         &self,
+        c_p: &mut crate::CP<'_>,
         objects: &[Term],
-        dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
         let mut results = Vec::new();
         for &object in objects {
-            if let Some(result) = self.run(object, dst)? {
+            if let Some(result) = self.run(c_p, object)? {
                 results.push(result);
             }
         }
         Ok(results)
     }
 
-    /// Run a match program with process or tracing context supplied by the VM.
-    pub fn run_with_context<H: HeapAlloc, C: MatchContext>(
+    /// Run a table program on `object` (`ERTS_PAM_COPY_RESULT`). `return_flags` receives the
+    /// `MATCH_SET_*_TRACE` bits the run set.
+    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_run_ets), OTP-29.1.1.
+    pub fn run_ets(
         &self,
+        c_p: &mut crate::CP<'_>,
         object: Term,
-        dst: &mut H,
-        context: &C,
+        return_flags: &mut u32,
     ) -> Result<Option<Term>, EtsError> {
-        // Trace callers supply the trace argument array. Table callers supply a term subject.
-        // Port of erts/emulator/beam/erl_db_util.c (erts_call_trace), OTP-29.1.1.
-        let trace_args = self.data().trace.then(|| proper_list(object)).transpose()?;
-        let subject = if trace_args.is_some() {
-            Term::NIL
-        } else {
-            object
-        };
-        self.runner()
-            .run_with_context_sized(subject, dst, context, None, trace_args.as_deref())
+        let mut runner = self.runner(Some(c_p.process()));
+        let result = runner.run_with_context_sized(c_p, object, None, &[]);
+        *return_flags = runner.return_flags;
+        result
+    }
+
+    /// Run a trace program on the argument array `args`, its result built on `c_p`
+    /// (`ERTS_PAM_COPY_RESULT`). `in_flags` are the extra `ERTS_PAM_*` flags.
+    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_run_trace), OTP-29.1.1.
+    pub fn run_trace(
+        &self,
+        c_p: &mut crate::CP<'_>,
+        args: &[Term],
+        in_flags: u32,
+        return_flags: &mut u32,
+    ) -> Result<Option<Term>, EtsError> {
+        let mut runner = self.runner(Some(c_p.process()));
+        let result = runner.run_trace_sized(c_p, args, in_flags);
+        *return_flags = runner.return_flags;
+        result
+    }
+
+    /// Run a trace program whose result `consume` sees before the pseudo process is cleaned up
+    /// (`ERTS_PAM_TMP_RESULT`). `c_p` is `NULL` for a receive event; `self_` is the process
+    /// `{self}` names.
+    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_run_trace), OTP-29.1.1.
+    pub fn run_trace_temporary<R>(
+        &self,
+        c_p: Option<&mut crate::CP<'_>>,
+        self_: Term,
+        args: &[Term],
+        consume: impl FnOnce(Option<Term>) -> Result<R, EtsError>,
+    ) -> Result<R, EtsError> {
+        let mut runner = self.runner(c_p.as_deref().map(|c_p| c_p.process()));
+        runner.run_temporary((c_p, self_), (Term::NIL, args), consume)
     }
 
     /// How the clause heads bound the key of an ordered table.
@@ -934,9 +869,7 @@ impl MatchProgram {
         }
         match (boundness, least, most) {
             (IMPOSSIBLE, ..) => TreeKeys::Impossible,
-            (BOUND, Some(least), Some(most)) if cmp(least, most) == Ordering::Equal => {
-                TreeKeys::Bound(least)
-            }
+            (BOUND, Some(least), Some(most)) if cmp(least, most) == 0 => TreeKeys::Bound(least),
             (BOUND | PARTIAL, Some(least), Some(most)) => TreeKeys::Partial { least, most },
             _ => TreeKeys::Unbound,
         }
@@ -1006,77 +939,96 @@ impl MatchProgram {
 }
 
 impl MatchRunner<'_> {
-    /// Run the match program and copy the result when the program matched.
-    // Port of erts/emulator/beam/erl_db_util.c (db_match_dbterm_uncompressed and
-    // db_prog_match's matchPushExpr), OTP-29.1.1. Only a returned row needs its copy layout.
+    /// Run the match program; the result is built on `c_p`.
+    // Port of erts/emulator/beam/erl_db_util.c (db_match_dbterm_uncompressed,
+    // ERTS_PAM_COPY_RESULT), OTP-29.1.1.
     #[inline(always)]
-    pub(in crate::db) fn run_with_context_sized<H: HeapAlloc, C: MatchContext>(
+    pub(in crate::db) fn run_with_context_sized(
         &mut self,
+        c_p: &mut crate::CP<'_>,
         object: Term,
-        dst: &mut H,
-        context: &C,
         stored: Option<&StoredTerm>,
-        trace_args: Option<&[Term]>,
+        args: &[Term],
     ) -> Result<Option<Term>, EtsError> {
-        let (outcome, state) = self.run_program(object, trace_args, context);
-        let result = match outcome {
-            Ok(Some(result)) => {
-                let copy = if result == object
-                    && let Some(stored) = stored
-                {
-                    stored.copy_uncompressed(dst)
-                } else {
-                    copy_term(result, dst).map_err(EtsError::from)
-                };
-                copy.map(Some)
-            }
-            other => other,
-        };
-        state.cleanup_match_pseudo_process();
+        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
+        let (result, mpsp) = self.run_program(
+            Some(c_p),
+            self_,
+            (object, stored),
+            args,
+            pam::ERTS_PAM_COPY_RESULT,
+        );
+        mpsp.cleanup_keep_heap();
+        result
+    }
+
+    /// Run a trace program on `args`, the result built on `c_p`.
+    #[inline(always)]
+    fn run_trace_sized(
+        &mut self,
+        c_p: &mut crate::CP<'_>,
+        args: &[Term],
+        in_flags: u32,
+    ) -> Result<Option<Term>, EtsError> {
+        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
+        let (result, mpsp) = self.run_program(
+            Some(c_p),
+            self_,
+            (Term::NIL, None),
+            args,
+            pam::ERTS_PAM_COPY_RESULT | in_flags,
+        );
+        mpsp.cleanup_keep_heap();
         result
     }
 
     /// Consume the result before resetting the match pseudo-process heap.
     // Port of erts/emulator/beam/erl_db_util.c (db_prog_match, ERTS_PAM_TMP_RESULT), OTP-29.1.1.
-    pub(in crate::db) fn run_temporary<R, C: MatchContext>(
+    pub(in crate::db) fn run_temporary<R>(
         &mut self,
-        object: Term,
-        context: &C,
+        (c_p, self_): (Option<&mut crate::CP<'_>>, Term),
+        (object, args): (Term, &[Term]),
         consume: impl FnOnce(Option<Term>) -> Result<R, EtsError>,
     ) -> Result<R, EtsError> {
-        let (outcome, state) = self.run_program(object, None, context);
+        let (outcome, mpsp) =
+            self.run_program(c_p, self_, (object, None), args, pam::ERTS_PAM_TMP_RESULT);
         let result = outcome.and_then(consume);
-        state.cleanup_match_pseudo_process();
+        mpsp.cleanup_keep_heap();
         result
     }
 
     #[inline(always)]
-    fn run_program<C: MatchContext>(
+    fn run_program(
         &mut self,
-        object: Term,
-        trace_args: Option<&[Term]>,
-        context: &C,
-    ) -> (Result<Option<Term>, EtsError>, &mut pam::PamState) {
-        let state = self
-            .state
-            .as_deref_mut()
-            .expect("live match pseudo process");
+        c_p: Option<&mut crate::CP<'_>>,
+        self_: Term,
+        (object, stored): (Term, Option<&StoredTerm>),
+        args: &[Term],
+        in_flags: u32,
+    ) -> (
+        Result<Option<Term>, EtsError>,
+        &mut raw::ErtsMatchPseudoProcess,
+    ) {
+        let esdp = self.mpsp.esdp();
+        let mpsp = self.mpsp.get_mut();
         let outcome = pam::db_prog_match(
+            c_p,
+            self_,
+            esdp,
             self.text,
-            state,
-            object,
-            trace_args.unwrap_or_default(),
-            context,
+            mpsp,
+            (self.program.num_bindings, self.program.trace_session),
+            (object, stored),
+            args,
+            in_flags,
         );
+        self.return_flags = 0;
         let result = outcome.map(|outcome| {
             let outcome = outcome?;
-            if trace_args.is_some() && outcome.returned {
-                // erts_call_trace uses the program's return value as the message payload.
-                let _ = context.trace_operation("message", &[outcome.value]);
-            }
+            self.return_flags = outcome.return_flags;
             Some(outcome.value)
         });
-        (result, state)
+        (result, mpsp)
     }
 }
 
@@ -1173,18 +1125,6 @@ fn truth(value: bool) -> Term {
     Term::atom(if value { true_atom } else { false_atom })
 }
 
-fn boolean(value: Term) -> Option<bool> {
-    let atom = value.as_atom()?;
-    let (true_atom, false_atom) = bool_atoms();
-    if atom == true_atom {
-        Some(true)
-    } else if atom == false_atom {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 fn integer(value: Term) -> Option<Term> {
     (value.as_small().is_some() || value.bignum_digit_count().is_some()).then_some(value)
 }
@@ -1193,368 +1133,6 @@ fn float(value: Term) -> Option<f64> {
     value
         .float_value()
         .or_else(|| integer(value).and_then(big::to_double))
-}
-
-fn boxed_float(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
-    if !value.is_finite() {
-        return Err(EtsError::BadArg);
-    }
-    Ok(TermBuilder::new(scratch).float(value))
-}
-
-fn integral_float_to_integer(value: f64, scratch: &mut VecHeap) -> Result<Term, EtsError> {
-    big::from_double(value, scratch).map_err(arithmetic_error)
-}
-
-// Port of erts/emulator/beam/erl_arith.c (erts_shift), OTP-29.1.1.
-fn shift_integer(
-    value: Term,
-    count: Term,
-    right: bool,
-    scratch: &mut VecHeap,
-) -> Result<Term, EtsError> {
-    let value = integer(value).ok_or(EtsError::BadArg)?;
-    let count = integer(count).ok_or(EtsError::BadArg)?;
-    let shift = if let Some(count) = count.as_small() {
-        if right { -count } else { count }
-    } else if right {
-        if count.is_negative_bignum() {
-            MAX_SMALL
-        } else {
-            MIN_SMALL
-        }
-    } else if count.is_negative_bignum() {
-        MIN_SMALL
-    } else {
-        if big::compare(value, Term::small(0).unwrap()) == Some(Ordering::Equal) {
-            return Ok(value);
-        }
-        return Err(EtsError::Term(arinsal_term::TermError::SystemLimit));
-    };
-    if let Some(value) = value.as_small() {
-        if shift == 0 || value == 0 {
-            return Ok(Term::small(value).unwrap());
-        }
-        if shift < 0 {
-            let right = -shift;
-            let result = if right >= 59 {
-                if value < 0 { -1 } else { 0 }
-            } else {
-                value >> right
-            };
-            return Ok(Term::small(result).unwrap());
-        }
-        if shift < 59 {
-            let result = i128::from(value) << shift;
-            if (i128::from(MIN_SMALL)..=i128::from(MAX_SMALL)).contains(&result) {
-                return Ok(Term::small(result as i64).unwrap());
-            }
-        }
-    }
-    big::lshift(value, shift, scratch).map_err(arithmetic_error)
-}
-
-fn map_get(key: Term, map: Term, _scratch: &mut VecHeap) -> Result<Option<Term>, EtsError> {
-    if map.classify() != TermKind::Map {
-        return Err(EtsError::BadArg);
-    }
-    // SAFETY: the match source or scratch heap owns the map and its keys.
-    if let Some(flat) = unsafe { map.flatmap_ref() } {
-        return Ok(flat.get(key));
-    }
-    // Port of erts/emulator/beam/erl_map.c (erts_maps_get), OTP-29.1.1.
-    // Keep HAMT lookups logarithmic instead of decoding and scanning the whole map per key.
-    arinsal_maps::get(map, key).map_err(|_| EtsError::BadArg)
-}
-
-// Port of erts/emulator/beam/erl_utils.h (erts_cmp), OTP-29.1.1.
-#[inline(always)]
-fn guard_cmp(left: Term, right: Term) -> Ordering {
-    match (left.as_small(), right.as_small()) {
-        (Some(left), Some(right)) => left.cmp(&right),
-        _ => cmp(left, right),
-    }
-}
-
-/// Evaluate an already-argument-evaluated guard BIF.
-// Port of erts/emulator/beam/erl_db_util.c (guard_tab), OTP-29.1.1.
-#[inline(always)]
-fn builtin(name: &str, args: &[Term], scratch: &mut VecHeap) -> Result<Term, EtsError> {
-    let a = args[0];
-    let result = match name {
-        // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (matchCmp).
-        "==" => truth(guard_cmp(a, args[1]) == Ordering::Equal),
-        "/=" => truth(guard_cmp(a, args[1]) != Ordering::Equal),
-        // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (matchEq).
-        "=:=" => truth(exact_eq(a, args[1])),
-        "=/=" => truth(!exact_eq(a, args[1])),
-        ">" => truth(guard_cmp(a, args[1]) == Ordering::Greater),
-        ">=" => truth(guard_cmp(a, args[1]) != Ordering::Less),
-        "<" => truth(guard_cmp(a, args[1]) == Ordering::Less),
-        "=<" => truth(guard_cmp(a, args[1]) != Ordering::Greater),
-        "+" | "-" | "*" => {
-            if args.len() == 1 {
-                if name == "+" {
-                    // Port of erts/emulator/beam/erl_db_util.c (guard_tab), OTP-29.1.1:
-                    // the unary plus BIF accepts numbers only, even though it returns them intact.
-                    if integer(a).is_some() || float(a).is_some() {
-                        a
-                    } else {
-                        return Err(EtsError::BadArg);
-                    }
-                } else if let Some(n) = integer(a) {
-                    big::sub(Term::small(0).unwrap(), n, scratch).map_err(arithmetic_error)?
-                } else {
-                    boxed_float(-float(a).ok_or(EtsError::BadArg)?, scratch)?
-                }
-            } else if let (Some(lhs), Some(rhs)) = (integer(a), integer(args[1])) {
-                match name {
-                    "+" => big::add(lhs, rhs, scratch),
-                    "-" => big::sub(lhs, rhs, scratch),
-                    _ => big::mul(lhs, rhs, scratch),
-                }
-                .map_err(arithmetic_error)?
-            } else {
-                let lhs = float(a).ok_or(EtsError::BadArg)?;
-                let rhs = float(args[1]).ok_or(EtsError::BadArg)?;
-                boxed_float(
-                    match name {
-                        "+" => lhs + rhs,
-                        "-" => lhs - rhs,
-                        _ => lhs * rhs,
-                    },
-                    scratch,
-                )?
-            }
-        }
-        "/" => boxed_float(
-            float(a).ok_or(EtsError::BadArg)? / float(args[1]).ok_or(EtsError::BadArg)?,
-            scratch,
-        )?,
-        "not" => truth(!boolean(a).ok_or(EtsError::BadArg)?),
-        // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (dmc_and).
-        "and" | "or" => {
-            let mut result = name == "and";
-            for &argument in args {
-                let value = boolean(argument).ok_or(EtsError::BadArg)?;
-                if name == "and" {
-                    result &= value;
-                } else {
-                    result |= value;
-                }
-            }
-            truth(result)
-        }
-        "xor" => {
-            truth(boolean(a).ok_or(EtsError::BadArg)? ^ boolean(args[1]).ok_or(EtsError::BadArg)?)
-        }
-        // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (guard_tab type tests).
-        "is_atom" => truth(a.classify() == TermKind::Atom),
-        "is_integer" if args.len() == 1 => truth(integer(a).is_some()),
-        "is_integer" => {
-            let lower = integer(args[1]).ok_or(EtsError::BadArg)?;
-            let upper = integer(args[2]).ok_or(EtsError::BadArg)?;
-            truth(integer(a).is_some_and(|value| {
-                big::compare(lower, value) != Some(Ordering::Greater)
-                    && big::compare(value, upper) != Some(Ordering::Greater)
-            }))
-        }
-        "is_float" => {
-            truth(a.classify() == TermKind::Number && a.header().is_some_and(|h| h & 63 == 24))
-        }
-        "is_number" => truth(a.classify() == TermKind::Number),
-        "is_tuple" => truth(a.classify() == TermKind::Tuple),
-        "is_list" => truth(matches!(a.classify(), TermKind::List | TermKind::Nil)),
-        "is_bitstring" => truth(a.classify() == TermKind::Bitstring),
-        "is_map" => truth(a.classify() == TermKind::Map),
-        "is_binary" => truth(
-            a.classify() == TermKind::Bitstring && {
-                // SAFETY: the source or scratch heap retains the binary allocation.
-                unsafe { a.binary_ref() }.is_some_and(|b| b.bit_len().is_multiple_of(8))
-            },
-        ),
-        "is_boolean" => truth(boolean(a).is_some()),
-        "is_reference" => truth(a.classify() == TermKind::Ref),
-        "is_pid" => truth(a.classify() == TermKind::Pid),
-        "is_port" => truth(a.classify() == TermKind::Port),
-        "is_function" if args.len() == 1 => truth(a.classify() == TermKind::Fun),
-        "is_function" => {
-            let arity = integer(args[1]).ok_or(EtsError::BadArg)?;
-            if big::compare(arity, Term::small(0).unwrap()) == Some(Ordering::Less) {
-                return Err(EtsError::BadArg);
-            }
-            // SAFETY: the match source or scratch heap owns the fun.
-            truth(unsafe { a.fun_ref() }.is_some_and(|fun| match fun {
-                arinsal_term::FunRef::Local { entry, .. } => {
-                    big::compare(arity, Term::small(entry.arity as i64).unwrap())
-                        == Some(Ordering::Equal)
-                }
-                arinsal_term::FunRef::Export { entry } => {
-                    big::compare(arity, Term::small(entry.arity() as i64).unwrap())
-                        == Some(Ordering::Equal)
-                }
-            }))
-        }
-        "is_record" => {
-            if args[1].as_atom().is_none()
-                || (args[2].as_atom().is_none() && args[2].as_small().is_none())
-            {
-                return Err(EtsError::BadArg);
-            }
-            truth(
-                a.classify() == TermKind::Tuple
-                    && args[2].as_small().is_some_and(|size| {
-                        size >= 1
-                            && tuple(a).is_ok_and(|elements| {
-                                elements.len() == size as usize && exact_eq(elements[0], args[1])
-                            })
-                    }),
-            )
-        }
-        "tuple_size" => Term::small(tuple(a)?.len() as i64).ok_or(EtsError::BadArg)?,
-        "size" => match a.classify() {
-            TermKind::Tuple => Term::small(tuple(a)?.len() as i64).ok_or(EtsError::BadArg)?,
-            TermKind::Bitstring => {
-                // SAFETY: the source or scratch heap retains the binary allocation.
-                let bits = unsafe { a.binary_ref() }.ok_or(EtsError::BadArg)?.bit_len();
-                if !bits.is_multiple_of(8) {
-                    return Err(EtsError::BadArg);
-                }
-                Term::small((bits / 8) as i64).ok_or(EtsError::BadArg)?
-            }
-            _ => return Err(EtsError::BadArg),
-        },
-        "map_size" => {
-            if a.classify() != TermKind::Map {
-                return Err(EtsError::BadArg);
-            }
-            // SAFETY: map heads store their entry count in word one and remain live.
-            let size = unsafe { *a.raw_ptr().add(1) };
-            Term::small(size as i64).ok_or(EtsError::BadArg)?
-        }
-        "map_get" => map_get(a, args[1], scratch)?.ok_or(EtsError::BadArg)?,
-        "is_map_key" => truth(map_get(a, args[1], scratch)?.is_some()),
-        "byte_size" | "bit_size" => {
-            // SAFETY: the match source or scratch heap owns the bitstring.
-            let bits = unsafe { a.binary_ref() }.ok_or(EtsError::BadArg)?.bit_len();
-            if name == "byte_size" && !bits.is_multiple_of(8) {
-                return Err(EtsError::BadArg);
-            }
-            TermBuilder::new(scratch).int_from_u64(if name == "bit_size" {
-                bits as u64
-            } else {
-                (bits / 8) as u64
-            })
-        }
-        "length" => Term::small(proper_list(a)?.len() as i64).ok_or(EtsError::BadArg)?,
-        "hd" => {
-            // SAFETY: the source or scratch heap retains the cons cell.
-            unsafe { a.cons_ref() }.ok_or(EtsError::BadArg)?.0
-        }
-        "tl" => {
-            // SAFETY: the source or scratch heap retains the cons cell.
-            unsafe { a.cons_ref() }.ok_or(EtsError::BadArg)?.1
-        }
-        "max" => {
-            if cmp(a, args[1]) == Ordering::Less {
-                args[1]
-            } else {
-                a
-            }
-        }
-        "min" => {
-            if cmp(a, args[1]) == Ordering::Greater {
-                args[1]
-            } else {
-                a
-            }
-        }
-        "div" | "rem" => {
-            let lhs = integer(a).ok_or(EtsError::BadArg)?;
-            let rhs = integer(args[1]).ok_or(EtsError::BadArg)?;
-            if big::compare(rhs, Term::small(0).unwrap()) == Some(Ordering::Equal) {
-                return Err(EtsError::BadArg);
-            }
-            let (quotient, remainder) =
-                big::div_rem(lhs, rhs, scratch).map_err(arithmetic_error)?;
-            if name == "div" { quotient } else { remainder }
-        }
-        "band" | "bor" | "bxor" => {
-            let lhs = integer(a).ok_or(EtsError::BadArg)?;
-            let rhs = integer(args[1]).ok_or(EtsError::BadArg)?;
-            match name {
-                "band" => big::band(lhs, rhs, scratch),
-                "bor" => big::bor(lhs, rhs, scratch),
-                _ => big::bxor(lhs, rhs, scratch),
-            }
-            .map_err(arithmetic_error)?
-        }
-        "bnot" => {
-            big::bnot(integer(a).ok_or(EtsError::BadArg)?, scratch).map_err(arithmetic_error)?
-        }
-        "bsl" | "bsr" => shift_integer(a, args[1], name == "bsr", scratch)?,
-        "abs" => {
-            if let Some(value) = integer(a) {
-                if integer_is_negative(value) {
-                    big::copy_sign(value, false, scratch).map_err(arithmetic_error)?
-                } else {
-                    value
-                }
-            } else {
-                boxed_float(float(a).ok_or(EtsError::BadArg)?.abs(), scratch)?
-            }
-        }
-        "float" => boxed_float(float(a).ok_or(EtsError::BadArg)?, scratch)?,
-        "round" | "trunc" | "ceil" | "floor" => {
-            if let Some(value) = integer(a) {
-                value
-            } else {
-                let value = float(a).ok_or(EtsError::BadArg)?;
-                let rounded = match name {
-                    "round" => value.round(),
-                    "trunc" => value.trunc(),
-                    "ceil" => value.ceil(),
-                    _ => value.floor(),
-                };
-                integral_float_to_integer(rounded, scratch)?
-            }
-        }
-        // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (guard_tab element/2).
-        "element" => {
-            let index = a.as_small().ok_or(EtsError::BadArg)?;
-            if index <= 0 {
-                return Err(EtsError::BadArg);
-            }
-            *tuple(args[1])?
-                .get(index as usize - 1)
-                .ok_or(EtsError::BadArg)?
-        }
-        "binary_part" => {
-            let (start, length) = if args.len() == 2 {
-                let pair = tuple(args[1])?;
-                if pair.len() != 2 {
-                    return Err(EtsError::BadArg);
-                }
-                (integer(pair[0]), integer(pair[1]))
-            } else {
-                (integer(args[1]), integer(args[2]))
-            };
-            let start = start.and_then(big::to_i64).ok_or(EtsError::BadArg)?;
-            let length = length.and_then(big::to_i64).ok_or(EtsError::BadArg)?;
-            let actual_start = start.checked_add(length.min(0)).ok_or(EtsError::BadArg)?;
-            if actual_start < 0 {
-                return Err(EtsError::BadArg);
-            }
-            let length = length.unsigned_abs() as usize;
-            let start_bits = (actual_start as usize)
-                .checked_mul(8)
-                .ok_or(EtsError::BadArg)?;
-            let length_bits = length.checked_mul(8).ok_or(EtsError::BadArg)?;
-            TermBuilder::new(scratch).sub_binary(a, start_bits, length_bits)?
-        }
-        _ => return Err(EtsError::Unsupported("match specification expression")),
-    };
-    Ok(result)
 }
 
 /// Whether `term` is a boxed float.

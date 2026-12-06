@@ -6,7 +6,6 @@ use arinsal_term::{
     Term, TermBuilder, VecHeap, build_hamt_from_unique, cmp, copy_term, exact_eq, from_owned,
     make_hash2, size_object, to_owned,
 };
-use std::cmp::Ordering;
 use std::process::Command;
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -55,11 +54,7 @@ fn differential_generated_terms_and_etf_roundtrip() {
         let other = from_owned(&decode(&hex_bytes(fields[5])).unwrap(), &mut source).unwrap();
         let expected_eq = fields[0] == "1";
         let expected_order = fields[1].parse::<i8>().unwrap();
-        let order = match cmp(term, other) {
-            Ordering::Less => -1,
-            Ordering::Equal => 0,
-            Ordering::Greater => 1,
-        };
+        let order = cmp(term, other).signum() as i8;
         similar_asserts::assert_eq!(exact_eq(term, other), expected_eq, "equality case {index}");
         similar_asserts::assert_eq!(order, expected_order, "ordering case {index}");
         similar_asserts::assert_eq!(
@@ -68,7 +63,7 @@ fn differential_generated_terms_and_etf_roundtrip() {
             "hash case {index}"
         );
         let before = destination.used_words();
-        let copied = copy_term(term, &mut destination).unwrap();
+        let copied = copy_term(term, &mut destination);
         assert!(exact_eq(term, copied), "copy case {index}");
         similar_asserts::assert_eq!(destination.used_words() - before, size_object(term));
         let encoded = encode(&to_owned(copied).unwrap(), EncodeOptions::default());
@@ -108,7 +103,7 @@ fn reordered_maps_and_nested_cons_copy() {
         list = TermBuilder::new(&mut source).cons(head, list);
     }
     let mut destination = VecHeap::new();
-    let copied = copy_term(list, &mut destination).unwrap();
+    let copied = copy_term(list, &mut destination);
     assert!(exact_eq(list, copied));
     similar_asserts::assert_eq!(destination.used_words(), size_object(list));
 }

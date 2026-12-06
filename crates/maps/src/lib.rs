@@ -173,43 +173,36 @@ fn is_atom_bits(word: u64) -> bool {
     word & 0x3f == ATOM_TAG
 }
 
-// Port of erts/emulator/beam/erl_utils.h:267-271 (erts_cmp_flatmap_keys) and
-// :238-260 (erts_cmp immediate fast paths), OTP-29.1.1.
-#[inline(always)]
-fn key_cmp(a: Term, b: Term) -> Ordering {
-    cmp_flatmap_keys(a, b).cmp(&0)
-}
-
 // Port of erts/emulator/beam/erl_utils.h:238-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
 #[inline(always)]
-fn cmp_flatmap_keys(a: Term, b: Term) -> i64 {
+fn cmp_flatmap_keys(a: Term, b: Term) -> isize {
     let a_word = a.tagged_word();
     let b_word = b.tagged_word();
     if is_atom_bits(a_word) && is_atom_bits(b_word) {
-        return a_word.wrapping_sub(b_word) as i64;
+        return a_word.wrapping_sub(b_word) as isize;
     }
     if (a_word & b_word & 0x0f) == 0x0f {
-        return ((a_word as i64) >> 4) - ((b_word as i64) >> 4);
+        return ((a_word as i64) >> 4) as isize - ((b_word as i64) >> 4) as isize;
     }
-    cmp_exact(a, b) as i64
+    cmp_exact(a, b)
 }
 
 /// Flatmap key order (atoms by atom index), as erts `CMP_TERM` for flatmap keys.
 #[inline(always)]
-pub fn flatmap_key_cmp(a: Term, b: Term) -> Ordering {
-    key_cmp(a, b)
+pub fn flatmap_key_cmp(a: Term, b: Term) -> isize {
+    cmp_flatmap_keys(a, b)
 }
 // Port of the exact-mode term path in erts/emulator/beam/utils.c:1658-2735
 // (erts_cmp_compound), OTP-29.1.1; cmp_exact keeps compounds on the shared work stack.
-fn exact_cmp(a: Term, b: Term, flat_atom: bool) -> Ordering {
+fn exact_cmp(a: Term, b: Term, flat_atom: bool) -> isize {
     if flat_atom && let (Some(a), Some(b)) = (a.as_atom(), b.as_atom()) {
-        return a.0.cmp(&b.0);
+        return a.0 as isize - b.0 as isize;
     }
     cmp_exact(a, b)
 }
 fn unique(pairs: &[(Term, Term)]) -> Vec<(Term, Term)> {
     let mut sorted: Vec<_> = pairs.iter().copied().enumerate().collect();
-    sorted.sort_by(|a, b| key_cmp(a.1.0, b.1.0).then(a.0.cmp(&b.0)));
+    sorted.sort_by(|a, b| cmp_flatmap_keys(a.1.0, b.1.0).cmp(&0).then(a.0.cmp(&b.0)));
     let mut out: Vec<(Term, Term)> = Vec::with_capacity(sorted.len());
     for (_, pair) in sorted {
         if out.last().is_some_and(|last| exact_eq(last.0, pair.0)) {
@@ -304,7 +297,7 @@ fn hashmap_insert<H: HeapAlloc + ?Sized>(
                 while index < arity {
                     let leaf = term(*ptr.add(1 + index));
                     let candidate = term(*leaf.raw_ptr());
-                    match exact_cmp(key, candidate, false) {
+                    match exact_cmp(key, candidate, false).cmp(&0) {
                         Ordering::Less => break,
                         Ordering::Equal => {
                             found = true;
@@ -385,7 +378,7 @@ fn hashmap_insert<H: HeapAlloc + ?Sized>(
         if let Some((old, old_key, old_hash, divergence)) = old_split {
             if divergence == 16 {
                 *cursor = 2 << 6;
-                let old_first = exact_cmp(key, old_key, false).is_gt();
+                let old_first = exact_cmp(key, old_key, false) > 0;
                 *cursor.add(1) = if old_first {
                     bits(old)
                 } else {
@@ -1245,7 +1238,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
                 let less = if is_atom_bits(ck) {
                     ck < raw_key
                 } else {
-                    key_cmp(term(ck), key) == Ordering::Less
+                    cmp_flatmap_keys(term(ck), key) < 0
                 };
                 if !less {
                     break;
@@ -1257,7 +1250,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
                 i += 1;
             }
         } else {
-            while i < n && key_cmp(term(*ks.add(i)), key) == Ordering::Less {
+            while i < n && cmp_flatmap_keys(term(*ks.add(i)), key) < 0 {
                 *kp = *ks.add(i);
                 *vp = *vs.add(i);
                 kp = kp.add(1);
@@ -1470,7 +1463,7 @@ fn iterator_term_order<H: HeapAlloc + ?Sized>(
         Vec::new()
     };
     if let Some(reverse) = ordered {
-        keys.sort_by(|a, b| exact_cmp(*a, *b, false));
+        keys.sort_by(|a, b| exact_cmp(*a, *b, false).cmp(&0));
         if reverse {
             keys.reverse();
         }
@@ -1700,12 +1693,12 @@ mod key_order_tests {
         let zero = Term::small(0).unwrap();
         let small = Term::small(7).unwrap();
         let atom = Term::atom(arinsal_term::atoms::OK);
-        assert_eq!(key_cmp(negative, zero), Ordering::Less);
-        assert_eq!(key_cmp(negative, small), Ordering::Less);
-        assert_eq!(key_cmp(small, atom), Ordering::Less);
-        assert_eq!(key_cmp(atom, small), Ordering::Greater);
-        assert_eq!(key_cmp(small, Term::small(9).unwrap()), Ordering::Less);
-        assert_eq!(key_cmp(atom, Term::NIL), Ordering::Less);
+        assert!(cmp_flatmap_keys(negative, zero) < 0);
+        assert!(cmp_flatmap_keys(negative, small) < 0);
+        assert!(cmp_flatmap_keys(small, atom) < 0);
+        assert!(cmp_flatmap_keys(atom, small) > 0);
+        assert!(cmp_flatmap_keys(small, Term::small(9).unwrap()) < 0);
+        assert!(cmp_flatmap_keys(atom, Term::NIL) < 0);
     }
 
     #[test]
@@ -1740,14 +1733,14 @@ mod key_order_tests {
         );
         let expected = String::from_utf8(output.stdout).unwrap();
         similar_asserts::assert_eq!(expected.trim(), "-1");
-        similar_asserts::assert_eq!(cmp_exact(integer_map, float_map), Ordering::Less);
-        similar_asserts::assert_eq!(key_cmp(integer_map, float_map), Ordering::Less);
+        assert!(cmp_exact(integer_map, float_map) < 0);
+        assert!(cmp_flatmap_keys(integer_map, float_map) < 0);
 
         let integer_tuple = builder.tuple(&[integer_map]).unwrap();
         let float_tuple = builder.tuple(&[float_map]).unwrap();
-        let integer_list = builder.list_from_iter([integer_tuple]).unwrap();
-        let float_list = builder.list_from_iter([float_tuple]).unwrap();
-        similar_asserts::assert_eq!(key_cmp(integer_tuple, float_tuple), Ordering::Less);
-        similar_asserts::assert_eq!(key_cmp(integer_list, float_list), Ordering::Less);
+        let integer_list = builder.list_from_iter([integer_tuple]);
+        let float_list = builder.list_from_iter([float_tuple]);
+        assert!(cmp_flatmap_keys(integer_tuple, float_tuple) < 0);
+        assert!(cmp_flatmap_keys(integer_list, float_list) < 0);
     }
 }

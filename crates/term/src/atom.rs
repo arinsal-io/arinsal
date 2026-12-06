@@ -433,10 +433,10 @@ impl AtomTable {
     }
 
     /// Term order of two atoms. Port of `erl_utils.h:193` (`erts_cmp_atoms`), OTP-29.1.1.
-    pub fn cmp_atoms(&self, a: Atom, b: Atom) -> std::cmp::Ordering {
+    pub fn cmp_atoms(&self, a: Atom, b: Atom) -> isize {
         match (self.record(a), self.record(b)) {
             (Some(left), Some(right)) => cmp_recs(left, right),
-            (left, right) => left.is_some().cmp(&right.is_some()),
+            (left, right) => left.is_some() as isize - right.is_some() as isize,
         }
     }
 
@@ -544,9 +544,7 @@ fn literal_atom(bytes: &[u8]) -> Term {
     // (`atom_free` is empty), so `Atom.u.bin` is the global literal binary.
     // Upper bound of the binary's words: BinRef header plus the on-heap payload.
     let mut build = crate::global_literal_allocate(16 + bytes.len().div_ceil(8));
-    let term = TermBuilder::new(&mut build)
-        .binary(bytes)
-        .expect("atom literal binary");
+    let term = TermBuilder::new(&mut build).binary(bytes);
     build.register(term)
 }
 
@@ -562,26 +560,21 @@ fn ord0_of(name: &[u8]) -> i32 {
         + ((bytes[3] as i32) >> 1)
 }
 
-fn cmp_recs(left: &AtomRec, right: &AtomRec) -> std::cmp::Ordering {
+// Port of erts/emulator/beam/erl_utils.h (erts_cmp_atoms), OTP-29.1.1: the difference of the
+// ordinal values, then of the first differing name byte, then of the lengths.
+fn cmp_recs(left: &AtomRec, right: &AtomRec) -> isize {
     let diff = left.ord0 - right.ord0;
     if diff != 0 {
-        return if diff < 0 {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        };
+        return diff as isize;
     }
     let left_bytes = left.name().as_bytes();
     let right_bytes = right.name().as_bytes();
     let left_tail = left_bytes.get(3..).unwrap_or(&[]);
     let right_tail = right_bytes.get(3..).unwrap_or(&[]);
-    let shared = left_tail.len().min(right_tail.len());
-    match left_tail[..shared].cmp(&right_tail[..shared]) {
-        std::cmp::Ordering::Equal => {
-            (left_bytes.len() as i32 - 3).cmp(&(right_bytes.len() as i32 - 3))
-        }
-        order => order,
+    if let Some((l, r)) = left_tail.iter().zip(right_tail).find(|(l, r)| l != r) {
+        return *l as isize - *r as isize;
     }
+    left_bytes.len() as isize - right_bytes.len() as isize
 }
 
 // Port of erts/emulator/beam/atom.c:83 (atom_hash), OTP-29.1.1.
@@ -882,10 +875,10 @@ mod tests {
         assert_eq!(table.latin1_is_stored(latin), Some(false));
         assert!(table.latin1_is_stored(emoji).is_none());
         assert_eq!(table.latin1_is_stored(atoms::FALSE), Some(true));
-        assert!(table.cmp_atoms(atoms::FALSE, atoms::TRUE) != std::cmp::Ordering::Equal);
+        assert!(table.cmp_atoms(atoms::FALSE, atoms::TRUE) != 0);
         let left = table.intern("cmp_aaaa").unwrap();
         let right = table.intern("cmp_aaab").unwrap();
-        assert_eq!(table.cmp_atoms(left, right), std::cmp::Ordering::Less);
+        assert!(table.cmp_atoms(left, right) < 0);
 
         let limited = AtomTable::new(atoms::PREDEFINED.len());
         assert_eq!(limited.len(), atoms::PREDEFINED.len());

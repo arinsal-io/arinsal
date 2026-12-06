@@ -22,7 +22,7 @@ fn live_off_heap_chain_longer_than_one_million_survives_heap_resize() {
             heap.collect(&mut roots, &mut [], HEAP_WORDS);
         }
         let mut builder = TermBuilder::new(&mut heap);
-        let binary = builder.binary(&[1; 256]).unwrap();
+        let binary = builder.binary(&[1; 256]);
         roots[1] = builder.cons(binary, roots[1]);
     }
     heap.collect(&mut roots, &mut [], 0);

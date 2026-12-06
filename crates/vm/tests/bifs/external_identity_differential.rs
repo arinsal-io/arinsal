@@ -76,7 +76,7 @@ fn node_table_keeps_one_entry_while_identities_live() {
     );
     similar_asserts::assert_eq!(node.refc(), 2);
     let mut copy_heap = arinsal_term::ProcessHeap::with_words(64);
-    let _copy = arinsal_term::copy_term(pid, &mut copy_heap).unwrap();
+    let _copy = arinsal_term::copy_term(pid, &mut copy_heap);
     similar_asserts::assert_eq!(node.refc(), 3);
     drop(copy_heap);
     drop(heap);

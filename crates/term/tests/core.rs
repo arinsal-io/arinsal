@@ -10,7 +10,6 @@ use arinsal_term::{
 #[cfg(not(miri))]
 use arinsal_term::{internal_hash, make_hash, phash, phash2_range};
 use similar_asserts::assert_eq;
-use std::cmp::Ordering;
 #[cfg(not(miri))]
 use std::process::Command;
 use std::sync::Arc;
@@ -39,9 +38,9 @@ fn tag_roundtrips_and_heap_layouts() {
     assert_eq!(size_object(b.tuple(&[]).unwrap()), 0);
     let big = b.int_from_i128(1 << 70);
     assert_eq!(big.header().unwrap() & 63, 0x08);
-    let heap_binary = b.binary(&[1; 64]).unwrap();
+    let heap_binary = b.binary(&[1; 64]);
     assert_eq!(heap_binary.header().unwrap() & 63, 0x20);
-    let off_heap = b.binary(&[1; 65]).unwrap();
+    let off_heap = b.binary(&[1; 65]);
     assert_eq!(off_heap.header().unwrap() & 63, 0x24);
     assert_eq!(size_object(off_heap), 8);
     let tuple = b.tuple(&[Term::small(1).unwrap(), big]).unwrap();
@@ -99,14 +98,10 @@ fn contiguous_list_builder_prepends_exact_sequence() {
     arinsal_term::init_atom_table();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let list = builder
-        .reserve_cons_list(3)
-        .unwrap()
-        .prepend_exact_with_tail(
-            [3, 2, 1].map(|n| Term::small(n).unwrap()).into_iter(),
-            Term::NIL,
-        )
-        .unwrap();
+    let list = builder.reserve_cons_list(3).prepend_exact_with_tail(
+        [3, 2, 1].map(|n| Term::small(n).unwrap()).into_iter(),
+        Term::NIL,
+    );
     assert_eq!(
         to_owned(list).unwrap(),
         OwnedTerm::List {
@@ -134,7 +129,7 @@ fn copy_and_owned_roundtrip() {
     let mut src = VecHeap::new();
     let term = from_owned(&original, &mut src).unwrap();
     let mut dst = VecHeap::new();
-    let copy = copy_term(term, &mut dst).unwrap();
+    let copy = copy_term(term, &mut dst);
     assert!(exact_eq(term, copy));
     assert_eq!(size_object(term), dst.used_words());
     let owned = to_owned(copy).unwrap();
@@ -159,10 +154,10 @@ fn number_equality_and_order() {
     assert!(!exact_eq(zero, neg_zero));
     assert!(loose_eq(int_zero, zero));
     assert!(!exact_eq(int_zero, zero));
-    assert_eq!(cmp(int_zero, zero), Ordering::Equal);
+    assert_eq!(cmp(int_zero, zero), 0);
     let big = b.int_from_i128((1_i128 << 60) + 1);
     let rounded = b.float(((1_i128 << 60) + 1) as f64);
-    assert_eq!(cmp(big, rounded), Ordering::Greater);
+    assert!(cmp(big, rounded) > 0);
     assert_eq!(
         small_add(Term::small(2).unwrap(), Term::small(3).unwrap())
             .unwrap()
@@ -333,8 +328,8 @@ fn differential_hash2_primitives() {
         ok,
         Term::NIL,
         b.tuple(&[]).unwrap(),
-        b.list_from_iter([small(1), small(2)]).unwrap(),
-        b.binary(&[1, 2, 3]).unwrap(),
+        b.list_from_iter([small(1), small(2)]),
+        b.binary(&[1, 2, 3]),
         b.float(0.0),
         b.float(-0.0),
         b.flatmap_from_pairs(&[(a, small(1)), (bb, small(2))])
@@ -393,7 +388,7 @@ fn differential_hash2_binary_tail_bytes() {
     let mut heap = VecHeap::new();
     for (length, expected) in lengths.into_iter().zip(reference) {
         let bytes: Vec<u8> = (1..=length).collect();
-        let binary = TermBuilder::new(&mut heap).binary(&bytes).unwrap();
+        let binary = TermBuilder::new(&mut heap).binary(&bytes);
         assert_eq!(make_hash2(binary), expected, "binary length {length}");
     }
 }
@@ -419,7 +414,7 @@ fn microbenchmark() {
     let atom_a = Term::atom(arinsal_term::atoms::OK);
     let atom_b = Term::atom(arinsal_term::atoms::ERROR);
     let mut heap = VecHeap::new();
-    let binary = TermBuilder::new(&mut heap).binary(&[17; 1024]).unwrap();
+    let binary = TermBuilder::new(&mut heap).binary(&[17; 1024]);
     measure("small_add", 10_000_000, || {
         std::hint::black_box(small_add(std::hint::black_box(a), std::hint::black_box(b)));
     });
@@ -461,16 +456,12 @@ fn differential_hash2_ten_thousand_terms() {
             0 => small(n - 5000),
             1 => builder.int_from_i128((1_i128 << (60 + n % 30)) + n as i128),
             2 => builder.float((n - 5000) as f64 / 7.0),
-            3 => builder
-                .binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8])
-                .unwrap(),
-            4 => builder.bitstring(&[((n as u8) & 31) << 3], 5).unwrap(),
+            3 => builder.binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8]),
+            4 => builder.bitstring(&[((n as u8) & 31) << 3], 5),
             5 => builder
                 .tuple(&[small(n % 97), small(n - 5000), ok])
                 .unwrap(),
-            6 => builder
-                .list_from_iter([small(n & 255), small((n >> 8) & 255), small(n)])
-                .unwrap(),
+            6 => builder.list_from_iter([small(n & 255), small((n >> 8) & 255), small(n)]),
             _ => builder
                 .flatmap_from_pairs(&[(small(n % 31), small(n)), (ok, small(-n))])
                 .unwrap(),
@@ -513,7 +504,7 @@ fn copy_deep_list_and_tuple() {
         tail = TermBuilder::new(&mut source).cons(Term::small(n).unwrap(), tail);
     }
     let mut target = VecHeap::new();
-    let copy = copy_term(tail, &mut target).unwrap();
+    let copy = copy_term(tail, &mut target);
     assert_eq!(target.used_words(), 2 * list_len as usize);
     assert!(exact_eq(tail, copy));
     let mut nested = Term::small(1).unwrap();
@@ -522,7 +513,7 @@ fn copy_deep_list_and_tuple() {
         nested = TermBuilder::new(&mut source).tuple(&[nested]).unwrap();
     }
     let mut target = VecHeap::new();
-    let copy = copy_term(nested, &mut target).unwrap();
+    let copy = copy_term(nested, &mut target);
     assert_eq!(target.used_words(), 2 * tuple_depth);
     assert!(exact_eq(nested, copy));
 }
@@ -563,7 +554,7 @@ fn external_identities_and_copy() {
         matches!(reference.identity(), Some(Identity::Ref { ids, creation: 7, .. }) if ids.as_slice() == [1,2,3])
     );
     let mut copy_heap = VecHeap::new();
-    let copied = copy_term(reference, &mut copy_heap).unwrap();
+    let copied = copy_term(reference, &mut copy_heap);
     assert!(exact_eq(reference, copied));
     assert!(matches!(to_owned(copied).unwrap(), OwnedTerm::Ref { ref ids, .. } if *ids == [1,2,3]));
 }
@@ -590,7 +581,7 @@ fn external_reference_id_counts_survive_copy_and_compare() {
             matches!(external.identity(), Some(Identity::Ref { ids: actual, .. }) if actual.as_slice() == ids)
         );
         let mut target = VecHeap::new();
-        let copied = copy_term(external, &mut target).unwrap();
+        let copied = copy_term(external, &mut target);
         assert!(exact_eq(external, copied));
         let owned = to_owned(copied).unwrap();
         assert!(matches!(owned, OwnedTerm::Ref { ids: ref actual, .. } if actual == ids));
@@ -682,7 +673,7 @@ fn fun_layout_copy_and_conversion() {
     let fun_view = unsafe { local.fun_ref().unwrap() };
     assert!(matches!(fun_view, FunRef::Local { .. }));
     let mut dst = VecHeap::new();
-    let copied = copy_term(local, &mut dst).unwrap();
+    let copied = copy_term(local, &mut dst);
     assert!(exact_eq(local, copied));
     let owned = to_owned(copied).unwrap();
     let roundtrip = from_owned(&owned, &mut dst).unwrap();
@@ -743,10 +734,10 @@ fn native_record_layout_order_hash_and_copy() {
     assert_eq!(view.original_index(1), Some(2));
     assert_eq!(view.original_index(2), Some(0));
     assert_eq!(first.record_snapshot().unwrap().fields, [zeta, alpha, beta]);
-    assert_eq!(cmp(first, second), Ordering::Less);
+    assert!(cmp(first, second) < 0);
     assert_eq!(make_hash2(first) == make_hash2(second), false);
     let mut dst = VecHeap::new();
-    let copy = copy_term(first, &mut dst).unwrap();
+    let copy = copy_term(first, &mut dst);
     assert!(exact_eq(first, copy));
     assert_eq!(size_object(first), dst.used_words());
     let owned = to_owned(first).unwrap();
@@ -834,11 +825,11 @@ fn unaligned_sub_binary_copy() {
     arinsal_term::init_atom_table();
     let mut source = VecHeap::new();
     let mut builder = TermBuilder::new(&mut source);
-    let original = builder.binary(&[0xab, 0xcd, 0xef]).unwrap();
+    let original = builder.binary(&[0xab, 0xcd, 0xef]);
     let slice = builder.sub_binary(original, 3, 13).unwrap();
     assert_eq!(slice.header().unwrap() & 63, 0x20);
     let mut dst = VecHeap::new();
-    let copy = copy_term(slice, &mut dst).unwrap();
+    let copy = copy_term(slice, &mut dst);
     assert!(exact_eq(slice, copy));
     assert_eq!(size_object(slice), dst.used_words());
     assert_eq!(to_owned(slice).unwrap(), to_owned(copy).unwrap());
@@ -860,20 +851,20 @@ fn unaligned_sub_binary_orders_against_literal_binary() {
     arinsal_term::init_atom_table();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let aligned = builder.binary(&[1, 2, 3, 4]).unwrap();
+    let aligned = builder.binary(&[1, 2, 3, 4]);
     let mut backing = [0_u8; 65];
     for bit_index in 0..32 {
         let bit = ([1_u8, 2, 3, 4][bit_index / 8] >> (7 - bit_index % 8)) & 1;
         let target = bit_index + 3;
         backing[target / 8] |= bit << (7 - target % 8);
     }
-    let backing = builder.binary(&backing).unwrap();
+    let backing = builder.binary(&backing);
     let unaligned = builder.sub_binary(backing, 3, 32).unwrap();
-    let literal = builder.binary(&[1, 2, 3, 5]).unwrap();
+    let literal = builder.binary(&[1, 2, 3, 5]);
 
     assert_eq!(unaligned.header().unwrap() & 63, 0x24);
-    assert_eq!(cmp(unaligned, aligned), Ordering::Equal);
-    assert_eq!(cmp(unaligned, literal), Ordering::Less);
+    assert_eq!(cmp(unaligned, aligned), 0);
+    assert!(cmp(unaligned, literal) < 0);
 }
 
 #[test]
@@ -889,8 +880,8 @@ fn differential_binary_flat_size_for_matching_layouts() {
     };
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let small = builder.binary(&[1, 2, 3]).unwrap();
-    let large = builder.binary(&[1; 65]).unwrap();
+    let small = builder.binary(&[1, 2, 3]);
+    let large = builder.binary(&[1; 65]);
     assert_eq!(
         reference,
         vec![size_object(small) as u32, size_object(large) as u32]
@@ -903,13 +894,13 @@ fn offheap_sub_binary_retains_data_after_source_drops() {
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let mut source = VecHeap::new();
-    let source_binary = TermBuilder::new(&mut source).binary(&[0xab; 128]).unwrap();
+    let source_binary = TermBuilder::new(&mut source).binary(&[0xab; 128]);
     let slice = TermBuilder::new(&mut source)
         .sub_binary(source_binary, 3, 517)
         .unwrap();
     assert_eq!(slice.header().unwrap() & 63, 0x24);
     let mut copy_heap = VecHeap::new();
-    let copy = copy_term(slice, &mut copy_heap).unwrap();
+    let copy = copy_term(slice, &mut copy_heap);
     assert!(exact_eq(slice, copy));
     assert_eq!(size_object(slice), 8);
     assert_eq!(copy_heap.used_words(), 8);
@@ -917,9 +908,7 @@ fn offheap_sub_binary_retains_data_after_source_drops() {
     assert_eq!(copy_heap.used_words(), 8);
     // The copy still equals a fresh slice of the same bytes once its source is gone.
     let mut reference_heap = VecHeap::new();
-    let reference_binary = TermBuilder::new(&mut reference_heap)
-        .binary(&[0xab; 128])
-        .unwrap();
+    let reference_binary = TermBuilder::new(&mut reference_heap).binary(&[0xab; 128]);
     let reference = TermBuilder::new(&mut reference_heap)
         .sub_binary(reference_binary, 3, 517)
         .unwrap();
@@ -948,16 +937,12 @@ fn differential_term_order_two_thousand_terms() {
             0 => small(n - 1000),
             1 => builder.int_from_i128((1_i128 << (60 + n % 30)) + n as i128),
             2 => builder.float((n - 1000) as f64 / 7.0),
-            3 => builder
-                .binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8])
-                .unwrap(),
-            4 => builder.bitstring(&[((n as u8) & 31) << 3], 5).unwrap(),
+            3 => builder.binary(&[n as u8, (n >> 3) as u8, (n >> 8) as u8]),
+            4 => builder.bitstring(&[((n as u8) & 31) << 3], 5),
             5 => builder
                 .tuple(&[small(n % 97), small(n - 1000), ok])
                 .unwrap(),
-            6 => builder
-                .list_from_iter([small(n & 255), small((n >> 8) & 255), small(n)])
-                .unwrap(),
+            6 => builder.list_from_iter([small(n & 255), small((n >> 8) & 255), small(n)]),
             _ => builder
                 .flatmap_from_pairs(&[(small(n % 31), small(n)), (ok, small(-n))])
                 .unwrap(),
@@ -965,7 +950,7 @@ fn differential_term_order_two_thousand_terms() {
         terms.push(term);
     }
     let mut indices: Vec<usize> = (0..terms.len()).collect();
-    indices.sort_by(|&i, &j| cmp(terms[i], terms[j]).then(i.cmp(&j)));
+    indices.sort_by(|&i, &j| cmp(terms[i], terms[j]).cmp(&0).then(i.cmp(&j)));
     assert_eq!(
         indices.iter().map(|&i| i as u32).collect::<Vec<_>>(),
         reference
@@ -1159,11 +1144,7 @@ fn differential_integer_float_ordering_boundaries() {
     ];
     assert_eq!(reference.len(), pairs.len());
     for (index, (a, b)) in pairs.iter().enumerate() {
-        let actual = match cmp(*a, *b) {
-            Ordering::Less => 0,
-            Ordering::Equal => 1,
-            Ordering::Greater => 2,
-        };
+        let actual = (cmp(*a, *b).signum() + 1) as u32;
         assert_eq!(actual, reference[index], "numeric order case {index}");
     }
 }
@@ -1288,7 +1269,7 @@ fn to_owned_copies_aligned_unaligned_and_partial_byte_bitstrings() {
     let bytes: Vec<u8> = (0..=255).collect();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let whole = builder.binary(&bytes).unwrap();
+    let whole = builder.binary(&bytes);
     assert_eq!(to_owned(whole).unwrap(), OwnedTerm::Binary(bytes.clone()));
     let aligned = builder.sub_binary(whole, 8 * 10, 8 * 100).unwrap();
     assert_eq!(
@@ -1361,12 +1342,12 @@ fn bitstring_equality_compares_sizes_before_bits() {
     arinsal_term::init_atom_table();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
-    let four = builder.binary(&[1, 2, 3, 4]).unwrap();
-    let same = builder.binary(&[1, 2, 3, 4]).unwrap();
-    let other = builder.binary(&[1, 2, 3, 5]).unwrap();
-    let longer = builder.binary(&[1, 2, 3, 4, 0]).unwrap();
+    let four = builder.binary(&[1, 2, 3, 4]);
+    let same = builder.binary(&[1, 2, 3, 4]);
+    let other = builder.binary(&[1, 2, 3, 5]);
+    let longer = builder.binary(&[1, 2, 3, 4, 0]);
     // A byte-aligned sub-binary of equal bits is equal; a longer binary with the same prefix is not.
-    let backing = builder.binary(&[9, 1, 2, 3, 4, 9]).unwrap();
+    let backing = builder.binary(&[9, 1, 2, 3, 4, 9]);
     let aligned_slice = builder.sub_binary(backing, 8, 32).unwrap();
     // The same 32 bits at bit offset 3 exercise the unaligned comparison.
     let mut bits = [0_u8; 6];
@@ -1375,7 +1356,7 @@ fn bitstring_equality_compares_sizes_before_bits() {
         let target = bit_index + 3;
         bits[target / 8] |= bit << (7 - target % 8);
     }
-    let bits = builder.binary(&bits).unwrap();
+    let bits = builder.binary(&bits);
     let unaligned_slice = builder.sub_binary(bits, 3, 32).unwrap();
     assert!(exact_eq(four, same));
     assert!(exact_eq(four, aligned_slice));

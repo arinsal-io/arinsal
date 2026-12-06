@@ -74,12 +74,10 @@ pub(crate) fn deliver_data(
             let mut builder = TermBuilder::new(heap);
             let mut list = match data {
                 Some(bytes) if binary => builder.new_binary_from_data(bytes),
-                Some(bytes) => builder.bytes_to_list(bytes).expect("sized port data list"),
+                Some(bytes) => builder.bytes_to_list(bytes),
                 None => Term::NIL,
             };
-            list = builder
-                .bytes_to_list_with_tail(header, list)
-                .expect("sized port header list");
+            list = builder.bytes_to_list_with_tail(header, list);
             if let Some(eol) = line {
                 list = builder.tuple2(
                     Term::atom(if eol {
@@ -196,15 +194,11 @@ pub(crate) fn deliver_vec(
                 }
             } else {
                 for part in parts.iter().rev() {
-                    list = TermBuilder::new(heap)
-                        .bytes_to_list_with_tail(part.bytes, list)
-                        .expect("sized port data list");
+                    list = TermBuilder::new(heap).bytes_to_list_with_tail(part.bytes, list);
                 }
             }
             let mut builder = TermBuilder::new(heap);
-            list = builder
-                .bytes_to_list_with_tail(header, list)
-                .expect("sized port header list");
+            list = builder.bytes_to_list_with_tail(header, list);
             let data = builder.tuple2(Term::atom(arinsal_term::atoms::DATA), list);
             builder.tuple2(port_term, data)
         };

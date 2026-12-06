@@ -39,8 +39,7 @@ fn general_term_micro_gates() {
     }
     let mut variant_heap = ProcessHeap::with_words(131_136);
     let variant = TermBuilder::new(&mut variant_heap)
-        .list_from_iter((0..65_536).map(|n| Term::small(n * 3).unwrap()))
-        .unwrap();
+        .list_from_iter((0..65_536).map(|n| Term::small(n * 3).unwrap()));
     let mut destination = ProcessHeap::with_words(131_136);
     let (base, _) = destination.heap_cursor();
     let mut equality = Vec::new();
@@ -76,14 +75,14 @@ fn general_term_micro_gates() {
 
         let start = Instant::now();
         for _ in 0..100 {
-            black_box(copy_term(black_box(list), &mut destination).unwrap());
+            black_box(copy_term(black_box(list), &mut destination));
             destination.set_heap_top(base);
         }
         copying.push(start.elapsed().as_secs_f64() * 1e6 / 100.0);
 
         let start = Instant::now();
         for _ in 0..100 {
-            black_box(copy_term(black_box(variant), &mut destination).unwrap());
+            black_box(copy_term(black_box(variant), &mut destination));
             destination.set_heap_top(base);
         }
         variant_copying.push(start.elapsed().as_secs_f64() * 1e6 / 100.0);
@@ -129,17 +128,14 @@ fn equality_and_comparison_microbench_10m() {
         if let Some(value) = last {
             *values.last_mut().unwrap() = Term::small(value).unwrap();
         }
-        TermBuilder::new(heap).list_from_iter(values).unwrap()
+        TermBuilder::new(heap).list_from_iter(values)
     }
 
     fn sequence_first(heap: &mut VecHeap, count: usize) -> Term {
-        TermBuilder::new(heap)
-            .list_from_iter(
-                (0..count).map(|index| {
-                    Term::small(if index == 0 { 0 } else { index as i64 + 1 }).unwrap()
-                }),
-            )
-            .unwrap()
+        TermBuilder::new(heap).list_from_iter(
+            (0..count)
+                .map(|index| Term::small(if index == 0 { 0 } else { index as i64 + 1 }).unwrap()),
+        )
     }
 
     fn tuple(heap: &mut VecHeap, count: usize, last: Option<i64>) -> Term {
@@ -333,7 +329,7 @@ fn equality_and_comparison_microbench_10m() {
             case.name
         );
         similar_asserts::assert_eq!(
-            cmp_exact(case.compare.0, case.compare.1).is_eq(),
+            cmp_exact(case.compare.0, case.compare.1) == 0,
             false,
             "{} comparison pair must differ",
             case.name
@@ -377,11 +373,7 @@ fn equality_and_comparison_microbench_10m() {
                     rust_measure(case.equal.0, case.equal.1, |a, b| i32::from(loose_eq(a, b)))
                         - empty;
                 let order = rust_measure(case.compare.0, case.compare.1, |a, b| {
-                    match cmp_exact(a, b) {
-                        std::cmp::Ordering::Less => -1,
-                        std::cmp::Ordering::Equal => 0,
-                        std::cmp::Ordering::Greater => 1,
-                    }
+                    cmp_exact(a, b).signum() as i32
                 }) - empty;
                 (eq, loose, order)
             })

@@ -93,9 +93,7 @@ fn native_try_end_keeps_success_value_for_fun_call() {
         let mut vm = crate::common::node();
         crate::common::load_fixture(&mut vm, &std::fs::read(path).unwrap()).unwrap();
         let mut input_heap = vm.new_process();
-        let input = TermBuilder::new(&mut input_heap.heap)
-            .binary(&[1, 2, 3])
-            .unwrap();
+        let input = TermBuilder::new(&mut input_heap.heap).binary(&[1, 2, 3]);
         let actual = vm.eval_scheduled(MODULE, "run", &[input], 1).unwrap();
         println!("RESULT:{}", actual.text());
         arinsal_vm::erts_exit(0);

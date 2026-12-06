@@ -18,12 +18,10 @@ fn report(name: &str, iterations: usize, elapsed: std::time::Duration) {
 fn bits_bench_uses_raw_match_start() {
     const N: usize = 1_000_000;
     let mut heap = VecHeap::new();
-    let source = TermBuilder::new(&mut heap)
-        .binary(&[0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0])
-        .unwrap();
+    let source = TermBuilder::new(&mut heap).binary(&[0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]);
     let mut process = process_with_heap(16_384);
     for offset in [0usize, 3] {
-        let context = invoke_erts_bs_start_match_3(&mut process, source);
+        let context = invoke_erts_bs_start_match_3(&mut process.c_p(), source);
         let start = Instant::now();
         let mut sum = 0i64;
         for _ in 0..N {
@@ -53,7 +51,7 @@ fn bits_bench_uses_raw_match_start() {
     }
     report("put_integer", N, start.elapsed());
 
-    let mut writer = init_writable(&mut heap).unwrap();
+    let mut writer = init_writable(&mut heap);
     let start = Instant::now();
     for i in 0..N {
         writer = private_append(writer, &[i as u8], 8, &mut heap).unwrap();

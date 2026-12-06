@@ -8,10 +8,6 @@ impl Process {
     pub(crate) const COMMON_ID_OFFSET: usize =
         std::mem::offset_of!(Process, heap) + arinsal_term::ProcessHeap::COMMON_ID_OFFSET;
 
-    /// `offsetof(Process, psd)`.
-    // Port of erts/emulator/beam/erl_process.h (`erts_atomic_t psd`), OTP-29.1.1.
-    pub(crate) const PSD_OFFSET: usize = std::mem::offset_of!(Process, psd);
-
     /// `offsetof(Process, flags)`.
     // Port of erts/emulator/beam/erl_process.h (`Process.flags`), OTP-29.1.1.
     pub(crate) const P_FLAGS_OFFSET: usize = std::mem::offset_of!(Process, heap)
@@ -35,29 +31,12 @@ impl Process {
         &mut self.heap.abi
     }
 
-    /// erl_create_process: `p->group_leader` (an inherited leader is already installed in
-    /// the new heap) and the process's own probe into its struct, before it is published.
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
-    pub(crate) fn erl_create_process_probe(&mut self, probe: crate::SignalProbe) {
-        if self.heap.abi.group_leader == Term::NIL {
-            self.heap.abi.group_leader = self.self_pid().expect("assigned process pid").into();
-        }
-        self.set_signal_probe(Some(probe));
-    }
-
     // Port of erts/emulator/beam/erl_process.c:12723-12727 (erl_create_process), OTP-29.1.1.
     // `p->common.id` is already written by the process table (erts_ptab_new_element).
     pub(crate) fn init_in_place(&mut self) {
         self.bind_erts_prefix();
-        self.inbox.init_in_place();
+        self.msgq().init_in_place();
         self.sig_cont_mut().init_in_place();
-    }
-
-    // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1: the heap,
-    // off-heap list, message queue, dictionary and the link and monitor state are freed by
-    // the exiting scheduler, not when the last reference to the struct goes.
-    pub(crate) fn delete_process(&mut self) {
-        crate::proc_create::raw::free_delayed_process(self);
     }
 }
 
@@ -171,10 +150,7 @@ pub(crate) fn process_main(esdp: &ErtsSchedulerData) -> ! {
 pub(crate) fn dirty_scheduler_data() -> SchedulerData {
     let esdp = SchedulerData::dirty();
     esdp.dirty_shadow_process
-        .set(Some(crate::erl_nfunc_sched::erts_init_dirty_shadow_proc(
-            crate::erl_init::erts_runtime()
-                .expect("erl_init builds the runtime before init_scheduler_data"),
-        )));
+        .set(Some(crate::erl_nfunc_sched::erts_init_dirty_shadow_proc()));
     esdp
 }
 
@@ -208,7 +184,7 @@ pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
         } else {
             (crate::trace::SCHED_PROCS, "in")
         };
-    crate::trace::trace_sched_in(c_p.process(), flags, name);
+    crate::trace::trace_sched_in(c_p.proc_ptr(), flags, name);
     if crate::trace::is_traced_word(c_p.process().erts_trace_flags(), crate::trace::CALL) {
         crate::proc_create::raw::schedule_time_break(c_p, false);
     }
@@ -229,7 +205,19 @@ pub(crate) fn trace_schedule_out(c_p: &CP<'_>, state: u32, flags: u32) {
             (crate::trace::SCHED_PROCS, "out")
         };
     if crate::trace::is_traced_word(flags, class) {
-        crate::trace::trace_sched(c_p.process(), class, name);
+        crate::trace::trace_sched(c_p.proc_ptr(), class, name);
     }
     delay.continue_();
+}
+
+impl crate::CP<'_> {
+    /// erl_create_process: `p->group_leader` (an inherited leader is already installed in
+    /// the new heap; otherwise the process leads its own group), before it is published.
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
+    pub(crate) fn erl_create_process_group_leader(&mut self) {
+        if self.heap().abi.group_leader == Term::NIL {
+            let pid = self.process().self_pid().expect("assigned process pid");
+            self.heap_mut().abi.group_leader = pid.into();
+        }
+    }
 }

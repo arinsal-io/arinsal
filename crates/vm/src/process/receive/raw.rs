@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (receive helper), OTP-29.1.1.
 
 use super::{Ordering, Process, ReceiveHelper, SIG_HANDLE_REDS_MAX_PREFERED};
-use crate::{Incoming, psflg};
+use crate::psflg;
 
 impl Process {
     /// Fetch messages and handle signals until `loop_rec` can continue or schedule out.
@@ -17,25 +17,27 @@ impl Process {
         // SAFETY: loop_rec enters with MAIN held for c_p. Field borrows for fetch and peek
         // end before signal dispatch, which can temporarily release MAIN.
         unsafe {
-            let probe = crate::proc_create::raw::signal_probe(c_p);
+            let probe = crate::CP::bif_p(c_p.cast()).proc_ptr();
             loop {
                 if (*c_p).heap.abi.sig_qs.cont == 0 {
                     consumed_reds += 4;
                     left_reds -= 4;
-                    let input = probe.input();
+                    let input = probe.sig_inq();
                     let mut queue = input.lock_msgq();
                     super::super::sig_queue::raw::erts_proc_sig_fetch(
                         c_p,
                         input,
                         probe.trace_flags_word(),
-                        &mut queue,
+                        input.msgq(&mut queue),
                     );
-                    if let Some(message) = (*c_p).inbox.entries.peek_node() {
+                    if let Some(message) =
+                        crate::process::MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).peek_node()
+                    {
                         return (consumed_reds, ReceiveHelper::Message(message));
                     }
                     if (*c_p).heap.abi.sig_qs.cont == 0 {
                         // The wait or timeout instruction inherits ERTS_PROC_LOCK_MSGQ.
-                        Incoming::keep_receive_lock(queue);
+                        input.keep_receive_lock(queue);
                         return (consumed_reds, ReceiveHelper::Wait);
                     }
                     drop(queue);
@@ -62,7 +64,9 @@ impl Process {
                     (*c_p).heap.abi.current = std::ptr::null();
                     return (consumed_reds, ReceiveHelper::Exiting);
                 }
-                if let Some(message) = (*c_p).inbox.entries.peek_node() {
+                if let Some(message) =
+                    crate::process::MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).peek_node()
+                {
                     return (consumed_reds, ReceiveHelper::Message(message));
                 }
                 if left_reds <= 0 {

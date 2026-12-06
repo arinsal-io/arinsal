@@ -4,7 +4,6 @@
 //! failure is `BIF_ERROR`. A list insert traps to its own BIF with a magic-binary state.
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
-use crate::Process;
 use crate::bif_table::bif_args;
 use crate::db::{EtsError, Heir, InsertListInfo, Protection};
 use crate::natives::ets;
@@ -159,26 +158,15 @@ fn db_bif_fail_trap(
     reg: *mut u64,
     export: &'static arinsal_term::ExportEntry,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     // BIF_TRAP_EXPORT(bix) takes the BIF's own `arity` argument registers.
     match export.arity() {
-        1 => crate::natives::bif::bif_trap_export(process, export, &bif_args::<1>(reg)),
-        2 => crate::natives::bif::bif_trap_export(process, export, &bif_args::<2>(reg)),
-        3 => crate::natives::bif::bif_trap_export(process, export, &bif_args::<3>(reg)),
-        4 => crate::natives::bif::bif_trap_export(process, export, &bif_args::<4>(reg)),
+        1 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<1>(reg)),
+        2 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<2>(reg)),
+        3 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<3>(reg)),
+        4 => crate::natives::bif::bif_trap_export(p, export, &bif_args::<4>(reg)),
         arity => unreachable!("ETS BIF of arity {arity}"),
     }
-}
-
-// Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data), OTP-29.1.1.
-#[inline(always)]
-fn scheduler_reader_group(process: &mut Process) -> usize {
-    crate::erts_proc_sched_data(process, |_, esdp| {
-        esdp.scheduler_id()
-            .expect("ETS BIF executes on a normal scheduler")
-            - 1
-    })
-    .expect("ETS BIF executes in its process scheduler slice")
 }
 
 /// `ets_insert_2_list_driver`: start a list insert, or continue the one its state binary holds,
@@ -187,9 +175,8 @@ fn scheduler_reader_group(process: &mut Process) -> usize {
 fn ets_insert_2_list_driver<const NEW: bool>(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     x: [Term; 2],
-    group: usize,
 ) -> u64 {
     let [tid, list] = x;
     let state = list.magic_bin();
@@ -202,16 +189,14 @@ fn ets_insert_2_list_driver<const NEW: bool>(
             return crate::natives::bif::bif_badarg(c_p);
         };
         // erts_set_gc_state(p, 1)
-        process.set_gc_enabled(true);
+        p.set_gc_enabled(true);
         info.list
     } else {
         list
     };
-    match ets::insert_list(process, NEW, tid, objects, state.as_ref(), group) {
+    match ets::insert_list(p, NEW, tid, objects, state.as_ref()) {
         Ok(ets::ListInsert::Value(value)) => crate::native_hooks::raw(value),
-        Ok(ets::ListInsert::Trap(owner)) => {
-            trap_list(process, NEW, tid, owner, state.map(|_| list))
-        }
+        Ok(ets::ListInsert::Trap(owner)) => trap_list(p, NEW, tid, owner, state.map(|_| list)),
         Err(freason) => {
             // `ERTS_BIF_ERROR_TRAPPED2(p, freason, BIF_TRAP_EXPORT(bix), ctx->tid, ctx->list)`.
             crate::bif_table::set_bif_arg(reg, 1, objects);
@@ -227,21 +212,21 @@ fn ets_insert_2_list_driver<const NEW: bool>(
 #[cold]
 #[inline(never)]
 fn trap_list(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     insert_new: bool,
     tid: Term,
     owner: MagicBin,
     state_mref: Option<Term>,
 ) -> u64 {
     let state_mref = state_mref.unwrap_or_else(|| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         TermBuilder::new(&mut heap).magic_ref(owner)
     });
-    process.set_gc_enabled(false);
+    p.set_gc_enabled(false);
     // The slice is spent: BUMP_REDS to the end.
-    ets::bump_direct(process, isize::MAX);
+    ets::bump_direct(p, isize::MAX);
     crate::natives::bif::bif_trap_export(
-        process,
+        p,
         crate::bif_table::trap_export(insert_bif_number(insert_new)),
         &[tid, state_mref],
     )
@@ -270,19 +255,18 @@ pub(crate) extern "C" fn ets_insert_new_2(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_db.c (ets_insert_2, ets_insert_new_2), OTP-29.1.1.
 #[inline(always)]
 fn ets_insert<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [tid, objects] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
     let object = if objects == Term::NIL {
         None
     } else {
         let cons = ets::list_next(objects);
         if cons.is_some_and(|(_, tail)| tail != Term::NIL) || objects.is_magic_ref() {
-            return ets_insert_2_list_driver::<NEW>(c_p, reg, process, [tid, objects], group);
+            return ets_insert_2_list_driver::<NEW>(c_p, reg, p, [tid, objects]);
         }
         Some(cons.map_or(objects, |(head, _)| head))
     };
-    let result = ets::insert_object::<NEW>(process, tid, object, group);
+    let result = ets::insert_object::<NEW>(p, tid, object);
     finish(
         c_p,
         reg,
@@ -294,10 +278,9 @@ fn ets_insert<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
 /// `ets:lookup/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_lookup_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_lookup_2(process, x[0], x[1], group);
+    let result = ets::ets_lookup_2(p, x[0], x[1]);
     finish(
         c_p,
         reg,
@@ -309,10 +292,9 @@ pub(crate) extern "C" fn ets_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `ets:member/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_member_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_member_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_member_2(process, x[0], x[1], group);
+    let result = ets::ets_member_2(p, x[0], x[1]);
     finish(
         c_p,
         reg,
@@ -328,10 +310,9 @@ pub(crate) extern "C" fn ets_lookup_element_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<3>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_lookup_element_3(process, x[0], x[1], x[2], group);
+    let result = ets::ets_lookup_element_3(p, x[0], x[1], x[2]);
     finish(
         c_p,
         reg,
@@ -347,10 +328,9 @@ pub(crate) extern "C" fn ets_lookup_element_4(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<4>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_lookup_element_4(process, x[0], x[1], x[2], x[3], group);
+    let result = ets::ets_lookup_element_4(p, x[0], x[1], x[2], x[3]);
     finish(
         c_p,
         reg,
@@ -362,24 +342,23 @@ pub(crate) extern "C" fn ets_lookup_element_4(
 /// `erlang:match_spec_test/3`.
 // Port of erts/emulator/beam/erl_db_util.c (match_spec_test_3), OTP-29.1.1.
 pub(crate) extern "C" fn match_spec_test_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [against, specification, dialect] = bif_args::<3>(reg);
-    let result = ets::match_spec_test(process, against, specification, dialect);
+    let result = ets::match_spec_test(p, against, specification, dialect);
     finish_no_trap(c_p, result)
 }
 
 /// `erts_internal:ets_super_user/1`.
 // Port of erts/emulator/beam/erl_db.c (erts_internal_ets_super_user_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_super_user_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [flag] = bif_args::<1>(reg);
     let enabled = match flag.as_atom() {
         Some(atoms::TRUE) => true,
         Some(atoms::FALSE) => false,
         _ => return crate::natives::bif::bif_badarg(c_p),
     };
-    process
-        .heap
+    p.heap_mut()
         .set_flag(arinsal_term::pflags::F_ETS_SUPER_USER, enabled);
     crate::native_hooks::raw(Term::atom(atoms::OK))
 }
@@ -387,25 +366,20 @@ pub(crate) extern "C" fn ets_super_user_1(c_p: *mut ProcessHeader, reg: *mut u64
 /// `ets:new/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [name, options] = bif_args::<2>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        ets::ets_new_2(process, esdp, name, options)
-    })
-    .expect("ets:new runs on a normal scheduler");
+    let result = crate::erts_proc_sched_data(p, |p, esdp| ets::ets_new_2(p, esdp, name, options))
+        .expect("ets:new runs on a normal scheduler");
     finish_no_trap(c_p, result)
 }
 
 /// `ets:delete/1`.
 // Port of erts/emulator/beam/erl_db.c (ets_delete_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [target] = bif_args::<1>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        crate::erts_get_current_process(esdp, |c_p| ets::ets_delete_1(process, c_p, esdp, target))
-            .expect("a table is deleted by the current process")
-    })
-    .expect("ets:delete runs on a normal scheduler");
+    let result = crate::erts_proc_sched_data(p, |p, esdp| ets::ets_delete_1(p, esdp, target))
+        .expect("ets:delete runs on a normal scheduler");
     finish(
         c_p,
         reg,
@@ -416,10 +390,9 @@ pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `ets:delete/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_delete_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_delete_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [target, key] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_delete_2(process, target, key, group);
+    let result = ets::ets_delete_2(p, target, key);
     finish(
         c_p,
         reg,
@@ -434,10 +407,9 @@ pub(crate) extern "C" fn ets_internal_delete_all_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [target, count] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_internal_delete_all_2(process, target, count, group);
+    let result = ets::ets_internal_delete_all_2(p, target, count);
     finish(
         c_p,
         reg,
@@ -452,15 +424,14 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         let binaries = table.lookup_binary_info(x[1], &mut heap)?;
-        Ok(TermBuilder::new(&mut heap).list_from_iter(binaries)?)
+        Ok(TermBuilder::new(&mut heap).list_from_iter(binaries))
     })
-    .map_err(|error| ets::binary_info_err(&mut process.heap, error));
+    .map_err(|error| ets::binary_info_err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -476,16 +447,15 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
 /// `erts_internal:ets_raw_first/1`.
 // Port of erts/emulator/beam/erl_db.c (`erts_internal_ets_raw_first_1`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         Ok(table
             .raw_first(&mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -497,16 +467,15 @@ pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64,
 /// `erts_internal:ets_raw_next/2`.
 // Port of erts/emulator/beam/erl_db.c (`erts_internal_ets_raw_next_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         Ok(table
             .raw_next(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -518,14 +487,13 @@ pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `ets:whereis/1`.
 // Port of erts/emulator/beam/erl_db.c (`ets_whereis_1`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
     let result = if x[0].as_atom().is_some() {
-        let group = scheduler_reader_group(process);
-        ets::db_get_info_table(process, x[0], group, |table, process| {
+        ets::db_get_info_table(p, x[0], |table, p| {
             Ok(table
                 .common()
-                .tid_term(&mut ProcessHeapHandle(&mut process.heap)))
+                .tid_term(&mut ProcessHeapHandle(p.heap_mut())))
         })
     } else {
         Err(ets::badarg())
@@ -541,18 +509,17 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, _
 /// `ets:slot/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_slot_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         let slot = usize::try_from(x[1].as_small().ok_or(EtsError::BadArg)?)
             .map_err(|_| EtsError::BadArg)?;
         Ok(table
             .slot(slot, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -564,16 +531,15 @@ pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `ets:first/1`.
 // Port of erts/emulator/beam/erl_db.c (`ets_first_1`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         Ok(table
             .edge(false, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -585,16 +551,15 @@ pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 /// `ets:last/1`.
 // Port of erts/emulator/beam/erl_db.c (`ets_last_1`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         Ok(table
             .edge(true, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -606,11 +571,10 @@ pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `ets:next/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_next_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         if ets::end_of_table(x[1]) {
             return Err(EtsError::BadArg);
         }
@@ -618,7 +582,7 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             .next(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -630,11 +594,10 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `ets:prev/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_prev_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         if ets::end_of_table(x[1]) {
             return Err(EtsError::BadArg);
         }
@@ -642,7 +605,7 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             .prev(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -654,15 +617,13 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `ets:rename/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_rename_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
     let result = (|| {
         let Some(new_name) = x[1].as_atom() else {
             return ets::db_get_table(
-                process,
+                p,
                 x[0],
-                group,
                 true,
                 |table| ets::TableGuard::Read(table.read()),
                 |_, _, _| Err(EtsError::BadArg),
@@ -676,9 +637,8 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
             };
             let names = crate::raw::ets::lock_rename_names(old_name, new_name);
             let named = ets::db_get_table(
-                process,
+                p,
                 x[0],
-                group,
                 true,
                 |table| ets::TableGuard::Write(table.write()),
                 |shared, table, _| {
@@ -692,7 +652,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     })()
     .map_err(|error| match error {
         EtsError::NameTaken => ets::badarg(),
-        error => ets::err(&mut process.heap, error),
+        error => ets::err(p.heap_mut(), error),
     });
     finish(
         c_p,
@@ -705,10 +665,10 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `ets:info/1`.
 // Port of erts/emulator/beam/erl_db.c (`ets_info_1`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        Ok(ets::info_counters(process, esdp, &x)?.expect("ets:info/1 always reads counters"))
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+        Ok(ets::info_counters(p, esdp, &x)?.expect("ets:info/1 always reads counters"))
     })
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
     finish(
@@ -722,18 +682,18 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `ets:info/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_info_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
     if x[1] == Term::atom(atoms::BINARY) {
-        return crate::natives::bif::bif_trap_export(process, ets_info_binary_export(), &[x[0]]);
+        return crate::natives::bif::bif_trap_export(p, ets_info_binary_export(), &[x[0]]);
     }
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        if let Some(value) = ets::info_counters(process, esdp, &x)? {
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+        if let Some(value) = ets::info_counters(p, esdp, &x)? {
             return Ok(value);
         }
-        ets::db_get_info_table(process, x[0], esdp.no() - 1, |table, process| {
+        ets::db_get_info_table(p, x[0], |table, p| {
             let key = x[1].as_atom().ok_or_else(ets::badarg)?;
-            let mut heap = ProcessHeapHandle(&mut process.heap);
+            let mut heap = ProcessHeapHandle(p.heap_mut());
             table
                 .info_item(table.common(), key, Term::atom(atoms::NONAME), &mut heap)
                 .map_err(|error| ets::err(&mut *heap.0, error))
@@ -751,15 +711,13 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `ets:setopts/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_setopts_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
     let result = ets::db_get_write_table(
-        process,
+        p,
         x[0],
-        group,
         |table| ets::TableGuard::Write(table.write()),
-        |table, process| {
+        |table, p| {
             let mut fakelist = [0_u64; 2];
             let mut tail = if x[1].classify() == TermKind::Tuple {
                 arinsal_term::cons_at(fakelist.as_mut_ptr(), x[1], Term::NIL)
@@ -803,13 +761,12 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
                     return Err(EtsError::BadArg);
                 }
             }
-            if tail != Term::NIL || ets::direct_caller(process) != Some(table.owner()) {
+            if tail != Term::NIL || ets::direct_caller(p.process()) != Some(table.owner()) {
                 return Err(EtsError::BadArg);
             }
             let heir = heir.map(|heir| {
                 heir.and_then(|(pid, pid_term, data)| {
-                    process
-                        .runtime
+                    crate::erl_init::erts_globals()
                         .scheduler()
                         .expect("ETS runs on a scheduler")
                         .heir_started_interval(pid)
@@ -825,7 +782,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
             Ok(Term::atom(atoms::TRUE))
         },
     )
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -837,10 +794,9 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
 /// `ets:take/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_take_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_take_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_take_2(process, x[0], x[1], group);
+    let result = ets::ets_take_2(p, x[0], x[1]);
     finish(
         c_p,
         reg,
@@ -856,17 +812,16 @@ pub(crate) extern "C" fn ets_first_lookup_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         match table.edge_lookup(false, &mut heap)? {
             None => Ok(Term::atom(atoms::EOT)),
             Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
         }
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -878,17 +833,16 @@ pub(crate) extern "C" fn ets_first_lookup_1(
 /// `ets:last_lookup/1`.
 // Port of erts/emulator/beam/erl_db.c (`ets_last_lookup_1`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         match table.edge_lookup(true, &mut heap)? {
             None => Ok(Term::atom(atoms::EOT)),
             Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
         }
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -900,11 +854,10 @@ pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u6
 /// `ets:next_lookup/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_next_lookup_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         if ets::end_of_table(x[1]) {
             return Err(EtsError::BadArg);
         }
@@ -913,7 +866,7 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
             Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
         }
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -925,11 +878,10 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
 /// `ets:prev_lookup/2`.
 // Port of erts/emulator/beam/erl_db.c (`ets_prev_lookup_2`), OTP-29.1.1.
 pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = ets::db_get_read_table(p, x[0], |table, p| {
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         if ets::end_of_table(x[1]) {
             return Err(EtsError::BadArg);
         }
@@ -938,7 +890,7 @@ pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
             Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
         }
     })
-    .map_err(|error| ets::err(&mut process.heap, error));
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -954,33 +906,25 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
     let result = (|| {
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
+        let caller = ets::direct_caller(p.process()).ok_or_else(ets::badarg)?;
         if x[1] == Term::atom(atoms::TRUE) {
-            ets::db_get_read_table(process, x[0], group, |table, process| {
-                Ok(ets::fix_table(process, &table, table.common(), caller))
+            ets::db_get_read_table(p, x[0], |table, p| {
+                Ok(ets::fix_table(p, &table, table.common(), caller))
             })
-            .map_err(|error| ets::err(&mut process.heap, error))??;
+            .map_err(|error| ets::err(p.heap_mut(), error))??;
         } else {
-            ets::db_get_table(
-                process,
-                x[0],
-                group,
-                false,
-                ets::db_lock_write_rec,
-                |_, table, process| {
-                    if x[1] != Term::atom(atoms::FALSE) {
-                        return Err(EtsError::BadArg);
-                    }
-                    ets::with_current_fixed_tables(&process.psd, |process_fixations| {
-                        ets::unfix_table_locked(table, caller, process_fixations)
-                    })
-                },
-            )
-            .map_err(|error| ets::err(&mut process.heap, error))?;
+            ets::db_get_table(p, x[0], false, ets::db_lock_write_rec, |_, table, p| {
+                if x[1] != Term::atom(atoms::FALSE) {
+                    return Err(EtsError::BadArg);
+                }
+                ets::with_current_fixed_tables(p.process().psd(), |process_fixations| {
+                    ets::unfix_table_locked(table, caller, process_fixations)
+                })
+            })
+            .map_err(|error| ets::err(p.heap_mut(), error))?;
         }
         Ok(Term::atom(atoms::TRUE))
     })();
@@ -999,18 +943,16 @@ pub(crate) extern "C" fn ets_delete_object_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result =
-        ets::db_get_write_table(process, x[0], group, ets::db_lock_write_rec, |table, _| {
-            match table {
-                ets::TableGuard::Read(table) => table.delete_object_shared(x[1])?,
-                ets::TableGuard::Write(table) => table.delete_object(x[1])?,
-            }
-            Ok(Term::atom(atoms::TRUE))
-        })
-        .map_err(|error| ets::err(&mut process.heap, error));
+    let result = ets::db_get_write_table(p, x[0], ets::db_lock_write_rec, |table, _| {
+        match table {
+            ets::TableGuard::Read(table) => table.delete_object_shared(x[1])?,
+            ets::TableGuard::Write(table) => table.delete_object(x[1])?,
+        }
+        Ok(Term::atom(atoms::TRUE))
+    })
+    .map_err(|error| ets::err(p.heap_mut(), error));
     finish(
         c_p,
         reg,
@@ -1022,14 +964,11 @@ pub(crate) extern "C" fn ets_delete_object_2(
 /// `ets:give_away/3`.
 // Port of erts/emulator/beam/erl_db.c (ets_give_away_3), OTP-29.1.1.
 pub(crate) extern "C" fn ets_give_away_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let esdp = process.scheduler_data.addr();
+    let p = &mut crate::CP::bif_p(c_p);
+    let esdp = p.process().scheduler_data().addr();
     let [target, recipient, gift] = bif_args::<3>(reg);
     let result = crate::erts_proc_sched_data_addr(esdp, |esdp| {
-        crate::erts_get_current_process(esdp, |caller| {
-            ets::ets_give_away(c_p, caller, esdp, target, recipient, gift)
-        })
-        .expect("ets:give_away runs on the current process")
+        ets::ets_give_away(c_p, esdp, target, recipient, gift)
     })
     .expect("ets:give_away runs on a normal scheduler");
     finish(
@@ -1041,16 +980,16 @@ pub(crate) extern "C" fn ets_give_away_3(c_p: *mut ProcessHeader, reg: *mut u64,
 }
 // Port of erts/emulator/beam/erl_db.c (DB_GET_TABLE and db_bif_fail), OTP-29.1.1.
 macro_rules! db_bif {
-    ($name:ident, $function:literal, $arity:literal, |$process:ident, $args:pat_param| $body:expr) => {
-        db_bif!($name, $function, $arity, |$process, $args| $body, || {
+    ($name:ident, $function:literal, $arity:literal, |$p:ident, $args:pat_param| $body:expr) => {
+        db_bif!($name, $function, $arity, |$p, $args| $body, || {
             const BIF: usize = crate::bif_table::bif_index("ets", $function, $arity);
             crate::bif_table::trap_export(BIF)
         });
     };
-    ($name:ident, $function:literal, $arity:literal, |$process:ident, $args:pat_param| $body:expr, $export:expr) => {
+    ($name:ident, $function:literal, $arity:literal, |$p:ident, $args:pat_param| $body:expr, $export:expr) => {
         #[doc = concat!("ETS BIF body for ", $function, ".")]
         pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-            let $process = crate::proc_create::raw::process_from_header(c_p);
+            let $p = &mut crate::CP::bif_p(c_p);
             let $args = bif_args::<$arity>(reg);
             let result = $body;
             finish(c_p, reg, $export, result)
@@ -1060,10 +999,9 @@ macro_rules! db_bif {
 
 // Port of erts/emulator/beam/erl_db.c (ets_select1), OTP-29.1.1.
 fn ets_select1<const BIF: usize>(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [continuation] = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select1(process, group, continuation, false);
+    let result = ets::ets_select1(p, continuation, false);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
 
@@ -1076,10 +1014,9 @@ pub(crate) extern "C" fn ets_select_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `ets:select/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_select_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select2(process, group, table, spec, None, false, false);
+    let result = ets::ets_select2(p, table, spec, None, false, false);
     const BIF: usize = crate::bif_table::bif_index("ets", "select", 2);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1087,10 +1024,9 @@ pub(crate) extern "C" fn ets_select_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `ets:select/3`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_3), OTP-29.1.1.
 pub(crate) extern "C" fn ets_select_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec, count] = bif_args::<3>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select2(process, group, table, spec, Some(count), false, false);
+    let result = ets::ets_select2(p, table, spec, Some(count), false, false);
     const BIF: usize = crate::bif_table::bif_index("ets", "select", 3);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1112,10 +1048,9 @@ pub(crate) extern "C" fn ets_select_reverse_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select2(process, group, table, spec, None, true, false);
+    let result = ets::ets_select2(p, table, spec, None, true, false);
     const BIF: usize = crate::bif_table::bif_index("ets", "select_reverse", 2);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1127,10 +1062,9 @@ pub(crate) extern "C" fn ets_select_reverse_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec, count] = bif_args::<3>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select2(process, group, table, spec, Some(count), true, false);
+    let result = ets::ets_select2(p, table, spec, Some(count), true, false);
     const BIF: usize = crate::bif_table::bif_index("ets", "select_reverse", 3);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1144,10 +1078,9 @@ pub(crate) extern "C" fn ets_match_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 /// `ets:match/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_match_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_match_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, pattern] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_match(process, group, table, pattern, None, false);
+    let result = ets::ets_match(p, table, pattern, None, false);
     const BIF: usize = crate::bif_table::bif_index("ets", "match", 2);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1155,10 +1088,9 @@ pub(crate) extern "C" fn ets_match_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 /// `ets:match/3`.
 // Port of erts/emulator/beam/erl_db.c (ets_match_3), OTP-29.1.1.
 pub(crate) extern "C" fn ets_match_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, pattern, count] = bif_args::<3>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_match(process, group, table, pattern, Some(count), false);
+    let result = ets::ets_match(p, table, pattern, Some(count), false);
     const BIF: usize = crate::bif_table::bif_index("ets", "match", 3);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1180,10 +1112,9 @@ pub(crate) extern "C" fn ets_match_object_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, pattern] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_match(process, group, table, pattern, None, true);
+    let result = ets::ets_match(p, table, pattern, None, true);
     const BIF: usize = crate::bif_table::bif_index("ets", "match_object", 2);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1195,10 +1126,9 @@ pub(crate) extern "C" fn ets_match_object_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, pattern, count] = bif_args::<3>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_match(process, group, table, pattern, Some(count), true);
+    let result = ets::ets_match(p, table, pattern, Some(count), true);
     const BIF: usize = crate::bif_table::bif_index("ets", "match_object", 3);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1209,20 +1139,19 @@ pub(crate) extern "C" fn ets_match_spec_compile_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [spec] = bif_args::<1>(reg);
-    let result = ets::ets_match_spec_compile(process, spec);
+    let result = ets::ets_match_spec_compile(p, spec);
     finish_no_trap(c_p, result)
 }
 
 /// `ets:is_compiled_ms/1`.
 // Port of erts/emulator/beam/erl_db.c (ets_is_compiled_ms_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_is_compiled_ms_1(
-    c_p: *mut ProcessHeader,
+    _c_p: *mut ProcessHeader,
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let _ = crate::proc_create::raw::process_from_header(c_p);
     let [reference] = bif_args::<1>(reg);
     crate::native_hooks::raw(ets::ets_is_compiled_ms(reference))
 }
@@ -1333,10 +1262,10 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let reference = crate::erts_proc_sched_data(process, |process, esdp| {
+    let p = &mut crate::CP::bif_p(c_p);
+    let reference = crate::erts_proc_sched_data(p, |p, esdp| {
         let refn = esdp.erts_sched_make_ref_in_array();
-        let reference = Term::local_ref(&mut ProcessHeapHandle(&mut process.heap), refn);
+        let reference = Term::local_ref(&mut ProcessHeapHandle(p.heap_mut()), refn);
         let request = crate::raw::ets::EtsAllRequest::new(
             crate::erts_current_proc_ref(esdp),
             refn,
@@ -1383,9 +1312,9 @@ pub(crate) extern "C" fn ets_match_spec_run_r_3(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [objects, compiled, accumulator] = bif_args::<3>(reg);
-    let result = ets::ets_match_spec_run_r(process, objects, compiled, accumulator);
+    let result = ets::ets_match_spec_run_r(p, objects, compiled, accumulator);
     finish_no_trap(c_p, result)
 }
 
@@ -1396,10 +1325,9 @@ pub(crate) extern "C" fn ets_select_count_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec] = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select2(process, group, table, spec, None, false, true);
+    let result = ets::ets_select2(p, table, spec, None, false, true);
     const BIF: usize = crate::bif_table::bif_index("ets", "select_count", 2);
     finish(c_p, reg, || crate::bif_table::trap_export(BIF), result)
 }
@@ -1411,16 +1339,10 @@ pub(crate) extern "C" fn ets_internal_select_delete_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec] = bif_args::<2>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        ets::ets_select_modify(
-            process,
-            esdp,
-            table,
-            Some(spec),
-            crate::db::SelectModify::Delete,
-        )
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+        ets::ets_select_modify(p, esdp, table, Some(spec), crate::db::SelectModify::Delete)
     })
     .expect("ETS select runs on a normal scheduler");
     const BIF: usize = crate::bif_table::bif_index("ets", "internal_select_delete", 2);
@@ -1434,16 +1356,10 @@ pub(crate) extern "C" fn ets_select_replace_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [table, spec] = bif_args::<2>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        ets::ets_select_modify(
-            process,
-            esdp,
-            table,
-            Some(spec),
-            crate::db::SelectModify::Replace,
-        )
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+        ets::ets_select_modify(p, esdp, table, Some(spec), crate::db::SelectModify::Replace)
     })
     .expect("ETS select runs on a normal scheduler");
     const BIF: usize = crate::bif_table::bif_index("ets", "select_replace", 2);
@@ -1457,16 +1373,10 @@ pub(crate) extern "C" fn ets_select_delete_trap_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [continuation] = bif_args::<1>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
-        ets::ets_select_modify(
-            process,
-            esdp,
-            continuation,
-            None,
-            crate::db::SelectModify::Delete,
-        )
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+        ets::ets_select_modify(p, esdp, continuation, None, crate::db::SelectModify::Delete)
     })
     .expect("ETS select runs on a normal scheduler");
     finish(c_p, reg, ets_select_delete_trap_export, result)
@@ -1479,11 +1389,11 @@ pub(crate) extern "C" fn ets_replace_trap_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [continuation] = bif_args::<1>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
         ets::ets_select_modify(
-            process,
+            p,
             esdp,
             continuation,
             None,
@@ -1500,8 +1410,7 @@ db_bif!(ets_update_element_3, "update_element", 3, |p,
     key,
     ops,
 ]| {
-    let group = scheduler_reader_group(p);
-    ets::ets_update_element(p, table, key, ops, None, group)
+    ets::ets_update_element(p, table, key, ops, None)
 });
 db_bif!(ets_update_element_4, "update_element", 4, |p,
                                                     [
@@ -1510,8 +1419,7 @@ db_bif!(ets_update_element_4, "update_element", 4, |p,
     ops,
     default,
 ]| {
-    let group = scheduler_reader_group(p);
-    ets::ets_update_element(p, table, key, ops, Some(default), group)
+    ets::ets_update_element(p, table, key, ops, Some(default))
 });
 
 // Port of erts/emulator/beam/erl_db.c (ets_update_counter_3/4), OTP-29.1.1.
@@ -1521,8 +1429,7 @@ db_bif!(ets_update_counter_3, "update_counter", 3, |p,
     key,
     ops,
 ]| {
-    let group = scheduler_reader_group(p);
-    ets::ets_update_counter(p, table, key, ops, None, group)
+    ets::ets_update_counter(p, table, key, ops, None)
 });
 db_bif!(ets_update_counter_4, "update_counter", 4, |p,
                                                     [
@@ -1531,30 +1438,23 @@ db_bif!(ets_update_counter_4, "update_counter", 4, |p,
     ops,
     default,
 ]| {
-    let group = scheduler_reader_group(p);
-    ets::ets_update_counter(p, table, key, ops, Some(default), group)
+    ets::ets_update_counter(p, table, key, ops, Some(default))
 });
 
 /// `ets:delete_trap/1`, the hidden export `ets:delete/1` traps to.
 // Port of erts/emulator/beam/erl_db.c (ets_delete_trap, free_table_continue), OTP-29.1.1.
 pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [state] = bif_args::<1>(reg);
-    let initial = process.heap.abi.fcalls.max(0) as isize;
+    let initial = p.heap().abi.fcalls.max(0) as isize;
     let mut reds = initial;
     let deleting = crate::raw::ets::delete_trap_table(state);
-    crate::erts_proc_sched_data_ref(process, |esdp| {
-        crate::erts_get_current_process(esdp, |owner| {
-            ets::free_table_continue(owner, &deleting, &mut reds);
-        })
-        .expect("ets_delete_trap runs for the table owner");
-    })
-    .expect("ets_delete_trap runs on a normal scheduler");
+    ets::free_table_continue(p.process(), &deleting, &mut reds);
     if reds < 0 {
-        ets::bump_direct(process, isize::MAX);
-        crate::natives::bif::bif_trap_export(process, ets_delete_trap_export(), &[state])
+        ets::bump_direct(p, isize::MAX);
+        crate::natives::bif::bif_trap_export(p, ets_delete_trap_export(), &[state])
     } else {
-        ets::bump_direct(process, initial - reds);
+        ets::bump_direct(p, initial - reds);
         crate::native_hooks::raw(Term::atom(atoms::TRUE))
     }
 }
@@ -1562,20 +1462,18 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
 /// Continue a trapped hash `ets:select`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_trap_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_select_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [continuation] = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select1(process, group, continuation, false);
+    let result = ets::ets_select1(p, continuation, false);
     finish(c_p, reg, ets_select_trap_export, result)
 }
 
 /// Continue a trapped `ets:select_count/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_select_count_1), OTP-29.1.1.
 pub(crate) extern "C" fn ets_count_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [continuation] = bif_args::<1>(reg);
-    let group = scheduler_reader_group(process);
-    let result = ets::ets_select1(process, group, continuation, true);
+    let result = ets::ets_select1(p, continuation, true);
     finish(c_p, reg, ets_count_trap_export, result)
 }
 
@@ -1587,9 +1485,9 @@ const CONTEXT_REDS: i64 = 4_000;
 /// `{Result, Continuation}`; trap to itself every 40000 cells.
 // Port of erts/emulator/beam/erl_db_tree.c (ets_select_reverse), OTP-29.1.1.
 pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [a1, a2, a3] = bif_args::<3>(reg);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     if a1 == Term::NIL {
         return match TermBuilder::new(&mut heap).tuple(&[a2, a3]) {
             Ok(pair) => crate::native_hooks::raw(pair),
@@ -1603,9 +1501,9 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _
     while let Some((head, tail)) = unsafe { list.cons_ref() } {
         max_iter -= 1;
         if max_iter == 0 {
-            ets::bump_direct(process, isize::MAX);
+            ets::bump_direct(p, isize::MAX);
             return crate::natives::bif::bif_trap_export(
-                process,
+                p,
                 crate::natives::ets::ets_reverse_export(),
                 &[list, result, a3],
             );
@@ -1616,8 +1514,8 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _
     if list != Term::NIL {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    ets::bump_direct(process, (CONTEXT_REDS - max_iter / 10) as isize);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    ets::bump_direct(p, (CONTEXT_REDS - max_iter / 10) as isize);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     match TermBuilder::new(&mut heap).tuple(&[result, a3]) {
         Ok(pair) => crate::native_hooks::raw(pair),
         Err(_) => crate::natives::bif::bif_system_limit(c_p),

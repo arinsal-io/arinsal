@@ -39,7 +39,7 @@ pub(in crate::process) fn erts_alloc_message_heap_state(
             ) {
                 return false;
             }
-            on_heap(&mut (*c_p).heap, &mut (*c_p).psd);
+            on_heap(&mut (*c_p).heap, &mut *crate::Process::psd_at(c_p));
         }
         true
     };

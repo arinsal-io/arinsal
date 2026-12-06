@@ -1346,18 +1346,6 @@ impl HashStorage {
         Some(slot)
     }
 
-    /// `with_objects_hash` in reader group `group`.
-    #[inline]
-    pub(super) fn with_objects_hash_at<R>(
-        &self,
-        hvalue: u64,
-        group: usize,
-        visit: impl FnOnce(HashIter<'_>) -> R,
-    ) -> R {
-        let lock = self.locks.read_at(hvalue as usize, group);
-        self.with_objects_locked(hvalue, &lock, visit)
-    }
-
     // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash, RLOCK_HASH), OTP-29.1.1.
     #[inline(always)]
     fn with_objects_locked<R>(

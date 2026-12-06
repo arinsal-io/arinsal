@@ -1,4 +1,4 @@
-//! Dirty jobs executed without the process's task cell (the erts main process lock), so
+//! Dirty jobs executed without the process's main lock (`ERTS_PROC_LOCK_MAIN`), so
 //! the dirty signal handler processes can handle the process's signals meanwhile.
 //!
 //! Port of erts/emulator/beam/erl_nif.c:426 (erts_call_dirty_nif) and bif.c:5760
@@ -12,7 +12,7 @@ use crate::Process;
 /// What a dirty job hands back to its process.
 pub(crate) enum DirtyDone {
     Nif(arinsal_term::Term, arinsal_nif::ErlNifEnv, *mut Process),
-    Bif(crate::natives::bif::DirtyBifDone, Box<Process>),
+    Bif(crate::natives::bif::DirtyBifDone, crate::EmptyProcess),
 }
 
 /// Whether the process whose NIF is running is exiting.

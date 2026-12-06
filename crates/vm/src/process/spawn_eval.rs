@@ -52,43 +52,55 @@ impl Runtime {
                 .saturating_add(group_leader_words),
             min_heap,
         );
-        let mut child =
-            Process::with_spawn_registers_sized(self, args.len().max(3), heap_words, min_heap);
         let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
-        child.heap.set_flag(
-            arinsal_term::pflags::F_ASYNC_DIST,
-            flags & crate::erl_process::SPO_ASYNC_DIST != 0,
-        );
-        if flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
-            child.init_off_heap_msgq();
-        }
-        child.heap.abi.group_leader = arinsal_term::copy_struct(
-            group_leader,
-            &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
-            group_leader_words,
-        )
-        .expect("sized distributed child group leader");
-        let copied_args = arinsal_term::copy_struct_litopt(
-            decoded_args,
-            &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
-            arg_size,
-            &literals,
-        )
-        .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?;
-        // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process),
-        // OTP-29.1.1: copy the external parent PID onto the child heap.
-        child.heap.abi.parent = arinsal_term::copy_struct(
-            parent,
-            &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
-            arinsal_term::size_object(parent),
-        )
-        .expect("copy the parent PID into the child heap");
-        drop(decoded);
         let scheduler = self.scheduler()?;
         let mut spawned = scheduler
-            .spawn_unscheduled_try_init(
-                || Ok(child),
+            .spawn_unscheduled_init(
+                // alloc_process: the fields are written into the allocated struct, with the
+                // initial heap at its final size.
+                |slot| {
+                    crate::proc_create::raw::initialize_spawned(
+                        slot,
+                        3,
+                        heap_words,
+                        min_heap,
+                        crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
+                    )
+                },
                 |_, child| {
+                    // ERTS_SET_DEFAULT_SPAWN_OPTS: erts_max_gen_gcs and H_MAX_SIZE.
+                    child.heap_mut().set_fullsweep_after(
+                        crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16,
+                    );
+                    child.set_max_heap(crate::erl_gc::max_heap_size());
+                    child.heap_mut().set_flag(
+                        arinsal_term::pflags::F_ASYNC_DIST,
+                        flags & crate::erl_process::SPO_ASYNC_DIST != 0,
+                    );
+                    if flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
+                        child.init_off_heap_msgq();
+                    }
+                    child.heap_mut().abi.group_leader = arinsal_term::copy_struct(
+                        group_leader,
+                        &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
+                        group_leader_words,
+                    )
+                    .expect("sized distributed child group leader");
+                    let copied_args = arinsal_term::copy_struct_litopt(
+                        decoded_args,
+                        &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
+                        arg_size,
+                        &literals,
+                    )
+                    .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?;
+                    // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process),
+                    // OTP-29.1.1: copy the external parent PID onto the child heap.
+                    child.heap_mut().abi.parent = arinsal_term::copy_struct(
+                        parent,
+                        &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
+                        arinsal_term::size_object(parent),
+                    )
+                    .expect("copy the parent PID into the child heap");
                     // erl_create_process: every MFA starts at beam_run_process, which
                     // applies X0..X2 through the export.
                     child.start_at_run_process(module_atom, function_atom, copied_args, arity)
@@ -102,7 +114,11 @@ impl Runtime {
                     VmError::Unsupported(format!("spawn: {error}"))
                 }
             })?;
+        drop(decoded);
         let pid = spawned.pid();
+        // `erts_proc_unlock(p, locks & ERTS_PROC_LOCKS_ALL_MINOR)` before the remote link and
+        // monitor are made (erl_process.c:13059), OTP-29.1.1.
+        spawned.unlock_minor(crate::process_lock::ERTS_PROC_LOCKS_ALL_MINOR);
         // Port of erts/emulator/beam/erl_process.c (erl_create_process, remote SPO_LINK),
         // OTP-29.1.1. The child is visible to link-exit delivery and still main-locked.
         spawned.with_task::<_>(|child| {
@@ -112,7 +128,7 @@ impl Runtime {
                     pid.into(),
                     parent,
                 );
-                child.links.insert(proc_half);
+                child.links_mut().insert(proc_half);
                 if let Err(dist_half) = dist_half.dist_insert(dist) {
                     crate::dist::send_link_exit_noconnection(dist_half);
                 }
@@ -153,39 +169,58 @@ impl Vm {
         priority: crate::Priority,
         off_heap_msgq: bool,
     ) -> Result<Pid, VmError> {
-        let mut process = Process::with_spawn_registers(runtime, args.len().max(3));
-        let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
-        process.heap.set_flag(
-            arinsal_term::pflags::F_ASYNC_DIST,
-            flags & crate::erl_process::SPO_ASYNC_DIST != 0,
-        );
-        if off_heap_msgq || flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
-            process.init_off_heap_msgq();
-        }
-        // erl_create_process: copy_struct of the arguments into the new heap.
-        let literals = arinsal_term::copy_literal_areas();
-        let mut copied = Vec::with_capacity(args.len());
-        for &arg in args {
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            copied.push(
-                arinsal_term::copy_term_litopt(arg, &mut heap, &literals).map_err(|error| {
-                    VmError::Load(format!("system process {module} arguments: {error:?}"))
-                })?,
-            );
-        }
         let arity = args.len();
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
             .ok_or_else(|| VmError::Load(format!("{module}:{function}/{arity} name")))?;
-        let args = arinsal_term::TermBuilder::new(&mut process.heap)
-            .list_from_slice(&copied)
-            .map_err(|error| VmError::Load(format!("system process {module}: {error:?}")))?;
+        // erl_create_process: `arg_size = size_object_litopt(args)`, the initial heap allocated
+        // once at `erts_next_heap_size(arg_size + S_RESERVED)`, then the argument list copied
+        // into it.
+        let literals = arinsal_term::copy_literal_areas();
+        let arg_size = args
+            .iter()
+            .map(|&arg| arinsal_term::size_object_litopt(arg, &literals))
+            .sum::<usize>()
+            .saturating_add(2 * arity);
+        let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
+        let heap_words = arinsal_term::spawned_heap_words(
+            arg_size.saturating_add(arinsal_term::S_RESERVED),
+            min_heap,
+        );
+        let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
         // erl_system_process_otp: `so.scheduler = 0`; erl_create_process enqueues on the
         // creating (boot) scheduler's run queue, before the other schedulers exist.
         let pid = runtime
             .scheduler()?
             .spawn_priority_on_init(
-                process,
+                |slot| {
+                    crate::proc_create::raw::initialize_spawned(
+                        slot,
+                        3,
+                        heap_words,
+                        min_heap,
+                        crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
+                    )
+                },
                 |_, process| {
+                    // ERTS_SET_DEFAULT_SPAWN_OPTS: erts_max_gen_gcs and H_MAX_SIZE.
+                    process.heap_mut().set_fullsweep_after(
+                        crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16,
+                    );
+                    process.set_max_heap(crate::erl_gc::max_heap_size());
+                    process.heap_mut().set_flag(
+                        arinsal_term::pflags::F_ASYNC_DIST,
+                        flags & crate::erl_process::SPO_ASYNC_DIST != 0,
+                    );
+                    if off_heap_msgq || flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
+                        process.init_off_heap_msgq();
+                    }
+                    let mut copied = Vec::with_capacity(arity);
+                    for &arg in args {
+                        let mut heap = arinsal_term::ProcessHeapHandle(process.heap_mut());
+                        copied.push(arinsal_term::copy_term_litopt(arg, &mut heap, &literals));
+                    }
+                    let args =
+                        arinsal_term::TermBuilder::new(process.heap_mut()).list_from_slice(&copied);
                     // erl_create_process starts every MFA at beam_run_process.
                     process.start_at_run_process(module_atom, function_atom, args, arity)
                 },
@@ -246,18 +281,14 @@ impl Vm {
         args: &[Term],
     ) -> Result<crate::EvalResult, VmError> {
         let scheduled = self.eval_scheduled(module, function, args, 1)?;
-        let mut process = Process::new(
-            crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
-        );
+        let mut process = crate::EmptyProcess::new();
         let term = {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::from_owned(&scheduled.term, &mut heap)
                 .map_err(|error| VmError::Unsupported(format!("eval result: {error:?}")))?
         };
-        process.stats.heap_words = scheduled.heap_words;
         Ok(crate::EvalResult {
             term,
-            stats: process.stats.snapshot(),
             _process: process,
         })
     }

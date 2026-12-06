@@ -95,10 +95,10 @@ impl ProcSchedData {
 // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
 #[inline]
 pub fn erts_proc_sched_data<R>(
-    c_p: &mut crate::Process,
-    f: impl for<'a> FnOnce(&mut crate::Process, &'a ErtsSchedulerData) -> R,
+    c_p: &mut crate::CP<'_>,
+    f: impl for<'a> FnOnce(&mut crate::CP<'_>, &'a ErtsSchedulerData) -> R,
 ) -> Option<R> {
-    let esdp = raw::proc_sched_data(&c_p.scheduler_data);
+    let esdp = raw::proc_sched_data(c_p.process().scheduler_data());
     raw::with_addr(esdp, |esdp| f(c_p, esdp))
 }
 
@@ -121,5 +121,5 @@ pub fn erts_proc_sched_data_ref<R>(
     c_p: &crate::Process,
     f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R,
 ) -> Option<R> {
-    raw::with_addr(raw::proc_sched_data(&c_p.scheduler_data), f)
+    raw::with_addr(raw::proc_sched_data(c_p.scheduler_data()), f)
 }

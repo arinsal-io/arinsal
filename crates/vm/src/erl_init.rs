@@ -216,6 +216,18 @@ pub(crate) fn erts_runtime() -> Option<&'static crate::process::Runtime> {
     ERTS_RUNTIME.get().copied()
 }
 
+/// The runtime-system tables of a node whose `erl_init` has run: what a process, port or
+/// scheduler reaches through the globals of erl_process.c (`erts_proc`, `erts_schedulers`,
+/// ...). Each of those exists only after `erl_init`, as in erts, which has no per-process
+/// pointer to them.
+#[inline(always)]
+pub(crate) fn erts_globals() -> &'static crate::process::Runtime {
+    ERTS_RUNTIME
+        .get()
+        .copied()
+        .expect("erl_init built the runtime-system tables")
+}
+
 /// `erl_init` (erl_init.c): initialises the runtime system in one ordered sequence on the
 /// main thread, before any module is loaded and before any scheduler thread exists. Returns
 /// the `Vm` handle that loads code and the runtime-system tables.

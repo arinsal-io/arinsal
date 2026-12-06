@@ -264,17 +264,17 @@ pub(super) fn build(
             }
             BUF2BINARY => {
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
-                (TermBuilder::new(heap).binary(bytes)?, 2)
+                (TermBuilder::new(heap).binary(bytes), 2)
             }
             STRING => {
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
-                (TermBuilder::new(heap).bytes_to_list(bytes)?, 2)
+                (TermBuilder::new(heap).bytes_to_list(bytes), 2)
             }
             STRING_CONS => {
                 let tail = stack.pop().ok_or(TermError::BadArg)?;
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
                 (
-                    TermBuilder::new(heap).bytes_to_list_with_tail(bytes, tail)?,
+                    TermBuilder::new(heap).bytes_to_list_with_tail(bytes, tail),
                     2,
                 )
             }

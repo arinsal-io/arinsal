@@ -52,17 +52,15 @@ fn build(heap: &mut ProcessHeap, variant: u8) -> Vec<Term> {
         let v1 = var(&mut b, 8);
         let lit = b.tuple(&[atom("b_literal"), small(1)]).unwrap();
         let ctx = b.tuple(&[atom("b_var"), atom("ctx")]).unwrap();
-        b.list_from_iter([v1, lit, ctx]).unwrap()
+        b.list_from_iter([v1, lit, ctx])
     };
     let dst = var(&mut b, 7);
     let anno = b.flatmap_from_pairs(&[]).unwrap();
     let ssa = b
         .tuple(&[atom("b_set"), anno, dst, atom("bs_get_tail"), args])
         .unwrap();
-    let list = b
-        .list_from_iter(["a", "b", "c", "d", "e", "f"].into_iter().map(atom))
-        .unwrap();
-    let ints = b.list_from_iter((1..=8).map(small)).unwrap();
+    let list = b.list_from_iter(["a", "b", "c", "d", "e", "f"].into_iter().map(atom));
+    let ints = b.list_from_iter((1..=8).map(small));
     let map = b
         .flatmap_from_pairs(&[
             (atom("a"), small(1)),
@@ -101,7 +99,7 @@ fn build(heap: &mut ProcessHeap, variant: u8) -> Vec<Term> {
         let v1 = var(&mut b, if variant == 2 { 9 } else { 8 });
         let lit = b.tuple(&[atom("b_literal"), small(1)]).unwrap();
         let ctx = b.tuple(&[atom("b_var"), atom("ctx")]).unwrap();
-        let args = b.list_from_iter([v1, lit, ctx]).unwrap();
+        let args = b.list_from_iter([v1, lit, ctx]);
         let dst = var(&mut b, 7);
         let anno = b.flatmap_from_pairs(&[]).unwrap();
         b.tuple(&[atom("b_set"), anno, dst, atom("bs_get_tail"), args])
@@ -182,7 +180,7 @@ fn eq_shapes_micro_gate() {
         };
         let exact = time(&|a, b| exact_eq(a, b));
         let loose = time(&|a, b| loose_eq(a, b));
-        let less = time(&|a, b| cmp(a, b).is_lt());
+        let less = time(&|a, b| cmp(a, b) < 0);
         println!("{:<16} {exact:>8.2} {loose:>8.2} {less:>8.2}", pair.name);
     }
 }

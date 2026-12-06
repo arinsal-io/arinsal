@@ -9,10 +9,10 @@ pub(crate) extern "C" fn dirty_process_handle_signals_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
-    crate::erts_proc_sched_data(process, |process, esdp| {
-        crate::signals::dirty_process_handle_signals(process, esdp, target)
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::signals::dirty_process_handle_signals(p, esdp, target)
     })
     .expect("a dirty signal handler runs on a scheduler")
     .word()

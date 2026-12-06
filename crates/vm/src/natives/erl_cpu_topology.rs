@@ -2,8 +2,8 @@
 //!
 // Port of erts/emulator/beam/erl_cpu_topology.c.
 
+use crate::VmError;
 use crate::natives::bif::erts_bif_prep_error;
-use crate::{Process, VmError};
 use arinsal_term::{Term, global_atoms};
 use std::collections::HashSet;
 
@@ -100,16 +100,16 @@ impl CpuGroupsMap {
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_decentralized_counter_groups_map,
 // get_cpu_groups_map), OTP-29.1.1.
-pub(super) fn decentralized_counter_groups_map(process: &mut Process) -> Term {
+pub(super) fn decentralized_counter_groups_map(p: &mut crate::CP<'_>) -> Term {
     let pairs = read_topology().decentralized_counter_groups_map.pairs();
-    super::sys::cpu_groups_term(process, pairs)
+    super::sys::cpu_groups_term(p, pairs)
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_reader_groups_map,
 // get_cpu_groups_map), OTP-29.1.1.
-pub(super) fn reader_groups_map(process: &mut Process) -> Term {
+pub(super) fn reader_groups_map(p: &mut crate::CP<'_>) -> Term {
     let pairs = read_topology().reader_groups_map.pairs();
-    super::sys::cpu_groups_term(process, pairs)
+    super::sys::cpu_groups_term(p, pairs)
 }
 
 /// `ErtsCpuRelation` of `scheduler2cpu_map`: the CPU a scheduler should bind to and the one
@@ -278,13 +278,13 @@ pub(super) fn used_cpudata() -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
 /// `erts_get_cpu_topology_term` for the `used`, `defined`, and `detected` selectors.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_cpu_topology_term,
 // get_cpu_topology_term), OTP-29.1.1.
-pub(crate) fn system_info_topology_item(process: &mut Process, selector: Term) -> Option<Term> {
+pub(crate) fn system_info_topology_item(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
     if selector
         .as_atom()
         .and_then(|atom| global_atoms().text(atom))
         == Some("cpu_topology")
     {
-        return Some(get_used_cpu_topology_term(process));
+        return Some(get_used_cpu_topology_term(p));
     }
     let owned = arinsal_term::to_owned(selector).ok()?;
     let arinsal_etf::OwnedTerm::Tuple(parts) = &owned else {
@@ -298,50 +298,48 @@ pub(crate) fn system_info_topology_item(process: &mut Process, selector: Term) -
         return None;
     };
     match (name.as_str(), kind.as_str()) {
-        ("cpu_topology", "detected") => Some(get_detected_cpu_topology_term(process)),
-        ("cpu_topology", "defined") => Some(get_defined_cpu_topology_term(process)),
-        ("cpu_topology", "used") => Some(get_used_cpu_topology_term(process)),
-        ("cpu_topology", _) => Some(erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)),
+        ("cpu_topology", "detected") => Some(get_detected_cpu_topology_term(p)),
+        ("cpu_topology", "defined") => Some(get_defined_cpu_topology_term(p)),
+        ("cpu_topology", "used") => Some(get_used_cpu_topology_term(p)),
+        ("cpu_topology", _) => Some(erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)),
         _ => None,
     }
 }
 
-fn get_used_cpu_topology_term(process: &mut Process) -> Term {
+fn get_used_cpu_topology_term(p: &mut crate::CP<'_>) -> Term {
     let data = read_topology();
-    get_used_cpu_topology_term_locked(process, &data)
+    get_used_cpu_topology_term_locked(p, &data)
 }
 
-fn get_used_cpu_topology_term_locked(process: &mut Process, data: &CpuTopologyData) -> Term {
+fn get_used_cpu_topology_term_locked(p: &mut crate::CP<'_>, data: &CpuTopologyData) -> Term {
     match &data.user_cpudata {
-        Some(topology) => arinsal_term::from_owned(
-            topology,
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .unwrap_or_else(|_| erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)),
-        None => topology_term(process, &data.system_cpudata),
+        Some(topology) => {
+            arinsal_term::from_owned(topology, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
+                .unwrap_or_else(|_| erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG))
+        }
+        None => topology_term(p, &data.system_cpudata),
     }
 }
 
-fn get_defined_cpu_topology_term(process: &mut Process) -> Term {
+fn get_defined_cpu_topology_term(p: &mut crate::CP<'_>) -> Term {
     let data = read_topology();
     match &data.user_cpudata {
-        Some(topology) => arinsal_term::from_owned(
-            topology,
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .unwrap_or_else(|_| erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)),
+        Some(topology) => {
+            arinsal_term::from_owned(topology, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
+                .unwrap_or_else(|_| erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG))
+        }
         None => Term::atom(arinsal_term::atoms::UNDEFINED),
     }
 }
 
-fn get_detected_cpu_topology_term(process: &mut Process) -> Term {
+fn get_detected_cpu_topology_term(p: &mut crate::CP<'_>) -> Term {
     let data = read_topology();
-    topology_term(process, &data.system_cpudata)
+    topology_term(p, &data.system_cpudata)
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (bld_topology_term), OTP-29.1.1.
 fn topology_term(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     entries: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
 ) -> Term {
     use arinsal_etf::OwnedTerm as O;
@@ -414,21 +412,18 @@ fn topology_term(
         elems: format(entries, 0, true),
         tail: Box::new(O::Nil),
     };
-    arinsal_term::from_owned(
-        &owned,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    )
-    .unwrap_or_else(|_| erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG))
+    arinsal_term::from_owned(&owned, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
+        .unwrap_or_else(|_| erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG))
 }
 
 /// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology), OTP-29.1.1.
-pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Term {
-    let Ok(scheduler) = process.runtime().scheduler() else {
-        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+pub(crate) fn set_cpu_topology(p: &mut crate::CP<'_>, value: Term) -> Term {
+    let Ok(scheduler) = crate::erl_init::erts_globals().scheduler() else {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let mut data = write_topology();
-    let previous = get_used_cpu_topology_term_locked(process, &data);
+    let previous = get_used_cpu_topology_term_locked(p, &data);
     if previous.is_non_value() {
         return previous;
     }
@@ -436,10 +431,10 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Term {
         None
     } else {
         let Ok(owned) = arinsal_term::to_owned(value) else {
-            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
         if !valid_cpu_topology(&owned) {
-            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
         Some(canonical_cpu_topology(owned))
     };
@@ -448,14 +443,14 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Term {
         new.as_ref(),
         &data.system_cpudata,
     ) else {
-        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let Ok(decentralized_counter_groups_map) = make_cpu_groups_map(
         crate::db::flxctr::decentralized_counter_groups(),
         new.as_ref(),
         &data.system_cpudata,
     ) else {
-        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     data.user_cpudata = new;
     data.reader_groups_map = reader_groups_map;
@@ -469,7 +464,7 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Term {
 
 /// `erts_bind_schedulers`: updates the protected bind order and scheduler CPU map.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_bind_schedulers), OTP-29.1.1.
-pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Term {
+pub(crate) fn bind_schedulers(p: &mut crate::CP<'_>, value: Term) -> Term {
     #[cfg(target_os = "linux")]
     {
         const NAMES: &[&str] = &[
@@ -484,18 +479,18 @@ pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Term {
             "unbound",
         ];
         let Some(name) = super::sys::atom_name(value).filter(|name| NAMES.contains(name)) else {
-            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
         let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
-        let runtime = process.runtime();
+        let runtime = crate::erl_init::erts_globals();
         let Ok(scheduler) = runtime.scheduler() else {
-            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
         let mut data = write_topology();
         let old = data.cpu_bind_order;
         let Some(bindings) = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
         else {
-            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
         write_schedulers_bind_change(&mut data, &bindings);
         data.cpu_bind_order = order;
@@ -508,7 +503,7 @@ pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Term {
         if value == crate::atom_cache::put("unbound") {
             crate::atom_cache::put("unbound")
         } else {
-            erts_bif_prep_error(process, arinsal_term::exc::EXC_NOTSUP)
+            erts_bif_prep_error(p, arinsal_term::exc::EXC_NOTSUP)
         }
     }
 }

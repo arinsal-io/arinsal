@@ -4653,9 +4653,9 @@ fn uri_term(heap: &mut (impl HeapAlloc + ?Sized), uri: &HttpUri, binary: bool) -
 fn bytes_term(heap: &mut (impl HeapAlloc + ?Sized), bytes: &[u8], binary: bool) -> Option<Term> {
     let mut builder = TermBuilder::new(heap);
     if binary {
-        builder.binary(bytes).ok()
+        Some(builder.binary(bytes))
     } else {
-        builder.bytes_to_list(bytes).ok()
+        Some(builder.bytes_to_list(bytes))
     }
 }
 
@@ -4714,7 +4714,7 @@ fn data_term_with_options(
         header as usize
     };
     if !binary || hsz > bytes.len() {
-        return builder.bytes_to_list(bytes).ok();
+        return Some(builder.bytes_to_list(bytes));
     }
     let rest = bytes.len() - hsz;
     let mut tail = match source {
@@ -4722,7 +4722,7 @@ fn data_term_with_options(
         Some((bin, offset)) if rest > crate::drv::ERL_ONHEAP_BINARY_LIMIT => {
             builder.refc_slice(bin, offset + hsz, rest).ok()?
         }
-        _ => builder.binary(&bytes[hsz..]).ok()?,
+        _ => builder.binary(&bytes[hsz..]),
     };
     for byte in bytes[..hsz].iter().rev() {
         tail = builder.cons(Term::small(i64::from(*byte)).unwrap(), tail);

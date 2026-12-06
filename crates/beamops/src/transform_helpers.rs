@@ -425,7 +425,7 @@ fn beam_load_map_key_sort(st: &mut LoaderState, size: BeamOpArg, rest: RestArgs)
         keyed.push((term, key, rest.get(st, i + 1)));
         i += 2;
     }
-    keyed.sort_by(|a, b| flat_key_cmp(a.0, b.0));
+    keyed.sort_by(|a, b| flat_key_cmp(a.0, b.0).cmp(&0));
     for (at, (_, key, value)) in keyed.into_iter().enumerate() {
         let op = st.ops.op_mut(rest.op);
         op.set_a(rest.start + 2 * at, key);

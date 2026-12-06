@@ -2,8 +2,8 @@
 //!
 //! Port of erts/emulator/sys/unix/sys.c (signal delivery), OTP-29.1.1.
 
+use crate::VmError;
 use crate::process::{Message, Runtime};
-use crate::{Process, VmError};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
 mod raw;
 
@@ -29,11 +29,7 @@ pub(crate) fn install_boot_signals(runtime: &'static Runtime) -> Result<(), VmEr
 }
 
 /// Port of `erts_set_signal` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
-pub(crate) fn erts_set_signal(
-    process: &mut Process,
-    signal: Term,
-    action: Term,
-) -> Result<bool, VmError> {
+pub(crate) fn erts_set_signal(signal: Term, action: Term) -> Result<bool, VmError> {
     let Some(name) = signal.as_atom().and_then(|atom| global_atoms().text(atom)) else {
         return Ok(false);
     };
@@ -43,7 +39,7 @@ pub(crate) fn erts_set_signal(
     if action != Term::atom(arinsal_term::atoms::DEFAULT)
         && action != Term::atom(arinsal_term::atoms::IGNORE)
     {
-        raw::init_dispatcher(process.runtime)?;
+        raw::init_dispatcher(crate::erl_init::erts_globals())?;
     }
     let handler = if action == Term::atom(arinsal_term::atoms::IGNORE) {
         libc::SIG_IGN

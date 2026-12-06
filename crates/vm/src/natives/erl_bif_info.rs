@@ -9,7 +9,6 @@
 //! Each BIF is `bif_table[].f` with `(c_p, reg, I)`.
 
 use crate::Pid;
-use crate::Process;
 use crate::natives::bif::{bif_badarg, bif_error, bif_trap_export, erts_bif_prep_trap_ret};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, atoms, global_atoms};
@@ -79,19 +78,19 @@ fn os_version_number(rest: &mut &str) -> i64 {
 /// `erlang:statistics/1` uses the calling scheduler's data for scheduler statistics.
 // Port of erts/emulator/beam/erl_bif_info.c:4160 (statistics_1), OTP-29.1.1.
 pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    let result = crate::erts_proc_sched_data(process, |process, esdp| {
+    let result = crate::erts_proc_sched_data(p, |p, esdp| {
         if selector == Term::atom(atoms::GARBAGE_COLLECTION) {
             // Port of erl_bif_info.c:4235-4239 (statistics_1), OTP-29.1.1.
-            let reference = crate::erl_gc::erts_gc_info_request(process, esdp);
+            let reference = crate::erl_gc::erts_gc_info_request(p, esdp);
             let export = GATHER_GC_INFO_RESULT_TRAP
                 .get()
                 .copied()
                 .expect("gather_gc_info_result export initialized by erl_init");
-            Ok(erts_bif_prep_trap_ret(process, export, &[reference]))
+            Ok(erts_bif_prep_trap_ret(p, export, &[reference]))
         } else {
-            crate::natives::sys::statistics(process, Some(esdp), selector)
+            crate::natives::sys::statistics(p, Some(esdp), selector)
         }
     })
     .expect("statistics runs on a scheduler");
@@ -108,9 +107,9 @@ pub(crate) extern "C" fn erts_internal_gather_alloc_histograms_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [request] = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::erts_debug::gather_allocator_info(process, request, false).word()
+    crate::natives::erts_debug::gather_allocator_info(p, request, false).word()
 }
 
 /// `erts_internal:gather_carrier_info/1` invokes the carrier info gather callback.
@@ -120,9 +119,9 @@ pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [request] = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::erts_debug::gather_allocator_info(process, request, true).word()
+    crate::natives::erts_debug::gather_allocator_info(p, request, true).word()
 }
 
 /// `is_process_alive_trap`: `erts_export_put(am_erts_internal, am_is_process_alive, 1)`, the
@@ -183,35 +182,36 @@ pub(crate) extern "C" fn is_process_alive_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     if Pid::from_term(arg).is_some() {
-        if arg.tagged_word() == process.heap.abi.self_pid {
+        if arg.tagged_word() == p.heap().abi.self_pid {
             return crate::native_hooks::raw(Term::atom(atoms::TRUE));
         }
         // erts_proc_lookup_raw, then `rp->state`: an exiting process or one with signals in
         // its queue traps to `is_process_alive_trap`, which orders the answer after them.
-        let found =
-            crate::erts_proc_sched_data_ref(process, |esdp| esdp.is_quiet_word(arg.tagged_word()))
-                .flatten();
+        let found = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
+            esdp.is_quiet_word(arg.tagged_word())
+        })
+        .flatten();
         let result = match found {
             None => atoms::FALSE,
             Some(true) => atoms::TRUE,
-            Some(false) => return alive_trap_return(process, arg),
+            Some(false) => return alive_trap_return(p, arg),
         };
         // ERTS_PROC_HAS_INCOMING_SIGNALS(BIF_P): signals from the inspected process to us must
         // be handled before the answer.
         // Port of erts/emulator/beam/erl_bif_info.c:4096-4102
         // (`ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`), OTP-29.1.1.
-        let incoming = process
-            .heap
+        let incoming = p
+            .heap_mut()
             .abi
             .state
             .load(std::sync::atomic::Ordering::Acquire)
             & (crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q)
             != 0;
         if incoming {
-            return handle_alive_signals_return(process, arg, Term::atom(result));
+            return handle_alive_signals_return(p, arg, Term::atom(result));
         }
         return crate::native_hooks::raw(Term::atom(result));
     }
@@ -227,31 +227,31 @@ pub(crate) extern "C" fn is_process_alive_1(
 #[cold]
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_trap), OTP-29.1.1.
-fn alive_trap_return(process: &mut Process, pid: Term) -> u64 {
-    bif_trap_export(process, is_process_alive_trap_export(), &[pid])
+fn alive_trap_return(p: &mut crate::CP<'_>, pid: Term) -> u64 {
+    bif_trap_export(p, is_process_alive_trap_export(), &[pid])
 }
 
 #[cold]
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c (ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN), OTP-29.1.1.
-fn handle_alive_signals_return(process: &mut Process, pid: Term, result: Term) -> u64 {
-    crate::natives::sys::handle_signals_from_return(process, pid, result).word()
+fn handle_alive_signals_return(p: &mut crate::CP<'_>, pid: Term, result: Term) -> u64 {
+    crate::natives::sys::handle_signals_from_return(p, pid, result).word()
 }
 
 /// `process_info/2`.
 // Port of erts/emulator/beam/erl_bif_info.c (process_info_2 → process_info_bif), OTP-29.1.1.
 pub(crate) extern "C" fn process_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [pid, item] = crate::bif_table::bif_args::<2>(reg);
-    crate::natives::proc::process_info_call(process, pid, Some(item)).word()
+    crate::natives::proc::process_info_call(p, pid, Some(item)).word()
 }
 
 /// `system_info/1`.
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn system_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    match system_info_body(process, selector) {
+    match system_info_body(p, selector) {
         Ok(term) => term.word(),
         Err(freason) => bif_error(c_p, freason),
     }
@@ -260,12 +260,12 @@ pub(crate) extern "C" fn system_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _
 /// The body of `system_info_1`: every selector is answered here, including the allocator
 /// requests that send aux work and the `{allocator, _}` / `{allocator_sizes, _}` traps.
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1, info_1_tuple), OTP-29.1.1.
-pub(crate) fn system_info_body(process: &mut Process, selector: Term) -> Result<Term, u64> {
-    if let Some(item) = system_info_body_item(process, selector) {
+pub(crate) fn system_info_body(p: &mut crate::CP<'_>, selector: Term) -> Result<Term, u64> {
+    if let Some(item) = system_info_body_item(p, selector) {
         return item;
     }
     // erl_bif_info.c info_1_tuple: memory_internal, allocator and allocator_sizes.
-    if let Some(item) = crate::natives::sys::alloc_info::system_info(process, selector) {
+    if let Some(item) = crate::natives::sys::alloc_info::system_info(p, selector) {
         return Ok(item);
     }
     let name = selector
@@ -274,18 +274,17 @@ pub(crate) fn system_info_body(process: &mut Process, selector: Term) -> Result<
     match name {
         // Port of erts/emulator/beam/erl_bif_info.c:2949-2954, OTP-29.1.1.
         Some("info" | "procs" | "loaded" | "dist") => {
-            crate::natives::sys::system_info_dump(process, name.unwrap())
+            crate::natives::sys::system_info_dump(p, name.unwrap())
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2784-2786 (`erts_proc_sched_data(BIF_P)->no`).
         Some("scheduler_id") => {
-            let scheduler_id =
-                crate::erts_proc_sched_data(process, |_, esdp| esdp.no()).unwrap_or(0);
+            let scheduler_id = crate::erts_proc_sched_data(p, |_, esdp| esdp.no()).unwrap_or(0);
             Term::small(scheduler_id as i64)
                 .filter(|_| scheduler_id != 0)
                 .ok_or_else(badarg)
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2879 (allocated_areas), OTP-29.1.1.
-        Some("allocated_areas") => crate::natives::sys::memory_areas(process),
+        Some("allocated_areas") => crate::natives::sys::memory_areas(p),
         _ => Err(badarg()),
     }
 }
@@ -293,30 +292,29 @@ pub(crate) fn system_info_body(process: &mut Process, selector: Term) -> Result<
 /// Selectors answered by `system_info_1` from the process and runtime state.
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
 pub(crate) fn system_info_body_item(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     selector: Term,
 ) -> Option<Result<Term, u64>> {
     let name = selector
         .as_atom()
         .and_then(|atom| global_atoms().text(atom));
-    if let Some(item) =
-        name.and_then(|name| crate::natives::sys::system_info_process_item(process, name))
+    if let Some(item) = name.and_then(|name| crate::natives::sys::system_info_process_item(p, name))
     {
         return Some(item);
     }
-    if let Some(item) = crate::natives::sys::system_info_topology_item(process, selector) {
+    if let Some(item) = crate::natives::sys::system_info_topology_item(p, selector) {
         return Some(item);
     }
-    system_info_light_item(process, selector)
+    system_info_light_item(p, selector)
 }
 
 /// The selectors `system_info_1` answers from process-independent build and runtime state.
 // Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
 pub(crate) fn system_info_light_item(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     key: Term,
 ) -> Option<Result<Term, u64>> {
-    system_info_light_name(key).map(|name| system_info_result(process, name))
+    system_info_light_name(key).map(|name| system_info_result(p, name))
 }
 
 fn system_info_light_name(key: Term) -> Option<&'static str> {
@@ -386,7 +384,7 @@ fn system_version_jit_tag() -> &'static str {
     }
 }
 
-fn system_info_result(process: &mut Process, key: &str) -> Result<Term, u64> {
+fn system_info_result(p: &mut crate::CP<'_>, key: &str) -> Result<Term, u64> {
     if key == "system_version" {
         // erl_bif_info.c:492 (erts_print_system_version).
         let [
@@ -403,11 +401,11 @@ fn system_info_result(process: &mut Process, key: &str) -> Result<Term, u64> {
             std::mem::size_of::<usize>() * 8,
             jit = system_version_jit_tag()
         );
-        return string(&mut HeapReservation::new(&mut process.heap, 0), &version);
+        return string(&mut HeapReservation::new(p.heap_mut(), 0), &version);
     }
     // Port of HAllocX/erts_heap_alloc: BIF heap allocation moves to a heap fragment if the
     // young heap cannot fit the next object.
-    let mut heap = HeapReservation::new(&mut process.heap, 0);
+    let mut heap = HeapReservation::new(p.heap_mut(), 0);
     system_info_with_heap(&mut heap, key)
 }
 
@@ -734,7 +732,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         return crate::natives::bif::bif_badarg(c_p);
     }
     let funp = crate::natives::raw::fun_val(fun);
-    let process = crate::raw::beam_common_ffi::process_mut(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let local = crate::natives::raw::is_local_fun(funp);
     let (entry, mfa) = if local {
         let entry = crate::natives::raw::local_fun_entry(funp);
@@ -769,7 +767,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         },
         KEY_NEW_INDEX => entry.map_or(undefined, |entry| Term::make_small(i64::from(entry.index))),
         KEY_NEW_UNIQ => entry.map_or(undefined, |entry| {
-            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
                 .new_binary_from_data(&entry.uniq)
         }),
         KEY_INDEX => entry.map_or(undefined, |entry| {
@@ -784,7 +782,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             } else {
                 0
             };
-            let mut hp = process.heap.alloc_halloc(3 + 2 * num_free);
+            let mut hp = p.heap_mut().alloc_halloc(3 + 2 * num_free);
             let mut list = Term::NIL;
             for index in (0..num_free).rev() {
                 list =
@@ -807,7 +805,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         },
         _ => return crate::natives::bif::bif_badarg(c_p),
     };
-    process.heap.halloc_tuple2(what, value).tagged_word()
+    p.heap_mut().halloc_tuple2(what, value).tagged_word()
 }
 
 /// `fun_info_mfa/1`: `{Module, Function, Arity}` of a fun.
@@ -818,8 +816,8 @@ pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, 
         return crate::natives::bif::bif_badarg(c_p);
     }
     let funp = crate::natives::raw::fun_val(fun);
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let hp = process.heap.alloc_halloc(4);
+    let p = &mut crate::CP::bif_p(c_p);
+    let hp = p.heap_mut().alloc_halloc(4);
     let (module, name) = if crate::natives::raw::is_local_fun(funp) {
         let entry = crate::natives::raw::local_fun_entry(funp);
         match crate::erl_fun::erts_get_fun_mfa(entry, crate::code_ix::erts_active_code_ix()) {
@@ -844,9 +842,9 @@ pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `process_info/1`: `process_info_bif` with `pi_1_keys_list`.
 // Port of erts/emulator/beam/erl_bif_info.c:1560 (process_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn process_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::proc::process_info_call(process, pid, None).word()
+    crate::natives::proc::process_info_call(p, pid, None).word()
 }
 
 /// `erts_internal:is_process_alive/2`.
@@ -856,13 +854,13 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [pid, reference] = crate::bif_table::bif_args::<2>(reg);
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    crate::erts_proc_sched_data(process, |process, esdp| {
-        crate::signals::is_process_alive_2(process, esdp, pid, reference)
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::signals::is_process_alive_2(p, esdp, pid, reference)
     })
     .expect("is_process_alive runs on a scheduler")
     .word()
@@ -871,17 +869,17 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
 /// `get_module_info/1`.
 // Port of erts/emulator/beam/erl_bif_info.c:6010 (get_module_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn get_module_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::code::module_info(process, &args).word()
+    crate::natives::code::module_info(p, &args).word()
 }
 
 /// `get_module_info/2`.
 // Port of erts/emulator/beam/erl_bif_info.c:6021 (get_module_info_2), OTP-29.1.1.
 pub(crate) extern "C" fn get_module_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::natives::code::module_info(process, &args).word()
+    crate::natives::code::module_info(p, &args).word()
 }
 
 /// `erts_internal:is_system_process/1`.
@@ -891,11 +889,9 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
     if let Some(pid) = Pid::from_term(target) {
-        let is_system = process
-            .runtime
+        let is_system = crate::erl_init::erts_globals()
             .scheduler()
             .ok()
             .and_then(|scheduler| scheduler.static_flags(pid))
@@ -932,12 +928,12 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
     if selector != crate::atom_cache::put("schedulers") {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    match erts_system_check_request(process) {
+    match erts_system_check_request(p) {
         Ok(term) => term.word(),
         Err(freason) => bif_error(c_p, freason),
     }
@@ -947,16 +943,16 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
 /// `erts_internal:gather_system_check_result/1`.
 // Port of erts/emulator/beam/erl_process.c:1459 (erts_system_check_request) and
 // erl_bif_info.c:4952-4956 (`BIF_TRAP1(gather_system_check_res_trap, …)`), OTP-29.1.1.
-fn erts_system_check_request(process: &mut Process) -> Result<Term, u64> {
-    let id = process.next_ref();
-    let reference = crate::signals::reference(process, id);
+fn erts_system_check_request(p: &mut crate::CP<'_>) -> Result<Term, u64> {
+    let id = p.process().next_ref();
+    let reference = crate::signals::reference(p, id);
     let owned = arinsal_term::to_owned(reference).map_err(|_| system_limit())?;
-    crate::erts_proc_sched_data(process, |_, esdp| {
+    crate::erts_proc_sched_data(p, |_, esdp| {
         system_check_raw::request_replies(esdp, owned);
     })
     .expect("system check runs on a scheduler");
     Ok(erts_bif_prep_trap_ret(
-        process,
+        p,
         GATHER_SYSTEM_CHECK_RESULT_TRAP
             .get()
             .copied()
@@ -1025,10 +1021,10 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    crate::erts_proc_sched_data(process, |process, esdp| {
-        crate::natives::erts_debug::internal_state_get(process, esdp, selector)
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::natives::erts_debug::internal_state_get(p, esdp, selector)
     })
     .expect("get_internal_state runs on a scheduler")
     .word()
@@ -1041,10 +1037,10 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [selector, value] = crate::bif_table::bif_args::<2>(reg);
-    crate::erts_proc_sched_data(process, |process, esdp| {
-        crate::natives::erts_debug::internal_state_set(process, esdp, selector, value)
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::natives::erts_debug::internal_state_set(p, esdp, selector, value)
     })
     .expect("set_internal_state runs on a scheduler")
     .word()

@@ -1,4 +1,4 @@
-//! A scheduler's active/inactive transition took the task cell of a process (to build the
+//! A scheduler's active/inactive transition took the main lock of a process (to build the
 //! `system_profile` scheduler message) and could wait for it forever: a monitor/demonitor loop
 //! with microstate accounting on stopped after a few runs with every scheduler asleep. erts reads
 //! one global flag in `profile_scheduler` and takes no process lock; this runs the loop ten times

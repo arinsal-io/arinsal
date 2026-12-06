@@ -1,7 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms, to_owned};
-use arinsal_vm::db::match_spec::{MatchContext, MatchDialect, MatchProgram, match_spec_test};
+use arinsal_term::{Term, VecHeap, from_owned, global_atoms, to_owned};
+use arinsal_vm::db::match_spec::{MatchDialect, MatchProgram, match_spec_test};
 use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> OwnedTerm {
@@ -44,14 +44,8 @@ fn reference() -> Option<&'static RefErl> {
 }
 
 #[test]
-fn match_context_supplies_self() {
+fn match_self_pushes_the_process_id() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    struct Context;
-    impl MatchContext for Context {
-        fn self_pid(&self) -> Option<Term> {
-            Term::pid(7, 0)
-        }
-    }
     let specification = list(vec![tuple(vec![
         atom("_"),
         list(vec![]),
@@ -60,11 +54,16 @@ fn match_context_supplies_self() {
     let mut source = VecHeap::new();
     let specification = from_owned(&specification, &mut source).unwrap();
     let program = MatchProgram::compile(specification).unwrap();
-    let mut output = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let result = program
-        .run_with_context(Term::small(1).unwrap(), &mut output, &Context)
+        .run(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+            Term::small(1).unwrap(),
+        )
+        .unwrap()
         .unwrap();
-    assert_eq!(result, Term::pid(7, 0));
+    // `self->common.id`: the empty process has the invalid pid.
+    assert_eq!(result.word(), process.heap.abi.self_pid);
 }
 
 #[test]
@@ -110,10 +109,13 @@ fn match_spec_validation_and_lists_against_otp_29() {
         let specification = from_owned(&case, &mut spec_heap).unwrap();
         let outcome = match MatchProgram::compile(specification) {
             Ok(program) => {
-                let mut output = VecHeap::new();
+                let mut process = arinsal_vm::nif_test_support::new_test_process();
                 list(
                     program
-                        .run(object, &mut output)
+                        .run(
+                            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                            object,
+                        )
                         .unwrap()
                         .into_iter()
                         .map(|value| to_owned(value).unwrap())
@@ -246,10 +248,13 @@ fn guard_bif_table_against_otp_29() {
         let term = from_owned(spec, &mut source).unwrap();
         let result = match MatchProgram::compile(term) {
             Ok(program) => {
-                let mut output = VecHeap::new();
+                let mut process = arinsal_vm::nif_test_support::new_test_process();
                 list(
                     program
-                        .run(object, &mut output)
+                        .run(
+                            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                            object,
+                        )
                         .unwrap()
                         .into_iter()
                         .map(|value| to_owned(value).unwrap())
@@ -399,10 +404,13 @@ fn randomized_guard_expressions_against_otp_29() {
         let term = from_owned(spec, &mut source).unwrap();
         let actual = match MatchProgram::compile(term) {
             Ok(program) => {
-                let mut output = VecHeap::new();
+                let mut process = arinsal_vm::nif_test_support::new_test_process();
                 list(
                     program
-                        .run(object, &mut output)
+                        .run(
+                            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                            object,
+                        )
                         .unwrap()
                         .into_iter()
                         .map(|result| to_owned(result).unwrap())
@@ -419,19 +427,8 @@ fn randomized_guard_expressions_against_otp_29() {
 }
 
 #[test]
-fn trace_operations_are_validated_and_dispatched() {
+fn trace_operations_are_validated_and_run_on_c_p() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    struct Tracer(std::sync::Mutex<Vec<String>>);
-    impl MatchContext for Tracer {
-        fn trace_operation(
-            &self,
-            name: &str,
-            _arguments: &[Term],
-        ) -> Result<Term, arinsal_vm::db::EtsError> {
-            self.0.lock().unwrap().push(name.to_owned());
-            Ok(Term::atom(global_atoms().intern("true").unwrap()))
-        }
-    }
     let forms: &[(&str, usize)] = &[
         ("message", 1),
         ("return_trace", 0),
@@ -449,7 +446,6 @@ fn trace_operations_are_validated_and_dispatched() {
         ("silent", 1),
         ("is_seq_trace", 0),
     ];
-    let tracer = Tracer(std::sync::Mutex::new(Vec::new()));
     for &(name, arity) in forms {
         let expression = tuple(
             std::iter::once(atom(name))
@@ -464,25 +460,29 @@ fn trace_operations_are_validated_and_dispatched() {
         let mut source = VecHeap::new();
         let term = from_owned(&spec, &mut source).unwrap();
         assert!(MatchProgram::compile(term).is_err(), "ETS accepted {name}");
-        let program =
-            MatchProgram::compile_trace(term).unwrap_or_else(|error| panic!("{name}: {error:?}"));
-        let mut output = VecHeap::new();
-        // The trace argument list `[1]`.
-        let arguments = TermBuilder::new(&mut output)
-            .list_from_slice(&[Term::small(1).unwrap()])
-            .unwrap();
-        let result = program
-            .run_with_context(arguments, &mut output, &tracer)
-            .unwrap();
-        // `{message, X}` returns X; every other form leaves `true` as the result.
-        let expected = if name == "message" {
-            Term::small(1).unwrap()
-        } else {
-            Term::atom(global_atoms().intern("true").unwrap())
+        let program = MatchProgram::compile_trace(term, 0)
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        // The opcodes that need no session or stack run against the test process.
+        let (expected, expected_flags) = match name {
+            "message" => (Term::small(1).unwrap(), 0),
+            "return_trace" => (Term::atom(global_atoms().intern("true").unwrap()), 0x1),
+            "exception_trace" => (Term::atom(global_atoms().intern("true").unwrap()), 0x4),
+            "is_seq_trace" => (Term::atom(global_atoms().intern("true").unwrap()), 0),
+            _ => continue,
         };
-        assert_eq!(result, Some(expected));
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
+        let mut return_flags = 0;
+        let result = program
+            .run_trace(
+                &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                &[Term::small(1).unwrap()],
+                0,
+                &mut return_flags,
+            )
+            .unwrap();
+        assert_eq!(return_flags, expected_flags, "{name}");
+        assert_eq!(result, Some(expected), "{name}");
     }
-    assert_eq!(tracer.0.lock().unwrap().len(), forms.len());
 }
 
 #[test]
@@ -517,8 +517,13 @@ fn valid_match_spec_test_against_otp_29() {
         let mut input = VecHeap::new();
         let object = from_owned(&against, &mut input).unwrap();
         let specification = from_owned(&spec, &mut input).unwrap();
-        let mut output = VecHeap::new();
-        let actual = match_spec_test(object, specification, MatchDialect::Table, &mut output, &());
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
+        let actual = match_spec_test(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+            object,
+            specification,
+            MatchDialect::Table,
+        );
         let actual = actual.unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
@@ -541,10 +546,13 @@ fn map_head_bindings_against_otp_29() {
     let value = from_owned(&object, &mut source).unwrap();
     let spec_term = from_owned(&spec, &mut source).unwrap();
     let program = MatchProgram::compile(spec_term).unwrap();
-    let mut output = VecHeap::new();
+    let mut process = arinsal_vm::nif_test_support::new_test_process();
     let actual = list(
         program
-            .run_many(&[value], &mut output)
+            .run_many(
+                &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                &[value],
+            )
             .unwrap()
             .into_iter()
             .map(|term| to_owned(term).unwrap())
@@ -578,10 +586,13 @@ fn map_body_expressions_against_otp_29() {
         let value = from_owned(&object, &mut source).unwrap();
         let spec_term = from_owned(&spec, &mut source).unwrap();
         let program = MatchProgram::compile(spec_term).unwrap();
-        let mut output = VecHeap::new();
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
         let actual = list(
             program
-                .run_many(&[value], &mut output)
+                .run_many(
+                    &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
+                    &[value],
+                )
                 .unwrap()
                 .into_iter()
                 .map(|term| to_owned(term).unwrap())
@@ -642,13 +653,12 @@ fn empty_trace_body_against_otp_29() {
         let mut input = VecHeap::new();
         let against_term = from_owned(&against, &mut input).unwrap();
         let spec_term = from_owned(&spec, &mut input).unwrap();
-        let mut output = VecHeap::new();
+        let mut process = arinsal_vm::nif_test_support::new_test_process();
         let actual = match_spec_test(
+            &mut arinsal_vm::nif_test_support::test_c_p(&mut process),
             against_term,
             spec_term,
             MatchDialect::Trace,
-            &mut output,
-            &(),
         )
         .unwrap();
         assert_eq!(

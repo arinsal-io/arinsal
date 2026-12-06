@@ -311,23 +311,23 @@ struct UnscheduledChild {
 // exist before it is inserted, the spawn_request reply is queued before it can run, and it is
 // added to the parent's run queue last.
 pub(crate) fn erl_create_process(
-    parent: &mut Process,
+    p: &mut crate::CP<'_>,
     module: Term,
     function: Term,
     args: Term,
     so: &mut ErlSpawnOpts,
 ) -> Result<Term, CreateError> {
-    let parent_pid = parent.self_pid().ok_or(CreateError::SystemLimit)?;
+    let parent_pid = p.process().self_pid().ok_or(CreateError::SystemLimit)?;
     let alias = so.monitor.as_ref().and_then(|monitor| monitor.alias);
     // The reference is made before the arguments are checked, as erts does.
     let spawn_ref = if alias.is_some() {
-        let id = parent.next_ref();
-        crate::signals::pid_reference(parent, id, parent_pid)
+        let id = p.process().next_ref();
+        crate::signals::pid_reference(p, id, parent_pid)
     } else if so.monitor.is_some() || so.r#async {
-        let id = parent.next_ref();
-        crate::signals::reference(parent, id)
-    } else if crate::seq_trace::has_token(parent) {
-        crate::signals::reference(parent, parent.next_ref())
+        let id = p.process().next_ref();
+        crate::signals::reference(p, id)
+    } else if crate::seq_trace::has_token(p.process()) {
+        crate::signals::reference(p, p.process().next_ref())
     } else {
         Term::NIL
     };
@@ -345,7 +345,7 @@ pub(crate) fn erl_create_process(
         mut spawned,
         seq_spawn,
     } = create_child(
-        parent,
+        p,
         parent_pid,
         (module, function, args),
         (m, f, arity),
@@ -354,24 +354,33 @@ pub(crate) fn erl_create_process(
     )?;
     let pid = spawned.pid();
     let pid_term = pid.to_term().ok_or(CreateError::SystemLimit)?;
-    crate::trace::erl_create_process_tracer_refs(parent, &mut spawned, parent_pid, so.link);
-    if crate::trace::spawn_interested(parent, parent_pid, &spawned) {
-        trace_spawn(parent, &spawned, (module, function, args), so.link)?;
-    }
-    let mut seq_reply_token = Term::NIL;
+    crate::trace::erl_create_process_tracer_refs(p.proc_ptr(), &mut spawned, parent_pid, so.link);
+    // seq_trace is handled before regular tracing as the latter may touch the trace token;
+    // each releases the child's STATUS and TRACE first (erl_process.c:12813, 12879, 12892).
+    let child_trace_locks =
+        crate::process_lock::ERTS_PROC_LOCK_STATUS | crate::process_lock::ERTS_PROC_LOCK_TRACE;
     if seq_spawn {
-        seq_reply_token = seq_spawn_events(
-            parent,
+        spawned.unlock_minor(child_trace_locks);
+        seq_spawn_request_events(
+            p,
             parent_pid,
             &mut spawned,
             (module, function, args, arity),
             so,
             spawn_ref,
-        )?;
+        );
+    }
+    if crate::trace::spawn_interested(p.process(), parent_pid, &spawned) {
+        spawned.unlock_minor(child_trace_locks);
+        trace_spawn(p.process(), &spawned, (module, function, args), so.link)?;
+    }
+    let mut seq_reply_token = Term::NIL;
+    if seq_spawn {
+        seq_reply_token = seq_spawn_reply_events(p, parent_pid, &mut spawned, so, spawn_ref);
     }
     if so.r#async && !so.no_smsg {
         erts_send_local_spawn_reply(
-            parent,
+            p,
             Some(pid),
             so.tag,
             spawn_ref,
@@ -400,36 +409,33 @@ fn trace_spawn(
     let mfa = TermBuilder::new(&mut heap)
         .tuple(&[module, function, args])
         .map_err(|error| VmError::Unsupported(format!("spawn trace MFA: {error:?}")))?;
-    let parent = parent.signal_probe().expect("parent holds MAIN").process();
     child.with_process(|child| crate::trace::spawned(parent, child, mfa, linked));
     Ok(())
 }
 
-/// The seq_trace part of a spawn after the child got its token: the spawn_request message
-/// sent and received, `seq_trace_update_serial(p)` of the child and, for a synchronous spawn,
-/// the simulated reply. Returns the child's token, which an asynchronous spawn's reply
-/// carries.
-// Port of erts/emulator/beam/erl_process.c:12818-12832, 12961-12965 and 12980-13003
-// (erl_create_process: have_seqtrace), OTP-29.1.1.
+/// The seq_trace spawn_request message of a spawn after the child got its token, sent and
+/// received.
+// Port of erts/emulator/beam/erl_process.c:12818-12832 (erl_create_process: have_seqtrace),
+// OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn seq_spawn_events(
-    parent: &mut Process,
+fn seq_spawn_request_events(
+    p: &mut crate::CP<'_>,
     parent_pid: Pid,
     spawned: &mut crate::SpawnedProcess,
     call: (Term, Term, Term, usize),
     so: &ErlSpawnOpts,
     spawn_ref: Term,
-) -> Result<Term, VmError> {
+) {
     let (module, function, args, arity) = call;
     let child = spawned.pid();
-    let (Some(child_term), Some(parent_term)) = (child.to_term(), parent_pid.to_term()) else {
-        return Ok(Term::NIL);
+    let Some(parent_term) = parent_pid.to_term() else {
+        return;
     };
     let owned = |term: Term| {
         arinsal_term::to_owned(term).unwrap_or_else(|_| arinsal_etf::OwnedTerm::atom("undefined"))
     };
-    let group_leader = parent.heap.abi.group_leader;
+    let group_leader = p.heap().abi.group_leader;
     let arity = Term::small(arity as i64).unwrap_or(Term::NIL);
     let request_message = arinsal_etf::OwnedTerm::tuple(vec![
         arinsal_etf::OwnedTerm::atom("spawn_request"),
@@ -441,57 +447,80 @@ fn seq_spawn_events(
         owned(so.tag),
         owned(args),
     ]);
+    // The child is not yet scheduled: its token is read under the main lock the creator
+    // holds.
+    let request = spawned.with_task(|child| crate::seq_trace::token_of(child.process()));
+    crate::seq_trace::spawn_request_events(p.process(), request, child, request_message);
+}
+
+/// The seq_trace part of a spawn after links and monitors: `seq_trace_update_serial(p)` of the
+/// child and, for a synchronous spawn, the simulated reply. Returns the child's token, which
+/// an asynchronous spawn's reply carries.
+// Port of erts/emulator/beam/erl_process.c:12961-12965 and 12980-13003 (erl_create_process:
+// have_seqtrace), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn seq_spawn_reply_events(
+    p: &mut crate::CP<'_>,
+    parent_pid: Pid,
+    spawned: &mut crate::SpawnedProcess,
+    so: &ErlSpawnOpts,
+    spawn_ref: Term,
+) -> Term {
+    let child = spawned.pid();
+    let (Some(child_term), Some(_)) = (child.to_term(), parent_pid.to_term()) else {
+        return Term::NIL;
+    };
+    let owned = |term: Term| {
+        arinsal_term::to_owned(term).unwrap_or_else(|_| arinsal_etf::OwnedTerm::atom("undefined"))
+    };
     let reply_message = arinsal_etf::OwnedTerm::tuple(vec![
         owned(so.tag),
         owned(spawn_ref),
         arinsal_etf::OwnedTerm::atom("ok"),
         owned(child_term),
     ]);
-    // The child is not yet scheduled: its token is read and updated under the main lock the
-    // creator holds.
-    let request = spawned.with_task(|child: &mut Process| crate::seq_trace::token_of(child));
-    crate::seq_trace::spawn_request_events(parent, request, child, request_message);
-    let reply = spawned.with_task(|p: &mut Process| {
-        crate::seq_trace::update_serial(&raw mut *p);
-        crate::seq_trace::token_of(p)
+    let reply = spawned.with_task(|child| {
+        crate::seq_trace::update_serial(child.as_ptr());
+        crate::seq_trace::token_of(child.process())
     });
     if !so.r#async {
-        crate::seq_trace::spawn_reply_events(parent, reply, reply_message);
+        crate::seq_trace::spawn_reply_events(p, reply, reply_message);
     }
-    Ok(reply)
+    reply
 }
 
 /// Queue `{Tag, Ref, ok, Pid}` from the child, or an error reply from the local node.
 // Port of erts/emulator/beam/erl_process.c:13146 (erts_send_local_spawn_reply), OTP-29.1.1.
 pub(crate) fn erts_send_local_spawn_reply(
-    parent: &mut Process,
+    p: &mut crate::CP<'_>,
     child: Option<Pid>,
     tag: Term,
     reference: Term,
     result: Term,
     token: Term,
 ) -> Result<(), VmError> {
-    let parent_pid = parent.self_pid().expect("spawn request has a parent");
+    let parent_pid = p.process().self_pid().expect("spawn request has a parent");
     let status = Term::atom(if child.is_some() {
         atoms::OK
     } else {
         atoms::ERROR
     });
     let message = {
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut parent.heap);
+        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
         TermBuilder::new(&mut heap)
             .tuple(&[tag, reference, status, result])
             .map_err(|error| VmError::Unsupported(format!("spawn reply: {error:?}")))?
     };
     let mut envelope = Message::copy_from(message)?;
-    let scheduler = parent.runtime.scheduler()?;
+    let scheduler = crate::erl_init::erts_globals().scheduler()?;
     let sent = if let Some(child) = child {
         if token != Term::NIL {
             // `token_copy = copy_struct(token, ...)`, traced as sent, then
             // `ERL_MESSAGE_TOKEN(mp) = token_copy`.
             envelope.message_words_mut().copy_token(token);
             let token = envelope.message_words().token();
-            crate::seq_trace::spawn_reply_send_event(parent, token, message);
+            crate::seq_trace::spawn_reply_send_event(p.process(), token, message);
         }
         scheduler.send(child, parent_pid, envelope)
     } else {
@@ -505,7 +534,7 @@ pub(crate) fn erts_send_local_spawn_reply(
 /// part that needs only the parent (`c_p`).
 // Port of erts/emulator/beam/erl_process.c:12437 (erl_create_process), OTP-29.1.1.
 fn create_child(
-    parent: &mut Process,
+    p: &mut crate::CP<'_>,
     parent_pid: Pid,
     call: (Term, Term, Term),
     mfa: (Atom, Atom, usize),
@@ -515,11 +544,9 @@ fn create_child(
     let (module, function, args) = call;
     // `p->u.initial`: the spawned MFA, or `so->mfa` of a spawn_request.
     let (m, f, arity) = so.mfa.unwrap_or(mfa);
-    let runtime = parent.runtime;
+    let runtime = crate::erl_init::erts_globals();
     let scheduler = runtime.scheduler()?;
-    let parent_probe = *parent
-        .signal_probe()
-        .expect("a running process has a signal probe");
+    let parent_probe = p.proc_ptr();
     // `SPO_USE_ARGS`: the parsed values; otherwise H_MIN_SIZE, BIN_VH_MIN_SIZE, H_MAX_SIZE and
     // erts_max_gen_gcs.
     let (min_heap, min_bin_vheap, fullsweep_after, max_heap, priority, bound) = if so.use_args {
@@ -543,8 +570,7 @@ fn create_child(
     };
     let literals = arinsal_term::copy_literal_areas();
     let arg_size = std::cell::Cell::new(0);
-    let parent_alloc_ix = parent.heap.alloc_ix();
-    let group_leader = parent.heap.abi.group_leader;
+    let group_leader = p.heap().abi.group_leader;
     let group_leader_words = if group_leader.is_immed() {
         0
     } else {
@@ -554,12 +580,12 @@ fn create_child(
     // takes the process struct and its table entry first, and the fields are then initialized
     // in place.
     let system_proc = so.system_proc;
-    let init_child = |child_pid: Pid, child: &mut Process| -> Result<(), VmError> {
-        child.heap.set_fullsweep_after(fullsweep_after);
+    let init_child = |child_pid: Pid, child: &mut crate::CP<'_>| -> Result<(), VmError> {
+        child.heap_mut().set_fullsweep_after(fullsweep_after);
         // Port of erts/emulator/beam/erl_process.c:12552-12553 (erl_create_process:
         // SPO_ASYNC_DIST sets F_ASYNC_DIST), OTP-29.1.1.
         child
-            .heap
+            .heap_mut()
             .set_flag(arinsal_term::pflags::F_ASYNC_DIST, so.async_dist);
         child.set_max_heap(max_heap);
         if so.off_heap_msgq {
@@ -568,25 +594,25 @@ fn create_child(
         // Port of erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1.
         child.set_initial_mfa(m, f, arity);
         // Port of erts/emulator/beam/erl_process.c:12656 (erl_create_process, STORE_NC).
-        child.heap.abi.group_leader = if group_leader_words == 0 {
+        child.heap_mut().abi.group_leader = if group_leader_words == 0 {
             group_leader
         } else {
             arinsal_term::copy_struct(
                 group_leader,
-                &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
+                &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
                 group_leader_words,
             )
             .expect("sized child group leader")
         };
-        child.heap.abi.parent = parent_pid.into();
+        child.heap_mut().abi.parent = parent_pid.into();
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func
         // and the copy.
         let copied_args = {
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut child.heap);
+            let mut heap = arinsal_term::ProcessHeapHandle(child.heap_mut());
             arinsal_term::copy_struct_litopt(args, &mut heap, arg_size.get(), &literals)
                 .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?
         };
-        let arg_reg = child.arg_reg_mut();
+        let arg_reg = crate::proc_create::arg_reg_mut(&mut child.heap_mut().abi);
         arg_reg[0] = module;
         arg_reg[1] = function;
         arg_reg[2] = copied_args;
@@ -597,14 +623,13 @@ fn create_child(
         // The link must be on the child before it becomes schedulable.
         if so.link {
             child
-                .links
+                .links_mut()
                 .insert(crate::proc_create::process_link(parent_pid, false));
         }
         if let Some(monitor) = so.monitor.as_ref() {
             // Port of erts/emulator/beam/erl_process.c:12932-12942 (erl_create_process):
             // the child has a pid and remains locked while both monitor halves are installed.
-            let (origin, target) = crate::proc_create::ProcessMonitor::create_at(
-                parent.heap.alloc_ix(),
+            let (origin, target) = crate::proc_create::ProcessMonitor::create(
                 crate::monitor_link::node_type::MONITOR_PROC,
                 crate::natives::bif::prio_ml(
                     crate::proc_create::monitor_reference(spawn_ref, monitor.alias, false),
@@ -615,11 +640,11 @@ fn create_child(
                 arinsal_term::Term::NIL,
                 monitor.tag,
             );
-            parent.monitors.insert(origin);
-            child.lt_monitors.insert(target);
+            p.monitors_mut().insert(origin);
+            child.lt_monitors_mut().insert(target);
             // erl_process.c:12942 (erl_create_process): ERTS_ML_FLG_PRIO_ML.
             if monitor.priority {
-                parent.prio_item_added(crate::receive::PrioItemType::Monitor);
+                p.prio_item_added(crate::receive::PrioItemType::Monitor);
             }
         }
         Ok(())
@@ -639,7 +664,6 @@ fn create_child(
         |heap_words, slot| {
             crate::proc_create::raw::initialize_spawned(
                 slot,
-                runtime,
                 3,
                 heap_words,
                 min_heap,
@@ -649,7 +673,6 @@ fn create_child(
         init_child,
         priority,
         bound,
-        parent_alloc_ix,
         // erl_process.c:12559: `if (so->flags & SPO_SYSTEM_PROC) p->static_flags |=
         // ERTS_STC_FLG_SYSTEM_PROC`.
         if system_proc {
@@ -673,19 +696,19 @@ fn create_child(
             return Err(CreateError::SystemLimit);
         }
     };
-    let seq_spawn = crate::seq_trace::has_token(parent) && {
-        spawned.with_task(|child: &mut Process| crate::seq_trace::spawn_prepare(parent, child));
+    let seq_spawn = crate::seq_trace::has_token(p.process()) && {
+        spawned.with_task(|child| crate::seq_trace::spawn_prepare(p, child));
         true
     };
     if so.link {
         // `erts_link_tree_lookup_insert(&ERTS_P_LINKS(parent), lnk)` with `so->link_oflags`.
-        parent.links.insert(crate::proc_create::process_link(
+        p.links_mut().insert(crate::proc_create::process_link(
             spawned.pid(),
             so.link_priority,
         ));
         // erl_process.c:12922 (erl_create_process): ERTS_ML_FLG_PRIO_ML.
         if so.link_priority {
-            parent.prio_item_added(crate::receive::PrioItemType::Link);
+            p.prio_item_added(crate::receive::PrioItemType::Link);
         }
     }
     Ok(UnscheduledChild { spawned, seq_spawn })
@@ -698,23 +721,23 @@ pub(crate) extern "C" fn erts_internal_suspend_process_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [pid, options] = crate::bif_table::bif_args::<2>(reg);
-    crate::natives::proc::suspend_process(process, pid, options).word()
+    crate::natives::proc::suspend_process(p, pid, options).word()
 }
 
 /// `erlang:resume_process/1`.
 // Port of erts/emulator/beam/erl_process.c:9181 (resume_process_1), OTP-29.1.1.
 pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
-    let Some(me) = process.self_pid() else {
+    let Some(me) = p.process().self_pid() else {
         return bif_badarg(c_p);
     };
     let Some(target_pid) = Pid::from_term(target).filter(|pid| *pid != me) else {
         return bif_badarg(c_p);
     };
-    match crate::suspend::resume_remote(process, me, target_pid) {
+    match crate::suspend::resume_remote(p, me, target_pid) {
         None => bif_badarg(c_p),
         Some(()) => Term::atom(atoms::TRUE).word(),
     }
@@ -728,12 +751,12 @@ pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let Some(pid) = Pid::from_term(pid) else {
         return bif_badarg(c_p);
     };
-    let dirty = crate::erts_proc_sched_data(process, |_, esdp| {
+    let dirty = crate::erts_proc_sched_data(p, |_, esdp| {
         crate::erts_internal_is_process_executing_dirty_1(esdp, pid)
     })
     .expect("dirty execution query runs on a scheduler");
@@ -760,9 +783,7 @@ pub(crate) extern "C" fn erts_internal_request_system_task_3(
     _i: u64,
 ) -> u64 {
     let [target, priority, operation] = crate::bif_table::bif_args::<3>(reg);
-    let requester = crate::proc_create::raw::bif_process_fields(c_p)
-        .pid()
-        .into();
+    let requester = crate::CP::bif_p(c_p.cast()).proc_ptr().pid().into();
     match request_system_task(c_p.cast(), requester, target, priority, operation) {
         Ok(term) => term.word(),
         Err(freason) => bif_error(c_p, freason),
@@ -793,7 +814,7 @@ fn request_system_task(
     operation: Term,
 ) -> Result<Term, u64> {
     let badarg = || arinsal_term::exc::EXC_BADARG;
-    let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
+    let p = &mut crate::CP::bif_p(c_p.cast());
     let target_pid = Pid::from_term(target);
     if target_pid.is_none()
         && !crate::dist::ctl_external_pid(target)
@@ -803,7 +824,7 @@ fn request_system_task(
     }
     let priority = match priority.as_atom() {
         Some(atoms::INHERIT) => crate::Priority::from_index(crate::psflg::usr_prio(
-            process
+            p.process()
                 .proc_state()
                 .load(std::sync::atomic::Ordering::Relaxed),
         ) as u8),

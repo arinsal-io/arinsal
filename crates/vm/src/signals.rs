@@ -88,23 +88,23 @@ pub(crate) fn demonitor_flags(term: Term) -> Option<(bool, bool)> {
 /// `erts_internal:flush_monitor_messages(Ref, Multi, Res)`, with `Multi` false for a plain monitor.
 // Port of erts/emulator/beam/bif.c:640-654 (demonitor_2 flush_messages: BIF_TRAP3
 // flush_monitor_messages_trap), OTP-29.1.1.
-pub(crate) fn flush_monitor_trap(process: &mut Process, reference: Term, result: Term) -> Term {
+pub(crate) fn flush_monitor_trap(p: &mut crate::CP<'_>, reference: Term, result: Term) -> Term {
     crate::natives::bif::erts_bif_prep_trap_ret(
-        process,
+        p,
         flush_monitor_messages_export(),
         &[reference, Term::atom(arinsal_term::atoms::FALSE), result],
     )
 }
 
-pub(crate) fn reference(process: &mut Process, id: u64) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+pub(crate) fn reference(p: &mut crate::CP<'_>, id: u64) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     Term::local_ref(&mut heap, crate::unique::ordinary_ref_words(id))
 }
 
 /// Create a local PID reference whose creator is `owner`.
 // Port of erts_make_pid_ref (erl_bif_unique.c), OTP-29.1.1.
-pub(crate) fn pid_reference(process: &mut Process, id: u64, owner: Pid) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+pub(crate) fn pid_reference(p: &mut crate::CP<'_>, id: u64, owner: Pid) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     Term::local_pid_ref(
         &mut heap,
         crate::unique::ordinary_ref_words(id),
@@ -128,26 +128,26 @@ pub(crate) fn ref_id(term: Term) -> Option<u64> {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
 // (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
 pub(crate) fn dirty_process_handle_signals(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     target: Term,
 ) -> Term {
     // erts compares BIF_P with the three dirty signal handler processes.
     if !esdp.is_dirty_signal_handler() {
-        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_NOTSUP);
+        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_NOTSUP);
     }
     let Some(pid) = Pid::from_term(target) else {
         return Term::atom(arinsal_term::atoms::FALSE);
     };
     // `ERTS_BIF_REDS_LEFT(BIF_P)`: the caller's reductions bound the target's signal handling.
-    let reds = process.heap.abi.fcalls.max(1);
+    let reds = p.heap().abi.fcalls.max(1);
     let mut used = 0;
     let result = crate::erts_internal_dirty_process_handle_signals_1(pid, |target, state| {
         used = reds;
         crate::process::sig_queue::raw::handle_dirty_signals(target, state, &mut used)
     });
     if used != 0 {
-        crate::process::bump_fcalls(&mut process.heap.abi.fcalls, used);
+        crate::process::bump_fcalls(&mut p.heap_mut().abi.fcalls, used);
     }
     Term::atom(match result {
         crate::DirtySignals::NoProc => arinsal_term::atoms::NOPROC,
@@ -159,17 +159,19 @@ pub(crate) fn dirty_process_handle_signals(
 
 /// Clear alias state from this process's monitor tree, retaining an active monitor when present.
 // Port of erts/emulator/beam/bif.c (unalias_1), OTP-29.1.1.
-pub(crate) fn unalias_origin(process: &mut Process, id: Term) -> bool {
-    let Some(prio) = process.monitors.clear_alias(id) else {
+pub(crate) fn unalias_origin(p: &mut crate::CP<'_>, id: Term) -> bool {
+    let Some(prio) = p.monitors_mut().clear_alias(id) else {
         return false;
     };
     if prio {
-        Process::prio_item_deleted(
-            &mut process.inbox,
-            &mut process.psd,
-            &mut process.heap.abi.sig_qs.recv_mrk_blk,
-            crate::receive::PrioItemType::Alias,
-        );
+        {
+            let (heap, _, psd) = p.rootset_mut();
+            Process::prio_item_deleted(
+                &mut heap.abi.sig_qs,
+                psd,
+                crate::receive::PrioItemType::Alias,
+            );
+        };
     }
     true
 }
@@ -177,7 +179,7 @@ pub(crate) fn unalias_origin(process: &mut Process, id: Term) -> bool {
 /// Complete the origin-side alias transition after removing a DOWN monitor from its tree.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
 pub(crate) fn finish_origin_monitor_down(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     entry: &crate::proc_create::ProcessMonitor,
 ) {
     let view = entry.view();
@@ -185,10 +187,9 @@ pub(crate) fn finish_origin_monitor_down(
     match view.alias_mode() {
         Some(crate::proc_create::AliasMode::ExplicitUnalias) => {
             // The alias takes over ERTS_ML_STATE_ALIAS_UNALIAS and ERTS_ML_FLG_PRIO_ALIAS.
-            let creator = process.self_pid().map_or(Term::NIL, Term::from);
+            let creator = p.process().self_pid().map_or(Term::NIL, Term::from);
             let prio_alias = view.flags() & crate::monitor_link::node_flag::PRIO_ALIAS != 0;
-            process
-                .monitors
+            p.monitors_mut()
                 .insert(crate::proc_create::ProcessMonitor::create_alias(
                     crate::proc_create::monitor_reference(
                         id,
@@ -209,7 +210,7 @@ pub(crate) fn finish_origin_monitor_down(
 /// Send a local demonitor using its origin half, releasing it if there is no receiver.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_demonitor), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_demonitor(
-    sender: &crate::erl_process::Process,
+    sender: &crate::Process,
     origin: crate::proc_create::ProcessMonitor,
 ) {
     let other = origin.view().other();
@@ -228,40 +229,41 @@ pub(crate) fn erts_proc_sig_send_demonitor(
 /// `monitor(port, Target)`: a port id, a registered name or `{Name, node()}`.
 // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
 pub(crate) fn monitor_port(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     me: Pid,
     target: Term,
     tag: Term,
     alias_mode: Option<crate::proc_create::AliasMode>,
 ) -> Term {
-    let reference_id = process.next_ref();
+    let reference_id = p.process().next_ref();
     let reference_term = if alias_mode.is_some() {
-        pid_reference(process, reference_id, me)
+        pid_reference(p, reference_id, me)
     } else {
-        reference(process, reference_id)
+        reference(p, reference_id)
     };
     // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
     let local_node = || global_atoms().get(crate::node_tables::this_node().0);
-    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     let (port_id, name) = if target.is_port() {
         (Some(target), None)
     } else if let Some(name) = target.as_atom() {
-        (crate::register::whereis_port(Some(c_p), name), Some(name))
+        (
+            crate::register::whereis_port(Some(p.process()), name),
+            Some(name),
+        )
     } else if let Some(name) = named_on_this_node(target, local_node()) {
-        (crate::register::whereis_port(Some(c_p), name), Some(name))
+        (
+            crate::register::whereis_port(Some(p.process()), name),
+            Some(name),
+        )
     } else if let Ok(object @ arinsal_etf::OwnedTerm::Port { .. }) = to_owned(target) {
         // A port of another node is badarg; a port of another incarnation of this node
         // never matches a live port (ERTS_MON_TYPE_DIST_PORT).
         if let arinsal_etf::OwnedTerm::Port { node, .. } = &object
             && *node != crate::node_tables::this_node().0
         {
-            return crate::natives::bif::erts_bif_prep_error(
-                process,
-                arinsal_term::exc::EXC_BADARG,
-            );
+            return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
-        let (origin, target_half) = crate::proc_create::ProcessMonitor::create_at(
-            process.heap.alloc_ix(),
+        let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
             crate::monitor_link::node_type::MONITOR_DIST_PORT,
             crate::proc_create::monitor_reference(reference_term, alias_mode, false),
             me.into(),
@@ -269,16 +271,15 @@ pub(crate) fn monitor_port(
             Term::NIL,
             monitor_tag(tag),
         );
-        process.monitors.insert(origin);
+        p.monitors_mut().insert(origin);
         send_port_noproc_down(me, target, target_half);
         return reference_term;
     } else {
-        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     // The port monitor stays in the origin tree until its DOWN signal is processed,
     // just like the monitor object in `erts_proc_sig_send_monitor_down`.
-    let (origin, target_half) = crate::proc_create::ProcessMonitor::create_at(
-        process.heap.alloc_ix(),
+    let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
         crate::monitor_link::node_type::MONITOR_PORT,
         crate::proc_create::monitor_reference(reference_term, alias_mode, false),
         me.into(),
@@ -286,12 +287,12 @@ pub(crate) fn monitor_port(
         name.map_or(Term::NIL, Term::atom),
         monitor_tag(tag),
     );
-    process.monitors.insert(origin);
+    p.monitors_mut().insert(origin);
     let mut target_half = Some(target_half);
     let registered = port_id.and_then(|id| {
         crate::port::erts_port().lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             crate::port::drv_sig::monitor(
-                process,
+                p,
                 me,
                 handle,
                 target_half.take().expect("unregistered monitor"),
@@ -414,7 +415,7 @@ pub(crate) fn submit_sys_task(
     operation: Term,
 ) -> Term {
     use crate::psflg;
-    let c_proc = raw::bif_process_fields(c_p.cast());
+    let c_proc = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let signal = task.requester() == c_proc.pid().into()
         && matches!(
             task.ty(),
@@ -468,7 +469,7 @@ pub(crate) fn submit_sys_task(
                         ok
                     }
                     Err(refused) if refused.fail_state & psflg::DIRTY_RUNNING != 0 => {
-                        dispatch_system_task(c_proc, esdp, &refused.task, target, operation)
+                        dispatch_system_task(&c_proc, esdp, &refused.task, target, operation)
                     }
                     Err(refused) => panic!(
                         "schedule_process_sys_task refused with state {:#x}",
@@ -512,9 +513,12 @@ fn sched_sig_sys_task(
         Some(CHECK_PROCESS_CODE) => fail_state |= psflg::DIRTY_RUNNING,
         _ => unreachable!("system task not supported as signal"),
     }
-    let process = raw::bif_process_fields(c_p.cast());
+    let p = &mut crate::CP::bif_p(c_p.cast());
     raw::with_proc_sched_data(c_p, |esdp| {
-        match process.schedule_process_sys_task(priority, task, fail_state) {
+        match p
+            .proc_ptr()
+            .schedule_process_sys_task(priority, task, fail_state)
+        {
             Ok(()) => {}
             Err(refused) if refused.fail_state & (psflg::EXITING | psflg::FREE) != 0 => {
                 notify_sys_task_executed(
@@ -536,7 +540,7 @@ fn sched_sig_sys_task(
                 } else {
                     arinsal_term::tuple4_at(hp, tag, id, first, second)
                 };
-                dispatch_system_task(process, esdp, &st, process.pid(), operation);
+                dispatch_system_task(p.process(), esdp, &st, p.pid(), operation);
             }
             Err(refused) => panic!(
                 "schedule_process_sys_task refused with state {:#x}",
@@ -555,7 +559,7 @@ fn sched_sig_sys_task(
 /// handler does the check through `erts_internal:check_dirty_process_code/2`.
 // Port of erts/emulator/beam/erl_process.c:11255 (dispatch_system_task), OTP-29.1.1.
 fn dispatch_system_task(
-    process: &crate::erl_process::Process,
+    process: &Process,
     esdp: &ErtsSchedulerData,
     task: &crate::ErtsProcSysTask,
     target: Pid,
@@ -622,10 +626,10 @@ pub(crate) fn elevate_sig_handling_prio(
     target: Pid,
     prio: Option<Priority>,
 ) -> bool {
-    let process = raw::bif_process_fields(c_p.cast());
+    let p = &mut crate::CP::bif_p(c_p.cast());
     let min_prio = prio.unwrap_or_else(|| {
         Priority::from_index(crate::psflg::usr_prio(
-            process
+            p.process()
                 .proc_state()
                 .load(std::sync::atomic::Ordering::Relaxed),
         ) as u8)
@@ -668,25 +672,25 @@ fn run_request(
     };
 
     use std::sync::atomic::Ordering;
-    let process = raw::bif_process_fields(c_p.cast());
+    let p = &mut crate::CP::bif_p(c_p.cast());
     if matches!(pending.ty(), RemoteOp::FlushTraceMessages) {
-        return process.erts_flush_trace_messages(esdp);
+        return p.process().erts_flush_trace_messages(esdp);
     }
     if matches!(pending.ty(), RemoteOp::PrioSig) {
         if pending.arg(0) == Term::atom(arinsal_term::atoms::FALSE) {
-            raw::fetch_signals(c_p);
+            raw::fetch_signals(&mut crate::CP::bif_p(c_p.cast()));
             pending.set_arg(0, Term::atom(arinsal_term::atoms::TRUE));
         }
         let mut sig_reds = in_reds;
-        let mut state = process.proc_state().load(Ordering::Relaxed);
+        let mut state = p.process().proc_state().load(Ordering::Relaxed);
         let done = raw::handle_incoming(c_p, &mut state, &mut sig_reds, in_reds, true);
         if state & crate::psflg::EXITING != 0
             || (!done
-                && process
+                && p.proc_ptr()
                     .schedule_process_sys_task(priority, pending, crate::psflg::EXITING)
                     .is_err())
         {
-            process.exit_permanent_sys_task_priority(priority);
+            p.process().exit_permanent_sys_task_priority(priority);
         }
         return sig_reds;
     }
@@ -740,7 +744,7 @@ fn run_request(
         if pending.arg(0) == Term::atom(arinsal_term::atoms::TRUE) {
             raw::set_process_flag(c_p, F_DIRTY_CHECK_CLA, true);
             raw::save_dirty_task(c_p, pending);
-            process.set_dirty_active_sys();
+            p.process().set_dirty_active_sys();
             return 0;
         }
         let fcalls = if raw::process_saves_calls(c_p) {
@@ -805,7 +809,7 @@ pub(crate) fn execute_dirty_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerDat
     }
     // erl_process.c:11238 (erts_execute_dirty_system_task), OTP-29.1.1:
     // leave DIRTY_ACTIVE_SYS set if schedule-in migrated before executing this task.
-    raw::bif_process_fields(c_p.cast()).proc_state().fetch_and(
+    crate::CP::bif_p(c_p.cast()).state().fetch_and(
         !crate::psflg::DIRTY_ACTIVE_SYS,
         std::sync::atomic::Ordering::Release,
     );
@@ -856,12 +860,14 @@ pub(crate) fn execute_sys_tasks(
     let mut reds = in_reds;
     let mut minor_gc = false;
     let mut major_gc = false;
-    let process = raw::bif_process_fields(c_p.cast());
+    let p = &mut crate::CP::bif_p(c_p.cast());
     loop {
         if *state & crate::psflg::EXITING != 0 {
             break;
         }
-        let (task, qmask) = process.fetch_sys_task(*state, raw::delayed_sys_task_mask(c_p));
+        let (task, qmask) = p
+            .process()
+            .fetch_sys_task(*state, raw::delayed_sys_task_mask(c_p));
         let Some((priority, pending)) = task else {
             break;
         };
@@ -874,7 +880,8 @@ pub(crate) fn execute_sys_tasks(
             &mut minor_gc,
             &mut major_gc,
         );
-        *state = process
+        *state = p
+            .process()
             .proc_state()
             .load(std::sync::atomic::Ordering::Acquire);
         if qmask == 0 || reds <= 0 {
@@ -899,13 +906,13 @@ pub(crate) fn notify_sys_task_executed(
     let Some(requester) = Pid::from_term(pending.requester()) else {
         return 0;
     };
-    let sender = raw::bif_process_fields(c_p.cast());
+    let sender = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let reply = |receiver: &crate::ProcRef| {
         let result_words = arinsal_term::size_object(result);
         let id_words = pending.req_id_sz();
         Message::alloc_message_heap(
             receiver,
-            std::ptr::eq(sender, &**receiver).then_some(c_p),
+            std::ptr::eq(sender.process(), &**receiver).then_some(c_p),
             sender.pid().into(),
             id_words + result_words + 4,
             |heap| {
@@ -916,18 +923,17 @@ pub(crate) fn notify_sys_task_executed(
                 TermBuilder::new(heap).tuple3(pending.reply_tag(), id, result)
             },
             |node, locks| {
-                let _ = crate::erts_queue_proc_message(esdp, sender, receiver, locks, node);
+                let _ = crate::erts_queue_proc_message(esdp, &sender, receiver, locks, node);
             },
         );
     };
     if esdp.scheduler_type() == crate::SchedulerType::Normal {
         i32::from(crate::erts_proc_lookup(esdp, requester, |rp| reply(rp.proc_ref())).is_some())
     } else {
-        let caller = crate::erts_current_proc_ref(esdp);
         i32::from(
             crate::erts_pid2proc_opt(
                 esdp,
-                &caller,
+                sender,
                 crate::ERTS_PROC_LOCK_MAIN,
                 requester,
                 0,
@@ -942,40 +948,39 @@ pub(crate) fn notify_sys_task_executed(
 /// Queue a copied group leader signal and arbitrate its reply with the receiver.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2970 (erts_proc_sig_send_group_leader).
 pub(crate) fn erts_proc_sig_send_group_leader(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     to: Pid,
     leader: Term,
     reference: Term,
 ) {
-    let c_p = raw::bif_process_fields(std::ptr::from_mut(process).cast());
-    let requester = c_p.pid();
+    let requester = p.process().pid();
     let (node, sender) = crate::erts_sig_group_leader(leader, requester.into(), reference);
     let sender = sender.expect("group leader signal has a sender");
     let op = arinsal_term::message::sigtag::OP_GROUP_LEADER;
-    let failed = match crate::erts_proc_sig_send_signal_node(c_p, to, node, op) {
-        Ok(()) => sender.finish(elevate_sig_handling_prio(process, to, None)),
+    let failed = match crate::erts_proc_sig_send_signal_node(p.process(), to, node, op) {
+        Ok(()) => sender.finish(elevate_sig_handling_prio(p.as_ptr(), to, None)),
         Err(_) => {
             drop(sender);
             true
         }
     };
     if failed {
-        group_leader_reply(process, esdp, requester, reference, false);
+        group_leader_reply(p, esdp, requester, reference, false);
     }
 }
 
 /// Run the group leader signal on a live or exiting process under MAIN.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5294 (handle_group_leader).
 pub(crate) fn handle_group_leader(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     signal: crate::GroupLeaderRequest,
 ) {
     signal.handle(|leader, reply_to, reference| {
-        let success = crate::natives::bif::erts_set_group_leader(process, leader);
+        let success = crate::natives::bif::erts_set_group_leader(p, leader);
         if let Some(requester) = Pid::from_term(reply_to) {
-            group_leader_reply(process, esdp, requester, reference, success);
+            group_leader_reply(p, esdp, requester, reference, success);
         }
     });
 }
@@ -983,15 +988,15 @@ pub(crate) fn handle_group_leader(
 /// Send the `{Ref, Result}` reply from `group_leader/3` to its requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5261-5292 (group_leader_reply), OTP-29.1.1.
 fn group_leader_reply(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     requester: Pid,
     reference: Term,
     success: bool,
 ) {
     crate::erts_proc_lookup(esdp, requester, |rp| {
-        let current = if Some(requester) == process.self_pid() {
-            Some(std::ptr::from_mut(process))
+        let current = if Some(requester) == p.process().self_pid() {
+            Some(p.as_ptr())
         } else {
             None
         };
@@ -1023,7 +1028,7 @@ fn group_leader_reply(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5376-5415 (handle_process_info), OTP-29.1.1.
 pub(crate) fn reply_request_failure(
     esdp: &crate::process::ErtsSchedulerData,
-    c_p: &crate::erl_process::Process,
+    c_p: &crate::Process,
     request: &crate::ProcessInfoRequest,
 ) {
     crate::erts_proc_lookup(esdp, request.requester(), |rp| {
@@ -1051,15 +1056,16 @@ pub(crate) fn reply_request_failure(
 pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut reds: i32) -> i32 {
     use std::sync::atomic::Ordering;
 
-    let process = raw::bif_process_fields(c_p.cast());
-    let mut state = process.proc_state().load(Ordering::Acquire);
+    let p = &mut crate::CP::bif_p(c_p.cast());
+    let mut state = p.process().proc_state().load(Ordering::Acquire);
     let mut qmask = 1;
     loop {
         let (priority, pending) = match raw::pop_dirty_task(c_p) {
             Some(dirty) => (Priority::Max, dirty),
             None => {
-                let (task, remaining) =
-                    process.fetch_sys_task(state, raw::delayed_sys_task_mask(c_p));
+                let (task, remaining) = p
+                    .process()
+                    .fetch_sys_task(state, raw::delayed_sys_task_mask(c_p));
                 qmask = remaining;
                 let Some(task) = task else {
                     break;
@@ -1069,11 +1075,11 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
         };
         let result = match pending.ty() {
             RemoteOp::PrioSig => {
-                process.exit_permanent_sys_task_priority(priority);
+                p.process().exit_permanent_sys_task_priority(priority);
                 arinsal_term::atoms::FALSE
             }
             RemoteOp::FlushTraceMessages => {
-                reds -= process.erts_flush_trace_messages(esdp);
+                reds -= p.process().erts_flush_trace_messages(esdp);
                 arinsal_term::atoms::TRUE
             }
             RemoteOp::CopyLiteralArea => arinsal_term::atoms::OK,
@@ -1083,7 +1089,7 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
         if qmask == 0 || reds <= 0 {
             break;
         }
-        state = process.proc_state().load(Ordering::Acquire);
+        state = p.process().proc_state().load(Ordering::Acquire);
     }
     reds
 }
@@ -1185,7 +1191,7 @@ pub(crate) fn monitor_tag(tag: Term) -> Option<Term> {
 
 #[allow(clippy::too_many_arguments)] // Keep monitor creation fields aligned with the erts call path.
 pub(crate) fn send_noproc_down(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     me: Pid,
     reference: Term,
     name: Term,
@@ -1200,8 +1206,7 @@ pub(crate) fn send_noproc_down(
         .map(Term::from)
         .or_else(|| (name != Term::NIL).then(|| Term::atom(arinsal_term::atoms::UNDEFINED)));
     if let Some(from) = from {
-        let (origin, target_half) = crate::proc_create::ProcessMonitor::create_at(
-            process.heap.alloc_ix(),
+        let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
             crate::monitor_link::node_type::MONITOR_PROC,
             crate::natives::bif::prio_ml(
                 crate::proc_create::monitor_reference(reference, alias_mode, false),
@@ -1212,10 +1217,10 @@ pub(crate) fn send_noproc_down(
             name,
             monitor_tag(tag),
         );
-        process.monitors.insert(origin);
+        p.monitors_mut().insert(origin);
         // bif.c monitor `done:`: a priority monitor is a priority item until its DOWN.
         if priority {
-            process.prio_item_added(crate::receive::PrioItemType::Monitor);
+            p.prio_item_added(crate::receive::PrioItemType::Monitor);
         }
         let _ = crate::erts_proc_sig_send_from(
             from,
@@ -1231,8 +1236,7 @@ pub(crate) fn send_noproc_down(
     // ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
     // OTP-29.1.1: the origin half goes into the tree and the DOWN reaches this process as a
     // signal through its in-queue, behind a receive marker reserved before the call.
-    let (origin, target_half) = crate::proc_create::ProcessMonitor::create_at(
-        process.heap.alloc_ix(),
+    let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
         crate::monitor_link::node_type::MONITOR_DIST_PROC,
         crate::natives::bif::prio_ml(
             crate::proc_create::monitor_reference(reference, alias_mode, false),
@@ -1243,9 +1247,9 @@ pub(crate) fn send_noproc_down(
         Term::NIL,
         monitor_tag(tag),
     );
-    process.monitors.insert(origin);
+    p.monitors_mut().insert(origin);
     if priority {
-        process.prio_item_added(crate::receive::PrioItemType::Monitor);
+        p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
     let _ = crate::erts_proc_sig_send_from(
         target,
@@ -1260,7 +1264,7 @@ pub(crate) fn send_noproc_down(
 /// Send `am_noproc` using the target half returned by a rejected monitor signal.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
 pub(crate) fn send_noproc_down_half(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     me: Pid,
     target: Pid,
     half: crate::proc_create::ProcessMonitor,
@@ -1268,7 +1272,7 @@ pub(crate) fn send_noproc_down_half(
     let view = half.view();
     let priority = view.prio_ml();
     if priority {
-        process.prio_item_added(crate::receive::PrioItemType::Monitor);
+        p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
     let _ = crate::erts_proc_sig_send_from(
         target.into(),
@@ -1296,26 +1300,26 @@ pub(crate) fn alive_response(
 
 // Port of erts/emulator/beam/erl_bif_info.c:4049 (erts_internal_is_process_alive_2), OTP-29.1.1.
 pub(crate) fn is_process_alive_2(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     pid: Term,
     reference: Term,
 ) -> Term {
     let Some(pid) = Pid::from_term(pid) else {
-        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
-    let c_p = raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let c_p = p.proc_ptr();
     let request = crate::process::MessageNode::new_is_alive_request(reference, c_p.pid().into());
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3027 (erts_proc_sig_send_is_alive_request):
     // queue the signal; a target that is gone is answered here, on the requester itself.
     match crate::erts_proc_sig_send_signal_node(
-        c_p,
+        p.process(),
         pid,
         request,
         arinsal_term::message::sigtag::OP_IS_ALIVE,
     ) {
         Ok(()) => {
-            elevate_sig_handling_prio(process, pid, None);
+            elevate_sig_handling_prio(p.as_ptr(), pid, None);
             Term::atom(arinsal_term::atoms::OK)
         }
         Err(error) if error.error() == crate::Error::NoProcess => {
@@ -1326,21 +1330,19 @@ pub(crate) fn is_process_alive_2(
             // marker and `receive {Ref, Res}` never sees it.
             let mut reply = error.into_node();
             Message::is_alive_reply(&mut reply, false);
-            let _ = crate::erts_queue_message(esdp, c_p, crate::ERTS_PROC_LOCK_MAIN, reply);
+            let _ = crate::erts_queue_message(esdp, &c_p, crate::ERTS_PROC_LOCK_MAIN, reply);
             // Port of erl_bif_info.c:4053-4056: if we have incoming signals, handle them
             // before returning `ok`.
             if c_p.has_incoming_signals() {
                 return crate::natives::sys::handle_signals_from_return(
-                    process,
+                    p,
                     Term::from(pid),
                     Term::atom(arinsal_term::atoms::OK),
                 );
             }
             Term::atom(arinsal_term::atoms::OK)
         }
-        Err(_) => {
-            crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT)
-        }
+        Err(_) => crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT),
     }
 }
 
@@ -1351,17 +1353,17 @@ pub(crate) fn is_process_alive_2(
 // OTP-29.1.1: `erts_schedule_multi_misc_aux_work` over all schedulers with `refc` set to their
 // number; the one that drops it to zero does `erts_send_sys_msg_proc`.
 pub(crate) fn trace_delivered(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     target: Term,
 ) -> Term {
     if target != Term::atom(arinsal_term::atoms::ALL) && Pid::from_term(target).is_none() {
-        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     }
-    let id = process.next_ref();
-    let reference = reference(process, id);
+    let id = p.process().next_ref();
+    let reference = reference(p, id);
     let (Ok(owned_target), Ok(owned_ref)) = (to_owned(target), to_owned(reference)) else {
-        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let reply = arinsal_etf::OwnedTerm::Tuple(vec![
         arinsal_etf::OwnedTerm::Atom("trace_delivered".into()),
@@ -1480,7 +1482,7 @@ live() ->
         let runtime = crate::boot::test_runtime();
         let scheduler = runtime.scheduler().unwrap();
         let requester = scheduler
-            .spawn_unscheduled_handle(crate::Process::new(runtime), Priority::Normal)
+            .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let pid = requester.pid();
         scheduler
@@ -1495,7 +1497,7 @@ live() ->
         let reference = Term::local_ref(&mut heap, [1, 2, 3]);
         let request = ProcessInfoRequest::new(pid, reference, &[], None, 0, 0);
         let sender = scheduler
-            .spawn_unscheduled_handle(crate::Process::new(runtime), Priority::Normal)
+            .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let sender_pid = sender.pid();
         let scheduler_ref = scheduler.clone();

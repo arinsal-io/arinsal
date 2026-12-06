@@ -769,9 +769,8 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         objp.store(make_boxed(hb));
                     } else {
                         fac.set_cursor(hp.as_ptr());
-                        let (term, data_addr) = TermBuilder::new(&mut *fac)
-                            .bitstring_with_address(size_in_bits)
-                            .map_err(map_term_build_error)?;
+                        let (term, data_addr) =
+                            TermBuilder::new(&mut *fac).bitstring_with_address(size_in_bits);
                         objp.store(term.word());
                         hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
                         if let Some(c) = ctx.as_deref_mut() {

@@ -121,14 +121,11 @@ pub extern "C" fn enif_ioq_peek_head(
         // `erts_refc_inc` on the segment's own Binary, wrapped over the exact iov span.
         // SAFETY: the new count is owned by the term built from it.
         let owner = unsafe { owner_from_handle(handle_clone(handle)) };
-        Ok(builder.wrap_refc_bitstring(owner, entry.iov_base.cast(), 0, entry.iov_len * 8))
+        builder.wrap_refc_bitstring(owner, entry.iov_base.cast(), 0, entry.iov_len * 8)
     } else {
         // SAFETY: the segment holds `iov_len` readable bytes.
         let bytes = slice(entry.iov_base.cast::<u8>(), entry.iov_len);
         builder.binary(bytes)
-    };
-    let Ok(term) = term else {
-        return 0;
     };
     // SAFETY: the NIF passes a writable slot.
     unsafe { *bin_term = term };

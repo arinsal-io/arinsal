@@ -287,22 +287,16 @@ impl CopyQueue {
 
 /// Copy an Erlang term after sizing its entire reachable object graph.
 /// Sharing of ordinary heap objects is deliberately not retained, as in erts.
-pub fn copy_term<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Result<Term, TermError> {
+///
+/// Port of `copy_object_x` in erts/emulator/beam/copy.c, OTP-29.1.1, which has no failure
+/// path: the exact size is computed first, a malformed object layout is an invariant violation.
+pub fn copy_term<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Term {
     // Port of erts/emulator/beam/copy.c:52 (`copy_object_x`): immediates are not sized.
     if root.is_immed() {
-        return Ok(root);
+        return root;
     }
     let size = size_object(root);
-    copy_struct_alloc(root, size, dst, None)
-}
-
-/// Copy a valid live term into an erts-style HAlloc destination.
-///
-/// Port of `copy_object_x` in erts/emulator/beam/copy.c, OTP-29.1.1. Signal payloads are
-/// runtime-owned valid terms and their exact size is computed before the copy; malformed
-/// object layouts are an invariant violation, not a signal-handler failure.
-pub fn copy_term_infallible<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Term {
-    copy_term(root, dst).expect("a live term has a valid copy layout")
+    copy_struct_alloc(root, size, dst, None).expect("a live term has a valid copy layout")
 }
 
 /// `NC_HEAP_SIZE(nc)`: heap words `store_nc` needs for a node container (pid, port or reference);
@@ -538,23 +532,12 @@ pub fn copy_term_litopt<H: HeapAlloc + ?Sized>(
     root: Term,
     dst: &mut H,
     literals: &LiteralAreas,
-) -> Result<Term, TermError> {
+) -> Term {
     if root.is_immed() {
-        return Ok(root);
+        return root;
     }
     let size = crate::size_object_litopt(root, literals);
     copy_struct_alloc(root, size, dst, Some(literals))
-}
-
-/// Copy a valid live term while retaining literals outside the purge area.
-///
-/// Port of `copy_struct_x` in erts/emulator/beam/copy.c, OTP-29.1.1.
-pub fn copy_term_litopt_infallible<H: HeapAlloc + ?Sized>(
-    root: Term,
-    dst: &mut H,
-    literals: &LiteralAreas,
-) -> Term {
-    copy_term_litopt(root, dst, literals)
         .expect("a live literal-aware term has a valid copy layout")
 }
 

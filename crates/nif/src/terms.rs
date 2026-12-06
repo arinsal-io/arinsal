@@ -115,11 +115,8 @@ pub extern "C" fn enif_is_identical(a: Term, b: Term) -> c_int {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_compare(a: Term, b: Term) -> c_int {
-    match cmp(a, b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    // Port of erts/emulator/beam/erl_nif.c (enif_compare), OTP-29.1.1.
+    cmp(a, b).signum() as c_int
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_hash(kind: c_int, t: Term, salt: u64) -> u64 {
@@ -486,7 +483,7 @@ pub extern "C" fn enif_make_list_from_array(
     };
     // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
     let items = slice(arr, n as usize);
-    built(env(e), |b| b.list_from_iter(items.iter().copied()))
+    TermBuilder::new(&mut env(e).heap).list_from_iter(items.iter().copied())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_tuple_from_array(
@@ -551,7 +548,7 @@ pub extern "C" fn enif_make_string_len(
     let Some(text) = decode(b, enc) else {
         return enif_make_badarg(e);
     };
-    built(env(e), |builder| builder.string_to_list(&text))
+    TermBuilder::new(&mut env(e).heap).string_to_list(&text)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_get_string_length(
@@ -631,7 +628,7 @@ pub extern "C" fn enif_get_string(
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_copy(e: *mut ErlNifEnv, t: Term) -> Term {
-    copy_term(t, &mut env(e).heap).unwrap_or_else(|_| enif_make_badarg(e))
+    copy_term(t, &mut env(e).heap)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_ref(e: *mut ErlNifEnv) -> Term {
@@ -786,7 +783,7 @@ pub extern "C" fn enif_make_binary(e: *mut ErlNifEnv, bin: *mut ErlNifBinary) ->
             b.data
         };
         let bytes = slice(data, b.size);
-        built(env(e), |builder| builder.binary(bytes))
+        TermBuilder::new(&mut env(e).heap).binary(bytes)
     }
 }
 // Port of erts/emulator/beam/erl_nif.c:1463 (enif_make_new_binary), OTP-29.1.1.
@@ -801,11 +798,8 @@ pub extern "C" fn enif_make_new_binary(e: *mut ErlNifEnv, size: usize, out: *mut
 
     let heap = &mut env(e).heap;
     heap.flush_env();
-    let result = TermBuilder::new(heap.proc_mut()).bitstring_with_address(bit_len);
+    let (binary, address) = TermBuilder::new(heap.proc_mut()).bitstring_with_address(bit_len);
     heap.cache_env();
-    let Ok((binary, address)) = result else {
-        return ptr::null_mut();
-    };
     put(out, binary);
     address as *mut u8
 }

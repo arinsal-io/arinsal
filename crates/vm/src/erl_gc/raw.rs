@@ -11,7 +11,7 @@ use super::{ErtsGcInfoReq, Process, reply_gc_info};
 pub(super) fn request_replies(
     esdp: &crate::ErtsSchedulerData,
     request: ErtsGcInfoReq,
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
 ) {
     let schedulers = esdp.scheduler_count();
     let ptr = Box::into_raw(Box::new(request));
@@ -28,7 +28,7 @@ pub(super) fn request_replies(
         }
     }
     // SAFETY: the requester owns its synchronous reply reference.
-    unsafe { reply(esdp, ptr, Some(process)) };
+    unsafe { reply(esdp, ptr, Some(p.as_ptr())) };
 }
 
 // Port of erts/emulator/beam/erl_gc.c:3547 (reply_gc_info), OTP-29.1.1.
@@ -43,7 +43,7 @@ unsafe fn reply_gc_info_aux(arg: *mut c_void) {
 unsafe fn reply(
     esdp: &crate::ErtsSchedulerData,
     ptr: *mut ErtsGcInfoReq,
-    requester: Option<&mut Process>,
+    requester: Option<*mut Process>,
 ) {
     // SAFETY: each scheduler keeps the shared request alive until its reply.
     let request = unsafe { &*ptr };

@@ -135,13 +135,62 @@ pub(crate) mod test_value {
             }
         }
     }
+
+    impl<T: TestTerm> Val<T> {
+        /// The value as a node of a process in-queue: a message carrying it in `m[0]`, or, for
+        /// a value that stands in for a non-message signal, an unlink signal carrying it as
+        /// the unlink id.
+        pub(crate) fn ev(self) -> OwnedSignal<crate::Event> {
+            if self.0.is_signal() {
+                crate::Event {
+                    payload: crate::Signal::Unlink {
+                        from: arinsal_term::Term::NIL,
+                        id: self.0.to_term().as_small().expect("small") as u64,
+                    },
+                }
+                .into_node()
+            } else {
+                OwnedSignal::new_message(
+                    arinsal_term::message::MessageWords::immediate(self.0.to_term()),
+                    0,
+                )
+            }
+        }
+    }
+
+    /// The test value of a signal the in-queue holds (see [`Val::ev`]).
+    fn event_signal_val<T: TestTerm>(event: &crate::Event) -> Val<T> {
+        match event.payload {
+            crate::Signal::Unlink { id, .. } => {
+                Val(T::from_term(arinsal_term::Term::make_small(id as i64)))
+            }
+            _ => unreachable!("test in-queue signals are unlink signals"),
+        }
+    }
+
+    /// The test value of an in-queue node: `m[0]` of a message, the value of a signal.
+    pub(crate) fn node_ev<T: TestTerm>(node: NonNull<SignalNode<crate::Event>>) -> Val<T> {
+        match OwnedSignal::message_of(node) {
+            Some(message) => Val::of(message),
+            None => event_signal_val(OwnedSignal::value_of(node).expect("a signal value")),
+        }
+    }
+
+    /// The test value of a node taken out of an in-queue.
+    pub(crate) fn ev_val<T: TestTerm>(node: OwnedSignal<crate::Event>) -> Val<T> {
+        if node.is_message() {
+            Val::of(node.message_words())
+        } else {
+            event_signal_val(&node.into_value())
+        }
+    }
 }
 
 mod cont;
 pub(crate) mod group_leader;
 mod msgq;
 mod raw;
-pub use cont::{SavedNMSignals, SigCont, SigContRef, SigContToken};
+pub use cont::{SavedNMSignals, SigCont, SigContRef};
 pub use msgq::{
     MessageQueueList, NextField, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END,
     RECV_MARKER_TYPE_RECV, RECV_MARKER_TYPE_YIELD, RecvMarker, YieldAdjMsgQ,

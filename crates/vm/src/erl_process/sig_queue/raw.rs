@@ -8,9 +8,7 @@ use std::ptr::NonNull;
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::message::sigtag;
 
-use super::{
-    InqField, NodePtr, OwnedSignal, RecvMarker, Sig, SigCont, SigContToken, SignalHost, SignalNode,
-};
+use super::{InqField, NodePtr, OwnedSignal, RecvMarker, Sig, SigCont, SignalHost, SignalNode};
 use crate::{Event, ProcSigRpc, ProcessInfoRequest, Signal, TraceInfo};
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming and
@@ -40,14 +38,13 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     /// Project the middle queue from the live `c_p->sig_qs` address.
     ///
     /// # Safety
-    /// `qs` must point to a live private signal queue, and `token` must be its MAIN-owned
-    /// middle-queue token. The middle queue must stay accessible and exclusively borrowed
-    /// for the lifetime of the token borrow.
+    /// `qs` must point to a live private signal queue the caller holds MAIN for. No other
+    /// view of its queue words may be used while this one is, for `'a`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming), OTP-29.1.1.
     #[inline(always)]
-    pub unsafe fn from_raw(qs: *mut ErtsSignalPrivQueues, token: &'a mut SigContToken) -> Self {
+    pub unsafe fn from_raw(qs: *mut ErtsSignalPrivQueues) -> Self {
         // SAFETY: the live `c_p->sig_qs` field address cannot be null.
-        Self::from_bound(unsafe { NonNull::new_unchecked(qs) }, token)
+        Self::from_bound(unsafe { NonNull::new_unchecked(qs) })
     }
 }
 
@@ -143,6 +140,15 @@ pub(super) fn privq_inner_mut<'a>(qs: *mut ErtsSignalPrivQueues) -> &'a mut Priv
     debug_assert!(!qs.is_null());
     // SAFETY: as `privq_inner`; the caller holds exclusive access to those words.
     unsafe { &mut *qs.cast() }
+}
+
+/// `c_p->sig_qs.recv_mrk_blk` of `qs`.
+pub(super) fn privq_recv_mrk_blk_mut<'a>(
+    qs: *mut ErtsSignalPrivQueues,
+) -> &'a mut *mut std::ffi::c_void {
+    debug_assert!(!qs.is_null());
+    // SAFETY: as `privq_inner_mut`; the field is apart from the queue words the overlays name.
+    unsafe { &mut (*qs).recv_mrk_blk }
 }
 
 /// The node a `next` field names (`*sig_qs.save` / `*last` / `*first`).

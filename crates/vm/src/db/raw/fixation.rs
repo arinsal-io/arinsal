@@ -394,9 +394,9 @@ impl FixingProcs {
             let mut node = self.root;
             while !node.is_null() {
                 match cmp(pid, (*node).pid) {
-                    std::cmp::Ordering::Less => node = (*node).left,
-                    std::cmp::Ordering::Greater => node = (*node).right,
-                    std::cmp::Ordering::Equal => return Some(node),
+                    res if res < 0 => node = (*node).left,
+                    res if res > 0 => node = (*node).right,
+                    _ => return Some(node),
                 }
             }
         }
@@ -465,7 +465,7 @@ impl FixingProcs {
             let mut cursor = self.root;
             while !cursor.is_null() {
                 parent = cursor;
-                cursor = if cmp((*node).pid, (*cursor).pid) == std::cmp::Ordering::Less {
+                cursor = if cmp((*node).pid, (*cursor).pid) < 0 {
                     (*cursor).left
                 } else {
                     (*cursor).right
@@ -474,7 +474,7 @@ impl FixingProcs {
             (*node).parent = parent;
             if parent.is_null() {
                 self.root = node;
-            } else if cmp((*node).pid, (*parent).pid) == std::cmp::Ordering::Less {
+            } else if cmp((*node).pid, (*parent).pid) < 0 {
                 (*parent).left = node;
             } else {
                 (*parent).right = node;

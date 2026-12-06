@@ -2,7 +2,6 @@
 //!
 //! Port of erts/emulator/beam/erl_arith.c, OTP-29.1.1.
 
-use crate::Process;
 use arinsal_arith::{ArithError, ArithResult};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, exc};
@@ -44,42 +43,42 @@ impl arinsal_term::HeapAlloc for FragmentOnlyHeap<'_> {
 // extra words, utils.c) and trims it with maybe_shrink, so a result never fails for lack
 // of heap and never touches HTOP.
 fn arithmetic(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     operation: &str,
     args: &[Term],
     f: impl FnOnce(&mut FragmentOnlyHeap<'_>) -> ArithResult,
 ) -> u64 {
-    let result = f(&mut FragmentOnlyHeap(&mut process.heap));
+    let result = f(&mut FragmentOnlyHeap(p.heap_mut()));
     let charge = arinsal_arith::reduction_charge(operation, args);
-    process.heap.abi.fcalls = process
-        .heap
+    p.heap_mut().abi.fcalls = p
+        .heap_mut()
         .abi
         .fcalls
         .saturating_sub(charge.min(i32::MAX as u32) as i32)
         .max(0);
-    finish(process, result)
+    finish(p, result)
 }
 
-fn finish(process: &mut Process, result: ArithResult) -> u64 {
+fn finish(p: &mut crate::CP<'_>, result: ArithResult) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
         Err(ArithError::SystemLimit) => {
-            process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
-            process.heap.abi.exc.fvalue =
+            p.heap_mut().abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
+            p.heap_mut().abi.exc.fvalue =
                 crate::native_hooks::raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
             Term::NON_VALUE.tagged_word()
         }
         Err(ArithError::Badarith | ArithError::Badarg) => {
-            process.heap.abi.exc.freason = exc::EXC_BADARITH;
-            process.heap.abi.exc.fvalue =
+            p.heap_mut().abi.exc.freason = exc::EXC_BADARITH;
+            p.heap_mut().abi.exc.fvalue =
                 crate::native_hooks::raw(Term::atom(arinsal_term::atoms::BADARITH));
             Term::NON_VALUE.tagged_word()
         }
     }
 }
 
-fn mixed_plus(process: &mut Process, arg1: Term, arg2: Term) -> u64 {
-    arithmetic(process, "+", &[arg1, arg2], |heap| {
+fn mixed_plus(p: &mut crate::CP<'_>, arg1: Term, arg2: Term) -> u64 {
+    arithmetic(p, "+", &[arg1, arg2], |heap| {
         arinsal_arith::add(arg1, arg2, heap)
     })
 }
@@ -92,24 +91,24 @@ fn is_integer(term: Term) -> bool {
 // Port of erts/emulator/beam/erl_arith.c:358-570 (erts_mixed_plus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_plus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    mixed_plus(process, arg1, arg2)
+    mixed_plus(p, arg1, arg2)
 }
 
 /// `Eterm erts_mixed_minus(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:571-715 (erts_mixed_minus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_minus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "-", &[arg1, arg2], |heap| {
+    arithmetic(p, "-", &[arg1, arg2], |heap| {
         arinsal_arith::sub(arg1, arg2, heap)
     })
 }
@@ -118,20 +117,20 @@ pub extern "C" fn erts_mixed_minus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
 // Port of erts/emulator/beam/erl_arith.c:716-918 (erts_mixed_times), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    let (result, charge) = arinsal_arith::mul_with_charge(arg1, arg2, &mut process.heap);
+    let (result, charge) = arinsal_arith::mul_with_charge(arg1, arg2, p.heap_mut());
     // Port of erts/emulator/beam/erl_arith.c:74-85 (bump_reds_quadratic), OTP-29.1.1.
-    if charge != 0 && !process.heap.abi.htop.is_null() {
-        process.heap.abi.fcalls = (process.heap.abi.fcalls - charge as i32).max(0);
+    if charge != 0 && !p.heap().abi.htop.is_null() {
+        p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - charge as i32).max(0);
     }
     match result {
         Ok(value) => value.tagged_word(),
         Err(error) => {
-            process.heap.abi.exc.freason = match error {
+            p.heap_mut().abi.exc.freason = match error {
                 ArithError::SystemLimit => exc::EXC_SYSTEM_LIMIT,
                 ArithError::Badarith | ArithError::Badarg => exc::EXC_BADARITH,
             };
@@ -144,12 +143,12 @@ pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
 // Port of erts/emulator/beam/erl_arith.c:1015-1170 (erts_mixed_div), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_mixed_div(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "div", &[arg1, arg2], |heap| {
+    arithmetic(p, "div", &[arg1, arg2], |heap| {
         arinsal_arith::fdiv(arg1, arg2, heap)
     })
 }
@@ -164,9 +163,9 @@ pub extern "C" fn erts_int_div_rem(
     quotient: *mut u64,
     remainder: *mut u64,
 ) -> i32 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     if quotient.is_null() || remainder.is_null() {
-        process.heap.abi.exc.freason = exc::EXC_BADARITH;
+        p.heap_mut().abi.exc.freason = exc::EXC_BADARITH;
         return 0;
     }
     let (arg1, arg2) = (
@@ -174,9 +173,9 @@ pub extern "C" fn erts_int_div_rem(
         crate::native_hooks::from_raw(arg2),
     );
     let (result, charge) =
-        arinsal_arith::integer_div_rem(arg1, arg2, &mut FragmentOnlyHeap(&mut process.heap));
-    process.heap.abi.fcalls = process
-        .heap
+        arinsal_arith::integer_div_rem(arg1, arg2, &mut FragmentOnlyHeap(p.heap_mut()));
+    p.heap_mut().abi.fcalls = p
+        .heap_mut()
         .abi
         .fcalls
         .saturating_sub(charge.min(i32::MAX as u32) as i32)
@@ -188,7 +187,7 @@ pub extern "C" fn erts_int_div_rem(
             1
         }
         Err(error) => {
-            finish(process, Err(error));
+            finish(p, Err(error));
             0
         }
     }
@@ -198,12 +197,12 @@ pub extern "C" fn erts_int_div_rem(
 // Port of erts/emulator/beam/erl_arith.c:1252-1278 (erts_band), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_band(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "band", &[arg1, arg2], |heap| {
+    arithmetic(p, "band", &[arg1, arg2], |heap| {
         arinsal_arith::band(arg1, arg2, heap)
     })
 }
@@ -212,12 +211,12 @@ pub extern "C" fn erts_band(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u6
 // Port of erts/emulator/beam/erl_arith.c:1280-1306 (erts_bor), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "bor", &[arg1, arg2], |heap| {
+    arithmetic(p, "bor", &[arg1, arg2], |heap| {
         arinsal_arith::bor(arg1, arg2, heap)
     })
 }
@@ -226,12 +225,12 @@ pub extern "C" fn erts_bor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
 // Port of erts/emulator/beam/erl_arith.c:1308-1337 (erts_bxor), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bxor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "bxor", &[arg1, arg2], |heap| {
+    arithmetic(p, "bxor", &[arg1, arg2], |heap| {
         arinsal_arith::bxor(arg1, arg2, heap)
     })
 }
@@ -240,23 +239,21 @@ pub extern "C" fn erts_bxor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u6
 // Port of erts/emulator/beam/erl_arith.c:1339-1355 (erts_bnot), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bnot(c_p: *mut ProcessHeader, arg: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let arg = crate::native_hooks::from_raw(arg);
-    arithmetic(process, "bnot", &[arg], |heap| {
-        arinsal_arith::bnot(arg, heap)
-    })
+    arithmetic(p, "bnot", &[arg], |heap| arinsal_arith::bnot(arg, heap))
 }
 
 /// `Eterm erts_bsl(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:311-313 (erts_bsl), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bsl(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "bsl", &[arg1, arg2], |heap| {
+    arithmetic(p, "bsl", &[arg1, arg2], |heap| {
         arinsal_arith::bsl(arg1, arg2, heap)
     })
 }
@@ -265,12 +262,12 @@ pub extern "C" fn erts_bsl(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
 // Port of erts/emulator/beam/erl_arith.c:315-317 (erts_bsr), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bsr(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    arithmetic(process, "bsr", &[arg1, arg2], |heap| {
+    arithmetic(p, "bsr", &[arg1, arg2], |heap| {
         arinsal_arith::bsr(arg1, arg2, heap)
     })
 }
@@ -279,9 +276,9 @@ pub extern "C" fn erts_bsr(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
 // Port of erts/emulator/beam/erl_arith.c:318-338 (erts_unary_minus), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_unary_minus(c_p: *mut ProcessHeader, arg: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let arg = crate::native_hooks::from_raw(arg);
-    arithmetic(process, "-", &[arg], |heap| arinsal_arith::neg(arg, heap))
+    arithmetic(p, "-", &[arg], |heap| arinsal_arith::neg(arg, heap))
 }
 
 /// `Eterm erts_mul_add(Process *, Eterm, Eterm, Eterm, Eterm *)`.
@@ -294,27 +291,23 @@ pub extern "C" fn erts_mul_add(
     arg3: u64,
     product_out: *mut u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let (arg1, arg2, arg3) = (
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
         crate::native_hooks::from_raw(arg3),
     );
     if is_integer(arg1) && is_integer(arg2) && is_integer(arg3) {
-        let result = arinsal_arith::integer_mul_add(
-            arg1,
-            arg2,
-            arg3,
-            &mut FragmentOnlyHeap(&mut process.heap),
-        );
+        let result =
+            arinsal_arith::integer_mul_add(arg1, arg2, arg3, &mut FragmentOnlyHeap(p.heap_mut()));
         let charge = arinsal_arith::mul_add_reduction_charge(arg1, arg2);
-        process.heap.abi.fcalls = process
-            .heap
+        p.heap_mut().abi.fcalls = p
+            .heap_mut()
             .abi
             .fcalls
             .saturating_sub(charge.min(i32::MAX as u32) as i32)
             .max(0);
-        return finish(process, result);
+        return finish(p, result);
     }
     let product = erts_mixed_times(c_p, arg1.tagged_word(), arg2.tagged_word());
     crate::raw::beam_common_ffi::write_word(product_out, product);
@@ -356,7 +349,7 @@ mod tests {
             ))
             .unwrap();
 
-        let mut process = Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let (lhs, rhs) = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
             let mut builder = arinsal_term::TermBuilder::new(&mut heap);
@@ -493,7 +486,7 @@ mod tests {
 
         let mut actual_cases = Vec::with_capacity(cases.len());
         for (a, b, c) in cases {
-            let mut process = Process::new(crate::boot::test_runtime());
+            let mut process = crate::boot::test_empty_process();
             let (a_term, b_term, c_term) = {
                 let mut heap = crate::ProcessHeapHandle(&mut process.heap);
                 (
@@ -557,7 +550,7 @@ mod tests {
     /// that made `size_object` spin during boot on x86).
     #[test]
     fn arithmetic_results_never_move_htop() {
-        let mut process = Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let big = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
             arinsal_term::TermBuilder::new(&mut heap).int_from_i128((1_i128 << 100) + 123)

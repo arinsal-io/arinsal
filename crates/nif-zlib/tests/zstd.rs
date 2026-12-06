@@ -585,9 +585,7 @@ fn unaligned_binary(heap: &mut ProcessHeap, bytes: &[u8]) -> arinsal_term::Term 
         padded[index + 1] |= byte << 5;
     }
     let total_bits = 3 + bytes.len() * 8;
-    let source = arinsal_term::TermBuilder::new(heap)
-        .bitstring(&padded, total_bits)
-        .unwrap();
+    let source = arinsal_term::TermBuilder::new(heap).bitstring(&padded, total_bits);
     arinsal_term::TermBuilder::new(heap)
         .sub_binary(source, 3, bytes.len() * 8)
         .unwrap()

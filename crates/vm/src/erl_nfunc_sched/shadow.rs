@@ -7,8 +7,8 @@
 
 use arinsal_term::ProcessHeap;
 
-use crate::Process;
 use crate::process::{CP, SchedulerData};
+use crate::{EmptyProcess, Process};
 
 use arinsal_term::ERTS_STC_FLG_SHADOW_PROC;
 use std::sync::atomic::Ordering;
@@ -24,11 +24,8 @@ pub(crate) fn shadow_next(p: &Process) -> Option<crate::raw::dirty_shadow::Proce
 /// Port of erts/emulator/beam/erl_process.c:6032-6040 (init_scheduler_data:
 /// `erts_init_empty_process(shadow_proc)`, `static_flags = ERTS_STC_FLG_SHADOW_PROC`),
 /// OTP-29.1.1.
-pub(crate) fn erts_init_dirty_shadow_proc(
-    runtime: &'static crate::process::Runtime,
-) -> Box<Process> {
-    let mut sproc = Box::new(Process::new(runtime));
-    sproc.heap = ProcessHeap::empty_dirty_shadow();
+pub(crate) fn erts_init_dirty_shadow_proc() -> EmptyProcess {
+    let mut sproc = EmptyProcess::shadow(ProcessHeap::empty_dirty_shadow());
     *sproc.heap.abi.state.get_mut() =
         crate::psflg::ACTIVE | crate::psflg::DIRTY_RUNNING | crate::psflg::PROXY;
     sproc
@@ -42,7 +39,7 @@ pub(crate) fn is_dirty_shadow_proc(p: &Process) -> bool {
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_make_dirty_shadow_proc), OTP-29.1.1:
 /// takes the scheduler's shadow process, points it at `c_p` and caches `c_p`'s heap state in
 /// it. The caller holds `c_p`'s main lock; [`erts_flush_dirty_shadow_proc`] gives it back.
-pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) -> Box<Process> {
+pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) -> EmptyProcess {
     let mut sproc = esdp
         .dirty_shadow_process
         .take()
@@ -53,7 +50,7 @@ pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) ->
         .abi
         .next
         .store(c_p.as_ptr().cast(), Ordering::Relaxed);
-    crate::raw::dirty_shadow::erts_cache_dirty_shadow_proc(&mut sproc, c_p);
+    crate::raw::dirty_shadow::erts_cache_dirty_shadow_proc(&mut sproc.c_p(), c_p);
     sproc
 }
 
@@ -64,7 +61,7 @@ pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) ->
 /// into it. The caller holds `c_p`'s main lock again.
 pub(crate) fn erts_flush_dirty_shadow_proc(
     esdp: &SchedulerData,
-    mut sproc: Box<Process>,
+    mut sproc: EmptyProcess,
     c_p: &mut CP<'_>,
 ) {
     debug_assert!(is_dirty_shadow_proc(&sproc));

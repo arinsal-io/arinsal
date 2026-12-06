@@ -144,14 +144,14 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
     let second_area = arinsal_term::copy_literal_areas();
     assert!(first_area.contains(borrowed));
     let mut first_heap = VecHeap::new();
-    let copied = arinsal_term::copy_term(borrowed, &mut first_heap).unwrap();
+    let copied = arinsal_term::copy_term(borrowed, &mut first_heap);
     similar_asserts::assert_eq!(copied == borrowed, false);
     assert!(!first_area.contains(copied));
     similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), address);
     similar_asserts::assert_eq!(store.retired_count(), 1);
     let mut second_heap = VecHeap::new();
     assert!(second_area.contains(borrowed));
-    let second_copy = arinsal_term::copy_term(borrowed, &mut second_heap).unwrap();
+    let second_copy = arinsal_term::copy_term(borrowed, &mut second_heap);
     assert!(!second_area.contains(second_copy));
     similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), address);
     similar_asserts::assert_eq!(store.retired_count(), 1);

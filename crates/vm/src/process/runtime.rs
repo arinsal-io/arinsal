@@ -10,14 +10,6 @@ pub(crate) struct Runtime {
     pub(super) scheduler: OnceLock<Arc<Scheduler>>,
 }
 
-/// Suspend-monitor pause of one process's receive timeout (erts `ErtsPausedProcTimer`): the
-/// number of active suspends holding it and the time the timer had left when it was paused.
-pub(crate) struct TimerPause {
-    count: u32,
-    /// `time_left_in_msec` when the running timer was paused.
-    time_left_ms: u64,
-}
-
 /// Value and process info returned by a scheduler-backed entry process.
 pub struct ScheduledResult {
     /// Owned result for differential tests and callers that need structure.
@@ -59,7 +51,7 @@ impl Runtime {
         self.scheduler().cloned()
     }
 
-    /// Read a suspended process while its scheduler task cell is locked.
+    /// Read a suspended process while holding its main process lock.
     /// Port of erts/emulator/beam/erl_debugger.c:570-600, OTP-29.1.1.
     pub(crate) fn inspect_suspended<R>(
         &self,
@@ -76,60 +68,6 @@ impl Runtime {
             }
             Some(inspect(target))
         })?
-    }
-
-    /// `erts_pause_proc_timer`: one more active suspend holds `process`' receive timeout and the
-    /// BIF timers aimed at it. The first pause cancels a set receive timer that has not fired
-    /// and records the time it had left, so it cannot fire while the process is suspended; a
-    /// timer that already fired stays fired. The count nests like erts' `pptmr->count` and
-    /// `paused_bif_timers->count`.
-    // Port of erts/emulator/beam/erl_hl_timer.c:2849 (erts_pause_proc_timer), :1029
-    // (create_paused_proc_timer) and :2864 (erts_pause_bif_timers), OTP-29.1.1.
-    pub(crate) fn erts_pause_proc_timer(&self, process: &mut Process) {
-        if let Some(pause) = process.timer_pause.as_mut() {
-            pause.count += 1;
-            return;
-        }
-        let probe = process.signal_probe().expect("a live suspended process");
-        if let Some(time_left_ms) =
-            crate::erl_process::timer::time_left_for_proc_timer(probe.receive_timer())
-        {
-            process.cancel_receive_timer();
-            process.timer_pause = Some(TimerPause {
-                count: 1,
-                time_left_ms,
-            });
-        }
-    }
-
-    /// `erts_resume_paused_proc_timer`: the last resume sets the receive timer again with the
-    /// time it had left (`erts_set_proc_timer_uword(c_p, time_left)`).
-    // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer), OTP-29.1.1.
-    pub(crate) fn erts_resume_proc_timer(&self, process: &mut Process) {
-        let Some(pause) = process.timer_pause.as_mut() else {
-            return;
-        };
-        pause.count -= 1;
-        if pause.count != 0 {
-            return;
-        }
-        let left = pause.time_left_ms;
-        process.timer_pause = None;
-        use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
-        // Port of erts/emulator/beam/erl_hl_timer.c:2809 (erts_set_proc_timer_uword),
-        // OTP-29.1.1.
-        if left == 0 {
-            process.heap.abi.flags |= F_TIMO;
-        } else {
-            let pos = crate::receive_timeout_pos(left);
-            process.heap.abi.flags |= F_INSLPQUEUE;
-            let c_p =
-                crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
-            crate::erts_proc_sched_data_ref(process, |esdp| {
-                c_p.erts_set_proc_timer_term(esdp, pos)
-            })
-            .expect("a suspended process resumes on a scheduler thread");
-        }
     }
 
     /// Live pids in this runtime's process table.

@@ -17,14 +17,17 @@ pub const HASH_SELECT_ITERATIONS: isize = 1000;
 
 // Port of erts/emulator/beam/erl_db_hash.c:2176 (select_chunk_on_match_res), OTP-29.1.1.
 #[inline(always)]
-fn select_chunk_on_match_res<H: HeapAlloc>(
+fn select_chunk_on_match_res(
     result: Option<Term>,
-    dst: &mut H,
+    c_p: &mut crate::CP<'_>,
     matches: &std::cell::Cell<Term>,
     held: &std::cell::Cell<usize>,
 ) {
     if let Some(result) = result {
-        matches.set(TermBuilder::new(dst).cons(result, matches.get()));
+        matches.set(
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(c_p.heap_mut()))
+                .cons(result, matches.get()),
+        );
         held.set(held.get() + 1);
     }
 }
@@ -123,7 +126,7 @@ impl TableWriteGuard<'_> {
     // match_traverse, next_slot_w), OTP-29.1.1.
     pub fn hash_modify_cycle(
         &mut self,
-        matcher: (&MatchProgram, &impl match_spec::MatchContext),
+        matcher: (&mut crate::CP<'_>, &MatchProgram),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
@@ -154,7 +157,7 @@ impl crate::db::TableReadGuard<'_> {
     // match_traverse, next_slot_w), OTP-29.1.1.
     pub fn hash_modify_cycle_shared(
         &self,
-        matcher: (&MatchProgram, &impl match_spec::MatchContext),
+        matcher: (&mut crate::CP<'_>, &MatchProgram),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
@@ -186,7 +189,7 @@ impl TableReadGuard<'_> {
     fn db_select_hash_modify(
         mut storage: HashTableWrite<'_>,
         (tb, fixed, scheduler_reductions): (&DbTable, &std::sync::atomic::AtomicUsize, u64),
-        (program, context): (&MatchProgram, &impl match_spec::MatchContext),
+        (c_p, program): (&mut crate::CP<'_>, &MatchProgram),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
@@ -203,7 +206,8 @@ impl TableReadGuard<'_> {
         } else {
             None
         };
-        let mut runner = program.runner();
+        let mut runner = program.runner(Some(c_p.process()));
+        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
         let true_atom = Term::atom(global_true());
         let (end, changed) = storage.match_traverse_write(
             from.unwrap_or(0),
@@ -213,7 +217,7 @@ impl TableReadGuard<'_> {
             fixated_by_me,
             |object| {
                 object.with_term_for_filter(keypos, crate::db::HASH_DBTERM_OFFSET, |term, _| {
-                    runner.run_temporary(term, context, |result| {
+                    runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), |result| {
                         Ok(match (operation, result) {
                             (SelectModify::Delete, Some(result)) if result == true_atom => {
                                 crate::db::hash::HashModifyAction::Delete
@@ -272,14 +276,13 @@ impl TableReadGuard<'_> {
     /// `match_traverse` with `select_chunk_on_match_res` for a hash table.
     // Port of erts/emulator/beam/erl_db_hash.c:1835-1960 (match_traverse) and :2176-2200
     // (select_chunk_on_match_res), OTP-29.1.1.
-    pub fn db_select_hash<H: HeapAlloc, C: match_spec::MatchContext>(
+    pub fn db_select_hash(
         &self,
+        c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
         from: Option<usize>,
         chunk: Chunk,
         match_list: Term,
-        dst: &mut H,
-        context: &C,
     ) -> Result<(HashScanEnd, Term, usize), EtsError> {
         let Chunk {
             size: chunk,
@@ -293,7 +296,7 @@ impl TableReadGuard<'_> {
             };
             return Ok((end, match_list, got));
         }
-        let mut runner = program.runner();
+        let mut runner = program.runner(Some(c_p.process()));
         let compressed = self.db_table().is_compressed();
         let keypos = self.keypos();
         let held = std::cell::Cell::new(got);
@@ -309,21 +312,19 @@ impl TableReadGuard<'_> {
                         keypos,
                         crate::db::HASH_DBTERM_OFFSET,
                         |term, stored| {
-                            let result =
-                                runner.run_with_context_sized(term, dst, context, stored, None)?;
-                            select_chunk_on_match_res(result, dst, &matches, &held);
+                            let result = runner.run_with_context_sized(c_p, term, stored, &[])?;
+                            select_chunk_on_match_res(result, c_p, &matches, &held);
                             Ok(())
                         },
                     );
                 }
                 let result = runner.run_with_context_sized(
+                    c_p,
                     uncompressed_dbterm_tuple(object),
-                    dst,
-                    context,
                     Some(&object.data),
-                    None,
+                    &[],
                 )?;
-                select_chunk_on_match_res(result, dst, &matches, &held);
+                select_chunk_on_match_res(result, c_p, &matches, &held);
                 Ok(())
             },
         )?;
@@ -335,12 +336,13 @@ impl TableReadGuard<'_> {
     // OTP-29.1.1.
     pub fn db_select_count_hash(
         &self,
+        c_p: &mut crate::CP<'_>,
         program: &MatchProgram,
         from: Option<usize>,
-        context: &impl match_spec::MatchContext,
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
-        let mut runner = program.runner();
+        let mut runner = program.runner(Some(c_p.process()));
+        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
         let mut count = 0;
         let end = self.hash_scan(
             program,
@@ -356,10 +358,16 @@ impl TableReadGuard<'_> {
                     object.with_term_for_filter(
                         self.keypos(),
                         crate::db::HASH_DBTERM_OFFSET,
-                        |term, _| runner.run_temporary(term, context, on_match),
+                        |term, _| {
+                            runner.run_temporary((Some(&mut *c_p), self_), (term, &[]), on_match)
+                        },
                     )
                 } else {
-                    runner.run_temporary(uncompressed_dbterm_tuple(object), context, on_match)
+                    runner.run_temporary(
+                        (Some(&mut *c_p), self_),
+                        (uncompressed_dbterm_tuple(object), &[]),
+                        on_match,
+                    )
                 }
             },
         )?;

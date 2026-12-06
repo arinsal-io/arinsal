@@ -14,17 +14,10 @@ const BS_GET_INTEGER_EXIT_SENTINEL: u64 = 1;
 // (erts_bs_init_writable), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_init_writable(header: *mut ProcessHeader, size: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let size = crate::native_hooks::from_raw(size).as_small();
-    process.ensure_objv(8, &mut []);
-    let result = arinsal_bits::init_writable_with_size(size, &mut process.heap);
-    match result {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(_) => {
-            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-            0
-        }
-    }
+    p.ensure_objv(8, &mut []);
+    crate::native_hooks::raw(arinsal_bits::init_writable_with_size(size, p.heap_mut()))
 }
 
 /// Extracts an integer from a live native match context.
@@ -47,8 +40,8 @@ pub extern "C" fn erts_bs_get_integer_2(
             .map(crate::native_hooks::raw)
             .unwrap_or_else(|| crate::native_hooks::raw(Term::NON_VALUE));
     }
-    let process = crate::proc_create::raw::process_from_header(header);
-    get_integer_inner(process, context, num_bits, flags)
+    let p = &mut crate::CP::bif_p(header);
+    get_integer_inner(p, context, num_bits, flags)
 }
 
 /// Extracts a bitstring slice and advances the match context after allocation.
@@ -59,14 +52,14 @@ pub extern "C" fn erts_bs_get_binary_2(
     num_bits: u64,
     sub_bits: *mut u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
     let Ok(num_bits) = usize::try_from(num_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
-    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
     match context.get_binary(num_bits, &mut heap) {
         Ok(Some(term)) => crate::native_hooks::raw(term),
         Ok(None) | Err(_) => crate::native_hooks::raw(Term::NON_VALUE),
@@ -82,14 +75,14 @@ pub extern "C" fn erts_bs_get_float_2(
     flags: u32,
     sub_bits: *mut u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let Some(context) = crate::raw::runtime_ffi::match_context(sub_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
     let Ok(num_bits) = usize::try_from(num_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
-    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
     let Some(term) = context
         .get_float(num_bits, segment_flags(flags), &mut heap)
         .ok()
@@ -128,16 +121,11 @@ pub extern "C" fn erts_bs_get_utf16(sub_bits: *mut u64, flags: u64) -> u64 {
 
 /// Integer extraction after the C ABI entry has entered the process.
 // Port of erts/emulator/beam/erl_bits.c:170-347 (erts_bs_get_integer_2), OTP-29.1.1.
-fn get_integer_inner(
-    process: &mut crate::Process,
-    context: Term,
-    num_bits: u64,
-    flags: u32,
-) -> u64 {
+fn get_integer_inner(p: &mut crate::CP<'_>, context: Term, num_bits: u64, flags: u32) -> u64 {
     let Ok(num_bits) = usize::try_from(num_bits) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
     };
-    let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
     match context.get_integer(num_bits, segment_flags(flags), &mut heap) {
         Ok(Some(term)) => crate::native_hooks::raw(term),
         Ok(None) | Err(_) => crate::native_hooks::raw(Term::NON_VALUE),
@@ -165,7 +153,7 @@ pub extern "C" fn beam_jit_bs_get_integer(
 ) -> u64 {
     const SMALL_BITS: usize = 60;
 
-    let process = crate::proc_create::raw::process_from_header(header);
+    let p = &mut crate::CP::bif_p(header);
     let registers = crate::proc_create::raw::registers_at(reg);
     let (Ok(size), Ok(live)) = (usize::try_from(size), usize::try_from(live)) else {
         return crate::native_hooks::raw(Term::NON_VALUE);
@@ -183,15 +171,15 @@ pub extern "C" fn beam_jit_bs_get_integer(
         let Some(root_count) = live.checked_add(1) else {
             return crate::native_hooks::raw(Term::NON_VALUE);
         };
-        process.ensure_native_roots(words_needed, &mut registers.x_reg_array[..root_count]);
+        p.ensure_native_roots(words_needed, &mut registers.x_reg_array[..root_count]);
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:900-902
         // (beam_jit_bs_get_integer): gc_test may kill the process; the empty-list sentinel makes
         // emit_bs_get_any_int enter do_schedule instead of continuing with a result.
-        if process.erts_c_p_state_exiting() {
+        if p.process().erts_c_p_state_exiting() {
             return BS_GET_INTEGER_EXIT_SENTINEL;
         }
         let context = registers.x_reg_array[live];
-        return get_integer_inner(process, context, size as u64, flags as u32);
+        return get_integer_inner(p, context, size as u64, flags as u32);
     }
-    get_integer_inner(process, context, size as u64, flags as u32)
+    get_integer_inner(p, context, size as u64, flags as u32)
 }

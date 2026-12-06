@@ -16,7 +16,6 @@ use crate::{HeapBlockBuilder, HeapFactory, ProcessHeap, Term, TermKind};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
 use smallvec::{SmallVec, smallvec};
-use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
 /// Reductions YCF charges per iteration of a loop nested `depth` loops deep in its function: the
@@ -76,11 +75,8 @@ fn node_cmp_hash(a: *const HxNode, b: *const HxNode) -> i32 {
 fn node_cmp_key(a: *const HxNode, b: *const HxNode) -> i32 {
     let a_val = Term(crate::raw::load(a.cast::<u64>().wrapping_add(3) as usize));
     let b_val = Term(crate::raw::load(b.cast::<u64>().wrapping_add(3) as usize));
-    match crate::heap::exact_flat_key_cmp(leaf_key(a_val), leaf_key(b_val), false) {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
+    // `c > 0 ? 1 : (c < 0 ? -1 : 0)`: the Sint result narrowed to the qsort comparator's int.
+    crate::heap::exact_flat_key_cmp(leaf_key(a_val), leaf_key(b_val), false).signum() as i32
 }
 
 /// One pending `erts_qsort_helper(base, n, seed)` call.

@@ -75,10 +75,10 @@ pub(crate) fn bind_dirty_nif(
 
 /// Recover the scheduler's shadow after the dirty environment has flushed its heap cursors.
 // Port of erts/emulator/beam/erl_nif.c:551 (full_flush_env), OTP-29.1.1.
-pub(crate) fn reclaim_dirty_nif_shadow(shadow: *mut Process) -> Box<Process> {
-    // SAFETY: the scheduler transferred ownership with Box::into_raw for this call and no
-    // callback or environment accesses the shadow heap after the transfer back.
-    unsafe { Box::from_raw(shadow) }
+pub(crate) fn reclaim_dirty_nif_shadow(shadow: *mut Process) -> crate::EmptyProcess {
+    // SAFETY: the scheduler transferred ownership with EmptyProcess::into_raw for this call and
+    // no callback or environment accesses the shadow heap after the transfer back.
+    unsafe { crate::EmptyProcess::from_raw(shadow) }
 }
 
 /// Transfer the dirty shadow allocations while the real MAIN lock is held for NIF re-entry.
@@ -98,50 +98,40 @@ pub(crate) fn cache_shadow_heap(c_p: *mut Process, shadow: *mut Process) {
 /// Copy the identity and then the heap cursors to the dirty shadow under MAIN.
 // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_make_dirty_shadow_proc,
 // erts_cache_dirty_shadow_proc), OTP-29.1.1.
-pub(crate) fn erts_cache_dirty_shadow_proc(sproc: &mut Process, c_p: &CP<'_>) {
-    // SAFETY: the live owner holds MAIN and the scheduler owns the unpublished shadow.
-    unsafe {
-        let process = &*c_p.as_ptr();
-        sproc.runtime = process.runtime;
-        sproc.heap.abi.self_pid = process.heap.abi.self_pid;
-        sproc.heap.cache_dirty_shadow(&process.heap);
-    }
+pub(crate) fn erts_cache_dirty_shadow_proc(sproc: &mut CP<'_>, c_p: &CP<'_>) {
+    let heap = c_p.heap();
+    let shadow = sproc.heap_mut();
+    shadow.abi.self_pid = heap.abi.self_pid;
+    shadow.cache_dirty_shadow(heap);
 }
 
 /// Copy the exception state from the real process to the dirty BIF shadow.
 // Port of erts/emulator/beam/bif.c:5792-5797 (erts_call_dirty_bif), OTP-29.1.1.
-pub(crate) fn dirty_bif_call_state(sproc: &mut Process, c_p: &CP<'_>) {
-    // SAFETY: MAIN covers the real process's i and exception fields.
-    unsafe {
-        let p = c_p.as_ptr();
-        sproc.heap.abi.i = (*p).heap.abi.i;
-        sproc.heap.abi.exc.freason = (*p).heap.abi.exc.freason;
-        sproc.heap.abi.exc.fvalue = (*p).heap.abi.exc.fvalue;
-        sproc.heap.abi.ftrace = (*p).heap.abi.ftrace;
-    }
+pub(crate) fn dirty_bif_call_state(sproc: &mut CP<'_>, c_p: &CP<'_>) {
+    let abi = &c_p.heap().abi;
+    let shadow = &mut sproc.heap_mut().abi;
+    shadow.i = abi.i;
+    shadow.exc.freason = abi.exc.freason;
+    shadow.exc.fvalue = abi.exc.fvalue;
+    shadow.ftrace = abi.ftrace;
 }
 
 /// Copy the dirty BIF's exception fields back into the real process after reacquiring MAIN.
 // Port of erts/emulator/beam/bif.c:5838-5844 (erts_call_dirty_bif), OTP-29.1.1.
 pub(crate) fn dirty_bif_exception(c_p: &mut CP<'_>, freason: u64, fvalue: u64, ftrace: u64) {
-    // SAFETY: MAIN covers the real process's exception fields.
-    unsafe {
-        let p = c_p.as_ptr();
-        (*p).heap.abi.exc.freason = freason;
-        (*p).heap.abi.exc.fvalue = fvalue;
-        (*p).heap.abi.ftrace = ftrace;
-    }
+    let abi = &mut c_p.heap_mut().abi;
+    abi.exc.freason = freason;
+    abi.exc.fvalue = fvalue;
+    abi.ftrace = ftrace;
 }
 
 /// Store the dirty native call's continuation and live argument count with MAIN held.
 // Port of erts/emulator/beam/erl_nif.c:543-549 and bif.c:5842-5844, OTP-29.1.1.
 pub(crate) fn dirty_continuation(c_p: &mut CP<'_>, i: *const core::ffi::c_void, arity: u8) {
-    // SAFETY: MAIN covers both writes and the profiler reads the aligned i word.
-    unsafe {
-        let p = c_p.as_ptr();
-        (*p).heap.abi.i = i;
-        (*p).heap.abi.arity = arity;
-    }
+    // The profiler reads the aligned `i` word.
+    let abi = &mut c_p.heap_mut().abi;
+    abi.i = i;
+    abi.arity = arity;
 }
 
 /// Read `c_p->state` without taking its main lock, as dirty NIFs do in erts.

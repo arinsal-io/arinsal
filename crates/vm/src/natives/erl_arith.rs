@@ -18,8 +18,8 @@ fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
 }
 
 // Port of erts/emulator/beam/erl_arith.c (erts_mixed_plus and peer arithmetic helpers), OTP-29.1.1.
-fn run_arith(process: &mut crate::Process, operation: &'static str, args: &[Term]) -> Term {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+fn run_arith(p: &mut crate::CP<'_>, operation: &'static str, args: &[Term]) -> Term {
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     let result = match operation {
         "+" => arinsal_arith::add(args[0], args[1], &mut heap),
         "-" if args.len() == 1 => arinsal_arith::neg(args[0], &mut heap),
@@ -37,8 +37,8 @@ fn run_arith(process: &mut crate::Process, operation: &'static str, args: &[Term
         _ => unreachable!(),
     };
     let charge = arinsal_arith::reduction_charge(operation, args);
-    process.heap.abi.fcalls = process
-        .heap
+    p.heap_mut().abi.fcalls = p
+        .heap_mut()
         .abi
         .fcalls
         .saturating_sub(i32::try_from(charge).unwrap_or(i32::MAX))
@@ -46,7 +46,7 @@ fn run_arith(process: &mut crate::Process, operation: &'static str, args: &[Term
     match result {
         Ok(value) => value,
         Err(error) => {
-            process.heap.abi.exc.freason = arith_freason(error);
+            p.heap_mut().abi.exc.freason = arith_freason(error);
             Term::NON_VALUE
         }
     }
@@ -57,9 +57,9 @@ macro_rules! arithmetic_bif {
         #[doc = concat!("`erlang:", $function, "/", stringify!($arity), "`.")]
         #[doc = concat!("Port of erts/emulator/beam/erl_arith.c (", $source, "), OTP-29.1.1.")]
         pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-            let process = crate::proc_create::raw::process_from_header(c_p);
+            let p = &mut crate::CP::bif_p(c_p);
             let args = crate::bif_table::bif_args::<$arity>(reg);
-            run_arith(process, $operation, &args).word()
+            run_arith(p, $operation, &args).word()
         }
     };
 }
@@ -102,27 +102,25 @@ fn integer_to_list(
 /// `erlang:integer_to_list/1`.
 // Port of erts/emulator/beam/bif.c (integer_to_list_1), OTP-29.1.1.
 pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [num] = crate::bif_table::bif_args::<1>(reg);
-    let result =
-        arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(&mut process.heap));
+    let result = arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(p.heap_mut()));
     integer_to_list(c_p, result)
 }
 
 /// `erlang:integer_to_list/2`.
 // Port of erts/emulator/beam/bif.c (integer_to_list_2), OTP-29.1.1.
 pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
-    let result =
-        arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(&mut process.heap));
+    let result = arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(p.heap_mut()));
     integer_to_list(c_p, result)
 }
 
 /// `erts_internal:list_to_integer/2`.
 // Port of erts/emulator/beam/big.c:4258 (erts_internal_list_to_integer_2), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [mut list, base] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
         return Term::atom(atoms::NO_INTEGER).word();
@@ -156,7 +154,7 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
                 if zeros == 0 {
                     return Term::atom(atoms::NO_INTEGER).word();
                 }
-                return process.heap.halloc_tuple2(Term::make_small(0), list).word();
+                return p.heap_mut().halloc_tuple2(Term::make_small(0), list).word();
             }
             break;
         }
@@ -167,7 +165,7 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
         if zeros == 0 {
             return Term::atom(atoms::NO_INTEGER).word();
         }
-        return process.heap.halloc_tuple2(Term::make_small(0), list).word();
+        return p.heap_mut().halloc_tuple2(Term::make_small(0), list).word();
     };
 
     let limit = big::digits_per_small(base);
@@ -200,7 +198,7 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
 
     let value = value as i64;
     let integer = Term::make_small(if negative { -value } else { value });
-    process.heap.halloc_tuple2(integer, list).word()
+    p.heap_mut().halloc_tuple2(integer, list).word()
 }
 
 /// `erts_internal:binary_to_integer/2`.

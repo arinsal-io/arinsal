@@ -2,8 +2,8 @@
 // Port of erts/emulator/beam/bif.c (halt_2) and dist.c (nodes_0/1/2, setnode_2,
 // monitor_node_2/3), OTP-29.1.1.
 
+use crate::ErtsSchedulerData;
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
-use crate::{ErtsSchedulerData, Process};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm;
@@ -17,65 +17,65 @@ use arinsal_term::exc::EXC_NOTALIVE;
 /// `erlang:halt/2`.
 // Port of erts/emulator/beam/bif.c:4309 (halt_2), OTP-29.1.1.
 pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [code, options] = crate::bif_table::bif_args::<2>(reg);
-    halt(process, code, options).word()
+    halt(p, code, options).word()
 }
 
 /// `erlang:nodes/0`: `nodes(visible)`.
 // Port of erts/emulator/beam/dist.c:6240 (nodes_0), OTP-29.1.1.
 pub(crate) extern "C" fn nodes_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    nodes(process, Term::atom(arinsal_term::atoms::VISIBLE), None).word()
+    let p = &mut crate::CP::bif_p(c_p);
+    nodes(p, Term::atom(arinsal_term::atoms::VISIBLE), None).word()
 }
 
 /// `erlang:nodes/2`.
 // Port of erts/emulator/beam/dist.c (nodes_2), OTP-29.1.1.
 pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [types, options] = crate::bif_table::bif_args::<2>(reg);
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    nodes(process, types, Some(options)).word()
+    let p = &mut crate::CP::bif_p(c_p);
+    nodes(p, types, Some(options)).word()
 }
 
 fn setnode(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
     name_term: Term,
     creation_term: Term,
 ) -> Term {
     // Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
     let Some(creation_value) = owned(creation_term) else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let Some(mut creation) = (match &creation_value {
         OwnedTerm::Int(value) if (0..=u32::MAX as i64).contains(value) => Some(*value as u32),
         OwnedTerm::BigInt(value) => value.to_u64().and_then(|n| u32::try_from(n).ok()),
         _ => None,
     }) else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let Some(sysname) = name_term.as_atom() else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let Some(name) = global_atoms().text(sysname) else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
-    let runtime = process.runtime;
+    let runtime = crate::erl_init::erts_globals();
     let Some(net_kernel) = crate::register::whereis_proc_str("net_kernel") else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let Ok(scheduler) = runtime.scheduler() else {
-        return erts_bif_prep_error(process, exc::EXC_UNDEF);
+        return erts_bif_prep_error(p, exc::EXC_UNDEF);
     };
     // erts_thr_progress_block() .. erts_thr_progress_unblock() (dist.c:5018,5058): no managed
     // thread reads the node identity while it changes.
     let mut success = false;
     let mut events = Vec::new();
-    let Some(me) = process.self_pid() else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    let Some(me) = p.process().self_pid() else {
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     esdp.with_thread_progress_blocked(|| {
         let exiting = scheduler
@@ -87,10 +87,10 @@ fn setnode(
         // flags when net_kernel calls, else net_kernel's under its main lock (free while thread
         // progress is blocked).
         // `!ERTS_PROC_IS_EXITING(net_kernel) && !ERTS_PROC_GET_DIST_ENTRY(net_kernel)`.
-        let mut set_distribution = |target: &mut Process| {
+        let mut set_distribution = |target: &mut crate::CP<'_>| {
             if exiting
                 || crate::proc_create::raw::erts_psd_get::<node_tables::DistEntry>(
-                    &target.psd,
+                    target.process().psd(),
                     crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
                 )
                 .is_some()
@@ -113,16 +113,16 @@ fn setnode(
                 node_tables::NodeTables::nodes_monitor_events("nodeup", name, u32::MAX, true, None);
             // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits (dist.c:5045) on
             // its dist entry, the new erts_this_dist_entry.
-            target.heap.set_flag(pflags::F_DISTRIBUTION, true);
+            target.heap_mut().set_flag(pflags::F_DISTRIBUTION, true);
             crate::proc_create::raw::erts_psd_set_dist_entry(
-                &mut target.psd,
+                target.psd_mut(),
                 crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
                 node_tables::erts_this_dist_entry(),
             );
             true
         };
         success = if net_kernel == me {
-            set_distribution(process)
+            set_distribution(p)
         } else {
             scheduler
                 .try_with_task(net_kernel, |task| set_distribution(task))
@@ -133,7 +133,7 @@ fn setnode(
         }
     });
     if !success {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     Term::atom(arinsal_term::atoms::TRUE)
 }
@@ -154,7 +154,7 @@ pub(crate) fn node(term: Term) -> Option<Term> {
     Some(Term::atom(name))
 }
 
-fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Term {
+fn nodes(p: &mut crate::CP<'_>, types: Term, options: Option<Term>) -> Term {
     // Port of erts/emulator/beam/dist.c:6279 (nodes), OTP-29.1.1.
     let mut want_visible = false;
     let mut want_hidden = false;
@@ -176,22 +176,22 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Term {
     };
     if let Some(atom) = types.as_atom() {
         let Some(name) = global_atoms().text(atom) else {
-            return erts_bif_prep_error(process, exc::EXC_BADARG);
+            return erts_bif_prep_error(p, exc::EXC_BADARG);
         };
         if !add_type(name) {
-            return erts_bif_prep_error(process, exc::EXC_BADARG);
+            return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
     } else {
         let mut list = types;
         while list != Term::NIL {
             let Ok(cell) = arinsal_term::raw::Cons::try_from(list) else {
-                return erts_bif_prep_error(process, exc::EXC_BADARG);
+                return erts_bif_prep_error(p, exc::EXC_BADARG);
             };
             let Some(name) = cell.head().as_atom().and_then(|a| global_atoms().text(a)) else {
-                return erts_bif_prep_error(process, exc::EXC_BADARG);
+                return erts_bif_prep_error(p, exc::EXC_BADARG);
             };
             if !add_type(name) {
-                return erts_bif_prep_error(process, exc::EXC_BADARG);
+                return erts_bif_prep_error(p, exc::EXC_BADARG);
             }
             list = cell.tail();
         }
@@ -205,7 +205,7 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Term {
     let mut node_type = false;
     if let Some(options) = options {
         let Some(OwnedTerm::Map(ref entries)) = owned(options) else {
-            return erts_bif_prep_error(process, exc::EXC_BADARG);
+            return erts_bif_prep_error(p, exc::EXC_BADARG);
         };
         for (key, value) in entries {
             match (key, value) {
@@ -219,7 +219,7 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Term {
                 {
                     node_type = value == "true";
                 }
-                _ => return erts_bif_prep_error(process, exc::EXC_BADARG),
+                _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
             }
         }
     }
@@ -273,7 +273,7 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Term {
         return Term::NIL;
     }
     let built = {
-        let mut heap = crate::ProcessHeapHandle(&mut process.heap);
+        let mut heap = crate::ProcessHeapHandle(p.heap_mut());
         let mut builder = TermBuilder::new(&mut heap);
         let mut result = Vec::with_capacity(entries.len());
         for (name, kind, cid) in entries {
@@ -307,56 +307,58 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Term {
             }
             let mut random = || crate::erts_sched_local_random(0);
             let Ok(info) = builder.flatmap_from_pairs_with_random(&pairs, &mut random) else {
-                return erts_bif_prep_error(process, exc::EXC_BADARG);
+                return erts_bif_prep_error(p, exc::EXC_BADARG);
             };
             let Ok(entry) = builder.tuple(&[node, info]) else {
-                return erts_bif_prep_error(process, exc::EXC_BADARG);
+                return erts_bif_prep_error(p, exc::EXC_BADARG);
             };
             result.push(entry);
         }
-        builder.list_from_iter(result).ok()
+        Some(builder.list_from_iter(result))
     };
-    built.unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
+    built.unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))
 }
 
-fn monitor_node(process: &mut Process, node: Term, enabled: Term, options: Term) -> Term {
+fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term) -> Term {
     // Port of erts/emulator/beam/dist.c:6468 (monitor_node), OTP-29.1.1.
     use arinsal_term::atoms::{BADOPT, FALSE, TRUE};
     let mut async_connect = true;
     let mut tail = options;
     while let Ok(cell) = arinsal_term::raw::Cons::try_from(tail) {
         if cell.head() != crate::atom_cache::put("allow_passive_connect") {
-            return badarg_ext(process, Term::atom(BADOPT));
+            return badarg_ext(p, Term::atom(BADOPT));
         }
         async_connect = false;
         tail = cell.tail();
     }
     if tail != Term::NIL {
-        return badarg_ext(process, Term::atom(BADOPT));
+        return badarg_ext(p, Term::atom(BADOPT));
     }
     let Some(name) = node.as_atom() else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     if node != crate::atom_cache::put("nonode@nohost") && !node_tables::is_alive() {
-        return erts_bif_prep_error(process, EXC_NOTALIVE);
+        return erts_bif_prep_error(p, EXC_NOTALIVE);
     }
     match enabled.as_atom() {
-        Some(FALSE) => process.monitors.demonitor_node(node),
+        Some(FALSE) => p.monitors_mut().demonitor_node(node),
         Some(TRUE) => {
             let dep = node_tables::find_or_insert_dist_entry_atom(name);
             if node != local_node_term() {
-                let prepared =
-                    match crate::dist::dsig_prepare_locked(process, &dep, async_connect, true) {
-                        Ok(prepared) => prepared,
-                        Err(freason) => return erts_bif_prep_error(process, freason),
-                    };
+                let prepared = match crate::dist::dsig_prepare_locked(p, &dep, async_connect, true)
+                {
+                    Ok(prepared) => prepared,
+                    Err(freason) => {
+                        return erts_bif_prep_error(p, freason);
+                    }
+                };
                 match prepared {
                     Ok(entry)
                         if async_connect || entry.state == node_tables::ConnState::Connected =>
                     {
                         let dist = entry.mld.as_ref().expect("prepared connection owns mld");
-                        let caller = process.self_pid().expect("monitor_node has a pid");
-                        process.monitors.monitor_node(caller.into(), node, dist);
+                        let caller = p.process().self_pid().expect("monitor_node has a pid");
+                        p.monitors_mut().monitor_node(caller.into(), node, dist);
                     }
                     _ => {
                         let export = crate::export::erts_export_get_or_make_stub(
@@ -368,12 +370,12 @@ fn monitor_node(process: &mut Process, node: Term, enabled: Term, options: Term)
                                 .expect("function atom"),
                             3,
                         );
-                        return erts_bif_prep_trap_ret(process, export, &[node, enabled, options]);
+                        return erts_bif_prep_trap_ret(p, export, &[node, enabled, options]);
                     }
                 }
             }
         }
-        _ => return erts_bif_prep_error(process, exc::EXC_BADARG),
+        _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
     }
     Term::atom(TRUE)
 }
@@ -392,47 +394,45 @@ pub(crate) fn node_0_term() -> Term {
 /// `erlang:nodes/1`.
 // Port of erts/emulator/beam/dist.c:6245 (nodes_1), OTP-29.1.1.
 pub(crate) extern "C" fn nodes_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [types] = crate::bif_table::bif_args::<1>(reg);
-    nodes(process, types, None).word()
+    nodes(p, types, None).word()
 }
 
 /// `erlang:setnode/2`.
 // Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
 pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [name, creation] = crate::bif_table::bif_args::<2>(reg);
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    crate::erts_proc_sched_data(process, |process, esdp| {
-        setnode(process, esdp, name, creation)
-    })
-    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-    .word()
+    let p = &mut crate::CP::bif_p(c_p);
+    crate::erts_proc_sched_data(p, |p, esdp| setnode(p, esdp, name, creation))
+        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
+        .word()
 }
 
 /// `erlang:monitor_node/2`.
 // Port of erts/emulator/beam/dist.c:6665 (monitor_node_2), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_node_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [node, flag] = crate::bif_table::bif_args::<2>(reg);
-    monitor_node(process, node, flag, Term::NIL).word()
+    monitor_node(p, node, flag, Term::NIL).word()
 }
 
 /// `erlang:monitor_node/3`.
 // Port of erts/emulator/beam/dist.c:6657 (monitor_node_3), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_node_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [node, flag, options] = crate::bif_table::bif_args::<3>(reg);
-    monitor_node(process, node, flag, options).word()
+    monitor_node(p, node, flag, options).word()
 }
 
-fn halt(process: &mut Process, code: Term, options: Term) -> Term {
+fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:4309 (halt/2), OTP-29.1.1.
-    let (flush, flush_timeout) = match halt_options(process, options) {
+    let (flush, flush_timeout) = match halt_options(p, options) {
         Ok(opts) => opts,
-        Err(freason) => return erts_bif_prep_error(process, freason),
+        Err(freason) => return erts_bif_prep_error(p, freason),
     };
     let Some(code) = owned(code) else {
-        return erts_bif_prep_error(process, exc::EXC_BADARG);
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let mut message = None;
     let status = match &code {
@@ -447,23 +447,23 @@ fn halt(process: &mut Process, code: Term, options: Term) -> Term {
             let mut text = String::new();
             for item in elems {
                 let OwnedTerm::Int(value) = item else {
-                    return erts_bif_prep_error(process, exc::EXC_BADARG);
+                    return erts_bif_prep_error(p, exc::EXC_BADARG);
                 };
                 let Ok(value) = u32::try_from(*value) else {
-                    return erts_bif_prep_error(process, exc::EXC_BADARG);
+                    return erts_bif_prep_error(p, exc::EXC_BADARG);
                 };
                 let Some(character) = char::from_u32(value) else {
-                    return erts_bif_prep_error(process, exc::EXC_BADARG);
+                    return erts_bif_prep_error(p, exc::EXC_BADARG);
                 };
                 text.push(character);
                 if text.chars().count() > 1023 {
-                    return erts_bif_prep_error(process, exc::EXC_BADARG);
+                    return erts_bif_prep_error(p, exc::EXC_BADARG);
                 }
             }
             message = Some(text);
             1
         }
-        _ => return erts_bif_prep_error(process, exc::EXC_BADARG),
+        _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
     };
 
     if let Some(text) = message {
@@ -475,42 +475,42 @@ fn halt(process: &mut Process, code: Term, options: Term) -> Term {
 
     let timeout = combined_flush_timeout(flush_timeout);
     let timeout = timeout.map(|ms| (ms, halt_flush_timeout_callback as crate::TimerCallback));
-    crate::erts_proc_sched_data_ref(process, |esdp| {
+    crate::erts_proc_sched_data_ref(p.process(), |esdp| {
         crate::erts_halt(esdp, status, timeout);
     })
     .expect("halt runs on a scheduler");
     // bif.c:4355-4359: this process waits for the halt to terminate the runtime, suspended,
     // with a dummy trap to its own trap export.
-    crate::suspend::suspend_self(process);
-    crate::bif_traps::vbump_all_reds(process);
+    crate::suspend::suspend_self(p);
+    crate::bif_traps::vbump_all_reds(p);
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     erts_bif_prep_trap_ret(
-        process,
+        p,
         crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_HALT_2),
         &[undefined, undefined],
     )
 }
 
-fn halt_options(process: &mut Process, options: Term) -> Result<(bool, Option<u32>), u64> {
+fn halt_options(p: &mut crate::CP<'_>, options: Term) -> Result<(bool, Option<u32>), u64> {
     let Some(options) = owned(options) else {
         return Err(exc::EXC_BADARG);
     };
     let (elems, tail) = match &options {
         OwnedTerm::Nil => return Ok((true, None)),
         OwnedTerm::List { elems, tail } => (elems, tail),
-        _ => return Err(badopt(process)),
+        _ => return Err(badopt(p)),
     };
     if **tail != OwnedTerm::Nil {
-        return Err(badopt(process));
+        return Err(badopt(p));
     }
     let mut flush = true;
     let mut flush_timeout = None;
     for option in elems {
         let OwnedTerm::Tuple(parts) = option else {
-            return Err(badopt(process));
+            return Err(badopt(p));
         };
         if parts.len() != 2 {
-            return Err(badopt(process));
+            return Err(badopt(p));
         }
         match (&parts[0], &parts[1]) {
             (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
@@ -533,10 +533,10 @@ fn halt_options(process: &mut Process, options: Term) -> Result<(bool, Option<u3
                     value
                         .to_u64()
                         .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| badopt(process))?,
+                        .ok_or_else(|| badopt(p))?,
                 )
             }
-            _ => return Err(badopt(process)),
+            _ => return Err(badopt(p)),
         }
     }
     Ok((flush, flush_timeout))
@@ -600,10 +600,10 @@ fn owned(term: Term) -> Option<OwnedTerm> {
     arinsal_term::to_owned(term).ok()
 }
 
-fn badopt(process: &mut Process) -> u64 {
+fn badopt(p: &mut crate::CP<'_>) -> u64 {
     // Port of erts/emulator/beam/bif.c:4395 (halt_2): p->fvalue = am_badopt;
     // BIF_ERROR(p, BADARG | EXF_HAS_EXT_INFO).
-    process.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::BADOPT));
+    p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::BADOPT));
     exc::EXC_BADARG | exc::EXF_HAS_EXT_INFO
 }
 
@@ -682,9 +682,9 @@ caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
             return;
         };
         let expected = reference.call("erlang", "nodes", &[]);
-        let mut process = crate::Process::new(crate::boot::test_runtime());
+        let mut process = crate::boot::test_empty_process();
         let raw = super::nodes_0(
-            std::ptr::from_mut(&mut process).cast(),
+            std::ptr::from_mut::<crate::Process>(&mut process).cast(),
             std::ptr::null_mut(),
             0,
         );

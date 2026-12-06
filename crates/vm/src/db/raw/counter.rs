@@ -88,7 +88,7 @@ pub(in crate::db) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         let words = operations.heap_words + 2 * count * usize::from(return_list);
         let mut result_heap = HeapReservation::new(heap, words);
         let mut results = if return_list {
-            Some(TermBuilder::new(&mut result_heap).reserve_cons_list(count)?)
+            Some(TermBuilder::new(&mut result_heap).reserve_cons_list(count))
         } else {
             None
         };

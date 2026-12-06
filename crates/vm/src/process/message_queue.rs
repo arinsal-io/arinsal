@@ -6,19 +6,13 @@ mod raw;
 
 pub(crate) use self::raw::MESSAGE_TERM_OFFSET;
 
-/// The message queue (the inner queue of erts `ErtsSignalPrivQueues`): message nodes in
-/// arrival order, each owning its data when that is not on the process heap.
+/// The message queue (the inner queue of erts `ErtsSignalPrivQueues`) of a process: message
+/// nodes in arrival order, each owning its data when that is not on the process heap. A
+/// borrow of `c_p->sig_qs`, made where a queue operation runs.
 ///
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c (private message queue), OTP-29.1.1.
 /// Priority messages lead, up to the end marker in `ERTS_PSD_PRIO_Q_INFO`.
-#[derive(Default)]
-#[repr(C)]
-pub(crate) struct MessageQueue {
-    /// Handle to `sig_qs.first`/`last`/`save`/`mq_len`/`flags` in the process prefix.
-    pub(crate) entries: crate::MessageQueueList<Event>,
-    /// Exclusive borrow of the middle queue at the same process prefix.
-    pub(crate) cont_token: crate::SigContToken,
-}
+pub(crate) type MessageQueue<'a> = crate::MessageQueueList<'a, Event>;
 
 /// A message in the message queue: the signal node it arrived in, relinked from the middle
 /// queue without a copy (erl_proc_sig_queue.c, erts_proc_sig_handle_incoming moves message
@@ -53,31 +47,6 @@ impl QueuedMessage {
 }
 
 impl Process {
-    /// `erts_save_message_in_proc(p, msgp)`: the message node, unlinked from the queue, hands
-    /// its data to the process. The heap fragment inline in the node (`ERTS_MSG_COMBINED_HFRAG`)
-    /// or the separate heap fragment chain (`data.heap_frag`) stays with the message,
-    /// which joins `p->msg_frag`. A message on the heap already counts toward call_memory
-    /// (`erts_adjust_message_break`) and its node is freed (`erts_free_message`).
-    // Port of erts/emulator/beam/erl_message.c:965 (erts_save_message_in_proc), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn erts_save_message_in_proc(&mut self, mut msgp: MessageNode) {
-        if msgp.message_words().combined() {
-            msgp.heap_fragment()
-                .expect("combined message has an inline heap fragment")
-                .save_in_process(&mut self.heap);
-        } else {
-            let message = msgp.message_words_mut();
-            let fragment = message.data.as_mut().and_then(MessageData::heap_frag_mut);
-            let Some(mut fragment) = fragment else {
-                crate::trace_bp::erts_adjust_message_break(self, message.term);
-                msgp.free_message();
-                return;
-            };
-            fragment.save_in_process(&mut self.heap);
-        }
-        raw::save_message(&mut self.heap, msgp);
-    }
-
     /// Scan saved messages for references to retiring literals.
     // Port of erts/emulator/beam/beam_bif_load.c:1078-1094, OTP-29.1.1.
     pub(crate) fn copy_literal_message_fragments_reference(
@@ -93,16 +62,38 @@ impl Process {
     }
 }
 
-impl MessageQueue {
-    fn middle_queue(&mut self) -> crate::SigCont<'_, Event> {
-        self.entries.middle_queue(&mut self.cont_token)
+impl crate::CP<'_> {
+    /// `erts_save_message_in_proc(p, msgp)`: the message node, unlinked from the queue, hands
+    /// its data to the process. The heap fragment inline in the node (`ERTS_MSG_COMBINED_HFRAG`)
+    /// or the separate heap fragment chain (`data.heap_frag`) stays with the message,
+    /// which joins `p->msg_frag`. A message on the heap already counts toward call_memory
+    /// (`erts_adjust_message_break`) and its node is freed (`erts_free_message`).
+    // Port of erts/emulator/beam/erl_message.c:965 (erts_save_message_in_proc), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn erts_save_message_in_proc(&mut self, mut msgp: MessageNode) {
+        if msgp.message_words().combined() {
+            msgp.heap_fragment()
+                .expect("combined message has an inline heap fragment")
+                .save_in_process(self.heap_mut());
+        } else {
+            let message = msgp.message_words_mut();
+            let fragment = message.data.as_mut().and_then(MessageData::heap_frag_mut);
+            let Some(mut fragment) = fragment else {
+                crate::trace_bp::erts_adjust_message_break(self, message.term);
+                msgp.free_message();
+                return;
+            };
+            fragment.save_in_process(self.heap_mut());
+        }
+        raw::save_message(self.heap_mut(), msgp);
     }
+}
 
+impl MessageQueue<'_> {
     /// Words the on-heap GC reserves for attached data in both private queues.
     // Port of erts/emulator/beam/erl_gc.c:606-642 (young_gen_usage), OTP-29.1.1.
     pub(super) fn gc_attached_words(&mut self, runtime: &Runtime) -> usize {
         let inner = self
-            .entries
             .iter_mut()
             .map(|message| gc_attached_words(message, runtime))
             .sum::<usize>();
@@ -115,56 +106,15 @@ impl MessageQueue {
                 .sum::<usize>()
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Move the save pointer past markers to `field`.
     pub(crate) fn pass_save_to(&mut self, field: SaveField) {
-        self.entries.set_save_field(field);
-    }
-
-    /// Set the save pointer to a `next` field of the queue.
-    pub(crate) fn set_save_field(&mut self, field: SaveField) {
-        self.entries.set_save_field(field);
-    }
-
-    /// Anchor `last` and `save` at `first` where the process block stays.
-    // Port of erts/emulator/beam/erl_process.c:12723-12727 (erl_create_process), OTP-29.1.1.
-    /// `sig_qs.flags`.
-    pub(crate) fn flags(&self) -> u32 {
-        self.entries.flags()
-    }
-
-    /// `sig_qs.flags`, mutably.
-    pub(crate) fn flags_mut(&mut self) -> &mut u32 {
-        self.entries.flags_mut()
-    }
-
-    pub(crate) fn init_in_place(&mut self) {
-        self.entries.init_in_place();
-    }
-
-    /// `erts_msgq_set_save_next`.
-    #[inline(always)]
-    pub(crate) fn set_save_next(&mut self) {
-        self.entries.set_save_next();
-    }
-
-    /// `erts_msgq_set_save_end`.
-    #[inline(always)]
-    pub(crate) fn set_save_end(&mut self) {
-        self.entries.set_save_end();
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.set_save_field(field);
     }
 
     /// Append a process-owned term to the inner queue in a receive test.
     #[cfg(test)]
-    pub(crate) fn push_back(&mut self, term: Term) {
-        self.entries.push_back(QueuedMessage::node(
+    pub(crate) fn push_back_term(&mut self, term: Term) {
+        self.push_back(QueuedMessage::node(
             term,
             None,
             Term::atom(arinsal_term::atoms::UNDEFINED),
@@ -176,14 +126,13 @@ impl MessageQueue {
     // Port of erts/emulator/beam/erl_message.c:698 (erts_send_message), OTP-29.1.1.
     pub(crate) fn push_message(&mut self, mut node: MessageNode) -> Result<(), VmError> {
         node.set_from(Pid::from_data(0).into());
-        self.entries.push_back(node);
+        self.push_back(node);
         Ok(())
     }
 
     /// The fragment words of messages whose data is inline in their node, with the message.
     fn with_inline_words(&self) -> impl Iterator<Item = (&MessageWords, Option<&[u64]>)> {
-        self.entries
-            .iter_with_fragments()
+        self.iter_with_fragments()
             .map(|(message, words)| (message, words.filter(|_| message.combined())))
     }
 
@@ -195,7 +144,6 @@ impl MessageQueue {
     // erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
     pub(crate) fn attached_message_words(&mut self, runtime: &Runtime) -> usize {
         let external = self
-            .entries
             .iter_mut()
             .filter(|message| message.is_external() && message.data.is_some())
             .map(|message| erts_msg_attached_data_size_aux(message, runtime))
@@ -214,7 +162,7 @@ impl MessageQueue {
         field: SaveField,
         area: &arinsal_term::LiteralAreas,
     ) -> (usize, usize) {
-        self.entries.with_message_at(field, |message, inline| {
+        self.with_message_at(field, |message, inline| {
             if message.is_external() {
                 return (0, 0);
             }
@@ -236,11 +184,8 @@ impl MessageQueue {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap),
     // OTP-29.1.1. Attach one fragment to the existing message node.
-    pub(crate) fn move_message_off_heap(
-        entries: &mut crate::MessageQueueList<Event>,
-        field: SaveField,
-    ) -> usize {
-        entries.with_message_at(field, |message, _| {
+    pub(crate) fn move_message_off_heap(&mut self, field: SaveField) -> usize {
+        self.with_message_at(field, |message, _| {
             if data_attached(message) || message.is_external() {
                 return 0;
             }
@@ -292,8 +237,8 @@ impl MessageQueue {
     ) -> (raw::MessageInfoArray, usize) {
         let mut messages = raw::MessageInfoArray::new(self.len());
         let mut heap_need = 0;
-        let mut field = self.entries.first_field();
-        while let Some(node) = self.entries.node_at(field) {
+        let mut field = self.first_field();
+        while let Some(node) = self.node_at(field) {
             let bad = match MessageNode::message_mut_of(node) {
                 None => false,
                 Some(message) => {
@@ -316,10 +261,10 @@ impl MessageQueue {
                 }
             };
             if bad {
-                drop(self.entries.unlink_field(field));
+                drop(self.unlink_field(field));
                 continue;
             }
-            match self.entries.next_of(field) {
+            match self.next_of(field) {
                 Some(next) => field = next,
                 None => break,
             }
@@ -382,18 +327,17 @@ mod tests {
 
     #[test]
     fn received_message_fragments_are_collected_with_the_process() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.bind_erts_prefix();
+        let mut process = crate::boot::test_empty_process();
         let (_, combined) = Message::node_built(16, |fragment| {
             let mut builder = TermBuilder::new(fragment);
-            let binary = builder.binary(&[1; 80]).unwrap();
+            let binary = builder.binary(&[1; 80]);
             let term = builder.tuple(&[binary, Term::small(3).unwrap()]).unwrap();
             Some((Pid::from_data(0), term))
         })
         .unwrap();
         let combined_term = combined.message_words().term;
         let combined_node = combined.raw_header();
-        process.erts_save_message_in_proc(combined);
+        process.c_p().erts_save_message_in_proc(combined);
         assert_eq!(process.heap.abi.msg_frag, Some(combined_node));
         let separate = Message::node_heap_frag(
             Pid::from_data(0).into(),
@@ -403,7 +347,7 @@ mod tests {
         );
         let separate_term = separate.message_words().term;
         let separate_node = separate.raw_header();
-        process.erts_save_message_in_proc(separate);
+        process.c_p().erts_save_message_in_proc(separate);
         assert_eq!(process.heap.abi.msg_frag, Some(separate_node));
         assert_eq!(process.heap.fragment_count(), 0);
         assert_eq!(process.heap.fragment_words(), 22);
@@ -411,7 +355,7 @@ mod tests {
 
         let expected = arinsal_term::to_owned(combined_term).unwrap();
         let mut roots = [separate_term];
-        process.collect_heap_roots_objv(
+        process.c_p().collect_heap_roots_objv(
             arinsal_term::raw::INVALID_HFRAG_PTR,
             &mut roots,
             &mut [],

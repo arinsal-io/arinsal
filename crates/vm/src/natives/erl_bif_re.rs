@@ -6,7 +6,6 @@
 //! The PCRE2 restart state lives in a magic binary; `re:run` traps through the
 //! ordinary `erlang:re_run_trap/3` bif_table export.
 
-use crate::Process;
 use crate::bif_table::bif_args;
 use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_system_limit, bif_trap_export};
 use arinsal_beamasm::ProcessHeader;
@@ -103,11 +102,11 @@ pub(crate) extern "C" fn re_run_trap_3(c_p: *mut ProcessHeader, reg: *mut u64, i
 /// Runs the PCRE2 slice and reports its BIF result through the ordinary native ABI.
 // Port of erts/emulator/beam/erl_bif_re.c (re_run), OTP-29.1.1.
 fn run(c_p: *mut ProcessHeader, _i: u64, name: &str, args: &[Term], restart: Option<Term>) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let reds_initial = process.heap.abi.fcalls.clamp(1, CONTEXT_REDS);
+    let p = &mut crate::CP::bif_p(c_p);
+    let reds_initial = p.heap().abi.fcalls.clamp(1, CONTEXT_REDS);
     let loop_limit = arinsal_re::loop_limit_for_reductions(reds_initial);
     let result = {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let mut heap = ProcessHeapHandle(p.heap_mut());
         let options = if restart.is_none() {
             match arinsal_re::parse_options_term(args.get(2).copied().unwrap_or(Term::NIL)) {
                 Ok(options) => Some(options),
@@ -130,12 +129,12 @@ fn run(c_p: *mut ProcessHeader, _i: u64, name: &str, args: &[Term], restart: Opt
         arinsal_re::RunDispatch::Run { progress, loops } => {
             let reductions =
                 (loops / arinsal_re::LOOP_FACTOR as u64).min(u64::from(u32::MAX)) as u32;
-            bump_reds(process, reductions);
+            bump_reds(p, reductions);
             match progress {
                 arinsal_re::Progress::Done(value) => crate::native_hooks::raw(value),
                 arinsal_re::Progress::Yield(restart) => {
-                    crate::bif_traps::vbump_all_reds(process);
-                    bif_trap_export(process, re_run_trap_export(), &[args[0], args[1], restart])
+                    crate::bif_traps::vbump_all_reds(p);
+                    bif_trap_export(p, re_run_trap_export(), &[args[0], args[1], restart])
                 }
             }
         }
@@ -143,19 +142,19 @@ fn run(c_p: *mut ProcessHeader, _i: u64, name: &str, args: &[Term], restart: Opt
             crate::native_hooks::raw(value)
         }
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::UnicodeTrap) => bif_trap_export(
-            process,
+            p,
             re_urun_export(),
             &[args[0], args[1], args.get(2).copied().unwrap_or(Term::NIL)],
         ),
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Trap { pattern, options }) => {
-            bif_trap_export(process, re_grun_export(), &[args[0], pattern, options])
+            bif_trap_export(p, re_grun_export(), &[args[0], pattern, options])
         }
     }
 }
 
-fn bump_reds(process: &mut Process, reductions: u32) {
-    process.heap.abi.fcalls = process
-        .heap
+fn bump_reds(p: &mut crate::CP<'_>, reductions: u32) {
+    p.heap_mut().abi.fcalls = p
+        .heap_mut()
         .abi
         .fcalls
         .saturating_sub(reductions.min(i32::MAX as u32) as i32)
@@ -174,8 +173,8 @@ fn term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
 /// `re:version/0`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_version_0), OTP-29.1.1.
 pub(crate) extern "C" fn re_version_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let p = &mut crate::CP::bif_p(c_p);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     match arinsal_re::version(&mut heap) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(error) => term_error(c_p, error),
@@ -199,9 +198,9 @@ pub(crate) extern "C" fn re_compile_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
 /// `re:inspect/2`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_inspect_2), OTP-29.1.1.
 pub(crate) extern "C" fn re_inspect_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<2>(reg);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     match arinsal_re::inspect(&mut heap, &args) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(error) => term_error(c_p, error),
@@ -211,9 +210,9 @@ pub(crate) extern "C" fn re_inspect_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// `re:import/1`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_import_1), OTP-29.1.1.
 pub(crate) extern "C" fn re_import_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<1>(reg);
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let mut heap = ProcessHeapHandle(p.heap_mut());
     match arinsal_re::import(&mut heap, &args) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(error) => term_error(c_p, error),
@@ -221,16 +220,16 @@ pub(crate) extern "C" fn re_import_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 }
 
 fn compile(c_p: *mut ProcessHeader, _i: u64, pattern: Term, options: Term) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let parsed_options = match arinsal_re::parse_options_term(options) {
         Ok(parsed_options) => parsed_options,
         Err(TermError::SystemLimit) => return bif_system_limit(c_p),
         Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
     };
     match arinsal_re::compile_traps_to_ucompile(pattern, &parsed_options) {
-        Ok(true) => bif_trap_export(process, re_ucompile_export(), &[pattern, options]),
+        Ok(true) => bif_trap_export(p, re_ucompile_export(), &[pattern, options]),
         Ok(false) => {
-            let mut heap = ProcessHeapHandle(&mut process.heap);
+            let mut heap = ProcessHeapHandle(p.heap_mut());
             match arinsal_re::compile(&mut heap, &[pattern, options], parsed_options) {
                 Ok(value) => crate::native_hooks::raw(value),
                 Err(error) => term_error(c_p, error),

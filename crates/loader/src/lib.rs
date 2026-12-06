@@ -413,9 +413,7 @@ pub fn beamfile_init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let mut build = arinsal_term::global_literal_allocate(8);
-        let suffix = TermBuilder::new(&mut build)
-            .string_to_list(".erl")
-            .expect("file suffix literal");
+        let suffix = TermBuilder::new(&mut build).string_to_list(".erl");
         arinsal_term::set_global_erl_file_suffix(build.register(suffix));
     });
 }

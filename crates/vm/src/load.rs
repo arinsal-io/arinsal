@@ -289,14 +289,13 @@ impl Vm {
         if let Some(id) = instance() {
             return Ok(id);
         }
-        let mut process = Process::new(
-            crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
-        );
-        let binary = arinsal_term::from_owned(
-            &arinsal_etf::OwnedTerm::Binary(bytes),
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .map_err(|error| VmError::Load(format!("{name}: {error:?}")))?;
+        // erts load_module receives the binary as a BIF argument; there is no process here,
+        // so the argument is built on a plain heap the eval copies from, as boot does for
+        // erl_first_process_otp's arguments.
+        let mut input_heap = arinsal_term::VecHeap::new();
+        let binary =
+            arinsal_term::from_owned(&arinsal_etf::OwnedTerm::Binary(bytes), &mut input_heap)
+                .map_err(|error| VmError::Load(format!("{name}: {error:?}")))?;
         let result = self.eval_scheduled(
             "erlang",
             "load_module",

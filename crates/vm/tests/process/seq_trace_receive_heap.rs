@@ -7,7 +7,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(seq_trace_receive_heap_diff).
--export([run/0, fragments/0, reset_queued/0]).
+-export([run/0, fragments/0, reset_queued/0, spawn_order/0]).
 run() ->
     Tracer = spawn_link(fun() -> loop([]) end),
     seq_trace:set_system_tracer(Tracer),
@@ -48,6 +48,34 @@ fragments() ->
     Answers = receive {Receiver, F, S} -> {F, S} end,
     receive {'DOWN', Monitor, process, Receiver, normal} -> Answers end.
 
+spawn_order() ->
+    Collector = spawn(fun() -> loop([]) end),
+    seq_trace:set_system_tracer(Collector),
+    erlang:trace(self(), true, [procs, {tracer, Collector}]),
+    seq_trace:set_token(label, 9),
+    seq_trace:set_token(send, true),
+    seq_trace:set_token('receive', true),
+    {Child, Monitor} = spawn_opt(fun() -> ok end, [monitor, link]),
+    seq_trace:set_token([]),
+    erlang:trace(self(), false, [procs]),
+    unlink(Child),
+    receive {'DOWN', Monitor, process, Child, _} -> ok end,
+    Ref = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Ref} -> ok end,
+    Collector ! {get, self()},
+    receive {msgs, Msgs} ->
+        seq_trace:reset_trace(),
+        [event(Msg) || Msg <- Msgs, involves(Msg, Child)]
+    after 5000 -> tracer_timeout
+    end.
+involves({trace, _, _, Child}, Child) -> true;
+involves({trace, _, _, Child, _}, Child) -> true;
+involves({seq_trace, 9, {_, _, From, To, _}}, Child) -> From =:= Child orelse To =:= Child;
+involves(_, _) -> false.
+event({trace, _, What, _}) -> {trace, What};
+event({trace, _, What, _, _}) -> {trace, What};
+event({seq_trace, 9, {Kind, _, _, _, Msg}}) when is_tuple(Msg) -> {seq, Kind, element(1, Msg)}.
+
 reset_queued() ->
     Port = open_port({spawn_executable, "/bin/cat"}, [binary, {packet, 2}]),
     true = port_command(Port, <<"queued">>),
@@ -87,6 +115,13 @@ fn received_off_heap_message_fragments_survive_garbage_collection() {
 #[test]
 fn seq_trace_reset_clears_queued_messages_from_processes_and_ports() {
     compare("reset_queued");
+}
+
+/// erl_create_process emits the seq_trace spawn_request events before the procs trace
+/// `spawn`/`link` events and the simulated spawn reply after them.
+#[test]
+fn seq_trace_and_procs_trace_spawn_events_keep_the_erts_order() {
+    compare("spawn_order");
 }
 
 fn compare(function: &str) {

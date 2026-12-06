@@ -108,7 +108,6 @@ pub unsafe fn create_resource_monitor(
     super::Monitor<super::MonitorInfo, super::OriginMonitor>,
 ) {
     super::Monitor::create_with_origin(
-        None,
         node_type::MONITOR_RESOURCE,
         reference,
         MonitorOther { ptr: resource },

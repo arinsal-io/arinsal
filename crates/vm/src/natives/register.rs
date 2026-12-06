@@ -10,8 +10,8 @@ use crate::register::{self, RegId};
 // Port of erts/emulator/beam/bif.c (register_2), OTP-29.1.1.
 pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [name, id] = crate::bif_table::bif_args::<2>(reg);
-    let caller = crate::proc_create::raw::bif_process_fields(c_p);
-    match register::erts_register_name(caller, name, id) {
+    let caller = crate::CP::bif_p(c_p);
+    match register::erts_register_name(caller.proc_ptr(), name, id) {
         Ok(()) => Term::atom(atoms::TRUE).word(),
         Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)),
     }
@@ -21,9 +21,9 @@ pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 // Port of erts/emulator/beam/bif.c (unregister_1), OTP-29.1.1.
 pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [name] = crate::bif_table::bif_args::<1>(reg);
-    let caller = crate::proc_create::raw::bif_process_fields(c_p);
+    let caller = crate::CP::bif_p(c_p);
     match name.as_atom() {
-        Some(name) if register::erts_unregister_name(Some(caller), None, Some(name)) => {
+        Some(name) if register::erts_unregister_name(Some(caller.process()), None, Some(name)) => {
             Term::atom(atoms::TRUE).word()
         }
         _ => bif_badarg(c_p),
@@ -37,8 +37,8 @@ pub(crate) extern "C" fn whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u
     let Some(name) = name.as_atom() else {
         return bif_badarg(c_p);
     };
-    let caller = crate::proc_create::raw::bif_process_fields(c_p);
-    let id = match register::erts_whereis_name_to_id(Some(caller), name) {
+    let caller = crate::CP::bif_p(c_p);
+    let id = match register::erts_whereis_name_to_id(Some(caller.process()), name) {
         Some(RegId::Proc(pid)) => Term::from(pid),
         Some(RegId::Port(id)) => id,
         None => Term::atom(atoms::UNDEFINED),

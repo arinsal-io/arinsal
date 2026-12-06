@@ -5,7 +5,6 @@
 //! records_is_exported_1, records_get_definition_2), OTP-29.1.1. Each BIF is
 //! `bif_table[].f` with `(c_p, reg, I)`.
 
-use crate::Process;
 use crate::natives::bif::{bif_badarg, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
@@ -34,9 +33,9 @@ impl Fail {
 /// `BIF_ERROR(c_p, freason)` with `c_p->fvalue` set when erts stores a tagged value.
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 fn bif_error_value(c_p: *mut ProcessHeader, freason: u64, fvalue: Term) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    process.heap.abi.exc.freason = freason;
-    process.heap.abi.exc.fvalue = fvalue.word();
+    let p = &mut crate::CP::bif_p(c_p);
+    p.heap_mut().abi.exc.freason = freason;
+    p.heap_mut().abi.exc.fvalue = fvalue.word();
     arinsal_term::THE_NON_VALUE
 }
 
@@ -50,8 +49,8 @@ fn ret(c_p: *mut ProcessHeader, result: Result<Term, Fail>) -> u64 {
 /// Build the nested field identifier used by `EXC_BADFIELD` and `EXC_NOVALUE`.
 // Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record, records_create_4,
 // records_update_4), OTP-29.1.1.
-pub(crate) fn field_id(process: &mut Process, module: Atom, name: Atom, key: Term) -> Term {
-    let hp = process.heap.alloc_halloc(6);
+pub(crate) fn field_id(p: &mut crate::CP<'_>, module: Atom, name: Atom, key: Term) -> Term {
+    let hp = p.heap_mut().alloc_halloc(6);
     let record_id = tuple2_at(hp, Term::atom(module), Term::atom(name));
     tuple2_at(hp.wrapping_add(3), record_id, key)
 }
@@ -59,7 +58,7 @@ pub(crate) fn field_id(process: &mut Process, module: Atom, name: Atom, key: Ter
 /// `records:create/4`.
 // Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
 pub(crate) extern "C" fn records_create_4(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [module, name, fs, opts] = crate::bif_table::bif_args::<4>(reg);
     let (Some(module_atom), Some(name_atom)) = (module.as_atom(), name.as_atom()) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, name);
@@ -67,12 +66,12 @@ pub(crate) extern "C" fn records_create_4(c_p: *mut ProcessHeader, reg: *mut u64
     let Ok(options) = arinsal_maps::checked_map(opts) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADMAP, opts);
     };
-    ret(c_p, create(process, module_atom, name_atom, fs, options))
+    ret(c_p, create(p, module_atom, name_atom, fs, options))
 }
 
 // Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
 fn create(
-    process: &mut Process,
+    p: &mut crate::CP<'_>,
     module: Atom,
     name: Atom,
     mut fs: Term,
@@ -95,13 +94,13 @@ fn create(
         let pair = Tuple2::try_from(cell.head()).map_err(|_| Fail::Badarg)?;
         let (key, value) = pair.pair();
         let Some(key_atom) = key.as_atom() else {
-            let badfield = field_id(process, module, name, key);
+            let badfield = field_id(p, module, name, key);
             return Err(Fail::Tagged(arinsal_term::exc::EXC_BADFIELD, badfield));
         };
         parsed.push((key_atom, value));
         fs = cell.tail();
     }
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .native_record(module, name, exported, &parsed)
         .map_err(|error| match error {
             arinsal_term::TermError::BadArg => Fail::Badarg,
@@ -112,12 +111,12 @@ fn create(
 /// `records:update/4`.
 // Port of erts/emulator/beam/erl_record.c (records_update_4), OTP-29.1.1.
 pub(crate) extern "C" fn records_update_4(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<4>(reg);
-    ret(c_p, update(process, &args))
+    ret(c_p, update(p, &args))
 }
 
-fn update(process: &mut Process, args: &[Term; 4]) -> Result<Term, Fail> {
+fn update(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Result<Term, Fail> {
     let Some(snapshot) = args[0].record_snapshot() else {
         return Err(Fail::Tagged(arinsal_term::exc::EXC_BADRECORD, args[0]));
     };
@@ -139,7 +138,7 @@ fn update(process: &mut Process, args: &[Term; 4]) -> Result<Term, Fail> {
     }
     // The first leftover key after matching the sorted keys against the record is the
     // reported bad field (erl_record.c:855-931).
-    changes.sort_by(|a, b| arinsal_term::flat_key_cmp(a.0, b.0));
+    changes.sort_by(|a, b| arinsal_term::flat_key_cmp(a.0, b.0).cmp(&0));
     let mut keys = snapshot.fields.clone();
     keys.sort_by_key(|field| field.0);
     let mut next = 0;
@@ -152,10 +151,10 @@ fn update(process: &mut Process, args: &[Term; 4]) -> Result<Term, Fail> {
         }
     }
     if let Some((key, _)) = changes.get(next) {
-        let badfield = field_id(process, snapshot.module, snapshot.name, *key);
+        let badfield = field_id(p, snapshot.module, snapshot.name, *key);
         return Err(Fail::Tagged(arinsal_term::exc::EXC_BADFIELD, badfield));
     }
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
         .update_native_record(
             &snapshot,
             &changes
@@ -223,12 +222,12 @@ pub(crate) extern "C" fn records_get_field_names_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [record] = crate::bif_table::bif_args::<1>(reg);
     let Some(snapshot) = record.record_snapshot() else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
     };
-    let hp = process.heap.alloc_halloc(2 * snapshot.fields.len());
+    let hp = p.heap_mut().alloc_halloc(2 * snapshot.fields.len());
     let mut list = Term::NIL;
     for (index, key) in snapshot.fields.into_iter().rev().enumerate() {
         list = cons_at(hp.wrapping_add(2 * index), Term::atom(key), list);
@@ -261,16 +260,16 @@ pub(crate) extern "C" fn records_get_definition_2(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
+    let p = &mut crate::CP::bif_p(c_p);
     let [module, name] = crate::bif_table::bif_args::<2>(reg);
     let (Some(module), Some(name)) = (module.as_atom(), name.as_atom()) else {
         return bif_badarg(c_p);
     };
-    ret(c_p, definition(process, module, name))
+    ret(c_p, definition(p, module, name))
 }
 
 // Port of erts/emulator/beam/erl_record.c (records_get_definition_2), OTP-29.1.1.
-fn definition(process: &mut Process, module: Atom, name: Atom) -> Result<Term, Fail> {
+fn definition(p: &mut crate::CP<'_>, module: Atom, name: Atom) -> Result<Term, Fail> {
     let entry = find_record_definition(module, name).ok_or(Fail::Badarg)?;
     let (def_term, defaults_term) = Cons::list_val(entry).ok_or(Fail::Badarg)?.pair();
     let definition = Tuple::try_from(def_term).map_err(|_| Fail::Badarg)?;
@@ -282,7 +281,7 @@ fn definition(process: &mut Process, module: Atom, name: Atom) -> Result<Term, F
     if order.arity() != count || defaults.arity() != count {
         return Err(Fail::Badarg);
     }
-    let mut heap = HeapReservation::new(&mut process.heap, 5 * count + 6 + 3);
+    let mut heap = HeapReservation::new(p.heap_mut(), 5 * count + 6 + 3);
     let mut builder = TermBuilder::new(&mut heap);
     let mut fields = Term::NIL;
     for index in (0..count).rev() {

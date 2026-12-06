@@ -74,14 +74,11 @@ pub extern "C" fn enif_send(
             if rp.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
                 return false;
             }
-            let sender =
-                (!c_p.is_null()).then(|| crate::proc_create::raw::bif_process_fields(c_p.cast()));
+            let sender_ptr = (!c_p.is_null()).then(|| crate::CP::bif_p(c_p.cast()).proc_ptr());
+            let sender: Option<&crate::Process> = sender_ptr.as_ref().map(|p| p.process());
             let self_send = sender.is_some_and(|sender| std::ptr::eq(sender, &**rp));
-            let traced = !c_p.is_null()
-                && crate::trace::is_c_p_traced_fl(
-                    crate::proc_create::raw::process_from_header(c_p.cast()),
-                    crate::trace::SEND,
-                );
+            let traced = sender
+                .is_some_and(|sender| crate::trace::is_c_p_traced_fl(sender, crate::trace::SEND));
             let full_flush_env = || {
                 arinsal_nif::flush_env(env);
                 if proc != c_p {

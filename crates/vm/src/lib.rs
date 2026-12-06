@@ -115,16 +115,14 @@ use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 // vm_binparse2
 use arinsal_loader::Module;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{GcStats, ProcessHeap, Term};
-use std::collections::HashMap;
+use arinsal_term::{ProcessHeap, Term};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) use erl_gc::gc_stress_enabled;
+pub use erl_process::EmptyProcess;
 pub use native_bridge::arinsal_native_raise;
 pub use proc_create::Process;
-#[cfg(feature = "instr-count")]
-pub(crate) use proc_create::ProcessStats;
 pub(crate) use process::{XREG_POISON, xreg_poison_enabled};
 
 #[cfg(test)]
@@ -136,25 +134,28 @@ mod boot_loop1_shared_tests {
     #[test]
     fn collection_roots_only_the_live_registers() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new(crate::boot::test_runtime());
-        process.init_in_place();
+        let mut process = crate::boot::test_empty_process();
         // `reg`, the register array the caller holds.
         let mut reg = [Term::NIL; 2];
-        process.ensure_objv(2, &mut reg[..0]);
+        process.c_p().ensure_objv(2, &mut reg[..0]);
         let value = TermBuilder::new(&mut process.heap)
             .tuple(&[Term::NIL])
             .unwrap();
         reg[0] = value;
         reg[1] = value;
         let allocation_to_force_gc = process.heap.free_words() + 1;
-        process.ensure_objv(allocation_to_force_gc, &mut reg[..1]);
+        process
+            .c_p()
+            .ensure_objv(allocation_to_force_gc, &mut reg[..1]);
         assert_ne!(reg[0], Term::NIL);
         // Port of erts/emulator/beam/erl_gc.c (setup_rootset), OTP-29.1.1: only the live prefix
         // is rewritten and the dead registers above it are left as they are, so the stale x1 must
         // be made live again before the next, wider collection.
         reg[1] = reg[0];
         let allocation_to_force_wider_gc = process.heap.free_words() + 1;
-        process.ensure_objv(allocation_to_force_wider_gc, &mut reg);
+        process
+            .c_p()
+            .ensure_objv(allocation_to_force_wider_gc, &mut reg);
     }
 
     #[test]
@@ -207,28 +208,12 @@ impl std::fmt::Display for VmError {
 }
 impl std::error::Error for VmError {}
 
-/// Interpreter counters and collection time for a single evaluation.
-#[derive(Debug, Default, Clone)]
-pub struct Stats {
-    /// Total executed opcodes, enabled with `instr-count`.
-    pub instructions: u64,
-    /// Executed opcodes by name, enabled with `instr-count`.
-    pub opcodes: HashMap<&'static str, u64>,
-    /// Generic decoded instructions by opcode, enabled with `instr-count`.
-    pub generic_opcodes: HashMap<&'static str, u64>,
-    /// Collection counters.
-    pub gc: GcStats,
-    /// Number of process heap words at completion.
-    pub heap_words: usize,
-}
 /// Evaluation result retaining its process heap. The VM and any source argument
 /// heaps must remain alive while reading a result that refers to their terms.
 pub struct EvalResult {
     /// Returned Erlang term.
     pub term: Term,
-    /// Execution counters for direct evaluations. Scheduled calls report only heap size here.
-    pub stats: Stats,
-    _process: Process,
+    _process: EmptyProcess,
 }
 
 /// Lazy module loader and single-process execution engine.
@@ -268,9 +253,9 @@ pub fn erts_exit(status: i32) -> ! {
 }
 
 impl Vm {
-    /// A process of this node's runtime, built as erl_create_process fills the struct
-    /// before it is published in the process table.
-    pub fn new_process(&self) -> Process {
-        Process::new(erl_init::erts_runtime().expect("a node handle exists after erl_init"))
+    /// A process of this node's runtime that no process table entry holds, set up in place
+    /// by `erts_init_empty_process` (erl_init.c's `parent` process).
+    pub fn new_process(&self) -> EmptyProcess {
+        crate::EmptyProcess::new()
     }
 }

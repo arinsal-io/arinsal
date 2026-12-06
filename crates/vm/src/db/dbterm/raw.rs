@@ -560,7 +560,7 @@ pub(in crate::db) fn store_term_comp<P: Prefix>(
         let key_start = tpl.add(arity + 2).cast::<MaybeUninit<u64>>();
         let mut key_heap =
             BlockHeap::over_uninit(std::slice::from_raw_parts_mut(key_start, key_words));
-        tpl.add(keypos).write(copy_term(key, &mut key_heap)?.word());
+        tpl.add(keypos).write(copy_term(key, &mut key_heap).word());
         row.data.first_oh = key_heap.into_off_heap();
         for (index, field) in tuple.elements().enumerate() {
             if index + 1 == keypos {

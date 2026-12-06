@@ -100,7 +100,7 @@ pub(crate) fn for_each_process_info_binary(
     magic: bool,
     mut visit: impl FnMut(usize, usize),
 ) {
-    let ordinary_heads = [process.abi.off_heap.first, process.owners.wrt_bins]
+    let ordinary_heads = [process.abi.off_heap.first, process.abi.wrt_bins]
         .into_iter()
         .chain(
             heap_frag::iter(process.abi.mbuf.as_ptr()).map(|fragment| fragment.off_heap_first()),
@@ -202,7 +202,7 @@ pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
         debug_assert!((*p).abi.static_flags & crate::heap::ERTS_STC_FLG_SHADOW_PROC == 0);
         crate::gc::release_off_heap_chain((*p).abi.off_heap.first);
         (*p).abi.off_heap = crate::heap::ErlOffHeap::default();
-        (*p).owners = crate::heap::LazyOwners::default();
+        crate::gc::release_off_heap_chain(std::mem::take(&mut (*p).abi.wrt_bins));
     }
 }
 
@@ -897,10 +897,10 @@ pub(crate) fn usort_flatmap_in_place(map: Term) {
             let mut jx = ix;
             while jx > 0 {
                 let ordering = crate::heap::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1));
-                if ordering == std::cmp::Ordering::Greater {
+                if ordering > 0 {
                     break;
                 }
-                if ordering == std::cmp::Ordering::Equal {
+                if ordering == 0 {
                     std::ptr::copy(keys.add(jx), keys.add(jx - 1), size - ix);
                     std::ptr::copy(values.add(jx), values.add(jx - 1), size - ix);
                     size -= 1;
@@ -2097,7 +2097,7 @@ pub fn validate_and_sort_flatmap(map: Term) -> bool {
         for ix in 1..size {
             let mut jx = ix;
             while jx > 0 {
-                match crate::heap::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1)) {
+                match crate::heap::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1)).cmp(&0) {
                     std::cmp::Ordering::Greater => break,
                     std::cmp::Ordering::Equal => return false,
                     std::cmp::Ordering::Less => {
@@ -2998,8 +2998,7 @@ pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
                     arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8));
                 let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
                     .expect("live writable Binary has allocator metadata");
-                crate::bits::shrink_writable_binary(&mut allocation)
-                    .expect("binary shrink is valid");
+                crate::bits::shrink_writable_binary(&mut allocation);
                 pinned_header = allocation.header_ptr();
                 *bin_ref.add(1) = pinned_header as u64;
             }
@@ -3017,7 +3016,7 @@ pub fn allocate_iolist_binary<H: HeapAlloc + ?Sized>(
     byte_len: usize,
 ) -> Result<Term, TermError> {
     if byte_len == 0 {
-        return crate::TermBuilder::new(heap).binary(&[]);
+        return Ok(crate::TermBuilder::new(heap).binary(&[]));
     }
     // Size check that stays here, as iolist overflow / `IS_BINARY_SIZE_OK`: the bit length
     // must fit a word. `erts_bin_nrml_alloc` itself does not return system_limit.
@@ -3025,7 +3024,7 @@ pub fn allocate_iolist_binary<H: HeapAlloc + ?Sized>(
         .checked_mul(8)
         .filter(|bits| *bits <= isize::MAX as usize)
         .ok_or(TermError::SystemLimit)?;
-    let term = crate::TermBuilder::new(heap).writable_binary(&[], 0, byte_len)?;
+    let term = crate::TermBuilder::new(heap).writable_binary(&[], 0, byte_len);
     crate::writable_extend_private(term, bit_len)?;
     Ok(term)
 }
@@ -3054,11 +3053,8 @@ pub struct UninitBitstringWithAddress<'heap> {
 
 impl<'heap> UninitBitstringWithAddress<'heap> {
     /// Allocates the term and retains the payload pointer returned by `erts_new_bitstring`.
-    pub fn allocate_bits<H: HeapAlloc + ?Sized>(
-        heap: &'heap mut H,
-        bit_len: usize,
-    ) -> Result<Self, TermError> {
-        let (term, address) = crate::TermBuilder::new(heap).bitstring_with_address(bit_len)?;
+    pub fn allocate_bits<H: HeapAlloc + ?Sized>(heap: &'heap mut H, bit_len: usize) -> Self {
+        let (term, address) = crate::TermBuilder::new(heap).bitstring_with_address(bit_len);
         let byte_len = bit_len.div_ceil(8);
         let pointer = NonNull::new(address as *mut u8).unwrap_or_else(NonNull::dangling);
         // SAFETY: `bitstring_with_address` returns a payload covering `byte_len`; the mutable
@@ -3070,7 +3066,7 @@ impl<'heap> UninitBitstringWithAddress<'heap> {
         {
             *last = 0;
         }
-        Ok(Self { term, payload })
+        Self { term, payload }
     }
 
     /// The allocated bitstring term.

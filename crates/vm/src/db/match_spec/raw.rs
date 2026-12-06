@@ -2,8 +2,10 @@
 // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1.
 
 use super::MatchProg;
-use super::dmc::{GuardBif, GuardBifFn};
-use arinsal_term::{MagicBin, Term};
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_spec::erl_bif_table::Bif;
+use arinsal_term::{MagicBin, ProcessHeap, Term};
+use std::ptr::NonNull;
 
 // Port of erts/emulator/beam/erl_db_util.c (db_match_compile), OTP-29.1.1.
 pub(super) fn make_match_program(header: MatchProg, text: &[u64]) -> MagicBin {
@@ -115,16 +117,271 @@ pub(super) fn term(word: u64) -> Term {
     unsafe { Term::from_raw_bits(word) }
 }
 
-/// Resolve the entry for a context-aware match call.
+/// The `bif` operand of `matchCall0..3`.
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall0..3), OTP-29.1.1.
 #[inline(always)]
-pub(super) fn guard_bif(word: u64) -> &'static GuardBif {
-    // SAFETY: DMC writes this operand from a `&'static GuardBif` in GUARD_TAB.
-    unsafe { &*(word as *const GuardBif) }
+pub(super) fn guard_entry(word: u64) -> Bif {
+    crate::bif_table::bif_at(word as usize)
 }
 
-// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall2/3), OTP-29.1.1.
+/// `(*bif)(build_proc, bif_args, NULL)`: the guard BIF runs on the pseudo process, `build_proc`
+/// being `psp`, and returns its term (`THE_NON_VALUE` for `BIF_ERROR`).
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall0..3), OTP-29.1.1.
 #[inline(always)]
-pub(super) fn guard_entry(word: u64) -> GuardBifFn {
-    // SAFETY: DMC emits a GuardBifFn address as the operand of each matchCall2/3.
-    unsafe { std::mem::transmute::<usize, GuardBifFn>(word as usize) }
+pub(super) fn call_bif(bif: Bif, build_proc: &mut ProcessHeap, bif_args: *mut u64) -> Term {
+    // `Process.heap` is its first field and `ProcessHeap.abi` the `ProcessHeader` BIFs take.
+    let c_p = std::ptr::from_mut(build_proc).cast::<arinsal_term::NativeAbi>();
+    crate::native_hooks::from_raw(bif(c_p, bif_args, 0))
+}
+
+/// `ERTS_DEFAULT_MS_HEAP_SIZE`: words of the run heap embedded in the pseudo process.
+const ERTS_DEFAULT_MS_HEAP_SIZE: usize = 128;
+
+/// `ErtsMatchPseudoProcess`: the empty process a match program builds its terms on (in heap
+/// fragments, its heap being NULL) and the run heap holding the program's variables, then its
+/// stack (`u.heap`), the embedded `default_heap` unless the program needs more.
+// Port of erts/emulator/beam/erl_db_util.c:443-449 (ErtsMatchPseudoProcess), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsMatchPseudoProcess {
+    process: crate::Process,
+    /// `u.heap` / `u.variables`.
+    heap: *mut u64,
+    default_heap: [u64; ERTS_DEFAULT_MS_HEAP_SIZE],
+}
+
+const _: () = assert!(std::mem::align_of::<ErtsMatchPseudoProcess>() <= 8);
+
+thread_local! {
+    /// `match_pseudo_process_key`. Dropping the holder at thread exit is
+    /// `destroy_match_pseudo_process`, the thread exit handler `match_pseudo_process_init`
+    /// installs.
+    // Port of erts/emulator/beam/erl_db_util.c:452 (match_pseudo_process_key) and :532-550
+    // (destroy_match_pseudo_process, match_pseudo_process_init), OTP-29.1.1.
+    static MATCH_PSEUDO_PROCESS_KEY: MatchPseudoProcessKey =
+        const { MatchPseudoProcessKey(std::cell::Cell::new(std::ptr::null_mut())) };
+}
+
+struct MatchPseudoProcessKey(std::cell::Cell<*mut ErtsMatchPseudoProcess>);
+
+impl Drop for MatchPseudoProcessKey {
+    // Port of erts/emulator/beam/erl_db_util.c:532 (destroy_match_pseudo_process), OTP-29.1.1.
+    fn drop(&mut self) {
+        let mpsp = self.0.replace(std::ptr::null_mut());
+        if !mpsp.is_null() {
+            // SAFETY: the thread that created the pseudo process is exiting; no match program
+            // runs on it any more, and the key was its last holder.
+            unsafe {
+                cleanup_match_pseudo_process(mpsp, false);
+                crate::erl_process::proc_ref::raw::erts_cleanup_empty_process_at(
+                    &raw mut (*mpsp).process,
+                );
+            }
+            arinsal_alloc::typed::erts_free(
+                ErtsAlcType::DB_MS_PSDO_PROC,
+                NonNull::new(mpsp).expect("pseudo process").cast(),
+            );
+        }
+    }
+}
+
+/// `cleanup_match_pseudo_process(mpsp, keep_heap)`: free what the last run built, and unless
+/// `keep_heap`, a run heap allocated for a large program.
+///
+/// # Safety
+/// `mpsp` is this thread's live pseudo process and no term built on it is used afterwards.
+// Port of erts/emulator/beam/erl_db_util.c:455 (cleanup_match_pseudo_process), OTP-29.1.1.
+unsafe fn cleanup_match_pseudo_process(mpsp: *mut ErtsMatchPseudoProcess, keep_heap: bool) {
+    // SAFETY: the caller owns `mpsp` on this thread.
+    let mpsp = unsafe { &mut *mpsp };
+    if mpsp.process.heap.has_mbuf_or_off_heap() {
+        mpsp.process.heap.erts_cleanup_empty_process();
+    }
+    if !keep_heap {
+        let default_heap = mpsp.default_heap.as_mut_ptr();
+        if mpsp.heap != default_heap {
+            arinsal_alloc::typed::erts_free(
+                ErtsAlcType::DB_MS_RUN_HEAP,
+                NonNull::new(mpsp.heap).expect("run heap").cast(),
+            );
+            mpsp.heap = default_heap;
+        }
+    }
+}
+
+/// `create_match_pseudo_process()`.
+// Port of erts/emulator/beam/erl_db_util.c:487 (create_match_pseudo_process), OTP-29.1.1.
+fn create_match_pseudo_process() -> *mut ErtsMatchPseudoProcess {
+    let size = std::mem::size_of::<ErtsMatchPseudoProcess>();
+    let mpsp = arinsal_alloc::typed::erts_alloc_fnf(ErtsAlcType::DB_MS_PSDO_PROC, size)
+        .unwrap_or_else(|_| {
+            arinsal_alloc::typed::erts_alloc_enomem(ErtsAlcType::DB_MS_PSDO_PROC, size)
+        })
+        .cast::<ErtsMatchPseudoProcess>()
+        .as_ptr();
+    // SAFETY: the block is sized and word aligned for the struct (asserted above) and private
+    // to this thread; the process is set up in place at its final address, then `u.heap` is
+    // pointed at the embedded default heap.
+    unsafe {
+        let slot = &mut *(&raw mut (*mpsp).process).cast::<std::mem::MaybeUninit<crate::Process>>();
+        crate::erl_process::proc_ref::raw::erts_init_empty_process_at(slot, |slot| {
+            slot.write(crate::Process::write_heap(
+                arinsal_term::ProcessHeap::empty_process(),
+            ))
+        });
+        (&raw mut (*mpsp).heap).write((&raw mut (*mpsp).default_heap).cast::<u64>());
+    }
+    mpsp
+}
+
+/// `get_match_pseudo_process(c_p, heap_size)`: this thread's pseudo process, cleaned up from
+/// its last run, with a run heap of at least `heap_words` words.
+// Port of erts/emulator/beam/erl_db_util.c:498 (get_match_pseudo_process), OTP-29.1.1.
+pub(super) fn get_match_pseudo_process(
+    c_p: Option<&crate::Process>,
+    heap_words: usize,
+) -> MatchPseudoProcessPtr {
+    // `esdp = c_p ? c_p->scheduler_data : erts_get_scheduler_data()`.
+    let cells = |esdp: &crate::ErtsSchedulerData| {
+        (
+            esdp.match_pseudo_process().get(),
+            std::ptr::from_ref(esdp.current_process_cell()),
+        )
+    };
+    let from_esdp = match c_p {
+        Some(c_p) => crate::erts_proc_sched_data_ref(c_p, cells),
+        None => crate::erl_process::erts_get_scheduler_data(cells),
+    };
+    let (mpsp, current_process) = match from_esdp {
+        Some((mpsp, current_process)) => (mpsp, current_process),
+        None => (
+            MATCH_PSEUDO_PROCESS_KEY.with(|key| key.0.get()),
+            std::ptr::null(),
+        ),
+    };
+    let mpsp = if mpsp.is_null() {
+        let mpsp = create_match_pseudo_process();
+        let publish = |esdp: &crate::ErtsSchedulerData| esdp.match_pseudo_process().set(mpsp);
+        match c_p {
+            Some(c_p) => crate::erts_proc_sched_data_ref(c_p, publish),
+            None => crate::erl_process::erts_get_scheduler_data(publish),
+        };
+        MATCH_PSEUDO_PROCESS_KEY.with(|key| key.0.set(mpsp));
+        mpsp
+    } else {
+        debug_assert_eq!(MATCH_PSEUDO_PROCESS_KEY.with(|key| key.0.get()), mpsp);
+        // SAFETY: the pseudo process belongs to this thread and its last run is over.
+        unsafe { cleanup_match_pseudo_process(mpsp, false) };
+        mpsp
+    };
+    if heap_words > ERTS_DEFAULT_MS_HEAP_SIZE {
+        let bytes = heap_words * std::mem::size_of::<u64>();
+        let heap = arinsal_alloc::typed::erts_alloc_fnf(ErtsAlcType::DB_MS_RUN_HEAP, bytes)
+            .unwrap_or_else(|_| {
+                arinsal_alloc::typed::erts_alloc_enomem(ErtsAlcType::DB_MS_RUN_HEAP, bytes)
+            });
+        // SAFETY: the pseudo process belongs to this thread; the run heap is the default one
+        // after the cleanup above.
+        unsafe { (*mpsp).heap = heap.cast::<u64>().as_ptr() };
+    }
+    MatchPseudoProcessPtr {
+        mpsp: NonNull::new(mpsp).expect("pseudo process"),
+        current_process,
+        _thread: std::marker::PhantomData,
+    }
+}
+
+/// The `mpsp` [`get_match_pseudo_process`] returned, used by one traversal on this thread.
+pub(super) struct MatchPseudoProcessPtr {
+    mpsp: NonNull<ErtsMatchPseudoProcess>,
+    /// `&esdp->current_process` of the scheduler that got the pseudo process, null off a
+    /// scheduler (erts: `esdp == NULL`). Scheduler data is permanent for its thread.
+    current_process: *const std::cell::Cell<Option<crate::erl_process::ProcPtr>>,
+    /// The pseudo process belongs to the thread that got it.
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+/// `esdp` of db_prog_match: the cell of `esdp->current_process`, null off a scheduler.
+// Port of erts/emulator/beam/erl_db_util.c (db_prog_match), OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub(super) struct Esdp {
+    current_process: *const std::cell::Cell<Option<crate::erl_process::ProcPtr>>,
+}
+
+impl Esdp {
+    /// `if (esdp) current_scheduled = esdp->current_process;`
+    #[inline(always)]
+    pub(super) fn current_process(self) -> Option<crate::erl_process::ProcPtr> {
+        // SAFETY: a non-null cell is the `current_process` of the scheduler data of this
+        // thread, which is permanent storage and outlives the traversal.
+        unsafe { self.current_process.as_ref() }.and_then(std::cell::Cell::get)
+    }
+
+    /// `if (esdp) esdp->current_process = process;`
+    #[inline(always)]
+    pub(super) fn set_current_process(self, process: Option<crate::erl_process::ProcPtr>) {
+        // SAFETY: see `Esdp::current_process`.
+        if let Some(cell) = unsafe { self.current_process.as_ref() } {
+            cell.set(process);
+        }
+    }
+}
+
+impl MatchPseudoProcessPtr {
+    /// `esdp`, to lure the scheduler into believing in the pseudo process while a program runs.
+    #[inline(always)]
+    pub(super) fn esdp(&self) -> Esdp {
+        Esdp {
+            current_process: self.current_process,
+        }
+    }
+
+    /// The pseudo process, for one run of the program.
+    #[inline(always)]
+    pub(super) fn get_mut(&mut self) -> &mut ErtsMatchPseudoProcess {
+        // SAFETY: the pseudo process belongs to this thread and lives until the thread exits;
+        // db_prog_match does not nest on a thread, so this is its only borrow while the
+        // handle is mutably borrowed.
+        unsafe { self.mpsp.as_mut() }
+    }
+}
+
+impl ErtsMatchPseudoProcess {
+    /// `cleanup_match_pseudo_process(mpsp, true)`: free what the last run built, keeping the
+    /// run heap.
+    // Port of erts/emulator/beam/erl_db_util.c:3118 (db_prog_match), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn cleanup_keep_heap(&mut self) {
+        // SAFETY: `self` is this thread's pseudo process, exclusively borrowed; the caller is
+        // done with the terms the run built.
+        unsafe { cleanup_match_pseudo_process(self, true) }
+    }
+
+    /// `psp`, the pointer `esdp->current_process` takes while the program runs.
+    // Port of erts/emulator/beam/erl_db_util.c (db_prog_match, `psp = &mpsp->process`),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn proc_ptr(&self) -> crate::erl_process::ProcPtr {
+        crate::CP::bif_p(std::ptr::from_ref(&self.process).cast_mut().cast()).proc_ptr()
+    }
+
+    /// The process the program builds on (`build_proc = psp`), the `num_bindings` variables
+    /// (`u.variables`) and the stack after them (`u.heap + stack_offset`), of a program whose
+    /// `heap_size` [`get_match_pseudo_process`] was given.
+    #[inline(always)]
+    pub(super) fn parts(
+        &mut self,
+        num_bindings: usize,
+    ) -> (&mut arinsal_term::ProcessHeap, &mut [Term], *mut u64) {
+        let heap = self.heap;
+        // SAFETY: `u.heap` holds at least `num_bindings + stack_need` words (sized by
+        // get_match_pseudo_process) and is disjoint from the process struct; `Term` is a
+        // transparent word. The stack is reached through the raw pointer only.
+        let variables =
+            unsafe { std::slice::from_raw_parts_mut(heap.cast::<Term>(), num_bindings) };
+        (
+            &mut self.process.heap,
+            variables,
+            heap.wrapping_add(num_bindings),
+        )
+    }
 }
