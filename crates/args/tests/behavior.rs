@@ -21,6 +21,28 @@ fn environment() -> BTreeMap<String, String> {
     ])
 }
 
+/// erl_init.c takes the value of these flags attached as well (`get_arg(argv[i]+2, ...)`); OTP's
+/// erlc starts its emulator with `+A0`.
+#[test]
+fn attached_values_parse_as_separate_ones() {
+    for (attached, separate) in [
+        (&["erl", "+A0"][..], &["erl", "+A", "0"][..]),
+        (&["erl", "+A4"], &["erl", "+A", "4"]),
+        (&["erl", "+a64"], &["erl", "+a", "64"]),
+        (&["erl", "+e10000"], &["erl", "+e", "10000"]),
+        (&["erl", "+Wi"], &["erl", "+W", "i"]),
+        (&["erl", "+R27"], &["erl", "+R", "27"]),
+    ] {
+        let attached_launch = parse(attached, &environment());
+        assert!(attached_launch.is_ok(), "{attached:?}: {attached_launch:?}");
+        assert_eq!(
+            attached_launch.unwrap().emulator,
+            parse(separate, &environment()).unwrap().emulator,
+            "{attached:?}"
+        );
+    }
+}
+
 #[test]
 fn typed_emulator_flags_and_launch_metadata() {
     let argv = [
