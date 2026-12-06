@@ -16,9 +16,13 @@ terms() ->
     M = #{k => T, l => L},
     Big = maps:from_list([{I, T} || I <- lists:seq(1, 40)]),
     F = fun() -> {T, L} end,
+    %% A pid and a reference of node a@b, and a magic reference.
+    Pid = binary_to_term(<<131, 88, 119, 3, "a@b", 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1>>),
+    Ref = binary_to_term(<<131, 90, 0, 1, 119, 3, "a@b", 0, 0, 0, 1, 0, 0, 0, 7>>),
+    Magic = atomics:new(1, []),
     [L, {L, L}, [L | L], [T | T], [{x} | 1], [[1] | {x}], {T, T, [T, T]},
      {B, B, Sub, Sub}, {Heap, Heap}, M, {M, M}, Big, {Big, Big}, F, {F, F, T},
-     {1.5, 1.5, 1 bsl 100, 1 bsl 100},
+     {1.5, 1.5, 1 bsl 100, 1 bsl 100}, {Pid, Pid, Ref, Ref, Magic, Magic},
      lists:duplicate(100, T),
      [[I | T] || I <- lists:seq(1, 600)],
      [{T, I} || I <- lists:seq(1, 600)]].
