@@ -6,6 +6,8 @@ use arinsal_beamasm::{
     raise_frag::{ArithFragments, BifFragments},
     types::{ArgType, TypedArg},
 };
+// emit_i_plus also emits the calls to the VM's erts_mixed_plus and erts_mixed_minus.
+use arinsal_vm as _;
 
 #[test]
 fn guard_arithmetic_emits_fail_label_handling() {
