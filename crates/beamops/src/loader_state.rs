@@ -162,6 +162,20 @@ impl<'a> LoaderState<'a> {
         Ok(self.function_number)
     }
 
+    /// `op_nif_start` in `beam_load_emit_op`: marks the current function a NIF. The first one
+    /// allocates `are_nifs`; until then every function counts as one (`i_nif_padding`).
+    // Port of erts/emulator/beam/jit/asm_load.c:650-660 (beam_load_emit_op, op_nif_start),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn nif_start(&mut self) -> Result<(), Box<str>> {
+        let count = self.beam.code.function_count as usize;
+        let Some(index) = self.function_number.checked_sub(1).filter(|&i| i < count) else {
+            return Err("nif_start outside a function".into());
+        };
+        self.are_nifs.get_or_insert_with(|| vec![false; count])[index] = true;
+        Ok(())
+    }
+
     /// Verifies that all header-declared functions were emitted (`op_int_code_end`).
     // Port of erts/emulator/beam/jit/asm_load.c:739-746 (beam_load_emit_op, op_int_code_end),
     // OTP-29.1.1.
