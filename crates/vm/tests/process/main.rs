@@ -16,6 +16,7 @@ mod exit_demonitor_differential;
 mod exit_links_monitors_differential;
 mod exit_reductions_differential;
 mod fun_loop_preempt;
+mod gc_reductions_differential;
 mod group_leader_priority;
 mod initial_call;
 mod link_exit_bif_differential;

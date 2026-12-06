@@ -271,7 +271,7 @@ pub(crate) fn do_seq_trace_output(
     crate::erts_proc_sched_data_ref(c_p, |esdp| {
         crate::erts_proc_lookup_raw(esdp, to_pid, |rp| {
             let rp = rp.proc_ref();
-            let _msgq = rp.sig_inq().lock_msgq();
+            let _msgq = rp.lock_msgq();
             if rp.proc_state().load(std::sync::atomic::Ordering::Relaxed) & crate::psflg::EXITING
                 == 0
             {

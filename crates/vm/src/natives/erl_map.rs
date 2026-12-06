@@ -612,7 +612,7 @@ fn hashmap_merge(
                 created
             };
             // BUMP_ALL_REDS(p); ERTS_BIF_PREP_TRAP1(..., ctx->trap_bin).
-            crate::natives::erl_bif_chksum::bump_all_reds(p);
+            crate::natives::bif::bump_all_reds(p);
             let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             crate::natives::bif::erts_bif_prep_trap(
                 p,

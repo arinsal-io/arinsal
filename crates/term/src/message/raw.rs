@@ -411,6 +411,69 @@ impl ErtsMessageRef {
     pub const HFRAG_OFFSET: usize = std::mem::offset_of!(ErtsMessage, hfrag);
 }
 
+/// An `ErtsMessage **`: a queue head or the `next` word of a node, the slot that links to a
+/// signal. Only this module builds one, from a live node (`next_field`, `specific`) or from a
+/// queue head it is handed by reference, so `load_next`/`store_next` stay safe under the
+/// node contract below; NULL (`InqField::NULL`) is never dereferenced.
+// Port of erts/emulator/beam/erl_message.h (`ErtsMessage **last`, `ErtsMessage **save`,
+// `ErtsMsgQNMSigs`), OTP-29.1.1.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InqField(*mut Option<NonNull<ErtsMessageRef>>);
+
+impl InqField {
+    /// `NULL`.
+    pub const NULL: Self = Self(std::ptr::null_mut());
+
+    /// The field of a queue head the queue reaches through a shared reference (`&q->first`).
+    #[inline(always)]
+    pub const fn cell(head: &std::cell::UnsafeCell<Option<NonNull<ErtsMessageRef>>>) -> Self {
+        Self(head.get())
+    }
+
+    /// The field of a queue head (`&q->first`, `&q->cont`).
+    #[inline(always)]
+    pub fn head(head: &mut Option<NonNull<ErtsMessageRef>>) -> Self {
+        Self(head)
+    }
+
+    /// The field at `addr`, a word holding an `ErtsMessage **` stored with its provenance
+    /// exposed (the `sig_qs` words the JIT reads).
+    ///
+    /// # Safety
+    ///
+    /// `addr` is 0 or the address of a queue head or of the `next` word of a live node.
+    #[inline(always)]
+    pub unsafe fn from_exposed_addr(addr: usize) -> Self {
+        Self(std::ptr::with_exposed_provenance_mut(addr))
+    }
+
+    /// The node whose `next` word this is (`(ErtsMessage *) last`: `next` is a node's first
+    /// word); meaningful only for a field that is not a queue head.
+    #[inline(always)]
+    pub fn owner_node(self) -> Option<NonNull<ErtsMessageRef>> {
+        NonNull::new(self.0.cast())
+    }
+
+    /// Whether this is `NULL`.
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Whether this is the field of `head` (`q->last == &q->first`).
+    #[inline(always)]
+    pub fn is_head(self, head: &Option<NonNull<ErtsMessageRef>>) -> bool {
+        std::ptr::eq(self.0, head)
+    }
+}
+
+impl std::fmt::Debug for InqField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:p}", self.0)
+    }
+}
+
 /// The queue words of a linked `ErtsMessage *`: `next`, the `specific`/`data` overlay, the
 /// `tag`/`m[0]` overlay, and `ErtsNonMsgSignal.mlenoffs`/`m[1]` of a non-message signal. The
 /// signal queues link and walk nodes through these words only; what follows them is read by
@@ -423,8 +486,34 @@ impl ErtsMessageRef {
 impl ErtsMessageRef {
     /// `&sig->next`: `next` is the first word of every node.
     #[inline(always)]
-    pub fn next_field(node: NonNull<Self>) -> *mut Option<NonNull<Self>> {
-        node.as_ptr().cast()
+    pub fn next_field(node: NonNull<Self>) -> InqField {
+        InqField(node.as_ptr().cast())
+    }
+
+    /// The node a `next` field names (`*sig_qs.save` / `*last` / `*first`).
+    #[inline(always)]
+    pub fn load_next(field: InqField) -> Option<NonNull<Self>> {
+        debug_assert!(!field.is_null());
+        // SAFETY: an `InqField` is built only from a live node or a queue head (the contract
+        // of every accessor here), and the queue owning it is still alive.
+        unsafe { *field.0 }
+    }
+
+    /// Store `node` at the `next` field `field` names (`*last = node`).
+    #[inline(always)]
+    pub fn store_next(field: InqField, node: Option<NonNull<Self>>) {
+        debug_assert!(!field.is_null());
+        // SAFETY: as `load_next`; the writer has exclusive use of the queue owning the field.
+        unsafe { *field.0 = node }
+    }
+
+    /// Unlink the successor of `node` (`node->next`, then clear it).
+    #[inline(always)]
+    pub fn take_next(node: NonNull<Self>) -> Option<NonNull<Self>> {
+        let field = Self::next_field(node);
+        let next = Self::load_next(field);
+        Self::store_next(field, None);
+        next
     }
 
     /// `ErtsSignalCommon.tag` (`ERL_MESSAGE_TERM` of a message).
@@ -464,14 +553,16 @@ impl ErtsMessageRef {
 
     /// `ErtsSignalCommon.specific.next`.
     #[inline(always)]
-    pub fn specific(node: NonNull<Self>) -> *mut Option<NonNull<Self>> {
-        load(node.as_ptr().addr() + Self::DATA_OFFSET) as usize as *mut Option<NonNull<Self>>
+    pub fn specific(node: NonNull<Self>) -> InqField {
+        InqField(
+            load(node.as_ptr().addr() + Self::DATA_OFFSET) as usize as *mut Option<NonNull<Self>>
+        )
     }
 
     /// Set `ErtsSignalCommon.specific.next`.
     #[inline(always)]
-    pub fn set_specific(node: NonNull<Self>, specific: *mut Option<NonNull<Self>>) {
-        store(node.as_ptr().addr() + Self::DATA_OFFSET, specific as u64);
+    pub fn set_specific(node: NonNull<Self>, specific: InqField) {
+        store(node.as_ptr().addr() + Self::DATA_OFFSET, specific.0 as u64);
     }
 
     /// `ErtsNonMsgSignal.mlenoffs`.
@@ -956,7 +1047,7 @@ impl super::InlineHeapOwners {
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_destroy__), OTP-29.1.1.
     pub unsafe fn from_monitor_off_heap_head(head: usize) -> Self {
         let mut owners = Self::new();
-        owners.0.off_heap_first = head;
+        owners.0.0.first = head;
         owners
     }
 }

@@ -103,7 +103,7 @@ pub struct HashScanEnd {
 impl TableReadGuard<'_> {
     /// Whether the table is a hash table (set, bag or duplicate_bag).
     pub fn is_hash(&self) -> bool {
-        matches!(self.storage(), Storage::Hash(_))
+        self.db_table().is_hash_table()
     }
 
     /// How safe a traversal by `caller` is without a fixation.
@@ -136,9 +136,7 @@ impl TableWriteGuard<'_> {
         let tb = self.db_table();
         let fixed = &self.common().fix_count;
         let counters = &self.common().counters;
-        let StorageMut::Hash(storage) = self.storage_mut() else {
-            return Err(EtsError::BadArg);
-        };
+        let storage = self.hash_mut();
         TableReadGuard::db_select_hash_modify(
             HashTableWrite::Exclusive(storage, counters),
             (tb, fixed, scheduler_reductions),
@@ -164,11 +162,12 @@ impl crate::db::TableReadGuard<'_> {
         scheduler_reductions: u64,
         prior_matches: usize,
     ) -> Result<(HashScanEnd, usize), EtsError> {
-        let Storage::Hash(storage) = self.storage() else {
-            return Err(EtsError::BadArg);
-        };
         Self::db_select_hash_modify(
-            HashTableWrite::FineLocked(storage, &self.common().counters, self.hash_resize_state()),
+            HashTableWrite::FineLocked(
+                self.hash(),
+                &self.common().counters,
+                self.hash_resize_state(),
+            ),
             (
                 self.db_table(),
                 &self.common().fix_count,
@@ -262,9 +261,7 @@ impl TableReadGuard<'_> {
         full: impl Fn() -> bool,
         visit: impl FnMut(&HashNode) -> Result<(), EtsError>,
     ) -> Result<HashScanEnd, EtsError> {
-        let Storage::Hash(storage) = self.storage() else {
-            return Err(EtsError::BadArg);
-        };
+        let storage = self.hash();
         let slots = if from.is_none() {
             analyze_pattern(storage, self.keypos(), program)
         } else {

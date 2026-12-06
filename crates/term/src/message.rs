@@ -18,7 +18,7 @@ mod raw;
 pub(crate) use raw::MessageHeapFactory;
 pub use raw::{
     DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
-    MessageHeapBuilder, cleanup_inline_message_fragment, clear_altact_seq_token,
+    InqField, MessageHeapBuilder, cleanup_inline_message_fragment, clear_altact_seq_token,
     from_message_buffer, init_inline_message_fragment, into_message_buffer,
 };
 
@@ -574,7 +574,11 @@ impl HeapAlloc for MessageHeapBlock {
 /// Off-heap references owned by a copied term whose words live in caller-provided storage.
 ///
 /// This is used when the owner stores its header and heap words in one allocation.
+// Port of erts/emulator/beam/erl_message.h (`ErlOffHeap`), OTP-29.1.1.
+#[repr(transparent)]
 pub struct InlineHeapOwners(crate::heap::OffHeapLists);
+
+const _: () = assert!(std::mem::size_of::<InlineHeapOwners>() == std::mem::size_of::<ErlOffHeap>());
 
 impl InlineHeapOwners {
     /// Create an empty off-heap owner list.
@@ -585,8 +589,7 @@ impl InlineHeapOwners {
     /// Transfer the copied identity terms' off-heap chain to a monitor's `uptr.ohhp`.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
     pub fn take_monitor_off_heap_head(&mut self) -> usize {
-        debug_assert_eq!(self.0.wrt_bins, 0);
-        std::mem::take(&mut self.0.off_heap_first)
+        std::mem::take(&mut self.0.0.first)
     }
 }
 
@@ -651,28 +654,24 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        let head = if writable {
-            &mut self.owners.0.wrt_bins
-        } else {
-            &mut self.owners.0.off_heap_first
-        };
-        store(bin_ref.wrapping_add(2), *head as u64);
-        *head = bin_ref as usize;
+        debug_assert!(!writable, "inline heap storage has only ErlOffHeap");
+        store(bin_ref.wrapping_add(2), self.owners.0.0.first as u64);
+        self.owners.0.0.first = bin_ref as usize;
         if let Some(owner) = owner {
             owner.transfer_to_bin_ref(bin_ref);
         }
-        self.owners.0.overhead = self.owners.0.overhead.saturating_add(overhead_words);
+        self.owners.0.0.overhead = self.owners.0.0.overhead.saturating_add(overhead_words);
     }
     fn supports_writable_binary(&self) -> bool {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.owners.0.off_heap_first, thing, node);
+        link_node_thing(&mut self.owners.0.0.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         link_magic_thing(
-            &mut self.owners.0.off_heap_first,
-            &mut self.owners.0.overhead,
+            &mut self.owners.0.0.first,
+            &mut self.owners.0.0.overhead,
             thing,
             owner,
         );

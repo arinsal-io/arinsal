@@ -163,7 +163,11 @@ impl super::beam_asm_global::BeamGlobalAssembler {
 
         a.emit_enter_frame()?;
         a.emit(|e| e.mov_mr(saved_live, TMP1))?;
-        a.emit(|e| e.mov_rm(TMP2, get_y_ref(0, 8)))?;
+        let cp_disp = match super::beam_asm::erts_frame_layout() {
+            super::beam_asm::FrameLayout::Ra => 0,
+            super::beam_asm::FrameLayout::FpRa => 8,
+        };
+        a.emit(|e| e.mov_rm(TMP2, arinsal_x64::enc::qword_ptr(E, cp_disp)))?;
         a.emit(|e| e.sub_ri(TMP2, 8))?;
         a.emit(|e| e.mov_mr(saved_pc, TMP2))?;
 
@@ -185,7 +189,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
         a.emit(|e| {
             e.lea(
                 ARG3,
-                arinsal_x64::enc::qword_ptr(RET, (arinsal_term::S_RESERVED * 8) as i32),
+                arinsal_x64::enc::qword_ptr(RET, (arinsal_term::s_reserved() * 8) as i32),
             )
         })?;
         a.emit(|e| e.lea(ARG3, arinsal_x64::enc::Mem::base_index(HTOP, ARG3, 0, 0, 8)))?;
@@ -1695,15 +1699,12 @@ impl BeamModuleAssembler {
         let exp = exp.map_or(0, |mfa| std::ptr::from_ref(mfa) as usize as u64);
         self.asm.mov_imm(ARG4, exp)?;
         // NATIVE_ERLANG_STACK: the CP must be reserved for try/catch to work, so fake a call
-        // with the return address set to the error address (the RA frame layout pushes no
-        // frame pointer).
+        // with the return address set to the error address.
         self.asm.emit(|e| e.push_r(ARG2))?;
-        const {
-            assert!(matches!(
-                super::beam_asm::FRAME_LAYOUT,
-                super::beam_asm::FrameLayout::Ra
-            ))
-        };
+        if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
+            self.asm
+                .emit(|e| e.push_r(super::beam_asm::register::FRAME_POINTER))?;
+        }
         let fragment = self.ga_get(GlobalLabels::RaiseExceptionShared)?;
         let label = self.resolve_fragment(fragment);
         self.asm.jmp(label)

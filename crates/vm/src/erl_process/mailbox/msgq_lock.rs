@@ -8,7 +8,7 @@
 
 use crate::proc_ref::raw::MsgqLock;
 use crate::process_lock::ERTS_PROC_LOCK_MSGQ;
-use crate::process_lock::flags::ErtsProcLock;
+use arinsal_term::NativeAbi;
 
 /// Keep the msgq lock of `guard` held after the guard ends.
 pub(super) fn keep_locked(guard: MsgqLock<'_>) {
@@ -16,12 +16,12 @@ pub(super) fn keep_locked(guard: MsgqLock<'_>) {
 }
 
 /// Release a msgq lock kept by [`keep_locked`].
-pub(super) fn release_kept(lock: &ErtsProcLock) {
+pub(super) fn release_kept(p: &NativeAbi) {
     assert!(
-        lock.flags_read() & ERTS_PROC_LOCK_MSGQ != 0,
+        p.lock.flags_read() & ERTS_PROC_LOCK_MSGQ != 0,
         "the receive holds the msgq lock it releases"
     );
     // The receive protocol: the helper or beam_jit_take_receive_lock took it on this thread
     // and kept it, and exactly one of the wait / timeout runtime calls releases it.
-    MsgqLock::unlock_kept(lock);
+    MsgqLock::unlock_kept(p);
 }

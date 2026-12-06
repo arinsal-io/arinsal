@@ -1684,7 +1684,7 @@ fn compile_trace_pattern(
     };
     match compiled {
         Ok(program) => Some(program),
-        Err(crate::db::EtsError::Term(arinsal_term::TermError::SystemLimit)) => {
+        Err(crate::db::EtsError::SystemLimit) => {
             erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT);
             None
         }

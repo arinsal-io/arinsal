@@ -391,11 +391,6 @@ impl CATree {
         self.insert_owned(counters, object, false);
     }
 
-    // Port of erl_db_catree.c (db_put_catree), OTP-29.1.1.
-    pub(in crate::db) fn insert_new(&self, counters: &FlxCtr, object: TreeDbTerm) -> bool {
-        self.insert_owned(counters, object, true)
-    }
-
     fn insert_owned(&self, counters: &FlxCtr, object: TreeDbTerm, new_only: bool) -> bool {
         let progress = erts_thr_progress_unmanaged_delay();
         let key = object.key(self.keypos);
@@ -489,30 +484,6 @@ impl CATree {
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 
-    // Port of erl_db_catree.c (db_get_catree), OTP-29.1.1.
-    pub(in crate::db) fn lookup<H: HeapAlloc>(
-        &self,
-        counters: &FlxCtr,
-        key: Term,
-        dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
-        self.lookup_one(counters, key, dst)
-            .map(|object| object.into_iter().collect())
-    }
-
-    pub(in crate::db) fn lookup_one<H: HeapAlloc>(
-        &self,
-        counters: &FlxCtr,
-        key: Term,
-        dst: &mut H,
-    ) -> Result<Option<Term>, EtsError> {
-        self.with_read(counters, key, |root| {
-            Node::get(root, key, self.keypos)
-                .map(|object| object.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst))
-                .transpose()
-        })
-    }
-
     pub(in crate::db) fn lookup_list<H: HeapAlloc>(
         &self,
         counters: &FlxCtr,
@@ -571,6 +542,25 @@ impl CATree {
         self.erase(counters, key, |found| {
             found.exact_eq_input(object, self.keypos, TREE_DBTERM_OFFSET)
         });
+    }
+
+    // Port of erl_db_catree.c (db_take_catree) and erl_db_tree.c (db_take_tree_common),
+    // OTP-29.1.1: the object is unlinked and copied under the base node's write lock.
+    pub(in crate::db) fn take<H: HeapAlloc>(
+        &self,
+        counters: &FlxCtr,
+        key: Term,
+        ret: &mut H,
+    ) -> Result<Term, EtsError> {
+        let progress = erts_thr_progress_unmanaged_delay();
+        let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
+        let this = tree_linkout(&mut root, key, self.keypos, &mut |_| true);
+        let copied = this.as_ref().map_or(Ok(Term::NIL), |this| {
+            this.copy_cons(self.keypos, TREE_DBTERM_OFFSET, ret)
+        });
+        self.account_delete(counters, this);
+        self.adapt(counters, found, root, &progress);
+        copied
     }
 
     fn erase(&self, counters: &FlxCtr, key: Term, mut matches: impl FnMut(&StoredTerm) -> bool) {
@@ -1121,20 +1111,6 @@ impl CATree {
         }
     }
 
-    pub(in crate::db) fn walk<H: HeapAlloc>(
-        &self,
-        counters: &FlxCtr,
-        reverse: bool,
-        dst: &mut H,
-    ) -> Result<Vec<Term>, EtsError> {
-        let mut objects = Vec::new();
-        self.scan(counters, reverse, (None, None), |obj| {
-            objects.push(obj.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst)?);
-            Ok(false)
-        })?;
-        Ok(objects)
-    }
-
     // Port of erl_db_catree.c (db_calc_stats_catree), OTP-29.1.1. The caller holds the table lock.
     pub(in crate::db) fn stats(&self) -> (usize, usize) {
         let progress = erts_thr_progress_unmanaged_delay();
@@ -1233,6 +1209,226 @@ impl CATree {
         let mut reds = isize::MAX;
         self.free_table_continue(counters, &mut reds);
     }
+}
+
+// The `db_catree` entries of `tb->common.meth`; the CA tree locks its route and base nodes
+// itself, so a shared table lock is enough for every record operation.
+use crate::db::{TableGuard, TableReadGuard, db_key_and_objects, key_of};
+use arinsal_term::ProcessHeapHandle;
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_first_catree), OTP-29.1.1.
+pub(super) fn db_first_catree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    tb.catree().edge(&tb.common().counters, false, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_last_catree), OTP-29.1.1.
+pub(super) fn db_last_catree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    tb.catree().edge(&tb.common().counters, true, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_next_catree), OTP-29.1.1.
+pub(super) fn db_next_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    tb.catree().next(&tb.common().counters, key, false, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_prev_catree), OTP-29.1.1.
+pub(super) fn db_prev_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    tb.catree().next(&tb.common().counters, key, true, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_put_catree), OTP-29.1.1.
+pub(super) fn db_put_catree(
+    tb: &mut TableGuard<'_>,
+    obj: Term,
+    key_clash_fail: bool,
+) -> Result<bool, EtsError> {
+    let key = key_of(obj, tb.keypos())?;
+    tb.catree().insert_term(
+        &tb.common().counters,
+        obj,
+        key,
+        tb.db_table().is_compressed(),
+        key_clash_fail,
+    )
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_get_catree), OTP-29.1.1.
+pub(super) fn db_get_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    tb.catree().lookup_list(&tb.common().counters, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_get_element_catree), OTP-29.1.1.
+pub(super) fn db_get_element_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ndex: usize,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    debug_assert!(ndex >= 1);
+    tb.catree()
+        .lookup_element(&tb.common().counters, key, ndex - 1, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_member_catree), OTP-29.1.1.
+pub(super) fn db_member_catree(tb: &TableReadGuard<'_>, key: Term) -> bool {
+    tb.catree().member(&tb.common().counters, key)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_erase_catree), OTP-29.1.1.
+pub(super) fn db_erase_catree(tb: &mut TableGuard<'_>, key: Term) {
+    tb.catree().delete(&tb.common().counters, key);
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_erase_object_catree), OTP-29.1.1.
+pub(super) fn db_erase_object_catree(
+    tb: &mut TableGuard<'_>,
+    object: Term,
+) -> Result<(), EtsError> {
+    let key = key_of(object, tb.keypos())?;
+    tb.catree()
+        .delete_object(&tb.common().counters, key, object);
+    Ok(())
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_slot_catree), OTP-29.1.1.
+pub(super) fn db_slot_catree(
+    tb: &TableReadGuard<'_>,
+    slot: usize,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let Some(object) = tb.catree().nth(&tb.common().counters, slot, ret)? else {
+        return Ok(None);
+    };
+    Ok(Some(TermBuilder::new(ret).list_from_iter([object])))
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_take_catree), OTP-29.1.1.
+pub(super) fn db_take_catree(
+    tb: &mut TableGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    tb.catree().take(&tb.common().counters, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c
+// (db_delete_all_objects_get_nitems_from_holder_catree), OTP-29.1.1.
+pub(super) fn db_delete_all_objects_get_nitems_from_holder_catree(
+    nitems_holder: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    CATree::delete_all_objects_count(nitems_holder, ret).ok_or(EtsError::BadArg)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_get_binary_info_catree), OTP-29.1.1.
+pub(super) fn db_get_binary_info_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let binaries = tb.catree().binary_info(key, ret)?;
+    Ok(TermBuilder::new(ret).list_from_iter(binaries))
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_first_lookup_catree), OTP-29.1.1.
+pub(super) fn db_first_lookup_catree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let key = db_first_catree(tb, ret)?;
+    db_key_and_objects(tb, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_last_lookup_catree), OTP-29.1.1.
+pub(super) fn db_last_lookup_catree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let key = db_last_catree(tb, ret)?;
+    db_key_and_objects(tb, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_next_lookup_catree), OTP-29.1.1.
+pub(super) fn db_next_lookup_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let next = db_next_catree(tb, key, ret)?;
+    db_key_and_objects(tb, next, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_prev_lookup_catree), OTP-29.1.1.
+pub(super) fn db_prev_lookup_catree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let prev = db_prev_catree(tb, key, ret)?;
+    db_key_and_objects(tb, prev, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_put_dbterm_catree), OTP-29.1.1.
+pub(super) fn db_put_dbterm_catree(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    obj: crate::db::PreparedObject,
+) -> usize {
+    tb.catree()
+        .insert(&tb.common().counters, obj.stored.tree_object());
+    0
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_foreach_offheap_catree), OTP-29.1.1.
+pub(super) fn db_foreach_offheap_catree(
+    tb: &TableReadGuard<'_>,
+    func: &mut dyn FnMut(&StoredTerm),
+) {
+    let _ = tb
+        .catree()
+        .scan(&tb.common().counters, false, (None, None), |object| {
+            func(object);
+            Ok(false)
+        });
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
+pub(super) fn db_free_table_continue_catree(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    reds: &mut isize,
+) {
+    let counters = &tb.common().counters;
+    tb.catree_mut().free_table_continue(counters, reds);
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (db_delete_all_objects_catree), OTP-29.1.1.
+pub(super) fn db_delete_all_objects_catree(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    reds: &mut isize,
+    nitems_holder_wb: Option<(&mut ProcessHeapHandle<'_>, &mut Term)>,
+) {
+    let counters = &tb.common().counters;
+    if let Some((p, holder)) = nitems_holder_wb {
+        *holder = tb.catree_mut().delete_all_objects_holder(p);
+    }
+    tb.catree_mut().delete_all_objects_continue(counters, reds);
 }
 
 #[cfg(test)]

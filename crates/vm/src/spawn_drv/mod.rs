@@ -8,7 +8,7 @@
 
 use std::cell::UnsafeCell;
 use std::os::fd::RawFd;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::drv::ports::raw::{PortLocked, PortLockedMut};
 use crate::drv::{NativeDriver, Port, SELECT_READ, SELECT_USE, SELECT_WRITE};
@@ -20,13 +20,14 @@ const READ_BUF_SZ: usize = 64 * 1024;
 /// `ERL_DRV_FLAG_USE_PORT_LOCKING | ERL_DRV_FLAG_USE_INIT_ACK`.
 const DRIVER_FLAGS: i32 = (1 << 0) | (1 << 3);
 
-/// `spawn_driver_entry`.
-pub(crate) fn driver() -> Arc<crate::drv::Driver> {
-    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
-    Arc::clone(
-        DRIVER.get_or_init(|| crate::drv::Driver::native("spawn", DRIVER_FLAGS, Arc::new(Spawn))),
-    )
-}
+/// `spawn_driver_entry`, set up as `spawn_driver` by `erts_init_io`.
+// Port of erts/emulator/sys/unix/sys_drivers.c:231-255 (spawn_driver_entry), OTP-29.1.1.
+pub(crate) static SPAWN_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
+    name: "spawn",
+    flags: DRIVER_FLAGS,
+    init: None,
+    driver: &Spawn,
+};
 
 /// `ErtsSysFdData`: one descriptor of the port and the packet being assembled from it. A
 /// negative `fd` is closed after the forker handshake (`dd->ifd->fd *= -1` in spawn_start).
@@ -596,11 +597,14 @@ fn ready_input(port: &Port, data: &SysDriverData, ready_fd: RawFd) {
     }
 }
 
-/// `fd_driver_entry`.
-pub(crate) fn fd_driver() -> Arc<crate::drv::Driver> {
-    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
-    Arc::clone(DRIVER.get_or_init(|| crate::drv::Driver::native("fd", 0, Arc::new(Fd))))
-}
+/// `fd_driver_entry`, set up as `fd_driver` by `erts_init_io`.
+// Port of erts/emulator/sys/unix/sys_drivers.c:257-282 (fd_driver_entry), OTP-29.1.1.
+pub(crate) static FD_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
+    name: "fd",
+    flags: 0,
+    init: None,
+    driver: &Fd,
+};
 
 /// `ERTS_TTYSL_DRV_CONTROL_MAGIC_NUMBER`.
 const TTYSL_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x018b_0900;
@@ -863,7 +867,7 @@ fn fd_outputv(port: &Port, buf: &[u8]) {
     }
 }
 
-mod forker;
+pub(crate) mod forker;
 mod sys;
 
 pub(crate) use forker::{open_forker, request_start};

@@ -338,11 +338,32 @@ impl PortDataCell {
         copy_struct(block.term, heap, block.hsize)
     }
 
+    /// Size in bytes of the stored port data heap block, or 0 for an immediate term.
+    // Port of erts/emulator/beam/erl_bif_port.c:658 (`erts_port_data_size`), OTP-29.1.1.
+    pub(super) fn data_size(&self) -> u64 {
+        let word = self.0.load(Ordering::Acquire);
+        if word == 0 || word & 3 != 0 {
+            return 0;
+        }
+        let pointer = word as *const PortDataBlock;
+        // SAFETY: caller holds the port lock (or thread-progress lookup); writers defer freeing
+        // the old block until every reader has passed a later thread-progress point.
+        let hsize = unsafe { (*pointer).hsize };
+        port_data_alloc_size(hsize) as u64
+    }
+
     /// Atomically replace the immediate or heap-block pointer, matching `erts_atomic_xchg_wb`.
     // Port of erts/emulator/beam/erl_bif_port.c:720 (`port_set_data_2`), OTP-29.1.1.
     pub(super) fn swap(&self, new_word: u64) -> u64 {
         self.0.swap(new_word, Ordering::AcqRel)
     }
+}
+
+fn port_data_alloc_size(hsize: usize) -> usize {
+    let (layout, _) = Layout::new::<PortDataBlock>()
+        .extend(Layout::array::<std::mem::MaybeUninit<u64>>(hsize).expect("valid port heap size"))
+        .expect("valid port data layout");
+    layout.pad_to_align().size()
 }
 
 /// Allocate the header and copied words together, as `ErtsPortDataHeap` does.
@@ -401,10 +422,7 @@ pub(super) fn retire_data(word: u64, scheduler: &Scheduler) {
     // SAFETY: the atomic exchange transferred ownership of this live block; `hsize` and the
     // later-op node are read before enqueue, and the block stays alive until `free_port_data_heap`.
     let (hsize, lop) = unsafe { ((*pointer).hsize, &raw mut (*pointer).later_op) };
-    let (layout, _) = Layout::new::<PortDataBlock>()
-        .extend(Layout::array::<std::mem::MaybeUninit<u64>>(hsize).expect("valid port heap size"))
-        .expect("valid port data layout");
-    let size = layout.pad_to_align().size();
+    let size = port_data_alloc_size(hsize);
     scheduler.erts_schedule_thr_prgr_later_cleanup_op(
         free_port_data_heap,
         pointer.cast(),
@@ -417,10 +435,7 @@ fn free_port_data_heap(data: *mut ()) {
     let pointer = data.cast::<PortDataBlock>();
     // SAFETY: this later op runs once after thread progress; `hsize` recovers the allocation.
     let hsize = unsafe { (*pointer).hsize };
-    let (layout, _) = Layout::new::<PortDataBlock>()
-        .extend(Layout::array::<std::mem::MaybeUninit<u64>>(hsize).expect("valid port heap size"))
-        .expect("valid port data layout");
-    let allocation_words = layout.pad_to_align().size() / std::mem::size_of::<u64>();
+    let allocation_words = port_data_alloc_size(hsize) / std::mem::size_of::<u64>();
     // SAFETY: the exchange transferred this exact live ERTS allocation; thread progress
     // excludes readers.
     unsafe { std::ptr::drop_in_place(pointer) };

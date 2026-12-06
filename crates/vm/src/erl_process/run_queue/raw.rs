@@ -35,7 +35,7 @@ pub(crate) fn port_ref(port: &PortPtr) -> &Port {
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_aligned_run_queues), OTP-29.1.1.
-static ERTS_ALIGNED_RUN_QUEUES: OnceLock<AtomicPtr<ErtsRunQueue>> = OnceLock::new();
+static ERTS_ALIGNED_RUN_QUEUES: AtomicPtr<ErtsRunQueue> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Allocate the permanent normal queues, then the dirty CPU and dirty I/O queues.
 // Port of erts/emulator/beam/erl_process.c (erts_init_scheduling) and erl_alloc.c
@@ -61,7 +61,9 @@ pub(crate) fn init_run_queues(normal: usize, utilization_balancing: bool, superv
         };
     }
     assert!(
-        ERTS_ALIGNED_RUN_QUEUES.set(AtomicPtr::new(queues)).is_ok(),
+        ERTS_ALIGNED_RUN_QUEUES
+            .swap(queues, Ordering::Release)
+            .is_null(),
         "run queues are initialized once per OS process"
     );
 }
@@ -69,12 +71,12 @@ pub(crate) fn init_run_queues(normal: usize, utilization_balancing: bool, superv
 /// The array indexed by `ERTS_RUNQ_IX`.
 #[inline]
 pub(crate) fn aligned_run_queues() -> &'static [ErtsRunQueue] {
-    let queues = ERTS_ALIGNED_RUN_QUEUES
-        .get()
-        .expect("run queues initialized");
+    let queues = ERTS_ALIGNED_RUN_QUEUES.load(Ordering::Relaxed);
+    debug_assert!(!queues.is_null(), "run queues initialized");
     let count = crate::balance::no_run_queues() + super::ERTS_NUM_DIRTY_RUNQS;
-    // SAFETY: init_run_queues published count permanent, initialized entries.
-    unsafe { std::slice::from_raw_parts(queues.load(Ordering::Relaxed), count) }
+    // SAFETY: init_run_queues published count permanent, initialized entries before any
+    // scheduler or BIF that reads them could run.
+    unsafe { std::slice::from_raw_parts(queues, count) }
 }
 
 impl ErtsRunQueue {
@@ -972,98 +974,7 @@ impl ErtsRunQueueProcs {
     }
 }
 
-/// `rq->mtx`: an `erts_mtx_t` (`ethr_mutex`) using the platform pthread mutex implementation.
-// Port of erts/lib_src/common/ethr_mutex.c (`ethr_mutex_init`, `ethr_mutex_destroy`) and
-// erts/include/internal/ethr_mutex.h (`ethr_mutex_lock`, `ethr_mutex_trylock`, `ethr_mutex_unlock`),
-// OTP-29.1.1.
-// The lock is the first field of `ErtsRunQueue` (erl_process.h) inside `ErtsAlignedRunQueue`.
-#[repr(C)]
-pub(crate) struct RawRqMutex {
-    #[cfg(unix)]
-    raw: UnsafeCell<libc::pthread_mutex_t>,
-    #[cfg(not(unix))]
-    raw: parking_lot::Mutex<()>,
-}
-
-// SAFETY: mutex operations synchronize concurrent threads.
-unsafe impl Send for RawRqMutex {}
-// SAFETY: as above.
-unsafe impl Sync for RawRqMutex {}
-
-/// Proof that `rq->mtx` is held; dropping it is `erts_mtx_unlock`.
-pub(crate) struct RawRqGuard<'a> {
-    mutex: &'a RawRqMutex,
-}
-
-impl RawRqMutex {
-    pub(crate) const fn new() -> Self {
-        // PTHREAD_MUTEX_INITIALIZER is POSIX-defined as `pthread_mutex_init(.., NULL)`, the call
-        // `ethr_mutex_init` makes.
-        #[cfg(unix)]
-        let raw = UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER);
-        #[cfg(not(unix))]
-        let raw = parking_lot::Mutex::new(());
-        Self { raw }
-    }
-
-    /// `erts_mtx_lock`.
-    #[inline]
-    pub(crate) fn lock(&self) -> RawRqGuard<'_> {
-        #[cfg(unix)]
-        {
-            // SAFETY: `raw` was initialized in `new` and lives as long as `self`.
-            let rc = unsafe { libc::pthread_mutex_lock(self.raw.get()) };
-            assert_eq!(rc, 0, "pthread_mutex_lock");
-        }
-        #[cfg(not(unix))]
-        std::mem::forget(self.raw.lock());
-        RawRqGuard { mutex: self }
-    }
-
-    /// `erts_mtx_trylock`: `None` is EBUSY.
-    #[inline]
-    pub(crate) fn try_lock(&self) -> Option<RawRqGuard<'_>> {
-        #[cfg(unix)]
-        {
-            // SAFETY: `raw` was initialized in `new` and lives as long as `self`.
-            let rc = unsafe { libc::pthread_mutex_trylock(self.raw.get()) };
-            match rc {
-                0 => {}
-                libc::EBUSY => return None,
-                _ => panic!("pthread_mutex_trylock: {rc}"),
-            }
-        }
-        #[cfg(not(unix))]
-        std::mem::forget(self.raw.try_lock()?);
-        Some(RawRqGuard { mutex: self })
-    }
-}
-
-#[cfg(unix)]
-impl Drop for RawRqMutex {
-    fn drop(&mut self) {
-        // SAFETY: no guard exists (they borrow the mutex) and it was initialized in `new`.
-        let rc = unsafe { libc::pthread_mutex_destroy(self.raw.get()) };
-        assert_eq!(rc, 0, "pthread_mutex_destroy");
-    }
-}
-
-impl Drop for RawRqGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: this guard owns the lock it releases.
-        unsafe {
-            let rc = libc::pthread_mutex_unlock(self.mutex.raw.get());
-            assert_eq!(rc, 0, "pthread_mutex_unlock");
-        }
-        #[cfg(not(unix))]
-        // SAFETY: this guard owns the lock whose guard `lock` forgot.
-        unsafe {
-            self.mutex.raw.force_unlock();
-        }
-    }
-}
+pub(crate) use arinsal_thr_progress::raw::{RawRqGuard, RawRqMutex};
 
 // Port of erts/emulator/beam/erl_process.c:534 (ERTS_ATOMIC_FOREACH_RUNQ_X), OTP-29.1.1.
 // The locks are taken, sampled and later released in run-queue index order.
@@ -1081,7 +992,8 @@ pub(crate) fn atomic_foreach_runq<'a, A, R>(
     impl<'a, I: Iterator<Item = &'a super::ErtsRunQueue>> Drop for Unlock<'a, I> {
         fn drop(&mut self) {
             for rq in self.remaining.by_ref().take(self.locked) {
-                drop(RawRqGuard { mutex: &rq.mtx });
+                // SAFETY: the loop below locked this run queue and forgot its guard.
+                unsafe { rq.mtx.unlock() };
             }
         }
     }
@@ -1096,112 +1008,4 @@ pub(crate) fn atomic_foreach_runq<'a, A, R>(
         acc = visit(acc, rq);
     }
     finish(acc)
-}
-
-/// `erts_mtx_t` paired with the data it protects (used by `mailbox::raw::PaddedBuffer`).
-// Port of erts/include/internal/ethr_mutex.h (`ethr_mutex`), OTP-29.1.1.
-#[repr(C)]
-pub(crate) struct RqMutex<T> {
-    raw: RawRqMutex,
-    data: UnsafeCell<T>,
-}
-
-// SAFETY: access to `data` is only through a guard, which holds the lock.
-unsafe impl<T: Send> Send for RqMutex<T> {}
-// SAFETY: as above.
-unsafe impl<T: Send> Sync for RqMutex<T> {}
-
-/// The lock held; dropping it is `erts_mtx_unlock`.
-pub(crate) struct RqGuard<'a, T> {
-    _guard: RawRqGuard<'a>,
-    data: &'a UnsafeCell<T>,
-}
-
-impl<T> RqMutex<T> {
-    pub(crate) const fn new(data: T) -> Self {
-        Self {
-            raw: RawRqMutex::new(),
-            data: UnsafeCell::new(data),
-        }
-    }
-
-    /// Initialize the protected fields before publishing the lock.
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
-    /// `erts_mtx_lock`.
-    #[inline]
-    pub(crate) fn lock(&self) -> RqGuard<'_, T> {
-        RqGuard {
-            _guard: self.raw.lock(),
-            data: &self.data,
-        }
-    }
-
-    /// `erts_mtx_trylock`: `None` is EBUSY.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn try_lock(&self) -> Option<RqGuard<'_, T>> {
-        Some(RqGuard {
-            _guard: self.raw.try_lock()?,
-            data: &self.data,
-        })
-    }
-}
-
-impl<T> std::ops::Deref for RqGuard<'_, T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        // SAFETY: `_guard` holds the lock.
-        unsafe { &*self.data.get() }
-    }
-}
-
-impl<T> std::ops::DerefMut for RqGuard<'_, T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `_guard` holds the lock, exclusively.
-        unsafe { &mut *self.data.get() }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::thread;
-
-    use similar_asserts::assert_eq;
-
-    use super::RqMutex;
-
-    #[test]
-    fn lock_try_lock_and_unlock() {
-        let mutex = RqMutex::new(0);
-        let mut guard = mutex.lock();
-        assert!(mutex.try_lock().is_none());
-        *guard = 1;
-        drop(guard);
-
-        let guard = mutex.try_lock().expect("unlocked mutex");
-        assert_eq!(*guard, 1);
-    }
-
-    #[test]
-    fn lock_serializes_contended_updates() {
-        let mutex = Arc::new(RqMutex::new(0));
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                let mutex = Arc::clone(&mutex);
-                scope.spawn(move || {
-                    for _ in 0..1_000 {
-                        *mutex.lock() += 1;
-                    }
-                });
-            }
-        });
-
-        assert_eq!(*mutex.lock(), 4_000);
-    }
 }

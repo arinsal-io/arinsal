@@ -443,7 +443,8 @@ fn list_to_bitstring_engine(sp: &mut L2bState, p: &mut crate::CP<'_>) -> IolistA
         }
         sp.copy.iolist.obj = sp.arg;
         if sp.copy.iolist.reds_left <= 0 {
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/erl_iolist.c:746 (BUMP_ALL_REDS), OTP-29.1.1.
+            crate::natives::bif::bump_all_reds(p);
             return IolistAction::Yield;
         }
     }
@@ -578,7 +579,8 @@ fn iolist_to_iovec_engine(state: &mut VecState, p: &mut crate::CP<'_>) -> Iolist
         }
         state.copy.iolist.obj = state.arg;
         if state.copy.iolist.reds_left <= 0 {
-            p.heap_mut().abi.fcalls = 0;
+            // Port of erts/emulator/beam/erl_iolist.c:1174 (BUMP_ALL_REDS), OTP-29.1.1.
+            crate::natives::bif::bump_all_reds(p);
             return IolistAction::Yield;
         }
     }

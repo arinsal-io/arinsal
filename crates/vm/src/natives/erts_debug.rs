@@ -1626,7 +1626,7 @@ pub(crate) fn internal_state_get(
             // Port of erts/emulator/beam/erl_bif_info.c (get_internal_state_1), OTP-29.1.1.
             let mut result = None;
             crate::erl_process::erts_scheduler().with_thread_progress_blocked(|| {
-                let values = crate::natives::sys::memory_values(p.process());
+                let values = crate::natives::sys::memory_values();
                 let mut entries = Vec::with_capacity(values.len());
                 for (name, value) in values {
                     let value = int(p, value as usize);

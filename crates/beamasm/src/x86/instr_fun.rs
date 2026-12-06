@@ -110,7 +110,7 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1))?;
         a.emit(|e| e.mov_mr(get_x_ref(1, 8), RET))?;
 
-        let bytes_needed = (3 + arinsal_term::S_RESERVED) * 8;
+        let bytes_needed = (3 + arinsal_term::s_reserved()) * 8;
         let after_gc = a.new_label();
         a.emit(|e| e.lea(ARG3, qword_ptr(HTOP, bytes_needed as i32)))?;
         a.emit(|e| e.cmp_rr(ARG3, E))?;

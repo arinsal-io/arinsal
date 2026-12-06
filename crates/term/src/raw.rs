@@ -153,7 +153,7 @@ impl ProcessHeap {
 #[inline(always)]
 pub(crate) fn heap_limit_addr(htop: *mut u64, stop: *mut u64) -> usize {
     let top = htop as usize;
-    let red = (stop as usize).wrapping_sub(crate::S_REDZONE << 3);
+    let red = (stop as usize).wrapping_sub(crate::heap::s_redzone_bytes());
     top.max(red)
 }
 

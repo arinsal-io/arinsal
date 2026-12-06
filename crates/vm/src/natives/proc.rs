@@ -2396,7 +2396,7 @@ fn erts_have_non_prio_elev_sys_tasks(process: &Process) -> bool {
                 let prio = qmask.trailing_zeros() as usize;
                 if queues
                     .queue(prio)
-                    .any(|task| !matches!(task.ty(), crate::signals::RemoteOp::PrioSig))
+                    .any(|task| !matches!(task.ty(), crate::signals::ErtsProcSysTaskType::PrioSig))
                 {
                     return true;
                 }

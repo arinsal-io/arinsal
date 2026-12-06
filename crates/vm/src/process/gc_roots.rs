@@ -95,48 +95,6 @@ impl CP<'_> {
         // collection setup and restores the saved state after the collection), OTP-29.1.1.
         let _msacc = crate::erts_msacc_push_and_set_state(crate::MsaccState::Gc);
         crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), true);
-        // Port of erl_gc.c:2616 (`setup_rootset` with no dictionary and an empty message
-        // queue): the stack is scanned in place and `extra` is rooted directly, as in
-        // `erts_garbage_collect(p, 0, &result, 1)` after a BIF. Building and rewriting
-        // an auxiliary root vector is the on-heap message and dictionary case.
-        if !hibernate
-            && MessageQueue::new(&mut self.heap_mut().abi.sig_qs).is_empty()
-            && self.process().sig_cont().is_empty()
-            && self.heap().abi.sig_qs.recv_mrk_blk.is_null()
-            && self.process().dictionary().is_none()
-            && self.heap().abi.group_leader.is_immed()
-            && self.heap().abi.parent.is_immed()
-            && !self.heap().abi.seq_trace_token.is_pointer()
-            // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
-            // `erts_gc_after_bif_call_lhf` collects keeps its exception there.
-            && !matches!(self.heap().abi.exc.fvalue & 3, 1 | 2)
-            && !matches!(self.heap().abi.ftrace & 3, 1 | 2)
-            && crate::proc_create::raw::erts_psd_get::<crate::erl_nfunc_sched::NativeFuncBox>(
-                self.process().psd(),
-                crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
-            )
-            .is_none_or(|nep| nep.get().argc <= 0)
-            && crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
-                self.process().psd(),
-                crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
-            )
-            .is_none_or(Vec::is_empty)
-            && !self.process().max_heap_limited()
-            && self
-                .process()
-                .self_pid()
-                .is_none_or(|pid| crate::trace::flags(self.process(), pid) & crate::trace::GC == 0)
-        {
-            // Port of erts/emulator/beam/erl_gc.c:800-937 (garbage_collect enters GC before
-            // minor_collection / major_collection and restores the saved state), OTP-29.1.1.
-            let _msacc = crate::erts_msacc_push_and_set_state(crate::MsaccState::Gc);
-            let stats = self
-                .heap_mut()
-                .collect_live_hf_end(objv, extra, min_free, live_hf_end);
-            crate::natives::erts_debug::after_collection(self.process(), stats.nanoseconds);
-            crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), false);
-            return stats;
-        }
         // Port of erts/emulator/beam/erl_gc.c:790 (`garbage_collect`:
         // `ygen_usage = young_gen_usage(p, &ext_msg_usage)`), OTP-29.1.1: the usage is taken
         // before `trace_gc`, so the words a tracer call leaves in `p->mbuf_sz` do not size the
@@ -222,57 +180,13 @@ impl CP<'_> {
                 };
             }
         }
-        // Port of erts/emulator/beam/erl_gc.c:2616 (`setup_rootset`), OTP-29.1.1:
-        // descriptors refer to live term slots; collection rewrites those slots in place.
-        // `fvalue` and `ftrace` are roots when they hold a heap pointer.
-        // Port of erts/emulator/beam/erl_gc.c:2678-2690 (`setup_rootset`), OTP-29.1.1.
-        let mut exc_roots = [
-            crate::native_hooks::from_raw(self.heap().abi.exc.fvalue),
-            crate::native_hooks::from_raw(self.heap().abi.ftrace),
-        ];
-        let exc_heap = |word: u64| matches!(word & 3, 1 | 2);
-        let exc_rooted = [
-            exc_heap(self.heap().abi.exc.fvalue),
-            exc_heap(self.heap().abi.ftrace),
-        ];
+        // `objv`: the caller's roots. erl_gc.c setup_rootset adds the stack and the process
+        // fields itself (arinsal_term gc.rs setup_rootset).
         let mut roots = arinsal_term::GcRootSet::new();
-        for (root, rooted) in exc_roots.iter_mut().zip(exc_rooted) {
-            if rooted {
-                roots.push_term(root);
-            }
-        }
         roots.push_range(objv);
-        roots.push(extra);
-        let (heap, dictionary, psd) = self.rootset_mut();
-        crate::receive::raw::put_recv_marker_refs(heap.abi.sig_qs.recv_mrk_blk, &mut roots);
-        if let Some(dictionary) = dictionary.as_mut() {
-            roots.push(dictionary.buckets_mut());
-        }
-        if let Some(argv) = crate::erl_nfunc_sched::erts_setup_nfunc_rootset(
-            crate::proc_create::raw::erts_psd_get_mut(
-                psd,
-                crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
-            ),
-        ) {
-            roots.push(argv);
-        }
-        // Port of erts/emulator/beam/erl_gc.c (setup_rootset: `&p->seq_trace_token`),
-        // OTP-29.1.1.
-        let mut seq_trace_token = heap.abi.seq_trace_token;
-        if seq_trace_token.is_pointer() {
-            roots.push_term(&mut seq_trace_token);
-        }
-        let mut group_leader = heap.abi.group_leader;
-        if !group_leader.is_immed() {
-            // Port of erts/emulator/beam/erl_gc.c:2661 (setup_rootset), OTP-29.1.1.
-            roots.push_term(&mut group_leader);
-        }
-        // Port of erts/emulator/beam/erl_gc.c (setup_rootset: `&p->parent`), OTP-29.1.1.
-        let mut parent = heap.abi.parent;
-        if !parent.is_immed() {
-            roots.push_term(&mut parent);
-        }
         let mut extra_rootset = arinsal_term::GcRootSet::new();
+        extra_rootset.push(extra);
+        let heap = self.heap_mut();
         let stats = if hibernate {
             heap.collect_hibernate_root_slots(&mut roots, &mut extra_rootset, ygen_usage)
         } else {
@@ -284,16 +198,6 @@ impl CP<'_> {
             )
         };
         drop((roots, extra_rootset));
-        let abi = &mut self.heap_mut().abi;
-        abi.group_leader = group_leader;
-        abi.parent = parent;
-        abi.seq_trace_token = seq_trace_token;
-        if exc_rooted[0] {
-            abi.exc.fvalue = exc_roots[0].tagged_word();
-        }
-        if exc_rooted[1] {
-            abi.ftrace = exc_roots[1].tagged_word();
-        }
         if let Some(pid) = traced {
             self.trace_gc(pid, end_tag, stats.words_reclaimed as usize);
         }

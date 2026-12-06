@@ -88,11 +88,16 @@ pub struct ErtsProcList<P>(raw::ErtsProcList<ErtsProcListEntry<P>>);
 
 impl<P> Default for ErtsProcList<P> {
     fn default() -> Self {
-        Self(raw::ErtsProcList::default())
+        Self::new()
     }
 }
 
 impl<P> ErtsProcList<P> {
+    /// An empty list (`NULL`), usable in a static initializer.
+    pub const fn new() -> Self {
+        Self(raw::ErtsProcList::new())
+    }
+
     /// `erts_proclist_is_empty`.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()

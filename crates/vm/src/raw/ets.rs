@@ -99,10 +99,8 @@ fn schedule_snapshot_later_op(
     later_op: &ErtsThrPrgrLaterOp,
 ) {
     crate::suspend::suspend_self(p);
-    if p.heap().abi.fcalls > 0 {
-        esdp.add_virtual_reds(p.heap().abi.fcalls as u32);
-    }
-    p.heap_mut().abi.fcalls = 0;
+    // Port of erts/emulator/beam/erl_flxctr.c:165 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
+    crate::bif_traps::vbump_all_reds(p);
     let data = MagicBin::as_ptr(bin) as *mut ();
     std::mem::forget(bin.clone());
     crate::erts_schedule_thr_prgr_later_op(esdp, callback, data, later_op.as_list_node());
@@ -310,13 +308,20 @@ impl EtsAllRequests {
 pub(crate) struct DbTablePtr(std::ptr::NonNull<crate::db::DbTable>);
 
 impl DbTablePtr {
+    /// The `DbTable *` itself: valid until this BIF returns to the scheduler.
+    #[inline(always)]
+    pub(crate) fn table<'a>(self) -> &'a crate::db::DbTable {
+        // SAFETY: the pointer was read from a tid or name bucket on this normal scheduler during
+        // the current BIF. Unlinked tables are freed only by a later-op after thread progress,
+        // which this scheduler does not report before the BIF returns; the BIF holds the
+        // reference only until then, as erl_db.c holds `DbTable *tb`.
+        unsafe { self.0.as_ref() }
+    }
+
     /// Run the BIF body on the resolved table.
     #[inline(always)]
     pub(crate) fn with<R>(self, body: impl FnOnce(&crate::db::DbTable) -> R) -> R {
-        // SAFETY: the pointer was read from a tid or name bucket on this normal scheduler during
-        // the current BIF. Unlinked tables are freed only by a later-op after thread progress,
-        // which this scheduler does not report before the BIF returns.
-        body(unsafe { self.0.as_ref() })
+        body(self.table())
     }
 }
 

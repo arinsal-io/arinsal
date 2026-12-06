@@ -486,6 +486,287 @@ impl Node {
     }
 }
 
+// The `db_tree` entries of `tb->common.meth`; an ordered set is never fine-locked, so every
+// change holds the exclusive table lock.
+use crate::db::{
+    TREE_DBTERM_OFFSET, TableGuard, TableReadGuard, db_key_and_objects, dbterm, key_of,
+};
+use arinsal_term::{ProcessHeapHandle, TermBuilder, copy_term};
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_first_tree, db_first_tree_common), OTP-29.1.1.
+pub(super) fn db_first_tree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let keypos = tb.keypos();
+    Ok(tb
+        .tree()
+        .edge(&tb.common().counters, false)
+        .map(|object| copy_term(object.key(keypos), ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_last_tree, db_last_tree_common), OTP-29.1.1.
+pub(super) fn db_last_tree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let keypos = tb.keypos();
+    Ok(tb
+        .tree()
+        .edge(&tb.common().counters, true)
+        .map(|object| copy_term(object.key(keypos), ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_next_tree, db_next_tree_common), OTP-29.1.1.
+pub(super) fn db_next_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let keypos = tb.keypos();
+    Ok(tb
+        .tree()
+        .find_next_prev(&tb.common().counters, key, false, keypos)
+        .map(|object| copy_term(object.key(keypos), ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_prev_tree, db_prev_tree_common), OTP-29.1.1.
+pub(super) fn db_prev_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let keypos = tb.keypos();
+    Ok(tb
+        .tree()
+        .find_next_prev(&tb.common().counters, key, true, keypos)
+        .map(|object| copy_term(object.key(keypos), ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_put_tree, db_put_tree_common), OTP-29.1.1.
+pub(super) fn db_put_tree(
+    tb: &mut TableGuard<'_>,
+    obj: Term,
+    key_clash_fail: bool,
+) -> Result<bool, EtsError> {
+    let tb = tb.write_guard();
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    let key = key_of(obj, keypos)?;
+    let compressed = tb.db_table().is_compressed();
+    let result = tb
+        .tree_mut()
+        .put_term(counters, obj, key, keypos, compressed, key_clash_fail)?;
+    Ok(!matches!(result, InsertResult::Exists))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_get_tree, db_get_tree_common), OTP-29.1.1.
+pub(super) fn db_get_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let keypos = tb.keypos();
+    Ok(match tb.tree().get(&tb.common().counters, key, keypos) {
+        Some(object) => object.copy_cons(keypos, TREE_DBTERM_OFFSET, ret)?,
+        None => Term::NIL,
+    })
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_get_element_tree, db_get_element_tree_common),
+// OTP-29.1.1.
+pub(super) fn db_get_element_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ndex: usize,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    debug_assert!(ndex >= 1);
+    tb.tree()
+        .get(&tb.common().counters, key, tb.keypos())
+        .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?
+        .copy_element_out(ndex - 1, TREE_DBTERM_OFFSET, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_member_tree, db_member_tree_common),
+// OTP-29.1.1.
+pub(super) fn db_member_tree(tb: &TableReadGuard<'_>, key: Term) -> bool {
+    tb.tree()
+        .get(&tb.common().counters, key, tb.keypos())
+        .is_some()
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_erase_tree, db_erase_tree_common), OTP-29.1.1.
+pub(super) fn db_erase_tree(tb: &mut TableGuard<'_>, key: Term) {
+    let tb = tb.write_guard();
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    tb.tree_mut()
+        .remove_matching(counters, key, keypos, |_| true);
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_erase_object_tree,
+// db_erase_object_tree_common), OTP-29.1.1.
+pub(super) fn db_erase_object_tree(tb: &mut TableGuard<'_>, object: Term) -> Result<(), EtsError> {
+    let tb = tb.write_guard();
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    let key = key_of(object, keypos)?;
+    tb.tree_mut()
+        .remove_matching(counters, key, keypos, |found| {
+            found.exact_eq_input(object, keypos, TREE_DBTERM_OFFSET)
+        });
+    Ok(())
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_slot_tree, db_slot_tree_common), OTP-29.1.1.
+pub(super) fn db_slot_tree(
+    tb: &TableReadGuard<'_>,
+    slot: usize,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let counters = &tb.common().counters;
+    if slot > TreeRoot::count(counters) {
+        return Err(EtsError::BadArg);
+    }
+    if slot == TreeRoot::count(counters) {
+        return Ok(None);
+    }
+    match tb.tree().slot_search(counters, slot + 1) {
+        dbterm::SlotSearch::Found(object) => {
+            let object = object.copy_out(tb.keypos(), TREE_DBTERM_OFFSET, ret)?;
+            Ok(Some(TermBuilder::new(ret).list_from_iter([object])))
+        }
+        dbterm::SlotSearch::EndOfTable => Ok(None),
+        dbterm::SlotSearch::Out => Err(EtsError::BadArg),
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_take_tree, db_take_tree_common), OTP-29.1.1.
+pub(super) fn db_take_tree(
+    tb: &mut TableGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let tb = tb.write_guard();
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    let Some(this) = tb
+        .tree_mut()
+        .linkout_matching(counters, key, keypos, |_| true)
+    else {
+        return Ok(Term::NIL);
+    };
+    let copied = this.copy_cons(keypos, TREE_DBTERM_OFFSET, ret);
+    db_free_term(counters, this);
+    copied
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c
+// (db_delete_all_objects_get_nitems_from_holder_tree), OTP-29.1.1.
+pub(super) fn db_delete_all_objects_get_nitems_from_holder_tree(
+    nitems_holder: Term,
+    _ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    Ok(nitems_holder)
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_get_binary_info_tree), OTP-29.1.1.
+pub(super) fn db_get_binary_info_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let binaries = match tb.tree().get(&tb.common().counters, key, tb.keypos()) {
+        Some(object) => object.refc_binaries(ret)?,
+        None => Vec::new(),
+    };
+    Ok(TermBuilder::new(ret).list_from_iter(binaries))
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_first_lookup_tree), OTP-29.1.1.
+pub(super) fn db_first_lookup_tree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let key = db_first_tree(tb, ret)?;
+    db_key_and_objects(tb, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_last_lookup_tree), OTP-29.1.1.
+pub(super) fn db_last_lookup_tree(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let key = db_last_tree(tb, ret)?;
+    db_key_and_objects(tb, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_next_lookup_tree), OTP-29.1.1.
+pub(super) fn db_next_lookup_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let next = db_next_tree(tb, key, ret)?;
+    db_key_and_objects(tb, next, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_prev_lookup_tree), OTP-29.1.1.
+pub(super) fn db_prev_lookup_tree(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let prev = db_prev_tree(tb, key, ret)?;
+    db_key_and_objects(tb, prev, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_put_dbterm_tree), OTP-29.1.1.
+pub(super) fn db_put_dbterm_tree(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    obj: crate::db::PreparedObject,
+) -> usize {
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    tb.tree_mut()
+        .insert(counters, obj.stored.tree_object(), keypos);
+    0
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_foreach_offheap_tree), OTP-29.1.1.
+pub(super) fn db_foreach_offheap_tree(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(&StoredTerm)) {
+    let _ = Node::walk_each(tb.tree().link(), &mut |object| {
+        func(object);
+        Ok(())
+    });
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
+pub(super) fn db_free_table_continue_tree(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    reds: &mut isize,
+) {
+    let counters = &tb.common().counters;
+    tb.tree_mut().free_table_continue(counters, reds);
+    if *reds >= 0 {
+        crate::db::debug_assert_table_memory(tb, &[0, crate::db::raw::SIZEOF_DB_FIXATION]);
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (db_delete_all_objects_tree), OTP-29.1.1.
+pub(super) fn db_delete_all_objects_tree(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    reds: &mut isize,
+    nitems_holder_wb: Option<(&mut ProcessHeapHandle<'_>, &mut Term)>,
+) {
+    let counters = &tb.common().counters;
+    if let Some((p, holder)) = nitems_holder_wb {
+        *holder = TermBuilder::new(p).int_from_i128(TreeRoot::count(counters) as i128);
+    }
+    tb.tree_mut().delete_all_objects_continue(counters, reds);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

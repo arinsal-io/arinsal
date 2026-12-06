@@ -511,13 +511,11 @@ impl BeamGlobalAssembler {
                 a.emit(|e| e.mov_rm(ARG2, entry_mem))?;
                 a.emit(|e| e.mov_rm(ARG4, export_mem))?;
                 a.emit(|e| e.add_ri(ARG4, i64::from(EXPORT_MFA)))?;
-                const {
-                    assert!(matches!(
-                        super::beam_asm::FRAME_LAYOUT,
-                        super::beam_asm::FrameLayout::Ra
-                    ))
+                let cp_disp = match super::beam_asm::erts_frame_layout() {
+                    super::beam_asm::FrameLayout::Ra => 0,
+                    super::beam_asm::FrameLayout::FpRa => 8,
                 };
-                a.emit(|e| e.mov_mr(qword_ptr(E, 0), ARG2))?;
+                a.emit(|e| e.mov_mr(qword_ptr(E, cp_disp), ARG2))?;
                 a.jmp(raise_exception_shared)?;
             }
 

@@ -130,21 +130,26 @@ fn apply_bif_error_adjustment(
     let apply_only = stack_offset == 0;
     let mut need = stack_offset as usize / std::mem::size_of::<u64>();
     if need == 0 {
-        need = arinsal_term::CP_WORDS;
+        need = arinsal_term::erts_cp_size();
     }
     if p.heap().words_left() < need {
         p.ensure_objv(need, &mut registers.x_reg_array[..arity + 1]);
     }
     let stop = p.heap().abi.stop;
     let new_stop = stop.wrapping_sub(need);
-    if apply_only {
-        p.heap_mut().abi.stop = new_stop;
-        crate::raw::beam_common_ffi::write_word(new_stop, return_ip);
-    } else {
-        // The generated `apply_last` drops the dummy frame and exposes this CP.
-        crate::raw::beam_common_ffi::write_word(stop, return_ip);
-        p.heap_mut().abi.stop = new_stop;
+    let target = if apply_only { new_stop } else { stop };
+    match arinsal_term::erts_frame_layout() {
+        arinsal_term::ErtsFrameLayout::Ra => {
+            crate::raw::beam_common_ffi::write_word(target, return_ip);
+        }
+        arinsal_term::ErtsFrameLayout::FpRa => {
+            let fp = p.heap().abi.frame_pointer as u64;
+            crate::raw::beam_common_ffi::write_word(target, fp);
+            crate::raw::beam_common_ffi::write_word(target.wrapping_add(1), return_ip);
+            p.heap_mut().abi.frame_pointer = target;
+        }
     }
+    p.heap_mut().abi.stop = new_stop;
 }
 
 fn apply_error(

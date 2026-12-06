@@ -251,6 +251,15 @@ mod x86 {
         let mut first = false;
         let jit = BGA.get_or_init(|| {
             first = true;
+            let flags = arinsal_args::active_emulator_flags();
+            #[cfg(target_os = "linux")]
+            let frame_layout = if (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_FP) != 0 {
+                arinsal_beamasm::beam_asm::FrameLayout::FpRa
+            } else {
+                arinsal_beamasm::beam_asm::FrameLayout::Ra
+            };
+            #[cfg(not(target_os = "linux"))]
+            let frame_layout = arinsal_beamasm::beam_asm::FrameLayout::Ra;
             arinsal_beamjit::beamasm_init(
                 ProcessOffsets {
                     state: crate::PROCESS_STATE_OFFSET as u32,
@@ -258,7 +267,8 @@ mod x86 {
                     message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
                     def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
                 },
-                arinsal_args::active_emulator_flags().jit_asm_dump,
+                flags.jit_asm_dump,
+                frame_layout,
             )
             // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
             .unwrap_or_else(|error| panic!("beamasm_init: {error}"))

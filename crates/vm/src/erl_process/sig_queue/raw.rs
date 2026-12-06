@@ -8,8 +8,9 @@ use std::ptr::NonNull;
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::message::sigtag;
 
-use super::{InqField, NodePtr, OwnedSignal, RecvMarker, Sig, SigCont, SignalHost, SignalNode};
+use super::{InqField, NodePtr, OwnedSignal, RecvMarker, Sig, SigCont, SignalHost};
 use crate::{Event, ProcSigRpc, ProcessInfoRequest, Signal, TraceInfo};
+pub(super) use arinsal_term::erl_proc_sig_queue::{into_node, owned_signal, typed, value_of};
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming and
 // erts_proc_sig_destroy switch on ERTS_PROC_SIG_OP(tag) and read the host structure), OTP-29.1.1.
@@ -151,14 +152,6 @@ pub(super) fn privq_recv_mrk_blk_mut<'a>(
     unsafe { &mut (*qs).recv_mrk_blk }
 }
 
-/// The node a `next` field names (`*sig_qs.save` / `*last` / `*first`).
-#[inline(always)]
-pub(super) fn load_next(field: InqField) -> Option<NodePtr> {
-    debug_assert!(!field.is_null());
-    // SAFETY: `field` is a live `ErtsMessage **`: the head or a node's next slot.
-    unsafe { *field }
-}
-
 /// `sig_qs.flags`.
 pub(super) fn privq_flags<'a>(qs: *const ErtsSignalPrivQueues) -> &'a u32 {
     debug_assert!(!qs.is_null());
@@ -200,60 +193,6 @@ pub(super) fn privq_cont_mut<'a>(qs: NonNull<ErtsSignalPrivQueues>) -> &'a mut P
     unsafe { &mut *std::ptr::addr_of_mut!((*qs.as_ptr()).cont).cast() }
 }
 
-/// Store `node` at the `next` field `field` names (`*cont_last = node`).
-#[inline(always)]
-pub(super) fn store_next(field: InqField, node: Option<NodePtr>) {
-    debug_assert!(!field.is_null());
-    // SAFETY: `field` is the queue's head or the `next` field of a node it owns.
-    unsafe { *field = node }
-}
-
-/// `&node->next`.
-#[inline(always)]
-pub(super) fn next_field(node: NodePtr) -> InqField {
-    Sig::next_field(node)
-}
-
-/// Unlink the successor of `node` (`node->next`, then clear it).
-#[inline(always)]
-pub(super) fn take_next(node: NodePtr) -> Option<NodePtr> {
-    let field = next_field(node);
-    let next = load_next(field);
-    store_next(field, None);
-    next
-}
-
-/// The node of an owned signal, given up to a queue.
-#[inline(always)]
-pub(super) fn into_node<T: SignalHost>(signal: OwnedSignal<T>) -> NodePtr {
-    signal.into_raw().cast()
-}
-
-/// The typed view of a node a queue holds, for the handler of its tag.
-#[inline(always)]
-pub(super) fn typed<T: SignalHost>(node: NodePtr) -> NonNull<SignalNode<T>> {
-    node.cast()
-}
-
-/// The signal a node unlinked from a queue holds.
-pub(super) fn owned_signal<T: SignalHost>(node: NodePtr) -> OwnedSignal<T> {
-    // SAFETY: the queue owned the node, which came from `OwnedSignal::into_raw` of the queue's
-    // signal type, and the caller has unlinked it.
-    unsafe { OwnedSignal::from_raw(node.cast()) }
-}
-
-/// The value of a node a queue holds; `None` for a host-overlaid node.
-#[inline(always)]
-pub(super) fn value_of<'a, T: SignalHost>(node: NodePtr) -> Option<&'a T> {
-    OwnedSignal::value_of(node.cast())
-}
-
-/// [`value_of`], mutably.
-#[inline(always)]
-pub(super) fn value_mut_of<'a, T: SignalHost>(node: NodePtr) -> Option<&'a mut T> {
-    OwnedSignal::value_mut_of(node.cast())
-}
-
 /// Lend a live node to a handler that updates its message without unlinking it.
 pub(super) fn with_signal_mut<T: SignalHost, R>(
     node: NodePtr,
@@ -276,7 +215,7 @@ pub(super) fn with_message_mut<T: SignalHost, R>(
 }
 
 pub(super) fn marker_at<'a>(field: InqField) -> Option<&'a RecvMarker> {
-    let marker = RecvMarker::of(load_next(field)?)?;
+    let marker = RecvMarker::of(Sig::load_next(field)?)?;
     // SAFETY: the marker tag identifies the initialized marker the queue borrows from its block.
     unsafe { Some(marker.as_ref()) }
 }
@@ -289,9 +228,8 @@ pub(super) fn handled_marker(node: NodePtr) -> bool {
 }
 
 pub(super) fn set_marker_prev_next(node: Option<NodePtr>, field: InqField) {
-    if let Some(mut marker) = node.and_then(RecvMarker::of) {
-        // SAFETY: this marker has just been linked at field and is exclusively queue-owned.
-        unsafe { marker.as_mut().prev_next = field };
+    if let Some(node) = node {
+        RecvMarker::set_prev_next_at(node, field);
     }
 }
 
@@ -301,22 +239,9 @@ pub(super) fn set_prev_next(marker: NonNull<RecvMarker>, field: InqField) {
     unsafe { (*marker.as_ptr()).prev_next = field };
 }
 
-impl RecvMarker {
-    /// Repair a successor receive marker's `prev_next` after unlinking a message.
-    ///
-    /// # Safety
-    ///
-    /// The caller holds MAIN and has just linked this live node at `field`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2378-2379, OTP-29.1.1.
-    #[inline(always)]
-    pub unsafe fn set_prev_next_at(node: NodePtr, field: InqField) {
-        set_marker_prev_next(Some(node), field);
-    }
-}
-
 /// `*field` of a `next` field of the middle queue (`sig_qs.cont` or a node's `next`).
 pub(super) fn deref_field(field: InqField) -> Option<NodePtr> {
-    load_next(field)
+    Sig::load_next(field)
 }
 
 const _: () = {

@@ -307,6 +307,10 @@ impl Store {
     /// # Safety
     /// `data` is this store's scheduled delete op and its thread-progress point has passed.
     pub unsafe fn scheduled_deleter(&self, data: *mut ()) -> usize {
+        self.run_deletes(data)
+    }
+
+    pub(super) fn run_deletes(&self, data: *mut ()) -> usize {
         let list = self.delete_queue.ready(data);
         let mut retired = 0;
         for op in list {
@@ -333,6 +337,11 @@ pub(super) struct HashTable {
     pub(super) num_to_delete: usize,
     delete_op: DeleteNode,
 }
+
+// `offsetof(HashTable, term)` and `sizeof(OldLiteral)` on 64-bit: `info/0` and the cleanup
+// sizes given to thread progress count them.
+const _: () = assert!(size_of::<HashTable>() == 96);
+const _: () = assert!(size_of::<OldLiteral>() == 72);
 
 #[repr(C)]
 enum DeleteType {
@@ -519,7 +528,7 @@ impl DeleteQueue {
         }
     }
 
-    /// Standalone stores supply reader quiescence explicitly and have no registered later ops.
+    /// Every queued op, for a store dropped with no reader left.
     pub(super) fn drain(&self) -> DeleteList {
         let mut queue = self.0.lock().unwrap();
         DeleteList(std::mem::take(&mut *queue).head)

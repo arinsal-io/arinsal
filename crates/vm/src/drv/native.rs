@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::drv::PortRef;
-use crate::drv::{Callbacks, ControlReply, Driver, ERL_DRV_FLAG_USE_PORT_LOCKING, Port};
+use crate::drv::{ControlReply, Driver, Port};
 use crate::drv::{SysIOVec, mem};
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
 
@@ -71,23 +71,21 @@ pub trait NativeDriver: Send + Sync + 'static {
     fn process_exit(&self, _port: &Port, _monitor: u64) {}
 }
 
-impl Driver {
-    /// A driver whose callbacks are `native` (`init_driver` of io.c:7554 for an entry
-    /// that never lived in a library).
-    pub fn native(name: &str, flags: i32, native: Arc<dyn NativeDriver>) -> Arc<Driver> {
-        Arc::new(Driver {
-            links: crate::drv::io::ListCell::new(crate::drv::io::DriverLinks::default()),
-            name: name.as_bytes().into(),
-            flags,
-            callbacks: Callbacks::default(),
-            handle: None,
-            lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0)
-                .then(|| Box::pin(crate::drv::ports::raw::PortMtx::new())),
-            entry_addr: 0,
-            native: Some(native),
-        })
-    }
+/// A linked-in driver entry written in Rust: the name, flags and `init` of an
+/// `ErlDrvEntry`, with the callbacks as a [`NativeDriver`]. Like a C entry it is a static
+/// that `init_driver` reads and `remove_driver_entry` matches by address.
+pub struct NativeEntry {
+    /// `driver_name`.
+    pub name: &'static str,
+    /// `driver_flags`.
+    pub flags: i32,
+    /// `init`, run once the driver is listed; nonzero fails `erts_add_driver_entry`.
+    pub init: Option<fn() -> i32>,
+    /// The callbacks.
+    pub driver: &'static dyn NativeDriver,
+}
 
+impl Driver {
     /// Whether this is a [`NativeDriver`] (it has no `ErlDrvEntry`).
     pub fn is_native(&self) -> bool {
         self.native.is_some()

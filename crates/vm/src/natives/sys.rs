@@ -2235,7 +2235,7 @@ fn ethread_info(p: &mut crate::CP<'_>) -> Term {
 pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1.
     alloc_atoms::note_allocated_areas();
-    let sources = MemorySources::gather(p.process());
+    let sources = MemorySources::gather();
     let atom = sources.atom;
     let code = sources.code;
     // `external_alloc` is the data no alloc_util allocator holds, which `erlang:memory/0` adds
@@ -2285,18 +2285,15 @@ fn atom_term(name: &str) -> Term {
 pub(crate) struct MemorySources {
     pub(crate) atom: arinsal_term::AtomMemory,
     pub(crate) code: crate::load::CodeTableBytes,
-    /// Persistent-term hash table (`ll_alloc`).
-    pub(crate) persistent_table: u64,
     pub(crate) process_table: u64,
     pub(crate) port_table: u64,
 }
 
 impl MemorySources {
-    pub(crate) fn gather(process: &Process) -> Self {
+    pub(crate) fn gather() -> Self {
         Self {
             atom: global_atoms().memory(),
             code: crate::load::code_table_bytes(),
-            persistent_table: process.persistent_terms().table_bytes() as u64,
             process_table: crate::erl_process::erts_scheduler_if_started()
                 .map_or(0, |scheduler| scheduler.process_table_bytes()),
             port_table: crate::port::erts_port().memory_bytes(),
@@ -2318,7 +2315,6 @@ impl MemorySources {
                 .saturating_add(self.code.export_list)
                 .saturating_add(self.code.fun_table)
                 .saturating_add(self.code.fun_list)
-                .saturating_add(self.persistent_table)
                 .saturating_add(self.process_table)
                 .saturating_add(self.port_table),
             _ => 0,
@@ -2329,8 +2325,8 @@ impl MemorySources {
 /// `erlang:memory/0` for the process: the formulas of erts_memory.
 // Port of erts/emulator/beam/erl_alloc.c:2190 (erts_memory) and erlang.erl (`memory/0`),
 // OTP-29.1.1: totals are sums of allocator block sizes, not of carriers.
-pub(crate) fn memory_values(process: &Process) -> [(&'static str, u64); 9] {
-    let sources = MemorySources::gather(process);
+pub(crate) fn memory_values() -> [(&'static str, u64); 9] {
+    let sources = MemorySources::gather();
     let blocks = |allocator: &str| {
         arinsal_alloc::typed::allocator_blocks_bytes(allocator)
             .unwrap_or(0)

@@ -13,8 +13,9 @@ use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{copy_words, load, store};
 use crate::{
-    ARITY, ErtsSignalPrivQueues, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node, ProcessHeap,
-    RECORD, RefcBinary, S_RESERVED, SUB_BITS, StackWord, Term, WritableBinary,
+    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node,
+    ProcessHeap, RECORD, RefcBinary, SUB_BITS, StackWord, Term, WritableBinary, erts_frame_layout,
+    s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::Arc;
@@ -834,6 +835,7 @@ impl ProcessHeap {
             }
         };
         roots.for_each_mut(&mut self.abi.def_arg_reg, &mut offset_root);
+        offset_rootset_fields(&mut self.abi, &mut offset_root);
         offset_mqueue(&self.abi.sig_qs, range);
         offset_off_heap_head(&mut self.abi.off_heap.first, range);
         let mut literal_off_heap = literal_area.off_heap();
@@ -844,18 +846,18 @@ impl ProcessHeap {
             at: old_heap,
             end: self.abi.old_hend as usize,
         };
-        for slot in (stack..stack_end).step_by(size_of::<u64>()) {
-            if let Some(word) = evacuate_literal(load(slot), source, &mut top) {
-                store(slot, word);
-            }
-        }
-        let mut move_root = |term: &mut Term| {
-            if let Some(word) = evacuate_literal(term.word(), source, &mut top) {
-                *term = Term(word);
-            }
-        };
-        roots.for_each_mut(&mut self.abi.def_arg_reg, &mut move_root);
-        setup_rootset_mqueue(&self.abi.sig_qs, move_root);
+        // erl_gc.c:1256 (erts_garbage_collect_literals: `setup_rootset(p, p->arg_reg,
+        // p->arity, &rootset)`).
+        setup_rootset(
+            &mut self.abi,
+            roots,
+            &mut GcRootSet::new(),
+            |term: &mut Term| {
+                if let Some(word) = evacuate_literal(term.word(), source, &mut top) {
+                    *term = Term(word);
+                }
+            },
+        );
 
         sweep_literals(
             self.abi.heap as usize,
@@ -1195,7 +1197,7 @@ impl ProcessHeap {
             return;
         }
         let stack = self.stack_words();
-        let words = stack + need + DELAY_GC_EXTRA_FREE + S_RESERVED;
+        let words = stack + need + DELAY_GC_EXTRA_FREE + s_reserved();
         // erl_gc.c:532: `hfrag = new_message_buffer(hsz + 1)`, `p->heap = &hfrag->mem[0]`.
         let next = HeapFrag::new_message_buffer(words + 1, words + 1);
         let next_heap = next.mem();
@@ -1209,13 +1211,24 @@ impl ProcessHeap {
             old_end: orig_hend as usize,
             new_start: next_stop as usize,
         };
-        // Port of erl_gc.c:520 (copy_erlang_stack): frame pointers move with the stack.
-        for (index, &word) in self.stack_raw_words().iter().enumerate() {
-            let word = match classify_stack_word(word, stack_move) {
-                StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
-                StackWord::Term(_) => word,
-            };
-            store(next_stop.wrapping_add(index) as usize, word);
+        // Port of erl_gc.c:520,1581-1636 (copy_erlang_stack): frame pointers move with the stack.
+        if erts_frame_layout() == ErtsFrameLayout::Ra {
+            copy_words(self.abi.stop as usize, next_stop as usize, stack);
+        } else {
+            for i in 0..stack {
+                let slot_addr = stack_move.old_start + i * 8;
+                let val = load(slot_addr);
+                let val = if crate::is_cp(val)
+                    && slot_addr < val as usize
+                    && (val as usize) < stack_move.old_end
+                {
+                    rebase_address(val as usize, stack_move) as u64
+                } else {
+                    val
+                };
+                store(stack_move.new_start + i * 8, val);
+            }
+            self.abi.frame_pointer = offset_frame_pointer(self.abi.frame_pointer, stack_move);
         }
         let already_abandoned = self.has_abandoned_heap();
         let saved_high_water = if already_abandoned {
@@ -1575,10 +1588,11 @@ impl ProcessHeap {
         // Minor GC adds S_RESERVED to `need` before sizing; major GC adds it
         // directly to the live-data total.
         // Port of erl_gc.c:1492-1493 and 1879, OTP-29.1.1.
+        let reserved = s_reserved();
         let new_sz = stack.saturating_add(if major {
-            size_before.saturating_add(S_RESERVED)
+            size_before.saturating_add(reserved)
         } else {
-            size_before.max(min_free.saturating_add(S_RESERVED))
+            size_before.max(min_free.saturating_add(reserved))
         });
         let mut capacity = next_heap_size(new_sz, 0, self.abi.min_heap_size);
         if major && self.has_flag(crate::pflags::F_HEAP_GROW) && capacity == self.heap_size_words()
@@ -1702,27 +1716,14 @@ impl ProcessHeap {
                 qb = frag.next();
             }
         }
-        // Port of erts/emulator/beam/erl_gc.c:2616 (setup_rootset) and the do_minor root
-        // loop at 1679, OTP-29.1.1: evacuate the from-space stack as the first root range.
-        for i in 0..stack {
-            let slot = stack_move.old_start + i * 8;
-            if let Some(moved) =
-                copier.evacuate::<true, false>(load(slot), &mut n_htop, &mut old_htop)
-            {
-                store(slot, moved);
-            }
-        }
-        let mut evacuate_root = |term: &mut Term| {
+        // Port of erts/emulator/beam/erl_gc.c:1661-1720 (do_minor: `setup_rootset` and the
+        // root loop), OTP-29.1.1.
+        setup_rootset(&mut self.abi, roots, extra, |term: &mut Term| {
             if let Some(moved) = copier.evacuate::<true, false>(term.0, &mut n_htop, &mut old_htop)
             {
                 term.0 = moved;
             }
-        };
-        roots.for_each_mut(&mut self.abi.def_arg_reg, &mut evacuate_root);
-        extra.for_each_mut(&mut self.abi.def_arg_reg, &mut evacuate_root);
-        // Port of erts/emulator/beam/erl_gc.c:2709-2776 (setup_rootset: the signal queues),
-        // OTP-29.1.1.
-        setup_rootset_mqueue(&self.abi.sig_qs, evacuate_root);
+        });
         copier.n_htop = n_htop;
         copier.old_htop = old_htop;
         // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
@@ -1748,17 +1749,23 @@ impl ProcessHeap {
         }
         // Port of erts/emulator/beam/erl_gc.c:1576-1637 (copy_erlang_stack), OTP-29.1.1.
         // Roots already point to their destinations. Only stack frame pointers need rebasing.
-        for i in 0..stack {
-            let val = load(stack_move.old_start + i * 8);
-            let val = if crate::is_cp(val)
-                && stack_move.old_start <= val as usize
-                && (val as usize) < stack_move.old_end
-            {
-                rebase_address(val as usize, stack_move) as u64
-            } else {
-                val
-            };
-            store(stack_move.new_start + i * 8, val);
+        if erts_frame_layout() == ErtsFrameLayout::Ra {
+            copy_words(self.abi.stop as usize, to_stop as usize, stack);
+        } else {
+            for i in 0..stack {
+                let slot_addr = stack_move.old_start + i * 8;
+                let val = load(slot_addr);
+                let val = if crate::is_cp(val)
+                    && slot_addr < val as usize
+                    && (val as usize) < stack_move.old_end
+                {
+                    rebase_address(val as usize, stack_move) as u64
+                } else {
+                    val
+                };
+                store(stack_move.new_start + i * 8, val);
+            }
+            self.abi.frame_pointer = offset_frame_pointer(self.abi.frame_pointer, stack_move);
         }
         self.abi.stop = to_stop;
         let promoted = ((copier.old_htop.at - tenured_from) / 8) as u64;
@@ -1847,7 +1854,7 @@ impl ProcessHeap {
         } else {
             self.old_heap_words()
         };
-        let need = min_free + S_RESERVED;
+        let need = min_free + s_reserved();
         let young_capacity = next_heap_size(
             young_free + source_words.max(need),
             0,
@@ -1867,7 +1874,7 @@ impl ProcessHeap {
     fn major_max_heap_check(&self, source_words: usize) -> MaxHeapCollectionCheck {
         let size_before = source_words + self.old_used_words();
         let capacity = next_heap_size(
-            self.stack_words() + size_before + S_RESERVED,
+            self.stack_words() + size_before + s_reserved(),
             0,
             self.abi.min_heap_size,
         );
@@ -1907,7 +1914,7 @@ impl ProcessHeap {
         ygen_usage: usize,
     ) -> GcStats {
         self.request_full_sweep();
-        let stats = self.collect_roots(
+        let mut stats = self.collect_roots(
             roots,
             extra,
             0,
@@ -1916,12 +1923,15 @@ impl ProcessHeap {
         );
         let exact = self
             .htop_index()
-            .saturating_add(S_RESERVED)
+            .saturating_add(s_reserved())
             .saturating_add(self.stack_words());
         if exact != self.capacity_words() {
             self.relocate_young(exact, roots, extra);
         }
         self.set_flag(crate::pflags::F_HEAP_GROW, false);
+        // Port of erts/emulator/beam/erl_gc.c:1065,1125 (garbage_collect_hibernate:
+        // `return gc_cost(final_size, final_size)`), OTP-29.1.1.
+        stats.reductions = gc_cost(exact, exact);
         stats
     }
 
@@ -1938,7 +1948,7 @@ impl ProcessHeap {
             .htop_index()
             .saturating_add(min_free)
             .saturating_add(stack)
-            .saturating_add(S_RESERVED);
+            .saturating_add(s_reserved());
         let capacity = self.capacity_words();
         let old_len = self.old_heap_words();
         let wanted = if major {
@@ -2194,10 +2204,14 @@ impl ProcessHeap {
             };
             roots.for_each_mut(def_arg_reg, offset);
             extra.for_each_mut(def_arg_reg, offset);
+            offset_rootset_fields(&mut self.abi, offset);
             offset_mqueue(&self.abi.sig_qs, heap_move);
         }
-        // Port of erl_gc.c:3368 (`offset_stack`): `is_CP` words are skipped by
-        // `offset_word`, while frame pointers inside the stack move with it.
+        // Port of erl_gc.c:2840-2842 (resize_new_heap) and :3368 (offset_stack):
+        // frame_pointer and on-stack frame pointers move with the stack under FP_RA.
+        if erts_frame_layout() == ErtsFrameLayout::FpRa {
+            self.abi.frame_pointer = offset_frame_pointer(self.abi.frame_pointer, stack_move);
+        }
         offset_stack_slots(self.abi.stop, stack, heap_move, stack_move);
         if new_heap != prev_heap {
             offset_off_heap_head(&mut self.abi.off_heap.first, heap_move);
@@ -2213,6 +2227,25 @@ impl ProcessHeap {
     fn verify_stack_words(&self) {
         let stack_start = self.abi.stop as usize;
         let stack_end = self.abi.hend as usize;
+        if erts_frame_layout() == ErtsFrameLayout::FpRa {
+            // Port of erts/emulator/beam/erl_gc.c:3876 (erts_validate_stack), OTP-29.1.1:
+            // under FP_RA, `frame_pointer` heads a strictly ascending chain of on-stack frame
+            // pointers ending at NULL.
+            let mut fp = self.abi.frame_pointer as usize;
+            while fp != 0 {
+                assert!(
+                    fp >= stack_start && fp < stack_end && crate::is_cp(fp as u64),
+                    "frame pointer {fp:#x} outside live stack [{stack_start:#x}, {stack_end:#x})"
+                );
+                let next_fp = load(fp) as usize;
+                assert!(
+                    next_fp == 0 || (next_fp > fp && next_fp < stack_end),
+                    "saved frame pointer {next_fp:#x} at {fp:#x} breaks FP_RA chain"
+                );
+                fp = next_fp;
+            }
+            return;
+        }
         let stack_range = MoveRange {
             old_start: stack_start,
             old_end: stack_end,
@@ -2449,6 +2482,88 @@ fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
     }
 }
 
+/// `setup_rootset(p, objv, nobj, &rootset)` and the loop over its roots: each root slot of
+/// the process, in erts order, is passed to `root` and rewritten in place. `objv` is the
+/// caller's root array; `extra` holds the further caller-owned roots that follow it.
+// Port of erts/emulator/beam/erl_gc.c:2616-2789 (setup_rootset), OTP-29.1.1.
+fn setup_rootset<'a>(
+    abi: &mut crate::NativeAbi,
+    objv: &mut GcRootSet<'a>,
+    extra: &mut GcRootSet<'a>,
+    mut root: impl FnMut(&mut Term),
+) {
+    // `roots[n].v = p->stop; roots[n].sz = STACK_START(p) - p->stop`.
+    for slot in (abi.stop as usize..abi.hend as usize).step_by(size_of::<u64>()) {
+        let mut term = Term(load(slot));
+        root(&mut term);
+        store(slot, term.0);
+    }
+    if let Some(dictionary) = abi.dictionary.get_mut() {
+        dictionary.buckets_mut().iter_mut().for_each(&mut root);
+    }
+    objv.for_each_mut(&mut abi.def_arg_reg, &mut root);
+    extra.for_each_mut(&mut abi.def_arg_reg, &mut root);
+    if abi.seq_trace_token.is_pointer() {
+        root(&mut abi.seq_trace_token);
+    }
+    if abi.group_leader.is_pointer() {
+        root(&mut abi.group_leader);
+    }
+    if abi.parent.is_pointer() {
+        root(&mut abi.parent);
+    }
+    // fvalue holds the EXIT reason of a terminating process; raise/3 stores the stacktrace in
+    // ftrace.
+    for word in [&mut abi.exc.fvalue, &mut abi.ftrace] {
+        let mut term = Term(*word);
+        if term.is_pointer() {
+            root(&mut term);
+            *word = term.0;
+        }
+    }
+    if let Some(refs) = raw::recv_marker_refs(abi.sig_qs.recv_mrk_blk) {
+        refs.iter_mut().for_each(&mut root);
+    }
+    // If a NIF or BIF has saved arguments, they need to be added.
+    if let Some(argv) =
+        crate::erl_nfunc_sched::erts_setup_nfunc_rootset(crate::erl_process_psd::erts_psd_get_mut(
+            &mut abi.psd,
+            crate::erl_process_psd::ERTS_PSD_NFUNC_TRAP_WRAPPER,
+        ))
+    {
+        argv.iter_mut().for_each(&mut root);
+    }
+    setup_rootset_mqueue(&abi.sig_qs, root);
+}
+
+/// The process fields of `offset_rootset`; the caller offsets the stack, `objv`, the signal
+/// queues and the off-heap list itself.
+// Port of erts/emulator/beam/erl_gc.c:3500-3540 (offset_rootset), OTP-29.1.1.
+fn offset_rootset_fields(abi: &mut crate::NativeAbi, mut offset: impl FnMut(&mut Term)) {
+    if let Some(dictionary) = abi.dictionary.get_mut() {
+        dictionary.buckets_mut().iter_mut().for_each(&mut offset);
+    }
+    for word in [&mut abi.exc.fvalue, &mut abi.ftrace] {
+        let mut term = Term(*word);
+        offset(&mut term);
+        *word = term.0;
+    }
+    offset(&mut abi.seq_trace_token);
+    offset(&mut abi.group_leader);
+    offset(&mut abi.parent);
+    if let Some(refs) = raw::recv_marker_refs(abi.sig_qs.recv_mrk_blk) {
+        refs.iter_mut().for_each(&mut offset);
+    }
+    if let Some(argv) =
+        crate::erl_nfunc_sched::erts_setup_nfunc_rootset(crate::erl_process_psd::erts_psd_get_mut(
+            &mut abi.psd,
+            crate::erl_process_psd::ERTS_PSD_NFUNC_TRAP_WRAPPER,
+        ))
+    {
+        argv.iter_mut().for_each(&mut offset);
+    }
+}
+
 /// Whether the signal queues are part of the root set: the queue is not (yet) off heap.
 // Port of erts/emulator/beam/erl_gc.c:2709-2710 and 3495 (setup_rootset, offset_mqueue),
 // OTP-29.1.1.
@@ -2535,6 +2650,15 @@ fn rebase_address(address: usize, range: MoveRange) -> usize {
     range.new_start + (address - range.old_start)
 }
 
+#[inline]
+fn offset_frame_pointer(fp: *mut u64, stack_move: MoveRange) -> *mut u64 {
+    if fp.is_null() {
+        return fp;
+    }
+    let offset = stack_move.new_start.wrapping_sub(stack_move.old_start);
+    (fp as usize).wrapping_add(offset) as *mut u64
+}
+
 /// Rewrite term pointers and intrusive off-heap links in the moved heap.
 // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
 fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
@@ -2579,14 +2703,20 @@ fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
 
 // Port of erts/emulator/beam/erl_gc.c:3368-3400 (offset_stack), OTP-29.1.1.
 fn offset_stack_slots(base: *mut u64, count: usize, heap_move: MoveRange, stack_move: MoveRange) {
+    let rebase_fp = erts_frame_layout() == ErtsFrameLayout::FpRa
+        && stack_move.new_start != stack_move.old_start;
     for index in 0..count {
         // SAFETY: `index` is inside the copied stack or root image.
         unsafe {
             let slot = base.add(index);
             let value = *slot;
-            *slot = match classify_stack_word(value, stack_move) {
-                StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
-                StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
+            *slot = if rebase_fp {
+                match classify_stack_word(value, stack_move) {
+                    StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
+                    StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
+                }
+            } else {
+                offset_word(value, heap_move).unwrap_or(value)
             };
         }
     }

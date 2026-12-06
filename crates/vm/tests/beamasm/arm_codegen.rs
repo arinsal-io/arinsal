@@ -241,8 +241,9 @@ run(X) -> {call(X), tail(X), only(X)}.
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &driver).unwrap();
     for (version, beam) in [41, 42].into_iter().zip(&versions) {
+        // code:load_binary/3 on erl: the previous version stays loaded as old code.
         reference.load(callee, beam).unwrap();
-        crate::common::load_fixture(&mut vm, beam).unwrap();
+        crate::common::load_over(&mut vm, beam).unwrap();
         let value = Tuple(vec![Int(version), Int(99)]);
         let expected = Tuple(vec![
             Tuple(vec![value.clone(), Int(99)]),

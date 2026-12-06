@@ -80,6 +80,7 @@ pub(crate) fn initial_specs() -> [AllocatorSpec; 11] {
             acnl: 1000,
             acul,
             cpool,
+            atags,
             ..AllocUtilOptions::default()
         };
         AllocatorSpec {

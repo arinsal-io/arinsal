@@ -336,9 +336,9 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
 #[inline(always)]
 pub(crate) unsafe fn erts_proc_sig_fetch(
     c_p: *mut Process,
-    input: &crate::Incoming,
+    input: &crate::Process,
     trace_flags: &std::sync::atomic::AtomicU32,
-    queue: &mut crate::SignalQueue<Event>,
+    queue: &mut crate::ErtsSignalInQueue,
 ) {
     let buffers = input.has_buffers();
     if buffers || !queue.is_empty() {
@@ -352,9 +352,9 @@ pub(crate) unsafe fn erts_proc_sig_fetch(
 #[inline(never)]
 unsafe fn erts_proc_sig_fetch__(
     c_p: *mut Process,
-    input: &crate::Incoming,
+    input: &crate::Process,
     trace_flags: &std::sync::atomic::AtomicU32,
-    queue: &mut crate::SignalQueue<Event>,
+    queue: &mut crate::ErtsSignalInQueue,
     buffers: bool,
 ) {
     // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the

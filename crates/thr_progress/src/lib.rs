@@ -178,6 +178,7 @@ struct UnmanagedTpd {
 /// Every field but `uaflgs` is written under the pix lock of the process waited on.
 // Port of erts/emulator/beam/erl_threads.h (erts_tse_t), OTP-29.1.1.
 #[derive(Debug)]
+#[repr(C)]
 pub struct ErtsProcLockWaiter {
     /// `uflgs`: the locks this thread still waits for.
     pub uflgs: AtomicU32,
@@ -203,6 +204,7 @@ impl ErtsProcLockWaiter {
 /// The per-thread event erts exposes as `erts_tse_t`.
 #[derive(Debug)]
 #[cfg(target_os = "macos")]
+#[repr(C)]
 pub struct ThreadEvent {
     event: std::pin::Pin<Box<raw::DarwinEvent>>,
     /// The process lock waiter fields of `erts_tse_t`.
@@ -212,6 +214,7 @@ pub struct ThreadEvent {
 /// The per-thread event erts exposes as `erts_tse_t`.
 #[derive(Debug)]
 #[cfg(not(target_os = "macos"))]
+#[repr(C)]
 pub struct ThreadEvent {
     event: raw::FutexEvent,
     /// The process lock waiter fields of `erts_tse_t`.

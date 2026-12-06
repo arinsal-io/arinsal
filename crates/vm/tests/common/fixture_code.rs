@@ -4,8 +4,8 @@ use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned, global_atoms};
 use arinsal_vm::{Vm, VmError};
 
-/// Load a fixture through the node's Erlang loading entry point.
-pub(crate) fn load(vm: &mut Vm, bytes: &[u8]) -> Result<(), VmError> {
+/// The module name of `bytes`, its atom and the beam as a binary term on the returned heap.
+fn module_and_code(bytes: &[u8]) -> Result<(String, Term, Term, VecHeap), VmError> {
     let module = arinsal_beam::read(bytes)
         .map_err(|error| VmError::Load(error.to_string()))?
         .module;
@@ -17,12 +17,32 @@ pub(crate) fn load(vm: &mut Vm, bytes: &[u8]) -> Result<(), VmError> {
     let mut heap = VecHeap::new();
     let code = from_owned(&OwnedTerm::Binary(bytes.to_vec()), &mut heap)
         .map_err(|error| VmError::Load(format!("{error:?}")))?;
+    Ok((module, name, code, heap))
+}
+
+/// Load a fixture through the node's Erlang loading entry point.
+pub(crate) fn load(vm: &mut Vm, bytes: &[u8]) -> Result<(), VmError> {
+    let (module, name, code, _heap) = module_and_code(bytes)?;
     // A module already loaded on the shared test node keeps its code, as the removed
     // `Vm::load_bytes` did; cases that need a fresh copy use `load_fresh`.
     let loaded = vm.eval_scheduled("erlang", "module_loaded", &[name], 1)?;
     if loaded.term == OwnedTerm::atom("true") {
         return Ok(());
     }
+    load_module(vm, &module, name, code)
+}
+
+/// Load a new version of a module over its current code, as `code:load_binary/3` does:
+/// `erts_code_purger:purge/1`, then `erlang:load_module/2`. The previous version stays as old
+/// code.
+#[allow(dead_code)]
+pub(crate) fn load_over(vm: &mut Vm, bytes: &[u8]) -> Result<(), VmError> {
+    let (module, name, code, _heap) = module_and_code(bytes)?;
+    vm.eval_scheduled("erts_code_purger", "purge", &[name], 1)?;
+    load_module(vm, &module, name, code)
+}
+
+fn load_module(vm: &mut Vm, module: &str, name: Term, code: Term) -> Result<(), VmError> {
     // erlang.erl:load_module/2 invokes prepare_loading/2 and finish_loading/1.
     let result = vm.eval_scheduled("erlang", "load_module", &[name, code], 1)?;
     match &result.term {

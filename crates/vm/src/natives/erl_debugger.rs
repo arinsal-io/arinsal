@@ -754,15 +754,19 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
     let mut reached_exit = false;
     while let Some(word) = process.stack_get(stack_index) {
         stack_index += 1;
-        let raw = word.tagged_word() as usize;
-        let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
-        reached_exit |= normal_exit;
-        let breakpoint_cleanup =
-            raw == crate::beam_jit_main::beam_i_line_breakpoint_cleanup().addr();
-        // A trace frame's return address is a CP like any other (erts `is_CP`), of no
-        // function (erts_internal_fun_description_from_pc); its data words are its slots.
-        let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
-        if normal_exit || breakpoint_cleanup || trace_frame || arinsal_term::is_cp(raw as u64) {
+        let mut raw = word.tagged_word() as usize;
+        if arinsal_term::is_cp(raw as u64) {
+            // Under FP_RA, the first CP word is the saved frame pointer and the return address
+            // follows immediately at `stack_index`.
+            if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
+                let Some(ra) = process.stack_get(stack_index) else {
+                    break;
+                };
+                stack_index += 1;
+                raw = ra.tagged_word() as usize;
+            }
+            let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
+            reached_exit |= normal_exit;
             push_frame(process, &mut frames, current, &slots, current_is_return);
             slots.clear();
             current = raw;

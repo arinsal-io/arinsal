@@ -175,12 +175,8 @@ fn pending_purge_lambda(
     if let Some(name) = arinsal_term::global_atoms().text(module)
         && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(p, name)
     {
-        // ERTS_VBUMP_ALL_REDS: the callee's reduction check leaves the scheduler.
-        if p.heap().abi.fcalls > 0 {
-            p.process()
-                .add_sched_virtual_reds(p.heap().abi.fcalls as u32);
-        }
-        p.heap_mut().abi.fcalls = 0;
+        // Port of erts/emulator/beam/beam_bif_load.c:2004 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
+        crate::bif_traps::vbump_all_reds(p);
     }
     let (Ok(purger), Ok(function)) = (
         arinsal_term::global_atoms().intern("erts_code_purger"),

@@ -7,59 +7,16 @@ mod raw;
 mod shadow;
 
 use crate::proc_create::raw::ErtsPSD;
-use arinsal_beamasm::common::beam_asm_h::{BEAM_ASM_NFUNC_SIZE, ErtsCodeInfo};
-use arinsal_term::{ErtsCodeMfa, ErtsCodePtr, Term};
-pub(crate) use raw::{
-    NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc, nfunc_argv, nfunc_at,
+pub(crate) use arinsal_term::erl_nfunc_sched::{
+    ErtsNativeFunc, NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc,
 };
+use arinsal_term::{ErtsCodeMfa, ErtsCodePtr, Term};
+pub(crate) use raw::{nfunc_argv, nfunc_at};
 pub(crate) use shadow::{
     erts_flush_dirty_shadow_proc, erts_init_dirty_shadow_proc, erts_make_dirty_shadow_proc,
     shadow_next,
 };
 use std::sync::atomic::AtomicPtr;
-
-/// `ErtsNativeFunc.trampoline`: laid out like the head of a `call_nif` sequence, so
-/// `dispatch_nif` reaches `call_nif_shared` with `I = &call_bif_nif`.
-#[repr(C)]
-pub(crate) struct Trampoline {
-    pub(crate) info: ErtsCodeInfo,
-    pub(crate) call_bif_nif: [u8; BEAM_ASM_NFUNC_SIZE],
-    pub(crate) dfunc: usize,
-}
-
-/// `ErtsNativeFunc` (erl_nfunc_sched.h). `argc >= 0` while in use, `< 0` when not.
-#[repr(C)]
-pub(crate) struct ErtsNativeFunc {
-    pub(crate) trampoline: Trampoline,
-    /// `struct erl_module_nif *`: a `dynlib_refc` reference to the NIF library, or 0 for a BIF.
-    pub(crate) m: usize,
-    /// Indirect NIF or BIF to execute.
-    pub(crate) func: usize,
-    /// `current` as set when originally called.
-    pub(crate) current: *const ErtsCodeMfa,
-    pub(crate) pc: usize,
-    pub(crate) mfa: *const ErtsCodeMfa,
-    pub(crate) argc: i32,
-    pub(crate) argv_size: i32,
-    pub(crate) argv: [Term; 0],
-}
-
-// `call_nif_shared` reads `Func` at I+16 and `NifMod` at I+24; `static_schedule_dirty_nif`
-// reads `func` at I+32 (erl_nfunc_sched.h with BEAMASM, beam_asm.h BEAM_ASM_NFUNC_SIZE).
-const _: () = {
-    let i = std::mem::offset_of!(ErtsNativeFunc, trampoline.call_bif_nif);
-    assert!(std::mem::offset_of!(ErtsNativeFunc, trampoline.info.mfa) + 24 == i);
-    assert!(std::mem::offset_of!(ErtsNativeFunc, trampoline.dfunc) == i + 16);
-    assert!(std::mem::offset_of!(ErtsNativeFunc, m) == i + 24);
-    assert!(std::mem::offset_of!(ErtsNativeFunc, func) == i + 32);
-};
-
-impl ErtsNativeFunc {
-    /// `&nep->trampoline.call_bif_nif`, the `c_p->i` of a scheduled call.
-    pub(crate) fn trampoline_i(&self) -> ErtsCodePtr {
-        ErtsCodePtr::from_ptr(std::ptr::from_ref(&self.trampoline.call_bif_nif).cast())
-    }
-}
 
 /// `ERTS_PROC_GET_NFUNC_TRAP_WRAPPER(p)`.
 pub(crate) fn get_nfunc_trap_wrapper(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mut NativeFuncBox> {
@@ -156,17 +113,6 @@ pub(crate) fn erts_nfunc_schedule(
     nep.trampoline.call_bif_nif[..std::mem::size_of::<usize>()]
         .copy_from_slice(&instr.to_ne_bytes());
     *used_proc.i = nep.trampoline_i();
-}
-
-/// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_setup_nfunc_rootset), OTP-29.1.1: the
-/// saved arguments of a wrapper in use are GC roots.
-pub(crate) fn erts_setup_nfunc_rootset(wrapper: Option<&mut NativeFuncBox>) -> Option<&mut [Term]> {
-    let nep = wrapper?;
-    let argc = nep.get().argc;
-    if argc <= 0 {
-        return None;
-    }
-    Some(&mut nep.argv_mut()[..argc as usize])
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_check_nfunc_in_area), OTP-29.1.1.

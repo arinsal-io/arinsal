@@ -6,10 +6,10 @@ mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
 use super::{
-    ErtsSchedulerData, Event, Pid, ProcRef, Process, Scheduler, erts_proc, erts_thr_progress,
+    ErtsSchedulerData, Pid, ProcRef, Process, Scheduler, erts_proc, erts_thr_progress,
     mailbox::psflg, schedule_generic_sys_task_inner,
 };
-use crate::sig_queue::SignalQueue;
+use crate::sig_queue::ErtsSignalInQueue;
 use arinsal_term::Term;
 
 /// `F_SENSITIVE` in the all-trace-flags word.
@@ -29,7 +29,7 @@ const TRACEE_FLAGS: u64 = ((1 << 25) - 1) & !((1 << 3) | (1 << 12) | (1 << 18) |
 pub use raw::TraceInfo;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:603-662 (sig_enqueue_trace), OTP-29.1.1.
-pub(crate) fn sig_enqueue_trace(sender: &Process, signals: &mut SignalQueue<Event>) {
+pub(crate) fn sig_enqueue_trace(sender: &Process, signals: &mut ErtsSignalInQueue) {
     sender.change_own_tracee(F_SENSITIVE, |refs| {
         for reference in refs.iter() {
             let flags = reference.flags() & TRACEE_FLAGS;
@@ -146,12 +146,14 @@ impl Scheduler {
         let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
         message.set_from(from);
         let mut queue = tracee.lock_trace();
-        let pending = tracee.trace_msg_q(&mut queue).for_receiver(receiver);
+        let pending = tracee
+            .trace_msg_q(&mut queue)
+            .for_receiver(Term::from(receiver));
         if pending.is_none()
-            && let Some(msgq) = target.sig_inq().try_lock_msgq()
+            && let Some(msgq) = target.try_lock_msgq()
         {
             drop(queue);
-            let mut messages = SignalQueue::new_unbound();
+            let mut messages = ErtsSignalInQueue::new_unbound();
             messages.init();
             messages.push_back_node(message);
             queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
@@ -163,7 +165,9 @@ impl Scheduler {
         if let Some(messages) = pending {
             messages.push_back_node(message);
         } else {
-            tracee.trace_msg_q(&mut queue).insert(receiver, message);
+            tracee
+                .trace_msg_q(&mut queue)
+                .insert(Term::from(receiver), message);
             drop(queue);
             schedule_flush_trace_messages(tracee, false);
         }
@@ -189,7 +193,7 @@ pub(crate) fn schedule_flush_trace_messages(tracee: &Process, force_on_proc: boo
 fn queue_trace_messages<'a>(
     sender: Option<Pid>,
     target: &'a crate::ProcRef,
-    messages: &mut SignalQueue<crate::Event>,
+    messages: &mut ErtsSignalInQueue,
     num_msgs: usize,
     msgq: Option<crate::MsgqLock<'a>>,
     esdp: Option<&ErtsSchedulerData>,
@@ -204,7 +208,7 @@ fn queue_trace_messages<'a>(
     };
     let mut chain;
     let messages = if let Some(pending) = pending {
-        chain = SignalQueue::new_unbound();
+        chain = ErtsSignalInQueue::new_unbound();
         chain.init();
         chain.push_back_node(pending);
         chain.append(messages);
@@ -214,10 +218,7 @@ fn queue_trace_messages<'a>(
     };
     let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
     let nonmsg = messages.has_non_messages();
-    match target
-        .sig_inq()
-        .queue_messages(target.proc_state(), from, messages, num_msgs, msgq)
-    {
+    match target.queue_messages(target.proc_state(), from, messages, num_msgs, msgq) {
         Some(state) if nonmsg => target.erts_proc_notify_new_sig(state, psflg::ACTIVE),
         Some(_) => target.erts_proc_notify_new_message(0),
         None if nonmsg => {
@@ -230,8 +231,11 @@ fn queue_trace_messages<'a>(
                 super::with_pending_slot(esdp, |slot| slot.replace(target.pid(), pending))
                     .expect("a pending signal belongs to a normal scheduler");
             debug_assert!(previous.is_none());
+            messages.erts_cleanup_messages::<crate::Event>();
         }
-        None => {}
+        // erl_message.c:425 (queue_messages): `erts_cleanup_messages(first)` of a run an
+        // exiting receiver drops.
+        None => messages.erts_cleanup_messages::<crate::Event>(),
     }
 }
 

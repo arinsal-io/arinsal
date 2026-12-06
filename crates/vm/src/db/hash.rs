@@ -883,39 +883,6 @@ impl HashStorage {
         visit(slot, self.segtab.bucket_mut(slot, &mut lock))
     }
 
-    /// Insert a prepared object under its hash stripe.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn insert_shared(
-        &self,
-        counters: &FlxCtr,
-        mut object: HashDbTerm,
-        hash: u64,
-        table_type: TableType,
-        keypos: usize,
-        (fixed, resize_state): (&AtomicUsize, Option<&AtomicUsize>),
-        new_only: bool,
-    ) -> bool {
-        erts_db_alc_mem_update(counters, 0, object.db_size_bytes());
-        object.prefix.set_hvalue(hash);
-        let (accepted, nitems) =
-            self.with_hash_bucket_mut(hash, fixed, resize_state, |_slot, bucket| {
-                let (accepted, nitems, _) = put_in_bucket(
-                    bucket,
-                    object,
-                    table_type,
-                    keypos,
-                    new_only,
-                    counters,
-                    &self.locks,
-                );
-                (accepted, nitems)
-            });
-        if let Some(nitems) = nitems {
-            self.grow_after_insert(counters, nitems, fixed, resize_state);
-        }
-        accepted
-    }
-
     /// Insert a live source term while holding its bucket write lock, so that a set overwrite
     /// reuses the existing HashDbTerm block.
     // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
@@ -959,23 +926,6 @@ impl HashStorage {
             self.grow_exclusive(counters, nitems, || fixed.load(Ordering::Acquire) != 0);
         }
         Ok(accepted)
-    }
-
-    /// Insert a prepared object into the bucket owned by the caller's exclusive table lock.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn insert_exclusive(
-        &mut self,
-        counters: &FlxCtr,
-        object: HashDbTerm,
-        hash: u64,
-        table_type: TableType,
-        keypos: usize,
-        fixed: bool,
-        new_only: bool,
-    ) -> bool {
-        self.insert_exclusive_counted(counters, object, hash, table_type, keypos, fixed, new_only)
-            .0
     }
 
     /// `insert_exclusive` with the extra hash-bag comparison reductions reported by erts.
@@ -2350,6 +2300,414 @@ fn take_in_bucket<H: HeapAlloc>(
 #[inline]
 fn exact_key(left: Term, right: Term) -> bool {
     arinsal_term::exact_eq(left, right)
+}
+
+// The `db_hash` entries of `tb->common.meth`. `TableGuard::Write` is `tb->common.is_thread_safe`:
+// the bucket locks of `WLOCK_HASH`/`RLOCK_HASH` are only taken under a shared table lock.
+use crate::db::{TableGuard, TableReadGuard, db_key_and_objects, key_of};
+use arinsal_term::{ProcessHeapHandle, TermBuilder, copy_term, exact_eq};
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_first_hash), OTP-29.1.1.
+pub(super) fn db_first_hash(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let keypos = tb.keypos();
+    Ok(tb
+        .hash()
+        .with_first_from_slot(0, |object| copy_term(object.key(keypos), ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_next_hash), OTP-29.1.1.
+pub(super) fn db_next_hash(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let storage = tb.hash();
+    let keypos = tb.keypos();
+    let slot = storage.slot_for_key(key);
+    let mut found = false;
+    let mut next = None;
+    storage.try_with_slot_ordered(slot, true, |object, deleted| {
+        if !found {
+            found = exact_eq(object.key(keypos), key);
+        } else if next.is_none() && !deleted && !exact_eq(object.key(keypos), key) {
+            next = Some(copy_term(object.key(keypos), ret));
+        }
+        Ok::<_, EtsError>(())
+    })?;
+    if !found {
+        return Err(EtsError::BadArg);
+    }
+    if let Some(next) = next {
+        return Ok(Some(next));
+    }
+    Ok(storage.with_first_from_slot(slot + 1, |object| copy_term(object.key(keypos), ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
+pub(super) fn db_put_hash(
+    tb: &mut TableGuard<'_>,
+    obj: Term,
+    key_clash_fail: bool,
+) -> Result<bool, EtsError> {
+    let key = key_of(obj, tb.keypos())?;
+    let options = tb.source_insert_options(key_clash_fail);
+    let fixed = &tb.common().fix_count;
+    let counters = &tb.common().counters;
+    match tb {
+        TableGuard::Read(tb) => tb.hash().insert_term_shared(
+            counters,
+            obj,
+            key,
+            ets_hash(key),
+            options,
+            fixed,
+            tb.hash_resize_state(),
+        ),
+        TableGuard::Write(tb) => {
+            tb.hash_mut()
+                .insert_term_exclusive(counters, obj, key, ets_hash(key), options, fixed)
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_get_hash), OTP-29.1.1: the bucket chain is
+// walked in order and every match is consed in front of the result.
+pub(super) fn db_get_hash(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let keypos = tb.keypos();
+    let storage = tb.hash();
+    let hash = ets_hash(key);
+    if tb.common().r#type & crate::db::DB_SET != 0 {
+        return storage.with_objects_hash(hash, |mut objects| {
+            match objects
+                .find(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
+            {
+                Some(object) => object.copy_cons(keypos, HASH_DBTERM_OFFSET, ret),
+                None => Ok(Term::NIL),
+            }
+        });
+    }
+    storage.with_objects_hash(hash, |objects| {
+        let sizing = objects;
+        let size = sizing
+            .filter(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
+            .map(|object| object.alloc_words() + 2)
+            .sum();
+        let mut heap = arinsal_term::HeapReservation::new(ret, size);
+        let mut list = Term::NIL;
+        for object in objects {
+            if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {
+                let copied = object.copy_out(keypos, HASH_DBTERM_OFFSET, &mut heap)?;
+                list = TermBuilder::new(&mut heap).cons(copied, list);
+            }
+        }
+        Ok(list)
+    })
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_get_element_hash, db_get_element_array),
+// OTP-29.1.1: a bag conses the element of every object at the key, a set returns it.
+pub(super) fn db_get_element_hash(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ndex: usize,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    debug_assert!(ndex >= 1);
+    let keypos = tb.keypos();
+    let hash = ets_hash(key);
+    let storage = tb.hash();
+    if tb.common().r#type & crate::db::DB_SET != 0 {
+        return storage.with_objects_hash(hash, |mut objects| {
+            objects
+                .find(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
+                .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?
+                .copy_element_out(ndex - 1, HASH_DBTERM_OFFSET, ret)
+        });
+    }
+    let mut list = Term::NIL;
+    let mut found = false;
+    storage.with_objects_hash(hash, |objects| {
+        for object in objects {
+            if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {
+                found = true;
+                let element = object.copy_element_out(ndex - 1, HASH_DBTERM_OFFSET, ret)?;
+                list = TermBuilder::new(ret).cons(element, list);
+            }
+        }
+        Ok::<_, EtsError>(())
+    })?;
+    if found {
+        Ok(list)
+    } else {
+        Err(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_member_hash), OTP-29.1.1.
+pub(super) fn db_member_hash(tb: &TableReadGuard<'_>, key: Term) -> bool {
+    let keypos = tb.keypos();
+    let hash = ets_hash(key);
+    tb.hash().with_objects_hash(hash, |objects| {
+        objects
+            .into_iter()
+            .any(|object| object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key))
+    })
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_erase_hash), OTP-29.1.1.
+pub(super) fn db_erase_hash(tb: &mut TableGuard<'_>, key: Term) {
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    match tb {
+        TableGuard::Read(tb) => tb.hash().delete_key_shared(
+            counters,
+            key,
+            ets_hash(key),
+            keypos,
+            &tb.common().fix_count,
+            tb.hash_resize_state(),
+        ),
+        TableGuard::Write(tb) => {
+            let fixed = tb.is_fixed();
+            tb.hash_mut()
+                .delete_key_exclusive(counters, key, ets_hash(key), keypos, fixed);
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_erase_object_hash), OTP-29.1.1.
+pub(super) fn db_erase_object_hash(tb: &mut TableGuard<'_>, object: Term) -> Result<(), EtsError> {
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    let key = key_of(object, keypos)?;
+    let table_type = tb.table_type();
+    match tb {
+        TableGuard::Read(tb) => tb.hash().delete_object_shared(
+            counters,
+            key,
+            ets_hash(key),
+            keypos,
+            object,
+            table_type,
+            (&tb.common().fix_count, tb.hash_resize_state()),
+        ),
+        TableGuard::Write(tb) => {
+            let fixed = tb.is_fixed();
+            tb.hash_mut().delete_object_exclusive(
+                counters,
+                key,
+                ets_hash(key),
+                keypos,
+                object,
+                table_type,
+                fixed,
+            );
+        }
+    }
+    Ok(())
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_slot_hash), OTP-29.1.1.
+pub(super) fn db_slot_hash(
+    tb: &TableReadGuard<'_>,
+    slot: usize,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let storage = tb.hash();
+    if !storage.is_valid_slot(slot) {
+        return Err(EtsError::BadArg);
+    }
+    if slot == storage.nactive() {
+        return Ok(None);
+    }
+    let keypos = tb.keypos();
+    let mut objects = Vec::new();
+    storage.try_with_slot_ordered(slot, false, |object, _| {
+        objects.push(object.copy_out(keypos, HASH_DBTERM_OFFSET, ret)?);
+        Ok::<_, EtsError>(())
+    })?;
+    objects.reverse();
+    Ok(Some(TermBuilder::new(ret).list_from_iter(objects)))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_take_hash), OTP-29.1.1.
+pub(super) fn db_take_hash(
+    tb: &mut TableGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    let table_type = tb.table_type();
+    let objects = match tb {
+        TableGuard::Read(tb) => tb.hash().take_shared(
+            counters,
+            key,
+            ets_hash(key),
+            keypos,
+            table_type,
+            (&tb.common().fix_count, tb.hash_resize_state()),
+            ret,
+        ),
+        TableGuard::Write(tb) => {
+            let fixed = tb.is_fixed();
+            tb.hash_mut().take_exclusive(
+                counters,
+                key,
+                ets_hash(key),
+                keypos,
+                table_type,
+                fixed,
+                ret,
+            )
+        }
+    }?;
+    Ok(TermBuilder::new(ret).list_from_slice(&objects))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c
+// (db_delete_all_objects_get_nitems_from_holder_hash), OTP-29.1.1.
+pub(super) fn db_delete_all_objects_get_nitems_from_holder_hash(
+    nitems_holder: Term,
+    _ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    Ok(nitems_holder)
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_get_binary_info_hash), OTP-29.1.1.
+pub(super) fn db_get_binary_info_hash(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let keypos = tb.keypos();
+    let hash = ets_hash(key);
+    let mut binaries = Vec::new();
+    tb.hash().with_raw_objects_hash(hash, |objects| {
+        for object in objects {
+            if object.prefix.hvalue() == hash && exact_eq(object.key(keypos), key) {
+                binaries.extend(object.refc_binaries(ret)?);
+            }
+        }
+        Ok::<_, EtsError>(())
+    })?;
+    Ok(TermBuilder::new(ret).list_from_iter(binaries))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_raw_first_hash), OTP-29.1.1.
+pub(super) fn db_raw_first_hash(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    Ok(tb
+        .hash()
+        .raw_first(tb.keypos())
+        .map(|key| copy_term(key, ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_raw_next_hash), OTP-29.1.1.
+pub(super) fn db_raw_next_hash(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Option<Term>, EtsError> {
+    Ok(tb
+        .hash()
+        .raw_next(key, tb.keypos())?
+        .map(|key| copy_term(key, ret)))
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_first_lookup_hash), OTP-29.1.1.
+pub(super) fn db_first_lookup_hash(
+    tb: &TableReadGuard<'_>,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let key = db_first_hash(tb, ret)?;
+    db_key_and_objects(tb, key, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_next_lookup_hash), OTP-29.1.1.
+pub(super) fn db_next_lookup_hash(
+    tb: &TableReadGuard<'_>,
+    key: Term,
+    ret: &mut ProcessHeapHandle<'_>,
+) -> Result<Term, EtsError> {
+    let next = db_next_hash(tb, key, ret)?;
+    db_key_and_objects(tb, next, ret)
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_put_dbterm_hash), OTP-29.1.1.
+pub(super) fn db_put_dbterm_hash(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    obj: crate::db::PreparedObject,
+) -> usize {
+    let counters = &tb.common().counters;
+    let keypos = tb.keypos();
+    let fixed = tb.is_fixed();
+    let table_type = tb.table_type();
+    let (accepted, consumed_reds) = tb.hash_mut().insert_exclusive_counted(
+        counters,
+        obj.stored.hash_object(),
+        obj.hash,
+        table_type,
+        keypos,
+        fixed,
+        false,
+    );
+    debug_assert!(accepted);
+    consumed_reds
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_foreach_offheap_hash), OTP-29.1.1.
+pub(super) fn db_foreach_offheap_hash(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(&StoredTerm)) {
+    let _ = tb.hash().try_for_each_value(|object| {
+        func(object);
+        Ok::<_, ()>(())
+    });
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
+pub(super) fn db_free_table_continue_hash(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    reds: &mut isize,
+) {
+    let counters = &tb.common().counters;
+    tb.hash_mut().free_table_continue(counters, reds);
+    if *reds >= 0 {
+        crate::db::debug_assert_table_memory(tb, &[0]);
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash), OTP-29.1.1.
+pub(super) fn db_delete_all_objects_hash(
+    tb: &mut crate::db::TableWriteGuard<'_>,
+    reds: &mut isize,
+    nitems_holder_wb: Option<(&mut ProcessHeapHandle<'_>, &mut Term)>,
+) {
+    let counters = &tb.common().counters;
+    if let Some((p, holder)) = nitems_holder_wb {
+        let nitems = tb.hash().count_items_exclusive(counters);
+        *holder = TermBuilder::new(p).int_from_i128(nitems as i128);
+    }
+    let fixed = tb.is_fixed();
+    let write_concurrency = tb.write_concurrency();
+    let read_concurrency = tb.read_concurrency();
+    let resize_state = tb.hash_resize_state();
+    tb.hash_mut().delete_all_objects_continue(
+        counters,
+        reds,
+        fixed,
+        write_concurrency,
+        read_concurrency,
+        resize_state,
+    );
 }
 
 #[cfg(test)]

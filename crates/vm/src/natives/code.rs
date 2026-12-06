@@ -236,13 +236,8 @@ impl PurgeState {
     }
 }
 
-/// `mb->orig_size` of the magic binary `erts_alloc_loader_state` creates:
-/// `ERTS_MAGIC_BIN_ORIG_SIZE(sizeof(LoaderState))` for the 64-bit JIT loader, that is the
-/// 24-byte magic data offset plus the 568-byte `LoaderState` of beam/jit/load.h.
-const LOADER_STATE_MAGIC_ORIG_SIZE: usize = 24 + 568;
-
 mod raw;
-use raw::{Prepared, PurgeState};
+use raw::{LoaderState, PurgeState};
 
 /// `erlang:has_prepared_code_on_load/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (has_prepared_code_on_load_1), OTP-29.1.1.
@@ -407,7 +402,7 @@ pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
 }
 
 fn has_prepared_code_on_load(term: Term) -> Option<Term> {
-    let has_on_load = term.with_magic_payload::<Prepared, _>(Prepared::has_on_load)?;
+    let has_on_load = term.with_magic_payload::<LoaderState, _>(LoaderState::has_on_load)?;
     Some(Term::atom(if has_on_load {
         atoms::TRUE
     } else {
@@ -576,13 +571,16 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     };
     let Some(prepared) = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
         let refn = crate::unique::ordinary_ref_words(p.process().next_ref());
-        let magic =
-            MagicBin::with_orig_size_and_refn(Prepared::new(), LOADER_STATE_MAGIC_ORIG_SIZE, refn);
+        let magic = MagicBin::with_erts_payload_size_and_refn(
+            LoaderState::new(),
+            std::mem::size_of::<LoaderState>(),
+            refn,
+        );
         let code = crate::load::erts_prepare_loading(&name, bytes)?;
         magic
-            .downcast_ref::<Prepared>()
+            .downcast_ref::<LoaderState>()
             .expect("allocated loader state")
-            .prepare(code);
+            .prepare(p.process().heap.abi.group_leader, code);
         Ok(magic)
     }) else {
         return erts_bif_prep_error(p, EXC_BADARG);
@@ -705,7 +703,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     for code in codes {
         // `erts_module_for_prepared_code` reads the header while the BIF arguments own it.
         let Some((module, on_load)) = code
-            .with_magic_payload::<Prepared, _>(|prepared| {
+            .with_magic_payload::<LoaderState, _>(|prepared| {
                 Some((prepared.module_for_prepared_code()?, prepared.has_on_load()))
             })
             .flatten()
@@ -769,7 +767,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 .magic_owner()
                 .expect("validated prepared-code reference");
             let prepared = magic
-                .downcast_ref::<Prepared>()
+                .downcast_ref::<LoaderState>()
                 .expect("validated loader state");
             let state = prepared.take_code();
             crate::load::erts_finish_loading(&staging, state);
@@ -1370,7 +1368,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
                 atoms::FALSE
             });
             let mut task = Some(crate::SysTask::new(
-                crate::signals::RemoteOp::CopyLiteralArea,
+                crate::signals::ErtsProcSysTaskType::CopyLiteralArea,
                 Term::NIL,
                 requester.into(),
                 Term::atom(atoms::COPY_LITERALS),

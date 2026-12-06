@@ -22,13 +22,13 @@ impl Process {
                 if (*c_p).heap.abi.sig_qs.cont == 0 {
                     consumed_reds += 4;
                     left_reds -= 4;
-                    let input = probe.sig_inq();
+                    let input = &*probe;
                     let mut queue = input.lock_msgq();
                     super::super::sig_queue::raw::erts_proc_sig_fetch(
                         c_p,
                         input,
                         probe.trace_flags_word(),
-                        input.msgq(&mut queue),
+                        input.sig_inq(&mut queue),
                     );
                     if let Some(message) =
                         crate::process::MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).peek_node()

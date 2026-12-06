@@ -59,10 +59,7 @@ fn bump_reds(p: &mut crate::CP<'_>, reds: usize) {
         .max(0);
 }
 
-/// `BUMP_ALL_REDS(c_p)`.
-pub(crate) fn bump_all_reds(c_p: &mut crate::CP<'_>) {
-    c_p.heap_mut().abi.fcalls = 0;
-}
+use crate::natives::bif::bump_all_reds;
 
 /// `erts_make_integer` of a 32-bit sum: a small on a 64-bit build.
 fn sum_term(sum: u32) -> Term {

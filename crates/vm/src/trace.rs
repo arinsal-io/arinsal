@@ -191,8 +191,12 @@ pub(crate) fn trace_frame_at(
     heap: &arinsal_term::ProcessHeap,
     index: usize,
 ) -> Option<(TraceFrame, usize)> {
-    let kind = TraceFrameKind::of(heap.stack_get(index)?.tagged_word() as usize)?;
-    let data = |offset: usize| heap.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
+    let cp_size = arinsal_term::erts_cp_size();
+    let kind = TraceFrameKind::of(heap.stack_get(index + cp_size - 1)?.tagged_word() as usize)?;
+    let data = |offset: usize| {
+        heap.stack_get(index + cp_size + offset)
+            .unwrap_or(Term::NIL)
+    };
     let frame = match kind {
         TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace => TraceFrame::Return {
             // erts `make_cp(&info->mfa.module)`: the MFA sits immediately before the function
@@ -202,15 +206,16 @@ pub(crate) fn trace_frame_at(
         TraceFrameKind::ReturnToTrace => TraceFrame::ReturnTo { session: data(0) },
         TraceFrameKind::CallTraceReturn => TraceFrame::CallAcc,
     };
-    Some((frame, 1 + kind.data_words()))
+    Some((frame, cp_size + kind.data_words()))
 }
 
-/// The size, with its return address, of the trace frame at stack index `index`.
+/// The size, with its return address (and optional frame pointer), of the trace frame at `index`.
 pub(crate) fn trace_frame_words_at(process: &Process, index: usize) -> Option<usize> {
+    let cp_size = arinsal_term::erts_cp_size();
     process
-        .stack_get(index)
+        .stack_get(index + cp_size - 1)
         .and_then(|word| TraceFrameKind::of(word.tagged_word() as usize))
-        .map(|kind| 1 + kind.data_words())
+        .map(|kind| cp_size + kind.data_words())
 }
 
 /// `ErtsTracerRef` of a process or port in this runtime.
@@ -1629,7 +1634,8 @@ pub(crate) struct MatchCaller {
 // Port of erts/emulator/beam/erl_db_util.c:2879-2943 (matchCaller, matchCallerLine), OTP-29.1.1.
 pub(crate) fn match_caller(c_p: &Process) -> Option<MatchCaller> {
     // `is_not_CP(t)`: a word that is no code address names no function.
-    let word = c_p.stack_get(0)?.tagged_word() as usize;
+    let cp_offset = arinsal_term::erts_cp_size() - 1;
+    let word = c_p.stack_get(cp_offset)?.tagged_word() as usize;
     let mut native = std::mem::MaybeUninit::uninit();
     let native =
         crate::beam_ranges::erts_lookup_function_info(&mut native, word.saturating_sub(1), true);
@@ -2230,11 +2236,12 @@ fn push_trace_frame(
     let tracer_words = tracer
         .as_ref()
         .map_or(0, |(_, tracer)| arinsal_term::size_object(*tracer));
-    let frame_words = 1 + kind.data_words();
+    let cp_size = arinsal_term::erts_cp_size();
+    let frame_words = cp_size + kind.data_words();
     // Port of erts/emulator/beam/beam_bp.c:1206-1219 (erts_generic_breakpoint), OTP-29.1.1:
     // collect with the function's arguments as roots when the trace frame does not fit.
     let heap_words = frame_words + tracer_words;
-    let needed = heap_words + arinsal_term::S_RESERVED;
+    let needed = heap_words + arinsal_term::s_reserved();
     if !p.heap().gc_enabled() && p.heap().free_words() < needed {
         // Port of erts/emulator/beam/erl_gc.c:780-783 (garbage_collect with F_DISABLE_GC):
         // the need is satisfied in a fresh heap fragment and the collection is left for later.
@@ -2248,10 +2255,24 @@ fn push_trace_frame(
     if !p.heap_mut().reserve_stack(frame_words) {
         return Err(VmError::Unsupported("native trace stack limit".into()));
     }
-    p.heap_mut()
-        .stack_set(0, arinsal_term::make_cp(kind.address()));
+    match arinsal_term::erts_frame_layout() {
+        arinsal_term::ErtsFrameLayout::Ra => {
+            p.heap_mut()
+                .stack_set(0, arinsal_term::make_cp(kind.address()));
+        }
+        arinsal_term::ErtsFrameLayout::FpRa => {
+            let fp = p.heap().abi.frame_pointer as usize;
+            p.heap_mut().stack_set(
+                0,
+                arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(fp)),
+            );
+            p.heap_mut()
+                .stack_set(1, arinsal_term::make_cp(kind.address()));
+            p.heap_mut().abi.frame_pointer = p.heap().abi.stop;
+        }
+    }
     for (offset, word) in data.iter().take(kind.data_words()).enumerate() {
-        p.heap_mut().stack_set(1 + offset, *word);
+        p.heap_mut().stack_set(cp_size + offset, *word);
     }
     if matches!(
         kind,
@@ -2395,12 +2416,13 @@ fn return_to_traced(reference: &TracerRef) -> bool {
 // erts_inspect_frame loop), OTP-29.1.1.
 fn return_to_target(process: &Process, start: usize) -> Option<usize> {
     let mut index = start;
+    let cp_offset = arinsal_term::erts_cp_size() - 1;
     loop {
         if let Some(words) = trace_frame_words_at(process, index) {
             index += words;
             continue;
         }
-        return Some(process.stack_get(index)?.tagged_word() as usize);
+        return Some(process.stack_get(index + cp_offset)?.tagged_word() as usize);
     }
 }
 

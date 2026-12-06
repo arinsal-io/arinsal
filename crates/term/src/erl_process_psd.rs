@@ -6,6 +6,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
 
+mod raw;
+
+pub use raw::{erts_psd_get, erts_psd_get_mut};
+
 /// `ERTS_PSD_ERROR_HANDLER`.
 pub const ERTS_PSD_ERROR_HANDLER: usize = 0;
 /// `ERTS_PSD_SAVED_CALLS_BUF`.

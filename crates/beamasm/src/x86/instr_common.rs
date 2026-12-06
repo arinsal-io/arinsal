@@ -1555,7 +1555,7 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.mov_rr(ARG2, RET))?;
 
         a.bind(not_error)?;
-        let bytes_needed = ((3 + arinsal_term::S_RESERVED) * 8) as i32;
+        let bytes_needed = ((3 + arinsal_term::s_reserved()) * 8) as i32;
         a.emit(|e| e.lea(ARG3, qword_ptr(HTOP, bytes_needed)))?;
         a.emit(|e| e.cmp_rr(ARG3, E))?;
         a.short_jcc(CondCode::BE, after_gc)?;
@@ -1589,7 +1589,7 @@ impl BeamModuleAssembler {
         preserve: ArgVal,
         preserve_reg: enc::Gp,
     ) -> Result<(), AsmError> {
-        let bytes_needed = ((need + arinsal_term::S_RESERVED as u64) * 8) as i32;
+        let bytes_needed = ((need + arinsal_term::s_reserved() as u64) * 8) as i32;
         let after_gc_check = self.asm.new_label();
         assert_ne!(preserve_reg, ARG3);
         self.asm
@@ -1616,7 +1616,7 @@ impl BeamModuleAssembler {
     /// are free.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:154-175 (emit_gc_test), OTP-29.1.1.
     pub fn emit_gc_test(&mut self, ns: u64, nh: u64, live: u64) -> Result<(), AsmError> {
-        let bytes_needed = ((ns + nh + arinsal_term::S_RESERVED as u64) * 8) as i32;
+        let bytes_needed = ((ns + nh + arinsal_term::s_reserved() as u64) * 8) as i32;
         let after_gc_check = self.asm.new_label();
         self.asm
             .emit(|e| e.lea(ARG3, qword_ptr(HTOP, bytes_needed)))?;
@@ -1638,7 +1638,7 @@ impl BeamModuleAssembler {
     // have) is off, so `c_p->i` is not stored.
     pub fn emit_i_test_yield(&mut self) -> Result<(), AsmError> {
         use super::beam_asm::register::FCALLS;
-        use super::beam_asm_global::TEST_YIELD_RETURN_OFFSET;
+        use super::beam_asm_global::test_yield_return_offset;
         use crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE;
         let current = self
             .current_label()
@@ -1647,10 +1647,11 @@ impl BeamModuleAssembler {
             self.current_label_offset(),
             Some(self.asm.a.offset() - BEAM_ASM_FUNC_PROLOGUE_SIZE)
         );
+        let return_offset = test_yield_return_offset();
         self.asm.emit_enter_frame()?;
-        self.asm.a.emit_rip_label(current, |e| {
-            e.lea(ARG3, Mem::rip(TEST_YIELD_RETURN_OFFSET as i32, 8))
-        })?;
+        self.asm
+            .a
+            .emit_rip_label(current, |e| e.lea(ARG3, Mem::rip(return_offset as i32, 8)))?;
         self.asm.emit(|e| e.dec_r(FCALLS))?;
         let fragment = self.ga_get(GlobalLabels::ITestYieldShared)?;
         let target = self.resolve_fragment(fragment);
@@ -1658,7 +1659,7 @@ impl BeamModuleAssembler {
         self.asm.align_code(4)?;
         debug_assert_eq!(
             self.current_label_offset(),
-            Some(self.asm.a.offset() - TEST_YIELD_RETURN_OFFSET as usize)
+            Some(self.asm.a.offset() - return_offset as usize)
         );
         Ok(())
     }
@@ -3740,12 +3741,13 @@ impl BeamModuleAssembler {
         self.emit_allocate_heap(need_stack, ArgVal::Word(0), live)
     }
 
-    /// Deallocates an RA frame on erts' native Erlang stack.
+    /// Deallocates a frame on erts' native Erlang stack (`RA` adjusts `E`; `FP_RA` leaves it
+    /// to `emit_leave_frame`).
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:245-261 (emit_deallocate), OTP-29.1.1.
     pub fn emit_deallocate(&mut self, deallocate: ArgVal) -> Result<(), AsmError> {
         let words = arg_word(deallocate)?;
         debug_assert!(words <= 1023);
-        if words > 0 {
+        if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::Ra && words > 0 {
             self.asm.emit(|e| e.add_ri(E, (words * 8) as i64))?;
         }
         Ok(())
