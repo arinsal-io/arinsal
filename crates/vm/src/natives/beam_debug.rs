@@ -33,15 +33,12 @@ pub(crate) extern "C" fn erts_debug_copy_shared_2(
     } else {
         return badarg(c_p);
     };
-    match arinsal_term::copy_shared(
+    crate::native_hooks::raw(arinsal_term::copy_shared(
         term,
         &mut ProcessHeapHandle(process.heap_mut()),
         copy_literals,
         &arinsal_term::copy_literal_areas(),
-    ) {
-        Ok(copy) => crate::native_hooks::raw(copy),
-        Err(_) => bif_system_limit(c_p),
-    }
+    ))
 }
 
 /// `erts_debug:size_shared/1`.

@@ -69,10 +69,9 @@ pub use bits::{
     writable_capacity, writable_extend_private, writable_finalize, writable_resize_private,
 };
 pub use copy::{
-    SharedCopyCache, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_struct,
-    copy_struct_litopt, copy_struct_litopt_infallible, copy_term, copy_term_litopt,
-    copy_term_preserving_sharing, copy_term_preserving_sharing_with_cache, nc_heap_size,
-    shallow_copyable, store_nc,
+    ShCopy, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_shared_calculate,
+    copy_shared_perform, copy_struct, copy_struct_litopt, copy_struct_litopt_infallible, copy_term,
+    copy_term_litopt, nc_heap_size, shallow_copyable, size_shared, store_nc,
 };
 pub use erl_init::{intern_erl_init_atoms, intern_erl_init_atoms_into};
 pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};
@@ -135,9 +134,8 @@ pub use node_table::{
 pub use node_table::{node_tab_delete_delay, set_node_tab_delete_delay};
 pub use ops::{
     cmp, cmp_compound, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size,
-    integer_magnitude_cmp, loose_eq, size_object, size_object_litopt,
-    size_object_preserving_sharing, size_object_preserving_sharing_after, size_shared, small_add,
-    small_mul, small_sub, term_contains,
+    integer_magnitude_cmp, loose_eq, size_object, size_object_litopt, small_add, small_mul,
+    small_sub, term_contains,
 };
 pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
