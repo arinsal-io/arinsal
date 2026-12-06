@@ -1,4 +1,4 @@
-use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
+use arinsal_difftest::{CallOptions, CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
 use arinsal_vm::VmError;
@@ -6,7 +6,8 @@ use arinsal_vm::VmError;
 const SOURCE: &str = r#"
 -module(persistent_term_bifs_differential).
 -export([run/0, put/0, get/0, put_new/0, get_all/0, erase/0, get_missing/0,
-         put/2, put_new/2, get/1, get/2, erase/1, info/0, trapping_updates/0, contended_scans/0]).
+         put/2, put_new/2, get/1, get/2, erase/1, info/0, trapping_updates/0, contended_scans/0,
+         memory_deltas/1, ref_numbers/0]).
 
 key() -> {persistent_term_bifs_differential, key}.
 
@@ -122,6 +123,78 @@ fill(I) ->
     fill(I - 1).
 
 bulk_key(I) -> {persistent_term_bifs_differential, bulk, I}.
+
+%% persistent_term:info/0 and the allocator blocks around a put and an erase of N keys, in a
+%% process of its own. Each sample is taken after a collection (the BIFs' trap state is freed)
+%% and once the replaced tables and the erased literals have been released. The values are
+%% immediate, so delete_tuple frees each erased area without the literal area collector.
+memory_deltas(N) ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    Parent = self(),
+    {Pid, Monitor} = spawn_monitor(fun() ->
+        Keys = [{persistent_term_bifs_differential, memory, I} || I <- lists:seq(1, N)],
+        S0 = memory_sample(),
+        [ok = persistent_term:put(K, I) || {persistent_term_bifs_differential, memory, I} = K <- Keys],
+        S1 = memory_sample(),
+        [true = persistent_term:erase(K) || K <- Keys],
+        S2 = memory_sample(),
+        Parent ! {self(), S0, S1, S2}
+    end),
+    receive
+        {Pid, S0, S1, S2} ->
+            erlang:demonitor(Monitor, [flush]),
+            {S0, S1, S2};
+        {'DOWN', Monitor, process, Pid, Reason} ->
+            exit(Reason)
+    end.
+
+memory_sample() ->
+    erlang:garbage_collect(),
+    settle(allocator_blocks(literal_alloc), 0),
+    Memory = maps:from_list(erlang:memory()),
+    #{info => persistent_term:info(),
+      ll_alloc => allocator_blocks(ll_alloc),
+      literal_alloc => allocator_blocks(literal_alloc),
+      system => maps:get(system, Memory),
+      binary => maps:get(binary, Memory)}.
+
+%% The literal area collector releases the erased terms one area at a time.
+settle(_, 5) -> ok;
+settle(Last, Same) ->
+    erts_debug:set_internal_state(wait, deallocations),
+    receive after 20 -> ok end,
+    case allocator_blocks(literal_alloc) of
+        Last -> settle(Last, Same + 1);
+        New -> settle(New, 0)
+    end.
+
+allocator_blocks(Allocator) ->
+    lists:sum([Size || {instance, _, Parts} <- erlang:system_info({allocator_sizes, Allocator}),
+                       {_, Fields} <- Parts, {blocks, Blocks} <- Fields,
+                       {_, Types} <- Blocks, {size, Size, _, _} <- Types]).
+
+%% Every persistent_term BIF that makes a magic binary takes a reference number from the
+%% scheduler (erts_create_magic_binary), which the next make_ref/0 shows.
+ref_numbers() ->
+    Key = {persistent_term_bifs_differential, ref_numbers},
+    Step = fun(Op) ->
+        Before = make_ref(),
+        Op(),
+        ref_low(make_ref()) - ref_low(Before)
+    end,
+    [Step(fun() -> ok end),
+     Step(fun() -> persistent_term:put(Key, {value, 1}) end),
+     Step(fun() -> persistent_term:put(Key, {value, 1}) end),
+     Step(fun() -> persistent_term:put_new(Key, {value, 1}) end),
+     Step(fun() -> persistent_term:get(Key) end),
+     Step(fun() -> persistent_term:get(Key, default) end),
+     Step(fun() -> persistent_term:info() end),
+     Step(fun() -> persistent_term:get() end),
+     Step(fun() -> persistent_term:erase(Key) end),
+     Step(fun() -> persistent_term:erase(Key) end)].
+
+ref_low(Ref) ->
+    list_to_integer(lists:last(string:lexemes(erlang:ref_to_list(Ref), ".>"))).
 
 measured(Fun) ->
     erlang:yield(),
@@ -257,6 +330,125 @@ fn persistent_term_large_table_traps_and_charges_reductions_like_erts() {
         );
         similar_asserts::assert_eq!(actual, expected, "operation {index} reductions");
     }
+}
+
+fn map_field(map: &OwnedTerm, field: &str) -> i64 {
+    let OwnedTerm::Map(pairs) = map else {
+        panic!("expected a map: {map:?}");
+    };
+    pairs
+        .iter()
+        .find_map(|(key, value)| match (key, value) {
+            (OwnedTerm::Atom(key), OwnedTerm::Int(value)) if key == field => Some(*value),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{field} in {map:?}"))
+}
+
+/// The samples of `memory_deltas/1`: `info/0` and the memory fields at the start, after the puts
+/// and after the erases.
+fn memory_samples(result: &CallResult) -> [&OwnedTerm; 3] {
+    let CallResult::Ok(OwnedTerm::Tuple(samples)) = result else {
+        panic!("memory_deltas/1 failed: {result:?}");
+    };
+    [&samples[0], &samples[1], &samples[2]]
+}
+
+fn info_of(sample: &OwnedTerm) -> (i64, i64) {
+    let OwnedTerm::Map(pairs) = sample else {
+        panic!("expected a sample map: {sample:?}");
+    };
+    let info = pairs
+        .iter()
+        .find_map(|(key, value)| (*key == OwnedTerm::atom("info")).then_some(value))
+        .expect("info in the sample");
+    (map_field(info, "count"), map_field(info, "memory"))
+}
+
+/// `persistent_term:info/0` and `erlang:memory/0` around a put and an erase of 20000 keys: the
+/// table grows from 64 to 65536 buckets in `ll_alloc` (ERTS_ALC_T_PERSISTENT_TERM) and each term
+/// is a literal area in `literal_alloc` (ERTS_ALC_T_LITERAL).
+#[test]
+fn persistent_term_memory_after_many_puts_and_erases_matches_otp() {
+    const KEYS: i64 = 20_000;
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    let module = "persistent_term_bifs_differential";
+    let beam = reference
+        .compile_named(module, SOURCE, &[])
+        .expect("compile fixture");
+    reference.load(module, &beam).expect("load reference");
+    let expected = reference
+        .call_opts(
+            module,
+            "memory_deltas",
+            &[OwnedTerm::Int(KEYS)],
+            &CallOptions {
+                timeout_ms: Some(120_000),
+                ..CallOptions::default()
+            },
+        )
+        .result;
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
+    let actual = local(&mut vm, "memory_deltas", &[OwnedTerm::Int(KEYS)]);
+    let expected = memory_samples(&expected);
+    let actual = memory_samples(&actual);
+
+    // info/0: the same count and bytes at every step, and nothing left after the erases.
+    for (step, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        similar_asserts::assert_eq!(info_of(actual), info_of(expected), "info/0 at step {step}");
+    }
+    similar_asserts::assert_eq!(info_of(actual[1]).0 - info_of(actual[0]).0, KEYS);
+    similar_asserts::assert_eq!(info_of(actual[2]), info_of(actual[0]));
+
+    let delta = |samples: [&OwnedTerm; 3], field: &str, from: usize| {
+        map_field(samples[from + 1], field) - map_field(samples[from], field)
+    };
+    for (from, operation) in [(0, "put"), (1, "erase")] {
+        // The table blocks: exactly the bytes erts allocates and frees.
+        similar_asserts::assert_eq!(
+            delta(actual, "ll_alloc", from),
+            delta(expected, "ll_alloc", from),
+            "ll_alloc after {operation}"
+        );
+        // One literal area per term: {Key, I} and the key, 7 words after the 16-byte header,
+        // in an 80-byte block. The allocator may give a block a few bytes more than asked (a
+        // best-fit remainder below the minimum block size).
+        let literal = delta(actual, "literal_alloc", from);
+        let reference_literal = delta(expected, "literal_alloc", from);
+        let sign = if from == 0 { 1 } else { -1 };
+        for bytes in [literal, reference_literal] {
+            assert!(
+                (bytes * sign - 80 * KEYS).abs() <= 256,
+                "literal_alloc after {operation}: {bytes}"
+            );
+        }
+        // erlang:memory/0 counts those blocks once, in `system` as erts_memory does. Binaries
+        // and process heaps belong to the harness and the measuring process, not to the table.
+        let actual_bytes = delta(actual, "system", from) - delta(actual, "binary", from);
+        let expected_bytes = delta(expected, "system", from) - delta(expected, "binary", from);
+        assert!(
+            (actual_bytes - expected_bytes).abs() <= 1024,
+            "erlang:memory(system) after {operation}: {actual_bytes}, erl {expected_bytes}"
+        );
+    }
+}
+
+/// The magic binaries of put/2, put_new/2, get/0, info/0 and erase/1 each take a reference
+/// number from the scheduler, as `erts_create_magic_binary` does.
+#[test]
+fn persistent_term_bifs_advance_make_ref_like_otp() {
+    let reference = RefErl::start_with_erl_args(&["+S", "1:1"]).expect("OTP 29.1.1");
+    let module = "persistent_term_bifs_differential";
+    let beam = reference
+        .compile_named(module, SOURCE, &[])
+        .expect("compile fixture");
+    reference.load(module, &beam).expect("load reference");
+    let expected = reference.call(module, "ref_numbers", &[]);
+    arinsal_vm::Vm::request_eval_plus_s(1);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
+    similar_asserts::assert_eq!(local(&mut vm, "ref_numbers", &[]), expected);
 }
 
 #[test]
