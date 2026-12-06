@@ -525,6 +525,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn nonzero_image_word_is_not_an_empty_tuple() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         static NONZERO: u64 = 0x11;
         let heap = ProcessHeap::new();
         let term = Term((std::ptr::from_ref(&NONZERO) as u64) | 2);

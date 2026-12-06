@@ -123,8 +123,13 @@ fn mseg_cache_check_evicts_three_segments_per_owner_like_otp() {
                     Ix =< 1],
         io:format("~w~n", [Aging]), halt().
     "#;
-    // Binary carriers use ix 0; the pinned workers' heap carriers use ix 1.
+    // Binary carriers use ix 0; the pinned workers' heap carriers use ix 1. erts cannot bind
+    // schedulers on Darwin (`+sbt db` is "not supported"); the workers are pinned with
+    // `{scheduler, 1}` either way.
+    #[cfg(not(target_os = "macos"))]
     let flags = ["+S", "2", "+sbt", "db", "+MMmcs", "3", "+MBt", "false"];
+    #[cfg(target_os = "macos")]
+    let flags = ["+S", "2", "+MMmcs", "3", "+MBt", "false"];
     let otp = run("erl", &flags, CHECK);
     assert_eq!(otp.trim(), "[{0,3,3,3},{1,3,3,3}]");
     assert_eq!(run("arinsal", &flags, CHECK), otp);

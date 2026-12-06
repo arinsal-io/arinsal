@@ -109,9 +109,17 @@ fn differential(
     let launcher = temp.0.join(name);
     fs::copy(reference_binary(name), &launcher).unwrap();
     let reference = run(&launcher, args, envs, unset, home);
-    fs::copy(arinsal, &launcher).unwrap();
+    replace_executable(arinsal.as_ref(), &launcher);
     let arinsal = run(&launcher, args, envs, unset, home);
     (reference, arinsal)
+}
+
+/// Put `from` at `to`, which held the reference launcher. macOS caches the code signature of
+/// an executed file by vnode and kills a later run of the file overwritten in place, so the
+/// copy goes to a new file.
+fn replace_executable(from: &Path, to: &Path) {
+    fs::remove_file(to).unwrap();
+    fs::copy(from, to).unwrap();
 }
 
 fn run(
@@ -275,7 +283,7 @@ fn escript_emulator_override_is_used() {
         ("ERL_FLAGS", OsStr::new("+A3")),
     ];
     let reference = run(&launcher, &args, &envs, &[], None);
-    fs::copy(env!("CARGO_BIN_EXE_arinsal_escript"), &launcher).unwrap();
+    replace_executable(env!("CARGO_BIN_EXE_arinsal_escript").as_ref(), &launcher);
     let arinsal = run(&launcher, &args, &envs, &[], None);
     assert_same(reference, arinsal);
 }
@@ -294,7 +302,7 @@ fn typer_uses_path_when_there_is_no_sibling_erl() {
     let args = [OsStr::new("--shell"), OsStr::new("--verbose")];
     let envs = [("PATH", path), ("ERL_FLAGS", OsStr::new("+A2 -Werror"))];
     let reference = run(&launcher, &args, &envs, &[], None);
-    fs::copy(env!("CARGO_BIN_EXE_arinsal_typer"), &launcher).unwrap();
+    replace_executable(env!("CARGO_BIN_EXE_arinsal_typer").as_ref(), &launcher);
     let arinsal = run(&launcher, &args, &envs, &[], None);
     assert_same(reference, arinsal);
 }
@@ -443,7 +451,7 @@ fn erlc_compile_server_rpc_matches_otp() {
         (preload_variable, preload_value),
     ];
     let reference = run_from(&launcher, &args, &envs, &temp.0);
-    fs::copy(env!("CARGO_BIN_EXE_arinsal_erlc"), &launcher).unwrap();
+    replace_executable(env!("CARGO_BIN_EXE_arinsal_erlc").as_ref(), &launcher);
     let arinsal = run_from(&launcher, &args, &envs, &temp.0);
     assert!(reference.status.success());
     assert!(arinsal.status.success());

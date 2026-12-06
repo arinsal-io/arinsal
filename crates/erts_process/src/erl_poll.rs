@@ -1133,10 +1133,13 @@ mod tests {
             size_of::<ErtsPollSetFlbk>(),
             600 + size_of::<libc::pthread_mutex_t>() + 24
         );
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         similar_asserts::assert_eq!(size_of::<ErtsPollSetFlbk>(), 664);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         similar_asserts::assert_eq!(size_of::<ErtsPollSetFlbk>(), 672);
+        // Darwin's pthread_mutex_t is 64 bytes.
+        #[cfg(target_os = "macos")]
+        similar_asserts::assert_eq!(size_of::<ErtsPollSetFlbk>(), 688);
     }
 
     #[test]
@@ -1147,9 +1150,11 @@ mod tests {
         let arrays =
             1024 * size_of::<raw::ErtsFdStatus>() as u64 + 1024 * size_of::<libc::pollfd>() as u64;
         similar_asserts::assert_eq!(size, pollset + arrays);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         similar_asserts::assert_eq!(size, 25_240);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         similar_asserts::assert_eq!(size, 25_248);
+        #[cfg(target_os = "macos")]
+        similar_asserts::assert_eq!(size, 25_264);
     }
 }

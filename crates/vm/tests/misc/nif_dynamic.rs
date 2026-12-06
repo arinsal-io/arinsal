@@ -1397,8 +1397,13 @@ fn erl_tracer_enabled_and_trace_match_erts() {
                                   #{extra => extra, match_spec_result => matched,
                                     scheduler_id => 7}),
             Combined = receive M6 -> norm(M6) end,
-            Timestamps = [time_shape(Kind, Me) || Kind <-
-                          [monotonic, strict_monotonic, timestamp, cpu_timestamp]],
+            %% OTP 29.1.1 on Darwin (no HAVE_ERTS_NOW_CPU) crashes in size_object on a
+            %% cpu_timestamp trace message, so the reference cannot answer for it there.
+            Kinds = case os:type() of
+                        {unix, darwin} -> [monotonic, strict_monotonic, timestamp];
+                        _ -> [monotonic, strict_monotonic, timestamp, cpu_timestamp]
+                    end,
+            Timestamps = [time_shape(Kind, Me) || Kind <- Kinds],
             Port = open_port({spawn, "cat"}, [binary]),
             ok = erl_tracer:trace(send, Port, other, port_message, #{}),
             PortMessage = receive

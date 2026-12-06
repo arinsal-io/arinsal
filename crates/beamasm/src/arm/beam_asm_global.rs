@@ -1177,10 +1177,31 @@ mod tests {
         for (offset, word, mnemonic) in symbolize(&lines, &symbols) {
             actual.push_str(&format!("{offset:04x}: {word} {mnemonic}\n"));
         }
-        similar_asserts::assert_eq!(
-            actual,
-            include_str!("../../tests/fixtures/process_main_arm64.asm")
-        );
+        let expected = include_str!("../../tests/fixtures/process_main_arm64.asm");
+        // The fixture was reviewed with GNU objdump; macOS has LLVM's, whose operand syntax
+        // differs. The encodings are what the review fixed, so those are compared there.
+        #[cfg(target_vendor = "apple")]
+        let (actual, expected) = (encodings(&actual), encodings(expected));
+        similar_asserts::assert_eq!(actual, expected);
+    }
+
+    /// The header line and the `offset: word` of each instruction line.
+    #[cfg(target_vendor = "apple")]
+    fn encodings(listing: &str) -> String {
+        listing
+            .lines()
+            .map(|line| {
+                if line.starts_with('#') {
+                    line.to_owned()
+                } else {
+                    line.split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// The listing with each `mov`/`movk` sequence that builds a symbol's link-time address
