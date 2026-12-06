@@ -77,7 +77,7 @@ fn terms() -> Vec<O> {
         O::BigInt("123456789012345678901234567890".parse().unwrap()),
         O::Float(-0.0),
         O::Float(1.25),
-        O::atom("猫"),
+        O::atom("ね"),
         O::Nil,
         O::Tuple(vec![O::atom("a"), O::Int(42), O::Binary(vec![1, 2])]),
         O::list(vec![O::Int(1), O::Int(2), O::Int(3)]),

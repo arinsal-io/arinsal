@@ -4,10 +4,18 @@ use arinsal_etf::OwnedTerm;
 const MODULE: &str = "open_port_filename_test";
 const SOURCE: &str = r#"
 -module(open_port_filename_test).
--export([atom_arg/0, unicode_arg/0, binary_arg/0, atom_path/0, spawn_args_invalid/0, fd_exhaustion/0]).
+-export([atom_arg/0, unicode_arg/0, unicode_spawn/0, unicode_env/0, binary_arg/0, atom_path/0,
+         spawn_args_invalid/0, fd_exhaustion/0]).
 
 atom_arg() -> run("/usr/bin/printf", ["%s", open_port_filename_test]).
-unicode_arg() -> run("/usr/bin/printf", ["%s", [960]]).
+%% Names go to the child in the native file name encoding: UTF-8, or latin1 under a non-UTF-8
+%% locale, where a code point above 255 is badarg.
+unicode_texts() -> [[960], "цвіркун", "Straße über Köln", "plaça i col·lecció", "こおろぎ"].
+unicode_arg() -> [run("/usr/bin/printf", ["%s", Text]) || Text <- unicode_texts()].
+unicode_spawn() -> [spawn_run("printf %s '" ++ Text ++ "'", []) || Text <- unicode_texts()].
+unicode_env() ->
+    [spawn_run("printf %s \"$ARINSAL_PORT_TEXT\"", [{env, [{"ARINSAL_PORT_TEXT", Text}]}])
+     || Text <- unicode_texts()].
 binary_arg() -> run("/usr/bin/printf", ["%s", <<255>>]).
 atom_path() -> run('/usr/bin/printf', ["%s", "ok"]).
 spawn_args_invalid() ->
@@ -25,8 +33,15 @@ open_many(N, Ports) ->
 close_ports(Ports) -> lists:foreach(fun port_close/1, Ports).
 
 run(Path, Args) ->
-    Port = open_port({spawn_executable, Path}, [binary, exit_status, {args, Args}]),
-    collect(Port, []).
+    try open_port({spawn_executable, Path}, [binary, exit_status, {args, Args}]) of
+        Port -> collect(Port, [])
+    catch error:Reason -> {error, Reason}
+    end.
+spawn_run(Command, Opts) ->
+    try open_port({spawn, Command}, [binary, exit_status | Opts]) of
+        Port -> collect(Port, [])
+    catch error:Reason -> {error, Reason}
+    end.
 
 collect(Port, Chunks) ->
     receive
@@ -49,6 +64,8 @@ fn spawn_executable_filename_terms_match_otp() {
     for function in [
         "atom_arg",
         "unicode_arg",
+        "unicode_spawn",
+        "unicode_env",
         "binary_arg",
         "atom_path",
         "spawn_args_invalid",

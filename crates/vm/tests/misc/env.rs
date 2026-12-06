@@ -38,9 +38,36 @@ order() ->
     true = os:putenv("ARINSAL_ENV_ORDER_A", "a"),
     true = os:putenv("ARINSAL_ENV_ORDER_Z", "z"),
     lists:filter(fun(S) -> lists:prefix("ARINSAL_ENV_ORDER_", S) end, os:getenv()).
+%% Names go to the environment in the native file name encoding: UTF-8, or latin1 under a
+%% non-UTF-8 locale, where a code point above 255 is badarg.
 unicode() ->
-    true = os:putenv("ARINSAL_λ", "café"),
-    {os:getenv("ARINSAL_λ"), os:getenv("ARINSAL_MISSING", "défaut")}.
+    Cases = [{"ARINSAL_λ", "café"},
+             {"ARINSAL_ЦВІРКУН", "цвіркун"},
+             {"ARINSAL_KÖLN", "Straße über Köln"},
+             {"ARINSAL_PLAÇA", "año, plaça i col·lecció"},
+             {"ARINSAL_こおろぎ", "こおろぎ"}],
+    {[unicode_case(Key, Value) || {Key, Value} <- Cases],
+     [unicode_child(Value) || {_, Value} <- Cases],
+     os:getenv("ARINSAL_MISSING", "défaut")}.
+unicode_case(Key, Value) ->
+    try os:putenv(Key, Value) of
+        true -> {os:getenv(Key), lists:member(Key ++ "=" ++ Value, os:getenv())}
+    catch error:Reason -> {error, Reason}
+    end.
+%% The bytes a child process finds in its environment.
+unicode_child(Value) ->
+    try os:putenv("ARINSAL_ENV_BYTES", Value) of
+        true ->
+            P = open_port({spawn, "printf %s \"$ARINSAL_ENV_BYTES\""}, [binary, exit_status]),
+            child_bytes(P, <<>>)
+    catch error:Reason -> {error, Reason}
+    end.
+child_bytes(P, Acc) ->
+    receive
+        {P, {data, Data}} -> child_bytes(P, <<Acc/binary, Data/binary>>);
+        {P, {exit_status, Status}} -> {Status, Acc}
+    after 5000 -> timeout
+    end.
 empty_key() ->
     true = os:putenv("", "empty-key"),
     true = os:unsetenv(""),

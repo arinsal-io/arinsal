@@ -680,8 +680,8 @@ fn unicode_charlists_match_reference() {
     let Some(reference) = reference() else {
         return;
     };
-    let subjects = ["é中a", "Καλημέρα", "a🙂b", "", "ab"];
-    let patterns = ["é", "中", "\\p{L}+", ".", "a"];
+    let subjects = ["éこa", "Καλημέρα", "a🙂b", "", "ab"];
+    let patterns = ["é", "こ", "\\p{L}+", ".", "a"];
     for subject in subjects {
         for pattern in patterns {
             for capture in ["index", "list", "binary"] {
