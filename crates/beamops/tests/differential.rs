@@ -1,11 +1,10 @@
 mod common;
+mod erts_ops;
 use arinsal_beam::parse;
-use arinsal_beamops::{
-    BeamOpArg, SPECIFIC_OP_NAMES, SpecificOp, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q,
-    TAG_U, TAG_V, TAG_X, TAG_Y, transform_module,
-};
+use arinsal_beamops::transform_module;
 use arinsal_term_test_symbols as _;
-use std::{collections::HashMap, fs, process::Command, sync::OnceLock};
+use erts_ops::{parse_reference_op, specific_signature};
+use std::{fs, process::Command};
 
 #[test]
 fn otp29_jit_specific_op_names_and_argument_types() {
@@ -169,135 +168,6 @@ fn lcs_len(left: &[String], right: &[String]) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[rows.len()] as usize
-}
-
-#[derive(Debug)]
-struct ReferenceOp {
-    name: String,
-    suffix: String,
-}
-
-fn parse_reference_op(text: &str) -> Option<ReferenceOp> {
-    // An instruction without operands is printed as its bare name (`timeout_locked`), which
-    // must not be read as `timeout` with the suffix `locked`.
-    // The commands of `i_bs_match` print as comments with operands (`test_heap 14`) and are
-    // not instructions.
-    if let Some(name) = SPECIFIC_OP_NAMES
-        .iter()
-        .find(|name| **name == text.trim_end())
-    {
-        return Some(ReferenceOp {
-            name: (*name).to_owned(),
-            suffix: String::new(),
-        });
-    }
-    let name = SPECIFIC_OP_NAMES
-        .iter()
-        .filter(|name| text.starts_with(&format!("{name}_")))
-        .max_by_key(|name| name.len())?;
-    Some(ReferenceOp {
-        name: (*name).to_owned(),
-        suffix: text
-            .strip_prefix(&format!("{name}_"))?
-            .split_whitespace()
-            .next()?
-            .to_owned(),
-    })
-}
-
-fn declarations() -> &'static HashMap<&'static str, Vec<Vec<&'static str>>> {
-    static DECLARATIONS: OnceLock<HashMap<&'static str, Vec<Vec<&'static str>>>> = OnceLock::new();
-    DECLARATIONS.get_or_init(|| {
-        let mut declarations = HashMap::new();
-        #[cfg(target_arch = "aarch64")]
-        let ops = include_str!("../tab/arm/ops.tab");
-        #[cfg(target_arch = "x86_64")]
-        let ops = include_str!("../tab/x86/ops.tab");
-        for raw in ops.lines() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() || line.contains("=>") {
-                continue;
-            }
-            let mut words = line.split_whitespace();
-            let Some(name) = words.next() else { continue };
-            if SPECIFIC_OP_NAMES.contains(&name) {
-                let types = words.collect::<Vec<_>>();
-                if types.iter().all(|ty| {
-                    *ty == "*"
-                        || ty
-                            .chars()
-                            .all(|ch| "rxyancsSdfjLHBWAIFbPQMteqlo".contains(ch))
-                }) {
-                    declarations
-                        .entry(name)
-                        .or_insert_with(Vec::new)
-                        .push(types);
-                }
-            }
-        }
-        declarations
-    })
-}
-
-fn specific_signature(op: &SpecificOp) -> String {
-    let Some(candidates) = declarations().get(op.name()) else {
-        return String::new();
-    };
-    candidates
-        .iter()
-        .find_map(|types| signature_for(types, op.operands()))
-        .unwrap_or_default()
-}
-
-fn signature_for(types: &[&str], operands: &[BeamOpArg]) -> Option<String> {
-    let variable = types.contains(&"*");
-    let fixed = types.iter().filter(|ty| **ty != "*").count();
-    if fixed > operands.len() || (!variable && fixed != operands.len()) {
-        return None;
-    }
-    let mut suffix = String::new();
-    for (operand_index, ty) in types.iter().enumerate() {
-        if *ty == "*" {
-            break;
-        }
-        let selected = if ty.len() == 1 {
-            ty.chars().next()?
-        } else {
-            let operand = &operands[operand_index];
-            let actual = operand_type(*operand);
-            let actual = if matches!(operand.ty, TAG_I | TAG_U) && ty.contains('F') {
-                'F'
-            } else if ty.contains('S') && !matches!(operand.ty, TAG_Q | TAG_L) {
-                'S'
-            } else {
-                actual
-            };
-            if ty.contains(actual) {
-                actual
-            } else {
-                return None;
-            }
-        };
-        suffix.push(selected);
-    }
-    Some(suffix)
-}
-
-fn operand_type(operand: BeamOpArg) -> char {
-    match operand.ty {
-        TAG_X => 'x',
-        TAG_Y => 'y',
-        TAG_L => 'l',
-        TAG_P => 'p',
-        TAG_F => 'f',
-        TAG_A => 'a',
-        TAG_Q => 'q',
-        TAG_I => 'i',
-        TAG_U => 'u',
-        TAG_V => 'v',
-        TAG_N => 'n',
-        _ => '?',
-    }
 }
 
 fn lcs_pairs(left: &[String], right: &[String]) -> Vec<(usize, usize)> {

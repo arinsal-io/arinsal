@@ -243,6 +243,8 @@ impl OpSink for Collect {
         let id = i32::from(op);
         if id == erts_tables::GENOP_I_FUNC_INFO_4 {
             state.enter_function().map_err(String::from)?;
+        } else if id == erts_tables::GENOP_NIF_START_0 {
+            state.nif_start().map_err(String::from)?;
         } else if id == erts_tables::GENOP_INT_CODE_END_0 {
             state.check_function_count().map_err(String::from)?;
         }

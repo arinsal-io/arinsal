@@ -640,6 +640,7 @@ impl PreparedCode<'_> {
                 }
             }
             op_nif_start => {
+                state.nif_start()?;
                 let n = self.function_number as usize;
                 if n == 0 {
                     return Err(emit_err("nif_start outside a function".into()));
