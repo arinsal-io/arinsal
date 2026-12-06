@@ -266,10 +266,7 @@ fn owned_charlist(value: &arinsal_etf::OwnedTerm) -> String {
 fn compare_system_version(expected: &arinsal_etf::OwnedTerm, actual: &arinsal_etf::OwnedTerm) {
     let expected = owned_charlist(expected);
     let actual = owned_charlist(actual);
-    let arinsal_label = format!(
-        "[arinsal {}] ",
-        env!("ARINSAL_VERSION")
-    );
+    let arinsal_label = format!("[arinsal {}] ", env!("ARINSAL_VERSION"));
     let expected_suffix = expected
         .split_once("[source] ")
         .map(|(_, suffix)| suffix)
