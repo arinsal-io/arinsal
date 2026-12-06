@@ -34,6 +34,23 @@ pub(crate) fn write() -> GlobalOsEnvWrite {
     raw::erts_sys_rwlock_global_osenv()
 }
 
+/// `convert_value_to_native`, and with `key` `convert_key_to_native`: an environment name or value
+/// in the runtime's native file name encoding. `None` for an atom, a binary, a 0 or a code point
+/// the encoding cannot hold, and for a key holding `=`.
+// Port of erts/emulator/sys/common/erl_osenv.c:103-162 (convert_value_to_native,
+// convert_key_to_native), OTP-29.1.1.
+pub(crate) fn convert_to_native(term: arinsal_term::Term, key: bool) -> Option<Vec<u8>> {
+    if term.as_atom().is_some() {
+        return None;
+    }
+    let native = crate::natives::erl_unicode::native_filename_bytes(term)?;
+    // erts_raw_env_char_is_7bit_ascii_char: `=` is the same byte in latin1 and UTF-8.
+    if key && native.contains(&b'=') {
+        return None;
+    }
+    Some(native)
+}
+
 /// Port of `erts_sys_explicit_8bit_getenv`, used by driver-facing VM code.
 // Port of erts/emulator/sys/unix/sys_env.c:81-105 (`erts_sys_explicit_8bit_getenv`), OTP-29.1.1.
 pub(crate) fn get(key: &[u8]) -> Option<Vec<u8>> {

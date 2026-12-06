@@ -43,7 +43,7 @@ const CHILD_FLAG_DO_WRITE: i32 = 1 << 3;
 #[allow(clippy::too_many_arguments)]
 fn child_setup_payload(
     executable: bool,
-    name: &str,
+    command: &[u8],
     program: &OsStr,
     args: &[OsString],
     arg0: Option<&OsStr>,
@@ -94,9 +94,9 @@ fn child_setup_payload(
     if executable {
         push_cstring(&mut payload, program.as_bytes())?;
     } else {
-        let mut command = b"exec ".to_vec();
-        command.extend_from_slice(name.as_bytes());
-        push_cstring(&mut payload, &command)?;
+        let mut exec = b"exec ".to_vec();
+        exec.extend_from_slice(command);
+        push_cstring(&mut payload, &exec)?;
     }
     let current_directory = std::env::current_dir()?;
     push_cstring(&mut payload, current_directory.as_os_str().as_bytes())?;
@@ -605,30 +605,6 @@ fn list(t: Term) -> Option<Vec<Term>> {
     }
     (cur == Term::NIL).then_some(out)
 }
-fn bytes(t: Term) -> Option<Vec<u8>> {
-    if let Some(n) = t.as_small() {
-        return (0..=255).contains(&n).then_some(vec![n as u8]);
-    }
-    let mut out = Vec::new();
-    let mut pending = vec![t];
-    while let Some(term) = pending.pop() {
-        if let Some(n) = term.as_small() {
-            if !(0..=255).contains(&n) {
-                return None;
-            }
-            out.push(n as u8);
-        } else if term.classify() == TermKind::List {
-            // SAFETY: The list is traversed before the caller's process heap can move.
-            let (head, tail) = unsafe { term.cons_ref()? };
-            pending.push(tail);
-            pending.push(head);
-        } else if term == Term::NIL {
-        } else {
-            append_binary(term, &mut out)?;
-        }
-    }
-    Some(out)
-}
 /// Append a binary's significant bytes: the window `[start_bit, start_bit + bit_len)`
 /// of its owner, which is not the owner's whole backing data for a sub-binary.
 /// A bitstring whose size is not a multiple of 8 is not iodata.
@@ -644,26 +620,28 @@ fn append_binary(term: Term, out: &mut Vec<u8>) -> Option<()> {
 fn string_bytes(t: Term) -> Option<Vec<u8>> {
     filename_bytes(t, true, true)
 }
-// Port of erts/emulator/beam/erl_unicode.c (erts_convert_filename_to_native), OTP-29.1.1.
+/// A name in the runtime's native file name encoding: an atom (`allow_atom`), a (deep) list of
+/// code points or `[]` (`allow_empty`) through `erts_native_filename_need`/`put`; a binary's bytes
+/// as they are.
+// Port of erts/emulator/beam/erl_unicode.c (erts_convert_filename_to_native,
+// erts_convert_filename_to_encoding), OTP-29.1.1.
 fn filename_bytes(t: Term, allow_empty: bool, allow_atom: bool) -> Option<Vec<u8>> {
-    if allow_atom && let Some(atom) = t.as_atom() {
-        return Some(global_atoms().text(atom)?.as_bytes().to_vec());
+    if let Some(atom) = t.as_atom() {
+        return if allow_atom {
+            crate::natives::erl_unicode::native_atom_bytes(atom)
+        } else {
+            None
+        };
     }
     if t.classify() == TermKind::Bitstring {
         let mut out = Vec::new();
         append_binary(t, &mut out)?;
         return Some(out);
     }
-    let characters = list(t)?;
-    if characters.is_empty() && !allow_empty {
+    if t == Term::NIL && !allow_empty {
         return None;
     }
-    let mut out = String::new();
-    for character in characters {
-        let codepoint = u32::try_from(character.as_small()?).ok()?;
-        out.push(char::from_u32(codepoint)?);
-    }
-    Some(out.into_bytes())
+    crate::natives::erl_unicode::native_filename_bytes(t)
 }
 /// Byte length of a binary that `erts_ioq_iolist_to_vec` may reference instead of copying: a
 /// byte-aligned bitstring behind a BinRef (`br != NULL && BIT_OFFSET(offset) == 0`).
@@ -986,18 +964,15 @@ fn options(t: Term) -> Option<PortOptions> {
                     if env.len() != 2 {
                         return None;
                     }
-                    let name = bytes(env[0])?;
-                    if name.contains(&b'=') || name.contains(&0) {
-                        return None;
-                    }
-                    let value = if env[1] == Term::atom(arinsal_term::atoms::FALSE) {
+                    // merge_global_environment: erts_osenv_put_term, or erts_osenv_unset_term
+                    // for `[]` and `false`.
+                    let name = crate::erl_osenv::convert_to_native(env[0], true)?;
+                    let value = if env[1] == Term::NIL
+                        || env[1] == Term::atom(arinsal_term::atoms::FALSE)
+                    {
                         None
                     } else {
-                        let value = bytes(env[1])?;
-                        if value.contains(&0) {
-                            return None;
-                        }
-                        Some(value)
+                        Some(crate::erl_osenv::convert_to_native(env[1], false)?)
                     };
                     opts.env.push((name, value));
                 }
@@ -1189,24 +1164,11 @@ pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
         && (*kind == Term::atom(arinsal_term::atoms::SPAWN_DRIVER)
             || *kind == Term::atom(arinsal_term::atoms::SPAWN))
     {
-        // erts_convert_filename_to_encoding also takes an atom name.
-        let name = match cmd.as_atom() {
-            Some(name) => {
-                let Some(text) = global_atoms().text(name) else {
-                    return badarg;
-                };
-                text.to_string()
-            }
-            None => {
-                let Some(raw) = bytes(*cmd) else {
-                    return badarg;
-                };
-                let Ok(text) = String::from_utf8(raw) else {
-                    return badarg;
-                };
-                text
-            }
+        // erts_convert_filename_to_encoding: an atom or a list in the native encoding.
+        let Some(raw) = filename_bytes(*cmd, false, true) else {
+            return badarg;
         };
+        let name = String::from_utf8_lossy(&raw).into_owned();
         // Port of erts/emulator/beam/io.c:579-620 (erts_open_driver): the first word of
         // the command names the driver; `spawn` falls back to the spawn driver.
         let first = name.split(' ').next().unwrap_or_default();
@@ -1242,7 +1204,8 @@ pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
             return badarg;
         }
     }
-    let (name, executable, child_program, child_args) = match spec.as_slice() {
+    // `command`: the native bytes of a `spawn` command, which the forker runs as `exec <command>`.
+    let (name, executable, child_program, child_args, command) = match spec.as_slice() {
         [kind, path] if *kind == Term::atom(arinsal_term::atoms::SPAWN_EXECUTABLE) => {
             let Some(path) = filename_bytes(*path, false, true) else {
                 return badarg;
@@ -1256,20 +1219,18 @@ pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
                 relative.extend_from_slice(&path);
                 OsString::from_vec(relative)
             };
-            (name, true, executable_path, args)
+            (name, true, executable_path, args, Vec::new())
         }
         [kind, cmd] if *kind == Term::atom(arinsal_term::atoms::SPAWN) => {
-            let Some(cmd) = bytes(*cmd) else {
-                return badarg;
-            };
-            let Ok(name) = String::from_utf8(cmd) else {
+            let Some(cmd) = filename_bytes(*cmd, false, true) else {
                 return badarg;
             };
             (
-                name.clone(),
+                String::from_utf8_lossy(&cmd).into_owned(),
                 false,
                 OsString::from("/bin/sh"),
-                vec![OsString::from("-c"), OsString::from(name)],
+                vec![OsString::from("-c"), OsString::from_vec(cmd.clone())],
+                cmd,
             )
         }
         _ => return badarg,
@@ -1296,7 +1257,7 @@ pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
     }
     let Ok(setup) = child_setup_payload(
         executable,
-        &name,
+        &command,
         &child_program,
         &child_args,
         child_arg0.as_deref(),

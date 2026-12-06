@@ -6,54 +6,7 @@
 
 use super::bif::{bif_badarg, bif_badarg_with_cause, bif_error};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Term, TermBuilder, TermKind, atoms};
-
-fn native_bytes(term: Term, key: bool) -> Option<Vec<u8>> {
-    if term.as_atom().is_some() {
-        return None;
-    }
-    let mut out = Vec::new();
-    if term.classify() == TermKind::Bitstring {
-        let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
-        if !bits.is_multiple_of(8) {
-            return None;
-        }
-        out.resize(bits / 8, 0);
-        arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out).ok()?;
-    } else {
-        let mut cursor = term;
-        while cursor != Term::NIL {
-            if cursor.classify() != TermKind::List {
-                return None;
-            }
-            // SAFETY: BIF arguments remain rooted in the active process heap during conversion.
-            let (head, tail) = unsafe { cursor.cons_ref() }?;
-            let code = head
-                .as_small()
-                .and_then(|n| u32::try_from(n).ok())
-                .and_then(char::from_u32)?;
-            let mut encoded = [0; 4];
-            out.extend_from_slice(code.encode_utf8(&mut encoded).as_bytes());
-            cursor = tail;
-        }
-    }
-    if out.contains(&0) || (key && out.contains(&b'=')) {
-        return None;
-    }
-    std::str::from_utf8(&out).ok()?;
-    Some(out)
-}
-
-fn filename_term(p: &mut crate::CP<'_>, bytes: &[u8]) -> Option<Term> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut tail = Term::NIL;
-    for ch in text.chars().rev() {
-        let code = Term::small(i64::from(ch as u32))?;
-        let mut heap = crate::ProcessHeapHandle(p.heap_mut());
-        tail = TermBuilder::new(&mut heap).cons(code, tail);
-    }
-    Some(tail)
-}
+use arinsal_term::{Term, TermBuilder, atoms};
 
 /// `os:env/0`.
 // Port of erts/emulator/beam/erl_bif_os.c:81-91 (os_getenv_foreach, os_env_0), OTP-29.1.1.
@@ -62,12 +15,8 @@ pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64)
     let env = crate::erl_osenv::read();
     let mut result = Term::NIL;
     for (key, value) in env.iter() {
-        let Some(key) = filename_term(p, key) else {
-            return bif_badarg(c_p);
-        };
-        let Some(value) = filename_term(p, value) else {
-            return bif_badarg(c_p);
-        };
+        let key = super::erl_unicode::convert_native_to_filename(p, key);
+        let value = super::erl_unicode::convert_native_to_filename(p, value);
         let mut heap = crate::ProcessHeapHandle(p.heap_mut());
         let pair = TermBuilder::new(&mut heap).tuple2(key, value);
         result = TermBuilder::new(&mut heap).cons(pair, result);
@@ -108,14 +57,15 @@ fn sys_get_pid(buf: &mut [u8; 21]) -> usize {
 pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let env = crate::erl_osenv::read();
-    let Some(key) = native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) else {
+    let Some(key) =
+        crate::erl_osenv::convert_to_native(crate::bif_table::bif_args::<1>(reg)[0], true)
+    else {
         return bif_badarg(c_p);
     };
     match env.get(&key) {
-        Some(value) => match filename_term(p, value) {
-            Some(value) => crate::native_hooks::raw(value),
-            None => bif_badarg(c_p),
-        },
+        Some(value) => {
+            crate::native_hooks::raw(super::erl_unicode::convert_native_to_filename(p, value))
+        }
         None => crate::native_hooks::raw(Term::atom(atoms::FALSE)),
     }
 }
@@ -125,7 +75,10 @@ pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u6
 pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let mut env = crate::erl_osenv::write();
     let [key, value] = crate::bif_table::bif_args::<2>(reg);
-    let (Some(key), Some(value)) = (native_bytes(key, true), native_bytes(value, false)) else {
+    let (Some(key), Some(value)) = (
+        crate::erl_osenv::convert_to_native(key, true),
+        crate::erl_osenv::convert_to_native(value, false),
+    ) else {
         return bif_badarg(c_p);
     };
     env.put(&key, &value);
@@ -136,7 +89,9 @@ pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u6
 // Port of erts/emulator/beam/erl_bif_os.c:129-143 (os_unsetenv_1), OTP-29.1.1.
 pub(crate) extern "C" fn unsetenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let mut env = crate::erl_osenv::write();
-    let Some(key) = native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) else {
+    let Some(key) =
+        crate::erl_osenv::convert_to_native(crate::bif_table::bif_args::<1>(reg)[0], true)
+    else {
         return bif_badarg(c_p);
     };
     env.unset(&key);
