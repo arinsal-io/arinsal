@@ -311,9 +311,9 @@ pub extern "C" fn beam_jit_wait_timeout(
                 p.msgq_set_save_first();
                 return 2; // RET_badarg
             };
-            let pos = crate::receive_timeout_pos(u64::from(ms));
             p.heap_mut().abi.flags |= F_INSLPQUEUE;
             crate::erts_proc_sched_data_ref(p.process(), |esdp| {
+                let pos = crate::receive_timeout_pos(esdp, u64::from(ms));
                 p.proc_ptr().erts_set_proc_timer_term(esdp, pos);
             })
             .expect("native code runs on its scheduler");

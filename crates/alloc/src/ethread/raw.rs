@@ -14,8 +14,14 @@ use std::sync::atomic::{
 
 #[path = "cond/raw.rs"]
 mod cond;
+#[path = "thread/raw.rs"]
+mod thread;
 
-pub(super) use cond::EthrCond;
+pub use cond::{EthrCond, ethr_cond_destroy, ethr_cond_wait};
+pub use thread::{
+    EthrThrOpts, ethr_install_exit_handler, ethr_run_exit_handlers__, ethr_thr_create,
+    ethr_thr_exit, ethr_thr_join, ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
+};
 
 #[cfg(target_os = "macos")]
 use arinsal_thr_progress::raw::DarwinEvent as PlatformEvent;
@@ -99,6 +105,16 @@ impl Drop for EthrMutex {
         // SAFETY: no guard can borrow this mutex while it is being destroyed.
         assert_eq!(unsafe { libc::pthread_mutex_destroy(self.pt_mtx.get()) }, 0);
     }
+}
+
+/// `ethr_mutex_destroy`; returns the pthread result (`EBUSY` for a locked mutex).
+///
+/// # Safety
+/// `mutex` points to an initialized mutex which is not used or dropped after a zero result.
+// Port of ethr_mutex.c (pthread ethr_mutex_destroy), OTP-29.1.1.
+pub unsafe fn ethr_mutex_destroy(mutex: *mut EthrMutex) -> i32 {
+    // SAFETY: forwarded from the caller; `pt_mtx` is the transparent field.
+    unsafe { libc::pthread_mutex_destroy(mutex.cast::<libc::pthread_mutex_t>()) }
 }
 
 /// Ownership of a pthread mutex. It must be released by the acquiring thread.
@@ -1572,25 +1588,70 @@ impl EthrRwMutex {
     }
 }
 
-impl Drop for EthrRwMutex {
-    // Port of ethr_mutex.c:ethr_rwmutex_destroy and mtxb_destroy.
-    fn drop(&mut self) {
-        // SAFETY: the queue mutex cannot move during its owner's destructor.
-        let lock = unsafe { Pin::new_unchecked(&*self) };
+impl EthrRwMutex {
+    // Port of ethr_mutex.c:ethr_rwmutex_destroy and mtxb_destroy, up to the queue mutex.
+    fn release_readers(&self) -> i32 {
+        // SAFETY: the queue mutex cannot move while its owner is being destroyed.
+        let lock = unsafe { Pin::new_unchecked(self) };
         if self.kind != EthrRwMutexType::Normal && self.base.flags() == R {
             lock.try_complete_runlock(R, None, false, false, false);
         }
         let queue = lock.qlock();
-        assert_eq!(
-            self.base.flags(),
-            0,
-            "ethr_rwmutex_destroy on a locked mutex"
-        );
+        if self.base.flags() != 0 {
+            return libc::EBUSY;
+        }
         drop(queue);
         if self.kind != EthrRwMutexType::Normal {
             free_readers_array(self.array());
         }
+        0
     }
+}
+
+impl Drop for EthrRwMutex {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.release_readers(),
+            0,
+            "ethr_rwmutex_destroy on a locked mutex"
+        );
+    }
+}
+
+/// `ethr_rwmutex_destroy`: `EBUSY` for a locked mutex.
+///
+/// # Safety
+/// `lock` points to an initialized rwmutex which is not used or dropped after a zero result.
+// Port of ethr_mutex.c (ethr_rwmutex_destroy), OTP-29.1.1.
+pub unsafe fn ethr_rwmutex_destroy(lock: *mut EthrRwMutex) -> i32 {
+    // SAFETY: the caller passes an initialized rwmutex.
+    let result = unsafe { &*lock }.release_readers();
+    if result == 0 {
+        // SAFETY: the readers are released; the queue mutex in `base` is the remaining owner
+        // of a resource and is destroyed once.
+        unsafe { ptr::drop_in_place(&raw mut (*lock).base) };
+    }
+    result
+}
+
+/// Release a read lock whose guard was forgotten (`ethr_rwmutex_runlock`).
+///
+/// # Safety
+/// The calling thread owns a read lock on this mutex.
+// Port of ethr_mutex.c (ethr_rwmutex_runlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn ethr_rwmutex_runlock(lock: Pin<&EthrRwMutex>) {
+    lock.runlock();
+}
+
+/// Release the write lock whose guard was forgotten (`ethr_rwmutex_rwunlock`).
+///
+/// # Safety
+/// The calling thread owns the write lock on this mutex.
+// Port of ethr_mutex.c (ethr_rwmutex_rwunlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn ethr_rwmutex_rwunlock(lock: Pin<&EthrRwMutex>) {
+    lock.rwunlock();
 }
 
 /// The ethread read lock, released by its acquiring thread.

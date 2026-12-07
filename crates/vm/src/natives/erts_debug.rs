@@ -115,8 +115,7 @@ type ScheduleMfas = [Option<(&'static str, &'static str, u8)>; 2];
 // ERTS_HAVE_OS_MONOTONIC_TIME_SUPPORT: ERTS_MONOTONIC_TO_MSEC(erts_os_monotonic_time())),
 // OTP-29.1.1.
 pub(crate) fn erts_timestamp_millis() -> u64 {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
+    (arinsal_erts_process::erl_time_sup::erts_os_monotonic_time() / 1_000_000) as u64
 }
 
 /// Report a slice to each monitor session whose limit it exceeded.

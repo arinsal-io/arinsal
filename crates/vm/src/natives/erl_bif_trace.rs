@@ -510,7 +510,7 @@ pub(crate) fn prepare_clear_all_trace_pattern(session: SessionRef) -> FinishBp {
     };
     finish.exports = trace_bp::erts_bp_match_export(&mfa, 0);
     finish.functions = trace_bp::erts_bp_match_functions(&mfa, 0, false);
-    trace_bp::stage_clear_session(finish.session.key(), &finish.exports, &finish.functions);
+    trace_bp::stage_clear_session(finish.session.get(), &finish.exports, &finish.functions);
     crate::trace::stage_clear_event_patterns(&finish.session);
     finish
 }
@@ -617,16 +617,11 @@ fn trace_info_finisher(_data: *mut ()) {
             0 => trace_bp::erts_commit_staged_bp(),
             1 => {
                 (state.time, state.memory) =
-                    trace_bp::collect_timem_info(state.session.key(), state.code_info);
+                    trace_bp::collect_timem_info(state.session.get(), state.code_info);
                 trace_bp::erts_commit_staged_bp();
             }
             2 => {
-                (state.time, state.memory) = trace_bp::consolidate_timem_info(
-                    state.session.key(),
-                    state.code_info,
-                    state.time.take(),
-                    state.memory.take(),
-                );
+                trace_bp::consolidate_timem_info(state.session.get(), state.code_info);
                 let bin = state
                     .trap_mbin
                     .take()
@@ -663,7 +658,7 @@ extern "C" fn bif_trace_info_finish_trap(c_p: *mut ProcessHeader, reg: *mut u64,
         .expect("trace info finished");
     debug_assert_eq!(state.phase, 3);
     let mut info = trace_bp::function_info(
-        state.session.key(),
+        state.session.get(),
         Some(state.code_info),
         export_info(&state.mfa),
         state.want,
@@ -1510,13 +1505,13 @@ fn trace_info_function(
         "all" => WANT_TRACE | WANT_META | WANT_COUNT | WANT_TIME | WANT_MEMORY,
         _ => return badarg(p),
     };
-    let info = trace_bp::function_info(session.key(), local, export, want);
+    let info = trace_bp::function_info(session.get(), local, export, want);
     if local.is_none() && info.got == 0 {
         return make_tuple(p, &[item, Term::atom(arinsal_term::atoms::UNDEFINED)]);
     }
     if info.counters_active {
         let local = local.expect("call time and memory are local breakpoints");
-        trace_bp::prepare_timem_info(session.key(), local, want);
+        trace_bp::prepare_timem_info(session.get(), local, want);
         trace_info_trap(p, session.clone(), mfa, local, item, want);
         *continued = true;
         return Term::NON_VALUE;
@@ -1578,7 +1573,7 @@ fn trace_info_func_epilogue(
             return Term::atom(arinsal_term::atoms::FALSE);
         };
         let mut tuples = Vec::new();
-        for (pid, count, nanos) in entries {
+        for (pid, count, nanos) in entries.iter().rev() {
             let micros = nanos / 1000;
             let tuple = make_tuple(
                 p,
@@ -1598,7 +1593,7 @@ fn trace_info_func_epilogue(
             return Term::atom(arinsal_term::atoms::FALSE);
         };
         let mut tuples = Vec::new();
-        for (pid, count, words) in entries {
+        for (pid, count, words) in entries.iter().rev() {
             let words =
                 arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
                     .int_from_i64(*words);
@@ -2004,7 +1999,7 @@ pub(crate) fn erts_set_trace_pattern(
     finish.functions = trace_bp::erts_bp_match_functions(mfa, specified, false);
     finish.exports = trace_bp::erts_bp_match_export(mfa, specified);
     trace_bp::stage_trace_pattern(
-        session.key(),
+        session.get(),
         &finish.functions,
         &finish.exports,
         match_spec,

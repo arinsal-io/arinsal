@@ -201,7 +201,7 @@ pub(super) fn save_stacktrace(
     use crate::raw::stacktrace::{STACKTRACE_TRACE_OFFSET_WORDS, StackTrace};
     use arinsal_term::exc::{EXC_ERROR_3, EXF_HAS_EXT_INFO};
 
-    let max_depth = crate::erl_init::erts_backtrace_depth().saturating_sub(1);
+    let max_depth = (crate::erl_init::erts_backtrace_depth() - 1).max(0) as usize;
     let freason = p.heap().abi.exc.freason;
     let words = STACKTRACE_TRACE_OFFSET_WORDS + max_depth;
     let saved_trace = StackTrace::initialize(p.heap_mut().alloc_halloc(words), freason, max_depth);

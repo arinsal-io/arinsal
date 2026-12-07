@@ -50,12 +50,7 @@ fn arithmetic(
 ) -> u64 {
     let result = f(&mut FragmentOnlyHeap(p.heap_mut()));
     let charge = arinsal_arith::reduction_charge(operation, args);
-    p.heap_mut().abi.fcalls = p
-        .heap_mut()
-        .abi
-        .fcalls
-        .saturating_sub(charge.min(i32::MAX as u32) as i32)
-        .max(0);
+    crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
     finish(p, result)
 }
 
@@ -125,7 +120,7 @@ pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
     let (result, charge) = arinsal_arith::mul_with_charge(arg1, arg2, p.heap_mut());
     // Port of erts/emulator/beam/erl_arith.c:74-85 (bump_reds_quadratic), OTP-29.1.1.
     if charge != 0 && !p.heap().abi.htop.is_null() {
-        p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - charge as i32).max(0);
+        crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
     }
     match result {
         Ok(value) => value.tagged_word(),
@@ -174,12 +169,7 @@ pub extern "C" fn erts_int_div_rem(
     );
     let (result, charge) =
         arinsal_arith::integer_div_rem(arg1, arg2, &mut FragmentOnlyHeap(p.heap_mut()));
-    p.heap_mut().abi.fcalls = p
-        .heap_mut()
-        .abi
-        .fcalls
-        .saturating_sub(charge.min(i32::MAX as u32) as i32)
-        .max(0);
+    crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
     match result {
         Ok((q, r)) => {
             crate::raw::beam_common_ffi::write_word(quotient, crate::native_hooks::raw(q));
@@ -301,12 +291,7 @@ pub extern "C" fn erts_mul_add(
         let result =
             arinsal_arith::integer_mul_add(arg1, arg2, arg3, &mut FragmentOnlyHeap(p.heap_mut()));
         let charge = arinsal_arith::mul_add_reduction_charge(arg1, arg2);
-        p.heap_mut().abi.fcalls = p
-            .heap_mut()
-            .abi
-            .fcalls
-            .saturating_sub(charge.min(i32::MAX as u32) as i32)
-            .max(0);
+        crate::natives::bif::bump_reds(p, charge.min(i32::MAX as u32) as i32);
         return finish(p, result);
     }
     let product = erts_mixed_times(c_p, arg1.tagged_word(), arg2.tagged_word());

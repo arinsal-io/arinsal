@@ -100,6 +100,8 @@ mod native_hooks;
 mod native_records;
 mod natives;
 pub use bif_table::has_function as bif_table_has_function;
+pub use code_ix::erts_code_ix_init;
+pub use export::init_export_table;
 pub use native_bridge::install_crash_dump;
 pub use node_tables::erts_init_node_tables;
 

@@ -347,15 +347,11 @@ impl Drop for Staging {
     }
 }
 
-/// Initialize code-index tables before preloading with both indexes at zero.
-// Port of erts/emulator/beam/erl_init.c (erl_init) and code_ix.c (erts_code_ix_init), OTP-29.1.1.
-pub(crate) fn erts_code_ix_init() {
+/// Initialize code-index permissions before preloading with both indexes at zero.
+// Port of erts/emulator/beam/code_ix.c:100-118 (erts_code_ix_init), OTP-29.1.1.
+pub fn erts_code_ix_init() {
     CODE_MOD_PERMISSION.init();
     CODE_STAGE_PERMISSION.init();
-    // The Rust export table needs the native stubs produced by beamasm_init.
-    crate::beam_jit_main::beamasm_init();
-    crate::export::init_export_table();
-    crate::beam_catches::beam_catches_init();
 }
 
 #[cfg(test)]
@@ -400,7 +396,10 @@ mod tests {
     fn private_indexes() {
         crate::boot::test_init_atoms();
         erts_code_ix_init();
+        crate::export::init_export_table();
         crate::module::init_module_table();
+        crate::beam_jit_main::beamasm_init();
+        crate::beam_catches::beam_catches_init();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
         crate::natives::erl_nif::init_tracer_nif();
     }

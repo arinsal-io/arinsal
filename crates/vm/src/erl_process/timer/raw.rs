@@ -1025,7 +1025,7 @@ impl crate::Scheduler {
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
     pub unsafe fn read_port_timer(&self, tmr: u64) -> i64 {
         let timeout = TimerPtr::from_word(tmr).read_timeout();
-        let now = crate::erl_time_sup::monotonic_time_raw_nanos() as u64;
+        let now = crate::erl_time_sup::erts_get_monotonic_time_opt(None) as u64;
         timeout.saturating_sub(now.div_ceil(1_000_000)) as i64
     }
 }

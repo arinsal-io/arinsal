@@ -2504,19 +2504,14 @@ fn unlink_proc(handle: &Port, pid: Pid) {
 /// Return the operation to the originating port, if its driver port still exists.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK) and
 // io.c (erts_port_unlink_ack), OTP-29.1.1.
-pub(crate) fn unlink_ack(
-    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    fcalls: &mut i32,
-    pid: Pid,
-    mut operation: UnlinkOp,
-) {
+pub(crate) fn unlink_ack(p: &mut crate::CP<'_>, pid: Pid, mut operation: UnlinkOp) {
     let (port, _) = operation.fields();
     erts_port().lookup_raw(port, |handle| {
         if !handle.live() {
             return;
         }
         operation.set_from(pid.into());
-        drv_sig::unlink_ack(psd, fcalls, handle, handle, operation);
+        drv_sig::unlink_ack(p, handle, handle, operation);
     });
 }
 

@@ -1,7 +1,8 @@
 // Port of erts/emulator/beam/erl_bif_lists.c and erl_rbtree.h, OTP-29.1.1.
 
-use super::{Cons, SubtractContext, Term, bif_reds_left, bump_reds, is_list};
+use super::{Cons, SubtractContext, Term, bif_reds_left, is_list};
 use super::{set_result_cdr, subtract_add_to_result};
+use crate::natives::bif::bump_reds;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{cmp_compound, global_atoms};
 use std::mem::MaybeUninit;
@@ -463,7 +464,7 @@ pub(super) fn subtract_set_build(p: &mut crate::CP<'_>, context: &SubtractContex
             insertions += 1;
         }
     });
-    bump_reds(p, insertions / INSERTIONS_PER_RED);
+    bump_reds(p, (insertions / INSERTIONS_PER_RED) as i32);
     i32::from(context.iterator.get() == Term::NIL)
 }
 
@@ -487,7 +488,7 @@ pub(super) fn subtract_set_finish(p: &mut crate::CP<'_>, context: &SubtractConte
                 context.rhs_remaining.set(remaining);
                 if remaining == 0 {
                     set_result_cdr(context.result_cdr.get(), next);
-                    bump_reds(p, checks / CHECKS_PER_RED);
+                    bump_reds(p, (checks / CHECKS_PER_RED) as i32);
                     return 1;
                 }
                 // SAFETY: lookup found a live node and the set is borrowed exclusively.
@@ -498,9 +499,85 @@ pub(super) fn subtract_set_finish(p: &mut crate::CP<'_>, context: &SubtractConte
             checks += 1;
         }
         set_result_cdr(context.result_cdr.get(), Term::NIL);
-        bump_reds(p, checks / CHECKS_PER_RED);
+        bump_reds(p, (checks / CHECKS_PER_RED) as i32);
         i32::from(!is_list(context.iterator.get()))
     })
+}
+
+/// `while (is_list(list) && alloc_top < alloc_end)` cons-reversal loop into young heap.
+///
+/// Contract: `[alloc_start, alloc_end)` is writable young-heap space with an even number of
+/// words, and `list` and `tail` are live terms in the running process.
+// Port of erts/emulator/beam/erl_bif_lists.c:1217-1224 (lists_reverse_onheap), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn reverse_onheap_loop(
+    alloc_start: *mut u64,
+    alloc_end: *mut u64,
+    mut list: Term,
+    mut tail: Term,
+) -> (*mut u64, Term, Term) {
+    let mut alloc_top = alloc_start;
+    while (list.tagged_word() & 2) == 0 && alloc_top < alloc_end {
+        let pair = (list.tagged_word() - 1) as *const u64;
+        // SAFETY: `list` is a live cons cell (`TAG_PRIMARY_LIST = 1`, bit 1 clear), so
+        // `pair[0..2]` holds CAR/CDR; `alloc_top < alloc_end` reserves two words in the
+        // process young heap.
+        unsafe {
+            let head = pair.read();
+            let next = pair.add(1).read();
+            alloc_top.write(head);
+            alloc_top.add(1).write(tail.tagged_word());
+            tail = crate::native_hooks::from_raw(alloc_top.wrapping_byte_add(1) as u64);
+            list = crate::native_hooks::from_raw(next);
+            alloc_top = alloc_top.add(2);
+        }
+    }
+    (alloc_top, list, tail)
+}
+
+/// `while (cells_left != 0 && is_list(lookahead))` lookahead scan in `lists_reverse_alloc`.
+// Port of erts/emulator/beam/erl_bif_lists.c:1161-1164 (lists_reverse_alloc), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn reverse_lookahead_loop(mut lookahead: Term, mut cells_left: usize) -> (Term, usize) {
+    while cells_left != 0 && (lookahead.tagged_word() & 2) == 0 {
+        let pair = (lookahead.tagged_word() - 1) as *const u64;
+        // SAFETY: `lookahead` is a live cons cell (`TAG_PRIMARY_LIST = 1`, bit 1 clear).
+        lookahead = crate::native_hooks::from_raw(unsafe { pair.add(1).read() });
+        cells_left -= 1;
+    }
+    (lookahead, cells_left)
+}
+
+/// `while (alloc_top < alloc_end)` cons-reversal loop into an exact `HAlloc` block.
+///
+/// Contract: `reverse_lookahead_loop` verified at least `(alloc_end - alloc_start) / 2` cons
+/// cells starting at `list`, and `[alloc_start, alloc_end)` is writable space returned by `HAlloc`.
+// Port of erts/emulator/beam/erl_bif_lists.c:1175-1184 (lists_reverse_alloc), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn reverse_alloc_loop(
+    alloc_start: *mut u64,
+    alloc_end: *mut u64,
+    mut list: Term,
+    mut tail: Term,
+) -> (Term, Term) {
+    let mut alloc_top = alloc_start;
+    while alloc_top < alloc_end {
+        debug_assert!(is_list(list));
+        let pair = (list.tagged_word() - 1) as *const u64;
+        // SAFETY: the lookahead pass verified `list` has enough cons cells to fill
+        // `[alloc_start, alloc_end)`, and `alloc_top < alloc_end` reserves two words.
+        unsafe {
+            let head = pair.read();
+            let next = pair.add(1).read();
+            alloc_top.write(head);
+            alloc_top.add(1).write(tail.tagged_word());
+            tail = crate::native_hooks::from_raw(alloc_top.wrapping_byte_add(1) as u64);
+            list = crate::native_hooks::from_raw(next);
+            alloc_top = alloc_top.add(2);
+        }
+        debug_assert!(is_list(list) || list == Term::NIL);
+    }
+    (list, tail)
 }
 
 #[cfg(test)]

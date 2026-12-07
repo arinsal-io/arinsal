@@ -121,16 +121,6 @@ struct VecState {
 
 type VecHolder = TrapContext<VecState>;
 
-/// `BUMP_REDS(c_p, reds)`.
-pub(crate) fn charge(p: &mut crate::CP<'_>, reds: usize) {
-    p.heap_mut().abi.fcalls = p
-        .heap()
-        .abi
-        .fcalls
-        .saturating_sub(i32::try_from(reds).unwrap_or(i32::MAX))
-        .max(0);
-}
-
 /// `erts_set_gc_state(c_p, 1)`: whether delayed GC tasks were moved back to the system queue.
 pub(crate) fn gc_enable(p: &mut crate::CP<'_>) -> bool {
     p.erts_set_gc_state_enable()

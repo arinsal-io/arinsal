@@ -1339,6 +1339,23 @@ fn process_info_item_monitors(
             .into_iter()
             .map(|object| (Term::atom(arinsal_term::atoms::PORT), object)),
     );
+    // Port of erts/emulator/beam/erl_bif_info.c:608,1836 (ERTS_MON_TYPE_TIME_OFFSET), OTP-29.1.1.
+    let mut time_offset_objects = p
+        .monitors_mut()
+        .iter()
+        .filter_map(|monitor| match monitor.origin_state() {
+            Some(crate::proc_create::OriginMonitor::TimeOffset) => {
+                Some(Object::Term(monitor.other()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    time_offset_objects.reverse();
+    entries.extend(
+        time_offset_objects
+            .into_iter()
+            .map(|object| (Term::atom(arinsal_term::atoms::TIME_OFFSET), object)),
+    );
     *info_reds = info_reds.saturating_add((entries.len() / 4) as i32);
 
     let words_of = |object: &Object| {
@@ -2150,7 +2167,7 @@ fn current_stacktrace(
 ) -> Term {
     // Port of erts/emulator/beam/erl_bif_info.c:2397-2404 (current_stacktrace), OTP-29.1.1:
     // erts reads the runtime-wide limit, shared by every scheduler.
-    let depth = crate::erl_init::erts_backtrace_depth();
+    let depth = crate::erl_init::erts_backtrace_depth() as usize;
     crate::stacktrace::build_for_process_info(factory, c_p, depth, include_i, reserve)
 }
 
@@ -2158,7 +2175,7 @@ fn current_stacktrace(
 /// after its values are built, so this call's bump is visible to the next `process_info`.
 // FCALLS is the live counter from native code and from the executor alike (`fold_fcalls`).
 fn charge_info_reductions(p: &mut crate::CP<'_>, info_reds: i32) {
-    p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - info_reds.min(i32::MAX / 2)).max(0);
+    crate::natives::bif::bump_reds(p, info_reds.min(i32::MAX / 2));
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:1555 (process_info_2), OTP-29.1.1.
@@ -2806,7 +2823,7 @@ fn processes_next(p: &mut crate::CP<'_>, cursor: Term) -> Term {
         .collect::<Vec<_>>();
     let scanned = ((scan_end.saturating_sub(index) / 25) + 1).min(reds_left);
     // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
-    p.heap_mut().abi.fcalls -= i32::try_from(scanned).unwrap_or(i32::MAX);
+    crate::natives::bif::bump_reds(p, i32::try_from(scanned).unwrap_or(i32::MAX));
     let next = Term::small(i64::from(scan_end)).expect("a small integer");
     let batch = make_list(p, pid_terms);
     make_tuple(p, &[next, batch])

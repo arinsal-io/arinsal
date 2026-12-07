@@ -159,6 +159,54 @@ impl crate::CP<'_> {
         cost + 1 + count as i32
     }
 
+    /// Deliver a persistent `ERTS_MON_TYPE_TIME_OFFSET` notification if the origin monitor
+    /// is still active in `ERTS_P_MONITORS(c_p)`, copying any custom `{tag, Tag}` without
+    /// consuming the monitor.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:5170-5202 (`handle_persistent_mon_msg`,
+    // `ERTS_MON_TYPE_TIME_OFFSET`), OTP-29.1.1.
+    pub(super) fn handle_persistent_time_offset_msg(
+        &mut self,
+        next: SaveField,
+        signal: MessageNodePtr,
+        traced: bool,
+    ) -> i32 {
+        let (key, message) = self.msgq().with_signal_at(next, |event, _| {
+            let Signal::PersistentMonitorMessage { key, message, .. } = event.payload else {
+                unreachable!("persistent time_offset monitor message");
+            };
+            (key, message)
+        });
+        let Some(origin) = self.process().monitors().get(key) else {
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+            return 2;
+        };
+        debug_assert_eq!(
+            origin.kind(),
+            crate::monitor_link::node_type::MONITOR_TIME_OFFSET
+        );
+        let priority = origin.prio_ml();
+        let custom_tag = origin.copy_persistent_tag();
+        let (field, cnt) = self.convert_prepared_exit_signal(
+            next,
+            signal,
+            MessageWords::prepared(message),
+            priority,
+            traced,
+        );
+        self.proc_ptr()
+            .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
+        if let Some((tag, buffer)) = custom_tag {
+            self.msgq().with_message_at(field, |_, fragment| {
+                let mut fragment = fragment.expect("prepared time_offset monitor fragment");
+                if let Some(buffer) = buffer {
+                    fragment.attach_message_buffer(buffer);
+                }
+                fragment.set_down_tag(message, tag);
+            });
+        }
+        cnt + i32::from(!priority)
+    }
+
     /// Queues a DOWN message the sender built, if the origin monitor is still active.
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN).
     pub(super) fn convert_prepared_down_message(

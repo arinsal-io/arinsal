@@ -212,7 +212,9 @@ impl Drop for SessionRef {
 /// A non-owning session address stored in an `ErtsTracerRef`, like `ErtsTracerRef.session`.
 ///
 /// The containing tracee lock keeps the link valid. Code that outlives that lock must first
-/// acquire a `SessionRef` with `reference`.
+/// acquire a `SessionRef` with `reference`. Equality is the erts pointer comparison
+/// `a->session == b->session`.
+#[derive(PartialEq, Eq)]
 pub struct SessionPointer {
     ptr: NonNull<ErtsTraceSession>,
 }

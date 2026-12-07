@@ -995,11 +995,17 @@ impl AllctrState {
     /// `ERTS_ALC_MAX_DEALLOC_CARRIER` of them, and reports in `status` what is left.
     ///
     /// Port of check_pending_dealloc_carrier, erl_alloc_util.c, OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn check_pending_dealloc_carrier(&mut self, status: Option<&mut DdStatus>) {
-        let mut next = self.dc_list.first;
-        if next == 0 {
-            return;
+        if self.dc_list.first != 0 {
+            self.check_pending_dealloc_carrier_nonempty(status);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_pending_dealloc_carrier_nonempty(&mut self, status: Option<&mut DdStatus>) {
+        let mut next = self.dc_list.first;
         let current = arinsal_thr_progress::current_value();
         let mut i = 0;
         loop {
@@ -1040,6 +1046,8 @@ impl AllctrState {
     ///
     /// Port of the `HOMECOMING_MBC_BLK_HDR` branch of handle_delayed_dealloc,
     /// erl_alloc_util.c, OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn handle_homecoming(&mut self, carrier: usize) {
         let crr = Self::crr_unlinked(carrier);
         debug_assert!(self.cpool_enabled());

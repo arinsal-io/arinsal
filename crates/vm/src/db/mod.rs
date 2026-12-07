@@ -1074,7 +1074,7 @@ impl TableReadGuard<'_> {
         });
 
         let (hp, time) = if monotonic {
-            let time = state.time.monotonic + erl_time_sup::MONOTONIC_TIME_START_EXTERNAL;
+            let time = state.time.monotonic + erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE;
             if let Some(small) = Term::small(time) {
                 (dst.alloc_halloc(3), small)
             } else {

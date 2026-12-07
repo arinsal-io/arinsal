@@ -133,9 +133,8 @@ fn ycf_reds(p: &crate::CP<'_>, iterations_per_red: i64) -> i64 {
 // Port of erts/emulator/beam/utils.c (erts_ycf_trap_driver) and bif.h (BUMP_REDS), OTP-29.1.1.
 #[inline(always)]
 fn ycf_bump_reds(p: &mut crate::CP<'_>, init: i64, left: i64, iterations_per_red: i64) {
-    let used = (init - left) / iterations_per_red;
-    let fcalls = i64::from(p.heap().abi.fcalls) - used;
-    p.heap_mut().abi.fcalls = fcalls.max(0) as i32;
+    let used = ((init - left) / iterations_per_red).clamp(0, i64::from(i32::MAX)) as i32;
+    crate::natives::bif::bump_reds(p, used);
 }
 
 /// `is_boxed(term)`: the primary tag test `is_internal_magic_ref` starts with.

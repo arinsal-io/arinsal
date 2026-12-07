@@ -589,7 +589,7 @@ fn select_traverse(
     safety: IterSafety,
     count: bool,
 ) -> Result<Term, EtsError> {
-    use crate::natives::ets::bump_direct;
+    use crate::natives::bif::bump_reds;
     let program = &ctx.program;
     let (end, matches, got) = if count {
         tb.select_count_cycle(p, program, ctx.slot)
@@ -641,7 +641,7 @@ fn select_traverse(
     if ctx.chunk != 0 && ctx.reference.is_none() && visited == 0 {
         return Ok(Term::atom(atoms::EOT));
     }
-    bump_direct(p, visited);
+    bump_reds(p, visited.clamp(0, i32::MAX as isize) as i32);
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     if count {
         return Ok(TermBuilder::new(&mut heap).int_from_i128(got as i128));
@@ -747,7 +747,7 @@ fn select_modify_traverse(
     (safety, fixated_by_me): (IterSafety, usize),
     operation: SelectModify,
 ) -> Result<Term, EtsError> {
-    use crate::natives::ets::bump_direct;
+    use crate::natives::bif::bump_reds;
     let program = &ctx.program;
     let (end, changed) = crate::erts_proc_sched_data(p, |p, esdp| {
         let scheduler_reductions =
@@ -806,7 +806,7 @@ fn select_modify_traverse(
             &[continuation],
         ));
     }
-    bump_direct(p, charge);
+    bump_reds(p, charge.clamp(0, i32::MAX as isize) as i32);
     Ok(
         TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
             .int_from_i128(total as i128),

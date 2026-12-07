@@ -84,15 +84,29 @@ pub(crate) fn demonitor_flags(term: Term) -> Option<(bool, bool)> {
     (!bad).then_some((flush, info))
 }
 
-/// The trap of `demonitor(Ref, [flush])` when the monitor is already gone: the flush runs as
-/// `erts_internal:flush_monitor_messages(Ref, Multi, Res)`, with `Multi` false for a plain monitor.
+/// The trap of `demonitor(Ref, [flush])`: the flush runs as
+/// `erts_internal:flush_monitor_messages(Ref, Multi, Res)`, with `Multi` true for
+/// `ERTS_MON_TYPE_TIME_OFFSET` and false for a single-message monitor.
 // Port of erts/emulator/beam/bif.c:640-654 (demonitor_2 flush_messages: BIF_TRAP3
 // flush_monitor_messages_trap), OTP-29.1.1.
-pub(crate) fn flush_monitor_trap(p: &mut crate::CP<'_>, reference: Term, result: Term) -> Term {
+pub(crate) fn flush_monitor_trap(
+    p: &mut crate::CP<'_>,
+    reference: Term,
+    multi: bool,
+    result: Term,
+) -> Term {
     crate::natives::bif::erts_bif_prep_trap_ret(
         p,
         flush_monitor_messages_export(),
-        &[reference, Term::atom(arinsal_term::atoms::FALSE), result],
+        &[
+            reference,
+            Term::atom(if multi {
+                arinsal_term::atoms::TRUE
+            } else {
+                arinsal_term::atoms::FALSE
+            }),
+            result,
+        ],
     )
 }
 
@@ -134,8 +148,8 @@ pub(crate) fn dirty_process_handle_signals(
         used = reds;
         crate::process::sig_queue::raw::handle_dirty_signals(target, state, &mut used)
     });
-    if used != 0 {
-        crate::process::bump_fcalls(&mut p.heap_mut().abi.fcalls, used);
+    if used > 0 {
+        crate::natives::bif::bump_reds(p, used);
     }
     Term::atom(match result {
         crate::DirtySignals::NoProc => arinsal_term::atoms::NOPROC,
@@ -220,7 +234,7 @@ pub(crate) fn monitor_port(
     p: &mut crate::CP<'_>,
     me: Pid,
     target: Term,
-    tag: Term,
+    tag: Option<Term>,
     alias_mode: Option<crate::proc_create::AliasMode>,
 ) -> Term {
     let reference_term = if alias_mode.is_some() {
@@ -715,12 +729,8 @@ fn run_request(
             p.process().set_dirty_active_sys();
             return 0;
         }
-        let fcalls = if raw::process_saves_calls(c_p) {
-            in_reds - crate::process::CONTEXT_REDS
-        } else {
-            in_reds
-        };
-        let gc_reds = crate::natives::sys::copy_literal_area(c_p, fcalls);
+        // BEAMASM does not use negative reductions for save_calls (`ERTS_REDS_LEFT` is `fcalls`).
+        let gc_reds = crate::natives::sys::copy_literal_area(c_p, in_reds);
         if raw::process_flags_word(c_p) & F_DIRTY_CLA != 0 {
             raw::save_dirty_task(c_p, pending);
             return gc_reds;
@@ -1064,7 +1074,7 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
 // Port of erts/emulator/beam/bif.c (erts_monitor_opts), OTP-29.1.1.
 pub(crate) fn monitor_options(
     args: &[Term],
-) -> Option<(Term, Option<crate::proc_create::AliasMode>, bool)> {
+) -> Option<(Option<Term>, Option<crate::proc_create::AliasMode>, bool)> {
     if args.len() != 3 {
         return parse_monitor_option_items(&[]);
     }
@@ -1097,14 +1107,14 @@ pub(crate) fn spawn_monitor_options(
 ) -> Option<(Option<Term>, Option<crate::proc_create::AliasMode>, bool)> {
     let items = list(options)?;
     let (tag, alias_mode, priority) = parse_monitor_option_items(&items)?;
-    let tag = (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag);
+    let tag = monitor_tag(tag);
     Some((tag, alias_mode, priority))
 }
 
 fn parse_monitor_option_items(
     options: &[Term],
-) -> Option<(Term, Option<crate::proc_create::AliasMode>, bool)> {
-    let mut tag = Term::atom(arinsal_term::atoms::DOWN);
+) -> Option<(Option<Term>, Option<crate::proc_create::AliasMode>, bool)> {
+    let mut tag = None;
     let mut alias_mode = None;
     let mut priority = false;
     for &option in options {
@@ -1118,7 +1128,9 @@ fn parse_monitor_option_items(
             return None;
         }
         match (tuple.get(0), tuple.get(1)) {
-            (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::TAG) => tag = value,
+            (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::TAG) => {
+                tag = Some(value)
+            }
             (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::ALIAS) => {
                 alias_mode = Some(parse_alias_mode(value)?);
             }
@@ -1149,10 +1161,10 @@ fn parse_alias_mode(term: Term) -> Option<crate::proc_create::AliasMode> {
 /// enters the message queue after a receive marker reserved before the monitor call.
 // Port of erts/emulator/beam/bif.c:790-823 (monitor: erts_proc_sig_send_monitor_down with
 // am_noproc), OTP-29.1.1.
-/// The `tag` argument of `erts_monitor_create`: `THE_NON_VALUE` (`None`) for the default
-/// `'DOWN'`.
-pub(crate) fn monitor_tag(tag: Term) -> Option<Term> {
-    (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag)
+/// The `tag` argument of `erts_monitor_create` for `DOWN` monitors: `THE_NON_VALUE` (`None`)
+/// when no custom tag was specified or when it is `'DOWN'`.
+pub(crate) fn monitor_tag(tag: Option<Term>) -> Option<Term> {
+    tag.filter(|t| *t != Term::atom(arinsal_term::atoms::DOWN))
 }
 
 #[allow(clippy::too_many_arguments)] // Keep monitor creation fields aligned with the erts call path.
@@ -1163,7 +1175,7 @@ pub(crate) fn send_noproc_down(
     name: Term,
     target_pid: Option<Pid>,
     target: Term,
-    tag: Term,
+    tag: Option<Term>,
     alias_mode: Option<crate::proc_create::AliasMode>,
     priority: bool,
 ) {

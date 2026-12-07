@@ -15,7 +15,10 @@ use arinsal_term::{
 use std::cell::Cell;
 
 mod raw;
-use raw::{SubtractTree, subtract_set_build, subtract_set_finish};
+use raw::{
+    SubtractTree, reverse_alloc_loop, reverse_lookahead_loop, reverse_onheap_loop,
+    subtract_set_build, subtract_set_finish,
+};
 
 /// `sizeof(ErtsAppendContext)` on a 64-bit build.
 // Port of erts/emulator/beam/erl_bif_lists.c (ErtsAppendContext), OTP-29.1.1.
@@ -46,14 +49,7 @@ pub(crate) fn bif_reds_left(p: &crate::CP<'_>) -> usize {
     p.heap().abi.fcalls as usize
 }
 
-/// `BUMP_REDS(p, reds)`.
-// Port of erts/emulator/beam/bif.h (BUMP_REDS), OTP-29.1.1.
-#[inline(always)]
-pub(super) fn bump_reds(p: &mut crate::CP<'_>, reds: usize) {
-    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.wrapping_sub(reds as i32).max(0);
-}
-
-use crate::natives::bif::bump_all_reds;
+use crate::natives::bif::{bump_all_reds, bump_reds};
 
 /// `erts_create_magic_binary` and `erts_mk_magic_ref` for a trap context.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state, subtract_create_trap_state), OTP-29.1.1.
@@ -228,7 +224,7 @@ fn append_empty_rhs(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
         context.iterator.set(cell.tail());
         count += 1;
     }
-    bump_reds(p, count / APPEND_EMPTY_PER_RED);
+    bump_reds(p, (count / APPEND_EMPTY_PER_RED) as i32);
     let iterator = context.iterator.get();
     if is_list(iterator) {
         return 0;
@@ -261,7 +257,7 @@ fn lists_append_onheap(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
     }
     let cells = (alloc_top as usize - alloc_start as usize) / 16;
     p.heap_mut().abi.htop = alloc_top;
-    bump_reds(p, cells / APPEND_ONHEAP_PER_RED);
+    bump_reds(p, (cells / APPEND_ONHEAP_PER_RED) as i32);
     let iterator = context.iterator.get();
     if !is_list(iterator) && iterator != Term::NIL {
         set_result_cdr(context.result_cdr.get(), Term::NIL);
@@ -302,7 +298,7 @@ fn lists_append_alloc(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
         cells_left -= 1;
     }
     let cells = max_cells - cells_left;
-    bump_reds(p, cells / APPEND_ALLOC_PER_RED);
+    bump_reds(p, (cells / APPEND_ALLOC_PER_RED) as i32);
     if !is_list(lookahead) && lookahead != Term::NIL {
         // The incomplete list must be terminated or it leaves a hole in the heap.
         set_result_cdr(context.result_cdr.get(), Term::NIL);
@@ -459,7 +455,7 @@ fn subtract_get_length(
     if !is_list(iterator) && iterator != Term::NIL {
         return -1;
     }
-    bump_reds(p, count / ELEMENTS_PER_RED);
+    bump_reds(p, (count / ELEMENTS_PER_RED) as i32);
     iterator_p.set(iterator);
     count_p.set(count_p.get() + count);
     i32::from(iterator == Term::NIL)
@@ -515,7 +511,7 @@ fn subtract_naive_lhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
         checks += context.lhs_remaining.get().max(1);
         context.iterator.set(next);
     }
-    bump_reds(p, checks.min(budget) / CHECKS_PER_RED);
+    bump_reds(p, (checks.min(budget) / CHECKS_PER_RED) as i32);
     let iterator = context.iterator.get();
     if is_list(iterator) {
         return 0;
@@ -572,7 +568,7 @@ fn subtract_naive_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
                 // No items left to remove: the rest of the result is the rest of the input,
                 // already known to be well-formed.
                 set_result_cdr(context.result_cdr.get(), next);
-                bump_reds(p, budget.min(checks) / CHECKS_PER_RED);
+                bump_reds(p, (budget.min(checks) / CHECKS_PER_RED) as i32);
                 return 1;
             }
             let swap = context.u.element(remaining);
@@ -584,7 +580,7 @@ fn subtract_naive_rhs(p: &mut crate::CP<'_>, context: &SubtractContext) -> i32 {
     }
     // Terminated when trapping too, as erts does.
     set_result_cdr(context.result_cdr.get(), Term::NIL);
-    bump_reds(p, budget.min(checks) / CHECKS_PER_RED);
+    bump_reds(p, (budget.min(checks) / CHECKS_PER_RED) as i32);
     i32::from(!is_list(context.iterator.get()))
 }
 
@@ -793,12 +789,12 @@ pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         }
         let item = cell.head();
         if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
-            bump_reds(p, (reds_left - max_iter / MEMBER_PER_RED) as usize);
+            bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
             return crate::native_hooks::raw(Term::atom(atoms::TRUE));
         }
         list = cell.tail();
     }
-    bump_reds(p, (reds_left - max_iter / MEMBER_PER_RED) as usize);
+    bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
     if list != Term::NIL {
         return bif_badarg(c_p);
     }
@@ -818,9 +814,13 @@ pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64,
         return bif_badarg(c_p);
     }
     // Build the reversal on the unused part of the heap if possible, falling back to
-    // lists_reverse_alloc when it runs out.
-    if p.heap().heap_words_left() > 8 {
-        return lists_reverse_onheap(c_p, i, p, list, tail);
+    // lists_reverse_alloc when it runs out. Compute `HEAP_LIMIT` once for both the
+    // `HeapWordsLeft(p) > 8` check and `lists_reverse_onheap`'s `alloc_end`.
+    debug_assert!(!p.heap().abi.heap.is_null());
+    let alloc_start = p.heap().abi.htop;
+    let heap_limit = p.heap().heap_limit_addr() as *mut u64;
+    if (heap_limit.addr().wrapping_sub(alloc_start.addr()) >> 3) > 8 {
+        return lists_reverse_onheap(c_p, i, p, alloc_start, heap_limit, list, tail);
     }
     lists_reverse_alloc(c_p, i, p, list, tail)
 }
@@ -832,27 +832,21 @@ fn lists_reverse_onheap(
     c_p: *mut ProcessHeader,
     i: u64,
     p: &mut crate::CP<'_>,
-    mut list: Term,
-    mut tail: Term,
+    alloc_start: *mut u64,
+    heap_limit: *mut u64,
+    list: Term,
+    tail: Term,
 ) -> u64 {
     let max_cells = REVERSE_ONHEAP_PER_RED * bif_reds_left(p);
-    let alloc_start = p.heap().abi.htop;
+    debug_assert!(heap_limit >= alloc_start.wrapping_add(2));
     // Don't process more cells than we have reductions for.
     let alloc_end = alloc_start
         .wrapping_add(max_cells * 2)
-        .min((p.heap().heap_limit_addr() as *mut u64).wrapping_sub(2));
-    let mut alloc_top = alloc_start;
-    while alloc_top < alloc_end
-        && let Some(cell) = Cons::list_val(list)
-    {
-        let (head, next) = cell.pair();
-        tail = cons(alloc_top, head, tail);
-        list = next;
-        alloc_top = alloc_top.wrapping_add(2);
-    }
+        .min(heap_limit.wrapping_sub(2));
+    let (alloc_top, list, tail) = reverse_onheap_loop(alloc_start, alloc_end, list, tail);
     let cells = (alloc_top as usize - alloc_start as usize) / 16;
     p.heap_mut().abi.htop = alloc_top;
-    bump_reds(p, cells / REVERSE_ONHEAP_PER_RED);
+    bump_reds(p, (cells / REVERSE_ONHEAP_PER_RED) as i32);
     if list == Term::NIL {
         return crate::native_hooks::raw(tail);
     }
@@ -887,36 +881,23 @@ fn lists_reverse_alloc(
     c_p: *mut ProcessHeader,
     i: u64,
     p: &mut crate::CP<'_>,
-    mut list: Term,
-    mut tail: Term,
+    list: Term,
+    tail: Term,
 ) -> u64 {
     let max_cells = REVERSE_ALLOC_PER_RED * bif_reds_left(p);
-    let mut cells_left = max_cells;
-    let mut lookahead = list;
-    while cells_left != 0
-        && let Some(cell) = Cons::list_val(lookahead)
-    {
-        lookahead = cell.tail();
-        cells_left -= 1;
-    }
+    let (lookahead, cells_left) = reverse_lookahead_loop(list, max_cells);
     let cells = max_cells - cells_left;
-    bump_reds(p, cells / REVERSE_ALLOC_PER_RED);
+    bump_reds(p, (cells / REVERSE_ALLOC_PER_RED) as i32);
     if lookahead != Term::NIL && !is_list(lookahead) {
         return bif_badarg(c_p);
     }
-    let mut alloc_top = p.heap_mut().alloc_halloc(2 * cells);
+    let alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
-    while alloc_top < alloc_end
-        && let Some(cell) = Cons::list_val(list)
-    {
-        let (head, next) = cell.pair();
-        tail = cons(alloc_top, head, tail);
-        list = next;
-        alloc_top = alloc_top.wrapping_add(2);
-    }
+    let (list, tail) = reverse_alloc_loop(alloc_top, alloc_end, list, tail);
     if list == Term::NIL {
         return crate::native_hooks::raw(tail);
     }
+    debug_assert!(cells_left == 0 && (cells == 0 || is_list(tail)));
     lists_reverse_trap(c_p, i, list, tail)
 }
 

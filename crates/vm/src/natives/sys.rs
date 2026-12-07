@@ -143,7 +143,7 @@ pub(crate) extern "C" fn await_exit_trap_0(
     let max_reds = reds;
     let mut state = p.heap().abi.state.load(Ordering::Relaxed);
     crate::proc_create::raw::handle_incoming(p.as_ptr(), &mut state, &mut reds, max_reds, true);
-    crate::process::bump_fcalls(&mut p.heap_mut().abi.fcalls, reds);
+    crate::natives::bif::bump_reds(p, reds.max(0));
     if state & crate::psflg::EXITING != 0 {
         return p.erts_bif_exited().word();
     }
@@ -2647,7 +2647,11 @@ fn system_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, args: &[T
         "microstate_accounting" => set_microstate(p, esdp, args[1]),
         "outstanding_system_requests_limit" => outstanding_limit(p, args[1]),
         "scheduling_statistics" => scheduling_statistics(p, esdp, args[1]),
-        "time_offset" if atom_name(args[1]) == Some("finalize") => crate::atom_cache::put("final"),
+        // Port of erts/emulator/beam/bif.c (system_flag_2, am_time_offset) and
+        // erl_time_sup.c (erts_finalize_time_offset), OTP-29.1.1.
+        "time_offset" if atom_name(args[1]) == Some("finalize") => crate::atom_cache::put(
+            crate::natives::erl_time_sup::erts_finalize_time_offset().as_atom_str(),
+        ),
         "scheduler_bind_type" => {
             // Port of erts/emulator/beam/bif.c:5284 and
             // erts/emulator/beam/erl_cpu_topology.c:714, OTP-29.1.1.
@@ -3156,13 +3160,15 @@ fn heap_min_info(p: &mut crate::CP<'_>, name: arinsal_term::Atom, slot: &AtomicI
     tuple(p, &[Term::atom(name), value])
 }
 
+// Port of erts/emulator/beam/bif.c (system_flag_2, am_backtrace_depth), OTP-29.1.1.
 fn backtrace_depth(p: &mut crate::CP<'_>, value: Term) -> Term {
     let Some(requested) = value.as_small().filter(|n| *n >= 0) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let requested = (requested as usize).min(64);
+    // `MAX_BACKTRACE_SIZE` (error.h).
+    let requested = requested.min(64) as i32;
     let previous = crate::erl_init::set_erts_backtrace_depth(requested);
-    Term::make_small(previous as i64)
+    Term::make_small(i64::from(previous))
 }
 
 // Port of erts/emulator/beam/bif.c (system_flag_2, am_outstanding_system_requests_limit), OTP-29.1.1.

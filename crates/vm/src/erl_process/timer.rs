@@ -146,10 +146,10 @@ impl crate::CP<'_> {
         if tmo == 0 {
             self.heap_mut().abi.flags |= F_TIMO;
         } else {
-            let pos = crate::receive_timeout_pos(tmo);
             self.heap_mut().abi.flags |= F_INSLPQUEUE;
             let c_p = &*self;
             crate::erts_proc_sched_data_ref(self.process(), |esdp| {
+                let pos = crate::receive_timeout_pos(esdp, tmo);
                 c_p.proc_ptr().erts_set_proc_timer_term(esdp, pos)
             })
             .expect("a suspended process resumes on a scheduler thread");

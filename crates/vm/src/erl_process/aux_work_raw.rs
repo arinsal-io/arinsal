@@ -8,7 +8,13 @@ use super::{ErtsAuxWorkData, ErtsSchedulerSleepInfo};
 use std::sync::OnceLock;
 
 #[repr(align(64))]
-struct AlignedAuxWorkData(ErtsAuxWorkData);
+pub(super) struct AlignedAuxWorkData {
+    pub(super) data: ErtsAuxWorkData,
+    /// `awdp->alloc_data`: per-thread delayed-dealloc allocator table.
+    // Port of erts/emulator/beam/erl_process.h:566 (`ErtsAuxWorkData.alloc_data`), OTP-29.1.1:
+    // stored beside `ErtsAuxWorkData` because `arinsal_erts_process` sits below `arinsal_alloc`.
+    pub(super) alloc_data: arinsal_alloc::ErtsThrAllocData,
+}
 
 // SAFETY: the array is initialized before auxiliary threads start. After that only the
 // auxiliary thread registered for an entry's allocator instance can access the entry.
@@ -20,7 +26,10 @@ static ALIGNED_AUX_WORK_DATA: OnceLock<&'static [AlignedAuxWorkData]> = OnceLock
 pub(super) fn init(schedulers: usize, sleep_info: &'static [ErtsSchedulerSleepInfo]) {
     let data = std::iter::once(0)
         .chain(schedulers + 1..sleep_info.len())
-        .map(|tid| AlignedAuxWorkData(ErtsAuxWorkData::new(tid, &sleep_info[tid], 0)))
+        .map(|tid| AlignedAuxWorkData {
+            data: ErtsAuxWorkData::new(tid, &sleep_info[tid], 0),
+            alloc_data: arinsal_alloc::ErtsThrAllocData::new(),
+        })
         .collect();
     assert!(
         ALIGNED_AUX_WORK_DATA.set(Box::leak(data)).is_ok(),
@@ -28,15 +37,20 @@ pub(super) fn init(schedulers: usize, sleep_info: &'static [ErtsSchedulerSleepIn
     );
 }
 
-/// Resolve the auxiliary owner's data from its allocator registration. The two callers are the
-/// registered auxiliary thread's loop and its misc aux work callback.
-pub(super) fn current_aux_work_data(schedulers: usize) -> &'static ErtsAuxWorkData {
+/// Resolve an auxiliary thread's permanent data by its allocator instance index `tid`.
+// Port of erts/emulator/beam/erl_process.c:3180-3181 (`aligned_aux_work_data[id - 1]`),
+// OTP-29.1.1.
+pub(super) fn aux_work_data_for_tid(tid: usize, schedulers: usize) -> &'static AlignedAuxWorkData {
     let data = ALIGNED_AUX_WORK_DATA
         .get()
         .expect("auxiliary thread data is initialized");
-    let tid = arinsal_alloc::thread_alloc_ix();
     let index = if tid == 0 { 0 } else { tid - schedulers };
-    &data[index].0
+    &data[index]
+}
+
+/// Resolve the auxiliary owner's data from its allocator registration.
+pub(super) fn current_aux_work_data(schedulers: usize) -> &'static ErtsAuxWorkData {
+    &aux_work_data_for_tid(arinsal_alloc::thread_alloc_ix(), schedulers).data
 }
 
 // Port of erts/emulator/beam/erl_process.c (handle_misc_aux_work), OTP-29.1.1.

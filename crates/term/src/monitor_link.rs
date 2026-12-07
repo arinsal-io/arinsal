@@ -928,6 +928,14 @@ fn list_links_mut<'a>(node: NodePtr) -> &'a mut ListLinks {
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
+    /// An empty monitor list (`NULL`).
+    pub const fn new() -> Self {
+        Self {
+            first: None,
+            _handles: PhantomData,
+        }
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.first.is_none()
@@ -1220,6 +1228,8 @@ pub enum OriginMonitor {
     Node,
     /// `ERTS_MON_TYPE_NODES`, keyed by the node monitor options word.
     Nodes,
+    /// `ERTS_MON_TYPE_TIME_OFFSET`: monitors `clock_service` for time offset changes.
+    TimeOffset,
     /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
     /// holds the target half.
     PortOrigin,
@@ -1241,6 +1251,7 @@ impl OriginMonitor {
             Self::Resource => node_type::MONITOR_RESOURCE,
             Self::Node => node_type::MONITOR_NODE,
             Self::Nodes => node_type::MONITOR_NODES,
+            Self::TimeOffset => node_type::MONITOR_TIME_OFFSET,
         }
     }
 }
@@ -1905,6 +1916,16 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
         }
     }
 
+    /// Copy the tagged monitor's saved term without removing it, for persistent monitors
+    /// (`ERTS_MON_TYPE_TIME_OFFSET`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_persistent_mon_msg), OTP-29.1.1.
+    pub fn copy_persistent_tag(
+        self,
+    ) -> Option<(Term, Option<arinsal_term::message::NodeFragment>)> {
+        let flags = self.flags();
+        (flags & node_flag::TAG != 0).then(|| raw::monitor_tag::<I, O, S>(self.node, flags).copy())
+    }
+
     pub fn port_name(self) -> Option<arinsal_term::Atom> {
         (self.flags() & node_flag::NAME != 0)
             .then(|| raw::monitor_ext_name::<I, O, S>(self.node).term().as_atom())
@@ -1977,6 +1998,7 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
             },
             node_type::MONITOR_ALIAS => OriginMonitor::Alias,
             node_type::MONITOR_RESOURCE => OriginMonitor::Resource,
+            node_type::MONITOR_TIME_OFFSET => OriginMonitor::TimeOffset,
             _ => return None,
         })
     }

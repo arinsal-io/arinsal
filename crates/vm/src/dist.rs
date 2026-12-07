@@ -322,10 +322,7 @@ fn suspend_nodeup(
     )
 }
 
-/// `BUMP_REDS(p, gc)` (bif.h): charge `reds` to the running BIF's process.
-fn bump_reds(p: &mut crate::CP<'_>, reds: i32) {
-    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.saturating_sub(reds).max(0);
-}
+use crate::natives::bif::bump_reds;
 
 /// An auto-connect entry may still be idle when the accept side commits: it becomes pending.
 fn promote_pending(entry: &mut node_tables::NodeEntry) {
@@ -2096,6 +2093,7 @@ pub(crate) fn send_nodes_monitor_events(events: Vec<node_tables::NodesMonitorEve
             .expect("a nodes monitor message converts to a term");
         let words = arinsal_term::size_object(term);
         let signal = crate::Signal::PersistentMonitorMessage {
+            kind: crate::monitor_link::node_type::MONITOR_NODES,
             key: event.key,
             message: Term::NIL,
         };
@@ -2109,6 +2107,7 @@ pub(crate) fn send_nodes_monitor_events(events: Vec<node_tables::NodesMonitorEve
             words,
         );
         node.payload = crate::Signal::PersistentMonitorMessage {
+            kind: crate::monitor_link::node_type::MONITOR_NODES,
             key: event.key,
             message,
         };
@@ -3303,7 +3302,7 @@ fn dsig_initial_reds(process: &Process) -> i64 {
 /// `BUMP_REDS(c_p, (initial_reds - ctx->reds) / TERM_TO_BINARY_LOOP_FACTOR)`.
 fn dsig_bump_reds(p: &mut crate::CP<'_>, initial_reds: i64, reds: i64) {
     let bump = ((initial_reds - reds) / DSIG_LOOP_FACTOR).clamp(0, i64::from(i32::MAX)) as i32;
-    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.saturating_sub(bump).max(0);
+    bump_reds(p, bump);
 }
 
 impl std::fmt::Debug for DsigSendContext {

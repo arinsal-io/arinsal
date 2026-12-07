@@ -215,7 +215,8 @@ fn get_timeout(resolution: i64, timeout_time: i64) -> i64 {
     if timeout_time == ERTS_POLL_INF_TIMEOUT {
         return -1;
     }
-    let diff_time = timeout_time.saturating_sub(crate::erl_time_sup::monotonic_time_raw_nanos());
+    let diff_time =
+        timeout_time.saturating_sub(crate::erl_time_sup::erts_get_monotonic_time_opt(None));
     if diff_time <= 0 {
         return 0;
     }
@@ -476,7 +477,7 @@ pub fn erts_poll_wait(
         let res = control.check_fd_events(wait_buffer, timeout_time);
         if !matches!(res, Ok(0))
             || timeout_time == ERTS_POLL_NO_TIMEOUT
-            || crate::erl_time_sup::monotonic_time_raw_nanos() >= timeout_time
+            || crate::erl_time_sup::erts_get_monotonic_time_opt(None) >= timeout_time
         {
             break res;
         }
@@ -757,17 +758,24 @@ mod wakeup_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_wait_sleeps_on_the_timerfd() {
+        crate::erl_time_sup::erts_init_sys_time_sup();
+        crate::erl_time_sup::erts_init_time_sup(
+            true,
+            crate::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp,
+        );
+        crate::erl_time_sup::erts_late_init_time_sup();
         let (pollset, mut wait) = erts_poll_init(-1).unwrap();
-        let start = crate::erl_time_sup::monotonic_time_raw_nanos();
+        let start = crate::erl_time_sup::erts_get_monotonic_time_opt(None);
         let timeout_time = start + 3_000_000;
         let mut res = pollset.control.check_fd_events(&mut wait, timeout_time);
-        while matches!(res, Ok(0)) && crate::erl_time_sup::monotonic_time_raw_nanos() < timeout_time
+        while matches!(res, Ok(0))
+            && crate::erl_time_sup::erts_get_monotonic_time_opt(None) < timeout_time
         {
             res = pollset.control.check_fd_events(&mut wait, timeout_time);
         }
         assert_eq!(res.unwrap(), 0);
         assert!(wait.events.is_empty());
-        assert!(crate::erl_time_sup::monotonic_time_raw_nanos() >= timeout_time);
+        assert!(crate::erl_time_sup::erts_get_monotonic_time_opt(None) >= timeout_time);
         let armed = rustix::time::timerfd_gettime(&pollset.control.timer_fd).unwrap();
         assert_eq!((armed.it_value.tv_sec, armed.it_value.tv_nsec), (0, 0));
         let timer_fd = pollset.control.timer_fd.as_raw_fd();
@@ -1252,7 +1260,7 @@ mod fallback {
             let res = raw::select_poll(fds, super::get_timeout_timeval(timeout_time));
             if res != 0
                 || timeout_time == super::ERTS_POLL_NO_TIMEOUT
-                || crate::erl_time_sup::monotonic_time_raw_nanos() >= timeout_time
+                || crate::erl_time_sup::erts_get_monotonic_time_opt(None) >= timeout_time
             {
                 break res;
             }

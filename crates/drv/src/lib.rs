@@ -1,5 +1,5 @@
-//! erts services below the process and port core that crates under `arinsal_vm` use:
-//! the misc aux work queue (erl_process.c), `ErtsThrQ` (erl_thr_queue.c) and the
+//! erts services below the process and port core that crates under `arinsal_vm` use: the
+//! driver thread interface (erl_drv_thread.c), the misc aux work queue (erl_process.c), `ErtsThrQ` (erl_thr_queue.c) and the
 //! `erl_errno_id` names (erl_errno_str.c). The port, driver ABI and port-task code live in
 //! `arinsal_vm::drv` next to the process struct and run queues they call into.
 // Port of erts/emulator/beam/erl_errno_str.c, erl_thr_queue.c, OTP-29.1.1.
@@ -14,6 +14,7 @@ fn start_test_allocators() {
     });
 }
 
+pub mod erl_drv_thread;
 pub mod erl_io_queue;
 pub mod misc_aux_work;
 pub mod thr_queue;

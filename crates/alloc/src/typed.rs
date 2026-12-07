@@ -152,6 +152,18 @@ impl ErtsAlcType {
     pub const XPORTS_LIST: Self = Self::named("XPORTS_LIST");
     /// Driver binary payloads (`ERTS_ALC_T_DRV_BINARY`).
     pub const DRV_BINARY: Self = Self::named("DRV_BINARY");
+    /// `ErlDrvThreadOpts` (`ERTS_ALC_T_DRV_THR_OPTS`).
+    pub const DRV_THR_OPTS: Self = Self::named("DRV_THR_OPTS");
+    /// `struct ErlDrvTid_` (`ERTS_ALC_T_DRV_TID`).
+    pub const DRV_TID: Self = Self::named("DRV_TID");
+    /// `ErlDrvMutex` (`ERTS_ALC_T_DRV_MTX`).
+    pub const DRV_MTX: Self = Self::named("DRV_MTX");
+    /// `ErlDrvCond` (`ERTS_ALC_T_DRV_CND`).
+    pub const DRV_CND: Self = Self::named("DRV_CND");
+    /// `ErlDrvRWLock` (`ERTS_ALC_T_DRV_RWLCK`).
+    pub const DRV_RWLCK: Self = Self::named("DRV_RWLCK");
+    /// Driver thread specific data (`ERTS_ALC_T_DRV_TSD`).
+    pub const DRV_TSD: Self = Self::named("DRV_TSD");
     /// Loaded module entries (`ERTS_ALC_T_MODULE`).
     pub const MODULE: Self = Self::named("MODULE");
     /// Module table indexes and hash buckets (`ERTS_ALC_T_MODULE_TABLE`).
@@ -2450,7 +2462,7 @@ fn msg_allocators() -> Result<&'static ThreadSpecificAllocators, AllocError> {
 pub fn drain_owned_deallocations(instance: usize) -> usize {
     let mut total = 0;
     for_each_allocator(|allocators| {
-        if instance < allocators.instance_count() {
+        if allocators.has_delayed_dealloc() && instance < allocators.instance_count() {
             total += allocators.drain_deallocations(instance).unwrap_or(0);
         }
     });
@@ -2462,7 +2474,7 @@ pub fn drain_owned_deallocations(instance: usize) -> usize {
 pub fn flush_owned_deallocations(instance: usize) -> crate::DdStatus {
     let mut total = crate::DdStatus::default();
     for_each_allocator(|allocators| {
-        if instance < allocators.instance_count() {
+        if allocators.has_delayed_dealloc() && instance < allocators.instance_count() {
             let status = allocators.flush_deallocations(instance).unwrap_or_default();
             total.more_work |= status.more_work;
             total.need_thr_progress |= status.need_thr_progress;
@@ -2474,15 +2486,16 @@ pub fn flush_owned_deallocations(instance: usize) -> crate::DdStatus {
     total
 }
 
-/// Runs a bounded number of delayed frees of scheduler instance `instance` for every allocator.
-/// Reports any remaining frees and their earliest pending thread-progress epoch.
+/// Runs a bounded number of delayed frees of scheduler instance `instance` for every
+/// delayed-dealloc allocator. Reports any remaining frees and their earliest pending
+/// thread-progress epoch.
 ///
 /// Port of `erts_alloc_handle_delayed_dealloc`, OTP-29.1.1, as run by the owner's aux work after
 /// [`notify_owner`](crate::notify_owner).
 pub fn handle_owner_work(instance: usize) -> crate::DdStatus {
     let mut total = crate::DdStatus::default();
     for_each_allocator(|allocators| {
-        if instance < allocators.instance_count() {
+        if allocators.has_delayed_dealloc() && instance < allocators.instance_count() {
             let _ = allocators.handle_owner_work(instance, &mut total);
         }
     });
@@ -2966,5 +2979,89 @@ mod tests {
         assert_eq!(block.size(), 64);
         assert_eq!(block.apparent_size(), 8);
         assert_eq!(block.as_slice()[3], 64);
+    }
+
+    /// Port of `erts_alloc_register_scheduler` / `erts_alloc_register_delayed_dealloc_handler_thread`
+    /// (`erl_alloc.c:1927-1971`), OTP-29.1.1: `deallctr[]` contains only `tspec->enabled && tspec->dd`
+    /// allocators (not `temp_alloc` or `literal_alloc` or disabled `test_alloc`), and drains queued
+    /// cross-thread frees for both scheduler and aux threads.
+    #[test]
+    fn deallctr_registers_only_dd_allocators_and_drains_foreign_frees() {
+        use super::{ErtsAlcType, allocator_for, erts_alloc_fnf, erts_free};
+        use crate::instances::{
+            ErtsThrAllocData, ThreadKind, erts_alloc_handle_delayed_dealloc,
+            erts_alloc_register_delayed_dealloc_handler_thread, erts_alloc_register_scheduler,
+        };
+
+        configure(1, 0).unwrap();
+        arinsal_erts_process::ssi::init_sched_sleep_info(1, 0);
+        let expected = [
+            "sl_alloc",
+            "std_alloc",
+            "ll_alloc",
+            "eheap_alloc",
+            "ets_alloc",
+            "fix_alloc",
+            "binary_alloc",
+            "driver_alloc",
+        ];
+
+        // Aux thread (instance 0) registers only the 8 DD-enabled allocators.
+        let aux_names = std::thread::spawn(|| {
+            let alloc_data = ErtsThrAllocData::new();
+            erts_alloc_register_delayed_dealloc_handler_thread(&alloc_data, 0);
+            assert!(alloc_data.is_delayed_dealloc_handler());
+            assert_eq!(alloc_data.alc_ix(), 0);
+            let names = alloc_data.registered_deallctr_names();
+            let status = erts_alloc_handle_delayed_dealloc(&alloc_data);
+            assert!(!status.more_work);
+            assert!(!status.need_thr_progress);
+            names
+        })
+        .join()
+        .unwrap();
+        similar_asserts::assert_eq!(aux_names, expected);
+
+        // Dirty scheduler registers no delayed-dealloc allocators.
+        let dirty_names = std::thread::spawn(|| {
+            let alloc_data = ErtsThrAllocData::new();
+            erts_alloc_register_scheduler(ThreadKind::DirtyIo(1), &alloc_data).unwrap();
+            assert!(!alloc_data.is_delayed_dealloc_handler());
+            assert_eq!(alloc_data.alc_ix(), 0);
+            alloc_data.registered_deallctr_names()
+        })
+        .join()
+        .unwrap();
+        similar_asserts::assert_eq!(dirty_names, Vec::<&str>::new());
+
+        // Normal scheduler registers the 8 DD-enabled allocators and drains foreign frees.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            crate::test_progress::register_current();
+            let alloc_data = ErtsThrAllocData::new();
+            let ix = erts_alloc_register_scheduler(ThreadKind::Scheduler(1), &alloc_data).unwrap();
+            assert!(alloc_data.is_delayed_dealloc_handler());
+            assert_eq!(alloc_data.alc_ix(), ix);
+            similar_asserts::assert_eq!(alloc_data.registered_deallctr_names(), expected);
+            let ptr = erts_alloc_fnf(ErtsAlcType::DRV, 64).unwrap();
+            tx.send(ptr.as_ptr() as usize).unwrap();
+            done_rx.recv().unwrap();
+            let drv = allocator_for(ErtsAlcType::DRV).unwrap();
+            assert_eq!(drv.pending_deallocations(ix), 1);
+            for _ in 0..8 {
+                let _ = erts_alloc_handle_delayed_dealloc(&alloc_data);
+                if drv.pending_deallocations(ix) == 0 {
+                    break;
+                }
+                crate::test_progress::advance();
+            }
+            assert_eq!(drv.pending_deallocations(ix), 0);
+        });
+        let addr = rx.recv().unwrap();
+        let ptr = std::ptr::NonNull::new(addr as *mut u8).unwrap();
+        erts_free(ErtsAlcType::DRV, ptr);
+        done_tx.send(()).unwrap();
+        owner.join().unwrap();
     }
 }

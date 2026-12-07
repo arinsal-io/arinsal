@@ -27,12 +27,8 @@ pub fn do_send_logger_message(
     format: &str,
     args: impl FnOnce(&mut TermBuilder<ProcessHeap>) -> Term,
 ) {
-    // `ts = ERTS_MONOTONIC_TO_USEC(erts_os_system_time())`.
-    let ts: i64 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_micros())
-        .try_into()
-        .unwrap_or(i64::MAX);
+    // `ts = ERTS_MONOTONIC_TO_USEC(erts_os_system_time())` (utils.c:792).
+    let ts: i64 = arinsal_erts_process::erl_time_sup::erts_os_system_time() / 1_000;
     let mut heap = ProcessHeap::with_words(format.len() * 2 + 512);
     let event = (|| {
         let mut builder = TermBuilder::new(&mut heap);

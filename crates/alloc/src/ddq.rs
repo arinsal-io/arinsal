@@ -68,6 +68,7 @@ pub struct DdStatus {
 
 impl DdStatus {
     // Port of erl_alloc_util.c (store_earliest_thr_prgr), OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn store_earliest_thr_prgr(&mut self, value: u64) {
         if self
             .earliest_thr_progress
@@ -227,6 +228,7 @@ impl DdHead {
     }
 
     /// Whether blocks wait before `unref_end` (`ddq->head.first != ddq->head.unref_end`).
+    #[inline(always)]
     pub(crate) fn has_dequeueable(&self) -> bool {
         self.first != self.unref_end
     }
@@ -234,6 +236,7 @@ impl DdHead {
     /// Port of `ddq_dequeue`: the payload address of the next block that no producer can still
     /// reach, or `None`.
     #[allow(unsafe_code)]
+    #[inline(always)]
     pub(crate) fn dequeue(&mut self, tail: &DdTail) -> Option<usize> {
         if self.first == self.unref_end {
             return None;
@@ -262,13 +265,19 @@ impl DdHead {
     /// Port of `ddq_check_incoming`: moves `unref_end` forward when the producers that could
     /// reference the nodes before it are gone. Returns whether blocks still wait for thread
     /// progress (the `need_thr_progress` result).
+    #[inline(always)]
     pub(crate) fn check_incoming(&mut self, tail: &DdTail) -> bool {
         let marker = tail.marker_address();
-        let mut ilast = tail.last.load(Ordering::Relaxed);
+        let ilast = tail.last.load(Ordering::Relaxed);
         if ilast == marker && self.first == marker {
             // Nothing more to do...
             return false;
         }
+        self.check_incoming_nonempty(tail, ilast)
+    }
+
+    #[inline(never)]
+    fn check_incoming_nonempty(&mut self, tail: &DdTail, mut ilast: usize) -> bool {
         if self.next_thr_progress_reached || has_reached_value(self.next_thr_progress) {
             self.next_thr_progress_reached = true;
             let um_refc_ix = self.next_um_refc_ix;
@@ -290,6 +299,7 @@ impl DdHead {
     }
 
     // Port of erl_alloc_util.c (store_earliest_thr_prgr), OTP-29.1.1.
+    #[inline(always)]
     pub(crate) fn store_earliest_thr_prgr(&self, status: &mut DdStatus) {
         status.need_thr_progress = true;
         if !self.next_thr_progress_reached {

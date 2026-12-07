@@ -73,37 +73,22 @@ fn with_callback_socket(data: *mut c_void, visit: impl FnOnce(&super::Sock)) {
     }
 }
 
-/// Opaque `ErlNifMutex` (`enif_mutex_*` → `erl_drv_mutex_*`).
-// Port of erts/emulator/beam/erl_nif.c (enif_mutex_create), OTP-29.1.1.
-#[repr(C)]
-pub(crate) struct ErlNifMutex {
-    _opaque: [u8; 0],
-}
-
-unsafe extern "C" {
-    fn enif_mutex_create(name: *mut std::ffi::c_char) -> *mut ErlNifMutex;
-    fn enif_mutex_destroy(mtx: *mut ErlNifMutex);
-    fn enif_mutex_lock(mtx: *mut ErlNifMutex);
-    fn enif_mutex_unlock(mtx: *mut ErlNifMutex);
-}
+pub(crate) use arinsal_nif::ErlNifMutex;
 
 /// `MCREATE(N)` = `enif_mutex_create(N)`.
+// Port of erts/emulator/nifs/common/socket_int.h (MCREATE), OTP-29.1.1.
 pub(crate) fn mcreate(name: &std::ffi::CStr) -> *mut ErlNifMutex {
-    // SAFETY: `enif_mutex_create` copies `name` and returns a heap mutex.
-    unsafe { enif_mutex_create(name.as_ptr().cast_mut()) }
+    arinsal_nif::enif_mutex_create(name.as_ptr().cast_mut())
 }
 
 /// `MLOCK(M)` = `enif_mutex_lock(M)`.
 pub(crate) fn mlock(mtx: *mut ErlNifMutex) {
-    // SAFETY: `mtx` is a live mutex from `mcreate`: a descriptor mutex lives until `esock_dtor`,
-    // which runs with exclusive access, and the global mutexes are never destroyed.
-    unsafe { enif_mutex_lock(mtx) }
+    arinsal_nif::enif_mutex_lock(mtx);
 }
 
 /// `MUNLOCK(M)` = `enif_mutex_unlock(M)`.
 pub(crate) fn munlock(mtx: *mut ErlNifMutex) {
-    // SAFETY: the calling thread holds `mtx`, locked by `mlock`.
-    unsafe { enif_mutex_unlock(mtx) }
+    arinsal_nif::enif_mutex_unlock(mtx);
 }
 
 /// `sysconf(_SC_IOV_MAX)`, `data.iov_max`.
@@ -154,8 +139,7 @@ pub(crate) fn each_protoent(mut visit: impl FnMut(&[u8], &[&[u8]], c_int)) {
 pub(crate) fn destroy_mutexes(desc: &mut ESockDescriptor) {
     for mtx in [&mut desc.write_mtx, &mut desc.read_mtx] {
         if !mtx.is_null() {
-            // SAFETY: the destructor owns the payload; no other thread holds this mutex.
-            unsafe { enif_mutex_destroy(*mtx) };
+            arinsal_nif::enif_mutex_destroy(*mtx);
             *mtx = ptr::null_mut();
         }
     }

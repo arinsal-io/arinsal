@@ -10,8 +10,13 @@ mod tests;
 use std::ffi::{CStr, c_int, c_void};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use arinsal_nif::{ErlNifEntry, ErlNifEnv, ErlNifFunc};
+use arinsal_nif::{
+    ERL_NIF_DIRTY_JOB_CPU_BOUND, ERL_NIF_RT_CREATE, ERL_NIF_THR_NORMAL_SCHEDULER, ErlNifEntry,
+    ErlNifEnv, ErlNifFunc,
+};
 use arinsal_term::Term;
+
+const FIND_NIF_RESCHEDULE_SIZE: usize = 1 << 20;
 
 static BUFFER_RESOURCE_TYPE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static AM_OK: AtomicU64 = AtomicU64::new(0);
@@ -24,7 +29,7 @@ static AM_OUT_OF_MEMORY: AtomicU64 = AtomicU64::new(0);
 static AM_NOT_FOUND: AtomicU64 = AtomicU64::new(0);
 
 /// `nif_funcs`.
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:65-75 (nif_funcs), OTP-29.1.1.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:86-96 (nif_funcs), OTP-29.1.1.
 static NIF_FUNCS: [ErlNifFunc; 9] = [
     ErlNifFunc::new(c"new", 0, new_nif, 0),
     ErlNifFunc::new(c"size", 1, size_nif, 0),
@@ -38,7 +43,7 @@ static NIF_FUNCS: [ErlNifFunc; 9] = [
 ];
 
 /// `ERL_NIF_INIT(prim_buffer, nif_funcs, load, NULL, upgrade, unload)`.
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:77 (ERL_NIF_INIT), OTP-29.1.1.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:98 (ERL_NIF_INIT), OTP-29.1.1.
 static ENTRY: ErlNifEntry = ErlNifEntry::new(
     c"prim_buffer",
     &NIF_FUNCS,
@@ -64,7 +69,7 @@ const LOAD_ATOMS: [(&CStr, &AtomicU64); 8] = [
 ];
 
 /// The atoms and `gc_buffer` resource type shared by the callbacks.
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:97-105 (load), OTP-29.1.1.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:102-122 (load), OTP-29.1.1.
 extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _load_info: Term) -> c_int {
     for (name, atom) in LOAD_ATOMS {
         atom.store(
@@ -78,7 +83,7 @@ extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _load_info:
         std::ptr::null(),
         c"gc_buffer".as_ptr(),
         Some(raw::gc_buffer),
-        1, // ERL_NIF_RT_CREATE
+        ERL_NIF_RT_CREATE,
         &mut tried,
     );
     BUFFER_RESOURCE_TYPE.store(resource_type, Ordering::Release);
@@ -87,11 +92,11 @@ extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _load_info:
 }
 
 /// `prim_buffer` has no unload work.
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:108-111 (unload), OTP-29.1.1.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:124-127 (unload), OTP-29.1.1.
 extern "C" fn unload(_env: *mut ErlNifEnv, _priv_data: *mut c_void) {}
 
 /// A buffer resource type can only be reinitialized from empty private data.
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:114-129 (upgrade), OTP-29.1.1.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:129-144 (upgrade), OTP-29.1.1.
 extern "C" fn upgrade(
     env: *mut ErlNifEnv,
     priv_data: *mut *mut c_void,
@@ -105,6 +110,16 @@ extern "C" fn upgrade(
         return -1;
     }
     0
+}
+
+fn get_uint64(env: *mut ErlNifEnv, term: Term) -> Option<u64> {
+    let mut value = 0;
+    (arinsal_nif::enif_get_uint64(env, term, &mut value) != 0).then_some(value)
+}
+
+fn get_int(env: *mut ErlNifEnv, term: Term) -> Option<c_int> {
+    let mut value = 0;
+    (arinsal_nif::enif_get_int(env, term, &mut value) != 0).then_some(value)
 }
 
 // Port of erts/emulator/nifs/common/prim_buffer_nif.c:252-276 (new_nif), OTP-29.1.1.
@@ -140,7 +155,7 @@ extern "C" fn copying_read_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Te
     let Some([term, size_term]) = raw::args(argc, argv) else {
         return arinsal_nif::enif_make_badarg(env);
     };
-    let Some(size) = raw::get_uint64(env, *size_term) else {
+    let Some(size) = get_uint64(env, *size_term) else {
         return arinsal_nif::enif_make_badarg(env);
     };
     let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
@@ -176,7 +191,7 @@ extern "C" fn write_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> 
         {
             return arinsal_nif::enif_raise_exception(env, raw::atom(&AM_OUT_OF_MEMORY));
         }
-        if tail != Term::NIL {
+        if arinsal_nif::enif_is_empty_list(env, tail) == 0 {
             return raw::schedule_nif(env, c"write".as_ptr(), 0, write_nif, [*term, tail]);
         }
         raw::atom(&AM_OK)
@@ -206,7 +221,7 @@ extern "C" fn skip_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> T
     let Some([term, size_term]) = raw::args(argc, argv) else {
         return arinsal_nif::enif_make_badarg(env);
     };
-    let Some(size) = raw::get_uint64(env, *size_term) else {
+    let Some(size) = get_uint64(env, *size_term) else {
         return arinsal_nif::enif_make_badarg(env);
     };
     let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
@@ -223,12 +238,12 @@ extern "C" fn skip_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> T
     raw::atom(&AM_OK)
 }
 
-// Port of erts/emulator/nifs/common/prim_buffer_nif.c:415-487 (find_nif), OTP-29.1.1.
+// Port of erts/emulator/nifs/common/prim_buffer_nif.c:415-485 (find_nif), OTP-29.1.1.
 extern "C" fn find_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
     let Some([term, needle_term]) = raw::args(argc, argv) else {
         return arinsal_nif::enif_make_badarg(env);
     };
-    let Some(needle) = raw::get_int(env, *needle_term) else {
+    let Some(needle) = get_int(env, *needle_term) else {
         return arinsal_nif::enif_make_badarg(env);
     };
     let Some(buffer) = raw::get_buffer(env, *term, BUFFER_RESOURCE_TYPE.load(Ordering::Acquire))
@@ -242,17 +257,20 @@ extern "C" fn find_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> T
         return arinsal_nif::enif_make_badarg(env);
     }
     let size = raw::queue_size(buffer);
-    if size > (1 << 20) / 100 && raw::thread_type() == 1 {
-        if size >= 1 << 20 {
+    if size > FIND_NIF_RESCHEDULE_SIZE / 100 && raw::thread_type() == ERL_NIF_THR_NORMAL_SCHEDULER {
+        if size >= FIND_NIF_RESCHEDULE_SIZE {
             return raw::schedule_nif(
                 env,
                 c"find".as_ptr(),
-                arinsal_nif::ERL_NIF_DIRTY_JOB_CPU_BOUND as c_int,
+                ERL_NIF_DIRTY_JOB_CPU_BOUND as c_int,
                 find_nif,
                 [*term, *needle_term],
             );
         }
-        raw::consume_timeslice(env, ((size * 100) / (1 << 20)) as c_int);
+        arinsal_nif::enif_consume_timeslice(
+            env,
+            ((size * 100) / FIND_NIF_RESCHEDULE_SIZE) as c_int,
+        );
     }
     match raw::find_byte(buffer, needle as u8) {
         Some(index) => {

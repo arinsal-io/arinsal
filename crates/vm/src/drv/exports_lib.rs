@@ -6,9 +6,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::exports::driver_output2;
@@ -16,6 +15,9 @@ use crate::drv::termspec::{self, NIL};
 use crate::drv::{
     ErlDrvMonitor, ErlIOVec, SysIOVec, VecPart, ddll_error, dl_close, dl_open, dl_sym, layout, mem,
     port_of, threads,
+};
+use arinsal_drv::erl_drv_thread::{
+    self, ErlDrvCond, ErlDrvMutex, ErlDrvRWLock, ErlDrvThreadFunc, ErlDrvThreadOpts, ErlDrvTid,
 };
 use arinsal_drv::erl_io_queue::ErtsIOVec;
 
@@ -182,58 +184,6 @@ fn system_info(sip: *mut ErlDrvSysInfo, si_size: usize) {
         )
     {
         info.dirty_scheduler_support = 1;
-    }
-}
-
-/// `ERTS_NAPI_TIME_ERROR__`.
-const TIME_ERROR: i64 = i64::MIN;
-
-fn unit_frequency(unit: c_int) -> Option<i128> {
-    match unit {
-        0 => Some(1),
-        1 => Some(1_000),
-        2 => Some(1_000_000),
-        3 => Some(1_000_000_000),
-        _ => None,
-    }
-}
-
-fn scale(nanos: i128, unit: c_int) -> i64 {
-    unit_frequency(unit).map_or(TIME_ERROR, |freq| {
-        i64::try_from(nanos.div_euclid(1_000_000_000 / freq)).unwrap_or(TIME_ERROR)
-    })
-}
-
-/// Port of erl_time_sup.c:2461 (erts_napi_convert_time_unit).
-fn convert_time_unit(val: i64, from: c_int, to: c_int) -> i64 {
-    let (Some(from), Some(to)) = (unit_frequency(from), unit_frequency(to)) else {
-        return TIME_ERROR;
-    };
-    if to >= from {
-        return val.wrapping_mul((to / from) as i64);
-    }
-    let denom = (from / to) as i64;
-    if val >= 0 {
-        val / denom
-    } else {
-        (val - (denom - 1)) / denom
-    }
-}
-
-/// Port of io.c:6951 (driver_get_now): a `now()`-style strictly increasing timestamp.
-fn now_micros() -> u64 {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
-    let mut last = LAST.load(Ordering::Acquire);
-    loop {
-        let next = wall.max(last + 1);
-        match LAST.compare_exchange(last, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return next,
-            Err(seen) => last = seen,
-        }
     }
 }
 
@@ -512,189 +462,189 @@ export! {
         system_info(sip, si_size);
     }
 
-    /// Port of erl_drv_thread.c:154 (erl_drv_mutex_create).
-    fn erl_drv_mutex_create(name: *mut c_char) -> *mut c_void {
-        threads::mutex_create(name)
+    /// Port of erl_drv_thread.c (erl_drv_mutex_create).
+    fn erl_drv_mutex_create(name: *mut c_char) -> *mut ErlDrvMutex {
+        erl_drv_thread::erl_drv_mutex_create(name)
     }
 
-    /// Port of erl_drv_thread.c:184 (erl_drv_mutex_destroy).
-    fn erl_drv_mutex_destroy(mutex: *mut c_void) {
-        threads::mutex_destroy(mutex);
+    /// Port of erl_drv_thread.c (erl_drv_mutex_destroy).
+    fn erl_drv_mutex_destroy(mutex: *mut ErlDrvMutex) {
+        erl_drv_thread::erl_drv_mutex_destroy(mutex);
     }
 
-    /// Port of erl_drv_thread.c:198 (erl_drv_mutex_name).
-    fn erl_drv_mutex_name(mutex: *mut c_void) -> *mut c_char {
-        threads::mutex_name(mutex)
+    /// Port of erl_drv_thread.c (erl_drv_mutex_name).
+    fn erl_drv_mutex_name(mutex: *mut ErlDrvMutex) -> *mut c_char {
+        erl_drv_thread::erl_drv_mutex_name(mutex)
     }
 
-    /// Port of erl_drv_thread.c:204 (erl_drv_mutex_trylock).
-    fn erl_drv_mutex_trylock(mutex: *mut c_void) -> c_int {
-        threads::mutex_trylock(mutex)
+    /// Port of erl_drv_thread.c (erl_drv_mutex_trylock).
+    fn erl_drv_mutex_trylock(mutex: *mut ErlDrvMutex) -> c_int {
+        erl_drv_thread::erl_drv_mutex_trylock(mutex)
     }
 
-    /// Port of erl_drv_thread.c:220 (erl_drv_mutex_lock).
-    fn erl_drv_mutex_lock(mutex: *mut c_void) {
-        threads::mutex_lock(mutex);
+    /// Port of erl_drv_thread.c (erl_drv_mutex_lock).
+    fn erl_drv_mutex_lock(mutex: *mut ErlDrvMutex) {
+        erl_drv_thread::erl_drv_mutex_lock(mutex);
     }
 
-    /// Port of erl_drv_thread.c:237 (erl_drv_mutex_unlock).
-    fn erl_drv_mutex_unlock(mutex: *mut c_void) {
-        threads::mutex_unlock(mutex);
+    /// Port of erl_drv_thread.c (erl_drv_mutex_unlock).
+    fn erl_drv_mutex_unlock(mutex: *mut ErlDrvMutex) {
+        erl_drv_thread::erl_drv_mutex_unlock(mutex);
     }
 
-    /// Port of erl_drv_thread.c:251 (erl_drv_cond_create).
-    fn erl_drv_cond_create(name: *mut c_char) -> *mut c_void {
-        threads::cond_create(name)
+    /// Port of erl_drv_thread.c (erl_drv_cond_create).
+    fn erl_drv_cond_create(name: *mut c_char) -> *mut ErlDrvCond {
+        erl_drv_thread::erl_drv_cond_create(name)
     }
 
-    /// Port of erl_drv_thread.c:274 (erl_drv_cond_destroy).
-    fn erl_drv_cond_destroy(cond: *mut c_void) {
-        threads::cond_destroy(cond);
+    /// Port of erl_drv_thread.c (erl_drv_cond_destroy).
+    fn erl_drv_cond_destroy(cond: *mut ErlDrvCond) {
+        erl_drv_thread::erl_drv_cond_destroy(cond);
     }
 
-    /// Port of erl_drv_thread.c:283 (erl_drv_cond_name).
-    fn erl_drv_cond_name(cond: *mut c_void) -> *mut c_char {
-        threads::cond_name(cond)
+    /// Port of erl_drv_thread.c (erl_drv_cond_name).
+    fn erl_drv_cond_name(cond: *mut ErlDrvCond) -> *mut c_char {
+        erl_drv_thread::erl_drv_cond_name(cond)
     }
 
-    /// Port of erl_drv_thread.c:289 (erl_drv_cond_signal).
-    fn erl_drv_cond_signal(cond: *mut c_void) {
-        threads::cond_signal(cond);
+    /// Port of erl_drv_thread.c (erl_drv_cond_signal).
+    fn erl_drv_cond_signal(cond: *mut ErlDrvCond) {
+        erl_drv_thread::erl_drv_cond_signal(cond);
     }
 
-    /// Port of erl_drv_thread.c:297 (erl_drv_cond_broadcast).
-    fn erl_drv_cond_broadcast(cond: *mut c_void) {
-        threads::cond_broadcast(cond);
+    /// Port of erl_drv_thread.c (erl_drv_cond_broadcast).
+    fn erl_drv_cond_broadcast(cond: *mut ErlDrvCond) {
+        erl_drv_thread::erl_drv_cond_broadcast(cond);
     }
 
-    /// Port of erl_drv_thread.c:306 (erl_drv_cond_wait).
-    fn erl_drv_cond_wait(cond: *mut c_void, mutex: *mut c_void) {
-        threads::cond_wait(cond, mutex);
+    /// Port of erl_drv_thread.c (erl_drv_cond_wait).
+    fn erl_drv_cond_wait(cond: *mut ErlDrvCond, mutex: *mut ErlDrvMutex) {
+        erl_drv_thread::erl_drv_cond_wait(cond, mutex);
     }
 
-    /// Port of erl_drv_thread.c:327 (erl_drv_rwlock_create).
-    fn erl_drv_rwlock_create(name: *mut c_char) -> *mut c_void {
-        threads::rwlock_create(name)
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_create).
+    fn erl_drv_rwlock_create(name: *mut c_char) -> *mut ErlDrvRWLock {
+        erl_drv_thread::erl_drv_rwlock_create(name)
     }
 
-    /// Port of erl_drv_thread.c:352 (erl_drv_rwlock_destroy).
-    fn erl_drv_rwlock_destroy(lock: *mut c_void) {
-        threads::rwlock_destroy(lock);
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_destroy).
+    fn erl_drv_rwlock_destroy(lock: *mut ErlDrvRWLock) {
+        erl_drv_thread::erl_drv_rwlock_destroy(lock);
     }
 
-    /// Port of erl_drv_thread.c:365 (erl_drv_rwlock_name).
-    fn erl_drv_rwlock_name(lock: *mut c_void) -> *mut c_char {
-        threads::rwlock_name(lock)
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_name).
+    fn erl_drv_rwlock_name(lock: *mut ErlDrvRWLock) -> *mut c_char {
+        erl_drv_thread::erl_drv_rwlock_name(lock)
     }
 
-    /// Port of erl_drv_thread.c:371 (erl_drv_rwlock_tryrlock).
-    fn erl_drv_rwlock_tryrlock(lock: *mut c_void) -> c_int {
-        threads::rwlock_tryrlock(lock)
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_tryrlock).
+    fn erl_drv_rwlock_tryrlock(lock: *mut ErlDrvRWLock) -> c_int {
+        erl_drv_thread::erl_drv_rwlock_tryrlock(lock)
     }
 
-    /// Port of erl_drv_thread.c:384 (erl_drv_rwlock_rlock).
-    fn erl_drv_rwlock_rlock(lock: *mut c_void) {
-        threads::rwlock_rlock(lock);
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_rlock).
+    fn erl_drv_rwlock_rlock(lock: *mut ErlDrvRWLock) {
+        erl_drv_thread::erl_drv_rwlock_rlock(lock);
     }
 
-    /// Port of erl_drv_thread.c:398 (erl_drv_rwlock_runlock).
-    fn erl_drv_rwlock_runlock(lock: *mut c_void) {
-        threads::rwlock_runlock(lock);
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_runlock).
+    fn erl_drv_rwlock_runlock(lock: *mut ErlDrvRWLock) {
+        erl_drv_thread::erl_drv_rwlock_runlock(lock);
     }
 
-    /// Port of erl_drv_thread.c:409 (erl_drv_rwlock_tryrwlock).
-    fn erl_drv_rwlock_tryrwlock(lock: *mut c_void) -> c_int {
-        threads::rwlock_tryrwlock(lock)
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_tryrwlock).
+    fn erl_drv_rwlock_tryrwlock(lock: *mut ErlDrvRWLock) -> c_int {
+        erl_drv_thread::erl_drv_rwlock_tryrwlock(lock)
     }
 
-    /// Port of erl_drv_thread.c:422 (erl_drv_rwlock_rwlock).
-    fn erl_drv_rwlock_rwlock(lock: *mut c_void) {
-        threads::rwlock_rwlock(lock);
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_rwlock).
+    fn erl_drv_rwlock_rwlock(lock: *mut ErlDrvRWLock) {
+        erl_drv_thread::erl_drv_rwlock_rwlock(lock);
     }
 
-    /// Port of erl_drv_thread.c:436 (erl_drv_rwlock_rwunlock).
-    fn erl_drv_rwlock_rwunlock(lock: *mut c_void) {
-        threads::rwlock_rwunlock(lock);
+    /// Port of erl_drv_thread.c (erl_drv_rwlock_rwunlock).
+    fn erl_drv_rwlock_rwunlock(lock: *mut ErlDrvRWLock) {
+        erl_drv_thread::erl_drv_rwlock_rwunlock(lock);
     }
 
-    /// Port of erl_drv_thread.c:447 (erl_drv_tsd_key_create).
+    /// Port of erl_drv_thread.c (erl_drv_tsd_key_create).
     fn erl_drv_tsd_key_create(name: *mut c_char, key: *mut c_int) -> c_int {
-        threads::tsd_key_create(name, key)
+        erl_drv_thread::erl_drv_tsd_key_create(name, key)
     }
 
-    /// Port of erl_drv_thread.c:519 (erl_drv_tsd_key_destroy).
+    /// Port of erl_drv_thread.c (erl_drv_tsd_key_destroy).
     fn erl_drv_tsd_key_destroy(key: c_int) {
-        threads::tsd_key_destroy(key);
+        erl_drv_thread::erl_drv_tsd_key_destroy(key);
     }
 
-    /// Port of erl_drv_thread.c:541 (erl_drv_tsd_set).
+    /// Port of erl_drv_thread.c (erl_drv_tsd_set).
     fn erl_drv_tsd_set(key: c_int, data: *mut c_void) {
-        threads::tsd_set(key, data);
+        erl_drv_thread::erl_drv_tsd_set(key, data);
     }
 
-    /// Port of erl_drv_thread.c:569 (erl_drv_tsd_get).
+    /// Port of erl_drv_thread.c (erl_drv_tsd_get).
     fn erl_drv_tsd_get(key: c_int) -> *mut c_void {
-        threads::tsd_get(key)
+        erl_drv_thread::erl_drv_tsd_get(key)
     }
 
-    /// Port of erl_drv_thread.c:596 (erl_drv_thread_opts_destroy).
-    fn erl_drv_thread_opts_destroy(opts: *mut c_void) {
-        threads::thread_opts_destroy(opts);
+    /// Port of erl_drv_thread.c (erl_drv_thread_opts_destroy).
+    fn erl_drv_thread_opts_destroy(opts: *mut ErlDrvThreadOpts) {
+        erl_drv_thread::erl_drv_thread_opts_destroy(opts);
     }
 
-    /// Port of erl_drv_thread.c:585 (erl_drv_thread_opts_create).
-    fn erl_drv_thread_opts_create(name: *mut c_char) -> *mut c_void {
-        threads::thread_opts_create(name)
+    /// Port of erl_drv_thread.c (erl_drv_thread_opts_create).
+    fn erl_drv_thread_opts_create(name: *mut c_char) -> *mut ErlDrvThreadOpts {
+        erl_drv_thread::erl_drv_thread_opts_create(name)
     }
 
-    /// Port of erl_drv_thread.c:604 (erl_drv_thread_create).
+    /// Port of erl_drv_thread.c (erl_drv_thread_create).
     fn erl_drv_thread_create(
         name: *mut c_char,
-        tid: *mut *mut c_void,
-        func: extern "C" fn(*mut c_void) -> *mut c_void,
+        tid: *mut ErlDrvTid,
+        func: ErlDrvThreadFunc,
         arg: *mut c_void,
-        opts: *mut c_void,
+        opts: *mut ErlDrvThreadOpts,
     ) -> c_int {
-        threads::thread_create(name, tid, func, arg, opts)
+        erl_drv_thread::erl_drv_thread_create(name, tid, func, arg, opts)
     }
 
-    /// Port of erl_drv_thread.c:664 (erl_drv_thread_self).
-    fn erl_drv_thread_self() -> *mut c_void {
-        threads::thread_self()
+    /// Port of erl_drv_thread.c (erl_drv_thread_self).
+    fn erl_drv_thread_self() -> ErlDrvTid {
+        erl_drv_thread::erl_drv_thread_self()
     }
 
-    /// Port of erl_drv_thread.c:687 (erl_drv_equal_tids).
-    fn erl_drv_equal_tids(first: *mut c_void, second: *mut c_void) -> c_int {
-        threads::equal_tids(first, second)
+    /// Port of erl_drv_thread.c (erl_drv_equal_tids).
+    fn erl_drv_equal_tids(first: ErlDrvTid, second: ErlDrvTid) -> c_int {
+        erl_drv_thread::erl_drv_equal_tids(first, second)
     }
 
-    /// Port of erl_drv_thread.c:705 (erl_drv_thread_exit).
+    /// Port of erl_drv_thread.c (erl_drv_thread_exit).
     fn erl_drv_thread_exit(result: *mut c_void) {
-        threads::thread_exit(result)
+        erl_drv_thread::erl_drv_thread_exit(result)
     }
 
-    /// Port of erl_drv_thread.c:716 (erl_drv_thread_join).
-    fn erl_drv_thread_join(tid: *mut c_void, result: *mut *mut c_void) -> c_int {
-        threads::thread_join(tid, result)
+    /// Port of erl_drv_thread.c (erl_drv_thread_join).
+    fn erl_drv_thread_join(tid: ErlDrvTid, result: *mut *mut c_void) -> c_int {
+        erl_drv_thread::erl_drv_thread_join(tid, result)
     }
 
-    /// Port of erl_drv_thread.c:656 (erl_drv_thread_name).
-    fn erl_drv_thread_name(tid: *mut c_void) -> *mut c_char {
-        threads::thread_name(tid)
+    /// Port of erl_drv_thread.c (erl_drv_thread_name).
+    fn erl_drv_thread_name(tid: ErlDrvTid) -> *mut c_char {
+        erl_drv_thread::erl_drv_thread_name(tid)
     }
 
     /// Port of erl_drv_thread.c:737 (erl_drv_stolen_main_thread_join).
-    fn erl_drv_stolen_main_thread_join(tid: *mut c_void, result: *mut *mut c_void) -> c_int {
+    fn erl_drv_stolen_main_thread_join(tid: ErlDrvTid, result: *mut *mut c_void) -> c_int {
         threads::stolen_join(tid, result)
     }
 
     /// Port of erl_drv_thread.c:750 (erl_drv_steal_main_thread).
     fn erl_drv_steal_main_thread(
         name: *mut c_char,
-        tid: *mut *mut c_void,
-        func: extern "C" fn(*mut c_void) -> *mut c_void,
+        tid: *mut ErlDrvTid,
+        func: ErlDrvThreadFunc,
         arg: *mut c_void,
-        opts: *mut c_void,
+        opts: *mut ErlDrvThreadOpts,
     ) -> c_int {
         threads::steal_main_thread(name, tid, func, arg, opts)
     }
@@ -803,7 +753,7 @@ export! {
         let Some(now) = mem::deref_mut(now) else {
             return -1;
         };
-        let micros = now_micros();
+        let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
         *now = [
             (micros / 1_000_000_000_000) as c_ulong,
             (micros / 1_000_000 % 1_000_000) as c_ulong,
@@ -814,21 +764,17 @@ export! {
 
     /// Port of erl_time_sup.c:2388 (erts_napi_monotonic_time).
     fn erl_drv_monotonic_time(unit: c_int) -> i64 {
-        scale(
-            arinsal_erts_process::erl_time_sup::monotonic_time_nanos(),
-            unit,
-        )
+        arinsal_erts_process::erl_time_sup::erts_napi_monotonic_time(unit)
     }
 
     /// Port of erl_time_sup.c:2426 (erts_napi_time_offset).
     fn erl_drv_time_offset(unit: c_int) -> i64 {
-        arinsal_erts_process::erl_time_sup::time_offset_nanos_value()
-            .map_or(TIME_ERROR, |nanos| scale(nanos, unit))
+        arinsal_erts_process::erl_time_sup::erts_napi_time_offset(unit)
     }
 
     /// Port of erl_time_sup.c:2461 (erts_napi_convert_time_unit).
     fn erl_drv_convert_time_unit(val: i64, from: c_int, to: c_int) -> i64 {
-        convert_time_unit(val, from, to)
+        arinsal_erts_process::erl_time_sup::erts_napi_convert_time_unit(val, from, to)
     }
 
     /// Port of io.c:7373 (driver_dl_open).

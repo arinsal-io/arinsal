@@ -254,9 +254,10 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
     use arinsal_term::raw::{Cons, Tuple};
 
     let mut list = stacktrace;
-    let mut depth = 0usize;
+    let mut depth: i32 = 0;
     let mut must_copy = false;
-    while let Ok(cons) = Cons::try_from(list) {
+    // `stacktrace` and everything reached from it are terms, so erts' `is_list` applies.
+    while let Some(cons) = Cons::list_val(list) {
         let Ok(tuple) = Tuple::try_from(cons.head()) else {
             return None;
         };
@@ -292,11 +293,11 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
             }
             _ => return None,
         };
-        if Cons::try_from(location).is_err() && location != Term::NIL {
+        if Cons::list_val(location).is_none() && location != Term::NIL {
             return None;
         }
         list = cons.tail();
-        depth += 1;
+        depth = depth.wrapping_add(1);
     }
     if list != Term::NIL {
         return None;
@@ -322,7 +323,7 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
         heap.abi.ftrace = stacktrace.word();
     }
     let mut tail_slot = std::ptr::addr_of_mut!(heap.abi.ftrace);
-    let allocation_words = STACKTRACE_TRACE_OFFSET_WORDS + 4 + (2 + 6) * (cnt + 1);
+    let allocation_words = STACKTRACE_TRACE_OFFSET_WORDS + 4 + (2 + 6) * (cnt as usize + 1);
     let mut hp = heap.alloc_halloc(allocation_words);
     let hp_end = hp.wrapping_add(allocation_words);
     let stack = neg_bignum_prefix_at(hp, STACKTRACE_TRACE_OFFSET_WORDS - 1, [reason, 0, 0, 0]);

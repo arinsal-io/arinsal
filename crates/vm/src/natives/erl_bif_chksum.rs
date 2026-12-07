@@ -49,17 +49,7 @@ struct Chksum {
 
 struct WalkError(usize);
 
-/// `BUMP_REDS(c_p, reds)`.
-fn bump_reds(p: &mut crate::CP<'_>, reds: usize) {
-    p.heap_mut().abi.fcalls = p
-        .heap_mut()
-        .abi
-        .fcalls
-        .saturating_sub(i32::try_from(reds).unwrap_or(i32::MAX))
-        .max(0);
-}
-
-use crate::natives::bif::bump_all_reds;
+use crate::natives::bif::{bump_all_reds, bump_reds};
 
 /// `erts_make_integer` of a 32-bit sum: a small on a 64-bit build.
 fn sum_term(sum: u32) -> Term {
@@ -294,7 +284,10 @@ fn zlib_sum(p: &mut crate::CP<'_>, adler: bool, seed: u32, data: Term, bif_numbe
         consumed,
         failed,
     } = do_chksum_zlib(p, adler, &mut sum, data, CHUNK_PER_SCHEDULE);
-    bump_reds(p, consumed / BYTES_PER_REDUCTION);
+    bump_reds(
+        p,
+        i32::try_from(consumed / BYTES_PER_REDUCTION).unwrap_or(i32::MAX),
+    );
     if failed {
         p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
         return Term::NON_VALUE;
@@ -400,7 +393,7 @@ fn md5_run(p: &mut crate::CP<'_>, mut context: Md5State, data: Term) -> Term {
         failed,
     } = do_chksum_md5(p, &mut context, data, left);
     if failed {
-        bump_reds(p, consumed);
+        bump_reds(p, i32::try_from(consumed).unwrap_or(i32::MAX));
         p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
         return Term::NON_VALUE;
     }
@@ -411,7 +404,7 @@ fn md5_run(p: &mut crate::CP<'_>, mut context: Md5State, data: Term) -> Term {
         erts_bif_prep_trap(p, regs, md5_trap_export(), &[bin, rest]);
         return Term::NON_VALUE;
     }
-    bump_reds(p, consumed);
+    bump_reds(p, i32::try_from(consumed).unwrap_or(i32::MAX));
     binary(p, &context.final_digest())
 }
 
@@ -463,7 +456,7 @@ fn md5_update(p: &mut crate::CP<'_>, context: Term, data: Term) -> Term {
         failed,
     } = do_chksum_md5(p, &mut context, data, left);
     if failed {
-        bump_reds(p, consumed);
+        bump_reds(p, i32::try_from(consumed).unwrap_or(i32::MAX));
         p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
         return Term::NON_VALUE;
     }
@@ -479,7 +472,7 @@ fn md5_update(p: &mut crate::CP<'_>, context: Term, data: Term) -> Term {
         );
         return Term::NON_VALUE;
     }
-    bump_reds(p, consumed);
+    bump_reds(p, i32::try_from(consumed).unwrap_or(i32::MAX));
     bin
 }
 

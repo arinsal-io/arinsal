@@ -4,24 +4,26 @@
 //! beam_debug.c, and erl_debugger.c, OTP-29.1.1.
 
 use crate::Pid;
+use crate::trace::ErtsTraceSession;
+use crate::trace::raw::SessionPointer;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{ErtsCodeMfa, Term};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod raw;
+pub(crate) use raw::GenericBp;
 
 // Port of erts/emulator/beam/beam_bp.c:55-66 (ERTS_BPF_*), OTP-29.1.1.
-const BPF_LOCAL_TRACE: u32 = 0x01;
-const BPF_META_TRACE: u32 = 0x02;
+pub(crate) const BPF_LOCAL_TRACE: u32 = 0x01;
+pub(crate) const BPF_META_TRACE: u32 = 0x02;
 const BPF_COUNT: u32 = 0x04;
-const BPF_COUNT_ACTIVE: u32 = 0x08;
-const BPF_DEBUG: u32 = 0x10;
-const BPF_TIME_TRACE: u32 = 0x20;
+pub(crate) const BPF_COUNT_ACTIVE: u32 = 0x08;
+pub(crate) const BPF_DEBUG: u32 = 0x10;
+pub(crate) const BPF_TIME_TRACE: u32 = 0x20;
 pub(crate) const BPF_TIME_TRACE_ACTIVE: u32 = 0x40;
-const BPF_GLOBAL_TRACE: u32 = 0x80;
-const BPF_MEM_TRACE: u32 = 0x100;
+pub(crate) const BPF_GLOBAL_TRACE: u32 = 0x80;
+pub(crate) const BPF_MEM_TRACE: u32 = 0x100;
 pub(crate) const BPF_MEM_TRACE_ACTIVE: u32 = 0x200;
 const BPF_ALL: u32 = 0x3FF;
 
@@ -211,178 +213,162 @@ fn new_meta_tracer(tracer: crate::trace::Tracer) -> Arc<MetaTracer> {
     })
 }
 
-/// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_bucket_t, bp_pid_timem_hash_t,
-/// BpTimemTrace), OTP-29.1.1: per-process call count and accumulated time or memory for one
-/// function, with one bucket hash per normal scheduler and a shared dirty-scheduler hash.
+/// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_hash_t's owner, BpTimemTrace),
+/// OTP-29.1.1: per-process call count and accumulated time or memory for one function, with
+/// one bucket hash per normal scheduler and a shared dirty-scheduler hash.
 pub(crate) struct TimemTrace {
     threads: raw::TimemThreads,
 }
 
+/// `bp_pid_timem_bucket_t`; `pid` is the pid term, `NIL` in an empty bucket.
+// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_bucket_t), OTP-29.1.1.
 #[derive(Clone, Copy)]
 struct TimemBucket {
-    pid: Pid,
+    pid: u64,
     count: i64,
     accumulator: i64,
 }
 
+/// `bp_pid_timem_hash_t`: open addressing with linear probing; `n` is `buckets.len()`.
+// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_hash_t), OTP-29.1.1.
 struct TimemHash {
-    buckets: Vec<Option<TimemBucket>>,
     used: usize,
+    buckets: Box<[TimemBucket]>,
+}
+
+// Port of erts/emulator/beam/beam_bp.c (bp_hash_alloc), OTP-29.1.1.
+fn bp_hash_alloc(n: usize) -> TimemHash {
+    let empty = TimemBucket {
+        pid: Term::NIL.word(),
+        count: 0,
+        accumulator: 0,
+    };
+    TimemHash {
+        used: 0,
+        buckets: vec![empty; n].into_boxed_slice(),
+    }
 }
 
 impl TimemHash {
-    fn new(capacity: usize) -> Self {
-        Self {
-            buckets: vec![None; capacity],
-            used: 0,
-        }
+    /// `(pid >> _TAG_IMMED1_SIZE) % n`.
+    #[inline(always)]
+    fn hval(pid: u64, n: usize) -> usize {
+        (pid >> 4) as usize % n
     }
 
-    fn index(pid: Pid, capacity: usize) -> usize {
-        // An Erlang pid term's low four bits are its tag, so `Pid::data()` is `Eterm >> 4`.
-        pid.data() as usize % capacity
-    }
-
-    fn find(&self, pid: Pid) -> Option<usize> {
-        let mut index = Self::index(pid, self.buckets.len());
-        loop {
-            match self.buckets[index] {
-                Some(bucket) if bucket.pid == pid => return Some(index),
-                None => return None,
-                _ => index = (index + 1) % self.buckets.len(),
+    // Port of erts/emulator/beam/beam_bp.c (bp_hash_rehash), OTP-29.1.1.
+    #[cold]
+    fn bp_hash_rehash(&mut self, n: usize) {
+        let mut dst = bp_hash_alloc(n);
+        for bucket in &self.buckets {
+            if bucket.pid != Term::NIL.word() {
+                let mut hval = Self::hval(bucket.pid, n);
+                while dst.buckets[hval].pid != Term::NIL.word() {
+                    hval = (hval + 1) % n;
+                }
+                dst.buckets[hval] = *bucket;
             }
         }
+        dst.used = self.used;
+        *self = dst;
     }
 
-    fn put(&mut self, bucket: TimemBucket) {
+    // Port of erts/emulator/beam/beam_bp.c (bp_hash_get), OTP-29.1.1.
+    #[inline(always)]
+    fn bp_hash_get(&mut self, pid: u64) -> Option<&mut TimemBucket> {
+        let n = self.buckets.len();
+        let mut hval = Self::hval(pid, n);
+        while self.buckets[hval].pid != pid {
+            if self.buckets[hval].pid == Term::NIL.word() {
+                return None;
+            }
+            hval = (hval + 1) % n;
+        }
+        Some(&mut self.buckets[hval])
+    }
+
+    // Port of erts/emulator/beam/beam_bp.c (bp_hash_put), OTP-29.1.1.
+    fn bp_hash_put(&mut self, sitem: TimemBucket) {
+        // Rehash a saturated hash.
         if self.used as f32 / self.buckets.len() as f32 > 0.7_f32 {
-            self.rehash(self.buckets.len() * 2);
+            self.bp_hash_rehash(self.buckets.len() * 2);
         }
-        let mut index = Self::index(bucket.pid, self.buckets.len());
-        while self.buckets[index].is_some() {
-            index = (index + 1) % self.buckets.len();
+        let n = self.buckets.len();
+        let mut hval = Self::hval(sitem.pid, n);
+        while self.buckets[hval].pid != Term::NIL.word() {
+            hval = (hval + 1) % n;
         }
-        self.buckets[index] = Some(bucket);
+        self.buckets[hval] = sitem;
         self.used += 1;
     }
+}
 
-    fn rehash(&mut self, capacity: usize) {
-        let mut buckets = Self::new(capacity);
-        for bucket in self.buckets.iter().flatten().copied() {
-            let mut index = Self::index(bucket.pid, buckets.buckets.len());
-            while buckets.buckets[index].is_some() {
-                index = (index + 1) % buckets.buckets.len();
-            }
-            buckets.buckets[index] = Some(bucket);
-            buckets.used += 1;
+// Port of erts/emulator/beam/beam_bp.c (bp_hash_accum), OTP-29.1.1.
+fn bp_hash_accum(hash: &mut Option<TimemHash>, sitem: TimemBucket) {
+    let hash = hash.get_or_insert_with(|| bp_hash_alloc(32));
+    match hash.bp_hash_get(sitem.pid) {
+        Some(item) => {
+            item.count += sitem.count;
+            item.accumulator += sitem.accumulator;
         }
-        *self = buckets;
+        None => hash.bp_hash_put(sitem),
     }
+}
 
-    fn accum(&mut self, pid: Pid, count: i64, accumulator: i64) {
-        if let Some(index) = self.find(pid) {
-            let bucket = self.buckets[index].as_mut().unwrap();
-            bucket.count += count;
-            bucket.accumulator += accumulator;
-        } else {
-            self.put(TimemBucket {
-                pid,
-                count,
-                accumulator,
-            });
-        }
-    }
-
-    fn merge_into(&self, merged: &mut HashMap<Pid, (i64, i64), FastHash>) {
-        for bucket in self.buckets.iter().flatten() {
-            let total = merged.entry(bucket.pid).or_default();
-            total.0 += bucket.count;
-            total.1 += bucket.accumulator;
-        }
-    }
+/// The `(pid, count, accumulator)` items of a total hash, in bucket order.
+// Port of erts/emulator/beam/beam_bp.c (erts_build_timem_info: the bucket walk), OTP-29.1.1.
+fn timem_items(tot: Option<TimemHash>) -> TimemSnapshot {
+    tot.iter()
+        .flat_map(|hash| &hash.buckets)
+        .filter(|item| item.pid != Term::NIL.word())
+        .map(|item| {
+            let pid = Pid::from_term(arinsal_term::raw::term_from_bits(item.pid))
+                .expect("a timem bucket holds a pid");
+            (pid, item.count, item.accumulator)
+        })
+        .collect()
 }
 
 impl Default for TimemTrace {
     // Port of erts/emulator/beam/beam_bp.c (bp_calltrace_alloc), OTP-29.1.1: one hash per normal
     // scheduler plus the dirty-scheduler hash, each allocated on first use.
     fn default() -> Self {
-        let normal_schedulers = arinsal_erts_process::current_normal_scheduler_count()
-            .unwrap_or(1)
-            .max(1);
         Self {
-            threads: raw::TimemThreads::new(normal_schedulers + 1),
+            threads: raw::TimemThreads::new(crate::erts_no_schedulers() + 1),
         }
     }
 }
 
 impl TimemTrace {
-    // Port of erts/emulator/beam/beam_bp.c (bp_hash_accum), OTP-29.1.1: the hash of the
-    // scheduler that holds `six`.
-    fn accum(&self, six: &raw::BpSchedIx<'_>, pid: Pid, count: i64, accumulator: i64) {
-        self.threads.accum(six, pid, count, accumulator);
+    /// `bp_hash_accum(&bdt->threads[six], &sitem)`: the hash of the scheduler that holds `six`.
+    #[inline(always)]
+    fn accum(&self, six: &raw::BpSchedIx<'_>, sitem: TimemBucket) {
+        self.threads
+            .with_hash(six, |hash| bp_hash_accum(hash, sitem));
     }
 
-    /// `(pid, count, accumulator)` of every process that called the function, the per-scheduler
-    /// maps merged.
-    // Port of erts/emulator/beam/beam_bp.c:1596-1620 (collect_timem_info), OTP-29.1.1. The
-    // caller is behind the thread progress barrier that ends every scheduler's accumulation.
-    pub(crate) fn snapshot(&self) -> Vec<(Pid, i64, i64)> {
-        let mut merged: HashMap<Pid, (i64, i64), FastHash> = HashMap::default();
-        self.threads.merge_into(&mut merged);
-        merged
-            .into_iter()
-            .map(|(pid, (count, accumulator))| (pid, count, accumulator))
-            .collect()
-    }
-
-    /// Merge a stable temporary counter set into the active counter set, in the dirty hash.
-    // Port of erts/emulator/beam/beam_bp.c:1621-1660 (erts_timem_info_consolidate), OTP-29.1.1:
-    // `erts_dirty_bp_ix_mtx` held, `collect_timem_info(staging, &active->threads[dirty_ix])`.
-    fn merge_entries(&self, entries: &[(Pid, i64, i64)]) {
-        let dirty = raw::acquire_dirty_bp_ix();
-        for &(pid, count, accumulator) in entries {
-            self.threads.accum(&dirty, pid, count, accumulator);
-        }
+    /// The per-scheduler hashes collected into one. The caller is behind the thread progress
+    /// barrier that ends every scheduler's accumulation, or the counters are paused.
+    // Port of erts/emulator/beam/beam_bp.c (collect_timem_info and its callers), OTP-29.1.1.
+    pub(crate) fn snapshot(&self) -> TimemSnapshot {
+        let mut tot = None;
+        self.threads
+            .for_each_item(|item| bp_hash_accum(&mut tot, item));
+        timem_items(tot)
     }
 }
 
 /// Port of erts/emulator/beam/beam_bp.h:75-83 (GenericBpData), OTP-29.1.1.
 #[derive(Clone, Default)]
-struct GenericBpData {
-    flags: u32,
-    local_ms: Option<Arc<MatchSpec>>,
-    meta_ms: Option<Arc<MatchSpec>>,
-    meta_tracer: Option<Arc<MetaTracer>>,
-    count: Option<Arc<AtomicU64>>,
-    time: Option<Arc<TimemTrace>>,
-    memory: Option<Arc<TimemTrace>>,
+pub(crate) struct GenericBpData {
+    pub(crate) flags: u32,
+    pub(crate) local_ms: Option<Arc<MatchSpec>>,
+    pub(crate) meta_ms: Option<Arc<MatchSpec>>,
+    pub(crate) meta_tracer: Option<Arc<MetaTracer>>,
+    pub(crate) count: Option<Arc<AtomicU64>>,
+    pub(crate) time: Option<Arc<TimemTrace>>,
+    pub(crate) memory: Option<Arc<TimemTrace>>,
 }
-
-/// A small, fast hasher for the short keys of the traced call path (FNV-1a); the table is not
-/// exposed to untrusted keys that could collide on purpose.
-#[derive(Default)]
-pub(crate) struct FnvHasher(u64);
-
-impl std::hash::Hasher for FnvHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        let mut hash = if self.0 == 0 {
-            0xcbf2_9ce4_8422_2325
-        } else {
-            self.0
-        };
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        self.0 = hash;
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-pub(crate) type FastHash = std::hash::BuildHasherDefault<FnvHasher>;
 
 // Port of erts/emulator/beam/beam_bp.c (erts_bp_init, erts_commit_staged_bp), OTP-29.1.1.
 static ERTS_ACTIVE_BP_INDEX: AtomicU32 = AtomicU32::new(0);
@@ -485,13 +471,14 @@ fn clear_all_sessions_function_break(ci: usize) {
 fn set_function_break(
     ci: usize,
     instance: Option<&crate::module::ModuleInstance>,
-    session: u64,
+    session: &ErtsTraceSession,
     match_spec: Option<&Arc<MatchSpec>>,
     break_flags: u32,
     count_op: BreakOp,
     tracer: Option<&crate::trace::Tracer>,
 ) {
     let ix = erts_staging_bp_ix();
+    let session = SessionPointer::from_ref(session);
     let g = match raw::staging_session(ci, session) {
         Some(g) => g,
         None => {
@@ -565,8 +552,8 @@ fn set_function_break(
 }
 
 /// Port of erts/emulator/beam/beam_bp.c:2310-2332 (clear_function_break), OTP-29.1.1.
-fn clear_function_break(ci: usize, session: u64, break_flags: u32) {
-    if let Some(g) = raw::staging_session(ci, session) {
+fn clear_function_break(ci: usize, session: &ErtsTraceSession, break_flags: u32) {
+    if let Some(g) = raw::staging_session(ci, SessionPointer::from_ref(session)) {
         clear_function_break_session(g, break_flags);
     }
 }
@@ -624,7 +611,11 @@ pub(crate) use raw::erts_free_breakpoints;
 
 /// Clear the staging slots of the session's matched exports and local functions.
 // Port of erts/emulator/beam/erl_bif_trace.c:2740 (prepare_clear_all_trace_pattern), OTP-29.1.1.
-pub(crate) fn stage_clear_session(session: u64, exports: &[BpFunction], functions: &[BpFunction]) {
+pub(crate) fn stage_clear_session(
+    session: &ErtsTraceSession,
+    exports: &[BpFunction],
+    functions: &[BpFunction],
+) {
     for ci in exports.iter().map(|m| m.code_info) {
         clear_function_break(ci, session, BPF_GLOBAL_TRACE);
     }
@@ -706,7 +697,7 @@ pub(crate) fn uninstall_exp_breakpoints(exports: &[BpFunction]) {
 /// `commit_staged`.
 #[allow(clippy::too_many_arguments)] // The arguments of erts_set_trace_pattern.
 pub(crate) fn stage_trace_pattern(
-    session: u64,
+    session: &ErtsTraceSession,
     functions: &[BpFunction],
     exports: &[BpFunction],
     match_spec: Option<&Arc<MatchSpec>>,
@@ -804,104 +795,22 @@ pub(crate) fn stage_trace_pattern(
 // Port of erts/emulator/beam/beam_bp.c:780-781, 824-827 (erts_set_debug_break / clear_break),
 // OTP-29.1.1.
 pub(crate) fn stage_debug_breakpoints(functions: &[BpFunction], enabled: bool) {
+    let session = crate::natives::erl_bif_trace::erts_trace_session_0();
     for function in functions {
         if enabled {
             set_function_break(
                 function.code_info,
                 Some(function.local_instance()),
-                0,
+                session,
                 None,
                 BPF_DEBUG,
                 BreakOp::Nop,
                 None,
             );
         } else {
-            clear_function_break(function.code_info, 0, BPF_DEBUG);
+            clear_function_break(function.code_info, session, BPF_DEBUG);
         }
     }
-}
-
-/// The active breakpoint data of one session in a function that is called: borrowed from the
-/// `GenericBp`, whose active slot no writer changes while a call runs.
-pub(crate) struct Hit {
-    pub(crate) session: u64,
-    pub(crate) flags: u32,
-    pub(crate) count: Option<&'static AtomicU64>,
-    pub(crate) local_ms: Option<&'static Arc<MatchSpec>>,
-    pub(crate) meta_ms: Option<&'static Arc<MatchSpec>>,
-    pub(crate) meta_tracer: Option<&'static Arc<MetaTracer>>,
-    pub(crate) time: Option<&'static TimemTrace>,
-    pub(crate) memory: Option<&'static TimemTrace>,
-}
-
-/// The sessions with a breakpoint in a function.
-// Port of erts/emulator/beam/beam_bp.c:994-1015 (erts_generic_breakpoint, the GenericBp loop),
-// OTP-29.1.1.
-pub(crate) fn hits(ci: usize) -> impl Iterator<Item = Hit> {
-    let ix = erts_active_bp_ix();
-    raw::chain(ci)
-        .filter(move |g| g.data(ix).flags != 0)
-        .map(move |g| {
-            let data = g.data(ix);
-            Hit {
-                session: g.session,
-                flags: data.flags,
-                count: if data.flags & BPF_COUNT_ACTIVE != 0 {
-                    data.count.as_deref()
-                } else {
-                    None
-                },
-                local_ms: data.local_ms.as_ref(),
-                meta_ms: data.meta_ms.as_ref(),
-                meta_tracer: data.meta_tracer.as_ref(),
-                time: data.time.as_deref(),
-                memory: data.memory.as_deref(),
-            }
-        })
-}
-
-/// `Hit::flags` bits: global call trace of the export entry.
-pub(crate) const HIT_GLOBAL: u32 = BPF_GLOBAL_TRACE;
-/// `Hit::flags` bits: local call trace of the code breakpoint.
-pub(crate) const HIT_LOCAL: u32 = BPF_LOCAL_TRACE;
-/// `Hit::flags` bits: meta trace.
-pub(crate) const HIT_META: u32 = BPF_META_TRACE;
-/// `Hit::flags` bits: an active call counter.
-pub(crate) const HIT_COUNT_ACTIVE: u32 = BPF_COUNT_ACTIVE;
-
-/// `erts_generic_breakpoint` after the code info is resolved: runs every session breakpoint
-/// of the call (events, counters, call time and memory), pushes the return frames below the
-/// caller's return address and tells whether a debug breakpoint takes the call.
-/// `function_pc` is the traced function's code, which the return frames name.
-// Port of erts/emulator/beam/beam_bp.c:994-1014 (erts_generic_breakpoint) and :1016-1157
-// (do_session_breakpoint), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)] // `info`, the registers and what `info` names.
-pub(crate) fn generic_breakpoint(
-    p: &mut crate::CP<'_>,
-    ci: usize,
-    module: arinsal_term::Atom,
-    function: arinsal_term::Atom,
-    reg: &mut [arinsal_term::Term],
-    function_pc: usize,
-) -> Result<bool, crate::VmError> {
-    let pid = p.process().self_pid().expect("call trace has a pid");
-    // Port of beam_bp.c:1002: sensitive processes skip all session and debugger breakpoints.
-    if crate::trace::is_sensitive(p.process(), pid) {
-        return Ok(false);
-    }
-    let mut bp_flags = 0;
-    for hit in hits(ci) {
-        bp_flags |= crate::trace::do_session_breakpoint(
-            p,
-            pid,
-            ci,
-            (module, function),
-            function_pc,
-            reg,
-            hit,
-        )?;
-    }
-    Ok(bp_flags & BPF_DEBUG != 0)
 }
 
 /// `BeamInstr erts_generic_breakpoint(Process *c_p, ErtsCodeInfo *info, Eterm *reg)`, called
@@ -917,36 +826,31 @@ pub extern "C" fn erts_generic_breakpoint(
     reg: *mut u64,
 ) -> usize {
     let ci = info as usize;
-    let function_pc = raw::head(ci)
-        .expect("a breakpoint fragment is entered only for a function with a GenericBp")
-        .orig_instr();
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    let mfa = &crate::natives::raw::code_info(ci).mfa;
-    let atom = |word: u64| {
-        crate::native_hooks::from_raw(word)
-            .as_atom()
-            .expect("the MFA of a code info holds atoms")
-    };
-    let (module, function) = (atom(mfa.module), atom(mfa.function));
-    let arity = mfa.arity.min(registers.x_reg_array.len());
-    let debug = generic_breakpoint(
-        p,
-        ci,
-        module,
-        function,
-        &mut registers.x_reg_array[..arity],
-        function_pc,
-    )
-    .unwrap_or_else(|_| {
-        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
-        false
-    });
-    if debug {
-        arinsal_term::OP_I_DEBUG_BREAKPOINT
-    } else {
-        function_pc
+    // Sensitive processes skip all session and debugger breakpoints.
+    if crate::trace::c_p_trace_flags(p.process()) & crate::trace::F_SENSITIVE == 0 {
+        let mfa = &crate::natives::raw::code_info(ci).mfa;
+        let registers = crate::proc_create::raw::registers_at(reg);
+        let arity = mfa.arity.min(registers.x_reg_array.len());
+        let reg = &mut registers.x_reg_array[..arity];
+        let mut bp_flags = 0;
+        for g in raw::chain(ci) {
+            match crate::trace::do_session_breakpoint(p, ci, mfa, reg, g) {
+                Ok(flags) => bp_flags |= flags,
+                Err(_) => {
+                    p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
+                    bp_flags = 0;
+                    break;
+                }
+            }
+        }
+        if bp_flags & BPF_DEBUG != 0 {
+            return arinsal_term::OP_I_DEBUG_BREAKPOINT;
+        }
     }
+    raw::head(ci)
+        .expect("a breakpoint fragment is entered only for a function with a GenericBp")
+        .orig_instr()
 }
 
 /// What `trace_info` reports about one function of one session.
@@ -983,9 +887,9 @@ pub(crate) type TimemSnapshot = Vec<(Pid, i64, i64)>;
 type TimemInfoSnapshot = (Option<TimemSnapshot>, Option<TimemSnapshot>);
 
 /// Install empty staging hashes before the first active-counter trace-info barrier.
-// Port of erts/emulator/beam/beam_bp.c:1486-1561 (erts_prepare_timem_trace_info), OTP-29.1.1.
-pub(crate) fn prepare_timem_info(session: u64, ci: usize, want: u32) {
-    let Some(g) = raw::staging_session(ci, session) else {
+// Port of erts/emulator/beam/beam_bp.c (erts_prepare_timem_trace_info), OTP-29.1.1.
+pub(crate) fn prepare_timem_info(session: &ErtsTraceSession, ci: usize, want: u32) {
+    let Some(g) = raw::staging_session(ci, SessionPointer::from_ref(session)) else {
         return;
     };
     g.with_data_mut(erts_staging_bp_ix(), |data| {
@@ -999,9 +903,10 @@ pub(crate) fn prepare_timem_info(session: u64, ci: usize, want: u32) {
 }
 
 /// Collect the breakpoint's old counters after the active-slot barrier.
-pub(crate) fn collect_timem_info(session: u64, ci: usize) -> TimemInfoSnapshot {
+// Port of erts/emulator/beam/beam_bp.c (erts_timem_info_collect), OTP-29.1.1.
+pub(crate) fn collect_timem_info(session: &ErtsTraceSession, ci: usize) -> TimemInfoSnapshot {
     let staging = erts_staging_bp_ix();
-    let Some(g) = raw::staging_session(ci, session) else {
+    let Some(g) = raw::staging_session(ci, SessionPointer::from_ref(session)) else {
         return (None, None);
     };
     let data = g.data(staging);
@@ -1014,81 +919,48 @@ pub(crate) fn collect_timem_info(session: u64, ci: usize) -> TimemInfoSnapshot {
     (time, memory)
 }
 
-// Port of erts/emulator/beam/beam_bp.c:1621-1645 (erts_timem_info_consolidate), OTP-29.1.1.
-fn merge_timem_snapshots(base: TimemSnapshot, temporary: TimemSnapshot) -> TimemSnapshot {
-    let mut merged: HashMap<Pid, (i64, i64), FastHash> = HashMap::default();
-    for (pid, count, accumulator) in base.into_iter().chain(temporary) {
-        let total = merged.entry(pid).or_default();
-        total.0 += count;
-        total.1 += accumulator;
-    }
-    merged
-        .into_iter()
-        .map(|(pid, (count, accumulator))| (pid, count, accumulator))
-        .collect()
-}
-
-/// Merge counters recorded during the trace-info barriers.
-pub(crate) fn consolidate_timem_info(
-    session: u64,
-    ci: usize,
-    time_base: Option<TimemSnapshot>,
-    memory_base: Option<TimemSnapshot>,
-) -> TimemInfoSnapshot {
+/// Move the counts of the temporary hashes into the active dirty hash and make both halves of
+/// the breakpoint use the active hashes again. The `trace:info` result does not include them.
+// Port of erts/emulator/beam/beam_bp.c (erts_timem_info_consolidate), OTP-29.1.1.
+pub(crate) fn consolidate_timem_info(session: &ErtsTraceSession, ci: usize) {
     let (active, staging) = (erts_active_bp_ix(), erts_staging_bp_ix());
-    let Some(g) = raw::staging_session(ci, session) else {
-        return (time_base, memory_base);
+    let Some(g) = raw::staging_session(ci, SessionPointer::from_ref(session)) else {
+        return;
     };
-    let (active_data, staging_data) = (g.data(active).clone(), g.data(staging));
-    let mut time_result = None;
-    let mut memory_result = None;
-    let mut restored_time = None;
-    let mut restored_memory = None;
-    if active_data.flags & BPF_TIME_TRACE_ACTIVE != 0
-        && let (Some(real), Some(temporary)) = (&active_data.time, &staging_data.time)
-        && !Arc::ptr_eq(real, temporary)
-    {
-        let temporary_snapshot = temporary.snapshot();
-        real.merge_entries(&temporary_snapshot);
-        time_result = Some(merge_timem_snapshots(
-            time_base.unwrap_or_default(),
-            temporary_snapshot,
-        ));
-        restored_time = Some(Arc::clone(real));
-    }
-    if active_data.flags & BPF_MEM_TRACE_ACTIVE != 0
-        && let (Some(real), Some(temporary)) = (&active_data.memory, &staging_data.memory)
-        && !Arc::ptr_eq(real, temporary)
-    {
-        let temporary_snapshot = temporary.snapshot();
-        real.merge_entries(&temporary_snapshot);
-        memory_result = Some(merge_timem_snapshots(
-            memory_base.unwrap_or_default(),
-            temporary_snapshot,
-        ));
-        restored_memory = Some(Arc::clone(real));
-    }
+    let active_data = g.data(active);
+    let dirty = raw::acquire_dirty_bp_ix();
     g.with_data_mut(staging, |data| {
-        if restored_time.is_some() {
-            data.time = restored_time;
+        let consolidate = |temporary: &mut Option<Arc<TimemTrace>>,
+                           real: &Option<Arc<TimemTrace>>| {
+            if let (Some(temporary), Some(real)) = (temporary.as_mut(), real)
+                && !Arc::ptr_eq(temporary, real)
+            {
+                temporary
+                    .threads
+                    .for_each_item(|item| real.accum(&dirty, item));
+                *temporary = Arc::clone(real);
+            }
+        };
+        if active_data.flags & BPF_TIME_TRACE_ACTIVE != 0 {
+            consolidate(&mut data.time, &active_data.time);
         }
-        if restored_memory.is_some() {
-            data.memory = restored_memory;
+        if active_data.flags & BPF_MEM_TRACE_ACTIVE != 0 {
+            consolidate(&mut data.memory, &active_data.memory);
         }
     });
-    (time_result, memory_result)
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:1793-1850 (function_is_traced) and
 // erts/emulator/beam/beam_bp.c:1418-1486 (erts_is_trace_break, erts_is_mtrace_break,
 // erts_is_count_break, erts_is_time_break, erts_is_memory_break), OTP-29.1.1.
 pub(crate) fn function_info(
-    session: u64,
+    session: &ErtsTraceSession,
     local_ci: Option<usize>,
     export_ci: Option<usize>,
     want: u32,
 ) -> FunctionInfo {
     let ix = erts_active_bp_ix();
+    let session = SessionPointer::from_ref(session);
     let data_of = |ci: Option<usize>| {
         ci.and_then(|ci| {
             raw::chain(ci)
@@ -1147,7 +1019,7 @@ pub(crate) fn sessions_for_function(local_ci: usize, export_ci: Option<usize>) -
         .flat_map(|ci| {
             raw::chain(ci)
                 .filter(|g| g.data(ix).flags != 0)
-                .map(|g| g.session)
+                .map(|g| g.session.key())
         })
         .collect::<Vec<_>>();
     sessions.sort_unstable();
@@ -1288,217 +1160,248 @@ pub(crate) fn set_line_breakpoint_instrumentation(enabled: bool) {
     LINE_BREAKPOINT_INSTRUMENTATION.store(enabled, Ordering::Release);
 }
 
-/// Per-process call time or call memory state of one session.
-// Port of erts/emulator/beam/beam_bp.h:75-83 (process_breakpoint_trace_t), OTP-29.1.1. `ci` is
-// the `ErtsCodeInfo` of the function that currently accumulates.
-#[derive(Clone)]
-pub(crate) struct ProcBpTrace {
-    pub(crate) session: u64,
-    pub(crate) ci: Option<usize>,
-    pub(crate) accumulator: i64,
+/// Per-process call time or call memory state of one session; the nodes of a process hang off
+/// `ERTS_PSD_CALL_TIME_BP` and `ERTS_PSD_CALL_MEMORY_BP`.
+// Port of erts/emulator/beam/beam_bp.h (process_breakpoint_trace_t), OTP-29.1.1. `ci` is the
+// `ErtsCodeInfo` of the function that currently accumulates.
+pub(crate) struct ProcessBreakpointTrace {
+    next: Option<Box<ProcessBreakpointTrace>>,
+    session: SessionPointer,
+    ci: Option<usize>,
+    accumulator: i64,
     /// Adjustment for GC and messages on the heap (call_memory only).
-    pub(crate) allocated: i64,
+    allocated: i64,
 }
 
-// Port of erts/emulator/beam/beam_bp.c:2410-2442 (get_time_break, get_memory_break,
-// check_break), OTP-29.1.1.
-fn timem_break(session: u64, ci: usize, memory: bool) -> Option<&'static TimemTrace> {
-    let ix = erts_active_bp_ix();
-    let g = raw::chain(ci).find(|g| g.session == session)?;
-    let bp = g.data(ix);
-    if memory {
-        (bp.flags & BPF_MEM_TRACE != 0).then_some(bp.memory.as_deref())?
-    } else {
-        (bp.flags & BPF_TIME_TRACE != 0).then_some(bp.time.as_deref())?
+type Psd = std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>;
+
+/// `for (pbt = ERTS_PROC_GET_CALL_*(p); pbt; pbt = pbt->next)
+///      if (pbt->session == session) break;`
+#[inline(always)]
+fn find_pbt(
+    psd: &mut Psd,
+    psd_ix: usize,
+    session: SessionPointer,
+) -> Option<&mut ProcessBreakpointTrace> {
+    let mut pbt = crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(psd, psd_ix)?;
+    loop {
+        if pbt.session == session {
+            return Some(pbt);
+        }
+        pbt = pbt.next.as_deref_mut()?;
     }
 }
 
-fn pbt_list<'p>(p: &'p mut crate::CP<'_>, memory: bool) -> Option<&'p mut Vec<ProcBpTrace>> {
-    let slot = if memory {
-        crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP
-    } else {
-        crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP
-    };
-    crate::proc_create::raw::erts_psd_get_mut(p.psd_mut(), slot)
+// Port of erts/emulator/beam/beam_bp.c (get_mtime), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn get_mtime() -> i64 {
+    arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None)
 }
 
-fn pbt_list_or_default<'p>(p: &'p mut crate::CP<'_>, memory: bool) -> &'p mut Vec<ProcBpTrace> {
-    let slot = if memory {
-        crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP
-    } else {
-        crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP
-    };
-    if pbt_list(p, memory).is_none() {
-        crate::proc_create::raw::erts_psd_set(
-            p.psd_mut(),
-            slot,
-            Some(Box::new(Vec::<ProcBpTrace>::new())),
-        );
-    }
-    crate::proc_create::raw::erts_psd_get_mut(p.psd_mut(), slot)
-        .expect("call breakpoint slot initialized")
-}
-
-/// The adjustment the session's `call_memory` state holds, `None` before its first call.
-pub(crate) fn call_memory_adjustment(p: &mut crate::CP<'_>, session: u64) -> Option<i64> {
-    pbt_list(p, true)?
-        .iter()
-        .find(|pbt| pbt.session == session)
-        .map(|pbt| pbt.allocated)
-}
-
-/// Account a call of `ci` and the time or memory used since the previous call; returns the
-/// function the process was accounted to before.
-// Port of erts/emulator/beam/beam_bp.c:1277-1334 (erts_trace_call_acc), OTP-29.1.1.
-pub(crate) fn trace_call_acc(
-    p: &mut crate::CP<'_>,
-    pid: Pid,
-    session: u64,
-    memory: bool,
+// Port of erts/emulator/beam/beam_bp.c (get_time_break, get_memory_break, check_break),
+// OTP-29.1.1.
+fn get_timem_break(
+    session: SessionPointer,
     ci: usize,
-    accum: i64,
+    psd_ix: usize,
+) -> Option<&'static TimemTrace> {
+    let g = raw::chain(ci).find(|g| g.session == session)?;
+    let bp = g.data(erts_active_bp_ix());
+    if psd_ix == crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP {
+        (bp.flags & BPF_TIME_TRACE != 0).then_some(bp.time.as_deref())?
+    } else {
+        (bp.flags & BPF_MEM_TRACE != 0).then_some(bp.memory.as_deref())?
+    }
+}
+
+/// Account a call of `info` and the time or memory used since the previous call; returns the
+/// function the process was accounted to before. `accum` is given `pbt->allocated`, or `None`
+/// on the first call of the process for the session.
+// Port of erts/emulator/beam/beam_bp.c (erts_trace_call_acc and, for the `pbt` it takes, its
+// call sites in do_session_breakpoint), OTP-29.1.1.
+pub(crate) fn erts_trace_call_acc(
+    p: &mut crate::CP<'_>,
+    session: SessionPointer,
+    info: usize,
+    accum: impl FnOnce(Option<i64>) -> i64,
+    psd_ix: usize,
     bdt: &TimemTrace,
 ) -> Option<usize> {
+    let pid = p.heap().abi.self_pid;
     let six = raw::acquire_bp_sched_ix();
-    let entries = pbt_list_or_default(p, memory);
-    let pbt_index = if let Some(index) = entries.iter().position(|pbt| pbt.session == session) {
-        index
-    } else {
-        entries.push(ProcBpTrace {
-            session,
-            ci: None,
-            accumulator: 0,
-            allocated: 0,
-        });
-        entries.len() - 1
+    let count = TimemBucket {
+        pid,
+        count: 1,
+        accumulator: 0,
     };
-    let pbt = &mut entries[pbt_index];
-    let mut counted = false;
-    if let Some(previous) = pbt.ci {
-        // Add time/allocation to the previous code; none if its breakpoint was removed.
-        if let Some(previous_bdt) = timem_break(session, previous, memory) {
-            if std::ptr::eq(previous_bdt, bdt) {
-                // Recursion: one bucket update takes the call and the time.
-                previous_bdt.accum(&six, pid, 1, accum - pbt.accumulator);
-                counted = true;
-            } else {
-                previous_bdt.accum(&six, pid, 0, accum - pbt.accumulator);
+    if let Some(pbt) = find_pbt(p.psd_mut(), psd_ix, session) {
+        let accum = accum(Some(pbt.allocated));
+        if let Some(prev) = pbt.ci {
+            // Add time/allocation to the previous code; none if its breakpoint was removed.
+            if let Some(pbdt) = get_timem_break(session, prev, psd_ix) {
+                pbdt.accum(
+                    &six,
+                    TimemBucket {
+                        pid,
+                        count: 0,
+                        accumulator: accum - pbt.accumulator,
+                    },
+                );
             }
         }
+        bdt.accum(&six, count);
+        let prev_info = pbt.ci.replace(info);
+        pbt.accumulator = accum;
+        prev_info
+    } else {
+        // First call of the process to an instrumented function.
+        let accum = accum(None);
+        let next = crate::proc_create::raw::erts_psd_set::<ProcessBreakpointTrace>(
+            p.psd_mut(),
+            psd_ix,
+            None,
+        );
+        let pbt = Box::new(ProcessBreakpointTrace {
+            next,
+            session,
+            ci: Some(info),
+            accumulator: accum,
+            allocated: 0,
+        });
+        crate::proc_create::raw::erts_psd_set(p.psd_mut(), psd_ix, Some(pbt));
+        bdt.accum(&six, count);
+        None
     }
-    if !counted {
-        bdt.accum(&six, pid, 1, 0);
+}
+
+/// `call_trace_add` and the update of `pbt` in `erts_call_trace_return`.
+// Port of erts/emulator/beam/beam_bp.c (call_trace_add, erts_call_trace_return), OTP-29.1.1.
+#[inline(always)]
+fn call_trace_add(
+    pid: u64,
+    pbt: &mut ProcessBreakpointTrace,
+    six: &raw::BpSchedIx<'_>,
+    accum: i64,
+    prev_info: Option<usize>,
+    psd_ix: usize,
+) {
+    // The trace_pattern might have been removed.
+    if let Some(pbdt) = pbt
+        .ci
+        .and_then(|ci| get_timem_break(pbt.session, ci, psd_ix))
+    {
+        pbdt.accum(
+            six,
+            TimemBucket {
+                pid,
+                count: 0,
+                accumulator: accum - pbt.accumulator,
+            },
+        );
     }
-    let prev = pbt.ci.replace(ci);
+    pbt.ci = prev_info;
     pbt.accumulator = accum;
-    prev
 }
 
 /// The frame of a traced call returns: account the time or memory to the function entered
-/// from.
-// Port of erts/emulator/beam/beam_bp.c:1352-1415 (erts_call_trace_return), OTP-29.1.1.
+/// from. `session` is the one of the tracee's ref for the frame's weak id.
+// Port of erts/emulator/beam/beam_bp.c (erts_call_trace_return, after the ref lookup),
+// OTP-29.1.1.
 pub(crate) fn call_trace_return(
     p: &mut crate::CP<'_>,
-    pid: Pid,
-    session: u64,
+    session: SessionPointer,
     bp_flags: u32,
-    prev: Option<usize>,
+    prev_info: Option<usize>,
 ) {
+    use crate::proc_create::raw::{ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP};
+    let pid = p.heap().abi.self_pid;
     let six = raw::acquire_bp_sched_ix();
     if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
-        && let Some(pbt) = pbt_list(p, false)
-            .and_then(|entries| entries.iter_mut().find(|pbt| pbt.session == session))
+        && let Some(pbt) = find_pbt(p.psd_mut(), ERTS_PSD_CALL_TIME_BP, session)
     {
-        let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
-        // Might have been removed by trace_pattern(false).
-        if let Some(bdt) = pbt.ci.and_then(|ci| timem_break(session, ci, false)) {
-            bdt.accum(&six, pid, 0, time - pbt.accumulator);
-        }
-        pbt.ci = prev;
-        pbt.accumulator = time;
+        let time = get_mtime();
+        call_trace_add(pid, pbt, &six, time, prev_info, ERTS_PSD_CALL_TIME_BP);
     }
     if bp_flags & BPF_MEM_TRACE_ACTIVE != 0 {
-        let allocated_base = pbt_list(p, true)
-            .and_then(|entries| entries.iter().find(|pbt| pbt.session == session))
-            .map(|pbt| pbt.allocated);
-        if let Some(allocated) = allocated_base {
-            let words = p.process().allocated_words(allocated);
-            if let Some(pbt) = pbt_list(p, true)
-                .and_then(|entries| entries.iter_mut().find(|pbt| pbt.session == session))
-            {
-                if let Some(bdt) = pbt.ci.and_then(|ci| timem_break(session, ci, true)) {
-                    bdt.accum(&six, pid, 0, words - pbt.accumulator);
-                }
-                pbt.ci = prev;
-                pbt.accumulator = words;
-            }
+        let words = p.process().allocated_words(0);
+        if let Some(pbt) = find_pbt(p.psd_mut(), ERTS_PSD_CALL_MEMORY_BP, session) {
+            let allocated = words + pbt.allocated;
+            call_trace_add(
+                pid,
+                pbt,
+                &six,
+                allocated,
+                prev_info,
+                ERTS_PSD_CALL_MEMORY_BP,
+            );
         }
     }
 }
 
 /// A process is scheduled in or out: restart or close the running time slice of its call_time
 /// accounting.
-// Port of erts/emulator/beam/beam_bp.c:2017-2073 (erts_schedule_time_break), OTP-29.1.1.
-pub(crate) fn schedule_time_break(
-    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    pid: Pid,
-    out: bool,
-) {
-    let Some(entries) = crate::proc_create::raw::erts_psd_get_mut::<Vec<ProcBpTrace>>(
-        psd,
-        crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP,
-    ) else {
+// Port of erts/emulator/beam/beam_bp.c (erts_schedule_time_break), OTP-29.1.1.
+pub(crate) fn schedule_time_break(psd: &mut Psd, pid: Pid, out: bool) {
+    let psd_ix = crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP;
+    let Some(head) =
+        crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(psd, psd_ix)
+    else {
         return;
     };
+    let six = raw::acquire_bp_sched_ix();
+    let mut pbt = Some(head);
     if out {
-        let six = raw::acquire_bp_sched_ix();
         // When a process is scheduled out, add its delta to the previous breakpoint.
-        for pbt in entries {
-            if let Some(ci) = pbt.ci
-                && let Some(bdt) = timem_break(pbt.session, ci, false)
+        let pid = Term::from(pid).word();
+        while let Some(entry) = pbt {
+            if let Some(ci) = entry.ci
+                && let Some(pbdt) = get_timem_break(entry.session, ci, psd_ix)
             {
-                let now = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
-                bdt.accum(&six, pid, 0, now - pbt.accumulator);
+                pbdt.accum(
+                    &six,
+                    TimemBucket {
+                        pid,
+                        count: 0,
+                        accumulator: get_mtime() - entry.accumulator,
+                    },
+                );
             }
+            pbt = entry.next.as_deref_mut();
         }
     } else {
         // When a process is scheduled in, remove the previous timestamp.
-        if !entries.is_empty() {
-            let now = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
-            for pbt in entries {
-                pbt.accumulator = now;
-            }
+        let time = get_mtime();
+        while let Some(entry) = pbt {
+            entry.accumulator = time;
+            pbt = entry.next.as_deref_mut();
         }
     }
 }
 
 /// `erts_adjust_message_break(p, message)`: a received message whose term is on the heap
 /// already counts its size toward each call_memory session of the process.
-// Port of erts/emulator/beam/beam_bp.h:249 (erts_adjust_message_break), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_bp.h (erts_adjust_message_break), OTP-29.1.1.
 #[inline]
 pub(crate) fn erts_adjust_message_break(p: &mut crate::CP<'_>, message: arinsal_term::Term) {
-    if let Some(entries) = pbt_list(p, true)
-        && !entries.is_empty()
+    if crate::proc_create::raw::erts_psd_get::<ProcessBreakpointTrace>(
+        p.process().psd(),
+        crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
+    )
+    .is_some()
     {
-        let words = arinsal_term::size_object(message) as i64;
-        for pbt in entries {
-            pbt.allocated += words;
-        }
+        adjust_memory_break(p.psd_mut(), arinsal_term::size_object(message) as i64);
     }
 }
 
 /// Adjust the memory accounting of a process (heap words freed by GC or received).
-// Port of erts/emulator/beam/beam_bp.h:240-254 (erts_adjust_memory_break), OTP-29.1.1.
-pub(crate) fn adjust_memory_break(
-    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    adjustment: i64,
-) {
-    if let Some(entries) = crate::proc_create::raw::erts_psd_get_mut::<Vec<ProcBpTrace>>(
+// Port of erts/emulator/beam/beam_bp.h (erts_adjust_memory_break), OTP-29.1.1.
+pub(crate) fn adjust_memory_break(psd: &mut Psd, adjustment: i64) {
+    let mut pbt = crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(
         psd,
         crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
-    ) {
-        for pbt in entries {
-            pbt.allocated += adjustment;
-        }
+    );
+    while let Some(entry) = pbt {
+        entry.allocated += adjustment;
+        pbt = entry.next.as_deref_mut();
     }
 }

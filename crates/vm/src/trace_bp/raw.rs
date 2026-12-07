@@ -7,13 +7,12 @@
 //! slot and relinks the chain across code barriers, exactly as `set_function_break`,
 //! `erts_install_additional_session_bp`, `consolidate_bp_data` and `erts_free_breakpoints` do.
 
-use super::{FastHash, GenericBpData, TimemHash, erts_active_bp_ix, erts_staging_bp_ix};
-use crate::Pid;
+use super::{GenericBpData, TimemBucket, TimemHash, erts_active_bp_ix, erts_staging_bp_ix};
 use crate::module::ModuleInstance;
+use crate::trace::raw::SessionPointer;
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
-use arinsal_term::ErtsCodeInfo;
+use arinsal_term::{ErtsCodeInfo, Term};
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -22,9 +21,11 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 static BREAKPOINT_FREE_LIST: AtomicPtr<GenericBp> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Port of erts/emulator/beam/beam_bp.h:85-94 (GenericBp), OTP-29.1.1: one per trace session
-/// and function.
-pub(super) struct GenericBp {
-    pub(super) session: u64,
+/// and function. A session's breakpoints are cleared and freed before the session is
+/// (`erts_trace_session` destruction goes through `clear_break` of every function), so
+/// `session` is valid while the `GenericBp` is linked.
+pub(crate) struct GenericBp {
+    pub(crate) session: SessionPointer,
     /// `orig_instr`: the code a call continues with after the breakpoint (the function's code,
     /// or for an export the address its trampoline saved).
     orig_instr: AtomicUsize,
@@ -81,7 +82,7 @@ fn staging_chain(ci: usize) -> impl Iterator<Item = &'static GenericBp> {
 }
 
 /// `get_staging_bp_session`: the `GenericBp` of the staging session.
-pub(super) fn staging_session(ci: usize, session: u64) -> Option<&'static GenericBp> {
+pub(super) fn staging_session(ci: usize, session: SessionPointer) -> Option<&'static GenericBp> {
     staging_chain(ci).find(|g| g.session == session)
 }
 
@@ -92,7 +93,7 @@ pub(super) fn staging_session(ci: usize, session: u64) -> Option<&'static Generi
 pub(super) fn insert_session(
     ci: usize,
     instance: Option<&ModuleInstance>,
-    session: u64,
+    session: SessionPointer,
     orig_instr: usize,
 ) -> &'static GenericBp {
     let g = Box::into_raw(Box::new(GenericBp {
@@ -150,12 +151,12 @@ impl GenericBp {
     }
 
     /// `orig_instr`.
-    pub(super) fn orig_instr(&self) -> usize {
+    pub(crate) fn orig_instr(&self) -> usize {
         self.orig_instr.load(Ordering::Relaxed)
     }
 
     /// The data of slot `ix`; the readers of the breakpoint fragments pass the active index.
-    pub(super) fn data(&self, ix: usize) -> &GenericBpData {
+    pub(crate) fn data(&self, ix: usize) -> &GenericBpData {
         // SAFETY: only the writer changes a slot and never the active one (see `Sync` above).
         unsafe { &*self.data[ix].get() }
     }
@@ -254,12 +255,12 @@ pub(super) fn acquire_dirty_bp_ix() -> BpSchedIx<'static> {
 /// Port of erts/emulator/beam/beam_bp.h (`BpTimemTrace::threads`), OTP-29.1.1: one bucket hash
 /// per normal scheduler and a last one for the dirty schedulers, each allocated on first use.
 pub(super) struct TimemThreads {
-    threads: Box<[UnsafeCell<Option<Box<TimemHash>>>]>,
+    threads: Box<[UnsafeCell<Option<TimemHash>>]>,
 }
 
 // SAFETY: hash `i < len - 1` is touched only by the thread of normal scheduler `i`, the last
-// only with `erts_dirty_bp_ix_mtx` held (both through a `BpSchedIx`); `merge_into` reads every
-// hash only behind the thread progress barrier after which no scheduler accumulates, as
+// only with `erts_dirty_bp_ix_mtx` held (both through a `BpSchedIx`); `for_each_item` reads
+// every hash only behind the thread progress barrier after which no scheduler accumulates, as
 // `collect_timem_info` does.
 unsafe impl Sync for TimemThreads {}
 
@@ -270,22 +271,29 @@ impl TimemThreads {
         }
     }
 
-    /// `bp_hash_accum(&bdt->threads[six], &sitem)`.
-    // Port of erts/emulator/beam/beam_bp.c (bp_hash_accum), OTP-29.1.1.
-    pub(super) fn accum(&self, six: &BpSchedIx<'_>, pid: Pid, count: i64, accumulator: i64) {
+    /// `&bdt->threads[six]`.
+    #[inline(always)]
+    pub(super) fn with_hash(
+        &self,
+        six: &BpSchedIx<'_>,
+        change: impl FnOnce(&mut Option<TimemHash>),
+    ) {
         let cell = &self.threads[six.normal.unwrap_or(self.threads.len() - 1)];
         // SAFETY: `six` proves the calling thread owns this hash (see the `Sync` impl), and no
         // reference into it outlives this call.
-        let hash = unsafe { &mut *cell.get() };
-        hash.get_or_insert_with(|| Box::new(TimemHash::new(32)))
-            .accum(pid, count, accumulator);
+        change(unsafe { &mut *cell.get() });
     }
 
-    pub(super) fn merge_into(&self, merged: &mut HashMap<Pid, (i64, i64), FastHash>) {
+    /// Every used bucket of every thread's hash.
+    // Port of erts/emulator/beam/beam_bp.c (collect_timem_info), OTP-29.1.1.
+    pub(super) fn for_each_item(&self, mut item: impl FnMut(TimemBucket)) {
         for cell in &self.threads {
             // SAFETY: see the `Sync` impl: behind the barrier nothing writes the hashes.
             if let Some(hash) = unsafe { &*cell.get() } {
-                hash.merge_into(merged);
+                hash.buckets
+                    .iter()
+                    .filter(|bucket| bucket.pid != Term::NIL.word())
+                    .for_each(|bucket| item(*bucket));
             }
         }
     }

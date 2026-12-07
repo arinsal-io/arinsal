@@ -10,8 +10,10 @@
 //! `{Term, Opts, MagicRef, BifIx}` (`RETURN_STATE`).
 
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_system_limit, bif_trap_export};
-use crate::natives::erl_iolist::{charge, gc_enable};
+use crate::natives::bif::{
+    bif_badarg, bif_badarg_with_cause, bif_system_limit, bif_trap_export, bump_reds,
+};
+use crate::natives::erl_iolist::gc_enable;
 use crate::natives::external_dec::{B2tContext, B2tState};
 use crate::natives::external_dist::{
     ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData, erts_decode_dist_ext,
@@ -112,12 +114,15 @@ pub(crate) extern "C" fn term_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64
     match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
-            charge(p, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bump_reds(
+                p,
+                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
+            );
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
             storage.cleanup();
-            charge(p, bump);
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
@@ -152,12 +157,15 @@ pub(crate) extern "C" fn term_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64
     match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
-            charge(p, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bump_reds(
+                p,
+                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
+            );
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
             storage.cleanup();
-            charge(p, bump);
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
@@ -186,12 +194,15 @@ pub(crate) extern "C" fn term_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64,
     match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
-            charge(p, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bump_reds(
+                p,
+                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
+            );
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
             storage.cleanup();
-            charge(p, bump);
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
@@ -226,12 +237,15 @@ pub(crate) extern "C" fn term_to_iovec_2(c_p: *mut ProcessHeader, reg: *mut u64,
     match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
-            charge(p, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bump_reds(
+                p,
+                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
+            );
             bif_term_error(c_p, encode_error(error))
         }
         TtbStep::Done(value, bump) => {
             storage.cleanup();
-            charge(p, bump);
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             crate::native_hooks::raw(value)
         }
         TtbStep::Yield => {
@@ -311,7 +325,10 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
         let step = arinsal_external::erts_term_to_binary_int(p.heap_mut(), &mut holder.0, chunk);
         match step {
             TtbStep::Failed(error, work) => {
-                charge(p, work / TERM_TO_BINARY_LOOP_FACTOR);
+                bump_reds(
+                    p,
+                    i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
+                );
                 if gc_enable(p) || p.heap().bin_vheap_gc_due() {
                     crate::bif_traps::vbump_all_reds(p);
                 }
@@ -322,7 +339,7 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                 crate::natives::bif::bif_error_trapped(p, reg, trap_export, &args[..arity], freason)
             }
             TtbStep::Done(value, bump) => {
-                charge(p, bump);
+                bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
                 if gc_enable(p) || p.heap().bin_vheap_gc_due() {
                     crate::bif_traps::vbump_all_reds(p);
                     let undefined = Term::atom(atoms::UNDEFINED);
@@ -360,12 +377,15 @@ pub(crate) fn erts_debug_term_to_binary(p: &mut crate::CP<'_>, term: Term, opts:
     match arinsal_external::erts_term_to_binary_int(p.heap_mut(), storage.context_mut(), chunk) {
         TtbStep::Done(value, bump) => {
             storage.cleanup();
-            charge(p, bump);
+            bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
             value
         }
         TtbStep::Failed(_, work) => {
             storage.cleanup();
-            charge(p, work / TERM_TO_BINARY_LOOP_FACTOR);
+            bump_reds(
+                p,
+                i32::try_from(work / TERM_TO_BINARY_LOOP_FACTOR).unwrap_or(i32::MAX),
+            );
             crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
         }
         TtbStep::Yield => {
@@ -458,7 +478,10 @@ fn b2t_error(
     consumed: i64,
     trapped_bif: Option<&'static arinsal_term::ExportEntry>,
 ) -> u64 {
-    charge(p, (consumed / B2T_BYTES_PER_REDUCTION).max(0) as usize);
+    bump_reds(
+        p,
+        (consumed / B2T_BYTES_PER_REDUCTION).clamp(0, i64::from(i32::MAX)) as i32,
+    );
     // A decoder that cannot read the input is the input's fault.
     let error = match error {
         TermError::Unsupported(_) => TermError::BadArg,
@@ -616,9 +639,10 @@ fn b2t_finish(
             if !first_call {
                 gc_enable(p);
             }
-            charge(
+            bump_reds(
                 p,
-                ((ctx.initial_reds - ctx.reds) / B2T_BYTES_PER_REDUCTION).max(0) as usize,
+                ((ctx.initial_reds - ctx.reds) / B2T_BYTES_PER_REDUCTION)
+                    .clamp(0, i64::from(i32::MAX)) as i32,
             );
             crate::native_hooks::raw(ctx.result)
         }

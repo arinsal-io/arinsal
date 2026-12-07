@@ -198,7 +198,7 @@ fn continue_get_all(p: &mut crate::CP<'_>, mref: Term, result: Term) -> Term {
         };
         if state.remaining == 0 {
             state.release_update_permission();
-            bump_reductions(p, bump_reds);
+            bif::bump_reds(p, i32::try_from(bump_reds).unwrap_or(i32::MAX));
             return result;
         }
         // Port of erts/emulator/beam/erl_bif_persistent.c:353,820 (BUMP_ALL_REDS), OTP-29.1.1.
@@ -318,7 +318,7 @@ fn do_info(p: &mut crate::CP<'_>, mref: Term) -> Term {
         let count = state.table.len();
         let memory = state.table.bytes() + state.memory;
         UPDATE_TABLE_PERMISSION.release(false);
-        bump_reductions(p, bump_reds);
+        bif::bump_reds(p, i32::try_from(bump_reds).unwrap_or(i32::MAX));
         let mut heap = ProcessHeapHandle(p.heap_mut());
         let count = TermBuilder::new(&mut heap).int_from_i128(count as i128);
         let memory = TermBuilder::new(&mut heap).int_from_i128(memory as i128);
@@ -568,7 +568,7 @@ fn publish(p: &mut crate::CP<'_>, update: TableUpdate, reds: usize, result: Term
     );
     assert!(scheduled, "persistent-term update runs on a scheduler");
     UPDATE_TABLE_PERMISSION.suspend_updater(p);
-    bump_reductions(p, reds);
+    bif::bump_reds(p, i32::try_from(reds).unwrap_or(i32::MAX));
     yield_to(
         p,
         sys::bif_return_trap_export(),
@@ -592,10 +592,6 @@ fn scheduled_deleter(data: *mut ()) {
 
 fn reds_left(p: &crate::CP<'_>) -> usize {
     p.heap().abi.fcalls.max(0) as usize
-}
-
-fn bump_reductions(p: &mut crate::CP<'_>, reds: usize) {
-    p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - reds as i32).max(0);
 }
 
 fn yield_to(p: &mut crate::CP<'_>, export: &'static ExportEntry, args: &[Term]) -> Term {

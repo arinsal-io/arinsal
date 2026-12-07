@@ -111,6 +111,9 @@ impl crate::CP<'_> {
             node_type::MONITOR_DIST_PROC => {
                 crate::dist::demonitor_remote(pid, origin);
             }
+            node_type::MONITOR_TIME_OFFSET => {
+                crate::natives::erl_time_sup::erts_demonitor_time_offset(origin);
+            }
             _ => {}
         }
         Some((priority, priority))

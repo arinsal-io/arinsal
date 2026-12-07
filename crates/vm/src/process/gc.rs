@@ -49,10 +49,7 @@ impl CP<'_> {
     // Port of erts/emulator/beam/bif.h (BUMP_REDS) as used by erl_gc.c
     // (`erts_gc_after_bif_call_lhf`, `erts_garbage_collect`), OTP-29.1.1.
     pub(crate) fn bump_gc_reds(&mut self, cost: u32) {
-        let fcalls = &mut self.heap_mut().abi.fcalls;
-        *fcalls = fcalls
-            .saturating_sub(cost.min(i32::MAX as u32) as i32)
-            .max(0);
+        crate::natives::bif::bump_reds(self, cost.min(i32::MAX as u32) as i32);
     }
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
@@ -136,6 +133,19 @@ impl CP<'_> {
         (stats.reductions as i32).min(fcalls)
     }
 
+    /// `erts_garbage_collect(p, need, objv, nobj)`: collect (or delay the collection) so
+    /// that `need` words fit, with `objv` as roots, and bump the reductions it costs.
+    // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn erts_garbage_collect(&mut self, need: usize, objv: &mut [Term]) {
+        let stats =
+            self.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, objv, &mut [], need);
+        if stats.reductions != 0 {
+            self.bump_gc_reds(stats.reductions);
+        }
+    }
+
     /// Satisfy `need` words in a fresh heap fragment without collecting, keeping the call_memory
     /// accounting of the abandoned heap.
     // Port of erts/emulator/beam/erl_gc.c:500-582 (delay_garbage_collection), OTP-29.1.1.
@@ -147,11 +157,11 @@ impl CP<'_> {
         let used = self.heap().words_since_high_water() as i64;
         self.heap_mut().delay_collection(need);
         if first_abandon
-            && crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
+            && crate::proc_create::raw::erts_psd_get::<crate::trace_bp::ProcessBreakpointTrace>(
                 self.process().psd(),
                 crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
             )
-            .is_some_and(|entries| !entries.is_empty())
+            .is_some()
         {
             crate::trace_bp::adjust_memory_break(self.psd_mut(), used);
         }

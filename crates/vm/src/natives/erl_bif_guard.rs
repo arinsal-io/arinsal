@@ -92,7 +92,7 @@ fn trapping_length(p: &mut crate::CP<'_>, args: &mut [Term]) -> LengthOutcome {
         return LengthOutcome::BadArg;
     }
     let reds = (scanned / 16).min(i32::MAX as usize) as i32;
-    p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - reds).max(0);
+    crate::natives::bif::bump_reds(p, reds);
     match i64::try_from(count).ok().and_then(Term::small) {
         Some(length) => LengthOutcome::Complete(length),
         None => LengthOutcome::SystemLimit,

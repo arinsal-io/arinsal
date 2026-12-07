@@ -379,7 +379,6 @@ impl crate::CP<'_> {
             return;
         }
         let reds = (words / ERTS_MSG_COPY_WORDS_PER_REDUCTION).min(CONTEXT_REDS as usize) as i32;
-        let (heap, _, psd) = self.rootset_mut();
-        crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, reds);
+        crate::natives::bif::bump_reds(self, reds);
     }
 }

@@ -375,8 +375,8 @@ fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
     // only writers: the process-level PSD accessors for the corresponding erts slots.
     unsafe {
         drop_slot::<crate::trace::SavedCalls>(psd, ERTS_PSD_SAVED_CALLS_BUF);
-        drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_TIME_BP);
-        drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_MEMORY_BP);
+        drop_slot::<crate::trace_bp::ProcessBreakpointTrace>(psd, ERTS_PSD_CALL_TIME_BP);
+        drop_slot::<crate::trace_bp::ProcessBreakpointTrace>(psd, ERTS_PSD_CALL_MEMORY_BP);
         crate::erl_nfunc_sched::erts_destroy_nfunc(process_psd);
         drop_sys_task_qs_slot(psd, ERTS_PSD_DELAYED_GC_TASK_QS);
         drop_dist_entry_slot(psd, ERTS_PSD_DIST_ENTRY);
@@ -613,12 +613,6 @@ pub(crate) fn process_fcalls(c_p: *const Process) -> i32 {
 pub(crate) fn process_arity(c_p: *const Process) -> usize {
     // SAFETY: MAIN covers the saved registers and arity.
     unsafe { usize::from((*c_p).heap.abi.arity) }
-}
-
-/// Whether the process's PSD has a saved calls buffer.
-pub(crate) fn process_saves_calls(c_p: *const Process) -> bool {
-    // SAFETY: MAIN covers the saved calls slot.
-    unsafe { crate::trace::saves_calls(&*crate::Process::psd_at(c_p)) }
 }
 
 /// Read the delayed-GC queue mask while MAIN is held.
@@ -994,22 +988,14 @@ pub(crate) fn fetch_outer_queue_for_gc(c_p: *mut Process) {
 
 /// Collect from the switched-out process and debit the scheduler's budget.
 // Port of erts/emulator/beam/erl_process.c:9558 (scheduler_gc_proc), OTP-29.1.1.
+// BEAMASM does not shift `fcalls` by `-CONTEXT_REDS` for `save_calls` (`ERTS_REDS_LEFT` is
+// `fcalls`), so `fcalls` stays `reds_left`.
 pub(crate) fn scheduler_gc_proc(c_p: *mut Process, reds_left: i32) -> i32 {
     // SAFETY: the caller holds MAIN, and the process's live registers have been saved.
-    let (save_calls, live) = unsafe {
-        (
-            crate::trace::saves_calls(&*crate::Process::psd_at(c_p)),
-            usize::from((*c_p).heap.abi.arity),
-        )
-    };
-    let fcalls = if save_calls {
-        reds_left - crate::process::CONTEXT_REDS
-    } else {
-        reds_left
-    };
+    let live = unsafe { usize::from((*c_p).heap.abi.arity) };
     fetch_outer_queue_for_gc(c_p);
-    let reductions = garbage_collect_arg_reg(c_p, live, &mut [], 0, fcalls).reductions;
-    (reductions as i32).min(fcalls)
+    let reductions = garbage_collect_arg_reg(c_p, live, &mut [], 0, reds_left).reductions;
+    (reductions as i32).min(reds_left)
 }
 
 /// Fetch private queue roots and collect using a switched-out process's saved registers.
@@ -1299,7 +1285,7 @@ fn exit_cleanup_sys_tasks(c_p: *mut Process, esdp: &crate::process::ErtsSchedule
         }
         let in_reds = (*c_p).heap.abi.fcalls.max(0);
         let reds = crate::signals::cleanup_sys_tasks(c_p, esdp, in_reds);
-        crate::process::bump_fcalls(&mut (*c_p).heap.abi.fcalls, in_reds - reds);
+        crate::natives::bif::bump_reds(&mut crate::CP::bif_p(c_p.cast()), (in_reds - reds).max(0));
         reds > 0
     }
 }
@@ -1310,7 +1296,7 @@ unsafe fn continue_exit(
     esdp: &crate::process::ErtsSchedulerData,
     state: &mut ExitCont,
 ) -> bool {
-    use crate::process::bump_fcalls;
+    use crate::natives::bif::bump_reds;
 
     // SAFETY: MAIN covers FCALLS, PSD and the fields visited by the exit callbacks.
     // EXITING was published under the minor locks before this continuation began.
@@ -1329,9 +1315,9 @@ unsafe fn continue_exit(
             // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
             if state.phase == ExitPhase::Timers {
                 if !process.continue_exit_timers(esdp, &mut reds, &mut state.timer_yield_state) {
-                    bump_fcalls(
-                        &mut (*c_p).heap.abi.fcalls,
-                        (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
+                    bump_reds(
+                        &mut crate::CP::bif_p(c_p.cast()),
+                        (initial - reds).clamp(0, i32::MAX as isize) as i32,
                     );
                     return false;
                 }
@@ -1365,7 +1351,10 @@ unsafe fn continue_exit(
                 state.phase = ExitPhase::UsingDb;
             }
             if reds <= 0 {
-                bump_fcalls(&mut (*c_p).heap.abi.fcalls, (initial - reds) as i32);
+                bump_reds(
+                    &mut crate::CP::bif_p(c_p.cast()),
+                    (initial - reds).clamp(0, i32::MAX as isize) as i32,
+                );
                 return false;
             }
             // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB).
@@ -1386,9 +1375,9 @@ unsafe fn continue_exit(
             } else {
                 true
             };
-            bump_fcalls(
-                &mut (*c_p).heap.abi.fcalls,
-                (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
+            bump_reds(
+                &mut crate::CP::bif_p(c_p.cast()),
+                (initial - reds).clamp(0, i32::MAX as isize) as i32,
             );
             if !done {
                 return false;
@@ -1449,7 +1438,7 @@ unsafe fn continue_exit(
             let mut reds = (*c_p).heap.abi.fcalls.max(0);
             let initial = reds;
             let done = Process::exit_links_and_monitors(c_p, state, &mut reds);
-            bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
+            bump_reds(&mut crate::CP::bif_p(c_p.cast()), (initial - reds).max(0));
             if !done {
                 return false;
             }
@@ -1463,7 +1452,7 @@ unsafe fn continue_exit(
             ) {
                 return false;
             }
-            bump_fcalls(&mut (*c_p).heap.abi.fcalls, reds);
+            bump_reds(&mut crate::CP::bif_p(c_p.cast()), reds.max(0));
             state.phase = ExitPhase::DistSend;
         }
         // erl_process.c:14600-14672 (ERTS_CONTINUE_EXIT_DIST_SEND, _DIST_LINKS,

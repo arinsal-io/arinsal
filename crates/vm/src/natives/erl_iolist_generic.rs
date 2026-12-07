@@ -62,7 +62,7 @@ impl IolistState {
     #[inline(always)]
     fn finish_reds(&mut self, p: &mut crate::CP<'_>, init: i32, yield_count: i32) {
         let reds = (init - yield_count - 1) / YIELDS_PER_RED + 1;
-        p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - reds).max(0);
+        crate::natives::bif::bump_reds(p, reds);
         self.reds_left -= reds;
     }
 

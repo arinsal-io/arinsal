@@ -8,8 +8,9 @@
 //! `erts_internal:binary_to_list_continue/1`.
 
 use crate::bif_traps::TrapContext;
+use crate::natives::bif::bump_reds;
 use crate::natives::bif::{bif_badarg, bif_trap_export, bif_yield};
-use crate::natives::erl_bif_lists::{bif_reds_left, bump_reds, create_trap_state};
+use crate::natives::erl_bif_lists::{bif_reds_left, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::BinRef;
@@ -79,26 +80,40 @@ fn term_to_uint(term: Term) -> Option<usize> {
 }
 
 /// `int bump_reds = (size - 1)/ERTS_B2L_BYTES_PER_REDUCTION + 1`.
+///
+/// Matches C's `Uint` arithmetic narrowed to `int`: when `bitstring_to_list/1` handles a
+/// 1..7-bit bitstring (`size == 0` full bytes), `(0usize.wrapping_sub(1) / 256) + 1` is
+/// `0x0100_0000_0000_0000`, which truncates to `0i32` as in `binary.c`.
+// Port of erts/emulator/beam/binary.c:218,265 (binary_to_list_chunk, binary_to_list), OTP-29.1.1.
 #[inline(always)]
-fn b2l_bump_reds(size: usize) -> usize {
-    (size.wrapping_sub(1) / B2L_BYTES_PER_REDUCTION) + 1
+fn b2l_bump_reds(size: usize) -> i32 {
+    ((size.wrapping_sub(1) / B2L_BYTES_PER_REDUCTION) + 1) as i32
+}
+
+/// Cold decision when `size >= reds_left * ERTS_B2L_BYTES_PER_REDUCTION`.
+// Port of erts/emulator/beam/binary.c:331-342, OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn multi_chunk_decision(reds_left: usize, size: usize) -> (usize, bool, bool) {
+    if size < B2L_MIN_EXEC_REDS * B2L_BYTES_PER_REDUCTION {
+        if reds_left <= B2L_RESCHED_REDS {
+            return (reds_left, false, true);
+        }
+        return (B2L_MIN_EXEC_REDS, true, false);
+    }
+    (reds_left, false, false)
 }
 
 /// One-chunk decision of `binary_to_list_1` / `_3` / `bitstring_to_list_1`.
-// Port of erts/emulator/beam/binary.c:329-341, OTP-29.1.1.
+// Port of erts/emulator/beam/binary.c:329-342, OTP-29.1.1.
+#[inline(always)]
 fn one_chunk_of(p: &crate::CP<'_>, size: usize) -> (usize, bool, bool) {
-    let mut reds_left = bif_reds_left(p);
-    let mut one_chunk = size < reds_left.saturating_mul(B2L_BYTES_PER_REDUCTION);
-    let mut yield_now = false;
-    if !one_chunk && size < B2L_MIN_EXEC_REDS * B2L_BYTES_PER_REDUCTION {
-        if reds_left <= B2L_RESCHED_REDS {
-            yield_now = true;
-        } else {
-            one_chunk = true;
-            reds_left = B2L_MIN_EXEC_REDS;
-        }
+    let reds_left = bif_reds_left(p);
+    if size < reds_left.saturating_mul(B2L_BYTES_PER_REDUCTION) {
+        (reds_left, true, false)
+    } else {
+        multi_chunk_decision(reds_left, size)
     }
-    (reds_left, one_chunk, yield_now)
 }
 
 /// `erlang:binary_to_list/1`.
@@ -296,6 +311,23 @@ fn binary_to_list(
         let res = erts_bin_bytes_to_list(tail, hp as usize, bytes as usize, size, bitoffs);
         return crate::native_hooks::raw(res);
     }
+    binary_to_list_trapped(c_p, i, p, hp, tail, bytes, size, bitoffs, reds_left)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn binary_to_list_trapped(
+    c_p: *mut ProcessHeader,
+    i: u64,
+    p: &mut crate::CP<'_>,
+    hp: *mut u64,
+    tail: Term,
+    bytes: *const u8,
+    size: usize,
+    bitoffs: usize,
+    reds_left: usize,
+) -> u64 {
     let sp = ErtsB2LState {
         res: tail,
         hp: hp as usize,

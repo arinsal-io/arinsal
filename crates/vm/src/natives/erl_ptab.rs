@@ -362,7 +362,7 @@ fn ptab_list_bif_engine(
                 state.pid_sz = 0;
                 state.tix = 0;
                 state.ptab.take();
-                bump_reds(p, charged_reds);
+                crate::natives::bif::bump_reds(p, charged_reds.min(i32::MAX as u32) as i32);
                 return Ok(true);
             }
         };
@@ -377,7 +377,7 @@ fn ptab_list_bif_engine(
             }
         }
     }
-    bump_reds(p, charged_reds);
+    crate::natives::bif::bump_reds(p, charged_reds.min(i32::MAX as u32) as i32);
     Ok(false)
 }
 
@@ -413,15 +413,6 @@ fn build_ptab_result(
     terms.truncate(start);
     *accumulator = built;
     Ok((terms.is_empty(), (conses / CONSES_PER_RED) as u32))
-}
-
-fn bump_reds(p: &mut crate::CP<'_>, reductions: u32) {
-    p.heap_mut().abi.fcalls = p
-        .heap_mut()
-        .abi
-        .fcalls
-        .saturating_sub(reductions.min(i32::MAX as u32) as i32)
-        .max(0);
 }
 
 #[cold]

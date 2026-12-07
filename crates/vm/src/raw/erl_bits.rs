@@ -123,7 +123,7 @@ fn set_fvalue(p: &mut crate::CP<'_>, value: u64) {
 
 fn charge_binary_reductions(p: &mut crate::CP<'_>, bits: usize) {
     let reductions = (bits / (8 * 1024)).min(i32::MAX as usize) as i32;
-    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.saturating_sub(reductions).max(0);
+    crate::natives::bif::bump_reds(p, reductions);
 }
 
 /// Copies a source range with erts' forward bit-copy order.
@@ -640,8 +640,7 @@ pub extern "C" fn erts_bs_append_checked(
             ) {
                 Ok((term, data_address, offset_bits)) => {
                     *ebs = [data_address as u64, offset_bits as u64];
-                    let reds = (offset_bits / (8 * 1024)) as i32;
-                    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.wrapping_sub(reds).max(0);
+                    charge_binary_reductions(p, offset_bits);
                     crate::native_hooks::raw(term)
                 }
                 Err(error) => {

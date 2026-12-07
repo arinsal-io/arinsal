@@ -1772,6 +1772,38 @@ impl<'h> BinRef<'h> {
     }
 }
 
+/// Unaligned tail of `erts_bin_bytes_to_list` when `bitoffs != 0`.
+// Port of erts/emulator/beam/binary.c:65-76 (`erts_bin_bytes_to_list`), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn erts_bin_bytes_to_list_unaligned(
+    mut previous: Term,
+    hp: usize,
+    bytes: usize,
+    mut size: usize,
+    bitoffs: usize,
+) -> Term {
+    let mut hp = hp as *mut [u64; 2];
+    let bytes = bytes as *const u8;
+    // SAFETY: caller matches erts `erts_bin_bytes_to_list`: `size + 1` bytes readable at
+    // `bytes` and `2 * size` heap words writable at `hp`.
+    unsafe {
+        let mut next = *bytes.add(size);
+        while size != 0 {
+            let present = next;
+            size -= 1;
+            next = *bytes.add(size);
+            let byte = ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
+            let car = u64::from((byte << 4) | 0x0f);
+            hp.write([car, previous.bits()]);
+            // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
+            previous = Term((hp as u64).wrapping_add(1));
+            hp = hp.add(1);
+        }
+    }
+    previous
+}
+
 /// Port of erts/emulator/beam/binary.c:58-77 (`erts_bin_bytes_to_list`), OTP-29.1.1.
 ///
 /// `bytes` is the address of the first byte of the extracted range (`base` after
@@ -1785,32 +1817,21 @@ pub fn erts_bin_bytes_to_list(
     mut size: usize,
     bitoffs: usize,
 ) -> Term {
-    let mut hp = hp as *mut u64;
+    if bitoffs != 0 {
+        return erts_bin_bytes_to_list_unaligned(previous, hp, bytes, size, bitoffs);
+    }
+    let mut hp = hp as *mut [u64; 2];
     let bytes = bytes as *const u8;
     // SAFETY: caller matches erts `erts_bin_bytes_to_list`: `size` bytes at `bytes`
-    // (`bytes[size]` too when `bitoffs != 0`) and `2 * size` heap words at `hp`.
+    // and `2 * size` heap words at `hp`.
     unsafe {
-        if bitoffs == 0 {
-            while size != 0 {
-                size -= 1;
-                hp.write(Term::make_small(i64::from(*bytes.add(size))).bits());
-                hp.add(1).write(previous.bits());
-                previous = Term::from_ptr(hp, 1);
-                hp = hp.add(2);
-            }
-        } else {
-            let mut next = *bytes.add(size);
-            while size != 0 {
-                let present = next;
-                size -= 1;
-                next = *bytes.add(size);
-                let byte =
-                    ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
-                hp.write(Term::make_small(i64::from(byte)).bits());
-                hp.add(1).write(previous.bits());
-                previous = Term::from_ptr(hp, 1);
-                hp = hp.add(2);
-            }
+        while size != 0 {
+            size -= 1;
+            let car = u64::from((u32::from(*bytes.add(size)) << 4) | 0x0f);
+            hp.write([car, previous.bits()]);
+            // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
+            previous = Term((hp as u64).wrapping_add(1));
+            hp = hp.add(1);
         }
     }
     previous

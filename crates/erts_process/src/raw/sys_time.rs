@@ -1,10 +1,55 @@
-//! Linux x86-compatible `ErtsSysTimeData__` storage and callbacks.
-// Port of erts/emulator/sys/unix/sys_time.c (`erts_init_time`, `init_perf_counter`), OTP-29.1.1.
+//! Unix `ErtsSysTimeData__` storage, `sys_init_time`, and OS clock callbacks.
+//!
+//! Port of erts/emulator/sys/unix/sys_time.c (`sys_init_time`, `erts_os_monotonic_time`,
+//! `erts_os_system_time`, `erts_os_times`, `init_perf_counter`) and
+//! erts/emulator/sys/unix/erl_unix_sys.h (`ErtsSysTimeData__`), OTP-29.1.1.
+
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+
+/// `ErtsSysTimeInfo` returned by `sys_init_time` for monotonic and system clocks.
+// Port of erts/emulator/beam/sys.h (`ErtsSysTimeInfo`), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ErtsSysTimeInfo {
+    pub func: &'static str,
+    pub clock_id: Option<&'static str>,
+    pub locked_use: bool,
+    pub resolution: u64,
+    pub used_resolution: u64,
+    pub extended: u64,
+}
+
+/// `ErtsSysInitTimeResult` populated by `sys_init_time`.
+// Port of erts/emulator/beam/sys.h (`ErtsSysInitTimeResult`), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ErtsSysInitTimeResult {
+    pub have_os_monotonic_time: bool,
+    pub have_corrected_os_monotonic_time: bool,
+    pub os_monotonic_time_unit: i64,
+    pub sys_clock_resolution: i64,
+    pub os_monotonic_time_info: ErtsSysTimeInfo,
+    pub os_system_time_info: ErtsSysTimeInfo,
+}
+
+#[cfg(target_os = "macos")]
+const MONOTONIC_CLOCK_ID: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+#[cfg(target_os = "macos")]
+const MONOTONIC_CLOCK_ID_STR: &str = "CLOCK_UPTIME_RAW";
+
+#[cfg(not(target_os = "macos"))]
+const MONOTONIC_CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+#[cfg(not(target_os = "macos"))]
+const MONOTONIC_CLOCK_ID_STR: &str = "CLOCK_MONOTONIC";
+
+const WALL_CLOCK_ID: libc::clockid_t = libc::CLOCK_REALTIME;
+const WALL_CLOCK_ID_STR: &str = "CLOCK_REALTIME";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ErtsSysTimeReadOnlyData {
+    #[cfg(target_os = "linux")]
     os_monotonic_time: extern "C" fn() -> i64,
+    #[cfg(target_os = "linux")]
     os_times: extern "C" fn(*mut i64, *mut i64),
     perf_counter: extern "C" fn() -> i64,
     perf_counter_unit: i64,
@@ -23,55 +68,135 @@ struct CacheAlignedSysTimeData {
     r: ErtsSysTimeDataReadOnly,
 }
 
-fn timespec(clock: libc::clockid_t) -> libc::timespec {
+#[inline]
+fn posix_clock_gettime(clock: libc::clockid_t) -> i64 {
     let mut value = core::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: `value` is writable storage for one `timespec`, as required by clock_gettime.
     if unsafe { libc::clock_gettime(clock, value.as_mut_ptr()) } != 0 {
         std::process::abort();
     }
     // SAFETY: clock_gettime returned success and initialized the timespec.
-    unsafe { value.assume_init() }
-}
-
-fn time_nanos(clock: libc::clockid_t) -> i64 {
-    let value = timespec(clock);
+    let value = unsafe { value.assume_init() };
     value
         .tv_sec
         .wrapping_mul(1_000_000_000)
         .wrapping_add(value.tv_nsec)
 }
 
-extern "C" fn monotonic() -> i64 {
-    time_nanos(libc::CLOCK_MONOTONIC)
+fn posix_clock_getres(clock: libc::clockid_t) -> u64 {
+    let mut resolution = 1_000_000_000_u64;
+    let mut ts = core::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` points to writable storage for `clock_getres`.
+    if unsafe { libc::clock_getres(clock, ts.as_mut_ptr()) } == 0 {
+        // SAFETY: `clock_getres` returned 0 and initialized `ts`.
+        let ts = unsafe { ts.assume_init() };
+        if ts.tv_sec == 0 && ts.tv_nsec > 0 {
+            resolution /= ts.tv_nsec as u64;
+        } else if ts.tv_sec >= 1 {
+            resolution = 1;
+        }
+    }
+    resolution
 }
 
-extern "C" fn monotonic_raw() -> i64 {
-    time_nanos(libc::CLOCK_MONOTONIC_RAW)
+#[inline]
+fn posix_clock_gettime_times(
+    monotonic_clock: libc::clockid_t,
+    wall_clock: libc::clockid_t,
+) -> (i64, i64) {
+    let mut mts = core::mem::MaybeUninit::<libc::timespec>::uninit();
+    let mut sts = core::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `mts` and `sts` point to writable storage for `clock_gettime`.
+    let mres = unsafe { libc::clock_gettime(monotonic_clock, mts.as_mut_ptr()) };
+    // SAFETY: `sts` points to writable storage for `clock_gettime`.
+    let sres = unsafe { libc::clock_gettime(wall_clock, sts.as_mut_ptr()) };
+    if mres != 0 || sres != 0 {
+        std::process::abort();
+    }
+    // SAFETY: both `clock_gettime` calls succeeded and initialized their outputs.
+    let (mts, sts) = unsafe { (mts.assume_init(), sts.assume_init()) };
+    let mtime = mts
+        .tv_sec
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(mts.tv_nsec);
+    let stime = sts
+        .tv_sec
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(sts.tv_nsec);
+    (mtime, stime)
 }
 
-extern "C" fn times_monotonic(monotonic: *mut i64, system: *mut i64) {
-    write_times(monotonic, system, libc::CLOCK_MONOTONIC)
+#[cfg(target_os = "linux")]
+static VERIFIED_LAST_DELIVERED: Mutex<i64> = Mutex::new(0);
+
+#[cfg(target_os = "linux")]
+extern "C" fn clock_gettime_monotonic() -> i64 {
+    posix_clock_gettime(MONOTONIC_CLOCK_ID)
 }
 
-extern "C" fn times_monotonic_raw(monotonic: *mut i64, system: *mut i64) {
-    write_times(monotonic, system, libc::CLOCK_MONOTONIC_RAW)
+#[cfg(target_os = "linux")]
+extern "C" fn clock_gettime_monotonic_raw() -> i64 {
+    posix_clock_gettime(libc::CLOCK_MONOTONIC_RAW)
 }
 
-fn write_times(monotonic: *mut i64, system: *mut i64, clock: libc::clockid_t) {
-    let monotonic_time = time_nanos(clock);
-    let system_time = time_nanos(libc::CLOCK_REALTIME);
+#[cfg(target_os = "linux")]
+extern "C" fn clock_gettime_monotonic_verified() -> i64 {
+    let mut mtime = posix_clock_gettime(MONOTONIC_CLOCK_ID);
+    let mut last = VERIFIED_LAST_DELIVERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if mtime < *last {
+        mtime = *last;
+    } else {
+        *last = mtime;
+    }
+    mtime
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn clock_gettime_times(monotonic: *mut i64, system: *mut i64) {
+    let (mtime, stime) = posix_clock_gettime_times(MONOTONIC_CLOCK_ID, WALL_CLOCK_ID);
     // SAFETY: erts calls this callback with two writable time outputs.
     unsafe {
-        monotonic.write(monotonic_time);
-        system.write(system_time);
+        monotonic.write(mtime);
+        system.write(stime);
+    }
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn clock_gettime_times_raw(monotonic: *mut i64, system: *mut i64) {
+    let (mtime, stime) = posix_clock_gettime_times(libc::CLOCK_MONOTONIC_RAW, WALL_CLOCK_ID);
+    // SAFETY: erts calls this callback with two writable time outputs.
+    unsafe {
+        monotonic.write(mtime);
+        system.write(stime);
+    }
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn clock_gettime_times_verified(monotonic: *mut i64, system: *mut i64) {
+    let (mut mtime, stime) = posix_clock_gettime_times(MONOTONIC_CLOCK_ID, WALL_CLOCK_ID);
+    let mut last = VERIFIED_LAST_DELIVERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if mtime < *last {
+        mtime = *last;
+    } else {
+        *last = mtime;
+    }
+    drop(last);
+    // SAFETY: erts calls this callback with two writable time outputs.
+    unsafe {
+        monotonic.write(mtime);
+        system.write(stime);
     }
 }
 
 extern "C" fn sys_hrtime() -> i64 {
-    time_nanos(libc::CLOCK_MONOTONIC)
+    posix_clock_gettime(MONOTONIC_CLOCK_ID)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 extern "C" fn rdtsc() -> i64 {
     let low: u32;
     let high: u32;
@@ -88,7 +213,7 @@ extern "C" fn rdtsc() -> i64 {
 }
 
 #[cfg(target_os = "linux")]
-fn monotonic_clock() -> (extern "C" fn() -> i64, extern "C" fn(*mut i64, *mut i64)) {
+fn linux_kernel_version() -> (u32, u32, u32) {
     let mut uts = core::mem::MaybeUninit::<libc::utsname>::uninit();
     // SAFETY: `uts` points to writable storage for the uname result.
     if unsafe { libc::uname(uts.as_mut_ptr()) } != 0 {
@@ -108,21 +233,10 @@ fn monotonic_clock() -> (extern "C" fn() -> i64, extern "C" fn(*mut i64, *mut i6
                 .unwrap_or_default(),
         ))
     });
-    let version = (major, minor, patch);
-    if version >= (2, 6, 33) {
-        (monotonic, times_monotonic)
-    } else if version >= (2, 6, 28) {
-        (monotonic_raw, times_monotonic_raw)
-    } else {
-        (monotonic, times_monotonic)
-    }
+    (major, minor, patch)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn monotonic_clock() -> (extern "C" fn() -> i64, extern "C" fn(*mut i64, *mut i64)) {
-    (monotonic, times_monotonic)
-}
-
+#[cfg(target_os = "linux")]
 fn component(value: Option<&[u8]>) -> u32 {
     value
         .and_then(|value| std::str::from_utf8(value).ok())
@@ -132,7 +246,7 @@ fn component(value: Option<&[u8]>) -> u32 {
 
 /// `ethr_runtime__.conf` fields `x86_init` publishes for TSC and `system_info(ethread_info)`.
 // Port of erts/lib_src/common/ethr_aux.c (`ethr_runtime__.conf` after `x86_init`), OTP-29.1.1.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 pub(crate) struct EthrX86Conf {
     pub have_sse2: bool,
@@ -141,11 +255,10 @@ pub(crate) struct EthrX86Conf {
     pub have_tsc_reliable: bool,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn x86_init() -> EthrX86Conf {
     // Port of erts/lib_src/common/ethr_aux.c (`x86_init`), OTP-29.1.1.
     // Feature bits are trusted only for vendors whose meanings erts verified.
-    // `core::arch::x86_64::__cpuid` is the safe wrapper around the CPUID instruction.
     let vendor = core::arch::x86_64::__cpuid(0);
     let mut vendor_bytes = [0; 12];
     vendor_bytes[0..4].copy_from_slice(&vendor.ebx.to_le_bytes());
@@ -177,24 +290,24 @@ fn x86_init() -> EthrX86Conf {
     conf
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn ethr_x86_conf() -> EthrX86Conf {
     static CONF: std::sync::OnceLock<EthrX86Conf> = std::sync::OnceLock::new();
     *CONF.get_or_init(x86_init)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn have_reliable_tsc() -> bool {
     let conf = ethr_x86_conf();
     conf.have_constant_tsc && conf.have_tsc_reliable
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn wall_clock_usec() -> i64 {
-    time_nanos(libc::CLOCK_REALTIME) / 1_000
+    posix_clock_gettime(WALL_CLOCK_ID) / 1_000
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn calculate_perf_counter_unit() -> i64 {
     // Port of erts/emulator/sys/unix/sys_time.c (calculate_perf_counter_unit), OTP-29.1.1.
     const RESOLUTION: i64 = 100;
@@ -216,40 +329,161 @@ fn calculate_perf_counter_unit() -> i64 {
     (rounded as i64).wrapping_mul(1_000_000)
 }
 
-/// Initialize the Linux `ErtsSysTimeData__` fields before JIT code uses its callbacks.
-// Port of erts/emulator/sys/unix/sys_time.c (erts_init_time, init_perf_counter), OTP-29.1.1.
-pub(crate) fn init() {
-    let (os_monotonic_time, os_times) = monotonic_clock();
-    // SAFETY: VM construction initializes the process-wide erts table before compiling or
-    // entering native code; its layout matches Linux x86-64's C structure.
+/// Initialize `erts_sys_time_data__` and report platform clock capabilities to `erl_time_sup`.
+// Port of erts/emulator/sys/unix/sys_time.c (sys_init_time, init_perf_counter), OTP-29.1.1.
+pub(crate) fn sys_init_time() -> ErtsSysInitTimeResult {
+    let monotonic_resolution = posix_clock_getres(MONOTONIC_CLOCK_ID);
+    let wall_resolution = posix_clock_getres(WALL_CLOCK_ID);
+
+    #[cfg(target_os = "linux")]
+    let (
+        have_corrected_os_monotonic_time,
+        monotonic_clock_id,
+        monotonic_locked,
+        os_monotonic_time,
+        os_times,
+    ) = {
+        let version = linux_kernel_version();
+        if version >= (2, 6, 33) {
+            (
+                true,
+                Some(MONOTONIC_CLOCK_ID_STR),
+                false,
+                clock_gettime_monotonic as extern "C" fn() -> i64,
+                clock_gettime_times as extern "C" fn(*mut i64, *mut i64),
+            )
+        } else if version >= (2, 6, 28) {
+            (
+                false,
+                Some("CLOCK_MONOTONIC_RAW"),
+                false,
+                clock_gettime_monotonic_raw as extern "C" fn() -> i64,
+                clock_gettime_times_raw as extern "C" fn(*mut i64, *mut i64),
+            )
+        } else {
+            *VERIFIED_LAST_DELIVERED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = clock_gettime_monotonic();
+            (
+                false,
+                Some(MONOTONIC_CLOCK_ID_STR),
+                true,
+                clock_gettime_monotonic_verified as extern "C" fn() -> i64,
+                clock_gettime_times_verified as extern "C" fn(*mut i64, *mut i64),
+            )
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let (have_corrected_os_monotonic_time, monotonic_clock_id, monotonic_locked) =
+        (false, Some(MONOTONIC_CLOCK_ID_STR), false);
+
+    // SAFETY: `sys_init_time` runs once during single-threaded boot before scheduler threads
+    // start; `erts_sys_time_data__` is read-only thereafter.
     unsafe {
         let ticks = libc::sysconf(libc::_SC_CLK_TCK);
         if ticks < 0 || ticks > i32::MAX as libc::c_long {
             std::process::abort();
         }
-        #[cfg(target_arch = "x86_64")]
-        let use_tsc = have_reliable_tsc();
-        #[cfg(target_arch = "x86_64")]
-        let (perf_counter, perf_counter_unit): (extern "C" fn() -> i64, i64) = if use_tsc {
-            (rdtsc, calculate_perf_counter_unit())
-        } else {
-            (sys_hrtime, 1_000_000_000)
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let (perf_counter, perf_counter_unit) = (sys_hrtime, 1_000_000_000);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (perf_counter, perf_counter_unit): (extern "C" fn() -> i64, i64) =
+            if have_reliable_tsc() {
+                (rdtsc, calculate_perf_counter_unit())
+            } else {
+                (sys_hrtime, 1_000_000_000)
+            };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let (perf_counter, perf_counter_unit): (extern "C" fn() -> i64, i64) =
+            (sys_hrtime, 1_000_000_000);
         let data = core::ptr::addr_of_mut!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();
         data.write(ErtsSysTimeReadOnlyData {
+            #[cfg(target_os = "linux")]
             os_monotonic_time,
+            #[cfg(target_os = "linux")]
             os_times,
             perf_counter,
             perf_counter_unit,
             ticks_per_sec: ticks as i32,
         });
     }
+
+    ErtsSysInitTimeResult {
+        have_os_monotonic_time: true,
+        have_corrected_os_monotonic_time,
+        os_monotonic_time_unit: 1_000_000_000,
+        sys_clock_resolution: 1,
+        os_monotonic_time_info: ErtsSysTimeInfo {
+            func: "clock_gettime",
+            clock_id: monotonic_clock_id,
+            locked_use: monotonic_locked,
+            resolution: monotonic_resolution,
+            used_resolution: 0,
+            extended: 0,
+        },
+        os_system_time_info: ErtsSysTimeInfo {
+            func: "clock_gettime",
+            clock_id: Some(WALL_CLOCK_ID_STR),
+            locked_use: false,
+            resolution: wall_resolution,
+            used_resolution: 0,
+            extended: 0,
+        },
+    }
+}
+
+/// Late OS time initialization after scheduling is initialized.
+// Port of erts/emulator/sys/unix/sys_time.c:434 (erts_late_sys_init_time), OTP-29.1.1.
+pub(crate) fn erts_late_sys_init_time() {
+    // Only `OS_MONOTONIC_TIME_USING_TIMES` needs late extender initialization.
+}
+
+/// Read the OS monotonic clock in native nanosecond units (`erts_os_monotonic_time`).
+// Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_os_monotonic_time) and
+// erts/emulator/sys/unix/sys_time.c, OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_os_monotonic_time() -> i64 {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `erts_sys_time_data__` is statically initialized and only written during boot.
+    unsafe {
+        let data = core::ptr::addr_of!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();
+        ((*data).os_monotonic_time)()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        posix_clock_gettime(MONOTONIC_CLOCK_ID)
+    }
+}
+
+/// Read the OS system wall clock in native nanosecond units (`erts_os_system_time`).
+// Port of erts/emulator/sys/unix/sys_time.c (erts_os_system_time), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_os_system_time() -> i64 {
+    posix_clock_gettime(WALL_CLOCK_ID)
+}
+
+/// Read OS monotonic time and OS system time together (`erts_os_times`).
+// Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_os_times) and
+// erts/emulator/sys/unix/sys_time.c, OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_os_times() -> (i64, i64) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `erts_sys_time_data__` is statically initialized and only written during boot.
+    unsafe {
+        let mut mtime = 0_i64;
+        let mut stime = 0_i64;
+        let data = core::ptr::addr_of!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();
+        ((*data).os_times)(&mut mtime, &mut stime);
+        (mtime, stime)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        posix_clock_gettime_times(MONOTONIC_CLOCK_ID, WALL_CLOCK_ID)
+    }
 }
 
 /// Read the configured `erts_sys_perf_counter` callback.
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_sys_perf_counter), OTP-29.1.1.
+#[inline]
 pub(crate) fn perf_counter() -> u64 {
     // SAFETY: the table is initialized before worker threads start and remains immutable after.
     unsafe {
@@ -284,8 +518,10 @@ pub(crate) fn perf_counter_callback() -> extern "C" fn() -> i64 {
 static mut erts_sys_time_data__: CacheAlignedSysTimeData = CacheAlignedSysTimeData {
     r: ErtsSysTimeDataReadOnly {
         o: ErtsSysTimeReadOnlyData {
-            os_monotonic_time: monotonic,
-            os_times: times_monotonic,
+            #[cfg(target_os = "linux")]
+            os_monotonic_time: clock_gettime_monotonic,
+            #[cfg(target_os = "linux")]
+            os_times: clock_gettime_times,
             perf_counter: sys_hrtime,
             perf_counter_unit: 1_000_000_000,
             ticks_per_sec: 100,

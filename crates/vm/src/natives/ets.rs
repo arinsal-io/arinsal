@@ -378,16 +378,6 @@ pub(crate) fn db_lock_write_rec(table: &crate::db::DbTable) -> TableGuard<'_> {
     }
 }
 
-/// Charge `used` reductions from a BIF that runs from native code, where the live counter is
-/// the one in the process header.
-///
-/// Port of erts/emulator/beam/bif.h, BUMP_REDS, OTP-29.1.1.
-pub(crate) fn bump_direct(p: &mut crate::CP<'_>, used: isize) {
-    let used = used.clamp(0, i32::MAX as isize) as i32;
-    let live = p.heap().abi.fcalls.saturating_sub(used).max(0);
-    p.heap_mut().abi.fcalls = live;
-}
-
 // Port of erts/emulator/beam/erl_db.c (handle_lacking_permission,
 // ets_insert_2_list_continuation), OTP-29.1.1.
 #[cold]
@@ -398,6 +388,10 @@ pub(crate) fn continue_busy_table(
     let initial = p.heap().abi.fcalls.max(0) as isize;
     let mut reds = initial;
     let finished = table.continue_busy(&mut reds);
-    bump_direct(p, if finished { initial - reds } else { isize::MAX });
+    if finished {
+        crate::natives::bif::bump_reds(p, (initial - reds).clamp(0, i32::MAX as isize) as i32);
+    } else {
+        crate::natives::bif::bump_all_reds(p);
+    }
     finished
 }

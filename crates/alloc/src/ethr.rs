@@ -175,8 +175,8 @@ thread_local! {
 /// Bytes per kilo word (`ETHR_KW2B(1)`).
 const KW_BYTES: usize = std::mem::size_of::<usize>() * 1024;
 
-struct StackBounds {
-    page: usize,
+pub(crate) struct StackBounds {
+    pub(crate) page: usize,
     min: usize,
     max: usize,
 }
@@ -187,7 +187,7 @@ fn page_align(size: usize, page: usize) -> usize {
 }
 
 // Port of erts/lib_src/common/ethr_aux.c (ethr_init_common__ stack sizes), OTP-29.1.1.
-fn stack_bounds() -> &'static StackBounds {
+pub(crate) fn stack_bounds() -> &'static StackBounds {
     static BOUNDS: OnceLock<StackBounds> = OnceLock::new();
     BOUNDS.get_or_init(|| {
         let page = crate::raw::page_size();
@@ -206,7 +206,7 @@ fn stack_bounds() -> &'static StackBounds {
 /// Stack size in bytes requested for a thread suggested `suggested_kw` kilo words, and the
 /// usable part of it that becomes the thread's stack limit.
 // Port of erts/lib_src/pthread/ethread.c (ethr_thr_create stack size), OTP-29.1.1.
-fn thread_stack_size(suggested_kw: usize) -> (usize, usize) {
+pub(crate) fn thread_stack_size(suggested_kw: usize) -> (usize, usize) {
     let bounds = stack_bounds();
     let mut stack_size = page_align(suggested_kw * KW_BYTES, bounds.page);
     // One page for possible system usage and one for the guard (ETHR_STACK_GUARD_SIZE).
@@ -249,13 +249,16 @@ fn thr_wrapper<F: FnOnce() -> T, T>(stacksize: usize, f: F) -> T {
         std::hint::black_box(std::ptr::addr_of!(c)) as usize,
         stacksize,
     );
-    f()
+    let result = f();
+    // `thr_exit_cleanup`.
+    super::ethread::ethr_run_exit_handlers__();
+    result
 }
 
 /// Record the stack limit of the current thread from an address near its stack start.
 // Port of erts/lib_src/common/ethr_aux.c (ethr_set_stacklimit__), OTP-29.1.1.
 #[inline(never)]
-fn ethr_set_stacklimit__(prev_c: usize, stacksize: usize) {
+pub(crate) fn ethr_set_stacklimit__(prev_c: usize, stacksize: usize) {
     let c = 0u8;
     let here = std::hint::black_box(std::ptr::addr_of!(c)) as usize;
     let mut limit = 0;

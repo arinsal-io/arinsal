@@ -79,35 +79,15 @@ pub(crate) fn export_template((module, function, arity): Mfa) -> ErtsCodeMfa {
 }
 
 /// Persistent `export_tables` and `export_rwmutex`.
+#[inline(always)]
 pub(crate) fn table() -> &'static StagedTable<Export> {
-    raw::init();
     raw::table()
 }
 
-/// Initializes the BIF exports in install order before preloaded code is loaded.
-// Port of jit/beam_jit_main.cpp (install_bifs), erl_bif_re.c (erts_init_bif_re),
-// erl_unicode.c (erts_init_unicode), and erl_init.c (erl_init), OTP-29.1.1.
-pub(crate) fn init_export_table() {
+/// Initializes the per-code-index export tables and staged rwlock once during `erl_init`.
+// Port of erts/emulator/beam/export.c:130-134 (init_export_table), OTP-29.1.1.
+pub fn init_export_table() {
     raw::init();
-    for (number, bif) in crate::bif_table::BIF_TABLE.iter().enumerate() {
-        export_put(bif.mfa()).set_bif_number(number as i32);
-        crate::bif_table::init_trap_export(number, bif);
-    }
-    let atoms = arinsal_term::global_atoms();
-    for (module, function, arity) in [
-        ("re", "grun", 3),
-        ("re", "urun", 3),
-        ("re", "ucompile", 2),
-        ("unicode", "characters_to_binary_int", 2),
-        ("unicode", "characters_to_list_int", 2),
-        ("erlang", "delay_trap", 2),
-    ] {
-        export_put((
-            atoms.intern(module).unwrap(),
-            atoms.intern(function).unwrap(),
-            arity,
-        ));
-    }
 }
 
 /// Bytes occupied by export blobs (`export_entries_sz`).
@@ -148,35 +128,39 @@ pub extern "Rust" fn erts_export_get_or_make_stub(
     function: Atom,
     arity: u32,
 ) -> &'static ExportEntry {
-    raw::init();
     export_entry_or_stub(&export_template((module, function, arity)))
 }
 
 /// `erts_export_get_or_make_stub` in export.c.
 // Port of erts/emulator/beam/export.c:228-242, OTP-29.1.1.
+#[inline]
 pub(crate) fn export_entry_or_stub(mfa: &ErtsCodeMfa) -> &'static ExportEntry {
     raw::table().upsert(mfa)
 }
 
 /// The shared `beam_export_trampoline` every export enters while its trampoline is active.
+#[inline(always)]
 fn export_trampoline() -> usize {
     crate::beam_jit_main::beam_export_trampoline()
 }
 
 /// `erts_activate_export_trampoline`: code index `ix` of `ep` enters the export trampoline.
 // Port of erts/emulator/beam/export.h:148-160, OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn activate_export_trampoline(ep: &ExportEntry, ix: usize) {
     ep.set_address(ix, export_trampoline());
 }
 
 /// `erts_is_export_trampoline_active`.
 // Port of erts/emulator/beam/export.h:162-172, OTP-29.1.1.
+#[inline(always)]
 pub(crate) fn is_export_trampoline_active(ep: &ExportEntry, ix: usize) -> bool {
     ep.address(ix) == export_trampoline()
 }
 
 /// Whether calls through `ep` hit a global call breakpoint (`op_i_generic_breakpoint` in its
 /// trampoline).
+#[inline(always)]
 pub(crate) fn has_export_breakpoint(ep: &ExportEntry) -> bool {
     ep.trampoline_op() == OP_I_GENERIC_BREAKPOINT
 }
@@ -230,7 +214,7 @@ pub(crate) fn finish_loading(
 ) {
     let ix = staging.ix();
     for &(mfa, address) in addresses {
-        let ep = export_put(mfa);
+        let ep = erts_export_put(mfa);
         if on_load {
             ep.set_trampoline_address(address);
         } else {
@@ -242,7 +226,7 @@ pub(crate) fn finish_loading(
         .imports
         .iter()
         .map(|import| {
-            export_put((
+            erts_export_put((
                 import.module_atom,
                 import.function_atom,
                 u32::from(import.arity),
@@ -256,8 +240,8 @@ pub(crate) fn finish_loading(
 /// `erts_export_put` on the staging export table: the export of `mfa`, made as a stub entering
 /// the export trampoline when no code index has one yet.
 // Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
-fn export_put(mfa: Mfa) -> &'static ExportEntry {
-    table().put(&export_template(mfa))
+pub(crate) fn erts_export_put(mfa: Mfa) -> &'static ExportEntry {
+    raw::table().put(&export_template(mfa))
 }
 
 /// The export fix-up of erlang:finish_after_on_load/2. Kept code (`keep`, inside its staging

@@ -232,7 +232,9 @@ mod tests {
     fn native_range_becomes_visible_when_its_code_index_commits() {
         crate::boot::test_init_atoms();
         erts_code_ix_init();
+        crate::export::init_export_table();
         crate::module::init_module_table();
+        crate::beam_catches::beam_catches_init();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
         crate::natives::erl_nif::init_tracer_nif();
         let start = 0x2000;
@@ -280,7 +282,9 @@ mod tests {
     fn purge_reload_omits_retired_ranges_at_end_staging() {
         crate::boot::test_init_atoms();
         erts_code_ix_init();
+        crate::export::init_export_table();
         crate::module::init_module_table();
+        crate::beam_catches::beam_catches_init();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
         crate::natives::erl_nif::init_tracer_nif();
         let (start, end) = (0x1000, 0x1100);

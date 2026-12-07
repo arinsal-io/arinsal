@@ -14,6 +14,7 @@ mod raw;
 mod res_monitor;
 mod resources;
 mod terms;
+mod thread;
 pub use terms::{
     enif_alloc, enif_alloc_binary, enif_compare, enif_consume_timeslice, enif_free, enif_get_int,
     enif_get_int64, enif_get_list_cell, enif_get_list_length, enif_get_local_pid,
@@ -29,6 +30,17 @@ pub use terms::{
     enif_make_uint, enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
     enif_release_binary, enif_set_pid_undefined,
 };
+pub use thread::{
+    ErlNifCond, ErlNifMutex, ErlNifRWLock, ErlNifTSDKey, ErlNifThreadOpts, ErlNifTid,
+    enif_cond_broadcast, enif_cond_create, enif_cond_destroy, enif_cond_name, enif_cond_signal,
+    enif_cond_wait, enif_equal_tids, enif_mutex_create, enif_mutex_destroy, enif_mutex_lock,
+    enif_mutex_name, enif_mutex_trylock, enif_mutex_unlock, enif_rwlock_create,
+    enif_rwlock_destroy, enif_rwlock_name, enif_rwlock_rlock, enif_rwlock_runlock,
+    enif_rwlock_rwlock, enif_rwlock_rwunlock, enif_rwlock_tryrlock, enif_rwlock_tryrwlock,
+    enif_thread_create, enif_thread_exit, enif_thread_join, enif_thread_name,
+    enif_thread_opts_create, enif_thread_opts_destroy, enif_thread_self, enif_tsd_get,
+    enif_tsd_key_create, enif_tsd_key_destroy, enif_tsd_set,
+};
 
 pub use extras::{
     enif_alloc_env, enif_clear_env, enif_cpu_time, enif_free_env, enif_make_unique_integer,
@@ -36,7 +48,7 @@ pub use extras::{
 };
 pub use ioq::{
     ERL_NIF_IOQ_NORMAL, ErlNifIOQueue, enif_ioq_create, enif_ioq_deq, enif_ioq_destroy,
-    enif_ioq_enqv, enif_ioq_peek, enif_ioq_size,
+    enif_ioq_enq_binary, enif_ioq_enqv, enif_ioq_peek, enif_ioq_peek_head, enif_ioq_size,
 };
 pub use iovec::{ErlNifIOVec, SysIOVec, enif_free_iovec, enif_inspect_iovec};
 pub use iterators::{
@@ -796,6 +808,8 @@ pub const ERL_NIF_LATIN1: c_int = 1;
 pub const ERL_NIF_RT_CREATE: c_int = 1;
 /// `ERL_NIF_RT_TAKEOVER` from erl_nif.h.
 pub const ERL_NIF_RT_TAKEOVER: c_int = 2;
+/// `ERL_NIF_THR_NORMAL_SCHEDULER` from erl_nif.h.
+pub const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
 
 /// The fields of `erl_module_nif` used by the C NIF API.
 // Port of erts/emulator/beam/erl_nif.c (struct erl_module_nif), OTP-29.1.1.
@@ -1200,6 +1214,7 @@ pub fn ensure_exports() {
     internal_test::retain_exports();
     iovec::retain_exports();
     ioq::retain_exports();
+    thread::retain_exports();
 }
 /// Write `value` through an out-parameter of the C caller; a NULL pointer is ignored.
 pub(crate) fn put<T>(out: *mut T, value: T) {

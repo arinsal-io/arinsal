@@ -478,11 +478,10 @@ pub(crate) fn output(
                 drop(imm);
                 trace_immediate_process(p, caller, "in");
                 // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
-                p.heap_mut().abi.fcalls = p
-                    .heap_mut()
-                    .abi
-                    .fcalls
-                    .saturating_sub(i32::try_from(reductions_used).unwrap_or(i32::MAX));
+                crate::natives::bif::bump_reds(
+                    p,
+                    i32::try_from(reductions_used).unwrap_or(i32::MAX),
+                );
                 return PortOp::Done;
             }
             Err(ImmFail::InvalidPort) => return PortOp::Dropped,
@@ -571,8 +570,7 @@ pub(crate) fn control(
                     write_port_control_result(heap, reply)
                         .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
                 });
-                let (heap, _, psd) = p.rootset_mut();
-                crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_CONTROL);
+                crate::natives::bif::bump_reds(p, REDS_CONTROL);
                 return result;
             }
             Err(ImmFail::InvalidPort) => return Term::atom(arinsal_term::atoms::BADARG),
@@ -766,8 +764,7 @@ pub(super) fn call(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, op: u32, da
                     }
                     term
                 });
-                let (heap, _, psd) = p.rootset_mut();
-                crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_CALL);
+                crate::natives::bif::bump_reds(p, REDS_CALL);
                 return result.unwrap_or(badarg);
             }
             Err(ImmFail::InvalidPort) => return badarg,
@@ -893,8 +890,7 @@ pub(super) fn info(p: &mut crate::CP<'_>, handle: &Port, item: Option<Term>) -> 
                     arinsal_term::copy_struct(value, heap, used)
                 })
             };
-            let (heap, _, psd) = p.rootset_mut();
-            crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_INFO);
+            crate::natives::bif::bump_reds(p, REDS_INFO);
             return result;
         }
         Err(ImmFail::InvalidPort) => return Term::atom(arinsal_term::atoms::UNDEFINED),
@@ -1024,10 +1020,7 @@ pub(crate) fn exit(
             let done = deliver_exit(handle, bang, from, reason, false, true);
             drop(imm);
             if done {
-                {
-                    let (heap, _, psd) = p.rootset_mut();
-                    crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_EXIT);
-                }
+                crate::natives::bif::bump_reds(p, REDS_EXIT);
             }
             return if done { PortOp::Done } else { PortOp::Badarg };
         }
@@ -1132,10 +1125,7 @@ pub(crate) fn connect(
             let done = set_port_connected(handle, bang, from, to);
             drop(imm);
             if done {
-                {
-                    let (heap, _, psd) = p.rootset_mut();
-                    crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_CONNECT);
-                }
+                crate::natives::bif::bump_reds(p, REDS_CONNECT);
                 return PortOp::Done;
             }
             return PortOp::Dropped;
@@ -1226,8 +1216,7 @@ pub(super) fn bad_port_signal(
             // utils.c (do_allocate_logger_message) uses its pid even for no-gl reports.
             badsig_received(handle, flags, Some(caller));
             drop(imm);
-            let (heap, _, psd) = p.rootset_mut();
-            crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_BADSIG);
+            crate::natives::bif::bump_reds(p, REDS_BADSIG);
             return PortOp::Badarg;
         }
         Err(ImmFail::InvalidPort) => return PortOp::Dropped,
@@ -1348,8 +1337,7 @@ pub(super) fn unlink(
         Ok(imm) => {
             port_unlink(handle, operation);
             drop(imm);
-            let (heap, _, psd) = p.rootset_mut();
-            crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_UNLINK);
+            crate::natives::bif::bump_reds(p, REDS_UNLINK);
             return None;
         }
         Err(ImmFail::InvalidPort) => {
@@ -1393,19 +1381,13 @@ fn port_sig_unlink(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigDa
 
 /// Complete a port-originated unlink, immediately or from the port task queue.
 // Port of erts/emulator/beam/io.c (erts_port_unlink_ack, port_sig_unlink_ack), OTP-29.1.1.
-pub(super) fn unlink_ack(
-    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    fcalls: &mut i32,
-    handle: &Port,
-    drv: &Port,
-    operation: UnlinkOp,
-) {
-    let reductions_left = (*fcalls).max(0) as u32;
+pub(super) fn unlink_ack(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, operation: UnlinkOp) {
+    let reductions_left = p.heap().abi.fcalls.max(0) as u32;
     match drv.try_imm_call(SFLGS_DEAD, 0, true, "unlink", reductions_left) {
         Ok(imm) => {
             port_unlink_ack(handle, operation);
             drop(imm);
-            crate::natives::bif::bump_reds(fcalls, psd, REDS_UNLINK_ACK);
+            crate::natives::bif::bump_reds(p, REDS_UNLINK_ACK);
         }
         Err(ImmFail::InvalidPort) => drop(operation),
         Err(_) => {
@@ -1450,10 +1432,7 @@ pub(crate) fn monitor(
             port.lt_monitors
                 .with(port, |monitors| monitors.insert(target));
             drop(imm);
-            {
-                let (heap, _, psd) = p.rootset_mut();
-                crate::natives::bif::bump_reds(&mut heap.abi.fcalls, psd, REDS_MONITOR);
-            }
+            crate::natives::bif::bump_reds(p, REDS_MONITOR);
         }
         Err(ImmFail::InvalidPort) => return Err(target),
         Err(_) => schedule(

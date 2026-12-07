@@ -329,7 +329,7 @@ fn profile_timestamp_mode() -> Timestamp {
 fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
     match timestamp {
         Timestamp::Now => {
-            let micros = arinsal_erts_process::erl_time_sup::next_now_micros()?;
+            let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
             let seconds = micros.div_euclid(1_000_000);
             Some(O::Tuple(vec![
                 O::Int(seconds.div_euclid(1_000_000)),
@@ -338,10 +338,14 @@ fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
             ]))
         }
         Timestamp::Monotonic => Some(owned_integer(
-            arinsal_erts_process::erl_time_sup::monotonic_time_nanos(),
+            i128::from(arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None))
+                + i128::from(arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
         )),
         Timestamp::StrictMonotonic => Some(O::Tuple(vec![
-            owned_integer(arinsal_erts_process::erl_time_sup::monotonic_time_nanos()),
+            owned_integer(
+                i128::from(arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None))
+                    + i128::from(arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
+            ),
             owned_integer(crate::unique::next_unique_monotonic()),
         ])),
     }

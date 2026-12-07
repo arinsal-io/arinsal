@@ -37,12 +37,7 @@ fn run_arith(p: &mut crate::CP<'_>, operation: &'static str, args: &[Term]) -> T
         _ => unreachable!(),
     };
     let charge = arinsal_arith::reduction_charge(operation, args);
-    p.heap_mut().abi.fcalls = p
-        .heap_mut()
-        .abi
-        .fcalls
-        .saturating_sub(i32::try_from(charge).unwrap_or(i32::MAX))
-        .max(0);
+    crate::natives::bif::bump_reds(p, i32::try_from(charge).unwrap_or(i32::MAX));
     match result {
         Ok(value) => value,
         Err(error) => {

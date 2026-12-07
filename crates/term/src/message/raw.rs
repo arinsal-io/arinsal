@@ -1071,6 +1071,21 @@ impl HeapFragmentTerm {
         }
     }
 
+    /// Copy the stored term into a fresh message buffer if non-immediate, leaving the
+    /// monitor's saved copy intact for persistent monitors (`ERTS_MON_TYPE_TIME_OFFSET`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (copy_heap_frag_eterm), OTP-29.1.1.
+    pub fn copy(&self) -> (Term, Option<NodeFragment>) {
+        let word = self.0.load(Ordering::Relaxed);
+        if !crate::is_cp(word) {
+            return (term_from_bits(word), None);
+        }
+        let src = heap_fragment_term(std::ptr::with_exposed_provenance_mut(word as usize));
+        let words = crate::size_object(src);
+        let mut buffer = NodeFragment::new_message_buffer(words);
+        let term = crate::copy_struct(src, &mut buffer.fragment_mut(), words);
+        (term, Some(buffer))
+    }
+
     /// Transfer the tag and any fragment to the receiver.
     pub fn take(&self) -> (Term, Option<NodeFragment>) {
         let word = self.0.swap(Term::NIL.word(), Ordering::Relaxed);

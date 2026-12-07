@@ -65,6 +65,8 @@ pub struct ErtsSchedulerData {
     pub reductions: AtomicU64,
     /// `esdp->last_monotonic_time`, in the native nanosecond unit.
     pub last_monotonic_time: Cell<u64>,
+    /// `esdp->last_os_monotonic_time`, in raw OS monotonic nanoseconds (`ERTS_CHECK_MONOTONIC_TIME`).
+    pub last_os_monotonic_time: Cell<i64>,
     /// `esdp->check_time_reds`, reset by a monotonic clock read.
     pub check_time_reds: Cell<u32>,
     /// Scheduler sleep info, shared with threads that wake this scheduler.

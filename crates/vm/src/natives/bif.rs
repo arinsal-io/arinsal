@@ -229,26 +229,16 @@ pub(crate) fn bif_system_limit(c_p: *mut ProcessHeader) -> u64 {
     bif_error(c_p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
-/// `BUMP_REDS(p, gc)`: FCALLS goes down by `gc`, never below zero, or below `-CONTEXT_REDS`
-/// while the process saves calls (FCALLS then counts up from `-CONTEXT_REDS`).
-// Port of erts/emulator/beam/bif.h (BUMP_REDS), OTP-29.1.1.
-pub(crate) fn bump_reds(
-    fcalls: &mut i32,
-    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    gc: i32,
-) {
-    let remaining = fcalls.saturating_sub(gc);
-    *fcalls = if remaining >= 0 {
-        remaining
-    } else if !crate::trace::saves_calls(psd) {
-        0
-    } else {
-        remaining.max(-crate::process::CONTEXT_REDS)
-    };
+/// `BUMP_REDS(p, gc)`: consume `gc` reductions from `p->fcalls`, clamping at zero.
+// Port of erts/emulator/beam/bif.h:71-78 (BUMP_REDS, BEAMASM branch), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn bump_reds(c_p: &mut crate::CP<'_>, gc: i32) {
+    let fcalls = &mut c_p.heap_mut().abi.fcalls;
+    *fcalls = fcalls.wrapping_sub(gc).max(0);
 }
 
 /// `BUMP_ALL_REDS(p)`: consume the rest of the process's reduction budget.
-// Port of erts/emulator/beam/bif.h:80-83 (BUMP_ALL_REDS), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.h:80-83 (BUMP_ALL_REDS, BEAMASM branch), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn bump_all_reds(c_p: &mut crate::CP<'_>) {
     c_p.heap_mut().abi.fcalls = 0;
@@ -264,8 +254,7 @@ pub(crate) extern "C" fn bump_reductions_1(c_p: *mut ProcessHeader, reg: *mut u6
     let p = &mut crate::CP::bif_p(c_p);
     // `reds > CONTEXT_REDS` is capped; BIF_RET2 bumps after the cap.
     let reds = reds.min(i64::from(crate::process::CONTEXT_REDS)) as i32;
-    let (heap, _, psd) = p.rootset_mut();
-    bump_reds(&mut heap.abi.fcalls, psd, reds);
+    bump_reds(p, reds);
     crate::native_hooks::raw(Term::atom(atoms::TRUE))
 }
 
@@ -311,7 +300,7 @@ fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         };
         opts
     } else {
-        (Term::atom(atoms::DOWN), None, false)
+        (None, None, false)
     };
     let (kind, target) = (args[0], args[1]);
     let Some(me) = p.process().self_pid() else {
@@ -351,12 +340,33 @@ fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         return crate::signals::monitor_port(p, me, target, tag, alias_mode);
     }
     if kind == Term::atom(atoms::TIME_OFFSET) {
-        // Port of erts/emulator/beam/erl_time_sup.c (erts_monitor_time_offset), OTP-29.1.1.
-        // There is no clock warp source in this runtime; the monitor is a reference.
+        // Port of erts/emulator/beam/bif.c:952-964 (monitor, am_time_offset) and
+        // erl_time_sup.c:1964-1970 (erts_monitor_time_offset), OTP-29.1.1.
         if target != Term::atom(atoms::CLOCK_SERVICE) {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
-        return crate::natives::erl_bif_unique::erts_make_ref(p);
+        let ref_term = if alias_mode.is_some() {
+            crate::natives::erl_bif_unique::erts_make_pid_ref(p)
+        } else {
+            crate::natives::erl_bif_unique::erts_make_ref(p)
+        };
+        let (origin, target_half) = ProcessMonitor::create(
+            node_type::MONITOR_TIME_OFFSET,
+            prio_ml(
+                crate::proc_create::monitor_reference(ref_term, alias_mode, false),
+                priority,
+            ),
+            me.into(),
+            target,
+            Term::NIL,
+            tag,
+        );
+        p.monitors_mut().insert(origin);
+        crate::natives::erl_time_sup::erts_monitor_time_offset(target_half);
+        if priority {
+            p.prio_item_added(crate::receive::PrioItemType::Monitor);
+        }
+        return ref_term;
     }
     badarg_ext(p, Term::atom(atoms::BADTYPE))
 }
@@ -371,7 +381,7 @@ fn monitor_process(
     pid: Option<Pid>,
     name: Term,
     target: Term,
-    (tag, alias_mode, priority): (Term, Option<AliasMode>, bool),
+    (tag, alias_mode, priority): (Option<Term>, Option<AliasMode>, bool),
 ) -> Term {
     let me = p.process().pid();
     let ref_term = if alias_mode.is_some() {
@@ -456,8 +466,8 @@ fn demonitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         }
         None => (false, false),
     };
-    let was_active = match erts_demonitor(p, reference) {
-        Ok(active) => active,
+    let (was_active, multi) = match erts_demonitor(p, reference) {
+        Ok(state) => state,
         Err(()) => {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
@@ -468,16 +478,16 @@ fn demonitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     } else {
         atoms::TRUE
     });
-    if flush && !was_active {
-        return crate::signals::flush_monitor_trap(p, reference, result);
+    if flush && (!was_active || multi) {
+        return crate::signals::flush_monitor_trap(p, reference, multi, result);
     }
     result
 }
 
-/// bif.c `demonitor(c_p, ref, multip)`: `Ok(true)` for `am_true`, `Ok(false)` for `am_false`,
-/// `Err` for `am_badarg`.
+/// bif.c `demonitor(c_p, ref, multip)`: `Ok((true, multi))` for `am_true`,
+/// `Ok((false, false))` for `am_false`, `Err` for `am_badarg`.
 // Port of erts/emulator/beam/bif.c (demonitor), OTP-29.1.1.
-fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<bool, ()> {
+fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(bool, bool), ()> {
     if reference.local_ref_numbers().is_none() {
         // A magic reference is internal but never a monitor key; an external reference of
         // this node is `am_false`, any other term `am_badarg`.
@@ -485,7 +495,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<bool, ()> {
             || (reference.classify() == arinsal_term::TermKind::Ref
                 && crate::dist::ctl_is_this_node(reference))
         {
-            Ok(false)
+            Ok((false, false))
         } else {
             Err(())
         };
@@ -494,7 +504,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<bool, ()> {
     let mon = match p.monitors_mut().demonitor_delete(reference, me.into()) {
         Ok(mon) => mon,
         Err(code) if code == Term::atom(atoms::BADARG) => return Err(()),
-        Err(_) => return Ok(false),
+        Err(_) => return Ok((false, false)),
     };
     let flags = mon.view().flags();
     if flags & crate::monitor_link::node_flag::STATE_ALIAS_MASK
@@ -521,6 +531,10 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<bool, ()> {
         };
     }
     match flags & crate::monitor_link::node_flag::TYPE_MASK {
+        node_type::MONITOR_TIME_OFFSET => {
+            crate::natives::erl_time_sup::erts_demonitor_time_offset(mon);
+            return Ok((true, true));
+        }
         node_type::MONITOR_PORT => {
             let port = mon.view().other();
             if port.is_port() {
@@ -533,7 +547,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<bool, ()> {
         node_type::MONITOR_DIST_PROC => crate::dist::demonitor_remote(me, mon),
         kind => unreachable!("demonitor of an origin of monitor type {kind}"),
     }
-    Ok(true)
+    Ok((true, false))
 }
 
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
@@ -824,7 +838,7 @@ fn process_flag(p: &mut crate::CP<'_>, flag: Term, value: Term) -> Term {
         let old = Term::atom(if old { atoms::TRUE } else { atoms::FALSE });
         // BIF_RET2(old_value, CONTEXT_REDS): rescheduled at once so the setting takes
         // effect.
-        p.heap_mut().abi.fcalls = (p.heap().abi.fcalls - CONTEXT_REDS).max(0);
+        bump_reds(p, CONTEXT_REDS);
         return old;
     }
     if flag == Term::atom(atoms::MONITOR_NODES) {
@@ -2119,22 +2133,10 @@ pub(crate) extern "C" fn tuple_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
 
 /// `setelement/3`: one `HAlloc` of `arity + 1` words, the copy of the tuple, then the replaced
 /// element.
-// Port of erts/emulator/beam/bif.c:2976-3000 (setelement_3), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:2976-3002 (setelement_3), OTP-29.1.1.
 pub(crate) extern "C" fn setelement_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let [index, tuple] = bif_args::<2>(reg);
-    if let Some(index) = index.as_small()
-        && let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple)
-    {
-        let ix = index as usize;
-        let size = source.arity() + 1;
-        if ix != 0 && ix < size {
-            let hp = p.heap_mut().alloc_halloc(size);
-            return raw::copy_setelement(hp, source, size, ix, reg);
-        }
-    }
-    p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_BADARG;
-    arinsal_term::THE_NON_VALUE
+    raw::setelement_body(p.heap_mut(), reg, || bif_badarg(c_p))
 }
 
 /// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, freason)`.

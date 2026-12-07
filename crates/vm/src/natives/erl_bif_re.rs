@@ -129,7 +129,7 @@ fn run(c_p: *mut ProcessHeader, _i: u64, name: &str, args: &[Term], restart: Opt
         arinsal_re::RunDispatch::Run { progress, loops } => {
             let reductions =
                 (loops / arinsal_re::LOOP_FACTOR as u64).min(u64::from(u32::MAX)) as u32;
-            bump_reds(p, reductions);
+            crate::natives::bif::bump_reds(p, reductions.min(i32::MAX as u32) as i32);
             match progress {
                 arinsal_re::Progress::Done(value) => crate::native_hooks::raw(value),
                 arinsal_re::Progress::Yield(restart) => {
@@ -150,15 +150,6 @@ fn run(c_p: *mut ProcessHeader, _i: u64, name: &str, args: &[Term], restart: Opt
             bif_trap_export(p, re_grun_export(), &[args[0], pattern, options])
         }
     }
-}
-
-fn bump_reds(p: &mut crate::CP<'_>, reductions: u32) {
-    p.heap_mut().abi.fcalls = p
-        .heap_mut()
-        .abi
-        .fcalls
-        .saturating_sub(reductions.min(i32::MAX as u32) as i32)
-        .max(0);
 }
 
 #[cold]

@@ -3,7 +3,7 @@
 //! are safe.
 // Port of the C-ABI side of erts/emulator/nifs/common/zlib_nif.c, OTP-29.1.1.
 
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::ptr;
 
 use arinsal_nif::{ErlNifBinary, ErlNifEnv, ErlNifIOQueue, SysIOVec};
@@ -375,42 +375,27 @@ pub(crate) fn bin_bytes_mut(bin: &mut ErlNifBinary) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(bin.data, bin.size) }
 }
 
-/// Opaque `ErlNifMutex` from `erl_nif.c` (`enif_mutex_*` → `erl_drv_mutex_*`).
-// Port of erts/emulator/beam/erl_nif.c:2405 (enif_mutex_create), OTP-29.1.1.
-#[repr(C)]
-pub(crate) struct ErlNifMutex {
-    _opaque: [u8; 0],
-}
-
-unsafe extern "C" {
-    fn enif_mutex_create(name: *mut c_char) -> *mut ErlNifMutex;
-    fn enif_mutex_destroy(mtx: *mut ErlNifMutex);
-    fn enif_mutex_lock(mtx: *mut ErlNifMutex);
-    fn enif_mutex_unlock(mtx: *mut ErlNifMutex);
-}
+pub(crate) use arinsal_nif::ErlNifMutex;
 
 /// `enif_mutex_create`.
+// Port of erts/emulator/beam/erl_nif.c (enif_mutex_create), OTP-29.1.1.
 pub(crate) fn mutex_create(name: &CStr) -> *mut ErlNifMutex {
-    // SAFETY: shim.c `enif_mutex_create` copies `name` and returns a heap mutex, or null.
-    unsafe { enif_mutex_create(name.as_ptr().cast_mut()) }
+    arinsal_nif::enif_mutex_create(name.as_ptr().cast_mut())
 }
 
 /// `enif_mutex_destroy`.
 pub(crate) fn mutex_destroy(mtx: *mut ErlNifMutex) {
-    // SAFETY: `mtx` is a lock from `mutex_create`, destroyed once from the resource dtor.
-    unsafe { enif_mutex_destroy(mtx) }
+    arinsal_nif::enif_mutex_destroy(mtx);
 }
 
 /// `enif_mutex_lock`.
 pub(crate) fn mutex_lock(mtx: *mut ErlNifMutex) {
-    // SAFETY: `mtx` is a live lock from `mutex_create`.
-    unsafe { enif_mutex_lock(mtx) }
+    arinsal_nif::enif_mutex_lock(mtx);
 }
 
 /// `enif_mutex_unlock`.
 pub(crate) fn mutex_unlock(mtx: *mut ErlNifMutex) {
-    // SAFETY: `mtx` is the lock this thread holds.
-    unsafe { enif_mutex_unlock(mtx) }
+    arinsal_nif::enif_mutex_unlock(mtx);
 }
 
 /// `ZstdCtx`.

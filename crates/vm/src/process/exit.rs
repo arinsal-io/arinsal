@@ -163,6 +163,10 @@ impl Process {
             crate::node_tables::erts_monitor_nodes_delete(monitor);
             return 1;
         }
+        if kind == node_type::MONITOR_TIME_OFFSET {
+            crate::natives::erl_time_sup::erts_demonitor_time_offset(monitor);
+            return 1;
+        }
         let mut p = crate::CP::bif_p(c_p.cast());
         if monitor.view().is_target() {
             let half = monitor.view();
@@ -500,7 +504,7 @@ impl crate::CP<'_> {
             raw::clear_termination_data(process.process());
             // Port of erts/emulator/beam/erl_process.c:14229 (erts_do_exit_process:
             // `BUMP_REDS(p, 100)`), OTP-29.1.1: the rest of the exit runs on what is left.
-            crate::process::bump_fcalls(&mut process.heap_mut().abi.fcalls, 100);
+            crate::natives::bif::bump_reds(process, 100);
             raw::continue_exit_process(process.as_ptr(), esdp);
         })
         .expect("erts_do_exit_process runs in the process's slice");

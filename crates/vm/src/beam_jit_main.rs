@@ -181,6 +181,27 @@ pub(crate) fn beamasm_init() {
     x86::beamasm_init();
 }
 
+/// `init_emulator`: installs the BIF exports and their hidden trap exports after `beamasm_init`.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:117-153, 409-411 (install_bifs, init_emulator),
+// OTP-29.1.1.
+pub(crate) fn init_emulator() {
+    install_bifs();
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:117-153 (install_bifs), OTP-29.1.1.
+fn install_bifs() {
+    debug_assert_ne!(beam_export_trampoline(), 0);
+    debug_assert_ne!(beam_save_calls_export(), 0);
+    for (number, bif) in crate::bif_table::BIF_TABLE.iter().enumerate() {
+        let ep = crate::export::erts_export_put(bif.mfa());
+        ep.set_bif_number(number as i32);
+        for ix in 0..crate::code_ix::ERTS_NUM_CODE_IX {
+            crate::export::activate_export_trampoline(ep, ix);
+        }
+        crate::bif_table::init_trap_export(number, bif);
+    }
+}
+
 /// Emits the `ErtsCodeInfo`, breakpoint trampoline and `call_nif normal_fptr lib dirty_fptr`
 /// of a NIF stub for the function of `info` into `buff` (`ErtsNifBeamStub.info` followed by
 /// `.code`).

@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
 use arinsal_loader::CoverageMode;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 // Port of erts/emulator/beam/erl_init.c (global GC defaults), OTP-29.1.1.
 pub(crate) static H_MIN_SIZE: AtomicI32 = AtomicI32::new(233);
@@ -96,12 +96,12 @@ pub(crate) fn erts_flush_exit() -> ! {
 }
 
 /// `DEFAULT_BACKTRACE_SIZE` (error.h).
-const DEFAULT_BACKTRACE_SIZE: usize = 8;
+const DEFAULT_BACKTRACE_SIZE: i32 = 8;
 
 /// `int erts_backtrace_depth` (erl_init.c): how many functions a backtrace in an error shows.
 /// A plain global in erts, read without ordering; `system_flag(backtrace_depth, N)` (bif.c)
 /// stores it.
-static ERTS_BACKTRACE_DEPTH: AtomicUsize = AtomicUsize::new(DEFAULT_BACKTRACE_SIZE);
+static ERTS_BACKTRACE_DEPTH: AtomicI32 = AtomicI32::new(DEFAULT_BACKTRACE_SIZE);
 
 /// `ErtsModifiedTimings` in `global.h`, selected by the read-only-after-init
 /// `erts_modified_timing_level` from `erl_init.c`.
@@ -193,12 +193,12 @@ pub(crate) fn modified_timing_context_reds() -> Option<u32> {
 
 /// Reads `erts_backtrace_depth`.
 #[inline]
-pub(crate) fn erts_backtrace_depth() -> usize {
+pub(crate) fn erts_backtrace_depth() -> i32 {
     ERTS_BACKTRACE_DEPTH.load(Ordering::Relaxed)
 }
 
 /// `erts_backtrace_depth = n` (bif.c, system_flag_2); returns the previous depth.
-pub(crate) fn set_erts_backtrace_depth(n: usize) -> usize {
+pub(crate) fn set_erts_backtrace_depth(n: i32) -> i32 {
     ERTS_BACKTRACE_DEPTH.swap(n, Ordering::Relaxed)
 }
 
@@ -230,8 +230,24 @@ pub(crate) fn erl_init(
         ));
     }
     // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
-    init_modified_timing(arinsal_args::active_emulator_flags().modified_timing_level);
-    crate::erl_process::init_default_spo_flags(&arinsal_args::active_emulator_flags());
+    let flags = arinsal_args::active_emulator_flags();
+    init_modified_timing(flags.modified_timing_level);
+    crate::erl_process::init_default_spo_flags(&flags);
+    // Port of erts/emulator/beam/erl_init.c:264 (erts_init_time -> erts_init_time_sup),
+    // OTP-29.1.1. `erts_init_sys_time_sup` ran earlier in `early_init`.
+    let time_warp_mode = match flags.time_warp {
+        Some(arinsal_args::TimeWarp::None) => {
+            arinsal_erts_process::erl_time_sup::ErtsTimeWarpMode::NoTimeWarp
+        }
+        Some(arinsal_args::TimeWarp::Single) => {
+            arinsal_erts_process::erl_time_sup::ErtsTimeWarpMode::SingleTimeWarp
+        }
+        Some(arinsal_args::TimeWarp::Multi) | None => {
+            arinsal_erts_process::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp
+        }
+    };
+    let time_correction = flags.time_correction.unwrap_or(true);
+    arinsal_erts_process::erl_time_sup::erts_init_time_sup(time_correction, time_warp_mode);
     // Port of erts/emulator/beam/erl_init.c:260, 285 (init_global_literals, init_atom_table),
     // OTP-29.1.1.
     arinsal_term::init_global_literals();
@@ -250,14 +266,22 @@ pub(crate) fn erl_init(
         workers.max(1),
     );
     crate::trace_bp::configure_debugger(debugger_support, line_breakpoints);
-    // erts_code_ix_init and the time/statistics origins, then argv.
+    // Port of erts/emulator/beam/erl_init.c:283-308 (erts_code_ix_init, init_export_table,
+    // init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
+    // beam_catches_init), OTP-29.1.1.
     let vm = crate::Vm::new_with_otp_root(root);
+    crate::export::init_export_table();
     crate::module::init_module_table();
     crate::register::init_register_table();
-    // init_db.
+    crate::beam_jit_main::beamasm_init();
+    crate::beam_jit_main::init_emulator();
+    crate::beam_catches::beam_catches_init();
+    // init_db, erts_init_bif, erts_init_bif_re, erts_init_unicode, erts_delay_trap.
     crate::process::erl_init_tables(workers);
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
+    // Port of erts/emulator/beam/erl_init.c:274 (erts_late_init_time_sup), OTP-29.1.1.
+    arinsal_erts_process::erl_time_sup::erts_late_init_time_sup();
     // Must be after erts_init_scheduling and before the trace list lock is initialized.
     crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
     init_heap_defaults();
@@ -272,6 +296,8 @@ pub(crate) fn erl_init(
     // Port of erl_init.c:303-304 (erts_init_node_tables, init_dist), OTP-29.1.1.
     crate::node_tables::erts_init_node_tables();
     crate::node_tables::init_dist();
+    // Port of erl_init.c (erl_init: erl_drv_thr_init), OTP-29.1.1.
+    arinsal_drv::erl_drv_thread::erl_drv_thr_init();
     crate::drv::erts_init_async(workers.max(1));
     crate::port::erts_init_io(workers);
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.

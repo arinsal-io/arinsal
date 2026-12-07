@@ -138,11 +138,11 @@ impl CP<'_> {
         }
         // Port of erts/emulator/beam/erl_gc.c:823-825 (garbage_collect), OTP-29.1.1: the words
         // allocated so far stay counted by call_memory after the collection resets the heap.
-        if crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
+        if crate::proc_create::raw::erts_psd_get::<crate::trace_bp::ProcessBreakpointTrace>(
             self.process().psd(),
             crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
         )
-        .is_some_and(|entries| !entries.is_empty())
+        .is_some()
         {
             let allocated = self.process().allocated_words(0);
             crate::trace_bp::adjust_memory_break(self.psd_mut(), allocated);

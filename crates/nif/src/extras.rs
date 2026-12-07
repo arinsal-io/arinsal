@@ -124,48 +124,23 @@ fn has_new_atom(term: &arinsal_etf::OwnedTerm) -> bool {
     }
 }
 
-fn freq(unit: c_int) -> Option<i128> {
-    match unit {
-        0 => Some(1),
-        1 => Some(1_000),
-        2 => Some(1_000_000),
-        3 => Some(1_000_000_000),
-        _ => None,
-    }
-}
 #[inline(never)]
 pub extern "C" fn enif_convert_time_unit(n: i64, from: c_int, to: c_int) -> i64 {
-    let (Some(f), Some(t)) = (freq(from), freq(to)) else {
-        return i64::MIN;
-    };
-    i64::try_from((n as i128 * t).div_euclid(f)).unwrap_or(i64::MIN)
+    arinsal_erts_process::erl_time_sup::erts_napi_convert_time_unit(n, from, to)
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_monotonic_time, enif_time_offset,
-/// enif_now_time), OTP-29.1.1: the clocks are the ones of `erlang:monotonic_time/0`,
-/// `erlang:time_offset/0` and `erlang:now/0`.
-fn convert_nanos(nanos: i128, unit: c_int) -> i64 {
-    let Some(f) = freq(unit) else { return i64::MIN };
-    i64::try_from((nanos * f).div_euclid(1_000_000_000)).unwrap_or(i64::MIN)
-}
+/// enif_now_time), OTP-29.1.1: delegates to `erts_napi_*` and `get_now` in `erl_time_sup`.
 #[inline(never)]
 pub extern "C" fn enif_monotonic_time(unit: c_int) -> i64 {
-    convert_nanos(
-        arinsal_erts_process::erl_time_sup::monotonic_time_nanos(),
-        unit,
-    )
+    arinsal_erts_process::erl_time_sup::erts_napi_monotonic_time(unit)
 }
 #[inline(never)]
 pub extern "C" fn enif_time_offset(unit: c_int) -> i64 {
-    match arinsal_erts_process::erl_time_sup::time_offset_nanos_value() {
-        Some(offset) => convert_nanos(offset, unit),
-        None => i64::MIN,
-    }
+    arinsal_erts_process::erl_time_sup::erts_napi_time_offset(unit)
 }
 #[inline(never)]
 pub extern "C" fn enif_now_time(e: *mut ErlNifEnv) -> Term {
-    let Some(micros) = arinsal_erts_process::erl_time_sup::next_now_micros() else {
-        return terms::enif_make_badarg(e);
-    };
+    let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
     let parts = [
         Term::small(micros / 1_000_000_000_000).unwrap(),
         Term::small((micros / 1_000_000) % 1_000_000).unwrap(),

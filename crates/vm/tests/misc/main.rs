@@ -10,6 +10,7 @@ mod boot_loop1;
 mod boot_loop2;
 mod boot_loop3;
 mod bs_construct_error_info_differential;
+mod call_time_accounting_differential;
 mod call_time_compile_differential;
 mod call_time_toggle_concurrent_bif;
 mod cli_boot;

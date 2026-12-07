@@ -372,14 +372,10 @@ pub(crate) fn erts_vbump_all_reds(c_p: *mut crate::Process) {
 /// Charge the bounded message copy against the process's current reduction budget.
 // Port of erts/emulator/beam/erl_nif.c:1007-1012 (enif_send), OTP-29.1.1.
 pub(super) fn enif_send_bump_reds(c_p: *mut crate::Process, words: usize) {
-    // SAFETY: the normal scheduler owns MAIN and the reduction and PSD fields are disjoint.
-    unsafe {
-        super::bif::bump_reds(
-            &mut (*c_p).heap.abi.fcalls,
-            &*crate::Process::psd_at(c_p),
-            (words / 64).min(4000) as i32,
-        );
-    }
+    super::bif::bump_reds(
+        &mut crate::CP::bif_p(c_p.cast()),
+        (words / 64).min(4000) as i32,
+    );
 }
 
 /// The dirty shadow process of the running dirty NIF call.

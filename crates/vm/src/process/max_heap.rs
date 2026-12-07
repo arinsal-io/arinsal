@@ -142,7 +142,7 @@ fn report_max_heap(c_p: &mut CP<'_>, limit: MaxHeap, used: u64, gc_info: Term) {
         })
     };
     // `erts_factory_tmp_init` holds both the stacktrace and logger arguments in ERTS_ALC_T_TMP.
-    let depth = crate::erl_init::erts_backtrace_depth();
+    let depth = crate::erl_init::erts_backtrace_depth() as usize;
     let (mut heap, stacktrace) = crate::stacktrace::build_tmp(c_p, depth);
     let mut args = vec![pid];
     if let Some(node_name) = node_name {

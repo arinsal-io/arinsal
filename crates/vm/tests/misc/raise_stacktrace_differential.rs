@@ -7,7 +7,8 @@ const SOURCE: &str = r#"
 -compile(nowarn_deprecated_catch).
 -export([explicit/0, explicit_classes/0, explicit_fun_frames/0,
          reraise_after_bif_trap/0, limited/1, invalid_frame/0,
-         error3_none/2, error3_list/2, error3_empty/2, error_none/0, raise_catch_state/0]).
+         error3_none/2, error3_list/2, error3_empty/2, error_none/0, raise_catch_state/0,
+         clamped_depth/0]).
 
 explicit() ->
     try erlang:raise(error, reason,
@@ -48,6 +49,13 @@ limited(Depth) ->
     try explicit()
     after erlang:system_flag(backtrace_depth, Old)
     end.
+
+%% `erts_backtrace_depth` is an int, clamped to MAX_BACKTRACE_SIZE.
+clamped_depth() ->
+    Old = erlang:system_flag(backtrace_depth, 1 bsl 40),
+    Max = erlang:system_flag(backtrace_depth, 0),
+    Zero = erlang:system_flag(backtrace_depth, Old),
+    {Max, Zero}.
 
 invalid_frame() ->
     Fun = fun lists:reverse/1,
@@ -157,6 +165,7 @@ fn legacy_raise_frames_and_depth_match_otp() {
         "explicit_fun_frames",
         "invalid_frame",
         "error_none",
+        "clamped_depth",
     ] {
         let expected = reference.call("raise_stacktrace_differential", function, &[]);
         let actual = vm_call(&mut vm, function, &[]);

@@ -712,7 +712,7 @@ impl crate::CP<'_> {
                 max,
                 true,
             );
-            super::executor::bump_fcalls(&mut self.heap_mut().abi.fcalls, sreds);
+            crate::natives::bif::bump_reds(self, sreds);
             if state & crate::psflg::EXITING != 0 {
                 return FlushSignals::Exiting;
             }
@@ -764,7 +764,7 @@ impl crate::CP<'_> {
                 max,
                 true,
             );
-            super::executor::bump_fcalls(&mut self.heap_mut().abi.fcalls, sreds);
+            crate::natives::bif::bump_reds(self, sreds);
             if state & crate::psflg::EXITING != 0 {
                 return self.erts_bif_exited();
             }
@@ -793,13 +793,11 @@ impl Process {
     /// Send the received unlink operation back from a running or exiting process.
     // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK), OTP-29.1.1.
     pub(super) fn reply_unlink(
-        psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-        fcalls: &mut i32,
-        c_p: &crate::Process,
+        p: &mut crate::CP<'_>,
         from: Term,
         operation: crate::monitor_link::UnlinkOp,
     ) {
-        let sender = c_p.pid();
+        let sender = p.pid();
         if from.is_pid() {
             let ack = operation.into_ack_signal::<
                 crate::proc_create::MonitorInfo,
@@ -807,13 +805,13 @@ impl Process {
                 Event,
             >(sender.into());
             let _ = crate::erts_proc_sig_send_signal_node(
-                c_p,
+                p.process(),
                 Pid::from_internal(from),
                 ack,
                 sigtag::OP_UNLINK_ACK,
             );
         } else {
-            crate::port::unlink_ack(psd, fcalls, sender, operation);
+            crate::port::unlink_ack(p, sender, operation);
         }
     }
 

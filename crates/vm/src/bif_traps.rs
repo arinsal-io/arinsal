@@ -89,7 +89,7 @@ pub(crate) fn init_export_ref(
         let atoms = global_atoms();
         let module = atoms.intern(module).expect("trap export module atom");
         let function = atoms.intern(function).expect("trap export function atom");
-        crate::export::erts_export_get_or_make_stub(module, function, arity)
+        crate::export::erts_export_put((module, function, arity))
     })
 }
 

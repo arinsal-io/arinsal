@@ -7,7 +7,7 @@ use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(system_info_light).
--export([items/0, one/1, errors/0, tags/0, churn/1, constants/0, shapes/0, added_keys/0, added_shapes/0, snifs/0, clock_sources/0]).
+-export([items/0, one/1, errors/0, tags/0, churn/1, constants/0, shapes/0, added_keys/0, added_shapes/0, snifs/0, clock_sources/0, time_sup_info/0, scheduler_wall_time_shape/0, monitor_time_offset_basic/0, monitor_time_offset_finalize/0]).
 items() ->
     Keys = [otp_release, version, wordsize, context_reductions, schedulers, schedulers_total,
             schedulers_online, logical_processors, logical_processors_online,
@@ -78,6 +78,131 @@ snifs() -> erlang:system_info(snifs).
 clock_sources() ->
     {erlang:system_info(os_monotonic_time_source),
      erlang:system_info(os_system_time_source)}.
+time_sup_info() ->
+    Start = erlang:system_info(start_time),
+    End = erlang:system_info(end_time),
+    Mono = erlang:monotonic_time(),
+    Off = erlang:time_offset(),
+    Sys = erlang:system_time(),
+    OsSys = os:system_time(),
+    {erlang:system_info(time_correction),
+     erlang:system_info(time_warp_mode),
+     erlang:system_info(time_offset),
+     erlang:system_flag(time_offset, finalize),
+     Start,
+     End =:= 8646911283000000000,
+     Mono >= Start andalso Mono < End,
+     abs((Mono + Off) - Sys) < 1000000000,
+     abs(Sys - OsSys) < 1000000000,
+     erlang:system_info(os_monotonic_time_source),
+     erlang:system_info(os_system_time_source)}.
+scheduler_wall_time_shape() ->
+    Before = erlang:statistics(scheduler_wall_time),
+    BeforeAll = erlang:statistics(scheduler_wall_time_all),
+    PrevEnable = erlang:system_flag(scheduler_wall_time, true),
+    PrevAgain = erlang:system_flag(scheduler_wall_time, true),
+    S1 = lists:sort(erlang:statistics(scheduler_wall_time)),
+    SA1 = lists:sort(erlang:statistics(scheduler_wall_time_all)),
+    timer:sleep(10),
+    S2 = lists:sort(erlang:statistics(scheduler_wall_time)),
+    SA2 = lists:sort(erlang:statistics(scheduler_wall_time_all)),
+    PrevDisable1 = erlang:system_flag(scheduler_wall_time, false),
+    After1 = is_list(erlang:statistics(scheduler_wall_time)),
+    PrevDisable2 = erlang:system_flag(scheduler_wall_time, false),
+    After2 = erlang:statistics(scheduler_wall_time),
+    Norm = erlang:system_info(schedulers),
+    DCpu = erlang:system_info(dirty_cpu_schedulers),
+    DIo = erlang:system_info(dirty_io_schedulers),
+    ValidEntry = fun({Id, Active, Total}) ->
+        is_integer(Id) andalso Id >= 1 andalso
+        is_integer(Active) andalso is_integer(Total) andalso
+        Active >= 0 andalso Total > 0 andalso Active =< Total
+    end,
+    MonoPair = fun({Id, A1, T1}, {Id, A2, T2}) ->
+        A2 >= A1 andalso T2 >= T1
+    end,
+    {Before, BeforeAll, PrevEnable, PrevAgain, PrevDisable1, After1, PrevDisable2, After2,
+     [Id || {Id, _, _} <- S1] =:= lists:seq(1, Norm + DCpu),
+     [Id || {Id, _, _} <- SA1] =:= lists:seq(1, Norm + DCpu + DIo),
+     lists:all(ValidEntry, S1),
+     lists:all(ValidEntry, SA1),
+     lists:all(ValidEntry, S2),
+     lists:all(ValidEntry, SA2),
+     lists:all(fun({E1, E2}) -> MonoPair(E1, E2) end, lists:zip(S1, S2)),
+     lists:all(fun({E1, E2}) -> MonoPair(E1, E2) end, lists:zip(SA1, SA2))}.
+monitor_time_offset_basic() ->
+    R1 = erlang:monitor(time_offset, clock_service),
+    R2 = erlang:monitor(time_offset, clock_service, [{tag, custom_tag}]),
+    {monitors, Mons} = erlang:process_info(self(), monitors),
+    TimeOffMons = [M || {time_offset, _} = M <- Mons],
+    D1 = erlang:demonitor(R1, [info]),
+    D1Again = erlang:demonitor(R1, [info]),
+    D2 = erlang:demonitor(R2, [flush, info]),
+    {monitors, MonsAfter} = erlang:process_info(self(), monitors),
+    TimeOffAfter = [M || {time_offset, _} = M <- MonsAfter],
+    BadTarget = case catch erlang:monitor(time_offset, not_clock_service) of
+        {'EXIT', {badarg, _}} -> badarg;
+        Other -> Other
+    end,
+    {is_reference(R1), is_reference(R2), TimeOffMons, D1, D1Again, D2, TimeOffAfter, BadTarget}.
+monitor_time_offset_finalize() ->
+    State0 = erlang:system_info(time_offset),
+    Parent = self(),
+    Dead = spawn(fun() ->
+        _ = erlang:monitor(time_offset, clock_service),
+        Parent ! dead_armed
+    end),
+    receive dead_armed -> ok after 2000 -> error(dead_timeout) end,
+    DeadMon = erlang:monitor(process, Dead),
+    receive {'DOWN', DeadMon, process, Dead, _} -> ok after 2000 -> error(dead_down_timeout) end,
+    RDef = erlang:monitor(time_offset, clock_service),
+    RTag = erlang:monitor(time_offset, clock_service, [{tag, custom_change}]),
+    RDown = erlang:monitor(time_offset, clock_service, [{tag, 'DOWN'}]),
+    RComp = erlang:monitor(time_offset, clock_service, [{tag, {complex, [1, 2]}}]),
+    RFlush = erlang:monitor(time_offset, clock_service),
+    %% Test priority delivery in a dedicated process with a queued normal message.
+    PrioRes = spawn_link(fun() ->
+        self() ! normal_first,
+        RPrio = erlang:monitor(time_offset, clock_service, [priority]),
+        Parent ! prio_armed,
+        receive finalized -> ok after 2000 -> error(prio_wait) end,
+        First = receive X1 -> X1 after 2000 -> timeout1 end,
+        Second = receive X2 -> X2 after 2000 -> timeout2 end,
+        PrioMatch = case First of
+            {'CHANGE', RPrio, time_offset, clock_service, O} -> O =:= erlang:time_offset();
+            _ -> false
+        end,
+        Parent ! {prio_result, PrioMatch, Second =:= normal_first}
+    end),
+    receive prio_armed -> ok after 2000 -> error(prio_arm_timeout) end,
+    RAlias = erlang:monitor(time_offset, clock_service, [{alias, reply_demonitor}]),
+    {monitors, Mons0} = erlang:process_info(self(), monitors),
+    Count0 = length([M || {time_offset, clock_service} = M <- Mons0]),
+    PrevFin = erlang:system_flag(time_offset, finalize),
+    State1 = erlang:system_info(time_offset),
+    PrevFin2 = erlang:system_flag(time_offset, finalize),
+    Off = erlang:time_offset(),
+    %% Receive the tail-most monitor notification (RAlias) before flushing RFlush or releasing PrioRes.
+    MDef = receive {'CHANGE', RDef, time_offset, clock_service, O1} -> O1 =:= Off after 2000 -> timeout end,
+    MTag = receive {custom_change, RTag, time_offset, clock_service, O2} -> O2 =:= Off after 2000 -> timeout end,
+    MDown = receive {'DOWN', RDown, time_offset, clock_service, O3} -> O3 =:= Off after 2000 -> timeout end,
+    MComp = receive {{complex, [1, 2]}, RComp, time_offset, clock_service, O4} -> O4 =:= Off after 2000 -> timeout end,
+    MAliasChange = receive {'CHANGE', RAlias, time_offset, clock_service, O5} -> O5 =:= Off after 2000 -> timeout end,
+    PrioRes ! finalized,
+    PrioCheck = receive {prio_result, P1, P2} -> {P1, P2} after 2000 -> timeout end,
+    %% RFlush's CHANGE is already queued; demonitor([flush, info]) must flush it while active.
+    FlushRes = erlang:demonitor(RFlush, [flush, info]),
+    FlushLeft = receive {'CHANGE', RFlush, _, _, _} -> leaked after 0 -> flushed end,
+    %% Alias send auto-demonitors RAlias.
+    RAlias ! hello_alias,
+    AliasMsg = receive hello_alias -> ok after 2000 -> timeout end,
+    AliasDemonAfter = erlang:demonitor(RAlias, [info]),
+    _ = [erlang:demonitor(R) || R <- [RDef, RTag, RDown, RComp]],
+    {monitors, Mons1} = erlang:process_info(self(), monitors),
+    Count1 = length([M || {time_offset, clock_service} = M <- Mons1]),
+    {State0, State1, PrevFin, PrevFin2, Count0, Count1,
+     MDef, MTag, MDown, MComp, FlushRes, FlushLeft,
+     MAliasChange, AliasMsg, AliasDemonAfter, PrioCheck}.
 "#;
 
 fn differential(function: &str, args: &[arinsal_etf::OwnedTerm], vm_args: &[arinsal_term::Term]) {
@@ -100,6 +225,8 @@ fn differential(function: &str, args: &[arinsal_etf::OwnedTerm], vm_args: &[arin
         compare_system_info_pairs(&expected, &actual, function == "constants");
     } else if function == "clock_sources" {
         compare_clock_sources(&expected, &actual);
+    } else if function == "time_sup_info" {
+        compare_time_sup_info(&expected, &actual);
     } else {
         assert_eq!(actual, expected, "{function}");
     }
@@ -283,19 +410,59 @@ fn compare_system_version(expected: &arinsal_etf::OwnedTerm, actual: &arinsal_et
     similar_asserts::assert_eq!(actual_suffix, expected_suffix);
 }
 
-fn compare_clock_sources(expected: &CallResult, actual: &CallResult) {
-    fn has_resolution(value: &arinsal_etf::OwnedTerm) -> bool {
-        let arinsal_etf::OwnedTerm::List { elems, .. } = value else {
-            return false;
-        };
-        elems.iter().any(|entry| {
-            matches!(
-                entry,
-                arinsal_etf::OwnedTerm::Tuple(pair)
-                    if matches!(pair.as_slice(), [arinsal_etf::OwnedTerm::Atom(name), arinsal_etf::OwnedTerm::Int(n)] if name == "resolution" && *n > 0)
-            )
-        })
+fn owned_int_i128(value: &arinsal_etf::OwnedTerm) -> i128 {
+    match value {
+        arinsal_etf::OwnedTerm::Int(n) => i128::from(*n),
+        arinsal_etf::OwnedTerm::BigInt(n) => {
+            n.to_string().parse::<i128>().expect("clock time fits i128")
+        }
+        other => panic!("expected integer clock time, got {other:?}"),
     }
+}
+
+fn compare_clock_source_proplist(
+    label: &str,
+    expected: &arinsal_etf::OwnedTerm,
+    actual: &arinsal_etf::OwnedTerm,
+) {
+    let (
+        arinsal_etf::OwnedTerm::List {
+            elems: expected, ..
+        },
+        arinsal_etf::OwnedTerm::List { elems: actual, .. },
+    ) = (expected, actual)
+    else {
+        panic!("{label}: expected proplists, got {expected:?} / {actual:?}");
+    };
+    assert_eq!(actual.len(), expected.len(), "{label}: proplist length");
+    for (exp, act) in expected.iter().zip(actual) {
+        let (arinsal_etf::OwnedTerm::Tuple(exp_pair), arinsal_etf::OwnedTerm::Tuple(act_pair)) =
+            (exp, act)
+        else {
+            panic!("{label}: expected 2-tuples, got {exp:?} / {act:?}");
+        };
+        let (
+            [arinsal_etf::OwnedTerm::Atom(exp_k), exp_v],
+            [arinsal_etf::OwnedTerm::Atom(act_k), act_v],
+        ) = (exp_pair.as_slice(), act_pair.as_slice())
+        else {
+            panic!("{label}: expected {{atom, val}}, got {exp:?} / {act:?}");
+        };
+        assert_eq!(act_k, exp_k, "{label}: proplist key order");
+        if exp_k == "time" {
+            let exp_t = owned_int_i128(exp_v);
+            let act_t = owned_int_i128(act_v);
+            assert!(
+                (act_t - exp_t).abs() < 30_000_000_000,
+                "{label}: clock readings diverged: expected={exp_t}, actual={act_t}"
+            );
+        } else {
+            assert_eq!(act_v, exp_v, "{label}: mismatch for key {exp_k}");
+        }
+    }
+}
+
+fn compare_clock_sources(expected: &CallResult, actual: &CallResult) {
     let (
         CallResult::Ok(arinsal_etf::OwnedTerm::Tuple(expected)),
         CallResult::Ok(arinsal_etf::OwnedTerm::Tuple(actual)),
@@ -305,12 +472,23 @@ fn compare_clock_sources(expected: &CallResult, actual: &CallResult) {
     };
     assert_eq!(expected.len(), 2);
     assert_eq!(actual.len(), 2);
-    for source in expected.iter().chain(actual) {
-        assert!(
-            has_resolution(source),
-            "clock source missing resolution: {source:?}"
-        );
-    }
+    compare_clock_source_proplist("os_monotonic_time_source", &expected[0], &actual[0]);
+    compare_clock_source_proplist("os_system_time_source", &expected[1], &actual[1]);
+}
+
+fn compare_time_sup_info(expected: &CallResult, actual: &CallResult) {
+    let (
+        CallResult::Ok(arinsal_etf::OwnedTerm::Tuple(expected)),
+        CallResult::Ok(arinsal_etf::OwnedTerm::Tuple(actual)),
+    ) = (expected, actual)
+    else {
+        panic!("time_sup_info tuple format: {expected:?} / {actual:?}");
+    };
+    assert_eq!(expected.len(), 11);
+    assert_eq!(actual.len(), 11);
+    assert_eq!(actual[..9], expected[..9]);
+    compare_clock_source_proplist("os_monotonic_time_source", &expected[9], &actual[9]);
+    compare_clock_source_proplist("os_system_time_source", &expected[10], &actual[10]);
 }
 
 fn compare_architecture(expected: &arinsal_etf::OwnedTerm, actual: &arinsal_etf::OwnedTerm) {
@@ -431,6 +609,37 @@ fn system_info_light_constant_items_match_otp() {
 #[test]
 fn system_info_clock_sources_have_resolution() {
     differential("clock_sources", &[], &[]);
+}
+
+#[test]
+fn system_info_time_sup_matches_otp() {
+    differential("time_sup_info", &[], &[]);
+}
+
+#[test]
+fn scheduler_wall_time_shape_matches_otp() {
+    differential("scheduler_wall_time_shape", &[], &[]);
+}
+
+#[test]
+fn monitor_time_offset_registration_matches_otp() {
+    differential("monitor_time_offset_basic", &[], &[]);
+}
+
+#[test]
+fn monitor_time_offset_change_delivery_matches_otp() {
+    let Some(beam) = crate::common::erl_beam("system_info_light", SOURCE) else {
+        eprintln!("erlc unavailable; skipping monitor_time_offset_change_delivery_matches_otp");
+        return;
+    };
+    let flags = ["+C", "single_time_warp"];
+    let expr = "system_info_light:monitor_time_offset_finalize()";
+    let Some(expected) = crate::common::erl_peer_eval(&flags, &[&beam], expr) else {
+        eprintln!("erl unavailable; skipping monitor_time_offset_change_delivery_matches_otp");
+        return;
+    };
+    let actual = crate::common::peer_eval(&flags, &[&beam], expr);
+    assert_eq!(actual, expected);
 }
 
 #[test]

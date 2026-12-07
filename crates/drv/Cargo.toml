@@ -15,6 +15,7 @@ arinsal_erts_process = { path = "../erts_process" }
 arinsal_etf.workspace = true
 arinsal_term.workspace = true
 arinsal_thr_progress.workspace = true
+libc = "0.2.175"
 
 [build-dependencies]
 cc = "1.4.7"

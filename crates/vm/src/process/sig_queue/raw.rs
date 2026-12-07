@@ -253,13 +253,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         crate::monitor_link::UnlinkOp::take_signal(signal, tag)
                             .expect("host unlink node has an unlink operation");
                     if !ack {
-                        Process::reply_unlink(
-                            &*crate::Process::psd_at(c_p),
-                            &mut (*c_p).heap.abi.fcalls,
-                            &process,
-                            from,
-                            op,
-                        );
+                        Process::reply_unlink(&mut crate::CP::bif_p(c_p.cast()), from, op);
                     }
                     continue;
                 }
@@ -584,13 +578,7 @@ pub(crate) unsafe fn handle_cont_signals(
                         });
                         let cost = if removed.is_some() { 4 } else { 0 };
                         drop(removed);
-                        Process::reply_unlink(
-                            &*crate::Process::psd_at(c_p),
-                            &mut (*c_p).heap.abi.fcalls,
-                            probe.process(),
-                            from,
-                            unlink_op,
-                        );
+                        Process::reply_unlink(&mut crate::CP::bif_p(c_p.cast()), from, unlink_op);
                         cost
                     }
                 }
@@ -741,65 +729,76 @@ pub(crate) unsafe fn handle_cont_signals(
                 sigtag::OP_PERSISTENT_MON_MSG => {
                     // Port of erts/emulator/beam/erl_proc_sig_queue.c:5170,6516
                     // (handle_persistent_mon_msg, ERTS_SIG_Q_OP_PERSISTENT_MON_MSG).
-                    let (term, count) = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
-                        .with_signal_at(next, |event, _| {
-                            let Signal::PersistentMonitorMessage { key, message } = event.payload
-                            else {
-                                unreachable!("persistent monitor message");
-                            };
-                            let count = (*Process::monitors_at(c_p))
-                                .get(key)
-                                .map_or(0, |mon| mon.nodes_monitor_count());
-                            (message, count)
-                        });
-                    if count == 0 {
-                        drop(sig_cont(c_p).remove_nm_sig(signal, None));
-                        2
-                    } else {
-                        let traced = tracing.is_some();
-                        sig_cont(c_p).convert_prepared_sig_to_msg(
+                    if sigtag::ty(tag) == crate::monitor_link::node_type::MONITOR_TIME_OFFSET {
+                        crate::CP::bif_p(c_p.cast()).handle_persistent_time_offset_msg(
+                            next,
                             signal,
-                            MessageWords::prepared(term),
-                            traced,
-                        );
-                        let field = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
-                            .next_of(next)
-                            .expect("converted message");
-                        let words = arinsal_term::size_object(term);
-                        let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
-                        let from = Term::atom(arinsal_term::atoms::SYSTEM);
-                        for _ in 1..count {
-                            let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
-                                arinsal_term::copy_struct(term, heap, words)
-                            };
-                            let node = if super::super::erts_try_alloc_message_on_heap(
-                                &*c_p, state, words,
-                            ) {
-                                let mut heap = arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
-                                let message = arinsal_term::copy_struct(term, &mut heap, words);
-                                let mut mp = crate::erts_alloc_message_term(message);
-                                mp.set_from(from);
-                                mp
-                            } else {
-                                Message::alloc_message_fragment(
-                                    from,
-                                    words,
-                                    state & psflg::OFF_HEAP_MSGQ != 0,
-                                    copy,
-                                )
-                            };
-                            sig_cont(c_p).insert_converted_message(field, node, traced);
-                        }
-                        if !traced {
-                            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                                &mut *crate::Process::psd_at(c_p),
-                                &mut (*c_p).heap.abi.sig_qs,
-                                (*c_p).heap.abi.self_pid,
+                            tracing.is_some(),
+                        )
+                    } else {
+                        let (term, count) = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
+                            .with_signal_at(next, |event, _| {
+                                let Signal::PersistentMonitorMessage { key, message, .. } =
+                                    event.payload
+                                else {
+                                    unreachable!("persistent monitor message");
+                                };
+                                let count = (*Process::monitors_at(c_p))
+                                    .get(key)
+                                    .map_or(0, |mon| mon.nodes_monitor_count());
+                                (message, count)
+                            });
+                        if count == 0 {
+                            drop(sig_cont(c_p).remove_nm_sig(signal, None));
+                            2
+                        } else {
+                            let traced = tracing.is_some();
+                            sig_cont(c_p).convert_prepared_sig_to_msg(
+                                signal,
+                                MessageWords::prepared(term),
+                                traced,
                             );
+                            let field = MessageQueue::new(&mut (*c_p).heap.abi.sig_qs)
+                                .next_of(next)
+                                .expect("converted message");
+                            let words = arinsal_term::size_object(term);
+                            let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
+                            let from = Term::atom(arinsal_term::atoms::SYSTEM);
+                            for _ in 1..count {
+                                let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
+                                    arinsal_term::copy_struct(term, heap, words)
+                                };
+                                let node = if super::super::erts_try_alloc_message_on_heap(
+                                    &*c_p, state, words,
+                                ) {
+                                    let mut heap =
+                                        arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
+                                    let message = arinsal_term::copy_struct(term, &mut heap, words);
+                                    let mut mp = crate::erts_alloc_message_term(message);
+                                    mp.set_from(from);
+                                    mp
+                                } else {
+                                    Message::alloc_message_fragment(
+                                        from,
+                                        words,
+                                        state & psflg::OFF_HEAP_MSGQ != 0,
+                                        copy,
+                                    )
+                                };
+                                sig_cont(c_p).insert_converted_message(field, node, traced);
+                            }
+                            if !traced {
+                                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                                    &mut *crate::Process::psd_at(c_p),
+                                    &mut (*c_p).heap.abi.sig_qs,
+                                    (*c_p).heap.abi.self_pid,
+                                );
+                            }
+                            probe.erts_proc_notify_new_message(
+                                crate::process_lock::ERTS_PROC_LOCK_MAIN,
+                            );
+                            1
                         }
-                        probe
-                            .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
-                        1
                     }
                 }
                 sigtag::OP_NIF_SELECT => {

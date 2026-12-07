@@ -164,7 +164,7 @@ fn allowed_iterations(process: &Process) -> i64 {
 // Port of erts/emulator/beam/erl_unicode.c (cost_to_proc), OTP-29.1.1.
 fn cost_to_proc(p: &mut crate::CP<'_>, cost: i64) {
     let reds = (cost / i64::from(LOOP_FACTOR)) as i32;
-    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.wrapping_sub(reds).max(0);
+    crate::natives::bif::bump_reds(p, reds);
 }
 
 /// `simple_loops_to_common`.

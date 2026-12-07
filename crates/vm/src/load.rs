@@ -131,20 +131,16 @@ impl Vm {
     /// literals exist: the boot code path is `paths`, the current directory and the release's
     /// `lib/*/ebin`.
     pub(crate) fn new_with_otp_root(otp: PathBuf) -> Self {
-        #[cfg(target_os = "linux")]
-        crate::sys_time::initialize();
         Self::for_node(otp)
     }
 
     fn for_node(otp_root: PathBuf) -> Self {
         // erts_code_ix_init runs before the first module is loaded.
         crate::code_ix::erts_code_ix_init();
-        arinsal_erts_process::erl_time_sup::initialize_time_origin();
         // Port of erts/emulator/beam/external.c (erts_late_init_external), OTP-29.1.1.
         arinsal_external::erts_late_init_external(
-            arinsal_erts_process::erl_time_sup::time_offset_nanos_value()
-                .expect("the system time offset is available") as i64,
-            arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos() as u32,
+            arinsal_erts_process::erl_time_sup::erts_get_time_offset(),
+            arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None) as u32,
         );
         crate::erl_init::erts_set_root_dir(otp_root);
         Self {}

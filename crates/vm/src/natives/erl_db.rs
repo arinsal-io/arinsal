@@ -341,7 +341,7 @@ fn insert_list(
     let mut loops = initial * ITERATIONS_PER_RED;
     let done = |p: &mut crate::CP<'_>, loops: isize, yes: bool| {
         let used = (initial * ITERATIONS_PER_RED - loops) / ITERATIONS_PER_RED;
-        ets::bump_direct(p, used);
+        crate::natives::bif::bump_reds(p, used.clamp(0, i32::MAX as isize) as i32);
         Ok(ListInsert::Value(ets::boolean_term(yes)))
     };
     let ListInsertState {
@@ -687,7 +687,7 @@ fn trap_list(
     });
     p.set_gc_enabled(false);
     // The slice is spent: BUMP_REDS to the end.
-    ets::bump_direct(p, isize::MAX);
+    crate::natives::bif::bump_all_reds(p);
     crate::natives::bif::bif_trap_export(
         p,
         crate::bif_table::trap_export(insert_bif_number(insert_new)),
@@ -1370,7 +1370,7 @@ pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
             let state = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
                 .pos_bignum_prefix(1, [deleting.address() as u64])
                 .expect("the delete continuation holds one pointer word");
-            ets::bump_direct(p, isize::MAX);
+            crate::natives::bif::bump_all_reds(p);
             return crate::natives::bif::erts_bif_prep_trap_ret(
                 p,
                 ets_delete_trap_export(),
@@ -1378,7 +1378,7 @@ pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
             )
             .word();
         }
-        ets::bump_direct(p, initial - reds);
+        crate::natives::bif::bump_reds(p, (initial - reds).clamp(0, i32::MAX as isize) as i32);
         bif_ret(Term::atom(atoms::TRUE))
     })
     .expect("ets:delete runs on a normal scheduler")
@@ -1430,7 +1430,7 @@ pub(crate) extern "C" fn ets_internal_delete_all_2(
         Err(error) => return db_switch_cret(c_p, reg, Err(error), BIF_IX),
     };
     if let Some(tid) = continued_tid {
-        ets::bump_direct(p, isize::MAX);
+        crate::natives::bif::bump_all_reds(p);
         return crate::natives::bif::erts_bif_prep_trap_ret(
             p,
             crate::bif_table::trap_export(BIF_IX),
@@ -1438,7 +1438,7 @@ pub(crate) extern "C" fn ets_internal_delete_all_2(
         )
         .word();
     }
-    ets::bump_direct(p, initial - reds);
+    crate::natives::bif::bump_reds(p, (initial - reds).clamp(0, i32::MAX as isize) as i32);
     bif_ret(holder)
 }
 
@@ -1598,8 +1598,7 @@ pub(crate) fn fix_table_locked(p: &mut crate::CP<'_>, tb: &crate::db::TableReadG
             state.time.monotonic = erl_time_sup::erts_get_monotonic_time(esdp) as i64;
         })
         .expect("ETS fixation runs on a scheduler");
-        state.time.offset = erl_time_sup::time_offset_raw_nanos()
-            .expect("the ETS fixation clock has a time offset") as i64;
+        state.time.offset = erl_time_sup::erts_get_time_offset();
     } else if let Some(fix) = state.fixing_procs.fixing_procs_rbt_lookup(me) {
         DbFixation::counter_inc(fix);
         return;
@@ -2477,7 +2476,7 @@ pub(crate) extern "C" fn ets_match_spec_run_r_3(
     let mut i: isize = 0;
     while let Some((object, tail)) = ets::list_next(lst) {
         if i == crate::process::CONTEXT_REDS as isize {
-            ets::bump_direct(p, isize::MAX);
+            crate::natives::bif::bump_all_reds(p);
             return crate::natives::bif::erts_bif_prep_trap_ret(
                 p,
                 crate::bif_table::trap_export(BIF_IX),
@@ -2498,7 +2497,7 @@ pub(crate) extern "C" fn ets_match_spec_run_r_3(
     if lst != Term::NIL {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    ets::bump_direct(p, i);
+    crate::natives::bif::bump_reds(p, i.clamp(0, i32::MAX as isize) as i32);
     bif_ret(ret)
 }
 
@@ -2813,10 +2812,10 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
     let deleting = crate::raw::ets::delete_trap_table(state);
     ets::free_table_continue(p.process(), &deleting, &mut reds);
     if reds < 0 {
-        ets::bump_direct(p, isize::MAX);
+        crate::natives::bif::bump_all_reds(p);
         crate::natives::bif::bif_trap_export(p, ets_delete_trap_export(), &[state])
     } else {
-        ets::bump_direct(p, initial - reds);
+        crate::natives::bif::bump_reds(p, (initial - reds).clamp(0, i32::MAX as isize) as i32);
         crate::native_hooks::raw(Term::atom(atoms::TRUE))
     }
 }
@@ -2861,7 +2860,7 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _
     while let Some((head, tail)) = unsafe { list.cons_ref() } {
         max_iter -= 1;
         if max_iter == 0 {
-            ets::bump_direct(p, isize::MAX);
+            crate::natives::bif::bump_all_reds(p);
             return crate::natives::bif::bif_trap_export(
                 p,
                 crate::natives::ets::ets_reverse_export(),
@@ -2874,7 +2873,10 @@ pub(crate) extern "C" fn ets_reverse_3(c_p: *mut ProcessHeader, reg: *mut u64, _
     if list != Term::NIL {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    ets::bump_direct(p, (CONTEXT_REDS - max_iter / 10) as isize);
+    crate::natives::bif::bump_reds(
+        p,
+        (CONTEXT_REDS - max_iter / 10).clamp(0, i64::from(i32::MAX)) as i32,
+    );
     let mut heap = ProcessHeapHandle(p.heap_mut());
     match TermBuilder::new(&mut heap).tuple(&[result, a3]) {
         Ok(pair) => crate::native_hooks::raw(pair),

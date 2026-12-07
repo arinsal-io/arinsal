@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <pthread.h>
 #include <erl_nif.h>
 #include <string.h>
 
@@ -211,36 +213,128 @@ static ERL_NIF_TERM iovec_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM arg
     enif_free_iovec(vec);
     return tail == enif_make_list(env, 0) ? enif_make_ulong(env, size) : enif_make_badarg(env);
 }
-static void *thread_fn(void *arg) { return arg; }
+typedef struct {
+    ErlNifMutex *mutex;
+    ErlNifCond *cond;
+    ErlNifTSDKey key;
+    ErlNifTid tid;
+    int go, self_equal, tsd_empty, tsd_own;
+    char system_name[32];
+    size_t stack_size;
+} ThreadJob;
+static void *thread_fn(void *arg) {
+    ThreadJob *job = arg;
+    enif_mutex_lock(job->mutex);
+    while (!job->go) enif_cond_wait(job->cond, job->mutex);
+    enif_mutex_unlock(job->mutex);
+    job->self_equal = enif_equal_tids(enif_thread_self(), job->tid);
+    job->tsd_empty = enif_tsd_get(job->key) == NULL;
+    enif_tsd_set(job->key, (void *)7);
+    job->tsd_own = enif_tsd_get(job->key) == (void *)7;
+#ifdef __linux__
+    pthread_getname_np(pthread_self(), job->system_name, sizeof(job->system_name));
+    pthread_attr_t attr;
+    if (!pthread_getattr_np(pthread_self(), &attr)) {
+        pthread_attr_getstacksize(&attr, &job->stack_size);
+        pthread_attr_destroy(&attr);
+    }
+#endif
+    return (void *)2;
+}
+static void *exit_fn(void *arg) {
+    enif_thread_exit(arg);
+    return NULL;
+}
+static ERL_NIF_TERM str(ErlNifEnv *env, const char *s) {
+    return enif_make_string(env, s, ERL_NIF_LATIN1);
+}
+static ERL_NIF_TERM num(ErlNifEnv *env, long n) { return enif_make_long(env, n); }
 static ERL_NIF_TERM thread_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;
+    ERL_NIF_TERM r[32];
+    unsigned n = 0;
     ErlNifMutex *mutex = enif_mutex_create("test");
-    if (!mutex) return enif_make_badarg(env);
-    enif_mutex_lock(mutex);
-    int busy = enif_mutex_trylock(mutex);
+    ErlNifMutex *anonymous = enif_mutex_create(NULL);
+    if (!mutex || !anonymous) return enif_make_badarg(env);
+    r[n++] = str(env, enif_mutex_name(mutex));
+    r[n++] = str(env, enif_mutex_name(anonymous));
+    enif_mutex_destroy(anonymous);
+    r[n++] = num(env, enif_mutex_trylock(mutex));
+    r[n++] = num(env, enif_mutex_trylock(mutex));
     enif_mutex_unlock(mutex);
-    enif_mutex_destroy(mutex);
     ErlNifCond *cond = enif_cond_create("condition");
     ErlNifRWLock *lock = enif_rwlock_create("rwlock");
-    ErlNifTSDKey key;
-    int key_ok = enif_tsd_key_create("tsd", &key) == 0;
-    if (!cond || !lock || !key_ok) return enif_make_badarg(env);
+    ErlNifTSDKey key, other, again;
+    if (!cond || !lock || enif_tsd_key_create("tsd", &key) || enif_tsd_key_create(NULL, &other))
+        return enif_make_badarg(env);
+    r[n++] = str(env, enif_cond_name(cond));
+    r[n++] = str(env, enif_rwlock_name(lock));
     enif_cond_signal(cond);
     enif_cond_broadcast(cond);
     enif_rwlock_rlock(lock);
+    r[n++] = num(env, enif_rwlock_tryrlock(lock));
+    r[n++] = num(env, enif_rwlock_tryrwlock(lock));
+    enif_rwlock_runlock(lock);
     enif_rwlock_runlock(lock);
     enif_rwlock_rwlock(lock);
+    r[n++] = num(env, enif_rwlock_tryrlock(lock));
+    r[n++] = num(env, enif_rwlock_tryrwlock(lock));
     enif_rwlock_rwunlock(lock);
-    enif_tsd_set(key, (void *)1);
-    int tsd_ok = enif_tsd_get(key) == (void *)1;
-    enif_tsd_key_destroy(key);
-    enif_cond_destroy(cond);
+    r[n++] = num(env, enif_rwlock_tryrwlock(lock));
+    enif_rwlock_rwunlock(lock);
     enif_rwlock_destroy(lock);
-    ErlNifTid tid;
+
+    enif_tsd_set(key, (void *)1);
+    r[n++] = num(env, enif_tsd_get(key) == (void *)1);
+    r[n++] = num(env, enif_tsd_get(other) == NULL);
+
+    ErlNifThreadOpts *opts = enif_thread_opts_create("opts");
+    r[n++] = num(env, opts->suggested_stack_size);
+    opts->suggested_stack_size = 128;
+    ThreadJob job = {0};
+    job.mutex = mutex;
+    job.cond = cond;
+    job.key = key;
     void *result = NULL;
-    int started = enif_thread_create("worker", &tid, thread_fn, (void *)2, NULL) == 0;
-    int joined = started && enif_thread_join(tid, &result) == 0 && result == (void *)2;
-    return enif_make_int(env, busy != 0 && tsd_ok && joined);
+    const char *name = "a_rather_long_worker_name";
+    enif_mutex_lock(mutex);
+    if (enif_thread_create((char *)name, &job.tid, thread_fn, &job, opts))
+        return enif_make_badarg(env);
+    r[n++] = str(env, enif_thread_name(job.tid));
+    r[n++] = num(env, enif_equal_tids(enif_thread_self(), job.tid));
+    r[n++] = num(env, enif_equal_tids(enif_thread_self(), enif_thread_self()));
+    job.go = 1;
+    enif_cond_broadcast(cond);
+    enif_mutex_unlock(mutex);
+    r[n++] = num(env, enif_thread_join(job.tid, &result));
+    r[n++] = num(env, (long)result);
+    r[n++] = num(env, job.self_equal);
+    r[n++] = num(env, job.tsd_empty);
+    r[n++] = num(env, job.tsd_own);
+    r[n++] = num(env, enif_tsd_get(key) == (void *)1);
+    r[n++] = str(env, job.system_name);
+    r[n++] = num(env, (long)job.stack_size);
+    enif_thread_opts_destroy(opts);
+
+    ErlNifTid exiter;
+    result = NULL;
+    if (enif_thread_create("exiter", &exiter, exit_fn, (void *)99, NULL))
+        return enif_make_badarg(env);
+    r[n++] = num(env, enif_thread_join(exiter, &result));
+    r[n++] = num(env, (long)result);
+    r[n++] = num(env, enif_thread_join(enif_thread_self(), NULL));
+
+    /* A destroyed key is the next one handed out; threads keep the value stored under it. */
+    enif_tsd_key_destroy(key);
+    if (enif_tsd_key_create("again", &again)) return enif_make_badarg(env);
+    r[n++] = num(env, again == key);
+    r[n++] = num(env, enif_tsd_get(again) == (void *)1);
+    enif_tsd_set(again, NULL);
+    enif_tsd_key_destroy(again);
+    enif_tsd_key_destroy(other);
+    enif_cond_destroy(cond);
+    enif_mutex_destroy(mutex);
+    return enif_make_list_from_array(env, r, n);
 }
 static ERL_NIF_TERM exception_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;

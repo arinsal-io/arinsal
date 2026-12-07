@@ -3,7 +3,8 @@ use arinsal_difftest::{CallResult, RefErl};
 const SOURCE: &str = r#"
 -module(save_calls_differential).
 -export([repro/0, suite_calls/0, suite_exact/0, do_bipp/0, do_bopp/1, do_bepp/0,
-         do_bipp_suite/0, do_bopp_suite/1, do_bepp_suite/0, remote/0]).
+         do_bipp_suite/0, do_bopp_suite/1, do_bepp_suite/0, remote/0,
+         bump_reds_save_calls/0]).
 
 remote() ->
     Parent = self(),
@@ -71,6 +72,16 @@ do_bopp_suite(T) ->
 
 do_bepp_suite() -> ok.
 
+bump_reds_save_calls() ->
+    0 = process_flag(save_calls, 10),
+    {reductions, R0} = process_info(self(), reductions),
+    true = erlang:bump_reductions(4000),
+    L = lists:reverse(lists:seq(1, 100)),
+    true = lists:member(77, L),
+    {reductions, R1} = process_info(self(), reductions),
+    10 = process_flag(save_calls, 0),
+    {length(L), R1 - R0 >= 4000, R1 - R0 < 4500}.
+
 suite_is_local_function({save_calls_differential, _, _}) -> true;
 suite_is_local_function({_, _, _}) -> false;
 suite_is_local_function(_) -> true.
@@ -87,7 +98,13 @@ fn save_calls_matches_otp_for_export_fun_bif_and_message_entries() {
         .unwrap();
     reference.load("save_calls_differential", &beam).unwrap();
 
-    for function in ["suite_exact", "suite_calls", "repro", "remote"] {
+    for function in [
+        "suite_exact",
+        "suite_calls",
+        "repro",
+        "remote",
+        "bump_reds_save_calls",
+    ] {
         let expected = reference.call("save_calls_differential", function, &[]);
         let mut vm = crate::common::node();
         crate::common::load_fresh(&mut vm, &beam);

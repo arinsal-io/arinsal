@@ -291,6 +291,30 @@ pub(crate) fn load_fresh(vm: &mut arinsal_vm::Vm, beam: &[u8]) {
     crate::common::load_fixture(vm, beam).expect("load module");
 }
 
+/// Run `expr` in a separate `erl` OS process with `flags` and `beams` on the code path.
+/// Returns `None` when `erl` is unavailable.
+#[allow(dead_code)]
+pub(crate) fn erl_peer_eval(
+    flags: &[&str],
+    beams: &[&[u8]],
+    expr: &str,
+) -> Option<arinsal_etf::OwnedTerm> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "arinsal-erl-peer-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).ok()?;
+    for beam in beams {
+        let module = arinsal_beam::parse(beam).expect("parse beam").module;
+        std::fs::write(dir.join(format!("{module}.beam")), beam).ok()?;
+    }
+    let result = eval_once(std::path::Path::new("erl"), flags, &dir, expr);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 /// Run `expr` in a separate `arinsal` OS process, as an erts test runs a peer node: `flags` are
 /// emulator flags (`+D`), `beams` are put on the code path. For cases that need a fresh node or
 /// different emulator flags; the test binary's own node stays untouched. Panics when the

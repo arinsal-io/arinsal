@@ -8,7 +8,6 @@
 
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export, bump_reds};
-use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{BinRef, Cons};
@@ -1250,7 +1249,10 @@ fn binary_find(
     if done && !result_can_trap {
         return match search.build_result(p.heap_mut(), initial, work) {
             Ok((Some(result), work)) => {
-                charge(p, work / SEARCH_LOOP_FACTOR);
+                bump_reds(
+                    p,
+                    i32::try_from(work / SEARCH_LOOP_FACTOR).unwrap_or(i32::MAX),
+                );
                 crate::native_hooks::raw(result)
             }
             Ok((None, _)) => unreachable!("result fit the remaining reductions"),
@@ -1282,7 +1284,10 @@ fn binary_find(
             .expect("binary find magic binary");
         match result {
             Ok((Some(result), work)) => {
-                charge(p, work / SEARCH_LOOP_FACTOR);
+                bump_reds(
+                    p,
+                    i32::try_from(work / SEARCH_LOOP_FACTOR).unwrap_or(i32::MAX),
+                );
                 return crate::native_hooks::raw(result);
             }
             Ok((None, _)) => {}
@@ -1348,7 +1353,10 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
     match stepped {
         Some(Ok((Some(value), work))) => {
             p.set_gc_enabled(true);
-            charge(p, work / SEARCH_LOOP_FACTOR);
+            bump_reds(
+                p,
+                i32::try_from(work / SEARCH_LOOP_FACTOR).unwrap_or(i32::MAX),
+            );
             crate::native_hooks::raw(value)
         }
         Some(Err(error)) => {
@@ -1575,9 +1583,9 @@ fn continue_longest_common(
             break;
         }
     }
-    charge(
+    bump_reds(
         p,
-        ((save_reds - reds) / COMMON_LOOP_FACTOR as i64).max(0) as usize,
+        ((save_reds - reds) / COMMON_LOOP_FACTOR as i64).clamp(0, i64::from(i32::MAX)) as i32,
     );
     crate::native_hooks::raw(small_term(position / 8))
 }
@@ -1872,10 +1880,8 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize)
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(copied as u64);
         return bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied_term]);
     }
-    let (heap, _, psd) = p.rootset_mut();
     bump_reds(
-        &mut heap.abi.fcalls,
-        psd,
+        p,
         (target_bits / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize) as i32,
     );
     crate::native_hooks::raw(result)
@@ -1915,10 +1921,8 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
         return bif_badarg(c_p);
     };
     if copied == target_size {
-        let (heap, _, psd) = p.rootset_mut();
         bump_reds(
-            &mut heap.abi.fcalls,
-            psd,
+            p,
             ((copied - initial_target_offset) / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize)
                 as i32,
         );

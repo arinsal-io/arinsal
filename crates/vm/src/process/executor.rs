@@ -1,13 +1,5 @@
 use super::*;
 
-/// `BUMP_REDS` by the executor itself, between two native runs: FCALLS is the slice's one
-/// counter, which the context switch reads.
-// Port of erts/emulator/beam/bif.h (BUMP_REDS) and jit/arm/instr_msg.cpp (i_loop_rec_shared:
-// `FCALLS -= erts_proc_sig_receive_helper(...)`), OTP-29.1.1.
-pub(crate) fn bump_fcalls(fcalls: &mut i32, reds: i32) {
-    *fcalls = fcalls.saturating_sub(reds.max(0)).max(0);
-}
-
 #[cfg(feature = "pf-mem-counters")]
 static PF_MONITOR_DOWN: AtomicU64 = AtomicU64::new(0);
 

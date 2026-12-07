@@ -166,14 +166,6 @@ fn is_process_alive_trap_export() -> &'static arinsal_term::ExportEntry {
         .expect("is_process_alive trap export initialized by erl_init")
 }
 
-/// `ERTS_MONOTONIC_TIME_START_EXTERNAL`, the lower bound of external monotonic time.
-// Port of erts/emulator/beam/erl_time.h (ERTS_MONOTONIC_TIME_START_EXTERNAL), OTP-29.1.1.
-const MONOTONIC_TIME_START_EXTERNAL: i64 = (-(1_i64 << 59) / 1_000_000_000) * 1_000_000_000;
-/// `ERTS_MONOTONIC_TIME_END_EXTERNAL`, the upper bound of external monotonic time.
-// Port of erts/emulator/beam/erl_time.h (ERTS_MONOTONIC_TIME_END_EXTERNAL), OTP-29.1.1.
-const MONOTONIC_TIME_END_EXTERNAL: i64 =
-    MONOTONIC_TIME_START_EXTERNAL + ((i64::MAX / 1_000_000_000) * 1_000_000_000 - 1_000_000_000);
-
 /// `is_process_alive/1`.
 // Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_1), OTP-29.1.1.
 pub(crate) extern "C" fn is_process_alive_1(
@@ -408,9 +400,15 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
         "version" => string(heap, env!("ARINSAL_ERTS_VERSION")),
         "wordsize" => integer(heap, std::mem::size_of::<usize>() as u64),
         // Port of erts/emulator/beam/erl_bif_info.c:2855-2858 (start_time, end_time) and
-        // erl_time_sup.c (make_time_val), OTP-29.1.1.
-        "start_time" => signed(heap, MONOTONIC_TIME_START_EXTERNAL),
-        "end_time" => signed(heap, MONOTONIC_TIME_END_EXTERNAL),
+        // erl_time_sup.c (erts_get_monotonic_start_time, erts_get_monotonic_end_time), OTP-29.1.1.
+        "start_time" => signed(
+            heap,
+            arinsal_erts_process::erl_time_sup::erts_get_monotonic_start_time(),
+        ),
+        "end_time" => signed(
+            heap,
+            arinsal_erts_process::erl_time_sup::erts_get_monotonic_end_time(),
+        ),
         // Port of erts/emulator/beam/erl_bif_info.c (system_info_1: break_ignored reads
         // `ignore_break`, +Bi), OTP-29.1.1.
         "break_ignored" => atom(if arinsal_args::active_emulator_flags().ignore_break {
@@ -552,18 +550,29 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
                 "on_heap"
             },
         ),
-        "time_correction" => atom("true"),
+        // Port of erts/emulator/beam/erl_bif_info.c and erl_time_sup.c
+        // (erts_has_time_correction, erts_time_offset_state, erts_time_warp_mode,
+        // erts_monotonic_time_source, erts_system_time_source), OTP-29.1.1.
+        "time_correction" => atom(
+            if arinsal_erts_process::erl_time_sup::erts_has_time_correction() {
+                "true"
+            } else {
+                "false"
+            },
+        ),
         "kernel_poll" => atom(if env!("ARINSAL_KERNEL_POLL") == "true" {
             "true"
         } else {
             "false"
         }),
-        "time_offset" => atom("volatile"),
-        "time_warp_mode" => atom("multi_time_warp"),
-        // Proplist shape of erl_time_sup.c (erts_monotonic_time_source / system time source).
-        // Native ticks are nanoseconds, so resolution is 1e9 rather than the raw OS counter.
-        "os_monotonic_time_source" => clock_source(heap, monotonic_clock_id(), true),
-        "os_system_time_source" => clock_source(heap, "CLOCK_REALTIME", false),
+        "time_offset" => {
+            atom(arinsal_erts_process::erl_time_sup::erts_time_offset_state().as_atom_str())
+        }
+        "time_warp_mode" => {
+            atom(arinsal_erts_process::erl_time_sup::erts_time_warp_mode().as_atom_str())
+        }
+        "os_monotonic_time_source" => bld_monotonic_time_source(heap),
+        "os_system_time_source" => bld_system_time_source(heap),
         "os_version" => arinsal_term::global_os_version(),
         // Port of erts/emulator/beam/erl_bif_info.c (smp_support, constant_pool_support,
         // hipe_architecture, ets_realloc_moves, compat_rel), OTP-29.1.1.
@@ -679,31 +688,57 @@ fn tagged_integer<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str, value: i64) ->
     )
 }
 
-fn monotonic_clock_id() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "CLOCK_UPTIME_RAW"
-    } else {
-        "CLOCK_MONOTONIC"
+// Port of erts/emulator/beam/erl_time_sup.c:2161-2219 (bld_monotonic_time_source,
+// erts_monotonic_time_source), OTP-29.1.1.
+fn bld_monotonic_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
+    let Some(src) = arinsal_erts_process::erl_time_sup::erts_monotonic_time_source() else {
+        return Term::NIL;
+    };
+    let resolution = integer(heap, src.resolution);
+    let used_resolution = integer(heap, src.used_resolution);
+    let time = signed(heap, src.time);
+    let mut pairs = Vec::with_capacity(7);
+    pairs.push(pair(heap, "function", atom(src.function)));
+    if let Some(clock_id) = src.clock_id {
+        pairs.push(pair(heap, "clock_id", atom(clock_id)));
     }
+    pairs.push(pair(heap, "resolution", resolution));
+    pairs.push(pair(heap, "used_resolution", used_resolution));
+    pairs.push(pair(
+        heap,
+        "extended",
+        atom(if src.extended { "yes" } else { "no" }),
+    ));
+    pairs.push(pair(
+        heap,
+        "parallel",
+        atom(if src.parallel { "yes" } else { "no" }),
+    ));
+    pairs.push(pair(heap, "time", time));
+    let mut list = Term::NIL;
+    for entry in pairs.into_iter().rev() {
+        list = TermBuilder::new(heap).cons(entry, list);
+    }
+    list
 }
 
-fn clock_source<H: HeapAlloc + ?Sized>(heap: &mut H, clock_id: &str, monotonic: bool) -> Term {
-    let resolution = Term::small(1_000_000_000).expect("nanosecond resolution fits");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let time = integer(heap, u64::try_from(nanos).unwrap_or(u64::MAX));
-    let mut pairs = vec![
-        pair(heap, "function", atom("clock_gettime")),
-        pair(heap, "clock_id", atom(clock_id)),
-        pair(heap, "resolution", resolution),
-    ];
-    if monotonic {
-        pairs.push(pair(heap, "used_resolution", resolution));
-        pairs.push(pair(heap, "extended", atom("no")));
+// Port of erts/emulator/beam/erl_time_sup.c:2222-2262 (bld_system_time_source,
+// erts_system_time_source), OTP-29.1.1.
+fn bld_system_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
+    let src = arinsal_erts_process::erl_time_sup::erts_system_time_source();
+    let resolution = integer(heap, src.resolution);
+    let time = signed(heap, src.time);
+    let mut pairs = Vec::with_capacity(5);
+    pairs.push(pair(heap, "function", atom(src.function)));
+    if let Some(clock_id) = src.clock_id {
+        pairs.push(pair(heap, "clock_id", atom(clock_id)));
     }
-    pairs.push(pair(heap, "parallel", atom("yes")));
+    pairs.push(pair(heap, "resolution", resolution));
+    pairs.push(pair(
+        heap,
+        "parallel",
+        atom(if src.parallel { "yes" } else { "no" }),
+    ));
     pairs.push(pair(heap, "time", time));
     let mut list = Term::NIL;
     for entry in pairs.into_iter().rev() {

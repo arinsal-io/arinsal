@@ -53,6 +53,76 @@ impl Drop for InstanceClaim {
     }
 }
 
+/// Per-thread allocator data (`ErtsThrAllocData`), embedded in scheduler and auxiliary-thread
+/// auxiliary work data (`esdp->aux_work_data.alloc_data` / `awdp->alloc_data`) and passed
+/// directly into [`erts_alloc_handle_delayed_dealloc`].
+// Port of erts/emulator/beam/erl_alloc.h:110-114 (`ErtsThrAllocData`), OTP-29.1.1.
+pub struct ErtsThrAllocData {
+    deallctr: [Cell<Option<&'static Slot>>; crate::typed::ALLOCATOR_NAMES.len()],
+    delayed_dealloc_handler: Cell<bool>,
+    alc_ix: Cell<usize>,
+}
+
+impl ErtsThrAllocData {
+    /// Unregistered allocator data (`deallctr[] = NULL`, `delayed_dealloc_handler = false`,
+    /// `alc_ix = 0`).
+    pub const fn new() -> Self {
+        Self {
+            deallctr: [const { Cell::new(None) }; crate::typed::ALLOCATOR_NAMES.len()],
+            delayed_dealloc_handler: Cell::new(false),
+            alc_ix: Cell::new(0),
+        }
+    }
+
+    /// Allocator instance index populated when the thread registered (`alc_ix`).
+    #[inline]
+    pub fn alc_ix(&self) -> usize {
+        self.alc_ix.get()
+    }
+
+    /// Whether this thread handles delayed deallocations (`delayed_dealloc_handler`).
+    #[inline]
+    pub fn is_delayed_dealloc_handler(&self) -> bool {
+        self.delayed_dealloc_handler.get()
+    }
+
+    // Port of erts/emulator/beam/erl_alloc.c:1925-1941,1961-1971
+    // (erts_alloc_register_scheduler, erts_alloc_register_delayed_dealloc_handler_thread),
+    // OTP-29.1.1.
+    fn populate(&self, ix: usize, delayed_dealloc_handler: bool) {
+        self.delayed_dealloc_handler.set(delayed_dealloc_handler);
+        self.alc_ix.set(ix);
+        for (aix, slot_cell) in self.deallctr.iter().enumerate() {
+            let slot = if delayed_dealloc_handler {
+                crate::raw::allocator_entry(aix)
+                    .ok()
+                    .filter(|allocators| allocators.has_delayed_dealloc())
+                    .and_then(|allocators| allocators.slot(ix))
+            } else {
+                None
+            };
+            slot_cell.set(slot);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_deallctr_names(&self) -> Vec<&'static str> {
+        self.deallctr
+            .iter()
+            .enumerate()
+            .filter_map(|(aix, slot_cell)| {
+                slot_cell.get().map(|_| crate::typed::ALLOCATOR_NAMES[aix])
+            })
+            .collect()
+    }
+}
+
+impl Default for ErtsThrAllocData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The kind of thread that registers with the allocator, numbered as erts numbers its schedulers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadKind {
@@ -128,6 +198,20 @@ pub fn register_thread(kind: ThreadKind) -> Result<usize, RegisterError> {
     Ok(ix)
 }
 
+/// Register a scheduler thread and populate its `ErtsThrAllocData` (`esdp->aux_work_data.alloc_data`).
+///
+/// Normal schedulers populate `deallctr[]` with all `tspec->enabled && tspec->dd` allocators;
+/// dirty schedulers leave `deallctr[]` empty and `delayed_dealloc_handler` false.
+// Port of erts/emulator/beam/erl_alloc.c:1896 (`erts_alloc_register_scheduler`), OTP-29.1.1.
+pub fn erts_alloc_register_scheduler(
+    kind: ThreadKind,
+    alloc_data: &ErtsThrAllocData,
+) -> Result<usize, RegisterError> {
+    let ix = register_thread(kind)?;
+    alloc_data.populate(ix, matches!(kind, ThreadKind::Scheduler(_)));
+    Ok(ix)
+}
+
 /// Register the aux thread that drains the shared allocator instance at `ix`.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_delayed_dealloc_handler_thread),
 // OTP-29.1.1.
@@ -138,6 +222,34 @@ pub fn register_delayed_dealloc_handler_thread(ix: usize) {
                 .is_some_and(|(normal, dirty)| normal < ix && ix <= normal + dirty)
     );
     ALC_IX.with(|current| current.set(ix | DELAYED_DEALLOC_HANDLER_BIT));
+}
+
+/// Register an auxiliary delayed-deallocation handler thread for allocator instance `ix` and
+/// populate its `ErtsThrAllocData` (`awdp->alloc_data`).
+// Port of erts/emulator/beam/erl_alloc.c:1946 (`erts_alloc_register_delayed_dealloc_handler_thread`),
+// OTP-29.1.1.
+pub fn erts_alloc_register_delayed_dealloc_handler_thread(
+    alloc_data: &ErtsThrAllocData,
+    ix: usize,
+) {
+    register_delayed_dealloc_handler_thread(ix);
+    alloc_data.populate(ix, true);
+}
+
+/// Runs a bounded delayed-deallocation pass across every delayed-dealloc allocator registered in
+/// `thr_alloc_data` (`awdp->alloc_data`).
+///
+/// Port of erts/emulator/beam/erl_alloc.c:1976 (`erts_alloc_handle_delayed_dealloc`), OTP-29.1.1:
+/// walks `thr_alloc_data->deallctr[]` (only allocators with `tspec->enabled && tspec->dd`) and
+/// calls `erts_alcu_check_delayed_dealloc` on each instance directly.
+pub fn erts_alloc_handle_delayed_dealloc(thr_alloc_data: &ErtsThrAllocData) -> DdStatus {
+    let mut status = DdStatus::default();
+    for slot_cell in &thr_alloc_data.deallctr {
+        if let Some(slot) = slot_cell.get() {
+            let _ = slot.erts_alcu_check_delayed_dealloc(&mut status);
+        }
+    }
+    status
 }
 
 /// The auxiliary work thread ID, from the allocator's delayed deallocation registration.
@@ -259,8 +371,71 @@ unsafe impl Sync for OwnerCell {}
 #[repr(C, align(128))]
 struct Slot {
     lock: parking_lot::Mutex<()>,
-    state: OwnerCell,
+    /// `allctr->thread_safe`: false for scheduler-owned instances (`1..=scheduler_instances`),
+    /// true for instance 0, dirty instances, and non-thread-specific allocators.
+    thread_safe: bool,
     allctr: usize,
+    state: OwnerCell,
+}
+
+impl Slot {
+    #[inline(always)]
+    fn dd_tail(&self) -> &'static DdTail {
+        crate::raw::allctr_delayed(self.allctr).1
+    }
+
+    #[inline(always)]
+    fn has_delayed(&self, state: &Instance) -> bool {
+        self.dd_tail().pending(&state.ddq)
+    }
+
+    /// Takes this instance for the calling thread, locking iff `self.thread_safe`.
+    ///
+    /// Port of the `allctr->thread_safe` guard in `erl_alloc_util.c`, OTP-29.1.1.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn lock_instance(&self) -> InstanceGuard<'_> {
+        if !self.thread_safe {
+            // SAFETY: `thread_safe == false` only on scheduler-owned instances, and the caller
+            // is the registered owner (verified below in debug builds).
+            let state = unsafe { &mut *self.state.0.get() };
+            debug_assert!(
+                owns_instance(state.ix),
+                "scheduler instance {} touched by a thread that does not own it",
+                state.ix
+            );
+            InstanceGuard { state, _lock: None }
+        } else {
+            let lock = self.lock.lock();
+            // SAFETY: the instance lock is held, and every other access to a locked instance
+            // takes it first.
+            let state = unsafe { &mut *self.state.0.get() };
+            InstanceGuard {
+                state,
+                _lock: Some(lock),
+            }
+        }
+    }
+
+    /// Port of `ERTS_ALCU_HANDLE_DD_IN_OP` in erl_alloc_util.c:2318, OTP-29.1.1.
+    #[inline(never)]
+    fn drain_delayed(&self, state: &mut Instance) -> Result<(), AllocError> {
+        handle_delayed_dealloc::<true>(state, self.dd_tail(), DD_OPS_LIM_LOW, None)?;
+        Ok(())
+    }
+
+    /// Port of `erts_alcu_check_delayed_dealloc` in erl_alloc_util.c:2303, OTP-29.1.1.
+    #[inline(never)]
+    fn erts_alcu_check_delayed_dealloc(&self, status: &mut DdStatus) -> Result<(), AllocError> {
+        let mut state = self.lock_instance();
+        handle_delayed_dealloc::<true>(
+            &mut state,
+            self.dd_tail(),
+            OWNER_WORK_DD_LIMIT,
+            Some(status),
+        )?;
+        Ok(())
+    }
 }
 
 /// Exclusive access to an instance.
@@ -340,7 +515,7 @@ impl InstanceAllocation {
 /// in `erl_alloc_util.c:2260-2299,3968-4030,4180-4200`, OTP-29.1.1.
 pub struct ThreadSpecificAllocators {
     // parking_lot: the uncontended lock is one CAS, on every alloc and free of instance 0.
-    instances: Vec<Slot>,
+    instances: Box<[Slot]>,
     /// Instances `1..=scheduler_instances` belong to scheduler threads and take no lock.
     scheduler_instances: usize,
     /// The carrier pool of the scheduler instances (`allctr->cpool.sentinel`).
@@ -476,6 +651,7 @@ impl ThreadSpecificAllocators {
                     let ddq = DdHead::new(allocator.dd_tail());
                     Slot {
                         lock: parking_lot::Mutex::new(()),
+                        thread_safe: !(1..=scheduler_instances).contains(&instance),
                         allctr,
                         state: OwnerCell(UnsafeCell::new(Instance {
                             ix: instance,
@@ -486,7 +662,8 @@ impl ThreadSpecificAllocators {
                         })),
                     }
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             #[cfg(test)]
             cpool,
             thread_specific,
@@ -499,9 +676,22 @@ impl ThreadSpecificAllocators {
         self.scheduler_instances
     }
 
-    /// Number of instances, including the shared instance 0.
+    /// Number of instances, including the shared global instance at index zero.
     pub fn instance_count(&self) -> usize {
         self.instances.len()
+    }
+
+    /// Whether this allocator uses delayed deallocations (`tspec->enabled && tspec->dd` in
+    /// erl_alloc.c:916,1936,1966, OTP-29.1.1): thread-preferred allocators do; `temp_alloc`
+    /// (`thr_spec > 0`) and non-thread-specific allocators (`thr_spec == 0`) do not.
+    #[inline(always)]
+    pub(crate) fn has_delayed_dealloc(&self) -> bool {
+        self.thread_specific && !self.thread_specific_free
+    }
+
+    #[inline(always)]
+    fn slot(&self, instance: usize) -> Option<&Slot> {
+        self.instances.get(instance)
     }
 
     /// Allocates on the instance assigned to the current thread.
@@ -551,9 +741,10 @@ impl ThreadSpecificAllocators {
     ) -> Result<*mut u64, AllocError> {
         let instance = self.instance_for(ix);
         debug_assert_eq!(instance, self.current_instance());
-        let mut state = self.lock_instance(instance);
-        if self.has_delayed(instance, &state) {
-            self.drain_delayed(instance, &mut state)?;
+        let slot = &self.instances[instance];
+        let mut state = slot.lock_instance();
+        if self.has_delayed_dealloc() && slot.has_delayed(&state) {
+            slot.drain_delayed(&mut state)?;
         }
         let Instance { allocator, fix, .. } = &mut *state;
         if !fix.is_empty() {
@@ -631,9 +822,9 @@ impl ThreadSpecificAllocators {
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
         let (current, pref) = self.get_pref_allctr(thread_alloc_ix());
-        let mut state = self.lock_instance(current);
-        if self.has_delayed(current, &state) {
-            self.drain_delayed(current, &mut state)?;
+        let mut state = pref.lock_instance();
+        if self.has_delayed_dealloc() && pref.has_delayed(&state) {
+            pref.drain_delayed(&mut state)?;
         }
         // erl_alloc_util.c (realloc_thr_pref): delayed frees can abandon the carrier.
         // Read its owner and claim BUSY only after processing those frees.
@@ -805,12 +996,13 @@ impl ThreadSpecificAllocators {
     /// Port of `erts_alcu_check_delayed_dealloc` run by the owning scheduler, OTP-29.1.1.
     pub fn drain_deallocations(&self, instance: usize) -> Result<usize, AllocError> {
         assert!(!self.lock_free(instance) || owns_instance(instance));
-        let mut state = self.lock_instance(instance);
+        let slot = &self.instances[instance];
+        let mut state = slot.lock_instance();
         let mut count = 0;
-        let tail = self.dd_tail(instance);
+        let tail = slot.dd_tail();
         loop {
             let mut status = DdStatus::default();
-            count += self.drain_limited(instance, &mut state, usize::MAX, Some(&mut status))?;
+            count += handle_delayed_dealloc::<false>(&mut state, tail, 0, Some(&mut status))?;
             if !tail.pending(&state.ddq) || !state.ddq.can_advance(tail) {
                 break;
             }
@@ -825,19 +1017,19 @@ impl ThreadSpecificAllocators {
     /// `need_thr_progress` is set, using the reported pending epoch when available.
     pub fn flush_deallocations(&self, instance: usize) -> Result<DdStatus, AllocError> {
         assert!(!self.lock_free(instance) || owns_instance(instance));
-        let mut state = self.lock_instance(instance);
+        let slot = &self.instances[instance];
+        let mut state = slot.lock_instance();
         let mut status = DdStatus::default();
-        self.drain_limited(instance, &mut state, usize::MAX, Some(&mut status))?;
+        handle_delayed_dealloc::<false>(&mut state, slot.dd_tail(), 0, Some(&mut status))?;
         Ok(status)
     }
 
     /// Runs up to [`OWNER_WORK_DD_LIMIT`] delayed frees for `instance`. The result tells whether frees remain behind the
     /// limit and whether queued blocks wait for thread progress.
     ///
-    /// Port of the `ERTS_SSI_AUX_WORK_DD` handler (`erts_alloc_handle_delayed_dealloc`,
-    /// erl_alloc.c) and of `erts_alloc_notify_delayed_dealloc`, OTP-29.1.1: the owner calls this
-    /// from its aux work and keeps the flag set while queued frees remain. A thread that does
-    /// not own a scheduler instance does nothing.
+    /// Port of `erts_alcu_check_delayed_dealloc` (erl_alloc_util.c:2303), OTP-29.1.1: the owner
+    /// calls this from its aux work and keeps the flag set while queued frees remain. A thread
+    /// that does not own a scheduler instance does nothing.
     pub fn handle_owner_work(
         &self,
         instance: usize,
@@ -846,9 +1038,7 @@ impl ThreadSpecificAllocators {
         if self.lock_free(instance) && thread_alloc_ix() != instance {
             return Ok(());
         }
-        let mut state = self.lock_instance(instance);
-        self.drain_limited(instance, &mut state, OWNER_WORK_DD_LIMIT, Some(status))?;
-        Ok(())
+        self.instances[instance].erts_alcu_check_delayed_dealloc(status)
     }
 
     /// Stops a standalone instance after the owner has drained delayed deallocations.
@@ -999,22 +1189,17 @@ impl ThreadSpecificAllocators {
         raw::read_stopped_instance(&self.instances[instance], instance, &claims, read)
     }
 
-    #[inline(always)]
-    fn drain_delayed(&self, instance: usize, state: &mut Instance) -> Result<(), AllocError> {
-        self.drain_limited(instance, state, DD_OPS_LIM_LOW, None)?;
-        Ok(())
-    }
-
     /// Whether `instance` has queued frees to look at: blocks of the plain queue, or the
     /// delayed-dealloc queue of fixed-size blocks is not idle (`ddq_check_incoming` has a use).
     #[inline(always)]
     fn has_delayed(&self, instance: usize, state: &Instance) -> bool {
-        self.dd_tail(instance).pending(&state.ddq)
+        self.instances[instance].has_delayed(state)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn dd_tail(&self, instance: usize) -> &DdTail {
-        crate::raw::allctr_delayed(self.instances[instance].allctr).1
+        self.instances[instance].dd_tail()
     }
 
     /// Queues a freed block on the instance that owns it, using the block as the queue node, and
@@ -1040,118 +1225,121 @@ impl ThreadSpecificAllocators {
             erts_alloc_notify_delayed_dealloc(instance);
         }
     }
+}
 
-    /// Handles up to `limit` queue entries of `instance`; returns the number and the handles of
-    /// the blocks freed and what the owner's aux work has left to do.
-    ///
-    /// Port of `handle_delayed_dealloc` (erl_alloc_util.c, OTP-29.1.1): a block is freed here, or
-    /// redirected to the instance that owns its carrier now; a homecoming marker takes the
-    /// carrier back. Fixed-size frees, ordinary frees and homecoming markers are taken from
-    /// the same queue. `status` carries the optional output parameters.
-    fn drain_limited(
-        &self,
-        instance: usize,
-        state: &mut Instance,
-        limit: usize,
-        mut status: Option<&mut DdStatus>,
-    ) -> Result<usize, AllocError> {
-        let mut freed = 0;
-        let mut need_thr_progress = false;
-        let mut more_work = false;
-        let tail = self.dd_tail(instance);
-        let mut ops = 0usize;
-        let mut have_checked_incoming = false;
-        loop {
-            ops = ops.saturating_add(1);
-            if ops > limit {
-                more_work = state.ddq.has_dequeueable();
-                if more_work && let Some(status) = status.as_deref_mut() {
-                    status.more_work = true;
+/// Handles up to `ops_limit` queue entries (when `USE_LIMIT`) of `state`; returns the number of
+/// blocks freed and updates `status` with follow-up aux work.
+///
+/// Port of `handle_delayed_dealloc` (erl_alloc_util.c:2074, OTP-29.1.1): a block is freed here, or
+/// redirected to the instance that owns its carrier now; a homecoming marker takes the carrier
+/// back. Fixed-size frees, ordinary frees and homecoming markers are taken from the same queue.
+#[inline(always)]
+fn handle_delayed_dealloc<const USE_LIMIT: bool>(
+    state: &mut Instance,
+    tail: &DdTail,
+    ops_limit: usize,
+    mut status: Option<&mut DdStatus>,
+) -> Result<usize, AllocError> {
+    let mut freed = 0;
+    let mut need_thr_prgr = false;
+    let mut need_mr_wrk = false;
+    let mut have_checked_incoming = false;
+    let mut ops = 0usize;
+    'outer: loop {
+        if USE_LIMIT {
+            ops += 1;
+            if ops > ops_limit {
+                if state.ddq.has_dequeueable() {
+                    need_mr_wrk = true;
+                    if let Some(status) = status.as_deref_mut() {
+                        status.more_work = true;
+                    }
                 }
                 break;
             }
-            let Some(node) = state.ddq.dequeue(tail) else {
-                if have_checked_incoming {
-                    break;
-                }
-                need_thr_progress = state.ddq.check_incoming(tail);
-                if need_thr_progress && let Some(status) = status.as_deref_mut() {
-                    state.ddq.store_earliest_thr_prgr(status);
-                }
-                have_checked_incoming = true;
-                // `goto dequeue`: the check does not count as an operation.
-                ops -= 1;
-                continue;
-            };
-            if let Some(carrier) = homecoming_carrier(node) {
-                // A multiblock carrier that previously has been migrated away from us, sent
-                // back because it became empty or was inserted into the pool.
-                state.allocator.handle_homecoming(carrier);
-                continue;
-            }
-            let (allocation_type, flags) = node_info(node);
-            let flags = flags | DEALLOC_FLG_REDIRECTED;
-            let allocation = Allocation::from_payload(node as *mut u64, 0);
-            state.allocator.inc_free_calls();
-            let released = if allocation_type.fix_type_ix() == NOT_FIX {
-                state
-                    .allocator
-                    .dealloc_block(allocation, allocation_type, flags, None)?
-            } else {
-                Self::handle_delayed_fix_dealloc(
-                    state,
-                    instance,
-                    allocation_type,
-                    flags,
-                    allocation,
-                )?
-            };
-            freed += usize::from(released);
         }
-        if let Some(status) = status.as_deref_mut()
-            && !need_thr_progress
-            && !more_work
-            && state.ddq.check_incoming(tail)
-        {
+        // `dequeue:` label in erl_alloc_util.c:2111.
+        let node = loop {
+            if let Some(node) = state.ddq.dequeue(tail) {
+                break node;
+            }
+            if have_checked_incoming {
+                break 'outer;
+            }
+            need_thr_prgr = state.ddq.check_incoming(tail);
+            if need_thr_prgr && let Some(status) = status.as_deref_mut() {
+                state.ddq.store_earliest_thr_prgr(status);
+            }
+            have_checked_incoming = true;
+        };
+        if let Some(carrier) = homecoming_carrier(node) {
+            // A multiblock carrier that previously has been migrated away from us, sent
+            // back because it became empty or was inserted into the pool.
+            state.allocator.handle_homecoming(carrier);
+            continue;
+        }
+        let (allocation_type, flags) = node_info(node);
+        let flags = flags | DEALLOC_FLG_REDIRECTED;
+        let allocation = Allocation::from_payload(node as *mut u64, 0);
+        state.allocator.inc_free_calls();
+        let released = if allocation_type.fix_type_ix() == NOT_FIX {
+            state
+                .allocator
+                .dealloc_block(allocation, allocation_type, flags, None)?
+        } else {
+            handle_delayed_fix_dealloc(state, allocation_type, flags, allocation)?
+        };
+        freed += usize::from(released);
+    }
+    if let Some(status) = status.as_deref_mut()
+        && !(need_thr_prgr || need_mr_wrk)
+    {
+        need_thr_prgr = state.ddq.check_incoming(tail);
+        if need_thr_prgr {
             state.ddq.store_earliest_thr_prgr(status);
         }
-        if state.allocator.cpool_enabled() {
-            state.allocator.check_pending_dealloc_carrier(status);
-        }
-        Ok(freed)
     }
+    if state.allocator.cpool_enabled() {
+        state.allocator.check_pending_dealloc_carrier(status);
+    }
+    Ok(freed)
+}
 
-    // Port of erl_alloc_util.c (handle_delayed_fix_dealloc), OTP-29.1.1.
-    fn handle_delayed_fix_dealloc(
-        state: &mut Instance,
-        instance: usize,
-        allocation_type: ErtsAlcType,
-        flags: u32,
-        allocation: Allocation,
-    ) -> Result<bool, AllocError> {
-        let fix_ix = allocation_type.fix_type_ix();
-        if !state.allocator.cpool_enabled() {
-            fix_nocpool_free(state, fix_ix, allocation)?;
-            return Ok(true);
-        }
-        let mut busy = None;
-        let header = WordView::new(allocation.id() as *mut u64, 1)
-            .atomic_load(0, std::sync::atomic::Ordering::Relaxed)
-            .expect("live block header") as usize;
-        if !is_sbc_blk_hdr(header) {
-            let pref = state.allocator.owner_address();
-            let used = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
-            if used != pref {
-                debug_assert!(busy.is_none());
-                state.allocator.dec_free_calls();
-                Self::enqueue_dealloc(used, instance, allocation_type, flags, allocation);
-                return Ok(false);
-            }
-        }
-        let result = fix_cpool_free(state, fix_ix, flags, allocation, &mut busy);
-        state.allocator.clear_busy_pool_carrier(busy);
-        result.map(|()| true)
+// Port of erl_alloc_util.c (handle_delayed_fix_dealloc), OTP-29.1.1.
+fn handle_delayed_fix_dealloc(
+    state: &mut Instance,
+    allocation_type: ErtsAlcType,
+    flags: u32,
+    allocation: Allocation,
+) -> Result<bool, AllocError> {
+    let fix_ix = allocation_type.fix_type_ix();
+    if !state.allocator.cpool_enabled() {
+        fix_nocpool_free(state, fix_ix, allocation)?;
+        return Ok(true);
     }
+    let mut busy = None;
+    let header = WordView::new(allocation.id() as *mut u64, 1)
+        .atomic_load(0, std::sync::atomic::Ordering::Relaxed)
+        .expect("live block header") as usize;
+    if !is_sbc_blk_hdr(header) {
+        let pref = state.allocator.owner_address();
+        let used = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
+        if used != pref {
+            debug_assert!(busy.is_none());
+            state.allocator.dec_free_calls();
+            ThreadSpecificAllocators::enqueue_dealloc(
+                used,
+                state.ix,
+                allocation_type,
+                flags,
+                allocation,
+            );
+            return Ok(false);
+        }
+    }
+    let result = fix_cpool_free(state, fix_ix, flags, allocation, &mut busy);
+    state.allocator.clear_busy_pool_carrier(busy);
+    result.map(|()| true)
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_start) and erl_alloc.c
@@ -1494,28 +1682,7 @@ impl ThreadSpecificAllocators {
     /// OTP-29.1.1): `ERTS_ALCU_FLG_THREAD_SAFE` allocators lock, scheduler instances do not.
     #[inline(always)]
     fn lock_instance(&self, instance: usize) -> InstanceGuard<'_> {
-        let slot = &self.instances[instance];
-        if self.lock_free(instance) {
-            debug_assert!(
-                owns_instance(instance),
-                "scheduler instance {instance} touched by a thread that does not own it"
-            );
-            // SAFETY: `instance` is a scheduler instance and the caller is its registered owner
-            // (checked above in debug builds; every caller reaches here through the thread's own
-            // allocator index or through the owner's aux work). Registration gives an instance
-            // one owner at a time, so no other reference to the state exists.
-            let state = unsafe { &mut *slot.state.0.get() };
-            InstanceGuard { state, _lock: None }
-        } else {
-            let lock = slot.lock.lock();
-            // SAFETY: the instance lock is held, and every other access to a locked instance
-            // takes it first.
-            let state = unsafe { &mut *slot.state.0.get() };
-            InstanceGuard {
-                state,
-                _lock: Some(lock),
-            }
-        }
+        self.instances[instance].lock_instance()
     }
 }
 
@@ -2720,18 +2887,19 @@ mod tests {
         similar_asserts::assert_eq!(
             sites,
             [
+                "erts_alcu_check_delayed_dealloc",
                 "alloc_thr_spec",
                 "realloc_allocation",
                 "free_thr_spec",
                 "free_thr_pref",
                 "drain_deallocations",
                 "flush_deallocations",
-                "handle_owner_work",
                 "stop",
                 "fix_shrink_at",
                 "info",
                 "read_instance",
                 "fix_cpool_free",
+                "lock_instance",
             ]
         );
     }

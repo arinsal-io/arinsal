@@ -4,9 +4,7 @@
 
 use crate::Process;
 use crate::bif_table::bif_args;
-use crate::natives::bif::{
-    bif_badarg, bif_system_limit, erts_bif_prep_error, erts_bif_prep_trap_ret,
-};
+use crate::natives::bif::{bif_badarg, erts_bif_prep_error, erts_bif_prep_trap_ret};
 
 static CONVERT_TIME_UNIT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -27,16 +25,153 @@ use arinsal_erts_process::erl_time_sup;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "erl_time_sup/raw.rs"]
 mod raw;
 
-// Port of erts/emulator/beam/erl_time_sup.c (runtime_prev, wall_clock_prev), OTP-29.1.1.
-#[repr(align(64))]
-struct WallClockPrev(AtomicI64);
-static WALL_CLOCK_PREV: WallClockPrev = WallClockPrev(AtomicI64::new(0));
+pub(crate) use raw::{erts_demonitor_time_offset, erts_monitor_time_offset};
+
+/// Send `{'CHANGE', Ref, time_offset, clock_service, NewOffset}` to every registered
+/// `time_offset` monitor.
+// Port of erts/emulator/beam/erl_time_sup.c:2034-2115
+// (`send_time_offset_changed_notifications`), OTP-29.1.1.
+fn send_time_offset_changed_notifications(new_offset: erl_time_sup::ErtsMonotonicTime) {
+    let monitors = raw::snapshot_time_offset_monitors();
+    if monitors.is_empty() {
+        return;
+    }
+    let ext_offset =
+        i128::from(new_offset) - i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE);
+    let offset_words = if i64::try_from(ext_offset)
+        .ok()
+        .and_then(Term::small)
+        .is_some()
+    {
+        0
+    } else {
+        let mut scratch = arinsal_term::VecHeap::new();
+        let tmp = TermBuilder::new(&mut scratch).int_from_i128(ext_offset);
+        arinsal_term::size_object(tmp)
+    };
+    let from = Term::atom(arinsal_term::atoms::CLOCK_SERVICE);
+    for info in &monitors {
+        let words = 6 + offset_words + info.ref_words_len();
+        let signal = crate::Signal::PersistentMonitorMessage {
+            kind: crate::monitor_link::node_type::MONITOR_TIME_OFFSET,
+            key: Term::NIL,
+            message: Term::NIL,
+        };
+        let mut node = crate::plain_event_node_with_fragment(signal, words);
+        node.set_from(from);
+        let (key, message) = {
+            let mut frag = node
+                .heap_fragment()
+                .expect("time_offset persistent monitor fragment");
+            let ref_copy =
+                arinsal_term::copy_struct(info.ref_term(), &mut frag, info.ref_words_len());
+            let mut builder = TermBuilder::new(&mut frag);
+            let offset_term = builder.int_from_i128(ext_offset);
+            let message = builder
+                .tuple(&[
+                    Term::atom(arinsal_term::atoms::CHANGE),
+                    ref_copy,
+                    Term::atom(arinsal_term::atoms::TIME_OFFSET),
+                    from,
+                    offset_term,
+                ])
+                .expect("time_offset notification fragment fits 5-tuple");
+            (ref_copy, message)
+        };
+        node.payload = crate::Signal::PersistentMonitorMessage {
+            kind: crate::monitor_link::node_type::MONITOR_TIME_OFFSET,
+            key,
+            message,
+        };
+        let _ = crate::proc_queue_signal(None, from, info.pid, node);
+    }
+}
+
+/// Finalize the time offset in `single_time_warp` mode and schedule monitor notifications.
+// Port of erts/emulator/beam/erl_time_sup.c:1359-1420 (`erts_finalize_time_offset`), OTP-29.1.1.
+pub(crate) fn erts_finalize_time_offset() -> erl_time_sup::ErtsTimeOffsetState {
+    let (prev, changed) = erl_time_sup::finalize_time_offset_step();
+    if let Some(new_offset) = changed {
+        raw::schedule_send_time_offset_changed_notifications(new_offset);
+    }
+    prev
+}
+
+/// Arm scheduler 1's periodic time-correction / time-offset check timer.
+// Port of erts/emulator/beam/erl_time_sup.c:913-947 (`late_init_time_correction`), OTP-29.1.1.
+pub(crate) fn late_init_time_correction(esdp: &arinsal_erts_process::ErtsSchedulerData) {
+    let Some(plan) = erl_time_sup::late_init_time_correction_plan(esdp) else {
+        return;
+    };
+    let check_func: fn(*mut ()) = match plan.kind {
+        erl_time_sup::LateInitCheckKind::InitCheckTimeCorrection => init_check_time_correction,
+        erl_time_sup::LateInitCheckKind::CheckTimeOffset => check_time_offset,
+        erl_time_sup::LateInitCheckKind::CheckTimeCorrection => check_time_correction,
+    };
+    if let Some(wheel) = esdp.timer_wheel.get() {
+        let arg = if plan.quick_init_drift_adj {
+            core::ptr::null_mut()
+        } else {
+            raw::esdp_arg(esdp)
+        };
+        wheel.set_timer(
+            erl_time_sup::parmon_timer(),
+            check_func,
+            arg,
+            plan.timeout_pos,
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_time_sup.c:789-832 (`check_time_offset`), OTP-29.1.1.
+fn check_time_offset(vesdp: *mut ()) {
+    let Some(esdp) = raw::resolve_callback_esdp(vesdp) else {
+        return;
+    };
+    let (timeout_pos, changed) = erl_time_sup::check_time_offset_step(esdp);
+    if let Some(new_offset) = changed {
+        raw::schedule_send_time_offset_changed_notifications(new_offset);
+    }
+    if let Some(wheel) = esdp.timer_wheel.get() {
+        wheel.set_timer(
+            erl_time_sup::parmon_timer(),
+            check_time_offset,
+            vesdp,
+            timeout_pos,
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_time_sup.c:835-885 (`init_check_time_correction`), OTP-29.1.1.
+fn init_check_time_correction(vesdp: *mut ()) {
+    let esdp = raw::resolve_callback_esdp(vesdp);
+    erl_time_sup::init_check_time_correction_step(esdp);
+    check_time_correction(vesdp);
+}
+
+// Port of erts/emulator/beam/erl_time_sup.c:451-777 (`check_time_correction`), OTP-29.1.1.
+fn check_time_correction(vesdp: *mut ()) {
+    let init_drift_adj = vesdp.is_null();
+    let esdp = raw::resolve_callback_esdp(vesdp);
+    let (timeout_pos, changed) = erl_time_sup::check_time_correction_step(esdp, init_drift_adj);
+    if let Some(new_offset) = changed {
+        raw::schedule_send_time_offset_changed_notifications(new_offset);
+    }
+    if let Some(esdp) = esdp
+        && let Some(wheel) = esdp.timer_wheel.get()
+    {
+        wheel.set_timer(
+            erl_time_sup::parmon_timer(),
+            check_time_correction,
+            raw::esdp_arg(esdp),
+            timeout_pos,
+        );
+    }
+}
 
 /// User CPU time in milliseconds and the change since the preceding sample.
 // Port of erts/emulator/beam/erl_time_sup.c (erts_runtime_elapsed_both), OTP-29.1.1.
@@ -51,16 +186,10 @@ pub(super) fn erts_runtime_elapsed_both() -> (i64, i64) {
 pub(super) fn erts_wall_clock_elapsed_both(
     esdp: Option<&arinsal_erts_process::ErtsSchedulerData>,
 ) -> (i64, i64) {
-    let now = erl_time_sup::monotonic_time_raw_nanos();
-    if let Some(esdp) = esdp {
-        erl_time_sup::update_last_mtime(esdp, now as u64);
-    }
-    let elapsed = now / 1_000_000;
-    let previous = WALL_CLOCK_PREV.0.swap(elapsed, Ordering::SeqCst);
-    (elapsed, elapsed - previous)
+    erl_time_sup::erts_wall_clock_elapsed_both(esdp)
 }
 
-const NATIVE: i128 = 1_000_000_000;
+const NATIVE: i128 = erl_time_sup::ERTS_MONOTONIC_TIME_UNIT as i128;
 
 fn integer(p: &mut crate::CP<'_>, value: i128) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_i128(value)
@@ -121,7 +250,7 @@ fn known_unit(term: Term) -> Option<i128> {
 // Port of erts/emulator/beam/erl_time_sup.c (time_unit_conversion), OTP-29.1.1.
 fn convert_native(p: &mut crate::CP<'_>, value: i128, unit: Term, offset_multiplier: i8) -> Term {
     let external_value = value
-        + i128::from(offset_multiplier) * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
+        + i128::from(offset_multiplier) * i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE);
     if value >= 0 && atom_name(unit) != Some("perf_counter") {
         let frequency = known_unit(unit).or_else(|| match unit.as_small() {
             Some(frequency @ (1 | 1_000 | 1_000_000 | 1_000_000_000)) => {
@@ -132,7 +261,7 @@ fn convert_native(p: &mut crate::CP<'_>, value: i128, unit: Term, offset_multipl
         if let Some(frequency) = frequency {
             let result = value * frequency / NATIVE;
             let offset = i128::from(offset_multiplier)
-                * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
+                * i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE)
                 * frequency
                 / NATIVE;
             return integer(p, result + offset);
@@ -147,25 +276,13 @@ fn convert_native(p: &mut crate::CP<'_>, value: i128, unit: Term, offset_multipl
     erts_bif_prep_trap_ret(p, convert_time_unit_export(), &[value, native, unit])
 }
 
-fn raw_time_offset_nanos() -> Option<i128> {
-    erl_time_sup::time_offset_raw_nanos()
-}
-
-// Port of erts/emulator/beam/erl_time_sup.c (get_sys_now), OTP-29.1.1.
-fn system_nanos() -> i128 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    }
-}
-
 /// `erlang:monotonic_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (monotonic_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let value = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
         i128::from(erl_time_sup::erts_get_monotonic_time(esdp))
-            + i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
+            + i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE)
     })
     .expect("monotonic_time runs on a scheduler");
     if let Ok(value) = i64::try_from(value)
@@ -192,9 +309,7 @@ pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let Some(value) = get_system_time(p.process()) else {
-        return bif_system_limit(c_p);
-    };
+    let value = get_system_time(p.process());
     integer(p, value).word()
 }
 
@@ -203,20 +318,18 @@ pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, 
 pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [unit] = bif_args::<1>(reg);
-    let Some(value) = get_system_time(p.process()) else {
-        return bif_system_limit(c_p);
-    };
+    let value = get_system_time(p.process());
     convert_native(p, value, unit, 0).word()
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0, system_time_1, timestamp_0),
 // OTP-29.1.1: get_time, get_time_offset, then update_last_mtime.
-fn get_system_time(c_p: &Process) -> Option<i128> {
+fn get_system_time(c_p: &Process) -> i128 {
     crate::erts_proc_sched_data_ref(c_p, |esdp| {
-        let mtime = erl_time_sup::monotonic_time_raw_nanos();
-        let offset = raw_time_offset_nanos()?;
+        let mtime = erl_time_sup::get_monotonic_time_raw(Some(esdp));
+        let offset = erl_time_sup::erts_get_time_offset();
         erl_time_sup::update_last_mtime(esdp, mtime as u64);
-        Some(i128::from(mtime) + offset)
+        i128::from(mtime) + i128::from(offset)
     })
     .expect("system time runs on a scheduler")
 }
@@ -225,7 +338,7 @@ fn get_system_time(c_p: &Process) -> Option<i128> {
 // Port of erts/emulator/beam/erl_time_sup.c (os_system_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn os_system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    integer(p, system_nanos()).word()
+    integer(p, i128::from(erl_time_sup::erts_os_system_time())).word()
 }
 
 /// `os:system_time/1`.
@@ -233,7 +346,7 @@ pub(crate) extern "C" fn os_system_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
 pub(crate) extern "C" fn os_system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [unit] = bif_args::<1>(reg);
-    convert_native(p, system_nanos(), unit, 0).word()
+    convert_native(p, i128::from(erl_time_sup::erts_os_system_time()), unit, 0).word()
 }
 
 /// `os:perf_counter/0`.
@@ -268,10 +381,8 @@ pub(crate) extern "C" fn perf_counter_unit_0(
 // Port of erts/emulator/beam/erl_time_sup.c (time_offset_0), OTP-29.1.1.
 pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let Some(offset) = raw_time_offset_nanos() else {
-        return bif_system_limit(c_p);
-    };
-    let offset = offset - i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
+    let offset = i128::from(erl_time_sup::erts_get_time_offset())
+        - i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE);
     integer(p, offset).word()
 }
 
@@ -280,9 +391,7 @@ pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, 
 pub(crate) extern "C" fn time_offset_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [unit] = bif_args::<1>(reg);
-    let Some(offset) = raw_time_offset_nanos() else {
-        return bif_system_limit(c_p);
-    };
+    let offset = i128::from(erl_time_sup::erts_get_time_offset());
     convert_native(p, offset, unit, -1).word()
 }
 
@@ -305,9 +414,7 @@ fn timestamp_tuple(p: &mut crate::CP<'_>, micros: i128) -> Term {
 // Port of erts/emulator/beam/erl_time_sup.c (timestamp_0, make_timestamp_value), OTP-29.1.1.
 pub(crate) extern "C" fn timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let Some(value) = get_system_time(p.process()) else {
-        return bif_system_limit(c_p);
-    };
+    let value = get_system_time(p.process());
     timestamp_tuple(p, value / 1_000).word()
 }
 
@@ -315,13 +422,11 @@ pub(crate) extern "C" fn timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i
 // Port of erts/emulator/beam/erl_bif_os.c (os_timestamp_0) and erl_time_sup.c (get_sys_now), OTP-29.1.1.
 pub(crate) extern "C" fn os_timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    timestamp_tuple(p, system_nanos() / 1_000).word()
+    timestamp_tuple(p, i128::from(erl_time_sup::erts_os_system_time()) / 1_000).word()
 }
 
 pub(crate) fn now_tuple(p: &mut crate::CP<'_>) -> Term {
-    let Some(micros) = erl_time_sup::next_now_micros() else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT);
-    };
+    let micros = erl_time_sup::get_now_micros();
     timestamp_tuple(p, i128::from(micros))
 }
 

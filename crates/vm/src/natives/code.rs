@@ -308,7 +308,7 @@ pub(crate) extern "C" fn erts_internal_check_process_code_1(
     };
     let (heap, _, psd) = p.rootset_mut();
     let (references, reds) = check_process_code(heap, psd, &name);
-    p.heap_mut().abi.fcalls = p.heap().abi.fcalls.saturating_sub(reds);
+    crate::natives::bif::bump_reds(p, reds);
     Term::atom(if references {
         atoms::TRUE
     } else {
@@ -1232,8 +1232,7 @@ fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term
         .unwrap_or((Term::atom(atoms::FALSE), 0))
     })
     .expect("a running signal handler has scheduler data");
-    let (heap, _, psd) = p.rootset_mut();
-    super::bif::bump_reds(&mut heap.abi.fcalls, psd, result.1);
+    super::bif::bump_reds(p, result.1);
     result.0
 }
 

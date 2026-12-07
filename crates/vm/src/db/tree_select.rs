@@ -559,7 +559,7 @@ fn select_tree_traverse(
     ctx: &TreeSelectContext,
     count: bool,
 ) -> Result<Term, EtsError> {
-    use crate::natives::ets::bump_direct;
+    use crate::natives::bif::bump_reds;
     let program = &ctx.program;
     let chunk = ctx.chunk;
     let backwards = ctx.reverse != (chunk == 0);
@@ -575,7 +575,10 @@ fn select_tree_traverse(
             (chunk, ctx.got, ctx.accum),
         )
     }?;
-    bump_direct(p, TREE_SELECT_ITERATIONS - end.iterations_left);
+    bump_reds(
+        p,
+        (TREE_SELECT_ITERATIONS - end.iterations_left).clamp(0, i32::MAX as isize) as i32,
+    );
     let page_full = chunk > 0 && got == chunk;
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     let eot = Term::atom(atoms::EOT);
@@ -744,7 +747,7 @@ fn select_modify_tree_traverse(
     ctx: &TreeSelectContext,
     operation: SelectModify,
 ) -> Result<Term, EtsError> {
-    use crate::natives::ets::bump_direct;
+    use crate::natives::bif::bump_reds;
     let program = &ctx.program;
     let after = ctx.last_key.map(|key| (key, ctx.end_condition));
     let (end, end_condition) = match tb {
@@ -761,7 +764,7 @@ fn select_modify_tree_traverse(
     } else {
         used
     };
-    bump_direct(p, charge);
+    bump_reds(p, charge.clamp(0, i32::MAX as isize) as i32);
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     if let Some(key) = end.resume_key {
         let reference = ctx

@@ -149,7 +149,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) use timer::{BifTimerTree, PausedBifTimersPtr, TimerPtr, TimerService};
 
@@ -948,9 +948,11 @@ pub enum Signal {
     /// `{Ref, true}` to the sender.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_GROUP_LEADER), OTP-29.1.1.
     GroupLeader(GroupLeaderRequest),
-    /// `ErtsPersistMonMsg` attached to an `ERTS_MON_TYPE_NODES` signal.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg).
+    /// `ErtsPersistMonMsg` attached to an `ERTS_MON_TYPE_NODES` or `ERTS_MON_TYPE_TIME_OFFSET`
+    /// signal.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_persistent_monitor_msg).
     PersistentMonitorMessage {
+        kind: u32,
         key: arinsal_term::Term,
         message: arinsal_term::Term,
     },
@@ -1122,10 +1124,7 @@ impl Signal {
             Self::Rpc(_) | Self::ProcSigBlock(_) => (OP_RPC, TYPE_UNDEFINED),
             Self::ProcessInfo(_) => (OP_PROCESS_INFO, TYPE_UNDEFINED),
             Self::GroupLeader(_) => (OP_GROUP_LEADER, TYPE_UNDEFINED),
-            Self::PersistentMonitorMessage { .. } => (
-                OP_PERSISTENT_MON_MSG,
-                monitor_link::node_type::MONITOR_NODES,
-            ),
+            Self::PersistentMonitorMessage { kind, .. } => (OP_PERSISTENT_MON_MSG, *kind),
             // erl_proc_sig_queue.c (erts_proc_sig_send_monitor, erts_proc_sig_send_demonitor,
             // erts_proc_sig_send_monitor_down): the signal type is the monitor's own
             // `ERTS_ML_GET_TYPE(mon)`, so only an ERTS_MON_TYPE_PROC monitor can be held as
@@ -1575,55 +1574,26 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Base of the real-time scheduler clock: one per OS process, as erts has one
-/// `time_sup` monotonic clock, so a running process computes wheel positions without
-/// reaching its scheduler.
-fn monotonic_base() -> Instant {
-    erl_time_sup::monotonic_origin()
-}
-
-// Port of erts/emulator/beam/erl_hl_timer.c:670-679 (get_timeout_pos), OTP-29.1.1.
-fn real_timeout_pos(base: Instant, ms: u64) -> u64 {
-    // 64-bit nanoseconds (584 years) keep the tick conversion a single machine division, as
-    // ERTS_MONOTONIC_TO_CLKTCKS is on ErtsMonotonicTime.
-    let nanos = clock_nanos(base);
-    if ms == 0 {
-        return nanos / 1_000_000;
-    }
-    (nanos.saturating_sub(1) / 1_000_000)
-        .saturating_add(ms)
-        .saturating_add(1)
-}
-
-fn clock_nanos(base: Instant) -> u64 {
-    let elapsed = base.elapsed();
-    elapsed
-        .as_secs()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from(elapsed.subsec_nanos()))
-}
-
-/// Wheel position of a receive timeout of `ms` milliseconds on a real-time scheduler: one
-/// monotonic clock read, the position [`erts_set_proc_timer_term`] takes.
+/// Wheel position of a receive timeout of `ms` milliseconds on a scheduler: one
+/// monotonic clock read via `erts_get_monotonic_time(esdp)`, turned into the wheel
+/// position by `get_timeout_pos`.
 ///
-/// Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term: parse_timeout_pos
-/// reads erts_get_monotonic_time once, get_timeout_pos turns it into the wheel position),
-/// OTP-29.1.1.
-pub fn receive_timeout_pos(ms: u64) -> TimeoutPos {
+/// Port of erts/emulator/beam/erl_hl_timer.c:670-678 (`get_timeout_pos`) and :2823
+/// (`erts_set_proc_timer_uword`), OTP-29.1.1.
+pub fn receive_timeout_pos(esdp: &ErtsSchedulerData, ms: u64) -> TimeoutPos {
+    let nanos = erl_time_sup::erts_get_monotonic_time(esdp);
+    let pos = if ms == 0 {
+        nanos / 1_000_000
+    } else {
+        (nanos.saturating_sub(1) / 1_000_000)
+            .saturating_add(ms)
+            .saturating_add(1)
+    };
     TimeoutPos {
-        pos: real_timeout_pos(monotonic_base(), ms),
+        pos,
         hlt: ms >= twheel::TIMER_WHEEL_MSEC as u64,
         short_time: ms < timer::BIF_TIMER_SHORT_TIME as u64,
     }
-}
-
-/// Current wheel position (milliseconds) of the real-time scheduler clock.
-pub fn monotonic_now_ms() -> u64 {
-    let elapsed = monotonic_base().elapsed();
-    elapsed
-        .as_secs()
-        .saturating_mul(1000)
-        .saturating_add(u64::from(elapsed.subsec_millis()))
 }
 
 /// Lock-free view of whether signals wait in one process's outer signal queue, for code that
@@ -2963,11 +2933,10 @@ fn receiver_volatile_heap(process: &Process) -> bool {
 // Emulator-wide scheduling statics initialized once in `erts_init_scheduling`.
 // Port of erts/emulator/beam/erl_process.c (`erts_sched_thread_suggested_stack_size`,
 // `sched_wakeup_other_params`), erl_vm.h (`CONTEXT_REDS`),
-// erl_time_sup.c (start time), and erl_thr_progress.c (`erts_thr_progress`), OTP-29.1.1.
+// and erl_thr_progress.c (`erts_thr_progress`), OTP-29.1.1.
 static ERTS_CONTEXT_REDS: AtomicU32 = AtomicU32::new(CONTEXT_REDS_SYS);
 static ERTS_SCHED_THREAD_SUGGESTED_STACK_SIZE: [AtomicUsize; 3] =
     [const { AtomicUsize::new(0) }; 3];
-static ERTS_STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static SCHED_WAKEUP_OTHER_PARAMS: OnceLock<[WakeupOtherParams; 3]> = OnceLock::new();
 static ERTS_THR_PROGRESS: OnceLock<Arc<thr_progress::ThrProgress>> = OnceLock::new();
 
@@ -2976,11 +2945,11 @@ fn context_reds() -> u32 {
     ERTS_CONTEXT_REDS.load(Ordering::Relaxed)
 }
 
+/// `sched_wall_time_ts` from `erl_process.c:845-857` (native OS monotonic nanoseconds).
+// Port of erts/emulator/beam/erl_process.c:845 (`sched_wall_time_ts`), OTP-29.1.1.
 #[inline(always)]
-fn erts_started_at() -> Instant {
-    *ERTS_STARTED_AT
-        .get()
-        .expect("scheduler start time initialized")
+fn sched_wall_time_ts() -> u64 {
+    erl_time_sup::erts_os_monotonic_time() as u64
 }
 
 #[inline(always)]
@@ -3334,14 +3303,16 @@ struct SchedulerAccountingSnapshot {
 }
 
 /// One normal scheduler's `sched_wall_time` fields.
+// Port of erts/emulator/beam/erl_process.h (sched_wall_time) and erl_process.c:826,1227,
+// OTP-29.1.1.
 #[derive(Clone, Copy, Default)]
 struct SchedWallTime {
     /// `u.need`: wall time or run queue utilization requires a timestamp at transitions.
     need: bool,
     enabled: bool,
-    start: Option<Instant>,
+    start: u64,
     working_total_ns: u64,
-    working_start: Option<Instant>,
+    working_start_ns: u64,
 }
 
 enum SchedulerWallTimeData {
@@ -3367,13 +3338,13 @@ impl SchedWallTime {
             return;
         }
         if enabled {
-            let now = Instant::now();
+            let ts = sched_wall_time_ts();
             *self = Self {
                 need: true,
                 enabled: true,
-                start: Some(now),
+                start: ts,
                 working_total_ns: 0,
-                working_start: Some(now),
+                working_start_ns: 0,
             };
         } else {
             self.need = utilization_balancing;
@@ -3381,37 +3352,42 @@ impl SchedWallTime {
         }
     }
 
-    fn change_working(&mut self, now: Instant, working: bool) {
-        if !self.enabled || self.working_start.is_some() == working {
+    fn change_working(&mut self, ts: u64, working: bool) {
+        if !self.enabled || (self.working_start_ns != SCHED_WTIME_IDLE) == working {
             return;
         }
+        let rel = ts.wrapping_sub(self.start);
         if working {
-            self.working_start = Some(now);
-        } else if let Some(started) = self.working_start.take() {
-            self.working_total_ns = self.working_total_ns.saturating_add(
-                u64::try_from(now.duration_since(started).as_nanos()).unwrap_or(u64::MAX),
-            );
+            self.working_start_ns = rel;
+        } else {
+            self.working_total_ns = self
+                .working_total_ns
+                .wrapping_add(rel.saturating_sub(self.working_start_ns));
+            self.working_start_ns = SCHED_WTIME_IDLE;
         }
     }
 
     fn snapshot(self) -> SchedulerAccountingSnapshot {
-        let Some(start) = self.start.filter(|_| self.enabled) else {
+        if !self.enabled {
             return SchedulerAccountingSnapshot::default();
-        };
-        let now = Instant::now();
-        let active_ns = self.working_start.map_or(self.working_total_ns, |started| {
+        }
+        let total_ns = sched_wall_time_ts().wrapping_sub(self.start);
+        let active_ns = if self.working_start_ns == SCHED_WTIME_IDLE {
             self.working_total_ns
-                .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
-        });
+        } else {
+            self.working_total_ns
+                .wrapping_add(total_ns.saturating_sub(self.working_start_ns))
+        };
         SchedulerAccountingSnapshot {
-            active_ns,
-            total_ns: u64::try_from(now.duration_since(start).as_nanos()).unwrap_or(u64::MAX),
+            active_ns: active_ns.min(total_ns),
+            total_ns,
         }
     }
 }
 
 /// Dirty scheduler wall time, read remotely using the `sched_wall_time.u.mod` seqlock.
-// Port of erts/emulator/beam/erl_process.c (dirty_sched_wall_time_change / read_dirty_sched_wall_time), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c (init_sched_wall_time, dirty_sched_wall_time_change,
+// read_dirty_sched_wall_time), OTP-29.1.1.
 pub(crate) struct DirtySchedulerWallTime {
     mod_seq: AtomicU32,
     start_ns: u64,
@@ -3425,28 +3401,29 @@ impl DirtySchedulerWallTime {
     fn new() -> Self {
         Self {
             mod_seq: AtomicU32::new(0),
-            start_ns: 0,
+            start_ns: sched_wall_time_ts(),
             working_total_ns: AtomicU64::new(0),
             working_start_ns: AtomicU64::new(SCHED_WTIME_IDLE),
         }
     }
 
-    fn change_working(&self, now_ns: u64, working: bool) {
+    fn change_working(&self, now_ts: u64, working: bool) {
         let mut mod_seq = self.mod_seq.load(Ordering::Relaxed);
         debug_assert_eq!(mod_seq & 1, 0);
         mod_seq = mod_seq.wrapping_add(1);
         self.mod_seq.store(mod_seq, Ordering::Relaxed);
         fence(Ordering::Release);
+        let ts = now_ts.wrapping_sub(self.start_ns);
         let started = self.working_start_ns.load(Ordering::Relaxed);
         if working {
             debug_assert_eq!(started, SCHED_WTIME_IDLE);
-            self.working_start_ns.store(now_ns, Ordering::Relaxed);
+            self.working_start_ns.store(ts, Ordering::Relaxed);
         } else {
             debug_assert_ne!(started, SCHED_WTIME_IDLE);
             self.working_total_ns.store(
                 self.working_total_ns
                     .load(Ordering::Relaxed)
-                    .saturating_add(now_ns.saturating_sub(started)),
+                    .wrapping_add(ts.saturating_sub(started)),
                 Ordering::Relaxed,
             );
             self.working_start_ns
@@ -3457,7 +3434,7 @@ impl DirtySchedulerWallTime {
             .store(mod_seq.wrapping_add(1), Ordering::Relaxed);
     }
 
-    fn snapshot(&self, now_ns: u64) -> SchedulerAccountingSnapshot {
+    fn snapshot(&self, now_ts: u64) -> SchedulerAccountingSnapshot {
         loop {
             let mod_1 = self.mod_seq.load(Ordering::Acquire);
             if mod_1 & 1 != 0 {
@@ -3470,11 +3447,11 @@ impl DirtySchedulerWallTime {
             if self.mod_seq.load(Ordering::Relaxed) != mod_1 {
                 continue;
             }
-            let total_ns = now_ns.saturating_sub(self.start_ns);
+            let total_ns = now_ts.wrapping_sub(self.start_ns);
             let working_ns = if working_start == SCHED_WTIME_IDLE || total_ns < working_start {
                 total
             } else {
-                total.saturating_add(now_ns.saturating_sub(working_start))
+                total.wrapping_add(total_ns.saturating_sub(working_start))
             };
             return SchedulerAccountingSnapshot {
                 active_ns: working_ns.min(total_ns),
@@ -3940,11 +3917,11 @@ fn dirty_run_queue_lengths() -> [u64; 2] {
 // Port of erts/emulator/beam/erl_process.c (reply_sched_wall_time and
 // read_dirty_sched_wall_time), OTP-29.1.1.
 fn dirty_scheduler_wall_time_snapshots(include_dirty_io: bool) -> Vec<SchedulerWallTimeSnapshot> {
-    let now_ns = u64::try_from(erts_started_at().elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let now_ts = sched_wall_time_ts();
     let mut scheduler = erts_no_schedulers() + 1;
     let mut snapshots = Vec::new();
     for esdp in erts_dirty_cpu_schedulers() {
-        let snapshot = esdp.dirty_wall_time().snapshot(now_ns);
+        let snapshot = esdp.dirty_wall_time().snapshot(now_ts);
         snapshots.push(SchedulerWallTimeSnapshot {
             scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
             working_ns: snapshot.active_ns,
@@ -3954,7 +3931,7 @@ fn dirty_scheduler_wall_time_snapshots(include_dirty_io: bool) -> Vec<SchedulerW
     }
     if include_dirty_io {
         for esdp in erts_dirty_io_schedulers() {
-            let snapshot = esdp.dirty_wall_time().snapshot(now_ns);
+            let snapshot = esdp.dirty_wall_time().snapshot(now_ts);
             snapshots.push(SchedulerWallTimeSnapshot {
                 scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
                 working_ns: snapshot.active_ns,
@@ -4096,6 +4073,7 @@ fn handle_reap_ports(esdp: &ErtsSchedulerData, aux_work: u32) -> u32 {
 fn handle_aux_work(
     esdp: Option<&ErtsSchedulerData>,
     aux_work_data: &ErtsAuxWorkData,
+    alloc_data: &arinsal_alloc::ErtsThrAllocData,
     managed: &thr_progress::ManagedThread,
     orig_aux_work: u32,
     waiting: bool,
@@ -4120,14 +4098,14 @@ fn handle_aux_work(
     }
     ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD;
     if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD != 0 {
-        aux_work = handle_allocator_dd(aux_work_data, managed, aux_work);
+        aux_work = handle_allocator_dd(aux_work_data, alloc_data, managed, aux_work);
         if aux_work & !ignore == 0 {
             return aux_work;
         }
     }
     ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR;
     if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR != 0 {
-        aux_work = handle_allocator_dd_thr_progress(aux_work_data, managed, aux_work);
+        aux_work = handle_allocator_dd_thr_progress(aux_work_data, alloc_data, managed, aux_work);
         if aux_work & !ignore == 0 {
             return aux_work;
         }
@@ -4540,15 +4518,16 @@ fn handle_canceled_timers_thr_prgr(
 // Port of erts/emulator/beam/erl_process.c:2101-2135 (handle_delayed_dealloc), OTP-29.1.1.
 fn handle_allocator_dd(
     aux_work_data: &ErtsAuxWorkData,
+    alloc_data: &arinsal_alloc::ErtsThrAllocData,
     managed: &thr_progress::ManagedThread,
     mut aux_work: u32,
 ) -> u32 {
-    let tid = aux_work_data.sched_id;
-    let flags = aux_work_flags_tid(tid);
+    debug_assert_eq!(aux_work_data.sched_id, alloc_data.alc_ix());
+    let flags = &aux_work_data.ssi.aux_work;
     let dd_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD;
     let thr_progress_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR;
     ssi::unset_aux_work_flags_mb(aux_work_data.ssi, dd_flag);
-    let status = arinsal_alloc::typed::handle_owner_work(tid);
+    let status = arinsal_alloc::erts_alloc_handle_delayed_dealloc(alloc_data);
     if status.more_work {
         if flags.fetch_or(dd_flag, Ordering::Relaxed) & thr_progress_flag != 0 {
             flags.fetch_and(!thr_progress_flag, Ordering::Relaxed);
@@ -4575,10 +4554,11 @@ fn handle_allocator_dd(
 // OTP-29.1.1.
 fn handle_allocator_dd_thr_progress(
     aux_work_data: &ErtsAuxWorkData,
+    alloc_data: &arinsal_alloc::ErtsThrAllocData,
     managed: &thr_progress::ManagedThread,
     aux_work: u32,
 ) -> u32 {
-    let tid = aux_work_data.sched_id;
+    debug_assert_eq!(aux_work_data.sched_id, alloc_data.alc_ix());
     let dd_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD;
     let thr_progress_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR;
     let target = aux_work_data
@@ -4589,8 +4569,8 @@ fn handle_allocator_dd_thr_progress(
     if !thr_progress::erts_thr_progress_has_reached_this(current, target) {
         return aux_work & !thr_progress_flag;
     }
-    let flags = aux_work_flags_tid(tid);
-    let status = arinsal_alloc::typed::handle_owner_work(tid);
+    let flags = &aux_work_data.ssi.aux_work;
+    let status = arinsal_alloc::erts_alloc_handle_delayed_dealloc(alloc_data);
     if status.more_work {
         flags.fetch_or(dd_flag, Ordering::Relaxed);
         flags.fetch_and(!thr_progress_flag, Ordering::Relaxed);
@@ -5073,7 +5053,9 @@ fn scheduler_stats(current_reductions: u64) -> SchedulerStats {
         context_switches,
         reductions,
         active_schedulers: erts_active_schedulers() as u64,
-        elapsed_ns: u64::try_from(erts_started_at().elapsed().as_nanos()).unwrap_or(u64::MAX),
+        elapsed_ns: (erl_time_sup::erts_get_monotonic_time_opt(None)
+            - erl_time_sup::ERTS_MONOTONIC_BEGIN)
+            .max(0) as u64,
         dirty_run_queue_lengths,
     }
 }
@@ -5692,7 +5674,14 @@ fn start_timer_global(pid: Pid, ms: u64, message: arinsal_term::Term) -> Result<
 // Port of erts/emulator/beam/erl_hl_timer.c:2718 (erts_start_timer_callback) and :2679
 // (start_callback_timer), OTP-29.1.1.
 fn start_timer_callback_global(ms: u64, callback: TimerCallback, arg: usize) {
-    let timeout_pos = real_timeout_pos(monotonic_base(), ms);
+    let nanos = erl_time_sup::erts_get_monotonic_time_opt(None) as u64;
+    let timeout_pos = if ms == 0 {
+        nanos / 1_000_000
+    } else {
+        (nanos.saturating_sub(1) / 1_000_000)
+            .saturating_add(ms)
+            .saturating_add(1)
+    };
     let hlt = ms >= twheel::TIMER_WHEEL_MSEC as u64;
     if !erts_get_scheduler_data(|esdp| {
         if esdp.worker.is_some() {
@@ -5964,6 +5953,10 @@ struct ErtsGcInfo {
 #[repr(C, align(64))]
 pub struct ErtsSchedulerData {
     common: SchedulerData,
+    /// `esdp->aux_work_data.alloc_data`: per-thread delayed-dealloc allocator table.
+    // Port of erts/emulator/beam/erl_process.h:566 (`ErtsAuxWorkData.alloc_data`), OTP-29.1.1:
+    // stored here because `arinsal_erts_process` sits below `arinsal_alloc`.
+    alloc_data: arinsal_alloc::ErtsThrAllocData,
     /// `esdp->timer_service`, set before managed-thread registration on a normal scheduler.
     timer_service: Cell<Option<&'static TimerService>>,
     /// `sched_wall_time` of this scheduler.
@@ -6653,29 +6646,21 @@ impl ErtsSchedulerData {
             SchedulerWallTimeData::Normal(state) => {
                 let mut value = state.get();
                 if value.need {
-                    let now = Instant::now();
-                    self.runq().sched_util.update_avg_sched_util(
-                        now.duration_since(monotonic_base()).as_nanos() as u64,
-                        working,
-                    );
-                    value.change_working(now, working);
+                    let ts = sched_wall_time_ts();
+                    self.runq().sched_util.update_avg_sched_util(ts, working);
+                    value.change_working(ts, working);
                     state.set(value);
                 }
             }
             SchedulerWallTimeData::Dirty(state) => {
-                state.change_working(
-                    u64::try_from(erts_started_at().elapsed().as_nanos()).unwrap_or(u64::MAX),
-                    working,
-                );
+                state.change_working(sched_wall_time_ts(), working);
             }
         }
     }
     fn wall_time_snapshot(&self) -> SchedulerAccountingSnapshot {
         match &self.sched_wall_time {
             SchedulerWallTimeData::Normal(state) => state.get().snapshot(),
-            SchedulerWallTimeData::Dirty(state) => state.snapshot(
-                u64::try_from(erts_started_at().elapsed().as_nanos()).unwrap_or(u64::MAX),
-            ),
+            SchedulerWallTimeData::Dirty(state) => state.snapshot(sched_wall_time_ts()),
         }
     }
     /// Runs `op` with every other managed thread blocked (`erts_thr_progress_block`).
@@ -8055,9 +8040,11 @@ fn queue_signal(
         Some(held) => (held, Some(signal)),
         None => (signal, None),
     };
-    // dist.c node notifications flush earlier input before a node's state change is reported.
-    // Port of erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg, force_flush).
-    let force_flush = spawn_reply_flush || sigtag::op(first.tag()) == sigtag::OP_PERSISTENT_MON_MSG;
+    // dist.c node notifications flush earlier input before a node's state change is reported;
+    // time_offset notifications pass force_flush = 0 (erl_proc_sig_queue.c:2491,2499).
+    let force_flush = spawn_reply_flush
+        || (sigtag::op(first.tag()) == sigtag::OP_PERSISTENT_MON_MSG
+            && sigtag::ty(first.tag()) == monitor_link::node_type::MONITOR_NODES);
     match process.push_routed_chain(
         process.proc_state(),
         || signal_buffer_slot(from),
@@ -8197,24 +8184,24 @@ pub fn erts_parse_bif_timer_timeout(
     time: i64,
     absolute: bool,
 ) -> Option<TimeoutPos> {
-    const START_MS: i64 = erl_time_sup::MONOTONIC_TIME_START_EXTERNAL / 1_000_000;
-    const END_MS: i64 = erl_time_sup::MONOTONIC_TIME_END_EXTERNAL / 1_000_000;
+    const BEGIN_MS: i64 = erl_time_sup::ERTS_MONOTONIC_BEGIN / 1_000_000;
+    const END_MS: i64 = erl_time_sup::ERTS_MONOTONIC_END / 1_000_000;
     let now = erl_time_sup::erts_get_monotonic_time(esdp);
     let (deadline, delay, short_time) = if absolute {
-        if !(START_MS..=END_MS).contains(&time) {
+        let t = time.checked_sub(erl_time_sup::ERTS_MONOTONIC_OFFSET_MSEC)?;
+        if !(BEGIN_MS..=END_MS).contains(&t) {
             return None;
         }
-        let deadline = (time - START_MS) as u64;
-        let tmo = deadline as i64 - (now / 1_000_000) as i64;
+        let tmo = t - (now / 1_000_000) as i64;
         (
-            deadline,
+            t as u64,
             tmo.max(0) as u64,
             tmo < timer::BIF_TIMER_SHORT_TIME,
         )
     } else {
         let delay = u64::try_from(time).ok()?;
-        let deadline = now.div_ceil(1_000_000) + delay;
-        if deadline > (END_MS - START_MS) as u64 {
+        let deadline = now.div_ceil(1_000_000).checked_add(delay)?;
+        if deadline < BEGIN_MS as u64 || deadline > END_MS as u64 {
             return None;
         }
         (deadline, delay, delay < timer::BIF_TIMER_SHORT_TIME as u64)
@@ -8464,10 +8451,6 @@ impl Scheduler {
         assert!(
             ERTS_THR_PROGRESS.set(progress).is_ok(),
             "thread progress is initialized once per OS process"
-        );
-        assert!(
-            ERTS_STARTED_AT.set(Instant::now()).is_ok(),
-            "scheduler start time is initialized once per OS process"
         );
         thr_queue::erts_thr_q_init(workers);
         // Port of erts/emulator/beam/erl_process.c (erts_init_scheduling), OTP-29.1.1.
@@ -10424,6 +10407,7 @@ fn erts_schedule(
                     let _ = handle_aux_work(
                         Some(esdp),
                         &esdp.aux_work_data,
+                        &esdp.alloc_data,
                         managed_thread,
                         aux_work,
                         false,
@@ -10662,6 +10646,7 @@ fn suspend_scheduler(
             aux_work = handle_aux_work(
                 Some(esdp),
                 &esdp.aux_work_data,
+                &esdp.alloc_data,
                 managed_thread,
                 aux_work,
                 true,
@@ -10780,6 +10765,7 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
             aux_work = handle_aux_work(
                 Some(esdp),
                 &esdp.aux_work_data,
+                &esdp.alloc_data,
                 managed_thread,
                 aux_work,
                 true,
@@ -10912,9 +10898,12 @@ fn worker_loop(esdp: &ErtsSchedulerData, id: usize) {
             .set_poll_thread(erts_create_pollset_thread(-1, true).expect("scheduler poll thread"));
     }
     let _sched_data_key = sched_data_key::SchedDataKey::set(esdp);
-    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler), OTP-29.1.1.
-    arinsal_alloc::register_thread(arinsal_alloc::ThreadKind::Scheduler(id + 1))
-        .expect("scheduler owns its allocator instance");
+    // Port of erts/emulator/beam/erl_alloc.c:1896 (erts_alloc_register_scheduler), OTP-29.1.1.
+    arinsal_alloc::erts_alloc_register_scheduler(
+        arinsal_alloc::ThreadKind::Scheduler(id + 1),
+        &esdp.alloc_data,
+    )
+    .expect("scheduler owns its allocator instance");
     arinsal_term::set_reader_group(id);
     arinsal_alloc::mseg::erts_mseg_late_init();
     erts_sched_init_check_cpu_bind(esdp);
@@ -10942,6 +10931,9 @@ fn erts_sched_init_time_sup(esdp: &ErtsSchedulerData) {
         .set(Some(twheel::erts_get_next_timeout_reference(wheel)));
     let service = timer::erts_create_timer_service(erts_thr_progress().current_value());
     esdp.timer_service.set(Some(service));
+    if esdp.worker == Some(0) {
+        crate::natives::erl_time_sup::late_init_time_correction(&esdp.common);
+    }
 }
 
 // Port of erts/emulator/beam/erl_process.c (init_scheduler_data), OTP-29.1.1.
@@ -10966,12 +10958,14 @@ fn build_normal_scheduler_data(
             nif_select_fds: [const { Cell::new(-1) }; 5],
             reductions: AtomicU64::new(0),
             last_monotonic_time: Cell::new(0),
+            last_os_monotonic_time: Cell::new(i64::MIN),
             check_time_reds: Cell::new(0),
             ssi,
             aux_work_data,
             timer_wheel: Cell::new(None),
             next_tmo_ref: Cell::new(None),
         },
+        alloc_data: arinsal_alloc::ErtsThrAllocData::new(),
         timer_service: Cell::new(None),
         gc_info: Cell::default(),
         match_pseudo_process: Cell::new(std::ptr::null_mut()),
@@ -11138,9 +11132,12 @@ fn aux_thread_loop(tid: usize, id: usize) -> ! {
     // Port of erl_process.c:3180,3207 (aux_thread: id = ix==0 ? 1 : …).
     erts_msacc_init_thread("aux", id, true);
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
-    arinsal_alloc::register_delayed_dealloc_handler_thread(tid);
-    let aux_work_data = aux_work_raw::current_aux_work_data(erts_no_schedulers());
-    let ssi = aux_work_data.ssi;
+    let aux_work_data = aux_work_raw::aux_work_data_for_tid(tid, erts_no_schedulers());
+    arinsal_alloc::erts_alloc_register_delayed_dealloc_handler_thread(
+        &aux_work_data.alloc_data,
+        tid,
+    );
+    let ssi = aux_work_data.data.ssi;
     let managed = ssi::raw::register_managed(erts_thr_progress(), ssi, None, true);
     if tid == 0 {
         let sched_poll = erts_sched_poll_enabled();
@@ -11165,7 +11162,14 @@ fn aux_thread_loop(tid: usize, id: usize) -> ! {
                 thr_prgr_active = true;
                 thr_progress::erts_thr_progress_active(true);
             }
-            aux_work = handle_aux_work(None, aux_work_data, &managed, aux_work, true);
+            aux_work = handle_aux_work(
+                None,
+                &aux_work_data.data,
+                &aux_work_data.alloc_data,
+                &managed,
+                aux_work,
+                true,
+            );
             if aux_work != 0 {
                 thr_progress::scheduler_progress(&managed);
             }
@@ -11379,12 +11383,14 @@ fn build_dirty_scheduler_data(
             nif_select_fds: [const { Cell::new(-1) }; 5],
             reductions: AtomicU64::new(0),
             last_monotonic_time: Cell::new(0),
+            last_os_monotonic_time: Cell::new(i64::MIN),
             check_time_reds: Cell::new(0),
             ssi,
             aux_work_data: ErtsAuxWorkData::new(thr_id as usize, ssi, 0),
             timer_wheel: Cell::new(None),
             next_tmo_ref: Cell::new(None),
         },
+        alloc_data: arinsal_alloc::ErtsThrAllocData::new(),
         timer_service: Cell::new(None),
         gc_info: Cell::default(),
         match_pseudo_process: Cell::new(std::ptr::null_mut()),
@@ -11409,12 +11415,15 @@ fn build_dirty_scheduler_data(
 // sched_dirty_io_thread_func), OTP-29.1.1.
 fn dirty_scheduler_loop(esdp: &ErtsSchedulerData) {
     let (kind, index) = esdp.dirty_no.expect("a dirty scheduler has its pool");
-    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler), OTP-29.1.1: a dirty
+    // Port of erts/emulator/beam/erl_alloc.c:1896 (erts_alloc_register_scheduler), OTP-29.1.1: a dirty
     // scheduler uses instance 0 unless dirty allocator instances are configured.
-    let _ = arinsal_alloc::register_thread(match kind {
-        DirtyKind::Cpu => arinsal_alloc::ThreadKind::DirtyCpu(index + 1),
-        DirtyKind::Io => arinsal_alloc::ThreadKind::DirtyIo(index + 1),
-    });
+    let _ = arinsal_alloc::erts_alloc_register_scheduler(
+        match kind {
+            DirtyKind::Cpu => arinsal_alloc::ThreadKind::DirtyCpu(index + 1),
+            DirtyKind::Io => arinsal_alloc::ThreadKind::DirtyIo(index + 1),
+        },
+        &esdp.alloc_data,
+    );
     erts_msacc_init_thread(
         match kind {
             DirtyKind::Cpu => "dirty_cpu_scheduler",

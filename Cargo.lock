@@ -150,6 +150,7 @@ dependencies = [
  "arinsal_term_test_symbols",
  "arinsal_thr_progress",
  "cc",
+ "libc",
  "similar-asserts",
 ]
 

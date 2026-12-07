@@ -255,9 +255,13 @@ struct HeapTop {
 fn move_cons(source: usize, car: u64, top: &mut HeapTop) -> u64 {
     let destination = top.at;
     debug_assert!(destination <= top.end && top.end - destination >= 16);
+    // Load cdr before writing destination: erts declares both pointers `ERTS_RESTRICT`,
+    // allowing the compiler to pair the two stores into one 128-bit write.
+    let cdr = load(source + 8);
     store(destination, car);
-    store(destination + 8, load(source + 8));
-    let moved = destination as u64 | 1;
+    store(destination + 8, cdr);
+    // `make_list(htop) = (Uint)htop + TAG_PRIMARY_LIST` (erl_term.h:219).
+    let moved = destination.wrapping_add(1) as u64;
     store(source, crate::THE_NON_VALUE);
     store(source + 8, moved);
     top.at += 16;
@@ -270,7 +274,8 @@ fn move_boxed(source: usize, header: u64, top: &mut HeapTop) -> (u64, usize) {
     let words = crate::raw::boxed_words(header, source);
     let destination = top.at;
     debug_assert!(destination <= top.end && (top.end - destination) / 8 >= words);
-    let moved = destination as u64 | 2;
+    // `make_boxed(htop) = (Uint)htop + TAG_PRIMARY_BOXED` (erl_term.h:199).
+    let moved = destination.wrapping_add(2) as u64;
     store(destination, header);
     store(source, moved);
     copy_words(source + 8, destination + 8, words - 1);
@@ -530,26 +535,37 @@ impl Copier<'_> {
         while n_hp != if INTO_OLD { old_htop.at } else { n_htop.at } {
             debug_assert!(n_hp < if INTO_OLD { old_htop.at } else { n_htop.at });
             let gval = load(n_hp);
-            let tag = gval & 3;
-            // The do_minor tag switch has a direct branch for each pointer tag. After
-            // those cases, bit 0 distinguishes an immediate from a header.
-            if tag == 1 {
-                if let Some(moved) =
-                    self.evacuate_list::<MATURE, INTO_OLD>(gval, &mut n_htop, &mut old_htop)
-                {
-                    store(n_hp, moved);
+            // Split primary_tag(gval) on bit 0 then bit 1: direct branches (no jump table)
+            // matching erts's switch lowering, with IMMED1 (0b11) and LIST (0b01) on bit 0 = 1.
+            if gval & 1 != 0 {
+                if gval & 2 == 0 {
+                    let address = (gval - 1) as usize;
+                    let car = load(address);
+                    if car == crate::THE_NON_VALUE {
+                        store(n_hp, load(address + 8));
+                    } else if MATURE && self.mature.contains(address) {
+                        store(n_hp, move_cons(address, car, &mut old_htop));
+                    } else if self.in_young_gen(address) {
+                        let top = if INTO_OLD { &mut old_htop } else { &mut n_htop };
+                        store(n_hp, move_cons(address, car, top));
+                    }
+                    #[cfg(debug_assertions)]
+                    self.verify_swept_term(Term(load(n_hp)));
+                }
+            } else if gval & 2 != 0 {
+                let address = (gval - 2) as usize;
+                let header = load(address);
+                if header & 3 != 0 {
+                    store(n_hp, header);
+                } else if MATURE && self.mature.contains(address) {
+                    store(n_hp, move_boxed(address, header, &mut old_htop).0);
+                } else if self.in_young_gen(address) {
+                    let top = if INTO_OLD { &mut old_htop } else { &mut n_htop };
+                    store(n_hp, move_boxed(address, header, top).0);
                 }
                 #[cfg(debug_assertions)]
                 self.verify_swept_term(Term(load(n_hp)));
-            } else if tag == 2 {
-                if let Some(moved) =
-                    self.evacuate_boxed::<MATURE, INTO_OLD>(gval, &mut n_htop, &mut old_htop)
-                {
-                    store(n_hp, moved);
-                }
-                #[cfg(debug_assertions)]
-                self.verify_swept_term(Term(load(n_hp)));
-            } else if gval & 1 == 0 && !matches!(gval & 63, ARITY | RECORD) {
+            } else if gval & (63 & !crate::SHARED_SUBTAG) != ARITY && gval & 63 != RECORD {
                 if gval == (4 << 6) | SUB_BITS {
                     let orig = load(n_hp + 32);
                     if let Some(moved) =
@@ -1766,7 +1782,11 @@ impl ProcessHeap {
             self.abi.old_htop = copier.old_htop.at as *mut u64;
             self.abi.high_water = to_htop;
         }
-        copier.sweep_off_heap(self);
+        // Port of erl_gc.c:1812 (`do_minor`) and :2047 (`full_sweep_heaps`):
+        // `if (MSO(p).first || p->wrt_bins) sweep_off_heap(p, ...)`.
+        if self.abi.off_heap.first != 0 || self.abi.wrt_bins != 0 {
+            copier.sweep_off_heap(self);
+        }
         if major {
             // Port of erl_gc.c:2051-2057 (full_sweep_heaps): old space can be returned
             // as soon as the sweep rewrites its references, before copying the stack.
@@ -2696,30 +2716,32 @@ fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
         words -= 1;
         let val = load(hp);
         match val & 3 {
-            1 | 2 => {
+            3 => {}
+            0 => {
+                if val & (63 & !crate::SHARED_SUBTAG) != ARITY && val & 63 != RECORD {
+                    let arity = thing_arityval(val);
+                    if message_off_heap_header(val, hp) {
+                        let next = load(hp + 16);
+                        if area.contains(next as usize) {
+                            store(hp + 16, next.wrapping_add(offs));
+                        }
+                    } else if val & 63 == SUB_BITS {
+                        let orig = load(hp + 32);
+                        if area.contains((orig & !7) as usize) {
+                            let moved = orig.wrapping_add(offs);
+                            store(hp + 32, moved);
+                            sub_bits_update_moved(hp, moved);
+                        }
+                    }
+                    words -= arity;
+                    hp += arity * 8;
+                }
+            }
+            _ => {
                 if area.contains((val & !7) as usize) {
                     store(hp, val.wrapping_add(offs));
                 }
             }
-            0 if val & (63 & !crate::SHARED_SUBTAG) != ARITY && val & 63 != RECORD => {
-                let arity = thing_arityval(val);
-                if message_off_heap_header(val, hp) {
-                    let next = load(hp + 16);
-                    if area.contains(next as usize) {
-                        store(hp + 16, next.wrapping_add(offs));
-                    }
-                } else if val & 63 == SUB_BITS {
-                    let orig = load(hp + 32);
-                    if area.contains((orig & !7) as usize) {
-                        let moved = orig.wrapping_add(offs);
-                        store(hp + 32, moved);
-                        sub_bits_update_moved(hp, moved);
-                    }
-                }
-                words -= arity;
-                hp += arity * 8;
-            }
-            _ => {}
         }
         hp += 8;
     }
