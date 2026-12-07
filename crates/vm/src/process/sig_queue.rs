@@ -1162,7 +1162,8 @@ fn send_gen_exit_signal(
     } else {
         from
     };
-    let _ = crate::proc_queue_signal(sender_ref, order_by, pid, node);
+    let op = arinsal_term::message::sigtag::op(node.tag());
+    let _ = crate::proc_queue_signal(sender_ref, order_by, pid, node, false, op);
 }
 
 /// Send an `ERTS_SIG_Q_OP_EXIT` signal from `from` to `to` (internal pid or alias ref).
@@ -1404,7 +1405,14 @@ pub(crate) fn erts_proc_sig_send_monitor_down(
         };
         let signal = crate::proc_create::ProcessMonitorData::half_down_signal(target, reason);
         let sender_ref = sender.as_deref().map(|c_p| c_p.process());
-        let _ = crate::proc_queue_signal(sender_ref, from, to, signal);
+        let _ = crate::proc_queue_signal(
+            sender_ref,
+            from,
+            to,
+            signal,
+            false,
+            arinsal_term::message::sigtag::OP_MONITOR_DOWN,
+        );
         return;
     }
     let monitor = target.view();

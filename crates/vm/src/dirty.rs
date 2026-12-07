@@ -45,7 +45,7 @@ impl Process {
         };
         let (sproc, env) = match *done {
             DirtyDone::Nif(result, mut env, shadow) => {
-                crate::natives::nif::clear_dirty_nif(esdp, c_p, shadow);
+                crate::natives::nif::clear_dirty_nif(c_p, shadow);
                 if !exiting(c_p) {
                     crate::process::erts_dirty_sched_x_reg_array(|reg| {
                         crate::natives::nif::erts_call_dirty_nif_finish(

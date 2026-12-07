@@ -217,6 +217,9 @@ pub(crate) struct CompiledVersion {
     lambda_patches: arinsal_a64::buf::IdMap<Vec<usize>>,
     /// `stp->lambda_literals` until the finalizer fills the entry words.
     lambda_literals: Vec<Option<u64>>,
+    /// What `beam_load_finish_emit` writes into the code header of this region (the module,
+    /// its literal area, debug table and chunks) until `beam_load_finalize_code` installs it.
+    load_hdr: Option<crate::load::LoadHdr>,
 }
 
 /// Enable or remove native entry breakpoints for traced functions of one module.
@@ -292,6 +295,17 @@ fn erts_asm_bp_unset_flag(
 }
 
 impl CompiledVersion {
+    /// `beam_load_finish_emit` filling the code header of the region it emitted.
+    pub(crate) fn set_load_hdr(&mut self, load_hdr: crate::load::LoadHdr) {
+        debug_assert!(self.load_hdr.is_none());
+        self.load_hdr = Some(load_hdr);
+    }
+
+    /// The code header contents `beam_load_finalize_code` installs in the module instance.
+    pub(crate) fn take_load_hdr(&mut self) -> Option<crate::load::LoadHdr> {
+        self.load_hdr.take()
+    }
+
     // Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line), OTP-29.1.1.
     pub(crate) fn has_line(&self, line: u32) -> bool {
         crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut 0).is_some()
@@ -458,7 +472,9 @@ impl CompiledVersion {
                 .memory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (index, (lambda, literal)) in beam.lambdas.iter().zip(literals).enumerate() {
+            for (index, (lambda, literal)) in
+                beam.lambdas.entries().iter().zip(literals).enumerate()
+            {
                 let index = index as u32;
                 let entry = put_lambda(module.name_atom, beam.checksum, index, lambda);
                 if let Some(literal) = literal {
@@ -635,9 +651,9 @@ impl CompiledVersion {
 /// Compile a module and retain both its executable mapping and embedded literals.
 // Port of erts/emulator/beam/beam_load.c:125-230 and jit/asm_load.c:947-1155, OTP-29.1.1.
 pub(crate) fn compile(
-    beam: &arinsal_beam::BeamFile,
+    state: &mut arinsal_beamops::LoaderState,
+    input: &[u8],
     module: &mut arinsal_loader::Module,
-    literals: arinsal_beamjit::BeamFileLiterals,
     line_breakpoints: bool,
     failure: &mut Option<arinsal_beamjit::CompileError>,
 ) -> Option<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner)> {
@@ -648,41 +664,46 @@ pub(crate) fn compile(
         );
     }
     let fragments = global_assembler()?;
-    let bif_imports = arinsal_beamjit::bif_imports(beam);
+    let bif_imports = arinsal_beamjit::bif_imports(&state.beam);
+    let module_name = global_atoms()
+        .text(state.beam.module_atom())
+        .unwrap_or_default();
     let trace = crate::calls::trace_boot_enabled();
     if trace {
-        eprintln!("arinsal boot: beamasm compiling {}", beam.module);
+        eprintln!("arinsal boot: beamasm compiling {module_name}");
     }
-    let mut state = match arinsal_beamjit::LoaderState::prepare_emit(
-        beam,
-        literals,
-        bif_imports,
-        line_breakpoints,
+    if let Err(error) = state.beam_load_prepare_emit(&bif_imports, line_breakpoints) {
+        *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
+            "{module_name}: {error}"
+        )));
+        return None;
+    }
+    let mut compiled = match emit_parsed_module(
+        state,
+        input,
+        fragments,
+        crate::erl_init::erts_coverage_mode(),
     ) {
-        Ok(state) => state,
+        Ok(compiled) => compiled,
         Err(error) => {
-            *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
-                "{}: {error}",
-                beam.module
-            )));
+            *failure = Some(error);
             return None;
         }
     };
-    let mut compiled =
-        match emit_parsed_module(&mut state, fragments, crate::erl_init::erts_coverage_mode()) {
-            Ok(compiled) => compiled,
-            Err(error) => {
-                *failure = Some(error);
-                return None;
-            }
-        };
+    let lambda_literals: Vec<Option<i64>> = state.lambda_literals().collect();
+    let load_hdr = *state
+        .load_hdr()
+        .expect("load_hdr of beam_load_prepare_emit");
+    let beam = &mut state.beam;
     // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
-    let literal_area = module.finish_literals(beam, &mut state.literals);
-    for (index, term) in state.literals.entries() {
+    let literal_area = module.finish_literals(beam);
+    let statics = 0..beam.static_literals.count() as i64;
+    let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
+    for index in statics.chain(dynamics) {
+        let term = arinsal_beam::beamfile_get_literal(beam, index);
         if let Err(error) = compiled.native.patch_literal(index, raw_word(term)) {
             *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
-                "{}: literal {index}: {error:?}",
-                beam.module
+                "{module_name}: literal {index}: {error:?}"
             )));
             return None;
         }
@@ -690,14 +711,13 @@ pub(crate) fn compile(
     // Port of erts/emulator/beam/jit/asm_load.c:1118-1122 (beam_load_finish_emit), OTP-29.1.1.
     if let Err(error) = compiled.native.patch_strings() {
         *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
-            "{}: string table: {error:?}",
-            beam.module
+            "{module_name}: string table: {error:?}"
         )));
         return None;
     }
-    let lambda_literals = state
-        .lambda_literals()
-        .map(|literal| literal.map(raw_word))
+    let lambda_literals = lambda_literals
+        .into_iter()
+        .map(|index| index.map(|index| raw_word(arinsal_beam::beamfile_get_literal(beam, index))))
         .collect();
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1260 (beam_load_finalize_code): the
     // function table and the exports of a module that was not decoded come from what the
@@ -710,14 +730,10 @@ pub(crate) fn compile(
                 atom: arinsal_term::Atom(function.atom),
                 arity: function.arity,
                 entry_label: function.entry_label,
-                nif_stub: function.nif_stub,
             })
             .collect::<Vec<_>>();
         if let Err(error) = module.finish_native(beam, &found) {
-            eprintln!(
-                "arinsal boot: beamasm finish failed for {}: {error:?}",
-                beam.module
-            );
+            eprintln!("arinsal boot: beamasm finish failed for {module_name}: {error:?}");
             return None;
         }
     }
@@ -779,12 +795,21 @@ pub(crate) fn compile(
         );
     }
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (beamasm_get_code), OTP-29.1.1.
-    let mut export_addresses = Vec::with_capacity(beam.exports.len());
-    for export in &beam.exports {
-        let name = global_atoms().get(beam.atom(export.function_atom)?)?;
-        let entry = *compiled.native.entries.get(&export.label)? as usize;
-        export_addresses.push(((module.name_atom, name, export.arity), entry));
+    let mut export_addresses = Vec::with_capacity(beam.exports.count());
+    for export in beam.exports.entries() {
+        let name = export.function.as_atom()?;
+        let entry = *compiled.native.entries.get(&(export.label as u32))? as usize;
+        export_addresses.push(((module.name_atom, name, export.arity as u32), entry));
     }
+    // `beamfile_get_literal(lines.names[i])` by the file name the assembler records.
+    let line_file_terms: std::collections::HashMap<String, Term> = (0..beam.lines.names().len())
+        .map(|index| {
+            let name = arinsal_beamjit::line_file_name(beam, index)
+                .unwrap_or_else(|| format!("{module_name}.erl"));
+            let literal = beam.lines.names()[index];
+            (name, arinsal_beam::beamfile_get_literal(beam, literal))
+        })
+        .collect();
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamModuleAssembler::codegen: the
     // header, `functions[]`, `on_load`) and jit/asm_load.c:795-889 (finish_line_table): the
     // image's head holds the module's `BeamCodeHeader` and `BeamCodeLineTab`, which the range
@@ -848,6 +873,8 @@ pub(crate) fn compile(
         line_coverage_len: coverage_load_state
             .as_ref()
             .map_or(0, |state| state.line_coverage_len as u64),
+        debugger_flags: load_hdr.debugger_flags,
+        are_nifs: load_hdr.are_nifs,
         ..Default::default()
     };
     for (index, word) in hdr.head_words().into_iter().enumerate() {
@@ -923,10 +950,7 @@ pub(crate) fn compile(
         put(&mut head, layout.items() + num_lines * 8, code_end as u64);
         for (index, file) in compiled.native.line_files.iter().enumerate() {
             // `beamfile_get_literal(lines.names[i])`.
-            let term = module
-                .line_file_terms
-                .get(&**file)
-                .map_or(Term::NIL, |term| *term);
+            let term = line_file_terms.get(&**file).map_or(Term::NIL, |term| *term);
             put(&mut head, layout.fnames() + index * 8, term.tagged_word());
         }
     }
@@ -951,6 +975,7 @@ pub(crate) fn compile(
         .map(|state| (state.line_coverage_valid, state.loc_index_to_cover_id))
         .unwrap_or_default();
     let version = Arc::new(CompiledVersion {
+        load_hdr: None,
         import_patches: compiled.native.import_patches,
         memory: std::sync::Mutex::new(compiled.native.memory),
         _coverage_owner: coverage_owner,

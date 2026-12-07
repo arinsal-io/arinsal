@@ -74,6 +74,7 @@ impl EthrMutex {
     }
 
     /// Acquire the mutex.
+    #[inline]
     pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
         // SAFETY: the initialized pthread object is pinned until the guard is dropped.
         assert_eq!(unsafe { libc::pthread_mutex_lock(self.pt_mtx.get()) }, 0);
@@ -81,6 +82,7 @@ impl EthrMutex {
     }
 
     /// Try to acquire the mutex, returning `None` when it is busy.
+    #[inline]
     pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
         // SAFETY: as for lock; failure leaves the mutex unowned by the caller.
         match unsafe { libc::pthread_mutex_trylock(self.pt_mtx.get()) } {
@@ -94,6 +96,7 @@ impl EthrMutex {
     ///
     /// # Safety
     /// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
+    #[inline]
     pub unsafe fn unlock(self: Pin<&Self>) {
         // SAFETY: the caller owns the lock; its guard was forgotten, so this is the release.
         assert_eq!(unsafe { libc::pthread_mutex_unlock(self.pt_mtx.get()) }, 0);
@@ -122,6 +125,7 @@ pub unsafe fn ethr_mutex_destroy(mutex: *mut EthrMutex) -> i32 {
 pub struct EthrMutexGuard<'a>(&'a EthrMutex, PhantomData<*mut ()>);
 
 impl Drop for EthrMutexGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
         // SAFETY: only successful lock operations create this non-Send token.
         let result = unsafe { libc::pthread_mutex_unlock(self.0.pt_mtx.get()) };
@@ -129,6 +133,7 @@ impl Drop for EthrMutexGuard<'_> {
     }
 }
 
+#[inline]
 pub(super) fn erts_mtx(lock: Pin<&super::ErtsMtx>) -> Pin<&EthrMutex> {
     // SAFETY: the wrapper has one field and never moves it after pinning.
     unsafe { lock.map_unchecked(|lock| &lock.0) }
@@ -139,10 +144,22 @@ pub(super) fn erts_cnd(condition: Pin<&super::ErtsCnd>) -> Pin<&EthrCond> {
     unsafe { condition.map_unchecked(|condition| &condition.0) }
 }
 
+/// Acquire a raw mutex lock, as `erts_mtx_lock` does.
+///
+/// The caller should pair this with `erts_mtx_unlock` on the same thread before destroying the
+/// mutex.
+// Port of erts/emulator/beam/erl_threads.h (erts_mtx_lock), OTP-29.1.1.
+#[inline]
+pub fn erts_mtx_lock(lock: Pin<&super::ErtsMtx>) {
+    std::mem::forget(erts_mtx(lock).lock());
+}
+
 /// `erts_mtx_unlock` of an acquisition whose guard was forgotten.
 ///
 /// # Safety
 /// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
+// Port of erts/emulator/beam/erl_threads.h (erts_mtx_unlock), OTP-29.1.1.
+#[inline]
 pub unsafe fn erts_mtx_unlock(lock: Pin<&super::ErtsMtx>) {
     // SAFETY: forwarded from the caller.
     unsafe { erts_mtx(lock).unlock() }
@@ -1767,6 +1784,17 @@ mod tests {
             }
         });
         assert_eq!(counter.load(Relaxed), 2_001);
+        assert!(mutex.try_lock().is_some());
+    }
+
+    #[test]
+    fn erts_mtx_raw_lock_and_unlock() {
+        let mutex = std::pin::pin!(ErtsMtx::new());
+        let mutex = mutex.as_ref();
+        erts_mtx_lock(mutex);
+        assert!(mutex.try_lock().is_none());
+        // SAFETY: this thread holds `mutex` from `erts_mtx_lock` above.
+        unsafe { erts_mtx_unlock(mutex) };
         assert!(mutex.try_lock().is_some());
     }
 

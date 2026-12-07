@@ -1,9 +1,9 @@
 //! The part of `LoaderState` (erts/emulator/beam/beam_load.h, jit/asm_load.c) that the transform
 //! engine and its predicates and generators use, and the generated engine itself.
 
+use crate::LoadCodeError;
 use crate::beam_op::*;
-use crate::{BeamFileLiterals, LoadCodeError};
-use arinsal_beam::BeamFile;
+use arinsal_beam::{BeamFile, beamfile_add_literal};
 use arinsal_term::{Atom, Term};
 use std::num::NonZeroUsize;
 
@@ -54,95 +54,83 @@ pub struct BifImport {
     pub function: Option<NonZeroUsize>,
 }
 
-/// `Label`: what the loader remembers per label.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Label {
-    /// `value`: the label has been defined by an emitted `label` instruction.
-    pub defined: bool,
-    pub looprec_targeted: bool,
-    /// `lambda_index`, `None` for `INVALID_LAMBDA_INDEX`.
-    pub lambda_index: Option<usize>,
-}
-
-/// File, imports and transient state shared by the transform and module assembler.
-pub struct LoaderState<'a> {
-    /// `genop`: the head of the generic instruction chain.
-    pub(crate) genop: Option<OpId>,
-    /// `op_allocator`.
-    pub(crate) ops: BeamOpAllocator,
-    /// `beam`.
-    pub(crate) beam: &'a BeamFile,
-    /// `beam.imports`.
-    pub(crate) imports: Vec<ImportEntry>,
-    /// `bif_imports`: the resolved `bif_table` entry of an imported BIF.
-    pub(crate) bif_imports: Vec<Option<BifImport>>,
-    /// `labels`.
-    pub(crate) labels: Vec<Label>,
-    /// `lambda_literals`.
-    pub(crate) lambda_literals: Vec<Option<u64>>,
-    /// `beam.literals` and what generators add.
-    pub literals: BeamFileLiterals,
-    /// `may_load_nif`.
-    pub(crate) may_load_nif: bool,
-    /// `load_hdr->are_nifs`.
-    pub(crate) are_nifs: Option<Vec<bool>>,
-    /// `function_number`.
-    pub(crate) function_number: usize,
-    /// `load_hdr->debugger_flags`.
-    pub(crate) debugger_flags: u64,
-    /// `beam.atoms`: the global atom of each atom table entry.
-    pub(crate) atoms: Vec<Atom>,
-}
+#[allow(unsafe_code)]
+mod raw;
+pub(crate) use raw::{INVALID_LAMBDA_INDEX, NO_LAMBDA_LITERAL};
+pub use raw::{LineInstr, LoaderState};
 
 /// `ERTS_DEBUGGER_ENABLED` and `ERTS_DEBUGGER_LINE_BREAKPOINTS` (erl_debugger.h).
 const ERTS_DEBUGGER_ENABLED: u64 = 1;
 const ERTS_DEBUGGER_LINE_BREAKPOINTS: u64 = 1 << 1;
 
-impl<'a> LoaderState<'a> {
-    /// Allocates loader tables before the first generic instruction is read.
-    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit), OTP-29.1.1.
-    pub fn prepare_emit(
-        beam: &'a BeamFile,
-        literals: BeamFileLiterals,
-        bif_imports: Vec<Option<BifImport>>,
+impl LoaderState {
+    /// The code header, labels, lambda literals and BIF imports of `beam_load_prepare_emit`,
+    /// after `beamfile_read` filled `beam`. `bif_imports` is the `bif_table` entry the active
+    /// export of each import names; `line_breakpoints` is `erts_debugger_flags`.
+    // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
+    pub fn beam_load_prepare_emit(
+        &mut self,
+        bif_imports: &[Option<BifImport>],
         line_breakpoints: bool,
-    ) -> Result<Self, LoadCodeError> {
+    ) -> Result<(), LoadCodeError> {
         let debugger_flags = if line_breakpoints {
             ERTS_DEBUGGER_ENABLED | ERTS_DEBUGGER_LINE_BREAKPOINTS
         } else {
             0
         };
-        Self::new(
-            beam,
-            literals,
-            BeamOpAllocator::default(),
-            debugger_flags,
-            bif_imports,
-        )
-        .ok_or_else(|| LoadCodeError("the module's tables cannot be loaded".into()))
+        if self.prepare_tables(bif_imports, debugger_flags) {
+            Ok(())
+        } else {
+            Err(LoadCodeError("the module's tables cannot be loaded".into()))
+        }
     }
 
-    /// The module's parsed BEAM file.
-    pub fn beam(&self) -> &'a BeamFile {
-        self.beam
+    /// `stp->beam`.
+    pub fn beam(&self) -> &BeamFile {
+        &self.beam
+    }
+
+    /// `stp->beam`, for the loader to add literals and debug locations.
+    pub fn beam_mut(&mut self) -> &mut BeamFile {
+        &mut self.beam
+    }
+
+    /// The string table (`beam.strings`) in `input`, the bytes the file was read from.
+    pub fn strings<'a>(&self, input: &'a [u8]) -> &'a [u8] {
+        self.beam.strings.slice(input)
+    }
+
+    /// `beamfile_get_literal`, `None` for an index outside the tables.
+    pub fn get_literal(&self, index: i64) -> Option<Term> {
+        let (literals, index) = if index >= 0 {
+            (&self.beam.static_literals, index as usize)
+        } else {
+            (&self.beam.dynamic_literals, (!index) as usize)
+        };
+        literals.entries().get(index).map(|entry| entry.value)
+    }
+
+    /// `beamfile_add_literal(&stp->beam, term, deduplicate)`.
+    pub fn add_literal(&mut self, term: Term, deduplicate: bool) -> i64 {
+        beamfile_add_literal(&mut self.beam, term, deduplicate)
     }
 
     /// Number of functions accepted by the loader so far.
     // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1.
     #[inline(always)]
     pub fn function_number(&self) -> usize {
-        self.function_number
+        self.function_number as usize
     }
 
     /// Marks a label as defined (`stp->labels[label].value = 1`) in `beam_load_emit_op`.
     // Port of erts/emulator/beam/jit/asm_load.c:511-531 (beam_load_emit_op, case 'L'), OTP-29.1.1.
     #[inline(always)]
     pub fn define_label(&mut self, label: u64) -> Result<u32, Box<str>> {
-        let count = u64::from(self.beam.code.label_count);
+        let count = self.beam.code.label_count as u64;
         if label >= count {
             return Err(err_invalid_label(label, count));
         }
-        if std::mem::replace(&mut self.labels[label as usize].defined, true) {
+        if std::mem::replace(&mut self.labels_mut()[label as usize].value, 1) != 0 {
             return Err(err_duplicate_label(label));
         }
         Ok(label as u32)
@@ -154,11 +142,11 @@ impl<'a> LoaderState<'a> {
     #[inline(always)]
     pub fn enter_function(&mut self) -> Result<usize, Box<str>> {
         let count = self.beam.code.function_count as usize;
-        if self.function_number >= count {
+        if self.function_number() >= count {
             return Err(err_too_many_functions(count));
         }
         self.function_number += 1;
-        Ok(self.function_number)
+        Ok(self.function_number())
     }
 
     /// Records `op_nif_start` for the current function (`stp->load_hdr->are_nifs[stp->function_number - 1] = 1`).
@@ -166,12 +154,12 @@ impl<'a> LoaderState<'a> {
     // OTP-29.1.1.
     #[inline(always)]
     pub fn mark_nif(&mut self) -> Result<(), Box<str>> {
-        let n = self.function_number;
+        let n = self.function_number();
         let count = self.beam.code.function_count as usize;
         if n == 0 || n > count {
             return Err(err_nif_start_outside_function());
         }
-        self.are_nifs.get_or_insert_with(|| vec![false; count])[n - 1] = true;
+        self.set_are_nif(n - 1);
         Ok(())
     }
 
@@ -181,93 +169,89 @@ impl<'a> LoaderState<'a> {
     #[inline(always)]
     pub fn check_function_count(&self) -> Result<(), Box<str>> {
         let count = self.beam.code.function_count as usize;
-        if self.function_number != count {
-            return Err(err_too_few_functions(self.function_number, count));
+        if self.function_number() != count {
+            return Err(err_too_few_functions(self.function_number(), count));
         }
         Ok(())
     }
 
+    /// `add_line_entry(stp, item, insert_duplicates)` with `pos`, the code offset of the
+    /// instruction (`beamasm_get_offset(stp->ba)`): records the line instruction, skipping a
+    /// repeat of the previous location unless asked not to.
+    // Port of erts/emulator/beam/jit/asm_load.c:318-355 (add_line_entry), OTP-29.1.1.
+    pub fn add_line_entry(
+        &mut self,
+        pos: usize,
+        item: u64,
+        insert_duplicates: bool,
+    ) -> Result<(), Box<str>> {
+        let item_count = self.beam.lines.items().len() as u64;
+        if item_count == 0 {
+            return Ok(());
+        }
+        if item >= item_count {
+            return Err(err_line_index_overflow(item, item_count));
+        }
+        let li = self.current_li as usize;
+        let instruction_count = self.beam.lines.instruction_count as usize;
+        if li >= instruction_count {
+            return Err(err_line_table_overflow(li, instruction_count));
+        }
+        let line_instr = self.line_instr_slots_mut();
+        let is_duplicate = li > 0 && line_instr[li - 1].loc as u64 == item;
+        if insert_duplicates || !is_duplicate {
+            line_instr[li] = LineInstr {
+                pos: pos as i32,
+                loc: item as i32,
+            };
+            self.current_li += 1;
+        }
+        Ok(())
+    }
+
+    /// `stp->func_line[stp->function_number] = stp->current_li` for `func_line` and
+    /// `empty_func_line`, the first line instruction of the next function.
+    // Port of erts/emulator/beam/jit/asm_load.c:633-641 (beam_load_emit_op, op_func_line_I,
+    // op_empty_func_line), OTP-29.1.1.
+    pub fn set_func_line(&mut self) {
+        let (n, li) = (self.function_number(), self.current_li);
+        if let Some(slot) = self.func_line_mut().get_mut(n) {
+            *slot = li;
+        }
+    }
+
     /// Module atom resolved from the file's atom table.
     pub fn module_atom(&self) -> Atom {
-        self.atoms[0]
+        self.beam.module_atom()
     }
 
     /// `stp->bif_imports[index]->f` for a specific instruction's BIF operand.
     // Port of erts/emulator/beam/jit/asm_load.c:539-549 (beam_load_emit_op, case 'b'), OTP-29.1.1.
     #[inline(always)]
     pub fn bif_function(&self, index: usize) -> Result<usize, Box<str>> {
-        self.bif_imports
+        self.bif_imports()
             .get(index)
             .and_then(|bif| (*bif)?.function)
             .map(NonZeroUsize::get)
             .ok_or_else(|| err_not_a_bif(index))
     }
 
-    /// Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit, the label, lambda and
-    /// `bif_imports` setup), OTP-29.1.1. `None` when a lambda label is defined twice (erts
-    /// reports a load error) or a literal cannot be built.
-    pub(crate) fn new(
-        beam: &'a BeamFile,
-        literals: BeamFileLiterals,
-        ops: BeamOpAllocator,
-        debugger_flags: u64,
-        bif_imports: Vec<Option<BifImport>>,
-    ) -> Option<Self> {
-        let atoms: Vec<Atom> = crate::file_atoms(beam)
-            .ok()?
-            .iter()
-            .map(|&index| Atom(index))
-            .collect();
-        let mut labels = vec![
-            Label {
-                defined: false,
-                looprec_targeted: false,
-                lambda_index: None,
-            };
-            beam.code.label_count as usize
-        ];
-        let mut lambda_literals = Vec::with_capacity(beam.lambdas.len());
-        for (index, lambda) in beam.lambdas.iter().enumerate() {
-            let label = labels.get_mut(lambda.label as usize)?;
-            if label.lambda_index.is_some() {
-                return None;
-            }
-            label.lambda_index = Some(index);
-            lambda_literals.push(None);
+    /// `stp->beam.imports.entries[index]`, with the atoms as global atom indexes.
+    pub(crate) fn import(&self, index: usize) -> ImportEntry {
+        let import = &self.beam.imports.entries()[index];
+        let atom = |term: Term| u64::from(term.as_atom().expect("import atom").0);
+        ImportEntry {
+            module: atom(import.module),
+            function: atom(import.function),
+            arity: import.arity as u32,
         }
-        let mut imports = Vec::with_capacity(beam.imports.len());
-        for import in &beam.imports {
-            imports.push(ImportEntry {
-                module: u64::from(atoms.get(import.module_atom.checked_sub(1)? as usize)?.0),
-                function: u64::from(atoms.get(import.function_atom.checked_sub(1)? as usize)?.0),
-                arity: import.arity,
-            });
-        }
-        let may_load_nif = bif_imports
-            .iter()
-            .flatten()
-            .any(|bif| bif.number == bif_id("load_nif_2"));
-        Some(Self {
-            genop: None,
-            ops,
-            beam,
-            imports,
-            bif_imports,
-            labels,
-            lambda_literals,
-            literals,
-            may_load_nif,
-            are_nifs: None,
-            function_number: 0,
-            debugger_flags,
-            atoms,
-        })
     }
 
     /// `ERTS_DEBUGGER_IS_ENABLED_IN(load_hdr->debugger_flags, ERTS_DEBUGGER_LINE_BREAKPOINTS)`.
     pub(crate) fn line_breakpoints_enabled(&self) -> bool {
         let wanted = ERTS_DEBUGGER_LINE_BREAKPOINTS | ERTS_DEBUGGER_ENABLED;
-        self.debugger_flags & wanted == wanted
+        self.load_hdr()
+            .is_some_and(|hdr| hdr.debugger_flags & wanted == wanted)
     }
 
     /// `beam_load_get_term`: the term of a literal-like operand, `None` for a non-value.
@@ -276,16 +260,17 @@ impl<'a> LoaderState<'a> {
             TAG_A => Some(Term::atom(Atom(key.val as u32))),
             TAG_I => Term::small(key.val as i64),
             TAG_N => Some(Term::NIL),
-            TAG_Q => self.literals.get(key.val as i64),
+            TAG_Q => self.get_literal(key.val as i64),
             _ => None,
         }
     }
 
-    /// The relocated zero-capture fun of each lambda allocated during the transform.
-    pub fn lambda_literals(&self) -> impl Iterator<Item = Option<Term>> + '_ {
-        self.lambda_literals.iter().map(|index| {
-            index.map(|index| self.literals.get(index as i64).expect("lambda literal"))
-        })
+    /// `lambda_literals`: the literal index of the zero-capture fun of each lambda made during
+    /// the transform.
+    pub fn lambda_literals(&self) -> impl Iterator<Item = Option<i64>> + '_ {
+        self.lambda_literal_slots()
+            .iter()
+            .map(|&index| (index != NO_LAMBDA_LITERAL).then_some(index))
     }
 
     /// `new_op` with `next = NULL`, as the generators write it.
@@ -327,6 +312,18 @@ fn err_too_few_functions(seen: usize, count: usize) -> Box<str> {
 #[inline(never)]
 fn err_nif_start_outside_function() -> Box<str> {
     "nif_start outside a function".into()
+}
+
+#[cold]
+#[inline(never)]
+fn err_line_index_overflow(item: u64, count: u64) -> Box<str> {
+    format!("line instruction index overflow ({item}/{count})").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_line_table_overflow(li: usize, count: usize) -> Box<str> {
+    format!("line instruction table overflow ({li}/{count})").into_boxed_str()
 }
 
 #[cold]
@@ -428,6 +425,6 @@ use crate::transform_helpers::{generators, predicates};
 include!(concat!(env!("OUT_DIR"), "/erts_transform_engine.rs"));
 
 /// `erts_transform_engine`.
-pub(crate) fn erts_transform_engine(st: &mut LoaderState) -> TeResult {
-    erts_transform_engine_body(st)
+pub(crate) fn erts_transform_engine(st: &mut LoaderState, input: &[u8]) -> TeResult {
+    erts_transform_engine_body(st, input)
 }

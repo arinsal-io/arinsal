@@ -28,7 +28,6 @@ use std::sync::OnceLock;
 use arinsal_beam::BeamFile;
 use arinsal_beamops::{
     BeamOpArg, OpSink, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
-    TransformArena,
 };
 use arinsal_term::{Term, global_atoms};
 
@@ -125,13 +124,10 @@ fn register(beam: &BeamFile, operand: BeamOpArg) -> Result<ArgVal, String> {
     }
     let index = operand.reg_index();
     let type_index = operand.reg_type();
-    if type_index != 0
-        && let Some(types) = beam.types.as_ref()
-        && (type_index as usize) >= types.entries.len()
-    {
+    if type_index != 0 && beam.types.fallback == 0 && (type_index as usize) >= beam.types.count() {
         return Err(format!(
             "type index {type_index} out of range ({} entries)",
-            types.entries.len()
+            beam.types.count()
         ));
     }
     if index > REG_MASK {
@@ -203,21 +199,20 @@ fn intern_erts_boot_atoms_once() {
 }
 
 fn module_types(beam: &BeamFile) -> Vec<ArgType> {
-    beam.types.as_ref().map_or_else(
-        || vec![ArgType::ANY],
-        |types| {
-            types
-                .entries
-                .iter()
-                .map(|entry| ArgType {
-                    union_bits: entry.union_bits,
-                    min: entry.lower_bound,
-                    max: entry.upper_bound,
-                    unit: entry.unit,
-                })
-                .collect()
-        },
-    )
+    use arinsal_beam::{BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND};
+    beam.types()
+        .iter()
+        .map(|entry| ArgType {
+            union_bits: entry.type_union as u16,
+            min: (entry.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(entry.min),
+            max: (entry.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(entry.max),
+            unit: if entry.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
+                u16::from(entry.size_unit)
+            } else {
+                1
+            },
+        })
+        .collect()
 }
 
 fn global_assembler() -> (BeamGlobalAssembler, arinsal_x64::exec::CodeMemory) {
@@ -262,14 +257,14 @@ fn massage(beam: &BeamFile, sign: &str, operands: &[BeamOpArg]) -> Result<Vec<Ar
             ),
             ('e', _) => {
                 let index = word(curr, letter)?;
-                if index >= beam.imports.len() as u64 {
+                if index >= beam.imports.count() as u64 {
                     return Err(format!("invalid import table index {index}"));
                 }
                 ArgVal::Export(index as u32)
             }
             ('b', _) => {
                 let index = word(curr, letter)?;
-                if index >= beam.imports.len() as u64 {
+                if index >= beam.imports.count() as u64 {
                     return Err(format!("invalid import table index {index}"));
                 }
                 ArgVal::Word(TEST_FUNCTION_POINTER as u64)
@@ -309,7 +304,6 @@ struct OpSpan {
 }
 
 struct Loader<'a> {
-    beam: &'a BeamFile,
     ba: &'a mut BeamModuleAssembler,
     spans: Vec<OpSpan>,
     function: String,
@@ -318,13 +312,13 @@ struct Loader<'a> {
 impl OpSink for Loader<'_> {
     fn emit(
         &mut self,
-        state: &mut arinsal_beamops::LoaderState<'_>,
+        state: &mut arinsal_beamops::LoaderState,
         _op: u16,
         specific: u16,
         operands: &[BeamOpArg],
     ) -> Result<(), String> {
         let info = arinsal_beamops::specific_op_info(specific).ok_or("no specific op")?;
-        let args = massage(self.beam, info.sign, operands)?;
+        let args = massage(state.beam(), info.sign, operands)?;
         if info.name.starts_with("call_bif_mfa") {
             self.ba.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
         }
@@ -340,7 +334,9 @@ impl OpSink for Loader<'_> {
                 let function = arinsal_term::global_atoms()
                     .text(arinsal_term::Atom(name_op.val as u32))
                     .unwrap_or("?");
-                let module = self.beam.module.as_str();
+                let module = arinsal_term::global_atoms()
+                    .text(state.module_atom())
+                    .unwrap_or("?");
                 let arity = arity_op.val;
                 self.function = format!("{module}:{function}/{arity}");
             }
@@ -350,7 +346,7 @@ impl OpSink for Loader<'_> {
             state.check_function_count().map_err(String::from)?;
         }
         let start = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-        crate::common::raw::assemble_with_literals(self.ba, &state.literals, |ba| {
+        crate::common::raw::assemble_with_literals(self.ba, state.beam(), |ba| {
             arinsal_beamops::beamasm_emit!(ba, usize::from(specific), &args)
         })
         .map_err(|error: AsmError| format!("{}: {error:?}", info.name))?;
@@ -455,33 +451,33 @@ fn assemble_nif_stub(
     Ok((code, spans))
 }
 
-fn assemble(ga: &BeamGlobalAssembler, beam: &BeamFile) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
-    let table = arinsal_term::global_atoms();
-    let module = table
-        .intern(&beam.module)
-        .map_err(|error| format!("intern {}: {error:?}", beam.module))?;
-    // Port of beam_file.c:1662/1699 (parse_atom_chunk then parse_literal_chunk).
-    table
-        .intern_all(beam.atoms.iter())
-        .map_err(|(index, error)| format!("atom chunk {index}: {error:?}"))?;
+fn assemble(
+    ga: &BeamGlobalAssembler,
+    module: &mut arinsal_beamops::disasm::Disassembly,
+) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
+    let (beam, bytes) = module.split_mut();
     let mut ba = BeamModuleAssembler::new_module_with_module(
         ga,
-        beam.code.label_count,
+        beam.code.label_count as u32,
         beam.code.function_count as usize,
         module_types(beam),
-        beam.lambdas
-            .iter()
-            .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
-        Some(module),
+        beam.lambdas.entries().iter().map(|lambda| {
+            (
+                lambda.index as u32,
+                lambda.label as u32,
+                lambda.num_free as u32,
+            )
+        }),
+        Some(beam.module_atom()),
     )
     .map_err(|error| format!("assembler: {error:?}"))?;
     let mut loader = Loader {
-        beam,
         ba: &mut ba,
         spans: Vec::new(),
         function: String::new(),
     };
-    arinsal_beamops::load_code(beam, false, &mut TransformArena::new(), &mut loader)
+    arinsal_beamops::LoaderState::read_outside_node(bytes, false)
+        .and_then(|mut stp| arinsal_beamops::load_code(&mut stp, bytes, &mut loader))
         .map_err(|error| error.to_string())?;
     let spans = std::mem::take(&mut loader.spans);
     drop(loader);
@@ -704,11 +700,11 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
             Ok(bytes) => bytes,
             Err(error) => return fail(format!("read {}: {error}", path.display())),
         };
-        let beam = match arinsal_beam::parse(&bytes) {
+        let mut beam = match arinsal_beamops::disasm::read(&bytes) {
             Ok(beam) => beam,
             Err(error) => return fail(format!("parse: {error:?}")),
         };
-        match assemble(ga, &beam) {
+        match assemble(ga, &mut beam) {
             Ok(assembled) => assembled,
             Err(error) => return fail(format!("assemble: {error}")),
         }

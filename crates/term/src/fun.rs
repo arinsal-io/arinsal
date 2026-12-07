@@ -511,7 +511,7 @@ pub(crate) fn export_lambda_entry(entry: &ExportEntry) -> Term {
 
 /// Returns the global entry for a local fun identity, inserting its stub when absent.
 // Port of erts/emulator/beam/erl_fun.c:299-309 (erts_fun_entry_get_or_make_stub), OTP-29.1.1.
-pub(crate) fn fun_entry_get_or_make_stub(candidate: &FunEntry) -> &'static FunEntry {
+pub fn fun_entry_get_or_make_stub(candidate: &FunEntry) -> &'static FunEntry {
     crate::raw::fun_entry_get_or_make_stub(candidate)
 }
 
@@ -583,13 +583,17 @@ impl Term {
     }
 }
 
-/// Build a local closure from a retained fun-table entry.
-pub(crate) fn local_header(arity: u8, free: usize) -> Option<u64> {
+/// Build a local closure header word (`MAKE_FUN_HEADER(arity, free, 0)`).
+pub fn local_fun_header(arity: u8, free: usize) -> Option<u64> {
     if free > 255 {
         None
     } else {
         Some(FUN | ((arity as u64) << 8) | ((free as u64) << 16))
     }
+}
+/// Build a local closure from a retained fun-table entry.
+pub(crate) fn local_header(arity: u8, free: usize) -> Option<u64> {
+    local_fun_header(arity, free)
 }
 /// Build an export fun header.
 pub(crate) fn export_header(arity: u32) -> u64 {

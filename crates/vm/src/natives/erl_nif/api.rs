@@ -280,8 +280,11 @@ pub extern "C" fn enif_select_x(
     obj: *mut c_void,
     pid: *const Term,
     msg: Term,
-    _msg_env: *mut arinsal_nif::ErlNifEnv,
+    msg_env: *mut arinsal_nif::ErlNifEnv,
 ) -> c_int {
+    let Some(resource) = crate::drv::ErtsResource::from_data(obj) else {
+        return i32::MIN | SELECT_FAILED;
+    };
     let recipient = if pid.is_null() {
         process_id(super::raw::env_process(env))
     } else {
@@ -291,13 +294,7 @@ pub extern "C" fn enif_select_x(
     if flags & (SELECT_STOP | SELECT_CANCEL) == 0 && crate::Pid::from_term(recipient).is_none() {
         return i32::MIN | SELECT_FAILED;
     }
-    crate::drv::nif_select(
-        crate::drv::ErtsResource::from_data(obj),
-        event,
-        flags,
-        recipient,
-        msg,
-    )
+    crate::drv::nif_select(resource, event, flags, recipient, msg, msg_env)
 }
 
 /// Select an event without an independent message environment.

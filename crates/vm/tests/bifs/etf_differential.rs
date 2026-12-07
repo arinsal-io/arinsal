@@ -9,7 +9,7 @@ const MODULE: &str = "etf_vm_differential";
 const SOURCE: &str = r#"
 -module(etf_vm_differential).
 -export([run/3, run_raw/3, run_encoded/3, run_encoded_all/1, decode_all/1, fun_encode/1, local_fun/0,
-         stress/1, fun_identity/1, iovec_shape/0, parity_binary/0]).
+         stress/1, deep_mixed/1, fun_identity/1, iovec_shape/0, parity_binary/0]).
 
 parity_binary() ->
     term_to_binary({[{I, <<I:32>>, integer_to_list(I)} || I <- lists:seq(1, 40)],
@@ -65,6 +65,26 @@ stress(Kind) ->
 deep(0, Term, _Kind) -> Term;
 deep(N, Term, tuple) -> deep(N - 1, {Term}, tuple);
 deep(N, Term, list) -> deep(N - 1, [Term], list).
+deep_mixed(Depth) ->
+    BigMap = maps:from_list([{I, {I, <<I:32>>, -1.25 * I}} || I <- lists:seq(1, 40)]),
+    Term = deep_mixed(Depth, #{root => BigMap, big => (1 bsl 130) + 7, neg => -(1 bsl 96) - 3}),
+    Bin = erlang:term_to_binary(Term),
+    Comp = erlang:term_to_binary(Term, [compressed]),
+    {Decoded, Used} = erlang:binary_to_term(Bin, [used]),
+    {Decoded =:= Term, Used =:= byte_size(Bin),
+     erlang:binary_to_term(Comp) =:= Term,
+     erlang:binary_to_term(Bin, [safe]) =:= Term}.
+deep_mixed(0, Acc) -> Acc;
+deep_mixed(N, Acc) ->
+    Next = case N rem 6 of
+        0 -> {N, Acc, <<N:32, (N band 255):8>>, <<5:3>>};
+        1 -> [N, integer_to_list(N), Acc | tail_atom];
+        2 -> #{k1 => N, k2 => Acc, k3 => float(N) / 3.0};
+        3 -> {Acc, binary:copy(<<N:8>>, 72), (1 bsl 70) + N};
+        4 -> [Acc, <<>>, {}, [], #{}];
+        5 -> {-(1 bsl 59), (1 bsl 59) - 1, -(1 bsl 59) - 1, (1 bsl 59), Acc}
+    end,
+    deep_mixed(N - 1, Next).
 fun_identity(X) -> X + 1.
 "#;
 
@@ -799,6 +819,33 @@ fn vm_etf_million_deep_lists_and_tuples_match_otp() {
         let actual = run_vm(&mut vm, "stress", &[arg]);
         assert_eq!(actual, expected, "million-deep {kind}");
     }
+}
+
+#[test]
+fn vm_etf_deep_nested_mixed_term_matches_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference");
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile ETF fixture");
+    reference.load(MODULE, &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let arg = O::Int(500);
+    let expected = reference.call(MODULE, "deep_mixed", std::slice::from_ref(&arg));
+    let actual = run_vm(&mut vm, "deep_mixed", &[arg]);
+    assert_eq!(
+        actual, expected,
+        "deep nested mixed term binary_to_term/1,2"
+    );
+    assert_eq!(
+        actual,
+        CallResult::Ok(O::Tuple(vec![
+            O::atom("true"),
+            O::atom("true"),
+            O::atom("true"),
+            O::atom("true"),
+        ]))
+    );
 }
 
 fn wrapped_binary(result: &CallResult) -> Option<&[u8]> {

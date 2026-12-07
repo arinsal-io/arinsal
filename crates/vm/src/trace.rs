@@ -981,6 +981,9 @@ pub(crate) fn port_opened(port: &crate::port::Port) {
 /// references of other tracees it traced with are dropped lazily by the enabled-checks.
 // Port of erts/emulator/beam/io.c (terminate_port: delete_all_trace_refs), OTP-29.1.1.
 pub(crate) fn port_closed(handle: &crate::port::Port) {
+    if handle.trace_flags.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     handle.tracee.with(handle, |refs| {
         if !refs.is_empty() {
             refs.clear();
@@ -1015,16 +1018,6 @@ fn live_port_entry(session: u64, port: Term) -> Option<Entry> {
 
 pub(crate) fn port_flags(session: u64, port: Term) -> u64 {
     live_port_entry(session, port).map_or(0, |entry| entry.flags)
-}
-
-/// Whether `port` has a live trace session for `class`.
-// Port of erts/emulator/beam/io.c:674 (`ERTS_IS_P_TRACED_FL(port, F_TRACE_PORTS)`), OTP-29.1.1.
-pub(crate) fn port_trace_enabled(port: Term, class: u64) -> bool {
-    crate::port::erts_port()
-        .lookup_raw(port, |handle| {
-            u64::from(handle.trace_flags.load(Ordering::Acquire)) & class != 0
-        })
-        .unwrap_or(false)
 }
 
 pub(crate) fn port_tracer(session: u64, port: Term) -> Option<Tracer> {

@@ -756,7 +756,13 @@ impl<H: NodeHandle> MonLnkTree<H> {
                     }
                 }
             }
-            set_black(x);
+            // Port of erts/emulator/beam/erl_rbtree.h:902 (`ERTS_RBT_SET_BLACK(x)`): skip the
+            // write when `x` is already black (including `null_node`) so LLVM does not narrow
+            // `parent &= !1` to a 1-byte `andb` directly ahead of the 8-byte `parent(null_node)`
+            // load below (which otherwise triggers an x86 store-to-load forwarding stall).
+            if is_red(x) {
+                set_black(x);
+            }
             match parent(null_node) {
                 Some(p) => {
                     if left(p) == Some(null_node) {
@@ -942,6 +948,9 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
     }
 
     /// `erts_ml_dl_list_insert__`: append before the first node.
+    // Port of erts/emulator/beam/erl_monitor_link.h:1444 (`ERTS_GLB_INLINE erts_monitor_list_insert`),
+    // OTP-29.1.1.
+    #[inline]
     pub fn insert(&mut self, monitor: Monitor<I, O, S>) {
         debug_assert!(monitor.view().is_target());
         let ml = monitor.into_node();
@@ -962,6 +971,9 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
     }
 
     /// `erts_ml_dl_list_delete__`.
+    // Port of erts/emulator/beam/erl_monitor_link.h:1450 (`ERTS_GLB_INLINE erts_monitor_list_delete`),
+    // OTP-29.1.1.
+    #[inline]
     fn delete_node(&mut self, ml: NodePtr) {
         let links = list_links(ml);
         let next = links.next.expect("circular list");
@@ -980,6 +992,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
 
     /// Take the target half of `origin`'s monitor out of this list, if it is here (the
     /// demonitor and monitor-down paths of erts reach `&mdp->u.target` through the data).
+    #[inline]
     pub fn remove_target_of(&mut self, origin: &Monitor<I, O, S>) -> Option<Monitor<I, O, S>> {
         let target = origin.target_node();
         if node_flags(target) & node_flag::IN_TABLE == 0 {
@@ -1421,6 +1434,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
     /// Queue the monitor half itself as its signal node, as `erts_proc_sig_send_monitor` and
     /// `erts_proc_sig_send_demonitor` do: `ERTS_SIG_Q_OP_MONITOR` for a target half,
     /// `ERTS_SIG_Q_OP_DEMONITOR` for an origin half.
+    #[inline]
     pub fn half_signal<H>(this: Monitor<I, O, S>) -> arinsal_term::message::OwnedSignal<H>
     where
         H: HalfSignal<I, O, S>,
@@ -1433,8 +1447,33 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
         Self::half_signal_with_tag(this, op, None)
     }
 
+    /// Queue a monitor target half directly as `ERTS_SIG_Q_OP_MONITOR` (`erts_proc_sig_send_monitor`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:2954 (erts_proc_sig_send_monitor), OTP-29.1.1.
+    #[inline]
+    pub fn target_monitor_signal<H>(this: Monitor<I, O, S>) -> arinsal_term::message::OwnedSignal<H>
+    where
+        H: HalfSignal<I, O, S>,
+    {
+        debug_assert!(this.view().is_target());
+        Self::half_signal_with_tag(this, sigtag::OP_MONITOR, None)
+    }
+
+    /// Queue a monitor origin half directly as `ERTS_SIG_Q_OP_DEMONITOR` (`erts_proc_sig_send_demonitor`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:2930 (erts_proc_sig_send_demonitor), OTP-29.1.1.
+    #[inline]
+    pub fn origin_demonitor_signal<H>(
+        this: Monitor<I, O, S>,
+    ) -> arinsal_term::message::OwnedSignal<H>
+    where
+        H: HalfSignal<I, O, S>,
+    {
+        debug_assert!(!this.view().is_target());
+        Self::half_signal_with_tag(this, sigtag::OP_DEMONITOR, None)
+    }
+
     /// Queue the target half as an immediate monitor-down signal.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
+    #[inline]
     pub fn half_down_signal<H>(
         this: Monitor<I, O, S>,
         reason: Term,
@@ -1450,6 +1489,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
     /// The handle is the only owner of its half (erts: the `ErtsMonitor` is either in a tree,
     /// in a signal queue or being handled), so queueing it needs no state change on the data:
     /// its reference moves into the signal node.
+    #[inline]
     fn half_signal_with_tag<H>(
         this: Monitor<I, O, S>,
         op: u32,
@@ -1508,6 +1548,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
 
     /// Take a queued monitor or demonitor half back from its intrusive signal node.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming), OTP-29.1.1.
+    #[inline]
     pub fn take_signal_half<H>(signal: arinsal_term::message::OwnedSignal<H>) -> Monitor<I, O, S>
     where
         H: HalfSignal<I, O, S>,
@@ -1528,7 +1569,9 @@ pub struct Monitor<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for Monitor<I, O, S> {
-    // Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_release), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_monitor_link.h:1504 (ERTS_GLB_INLINE erts_monitor_release),
+    // OTP-29.1.1.
+    #[inline]
     fn drop(&mut self) {
         raw::release_monitor::<I, O, S>(self.node, 1);
     }
@@ -1610,6 +1653,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     /// `NIL` unless the monitor is by name (or holds a pending spawn's reply tag); `tag` is
     /// `None` for `THE_NON_VALUE`.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
+    #[inline]
     pub fn create(
         kind: u32,
         reference: MonitorReference,
@@ -1633,6 +1677,36 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         )
     }
 
+    /// `erts_monitor_create(type, ref, orgn, trgt, name, tag)` followed by
+    /// `mdp->origin.flags |= add_oflags` (bif.c:786-789).
+    // Port of erts/emulator/beam/erl_monitor_link.c:856 (erts_monitor_create) and
+    // bif.c:786-789, OTP-29.1.1.
+    #[inline]
+    pub fn create_with_oflags(
+        kind: u32,
+        ref_term: Term,
+        add_oflags: u32,
+        origin: Term,
+        target: Term,
+        name: Term,
+        tag: Option<Term>,
+    ) -> (Self, Self) {
+        debug_assert_ne!(kind, node_type::MONITOR_RESOURCE);
+        debug_assert_eq!(add_oflags & node_flag::RESERVED, 0);
+        Self::create_with_origin(
+            kind,
+            MonitorReference {
+                term: ref_term,
+                flags: add_oflags,
+            },
+            MonitorOther { item: origin },
+            target,
+            name,
+            tag,
+        )
+    }
+
+    #[inline]
     fn create_with_origin(
         kind: u32,
         reference: MonitorReference,
@@ -1642,10 +1716,18 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         tag: Option<Term>,
     ) -> (Self, Self) {
         debug_assert!(kind < node_type::MONITOR_ALIAS);
-        // erts_alloc picks the allocator instance from thread-specific data.
-        let owner_ix = arinsal_alloc::instances::thread_alloc_ix();
-        let (origin, target) =
-            raw::create_monitor::<I, O, S>(owner_ix, kind, reference, origin, target, name, tag);
+        let (origin, target) = raw::create_monitor::<I, O, S>(
+            kind,
+            reference.term,
+            origin,
+            target,
+            name,
+            tag.unwrap_or(Term::NON_VALUE),
+        );
+        let add_oflags = reference.flags & !node_flag::PID_REF;
+        if add_oflags != 0 {
+            set_node_flags(origin, node_flags(origin) | add_oflags);
+        }
         (
             Self {
                 node: origin,
@@ -1668,14 +1750,17 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create, ERTS_MON_TYPE_ALIAS).
     pub fn create_alias(reference: MonitorReference, creator: Term) -> Self {
         let (node, _) = raw::create_monitor::<I, O, S>(
-            arinsal_alloc::instances::thread_alloc_ix(),
             node_type::MONITOR_ALIAS,
-            reference,
+            reference.term,
             MonitorOther { item: creator },
             Term::NIL,
             Term::NIL,
-            None,
+            Term::NON_VALUE,
         );
+        let add_oflags = reference.flags & !node_flag::PID_REF;
+        if add_oflags != 0 {
+            set_node_flags(node, node_flags(node) | add_oflags);
+        }
         Self {
             node,
             _data: PhantomData,
@@ -1754,7 +1839,9 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     }
 
     /// Releases both halves after a local demonitor removed each from its owning table.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_DEMONITOR), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_monitor_link.h:1519 (ERTS_GLB_INLINE
+    // erts_monitor_release_both), OTP-29.1.1.
+    #[inline]
     pub fn release_both(origin: Self, target: Self) {
         debug_assert!(!origin.view().is_target());
         debug_assert!(target.view().is_target());

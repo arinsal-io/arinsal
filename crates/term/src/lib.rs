@@ -80,7 +80,8 @@ pub use fun::{
     EXPORT_MFA_OFFSET, EXPORT_TRAMPOLINE_OP_OFFSET, ErtsCodeInfo, ErtsCodeMfa, ErtsDispatchable,
     ExportEntry, ExportTrampoline, FunEntry, FunRef, OP_CALL_BIF_W, OP_CALL_ERROR_HANDLER,
     OP_CALL_NIF_WWW, OP_I_DEBUG_BREAKPOINT, OP_I_GENERIC_BREAKPOINT, TRAMPOLINE_NONE,
-    beam_unloaded_fun, export_get_or_make_stub, export_lambda, set_fun_dispatch_fragments,
+    beam_unloaded_fun, export_get_or_make_stub, export_lambda, fun_entry_get_or_make_stub,
+    local_fun_header, set_fun_dispatch_fragments,
 };
 pub use gc::{
     FragmentAlloc, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck, erts_next_heap_size,
@@ -109,10 +110,10 @@ pub use heap::{
     BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap,
     ErtsFrameLayout, ErtsPTabAlive, ErtsSignalPrivQueues, FrameLayout, HAllocReservation,
     HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation,
-    HeapReservationState, HeapTermSlot, IovecSegment, LiteralArea, MfaLocation, NativeAbi,
-    NifCallSaved, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
-    TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
-    erts_cp_size, erts_frame_layout, flat_key_cmp, heap_bits_size, map1_at, map3_at,
+    HeapReservationState, IovecSegment, LiteralArea, MfaLocation, NativeAbi, NifCallSaved,
+    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
+    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size,
+    erts_frame_layout, flat_key_cmp, heap_bits_size, map1_at, map3_at, move_literal_heaps,
     neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved,
     set_erts_frame_layout, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
@@ -148,7 +149,7 @@ pub use record::{
     term_sequence_small,
 };
 pub use record_table::{
-    delete_module_record_definitions, find_record_definition, put_record_definition,
+    RecordLayout, delete_module_record_definitions, find_record_definition, put_record_definition,
 };
 pub use rwmutex::{
     FrequentReadGuard, FrequentReadRwLock, FrequentWriteGuard, current_reader_group,

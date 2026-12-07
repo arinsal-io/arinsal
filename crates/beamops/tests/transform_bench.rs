@@ -3,7 +3,7 @@
 //! --ignored --nocapture`.
 use arinsal_term_test_symbols as _;
 
-use arinsal_beamops::{BeamOpArg, LoaderState, OpSink, TransformArena, load_code};
+use arinsal_beamops::{BeamOpArg, LoaderState, OpSink, load_code};
 use std::time::Instant;
 
 /// Takes the operations and drops them: what the transform costs without an assembler.
@@ -12,7 +12,7 @@ struct Null;
 impl OpSink for Null {
     fn emit(
         &mut self,
-        _state: &mut LoaderState<'_>,
+        _state: &mut LoaderState,
         _op: u16,
         _specific: u16,
         _operands: &[BeamOpArg],
@@ -67,18 +67,19 @@ fn transform_modules() {
             .expect("application");
         let path = dir.path().join("ebin").join(format!("{module}.beam"));
         let bytes = std::fs::read(&path).expect("beam");
-        beams.push(arinsal_beam::parse(&bytes).expect("parse"));
+        beams.push(arinsal_beamops::disasm::read(&bytes).expect("parse"));
     }
-    let instructions: usize = beams.iter().map(|beam| beam.code.instructions.len()).sum();
-    let mut arena = TransformArena::new();
+    let instructions: usize = beams.iter().map(|beam| beam.code.len()).sum();
     let rounds: u32 = std::env::var("ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(20);
     let started = Instant::now();
     for _ in 0..rounds {
-        for beam in &beams {
-            load_code(beam, false, &mut arena, &mut Null).unwrap();
+        for beam in &mut beams {
+            let bytes = beam.bytes();
+            let mut stp = LoaderState::read_outside_node(bytes, false).unwrap();
+            load_code(&mut stp, bytes, &mut Null).unwrap();
         }
     }
     let elapsed = started.elapsed();

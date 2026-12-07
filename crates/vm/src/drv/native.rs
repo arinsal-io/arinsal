@@ -140,7 +140,7 @@ pub const SELECT_USE_NO_CALLBACK: i32 = crate::drv::select::USE_NO_CALLBACK;
 impl Port {
     /// `driver_select(port, fd, mode, on)` (erl_check_io.c:988).
     pub fn select(&self, fd: i32, mode: i32, on: bool) -> i32 {
-        crate::drv::select::driver_select(&self.arc(), fd, mode, on)
+        crate::drv::select::driver_select(self, fd, mode, on)
     }
 
     /// `driver_exit(port, 0)` (io.c:7230): unlink the connected process, then exit

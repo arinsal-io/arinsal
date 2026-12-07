@@ -74,6 +74,43 @@ static ERL_NIF_TERM select_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
     return enif_make_int(env, enif_select(env, fd, mode, pipe, NULL, argv[3]));
 }
 
+static ERL_NIF_TERM select_x(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    Pipe *pipe;
+    int output, mode, use_env;
+    if (!enif_get_resource(env, argv[0], pipe_type, (void **)&pipe)
+        || !enif_get_int(env, argv[1], &output)
+        || !enif_get_int(env, argv[2], &mode)
+        || !enif_get_int(env, argv[4], &use_env)) {
+        return enif_make_badarg(env);
+    }
+    int fd = output < 0 ? output : (output ? pipe->write_fd : pipe->read_fd);
+    if (use_env == 0) {
+        return enif_make_int(env, enif_select_x(env, fd, mode, pipe, NULL, argv[3], NULL));
+    }
+    ErlNifEnv *msg_env = enif_alloc_env();
+    ERL_NIF_TERM copied = enif_make_copy(msg_env, argv[3]);
+    int res = enif_select_x(env, fd, mode, pipe, NULL, copied, msg_env);
+    if (use_env == 2) {
+        enif_clear_env(msg_env);
+        (void)enif_make_list1(msg_env, enif_make_int(msg_env, 42));
+    }
+    enif_free_env(msg_env);
+    return enif_make_int(env, res);
+}
+
+static ERL_NIF_TERM close_end(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    Pipe *pipe;
+    int output;
+    if (!enif_get_resource(env, argv[0], pipe_type, (void **)&pipe)
+        || !enif_get_int(env, argv[1], &output)) {
+        return enif_make_badarg(env);
+    }
+    int *fdp = output ? &pipe->write_fd : &pipe->read_fd;
+    int fd = *fdp;
+    *fdp = -1;
+    return enif_make_int(env, fd >= 0 ? close(fd) : -1);
+}
+
 static ERL_NIF_TERM transfer(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     Pipe *pipe;
     int output;
@@ -115,6 +152,8 @@ static ErlNifFunc funcs[] = {
     {"open_file", 0, open_file},
     {"stop_direct", 0, stop_direct},
     {"select_fd", 4, select_fd},
+    {"select_x", 5, select_x},
+    {"close_end", 2, close_end},
     {"transfer", 2, transfer},
     {"pollsets", 1, pollsets}
 };

@@ -18,6 +18,20 @@ impl Default for RegisterBlock {
 }
 
 impl RegisterBlock {
+    /// `esdp->registers->x_reg_array.d` and its length (`ERTS_X_REGS_ALLOCATED`).
+    #[inline(always)]
+    pub(crate) fn x_reg_array_ptr(&self) -> (*mut arinsal_term::Term, usize) {
+        let block = self.0.get();
+        debug_assert!(
+            !block.is_null(),
+            "esdp->registers is set by process_main or init_scheduler_registers"
+        );
+        // SAFETY: `block` is this scheduler's live register file (stack frame of `process_main`
+        // or the permanent dirty scheduler allocation).
+        let reg = unsafe { &raw mut (*block).x_reg_array }.cast::<arinsal_term::Term>();
+        (reg, arinsal_beamasm::ERTS_X_REGS_ALLOCATED)
+    }
+
     /// Runs `f` with the register file. Callers are the scheduler's Rust steps in
     /// `crate::process` (erts_schedule's schedule-in, a dirty job): none of them nests in
     /// another; native code reaches the file through `Vm::esdp_registers`.

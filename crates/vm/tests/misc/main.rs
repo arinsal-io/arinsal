@@ -29,6 +29,7 @@ mod hello_binary_tail_differential;
 mod hello_undef_error_handler_differential;
 mod idle_io_state_differential;
 mod iex_shell;
+mod instrument_atags_differential;
 mod len_trap;
 mod literal_exit_reason;
 mod logger_differential;

@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-mod support;
+use crate::support;
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(path) else {
@@ -22,6 +22,7 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn sample_matches_beam_lib_and_disasm() {
+    crate::common::init_test_runtime();
     let mut paths = Vec::new();
     if let Some(otp) = support::otp_root() {
         collect(&otp.join("lib"), &mut paths);
@@ -53,7 +54,8 @@ fn sample_matches_beam_lib_and_disasm() {
             sample.push(path.clone());
         }
     }
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reference.escript");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/beam_file/reference.escript");
     let output = Command::new("escript").arg(script).args(&sample).output();
     let Ok(output) = output else {
         eprintln!("escript absent; skipping differential check");
@@ -70,12 +72,13 @@ fn sample_matches_beam_lib_and_disasm() {
         let columns: Vec<_> = line.split('\t').collect();
         assert_eq!(columns.len(), 9, "{}", path.display());
         assert_eq!(columns[0], path.to_str().unwrap());
-        let beam = arinsal_beam::parse(&fs::read(path).unwrap()).unwrap();
+        let module = crate::read(&fs::read(path).unwrap()).unwrap();
+        let beam = &module.beam;
         let actual = [
-            beam.atoms.len(),
-            beam.imports.len(),
-            beam.exports.len(),
-            beam.lambdas.len(),
+            beam.atoms.count() - 1,
+            beam.imports.count(),
+            beam.exports.count(),
+            beam.lambdas.count(),
             beam.code.function_count as usize,
             beam.code.label_count as usize,
         ];
@@ -87,9 +90,8 @@ fn sample_matches_beam_lib_and_disasm() {
                 path.display()
             );
         }
-        let ops: Vec<_> = beam
+        let ops: Vec<_> = module
             .code
-            .instructions
             .iter()
             .filter(|instr| instr.op.name() != "int_code_end")
             .map(|instr| instr.op.name())

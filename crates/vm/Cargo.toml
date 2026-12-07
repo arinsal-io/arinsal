@@ -46,6 +46,7 @@ arinsal_loader.workspace = true
 arinsal_beamasm = { path = "../beamasm" }
 arinsal_a64 = { path = "../a64" }
 arinsal_beamjit = { path = "../beamjit" }
+arinsal_beamops = { path = "../beamops" }
 arinsal_thr_progress.workspace = true
 arinsal_packet.workspace = true
 smallvec = { version = "1.15.1", features = ["union", "const_generics"] }
@@ -69,7 +70,6 @@ cc = "1.4.7"
 [dev-dependencies]
 num-bigint.workspace = true
 arinsal_beamjit = { path = "../beamjit" }
-arinsal_beamops = { path = "../beamops" }
 stats_alloc = "0.1.10"
 arinsal_difftest.workspace = true
 arinsal_etf.workspace = true

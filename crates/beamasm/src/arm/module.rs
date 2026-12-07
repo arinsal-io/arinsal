@@ -1412,6 +1412,10 @@ impl BeamModuleAssembler {
         {
             let test_yield_shared = self.yield_fragments.i_test_yield_shared;
             self.code.adr(Gpr::x(2), entry)?;
+            if arinsal_alloc::erts_alcu_enable_code_atags() {
+                self.code
+                    .emit(|e| e.str_uoff(Gpr::x(2), C_P, process::I as u32))?;
+            }
             self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
             self.fragment_branch_cond(Cond::Le, test_yield_shared)?;
             return Ok(());
@@ -1581,7 +1585,7 @@ impl BeamModuleAssembler {
     pub fn emit_return_do(&mut self, set_i: bool) -> Result<(), ModuleError> {
         crate::emit_validate_native_cursor(&mut self.code)?;
         self.emit_leave_frame()?;
-        if set_i {
+        if set_i || arinsal_alloc::erts_alcu_enable_code_atags() {
             // See emit_i_test_yield.
             self.code
                 .emit(|e| e.str_uoff(Gpr::x(30), C_P, process::I as u32))?;

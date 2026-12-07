@@ -5,7 +5,7 @@
 //! Port of erts/emulator/beam/erl_message.h (ErtsMessageRef, ErtsMessage), OTP-29.1.1.
 //! Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
 
-use super::{FragmentMut, HeapFragment, NodeFragment, OwnedSignal, SignalHost};
+use super::{FragmentMut, HeapFragment, NodeFragment, OwnedSignal, SignalHost, SignalNode};
 use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing};
 use crate::monitor_link::Link;
 use crate::raw::{
@@ -13,6 +13,7 @@ use crate::raw::{
     term_from_bits,
 };
 use crate::{HeapAlloc, MagicBin, Node, OwnedBinaryRef, ProcessHeap, RefcBinary, Term};
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::os::fd::RawFd;
@@ -1361,6 +1362,15 @@ impl FragmentMut<'_> {
         store(data.wrapping_add(1).addr(), fd as u32 as u64);
     }
 
+    /// Link a standalone heap-fragment chain onto this inline fragment (`mp->hfrag.next = next`).
+    // Port of erts/emulator/beam/erl_nif.c:824 (erts_create_message_from_nif_env), OTP-29.1.1.
+    pub fn set_next(&mut self, next: NodeFragment) {
+        debug_assert!(next.is_message_buffer());
+        debug_assert!(crate::raw::message_fragment_next(self.header.as_ptr()).is_null());
+        crate::raw::message_fragment_set_next(self.header.as_ptr(), next.header.as_ptr());
+        std::mem::forget(next);
+    }
+
     /// Read the NIF select data while its message is still linked in the queue.
     ///
     /// # Safety
@@ -1539,4 +1549,47 @@ pub(super) fn gen_exit_is_external(header: NonNull<HeapFragment>) -> bool {
     let header = header.as_ptr();
     let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
     term_from_bits(load(tail.wrapping_add(2).addr())).is_non_value()
+}
+
+/// One-word owning slot for `esdp->pending_signal.sig` (`ErtsSignal *`), keeping the nullable
+/// pointer niche that `Option<OwnedSignal<T>>` loses through `Cell`.
+// Port of erts/emulator/beam/erl_process.h:729-735 (`ErtsSchedulerData_.pending_signal.sig`),
+// OTP-29.1.1.
+#[repr(transparent)]
+pub struct PendingSignal<T: SignalHost>(Cell<Option<NonNull<SignalNode<T>>>>);
+
+const _: () =
+    assert!(std::mem::size_of::<Cell<Option<NonNull<u8>>>>() == std::mem::size_of::<usize>());
+
+impl<T: SignalHost> Default for PendingSignal<T> {
+    fn default() -> Self {
+        Self(Cell::new(None))
+    }
+}
+
+impl<T: SignalHost> PendingSignal<T> {
+    #[inline(always)]
+    fn take_raw(node: Option<NonNull<SignalNode<T>>>) -> Option<OwnedSignal<T>> {
+        // SAFETY: every pointer stored in `PendingSignal` came from `OwnedSignal::into_raw`
+        // and this slot was its sole owner until moved out once here.
+        node.map(|node| unsafe { OwnedSignal::from_raw(node) })
+    }
+
+    /// Take the held signal, leaving the slot empty (`NULL`).
+    #[inline(always)]
+    pub fn take(&self) -> Option<OwnedSignal<T>> {
+        Self::take_raw(self.0.take())
+    }
+
+    /// Store `signal` and return any previously held signal.
+    #[inline(always)]
+    pub fn replace(&self, signal: OwnedSignal<T>) -> Option<OwnedSignal<T>> {
+        Self::take_raw(self.0.replace(Some(signal.into_raw())))
+    }
+}
+
+impl<T: SignalHost> Drop for PendingSignal<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
 }

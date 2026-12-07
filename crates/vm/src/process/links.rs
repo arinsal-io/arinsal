@@ -30,6 +30,7 @@ impl Process {
     /// Insert the target half a monitor signal carries (erl_proc_sig_queue.c
     /// erts_proc_sig_handle_incoming, ERTS_SIG_Q_OP_MONITOR): a remote origin's half goes into
     /// the monitor tree; a local origin, including a resource, goes into the local-target list.
+    #[inline]
     pub(super) fn insert_target_process_monitor_half(
         monitors: &mut crate::proc_create::MonitorTree,
         lt_monitors: &mut crate::proc_create::TargetMonitorList,
@@ -46,6 +47,7 @@ impl Process {
     /// reached through the data they share (erl_proc_sig_queue.c erts_proc_sig_handle_incoming,
     /// ERTS_SIG_Q_OP_DEMONITOR): both are released.
     /// Returns the signal handling cost, including the resource acknowledgement when applicable.
+    #[inline]
     pub(super) fn remove_demonitored_target_half(
         monitors: &mut crate::proc_create::MonitorTree,
         lt_monitors: &mut crate::proc_create::TargetMonitorList,
@@ -60,8 +62,7 @@ impl Process {
         };
         if let Some(target) = target {
             if kind == crate::monitor_link::node_type::MONITOR_RESOURCE {
-                arinsal_nif::erts_nif_demonitored(origin, target);
-                return 3;
+                return Self::demonitor_resource_target(origin, target);
             }
             crate::proc_create::ProcessMonitor::release_both(origin, target);
             2
@@ -69,6 +70,16 @@ impl Process {
             drop(origin);
             1
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn demonitor_resource_target(
+        origin: crate::proc_create::ProcessMonitor,
+        target: crate::proc_create::ProcessMonitor,
+    ) -> i32 {
+        arinsal_nif::erts_nif_demonitored(origin, target);
+        3
     }
 }
 

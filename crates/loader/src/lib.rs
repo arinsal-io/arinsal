@@ -3,9 +3,8 @@
 use arinsal_term_test_symbols as _;
 
 use arinsal_beam::{BeamFile, Instr as BeamInstr, Operand};
-use arinsal_beamops::BeamFileLiterals;
 use arinsal_spec::Opcode;
-use arinsal_term::{Atom, LiteralAreaOwner, Term, TermBuilder, global_atoms};
+use arinsal_term::{Atom, LiteralAreaOwner, Term, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64};
@@ -16,7 +15,12 @@ pub use funs::beamfile_chunk;
 
 fn is_line_debug_instruction(file: &BeamFile, instruction: &BeamInstr) -> bool {
     instruction.op == Opcode::DebugLine
-        && matches!(instruction.args.first(), Some(Operand::Atom(index)) if file.atom(*index).is_some_and(|kind| kind != "entry"))
+        && matches!(instruction.args.first(), Some(Operand::Atom(index)) if atom_text(file, *index).is_some_and(|kind| kind != "entry"))
+}
+
+/// The text of atom table entry `index` of `file`.
+fn atom_text(file: &BeamFile, index: u32) -> Option<&'static str> {
+    global_atoms().text(file.atom(index as usize)?)
 }
 
 /// Resolved external call.
@@ -61,8 +65,8 @@ pub struct Module {
     pub name: String,
     /// Module atom resolved while loading this code.
     pub name_atom: Atom,
-    /// Native record definitions decoded from this module's `Recs` chunk.
-    pub records: Vec<arinsal_beam::NativeRecord>,
+    /// The name of each native record definition of this module's `Recs` chunk.
+    pub records: Vec<Atom>,
     /// `[Definition | Defaults]` literal of each of `records`, in the module's literal area.
     pub record_defs: Vec<Term>,
     /// Resolved imports.
@@ -71,16 +75,10 @@ pub struct Module {
     pub exports: Vec<Arc<ExportSlot>>,
     /// Export slots indexed by stable atom identities and arity.
     pub export_atoms: HashMap<(Atom, u32), usize>,
-    /// Literal file-name lists indexed by source filename.
-    pub line_file_terms: HashMap<String, Term>,
     /// Function names and arities at their `func_info` instruction offsets.
     pub functions: Vec<(usize, &'static str, u8)>,
     /// Function atoms parallel to `functions`.
     pub function_atoms: Vec<Atom>,
-    /// Functions whose code starts with `nif_start`: the stubs `erlang:load_nif/2` may bind.
-    /// `None` when the module has no `nif_start` at all, in which case any function may.
-    // Port of erts `BeamCodeHeader.are_nifs` (erts/emulator/beam/beam_code.h:127), OTP-29.1.1.
-    pub nif_stubs: Option<Vec<(&'static str, u8)>>,
     /// Original function entry indices parallel to `exports`.
     pub export_entry_targets: Box<[usize]>,
     /// Whether this module was loaded with OTP's line breakpoint instrumentation.
@@ -190,10 +188,8 @@ impl Module {
         self.record_defs = Vec::new();
         self.imports = Vec::new();
         self.export_atoms = HashMap::new();
-        self.line_file_terms = HashMap::new();
         self.functions = Vec::new();
         self.function_atoms = Vec::new();
-        self.nif_stubs = None;
         self.export_entry_targets = Box::new([]);
         self.line_breakpoints_supported = false;
         self.debug_line_points = Vec::new();
@@ -201,31 +197,17 @@ impl Module {
         self.debug_breakpoint_import = 0;
     }
 
-    /// Moves the file's literal area and installs the record definitions and filenames.
+    /// Moves the file's literal area (`beamfile_move_literals`) and keeps the record
+    /// definitions.
     // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finish_emit), OTP-29.1.1.
-    pub fn finish_literals(
-        &mut self,
-        file: &BeamFile,
-        literals: &mut BeamFileLiterals,
-    ) -> LiteralAreaOwner {
-        let area = literals.move_literals();
-        self.record_defs = (0..file.records.len())
-            .map(|index| {
-                literals
-                    .get(literals.record_def(index))
-                    .expect("record literal")
-            })
+    pub fn finish_literals(&mut self, file: &mut BeamFile) -> LiteralAreaOwner {
+        let area = arinsal_beam::beamfile_move_literals(file);
+        self.record_defs = file
+            .record
+            .entries()
+            .iter()
+            .map(|record| arinsal_beam::beamfile_get_literal(file, record.def_literal))
             .collect();
-        if let Some(lines) = &file.lines {
-            self.line_file_terms
-                .insert(format!("{}.erl", file.module), literals.line_name(0));
-            for (index, name) in lines.names.iter().enumerate() {
-                if !name.is_empty() {
-                    self.line_file_terms
-                        .insert(name.to_owned(), literals.line_name(index + 1));
-                }
-            }
-        }
         area
     }
 
@@ -300,10 +282,7 @@ pub fn native_coverage(
         CoverageMode::Function | CoverageMode::FunctionCounters => {
             file.code.function_count as usize
         }
-        CoverageMode::Line | CoverageMode::LineCounters => file
-            .lines
-            .as_ref()
-            .map_or(0, |lines| lines.instruction_count as usize),
+        CoverageMode::Line | CoverageMode::LineCounters => file.lines.instruction_count as usize,
         CoverageMode::None => return None,
     };
     let coverage = Coverage::new(mode, coverage_count);
@@ -324,11 +303,12 @@ pub fn native_coverage(
 /// module has no instruction stream. `file` must have its instructions decoded.
 // Port of erts/emulator/beam/jit/asm_load.c:714-737 (i_debug_line entries of the line table)
 // and erl_debugger.c (the per-function line sets), OTP-29.1.1.
-pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile) {
+pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile, input: &[u8]) {
+    let instructions = arinsal_beam::disasm::decode(file, input).unwrap_or_default();
     let mut ordinal = None::<usize>;
     let mut points = Vec::new();
     let mut items = Vec::new();
-    for instruction in &file.code.instructions {
+    for instruction in &instructions {
         if instruction.op == Opcode::FuncInfo {
             ordinal = Some(ordinal.map_or(0, |ordinal| ordinal + 1));
             continue;
@@ -338,7 +318,7 @@ pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile) {
         }
         let Some(ordinal) = ordinal else { continue };
         let kind = instruction.args.first().and_then(|operand| match operand {
-            Operand::Atom(index) => file.atom(*index),
+            Operand::Atom(index) => atom_text(file, *index),
             _ => None,
         });
         let line = instruction
@@ -348,12 +328,9 @@ pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile) {
                 Operand::U(index) => usize::try_from(*index).ok(),
                 _ => None,
             })
-            .and_then(|index| {
-                file.lines
-                    .as_ref()
-                    .and_then(|table| index.checked_sub(1).and_then(|i| table.items.get(i)))
-            })
-            .and_then(|item| u32::try_from(item.line).ok());
+            .filter(|&index| index > 0)
+            .and_then(|index| file.lines.items().get(index))
+            .and_then(|item| u32::try_from(item.location).ok());
         let live = instruction.args.get(3).and_then(|operand| match operand {
             Operand::U(live) => u16::try_from(*live).ok(),
             _ => None,
@@ -370,9 +347,7 @@ pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile) {
             }
         }
     }
-    module.line_breakpoints_supported = file
-        .code
-        .instructions
+    module.line_breakpoints_supported = instructions
         .iter()
         .any(|instruction| is_line_debug_instruction(file, instruction));
     module.debug_line_points = points;
@@ -381,14 +356,15 @@ pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile) {
 
 // Port of erts/emulator/beam/jit/asm_load.c:79-95, OTP-29.1.1.
 fn effective_coverage_mode(file: &BeamFile, requested_mode: CoverageMode) -> CoverageMode {
-    match (file.lines.as_ref(), requested_mode) {
-        (Some(lines), _) if lines.flags & 2 != 0 => CoverageMode::LineCounters,
-        (lines, CoverageMode::Line | CoverageMode::LineCounters)
-            if lines.is_none_or(|lines| lines.flags & 1 == 0) =>
+    let flags = file.lines.flags;
+    match requested_mode {
+        _ if flags & arinsal_beam::BEAMFILE_FORCE_LINE_COUNTERS != 0 => CoverageMode::LineCounters,
+        CoverageMode::Line | CoverageMode::LineCounters
+            if flags & arinsal_beam::BEAMFILE_EXECUTABLE_LINE == 0 =>
         {
             CoverageMode::None
         }
-        (_, mode) => mode,
+        mode => mode,
     }
 }
 
@@ -402,20 +378,6 @@ pub struct NativeFunction {
     pub arity: u8,
     /// The entry label: the label that follows the function's `func_info`.
     pub entry_label: u32,
-    /// Whether a `nif_start` follows the entry label.
-    pub nif_stub: bool,
-}
-
-/// Build `ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX`, the list `".erl"`.
-// Port of erts/emulator/beam/beam_file.c (beamfile_init), OTP-29.1.1. Guarded by a `Once`
-// because a VM can boot more than once in one process.
-pub fn beamfile_init() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let mut build = arinsal_term::global_literal_allocate(8);
-        let suffix = TermBuilder::new(&mut build).string_to_list(".erl");
-        arinsal_term::set_global_erl_file_suffix(build.register(suffix));
-    });
 }
 
 /// The tables of a function-only module, before its code is emitted: the atoms, literals,
@@ -424,39 +386,34 @@ pub fn beamfile_init() {
 /// from [`Module::finish_native`], once the emitter has seen the functions
 /// (`beam_load_finalize_code`). erts has no other form of a module: its code goes from
 /// `beamfile_read` through the transform engine to the emitter.
-pub fn load_native(file: &BeamFile) -> Result<(Module, BeamFileLiterals), LoadError> {
-    // Port of erts/emulator/beam/beam_file.c:242-291, OTP-29.1.1.
-    let atom_ids = file_atoms(file)?;
-    let name_atom = Atom(atom_ids[0]);
-    let mut literals =
-        BeamFileLiterals::read(file).map_err(|index| LoadError::Index("literal", index as u32))?;
-    literals.read_lines(file).map_err(|_| LoadError::Limit)?;
-    literals
-        .read_records(file, name_atom)
-        .map_err(|_| LoadError::Limit)?;
+pub fn load_native(file: &BeamFile) -> Result<Module, LoadError> {
+    let name_atom = file.module_atom();
     let mut imports = build_imports(file)?;
     let debug_breakpoint_import = push_breakpoint_import(&mut imports)?;
-    Ok((
-        Module {
-            name: file.module.clone(),
-            name_atom,
-            records: file.records.clone(),
-            record_defs: Vec::new(),
-            imports,
-            exports: Vec::new(),
-            export_atoms: HashMap::new(),
-            line_file_terms: HashMap::new(),
-            functions: Vec::new(),
-            function_atoms: Vec::new(),
-            nif_stubs: None,
-            export_entry_targets: Box::new([]),
-            line_breakpoints_supported: false,
-            debug_line_points: Vec::new(),
-            debug_line_items: Vec::new(),
-            debug_breakpoint_import,
-        },
-        literals,
-    ))
+    Ok(Module {
+        name: global_atoms()
+            .text(name_atom)
+            .ok_or(LoadError::Index("atom", name_atom.0))?
+            .to_owned(),
+        name_atom,
+        records: file
+            .record
+            .entries()
+            .iter()
+            .filter_map(|record| record.name.as_atom())
+            .collect(),
+        record_defs: Vec::new(),
+        imports,
+        exports: Vec::new(),
+        export_atoms: HashMap::new(),
+        functions: Vec::new(),
+        function_atoms: Vec::new(),
+        export_entry_targets: Box::new([]),
+        line_breakpoints_supported: false,
+        debug_line_points: Vec::new(),
+        debug_line_items: Vec::new(),
+        debug_breakpoint_import,
+    })
 }
 
 impl Module {
@@ -482,7 +439,6 @@ impl Module {
         let mut labels = vec![usize::MAX; label_count + 1];
         let mut functions = Vec::with_capacity(found.len());
         let mut function_atoms = Vec::with_capacity(found.len());
-        let mut nif_stubs: Option<Vec<(&'static str, u8)>> = None;
         let names = global_atoms();
         for function in found {
             let name = names
@@ -494,25 +450,20 @@ impl Module {
             let start = 2 * functions.len();
             functions.push((start, name, function.arity));
             function_atoms.push(function.atom);
-            if function.nif_stub {
-                nif_stubs
-                    .get_or_insert_with(Vec::new)
-                    .push((name, function.arity));
-            }
             let lbl = function.entry_label as usize;
             if lbl >= labels.len() {
                 labels.resize(lbl + 1, usize::MAX);
             }
             labels[lbl] = start + 1;
         }
-        for lambda in &file.lambdas {
+        for lambda in file.lambdas.entries() {
             if labels
                 .get(lambda.label as usize)
                 .copied()
                 .unwrap_or(usize::MAX)
                 == usize::MAX
             {
-                return Err(LoadError::Index("label", lambda.label));
+                return Err(LoadError::Index("label", lambda.label as u32));
             }
             let arity = lambda
                 .arity
@@ -534,41 +485,24 @@ impl Module {
         self.exports = exports;
         self.functions = functions;
         self.function_atoms = function_atoms;
-        self.nif_stubs = nif_stubs;
         Ok(())
     }
 }
 
-/// The global atom of each entry of the atom table of `file`, put once per file.
-// Port of erts/emulator/beam/beam_file.c (parse_atom_chunk), OTP-29.1.1.
-pub fn file_atoms(file: &BeamFile) -> Result<&[u32], LoadError> {
-    arinsal_beamops::file_atoms(file)
-        .map_err(|(index, _)| LoadError::Atom(file.atoms.get(index).unwrap_or_default().to_owned()))
-}
-
 /// The import table of a module, with one extra slot reserved for `error_handler:breakpoint/3`.
 pub(crate) fn build_imports(file: &BeamFile) -> Result<Vec<Import>, LoadError> {
-    let atom_ids = file_atoms(file)?;
     let names = global_atoms();
-    let mut imports = Vec::with_capacity(file.imports.len() + 1);
-    for item in &file.imports {
-        let module_atom = Atom(
-            *atom_ids
-                .get(item.module_atom as usize - 1)
-                .ok_or(LoadError::Index("atom", item.module_atom))?,
-        );
-        let function_atom = Atom(
-            *atom_ids
-                .get(item.function_atom as usize - 1)
-                .ok_or(LoadError::Index("atom", item.function_atom))?,
-        );
+    let mut imports = Vec::with_capacity(file.imports.count() + 1);
+    for item in file.imports.entries() {
+        let atom = |term: Term| term.as_atom().ok_or(LoadError::Index("atom", 0));
+        let (module_atom, function_atom) = (atom(item.module)?, atom(item.function)?);
         // The names are the text of the atoms the file's table put.
         let module = names
             .text(module_atom)
-            .ok_or(LoadError::Index("atom", item.module_atom))?;
+            .ok_or(LoadError::Index("atom", module_atom.0))?;
         let function = names
             .text(function_atom)
-            .ok_or(LoadError::Index("atom", item.function_atom))?;
+            .ok_or(LoadError::Index("atom", function_atom.0))?;
         imports.push(Import {
             module_atom,
             function_atom,
@@ -602,27 +536,24 @@ pub(crate) fn build_exports(
     file: &BeamFile,
     labels: &[usize],
 ) -> Result<Vec<Arc<ExportSlot>>, LoadError> {
-    let atom_ids = file_atoms(file)?;
-    let module_atom = Atom(atom_ids[0]);
+    let module_atom = file.module_atom();
     let names = global_atoms();
-    let module = names.text(module_atom).ok_or(LoadError::Index("atom", 1))?;
-    let mut exports = Vec::with_capacity(file.exports.len());
-    for item in &file.exports {
+    let module = names
+        .text(module_atom)
+        .ok_or(LoadError::Index("atom", module_atom.0))?;
+    let mut exports = Vec::with_capacity(file.exports.count());
+    for item in file.exports.entries() {
         let target = labels
             .get(item.label as usize)
             .copied()
             .filter(|&target| target != usize::MAX)
-            .ok_or(LoadError::Index("label", item.label))?;
-        let function_atom = Atom(
-            *atom_ids
-                .get(item.function_atom as usize - 1)
-                .ok_or(LoadError::Index("atom", item.function_atom))?,
-        );
+            .ok_or(LoadError::Index("label", item.label as u32))?;
+        let function_atom = item.function.as_atom().ok_or(LoadError::Index("atom", 0))?;
         exports.push(Arc::new(ExportSlot {
             module,
             function: names
                 .text(function_atom)
-                .ok_or(LoadError::Index("atom", item.function_atom))?,
+                .ok_or(LoadError::Index("atom", function_atom.0))?,
             arity: item.arity as u8,
             module_atom,
             function_atom,

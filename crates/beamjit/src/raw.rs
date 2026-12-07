@@ -8,7 +8,7 @@ use arinsal_beamasm::module::BeamModuleAssembler;
 
 pub(crate) fn emit_with_file<R>(
     assembler: &mut BeamModuleAssembler,
-    file: &arinsal_beamops::BeamFileLiterals,
+    file: &arinsal_beam::BeamFile,
     emit: impl FnOnce(&mut BeamModuleAssembler) -> R,
 ) -> R {
     // SAFETY: both emitters mutate the assembler in place while producing a single instruction.

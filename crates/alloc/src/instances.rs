@@ -5,8 +5,9 @@ use crate::alloc_util::CRR_ALCTR_FLG_IN_POOL;
 #[cfg(test)]
 use crate::alloc_util::get_used_allctr;
 use crate::alloc_util::{
-    AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER, CarrierPool,
-    Strategy, get_used_allctr_cpool, homecoming_carrier, is_sbc_blk_hdr,
+    AlcuAtag, AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
+    BlockscanCursor, CarrierPool, Strategy, get_used_allctr_cpool, homecoming_carrier,
+    is_sbc_blk_hdr, set_alloc_tag,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info, set_node_info};
 use crate::raw::WordView;
@@ -374,6 +375,8 @@ struct Slot {
     /// `allctr->thread_safe`: false for scheduler-owned instances (`1..=scheduler_instances`),
     /// true for instance 0, dirty instances, and non-thread-specific allocators.
     thread_safe: bool,
+    /// `ERTS_ALC_IS_CPOOL_ENABLED(allctr)`: immutable after instance creation.
+    cpool_enabled: bool,
     allctr: usize,
     state: OwnerCell,
 }
@@ -648,10 +651,12 @@ impl ThreadSpecificAllocators {
                 .enumerate()
                 .map(|(instance, allocator)| {
                     let allctr = allocator.owner_address();
+                    let cpool_enabled = allocator.cpool_enabled();
                     let ddq = DdHead::new(allocator.dd_tail());
                     Slot {
                         lock: parking_lot::Mutex::new(()),
                         thread_safe: !(1..=scheduler_instances).contains(&instance),
+                        cpool_enabled,
                         allctr,
                         state: OwnerCell(UnsafeCell::new(Instance {
                             ix: instance,
@@ -679,6 +684,39 @@ impl ThreadSpecificAllocators {
     /// Number of instances, including the shared global instance at index zero.
     pub fn instance_count(&self) -> usize {
         self.instances.len()
+    }
+
+    /// Whether this allocator owns scheduler-local instances (`ai->thr_spec`).
+    #[inline(always)]
+    pub(crate) fn is_thread_specific(&self) -> bool {
+        self.thread_specific
+    }
+
+    /// Initialize a yielding blockscan cursor for `instance` without acquiring `instance`'s lock
+    /// (immutable `allctr` owner address and `cpool_enabled` flag, matching `blockscan_dispatch`).
+    // Port of erts/emulator/beam/erl_alloc_util.c:7453-7465 (`blockscan_dispatch`), OTP-29.1.1.
+    pub(crate) fn init_blockscan(&self, instance: usize) -> Option<BlockscanCursor> {
+        let slot = self.instances.get(instance)?;
+        Some(BlockscanCursor::new(slot.allctr, slot.cpool_enabled))
+    }
+
+    /// Execute one yielding blockscan sweep tick on `instance`, locking iff `slot.thread_safe`
+    /// (`blockscan_lock_helper` / `blockscan_unlock_helper`).
+    // Port of erts/emulator/beam/erl_alloc_util.c:7298-7378
+    // (`blockscan_lock_helper`, `blockscan_sweep_{cpool,mbcs,sbcs}`), OTP-29.1.1.
+    pub(crate) fn blockscan_step_sweep(
+        &self,
+        instance: usize,
+        cursor: &mut BlockscanCursor,
+        exiting: bool,
+        visit: &mut impl FnMut(AlcuAtag, usize),
+        unscanned: &mut usize,
+    ) -> bool {
+        let slot = &self.instances[instance];
+        let mut guard = slot.lock_instance();
+        guard
+            .allocator
+            .blockscan_step_sweep(cursor, slot.thread_safe, exiting, visit, unscanned)
     }
 
     /// Whether this allocator uses delayed deallocations (`tspec->enabled && tspec->dd` in
@@ -719,7 +757,17 @@ impl ThreadSpecificAllocators {
         ix: usize,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let ptr = self.alloc_thr_spec(NOT_FIX, ix, size)?;
+        self.alloc_with_ptr_at_for(ErtsAlcType::UNDEF, ix, size)
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_with_ptr_at_for(
+        &self,
+        allocation_type: ErtsAlcType,
+        ix: usize,
+        size: usize,
+    ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
+        let ptr = self.alloc_thr_spec_for(allocation_type, NOT_FIX, ix, size)?;
         let handle = InstanceAllocation::from_payload(self.instance_for(ix), ptr, size);
         Ok((handle, ptr))
     }
@@ -739,6 +787,17 @@ impl ThreadSpecificAllocators {
         ix: usize,
         size: usize,
     ) -> Result<*mut u64, AllocError> {
+        self.alloc_thr_spec_for(ErtsAlcType::UNDEF, fix_ix, ix, size)
+    }
+
+    #[inline]
+    pub(crate) fn alloc_thr_spec_for(
+        &self,
+        allocation_type: ErtsAlcType,
+        fix_ix: usize,
+        ix: usize,
+        size: usize,
+    ) -> Result<*mut u64, AllocError> {
         let instance = self.instance_for(ix);
         debug_assert_eq!(instance, self.current_instance());
         let slot = &self.instances[instance];
@@ -747,7 +806,7 @@ impl ThreadSpecificAllocators {
             slot.drain_delayed(&mut state)?;
         }
         let Instance { allocator, fix, .. } = &mut *state;
-        if !fix.is_empty() {
+        let ptr = if !fix.is_empty() {
             let fix = fix.get_mut(fix_ix).ok_or(AllocError::InvalidAllocation)?;
             if fix.type_size == 0 {
                 fix.type_size = size;
@@ -756,14 +815,20 @@ impl ThreadSpecificAllocators {
                 return Err(AllocError::InvalidAllocation);
             }
             allocator.state_mut().inc_alloc_calls();
-            return if allocator.cpool_enabled() {
-                fix_cpool_alloc(allocator, fix_ix, fix, size)
+            if allocator.cpool_enabled() {
+                fix_cpool_alloc(allocator, fix_ix, fix, size)?
             } else {
-                fix_nocpool_alloc(allocator, fix, size)
-            };
+                fix_nocpool_alloc(allocator, fix, size)?
+            }
+        } else {
+            let blk = allocator.alloc_blk(size)?;
+            (blk + BLOCK_HEADER) as *mut u64
+        };
+        let atags = allocator.atags();
+        if atags != 0 {
+            set_alloc_tag(atags, ptr, allocation_type);
         }
-        let blk = allocator.alloc_blk(size)?;
-        Ok((blk + BLOCK_HEADER) as *mut u64)
+        Ok(ptr)
     }
 
     /// Resizes an allocation on its current carrier-owning instance.
@@ -833,9 +898,26 @@ impl ThreadSpecificAllocators {
         let resized = if used == pref.allctr {
             let result = state.allocator.realloc_busy(allocation, size, &mut busy);
             state.allocator.clear_busy_pool_carrier(busy);
-            result?
+            let resized = result?;
+            let atags = state.allocator.atags();
+            if atags != 0 {
+                set_alloc_tag(
+                    atags,
+                    resized.payload_address() as *mut u64,
+                    allocation_type,
+                );
+            }
+            resized
         } else {
             let resized = state.allocator.alloc(size)?;
+            let atags = state.allocator.atags();
+            if atags != 0 {
+                set_alloc_tag(
+                    atags,
+                    resized.payload_address() as *mut u64,
+                    allocation_type,
+                );
+            }
             drop(state);
             let copy = size.min(allocation.size());
             let source = WordView::new(allocation.payload_address() as *mut u64, copy.div_ceil(8));
@@ -1061,7 +1143,17 @@ impl ThreadSpecificAllocators {
         fix_ix: usize,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let ptr = self.alloc_thr_spec(fix_ix, ix, size)?;
+        self.fix_alloc_with_ptr_at_for(ErtsAlcType::from_fix_type_ix(fix_ix), ix, fix_ix, size)
+    }
+
+    pub(crate) fn fix_alloc_with_ptr_at_for(
+        &self,
+        allocation_type: ErtsAlcType,
+        ix: usize,
+        fix_ix: usize,
+        size: usize,
+    ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
+        let ptr = self.alloc_thr_spec_for(allocation_type, fix_ix, ix, size)?;
         let handle = InstanceAllocation::from_payload(self.instance_for(ix), ptr, size);
         Ok((handle, ptr))
     }
@@ -2888,7 +2980,8 @@ mod tests {
             sites,
             [
                 "erts_alcu_check_delayed_dealloc",
-                "alloc_thr_spec",
+                "blockscan_step_sweep",
+                "alloc_thr_spec_for",
                 "realloc_allocation",
                 "free_thr_spec",
                 "free_thr_pref",

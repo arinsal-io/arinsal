@@ -1,6 +1,7 @@
 //! `beam_disasm` shaped rendering for the operand cross-check.
 
-use arinsal_beam::{AllocKind, BeamFile, Instr, Operand};
+use arinsal_beam::{AllocKind, Instr, Operand};
+use arinsal_beamops::disasm::Disassembly as BeamFile;
 use std::{
     collections::HashMap,
     fs,
@@ -64,16 +65,9 @@ fn operand(arg: &Operand, beam: &BeamFile) -> Result<Term, String> {
         Operand::Label(n) => tagged("f", num(n)),
         Operand::Char(n) => tagged("integer", num(n)),
         Operand::Literal(n) => {
-            let bytes = &beam
-                .literals
-                .get(*n as usize)
-                .ok_or("literal index missing")?
-                .0;
-            tuple(vec![
-                atom("literal_etf"),
-                num(n),
-                Term::Binary(bytes.clone()),
-            ])
+            let literal = beam.literal(*n).ok_or("literal index missing")?;
+            let bytes = arinsal_etf::encode(&literal, Default::default());
+            tuple(vec![atom("literal_etf"), num(n), Term::Binary(bytes)])
         }
         Operand::List(items) => tagged("list", Term::List(operands(items, beam)?)),
         Operand::Alloc(items) => tagged(
@@ -104,17 +98,19 @@ fn operands(args: &[Operand], beam: &BeamFile) -> Result<Vec<Term>, String> {
 }
 fn extfunc(index: u64, beam: &BeamFile) -> Result<Term, String> {
     let import = beam
+        .beam
         .imports
+        .entries()
         .get(index as usize)
         .ok_or(format!("import {index} missing"))?;
     Ok(tuple(vec![
         atom("extfunc"),
         atom(
-            beam.atom(import.module_atom)
+            beam.atom_text(import.module)
                 .ok_or("import module missing")?,
         ),
         atom(
-            beam.atom(import.function_atom)
+            beam.atom_text(import.function)
                 .ok_or("import function missing")?,
         ),
         num(import.arity),
@@ -135,7 +131,7 @@ fn string(beam: &BeamFile, off: u64, len: u64) -> Result<Term, String> {
         .checked_add(len as usize)
         .ok_or("string range overflow")?;
     let bytes = beam
-        .strings
+        .strings()
         .get(start..end)
         .ok_or("string range outside StrT")?;
     Ok(tagged(
@@ -149,7 +145,7 @@ fn binary_string(beam: &BeamFile, off: u64, len: u64) -> Result<Term, String> {
         .checked_add(len as usize)
         .ok_or("string range overflow")?;
     let bytes = beam
-        .strings
+        .strings()
         .get(start..end)
         .ok_or("string range outside StrT")?;
     Ok(tagged("string", Term::Binary(bytes.to_vec())))
@@ -245,10 +241,12 @@ fn resolve(
             let arity = name[3..].parse::<usize>().map_err(|e| e.to_string())?;
             let bif_pos = usize::from(arity != 0);
             let import = beam
+                .beam
                 .imports
+                .entries()
                 .get(n(bif_pos)? as usize)
                 .ok_or("BIF import missing")?;
-            let bif_name = atom(beam.atom(import.function_atom).ok_or("BIF name missing")?);
+            let bif_name = atom(beam.atom_text(import.function).ok_or("BIF name missing")?);
             let fail = if arity == 0 { atom("nofail") } else { at(0)? };
             let args = (bif_pos + 1..bif_pos + 1 + arity)
                 .map(at)
@@ -261,11 +259,13 @@ fn resolve(
         "gc_bif1" | "gc_bif2" | "gc_bif3" => {
             let arity = name[6..].parse::<usize>().map_err(|e| e.to_string())?;
             let import = beam
+                .beam
                 .imports
+                .entries()
                 .get(n(2)? as usize)
                 .ok_or("GC BIF import missing")?;
             let bif_name = atom(
-                beam.atom(import.function_atom)
+                beam.atom_text(import.function)
                     .ok_or("GC BIF name missing")?,
             );
             let args = (3..3 + arity).map(at).collect::<Result<Vec<_>, _>>()?;
@@ -276,13 +276,18 @@ fn resolve(
         }
         "make_fun2" => {
             let old = n(0)? as usize;
-            let fun = beam.lambdas.get(old).ok_or("lambda missing")?;
+            let fun = beam
+                .beam
+                .lambdas
+                .entries()
+                .get(old)
+                .ok_or("lambda missing")?;
             instruction(
                 name,
                 vec![
                     tuple(vec![
-                        atom(&beam.module),
-                        atom(beam.atom(fun.function_atom).ok_or("lambda atom missing")?),
+                        atom(beam.module()),
+                        atom(beam.atom_text(fun.function).ok_or("lambda atom missing")?),
                         num(fun.arity),
                     ]),
                     num(old),
@@ -293,13 +298,18 @@ fn resolve(
         }
         "make_fun3" => {
             let old = n(0)? as usize;
-            let fun = beam.lambdas.get(old).ok_or("lambda missing")?;
+            let fun = beam
+                .beam
+                .lambdas
+                .entries()
+                .get(old)
+                .ok_or("lambda missing")?;
             instruction(
                 name,
                 vec![
                     tuple(vec![
-                        atom(&beam.module),
-                        atom(beam.atom(fun.function_atom).ok_or("lambda atom missing")?),
+                        atom(beam.module()),
+                        atom(beam.atom_text(fun.function).ok_or("lambda atom missing")?),
                         num(fun.arity),
                     ]),
                     num(old),
@@ -312,7 +322,12 @@ fn resolve(
         "call_fun2" => {
             let tag = match &a[0] {
                 Operand::U(old) => {
-                    let fun = beam.lambdas.get(*old as usize).ok_or("lambda missing")?;
+                    let fun = beam
+                        .beam
+                        .lambdas
+                        .entries()
+                        .get(*old as usize)
+                        .ok_or("lambda missing")?;
                     tagged("f", num(fun.label))
                 }
                 _ => at(0)?,
@@ -321,28 +336,26 @@ fn resolve(
         }
         "line" => {
             let index = n(0)?;
-            let items = beam.lines.as_ref().and_then(|lines| {
-                index
-                    .checked_sub(1)
-                    .and_then(|i| lines.items.get(i as usize))
-            });
+            let items = (index > 0)
+                .then(|| beam.beam.lines.items().get(index as usize))
+                .flatten();
             match items {
                 Some(item) => {
+                    let named;
                     let file = if item.name_index == 0 {
                         source
                     } else {
-                        beam.lines
-                            .as_ref()
-                            .and_then(|lines| lines.names.get(item.name_index as usize - 1))
-                            .map(String::as_str)
-                            .ok_or("line name missing")?
+                        named = beam
+                            .line_file(item.name_index as usize)
+                            .ok_or("line name missing")?;
+                        named.as_str()
                     };
                     instruction(
                         name,
                         vec![Term::List(vec![tuple(vec![
                             atom("location"),
                             Term::List(file.chars().map(|c| num(c as u32)).collect()),
-                            num(item.line),
+                            num(item.location),
                         ])])],
                     )
                 }
@@ -578,7 +591,7 @@ fn resolve(
 }
 
 fn source_name(beam: &BeamFile) -> String {
-    let Some(info) = &beam.compile_info else {
+    let Some(info) = beam.compile_info() else {
         return String::new();
     };
     let needle = b"source";
@@ -640,7 +653,7 @@ fn render(t: &Term) -> String {
 }
 
 pub(crate) fn functions(beam: &BeamFile) -> Result<Vec<String>, String> {
-    let code = &beam.code.instructions;
+    let code = &beam.code;
     let infos: Vec<usize> = code
         .iter()
         .enumerate()
@@ -667,7 +680,7 @@ pub(crate) fn functions(beam: &BeamFile) -> Result<Vec<String>, String> {
         };
         labels.insert(
             entry,
-            tuple(vec![atom(&beam.module), atom(name), num(arity)]),
+            tuple(vec![atom(beam.module()), atom(name), num(arity)]),
         );
     }
     let source = source_name(beam);
@@ -715,7 +728,7 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
         return Err("usage: arinsal disasm <file.beam> [--format erl]".into());
     }
     let bytes = fs::read(files[0]).map_err(|e| e.to_string())?;
-    let beam = arinsal_beam::parse(&bytes).map_err(|e| e.to_string())?;
+    let beam = arinsal_beamops::disasm::read(&bytes)?;
     let terms = functions(&beam)?;
     let rendered =
         std::env::temp_dir().join(format!("arinsal-disasm-render-{}.erl", std::process::id()));
@@ -817,7 +830,7 @@ fn check_all(dirs: &[String]) -> Result<(), String> {
     for (index, path) in paths.iter().enumerate() {
         let result = fs::read(path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| arinsal_beam::parse(&bytes).map_err(|e| e.to_string()))
+            .and_then(|bytes| arinsal_beamops::disasm::read(&bytes))
             .and_then(|beam| functions(&beam));
         match result {
             Ok(lines) => fs::write(

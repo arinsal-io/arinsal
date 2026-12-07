@@ -267,10 +267,11 @@ pub(crate) struct Callbacks {
 /// or one of the static drivers of `erts_init_io`. Drivers are allocated by
 /// `erts_add_driver_entry` and freed by `remove_driver_entry` or, for a dynamically loaded
 /// driver, by `ddll_no_more_references`; ports refer to them through [`io::DriverPtr`].
+#[repr(C)]
 pub struct Driver {
+    name_atom: arinsal_term::Atom,
     /// `next` and `prev`, protected by `erts_driver_list_lock`.
     links: io::ListCell<io::DriverLinks>,
-    name_atom: arinsal_term::Atom,
     name: Box<[u8]>,
     flags: i32,
     pub(crate) callbacks: Callbacks,
@@ -642,6 +643,9 @@ const SFLG_CLOSING: u32 = 128;
 const SFLG_HALT: u32 = 256;
 /// `ERTS_PORT_SFLG_SEND_CLOSED`: termination must acknowledge a close from the connected process.
 const SFLG_SEND_CLOSED: u32 = 512;
+/// `ERTS_PORT_SFLG_CHECK_FD_CLEANUP`: `driver_select` deselected a scheduler-pollset fd while
+/// its `ready_input` task was executing (erl_check_io.c:1173, erl_port_task.c:595).
+const SFLG_CHECK_FD_CLEANUP: u32 = 1 << 10;
 
 /// `ERTS_PORT_SFLGS_DEAD`, using the driver's inverse STARTED bit for INITIALIZING.
 pub const SFLGS_DEAD: u32 = SFLG_STARTED | SFLG_FREE;
@@ -653,10 +657,13 @@ pub const SFLGS_INVALID_LOOKUP: u32 = SFLGS_DEAD | SFLG_EXITING | SFLG_CLOSING;
 /// `common.refc` ([`PortRef`]).
 // Port of erts/emulator/beam/erl_port.h:146 (struct _erl_drv_port) and erl_ptab.h:79
 // (ErtsPTabElementCommon), OTP-29.1.1.
+#[repr(C)]
 pub struct Port {
     // --- common (ErtsPTabElementCommon) ---
     /// `prt->common.id`.
     id: AtomicU64,
+    /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
+    driver: io::DriverPtr,
     /// `prt->common.timer`.
     timer: AtomicU64,
     /// `prt->common.u.alive.started_interval`.
@@ -700,8 +707,6 @@ pub struct Port {
     queue: PortLocked<Option<std::pin::Pin<Box<ErtsIOQueue>>>>,
     /// `open_port` name (`prt->name`), initialized by `create_port`.
     name: Box<str>,
-    /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
-    driver: io::DriverPtr,
     drv_data: AtomicUsize,
     os_pid: AtomicI64,
     state: AtomicU32,
@@ -723,6 +728,22 @@ pub struct Port {
     /// The busy message queue is disabled (`prt->bpq` is NULL).
     bpq_off: std::sync::atomic::AtomicBool,
 }
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(Driver, name_atom)
+            == std::mem::offset_of!(arinsal_erts_process::ErtsDriverHead, name_atom)
+    );
+    assert!(
+        std::mem::offset_of!(Port, id)
+            == std::mem::offset_of!(arinsal_erts_process::ErtsPortHead, id)
+    );
+    assert!(
+        std::mem::offset_of!(Port, driver)
+            == std::mem::offset_of!(arinsal_erts_process::ErtsPortHead, drv_ptr)
+    );
+    assert!(std::mem::size_of::<io::DriverPtr>() == std::mem::size_of::<*const ()>());
+};
 
 /// `ErtsPrtSD`, allocated only when a port-specific value is first set.
 // Port of erts/emulator/beam/erl_port.h:116-123, OTP-29.1.1.
@@ -994,6 +1015,23 @@ impl Port {
         self.bytes_out.load(Ordering::Relaxed)
     }
 
+    /// `erts_atomic32_read_bor_nob(&prt->state, ERTS_PORT_SFLG_CHECK_FD_CLEANUP)`
+    /// (erl_check_io.c:1173).
+    pub(crate) fn set_check_fd_cleanup(&self) {
+        self.state
+            .fetch_or(SFLG_CHECK_FD_CLEANUP, Ordering::Relaxed);
+    }
+
+    /// Check and clear `ERTS_PORT_SFLG_CHECK_FD_CLEANUP` (erl_port_task.c:595-598).
+    pub(crate) fn check_fd_cleanup_flag(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & SFLG_CHECK_FD_CLEANUP != 0
+    }
+
+    pub(crate) fn clear_check_fd_cleanup(&self) {
+        self.state
+            .fetch_and(!SFLG_CHECK_FD_CLEANUP, Ordering::Relaxed);
+    }
+
     /// Consume the pending close acknowledgement before termination removes the port.
     // Port of erts/emulator/beam/io.c (terminate_port), OTP-29.1.1.
     pub fn take_send_closed(&self) -> bool {
@@ -1015,6 +1053,13 @@ impl Port {
     /// `prt->drv_ptr`.
     pub fn drv_ptr(&self) -> io::DriverPtr {
         self.driver
+    }
+
+    /// Pointer to this port's `ErtsPortHead` prefix for `esdp->current_port`.
+    // Port of erts/emulator/beam/erl_process.h:705 (`ErtsSchedulerData_.current_port`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn as_port_head(&self) -> *const arinsal_erts_process::ErtsPortHead {
+        std::ptr::from_ref(self).cast()
     }
 
     /// Caller during a callback as pid data, zero otherwise (`prt->caller`).
@@ -1178,7 +1223,9 @@ impl Port {
             flags |= SFLG_LINEBUF_IO;
             self.with_cold(|cold| cold.linebuf = Some(LineBuf::new(size)));
         }
-        self.state.fetch_or(flags, Ordering::AcqRel);
+        if flags != 0 {
+            self.state.fetch_or(flags, Ordering::AcqRel);
+        }
     }
 
     /// `sizeof(LineBuf) + prt->linebuf->ovsiz` when `{line, N}` is active, else 0.

@@ -18,7 +18,6 @@ use crate::natives::erl_process::{
 use crate::proc_create::{AliasMode, ProcessMonitor};
 use crate::{ERTS_PROC_LOCK_MAIN, Pid};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::message::sigtag;
 use arinsal_term::{
     AtomEncoding, AtomError, Term, TermBuilder, TermKind, atoms, cmp_exact, global_atoms, make_hash,
 };
@@ -259,85 +258,119 @@ pub(crate) extern "C" fn bump_reductions_1(c_p: *mut ProcessHeader, reg: *mut u6
 }
 
 /// `monitor/2`.
-// Port of erts/emulator/beam/bif.c (monitor_2), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:1030 (monitor_2), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    monitor(p, &args).word()
+    monitor(p, args[0], args[1], 0, None).word()
 }
 
 /// `monitor/3`.
-// Port of erts/emulator/beam/bif.c (monitor_3), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:1036 (monitor_3), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    monitor(p, &args).word()
+    let Some((add_oflags, tag)) = crate::signals::monitor_opts_flags(args[2]) else {
+        return badarg_ext(p, Term::atom(atoms::BADOPT)).word();
+    };
+    monitor(p, args[0], args[1], add_oflags, tag).word()
 }
 
 /// `demonitor/1`.
-// Port of erts/emulator/beam/bif.c (demonitor_1), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:598 (demonitor_1), OTP-29.1.1.
 pub(crate) extern "C" fn demonitor_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    demonitor(p, &args).word()
+    match erts_demonitor(p, args[0]) {
+        Ok(_) => Term::atom(atoms::TRUE).word(),
+        Err(()) => erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word(),
+    }
 }
 
 /// `demonitor/2`.
-// Port of erts/emulator/beam/bif.c (demonitor_2), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:613 (demonitor_2), OTP-29.1.1.
 pub(crate) extern "C" fn demonitor_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    demonitor(p, &args).word()
+    let Some((flush, info)) = crate::signals::demonitor_flags(args[1]) else {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word();
+    };
+    let (was_active, multi) = match erts_demonitor(p, args[0]) {
+        Ok(state) => state,
+        Err(()) => {
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word();
+        }
+    };
+    let result = Term::atom(if info && !was_active {
+        atoms::FALSE
+    } else {
+        atoms::TRUE
+    });
+    if flush && (!was_active || multi) {
+        return crate::signals::flush_monitor_trap(p, args[0], multi, result).word();
+    }
+    result.word()
 }
 
 /// `monitor(Type, Item [, Opts])`: `erts_monitor_opts` for `monitor/3`, then the type arms.
-// Port of erts/emulator/beam/bif.c (monitor_3: erts_monitor_opts, am_badopt; monitor),
-// OTP-29.1.1.
-fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    let (tag, alias_mode, priority) = if args.len() == 3 {
-        let Some(opts) = crate::signals::monitor_options(args) else {
-            return badarg_ext(p, Term::atom(atoms::BADOPT));
-        };
-        opts
-    } else {
-        (None, None, false)
-    };
-    let (kind, target) = (args[0], args[1]);
-    let Some(me) = p.process().self_pid() else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
+// Port of erts/emulator/beam/bif.c:758 (monitor), OTP-29.1.1.
+fn monitor(
+    p: &mut crate::CP<'_>,
+    kind: Term,
+    target: Term,
+    add_oflags: u32,
+    tag: Option<Term>,
+) -> Term {
     if kind == Term::atom(atoms::PROCESS) {
         // `is_internal_pid`, then `is_atom` (a local name).
         if let Some(pid) = Pid::from_term(target) {
-            return monitor_process(p, Some(pid), Term::NIL, target, (tag, alias_mode, priority));
+            return monitor_process(p, Some(pid), Term::NIL, target, add_oflags, tag);
         }
-        if let Some(name) = target.as_atom() {
-            let pid = crate::register::whereis_proc(Some(p.process()), name);
-            return monitor_process(p, pid, target, target, (tag, alias_mode, priority));
-        }
-        // `is_external_pid` or `{Name, Node}` of another node: the distribution.
-        if let Some(dep) = crate::dist::monitor_dist_entry(target) {
-            return crate::dist::monitor_remote(p, args, dep);
-        }
-        // `{Name, Node}` of this node is a local name.
-        if let Some((name, _node)) = crate::dist::name_node_tuple(target) {
-            let pid = crate::register::whereis_proc(Some(p.process()), name);
-            return monitor_process(
-                p,
-                pid,
-                Term::atom(name),
-                target,
-                (tag, alias_mode, priority),
-            );
-        }
-        // A pid of another incarnation of this node never matches a live process.
-        if target.classify() == arinsal_term::TermKind::Pid {
-            return monitor_process(p, None, Term::NIL, target, (tag, alias_mode, priority));
-        }
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+        return monitor_process_other(p, target, add_oflags, tag);
     }
+    monitor_non_process(p, kind, target, add_oflags, tag)
+}
+
+#[cold]
+#[inline(never)]
+fn monitor_process_other(
+    p: &mut crate::CP<'_>,
+    target: Term,
+    add_oflags: u32,
+    tag: Option<Term>,
+) -> Term {
+    if let Some(name) = target.as_atom() {
+        let pid = crate::register::whereis_proc(Some(p.process()), name);
+        return monitor_process(p, pid, target, target, add_oflags, tag);
+    }
+    // `is_external_pid` or `{Name, Node}` of another node: the distribution.
+    if let Some(dep) = crate::dist::monitor_dist_entry(target) {
+        return crate::dist::monitor_remote(p, target, add_oflags, tag, dep);
+    }
+    // `{Name, Node}` of this node is a local name.
+    if let Some((name, _node)) = crate::dist::name_node_tuple(target) {
+        let pid = crate::register::whereis_proc(Some(p.process()), name);
+        return monitor_process(p, pid, Term::atom(name), target, add_oflags, tag);
+    }
+    // A pid of another incarnation of this node never matches a live process.
+    if target.classify() == arinsal_term::TermKind::Pid {
+        return monitor_process(p, None, Term::NIL, target, add_oflags, tag);
+    }
+    erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
+}
+
+#[cold]
+#[inline(never)]
+fn monitor_non_process(
+    p: &mut crate::CP<'_>,
+    kind: Term,
+    target: Term,
+    add_oflags: u32,
+    tag: Option<Term>,
+) -> Term {
+    let me = p.process().pid();
     if kind == Term::atom(atoms::PORT) {
-        return crate::signals::monitor_port(p, me, target, tag, alias_mode);
+        return crate::signals::monitor_port(p, me, target, add_oflags, tag);
     }
     if kind == Term::atom(atoms::TIME_OFFSET) {
         // Port of erts/emulator/beam/bif.c:952-964 (monitor, am_time_offset) and
@@ -345,17 +378,15 @@ fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         if target != Term::atom(atoms::CLOCK_SERVICE) {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
-        let ref_term = if alias_mode.is_some() {
+        let ref_term = if add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0 {
             crate::natives::erl_bif_unique::erts_make_pid_ref(p)
         } else {
             crate::natives::erl_bif_unique::erts_make_ref(p)
         };
-        let (origin, target_half) = ProcessMonitor::create(
+        let (origin, target_half) = ProcessMonitor::create_with_oflags(
             node_type::MONITOR_TIME_OFFSET,
-            prio_ml(
-                crate::proc_create::monitor_reference(ref_term, alias_mode, false),
-                priority,
-            ),
+            ref_term,
+            add_oflags,
             me.into(),
             target,
             Term::NIL,
@@ -363,7 +394,7 @@ fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         );
         p.monitors_mut().insert(origin);
         crate::natives::erl_time_sup::erts_monitor_time_offset(target_half);
-        if priority {
+        if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
             p.prio_item_added(crate::receive::PrioItemType::Monitor);
         }
         return ref_term;
@@ -374,17 +405,19 @@ fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
 /// The `local_process` arm of `monitor`: one `erts_monitor_create` for both halves, the origin
 /// into `ERTS_P_MONITORS(c_p)`, the target half sent by `erts_proc_sig_send_monitor`; a target
 /// that does not exist gets the `noproc` DOWN.
-// Port of erts/emulator/beam/bif.c (monitor: local_process) and erl_proc_sig_queue.c
+// Port of erts/emulator/beam/bif.c:779 (monitor: local_process) and erl_proc_sig_queue.c:2954
 // (erts_proc_sig_send_monitor), OTP-29.1.1.
+#[inline]
 fn monitor_process(
     p: &mut crate::CP<'_>,
     pid: Option<Pid>,
     name: Term,
     target: Term,
-    (tag, alias_mode, priority): (Option<Term>, Option<AliasMode>, bool),
+    add_oflags: u32,
+    tag: Option<Term>,
 ) -> Term {
     let me = p.process().pid();
-    let ref_term = if alias_mode.is_some() {
+    let ref_term = if add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0 {
         crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
         crate::natives::erl_bif_unique::erts_make_ref(p)
@@ -396,44 +429,29 @@ fn monitor_process(
     // `erts_proc_sig_send_monitor(c_p, ...)` keeps both `c_p` and its scheduler data at the
     // proc_queue_signal call, where a normal scheduler holds the monitor as pending_signal.
     if let Some(pid) = pid {
-        let (origin, target_half) = ProcessMonitor::create(
+        let (origin, target_half) = ProcessMonitor::create_with_oflags(
             node_type::MONITOR_PROC,
-            prio_ml(
-                crate::proc_create::monitor_reference(ref_term, alias_mode, false),
-                priority,
-            ),
+            ref_term,
+            add_oflags,
             me.into(),
             pid.into(),
             name,
             crate::signals::monitor_tag(tag),
         );
         p.monitors_mut().insert(origin);
-        // The target half is the signal node itself.
-        let node = crate::proc_create::ProcessMonitorData::half_signal(target_half);
-        let sent =
-            crate::erts_proc_sig_send_signal_node(p.process(), pid, node, sigtag::OP_MONITOR);
-        match sent {
+        match crate::erts_proc_sig_send_monitor(p.process(), pid, target_half) {
             Ok(()) => {
-                if priority {
+                if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
                     // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
                     p.prio_item_added(crate::receive::PrioItemType::Monitor);
                 }
             }
-            Err(error) => {
-                let (cause, signal) = error.into_parts();
-                if cause != crate::Error::NoProcess {
-                    return erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT);
-                }
-                let crate::Signal::Monitor { half } = signal else {
-                    unreachable!("rejected monitor send returns its target half");
-                };
+            Err(half) => {
                 crate::signals::send_noproc_down_half(p, me, pid, half);
             }
         }
     } else {
-        crate::signals::send_noproc_down(
-            p, me, ref_term, name, pid, target, tag, alias_mode, priority,
-        );
+        crate::signals::send_noproc_down(p, me, ref_term, name, pid, target, add_oflags, tag);
     }
     ref_term
 }
@@ -451,54 +469,27 @@ pub(crate) fn prio_ml(
     }
 }
 
-/// `demonitor(Ref [, Opts])`: the option list walked in place, then `demonitor` by the type
-/// of the origin found in `ERTS_P_MONITORS(c_p)`; a flush of a monitor already gone traps to
-/// `erts_internal:flush_monitor_messages/3`.
-// Port of erts/emulator/beam/bif.c (demonitor, demonitor_1, demonitor_2), OTP-29.1.1.
-fn demonitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    let reference = args[0];
-    let (flush, info) = match args.get(1) {
-        Some(options) => {
-            let Some(flags) = crate::signals::demonitor_flags(*options) else {
-                return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-            };
-            flags
-        }
-        None => (false, false),
-    };
-    let (was_active, multi) = match erts_demonitor(p, reference) {
-        Ok(state) => state,
-        Err(()) => {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-        }
-    };
-    // demonitor_1 returns `true` either way; demonitor_2 `false` for `am_false` with `info`.
-    let result = Term::atom(if info && !was_active {
-        atoms::FALSE
+#[cold]
+#[inline(never)]
+fn demonitor_non_internal_ref(reference: Term) -> Result<(bool, bool), ()> {
+    if reference.classify() == arinsal_term::TermKind::Ref
+        && crate::dist::ctl_is_this_node(reference)
+    {
+        Ok((false, false))
     } else {
-        atoms::TRUE
-    });
-    if flush && (!was_active || multi) {
-        return crate::signals::flush_monitor_trap(p, reference, multi, result);
+        Err(())
     }
-    result
 }
 
 /// bif.c `demonitor(c_p, ref, multip)`: `Ok((true, multi))` for `am_true`,
 /// `Ok((false, false))` for `am_false`, `Err` for `am_badarg`.
-// Port of erts/emulator/beam/bif.c (demonitor), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:437 (demonitor), OTP-29.1.1.
 fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(bool, bool), ()> {
-    if reference.local_ref_numbers().is_none() {
-        // A magic reference is internal but never a monitor key; an external reference of
-        // this node is `am_false`, any other term `am_badarg`.
-        return if reference.is_magic_ref()
-            || (reference.classify() == arinsal_term::TermKind::Ref
-                && crate::dist::ctl_is_this_node(reference))
-        {
-            Ok((false, false))
-        } else {
-            Err(())
-        };
+    if !reference.is_internal_ref() {
+        return demonitor_non_internal_ref(reference);
+    }
+    if reference.is_magic_ref() {
+        return Ok((false, false));
     }
     let me = p.process().pid();
     let mon = match p.monitors_mut().demonitor_delete(reference, me.into()) {

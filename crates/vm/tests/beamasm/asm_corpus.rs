@@ -87,7 +87,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
     for path in &paths {
         let bytes =
             std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let beam = arinsal_beam::parse(&bytes)
+        let beam = arinsal_beamops::disasm::read(&bytes)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         match compile_module(&bytes, global_assembler()) {
             Ok(compiled) => {
@@ -97,7 +97,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
                 *reason_counts
                     .entry(format!("compile error: {error}"))
                     .or_default() += 1;
-                issues.push(format!("{}: emitter/compile error: {error}", beam.module));
+                issues.push(format!("{}: emitter/compile error: {error}", beam.module()));
             }
         }
     }
@@ -201,8 +201,8 @@ fn beamasm_compile_time_per_module() {
         total_bytes += bytes.len();
         #[cfg(feature = "bench-alloc-count")]
         {
-            let beam = arinsal_beam::parse(&bytes).unwrap();
-            total_raw_ops += beam.code.instructions.len();
+            let beam = arinsal_beamops::disasm::read(&bytes).unwrap();
+            total_raw_ops += beam.code.len();
         }
         #[cfg(feature = "bench-alloc-count")]
         let allocation_region = Region::new(GLOBAL_ALLOCATOR);

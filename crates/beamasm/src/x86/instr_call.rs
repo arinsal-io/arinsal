@@ -69,7 +69,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:47-80 (emit_return_do), OTP-29.1.1.
     pub fn emit_return_do(&mut self, set_i: bool) -> Result<(), AsmError> {
         self.asm.emit_leave_frame()?;
-        if set_i {
+        if set_i || arinsal_alloc::erts_alcu_enable_code_atags() {
             self.asm.emit(|e| e.mov_rm(ARG3, qword_ptr(E, 0)))?;
             self.asm
                 .emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3))?;

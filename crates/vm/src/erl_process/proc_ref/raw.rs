@@ -1502,8 +1502,7 @@ pub(crate) fn current_process_held(
 ) -> (crate::ProcPtr, HeldMainLock) {
     debug_assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
     let current = esdp
-        .current_process
-        .get()
+        .current_process()
         .expect("erts_schedule: p is esdp->current_process");
     debug_assert!(
         std::ptr::eq(current.task_ptr(), p),

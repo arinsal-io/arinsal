@@ -361,7 +361,8 @@ impl PortTable {
         let list = self.list.read();
         let remove = || {
             raw::unpublish_port(self.slot_at(index), port);
-            self.ids.release(internal_port_data(id));
+            self.ids
+                .release(self.ids.layout().pixdata2data(id.tagged_word() >> 4));
         };
         if list.has_invocations() {
             drop(list);
@@ -1403,7 +1404,9 @@ fn open_driver_port(
             crate::drv::BUSY_MSGQ_DISABLED,
         );
     }
-    drv_port.set_parallelism(io.parallelism);
+    if io.parallelism {
+        drv_port.set_parallelism(true);
+    }
     // Port of erts/emulator/beam/io.c (erts_open_driver, create_port): the port is created
     // locked, and erts_internal_open_port_2 releases it only after the opener is linked,
     // `async_open_port` is set and the opener's save pointer is at the end of its queue. No
@@ -1415,11 +1418,12 @@ fn open_driver_port(
         };
         crate::trace::port_opened(drv_port);
         // Port of io.c (erts_open_driver): the open trace follows publication and precedes start.
-        if crate::trace::port_trace_enabled(port_id, crate::trace::PORTS)
+        if crate::trace::is_port_handle_traced_fl(drv_port, crate::trace::PORTS)
             && let Some(caller) = caller.to_term()
         {
-            crate::trace::emit_port_event(
-                port_id,
+            crate::trace::emit_port_event_scoped(
+                drv_port,
+                drv_port.scheduler(),
                 crate::trace::PORTS,
                 "open",
                 &[
@@ -1466,11 +1470,12 @@ fn open_driver_port(
         drv_port.set_io_flags(io.binary, io.eof, io.line);
         // Port of erts/emulator/beam/erl_bif_port.c:1123-1124: open_port emits getting_linked
         // after erts_open_driver succeeds.
-        if crate::trace::port_trace_enabled(port_id, crate::trace::PORTS)
+        if crate::trace::is_port_handle_traced_fl(drv_port, crate::trace::PORTS)
             && let Some(caller) = caller.to_term()
         {
-            crate::trace::emit_port_event(
-                port_id,
+            crate::trace::emit_port_event_scoped(
+                drv_port,
+                drv_port.scheduler(),
                 crate::trace::PORTS,
                 "getting_linked",
                 &[caller],
@@ -2093,11 +2098,11 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
 // Port of erts/emulator/beam/io.c:1508 (trace_port_receive command), OTP-29.1.1.
 pub(crate) fn trace_command_received(
     caller: Pid,
-    id: Term,
+    handle: &Port,
     pieces: &[crate::drv::IoPiece<'_>],
     outputv_segments: Option<Vec<Vec<u8>>>,
 ) {
-    if !crate::trace::port_trace_enabled(id, crate::trace::RECEIVE) {
+    if !crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
         return;
     }
     let Some(caller) = caller.to_term() else {
@@ -2129,11 +2134,17 @@ pub(crate) fn trace_command_received(
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, command]) else {
         return;
     };
-    crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
+    crate::trace::emit_port_event_scoped(
+        handle,
+        handle.scheduler(),
+        crate::trace::RECEIVE,
+        "receive",
+        &[event],
+    );
 }
 
-fn trace_port_receive_term(caller: Pid, id: Term, message: Term) {
-    if !crate::trace::port_trace_enabled(id, crate::trace::RECEIVE) {
+fn trace_port_receive_term(caller: Pid, handle: &Port, message: Term) {
+    if !crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
         return;
     }
     let Some(caller) = caller.to_term() else {
@@ -2144,14 +2155,33 @@ fn trace_port_receive_term(caller: Pid, id: Term, message: Term) {
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, message]) else {
         return;
     };
-    crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
+    crate::trace::emit_port_event_scoped(
+        handle,
+        handle.scheduler(),
+        crate::trace::RECEIVE,
+        "receive",
+        &[event],
+    );
 }
 
 /// `trace_port_receive(prt, caller, Name, Index, Data)` (erl_trace.c) without a process.
-fn trace_port_receive_indexed_rt(caller: Pid, id: Term, name: &str, index: u32, data: &[u8]) {
-    if !crate::trace::port_trace_enabled(id, crate::trace::RECEIVE) {
+#[inline]
+fn trace_port_receive_indexed_rt(caller: Pid, handle: &Port, name: &str, index: u32, data: &[u8]) {
+    if !crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
         return;
     }
+    trace_port_receive_indexed_rt_slow(caller, handle, name, index, data);
+}
+
+#[cold]
+#[inline(never)]
+fn trace_port_receive_indexed_rt_slow(
+    caller: Pid,
+    handle: &Port,
+    name: &str,
+    index: u32,
+    data: &[u8],
+) {
     let Some(caller) = caller.to_term() else {
         return;
     };
@@ -2168,7 +2198,13 @@ fn trace_port_receive_indexed_rt(caller: Pid, id: Term, name: &str, index: u32, 
     let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, message]) else {
         return;
     };
-    crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
+    crate::trace::emit_port_event_scoped(
+        handle,
+        handle.scheduler(),
+        crate::trace::RECEIVE,
+        "receive",
+        &[event],
+    );
 }
 
 // Port of erts/emulator/beam/io.c:209 (kill_port), OTP-29.1.1.
@@ -2364,7 +2400,7 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
         let mut heap = VecHeap::new();
         let message =
             TermBuilder::new(&mut heap).tuple2(Term::atom(arinsal_term::atoms::CONNECT), to.into());
-        trace_port_receive_term(from, id, message);
+        trace_port_receive_term(from, handle, message);
     }
     if bang {
         handle.set_connected(to.data());
@@ -2473,7 +2509,14 @@ fn port_unlink(handle: &Port, operation: UnlinkOp) {
 fn send_unlink_ack(port: Term, operation: UnlinkOp) {
     let (to, _) = operation.fields();
     let ack = operation.into_ack_signal::<MonitorInfo, OriginMonitor, crate::Event>(port);
-    let _ = crate::proc_queue_signal(None, port, Pid::from_internal(to), ack);
+    let _ = crate::proc_queue_signal(
+        None,
+        port,
+        Pid::from_internal(to),
+        ack,
+        false,
+        arinsal_term::message::sigtag::OP_UNLINK_ACK,
+    );
 }
 
 // Port of erts/emulator/beam/io.c (unlink_proc) and erl_proc_sig_queue.c
@@ -2493,7 +2536,16 @@ fn unlink_proc(handle: &Port, pid: Pid) {
         }
         let operation = UnlinkOp::new(handle.id(), id)
             .into_signal::<MonitorInfo, OriginMonitor, crate::Event>(false);
-        if crate::proc_queue_signal(None, handle.id(), pid, operation).is_ok() {
+        if crate::proc_queue_signal(
+            None,
+            handle.id(),
+            pid,
+            operation,
+            false,
+            arinsal_term::message::sigtag::OP_UNLINK,
+        )
+        .is_ok()
+        {
             link.set_unlinking(id);
         } else {
             links.remove(pid.into());

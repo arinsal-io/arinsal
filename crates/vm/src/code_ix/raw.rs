@@ -579,6 +579,20 @@ pub(crate) fn code_header_line_table(hdr: usize) -> usize {
     unsafe { (*(hdr as *const BeamCodeHeader)).line_table }
 }
 
+/// `check_is_nifable`: `are_nifs` is null when no function starts with `nif_start`, and then
+/// every function may become a NIF.
+// Port of erts/emulator/beam/erl_nif.c:4700-4704 (check_is_nifable), OTP-29.1.1.
+pub(crate) fn check_is_nifable(hdr: usize, func_ix: usize) -> bool {
+    // SAFETY: `hdr` is the start of a registered `Range`, as for [`code_header_functions`];
+    // `are_nifs` is null or the `num_functions` bytes `beam_load_finalize_code` moved to it.
+    unsafe {
+        let header = &*(hdr as *const BeamCodeHeader);
+        debug_assert!(func_ix < header.num_functions as usize);
+        let are_nifs = header.are_nifs as *const u8;
+        are_nifs.is_null() || *are_nifs.add(func_ix) != 0
+    }
+}
+
 /// `hdr->coverage_mode`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (coverage_mode), OTP-29.1.1.
 #[cfg(target_arch = "aarch64")]

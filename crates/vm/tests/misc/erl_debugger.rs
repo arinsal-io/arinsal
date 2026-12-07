@@ -108,9 +108,9 @@ fn erl_debugger_line_metadata_loads_from_beam_debug_info() {
         )
         .expect("compile OTP debug-line fixture");
     let mut vm = crate::common::node();
-    let parsed = arinsal_beam::parse(&beam).expect("parse compiled BEAM");
-    let (mut module, _) = arinsal_loader::load_native(&parsed).expect("load debug-line fixture");
-    arinsal_loader::set_native_debug_lines(&mut module, &parsed);
+    let parsed = crate::common::read_beam(&vm, &beam);
+    let mut module = arinsal_loader::load_native(&parsed.beam).expect("load debug-line fixture");
+    arinsal_loader::set_native_debug_lines(&mut module, &parsed.beam, parsed.bytes());
     assert!(module.line_breakpoints_supported);
     assert!(
         module

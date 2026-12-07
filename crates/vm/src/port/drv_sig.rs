@@ -289,7 +289,7 @@ fn call_driver_output(
             CommandData::Flat(_) => None,
         };
         let tracer = if bang { from } else { caller.unwrap_or(from) };
-        trace_command_received(tracer, handle.id(), &views, segments);
+        trace_command_received(tracer, handle, &views, segments);
     }
     let caller_data = caller.map_or(INVALID_CALLER, caller_data);
     match data {
@@ -651,14 +651,19 @@ fn call_driver_control(
     bytes: &[u8],
 ) -> Option<crate::drv::ControlReply> {
     let id = drv.id();
-    trace_port_receive_indexed_rt(caller, id, "control", op, bytes);
-    let started = std::time::Instant::now();
+    trace_port_receive_indexed_rt(caller, drv, "control", op, bytes);
+    let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
+        .load(Ordering::Relaxed)
+        != 0)
+        .then(std::time::Instant::now);
     let reply = drv.control(op, bytes, caller_data(caller));
-    crate::natives::erts_debug::after_port_task(
-        id,
-        "proc_sig",
-        started.elapsed().as_nanos() as u64,
-    );
+    if let Some(started) = started {
+        crate::natives::erts_debug::after_port_task(
+            id,
+            "proc_sig",
+            started.elapsed().as_nanos() as u64,
+        );
+    }
     let reply = reply?;
     let handle = drv;
     if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
@@ -826,7 +831,7 @@ fn call_driver_call(
     op: u32,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    trace_port_receive_indexed_rt(caller, handle.id(), "call", op, bytes);
+    trace_port_receive_indexed_rt(caller, handle, "call", op, bytes);
     let reply = drv.call(op, bytes, caller_data(caller))?;
     if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
         let mut heap = VecHeap::new();
@@ -974,8 +979,8 @@ fn deliver_exit(
     {
         return false;
     }
-    if trace_close {
-        trace_close_receive(id, from);
+    if trace_close && crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+        trace_close_receive(handle, from);
     }
     // io.c:3841 (erts_deliver_port_exit): links and monitors first, then
     // terminate_port runs `stop`, whose output still reaches the connected process.
@@ -983,7 +988,9 @@ fn deliver_exit(
 }
 
 /// `trace_port_receive(prt, from, am_close)` (io.c:2196).
-fn trace_close_receive(id: Term, from: Pid) {
+#[cold]
+#[inline(never)]
+fn trace_close_receive(handle: &Port, from: Pid) {
     let Some(caller) = from.to_term() else {
         return;
     };
@@ -991,7 +998,13 @@ fn trace_close_receive(id: Term, from: Pid) {
     if let Ok(event) =
         TermBuilder::new(&mut heap).tuple(&[caller, Term::atom(arinsal_term::atoms::CLOSE)])
     {
-        crate::trace::emit_port_event(id, crate::trace::RECEIVE, "receive", &[event]);
+        crate::trace::emit_port_event_scoped(
+            handle,
+            handle.scheduler(),
+            crate::trace::RECEIVE,
+            "receive",
+            &[event],
+        );
     }
 }
 

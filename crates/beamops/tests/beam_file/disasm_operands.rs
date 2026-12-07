@@ -1,6 +1,6 @@
 //! Whole-installation operand differential test against OTP's `beam_disasm`.
 
-#[path = "../../erl_main/src/disasm.rs"]
+#[path = "../../../erl_main/src/disasm.rs"]
 mod disasm;
 
 #[test]
@@ -36,5 +36,6 @@ fn all_installed_modules_match_beam_disasm_operands() {
         eprintln!("OTP 29.1.1 absent; skipping operand differential test");
         return;
     }
+    crate::common::init_test_runtime();
     disasm::command(&["--check-all".into()]).unwrap();
 }

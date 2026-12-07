@@ -168,6 +168,96 @@ impl CarrierPool {
             }
         }
     }
+
+    /// Yielding carrier-pool walk for `blockscan_sweep_cpool`.
+    ///
+    /// Restores/unlinks any previous dummy cursor carrier, scans owned pooled carriers under
+    /// `ERTS_CRR_ALCTR_FLG_BUSY` until `reductions <= 0` or `sentinel` is reached, and links
+    /// the current dummy cursor carrier after the last scanned carrier when yielding mid-pool.
+    /// Returns `true` if yielded mid-pool (caller should re-enter `SweepCpool`), `false` if
+    /// the pool sweep completed or was aborted because `exiting` is set.
+    // Port of erts/emulator/beam/erl_alloc_util.c:7188-7282
+    // (`blockscan_restore_cpool_cursor`, `blockscan_save_cpool_cursor`, `blockscan_cpool_yielding`),
+    // OTP-29.1.1.
+    pub(super) fn blockscan_cpool_yielding(
+        &self,
+        owner: usize,
+        cursor: &mut BlockscanCursor,
+        reductions: &mut isize,
+        exiting: bool,
+        mut scan_carrier: impl FnMut(CarrierRef) -> usize,
+    ) -> bool {
+        let sentinel = self.sentinel_ref();
+        let saved = sentinel.link(cursor.cpool_cursor);
+        let mut node = sentinel.link(cpool_aint2cpd(cpool_read(saved.word(CPD_NEXT))));
+        if saved == cursor.dummy_cpool() {
+            cpool_unlink(cursor.dummy_cpool());
+            cursor.mark_cpool_unlinked();
+            cursor.flip_dummy();
+        }
+        if exiting {
+            return false;
+        }
+        while node != sentinel {
+            while node.carrier(CPOOL_BYTE).orig_allctr() != owner {
+                node = sentinel.link(cpool_aint2cpd(cpool_read(node.word(CPD_NEXT))));
+                if node == sentinel {
+                    return false;
+                }
+            }
+            let carrier = node.carrier(CPOOL_BYTE);
+            let exp = carrier.allctr().load(Ordering::Acquire);
+            if exp & CRR_ALCTR_FLG_IN_POOL != 0 {
+                debug_assert_eq!(exp & !CRR_ALCTR_FLG_MASK, owner);
+                debug_assert_eq!(exp & CRR_ALCTR_FLG_BUSY, 0);
+                if cmpxchg(
+                    carrier.allctr(),
+                    exp | CRR_ALCTR_FLG_BUSY,
+                    exp,
+                    Ordering::Acquire,
+                ) == exp
+                {
+                    if carrier.size() > 0 {
+                        let blocks_scanned = scan_carrier(carrier);
+                        *reductions -= blocks_scanned as isize;
+                        if *reductions <= 0 {
+                            let dummy = cursor.dummy_cpool();
+                            cpool_link(dummy, node, node);
+                            cursor.cpool_cursor = dummy.addr();
+                            cursor.mark_cpool_linked();
+                            carrier.allctr().store(exp, Ordering::Release);
+                            return true;
+                        }
+                    }
+                    carrier.allctr().store(exp, Ordering::Release);
+                }
+            }
+            node = sentinel.link(cpool_aint2cpd(cpool_read(node.word(CPD_NEXT))));
+        }
+        false
+    }
+
+    /// Address of the pool sentinel (`allctr->cpool.sentinel`).
+    #[inline(always)]
+    pub(super) fn sentinel_addr(&self) -> usize {
+        self.sentinel_ref().addr()
+    }
+}
+
+/// Initialize a dummy blockscan cursor carrier's `cpool` fields and `allctr` word.
+// Port of erts/emulator/beam/erl_alloc_util.c:7454-7458 (`blockscan_dispatch`), OTP-29.1.1.
+pub(super) fn init_dummy_carrier(owner: usize, crr: CarrierRef) {
+    let base = crr.start() + CPOOL_BYTE;
+    crr.store(crr.start(), 0);
+    crr.store(base + CPD_HOMECOMING, HOMECOMING_MBC_BLK_HDR);
+    crr.store(crr.start() + CPOOL_ORIG_ALLCTR_BYTE, owner);
+    crr.store(base + CPD_THR_PRGR, THR_PRGR_INVALID);
+    crr.atomic(base + CPD_MAX_SIZE).store(0, Ordering::Relaxed);
+    crr.set_state(MBC_IS_HOME);
+    crr.allctr().store(
+        crr_allctr_word(owner, CRR_ALCTR_FLG_BUSY) as usize,
+        Ordering::Relaxed,
+    );
 }
 
 /// Port of cpool_aint2cpd.
@@ -1163,5 +1253,27 @@ pub(super) fn carrier_list_unlink(list: &mut CarrierList, crr: CarrierRef) {
         list.last = crr.prev();
     } else {
         AllctrState::crr_unlinked(crr.next()).set_prev(crr.prev());
+    }
+}
+
+/// Port of `relink_carrier`, erts/emulator/beam/erl_alloc_util.c:1238-1253, OTP-29.1.1.
+pub(super) fn carrier_list_relink(list: &mut CarrierList, crr: CarrierRef) {
+    let next = crr.next();
+    if next != 0 {
+        let next_crr = AllctrState::crr_unlinked(next);
+        if next_crr.prev() != crr.start() {
+            next_crr.set_prev(crr.start());
+        }
+    } else if list.last != crr.start() {
+        list.last = crr.start();
+    }
+    let prev = crr.prev();
+    if prev != 0 {
+        let prev_crr = AllctrState::crr_unlinked(prev);
+        if prev_crr.next() != crr.start() {
+            prev_crr.set_next(crr.start());
+        }
+    } else if list.first != crr.start() {
+        list.first = crr.start();
     }
 }

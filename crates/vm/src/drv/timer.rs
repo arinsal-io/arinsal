@@ -35,6 +35,10 @@ impl Port {
     /// Port of erl_hl_timer.c:3063 (erts_cancel_port_timer): an expired timer whose task
     /// is still queued is aborted too.
     pub fn cancel_timer(&self) {
+        // io.c:3724 (`if (ERTS_PTMR_IS_SET(prt))`): skip atomic RMW when no timer is set.
+        if self.timer.load(Ordering::Relaxed) == PTMR_NONE {
+            return;
+        }
         match self.timer.swap(PTMR_NONE, Ordering::Acquire) {
             PTMR_NONE => {}
             PTMR_TIMEDOUT => {

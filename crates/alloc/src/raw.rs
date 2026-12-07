@@ -71,6 +71,50 @@ pub(crate) fn register_test_progress(
     unsafe { register_managed_thread(progress, Some(id), callbacks, false, false) };
 }
 
+/// Bind `esdp` as this thread's scheduler data for the synchronous duration of `f` in unit tests.
+#[cfg(test)]
+pub(crate) fn with_test_scheduler_data<R>(
+    esdp: &arinsal_erts_process::ErtsSchedulerData,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(arinsal_erts_process::sched_data_key::Previous);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: restores the binding set on this thread in reverse order.
+            unsafe { arinsal_erts_process::sched_data_key::restore(&self.0) };
+        }
+    }
+    // SAFETY: `esdp` outlives `_guard`, which restores the previous binding before returning.
+    let _guard = Guard(unsafe { arinsal_erts_process::sched_data_key::set(&raw const *esdp) });
+    f()
+}
+
+/// Set `ATAG_BLK_HDR_FLG` in the header of the block whose payload starts at `payload` and write
+/// `tag` into its reserved `ATAG_SIZE` footer.
+// Port of erts/emulator/beam/erl_alloc_util.c:802-854 (`set_alloc_tag`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn write_block_alloc_tag(payload: *mut u64, tag: crate::alloc_util::AlcuAtag) {
+    use crate::alloc_util::{
+        ATAG_SIZE, BLOCK_HEADER, HIGH_BIT, MBC_ABLK_SZ_MASK, SBC_BLK_SZ_MASK, is_sbc_blk_hdr,
+    };
+    debug_assert!(!payload.is_null());
+    let blk = (payload as usize) - BLOCK_HEADER;
+    // SAFETY: `payload` is a live block payload allocated with `atags != 0` under the allocator's
+    // ownership/lock, so `blk` points to its valid `bhdr` word and `blk + blk_sz - ATAG_SIZE`
+    // lies within the block's reserved tag footer.
+    unsafe {
+        let bhdr = (blk as *const usize).read();
+        let blk_sz = if is_sbc_blk_hdr(bhdr) {
+            bhdr & SBC_BLK_SZ_MASK
+        } else {
+            bhdr & MBC_ABLK_SZ_MASK
+        };
+        debug_assert!(blk_sz >= BLOCK_HEADER + ATAG_SIZE);
+        (blk as *mut usize).write(bhdr | HIGH_BIT);
+        ((blk + blk_sz - ATAG_SIZE) as *mut crate::alloc_util::AlcuAtag).write(tag);
+    }
+}
+
 /// Stable storage for `Allctr_t`. Foreign frees share its enqueue side while the owner
 /// exclusively accesses the allocator state.
 // Port of erl_alloc_util.h (Allctr_t) and erl_alloc_util.c (get_used_allctr), OTP-29.1.1.
@@ -316,8 +360,15 @@ impl CarrierRef {
 
     /// Whether `addr` is a word aligned address inside the carrier, for debug checks. Word 0 of
     /// a carrier is its size with flag bits below the 8-byte alignment (`CARRIER_SZ`).
+    /// Dummy cursor carriers inserted by yielding `blockscan` have `CARRIER_SZ == 0` and hold a
+    /// full `CarrierLayout` (`DUMMY_CARRIER_SIZE`).
     fn contains(self, addr: usize) -> bool {
-        let size = self.read(self.start) & !7;
+        let raw_size = self.read(self.start) & !7;
+        let size = if raw_size == 0 {
+            crate::alloc_util::DUMMY_CARRIER_SIZE
+        } else {
+            raw_size
+        };
         addr.is_multiple_of(WORD_BYTES)
             && addr >= self.start
             && addr + WORD_BYTES <= self.start + size
@@ -440,7 +491,35 @@ impl CpoolRef {
             addr: crr.start + cpool_offset,
         }
     }
+}
 
+/// Heap-owned dummy `Carrier_t` inserted into `mbc_list`, `sbc_list`, or `cpool` as a yielding
+/// blockscan cursor (`blockscan_t.dummy_carriers[2]`).
+// Port of erts/emulator/beam/erl_alloc_util.c:7109 (`blockscan_t.dummy_carriers`), OTP-29.1.1.
+#[repr(C, align(8))]
+pub(crate) struct DummyCarrier(UnsafeCell<crate::alloc_util::CarrierLayout>);
+
+impl DummyCarrier {
+    pub(crate) fn new() -> Self {
+        Self(UnsafeCell::new(crate::alloc_util::CarrierLayout::zeroed()))
+    }
+
+    #[inline(always)]
+    pub(crate) fn carrier_ref(&self) -> CarrierRef {
+        CarrierRef {
+            start: self.0.get() as usize,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cpool_ref(&self, cpool_offset: usize) -> CpoolRef {
+        CpoolRef {
+            addr: (self.0.get() as usize) + cpool_offset,
+        }
+    }
+}
+
+impl CpoolRef {
     /// The address of the node.
     #[inline(always)]
     pub(crate) fn addr(self) -> usize {

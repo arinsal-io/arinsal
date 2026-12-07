@@ -90,7 +90,7 @@ impl Makeops {
             ));
         }
         out.push_str(
-            "\n#[allow(unreachable_code, unused_labels, unused_assignments, unused_mut, unused_variables, clippy::all)]\npub(crate) fn erts_transform_engine_body(st: &mut LoaderState) -> TeResult {\n",
+            "\n#[allow(unreachable_code, unused_labels, unused_assignments, unused_mut, unused_variables, clippy::all)]\npub(crate) fn erts_transform_engine_body(st: &mut LoaderState, input: &[u8]) -> TeResult {\n",
         );
         for n in 0..programs.te_max_vars {
             out.push_str(&format!("    let mut v{n} = BeamOpArg::default();\n"));
@@ -147,14 +147,14 @@ impl Makeops {
                     )
                 };
                 out.push_str(&format!(
-                    "// Is {comment} a BIF?\n{{\nlet a = st.ops.op(instr.unwrap()).a({ap});\ndebug_assert!(a.ty == TAG_U);\nif a.ty != TAG_U {{ {fail}; }}\nlet i = a.val as usize;\ndebug_assert!(i < st.imports.len());\nif i >= st.imports.len() {{ {fail}; }}\nlet entry = st.bif_imports[i];\nif entry.is_none() {{ {fail}; }}\n{specific}}}\n"
+                    "// Is {comment} a BIF?\n{{\nlet a = st.ops.op(instr.unwrap()).a({ap});\ndebug_assert!(a.ty == TAG_U);\nif a.ty != TAG_U {{ {fail}; }}\nlet i = a.val as usize;\ndebug_assert!(i < st.beam.imports.count());\nif i >= st.beam.imports.count() {{ {fail}; }}\nlet entry = st.bif_imports()[i];\nif entry.is_none() {{ {fail}; }}\n{specific}}}\n"
                 ));
             }
             "is_not_bif" => {
                 atoms.insert("erlang".into());
                 atoms.insert("apply".into());
                 out.push_str(&format!(
-                    "// Is {comment} not a BIF?\n{{\nlet a = st.ops.op(instr.unwrap()).a({ap});\nlet i = a.val as usize;\ndebug_assert!(a.ty == TAG_U);\nif a.ty != TAG_U {{ {fail}; }}\nif i < st.imports.len() {{\nif st.bif_imports[i].is_some() {{ {fail}; }}\nlet import = &st.imports[i];\nif import.module == AM_ERLANG && import.function == AM_APPLY && (import.arity == 2 || import.arity == 3) {{ {fail}; }}\n}}\n}}\n"
+                    "// Is {comment} not a BIF?\n{{\nlet a = st.ops.op(instr.unwrap()).a({ap});\nlet i = a.val as usize;\ndebug_assert!(a.ty == TAG_U);\nif a.ty != TAG_U {{ {fail}; }}\nif i < st.beam.imports.count() {{\nif st.bif_imports()[i].is_some() {{ {fail}; }}\nlet import = st.import(i);\nif import.module == AM_ERLANG && import.function == AM_APPLY && (import.arity == 2 || import.arity == 3) {{ {fail}; }}\n}}\n}}\n"
                 ));
             }
             "is_eq" => {
@@ -168,7 +168,7 @@ impl Makeops {
                 let f = value_expr(&args[1], atoms);
                 let arity = &args[2];
                 out.push_str(&format!(
-                    "// Is {comment} the function {}:{}/{arity}?\n{{\nlet a = st.ops.op(instr.unwrap()).a({ap});\ndebug_assert!(a.ty == TAG_U);\nif a.ty != TAG_U {{ {fail}; }}\nlet i = a.val as usize;\ndebug_assert!(i < st.imports.len());\nif i >= st.imports.len() {{ {fail}; }}\nlet import = &st.imports[i];\nif import.module != {m} || import.function != {f} || import.arity != {arity} {{ {fail}; }}\n}}\n",
+                    "// Is {comment} the function {}:{}/{arity}?\n{{\nlet a = st.ops.op(instr.unwrap()).a({ap});\ndebug_assert!(a.ty == TAG_U);\nif a.ty != TAG_U {{ {fail}; }}\nlet i = a.val as usize;\ndebug_assert!(i < st.beam.imports.count());\nif i >= st.beam.imports.count() {{ {fail}; }}\nlet import = st.import(i);\nif import.module != {m} || import.function != {f} || import.arity != {arity} {{ {fail}; }}\n}}\n",
                     args[0], args[1]
                 ));
             }
@@ -188,7 +188,12 @@ impl Makeops {
                 ));
             }
             "call" => {
-                let call = call_args(&args[1..]);
+                // `create_bin` reads `stp->beam.strings`, which lives in the loaded file's bytes.
+                let call = if args[0] == "create_bin" {
+                    format!(", input{}", call_args(&args[1..]))
+                } else {
+                    call_args(&args[1..])
+                };
                 out.push_str(&format!(
                     "// Call generator {0}()\n{{\nlet Some(new_instr) = generators::{0}(st{call}) else {{ {fail}; }};\nkeep = st.ops.op(instr.unwrap()).next; // The next_instr was optimized away.\nlet mut tail = new_instr;\nwhile let Some(next) = st.ops.op(tail).next {{ tail = next; }}\nst.ops.op_mut(tail).next = keep;\ninstr = Some(new_instr);\n}}\n",
                     args[0]

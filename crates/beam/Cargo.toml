@@ -12,8 +12,7 @@ workspace = true
 [dependencies]
 arinsal_spec.workspace = true
 arinsal_etf.workspace = true
-flate2.workspace = true
+arinsal_term.workspace = true
+arinsal_alloc = { path = "../alloc" }
 thiserror.workspace = true
 
-[dev-dependencies]
-arinsal_test_child.workspace = true

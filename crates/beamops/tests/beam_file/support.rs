@@ -6,7 +6,6 @@ pub fn otp_root() -> Option<PathBuf> {
         .or_else(|| command_path("erl", "io:format(\"~s\",[code:root_dir()]),halt()."))
 }
 
-#[allow(dead_code)]
 pub fn elixir_lib() -> Option<PathBuf> {
     std::env::var_os("ARINSAL_ELIXIR_ROOT")
         .map(PathBuf::from)

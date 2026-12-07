@@ -24,10 +24,14 @@ struct ErtsNifOnHaltData {
 #define ERTS_MOD_NIF_FLG_ON_HALT    (1 << 2)
 
 struct erl_module_nif {
+    uint32_t module_atom;
+    uint32_t _pad;
     int flags;
     struct ErtsNifOnHaltData on_halt;
     ErlNifOnHaltCallback *on_unload_thread;
 };
+_Static_assert(__builtin_offsetof(struct erl_module_nif, flags) == 8,
+               "struct erl_module_nif.flags offset must match ErtsModuleNif.options");
 struct enif_environment_t {
     struct erl_module_nif *mod_nif;
 };

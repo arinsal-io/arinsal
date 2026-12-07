@@ -10,13 +10,21 @@ pub(crate) fn dist_command(port: &crate::drv::Port, initial_reds: i32) -> i32 {
 }
 
 // Port of erts/emulator/beam/erl_trace.c:2299-2324 (trace_sched_ports_where), OTP-29.1.1.
+#[inline]
 pub(crate) fn trace_sched_port(port: &crate::drv::Port, scheduled_in: bool, where_: Option<&str>) {
-    if !crate::trace::port_trace_enabled(port.id(), crate::trace::RUNNING_PORTS) {
+    if !crate::trace::is_port_handle_traced_fl(port, crate::trace::RUNNING_PORTS) {
         return;
     }
+    trace_sched_port_slow(port, scheduled_in, where_);
+}
+
+#[cold]
+#[inline(never)]
+fn trace_sched_port_slow(port: &crate::drv::Port, scheduled_in: bool, where_: Option<&str>) {
     let where_term = where_.map_or_else(|| Term::small(0).unwrap(), crate::atom_cache::put);
-    crate::trace::emit_port_event(
-        port.id(),
+    crate::trace::emit_port_event_scoped(
+        port,
+        port.scheduler(),
         crate::trace::RUNNING_PORTS,
         if scheduled_in { "in" } else { "out" },
         &[where_term],
@@ -274,8 +282,12 @@ pub(crate) fn deliver_term(
 
 pub(crate) fn trace_timeout(port: &crate::drv::Port) {
     // Port of erts/emulator/beam/erl_port_task.c:1770, OTP-29.1.1.
-    crate::trace::emit_port_event(
-        port.id(),
+    if !crate::trace::is_port_handle_traced_fl(port, crate::trace::RECEIVE) {
+        return;
+    }
+    crate::trace::emit_port_event_scoped(
+        port,
+        port.scheduler(),
         crate::trace::RECEIVE,
         "receive",
         &[Term::atom(arinsal_term::atoms::TIMEOUT)],

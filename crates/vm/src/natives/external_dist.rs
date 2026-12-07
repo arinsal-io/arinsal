@@ -8,8 +8,8 @@
 
 use crate::node_tables::{DistEntry, raw::retain_dist_ext_entry};
 use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
-use arinsal_external::external_dec_term::{DecFlags, dec_term};
-use arinsal_term::raw::{HeapSlotPtr, term_from_bits};
+use arinsal_external::external_dec_term::{DecFlags, WordPtr, dec_term};
+use arinsal_term::raw::term_from_bits;
 use arinsal_term::{HeapReservation, RefcBinary, Term};
 
 pub(crate) use arinsal_term::dist_ext::{
@@ -145,8 +145,7 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
             .map(|binp| (binp, edep.data.extp + magic)),
     };
     let mut obj: u64 = 0;
-    let slot = HeapSlotPtr::from_ptr(&mut obj)?;
-    let ep = dec_term(fac, validated, 0, Some(slot), &mut flags)
+    let ep = dec_term(fac, validated, 0, WordPtr::from_word(&mut obj), &mut flags)
         .ok()
         .flatten()?;
     Some((term_from_bits(obj), magic + ep))

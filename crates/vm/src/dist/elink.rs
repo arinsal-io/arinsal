@@ -155,7 +155,16 @@ pub(super) fn incoming_link(handle: u64, remote: Term, to: Term) -> Option<()> {
             Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
         let not_inserted = dist_half.dist_insert(&mld).err();
         let signal = Signal::DistLink(crate::SharedPayload(Arc::new(DistLinkHalf::new(proc_half))));
-        if crate::proc_queue_signal(None, remote, to, plain_event_node(signal)).is_ok() {
+        if crate::proc_queue_signal(
+            None,
+            remote,
+            to,
+            plain_event_node(signal),
+            false,
+            arinsal_term::message::sigtag::OP_LINK,
+        )
+        .is_ok()
+        {
             if let Some(dist_half) = not_inserted {
                 // Race: connection already down => send link exit.
                 send_link_exit_noconnection(dist_half);
@@ -237,7 +246,13 @@ pub(super) fn incoming_unlink(
     } else {
         Signal::DistUnlink(op)
     };
-    if let Err(error) = crate::proc_queue_signal(None, remote, to, plain_event_node(signal))
+    let sig_op = if ack {
+        arinsal_term::message::sigtag::OP_UNLINK_ACK
+    } else {
+        arinsal_term::message::sigtag::OP_UNLINK
+    };
+    if let Err(error) =
+        crate::proc_queue_signal(None, remote, to, plain_event_node(signal), false, sig_op)
         && let Signal::DistUnlink(op) = error.into_parts().1.into_value().payload
     {
         reply_dist_unlink_ack(&op);

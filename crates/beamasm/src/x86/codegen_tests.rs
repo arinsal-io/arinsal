@@ -14,7 +14,6 @@ use std::process::Command;
 
 use arinsal_beamops::{
     BeamOpArg, OpSink, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
-    TransformArena,
 };
 use arinsal_term::Term;
 use similar_asserts::assert_eq;
@@ -110,21 +109,20 @@ const TEST_FUNCTION_POINTER: usize = 0x1234_5678_9abc_def0;
 const TEST_EXPORT_POINTER: usize = 0x2345_6789_abcd_ef01;
 
 fn module_types(beam: &arinsal_beam::BeamFile) -> Vec<ArgType> {
-    beam.types.as_ref().map_or_else(
-        || vec![ArgType::ANY],
-        |types| {
-            types
-                .entries
-                .iter()
-                .map(|entry| ArgType {
-                    union_bits: entry.union_bits,
-                    min: entry.lower_bound,
-                    max: entry.upper_bound,
-                    unit: entry.unit,
-                })
-                .collect()
-        },
-    )
+    use arinsal_beam::{BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND};
+    beam.types()
+        .iter()
+        .map(|entry| ArgType {
+            union_bits: entry.type_union as u16,
+            min: (entry.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(entry.min),
+            max: (entry.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(entry.max),
+            unit: if entry.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
+                u16::from(entry.size_unit)
+            } else {
+                1
+            },
+        })
+        .collect()
 }
 
 fn full_dump_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
@@ -346,7 +344,7 @@ struct OpSpan {
 impl OpSink for Loader<'_> {
     fn emit(
         &mut self,
-        state: &mut arinsal_beamops::LoaderState<'_>,
+        state: &mut arinsal_beamops::LoaderState,
         _op: u16,
         specific: u16,
         operands: &[BeamOpArg],
@@ -366,100 +364,99 @@ impl OpSink for Loader<'_> {
         } else if name == "int_code_end" {
             state.check_function_count().map_err(String::from)?;
         }
-        let result =
-            crate::common::raw::assemble_with_literals(m, &state.literals, |m| match name {
-                "i_func_label" => m.emit_i_func_label(a[0]),
-                "label" => m.emit_label(a[0]),
-                "aligned_label" => m.emit_aligned_label(a[0], a[1]),
-                "i_breakpoint_trampoline" => m.emit_i_breakpoint_trampoline(),
-                "i_debug_breakpoint" => m.emit_i_debug_breakpoint(),
-                "i_generic_breakpoint" => m.emit_i_generic_breakpoint(),
-                "i_test_yield" => m.emit_i_test_yield(),
-                "line" => m.emit_line(a[0]),
-                "func_line" => m.emit_func_line(a[0]),
-                "empty_func_line" => m.emit_empty_func_line(),
-                "executable_line" => m.emit_executable_line(a[0], a[1]),
-                "on_load" => m.emit_on_load(),
-                "trace_jump" => m.emit_trace_jump(a[0]),
-                "call_error_handler" => m.emit_call_error_handler(),
-                "int_code_end" => m.emit_int_code_end(),
-                "return" => m.emit_return(),
-                "badmatch" => m.emit_badmatch(a[0]),
-                "case_end" => m.emit_case_end(a[0]),
-                "move" | "i_move" => m.emit_i_move(a[0], a[1]),
-                "swap" => m.emit_swap(a[0], a[1]),
-                "jump" => m.emit_jump(a[0]),
-                "i_call" => m.emit_i_call(a[0]),
-                "i_call_only" => m.emit_i_call_only(a[0]),
-                "is_nonempty_list_get_hd" => m.emit_is_nonempty_list_get_hd(a[0], a[1], a[2]),
-                "is_nonempty_list_get_tl" => m.emit_is_nonempty_list_get_tl(a[0], a[1], a[2]),
-                "i_select_val_lins" => m.emit_i_select_val_lins(a[0], a[1], a[2], &a[3..]),
-                "i_select_val_bins" => m.emit_i_select_val_bins(a[0], a[1], a[2], &a[3..]),
-                "i_is_tuple_of_arity" => m.emit_i_is_tuple_of_arity(a[0], a[1], a[2]),
-                "i_get_tuple_element" => m.emit_i_get_tuple_element(a[0], a[1], a[2]),
-                "is_list" => m.emit_is_list(a[0], a[1]),
-                // This loader keeps no literal area; literal operands take the `ud2` default.
-                "is_eq_exact" if !matches!(a[2], ArgVal::Literal(_)) => {
-                    m.emit_is_eq_exact(a[0], a[1], a[2])
-                }
-                "is_any_native_record" => m.emit_is_any_native_record(a[0], a[1]),
-                "is_native_record" => m.emit_is_native_record(a[0], a[1], a[2], a[3]),
-                "is_record_accessible" => m.emit_is_record_accessible(a[0], a[1], a[2]),
-                "i_get_record_elements" => m.emit_i_get_record_elements(a[0], a[1], a[2], &a[3..]),
-                "i_create_local_native_record" => {
-                    m.emit_i_create_local_native_record(a[0], a[1], a[2], a[3], &a[4..])
-                }
-                "i_create_native_record" => {
-                    m.emit_i_create_native_record(a[0], a[1], a[2], a[3], &a[4..])
-                }
-                "i_update_native_record" => {
-                    m.emit_i_update_native_record(a[0], a[1], a[2], a[3], &a[4..])
-                }
-                "get_record_field" => m.emit_get_record_field(a[0], a[1], a[2], a[3], a[4]),
-                "return_trace" => m.emit_return_trace(),
-                "i_call_trace_return" => m.emit_i_call_trace_return(),
-                "i_return_to_trace" => m.emit_i_return_to_trace(),
-                "i_hibernate" => m.emit_i_hibernate(),
-                "i_apply_fun" => m.emit_i_apply_fun(),
-                "i_apply_fun_only" => m.emit_i_apply_fun_only(),
-                "call_bif" => m.emit_call_bif(a[0]),
-                "call_bif_mfa" => {
-                    m.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
-                    m.emit_call_bif_mfa(a[0], a[1], a[2])
-                }
-                "call_nif" => m.emit_call_nif(a[0], a[1], a[2]),
-                "call_light_bif" => m.emit_call_light_bif(a[0], a[1]),
-                "send" => {
-                    m.set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
-                    m.emit_send()
-                }
-                "nif_start" => m.emit_nif_start(),
-                "i_call_on_load_function" => m.emit_i_call_on_load_function(),
-                "i_load_nif" => m.emit_i_load_nif(),
-                "i_bif1" => m.emit_i_bif1(a[0], a[1], a[2], a[3]),
-                "i_bif2" => m.emit_i_bif2(a[0], a[1], a[2], a[3], a[4]),
-                "i_bif3" => m.emit_i_bif3(a[0], a[1], a[2], a[3], a[4], a[5]),
-                "i_fadd" => m.emit_i_fadd(a[0], a[1], a[2]),
-                "i_fsub" => m.emit_i_fsub(a[0], a[1], a[2]),
-                "i_fmul" => m.emit_i_fmul(a[0], a[1], a[2]),
-                "i_fdiv" => m.emit_i_fdiv(a[0], a[1], a[2]),
-                "i_m_div" => m.emit_i_m_div(a[0], a[1], a[2], a[3]),
-                "nofail_bif1" => m.emit_nofail_bif1(a[0], a[1], a[2]),
-                "nofail_bif2" => m.emit_nofail_bif2(a[0], a[1], a[2], a[3]),
-                "i_length_setup" => m.emit_i_length_setup(a[0], a[1], a[2]),
-                "i_length" => m.emit_i_length(a[0], a[1], a[2]),
-                "current_tuple" => Ok(()),
-                "i_func_info" => {
-                    self.function = a[2];
-                    m.emit_i_func_info(a[0], a[1], a[2], a[3])
-                }
-                // The `module_info` functions call BIFs whose instructions are not ported yet;
-                // this test never calls them, so their instructions only trap.
-                _ => {
-                    self.substituted.push((self.function, info.name));
-                    m.asm.emit(|e| e.ud2())
-                }
-            });
+        let result = crate::common::raw::assemble_with_literals(m, state.beam(), |m| match name {
+            "i_func_label" => m.emit_i_func_label(a[0]),
+            "label" => m.emit_label(a[0]),
+            "aligned_label" => m.emit_aligned_label(a[0], a[1]),
+            "i_breakpoint_trampoline" => m.emit_i_breakpoint_trampoline(),
+            "i_debug_breakpoint" => m.emit_i_debug_breakpoint(),
+            "i_generic_breakpoint" => m.emit_i_generic_breakpoint(),
+            "i_test_yield" => m.emit_i_test_yield(),
+            "line" => m.emit_line(a[0]),
+            "func_line" => m.emit_func_line(a[0]),
+            "empty_func_line" => m.emit_empty_func_line(),
+            "executable_line" => m.emit_executable_line(a[0], a[1]),
+            "on_load" => m.emit_on_load(),
+            "trace_jump" => m.emit_trace_jump(a[0]),
+            "call_error_handler" => m.emit_call_error_handler(),
+            "int_code_end" => m.emit_int_code_end(),
+            "return" => m.emit_return(),
+            "badmatch" => m.emit_badmatch(a[0]),
+            "case_end" => m.emit_case_end(a[0]),
+            "move" | "i_move" => m.emit_i_move(a[0], a[1]),
+            "swap" => m.emit_swap(a[0], a[1]),
+            "jump" => m.emit_jump(a[0]),
+            "i_call" => m.emit_i_call(a[0]),
+            "i_call_only" => m.emit_i_call_only(a[0]),
+            "is_nonempty_list_get_hd" => m.emit_is_nonempty_list_get_hd(a[0], a[1], a[2]),
+            "is_nonempty_list_get_tl" => m.emit_is_nonempty_list_get_tl(a[0], a[1], a[2]),
+            "i_select_val_lins" => m.emit_i_select_val_lins(a[0], a[1], a[2], &a[3..]),
+            "i_select_val_bins" => m.emit_i_select_val_bins(a[0], a[1], a[2], &a[3..]),
+            "i_is_tuple_of_arity" => m.emit_i_is_tuple_of_arity(a[0], a[1], a[2]),
+            "i_get_tuple_element" => m.emit_i_get_tuple_element(a[0], a[1], a[2]),
+            "is_list" => m.emit_is_list(a[0], a[1]),
+            // This loader keeps no literal area; literal operands take the `ud2` default.
+            "is_eq_exact" if !matches!(a[2], ArgVal::Literal(_)) => {
+                m.emit_is_eq_exact(a[0], a[1], a[2])
+            }
+            "is_any_native_record" => m.emit_is_any_native_record(a[0], a[1]),
+            "is_native_record" => m.emit_is_native_record(a[0], a[1], a[2], a[3]),
+            "is_record_accessible" => m.emit_is_record_accessible(a[0], a[1], a[2]),
+            "i_get_record_elements" => m.emit_i_get_record_elements(a[0], a[1], a[2], &a[3..]),
+            "i_create_local_native_record" => {
+                m.emit_i_create_local_native_record(a[0], a[1], a[2], a[3], &a[4..])
+            }
+            "i_create_native_record" => {
+                m.emit_i_create_native_record(a[0], a[1], a[2], a[3], &a[4..])
+            }
+            "i_update_native_record" => {
+                m.emit_i_update_native_record(a[0], a[1], a[2], a[3], &a[4..])
+            }
+            "get_record_field" => m.emit_get_record_field(a[0], a[1], a[2], a[3], a[4]),
+            "return_trace" => m.emit_return_trace(),
+            "i_call_trace_return" => m.emit_i_call_trace_return(),
+            "i_return_to_trace" => m.emit_i_return_to_trace(),
+            "i_hibernate" => m.emit_i_hibernate(),
+            "i_apply_fun" => m.emit_i_apply_fun(),
+            "i_apply_fun_only" => m.emit_i_apply_fun_only(),
+            "call_bif" => m.emit_call_bif(a[0]),
+            "call_bif_mfa" => {
+                m.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
+                m.emit_call_bif_mfa(a[0], a[1], a[2])
+            }
+            "call_nif" => m.emit_call_nif(a[0], a[1], a[2]),
+            "call_light_bif" => m.emit_call_light_bif(a[0], a[1]),
+            "send" => {
+                m.set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
+                m.emit_send()
+            }
+            "nif_start" => m.emit_nif_start(),
+            "i_call_on_load_function" => m.emit_i_call_on_load_function(),
+            "i_load_nif" => m.emit_i_load_nif(),
+            "i_bif1" => m.emit_i_bif1(a[0], a[1], a[2], a[3]),
+            "i_bif2" => m.emit_i_bif2(a[0], a[1], a[2], a[3], a[4]),
+            "i_bif3" => m.emit_i_bif3(a[0], a[1], a[2], a[3], a[4], a[5]),
+            "i_fadd" => m.emit_i_fadd(a[0], a[1], a[2]),
+            "i_fsub" => m.emit_i_fsub(a[0], a[1], a[2]),
+            "i_fmul" => m.emit_i_fmul(a[0], a[1], a[2]),
+            "i_fdiv" => m.emit_i_fdiv(a[0], a[1], a[2]),
+            "i_m_div" => m.emit_i_m_div(a[0], a[1], a[2], a[3]),
+            "nofail_bif1" => m.emit_nofail_bif1(a[0], a[1], a[2]),
+            "nofail_bif2" => m.emit_nofail_bif2(a[0], a[1], a[2], a[3]),
+            "i_length_setup" => m.emit_i_length_setup(a[0], a[1], a[2]),
+            "i_length" => m.emit_i_length(a[0], a[1], a[2]),
+            "current_tuple" => Ok(()),
+            "i_func_info" => {
+                self.function = a[2];
+                m.emit_i_func_info(a[0], a[1], a[2], a[3])
+            }
+            // The `module_info` functions call BIFs whose instructions are not ported yet;
+            // this test never calls them, so their instructions only trap.
+            _ => {
+                self.substituted.push((self.function, info.name));
+                m.asm.emit(|e| e.ud2())
+            }
+        });
         self.emitted.push(info.name);
         self.spans.push(OpSpan {
             name: info.name,
@@ -476,18 +473,23 @@ fn emit_for_dump(
     module_name: &str,
     ga: &BeamGlobalAssembler,
 ) -> Result<(Vec<OpSpan>, Vec<u8>), String> {
-    let beam = arinsal_beam::parse(bytes).map_err(|error| format!("{module_name}: {error:?}"))?;
+    let beam = arinsal_beamops::disasm::read(bytes)
+        .map_err(|error| format!("{module_name}: {error:?}"))?;
     let module = arinsal_term::global_atoms()
         .intern(module_name)
         .map_err(|error| format!("{module_name}: {error:?}"))?;
     let mut ba = BeamModuleAssembler::new_module_with_module(
         ga,
-        beam.code.label_count,
-        beam.code.function_count as usize,
-        module_types(&beam),
-        beam.lambdas
-            .iter()
-            .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
+        beam.beam.code.label_count as u32,
+        beam.beam.code.function_count as usize,
+        module_types(&beam.beam),
+        beam.beam.lambdas.entries().iter().map(|lambda| {
+            (
+                lambda.index as u32,
+                lambda.label as u32,
+                lambda.num_free as u32,
+            )
+        }),
         Some(module),
     )
     .map_err(|error| format!("{module_name}: {error:?}"))?;
@@ -498,7 +500,8 @@ fn emit_for_dump(
         function: ArgVal::Immediate(NIL),
         substituted: Vec::new(),
     };
-    arinsal_beamops::load_code(&beam, false, &mut TransformArena::new(), &mut loader)
+    arinsal_beamops::LoaderState::read_outside_node(beam.bytes(), false)
+        .and_then(|mut stp| arinsal_beamops::load_code(&mut stp, beam.bytes(), &mut loader))
         .map_err(|error| format!("{module_name}: {error:?}"))?;
     let spans = std::mem::take(&mut loader.spans);
     drop(loader);
@@ -630,18 +633,22 @@ fn global_dump_fragment(dump: &str, name: &str) -> Option<Vec<String>> {
 fn erlc_module_emits_x86_code_header() {
     crate::init_test_runtime();
     let Some(bytes) = compile() else { return };
-    let beam = arinsal_beam::parse(&bytes).unwrap();
+    let beam = arinsal_beamops::disasm::read(&bytes).unwrap();
     let (ga, _global) = global_assembler();
 
     let module = arinsal_term::global_atoms().intern("x86_first").unwrap();
     let mut ba = BeamModuleAssembler::new_module_with_module(
         &ga,
-        beam.code.label_count,
-        beam.code.function_count as usize,
-        module_types(&beam),
-        beam.lambdas
-            .iter()
-            .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
+        beam.beam.code.label_count as u32,
+        beam.beam.code.function_count as usize,
+        module_types(&beam.beam),
+        beam.beam.lambdas.entries().iter().map(|lambda| {
+            (
+                lambda.index as u32,
+                lambda.label as u32,
+                lambda.num_free as u32,
+            )
+        }),
         Some(module),
     )
     .unwrap();
@@ -652,7 +659,9 @@ fn erlc_module_emits_x86_code_header() {
         function: ArgVal::Immediate(NIL),
         substituted: Vec::new(),
     };
-    arinsal_beamops::load_code(&beam, false, &mut TransformArena::new(), &mut loader).unwrap();
+    arinsal_beamops::LoaderState::read_outside_node(beam.bytes(), false)
+        .and_then(|mut stp| arinsal_beamops::load_code(&mut stp, beam.bytes(), &mut loader))
+        .unwrap();
     let emitted = loader.emitted;
     let module_info = ArgVal::Immediate(atom_word("module_info"));
     assert!(
@@ -673,10 +682,10 @@ fn erlc_module_emits_x86_code_header() {
     ] {
         assert!(emitted.contains(&op), "{op} not emitted: {emitted:?}");
     }
-    assert_eq!(ba.functions.len(), beam.code.function_count as usize);
+    assert_eq!(ba.functions.len(), beam.beam.code.function_count as usize);
 
     let in_hdr = BeamCodeHeader {
-        num_functions: u64::from(beam.code.function_count),
+        num_functions: beam.beam.code.function_count as u64,
         ..BeamCodeHeader::default()
     };
     let (memory, code_hdr) = ba.codegen(&in_hdr).unwrap();
@@ -692,7 +701,7 @@ fn erlc_module_emits_x86_code_header() {
         // SAFETY: `offset` is inside the module image, which `memory` keeps mapped.
         unsafe { (memory.as_ptr().add(offset) as *const u64).read_unaligned() }
     };
-    assert_eq!(word(code_hdr), u64::from(beam.code.function_count));
+    assert_eq!(word(code_hdr), beam.beam.code.function_count as u64);
     let functions = code_hdr + core::mem::offset_of!(BeamCodeHeader, functions);
     for (i, label) in ba.functions.iter().enumerate() {
         let ci = ba.get_code(*label).unwrap();
@@ -756,17 +765,21 @@ guard(X) when is_atom(X), is_function(X,1) -> true; guard(_) -> false.
     let Some(dumps) = erts_dump_of(&[(EXT_MODULE, EXT_SOURCE, &[]), (MODULE, SOURCE, &[])]) else {
         return;
     };
-    let beam = arinsal_beam::parse(&beam_bytes).unwrap();
+    let beam = arinsal_beamops::disasm::read(&beam_bytes).unwrap();
     let (ga, _global) = global_assembler();
     let module = arinsal_term::global_atoms().intern(MODULE).unwrap();
     let mut ba = BeamModuleAssembler::new_module_with_module(
         &ga,
-        beam.code.label_count,
-        beam.code.function_count as usize,
-        module_types(&beam),
-        beam.lambdas
-            .iter()
-            .map(|lambda| (lambda.index, lambda.label, lambda.num_free)),
+        beam.beam.code.label_count as u32,
+        beam.beam.code.function_count as usize,
+        module_types(&beam.beam),
+        beam.beam.lambdas.entries().iter().map(|lambda| {
+            (
+                lambda.index as u32,
+                lambda.label as u32,
+                lambda.num_free as u32,
+            )
+        }),
         Some(module),
     )
     .unwrap();
@@ -777,7 +790,9 @@ guard(X) when is_atom(X), is_function(X,1) -> true; guard(_) -> false.
         function: ArgVal::Immediate(NIL),
         substituted: Vec::new(),
     };
-    arinsal_beamops::load_code(&beam, false, &mut TransformArena::new(), &mut loader).unwrap();
+    arinsal_beamops::LoaderState::read_outside_node(beam.bytes(), false)
+        .and_then(|mut stp| arinsal_beamops::load_code(&mut stp, beam.bytes(), &mut loader))
+        .unwrap();
     let spans = std::mem::take(&mut loader.spans);
     drop(loader);
     let dump_blocks = full_dump_blocks(&dumps[1]);
@@ -1269,9 +1284,9 @@ fn patches_reach_the_generated_code() {
     m.emit_on_load().unwrap();
     m.emit_i_breakpoint_trampoline().unwrap();
     m.emit_i_test_yield().unwrap();
-    let mut file = arinsal_beamops::BeamFileLiterals::default();
-    let first = file.push(arinsal_term::Term::NIL);
-    let second = file.push(arinsal_term::Term::NIL);
+    let mut file = arinsal_beam::BeamFile::default();
+    let first = arinsal_beam::beamfile_add_literal(&mut file, arinsal_term::Term::NIL, false);
+    let second = arinsal_beam::beamfile_add_literal(&mut file, arinsal_term::Term::NIL, false);
     crate::common::raw::assemble_with_literals(&mut m, &file, |m| {
         for (x, arg) in [
             ArgVal::Export(3),

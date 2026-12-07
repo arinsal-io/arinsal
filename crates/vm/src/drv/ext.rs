@@ -332,7 +332,7 @@ impl Port {
     pub(crate) fn busy_msgq_limits(&self, low: Option<&mut usize>, high: Option<&mut usize>) {
         // erl_port_task.c:790: `erts_port_task_sched_lock` orders writers; readers load the
         // two words.
-        let sched_lock = self.sched.queues();
+        let mut sched_lock = self.sched.queues();
         let mut local = MsgqLimits {
             low: self.msgq_low.load(Ordering::Acquire),
             high: self.msgq_high.load(Ordering::Acquire),
@@ -372,18 +372,19 @@ impl Port {
             }
         }
         let (cur_low, cur_high) = (limits.low, limits.high);
+        let mut resume = crate::drv::port_task::SuspendedProcs::default();
         if disabled {
             // erts frees `prt->bpq`; nothing is kept for a port without a busy queue.
             self.bpq_off.store(true, Ordering::Release);
+            resume = self.bpq_disabled_locked(&mut sched_lock);
         } else if written {
             self.msgq_low.store(local.low, Ordering::Release);
             self.msgq_high.store(local.high, Ordering::Release);
+            self.bpq_limits_written_locked(cur_low, cur_high);
         }
         drop(sched_lock);
-        if disabled {
-            self.bpq_disabled();
-        } else if written {
-            self.bpq_limits_written(cur_low, cur_high);
+        if !resume.is_empty() {
+            self.scheduler().erts_resume_processes(resume);
         }
         if let Some(low) = low {
             *low = new_low;
@@ -460,10 +461,10 @@ impl Port {
     }
 
     /// Release the port's I/O queue, line buffer and driver data lock.
-    // Port of erts/emulator/beam/io.c (terminate_port, stopq, erts_port_free), OTP-29.1.1.
+    // Port of erts/emulator/beam/io.c:504-516 (stopq) and io.c:3762-3766 (terminate_port),
+    // OTP-29.1.1.
     pub fn cleanup_io(&self) {
-        // io.c (stopq): the queue is cleared under the port data lock when there is one.
-        let pdl = self.port_data_lock();
+        let pdl = self.pdl.swap(0, Ordering::AcqRel) as *mut threads::PortDataLock;
         if !pdl.is_null() {
             threads::pdl_lock(pdl);
         }
@@ -471,12 +472,6 @@ impl Port {
             queue.as_mut().map(|queue| queue.as_mut().clear())
         });
         if !pdl.is_null() {
-            threads::pdl_unlock(pdl);
-        }
-        let pdl = self.pdl.swap(0, Ordering::AcqRel) as *mut threads::PortDataLock;
-        if !pdl.is_null() {
-            // Port of io.c:507-514: lock, unlock, then drop the port's reference.
-            threads::pdl_lock(pdl);
             threads::pdl_unlock(pdl);
             threads::pdl_dec(pdl);
         }

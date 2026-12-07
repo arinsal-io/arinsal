@@ -177,15 +177,14 @@ fn update_record_instruction_matches_otp() {
         .compile_named("boot_loop1_record", source, &[])
         .unwrap();
     reference.load("boot_loop1_record", &beam).unwrap();
-    let parsed = arinsal_beam::parse(&beam).unwrap();
+    let mut vm = crate::common::node();
+    let parsed = crate::common::read_beam(&vm, &beam);
     assert!(
         parsed
             .code
-            .instructions
             .iter()
             .any(|instruction| { instruction.op == arinsal_spec::Opcode::UpdateRecord })
     );
-    let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let input = OwnedTerm::Tuple(vec![
         OwnedTerm::Atom("state".into()),
@@ -473,15 +472,14 @@ fn is_boolean_instruction_matches_otp() {
         .compile_named("boot_loop1_boolean", source, &[])
         .unwrap();
     reference.load("boot_loop1_boolean", &beam).unwrap();
-    let parsed = arinsal_beam::parse(&beam).unwrap();
+    let mut vm = crate::common::node();
+    let parsed = crate::common::read_beam(&vm, &beam);
     assert!(
         parsed
             .code
-            .instructions
             .iter()
             .any(|instruction| { instruction.op == arinsal_spec::Opcode::IsBoolean })
     );
-    let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     for input in [
         OwnedTerm::Atom("true".into()),

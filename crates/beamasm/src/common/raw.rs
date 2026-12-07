@@ -5,7 +5,7 @@
 use crate::arm::module::BeamModuleAssembler;
 #[cfg(target_arch = "x86_64")]
 use crate::x86::beam_asm_module::BeamModuleAssembler;
-use arinsal_beamops::BeamFileLiterals;
+use arinsal_beam::BeamFile;
 
 #[derive(Debug, Default)]
 pub(crate) struct BeamFileRef(usize);
@@ -14,8 +14,8 @@ impl BeamFileRef {
     pub(crate) fn literal(&self, index: i64) -> u64 {
         assert_ne!(self.0, 0, "literal access requires a BEAM file");
         // SAFETY: the module emitter borrows the file for the duration of emission.
-        let file = unsafe { &*std::ptr::with_exposed_provenance::<BeamFileLiterals>(self.0) };
-        file.get(index).expect("loaded literal index").tagged_word()
+        let file = unsafe { &*std::ptr::with_exposed_provenance::<BeamFile>(self.0) };
+        arinsal_beam::beamfile_get_literal(file, index).tagged_word()
     }
 }
 
@@ -29,14 +29,14 @@ impl Drop for ClearBeamFile {
 }
 
 impl BeamModuleAssembler {
-    /// Borrows the file's literal table for emission. Patch-only operations use indices.
+    /// Borrows the file (`BeamModuleAssembler::beam`) for emission. Patch-only operations use indices.
     ///
     /// # Safety
     /// `emit` must leave the assembler in place and may not transfer it out of the scope.
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp (beamasm_new_assembler), OTP-29.1.1.
     pub unsafe fn with_beam_file<R>(
         &mut self,
-        file: &BeamFileLiterals,
+        file: &BeamFile,
         emit: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.beam_file = BeamFileRef(std::ptr::from_ref(file).expose_provenance());
@@ -52,7 +52,7 @@ impl BeamModuleAssembler {
 #[cfg(test)]
 pub(crate) fn assemble_with_literals<R>(
     assembler: &mut BeamModuleAssembler,
-    file: &BeamFileLiterals,
+    file: &BeamFile,
     emit: impl FnOnce(&mut BeamModuleAssembler) -> R,
 ) -> R {
     // SAFETY: the module-assembler tests borrow the assembler only to emit or sort operands.

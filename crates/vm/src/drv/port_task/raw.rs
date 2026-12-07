@@ -40,13 +40,8 @@ pub(super) enum ErtsPortTaskType {
 pub(super) enum ErtsPortTaskTypeData {
     /// Timeout and dist command tasks carry no data.
     None,
-    /// `td.io`: the event, the poll registration it was scheduled for, and whether a
-    /// scheduler pollset reported it (`is_scheduler_event`).
-    Io {
-        fd: i32,
-        reg: u64,
-        is_scheduler_event: bool,
-    },
+    /// `td.io`: the event and whether a scheduler pollset reported it (`is_scheduler_event`).
+    Io { fd: i32, is_scheduler_event: bool },
     /// `td.psig`: the callback and its `ErtsProc2PortSigData`.
     Psig {
         callback: SigCallback,
@@ -167,10 +162,10 @@ impl ErtsPortTask {
         }
     }
 
-    /// `td.io.event` and its registration.
-    pub(super) fn io(&self) -> (i32, u64) {
+    /// `td.io.event`.
+    pub(super) fn io_fd(&self) -> i32 {
         match &self.td {
-            ErtsPortTaskTypeData::Io { fd, reg, .. } => (*fd, *reg),
+            ErtsPortTaskTypeData::Io { fd, .. } => *fd,
             _ => unreachable!("I/O data of a non-I/O port task"),
         }
     }
@@ -361,6 +356,30 @@ pub(super) fn set_tmp_handle(task: TaskPtr, pthp: Option<&ErtsPortTaskHandle>) {
     task.handle.store(ptr::null_mut(), Ordering::Relaxed);
     if let Some(pthp) = pthp {
         pthp.publish(task);
+    }
+}
+
+/// `reset_executed_io_task_handle(prt, ptp)`.
+// Port of erts/emulator/beam/erl_port_task.c:589 (reset_executed_io_task_handle), OTP-29.1.1.
+pub(super) fn reset_executed_io_task_handle(port: &Port, task: TaskPtr) {
+    let pthp = task.handle.load(Ordering::Relaxed);
+    // SAFETY: the select state keeps the ErtsPortTaskHandle in place while the task is
+    // scheduled (`check_fd_cleanup` waits for `!is_iotask_active`), and only the owner of the
+    // task's state resets it.
+    if let Some(pthp) = unsafe { pthp.as_ref() } {
+        debug_assert!(pthp.handle2task() == Some(task));
+        if task.is_scheduler_event() {
+            if port.check_fd_cleanup_flag() {
+                crate::drv::select::io_task_executed(task.io_fd(), task.ty() as usize, pthp);
+                port.clear_check_fd_cleanup();
+            } else {
+                // Scheduler pollset keeps the fd active; skip fd_mtx + check_io unless
+                // driver_select deselected during the ready_input callback.
+                pthp.reset();
+            }
+        } else {
+            crate::drv::select::io_task_executed(task.io_fd(), task.ty() as usize, pthp);
+        }
     }
 }
 

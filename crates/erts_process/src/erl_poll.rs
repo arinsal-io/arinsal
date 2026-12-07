@@ -429,6 +429,9 @@ fn erts_poll_control_inner(
         if events & ERTS_POLL_EV_OUT != 0 {
             flags |= epoll::EventFlags::OUT;
         }
+        if events & ERTS_POLL_EV_ERR != 0 {
+            flags |= epoll::EventFlags::ERR | epoll::EventFlags::HUP;
+        }
         match op {
             ErtsPollOp::Add => raw::epoll_add(&control.epoll, fd, data.u64(), flags),
             ErtsPollOp::Mod => match raw::epoll_modify(&control.epoll, fd, data.u64(), flags) {
@@ -1142,7 +1145,7 @@ mod fallback {
                 st.events = 0;
             }
             ErtsPollOp::Add | ErtsPollOp::Mod => {
-                st.events = events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT);
+                st.events = events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR);
             }
         }
         *do_wake = true;

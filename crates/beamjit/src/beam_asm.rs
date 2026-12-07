@@ -7,35 +7,46 @@
 
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::common::args::ArgVal;
-pub use arinsal_beamops::{BeamFileLiterals, BifImport, LoaderState};
 use arinsal_beamops::{
     BeamOpArg, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X,
-    TAG_Y, TransformArena,
+    TAG_Y,
 };
+pub use arinsal_beamops::{BifImport, LoaderState};
 use arinsal_term::{Atom, Term};
-use std::cell::RefCell;
-
-thread_local! {
-    static TRANSFORM_ARENA: RefCell<TransformArena> = RefCell::new(TransformArena::new());
-}
-
-/// Runs `load` with this thread's transform arena, reused across the modules it loads.
-pub(crate) fn with_transform_arena<T>(load: impl FnOnce(&mut TransformArena) -> T) -> T {
-    TRANSFORM_ARENA.with(|arena| load(&mut arena.borrow_mut()))
-}
 
 /// Resolves each import's BIF entry from the active export table before emission.
 // Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit), OTP-29.1.1.
 pub fn bif_imports(beam: &BeamFile) -> Vec<Option<BifImport>> {
-    let atoms = arinsal_beamops::file_atoms(beam).expect("parsed BEAM atom table");
     beam.imports
+        .entries()
         .iter()
         .map(|import| {
             crate::raw::active_bif_import((
-                Atom(*atoms.get(import.module_atom.checked_sub(1)? as usize)?),
-                Atom(*atoms.get(import.function_atom.checked_sub(1)? as usize)?),
-                import.arity,
+                import.module.as_atom()?,
+                import.function.as_atom()?,
+                import.arity as u32,
             ))
+        })
+        .collect()
+}
+
+/// `beam->types.entries` as the module assembler's types: the module's type table, or
+/// `init_fallback_type_table`'s single "any" entry.
+// Port of erts/emulator/beam/jit/beam_jit_types.hpp:119-150 (BeamArgType over BeamType),
+// OTP-29.1.1.
+pub(crate) fn beam_types(beam: &BeamFile) -> Vec<arinsal_beamasm::common::types::ArgType> {
+    use arinsal_beam::{BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND};
+    beam.types()
+        .iter()
+        .map(|entry| arinsal_beamasm::common::types::ArgType {
+            union_bits: entry.type_union as u16,
+            min: (entry.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(entry.min),
+            max: (entry.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(entry.max),
+            unit: if entry.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
+                u16::from(entry.size_unit)
+            } else {
+                1
+            },
         })
         .collect()
 }
@@ -142,12 +153,12 @@ fn verify_tag(tag: u8, wanted: u8, slot: u8) -> Result<(), Box<str>> {
 /// needs no 24-byte `String` return slot on the stack.
 // Port of erts/emulator/beam/jit/asm_load.c:357-620 (beam_load_emit_op), OTP-29.1.1.
 pub(crate) fn beam_load_emit_op(
-    state: &mut LoaderState<'_>,
+    state: &mut LoaderState,
     sign: &str,
     operands: &[BeamOpArg],
     args: &mut Vec<ArgVal>,
 ) -> Result<(), Box<str>> {
-    let imports_len = state.beam().imports.len() as u64;
+    let imports_len = state.beam().imports.count() as u64;
     args.clear();
     if args.capacity() < operands.len() {
         args.reserve(operands.len());

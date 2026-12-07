@@ -10,8 +10,6 @@ mod common;
 mod erts_ops;
 use arinsal_term_test_symbols as _;
 
-use arinsal_beam::parse;
-use arinsal_beamops::transform_module;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +26,9 @@ fn digest(spellings: impl IntoIterator<Item = impl AsRef<str>>) -> String {
 
 /// The digest of the instructions this engine loads `path` into; `None` when it cannot load it.
 fn our_digest(path: &Path) -> Option<String> {
-    let beam = parse(&std::fs::read(path).ok()?).ok()?;
-    let ops = transform_module(&beam)
+    let beam = arinsal_beamops::disasm::read(&std::fs::read(path).ok()?).ok()?;
+    let ops = beam
+        .transform(false)
         .ok()?
         .into_iter()
         .flatten()

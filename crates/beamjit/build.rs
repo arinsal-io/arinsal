@@ -23,7 +23,7 @@ fn main() {
             specific: u16,\n\
             assembler: &mut BeamModuleAssembler,\n\
             op: &OpView<'_>,\n\
-            state: &beamops::LoaderState<'_>,\n\
+            state: &beamops::LoaderState,\n\
             ga: &BeamGlobalAssembler,\n\
         ) -> Result<(), EmitError> {\n\
             match specific {\n",

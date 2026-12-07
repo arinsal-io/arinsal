@@ -303,13 +303,12 @@ const PRELOADED: [&str; 22] = [
 
 /// The global literals the owners' inits build.
 ///
-/// Port of erts/emulator/beam/erl_init.c (erl_init): os_info_init (erts_bif_info_init),
-/// init_dist and beamfile_init each build their global literal.
+/// Port of erts/emulator/beam/erl_init.c (erl_init): os_info_init (erts_bif_info_init) and
+/// init_dist each build their global literal.
 pub(crate) fn erl_init_global_literals() {
     arinsal_term::init_global_literals();
     crate::natives::erl_bif_info::os_info_init();
     crate::dist::init_dist_dflags_record();
-    arinsal_loader::beamfile_init();
 }
 
 /// Intern the atoms that erts' C initialisation creates after the static atom

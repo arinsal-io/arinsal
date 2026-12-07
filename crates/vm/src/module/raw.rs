@@ -128,11 +128,18 @@ pub(super) fn purge(
     let code = unsafe { Box::from_raw(header) };
     let length = instance.code_length();
     let native = code.native();
-    // SAFETY: the live header owns the area until this purge. Under the old-code write
+    // SAFETY: the live header owns the area and `are_nifs` until this purge. Under the old-code write
     // lock, this is the only transfer out of the header, which is consumed below.
     let literal_area = unsafe {
         let header =
             &*(native.code_header() as *const arinsal_beamasm::common::beam_code::BeamCodeHeader);
+        // `beam_load_finalize_code` moved `are_nifs` to the header.
+        if let Some(are_nifs) = NonNull::new(header.are_nifs as *mut u8) {
+            arinsal_alloc::typed::erts_free(
+                arinsal_alloc::typed::ErtsAlcType::PREPARED_CODE,
+                are_nifs,
+            );
+        }
         NonNull::new(header.literal_area)
             .map(|address| arinsal_term::raw::take_literal_area(address))
     };

@@ -2,7 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use arinsal_beam::{BeamFile, Operand};
+use arinsal_beam::Operand;
+use arinsal_beamops::disasm::Disassembly as BeamFile;
 mod disasm;
 
 fn main() {
@@ -49,6 +50,7 @@ fn main() {
             env!("ARINSAL_ERTS_VERSION"),
         ),
         Some("beam-info") => {
+            init_beamfile_reader();
             let code = args.iter().any(|arg| arg == "--code");
             let files: Vec<_> = args[1..]
                 .iter()
@@ -59,7 +61,7 @@ fn main() {
             }
             let result = std::fs::read(files[0])
                 .map_err(|e| e.to_string())
-                .and_then(|data| arinsal_beam::parse(&data).map_err(|e| e.to_string()));
+                .and_then(|data| arinsal_beamops::disasm::read(&data));
             match result {
                 Ok(file) => show(&file, code),
                 Err(e) => {
@@ -69,6 +71,7 @@ fn main() {
             }
         }
         Some("disasm") => {
+            init_beamfile_reader();
             if let Err(error) = disasm::command(&args[1..]) {
                 eprintln!("disasm: {error}");
                 std::process::exit(1);
@@ -198,6 +201,17 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     std::process::exit(1)
 }
 
+/// What `beamfile_read` needs of `erl_init`: the allocators, the atom table and the global
+/// literals, with `ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX` (`beamfile_init`).
+// Port of erts/emulator/beam/erl_init.c (early_init: erts_alloc_init; erl_init:
+// init_global_literals, init_atom_table, beamfile_init), OTP-29.1.1.
+fn init_beamfile_reader() {
+    arinsal_alloc::typed::configure(1, 0).expect("allocators are not started yet");
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
+    arinsal_beam::beamfile_init();
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: arinsal --version | beam-info [--code] <file.beam> | disasm <file.beam> [--format erl] | disasm --check-all <dirs...>"
@@ -205,27 +219,24 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 fn show(file: &BeamFile, code: bool) {
-    println!("module: {}", file.module);
-    println!("chunks:");
-    for (id, size) in &file.chunks {
-        println!("  {}: {size}", String::from_utf8_lossy(id));
-    }
+    let beam = &file.beam;
+    println!("module: {}", file.module());
     println!(
         "atoms: {}  imports: {}  exports: {}  lambdas: {}  literals: {}",
-        file.atoms.len(),
-        file.imports.len(),
-        file.exports.len(),
-        file.lambdas.len(),
-        file.literals.len()
+        beam.atoms.count().saturating_sub(1),
+        beam.imports.count(),
+        beam.exports.count(),
+        beam.lambdas.count(),
+        beam.static_literals.count()
     );
     println!(
         "functions: {}  labels: {}  instructions: {}",
-        file.code.function_count,
-        file.code.label_count,
-        file.code.instructions.len()
+        beam.code.function_count,
+        beam.code.label_count,
+        file.code.len()
     );
     if code {
-        for instr in &file.code.instructions {
+        for instr in &file.code {
             let args = instr
                 .args
                 .iter()

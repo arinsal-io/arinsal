@@ -4,8 +4,110 @@
 //! `decoded_size` over these bytes before constructing a `Reader`.
 
 use super::super::external_dec_size::ValidatedBytes;
-use arinsal_term::raw::HeapSlotPtr;
 use arinsal_term::{Atom, ExportEntry, HeapAlloc, HeapReservation, Term, TermError};
+
+/// Raw heap-word pointer (`Eterm *`) for `dec_term`'s `hp`, `objp` and `next` chain.
+///
+/// Zero represents `NULL`, matching erts' `Eterm *next = NULL` chain terminator. Pointer
+/// arithmetic uses wrapping word offsets inside the preallocated factory block with no
+/// per-write null or bounds checks; `decoded_size` fixed the exact block size before decode.
+// Port of erts/emulator/beam/external.c (dec_term: `Eterm *hp`, `Eterm *objp`, `Eterm *next`),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct WordPtr(usize);
+
+impl WordPtr {
+    /// `NULL` terminator of the `next` chain.
+    pub const NULL: Self = Self(0);
+
+    /// Wrap a factory cursor or heap word pointer (`hp = factory->hp`).
+    #[inline(always)]
+    pub fn from_ptr(ptr: *mut u64) -> Self {
+        Self(ptr as usize)
+    }
+
+    /// Wrap the caller's root result word (`&obj` / `&ctx->u.dc.res`).
+    #[inline(always)]
+    pub fn from_word(word: &mut u64) -> Self {
+        Self(std::ptr::from_mut(word) as usize)
+    }
+
+    /// Recover the next `Eterm *` stored inside a work-list word (`next = (Eterm *)*objp`).
+    #[inline(always)]
+    pub fn from_word_bits(bits: u64) -> Self {
+        Self(bits as usize)
+    }
+
+    /// Raw word pointer (`factory->hp = hp`).
+    #[inline(always)]
+    pub fn as_ptr(self) -> *mut u64 {
+        self.0 as *mut u64
+    }
+
+    /// `next == NULL`.
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Pointer value stored in a work-list slot (`(Eterm) next`).
+    #[inline(always)]
+    pub fn word(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// `make_list(p)`.
+    // Port of erts/emulator/beam/erl_term.h (make_list), OTP-29.1.1.
+    #[inline(always)]
+    pub fn make_list(self) -> u64 {
+        (self.0 as u64) | 1
+    }
+
+    /// `make_boxed(p)` / `make_tuple(p)` / `make_float(p)` / `make_flatmap(p)`.
+    // Port of erts/emulator/beam/erl_term.h (make_boxed), OTP-29.1.1.
+    #[inline(always)]
+    pub fn make_boxed(self) -> u64 {
+        (self.0 as u64) | 2
+    }
+
+    /// `p + words`.
+    #[inline(always)]
+    pub fn offset(self, words: usize) -> Self {
+        Self(self.0.wrapping_add(words * std::mem::size_of::<u64>()))
+    }
+
+    /// `p - words`.
+    #[inline(always)]
+    pub fn back(self, words: usize) -> Self {
+        Self(self.0.wrapping_sub(words * std::mem::size_of::<u64>()))
+    }
+
+    /// `let p = hp; hp += words; p` in the preallocated factory block.
+    #[inline(always)]
+    pub fn bump(&mut self, words: usize) -> Self {
+        let allocated = *self;
+        *self = allocated.offset(words);
+        allocated
+    }
+
+    /// `*p = word` inside the preallocated decode block or root result slot.
+    #[inline(always)]
+    pub fn write(self, word: u64) {
+        // SAFETY: `WordPtr` points into the preallocated decode block reserved from
+        // `decoded_size` or the caller's live root result word; the decode owns it
+        // exclusively until completion or factory undo.
+        unsafe { (self.0 as *mut u64).write(word) };
+    }
+
+    /// `*p`: read the chained `next` pointer or filled key word.
+    #[inline(always)]
+    pub fn read(self) -> u64 {
+        // SAFETY: `WordPtr` addresses an initialized word in the live decode block or root
+        // result slot owned exclusively by this decode.
+        unsafe { (self.0 as *const u64).read() }
+    }
+}
 
 unsafe extern "Rust" {
     fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
@@ -28,14 +130,19 @@ pub unsafe fn erts_decode_ext_ets<H: HeapAlloc + ?Sized>(
     bytes: &[u8],
 ) -> Result<Term, TermError> {
     let mut result = 0;
-    let slot = HeapSlotPtr::from_ptr(&mut result).expect("result slot");
     let mut flags = super::DecFlags {
         safe: false,
         internal_nc: true,
         attab: None,
         binp: None,
     };
-    super::dec_term(heap, ValidatedBytes::ets(bytes), 0, Some(slot), &mut flags)?;
+    super::dec_term(
+        heap,
+        ValidatedBytes::ets(bytes),
+        0,
+        WordPtr::from_word(&mut result),
+        &mut flags,
+    )?;
     Ok(arinsal_term::raw::term_from_bits(result))
 }
 
@@ -141,7 +248,7 @@ impl<'a> Cursor<'a> {
 }
 
 #[inline(always)]
-pub(super) fn copy_to_heap_payload(destination: HeapSlotPtr, source: &[u8]) {
+pub(super) fn copy_to_heap_payload(destination: WordPtr, source: &[u8]) {
     // SAFETY: `dec_term` reserved the heap-bits words for this payload. The input ETF bytes and
     // the newly reserved heap range are distinct, as for `sys_memcpy` in `dec_term`.
     unsafe {

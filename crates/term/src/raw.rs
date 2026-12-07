@@ -15,7 +15,6 @@ use arinsal_alloc::typed::{
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
-use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
@@ -2116,92 +2115,6 @@ pub fn term_at(words: &[u64], index: usize, tag: u64) -> Term {
     Term((words.as_ptr() as u64).wrapping_add(8 * index as u64) | tag)
 }
 
-// Port of erts/emulator/beam/external.c (dec_term: the `next` pointer chain written into the
-// words of the preallocated heap), OTP-29.1.1.
-/// A slot address inside the heap reservation held by an active ETF decode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct HeapSlotPtr(NonZeroUsize);
-
-impl HeapSlotPtr {
-    /// Retain an in-range heap slot as an address for the decoder's `next` chain.
-    #[inline(always)]
-    pub fn at(words: &mut [u64], index: usize) -> Option<Self> {
-        words
-            .get_mut(index)
-            .and_then(|word| NonZeroUsize::new(word as *mut u64 as usize).map(Self))
-    }
-
-    /// Return the address stored in a term word, as used by erts' `next` chain.
-    #[inline(always)]
-    pub fn address(self) -> u64 {
-        self.0.get() as u64
-    }
-
-    /// Clear this destination and take its chained child slot.
-    #[inline(always)]
-    pub fn take_next(self) -> Option<Self> {
-        // SAFETY: `HeapSlotPtr` is created from an in-range reserved heap word or from a
-        // pointer previously stored in such a word. `B2tContext` retains the reservation
-        // across yields, and a failed decode drops the cursor before factory rollback.
-        let address = unsafe {
-            let slot = self.0.get() as *mut u64;
-            let address = *slot;
-            *slot = 0;
-            address
-        };
-        NonZeroUsize::new(address as usize).map(Self)
-    }
-
-    /// Store an encoded term or chain link in this destination word.
-    #[inline(always)]
-    pub fn store(self, word: u64) {
-        // SAFETY: this cursor points into the live reservation, which is retained until the
-        // decode finishes or is rolled back after the cursor is discarded.
-        unsafe { (self.0.get() as *mut u64).write(word) };
-    }
-
-    /// `objp`/`hp` of `dec_term` for a word of the factory block (or `&ctx->u.dc.res`).
-    ///
-    /// Contract: `ptr` names a word of a live block the decoder owns (the parked factory block
-    /// or the boxed `B2TContext`), which stays at its address until the decode ends.
-    #[inline(always)]
-    pub fn from_ptr(ptr: *mut u64) -> Option<Self> {
-        NonZeroUsize::new(ptr as usize).map(Self)
-    }
-
-    /// The word address.
-    #[inline(always)]
-    pub fn as_ptr(self) -> *mut u64 {
-        self.0.get() as *mut u64
-    }
-
-    /// `objp + words` (pointer arithmetic inside the same block).
-    #[inline(always)]
-    pub fn offset(self, words: usize) -> Self {
-        Self(
-            NonZeroUsize::new(self.0.get().wrapping_add(words * 8))
-                .expect("heap word address is non-null"),
-        )
-    }
-
-    /// `objp - words` (pointer arithmetic inside the same block).
-    #[inline(always)]
-    pub fn back(self, words: usize) -> Self {
-        Self(
-            NonZeroUsize::new(self.0.get().wrapping_sub(words * 8))
-                .expect("heap word address is non-null"),
-        )
-    }
-
-    /// `*objp`: read the word.
-    #[inline(always)]
-    pub fn load(self) -> u64 {
-        // SAFETY: as for `store`: the word lies in the live block the decoder owns.
-        unsafe { (self.0.get() as *const u64).read() }
-    }
-}
-
 /// Copy bytes into a newly allocated heap bitstring or refc binary.
 ///
 /// Contract: `dst..dst + src.len()` is private writable payload storage, disjoint from
@@ -2247,23 +2160,6 @@ pub fn validate_and_sort_flatmap(map: Term) -> bool {
         }
     }
     true
-}
-
-/// Get a reserved word's index when a safe heap builder API requires an indexed handle.
-#[inline(always)]
-pub fn slot_index(base: usize, length: usize, slot: HeapSlotPtr) -> Option<usize> {
-    let offset = slot.0.get().checked_sub(base)?;
-    if !offset.is_multiple_of(std::mem::size_of::<u64>()) {
-        return None;
-    }
-    let index = offset / std::mem::size_of::<u64>();
-    (index < length).then_some(index)
-}
-
-/// Encode a reserved heap word's address as erts stores it in `next` chains.
-#[inline(always)]
-pub fn slot_address(base: usize, index: usize) -> u64 {
-    base.wrapping_add(index * std::mem::size_of::<u64>()) as u64
 }
 
 /// Value of a boxed float term (`GET_DOUBLE`).

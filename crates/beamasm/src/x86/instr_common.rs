@@ -1634,8 +1634,7 @@ impl BeamModuleAssembler {
     /// breakpoint trampoline. `ARG3` is the return address `i_test_yield_shared` resumes at
     /// (`current_label + TEST_YIELD_RETURN_OFFSET`, the end of this instruction).
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3217-3252 (emit_i_test_yield),
-    // OTP-29.1.1. `erts_alcu_enable_code_atags` (an undocumented `+M` option Arinsal does not
-    // have) is off, so `c_p->i` is not stored.
+    // OTP-29.1.1.
     pub fn emit_i_test_yield(&mut self) -> Result<(), AsmError> {
         use super::beam_asm::register::FCALLS;
         use super::beam_asm_global::test_yield_return_offset;
@@ -1652,6 +1651,10 @@ impl BeamModuleAssembler {
         self.asm
             .a
             .emit_rip_label(current, |e| e.lea(ARG3, Mem::rip(return_offset as i32, 8)))?;
+        if arinsal_alloc::erts_alcu_enable_code_atags() {
+            self.asm
+                .emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3))?;
+        }
         self.asm.emit(|e| e.dec_r(FCALLS))?;
         let fragment = self.ga_get(GlobalLabels::ITestYieldShared)?;
         let target = self.resolve_fragment(fragment);

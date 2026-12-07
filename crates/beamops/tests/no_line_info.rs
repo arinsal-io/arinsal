@@ -1,6 +1,4 @@
 mod common;
-use arinsal_beam::parse;
-use arinsal_beamops::transform_module;
 use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::{fs, process::Command};
@@ -37,8 +35,10 @@ fn no_line_info_functions_receive_nil_function_lines() {
         "erlc failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let beam = parse(&fs::read(dir.join("no_line_info_probe.beam")).unwrap()).unwrap();
-    let instructions = &beam.code.instructions;
+    let beam =
+        arinsal_beamops::disasm::read(&fs::read(dir.join("no_line_info_probe.beam")).unwrap())
+            .unwrap();
+    let instructions = &beam.code;
     let func_info_count = instructions
         .iter()
         .filter(|instruction| instruction.op.name() == "func_info")
@@ -53,7 +53,7 @@ fn no_line_info_functions_receive_nil_function_lines() {
         "erlc +no_line_info should place func_info directly after each function label"
     );
 
-    let functions = transform_module(&beam).unwrap();
+    let functions = beam.transform(false).unwrap();
     let starts = functions
         .iter()
         .flatten()

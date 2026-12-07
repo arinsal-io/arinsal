@@ -24,8 +24,8 @@ pub use raw::ErtsPortTaskHandle;
 pub(crate) use raw::ScheduledOutputv;
 use raw::{
     ErtsPortTaskType, ErtsPortTaskTypeData, HandleListPtr, TaskPtr, port_task_alloc,
-    port_task_alloc_p2p_sig_data, port_task_free, reset_handle, schedule_port_task_free,
-    set_handle, set_tmp_handle,
+    port_task_alloc_p2p_sig_data, port_task_free, reset_executed_io_task_handle, reset_handle,
+    schedule_port_task_free, set_handle, set_tmp_handle,
 };
 
 // Port of erts/emulator/beam/erl_port_task.h:77-82 (ERTS_PT_FLG_*), OTP-29.1.1.
@@ -182,13 +182,15 @@ pub struct ImmCall<'a> {
     _guard: crate::drv::ports::raw::PortLockGuard<'a>,
     where_: &'static str,
     reds_before: i32,
+    /// Whether `try_imm_drv_call` published `esdp->current_port`.
+    set_current_port: bool,
     /// Scheduling flags read when the call started.
     pub sched_flags: u32,
 }
 
 impl Drop for ImmCall<'_> {
     fn drop(&mut self) {
-        // Port of erts/emulator/beam/io.c:1022 (finalize_imm_drv_call), OTP-29.1.1.
+        // Port of erts/emulator/beam/io.c:1022-1055 (finalize_imm_drv_call), OTP-29.1.1.
         let reds = self.port.driver_callback_epilogue();
         if reds != 0 {
             self.port.reds.fetch_add(reds, Ordering::Relaxed);
@@ -202,6 +204,12 @@ impl Drop for ImmCall<'_> {
             crate::port::io::profile_runnable_port(self.port, false);
         }
         crate::port::io::trace_sched_port(self.port, false, Some(self.where_));
+        if self.set_current_port {
+            arinsal_erts_process::with_head(|esdp| {
+                debug_assert_eq!(esdp.current_port.get(), self.port.as_port_head());
+                esdp.current_port.set(std::ptr::null());
+            });
+        }
     }
 }
 
@@ -384,10 +392,9 @@ impl Port {
         flags
     }
 
-    /// Busy port message queue limits were written: re-evaluate `BUSY_PORT_Q`
+    /// Busy port message queue limits were written under `sched.mtx`: re-evaluate `BUSY_PORT_Q`
     /// (the tail of erl_port_task.c:772 erl_drv_busy_msgq_limits).
-    pub(crate) fn bpq_limits_written(&self, low: usize, high: usize) {
-        let _inq = self.sched.queues();
+    pub(crate) fn bpq_limits_written_locked(&self, low: usize, high: usize) {
         let size = self.sched.bpq_size.load(Ordering::Acquire);
         if size > high {
             self.sched.or(PTS_FLG_BUSY_PORT_Q);
@@ -396,21 +403,15 @@ impl Port {
         }
     }
 
-    /// The busy port message queue was disabled (erl_port_task.c:791).
-    pub(crate) fn bpq_disabled(&self) {
-        let resume = {
-            let mut inq = self.sched.queues();
-            let old = self
-                .sched
-                .and_not(PTS_FLG_BUSY_PORT_Q | PTS_FLG_CHK_UNSET_BUSY_PORT_Q);
-            if old & PTS_FLGS_BUSY == PTS_FLG_BUSY_PORT_Q {
-                inq.suspended.fetch()
-            } else {
-                SuspendedProcs::default()
-            }
-        };
-        if !resume.is_empty() {
-            self.scheduler().erts_resume_processes(resume);
+    /// The busy port message queue was disabled under `sched.mtx` (erl_port_task.c:791).
+    pub(crate) fn bpq_disabled_locked(&self, inq: &mut PortTaskInQueue) -> SuspendedProcs {
+        let old = self
+            .sched
+            .and_not(PTS_FLG_BUSY_PORT_Q | PTS_FLG_CHK_UNSET_BUSY_PORT_Q);
+        if old & PTS_FLGS_BUSY == PTS_FLG_BUSY_PORT_Q {
+            inq.suspended.fetch()
+        } else {
+            SuspendedProcs::default()
         }
     }
 
@@ -577,7 +578,6 @@ impl Port {
         &self,
         fd: i32,
         dir: usize,
-        reg: u64,
         is_scheduler_event: bool,
         pthp: &ErtsPortTaskHandle,
     ) -> bool {
@@ -593,7 +593,6 @@ impl Port {
             ty,
             ErtsPortTaskTypeData::Io {
                 fd,
-                reg,
                 is_scheduler_event,
             },
             pthp,
@@ -756,11 +755,18 @@ impl Port {
         let reds_before = CONTEXT_REDS.saturating_sub(reductions_left as i32);
         self.reds.store(reds_before, Ordering::Release);
         crate::port::io::trace_sched_port(self, true, Some(where_));
+        // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
+        let set_current_port = arinsal_erts_process::with_head(|esdp| {
+            debug_assert!(esdp.current_port.get().is_null());
+            esdp.current_port.set(self.as_port_head());
+        })
+        .is_some();
         Ok(ImmCall {
             port: self,
             _guard: guard,
             where_,
             reds_before,
+            set_current_port,
             sched_flags: act,
         })
     }
@@ -813,8 +819,8 @@ impl Port {
                 match ptp.ty() {
                     ErtsPortTaskType::Timeout | ErtsPortTaskType::DistCmd => {}
                     ErtsPortTaskType::Input | ErtsPortTaskType::Output => {
-                        let (fd, reg) = ptp.io();
-                        crate::drv::select::stale_io_task(self, fd, ptp.ty() as usize, reg);
+                        let fd = ptp.io_fd();
+                        crate::drv::select::stale_io_task(self, fd, ptp.ty() as usize);
                     }
                     ErtsPortTaskType::ProcSig => {
                         self.abort_signal_task(ptp, SigOp::AbortClosed, bpq);
@@ -1138,28 +1144,35 @@ fn execute(port: &Port, scheduler_id: usize) -> PortExecution {
             schedule_port_task_free(task);
             continue;
         }
-        let started = std::time::Instant::now();
+        // Port of erl_port_task.c:1750: read timestamp only when long_schedule monitor is active.
+        let started = (crate::raw::erl_process_ffi::erts_system_monitor_long_schedule
+            .load(Ordering::Relaxed)
+            != 0)
+            .then(std::time::Instant::now);
         let (reds, op) = match task.ty() {
             ErtsPortTaskType::Timeout => {
                 reset_handle(task);
-                (port.run_timeout_task(), Some("timeout"))
+                (port.run_timeout_task(), "timeout")
             }
-            // The I/O callback reports its own long schedule (select.rs run_io); check-I/O
-            // resets the handle (reset_executed_io_task_handle).
             ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {
-                let (fd, reg) = task.io();
-                let reds = crate::drv::select::ready(port, fd, ty as usize, reg);
+                let fd = task.io_fd();
+                let dir = ty as usize;
+                port.run_io(dir, fd);
+                reset_executed_io_task_handle(port, task);
                 if task.is_scheduler_event() {
                     io_tasks_executed += 1;
                 }
-                (reds, None)
+                (
+                    crate::drv::REDS_INPUT,
+                    if dir == 0 { "input" } else { "output" },
+                )
             }
             ErtsPortTaskType::DistCmd => {
                 reset_handle(task);
                 // erl_port_task.c:1822-1825: erts_dist_command(pp, CONTEXT_REDS - pp->reds).
                 let initial_reds = CONTEXT_REDS - port.reds.load(Ordering::Acquire);
                 let reds = crate::port::io::dist_command(port, initial_reds);
-                (reds, Some("dist_cmd"))
+                (reds, "dist_cmd")
             }
             ErtsPortTaskType::ProcSig => {
                 reset_handle(task);
@@ -1170,11 +1183,11 @@ fn execute(port: &Port, scheduler_id: usize) -> PortExecution {
                 if bpq {
                     port.dequeued_proc2port_data(size);
                 }
-                (reds, Some("proc_sig"))
+                (reds, "proc_sig")
             }
         };
         let reds = reds + port.driver_callback_epilogue();
-        if let Some(op) = op {
+        if let Some(started) = started {
             crate::port::io::task_done(port, op, started.elapsed().as_nanos() as u64);
         }
         schedule_port_task_free(task);
@@ -1211,7 +1224,7 @@ pub(crate) mod test_support {
 
     pub(crate) struct ScheduledIo(TaskPtr);
 
-    pub(crate) fn scheduled_io(pthp: &ErtsPortTaskHandle, reg: u64) -> ScheduledIo {
+    pub(crate) fn scheduled_io(pthp: &ErtsPortTaskHandle) -> ScheduledIo {
         static THR_PROGRESS: std::sync::Once = std::sync::Once::new();
         // erts_port_task_abort delays thread progress.
         THR_PROGRESS.call_once(|| drop(arinsal_thr_progress::init(0, 0, 0)));
@@ -1221,7 +1234,6 @@ pub(crate) mod test_support {
             0,
             ErtsPortTaskTypeData::Io {
                 fd: 0,
-                reg,
                 is_scheduler_event: false,
             },
         );

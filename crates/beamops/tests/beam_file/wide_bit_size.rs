@@ -1,4 +1,4 @@
-use arinsal_beam::{BeamFile, Operand, parse};
+use arinsal_beam::Operand;
 use std::{fs, path::PathBuf};
 
 fn has_wide_integer(operand: &Operand) -> bool {
@@ -38,15 +38,15 @@ fn compile_fixture() -> Option<(PathBuf, PathBuf)> {
 
 #[test]
 fn accepts_unsigned_bit_lengths_wider_than_u64() {
+    crate::common::init_test_runtime();
     let Some((temp, beam_path)) = compile_fixture() else {
         return;
     };
     let bytes = fs::read(beam_path).unwrap();
-    let module: BeamFile = parse(&bytes).unwrap();
+    let module = crate::read(&bytes).unwrap();
     assert!(
         module
             .code
-            .instructions
             .iter()
             .flat_map(|instruction| &instruction.args)
             .any(has_wide_integer),

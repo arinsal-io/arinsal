@@ -47,10 +47,17 @@ pub(super) fn runtime_call(e: &mut Emitter, func: usize) -> Result<(), EncodeErr
 }
 
 /// Bytes between a function's entry and the instruction after its `i_test_yield`: the
-/// breakpoint trampoline (`str`, `b`, `bl`) and the `adr`, `subs`, `b.le` of the test itself.
-// Port of erts/emulator/beam/jit/arm/instr_common.cpp (TEST_YIELD_RETURN_OFFSET),
+/// breakpoint trampoline (`str`, `b`, `bl`) and the `adr`, optional `str x2, [c_p, i]`,
+/// `subs`, `b.le` of the test itself.
+// Port of erts/emulator/beam/jit/arm/instr_common.cpp:3081-3083 (TEST_YIELD_RETURN_OFFSET),
 // OTP-29.1.1.
-pub(crate) const TEST_YIELD_RETURN_OFFSET: usize = 24;
+pub(crate) fn test_yield_return_offset() -> usize {
+    24 + if arinsal_alloc::erts_alcu_enable_code_atags() {
+        4
+    } else {
+        0
+    }
+}
 
 /// Entry-relative offset of the `i_test_yield` of a function: right after its trampoline.
 pub(crate) const FUNC_PROLOGUE_SIZE: usize = 12;
@@ -859,7 +866,7 @@ impl BeamGlobalAssembler {
         self.code
             .emit(|e| {
                 e.sub_imm(ARG2, ARG3, CODE_MFA_BYTES, false)?;
-                e.add_imm(ARG3, ARG3, TEST_YIELD_RETURN_OFFSET as u16, false)?;
+                e.add_imm(ARG3, ARG3, test_yield_return_offset() as u16, false)?;
                 e.str_uoff(ARG2, C_P, PROCESS_CURRENT)?;
                 e.ldr_uoff(Gpr::w(9), ARG2, CODE_MFA_ARITY)?;
                 e.strb_uoff(TMP2, C_P, PROCESS_ARITY)

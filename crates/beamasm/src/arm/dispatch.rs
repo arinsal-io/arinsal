@@ -1257,6 +1257,9 @@ fn emit_nif_fragments(
     // call_nif_yield_helper: ARG3 = the function's entry.
     code.bind(labels.call_nif_yield_helper)?;
     let yield_label = code.new_label();
+    if arinsal_alloc::erts_alcu_enable_code_atags() {
+        code.emit(|encoder| encoder.str_uoff(ARG3, Gpr::x(21), PROCESS_I))?;
+    }
     code.emit(|encoder| encoder.subs_imm(Gpr::w(22), Gpr::w(22), 1, false))?;
     code.b_cond(Cond::Le, yield_label)?;
     code.b(labels.call_nif_shared)?;
@@ -1308,6 +1311,9 @@ fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) -> Resul
     code.emit(|encoder| {
         encoder.mov_reg(Gpr::x(25), Gpr::x(0))?;
         encoder.ldr_post(Gpr::x(30), Gpr::x(20), 8)?;
+        if arinsal_alloc::erts_alcu_enable_code_atags() {
+            encoder.str_uoff(Gpr::x(30), Gpr::x(21), PROCESS_I)?;
+        }
         encoder.ret(Gpr::x(30))
     })?;
     code.bind(check_trap)?;

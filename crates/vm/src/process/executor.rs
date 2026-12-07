@@ -21,8 +21,6 @@ pub struct SchedulerData {
     /// slice runs. An address derived from the slice's own borrow, as erts' `reg` is the
     /// pointer process_main hands down.
     pub(crate) registers_addr: std::cell::Cell<usize>,
-    /// `esdp->current_nif`: the NIF call running on this scheduler (erts_pre_nif).
-    pub(crate) current_nif: std::cell::Cell<Option<crate::natives::nif::CurrentNif>>,
     /// `esdp->dirty_shadow_process` of a dirty scheduler (`None` on a normal one, and while a
     /// dirty job runs on it).
     pub(crate) dirty_shadow_process: std::cell::Cell<Option<crate::EmptyProcess>>,
@@ -50,11 +48,16 @@ impl SchedulerData {
         Self::with_registers(super::registers::RegisterBlock::permanent())
     }
 
+    /// `esdp->registers->x_reg_array.d` and its length (`ERTS_X_REGS_ALLOCATED`).
+    #[inline(always)]
+    pub(crate) fn x_reg_array_ptr(&self) -> (*mut Term, usize) {
+        self.registers.x_reg_array_ptr()
+    }
+
     fn with_registers(registers: super::registers::RegisterBlock) -> Self {
         Self {
             registers,
             registers_addr: std::cell::Cell::new(0),
-            current_nif: std::cell::Cell::new(None),
             dirty_shadow_process: std::cell::Cell::new(None),
             ets_tables: crate::db::SchedulerTables::default(),
             ets_all: std::cell::RefCell::default(),

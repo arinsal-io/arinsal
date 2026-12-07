@@ -53,10 +53,10 @@ dependencies = [
 name = "arinsal_beam"
 version = "0.0.0"
 dependencies = [
+ "arinsal_alloc",
  "arinsal_etf",
  "arinsal_spec",
- "arinsal_test_child",
- "flate2",
+ "arinsal_term",
  "thiserror",
 ]
 
@@ -99,12 +99,15 @@ dependencies = [
 name = "arinsal_beamops"
 version = "0.0.0"
 dependencies = [
+ "arinsal_alloc",
  "arinsal_beam",
  "arinsal_difftest",
  "arinsal_etf",
  "arinsal_spec",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_test_child",
+ "flate2",
  "similar-asserts",
  "smallvec",
 ]
@@ -161,6 +164,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_args",
  "arinsal_beam",
+ "arinsal_beamops",
  "arinsal_difftest",
  "arinsal_drv",
  "arinsal_etf",

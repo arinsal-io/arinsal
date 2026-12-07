@@ -538,9 +538,13 @@ mod tests {
         assert_eq!(cfg.adj_large_diff, 500_000);
         assert_eq!(cfg.adj_small_diff, 50_000);
         #[cfg(target_os = "linux")]
-        {
-            assert!(cfg.os_corrected_monotonic_time);
+        assert!(cfg.os_corrected_monotonic_time);
+        // erl_time_sup.c erts_init_time_sup: corrected OS monotonic time has no drift
+        // intervals, otherwise 5..=ERTS_MAX_DRIFT_INTERVALS.
+        if cfg.os_corrected_monotonic_time {
             assert_eq!(cfg.drift_intervals, 0);
+        } else {
+            assert!(cfg.drift_intervals >= 5);
         }
 
         assert!(erts_has_time_correction());

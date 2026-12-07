@@ -1,9 +1,8 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c and erl_process.c, OTP-29.1.1.
 
 use super::erts_poll_max_fds;
-use arinsal_alloc::ethread::{ErtsCnd, ErtsMtx};
+use arinsal_alloc::ethread::{ErtsCnd, ErtsMtx, EthrMutexGuard};
 use arinsal_thr_progress::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
-use parking_lot::{Mutex, MutexGuard};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::io;
@@ -98,13 +97,20 @@ unsafe fn pt_wait(arg: *mut c_void) {
 fn pt_fin_wait(_: *mut c_void) {}
 const FD_TABLE_EXP_THRESHOLD: usize = 2048 * 1024;
 
+/// Cache-line-aligned `erts_mtx_t` stripe (`drv_ev_state.locks[i]`).
+// Port of erts/emulator/sys/common/erl_check_io.c:208-211 (drv_ev_state_shared.locks), OTP-29.1.1.
+#[repr(align(64))]
+struct CacheAlignedLock(ErtsMtx);
+
+const _: () = assert!(std::mem::size_of::<CacheAlignedLock>() == 64);
+
 /// Dense descriptor state with the fd-hashed locking used by Unix erts.
 // Port of erts/emulator/sys/common/erl_check_io.c (grow_drv_ev_state, fd_mtx), OTP-29.1.1.
 pub(super) struct FdStateTable<T> {
     states: UnsafeCell<Vec<T>>,
     len: AtomicUsize,
-    grow_lock: Mutex<()>,
-    locks: [Mutex<()>; FD_LOCK_COUNT],
+    grow_lock: ErtsMtx,
+    locks: [CacheAlignedLock; FD_LOCK_COUNT],
     max_fds: usize,
 }
 
@@ -118,8 +124,8 @@ impl<T: Default> Default for FdStateTable<T> {
         Self {
             states: UnsafeCell::new(Vec::new()),
             len: AtomicUsize::new(0),
-            grow_lock: Mutex::new(()),
-            locks: std::array::from_fn(|_| Mutex::new(())),
+            grow_lock: ErtsMtx::new(),
+            locks: [const { CacheAlignedLock(ErtsMtx::new()) }; FD_LOCK_COUNT],
             max_fds: erts_poll_max_fds(),
         }
     }
@@ -127,9 +133,40 @@ impl<T: Default> Default for FdStateTable<T> {
 
 impl<T: Default> FdStateTable<T> {
     /// Lock and return the state for one fd. The global grow lock is absent from this path.
-    pub(super) fn lock_slots(&self, fd: RawFd) -> io::Result<FdStateGuard<'_, T>> {
-        let index = usize::try_from(fd)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative descriptor"))?;
+    #[inline]
+    pub(super) fn lock_slots(&'static self, fd: RawFd) -> io::Result<FdStateGuard<'static, T>> {
+        if fd < 0 {
+            return Err(negative_fd_error());
+        }
+        let index = fd as usize;
+        if index >= self.len.load(Ordering::Acquire) {
+            self.grow_fd_table(fd, index)?;
+        }
+
+        let guard = Pin::static_ref(&self.locks[index % FD_LOCK_COUNT].0).lock();
+        // SAFETY: The stripe guard prevents vector growth until it is dropped. The index was
+        // initialized by grow_fd_table, and distinct indices are only accessed under their stripes.
+        let state = unsafe { (&mut *self.states.get()).as_mut_ptr().add(index) };
+        Ok(FdStateGuard {
+            state,
+            _guard: guard,
+        })
+    }
+
+    pub(super) fn with_all_states<R>(&'static self, f: impl FnOnce(&[T]) -> R) -> R {
+        let _locks: [EthrMutexGuard<'static>; FD_LOCK_COUNT] =
+            std::array::from_fn(|index| Pin::static_ref(&self.locks[index].0).lock());
+        // SAFETY: All stripes are held, preventing vector reallocation and mutable element
+        // access while the shared slice is in use.
+        let states = unsafe { &*self.states.get() };
+        f(states)
+    }
+
+    // Port of erts/emulator/sys/common/erl_check_io.c (grow_drv_ev_state): serialize growers,
+    // lock every fd stripe, realloc and zero/init the new range, then publish the new length.
+    #[cold]
+    #[inline(never)]
+    fn grow_fd_table(&'static self, fd: RawFd, index: usize) -> io::Result<()> {
         if index >= self.max_fds {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -139,42 +176,14 @@ impl<T: Default> FdStateTable<T> {
                 ),
             ));
         }
-        self.ensure_fd(index)?;
-
-        let lock = &self.locks[index % FD_LOCK_COUNT];
-        let guard = lock.lock();
-        // SAFETY: The stripe guard prevents vector growth until it is dropped. The index was
-        // initialized by ensure_fd, and distinct indices are only accessed under their stripes.
-        let state = unsafe { (&mut *self.states.get()).as_mut_ptr().add(index) };
-        Ok(FdStateGuard {
-            state,
-            _guard: guard,
-        })
-    }
-
-    pub(super) fn with_all_states<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
-        let _locks: [Option<MutexGuard<'_, ()>>; FD_LOCK_COUNT] =
-            std::array::from_fn(|index| Some(self.locks[index].lock()));
-        // SAFETY: All stripes are held, preventing vector reallocation and mutable element
-        // access while the shared slice is in use.
-        let states = unsafe { &*self.states.get() };
-        f(states)
-    }
-
-    // Port of erts/emulator/sys/common/erl_check_io.c (grow_drv_ev_state): serialize growers,
-    // lock every fd stripe, realloc and zero/init the new range, then publish the new length.
-    fn ensure_fd(&self, index: usize) -> io::Result<()> {
-        if index < self.len.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _grow = self.grow_lock.lock();
+        let _grow = Pin::static_ref(&self.grow_lock).lock();
         let old_len = self.len.load(Ordering::Relaxed);
         if index < old_len {
             return Ok(());
         }
 
-        let _locks: [Option<MutexGuard<'_, ()>>; FD_LOCK_COUNT] =
-            std::array::from_fn(|index| Some(self.locks[index].lock()));
+        let _locks: [EthrMutexGuard<'static>; FD_LOCK_COUNT] =
+            std::array::from_fn(|index| Pin::static_ref(&self.locks[index].0).lock());
         let need_len = index + 1;
         let mut new_len;
         if need_len < FD_TABLE_MIN_LENGTH {
@@ -205,9 +214,15 @@ impl<T: Default> FdStateTable<T> {
     }
 }
 
-pub(super) struct FdStateGuard<'a, T> {
+#[cold]
+#[inline(never)]
+fn negative_fd_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "negative descriptor")
+}
+
+pub(crate) struct FdStateGuard<'a, T> {
     state: *mut T,
-    _guard: MutexGuard<'a, ()>,
+    _guard: EthrMutexGuard<'a>,
 }
 
 impl<T> Deref for FdStateGuard<'_, T> {

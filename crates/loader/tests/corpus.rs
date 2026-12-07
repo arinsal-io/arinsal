@@ -21,7 +21,7 @@ fn otp_and_elixir_corpus_loads() {
     arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
-    arinsal_loader::beamfile_init();
+    arinsal_beam::beamfile_init();
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)
@@ -46,9 +46,10 @@ fn otp_and_elixir_corpus_loads() {
     let start = std::time::Instant::now();
     for path in &files {
         let bytes = std::fs::read(path).unwrap();
-        let beam =
-            arinsal_beam::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let (module, _) = arinsal_loader::load_native(&beam)
+        let mut beam = arinsal_beam::BeamFile::default();
+        arinsal_beamops::beamfile_read(&bytes, &mut beam)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        let module = arinsal_loader::load_native(&beam)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(
             arinsal_term::global_atoms().text(module.name_atom),

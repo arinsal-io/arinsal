@@ -20,11 +20,65 @@ pub use aux_work::{
     DebugWaitCompleted, ERTS_SSI_AUX_WORK_DD, ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP, ErtsAuxWorkData,
     erts_alloc_ensure_handle_delayed_dealloc_call, erts_alloc_notify_delayed_dealloc,
 };
-pub use raw::sched_data_key::{self, with_head};
+pub use raw::sched_data_key::{self, current_alloc_origin, with_head};
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Byte offset of `Process.common.id` (`NativeAbi.self_pid`), verified in `arinsal_term`.
+// Port of erts/emulator/beam/erl_process.h (`Process.common.id`), OTP-29.1.1.
+pub const ERTS_PROCESS_ID_OFFSET: usize = 0;
+
+/// Byte offset of `Process.i` (`NativeAbi.i`), verified in `arinsal_term`.
+// Port of erts/emulator/beam/erl_process.h (`Process.i`), OTP-29.1.1.
+pub const ERTS_PROCESS_I_OFFSET: usize = 248;
+
+/// Sentinel stored in [`ErtsNifModHead::module_atom`] once the owning module has been unloaded
+/// (`erts_nif_get_module(env->mod_nif) == NULL`).
+// Port of erts/emulator/beam/erl_alloc_util.c:824-830 (`set_alloc_tag`), OTP-29.1.1.
+pub const ERTS_NIF_MOD_UNLOADED: u32 = u32::MAX;
+
+/// Opaque `Process` header read by `set_alloc_tag` (`p->common.id`, `p->i`).
+// Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsProcessHead {
+    _private: [u8; 0],
+}
+
+/// `struct erl_module_nif` prefix read by `set_alloc_tag` (`erts_nif_get_module(mod_nif)->module`).
+// Port of erts/emulator/beam/erl_nif.c (`struct erl_module_nif`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsNifModHead {
+    /// Atom index of the owning module, or [`ERTS_NIF_MOD_UNLOADED`] after unload.
+    pub module_atom: AtomicU32,
+}
+
+/// `struct enif_environment_t` prefix read by `set_alloc_tag` (`env->mod_nif`).
+// Port of erts/emulator/beam/global.h (`struct enif_environment_t`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsNifEnvHead {
+    /// `env->mod_nif`.
+    pub mod_nif: *const ErtsNifModHead,
+}
+
+/// `erts_driver_t` prefix read by `set_alloc_tag` (`p->drv_ptr->name_atom`).
+// Port of erts/emulator/beam/global.h (`erts_driver_t`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsDriverHead {
+    /// Atom index of `drv->name_atom`.
+    pub name_atom: u32,
+}
+
+/// `Port` prefix read by `set_alloc_tag` (`p->common.id`, `p->drv_ptr`).
+// Port of erts/emulator/beam/erl_port.h (`struct _erl_drv_port`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsPortHead {
+    /// `prt->common.id`: tagged internal port term.
+    pub id: AtomicU64,
+    /// `prt->drv_ptr`: pointer to the port's `erts_driver_t`.
+    pub drv_ptr: *const ErtsDriverHead,
+}
 
 /// `ERTS_CONTEXT_REDS`.
 pub const CONTEXT_REDS_SYS: u32 = 4000;
@@ -51,6 +105,15 @@ pub struct ErtsSchedulerData {
     pub sched_type: SchedulerType,
     /// `esdp->flxctr_slot_no`, assigned by the decentralized counter group callback.
     pub flxctr_slot_no: Cell<u32>,
+    /// `esdp->current_process`: the process this scheduler runs (`NULL` when none).
+    // Port of erts/emulator/beam/erl_process.h:698 (`ErtsSchedulerData_.current_process`), OTP-29.1.1.
+    pub current_process: Cell<*const ErtsProcessHead>,
+    /// `esdp->current_nif`: the NIF environment running on this scheduler (`NULL` when none).
+    // Port of erts/emulator/beam/erl_process.h:703 (`ErtsSchedulerData_.current_nif`), OTP-29.1.1.
+    pub current_nif: Cell<*const ErtsNifEnvHead>,
+    /// `esdp->current_port`: the port executing on this scheduler (`NULL` when none).
+    // Port of erts/emulator/beam/erl_process.h:705 (`ErtsSchedulerData_.current_port`), OTP-29.1.1.
+    pub current_port: Cell<*const ErtsPortHead>,
     /// Thread ID and reference and unique-integer counters.
     pub ref_unique: unique::SchedRefUnique,
     /// Number of normal schedulers.

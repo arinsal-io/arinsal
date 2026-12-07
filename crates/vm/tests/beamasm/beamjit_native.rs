@@ -119,11 +119,11 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
     let _node = crate::common::node();
     let compiled =
         arinsal_beamjit::compile_module(&bytes, super::asm_corpus::global_assembler()).unwrap();
-    let beam = arinsal_beam::parse(&bytes).unwrap();
+    let beam = arinsal_beamops::disasm::read(&bytes).unwrap();
     let mut expected: Vec<(String, u32, u32, bool)> = Vec::new();
     let mut on_load = None;
     let mut after_info = false;
-    for instruction in &beam.code.instructions {
+    for instruction in &beam.code {
         match instruction.op {
             Opcode::FuncInfo => {
                 let (

@@ -36,13 +36,26 @@ fn nif_select_migrates_read_interest_at_otp_boundary() {
     assert!(compiled_beam.success(), "compile the NIF select probe");
 
     let probe = "{nif_select_probe:run(), nif_select_probe:migration_boundary(), \
-                 nif_select_probe:fallback_stop()}";
+                 nif_select_probe:fallback_stop(), nif_select_probe:select_error(), \
+                 nif_select_probe:select_msg_env()}";
     for (polling, migrated) in [("true", 2), ("false", 1)] {
         let flags = ["+S", "1:1", "+IOs", polling];
         let expected = crate::common::eval_once(Path::new("erl"), &flags, &tmp, probe)
             .expect("run the NIF select probe on OTP");
         let actual = crate::common::eval_once(&cli, &flags, &tmp, probe)
             .expect("run the NIF select probe on Arinsal");
+        let err_default = Tuple(vec![
+            Atom("ready_error".into()),
+            Int(64),
+            Atom("ready_error".into()),
+            Int(1),
+        ]);
+        let err_custom = Tuple(vec![
+            Atom("custom_ok".into()),
+            Int(64),
+            Atom("custom_ok".into()),
+            Int(1),
+        ]);
         let result = Tuple(vec![
             Tuple(vec![
                 Atom("ready_input".into()),
@@ -60,6 +73,24 @@ fn nif_select_migrates_read_interest_at_otp_boundary() {
             // epoll rejects /dev/null: STOP is scheduled and the fallback poller calls
             // the stop callback (is_direct_call = 0).
             Tuple(vec![Int(0), Int(2), Int(0)]),
+            // ERL_NIF_SELECT_ERROR: default, custom (no env), custom (msg_env),
+            // custom (msg_env + clear/reuse), and STOP while ERROR is armed.
+            Tuple(vec![
+                err_default,
+                err_custom.clone(),
+                err_custom.clone(),
+                err_custom,
+                Int(1),
+            ]),
+            // msg_env consumption across READ (Signal::NifSelect), WRITE | ERROR (multi-dir),
+            // and invalid fd (-1 -> INT_MIN | ERL_NIF_SELECT_INVALID_EVENT).
+            Tuple(vec![
+                Atom("true".into()),
+                Atom("true".into()),
+                Atom("true".into()),
+                Atom("true".into()),
+                Int(i64::from(i32::MIN | 4)),
+            ]),
         ]);
         assert_eq!(expected, result, "OTP +IOs {polling}");
         assert_eq!(actual, expected, "Arinsal +IOs {polling}");

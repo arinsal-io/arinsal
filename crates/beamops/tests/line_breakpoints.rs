@@ -1,6 +1,4 @@
 mod common;
-use arinsal_beam::parse;
-use arinsal_beamops::{transform_module, transform_module_with_line_breakpoints};
 use arinsal_term_test_symbols as _;
 use std::{fs, process::Command};
 
@@ -36,27 +34,29 @@ fn debugger_line_breakpoint_rewrite_obeys_load_flag() {
         "erlc failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let beam = parse(&fs::read(dir.join("debugger_rewrite_probe.beam")).unwrap()).unwrap();
+    let beam =
+        arinsal_beamops::disasm::read(&fs::read(dir.join("debugger_rewrite_probe.beam")).unwrap())
+            .unwrap();
     assert!(
         beam.code
-            .instructions
             .iter()
             .any(|instruction| instruction.op.name() == "debug_line"),
         "OTP did not emit debug_line in the debug_info fixture: {:?}",
         beam.code
-            .instructions
             .iter()
             .map(|instruction| instruction.op.name())
             .collect::<Vec<_>>()
     );
 
-    let disabled = transform_module(&beam)
+    let disabled = beam
+        .transform(false)
         .unwrap()
         .iter()
         .flatten()
         .map(|op| op.name().to_owned())
         .collect::<Vec<_>>();
-    let enabled = transform_module_with_line_breakpoints(&beam, true)
+    let enabled = beam
+        .transform(true)
         .unwrap()
         .iter()
         .flatten()

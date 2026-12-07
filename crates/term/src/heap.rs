@@ -125,14 +125,6 @@ pub trait HeapAlloc {
     fn allocator_identity(&self) -> usize {
         std::ptr::from_ref(self).cast::<()>() as usize
     }
-    /// A slot handle for the first word at `ptr` in an allocated object.
-    ///
-    /// Most heaps keep an address. A reserved-slice allocator keeps an index so later fixups
-    /// use the same bounds-checked slice as the object writes.
-    #[inline]
-    fn term_slot(&self, ptr: *mut u64) -> HeapTermSlot {
-        HeapTermSlot::address(ptr as usize)
-    }
     /// Reserve words with spare capacity for later allocations from a heap fragment.
     ///
     /// Port of `HAllocX` in `erts/emulator/beam/erl_vm.h:154-159`, OTP-29.1.1.
@@ -266,9 +258,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     #[inline(always)]
     fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
         (**self).alloc_halloc_with_extra(words, extra)
-    }
-    fn term_slot(&self, ptr: *mut u64) -> HeapTermSlot {
-        (**self).term_slot(ptr)
     }
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         (**self).alloc(words)
@@ -720,43 +709,6 @@ pub struct HeapReservationState {
     allocator: usize,
 }
 
-/// A checked word in one reserved ETF decode slice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HeapTermSlot {
-    value: usize,
-    indexed: bool,
-}
-
-impl HeapTermSlot {
-    /// The slot at word `index` of a reservation slice.
-    #[inline(always)]
-    pub fn from_index(index: usize) -> Self {
-        Self::index(index)
-    }
-
-    /// The word index of an indexed slot, `None` for an address slot.
-    #[inline(always)]
-    pub fn word_index(self) -> Option<usize> {
-        self.indexed.then_some(self.value)
-    }
-
-    #[inline]
-    fn address(value: usize) -> Self {
-        Self {
-            value,
-            indexed: false,
-        }
-    }
-
-    #[inline]
-    fn index(value: usize) -> Self {
-        Self {
-            value,
-            indexed: true,
-        }
-    }
-}
-
 impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     /// Reserve `words` words from `heap`.
     #[inline(always)]
@@ -1051,7 +1003,6 @@ impl HeapFactory {
             start: start as usize,
             words,
             written: 0,
-            slot_base: heap.term_slot(start),
         }
     }
 
@@ -2046,7 +1997,12 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, abandoned_heap) == 208);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap_sz) == 216);
+const _: () = assert!(
+    std::mem::offset_of!(NativeAbi, self_pid) == arinsal_erts_process::ERTS_PROCESS_ID_OFFSET
+);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, i) == arinsal_erts_process::ERTS_PROCESS_I_OFFSET);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272);
@@ -3544,6 +3500,39 @@ impl VecHeap {
     }
 }
 
+/// Moves the words of several staging heaps, one per literal, into one `ErtsLiteralArea` and
+/// relocates each literal's root. The heaps keep no words or off-heap objects of their own after
+/// the move.
+// Port of erts/emulator/beam/beam_file.c:2001-2028 (move_literal_entries: erts_move_multi_frags
+// per entry), OTP-29.1.1.
+pub fn move_literal_heaps(heaps: &mut [(&mut VecHeap, &mut Term)]) -> crate::LiteralAreaOwner {
+    let words = heaps.iter().map(|(heap, _)| heap.total_used).sum();
+    let fragments: Vec<(usize, usize)> = heaps
+        .iter()
+        .flat_map(|(heap, _)| {
+            assert!(!heap.is_literal_area());
+            heap.chunks.iter().map(|chunk| match chunk {
+                HeapChunk::Ordinary(words) => (words.as_ptr() as usize, words.len()),
+                HeapChunk::Literal(_) => {
+                    unreachable!("loader fragments use ordinary heap storage")
+                }
+            })
+        })
+        .collect();
+    let mut off_heap = 0;
+    let area = crate::gc::move_literals(
+        words,
+        fragments.into_iter(),
+        &mut off_heap,
+        heaps.iter_mut().map(|(_, root)| &mut **root),
+    );
+    for (heap, _) in heaps.iter_mut() {
+        // The area owns the moved off-heap objects now.
+        heap.off_heap.first = 0;
+    }
+    area
+}
+
 impl Default for VecHeap {
     fn default() -> Self {
         Self::new()
@@ -4016,7 +4005,6 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             start: start as usize,
             words,
             written: 0,
-            slot_base: self.heap.term_slot(start),
         }
     }
     /// Reserve a tuple header and its element slots for an incremental decoder.
@@ -6068,7 +6056,6 @@ pub struct HeapBlockBuilder {
     start: usize,
     words: usize,
     written: usize,
-    slot_base: HeapTermSlot,
 }
 
 impl HeapBlockBuilder {
@@ -6131,159 +6118,6 @@ impl HeapBlockBuilder {
             self.start + word_offset * std::mem::size_of::<u64>(),
             term.bits(),
         );
-    }
-
-    /// Identify a term slot in the reserved object before it is initialized.
-    pub fn term_slot(&self, word_offset: usize) -> Result<HeapTermSlot, TermError> {
-        if word_offset >= self.words {
-            return Err(TermError::BadArg);
-        }
-        if self.slot_base.indexed {
-            Ok(HeapTermSlot::index(
-                self.slot_base
-                    .value
-                    .checked_add(word_offset)
-                    .ok_or(TermError::BadArg)?,
-            ))
-        } else {
-            Ok(HeapTermSlot::address(
-                self.start
-                    .checked_add(word_offset * std::mem::size_of::<u64>())
-                    .ok_or(TermError::BadArg)?,
-            ))
-        }
-    }
-
-    /// Initialize consecutive tuple slots as a reverse `dec_term` work chain.
-    // Port of the `tuple_loop` slot chain in erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
-    #[inline(always)]
-    pub fn write_next_chain(
-        &self,
-        first_word_offset: usize,
-        count: usize,
-        continuation: Option<HeapTermSlot>,
-    ) -> Result<HeapTermSlot, TermError> {
-        let end = first_word_offset
-            .checked_add(count)
-            .filter(|end| first_word_offset > 0 && *end <= self.words)
-            .ok_or(TermError::BadArg)?;
-        if count == 0 || !self.slot_base.indexed {
-            return Err(TermError::BadArg);
-        }
-        let base = (self.start as *mut u64).wrapping_sub(self.slot_base.value);
-        let mut next = match continuation {
-            Some(slot) if slot.indexed => base.wrapping_add(slot.value) as usize,
-            Some(_) => return Err(TermError::BadArg),
-            None => 0,
-        };
-        let first = self
-            .slot_base
-            .value
-            .checked_add(first_word_offset)
-            .ok_or(TermError::BadArg)?;
-        for offset in (first_word_offset..end).rev() {
-            let index = self
-                .slot_base
-                .value
-                .checked_add(offset)
-                .ok_or(TermError::BadArg)?;
-            store((self.start as *mut u64).wrapping_add(offset), next as u64);
-            next = base.wrapping_add(index) as usize;
-        }
-        Ok(HeapTermSlot::index(first))
-    }
-
-    /// Initialize the final cell of a decoded external list as the chain's tail.
-    // Port of the final-cell setup in erts/emulator/beam/external.c (dec_term, LIST_EXT), OTP-29.1.1.
-    #[inline(always)]
-    pub fn write_list_tail(
-        &self,
-        continuation: Option<HeapTermSlot>,
-    ) -> Result<HeapTermSlot, TermError> {
-        if self.words < 2 || !self.words.is_multiple_of(2) || !self.slot_base.indexed {
-            return Err(TermError::BadArg);
-        }
-        let car_offset = self.words - 2;
-        let cdr_offset = self.words - 1;
-        let car = self
-            .slot_base
-            .value
-            .checked_add(car_offset)
-            .ok_or(TermError::BadArg)?;
-        let cdr = self
-            .slot_base
-            .value
-            .checked_add(cdr_offset)
-            .ok_or(TermError::BadArg)?;
-        let base = (self.start as *mut u64).wrapping_sub(self.slot_base.value);
-        let continuation = match continuation {
-            Some(slot) if slot.indexed => base.wrapping_add(slot.value) as usize,
-            Some(_) => return Err(TermError::BadArg),
-            None => 0,
-        };
-        store(
-            (self.start as *mut u64).wrapping_add(cdr_offset),
-            continuation as u64,
-        );
-        // external.c:4592 `objp[0] = (Eterm) (objp+1)`: the last car links to its own cdr,
-        // where the list tail is decoded.
-        store(
-            (self.start as *mut u64).wrapping_add(car_offset),
-            base.wrapping_add(cdr) as u64,
-        );
-        Ok(HeapTermSlot::index(car))
-    }
-
-    /// Link decoded list cells from the end toward the first unfilled element slot.
-    // Port of the LIST_EXT loop in erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
-    #[inline(always)]
-    pub fn write_list_chain(
-        &self,
-        first_cell: usize,
-        count: usize,
-        mut chain: HeapTermSlot,
-    ) -> Result<HeapTermSlot, TermError> {
-        let cells = self.words / 2;
-        let end = first_cell
-            .checked_add(count)
-            .filter(|end| count > 0 && *end < cells && self.words.is_multiple_of(2))
-            .ok_or(TermError::BadArg)?;
-        if !self.slot_base.indexed || !chain.indexed {
-            return Err(TermError::BadArg);
-        }
-        let base = (self.start as *mut u64).wrapping_sub(self.slot_base.value);
-        for cell in (first_cell..end).rev() {
-            let car_offset = cell.checked_mul(2).ok_or(TermError::BadArg)?;
-            let cdr_offset = car_offset.checked_add(1).ok_or(TermError::BadArg)?;
-            let car = self
-                .slot_base
-                .value
-                .checked_add(car_offset)
-                .ok_or(TermError::BadArg)?;
-            let next_cell =
-                Term::from_ptr((self.start as *mut u64).wrapping_add(cdr_offset + 1), 1);
-            store(
-                (self.start as *mut u64).wrapping_add(cdr_offset),
-                next_cell.bits(),
-            );
-            store(
-                (self.start as *mut u64).wrapping_add(car_offset),
-                base.wrapping_add(chain.value) as u64,
-            );
-            chain = HeapTermSlot::index(car);
-        }
-        Ok(chain)
-    }
-
-    /// Return a list term pointing at two words in the reserved object.
-    pub fn list_at(&self, word_offset: usize) -> Result<Term, TermError> {
-        if word_offset >= self.words.saturating_sub(1) {
-            return Err(TermError::BadArg);
-        }
-        Ok(Term::from_ptr(
-            (self.start as *mut u64).wrapping_add(word_offset),
-            1,
-        ))
     }
 
     #[inline(always)]
@@ -6634,53 +6468,6 @@ impl Term {
         let p = heap.alloc_halloc(words);
         crate::raw::write_ref_thing(p, ids, pid_data);
         Term::from_ptr(p, 2)
-    }
-}
-
-impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
-    /// `NEW_FUN_EXT` of `dec_term` after the module, index, uniq and pid were decoded: the
-    /// `ErlFunThing` at `funp` (`ERL_FUN_SIZE + num_free` words the decoder took before) gets
-    /// its header and entry; the environment words stay for the `next` chain.
-    // Port of erts/emulator/beam/external.c (dec_term, NEW_FUN_EXT), OTP-29.1.1.
-    pub fn init_decoded_fun(
-        funp: crate::raw::HeapSlotPtr,
-        entry: &FunEntry,
-        free: usize,
-    ) -> Result<Term, TermError> {
-        let entry = crate::fun::fun_entry_get_or_make_stub(entry);
-        let header = crate::fun::local_header(entry.arity, free).ok_or(TermError::SystemLimit)?;
-        funp.store(header);
-        funp.offset(1).store(std::ptr::from_ref(entry) as u64);
-        Ok(Term::from_ptr(funp.as_ptr(), 2))
-    }
-
-    /// `RECORD_EXT` of `dec_term`: the canonical definition and the instance; the field value
-    /// words, in the order of the encoded keys, are returned for the `next` chain.
-    // Port of erts/emulator/beam/external.c (dec_term, RECORD_EXT) and erl_record.c
-    // (erts_canonical_record_def), OTP-29.1.1.
-    pub fn decoded_native_record(
-        &mut self,
-        module: Atom,
-        name: Atom,
-        exported: bool,
-        keys: &[Atom],
-    ) -> Result<(Term, Vec<crate::raw::HeapSlotPtr>), TermError> {
-        let layout = RecordLayout::new(module, name, exported, keys.iter().copied())?;
-        let definition = match crate::record_table::canonical_definition(&layout) {
-            Some(canonical) => canonical,
-            None => TermBuilder::new(&mut *self.heap).record_definition_tuple(&layout),
-        };
-        let count = keys.len();
-        let ptr = self.words(2 + count);
-        store(ptr, ((1 + count) as u64) << 6 | RECORD);
-        store(ptr.wrapping_add(1), definition.bits());
-        let base = crate::raw::HeapSlotPtr::from_ptr(ptr).ok_or(TermError::BadArg)?;
-        let slots = layout
-            .order
-            .iter()
-            .map(|sorted_index| base.offset(2 + sorted_index))
-            .collect();
-        Ok((Term::from_ptr(ptr, 2), slots))
     }
 }
 

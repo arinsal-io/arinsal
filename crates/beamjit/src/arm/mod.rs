@@ -5,7 +5,7 @@
 //!
 //! The instruction dispatch is generated from the ARM specific-op table.
 
-use crate::beam_asm::{BeamFileLiterals, CompileError, with_transform_arena};
+use crate::beam_asm::CompileError;
 use arinsal_beam::{self as beam, BeamFile};
 use arinsal_beamasm::{
     NativeEntry,
@@ -18,7 +18,7 @@ use arinsal_beamasm::{
 };
 use arinsal_beamops::{
     self as beamops, BeamOpArg, OpSink, SpecificOp, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P,
-    TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y, TransformArena, erts_tables,
+    TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y, erts_tables,
 };
 use arinsal_loader::{Coverage, CoverageLoadState, CoverageMode};
 use arinsal_term::{Atom, Term};
@@ -1158,22 +1158,21 @@ pub fn compile_module(
     beam_bytes: &[u8],
     ga: &BeamGlobalAssembler,
 ) -> Result<CompiledModule, CompileError> {
-    let beam = beam::read(beam_bytes).map_err(|error| CompileError::Parse(error.to_string()))?;
-    let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
-    let atoms = beamops::file_atoms(&beam)
-        .map_err(|(index, error)| fail(format!("atom {index}: {error:?}")))?;
-    let mut literals =
-        BeamFileLiterals::read(&beam).map_err(|index| fail(format!("bad literal {index}")))?;
-    let module = arinsal_term::Atom(atoms[0]);
-    literals
-        .read_records(&beam, module)
-        .map_err(|error| fail(format!("{error:?}")))?;
-    let imports = crate::bif_imports(&beam);
-    let mut state = beamops::LoaderState::prepare_emit(&beam, literals, imports, false)
+    let mut stp = beamops::LoaderState::new();
+    beamops::beamfile_read(beam_bytes, &mut stp.beam)
+        .map_err(|error| CompileError::Parse(format!("{error:?}")))?;
+    let name = module_name(&stp.beam);
+    let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
+    let imports = crate::bif_imports(&stp.beam);
+    stp.beam_load_prepare_emit(&imports, false)
         .map_err(|error| fail(error.to_string()))?;
-    let mut compiled = emit_parsed_module(&mut state, ga, CoverageMode::None)?;
-    let area = state.literals.move_literals();
-    for (index, literal) in state.literals.entries() {
+    let mut compiled = emit_parsed_module(&mut stp, beam_bytes, ga, CoverageMode::None)?;
+    let beam = &mut stp.beam;
+    let area = beam::beamfile_move_literals(beam);
+    let statics = 0..beam.static_literals.count() as i64;
+    let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
+    for index in statics.chain(dynamics) {
+        let literal = beam::beamfile_get_literal(beam, index);
         compiled
             .native
             .patch_literal(index, literal.tagged_word())
@@ -1187,15 +1186,31 @@ pub fn compile_module(
     Ok(compiled)
 }
 
-/// Emit the module and its literal patch sites before the loader moves the literals.
-// Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op and beamasm_codegen in
-// beam_load_finish_emit), OTP-29.1.1.
-pub fn emit_parsed_module(
-    state: &mut beamops::LoaderState<'_>,
-    ga: &BeamGlobalAssembler,
-    coverage_mode: CoverageMode,
-) -> Result<CompiledModule, CompileError> {
-    with_transform_arena(|arena| emit_parsed_module_in_arena(state, ga, coverage_mode, arena))
+/// The text of the module atom of `beam`.
+fn module_name(beam: &BeamFile) -> &'static str {
+    arinsal_term::global_atoms()
+        .text(beam.module_atom())
+        .unwrap_or_default()
+}
+
+/// The file name of line table name `index`; `None` for the module's own `.erl` (index 0).
+// Port of erts/emulator/beam/jit/asm_load.c:853 (finish_line_table:
+// `beamfile_get_literal(lines.names[i])`), OTP-29.1.1.
+pub fn line_file_name(beam: &BeamFile, index: usize) -> Option<String> {
+    if index == 0 {
+        return None;
+    }
+    let literal = beam::beamfile_get_literal(beam, *beam.lines.names().get(index)?);
+    match arinsal_term::to_owned(literal).ok()? {
+        arinsal_etf::OwnedTerm::List { ref elems, .. } => elems
+            .iter()
+            .map(|elem| match elem {
+                arinsal_etf::OwnedTerm::Int(c) => char::from_u32(*c as u32),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
 }
 
 /// The operation of `beamasm_emit`: a generic operation number with its operands.
@@ -1203,6 +1218,8 @@ struct OpView<'a> {
     id: u16,
     operands: &'a [BeamOpArg],
     massaged: &'a [ArgVal],
+    /// `stp->beam.strings` in the bytes the module was read from.
+    strings: &'a [u8],
 }
 
 impl OpView<'_> {
@@ -1224,6 +1241,8 @@ struct ModuleCompiler<'a> {
     compiled: Vec<CompiledFunction>,
     on_load: Option<usize>,
     massaged: Vec<ArgVal>,
+    /// `stp->beam.strings` in the bytes the module was read from.
+    strings: &'a [u8],
 }
 
 impl ModuleCompiler<'_> {
@@ -1269,7 +1288,7 @@ impl ModuleCompiler<'_> {
 impl OpSink for ModuleCompiler<'_> {
     fn emit(
         &mut self,
-        state: &mut beamops::LoaderState<'_>,
+        state: &mut beamops::LoaderState,
         op: u16,
         specific: u16,
         operands: &[BeamOpArg],
@@ -1282,6 +1301,7 @@ impl OpSink for ModuleCompiler<'_> {
                         id: op,
                         operands,
                         massaged: &[],
+                        strings: &[],
                     };
                     describe(&view, &EmitError::Operand(error.into()))
                 },
@@ -1329,12 +1349,14 @@ impl OpSink for ModuleCompiler<'_> {
             ga,
             coverage,
             massaged,
+            strings,
             ..
         } = self;
         let view = OpView {
             id: op,
             operands,
             massaged,
+            strings,
         };
         let dump_enabled = assembler.dump_enabled();
         let start = if dump_enabled {
@@ -1342,8 +1364,9 @@ impl OpSink for ModuleCompiler<'_> {
         } else {
             0
         };
-        crate::raw::emit_with_file(assembler, &state.literals, |assembler| {
-            dispatch_specific_op(specific, assembler, &view, state, ga)
+        let shared: &beamops::LoaderState = state;
+        crate::raw::emit_with_file(assembler, shared.beam(), |assembler| {
+            dispatch_specific_op(specific, assembler, &view, shared, ga)
         })
         .map_err(|error| describe(&view, &error))?;
         if let Some((coverage, line_state)) = coverage {
@@ -1397,17 +1420,21 @@ fn describe(op: &OpView<'_>, error: &EmitError) -> String {
     format!("{}: {error}; operands {:?}", op.name(), op.operands())
 }
 
-fn emit_parsed_module_in_arena(
-    state: &mut beamops::LoaderState<'_>,
+/// Emit the module and its literal patch sites before the loader moves the literals.
+// Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op and beamasm_codegen in
+// beam_load_finish_emit), OTP-29.1.1.
+pub fn emit_parsed_module(
+    state: &mut beamops::LoaderState,
+    input: &[u8],
     ga: &BeamGlobalAssembler,
     coverage_mode: CoverageMode,
-    transform_arena: &mut TransformArena,
 ) -> Result<CompiledModule, CompileError> {
     let beam = state.beam();
-    let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
+    let name = module_name(beam);
+    let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
     let mut assembler = BeamModuleAssembler::new();
     assembler.set_function_count(beam.code.function_count as usize);
-    assembler.set_beam_types(beam_types(beam));
+    assembler.set_beam_types(crate::beam_asm::beam_types(beam));
     assembler.set_yield_fragments(ga.yield_entries());
     assembler.set_arith_compare_shared(ga.arith_compare_shared());
     assembler.set_eq_exact_list_shared(ga.is_eq_exact_list_shared());
@@ -1418,8 +1445,8 @@ fn emit_parsed_module_in_arena(
         ga.map_get_badkey(),
         ga.map_size_error(),
     );
-    assembler.enable_dump(&beam.module);
-    assembler.set_default_line_file(format!("{}.erl", beam.module));
+    assembler.enable_dump(name);
+    assembler.set_default_line_file(format!("{name}.erl"));
     let mut compiler = ModuleCompiler {
         ga,
         coverage: arinsal_loader::native_coverage(beam, coverage_mode),
@@ -1427,11 +1454,12 @@ fn emit_parsed_module_in_arena(
         compiled: Vec::new(),
         on_load: None,
         massaged: Vec::new(),
+        strings: state.strings(input),
     };
 
     // The lambdas of functions that are emitted get their table entries first, so the
     // `make_fun` and `call_fun` operations find them.
-    for (index, lambda) in beam.lambdas.iter().enumerate() {
+    for (index, lambda) in beam.lambdas.entries().iter().enumerate() {
         let total_arity = u8::try_from(lambda.arity).map_err(|_| {
             fail(format!(
                 "lambda {} has invalid total arity {}",
@@ -1446,11 +1474,10 @@ fn emit_parsed_module_in_arena(
         })?;
         compiler
             .assembler
-            .register_lambda(index as u32, lambda.label, total_arity, num_free)
+            .register_lambda(index as u32, lambda.label as u32, total_arity, num_free)
             .map_err(|error| fail(format!("lambda {index}: {error:?}")))?;
     }
-    beamops::load_prepared_code(state, transform_arena, &mut compiler)
-        .map_err(|error| fail(error.to_string()))?;
+    beamops::load_code(state, input, &mut compiler).map_err(|error| fail(error.to_string()))?;
 
     let ModuleCompiler {
         mut assembler,
@@ -1472,7 +1499,7 @@ fn emit_parsed_module_in_arena(
         .emit_missing_lambda_trampolines()
         .map_err(|error| fail(format!("{error:?}")))?;
     let native = assembler
-        .finalize_with_strings(&beam.strings)
+        .finalize_with_strings(state.strings(input))
         .map_err(|error| fail(format!("{error:?}")))?;
     for function in &compiled {
         if !native.entries.contains_key(&function.label) {
@@ -1484,31 +1511,13 @@ fn emit_parsed_module_in_arena(
     }
     let functions = compiled;
     Ok(CompiledModule {
-        name: beam.module.clone(),
+        name: name.to_owned(),
         functions,
         on_load,
         native,
         literal_area: None,
         coverage,
     })
-}
-
-/// `beam->types.entries`, or `init_fallback_type_table` when the module has no `Type` chunk.
-// Port of erts/emulator/beam/beam_file.c:607-705, OTP-29.1.1.
-fn beam_types(beam: &BeamFile) -> Vec<ArgType> {
-    match beam.types.as_ref() {
-        Some(table) => table
-            .entries
-            .iter()
-            .map(|entry| ArgType {
-                union_bits: entry.union_bits,
-                min: entry.lower_bound,
-                max: entry.upper_bound,
-                unit: entry.unit,
-            })
-            .collect(),
-        None => vec![ArgType::ANY],
-    }
 }
 
 /// FNV-1a over an operation name: the index is read once per instruction, and SipHash costs more
@@ -1572,9 +1581,12 @@ pub fn coverage(directories: &[String]) -> Result<(), CompileError> {
     for path in files {
         let bytes = fs::read(&path)
             .map_err(|error| CompileError::Io(path.display().to_string(), error.to_string()))?;
-        let beam = beam::parse(&bytes).map_err(|error| CompileError::Parse(error.to_string()))?;
-        let specialized = beamops::transform_module(&beam)
-            .map_err(|error| CompileError::Assemble(format!("{}: {error}", beam.module)))?;
+        let mut beam = BeamFile::default();
+        beamops::beamfile_read(&bytes, &mut beam)
+            .map_err(|error| CompileError::Parse(format!("{error:?}")))?;
+        let name = module_name(&beam);
+        let specialized = beamops::transform_module(&bytes)
+            .map_err(|error| CompileError::Assemble(format!("{name}: {error}")))?;
         module_count += 1;
         let mut labels = BTreeSet::new();
         let mut candidates = Vec::new();
@@ -1757,7 +1769,7 @@ fn arg(value: Option<&BeamOpArg>, _beam: &BeamFile) -> Result<ArgVal, String> {
 
 fn typed_arg(
     value: Option<&BeamOpArg>,
-    state: &beamops::LoaderState<'_>,
+    state: &beamops::LoaderState,
 ) -> Result<arinsal_beamasm::types::TypedArg, String> {
     Ok(arinsal_beamasm::types::TypedArg::new(
         arg(value, state.beam())?,
@@ -1769,23 +1781,17 @@ fn typed_arg(
 /// literal, otherwise `Any`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:229-282 (getTypeEntry, getTypeUnion),
 // OTP-29.1.1.
-fn operand_type(value: Option<&BeamOpArg>, state: &beamops::LoaderState<'_>) -> ArgType {
+fn operand_type(value: Option<&BeamOpArg>, state: &beamops::LoaderState) -> ArgType {
     match value {
-        Some(op) if (op.ty == TAG_X || op.ty == TAG_Y) && op.reg_type() != 0 => state
-            .beam()
-            .types
-            .as_ref()
-            .and_then(|table| table.entries.get(op.reg_type() as usize))
-            .map_or(ArgType::ANY, |entry| ArgType {
-                union_bits: entry.union_bits,
-                min: entry.lower_bound,
-                max: entry.upper_bound,
-                unit: entry.unit,
-            }),
+        Some(op) if (op.ty == TAG_X || op.ty == TAG_Y) && op.reg_type() != 0 => {
+            crate::beam_asm::beam_types(state.beam())
+                .get(op.reg_type() as usize)
+                .copied()
+                .unwrap_or(ArgType::ANY)
+        }
         Some(op) if op.ty == TAG_Q => {
             state
-                .literals
-                .get(op.val as i64)
+                .get_literal(op.val as i64)
                 .map_or(ArgType::ANY, |literal| ArgType {
                     union_bits: constant_type_union(literal),
                     min: None,
@@ -1798,14 +1804,14 @@ fn operand_type(value: Option<&BeamOpArg>, state: &beamops::LoaderState<'_>) -> 
 }
 
 /// Whether OTP's Type chunk proves a BIF's map operand is exactly a map.
-fn operand_is_exact_map(value: Option<&BeamOpArg>, state: &beamops::LoaderState<'_>) -> bool {
+fn operand_is_exact_map(value: Option<&BeamOpArg>, state: &beamops::LoaderState) -> bool {
     operand_type(value, state).union_bits == arinsal_beamasm::types::type_id::MAP
 }
 
 /// Whether a typed BIF operand may be immediate, matching erts `maybe_one_of`.
 fn operand_maybe_one_of(
     value: Option<&BeamOpArg>,
-    state: &beamops::LoaderState<'_>,
+    state: &beamops::LoaderState,
     mask: u16,
 ) -> bool {
     operand_type(value, state).union_bits & mask != 0
@@ -1887,11 +1893,15 @@ fn tuple_byte_offset(value: Option<&BeamOpArg>) -> Result<u32, String> {
 }
 
 fn erlang_get_import(beam: &BeamFile, index: u32) -> bool {
-    let Some(import) = beam.imports.get(index as usize) else {
+    let Some(import) = beam.imports.entries().get(index as usize) else {
         return false;
     };
-    beam.atom(import.module_atom) == Some("erlang")
-        && beam.atom(import.function_atom) == Some("get")
+    let text = |term: arinsal_term::Term| {
+        term.as_atom()
+            .and_then(|atom| arinsal_term::global_atoms().text(atom))
+    };
+    text(import.module) == Some("erlang")
+        && text(import.function) == Some("get")
         && import.arity == 1
 }
 
@@ -1902,28 +1912,31 @@ fn add_line_entry(
     location: u32,
     insert_duplicates: bool,
 ) -> Result<(), EmitError> {
-    let Some(table) = beam.lines.as_ref().filter(|table| !table.items.is_empty()) else {
+    let table = &beam.lines;
+    if table.items().len() <= 1 {
         return Ok(());
-    };
+    }
     if assembler.line_count() >= table.instruction_count as usize {
         return Err(EmitError::Operand("line instruction table overflow".into()));
     }
-    let (file, line) = if let Some(index) = location.checked_sub(1) {
+    let (file, line) = if location > 0 {
         let item = table
-            .items
-            .get(index as usize)
+            .items()
+            .get(location as usize)
             .ok_or_else(|| EmitError::Operand(format!("line instruction index {location}")))?;
-        let file = item
-            .name_index
-            .checked_sub(1)
-            .and_then(|index| table.names.get(index as usize))
-            .filter(|name| !name.is_empty())
-            .map(String::as_str);
-        (file, item.line as u32)
+        (
+            line_file_name(beam, item.name_index as usize),
+            item.location as u32,
+        )
     } else {
         (None, 0)
     };
-    assembler.record_line(u64::from(location), file, line, insert_duplicates);
+    assembler.record_line(
+        u64::from(location),
+        file.as_deref(),
+        line,
+        insert_duplicates,
+    );
     Ok(())
 }
 
@@ -1932,7 +1945,7 @@ include!(concat!(env!("OUT_DIR"), "/arm_specific_dispatch.rs"));
 fn emit_op<const GENERIC: i32, const EMITTER: u8>(
     assembler: &mut BeamModuleAssembler,
     op: &OpView<'_>,
-    state: &beamops::LoaderState<'_>,
+    state: &beamops::LoaderState,
     ga: &BeamGlobalAssembler,
 ) -> Result<(), EmitError> {
     let beam = state.beam();
@@ -2063,15 +2076,11 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_I_DEBUG_LINE_3 => {
                 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3203-3222, OTP-29.1.1.
                 count(3)?;
-                let line = beam
-                    .lines
-                    .as_ref()
-                    .and_then(|table| {
-                        n(0).ok()?
-                            .checked_sub(1)
-                            .and_then(|index| table.items.get(index as usize))
-                    })
-                    .and_then(|item| u32::try_from(item.line).ok())
+                let line = n(0)
+                    .ok()
+                    .filter(|&index| index > 0)
+                    .and_then(|index| beam.lines.items().get(index as usize))
+                    .and_then(|item| u32::try_from(item.location).ok())
                     .unwrap_or(0);
                 let live = u16::try_from(n(2)?)
                     .map_err(|_| EmitError::Operand("debug line live exceeds u16".into()))?;
@@ -2677,7 +2686,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         .small_signed()
                         .and_then(|size| usize::try_from(size).ok())
                         .ok_or_else(|| EmitError::Operand("string segment length".to_owned()))?;
-                    beam.strings
+                    op.strings
                         .get(start..start.saturating_add(length))
                         .ok_or_else(|| EmitError::Operand("string table range".to_owned()))?;
                 }
@@ -3271,7 +3280,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_CALL_LIGHT_BIF_1 | erts_tables::GENOP_CALL_LIGHT_BIF_2 => {
                 count(2)?;
                 let import = n(1)?;
-                if beam.imports.get(import as usize).is_none() {
+                if beam.imports.entries().get(import as usize).is_none() {
                     return Err(EmitError::Operand("light BIF import is missing".to_owned()));
                 }
                 let bif = state
@@ -3801,7 +3810,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     let start = usize::try_from(n(3)?)
                         .map_err(|_| EmitError::Operand("string offset overflow".to_owned()))?;
                     let end = start.saturating_add(usize::try_from(bits.div_ceil(8)).unwrap_or(0));
-                    beam.strings.get(start..end).ok_or_else(|| {
+                    op.strings.get(start..end).ok_or_else(|| {
                         EmitError::Operand("match string is outside the string table".to_owned())
                     })?;
                     assembler.emit_i_bs_match_string(

@@ -14,6 +14,10 @@ pub(super) struct AlignedAuxWorkData {
     // Port of erts/emulator/beam/erl_process.h:566 (`ErtsAuxWorkData.alloc_data`), OTP-29.1.1:
     // stored beside `ErtsAuxWorkData` because `arinsal_erts_process` sits below `arinsal_alloc`.
     pub(super) alloc_data: arinsal_alloc::ErtsThrAllocData,
+    /// `awdp->yield.alcu_blockscan`: per-thread yielding allocator blockscan queue.
+    // Port of erts/emulator/beam/erl_process.h:600 (`ErtsAuxWorkData.yield.alcu_blockscan`),
+    // OTP-29.1.1.
+    pub(super) alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData,
 }
 
 // SAFETY: the array is initialized before auxiliary threads start. After that only the
@@ -29,6 +33,7 @@ pub(super) fn init(schedulers: usize, sleep_info: &'static [ErtsSchedulerSleepIn
         .map(|tid| AlignedAuxWorkData {
             data: ErtsAuxWorkData::new(tid, &sleep_info[tid], 0),
             alloc_data: arinsal_alloc::ErtsThrAllocData::new(),
+            alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData::new(),
         })
         .collect();
     assert!(

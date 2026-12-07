@@ -126,8 +126,7 @@ fn extended_x_fixtures_cover_op_families() {
             ][..],
         ),
     ] {
-        let beam = arinsal_beam::parse(&bytes).unwrap();
-        let operations = arinsal_beamops::transform_module(&beam).unwrap();
+        let operations = arinsal_beamops::transform_module(&bytes).unwrap();
         let used: std::collections::BTreeSet<_> = operations
             .iter()
             .flatten()
@@ -139,11 +138,7 @@ fn extended_x_fixtures_cover_op_families() {
             .map(|op| op.name())
             .collect();
         for name in required {
-            assert!(
-                used.contains(*name),
-                "{}: {name} does not use X6+ ({used:?})",
-                beam.module
-            );
+            assert!(used.contains(*name), "{name} does not use X6+ ({used:?})");
         }
     }
 }

@@ -255,7 +255,7 @@ pub(crate) fn erl_init(
     // The atoms the C initialisers create, in erl_init call order, so that they get the
     // indices erts gives them (flatmap key order, HAMT hash of atom keys).
     crate::boot::erl_init_atoms()?;
-    // os_info_init, init_dist, beamfile_init.
+    // os_info_init, init_dist.
     crate::boot::erl_init_global_literals();
     crate::natives::erl_cpu_topology::erts_early_init_cpu_topology();
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
@@ -309,6 +309,8 @@ pub(crate) fn erl_init(
     crate::spawn_drv::open_forker()?;
     // Port of erl_init.c:327 (erl_init -> erl_nif_init), OTP-29.1.1.
     crate::natives::erl_nif::erl_nif_init();
+    // Port of erl_init.c:329 (erl_init -> beamfile_init), OTP-29.1.1.
+    arinsal_beam::beamfile_init();
     Ok(vm)
 }
 

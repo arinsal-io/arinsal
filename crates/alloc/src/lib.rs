@@ -22,6 +22,9 @@ mod test_progress;
 pub mod typed;
 pub mod types;
 
+pub use alloc_util::{
+    AM_SYSTEM_ATOM_INDEX, AlcuAtag, BLOCKSCAN_REDUCTIONS, BlockscanOp, erts_alcu_enable_code_atags,
+};
 pub use arinsal_erts_process::erts_alloc_notify_delayed_dealloc as notify_owner;
 pub use ddq::DdStatus;
 pub use instances::{

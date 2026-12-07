@@ -49,7 +49,7 @@ fn beam_asm_kernels_match_erts() {
         (String::from_utf8(expected.stdout).unwrap(), erts_ns)
     });
     let mut vm = crate::common::node();
-    similar_asserts::assert_eq!(arinsal_beam::parse(&beam).unwrap().module, "kernels");
+    similar_asserts::assert_eq!(crate::common::beam_module_name(&beam), "kernels");
     crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for ((function, n), (expected, erts_ns)) in cases.into_iter().zip(references) {

@@ -1,7 +1,5 @@
 mod common;
 mod erts_ops;
-use arinsal_beam::parse;
-use arinsal_beamops::transform_module;
 use arinsal_term_test_symbols as _;
 use erts_ops::{parse_reference_op, specific_signature};
 use std::{fs, process::Command};
@@ -98,12 +96,9 @@ fn otp29_jit_specific_op_names_and_argument_types() {
     for module in modules {
         eprintln!("{module}: load BEAM and rewrite");
         let beam_path = paths.get(module).unwrap();
-        let beam = parse(&fs::read(beam_path).unwrap()).unwrap();
-        eprintln!(
-            "{module}: parsed {} instructions",
-            beam.code.instructions.len()
-        );
-        let transformed = transform_module(&beam).unwrap();
+        let beam = arinsal_beamops::disasm::read(&fs::read(beam_path).unwrap()).unwrap();
+        eprintln!("{module}: parsed {} instructions", beam.code.len());
+        let transformed = beam.transform(false).unwrap();
         let ours_ops = transformed.into_iter().flatten().collect::<Vec<_>>();
         // Atom and string comments may hold bytes that are not UTF-8.
         let dump = String::from_utf8_lossy(&fs::read(dir.join(format!("{module}.asm"))).unwrap())

@@ -73,6 +73,8 @@ pub mod atoms {
     include!(concat!(env!("OUT_DIR"), "/atoms.rs"));
 }
 
+const _: () = assert!(atoms::SYSTEM.0 == arinsal_alloc::AM_SYSTEM_ATOM_INDEX);
+
 const ATOM_TAB: &str = "atom_tab";
 const ATOM_SIZE: i32 = 3000;
 const MAX_ATOM_CHARACTERS: usize = 255;

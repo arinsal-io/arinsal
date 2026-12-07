@@ -481,14 +481,18 @@ fn mfa_address(mfa: &'static ErtsCodeMfa) -> u64 {
     std::ptr::from_ref(mfa) as u64
 }
 
-/// `TEST_YIELD_RETURN_OFFSET` without code allocation tags
-/// (`erts_alcu_enable_code_atags` is an undocumented `+M` option Arinsal does not have).
+/// `TEST_YIELD_RETURN_OFFSET`.
 // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3200-3203, OTP-29.1.1.
 pub fn test_yield_return_offset() -> u32 {
     crate::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE as u32
         + 16
         + if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
             4
+        } else {
+            0
+        }
+        + if arinsal_alloc::erts_alcu_enable_code_atags() {
+            8
         } else {
             0
         }

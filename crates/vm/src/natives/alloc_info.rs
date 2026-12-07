@@ -80,14 +80,14 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, selector: Term) -> Option<Term>
 /// Thread-safe storage for an internal reference copied into each reply.
 // Port of erts/emulator/beam/erl_bif_unique.h:346-451 (ErtsIRefStorage, erts_iref_storage_*),
 // OTP-29.1.1.
-enum ErtsIRefStorage {
+pub(crate) enum ErtsIRefStorage {
     Ordinary([u32; 3]),
     PidRef([u32; 3], u64),
     Magic(MagicBin),
 }
 
 impl ErtsIRefStorage {
-    fn save(reference: Term) -> Option<Self> {
+    pub(crate) fn save(reference: Term) -> Option<Self> {
         if !reference.is_internal_ref() {
             return None;
         }
@@ -101,14 +101,14 @@ impl ErtsIRefStorage {
         }
     }
 
-    fn heap_size(&self) -> usize {
+    pub(crate) fn heap_size(&self) -> usize {
         match self {
             Self::Ordinary(_) | Self::Magic(_) => 3,
             Self::PidRef(_, _) => 4,
         }
     }
 
-    fn make_ref<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
+    pub(crate) fn make_ref<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
         match self {
             Self::Ordinary(ids) => builder.local_ref(*ids),
             Self::PidRef(ids, pid_word) => builder

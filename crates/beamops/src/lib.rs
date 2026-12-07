@@ -4,13 +4,14 @@
 //! one as the specific operations the module assembler emits (`beam_load_emit_op` handing each
 //! to `beamasm_emit`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
 mod beam_file;
 mod beam_op;
-pub use beam_file::{BeamFileLiterals, file_atoms};
+pub mod disasm;
+pub use beam_file::{BeamFileReadError, beamfile_read};
 pub use beam_op::{
     BeamOpArg, MAX_REG, REG_TYPE_SHIFT, TAG_A, TAG_F, TAG_H, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P,
     TAG_Q, TAG_R, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X, TAG_Y, TAG_Z,
@@ -21,7 +22,9 @@ pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
 pub use load_code::LoadCodeError;
-pub use loader_state::{BifImport, LoaderState};
+pub use loader_state::{BifImport, LineInstr, LoaderState};
+mod beam_code;
+pub use beam_code::BeamCodeHeader;
 mod transform_helpers;
 
 #[cfg(test)]
@@ -32,6 +35,7 @@ pub(crate) fn init_test_runtime() {
     arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
+    arinsal_beam::beamfile_init();
 }
 use arinsal_beam::BeamFile;
 
@@ -46,7 +50,7 @@ pub trait OpSink {
     /// `beam_load_emit_op`: one selected specific operation with its `BeamOp` arguments.
     fn emit(
         &mut self,
-        state: &mut LoaderState<'_>,
+        state: &mut LoaderState,
         op: u16,
         specific: u16,
         operands: &[BeamOpArg],
@@ -122,6 +126,9 @@ pub fn generic_op_name(op: u16) -> &'static str {
 /// The number of generic operations (the length of the table `generic_op_name` indexes).
 pub const NUM_GENERIC_OPS: usize = erts_tables::NUM_GENERIC_OPS;
 
+/// `MAX_GENERIC_OPCODE`: the highest generic opcode a BEAM file may use.
+pub const MAX_GENERIC_OPCODE: usize = erts_tables::MAX_GENERIC_OPCODE;
+
 /// A specific operation, owned: what a tool that collects the output of the loader gets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecificOp {
@@ -152,21 +159,6 @@ impl SpecificOp {
     }
 }
 
-/// Reusable storage of the loader: its operation allocator, kept between modules so freed
-/// operations are reused by later modules.
-#[derive(Default)]
-pub struct TransformArena {
-    /// The operation allocator of the loader (`op_allocator`).
-    beam_ops: beam_op::BeamOpAllocator,
-}
-
-impl TransformArena {
-    /// Creates an empty reusable transformation arena.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 include!(concat!(env!("OUT_DIR"), "/specific_ops.rs"));
 
 // `beamasm_emit!` and `BEAMASM_PROTOS`: the BeamAsm dispatch glue of the target JIT.
@@ -174,48 +166,43 @@ include!(concat!(env!("OUT_DIR"), "/beamasm_emit.rs"));
 
 /// Loads the code of a module like `load_code` of erts: the operations go to `sink` one by one,
 /// as the engine produces them.
+/// `stp` holds the file `beamfile_read` read from `input`, prepared by
+/// [`LoaderState::beam_load_prepare_emit`].
 // Port of erts/emulator/beam/beam_load.c:load_code, OTP-29.1.1.
 pub fn load_code<S: OpSink>(
-    beam: &BeamFile,
-    instrument_line_breakpoints: bool,
-    arena: &mut TransformArena,
+    stp: &mut LoaderState,
+    input: &[u8],
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
-    file_atoms(beam).map_err(|(index, error)| LoadCodeError(format!("atom {index}: {error:?}")))?;
-    let literals = BeamFileLiterals::read(beam)
-        .map_err(|index| LoadCodeError(format!("bad literal {index}")))?;
-    let mut state = LoaderState::prepare_emit(
-        beam,
-        literals,
-        declared_bif_imports(beam),
-        instrument_line_breakpoints,
-    )?;
-    let module = state.atoms[0];
-    state
-        .literals
-        .read_records(beam, module)
-        .map_err(|error| LoadCodeError(format!("record definition: {error:?}")))?;
-    load_prepared_code(&mut state, arena, sink)
+    load_code::load_code(stp, input, sink)
 }
 
-/// `load_code` after `beam_load_prepare_emit` has bound imports through the active code index.
-pub fn load_prepared_code<S: OpSink>(
-    state: &mut LoaderState<'_>,
-    arena: &mut TransformArena,
-    sink: &mut S,
-) -> Result<(), LoadCodeError> {
-    load_code::load_code(state, arena, sink)
+impl LoaderState {
+    /// `beamfile_read` and `beam_load_prepare_emit` of a module inspected outside a node: the
+    /// BIF imports are the `bif.tab` identities, without entry points.
+    pub fn read_outside_node(
+        input: &[u8],
+        instrument_line_breakpoints: bool,
+    ) -> Result<Self, LoadCodeError> {
+        let mut stp = LoaderState::new();
+        beamfile_read(input, &mut stp.beam).map_err(|error| LoadCodeError(format!("{error:?}")))?;
+        let bif_imports = declared_bif_imports(&stp.beam);
+        stp.beam_load_prepare_emit(&bif_imports, instrument_line_breakpoints)?;
+        Ok(stp)
+    }
 }
 
 // The standalone opcode dump only needs BIF identities. Native loading passes the entries
 // resolved in the node's active code index instead.
 /// BIF identities for inspecting a module outside a running node.
 pub fn declared_bif_imports(beam: &BeamFile) -> Vec<Option<BifImport>> {
+    let atoms = arinsal_term::global_atoms();
     beam.imports
+        .entries()
         .iter()
         .map(|import| {
-            let module = beam.atom(import.module_atom)?;
-            let function = beam.atom(import.function_atom)?;
+            let module = atoms.text(import.module.as_atom()?)?;
+            let function = atoms.text(import.function.as_atom()?)?;
             let arity = u8::try_from(import.arity).ok()?;
             let bif = arinsal_spec::bif_lookup(module, function, arity)?;
             Some(BifImport {
@@ -235,7 +222,7 @@ struct Collect {
 impl OpSink for Collect {
     fn emit(
         &mut self,
-        state: &mut LoaderState<'_>,
+        state: &mut LoaderState,
         op: u16,
         specific: u16,
         operands: &[BeamOpArg],
@@ -267,21 +254,22 @@ impl OpSink for Collect {
 
 /// Transforms a module like `load_code` of erts and returns its operations per function; the
 /// operations before the first function label (the module preamble) form the first range.
-pub fn transform_module(beam: &BeamFile) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
-    transform_module_with_line_breakpoints(beam, false)
+pub fn transform_module(input: &[u8]) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
+    transform_module_with_line_breakpoints(input, false)
 }
 
 /// Like [`transform_module`] for a node whose debugger instruments line breakpoints.
-// Port of erts/emulator/beam/predicates.tab (instrumenting_line_breakpoints), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_load.c:125-239 (erts_prepare_loading) and
+// predicates.tab (instrumenting_line_breakpoints), OTP-29.1.1.
 pub fn transform_module_with_line_breakpoints(
-    beam: &BeamFile,
+    input: &[u8],
     instrument_line_breakpoints: bool,
 ) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
-    let mut arena = TransformArena::new();
+    let mut stp = LoaderState::read_outside_node(input, instrument_line_breakpoints)?;
     let mut sink = Collect {
         functions: vec![Vec::new()],
     };
-    load_code(beam, instrument_line_breakpoints, &mut arena, &mut sink)?;
+    load_code(&mut stp, input, &mut sink)?;
     sink.functions.retain(|range| !range.is_empty());
     Ok(sink.functions)
 }

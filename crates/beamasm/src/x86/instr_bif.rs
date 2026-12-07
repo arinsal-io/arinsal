@@ -210,11 +210,21 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET))?;
         a.emit_leave_frame()?;
         #[cfg(not(target_os = "openbsd"))]
-        a.emit(|e| e.ret())?;
+        {
+            if arinsal_alloc::erts_alcu_enable_code_atags() {
+                // See emit_i_test_yield.
+                a.emit(|e| e.mov_rm(RET, qword_ptr(E, 0)))?;
+                a.emit(|e| e.mov_mr(process_ref(process::I, 8), RET))?;
+            }
+            a.emit(|e| e.ret())?;
+        }
         #[cfg(target_os = "openbsd")]
         {
             a.emit(|e| e.mov_rm(RET, qword_ptr(E, 0)))?;
             a.emit(|e| e.mov_mi(qword_ptr(E, 0), Term::NIL.word() as i64))?;
+            if arinsal_alloc::erts_alcu_enable_code_atags() {
+                a.emit(|e| e.mov_mr(process_ref(process::I, 8), RET))?;
+            }
             a.emit(|e| e.jmp_r(RET))?;
         }
 
@@ -422,6 +432,10 @@ impl BeamGlobalAssembler {
         let call_nif = self.label(GlobalLabels::CallNifShared);
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         let a = &mut self.asm;
+        if arinsal_alloc::erts_alcu_enable_code_atags() {
+            // See emit_i_test_yield.
+            a.emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3))?;
+        }
         a.emit(|e| e.dec_r(FCALLS))?;
         a.short_jcc(CondCode::L, yield_label)?;
         a.jmp(call_nif)?;

@@ -114,7 +114,8 @@ impl RefcBinary {
         self.allocation.bytes_mut_unique()
     }
 
-    pub(crate) fn as_ptr(&self) -> *const u8 {
+    /// Pointer to the start of the payload bytes.
+    pub fn as_ptr(&self) -> *const u8 {
         self.allocation.view().bytes_ptr()
     }
 
@@ -132,11 +133,12 @@ impl RefcBinary {
     }
 
     /// Another reference to the Binary (`erts_refc_inc`), kept by a message term.
-    pub(crate) fn share(&self) -> Option<arinsal_alloc::raw::OwnedBinaryRef> {
+    pub fn share(&self) -> Option<arinsal_alloc::raw::OwnedBinaryRef> {
         arinsal_alloc::raw::OwnedBinaryRef::clone_from_view(self.allocation.view())
     }
 
-    pub(crate) fn into_reference(self) -> arinsal_alloc::raw::OwnedBinaryRef {
+    /// Consume this handle into an owned off-heap Binary reference (`BinRef` ownership).
+    pub fn into_reference(self) -> arinsal_alloc::raw::OwnedBinaryRef {
         self.allocation.into_reference()
     }
 

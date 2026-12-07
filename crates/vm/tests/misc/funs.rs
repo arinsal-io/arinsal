@@ -54,9 +54,12 @@ fn closures_and_dynamic_calls_match_otp() {
     let beam = reference
         .compile_named("vm_funs_cases", &source, &[])
         .unwrap();
-    let parsed = arinsal_beam::parse(&beam).unwrap();
+    let mut vm = crate::common::node();
+    let parsed = crate::common::read_beam(&vm, &beam);
     let captures = parsed
+        .beam
         .lambdas
+        .entries()
         .iter()
         .map(|lambda| lambda.num_free)
         .collect::<std::collections::BTreeSet<_>>();
@@ -64,7 +67,6 @@ fn closures_and_dynamic_calls_match_otp() {
         assert!(captures.contains(&count), "missing {count}-capture lambda");
     }
     reference.load("vm_funs_cases", &beam).unwrap();
-    let mut vm = crate::common::node();
     vm.load("vm_funs_cases", &beam).unwrap();
     let mut cases = 0;
     for count in 0..=20 {

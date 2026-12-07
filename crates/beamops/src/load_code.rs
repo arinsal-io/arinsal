@@ -3,10 +3,10 @@
 //! selects the specific instruction, and hands the `BeamOp` operands directly to
 //! `beam_load_emit_op` (`OpSink::emit`).
 
+use crate::OpSink;
 use crate::beam_op::*;
 use crate::erts_tables::*;
 use crate::loader_state::{LoaderState, TeResult, erts_transform_engine};
-use crate::{OpSink, TransformArena};
 
 /// Why a module cannot be loaded: the `BeamLoadError*` messages of `load_code`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,41 +29,24 @@ fn error(message: impl Into<String>) -> LoadCodeError {
 /// `load_code`: transforms the module's code and hands its specific instructions to `sink`.
 // Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
 pub(crate) fn load_code<S: OpSink>(
-    st: &mut LoaderState<'_>,
-    arena: &mut TransformArena,
+    st: &mut LoaderState,
+    input: &[u8],
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
-    let beam = st.beam;
-    // Port of erts/emulator/beam/beam_load.c:erts_prepare_loading (the `max_opcode` checks),
-    // OTP-29.1.1.
-    if beam.code.max_opcode as usize > MAX_GENERIC_OPCODE {
-        return Err(error(format!(
-            "This BEAM file was compiled for a later version of the runtime system than the \
-             current (Erlang/OTP 29).\n  To fix this, please recompile this module with an OTP \
-             29 compiler.\n  (Use of opcode {}; this emulator supports only up to {}.)",
-            beam.code.max_opcode, MAX_GENERIC_OPCODE
-        )));
-    } else if (beam.code.max_opcode as i32) < GENOP_SWAP_2 {
-        return Err(error(
-            "This BEAM file was compiled for an old version of the runtime system.\n  To fix \
-             this, please re-compile this module with Erlang/OTP 25 or later.\n",
-        ));
-    }
-    st.ops = std::mem::take(&mut arena.beam_ops);
-    let result = run(st, sink);
-    arena.beam_ops = std::mem::take(&mut st.ops);
+    let result = run(st, input, sink);
+    st.ops.dtor();
     result
 }
 
-fn run<S: OpSink>(st: &mut LoaderState, sink: &mut S) -> Result<(), LoadCodeError> {
-    let mut reader = BeamCodeReader::new(st.beam);
+fn run<S: OpSink>(st: &mut LoaderState, input: &[u8], sink: &mut S) -> Result<(), LoadCodeError> {
+    let mut reader = BeamCodeReader::new(st.beam.code.slice(input), &st.beam);
     // `last_op_next`: `Some(tail)` is the last operation of the chain, `None` with an empty chain
     // is `&stp->genop`; `tail_unknown` is C's NULL, found again by walking the chain.
     let mut tail: Option<OpId> = None;
     let mut tail_unknown = false;
     'get_next_instr: loop {
         let last_op = reader
-            .next(&st.atoms, &mut st.ops, &mut st.literals)
+            .next(&mut st.beam, &mut st.ops)
             .map_err(|ReadError(message)| error(message))?;
 
         // Create a new generic operation and put it last in the chain.
@@ -93,7 +76,7 @@ fn run<S: OpSink>(st: &mut LoaderState, sink: &mut S) -> Result<(), LoadCodeErro
                     // TE_SHORT_WINDOWs.
                     continue 'get_next_instr;
                 }
-                match erts_transform_engine(st) {
+                match erts_transform_engine(st, input) {
                     // No transformation found: load the instruction.
                     TeResult::Fail => {}
                     TeResult::Ok => {

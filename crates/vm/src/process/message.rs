@@ -167,6 +167,38 @@ impl Message {
         Some(node)
     }
 
+    /// Build a NIF readiness message from a process-independent `msg_env`
+    /// (`erts_create_message_from_nif_env(msg_env, hsz)`).
+    // Port of erts/emulator/sys/common/erl_check_io.c:718 (prepare_select_msg) and
+    // erts/emulator/beam/erl_nif.c:815 (erts_create_message_from_nif_env), OTP-29.1.1.
+    pub(crate) fn nif_select_node_from_env(
+        fd: Option<std::os::fd::RawFd>,
+        term: Term,
+        heap_frag: Option<arinsal_term::message::NodeFragment>,
+    ) -> MessageNode {
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        // `erts_create_message_from_nif_env(msg_env, hsz)` allocates a combined message
+        // with `hsz = 2` words for `ErtsNifSelectSignalData` and chains `menv->env.heap_frag`
+        // onto `mp->hfrag.next`.
+        let mut node = match fd {
+            Some(_) => crate::plain_event_node_with_fragment(Signal::NifSelect, 2),
+            None => crate::erts_alloc_message(2),
+        };
+        node.set_from(from);
+        let mut fragment = node
+            .heap_fragment()
+            .expect("the select message has a fragment");
+        if let Some(next) = heap_frag {
+            fragment.set_next(next);
+        }
+        if let Some(fd) = fd {
+            fragment.set_nif_select_data(term, fd);
+        } else {
+            node.message_words_mut().term = term;
+        }
+        node
+    }
+
     /// The message of a send to an on-heap receiver that could not take it on its heap:
     /// `erts_alloc_message(0, NULL)` (a message reference) plus `new_message_buffer(sz)` as
     /// `data.heap_frag`, then `copy_struct` into the buffer. `words` is

@@ -918,7 +918,14 @@ fn net_message_dispatch(
             }
             if let Some(to) = ctl_internal_pid(parts[2]) {
                 let (node, _) = crate::erts_sig_group_leader(parts[1], Term::NIL, Term::NIL);
-                let _ = crate::proc_queue_signal(None, Term::NIL, to, node);
+                let _ = crate::proc_queue_signal(
+                    None,
+                    Term::NIL,
+                    to,
+                    node,
+                    false,
+                    arinsal_term::message::sigtag::OP_GROUP_LEADER,
+                );
             }
         }
         // DOP_UNLINK_ID {35, Id, From, To}, DOP_UNLINK_ID_ACK {36, Id, From, To}
@@ -1259,7 +1266,7 @@ fn erts_proc_sig_send_dist_altact_msg(
             crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
         ),
     };
-    let _ = crate::proc_queue_signal(None, from, pid, signal);
+    let _ = crate::proc_queue_signal(None, from, pid, signal, false, sigtag::OP_ALTACT_MSG);
 }
 
 /// The key of a reference with numbers `ids` (in ETF order).
@@ -2116,6 +2123,8 @@ pub(crate) fn send_nodes_monitor_events(events: Vec<node_tables::NodesMonitorEve
             Term::atom(arinsal_term::atoms::SYSTEM),
             event.pid,
             node,
+            true,
+            arinsal_term::message::sigtag::OP_PERSISTENT_MON_MSG,
         );
     }
 }
@@ -2244,7 +2253,16 @@ fn erts_proc_sig_send_dist_spawn_reply(
     } else {
         result
     };
-    crate::proc_queue_signal(None, ordered_from, parent, node).map_err(|error| error.into_parts().1)
+    let force_flush = result == Term::atom(arinsal_term::atoms::NOCONNECTION);
+    crate::proc_queue_signal(
+        None,
+        ordered_from,
+        parent,
+        node,
+        force_flush,
+        arinsal_term::message::sigtag::OP_DIST_SPAWN_REPLY,
+    )
+    .map_err(|error| error.into_parts().1)
 }
 
 /// Send the exit for an abandoned spawn-link over the pending monitor's connection.
@@ -3008,18 +3026,25 @@ fn dsig_send_exit2_ctl(
 // (erts_dsig_send_monitor), OTP-29.1.1.
 pub(crate) fn monitor_remote(
     p: &mut crate::CP<'_>,
-    args: &[Term],
+    target: Term,
+    add_oflags: u32,
+    tag: Option<Term>,
     dep: node_tables::DistEntryRef,
 ) -> Term {
-    let caller = p
-        .process()
-        .self_pid()
-        .expect("a distribution monitor has a pid");
-    let target = args[1];
+    let caller = p.process().pid();
     let named = name_node_tuple(target);
-    // Port of dist.c:1528 (erts_dsig_send_monitor), OTP-29.1.1.
-    let Some((tag, alias_mode, priority)) = crate::signals::monitor_options(args) else {
-        return badarg(p);
+    let priority = add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0;
+    let alias_mode = match add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK {
+        crate::monitor_link::node_flag::STATE_ALIAS_UNALIAS => {
+            Some(crate::proc_create::AliasMode::ExplicitUnalias)
+        }
+        crate::monitor_link::node_flag::STATE_ALIAS_DEMONITOR => {
+            Some(crate::proc_create::AliasMode::Demonitor)
+        }
+        crate::monitor_link::node_flag::STATE_ALIAS_ONCE => {
+            Some(crate::proc_create::AliasMode::ReplyDemonitor)
+        }
+        _ => None,
     };
     // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg.
     if named.is_some() && !node_tables::is_alive() {

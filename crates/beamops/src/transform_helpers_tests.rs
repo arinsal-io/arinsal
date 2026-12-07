@@ -5,7 +5,6 @@ use crate::beam_op::*;
 use crate::erts_tables::*;
 use crate::loader_state::{LoaderState, RestArgs, am, bif_id};
 use crate::transform_helpers::{generators, predicates};
-use arinsal_beam::{BeamFile, parse};
 use arinsal_term::{atoms, global_atoms};
 use similar_asserts::assert_eq;
 
@@ -13,7 +12,8 @@ fn arg(ty: u8, val: u64) -> BeamOpArg {
     BeamOpArg::new(ty, val)
 }
 
-fn lists_beam() -> Option<BeamFile> {
+/// The loader state of `lists` after `beam_load_prepare_emit`.
+fn lists_stp() -> Option<LoaderState> {
     crate::init_test_runtime();
     let output = std::process::Command::new("erl")
         .args([
@@ -24,7 +24,8 @@ fn lists_beam() -> Option<BeamFile> {
         .output()
         .ok()?;
     let path = String::from_utf8(output.stdout).ok()?;
-    parse(&std::fs::read(path.trim()).ok()?).ok()
+    let bytes = std::fs::read(path.trim()).ok()?;
+    LoaderState::read_outside_node(&bytes, false).ok()
 }
 
 /// An operation with the given operands, as a rule leaves it for a generator.
@@ -79,18 +80,10 @@ fn bif_ids_name_the_bif_table_entries() {
 
 #[test]
 fn select_val_sorts_the_values_and_splits_the_labels() {
-    let Some(beam) = lists_beam() else {
+    let Some(mut st) = lists_stp() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(
-        &beam,
-        crate::BeamFileLiterals::read(&beam).unwrap(),
-        BeamOpAllocator::new(),
-        0,
-        crate::declared_bif_imports(&beam),
-    )
-    .unwrap();
     let rest = op_with(&mut st, &pairs(&[(5, 50), (3, 30), (9, 90)]));
     let op =
         generators::select_val(&mut st, arg(TAG_X, 0), arg(TAG_F, 1), arg(TAG_U, 6), rest).unwrap();
@@ -115,18 +108,10 @@ fn select_val_sorts_the_values_and_splits_the_labels() {
 
 #[test]
 fn jump_tab_fills_gaps_with_the_failure_label() {
-    let Some(beam) = lists_beam() else {
+    let Some(mut st) = lists_stp() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(
-        &beam,
-        crate::BeamFileLiterals::read(&beam).unwrap(),
-        BeamOpAllocator::new(),
-        0,
-        crate::declared_bif_imports(&beam),
-    )
-    .unwrap();
     let rest = op_with(&mut st, &pairs(&[(10, 1), (12, 2), (13, 3)]));
     assert!(predicates::use_jump_tab(&mut st, arg(TAG_U, 6), rest, 3));
     let op =
@@ -140,18 +125,10 @@ fn jump_tab_fills_gaps_with_the_failure_label() {
 
 #[test]
 fn map_key_sort_orders_keys_like_a_flatmap() {
-    let Some(beam) = lists_beam() else {
+    let Some(mut st) = lists_stp() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(
-        &beam,
-        crate::BeamFileLiterals::read(&beam).unwrap(),
-        BeamOpAllocator::new(),
-        0,
-        crate::declared_bif_imports(&beam),
-    )
-    .unwrap();
     let rest = op_with(
         &mut st,
         &[
@@ -184,18 +161,10 @@ fn map_key_sort_orders_keys_like_a_flatmap() {
 
 #[test]
 fn new_small_map_lit_reuses_the_dynamic_key_tuple() {
-    let Some(beam) = lists_beam() else {
+    let Some(mut st) = lists_stp() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(
-        &beam,
-        crate::BeamFileLiterals::read(&beam).unwrap(),
-        BeamOpAllocator::new(),
-        0,
-        crate::declared_bif_imports(&beam),
-    )
-    .unwrap();
     let first = op_with(&mut st, &[arg(TAG_I, 3), arg(TAG_X, 1)]);
     let second = op_with(&mut st, &[arg(TAG_I, 3), arg(TAG_X, 2)]);
     let third = op_with(&mut st, &[arg(TAG_I, 7), arg(TAG_X, 3)]);
@@ -207,26 +176,20 @@ fn new_small_map_lit_reuses_the_dynamic_key_tuple() {
         assert_eq!(key.ty, TAG_Q);
         key.val as i64
     };
-    // `gen.new_small_map_lit` passes deduplicate=1 to `beamfile_add_literal` in both JITs.
-    assert_eq!(emit(&mut st, first), -1);
-    assert_eq!(emit(&mut st, second), -1);
-    assert_eq!(emit(&mut st, third), -2);
+    // `gen.new_small_map_lit` passes deduplicate=1 to `beamfile_add_literal` in both JITs. The
+    // dynamic table already holds what `beamfile_read` added (the line table's file names).
+    let next = !(st.beam().dynamic_literals.count() as i64);
+    assert_eq!(emit(&mut st, first), next);
+    assert_eq!(emit(&mut st, second), next);
+    assert_eq!(emit(&mut st, third), next - 1);
 }
 
 #[test]
 fn registers_compare_without_their_type_index() {
-    let Some(beam) = lists_beam() else {
+    let Some(mut st) = lists_stp() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(
-        &beam,
-        crate::BeamFileLiterals::read(&beam).unwrap(),
-        BeamOpAllocator::new(),
-        0,
-        crate::declared_bif_imports(&beam),
-    )
-    .unwrap();
     let typed = arg(TAG_X, 3 | (5 << 10));
     assert!(predicates::equal(&mut st, typed, arg(TAG_X, 3)));
     assert!(!predicates::distinct(&mut st, typed, arg(TAG_X, 3)));
@@ -248,18 +211,10 @@ fn registers_compare_without_their_type_index() {
 
 #[test]
 fn bs_match_with_an_unknown_command_becomes_bad_bs_match() {
-    let Some(beam) = lists_beam() else {
+    let Some(mut st) = lists_stp() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(
-        &beam,
-        crate::BeamFileLiterals::read(&beam).unwrap(),
-        BeamOpAllocator::new(),
-        0,
-        crate::declared_bif_imports(&beam),
-    )
-    .unwrap();
     let unknown = arg(TAG_A, am("hibernate"));
     let rest = op_with(&mut st, &[unknown]);
     let op =

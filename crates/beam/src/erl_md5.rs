@@ -13,7 +13,7 @@ const D0: u32 = 0x1032_5476;
 
 /// `erts_md5_state`.
 // Port of erts/emulator/beam/erl_md5.h:30-35 (erts_md5_state), OTP-29.1.1.
-pub(crate) struct ErtsMd5State {
+pub struct ErtsMd5State {
     a: u32,
     b: u32,
     c: u32,
@@ -23,11 +23,17 @@ pub(crate) struct ErtsMd5State {
     buf: [u8; 64],
 }
 
+impl Default for ErtsMd5State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ErtsMd5State {
     /// `erts_md5_init`.
     // Port of erts/emulator/beam/erl_md5.c:76-85 (erts_md5_init), OTP-29.1.1.
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             a: A0,
             b: B0,
@@ -42,7 +48,7 @@ impl ErtsMd5State {
     /// `erts_md5_update`.
     // Port of erts/emulator/beam/erl_md5.c:87-123 (erts_md5_update), OTP-29.1.1.
     #[inline]
-    pub(crate) fn update(&mut self, mut msg: &[u8]) {
+    pub fn update(&mut self, mut msg: &[u8]) {
         if self.len > 0 {
             let need = 64 - self.len;
             if msg.len() < need {
@@ -73,7 +79,7 @@ impl ErtsMd5State {
 
     /// `erts_md5_finish`.
     // Port of erts/emulator/beam/erl_md5.c:125-144 (erts_md5_finish), OTP-29.1.1.
-    pub(crate) fn finish(mut self) -> [u8; 16] {
+    pub fn finish(mut self) -> [u8; 16] {
         let tot_bits = (self.tot_len + self.len as u64) * 8;
         let mut pad = [0u8; 64];
         pad[..self.len].copy_from_slice(&self.buf[..self.len]);
@@ -280,31 +286,5 @@ mod tests {
                 assert_eq!(hex(state.finish()), expected, "len={len} step={step}");
             }
         }
-    }
-
-    #[test]
-    fn module_checksum_matches_erl_beam_lib() {
-        let Ok(output) = std::process::Command::new("erl")
-            .args([
-                "-noshell",
-                "-eval",
-                "lists:foreach(fun(M) -> P = code:which(M), {ok,{M,Md5}} = beam_lib:md5(P), io:format(\"~s\\t~s\\n\", [P, [io_lib:format(\"~2.16.0b\", [B]) || <<B>> <= Md5]]) end, [lists, maps, gen_server, code_server, ets, file]), halt().",
-            ])
-            .output()
-        else {
-            eprintln!("erl unavailable; skipping");
-            return;
-        };
-        assert!(output.status.success());
-        let text = String::from_utf8(output.stdout).unwrap();
-        let mut checked = 0;
-        for line in text.lines() {
-            let (path, expected_hex) = line.split_once('\t').unwrap();
-            let bytes = std::fs::read(path).unwrap();
-            let beam = crate::parse(&bytes).unwrap();
-            assert_eq!(hex(beam.checksum), expected_hex, "{path}");
-            checked += 1;
-        }
-        assert_eq!(checked, 6);
     }
 }

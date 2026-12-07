@@ -61,7 +61,14 @@ pub(super) fn incoming_monitor(
             return Some(());
         }
         let signal = Signal::Monitor { half: target };
-        let target = match crate::proc_queue_signal(None, remote, pid, plain_event_node(signal)) {
+        let target = match crate::proc_queue_signal(
+            None,
+            remote,
+            pid,
+            plain_event_node(signal),
+            false,
+            arinsal_term::message::sigtag::OP_MONITOR,
+        ) {
             Ok(()) => return Some(()),
             Err(error) => match error.into_parts().1.into_value().payload {
                 Signal::Monitor { half } => half,
@@ -105,7 +112,14 @@ pub(super) fn incoming_demonitor(
             words,
         );
         node.payload = Signal::DistDemonitor(reference);
-        let _ = crate::proc_queue_signal(None, remote, Pid::from_data(pid), node);
+        let _ = crate::proc_queue_signal(
+            None,
+            remote,
+            Pid::from_data(pid),
+            node,
+            false,
+            arinsal_term::message::sigtag::OP_DEMONITOR,
+        );
     } else if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {
         // Old incarnation; ignore it.
     } else if watched.as_atom().is_some() {
@@ -113,7 +127,14 @@ pub(super) fn incoming_demonitor(
             let origin: ProcessMonitor = origin;
             let to = Pid::from_internal(origin.view().other());
             let payload = Signal::DemonitorOrigin(origin);
-            let _ = crate::proc_queue_signal(None, remote, to, plain_event_node(payload));
+            let _ = crate::proc_queue_signal(
+                None,
+                remote,
+                to,
+                plain_event_node(payload),
+                false,
+                arinsal_term::message::sigtag::OP_DEMONITOR,
+            );
         }
     } else {
         return None;
@@ -280,7 +301,9 @@ pub(super) fn monitor_connection_down(monitor: ProcessMonitor) -> isize {
             None,
             from,
             to,
-            crate::proc_create::ProcessMonitorData::half_signal(monitor),
+            crate::proc_create::ProcessMonitorData::origin_demonitor_signal(monitor),
+            false,
+            arinsal_term::message::sigtag::OP_DEMONITOR,
         );
     }
     super::ERTS_MON_LNK_FIRE_REDS

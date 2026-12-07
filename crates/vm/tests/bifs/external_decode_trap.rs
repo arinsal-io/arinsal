@@ -50,7 +50,7 @@ cases() ->
      {list, compressed, []}, {list, compressed, [used]}, {floats, plain, []},
      {tuple, plain, [safe]}, {binary, compressed, []}, {small, plain, []},
      {mixed, plain, [safe, used]}, {mixed, compressed, []}, {list, bad, [used]},
-     {hamt, plain, []}, {flat, plain, []}, {string, plain, []}, {nested, plain, []},
+     {flat, plain, []}, {string, plain, []}, {nested, plain, []},
      {kinds, plain, []}, {lkinds, local, []}, {bigbin, plain, []}, {hamt, local, [used]},
      {kinds, plain, [safe]}].
 reds() -> element(2, process_info(self(), reductions)).
@@ -106,6 +106,9 @@ count_in(Pid, Ref, N) ->
     end.
 "##;
 
+// No `{hamt, plain, []}` case: with `running` trace, erl_trace.c trace_sched_session
+// HAllocs the MFA tuple while the trapped decode factory is open, so erts 29.1.1's own
+// DEBUG emulator aborts in HRelease (erl_message.c erts_factory_close). Arinsal keeps that.
 #[test]
 fn binary_to_term_matches_otp_on_big_inputs() {
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
@@ -113,7 +116,7 @@ fn binary_to_term_matches_otp_on_big_inputs() {
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    for index in 1..=21i64 {
+    for index in 1..=20i64 {
         let CallResult::Ok(expected) = reference.call(MODULE, "run", &[OwnedTerm::Int(index)])
         else {
             panic!("OTP failed case {index}");

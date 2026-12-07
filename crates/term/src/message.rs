@@ -18,8 +18,8 @@ mod raw;
 pub(crate) use raw::MessageHeapFactory;
 pub use raw::{
     DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
-    InqField, MessageHeapBuilder, cleanup_inline_message_fragment, clear_altact_seq_token,
-    from_message_buffer, init_inline_message_fragment, into_message_buffer,
+    InqField, MessageHeapBuilder, PendingSignal, cleanup_inline_message_fragment,
+    clear_altact_seq_token, from_message_buffer, init_inline_message_fragment, into_message_buffer,
 };
 
 use crate::bits::{RefcBinary, WritableBinary};
@@ -1616,6 +1616,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     }
 
     /// Give up ownership to a queue.
+    #[inline]
     pub fn into_raw(self) -> NonNull<SignalNode<T>> {
         let node = self.node.get();
         std::mem::forget(self);
@@ -1627,6 +1628,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// # Safety
     ///
     /// `node` came from [`OwnedSignal::into_raw`] of this type and no other owner is left.
+    #[inline]
     pub unsafe fn from_raw(node: NonNull<SignalNode<T>>) -> Self {
         Self {
             node: Cell::new(node),

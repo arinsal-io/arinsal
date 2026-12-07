@@ -9,7 +9,7 @@
 
 use crate::beam_op::*;
 use crate::erts_tables::*;
-use crate::loader_state::{LoaderState, RestArgs, am};
+use crate::loader_state::{INVALID_LAMBDA_INDEX, LoaderState, NO_LAMBDA_LITERAL, RestArgs, am};
 use arinsal_spec::BifKind;
 use arinsal_term::{Atom, Term, TermBuilder, flat_key_cmp, global_atoms, internal_hash};
 
@@ -118,8 +118,8 @@ fn sort_select_vals(args: &mut [BeamOpArg], n: usize) {
 
 /// The import an operand designates, if it is a valid import index.
 fn import_of(st: &LoaderState, bif: BeamOpArg) -> Option<crate::loader_state::ImportEntry> {
-    if bif.ty == TAG_U {
-        st.imports.get(bif.val as usize).copied()
+    if bif.ty == TAG_U && (bif.val as usize) < st.beam.imports.count() {
+        Some(st.import(bif.val as usize))
     } else {
         None
     }
@@ -204,8 +204,7 @@ pub(crate) mod predicates {
                 TAG_Q => {
                     let literal = rest.get(st, i).val;
                     return st
-                        .literals
-                        .get(literal as i64)
+                        .get_literal(literal as i64)
                         .and_then(Term::float_value)
                         .is_some();
                 }
@@ -241,8 +240,7 @@ pub(crate) mod predicates {
         if lit.ty != TAG_Q {
             return false;
         }
-        st.literals
-            .get(lit.val as i64)
+        st.get_literal(lit.val as i64)
             .and_then(|term| arinsal_term::raw::MapRef::try_from(term).ok())
             .is_some_and(|map| map.is_empty())
     }
@@ -276,7 +274,7 @@ pub(crate) mod predicates {
         if import_of(st, bif).is_none() {
             return false;
         }
-        match st.bif_imports[bif.val as usize] {
+        match st.bif_imports()[bif.val as usize] {
             Some(bif) => arinsal_spec::BIFS[usize::from(bif.number)].kind == BifKind::Hbif,
             None => false,
         }
@@ -363,12 +361,12 @@ pub(crate) mod predicates {
 
     pub(crate) fn smp_already_locked(st: &mut LoaderState, l: BeamOpArg) -> bool {
         debug_assert!(l.ty == TAG_U);
-        st.labels[l.val as usize].looprec_targeted
+        st.labels()[l.val as usize].looprec_targeted != 0
     }
 
     pub(crate) fn smp_mark_target_label(st: &mut LoaderState, l: BeamOpArg) -> bool {
         debug_assert!(l.ty == TAG_F);
-        st.labels[l.val as usize].looprec_targeted = true;
+        st.labels_mut()[l.val as usize].looprec_targeted = 1;
         true
     }
 
@@ -527,6 +525,7 @@ pub(crate) mod generators {
 
     pub(crate) fn create_bin(
         st: &mut LoaderState,
+        input: &[u8],
         fail: BeamOpArg,
         alloc: BeamOpArg,
         live: BeamOpArg,
@@ -561,7 +560,7 @@ pub(crate) mod generators {
             // Translate flags.
             let flags = segments.get(st, i + 3);
             if flags.ty == TAG_Q
-                && let Some(mut tail) = st.literals.get(flags.val as i64)
+                && let Some(mut tail) = st.get_literal(flags.val as i64)
             {
                 while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
                     match cons.head().as_atom().map(|atom| u64::from(atom.0)) {
@@ -594,9 +593,10 @@ pub(crate) mod generators {
                     count.val = num_chars as u64;
                     o.set_a(i + fixed_args + 5, count);
                     let mut at = index;
+                    let strings = st.strings(input);
                     while num_chars > 0 {
                         num_chars -= 1;
-                        num = num << 8 | u64::from(st.beam.strings[at]);
+                        num = num << 8 | u64::from(strings[at]);
                         at += 1;
                     }
                     st.ops.op_mut(op).set_a(i + fixed_args + 4, arg(TAG_I, num));
@@ -631,10 +631,9 @@ pub(crate) mod generators {
         new: RestArgs,
     ) -> Option<OpId> {
         let mut def: Option<u64> = None;
-        let wanted = global_atoms().text(Atom(name.val as u32));
-        for (i, record) in st.beam.records.iter().enumerate() {
-            if wanted == Some(record.name.as_str()) {
-                def = Some(st.literals.record_def(i) as u64);
+        for record in st.beam.record.entries() {
+            if record.name == Term::atom(Atom(name.val as u32)) {
+                def = Some(record.def_literal as u64);
                 break;
             }
         }
@@ -673,9 +672,11 @@ pub(crate) mod generators {
     ) -> Option<OpId> {
         let mut op: Option<OpId> = None;
 
-        if let Some(index) = st.labels[entry_label.val as usize].lambda_index {
+        let lambda_index = st.labels()[entry_label.val as usize].lambda_index;
+        if lambda_index != INVALID_LAMBDA_INDEX {
+            let index = lambda_index as usize;
             let (arity, num_free) = {
-                let lambda_entry = &st.beam.lambdas[index];
+                let lambda_entry = &st.beam.lambdas.entries()[index];
                 (lambda_entry.arity, lambda_entry.num_free)
             };
             if num_free > 0 {
@@ -684,19 +685,18 @@ pub(crate) mod generators {
                     let l = st.ops.op_mut(lambda);
                     l.set_a(0, arg(TAG_U, index as u64));
                     l.set_a(1, entry_label);
-                    l.set_a(2, arg(TAG_U, u64::from(arity)));
-                    l.set_a(3, arg(TAG_U, u64::from(num_free)));
+                    l.set_a(2, arg(TAG_U, arity as u64));
+                    l.set_a(3, arg(TAG_U, num_free as u64));
                     l.next = op;
                 }
                 op = Some(lambda);
             }
         }
 
-        if st.may_load_nif
+        if st.may_load_nif != 0
             && st
-                .are_nifs
-                .as_ref()
-                .is_none_or(|are_nifs| are_nifs[st.function_number - 1])
+                .are_nifs()
+                .is_none_or(|are_nifs| are_nifs[st.function_number() - 1] != 0)
         {
             let padding = st.new_op(GENOP_I_NIF_PADDING_0, 0);
             st.ops.op_mut(padding).next = op;
@@ -971,28 +971,28 @@ pub(crate) mod generators {
     ) -> Option<OpId> {
         let op = st.new_op(0, 0);
 
-        if (idx.val as usize) < st.beam.lambdas.len() {
+        if (idx.val as usize) < st.beam.lambdas.entries().len() {
             let (entry_arity, entry_num_free) = {
-                let entry = &st.beam.lambdas[idx.val as usize];
+                let entry = &st.beam.lambdas.entries()[idx.val as usize];
                 (entry.arity, entry.num_free)
             };
-            if num_free.val == u64::from(entry_num_free) {
+            if num_free.val == entry_num_free as u64 {
                 if entry_num_free == 0 {
                     // If we haven't already done so, we need to create a placeholder for the
                     // lambda.
-                    let literal = match st.lambda_literals[idx.val as usize] {
-                        Some(literal) => literal,
-                        None => {
+                    let literal = match st.lambda_literal_slots()[idx.val as usize] {
+                        NO_LAMBDA_LITERAL => {
                             let arity = u8::try_from(entry_arity).ok()?;
-                            let word = arinsal_term::raw::unbound_lambda_literal(
-                                st.literals.fragments(),
-                                arity,
-                            );
-                            let literal =
-                                st.literals.push(arinsal_term::raw::term_from_bits(word)) as u64;
-                            st.lambda_literals[idx.val as usize] = Some(literal);
+                            let mut fragment = arinsal_term::VecHeap::new();
+                            let word =
+                                arinsal_term::raw::unbound_lambda_literal(&mut fragment, arity);
+                            let literal = st
+                                .add_literal(arinsal_term::raw::term_from_bits(word), false)
+                                as u64;
+                            st.lambda_literal_slots_mut()[idx.val as usize] = literal as i64;
                             literal
                         }
+                        literal => literal as u64,
                     };
                     let o = st.ops.op_mut(op);
                     o.op = GENOP_MOVE_2;
@@ -1011,8 +1011,8 @@ pub(crate) mod generators {
                         let o = st.ops.op_mut(op);
                         o.set_a(0, arg(TAG_U, idx.val));
                         o.set_a(1, dst);
-                        o.set_a(2, arg(TAG_U, u64::from(entry_arity - entry_num_free)));
-                        o.set_a(3, arg(TAG_U, u64::from(entry_num_free)));
+                        o.set_a(2, arg(TAG_U, (entry_arity - entry_num_free) as u64));
+                        o.set_a(3, arg(TAG_U, entry_num_free as u64));
                     }
                     for i in 0..entry_num_free as usize {
                         let value = env.get(st, i);
@@ -1056,7 +1056,7 @@ pub(crate) mod generators {
         // (gen.new_small_map_lit), OTP-29.1.1.
         let mut temporary = arinsal_term::TemporaryHeap::new(elements.len() + 1).ok()?;
         let tuple = TermBuilder::new(&mut temporary).tuple(&elements).ok()?;
-        let lit = st.literals.add_deduplicated(tuple).ok()? as u64;
+        let lit = st.add_literal(tuple, true) as u64;
 
         let o = st.ops.op_mut(op);
         o.set_a(0, dst);

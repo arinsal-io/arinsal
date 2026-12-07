@@ -3560,7 +3560,7 @@ zero_small() -> <<0:8>>.
 zero_large() -> <<0:1024>>.
 "#;
 
-    fn create_bin_fixture() -> Option<(arinsal_beam::BeamFile, String)> {
+    fn create_bin_fixture() -> Option<(arinsal_beamops::disasm::Disassembly, String)> {
         let root =
             std::env::temp_dir().join(format!("arinsal-x86-bs-create-bin-{}", std::process::id()));
         let dump = root.join("dump");
@@ -3601,7 +3601,7 @@ zero_large() -> <<0:1024>>.
         );
 
         let beam = std::fs::read(root.join("bs_create_bin_fixture.beam")).ok()?;
-        let beam = arinsal_beam::parse(&beam).expect("OTP-29 fixture BEAM must parse");
+        let beam = arinsal_beamops::disasm::read(&beam).expect("OTP-29 fixture BEAM must parse");
         let dump = std::fs::read_to_string(dump.join("bs_create_bin_fixture.asm")).ok()?;
         let _ = std::fs::remove_dir_all(&root);
         Some((beam, dump))
@@ -3638,7 +3638,10 @@ zero_large() -> <<0:1024>>.
         }
     }
 
-    fn fixture_immediate(beam: &arinsal_beam::BeamFile, operand: &arinsal_beam::Operand) -> ArgVal {
+    fn fixture_immediate(
+        beam: &arinsal_beamops::disasm::Disassembly,
+        operand: &arinsal_beam::Operand,
+    ) -> ArgVal {
         use arinsal_beam::Operand;
         match operand {
             Operand::Int(value) => ArgVal::Immediate(make_small(*value as u64) as u64),
@@ -3653,7 +3656,7 @@ zero_large() -> <<0:1024>>.
     }
 
     fn fixture_segments(
-        beam: &arinsal_beam::BeamFile,
+        beam: &arinsal_beamops::disasm::Disassembly,
         operand: &arinsal_beam::Operand,
     ) -> Vec<ArgVal> {
         use arinsal_beam::Operand;
@@ -3739,26 +3742,27 @@ zero_large() -> <<0:1024>>.
     }
 
     fn fixture_arg_types(beam: &arinsal_beam::BeamFile) -> Vec<ArgType> {
-        beam.types
-            .as_ref()
-            .map(|table| {
-                table
-                    .entries
-                    .iter()
-                    .map(|ty| ArgType {
-                        union_bits: ty.union_bits,
-                        min: ty.lower_bound,
-                        max: ty.upper_bound,
-                        unit: ty.unit,
-                    })
-                    .collect()
+        use arinsal_beam::{
+            BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND,
+        };
+        beam.types()
+            .iter()
+            .map(|ty| ArgType {
+                union_bits: ty.type_union as u16,
+                min: (ty.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(ty.min),
+                max: (ty.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(ty.max),
+                unit: if ty.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
+                    u16::from(ty.size_unit)
+                } else {
+                    1
+                },
             })
-            .filter(|entries: &Vec<ArgType>| !entries.is_empty())
-            .unwrap_or_else(|| vec![ArgType::ANY])
+            .collect()
     }
 
     #[test]
     fn bs_create_bin_segments_match_erts_dump() {
+        crate::init_test_runtime();
         let Some((beam, dump)) = create_bin_fixture() else {
             eprintln!("skipping: OTP 29 erl/erlc unavailable");
             return;
@@ -3771,7 +3775,6 @@ zero_large() -> <<0:1024>>.
         let blocks = create_bin_blocks(&dump);
         let instructions: Vec<_> = beam
             .code
-            .instructions
             .iter()
             .filter(|instruction| instruction.op.name() == "bs_create_bin")
             .collect();
@@ -3821,7 +3824,7 @@ zero_large() -> <<0:1024>>.
                     .expect("GNU binutils must assemble erts block");
                 let mut module =
                     BeamModuleAssembler::with_fragment_addresses(4096, fragment_addresses());
-                module.beam_types = fixture_arg_types(&beam);
+                module.beam_types = fixture_arg_types(&beam.beam);
                 for _ in 0..pad {
                     module.asm.emit(|e| e.nop()).unwrap();
                 }

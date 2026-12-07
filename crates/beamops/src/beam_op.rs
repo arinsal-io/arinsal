@@ -4,14 +4,16 @@
 //!
 //! The reader works on the bytes of the Code chunk, as erts does (`beamreader_read_tagged`).
 
+use crate::beam_file::{BeamReader, Tagged};
 use crate::erts_tables::{
     GEN_OPC, GENOP_INT_FUNC_END_2, GENOP_INT_FUNC_START_5, MAX_GENERIC_OPCODE,
 };
 use crate::erts_tables::{GENOP_FUNC_INFO_3, GENOP_INT_CODE_END_0, GENOP_LABEL_1, GENOP_LINE_1};
-use arinsal_beam::BeamFile;
-use arinsal_term::Atom;
+use arinsal_beam::{BeamFile, beamfile_add_literal};
 
-use std::num::NonZeroU32;
+#[allow(unsafe_code)]
+mod raw;
+pub(crate) use raw::{BeamOpAllocator, OpId};
 
 /// `ERTS_BEAM_MAX_OPARGS`: the arguments `def_args` holds without a separate allocation.
 pub(crate) const ERTS_BEAM_MAX_OPARGS: usize = 8;
@@ -92,23 +94,6 @@ impl BeamOpArg {
     }
 }
 
-/// An index into the blocks of a [`BeamOpAllocator`]: the `BeamOp *` of erts, stored as
-/// `index + 1` so `Option<OpId>` is 4 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OpId(NonZeroU32);
-
-impl OpId {
-    #[inline(always)]
-    const fn from_index(index: usize) -> Self {
-        Self(NonZeroU32::new(index as u32 + 1).expect("op index overflow"))
-    }
-
-    #[inline(always)]
-    const fn index(self) -> usize {
-        (self.0.get() - 1) as usize
-    }
-}
-
 /// `BeamOp`.
 // Port of erts/emulator/beam/beam_file.h:260-274 (BeamOp), OTP-29.1.1.
 #[derive(Clone, Debug)]
@@ -176,100 +161,15 @@ impl BeamOp {
     }
 }
 
-/// `BeamOpAllocator`: the operations in blocks of 32 and a free list, like `BeamOpBlock`. The
-/// blocks are one vector, as an [`OpId`] is an index and not a pointer.
-// Port of erts/emulator/beam/beam_file.h:276-284, 360-385 and beam_file.c:2079-2111, OTP-29.1.1.
-#[derive(Default)]
-pub(crate) struct BeamOpAllocator {
-    ops: Vec<BeamOp>,
-    free: Option<OpId>,
-}
-
-impl BeamOpAllocator {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// `beamopallocator_expand__`.
-    #[cold]
-    #[inline(never)]
-    fn expand(&mut self) {
-        let first = self.ops.len();
-        self.ops.reserve(32);
-        for index in 0..32 {
-            let next = if index < 31 {
-                Some(OpId::from_index(first + index + 1))
-            } else {
-                None
-            };
-            self.ops.push(BeamOp {
-                op: 0,
-                next,
-                arity: 0,
-                spilled: None,
-                def_args: [BeamOpArg::new(0, 0); ERTS_BEAM_MAX_OPARGS],
-            });
-        }
-        self.free = Some(OpId::from_index(first));
-    }
-
-    /// `beamopallocator_new_op`: pops from the freelist without re-zeroing `def_args`.
-    // Port of erts/emulator/beam/beam_file.h:360-375 (beamopallocator_new_op), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn new_op(&mut self) -> OpId {
-        if self.free.is_none() {
-            self.expand();
-        }
-        let id = self.free.unwrap();
-        let op = &mut self.ops[id.index()];
-        debug_assert!(op.spilled.is_none());
-        self.free = op.next;
-        id
-    }
-
-    /// `beamopallocator_free_op`: releases spilled args (if any) and pushes onto the freelist.
-    // Port of erts/emulator/beam/beam_file.h:377-385 (beamopallocator_free_op), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn free_op(&mut self, id: OpId) {
-        let free = self.free;
-        let op = &mut self.ops[id.index()];
-        if op.spilled.is_some() {
-            op.spilled = None;
-        }
-        op.next = free;
-        self.free = Some(id);
-    }
-
-    #[inline(always)]
-    pub(crate) fn op(&self, id: OpId) -> &BeamOp {
-        &self.ops[id.index()]
-    }
-
-    #[inline(always)]
-    pub(crate) fn op_mut(&mut self, id: OpId) -> &mut BeamOp {
-        &mut self.ops[id.index()]
-    }
-}
-
 /// Why an instruction could not be read: the `LoadAssert` and `LoadError` of beam_file.c.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadError(pub &'static str);
 
-/// `TaggedNumber` (beam_file.c): a tagged value of the code stream. `big` is the
-/// two's complement payload (`ptr_value` with `size`) of an integer that does not fit a word.
-struct Tagged<'a> {
-    tag: u8,
-    value: u64,
-    big: Option<&'a [u8]>,
-}
-
 /// `BeamCodeReader`.
 pub(crate) struct BeamCodeReader<'a> {
-    file: &'a BeamFile,
-    /// The Code chunk's instruction bytes (`beamreader` head and end).
-    data: &'a [u8],
-    position: usize,
+    reader: BeamReader<'a>,
+    /// `file->code.label_count`.
+    label_count: u64,
     pending: Option<OpId>,
     current_func_label: BeamOpArg,
     current_entry_label: BeamOpArg,
@@ -277,12 +177,12 @@ pub(crate) struct BeamCodeReader<'a> {
 }
 
 impl<'a> BeamCodeReader<'a> {
-    /// `beamfile_get_code`: the reader over a module's code bytes.
-    pub(crate) fn new(file: &'a BeamFile) -> Self {
+    /// A reader of the operations in `data`, which belong to `file`: its code (see
+    /// [`beamfile_get_code`]), or a debug or record chunk.
+    pub(crate) fn new(data: &'a [u8], file: &BeamFile) -> Self {
         Self {
-            file,
-            data: &file.code.bytes,
-            position: 0,
+            reader: BeamReader::new(data),
+            label_count: file.code.label_count as u64,
             pending: None,
             current_func_label: BeamOpArg::default(),
             current_entry_label: BeamOpArg::default(),
@@ -290,111 +190,18 @@ impl<'a> BeamCodeReader<'a> {
         }
     }
 
-    /// `beamreader_read_u8`.
     #[inline(always)]
     fn read_u8(&mut self) -> Result<u8, ReadError> {
-        let byte = *self
-            .data
-            .get(self.position)
-            .ok_or(ReadError("truncated code"))?;
-        self.position += 1;
-        Ok(byte)
+        self.reader.read_u8()
     }
 
-    /// `beamreader_read_bytes`.
-    #[inline(always)]
-    fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], ReadError> {
-        let end = self
-            .position
-            .checked_add(count)
-            .filter(|end| *end <= self.data.len())
-            .ok_or(ReadError("truncated code"))?;
-        let bytes = &self.data[self.position..end];
-        self.position = end;
-        Ok(bytes)
-    }
-
-    /// `beamreader_read_tagged`: inline 1-byte and 2-byte fast paths; cold multi-byte path.
     #[inline(always)]
     fn read_tagged(&mut self) -> Result<Tagged<'a>, ReadError> {
-        let len_code = self.read_u8()?;
-        let tag = len_code & 0x07;
-        if len_code & 0x08 == 0 {
-            return Ok(Tagged {
-                tag,
-                value: u64::from(len_code >> 4),
-                big: None,
-            });
-        }
-        if len_code & 0x10 == 0 {
-            let extra = self.read_u8()?;
-            return Ok(Tagged {
-                tag,
-                value: (u64::from(len_code >> 5) << 8) | u64::from(extra),
-                big: None,
-            });
-        }
-        self.read_tagged_long(len_code, tag)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn read_tagged_long(&mut self, len_code: u8, mut tag: u8) -> Result<Tagged<'a>, ReadError> {
-        let len_code = len_code >> 5;
-        let count = if len_code < 7 {
-            usize::from(len_code) + 2
-        } else {
-            let prefix = self.read_tagged()?;
-            if prefix.tag != TAG_U || prefix.big.is_some() {
-                return Err(ReadError("bad size prefix"));
-            }
-            // LoadAssert(unpacked_size < (ERTS_SINT32_MAX - size_base))
-            if prefix.value >= (i32::MAX as u64) - 9 {
-                return Err(ReadError("size prefix too large"));
-            }
-            prefix.value as usize + 9
-        };
-        let data = self.read_bytes(count)?;
-        // Try to unpack the value into a word if possible.
-        if count <= 8 {
-            let word = data
-                .iter()
-                .fold(0u64, |word, byte| (word << 8) | u64::from(*byte));
-            if tag == TAG_I {
-                let shift = 8 * (8 - count as u32);
-                let extended = ((word << shift) as i64) >> shift;
-                if (-(1_i64 << 59)..(1_i64 << 59)).contains(&extended) {
-                    return Ok(Tagged {
-                        tag,
-                        value: extended as u64,
-                        big: None,
-                    });
-                }
-            } else if (word as i64) >= 0 {
-                return Ok(Tagged {
-                    tag,
-                    value: word,
-                    big: None,
-                });
-            }
-        }
-        // Integers (TAG_i) are the only values allowed to be negative or larger than a word.
-        // Indicate overflow by changing the tag to TAG_o.
-        if tag != TAG_I {
-            tag = TAG_O;
-        }
-        Ok(Tagged {
-            tag,
-            value: 0,
-            big: Some(data),
-        })
+        self.reader.read_tagged()
     }
 
     /// `marshal_integer` for the sized form: a bignum literal, or `TAG_o` when it cannot be one.
-    fn marshal_big(
-        data: &[u8],
-        literals: &mut crate::BeamFileLiterals,
-    ) -> Result<BeamOpArg, ReadError> {
+    fn marshal_big(data: &[u8], file: &mut BeamFile) -> Result<BeamOpArg, ReadError> {
         // `bytes_to_big` gives up above BIG_ARITY_MAX words.
         const BIG_ARITY_MAX: usize = (1 << 26) - 1;
         if data.len() > BIG_ARITY_MAX * 8 {
@@ -420,9 +227,8 @@ impl<'a> BeamCodeReader<'a> {
         let mut temporary = arinsal_term::VecHeap::new();
         Ok(arinsal_term::TermBuilder::new(&mut temporary)
             .int_from_bytes_be(magnitude, negative)
-            .and_then(|term| literals.add_deduplicated(term))
-            .map_or(BeamOpArg::new(TAG_O, 0), |index| {
-                BeamOpArg::new(TAG_Q, index as u64)
+            .map_or(BeamOpArg::new(TAG_O, 0), |term| {
+                BeamOpArg::new(TAG_Q, beamfile_add_literal(file, term, true) as u64)
             }))
     }
 
@@ -459,9 +265,8 @@ impl<'a> BeamCodeReader<'a> {
     /// `beamcodereader_read_next`: the instruction at the reader's position as a `BeamOp`.
     fn read_next(
         &mut self,
-        atoms: &[Atom],
+        file: &mut BeamFile,
         alloc: &mut BeamOpAllocator,
-        literals: &mut crate::BeamFileLiterals,
     ) -> Result<OpId, ReadError> {
         // LoadAssert(opcode > 0 && opcode <= MAX_GENERIC_OPCODE);
         let opcode = usize::from(self.read_u8()?);
@@ -484,8 +289,8 @@ impl<'a> BeamCodeReader<'a> {
                     if raw.value == 0 {
                         arg = BeamOpArg::new(TAG_N, NIL);
                     } else {
-                        let atom = atoms
-                            .get(raw.value as usize - 1)
+                        let atom = file
+                            .atom(raw.value as usize)
                             .ok_or(ReadError("atom index out of range"))?;
                         arg = BeamOpArg::new(TAG_A, u64::from(atom.0));
                     }
@@ -493,13 +298,13 @@ impl<'a> BeamCodeReader<'a> {
                 TAG_F => {
                     if raw.value == 0 {
                         arg = BeamOpArg::new(TAG_P, 0);
-                    } else if raw.value >= u64::from(self.file.code.label_count) {
+                    } else if raw.value >= self.label_count {
                         return Err(ReadError("label index out of range"));
                     }
                 }
                 TAG_I => {
                     if let Some(data) = raw.big {
-                        arg = Self::marshal_big(data, literals)?;
+                        arg = Self::marshal_big(data, file)?;
                     }
                 }
                 TAG_X | TAG_Y => {
@@ -522,7 +327,7 @@ impl<'a> BeamCodeReader<'a> {
                             return Err(ReadError("bad list count"));
                         }
                         // Every element takes at least a byte.
-                        if extra.value as usize > self.data.len() - self.position {
+                        if extra.value as usize > self.reader.rest().len() {
                             return Err(ReadError("list count exceeds code"));
                         }
                         arity += extra.value as usize;
@@ -550,7 +355,7 @@ impl<'a> BeamCodeReader<'a> {
                         // been created at runtime.
                         if index.tag != TAG_U
                             || index.big.is_some()
-                            || index.value >= self.file.literals.len() as u64
+                            || index.value >= file.static_literals.count() as u64
                         {
                             return Err(ReadError("literal index out of range"));
                         }
@@ -572,8 +377,8 @@ impl<'a> BeamCodeReader<'a> {
                         arg = BeamOpArg::new(raw.tag, raw.value);
                         // A module whose type table was stripped treats these as ordinary
                         // registers.
-                        if let Some(types) = &self.file.types {
-                            if index.value >= types.entries.len() as u64 {
+                        if file.types.fallback == 0 {
+                            if index.value >= file.types.count() as u64 {
                                 return Err(ReadError("type index out of range"));
                             }
                             arg.val |= index.value << REG_TYPE_SHIFT;
@@ -613,16 +418,15 @@ impl<'a> BeamCodeReader<'a> {
     /// `int_func_end/2` synthesized at function boundaries.
     pub(crate) fn next(
         &mut self,
-        atoms: &[Atom],
+        file: &mut BeamFile,
         alloc: &mut BeamOpAllocator,
-        literals: &mut crate::BeamFileLiterals,
     ) -> Result<OpId, ReadError> {
         loop {
             if let Some(id) = self.pending {
                 self.pending = alloc.op(id).next;
                 return Ok(id);
             }
-            let mut op = self.read_next(atoms, alloc, literals)?;
+            let mut op = self.read_next(file, alloc)?;
             match alloc.op(op).op {
                 GENOP_LABEL_1 => {
                     // To simplify the rest of the loading process, attempt to synthesize
@@ -635,14 +439,14 @@ impl<'a> BeamCodeReader<'a> {
                     // So far we have seen a label/0 instruction. Put this instruction into the
                     // pending queue and decode the next instruction.
                     self.pending = Some(op);
-                    let next = self.read_next(atoms, alloc, literals)?;
+                    let next = self.read_next(file, alloc)?;
                     alloc.op_mut(op).next = Some(next);
                     op = next;
 
                     // If the current instruction is a line instruction, append it to the
                     // pending queue and decode the following instruction.
                     if alloc.op(op).op == GENOP_LINE_1 {
-                        let next = self.read_next(atoms, alloc, literals)?;
+                        let next = self.read_next(file, alloc)?;
                         alloc.op_mut(op).next = Some(next);
                         op = next;
                     }
@@ -658,7 +462,7 @@ impl<'a> BeamCodeReader<'a> {
                         alloc.op_mut(op).next = None;
                     } else {
                         // The func_info/3 instruction must be followed by its entry label.
-                        let entry_op = self.read_next(atoms, alloc, literals)?;
+                        let entry_op = self.read_next(file, alloc)?;
                         if alloc.op(entry_op).op != GENOP_LABEL_1 {
                             return Err(ReadError("func_info without an entry label"));
                         }
@@ -755,7 +559,8 @@ mod tests {
 
     #[test]
     fn freed_operations_are_reused_in_free_list_order() {
-        let mut alloc = BeamOpAllocator::new();
+        crate::init_test_runtime();
+        let mut alloc = BeamOpAllocator::default();
         let first = alloc.new_op();
         let second = alloc.new_op();
         assert_ne!(first, second);
@@ -765,15 +570,17 @@ mod tests {
 
     #[test]
     fn a_block_holds_32_operations() {
-        let mut alloc = BeamOpAllocator::new();
+        crate::init_test_runtime();
+        let mut alloc = BeamOpAllocator::default();
         let ids: Vec<OpId> = (0..33).map(|_| alloc.new_op()).collect();
         assert_eq!(ids.len(), 33);
-        assert_eq!(alloc.ops.len() / 32, 2);
+        assert_eq!(alloc.block_count(), 2);
     }
 
     #[test]
     fn arguments_beyond_the_default_buffer_are_kept_apart() {
-        let mut alloc = BeamOpAllocator::new();
+        crate::init_test_runtime();
+        let mut alloc = BeamOpAllocator::default();
         let id = alloc.new_op();
         let op = alloc.op_mut(id);
         for index in 0..3 {
@@ -792,14 +599,14 @@ mod tests {
         assert!(alloc.op(reused).uses_def_args());
     }
 
-    use arinsal_beam::{AllocKind, Instr, Operand, parse};
+    use arinsal_beam::{AllocKind, Instr, Operand};
 
     /// What the operand of a decoded instruction must become: the `beamcodereader_read_next`
     /// switch applied to `arinsal_beam`'s decoding, which is an independent decoder of the same
     /// bytes.
     fn expected(
         file: &BeamFile,
-        atoms: &[Atom],
+        base: u64,
         operand: &Operand,
         bignums: &mut Vec<String>,
     ) -> BeamOpArg {
@@ -812,7 +619,7 @@ mod tests {
                     bignums.push(text);
                     index
                 });
-            BeamOpArg::new(TAG_Q, !(index as u64))
+            BeamOpArg::new(TAG_Q, !(base + index as u64))
         };
         match operand {
             Operand::U(value) => BeamOpArg::new(TAG_U, *value),
@@ -822,7 +629,9 @@ mod tests {
             Operand::Int(value) => big(bignums, value.to_string()),
             Operand::BigInt(value) => big(bignums, value.to_string()),
             Operand::Atom(0) | Operand::Nil => BeamOpArg::new(TAG_N, NIL),
-            Operand::Atom(index) => BeamOpArg::new(TAG_A, u64::from(atoms[*index as usize - 1].0)),
+            Operand::Atom(index) => {
+                BeamOpArg::new(TAG_A, u64::from(file.atom(*index as usize).unwrap().0))
+            }
             Operand::Label(0) => BeamOpArg::new(TAG_P, 0),
             Operand::Label(label) => BeamOpArg::new(TAG_F, u64::from(*label)),
             Operand::X(register) => BeamOpArg::new(TAG_X, u64::from(*register)),
@@ -840,8 +649,8 @@ mod tests {
             ),
             Operand::Literal(index) => BeamOpArg::new(TAG_Q, u64::from(*index)),
             Operand::TypedReg { reg, type_index } => {
-                let mut arg = expected(file, atoms, reg, bignums);
-                if file.types.is_some() {
+                let mut arg = expected(file, base, reg, bignums);
+                if file.types.fallback == 0 {
                     arg.val |= u64::from(*type_index) << REG_TYPE_SHIFT;
                 }
                 arg
@@ -854,19 +663,20 @@ mod tests {
         let Ok(bytes) = std::fs::read(path) else {
             return;
         };
-        let Ok(file) = parse(&bytes) else { return };
-        let atoms: Vec<Atom> = file
-            .atoms
-            .iter()
-            .map(|name| arinsal_term::global_atoms().intern(name).unwrap())
-            .collect();
-        let mut alloc = BeamOpAllocator::new();
-        let mut reader = BeamCodeReader::new(&file);
+        let mut file = BeamFile::default();
+        if crate::beamfile_read(&bytes, &mut file).is_err() {
+            return;
+        }
+        let Ok(instructions) = arinsal_beam::disasm::decode(&file, &bytes) else {
+            return;
+        };
+        let base = file.dynamic_literals.count() as u64;
+        let mut alloc = BeamOpAllocator::default();
+        let mut reader = BeamCodeReader::new(file.code.slice(&bytes), &file);
         let mut bignums = Vec::new();
-        let mut literals = crate::BeamFileLiterals::read(&file).unwrap();
-        for instr in &file.code.instructions {
+        for instr in &instructions {
             let Instr { op, args, .. } = instr;
-            let id = reader.read_next(&atoms, &mut alloc, &mut literals).unwrap();
+            let id = reader.read_next(&mut file, &mut alloc).unwrap();
             let got = alloc.op(id);
             assert_eq!(got.op, *op as i32, "{}", path.display());
             let mut want: Vec<BeamOpArg> = Vec::new();
@@ -874,16 +684,16 @@ mod tests {
                 if let Operand::List(items) = operand {
                     want.push(BeamOpArg::new(TAG_U, items.len() as u64));
                     for item in items.iter() {
-                        want.push(expected(&file, &atoms, item, &mut bignums));
+                        want.push(expected(&file, base, item, &mut bignums));
                     }
                 } else {
-                    want.push(expected(&file, &atoms, operand, &mut bignums));
+                    want.push(expected(&file, base, operand, &mut bignums));
                 }
             }
             assert_eq!(got.args(), want.as_slice(), "{} {:?}", path.display(), op);
         }
         for (index, want) in bignums.iter().enumerate() {
-            let term = literals.get(!(index as i64)).unwrap();
+            let term = arinsal_beam::beamfile_get_literal(&file, !(base as i64 + index as i64));
             let got = arinsal_term::to_owned(term).unwrap().to_string();
             assert_eq!(got, *want, "{}", path.display());
         }

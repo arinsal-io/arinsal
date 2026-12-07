@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Definition of a record as built from its field names, before canonicalisation.
-pub(crate) struct RecordLayout {
+pub struct RecordLayout {
     pub(crate) module: Atom,
     pub(crate) name: Atom,
     pub(crate) exported: bool,
@@ -20,8 +20,9 @@ pub(crate) struct RecordLayout {
 }
 
 impl RecordLayout {
+    /// Validate and sort a record definition's fields, computing its portable hash.
     // Port of erts/emulator/beam/erl_record.c:701-779 and beam_file.c:1100-1250, OTP-29.1.1.
-    pub(crate) fn new(
+    pub fn new(
         module: Atom,
         name: Atom,
         exported: bool,
@@ -60,8 +61,40 @@ impl RecordLayout {
         })
     }
 
-    pub(crate) fn exported_term(&self) -> Term {
+    /// Visibility atom (`true` or `false`).
+    pub fn exported_term(&self) -> Term {
         bool_term(self.exported)
+    }
+
+    /// Defining module atom.
+    pub fn module(&self) -> Atom {
+        self.module
+    }
+
+    /// Record name atom.
+    pub fn name(&self) -> Atom {
+        self.name
+    }
+
+    /// Portable definition hash (`make_hash2` over module, name, visibility and definition-order keys).
+    pub fn hash(&self) -> u32 {
+        self.hash
+    }
+
+    /// `(original index, key)` pairs sorted by atom index.
+    pub fn sorted(&self) -> &[(usize, Atom)] {
+        &self.sorted
+    }
+
+    /// Sorted position of every field in definition order.
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// Return the module's registered canonical definition tuple when it matches this layout.
+    // Port of erts/emulator/beam/erl_record.c:106-153 (erts_canonical_record_def), OTP-29.1.1.
+    pub fn canonical_definition(&self) -> Option<Term> {
+        canonical_definition(self)
     }
 }
 

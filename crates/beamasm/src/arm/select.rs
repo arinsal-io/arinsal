@@ -789,9 +789,9 @@ mod tests {
         );
 
         let mut assembler = BeamModuleAssembler::new();
-        let mut file = arinsal_beamops::BeamFileLiterals::default();
-        let first = file.push(aaa);
-        let second = file.push(zzz);
+        let mut file = arinsal_beam::BeamFile::default();
+        let first = arinsal_beam::beamfile_add_literal(&mut file, aaa, false);
+        let second = arinsal_beam::beamfile_add_literal(&mut file, zzz, false);
         let args = [
             ArgVal::Literal(first),
             ArgVal::Literal(second),

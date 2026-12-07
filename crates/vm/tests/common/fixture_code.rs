@@ -4,11 +4,27 @@ use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned, global_atoms};
 use arinsal_vm::{Vm, VmError};
 
+/// The module name of a BEAM file: the first entry of its `AtU8` chunk, read as `beam_lib`
+/// reads it, without a runtime.
+pub(crate) fn beam_module_name(beam: &[u8]) -> String {
+    let chunk = arinsal_loader::beamfile_chunk(beam, *b"AtU8")
+        .ok()
+        .flatten()
+        .expect("BEAM file with an atom chunk");
+    let count = i32::from_be_bytes(chunk[..4].try_into().unwrap());
+    let (len, start) = if count >= 0 {
+        (usize::from(chunk[4]), 5)
+    } else if chunk[4] & 0x08 == 0 {
+        (usize::from(chunk[4] >> 4), 5)
+    } else {
+        ((usize::from(chunk[4] >> 5) << 8) | usize::from(chunk[5]), 6)
+    };
+    String::from_utf8(chunk[start..start + len].to_vec()).expect("UTF-8 module name")
+}
+
 /// The module name of `bytes`, its atom and the beam as a binary term on the returned heap.
 fn module_and_code(bytes: &[u8]) -> Result<(String, Term, Term, VecHeap), VmError> {
-    let module = arinsal_beam::read(bytes)
-        .map_err(|error| VmError::Load(error.to_string()))?
-        .module;
+    let module = beam_module_name(bytes);
     let name = Term::atom(
         global_atoms()
             .intern(&module)

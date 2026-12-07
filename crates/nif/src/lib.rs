@@ -555,7 +555,19 @@ pub struct ErlNifEnv {
     /// The process's exit state after `erts_post_nif`.
     pub exiting: bool,
 }
+
+const _: () = assert!(
+    std::mem::offset_of!(ErlNifEnv, mod_nif)
+        == std::mem::offset_of!(arinsal_erts_process::ErtsNifEnvHead, mod_nif)
+);
+
 impl ErlNifEnv {
+    /// Pointer to this environment's `ErtsNifEnvHead` prefix for `esdp->current_nif`.
+    #[inline(always)]
+    pub fn as_nif_env_head(&self) -> *const arinsal_erts_process::ErtsNifEnvHead {
+        std::ptr::from_ref(self).cast()
+    }
+
     /// Process identifier associated with this environment, if it belongs to a process call.
     pub fn process_pid(&self) -> Option<Term> {
         self.heap.process_pid()
@@ -815,6 +827,8 @@ pub const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
 // Port of erts/emulator/beam/erl_nif.c (struct erl_module_nif), OTP-29.1.1.
 #[repr(C)]
 pub struct ErtsModuleNif {
+    /// Prefix read by `set_alloc_tag` (`erts_nif_get_module(env->mod_nif)->module`).
+    head: arinsal_erts_process::ErtsNifModHead,
     /// Flags and halt callbacks set by `enif_set_option` during load.
     options: UnsafeCell<EnvOptions>,
     /// The `dlopen` handle, released by [`ErtsModuleNif::close`].
@@ -830,7 +844,20 @@ pub struct ErtsModuleNif {
     /// Resource types opened during this load (`opened_rt_list`).
     opened_rt_list: Mutex<Vec<resources::OpenedType>>,
 }
+
+const _: () = assert!(std::mem::offset_of!(ErtsModuleNif, head) == 0);
+const _: () = assert!(std::mem::offset_of!(ErtsModuleNif, options) == 8);
+
 impl ErtsModuleNif {
+    /// Clear the owning module atom once the module instance is unloaded (`nif->mod = NULL`).
+    // Port of erts/emulator/beam/erl_nif.c:5350 (`erts_unload_nif`), OTP-29.1.1.
+    pub fn clear_module_atom(&self) {
+        self.head.module_atom.store(
+            arinsal_erts_process::ERTS_NIF_MOD_UNLOADED,
+            Ordering::Release,
+        );
+    }
+
     /// Discard the resource types the load callback opened (a load that fails after the
     /// callback ran).
     pub fn rollback_resource_types(&self) {
@@ -961,7 +988,13 @@ impl NifImage {
     /// Initialize the library before resolving its stubs and calling its load callback.
     // Port of erts/emulator/beam/erl_nif.c (create_lib), OTP-29.1.1.
     pub fn create_lib(self) -> ErtsModuleNif {
+        let module_atom = arinsal_term::global_atoms()
+            .intern(&self.module)
+            .map_or(arinsal_erts_process::ERTS_NIF_MOD_UNLOADED, |atom| atom.0);
         ErtsModuleNif {
+            head: arinsal_erts_process::ErtsNifModHead {
+                module_atom: std::sync::atomic::AtomicU32::new(module_atom),
+            },
             options: UnsafeCell::new(EnvOptions::default()),
             library: Mutex::new(self.library),
             closed: AtomicBool::new(false),

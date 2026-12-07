@@ -11,7 +11,7 @@ mod raw;
 
 use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
 pub(crate) use arinsal_external::external_dec_term::B2tState;
-use arinsal_external::external_dec_term::{B2tDecodeContext, DecCtx, DecFlags, dec_term};
+use arinsal_external::external_dec_term::{B2tDecodeContext, DecCtx, DecFlags, WordPtr, dec_term};
 use arinsal_term::dist_ext::B2tValidation;
 use arinsal_term::{HeapFactory, MAX_SMALL, ProcessHeap, Term, TermError, atoms};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -34,14 +34,13 @@ pub(crate) fn erts_decode_ext<H: arinsal_term::HeapAlloc + ?Sized>(
     body: ValidatedBytes<'_>,
 ) -> Option<Term> {
     let mut result = 0;
-    let slot = arinsal_term::raw::HeapSlotPtr::from_ptr(&mut result)?;
     let mut flags = DecFlags {
         safe: false,
         internal_nc: false,
         attab: None,
         binp: None,
     };
-    dec_term(heap, body, 0, Some(slot), &mut flags).ok()??;
+    dec_term(heap, body, 0, WordPtr::from_word(&mut result), &mut flags).ok()??;
     Some(arinsal_term::raw::term_from_bits(result))
 }
 
@@ -350,7 +349,7 @@ impl B2tContext {
         let B2tPhase::Decode(dc, _) = &mut self.phase else {
             unreachable!();
         };
-        dc.next = arinsal_term::raw::HeapSlotPtr::from_ptr(&mut dc.res);
+        dc.next = WordPtr::from_word(&mut dc.res);
         dc.factory = Some(HeapFactory::proc_prealloc_init(
             heap,
             self.heap_words.expect("completed heap size"),

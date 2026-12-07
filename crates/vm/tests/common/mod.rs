@@ -277,7 +277,7 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
 #[allow(dead_code)]
 pub(crate) fn load_fresh(vm: &mut arinsal_vm::Vm, beam: &[u8]) {
     use arinsal_term::{Term, global_atoms};
-    let module = arinsal_beam::parse(beam).expect("parse beam").module;
+    let module = beam_module_name(beam);
     let atom = Term::atom(global_atoms().intern(&module).unwrap());
     // Both report false when the module has no such code, the state of a first load.
     for (m, function) in [
@@ -307,7 +307,7 @@ pub(crate) fn erl_peer_eval(
     ));
     std::fs::create_dir_all(&dir).ok()?;
     for beam in beams {
-        let module = arinsal_beam::parse(beam).expect("parse beam").module;
+        let module = beam_module_name(beam);
         std::fs::write(dir.join(format!("{module}.beam")), beam).ok()?;
     }
     let result = eval_once(std::path::Path::new("erl"), flags, &dir, expr);
@@ -331,7 +331,7 @@ pub(crate) fn peer_eval(flags: &[&str], beams: &[&[u8]], expr: &str) -> arinsal_
     ));
     std::fs::create_dir_all(&dir).expect("create peer code dir");
     for beam in beams {
-        let module = arinsal_beam::parse(beam).expect("parse beam").module;
+        let module = beam_module_name(beam);
         std::fs::write(dir.join(format!("{module}.beam")), beam).expect("write beam");
     }
     let result = eval_once(&cli, flags, &dir, expr);
@@ -342,6 +342,17 @@ pub(crate) fn peer_eval(flags: &[&str], beams: &[&[u8]], expr: &str) -> arinsal_
 /// The test binary's node with every `.beam` in `dir` loaded as current code, standing in for
 /// `-pa dir` on a node that loads modules lazily from its code path.
 #[allow(dead_code)]
+pub(crate) use fixture_code::beam_module_name;
+
+/// The file read by `beamfile_read` with its decoded instructions. The node (whose atom table
+/// the reader puts the atoms in) must be up: the caller passes it.
+pub(crate) fn read_beam(
+    _node: &arinsal_vm::Vm,
+    beam: &[u8],
+) -> arinsal_beamops::disasm::Disassembly {
+    arinsal_beamops::disasm::read(beam).expect("read beam")
+}
+
 pub(crate) fn node_with_dir(
     dir: &std::path::Path,
 ) -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {

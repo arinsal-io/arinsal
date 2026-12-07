@@ -106,7 +106,9 @@ pub(crate) fn suspend_remote(
                     None,
                     origin.into(),
                     target,
-                    ProcessMonitorData::half_signal(half),
+                    ProcessMonitorData::target_monitor_signal(half),
+                    false,
+                    arinsal_term::message::sigtag::OP_MONITOR,
                 ) {
                     Ok(()) => {
                         return Ok(SuspendOutcome {
@@ -154,7 +156,14 @@ pub(crate) fn send_sync_suspend(
     let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words);
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
     heap.set_sync_suspend_data(message, me.into(), asynchronous);
-    match crate::proc_queue_signal(None, me.into(), target, node) {
+    match crate::proc_queue_signal(
+        None,
+        me.into(),
+        target,
+        node,
+        false,
+        arinsal_term::message::sigtag::OP_SYNC_SUSPEND,
+    ) {
         Ok(()) => true,
         Err(error) => {
             let (_, reply) = prepare_sync_reply(
@@ -219,7 +228,9 @@ pub(crate) fn resume_remote(p: &mut crate::CP<'_>, me: Pid, target: Pid) -> Opti
             None,
             me.into(),
             target,
-            ProcessMonitorData::half_signal(origin),
+            ProcessMonitorData::origin_demonitor_signal(origin),
+            false,
+            arinsal_term::message::sigtag::OP_DEMONITOR,
         );
     }
     Some(())

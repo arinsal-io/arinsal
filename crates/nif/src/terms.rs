@@ -75,15 +75,15 @@ pub extern "C" fn enif_priv_data(e: *mut ErlNifEnv) -> *mut c_void {
 #[inline(never)]
 pub extern "C" fn enif_alloc(n: usize) -> *mut c_void {
     // Port of erts/emulator/beam/erl_nif.c (enif_alloc: erts_alloc_fnf ERTS_ALC_T_NIF), OTP-29.1.1.
-    arinsal_alloc::typed::driver_alloc(n).cast()
+    arinsal_alloc::typed::nif_alloc(n).cast()
 }
 #[inline(never)]
 pub extern "C" fn enif_realloc(p: *mut c_void, n: usize) -> *mut c_void {
-    arinsal_alloc::typed::driver_realloc(p.cast(), n).cast()
+    arinsal_alloc::typed::nif_realloc(p.cast(), n).cast()
 }
 #[inline(never)]
 pub extern "C" fn enif_free(p: *mut c_void) {
-    arinsal_alloc::typed::driver_free(p.cast());
+    arinsal_alloc::typed::nif_free(p.cast());
 }
 
 macro_rules! is_kind { ($name:ident, $($pat:pat_param)|+) => {

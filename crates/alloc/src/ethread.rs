@@ -47,11 +47,13 @@ impl ErtsMtx {
     }
 
     /// `erts_mtx_lock`. Dropping the guard calls `ethr_mutex_unlock`.
+    #[inline]
     pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
         raw::erts_mtx(self).lock()
     }
 
     /// `erts_mtx_trylock`.
+    #[inline]
     pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
         raw::erts_mtx(self).try_lock()
     }

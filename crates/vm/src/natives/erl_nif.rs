@@ -244,17 +244,11 @@ impl NifBinding {
         }
         let mut argv = [Term::NIL; 5];
         argv[..args.len()].copy_from_slice(args);
-        let current = CurrentNif {
-            proc: c_p,
-            reg: argv.as_mut_ptr(),
-            reg_len: args.len(),
-        };
         let saved = crate::natives::raw::save_nif_heap(c_p);
         let mut env = raw::erts_pre_nif(c_p, lib, tracee);
-        let value = with_current_nif(current, || {
-            lib.library
-                .call(&mut env, self.fptr, (current.reg, args.len()))
-        });
+        let value = lib
+            .library
+            .call(&mut env, self.fptr, (argv.as_ptr(), args.len()));
         erts_post_nif(&mut env);
         let exception = env.exception_thrown();
         crate::natives::raw::restore_nif_heap(c_p, saved);
@@ -269,29 +263,12 @@ impl NifBinding {
         if args.len() != self.arity as usize {
             return None;
         }
-        let current = CurrentNif {
-            proc: std::ptr::null_mut(),
-            reg: std::ptr::null_mut(),
-            reg_len: 0,
-        };
-        let value = with_current_nif(current, || {
-            self.lib
-                .library
-                .call_noproc((self.fptr, args.as_ptr(), args.len()), tracee)
-        });
+        let value = self
+            .lib
+            .library
+            .call_noproc((self.fptr, args.as_ptr(), args.len()), tracee);
         (!value.is_non_value()).then_some(value)
     }
-}
-
-/// `esdp->current_nif` with `esdp->registers`: the NIF call running on this thread, which
-/// `enif_schedule_nif` and the scheduling wrappers find through `execution_state`.
-#[derive(Clone, Copy)]
-pub(crate) struct CurrentNif {
-    /// `env->proc`: the executing process, the dirty shadow, or null for a phony process.
-    proc: *mut Process,
-    /// `esdp->registers->x_reg_array`.
-    reg: *mut Term,
-    reg_len: usize,
 }
 
 // Port of erts/emulator/beam/erl_nif.c:180-203 (execution_state), OTP-29.1.1.
@@ -302,45 +279,29 @@ fn execution_state(env: *const arinsal_nif::ErlNifEnv) -> *mut Process {
 fn real_process(proc: *mut Process) -> *mut Process {
     crate::raw::dirty_shadow::shadow_process_link(proc).map_or(proc, |next| next.as_ptr())
 }
-/// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread.
-pub(super) fn current_nif() -> Option<CurrentNif> {
-    crate::erts_get_scheduler_data(|esdp| crate::erts_sched_registers(esdp).current_nif.get())
-        .flatten()
+
+/// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread or outside a NIF call.
+pub(super) fn current_nif() -> Option<*const arinsal_nif::ErlNifEnv> {
+    let ptr = arinsal_erts_process::with_head(|esdp| esdp.current_nif.get())?;
+    (!ptr.is_null()).then_some(ptr.cast())
 }
 
 /// Read the state of the process executing the current NIF, following a dirty shadow's
 /// `next` link to its real process as `enif_is_current_process_alive` does in erts.
 // Port of erts/emulator/beam/erl_nif.c (enif_is_current_process_alive), OTP-29.1.1.
 pub(crate) fn current_process_exiting() -> bool {
-    current_nif().is_some_and(|current| {
-        let c_p = real_process(current.proc);
+    current_nif().is_some_and(|env| {
+        let c_p = real_process(raw::env_process(env));
         !c_p.is_null() && crate::raw::dirty_shadow::process_is_exiting(c_p)
     })
-}
-
-/// Run `call` with `current` as `esdp->current_nif`, restoring the previous value after it
-/// (erts_pre_nif / erts_post_nif, erl_nif.c).
-fn with_current_nif<R>(current: CurrentNif, call: impl FnOnce() -> R) -> R {
-    let saved = crate::erts_get_scheduler_data(|esdp| {
-        crate::erts_sched_registers(esdp)
-            .current_nif
-            .replace(Some(current))
-    });
-    let result = call();
-    if let Some(saved) = saved {
-        crate::erts_get_scheduler_data(|esdp| {
-            crate::erts_sched_registers(esdp).current_nif.set(saved);
-        });
-    }
-    result
 }
 
 /// The NIF part of `beam_jit_call_nif`: `fp` of library `nif_mod` with the arguments in `reg`.
 /// An exception or a TRAP (`enif_schedule_nif`) returns `THE_NON_VALUE` with `c_p->freason`
 /// set.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif: erts_pre_nif
-// with `NifMod`, `(*fp)(&env, arity, reg)`, `exception_thrown` -> THE_NON_VALUE,
-// erts_post_nif), OTP-29.1.1.
+// with `NifMod`, `(c_p->scheduler_data)->current_nif = &env`, `(*fp)(&env, arity, reg)`,
+// `current_nif = NULL`, `exception_thrown` -> THE_NON_VALUE, erts_post_nif), OTP-29.1.1.
 pub(crate) fn beam_jit_call_nif(
     c_p: *mut Process,
     (fp, nif_mod): (usize, usize),
@@ -353,15 +314,20 @@ pub(crate) fn beam_jit_call_nif(
         return Term::NON_VALUE;
     };
     let lib = crate::natives::raw::nif_mod(nif_mod);
-    let current = CurrentNif {
-        proc: c_p,
-        reg,
-        reg_len: arinsal_beamasm::ERTS_X_REGS_ALLOCATED,
-    };
     let mut env = raw::erts_pre_nif(c_p, &lib, std::ptr::null());
     // ERTS_UNREQ_PROC_MAIN_LOCK affects only the lock checker (beam_common.h:103).
     // MAIN stays held as the NIF calls back into runtime operations.
-    let result = with_current_nif(current, || lib.library.call(&mut env, fptr, (reg, arity)));
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:647-655, OTP-29.1.1.
+    let env_head = env.as_nif_env_head();
+    arinsal_erts_process::with_head(|esdp| {
+        debug_assert!(esdp.current_nif.get().is_null());
+        esdp.current_nif.set(env_head);
+    });
+    let result = lib.library.call(&mut env, fptr, (reg, arity));
+    arinsal_erts_process::with_head(|esdp| {
+        debug_assert_eq!(esdp.current_nif.get(), env_head);
+        esdp.current_nif.set(std::ptr::null());
+    });
     erts_post_nif(&mut env);
     debug_assert!(!env.exiting);
     if env.exception_thrown() {
@@ -386,6 +352,7 @@ fn erts_post_nif(env: &mut arinsal_nif::ErlNifEnv) {
 pub(crate) fn unload_nif(lib: Arc<ModuleNif>) {
     invalidate_tracer_callbacks();
     release_beam_stubs(&lib);
+    lib.library.clear_module_atom();
     lib.library.unload_resource_types();
     lib.dynlib_deref();
 }
@@ -517,21 +484,6 @@ fn filename_bytes(term: Term) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The functions `module` declares as NIF stubs: those whose code starts with `nif_start`, or
-/// `None` when the module has no `nif_start` at all, in which case any function may become a NIF.
-// Port of erts/emulator/beam/erl_nif.c:4700-4704 (check_is_nifable: `!are_nifs ||
-// are_nifs[func_ix]`) with `are_nifs` from erts/emulator/beam/jit/asm_load.c:651-661 (allocated
-// at the first `nif_start`, NULL without one), OTP-29.1.1. The loaded module is the source, not
-// a beam file on a path, so a module loaded from a binary works.
-fn declared_nifs(module: &arinsal_loader::Module) -> Option<HashSet<(String, u8)>> {
-    module.nif_stubs.as_ref().map(|stubs| {
-        stubs
-            .iter()
-            .map(|(name, arity)| ((*name).to_owned(), *arity))
-            .collect()
-    })
-}
-
 /// `nfunc_cleanup_nif_mod`: drop the wrapper's `dynlib_refc` reference to its library.
 // Port of erts/emulator/beam/erl_nif.c:3360-3375 (nfunc_cleanup_nif_mod,
 // erts_nfunc_cleanup_nif_mod), OTP-29.1.1.
@@ -578,7 +530,11 @@ fn schedule(
     argv: (*const Term, usize),
     dirty_flag: Option<u32>,
 ) -> Term {
-    let Some(current) = current_nif() else {
+    let Some(reg) = crate::erts_get_scheduler_data(|esdp| {
+        (!esdp.current_nif.get().is_null())
+            .then(|| crate::erts_sched_registers(esdp).x_reg_array_ptr())
+    })
+    .flatten() else {
         return Term::NON_VALUE;
     };
     let instr = arinsal_term::OP_CALL_NIF_WWW;
@@ -588,7 +544,7 @@ fn schedule(
     }
     match crate::raw::dirty_shadow::shadow_process_link(c_p) {
         None => schedule_locked(
-            (env, current),
+            (env, reg),
             c_p,
             instr,
             direct_fp,
@@ -600,7 +556,7 @@ fn schedule(
         ),
         Some(next) => crate::raw::dirty_shadow::with_main_lock(next, |c_p| {
             schedule_locked(
-                (env, current),
+                (env, reg),
                 c_p,
                 instr,
                 direct_fp,
@@ -618,7 +574,7 @@ fn schedule(
 // Port of erts/emulator/beam/erl_nif.c:367-404 (schedule), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn schedule_locked(
-    (env, current): (*mut arinsal_nif::ErlNifEnv, CurrentNif),
+    (env, reg): (*mut arinsal_nif::ErlNifEnv, (*mut Term, usize)),
     c_p: *mut Process,
     instr: usize,
     direct_fp: usize,
@@ -653,7 +609,7 @@ fn schedule_locked(
             mfa,
         )),
         used_proc,
-        (current.reg, current.reg_len),
+        reg,
         (instr, direct_fp, indirect_fp),
         (
             module.unwrap_or_else(|| {
@@ -890,19 +846,14 @@ impl DirtyNifJob {
             !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC),
             Ordering::SeqCst,
         );
-        let current = crate::process::erts_dirty_sched_x_reg_array(|reg| CurrentNif {
-            proc: shadow,
-            reg: reg.as_mut_ptr(),
-            reg_len: reg.len(),
-        });
-        assert!(esdp.current_nif.replace(Some(current)).is_none());
+        let reg = crate::process::erts_dirty_sched_x_reg_array(|reg| reg.as_mut_ptr());
         Box::new(move |esdp| {
             let result = erts_call_dirty_nif(
                 esdp,
                 &self.lib.library,
                 &mut env,
                 self.dirty_nif,
-                (current.reg, self.arity),
+                (reg, self.arity),
             );
             Box::new(crate::dirty::DirtyDone::Nif(result, env, shadow))
         })
@@ -927,7 +878,7 @@ fn handle_halting_unblocked_halt(flags: u32) -> ! {
     eternal_sleep()
 }
 
-// Port of erts/emulator/beam/erl_nif.c:468-497 (erts_call_dirty_nif, with MAIN unlocked),
+// Port of erts/emulator/beam/erl_nif.c:465-503 (erts_call_dirty_nif, with MAIN unlocked),
 // OTP-29.1.1.
 fn erts_call_dirty_nif(
     esdp: &crate::process::ErtsSchedulerData,
@@ -936,45 +887,44 @@ fn erts_call_dirty_nif(
     fptr: arinsal_nif::NifFn,
     args: (*const Term, usize),
 ) -> Term {
-    if !library.delays_halt() {
-        return library.call(env, fptr, args);
-    }
-    let info = &esdp.dirty_nif_halt_info;
-    if let Err(flags) = info.compare_exchange(
-        0,
-        ERTS_NIF_HALT_INFO_FLAG_BLOCK,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
-        debug_assert_eq!(
-            flags & !ERTS_NIF_HALT_INFO_FLAG_WAITING,
-            ERTS_NIF_HALT_INFO_FLAG_HALTING
-        );
-        eternal_sleep();
-    }
-    let result = library.call(env, fptr, args);
-    let flags = info.fetch_and(!ERTS_NIF_HALT_INFO_FLAG_BLOCK, Ordering::Release);
-    if flags & ERTS_NIF_HALT_INFO_FLAG_HALTING != 0 {
-        debug_assert_eq!(
-            flags & !ERTS_NIF_HALT_INFO_FLAG_WAITING,
-            ERTS_NIF_HALT_INFO_FLAG_BLOCK | ERTS_NIF_HALT_INFO_FLAG_HALTING
-        );
-        handle_halting_unblocked_halt(flags);
-    }
-    debug_assert_eq!(flags, ERTS_NIF_HALT_INFO_FLAG_BLOCK);
+    let env_head = env.as_nif_env_head();
+    assert!(esdp.current_nif.replace(env_head).is_null());
+    let result = if !library.delays_halt() {
+        library.call(env, fptr, args)
+    } else {
+        let info = &esdp.dirty_nif_halt_info;
+        if let Err(flags) = info.compare_exchange(
+            0,
+            ERTS_NIF_HALT_INFO_FLAG_BLOCK,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            debug_assert_eq!(
+                flags & !ERTS_NIF_HALT_INFO_FLAG_WAITING,
+                ERTS_NIF_HALT_INFO_FLAG_HALTING
+            );
+            eternal_sleep();
+        }
+        let result = library.call(env, fptr, args);
+        let flags = info.fetch_and(!ERTS_NIF_HALT_INFO_FLAG_BLOCK, Ordering::Release);
+        if flags & ERTS_NIF_HALT_INFO_FLAG_HALTING != 0 {
+            debug_assert_eq!(
+                flags & !ERTS_NIF_HALT_INFO_FLAG_WAITING,
+                ERTS_NIF_HALT_INFO_FLAG_BLOCK | ERTS_NIF_HALT_INFO_FLAG_HALTING
+            );
+            handle_halting_unblocked_halt(flags);
+        }
+        debug_assert_eq!(flags, ERTS_NIF_HALT_INFO_FLAG_BLOCK);
+        result
+    };
+    assert_eq!(esdp.current_nif.replace(std::ptr::null()), env_head);
     result
 }
 
-/// Clear the scheduler's NIF environment after reacquiring the real process's MAIN.
+/// Verify the scheduler's NIF environment is cleared after reacquiring the real process's MAIN.
 // Port of erts/emulator/beam/erl_nif.c:499-505 (erts_call_dirty_nif), OTP-29.1.1.
-pub(crate) fn clear_dirty_nif(
-    esdp: &crate::process::SchedulerData,
-    c_p: &crate::process::CP<'_>,
-    shadow: *mut Process,
-) {
-    let current = esdp.current_nif.take().expect("a dirty NIF is running");
-    debug_assert_eq!(current.proc, shadow);
-    debug_assert_eq!(real_process(current.proc), c_p.as_ptr());
+pub(crate) fn clear_dirty_nif(c_p: &crate::process::CP<'_>, shadow: *mut Process) {
+    debug_assert_eq!(real_process(shadow), c_p.as_ptr());
 }
 
 /// The part of `erts_call_dirty_nif` after the call, with the process locked again:
@@ -1121,12 +1071,10 @@ fn nif_open_error(
 // Port of erts/emulator/beam/erl_nif.c:4840-4899 (erts_load_nif: resolve the stubs
 // through this_mi->code_hdr->functions), OTP-29.1.1.
 fn validate_image(
-    module: &arinsal_loader::Module,
     version: &crate::beamasm_integration::CompiledVersion,
     caller: &str,
     image: &arinsal_nif::NifImage,
 ) -> Result<Vec<usize>, String> {
-    let declared = declared_nifs(module);
     let mut seen = HashSet::new();
     let mut code_infos = Vec::with_capacity(image.functions().len());
     for function in image.functions() {
@@ -1146,10 +1094,7 @@ fn validate_image(
         let ci = version
             .function(index)
             .expect("resolved NIF function index");
-        if declared
-            .as_ref()
-            .is_some_and(|declared| !declared.contains(&(function.name.clone(), arity)))
-        {
+        if !crate::code_ix::raw::check_is_nifable(version.code_header(), index) {
             return Err(format!(
                 "Function not declared as nif {caller}:{}/{}",
                 function.name, function.arity
@@ -1465,7 +1410,7 @@ fn load_image(
 ) -> Result<Term, VmError> {
     let code = instance.code();
     let version = Arc::clone(code.native());
-    let code_infos = match validate_image(&code.module, &version, caller, &image) {
+    let code_infos = match validate_image(&version, caller, &image) {
         Ok(code_infos) => code_infos,
         Err(message) => return error_reason(process, "bad_lib", &message),
     };

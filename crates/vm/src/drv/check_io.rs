@@ -88,14 +88,18 @@ pub(crate) struct FdState {
 const ERTS_EV_FLAG_SCHEDULER: u8 = 0x02;
 const ERTS_EV_FLAG_NIF_SELECT: u8 = 0x08;
 const ERTS_EV_FLAG_FALLBACK: u8 = 0x10;
+const ERTS_EV_FLAG_WANT_ERROR: u8 = 0x20;
 const ERTS_SYS_FD_INVALID: RawFd = -1;
+
+#[cfg(not(test))]
+const _: () = assert!(std::mem::size_of::<FdState>() == 64);
 
 impl Default for FdState {
     fn default() -> Self {
         Self {
             #[cfg(test)]
             watches: Vec::new(),
-            sel: None,
+            sel: SelSlot::default(),
             main: SetState::default(),
             sched: SetState::default(),
             flags: 0,
@@ -110,8 +114,35 @@ impl FdState {
         self.flags & ERTS_EV_FLAG_SCHEDULER != 0
     }
 
-    fn in_fallback(&self) -> bool {
+    pub(crate) fn in_fallback(&self) -> bool {
         self.flags & ERTS_EV_FLAG_FALLBACK != 0
+    }
+
+    pub(crate) fn wants_error(&self) -> bool {
+        self.flags & ERTS_EV_FLAG_WANT_ERROR != 0
+    }
+
+    pub(crate) fn set_want_error(&mut self) {
+        self.flags |= ERTS_EV_FLAG_WANT_ERROR;
+    }
+
+    pub(crate) fn clear_want_error(&mut self) {
+        self.flags &= !ERTS_EV_FLAG_WANT_ERROR;
+    }
+
+    pub(crate) fn lazy_delete(&self) -> bool {
+        self.in_fallback() && self.main.registered
+    }
+
+    // Port of erl_check_io.c:582-591 (erts_io_notify_port_task_executed): `count++ > 10`.
+    pub(crate) fn maybe_migrate_driver_input(&mut self) {
+        if !self.in_scheduler() && !self.in_fallback() && erts_sched_poll_enabled() {
+            let migrate = self.count > SCHEDULER_MIGRATION_COUNT;
+            self.count += 1;
+            if migrate {
+                self.flags |= ERTS_EV_FLAG_SCHEDULER;
+            }
+        }
     }
 
     // Port of erl_check_io.c:782 (erts_io_clear_nif_select with a locked state), OTP-29.1.1.
@@ -140,7 +171,7 @@ impl FdState {
                             .map(|()| {
                                 self.flags |= ERTS_EV_FLAG_SCHEDULER;
                                 self.sched.registered = true;
-                                self.sched.events.readable = true;
+                                self.sched.events = ERTS_POLL_EV_IN as u8;
                                 true
                             });
                 }
@@ -177,7 +208,8 @@ impl FdState {
 
 #[derive(Default)]
 struct SetState {
-    events: InterestSet,
+    /// Bitmask of `ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR` currently armed.
+    events: u8,
     registered: bool,
 }
 
@@ -347,71 +379,55 @@ pub fn register(
     register_watch(fd, interests, ready)
 }
 
-/// Run `f` on the `driver_select` state of `fd` under the descriptor lock, then bring the poll
-/// set in line with the directions the drivers armed (`erts_io_control`). The result is the mask
-/// of directions the poller rejected (`ERTS_POLL_EV_NVAL`).
-pub(crate) fn with_sel<R>(
+/// Lock the descriptor state slot for `fd` (`erts_mtx_lock(fd_mtx(fd))`), or `None` when
+/// check-I/O has not been initialized (standalone driver tests).
+// Port of erts/emulator/sys/common/erl_check_io.c (grow_drv_ev_state, fd_mtx), OTP-29.1.1.
+#[inline]
+pub(crate) fn lock_fd(fd: RawFd) -> Option<io::Result<raw::FdStateGuard<'static, FdState>>> {
+    let poller = CHECK_IO.get()?;
+    Some(poller.states.lock_slots(fd))
+}
+
+/// Bring the kernel/fallback/scheduler pollsets in line with `state.sel` (`erts_io_control_wakeup`).
+// Port of erts/emulator/sys/common/erl_check_io.c:480 (erts_io_control_wakeup), OTP-29.1.1.
+pub(crate) fn sync_fd_pollset(
     fd: RawFd,
-    input_task_executed: bool,
-    f: impl FnOnce(&mut FdState, bool) -> R,
-) -> io::Result<(R, i32)> {
-    let Some(poller) = CHECK_IO.get() else {
-        // A standalone driver has no runtime pollsets.
-        let mut state = FdState::default();
-        let outcome = f(&mut state, false);
-        return Ok((outcome, select::rejected(&mut state.sel)));
-    };
-    // Port of erts/emulator/sys/common/erl_check_io.c:1007 (`driver_select`), OTP-29.1.1.
-    let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
-    let mut state = poller.states.lock_slots(fd)?;
-    // erl_poll.c:erts_poll_control queues a deletion only for the fallback pollset.
-    let lazy_delete = state.in_fallback() && state.main.registered;
-    let was_nif = select::has_nif_selection(&state.sel);
-    let was_nif_read = was_nif && select::wanted(&state.sel).0;
-    let outcome = f(&mut state, lazy_delete);
-    let (read, write) = select::wanted(&state.sel);
-    if was_nif && !select::has_nif_selection(&state.sel) {
-        state.clear_nif_select();
-        state.remove_scheduler_interest(fd);
+    state: &mut FdState,
+    keep_nif_read: bool,
+) -> io::Result<()> {
+    let wanted = select::wanted(&state.sel);
+    // Port of erts/emulator/sys/common/erl_poll.c (concurrent_update_pollset: ADD of fds
+    // 0-2 returns NVAL, so they live in the fallback set), OTP-29.1.1.
+    if wanted != 0 && fd <= 2 {
+        state.flags |= ERTS_EV_FLAG_FALLBACK;
     }
-    if input_task_executed
-        && read
-        && select::is_driver_selection(&state.sel)
-        && !state.in_scheduler()
-        && !state.in_fallback()
-        && erts_sched_poll_enabled()
-    {
-        // Port of erl_check_io.c:584-590 (erts_io_notify_port_task_executed): `count++ > 10`.
-        let migrate = state.count > SCHEDULER_MIGRATION_COUNT;
-        state.count += 1;
-        if migrate {
-            state.flags |= ERTS_EV_FLAG_SCHEDULER;
-        }
-    }
-    if read || write {
-        // Port of erts/emulator/sys/common/erl_poll.c (concurrent_update_pollset: ADD of fds
-        // 0-2 returns NVAL, so they live in the fallback set), OTP-29.1.1.
-        if fd <= 2 {
-            state.flags |= ERTS_EV_FLAG_FALLBACK;
-        }
-    }
-    // The scheduler pollset retains its active read interest after one-shot NIF delivery.
-    // A cancellation of a still-selected read removes it (erl_check_io.c:1397-1414).
-    let keep_nif_read = !was_nif_read || read;
-    let mut result = sync_pollset(fd, &mut state, keep_nif_read);
+    let mut result = sync_pollset(fd, state, keep_nif_read);
     if result.is_err() && !state.in_fallback() {
         // Port of erl_poll.c (a kernel poller `ERTS_POLL_EV_NVAL` moves the descriptor to the
         // fallback set), OTP-29.1.1.
         state.flags |= ERTS_EV_FLAG_FALLBACK;
         state.main = SetState::default();
-        result = sync_pollset(fd, &mut state, keep_nif_read);
+        result = sync_pollset(fd, state, keep_nif_read);
     }
-    if result.is_err() {
-        let mask = select::rejected(&mut state.sel);
-        let _ = sync_pollset(fd, &mut state, keep_nif_read);
-        return Ok((outcome, mask));
+    result
+}
+
+/// Remove `fd` from both the main and scheduler pollsets after a failed re-arm (`ERTS_POLL_EV_NVAL`).
+// Port of erts/emulator/sys/common/erl_check_io.c:634 (erts_io_notify_port_task_executed), OTP-29.1.1.
+pub(crate) fn delete_fd_from_pollsets(fd: RawFd, state: &mut FdState) {
+    state.main = SetState::default();
+    state.sched = SetState::default();
+    let poller = check_io();
+    let _ = erts_poll_control(
+        poller.get_pollset(fd),
+        fd,
+        ErtsPollOp::Del,
+        ERTS_POLL_EV_NONE,
+        false,
+    );
+    if let Some(sched_pollset) = SCHED_POLLSET.get() {
+        let _ = erts_poll_control(sched_pollset, fd, ErtsPollOp::Del, ERTS_POLL_EV_NONE, false);
     }
-    Ok((outcome, 0))
 }
 
 #[cfg(test)]
@@ -546,7 +562,7 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
 
 fn check_kernel_io(
     pollset: &ErtsPollSet,
-    states: &FdStateTable,
+    states: &'static FdStateTable,
     buffers: &mut PollThreadBuffers,
     timeout_time: i64,
     needs_thread_progress: bool,
@@ -591,7 +607,7 @@ fn check_kernel_io(
     }
 }
 
-fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: PollSetKind) {
+fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, from: PollSetKind) {
     let mut state = match states.lock_slots(fd) {
         Ok(state) => state,
         Err(_) => return,
@@ -600,105 +616,134 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
     // returned from poll and can no longer use this fd before applying its queued deletion.
     if select::nif_stop_pending(&state.sel) {
         if from == PollSetKind::Fallback {
-            let resource = select::finish_nif_stop(&mut state.sel).expect("pending NIF STOP");
-            state.flags &= !ERTS_EV_FLAG_FALLBACK;
+            let (resource, cleanup) = select::finish_nif_stop(&mut state.sel);
+            state.flags &= !(ERTS_EV_FLAG_FALLBACK | ERTS_EV_FLAG_WANT_ERROR);
             drop(state);
-            resource.stop(fd, false);
-            resource.release();
+            drop(cleanup);
+            if let Some(resource) = resource {
+                resource.stop(fd, false);
+                resource.release();
+            }
         }
         return;
     }
-    let mut seen = InterestSet {
-        readable: event.events & ERTS_POLL_EV_IN != 0,
-        writable: event.events & ERTS_POLL_EV_OUT != 0,
-    };
-    if from == PollSetKind::Main && state.in_scheduler() {
-        // Port of erl_check_io.c (erts_check_io): "We are in a poll thread and the fd is
-        // managed by a scheduler, we ignore the any IN events".
-        seen.readable = false;
+
+    // Account for kernel one-shot disarming on the main pollset before any re-arm decision.
+    if from == PollSetKind::Main {
+        #[cfg(target_os = "linux")]
+        {
+            state.main.events = 0;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            state.main.events &= !(event.events as u8 & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT) as u8);
+        }
     }
-    if from == PollSetKind::Scheduler
-        && state.in_scheduler()
-        && select::has_nif_selection(&state.sel)
-        && (event.events & ERTS_POLL_EV_ERR != 0 || !select::wanted(&state.sel).0)
-    {
-        state.remove_scheduler_interest(fd);
-    }
+
     // Port of erl_check_io.c (erts_check_io, ERTS_EV_TYPE_DRV_SEL / ERTS_EV_TYPE_NIF), OTP-29.1.1:
     // NVAL without IN, OUT or ERR calls no callback; the selection is reported and unmapped.
     if event.events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR) == 0
         && event.events & ERTS_POLL_EV_NVAL != 0
-        && state.sel.is_some()
+        && !state.sel.is_unknown()
     {
         if select::has_nif_selection(&state.sel) {
             state.clear_nif_select();
             state.remove_scheduler_interest(fd);
         }
-        select::bad_fd_in_pollset(&mut state.sel, fd);
+        state.clear_want_error();
+        let (released, cleanup) = select::bad_fd_in_pollset(&mut state.sel, fd);
         let _ = sync_pollset(fd, &mut state, false);
+        drop(state);
+        if let Some(resource) = released {
+            resource.release();
+        }
+        drop(cleanup);
         return;
     }
-    let poll_error = event.events & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0;
+
+    // Port of erts/emulator/sys/common/erl_check_io.c:2018-2077 (erts_check_io), OTP-29.1.1.
+    let error_fanout = event.events & ERTS_POLL_EV_ERR != 0 && !state.wants_error();
+    let revents = if error_fanout {
+        let active = state.sel.active_events();
+        if state.in_scheduler() {
+            if from == PollSetKind::Scheduler {
+                state.remove_scheduler_interest(fd);
+                state.sel.set_active_events(0);
+            } else {
+                state.sel.set_active_events(active & ERTS_POLL_EV_IN);
+            }
+        } else {
+            state.sel.set_active_events(0);
+        }
+        active
+    } else {
+        let mut revents = event.events & state.sel.active_events();
+        if from == PollSetKind::Scheduler {
+            if !select::wants_read_event(&state.sel) && state.in_scheduler() {
+                state.remove_scheduler_interest(fd);
+                state.sel.clear_active_read();
+                revents &= !ERTS_POLL_EV_IN;
+            }
+            state.sel.clear_active_events(revents & !ERTS_POLL_EV_IN);
+        } else {
+            if state.in_scheduler() {
+                // Port of erl_check_io.c:2070-2074: "We are in a poll thread and the fd is
+                // managed by a scheduler, we ignore any IN events".
+                revents &= !ERTS_POLL_EV_IN;
+            }
+            state.sel.clear_active_events(revents);
+        }
+        revents
+    };
+
     #[cfg(test)]
     let mut callbacks = Vec::new();
     #[cfg(test)]
-    state.watches.retain_mut(|watch| {
-        let fired = poll_error
-            || (watch.interests.readable && seen.readable)
-            || (watch.interests.writable && seen.writable);
-        if fired {
-            if let Some(callback) = watch.callback.take() {
-                callbacks.push((
-                    callback,
-                    Ready {
-                        readable: watch.interests.readable && (seen.readable || poll_error),
-                        writable: watch.interests.writable && (seen.writable || poll_error),
-                        closed: event.closed,
-                        error: event.error || poll_error,
-                    },
-                ));
+    {
+        let watch_readable = event.events & ERTS_POLL_EV_IN != 0
+            && !(from == PollSetKind::Main && state.in_scheduler());
+        let watch_writable = event.events & ERTS_POLL_EV_OUT != 0;
+        let watch_error = event.events & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0;
+        state.watches.retain_mut(|watch| {
+            let fired = watch_error
+                || (watch.interests.readable && watch_readable)
+                || (watch.interests.writable && watch_writable);
+            if fired {
+                if let Some(callback) = watch.callback.take() {
+                    callbacks.push((
+                        callback,
+                        Ready {
+                            readable: watch.interests.readable && (watch_readable || watch_error),
+                            writable: watch.interests.writable && (watch_writable || watch_error),
+                            closed: event.closed,
+                            error: event.error || watch_error,
+                        },
+                    ));
+                }
+                false
+            } else {
+                true
             }
-            false
-        } else {
-            true
-        }
-    });
-    let mut messages = {
-        let in_scheduler = state.in_scheduler();
-        select::poll_event(
-            &mut state.sel,
-            fd,
-            seen.readable,
-            seen.writable,
-            poll_error,
-            in_scheduler,
-        )
-    };
+        });
+    }
+
+    let in_scheduler = state.in_scheduler();
+    let mut messages = select::poll_event(&mut state.sel, fd, revents, in_scheduler);
 
     if sync_pollset(fd, &mut state, true).is_err() {
-        // A failed re-arm is reported as NVAL by erts_check_io. Trigger every
-        // remaining watch after removing the descriptor from the poll set.
-        state.main = SetState::default();
-        state.sched = SetState::default();
+        // A failed re-arm is reported as NVAL by erts_check_io (erl_check_io.c:2088-2091).
+        // Trigger every remaining active selection after removing the descriptor from the pollset.
+        let remaining = state.sel.active_events();
+        state.sel.set_active_events(0);
         let in_scheduler = state.in_scheduler();
-        let fired = select::poll_event(&mut state.sel, fd, true, true, true, in_scheduler);
+        let fired = select::poll_event(&mut state.sel, fd, remaining, in_scheduler);
         for (message, fired) in messages.iter_mut().zip(fired) {
             if fired.is_not_nil() {
                 debug_assert!(!message.is_not_nil(), "a selected direction fires once");
                 *message = fired;
             }
         }
-        let poller = check_io();
-        let _ = erts_poll_control(
-            poller.get_pollset(fd),
-            fd,
-            ErtsPollOp::Del,
-            ERTS_POLL_EV_NONE,
-            false,
-        );
-        if let Some(sched_pollset) = SCHED_POLLSET.get() {
-            let _ = erts_poll_control(sched_pollset, fd, ErtsPollOp::Del, ERTS_POLL_EV_NONE, false);
-        }
+        delete_fd_from_pollsets(fd, &mut state);
         #[cfg(test)]
         callbacks.extend(state.watches.drain(..).filter_map(|mut watch| {
             watch.callback.take().map(|callback| {
@@ -714,12 +759,18 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
             })
         }));
     }
+    let cleanup = if state.sel.active_events() == 0 {
+        state.sel.check_fd_cleanup()
+    } else {
+        select::CleanupData::default()
+    };
     // Port of erl_check_io.c:2158-2165 (erts_check_io), OTP-29.1.1.
     if messages[0].is_not_nil() && erts_sched_poll_enabled() {
         state.flags |= ERTS_EV_FLAG_NIF_SELECT;
         erts_port_task_inc_outstanding_io_tasks();
     }
     drop(state);
+    drop(cleanup);
     #[cfg(test)]
     for (callback, watch_ready) in callbacks {
         callback(fd, watch_ready);
@@ -730,33 +781,35 @@ fn check_event(states: &FdStateTable, fd: RawFd, event: ErtsPollEvent, from: Pol
 }
 
 fn sync_pollset(fd: RawFd, state: &mut FdState, keep_nif_read: bool) -> io::Result<()> {
-    let (sel_read, sel_write) = select::wanted(&state.sel);
-    let next = InterestSet {
-        readable: sel_read,
-        writable: sel_write,
-    };
+    let sel_mask = select::wanted(&state.sel) as u8;
     let nif = select::has_nif_selection(&state.sel);
-    let selected = sel_read || sel_write || nif;
+    let selected = sel_mask != 0 || nif || state.sel.is_used();
     #[cfg(test)]
-    let next = union(watch_interests(&state.watches), next);
+    let next_mask = watch_mask(&state.watches) | sel_mask;
+    #[cfg(not(test))]
+    let next_mask = sel_mask;
     #[cfg(test)]
     let selected = selected || !state.watches.is_empty();
     // Port of erts/emulator/sys/common/erl_check_io.c (erts_io_control_wakeup): a descriptor
-    // that migrated keeps only its output interest in the poll thread's set; its read
+    // that migrated keeps only its non-read interests in the poll thread's set; its read
     // interest lives in the scheduler pollset.
-    let main_want = InterestSet {
-        readable: next.readable && !state.in_scheduler(),
-        writable: next.writable,
+    let main_want = if state.in_scheduler() {
+        next_mask & !(ERTS_POLL_EV_IN as u8)
+    } else {
+        next_mask
     };
     let main_kind = if state.in_fallback() {
         PollSetKind::Fallback
     } else {
         PollSetKind::Main
     };
-    let sched_want = InterestSet {
-        readable: state.in_scheduler()
-            && (next.readable || (keep_nif_read && nif && state.sched.events.readable)),
-        writable: false,
+    let sched_want = if state.in_scheduler()
+        && ((next_mask & ERTS_POLL_EV_IN as u8 != 0)
+            || (keep_nif_read && nif && state.sched.events & ERTS_POLL_EV_IN as u8 != 0))
+    {
+        ERTS_POLL_EV_IN as u8
+    } else {
+        0
     };
     if state.in_scheduler() {
         // Port of erts_io_notify_port_task_executed: add scheduler interest before the main
@@ -790,20 +843,18 @@ fn sync_pollset(fd: RawFd, state: &mut FdState, keep_nif_read: bool) -> io::Resu
 fn sync_set(
     kind: PollSetKind,
     fd: RawFd,
-    next: InterestSet,
+    next: u8,
     selected: bool,
     set: &mut SetState,
 ) -> io::Result<()> {
     if next == set.events {
-        if !next.readable && !next.writable && set.registered && !selected {
+        if next == 0 && set.registered && !selected {
             poll_control(kind, fd, ErtsPollOp::Del, ERTS_POLL_EV_NONE)?;
             set.registered = false;
         }
         return Ok(());
     }
-    let flags = (if next.readable { ERTS_POLL_EV_IN } else { 0 })
-        | (if next.writable { ERTS_POLL_EV_OUT } else { 0 });
-    let op = if next.readable || next.writable {
+    let op = if next != 0 {
         if set.registered {
             ErtsPollOp::Mod
         } else {
@@ -817,19 +868,25 @@ fn sync_set(
         set.events = next;
         return Ok(());
     };
-    poll_control(kind, fd, op, flags)?;
+    poll_control(kind, fd, op, u32::from(next))?;
     set.events = next;
     set.registered = op != ErtsPollOp::Del;
     Ok(())
 }
 
 #[cfg(test)]
-fn watch_interests(watches: &[Watch]) -> InterestSet {
-    watches
-        .iter()
-        .fold(InterestSet::default(), |events, watch| {
-            union(events, watch.interests)
-        })
+fn watch_mask(watches: &[Watch]) -> u8 {
+    watches.iter().fold(0u8, |mask, watch| {
+        mask | if watch.interests.readable {
+            ERTS_POLL_EV_IN as u8
+        } else {
+            0
+        } | if watch.interests.writable {
+            ERTS_POLL_EV_OUT as u8
+        } else {
+            0
+        }
+    })
 }
 
 fn poll_control(kind: PollSetKind, fd: RawFd, op: ErtsPollOp, events: u32) -> io::Result<()> {
@@ -852,14 +909,6 @@ fn poll_control(kind: PollSetKind, fd: RawFd, op: ErtsPollOp, events: u32) -> io
         ))
     } else {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-fn union(left: InterestSet, right: InterestSet) -> InterestSet {
-    InterestSet {
-        readable: left.readable || right.readable,
-        writable: left.writable || right.writable,
     }
 }
 
@@ -922,7 +971,7 @@ mod tests {
     fn check_io_rejects_descriptors_outside_the_table_before_selection() {
         erts_init_check_io(true);
         let fd = RawFd::try_from(erts_poll_max_fds()).unwrap();
-        let result = with_sel::<()>(fd, false, |_, _| panic!("descriptor has no table slot"));
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let result = lock_fd(fd).expect("check_io initialized");
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
     }
 }

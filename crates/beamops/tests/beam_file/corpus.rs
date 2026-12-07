@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-mod support;
+use crate::support;
 
 fn files(path: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(path) else {
@@ -22,6 +22,7 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn parse_installed_beams() {
+    crate::common::init_test_runtime();
     let mut paths = Vec::new();
     if let Some(otp) = support::otp_root() {
         files(&otp.join("lib"), &mut paths);
@@ -44,11 +45,10 @@ fn parse_installed_beams() {
     let start = Instant::now();
     let mut failures = Vec::new();
     for path in &paths {
-        match fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-            arinsal_beam::parse(&bytes)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }) {
+        match fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| crate::read(&bytes).map(|_| ()))
+        {
             Ok(()) => {}
             Err(e) => failures.push(format!("{}: {e}", path.display())),
         }
@@ -64,6 +64,7 @@ fn parse_installed_beams() {
 
 #[test]
 fn malformed_inputs_do_not_panic() {
+    crate::common::init_test_runtime();
     let Some(path) = support::otp_root().map(|root| root.join("lib/stdlib-8.1/ebin/lists.beam"))
     else {
         eprintln!("OTP unavailable; skipping malformed-input corpus test");
@@ -75,7 +76,7 @@ fn malformed_inputs_do_not_panic() {
     };
     for len in (0..bytes.len()).step_by(521).chain(0..128) {
         assert!(
-            std::panic::catch_unwind(|| arinsal_beam::parse(&bytes[..len])).is_ok(),
+            std::panic::catch_unwind(|| crate::read(&bytes[..len])).is_ok(),
             "truncation {len}"
         );
     }
@@ -83,7 +84,7 @@ fn malformed_inputs_do_not_panic() {
     for i in (0..bytes.len()).step_by(257) {
         changed[i] ^= 0xff;
         assert!(
-            std::panic::catch_unwind(|| arinsal_beam::parse(&changed)).is_ok(),
+            std::panic::catch_unwind(|| crate::read(&changed)).is_ok(),
             "bit flip {i}"
         );
         changed[i] ^= 0xff;
@@ -92,6 +93,7 @@ fn malformed_inputs_do_not_panic() {
 
 #[test]
 fn decode_all_installed_literals() {
+    crate::common::init_test_runtime();
     let mut paths = Vec::new();
     if let Some(otp) = support::otp_root() {
         files(&otp.join("lib"), &mut paths);
@@ -101,9 +103,9 @@ fn decode_all_installed_literals() {
     }
     for path in paths {
         let bytes = fs::read(path).unwrap();
-        let beam = arinsal_beam::parse(&bytes).unwrap();
-        for i in 0..beam.literals.len() {
-            beam.literal(i as u32).unwrap();
+        let module = crate::read(&bytes).unwrap();
+        for i in 0..module.beam.static_literals.count() {
+            module.literal(i as u32).unwrap();
         }
     }
 }

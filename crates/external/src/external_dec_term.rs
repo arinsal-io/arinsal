@@ -5,16 +5,18 @@
 //! `B2TDecodeContext`), OTP-29.1.1.
 
 mod raw;
-pub use raw::erts_decode_ext_ets;
+pub use raw::{WordPtr, erts_decode_ext_ets};
 
 use super::external_dec_size::ValidatedBytes;
 use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::erl_term::BIG_ARITY_MAX;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
-use arinsal_term::raw::{HeapSlotPtr, copy_to_binary_payload, term_from_bits};
+use arinsal_term::raw::{copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
-    Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, Node,
-    ProcessHeap, RefcBinary, Term, TermBuilder, TermError, TermKind, global_atoms,
-    hashmap_from_unsorted_array_with_random, hashmap_key_hash,
+    Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, MAX_SMALL,
+    MIN_SMALL, Node, OwnedBinaryRef, ProcessHeap, RecordLayout, RefcBinary, Term, TermError,
+    TermKind, export_lambda, fun_entry_get_or_make_stub, global_atoms,
+    hashmap_from_unsorted_array_with_random, hashmap_key_hash, local_fun_header,
 };
 use smallvec::SmallVec;
 
@@ -119,13 +121,13 @@ impl<'a> Reader<'a> {
     // Port of erts/emulator/beam/external.c (dec_term, STRING_EXT and B2TDecodeString),
     // OTP-29.1.1. The last cdr is NIL until a resumed slice extends the string.
     #[inline]
-    fn dec_string(&mut self, hp: &mut HeapSlotPtr, n: i64) {
+    fn dec_string(&mut self, hp: &mut WordPtr, n: i64) {
         for _ in 0..n {
-            hp.store(Term::make_small(i64::from(self.cur.u8())).word());
-            hp.offset(1).store(make_list(hp.offset(2)));
+            hp.write(Term::make_small(i64::from(self.cur.u8())).word());
+            hp.offset(1).write(hp.offset(2).make_list());
             *hp = hp.offset(2);
         }
-        hp.back(1).store(Term::NIL.word());
+        hp.back(1).write(Term::NIL.word());
     }
 }
 
@@ -164,11 +166,11 @@ impl<'a> Reader<'a> {
 // Port of erts/emulator/beam/external.c (struct dec_term_map), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub(crate) struct DecTermMap {
-    /// `objp` of a hashmap (where the built HAMT goes); `None` for a flatmap.
-    objp: Option<HeapSlotPtr>,
+    /// `objp` of a hashmap (where the built HAMT goes); `WordPtr::NULL` for a flatmap.
+    objp: WordPtr,
     size: usize,
     /// `u.flatmap` or `u.leaf_array`.
-    ptr: HeapSlotPtr,
+    ptr: WordPtr,
 }
 
 /// `B2TDecodeContext` (`ctx->u.dc`).
@@ -180,8 +182,8 @@ pub struct B2tDecodeContext {
     /// `res`: the root word; `next` starts at its address, so the context must not move while
     /// a decode is in progress (it lives in the trap's magic binary, as in erts).
     pub res: u64,
-    /// Head of the work list threaded through the output slots.
-    pub next: Option<HeapSlotPtr>,
+    /// Head of the work list threaded through the output slots (`NULL` when empty).
+    pub next: WordPtr,
     /// Heap reservation suspended between slices.
     pub factory: Option<HeapFactory>,
     pub(crate) remaining_n: usize,
@@ -223,38 +225,61 @@ pub fn map_term_build_error(error: arinsal_term::TermError) -> TermError {
     }
 }
 
-// Port of erl_term.h (make_list, make_tuple / make_boxed), OTP-29.1.1.
-#[inline(always)]
-fn make_list(p: HeapSlotPtr) -> u64 {
-    p.address() | 1
-}
-#[inline(always)]
-fn make_boxed(p: HeapSlotPtr) -> u64 {
-    p.address() | 2
-}
-#[inline(always)]
-fn link(next: Option<HeapSlotPtr>) -> u64 {
-    next.map_or(0, HeapSlotPtr::address)
-}
-
-/// `hp += words` on the factory (`erts_produce_heap` once the block is used up).
-#[inline(always)]
-fn produce<H: HeapAlloc + ?Sized>(
-    fac: &mut HeapReservation<'_, H>,
-    words: usize,
-) -> Result<HeapSlotPtr, TermError> {
-    fac.alloc(words)
-        .and_then(HeapSlotPtr::from_ptr)
-        .ok_or(TermError::SystemLimit)
-}
-
-/// Advance `dec_term`'s local `hp` through its preallocated block.
-// Port of the `hp += words` allocations in erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
-#[inline(always)]
-fn alloc_from_hp(hp: &mut HeapSlotPtr, words: usize) -> HeapSlotPtr {
-    let allocated = *hp;
-    *hp = hp.offset(words);
-    allocated
+/// Write a little-endian external bignum directly onto `hp`, normalizing to a small when it fits.
+// Port of erts/emulator/beam/external.c (dec_term, big_loop) and big.c (bytes_to_big), OTP-29.1.1.
+fn dec_big(hp: &mut WordPtr, digits: &[u8], negative: bool) -> Result<u64, TermError> {
+    let mut end = digits.len();
+    while end > 0 && digits[end - 1] == 0 {
+        end -= 1;
+    }
+    if end == 0 {
+        return Ok(Term::make_small(0).word());
+    }
+    let trimmed = &digits[..end];
+    if trimmed.len() <= 8 {
+        let mut mag = 0_u64;
+        for &byte in trimmed.iter().rev() {
+            mag = (mag << 8) | u64::from(byte);
+        }
+        let small_limit = if negative {
+            MIN_SMALL.unsigned_abs()
+        } else {
+            MAX_SMALL as u64
+        };
+        if mag <= small_limit {
+            let value = if negative {
+                mag.wrapping_neg() as i64
+            } else {
+                mag as i64
+            };
+            return Ok(Term::make_small(value).word());
+        }
+    }
+    let arity = trimmed.len().div_ceil(8);
+    if arity > BIG_ARITY_MAX {
+        return Err(TermError::SystemLimit);
+    }
+    let bp = hp.bump(1 + arity);
+    bp.write(
+        ((arity as u64) << 6)
+            | if negative {
+                NEG_BIG_SUBTAG
+            } else {
+                POS_BIG_SUBTAG
+            },
+    );
+    let (chunks, tail) = trimmed.as_chunks::<8>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        bp.offset(1 + index).write(u64::from_le_bytes(*chunk));
+    }
+    if !tail.is_empty() {
+        let mut last = 0_u64;
+        for &byte in tail.iter().rev() {
+            last = (last << 8) | u64::from(byte);
+        }
+        bp.offset(1 + chunks.len()).write(last);
+    }
+    Ok(bp.make_boxed())
 }
 
 /// `dec_sysname`: a node name atom, or `NIL_EXT` for this node under `LOCAL_EXT`.
@@ -282,9 +307,10 @@ fn dec_is_this_node(sysname: Term, creation: u32) -> bool {
 fn dec_pid<H: HeapAlloc + ?Sized>(
     r: &mut Reader<'_>,
     fac: &mut HeapReservation<'_, H>,
+    hp: &mut WordPtr,
     tag: u8,
     flags: &DecFlags<'_>,
-) -> Result<Term, TermError> {
+) -> Result<u64, TermError> {
     let sysname = dec_sysname(r, flags)?;
     let num = r.u32()?;
     let ser = r.u32()?;
@@ -298,10 +324,16 @@ fn dec_pid<H: HeapAlloc + ?Sized>(
         r.u32()?
     };
     if dec_is_this_node(sysname, cre) {
-        Term::pid(num, ser).ok_or(TermError::BadArg)
+        Term::pid(num, ser).ok_or(TermError::BadArg).map(Term::word)
     } else {
-        let node = sysname.as_atom().ok_or(TermError::BadArg)?;
-        Ok(TermBuilder::new(fac).external_pid(Node::new(node, cre), num, ser))
+        let node = Node::new(sysname.as_atom().ok_or(TermError::BadArg)?, cre);
+        let etp = hp.bump(4);
+        etp.write((3 << 6) | EXTERNAL_PID_SUBTAG);
+        etp.offset(1).write(std::ptr::from_ref(node.entry()) as u64);
+        etp.offset(2).write(0);
+        etp.offset(3).write(u64::from(num) | (u64::from(ser) << 32));
+        fac.link_node(etp.as_ptr(), node);
+        Ok(etp.make_boxed())
     }
 }
 
@@ -327,7 +359,7 @@ impl DecCtx<'_> {
             &mut fac,
             validated,
             self.dc.ep,
-            None,
+            WordPtr::NULL,
             Some(&mut self),
             flags,
             &mut reds,
@@ -358,15 +390,15 @@ pub fn dec_term<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     validated: ValidatedBytes<'_>,
     ep: usize,
-    objp: Option<HeapSlotPtr>,
+    objp: WordPtr,
     flags: &mut DecFlags<'_>,
 ) -> Result<Option<usize>, TermError> {
     let mut reds = i64::MAX;
     dec_term_body(fac, validated, ep, objp, None, flags, &mut reds)
 }
 
-/// The rare tags of `dec_term`, outlined so the hot loop keeps its cursor, `next` and `reds`
-/// in registers: the cursor and `next` go in by value and come back.
+/// The rare tags of `dec_term`, outlined so the hot loop keeps its cursor, `hp`, `next` and
+/// `reds` in registers: the cursor, `hp` and `next` go in by value and come back.
 // Port of erts/emulator/beam/external.c (dec_term, the cases off the hot path), OTP-29.1.1.
 #[inline(never)]
 fn dec_rare<H: HeapAlloc + ?Sized>(
@@ -374,34 +406,32 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
     mut r: Reader<'_>,
     fac: &mut HeapReservation<'_, H>,
     flags: &mut DecFlags<'_>,
-    objp: HeapSlotPtr,
-    mut next: Option<HeapSlotPtr>,
-) -> Result<(usize, Option<HeapSlotPtr>), TermError> {
+    mut hp: WordPtr,
+    objp: WordPtr,
+    mut next: WordPtr,
+) -> Result<(usize, WordPtr, WordPtr), TermError> {
     match tag {
         110 | 111 => {
             let n = if tag == 110 {
-                r.u8()? as usize
+                r.cur.u8() as usize
             } else {
-                r.u32()? as usize
+                r.cur.u32() as usize
             };
-            let neg = r.u8()?;
-            let digits = r.take(n)?;
+            let neg = r.cur.u8();
+            let digits = r.cur.take(n);
             // Port of erts/emulator/beam/external.c (dec_term BIG cases), OTP-29.1.1.
-            let big = TermBuilder::new(&mut *fac)
-                .int_from_bytes(digits, neg != 0)
-                .map_err(map_term_build_error)?;
-            objp.store(big.word());
+            objp.write(dec_big(&mut hp, digits, neg != 0)?);
         }
         99 | 70 => {
             let value = if tag == 70 {
-                let value = f64::from_bits(r.u64()?);
+                let value = f64::from_bits(r.cur.u64());
                 if !value.is_finite() {
                     return Err(TermError::BadArg);
                 }
                 value
             } else {
                 // sys_chars_to_double
-                let raw = r.take(31)?;
+                let raw = r.cur.take(31);
                 let end = raw.iter().position(|byte| *byte == 0).unwrap_or(31);
                 let value = std::str::from_utf8(&raw[..end])
                     .map_err(|_| TermError::BadArg)?
@@ -413,19 +443,24 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 }
                 value
             };
-            objp.store(TermBuilder::new(&mut *fac).float(value).word());
+            // Port of erts/emulator/beam/external.c (FLOAT_EXT / NEW_FLOAT_EXT), OTP-29.1.1.
+            let fp = hp.bump(2);
+            fp.write(HEADER_FLONUM);
+            fp.offset(1).write(value.to_bits());
+            objp.write(fp.make_boxed());
         }
         103 | 88 => {
-            objp.store(Term::NIL.word());
-            objp.store(dec_pid(&mut r, fac, tag, flags)?.word());
+            objp.write(dec_pid(&mut r, fac, &mut hp, tag, flags)?);
         }
         102 | 89 | 120 | 101 | 114 | 90 => {
-            objp.store(dec_port_or_ref(&mut r, fac, tag, flags)?.word());
+            objp.write(dec_port_or_ref(&mut r, fac, &mut hp, tag, flags)?);
         }
         113 => {
             let module = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
             let name = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
+            fac.set_cursor(hp.as_ptr());
             let temp = dec_sub_term(fac, &mut r, flags)?;
+            hp = WordPtr::from_ptr(fac.cursor());
             let arity = temp.as_small().ok_or(TermError::BadArg)?;
             if arity < 0 {
                 return Err(TermError::BadArg);
@@ -435,19 +470,16 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             if flags.safe && !raw::active_export_exists(mfa) {
                 return Err(TermError::BadArg);
             }
-            objp.store(
-                TermBuilder::new(&mut *fac)
-                    .export_fun_by_mfa(module, name, arity)
-                    .word(),
-            );
+            objp.write(export_lambda(module, name, arity).word());
         }
         112 => {
-            r.take(4)?; // Skip total size in bytes
-            let arity = r.u8()?;
-            let uniq: [u8; 16] = r.take(16)?.try_into().map_err(|_| TermError::BadArg)?;
-            let index = r.u32()?;
-            let num_free = r.u32()? as usize;
-            let funp = produce(fac, ERL_FUN_SIZE + num_free)?;
+            r.cur.skip(4); // Skip total size in bytes
+            let arity = r.cur.u8();
+            let uniq: [u8; 16] = r.cur.take(16).try_into().map_err(|_| TermError::BadArg)?;
+            let index = r.cur.u32();
+            let num_free = r.cur.u32() as usize;
+            let funp = hp.bump(ERL_FUN_SIZE + num_free);
+            fac.set_cursor(hp.as_ptr());
             let module = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
             let old_index = dec_sub_term(fac, &mut r, flags)?
                 .as_small()
@@ -474,37 +506,45 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 dispatch: Default::default(),
                 dispatch_epoch: Default::default(),
             };
-            let fun =
-                TermBuilder::<HeapReservation<'_, H>>::init_decoded_fun(funp, &entry, num_free)
-                    .map_err(map_term_build_error)?;
-            objp.store(fun.word());
+            let entry_ref = fun_entry_get_or_make_stub(&entry);
+            let header = local_fun_header(entry_ref.arity, num_free)
+                .ok_or(TermError::SystemLimit)
+                .map_err(map_term_build_error)?;
+            funp.write(header);
+            funp.offset(1).write(std::ptr::from_ref(entry_ref) as u64);
+            hp = WordPtr::from_ptr(fac.cursor());
+            objp.write(funp.make_boxed());
             for i in (0..num_free).rev() {
                 let env = funp.offset(ERL_FUN_SIZE + i);
-                env.store(link(next));
-                next = Some(env);
+                env.write(next.word());
+                next = env;
             }
         }
         crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3 => {
-            objp.store(r.dec_atom_internal_ref(tag)?.word());
+            objp.write(r.dec_atom_internal_ref(tag)?.word());
         }
         crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF
             if r.validated.internal_tags() =>
         {
+            fac.set_cursor(hp.as_ptr());
             let sub_bits = if tag == crate::BITSTRING_INTERNAL_REF {
-                Some(r.take(crate::SUB_BITS_BYTES)?)
+                Some(r.cur.take(crate::SUB_BITS_BYTES))
             } else {
                 None
             };
-            let bin_ref = r.take(crate::BIN_REF_BYTES)?;
-            objp.store(raw::ets_binary(fac, sub_bits, bin_ref)?.word());
+            let bin_ref = r.cur.take(crate::BIN_REF_BYTES);
+            objp.write(raw::ets_binary(fac, sub_bits, bin_ref)?.word());
+            hp = WordPtr::from_ptr(fac.cursor());
         }
         crate::MAGIC_REF_INTERNAL_REF if r.validated.internal_tags() => {
-            let thing = r.take(crate::MAGIC_REF_BYTES)?;
-            objp.store(raw::ets_magic_ref(fac, thing)?.word());
+            fac.set_cursor(hp.as_ptr());
+            let thing = r.cur.take(crate::MAGIC_REF_BYTES);
+            objp.write(raw::ets_magic_ref(fac, thing)?.word());
+            hp = WordPtr::from_ptr(fac.cursor());
         }
         67 => {
-            let num_fields = r.u32()? as usize;
-            let exported = match r.u8()? {
+            let num_fields = r.cur.u32() as usize;
+            let exported = match r.cur.u8() {
                 0 => false,
                 1 => true,
                 // The other bits in this byte are reserved and must be zero.
@@ -516,18 +556,52 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             for _ in 0..num_fields {
                 keys.push(r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?);
             }
-            let (instance, values) = TermBuilder::new(&mut *fac)
-                .decoded_native_record(module, name, exported, &keys)
+            // Port of erts/emulator/beam/external.c:5257-5380 (dec_term, RECORD_EXT) and
+            // erl_record.c (erts_canonical_record_def), OTP-29.1.1.
+            let layout = RecordLayout::new(module, name, exported, keys.iter().copied())
                 .map_err(map_term_build_error)?;
-            for value in values.iter().rev() {
-                value.store(link(next));
-                next = Some(*value);
+            let definition = match layout.canonical_definition() {
+                Some(canonical) => canonical.word(),
+                None => {
+                    let order = if num_fields == 0 {
+                        arinsal_term::global_empty_tuple().word()
+                    } else {
+                        let order_ptr = hp.bump(num_fields + 1);
+                        order_ptr.write((num_fields as u64) << 6);
+                        for (index, &sorted_index) in layout.order().iter().enumerate() {
+                            order_ptr
+                                .offset(1 + index)
+                                .write(Term::make_small(sorted_index as i64).word());
+                        }
+                        order_ptr.make_boxed()
+                    };
+                    let def = hp.bump(6 + num_fields);
+                    def.write(((5 + num_fields) as u64) << 6);
+                    def.offset(1).write(order);
+                    def.offset(2)
+                        .write(Term::make_small(i64::from(layout.hash())).word());
+                    def.offset(3).write(Term::atom(layout.module()).word());
+                    def.offset(4).write(Term::atom(layout.name()).word());
+                    def.offset(5).write(layout.exported_term().word());
+                    for (index, &(_, key)) in layout.sorted().iter().enumerate() {
+                        def.offset(6 + index).write(Term::atom(key).word());
+                    }
+                    def.make_boxed()
+                }
+            };
+            let instance = hp.bump(2 + num_fields);
+            instance.write((((1 + num_fields) as u64) << 6) | RECORD_SUBTAG);
+            instance.offset(1).write(definition);
+            for &sorted_index in layout.order().iter().rev() {
+                let slot = instance.offset(2 + sorted_index);
+                slot.write(next.word());
+                next = slot;
             }
-            objp.store(instance.word());
+            objp.write(instance.make_boxed());
         }
         _ => return Err(TermError::BadArg),
     }
-    Ok((r.at(), next))
+    Ok((r.at(), hp, next))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,77 +609,94 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     validated: ValidatedBytes<'_>,
     ep: usize,
-    objp: Option<HeapSlotPtr>,
+    objp: WordPtr,
     mut ctx: Option<&mut DecCtx<'_>>,
     flags: &mut DecFlags<'_>,
-    reds: &mut i64,
+    reds_out: &mut i64,
 ) -> Result<Option<usize>, TermError> {
     let mut r = Reader::new(validated, ep);
-    let mut next: Option<HeapSlotPtr>;
-    let mut hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
+    let mut hp = WordPtr::from_ptr(fac.cursor());
+    // Port of erts/emulator/beam/external.c:4321 (`SWord reds;`): keep reductions in a local
+    // register across the hot loop and store back to `reds_out` on return/yield/error.
+    let mut reds = *reds_out;
     let mut map_default = [const { std::mem::MaybeUninit::uninit() }; 10];
     let mut map_array = PStack::declare(&mut map_default);
+    macro_rules! fail {
+        ($err:expr) => {{
+            *reds_out = reds;
+            return Err($err);
+        }};
+    }
+    macro_rules! try_dec {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(err) => fail!(err),
+            }
+        };
+    }
+    let mut next: WordPtr;
     if let Some(c) = ctx.as_deref_mut() {
         next = c.dc.next;
         r.set_at(c.dc.ep);
         if *c.state != B2tState::Decode {
-            let mut n_limit = *reds;
+            let mut n_limit = reds;
             let mut n = c.dc.remaining_n as i64;
             if *c.state == B2tState::DecodeBinary {
                 n_limit *= B2T_MEMCPY_FACTOR as i64;
-                *reds -= n / B2T_MEMCPY_FACTOR as i64;
+                reds -= n / B2T_MEMCPY_FACTOR as i64;
             } else {
-                *reds -= n;
+                reds -= n;
             }
             if n > n_limit {
                 c.dc.remaining_n -= n_limit as usize;
                 n = n_limit;
-                *reds = 0;
+                reds = 0;
             } else {
                 c.dc.remaining_n = 0;
             }
             match *c.state {
                 B2tState::DecodeList => {
-                    let mut next_cell = next.ok_or(TermError::BadArg)?;
+                    let mut next_cell = next;
                     let mut o = next_cell.back(2);
                     while n > 0 {
-                        o.store(next_cell.address());
-                        o.offset(1).store(make_list(next_cell));
+                        o.write(next_cell.word());
+                        o.offset(1).write(next_cell.make_list());
                         next_cell = o;
                         o = o.back(2);
                         n -= 1;
                     }
-                    next = Some(next_cell);
+                    next = next_cell;
                 }
                 B2tState::DecodeTuple => {
-                    let mut o = next.ok_or(TermError::BadArg)?.back(1);
+                    let mut o = next.back(1);
                     while n > 0 {
-                        o.store(link(next));
-                        next = Some(o);
+                        o.write(next.word());
+                        next = o;
                         o = o.back(1);
                         n -= 1;
                     }
                 }
                 B2tState::DecodeString => {
                     // Overwrite the premature NIL from the previous chunk.
-                    hp.back(1).store(make_list(hp));
+                    hp.back(1).write(hp.make_list());
                     r.dec_string(&mut hp, n);
                 }
                 B2tState::DecodeBinary => {
-                    let src = r.take(n as usize)?;
+                    let src = r.cur.take(n as usize);
                     copy_to_binary_payload(c.dc.remaining_bytes, src);
                     c.dc.remaining_bytes += n as usize;
                 }
-                _ => return Err(TermError::BadArg),
+                _ => fail!(TermError::BadArg),
             }
             if c.dc.remaining_n == 0 {
                 *c.state = B2tState::Decode;
             }
-            if *reds <= 0 {
+            if reds <= 0 {
                 fac.set_cursor(hp.as_ptr());
                 c.dc.next = next;
                 c.dc.ep = r.at();
-                *reds = 0;
+                *reds_out = 0;
                 return Ok(None);
             }
         }
@@ -614,128 +705,130 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
         map_array.restore(&mut c.dc.map_array);
     } else {
         next = objp;
-        if let Some(root) = objp {
-            root.store(0);
+        if !objp.is_null() {
+            objp.write(0);
         }
     }
 
-    while let Some(current) = next {
-        let objp = current;
-        next = HeapSlotPtr::from_ptr(objp.load() as *mut u64);
+    while !next.is_null() {
+        let objp = next;
+        next = WordPtr::from_word_bits(objp.read());
         // `continue_this_obj`: LOCAL_EXT decodes the next tag into the same `objp`.
         loop {
-            let tag = r.u8()?;
+            let tag = r.cur.u8();
             match tag {
-                98 => objp.store(Term::small(i64::from(r.u32()? as i32)).unwrap().word()),
-                97 => objp.store(Term::small(i64::from(r.u8()?)).unwrap().word()),
+                98 => objp.write(Term::make_small(i64::from(r.cur.u32() as i32)).word()),
+                97 => objp.write(Term::make_small(i64::from(r.cur.u8())).word()),
                 100 => {
                     let len = r.cur.u16() as usize;
-                    objp.store(
-                        r.dec_atom_text(len, AtomEncoding::Latin1, flags.safe)?
-                            .word(),
+                    objp.write(
+                        try_dec!(r.dec_atom_text(len, AtomEncoding::Latin1, flags.safe)).word(),
                     );
                 }
                 115 => {
                     let len = r.cur.u8() as usize;
-                    objp.store(
-                        r.dec_atom_text(len, AtomEncoding::Latin1, flags.safe)?
-                            .word(),
+                    objp.write(
+                        try_dec!(r.dec_atom_text(len, AtomEncoding::Latin1, flags.safe)).word(),
                     );
                 }
                 118 => {
                     let len = r.cur.u16() as usize;
-                    objp.store(r.dec_atom_text(len, AtomEncoding::Utf8, flags.safe)?.word());
+                    objp.write(
+                        try_dec!(r.dec_atom_text(len, AtomEncoding::Utf8, flags.safe)).word(),
+                    );
                 }
                 119 => {
                     let len = r.cur.u8() as usize;
-                    objp.store(r.dec_atom_text(len, AtomEncoding::Utf8, flags.safe)?.word());
+                    objp.write(
+                        try_dec!(r.dec_atom_text(len, AtomEncoding::Utf8, flags.safe)).word(),
+                    );
                 }
-                ATOM_CACHE_REF => objp.store(r.dec_atom_cache_ref(flags)?.word()),
+                ATOM_CACHE_REF => objp.write(try_dec!(r.dec_atom_cache_ref(flags)).word()),
                 104 | 105 => {
                     let mut n = if tag == 104 {
-                        r.u8()? as i64
+                        r.cur.u8() as i64
                     } else {
-                        r.u32()? as i64
+                        r.cur.u32() as i64
                     };
                     if n == 0 {
-                        objp.store(arinsal_term::global_empty_tuple().word());
+                        objp.write(arinsal_term::global_empty_tuple().word());
                     } else {
-                        let tuple = alloc_from_hp(&mut hp, n as usize + 1);
-                        objp.store(make_boxed(tuple));
-                        tuple.store((n as u64) << 6);
+                        let tuple = hp.bump(n as usize + 1);
+                        objp.write(tuple.make_boxed());
+                        tuple.write((n as u64) << 6);
                         let mut o = tuple.offset(n as usize);
                         if let Some(c) = ctx.as_deref_mut() {
-                            if *reds < n {
+                            if reds < n {
                                 *c.state = B2tState::DecodeTuple;
-                                c.dc.remaining_n = (n - *reds) as usize;
-                                n = *reds;
+                                c.dc.remaining_n = (n - reds) as usize;
+                                n = reds;
                             }
-                            *reds -= n;
+                            reds -= n;
                         }
                         while n > 0 {
-                            o.store(link(next));
-                            next = Some(o);
+                            o.write(next.word());
+                            next = o;
                             o = o.back(1);
                             n -= 1;
                         }
                     }
                 }
-                106 => objp.store(Term::NIL.word()),
+                106 => objp.write(Term::NIL.word()),
                 108 => {
-                    let mut nu = r.u32()? as i64;
+                    let mut nu = r.cur.u32() as i64;
                     if nu == 0 {
-                        next = Some(objp);
+                        next = objp;
                     } else {
-                        let list = alloc_from_hp(&mut hp, 2 * nu as usize);
-                        objp.store(make_list(list));
+                        let list = hp.bump(2 * nu as usize);
+                        objp.write(list.make_list());
                         let mut o = list.offset(2 * nu as usize - 2);
-                        o.store(o.offset(1).address());
-                        o.offset(1).store(link(next));
+                        o.write(o.offset(1).word());
+                        o.offset(1).write(next.word());
                         let mut next_cell = o;
                         o = o.back(2);
                         nu -= 1;
                         if let Some(c) = ctx.as_deref_mut() {
-                            if *reds < nu {
+                            if reds < nu {
                                 *c.state = B2tState::DecodeList;
-                                c.dc.remaining_n = (nu - *reds) as usize;
-                                nu = *reds;
+                                c.dc.remaining_n = (nu - reds) as usize;
+                                nu = reds;
                             }
-                            *reds -= nu;
+                            reds -= nu;
                         }
                         while nu > 0 {
-                            o.store(next_cell.address());
-                            o.offset(1).store(make_list(next_cell));
+                            o.write(next_cell.word());
+                            o.offset(1).write(next_cell.make_list());
                             next_cell = o;
                             o = o.back(2);
                             nu -= 1;
                         }
-                        next = Some(next_cell);
+                        next = next_cell;
                     }
                 }
                 107 => {
-                    let mut n = r.u16()? as i64;
+                    let mut n = r.cur.u16() as i64;
                     if n == 0 {
-                        objp.store(Term::NIL.word());
+                        objp.write(Term::NIL.word());
                     } else {
-                        objp.store(make_list(hp));
+                        objp.write(hp.make_list());
                         if let Some(c) = ctx.as_deref_mut() {
-                            if *reds < n {
+                            if reds < n {
                                 *c.state = B2tState::DecodeString;
-                                c.dc.remaining_n = (n - *reds) as usize;
-                                n = *reds;
+                                c.dc.remaining_n = (n - reds) as usize;
+                                n = reds;
                             }
-                            *reds -= n;
+                            reds -= n;
                         }
                         r.dec_string(&mut hp, n);
                     }
                 }
                 109 | 77 => {
-                    let mut nu = r.u32()? as usize;
+                    let mut nu = r.cur.u32() as usize;
                     let mut size_in_bits = nu * 8;
                     if tag == 77 {
-                        let trailing_bits = r.u8()? as usize;
+                        let trailing_bits = r.cur.u8() as usize;
                         if !(1..=8).contains(&trailing_bits) || size_in_bits < 8 {
-                            return Err(TermError::BadArg);
+                            fail!(TermError::BadArg);
                         }
                         size_in_bits -= 8 - trailing_bits;
                     }
@@ -746,106 +839,127 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         // A large binary from a distribution data entry references the entry's
                         // Binary, which then lives until this binary goes; only done when it
                         // is more than a quarter of the entry.
-                        let data = base + r.at();
-                        r.take(nu)?;
-                        fac.set_cursor(hp.as_ptr());
-                        let term = TermBuilder::new(&mut *fac)
-                            .refc_bits(binp, data * 8, size_in_bits)
-                            .map_err(map_term_build_error)?;
-                        hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
-                        objp.store(term.word());
+                        let start_bit = (base + r.at()) * 8;
+                        if start_bit
+                            .checked_add(size_in_bits)
+                            .is_none_or(|end| end > binp.len().saturating_mul(8))
+                        {
+                            fail!(TermError::BadArg);
+                        }
+                        let owner = try_dec!(
+                            binp.share()
+                                .ok_or(TermError::SystemLimit)
+                                .map_err(map_term_build_error)
+                        );
+                        r.cur.skip(nu);
+                        objp.write(write_refc_bitstring(
+                            fac,
+                            &mut hp,
+                            owner,
+                            binp.as_ptr(),
+                            (binp.len() / 8) as u64,
+                            start_bit,
+                            size_in_bits,
+                        ));
                     } else if size_in_bits <= ERL_ONHEAP_BITS_LIMIT {
                         if ctx.is_some() {
                             // Count reductions but don't bother trying to trap in the
                             // middle, it's short enough not to matter.
-                            *reds -= (*reds).min((nu / B2T_MEMCPY_FACTOR) as i64);
+                            reds -= reds.min((nu / B2T_MEMCPY_FACTOR) as i64);
                         }
-                        let src = r.take(nu)?;
+                        let src = r.cur.take(nu);
                         let words = 2 + nu.div_ceil(8);
-                        let hb = alloc_from_hp(&mut hp, words);
-                        hb.store((((words - 1) as u64) << 6) | HEAP_BITS);
-                        hb.offset(1).store(size_in_bits as u64);
+                        let hb = hp.bump(words);
+                        hb.write((((words - 1) as u64) << 6) | HEAP_BITS);
+                        hb.offset(1).write(size_in_bits as u64);
                         raw::copy_to_heap_payload(hb.offset(2), src);
-                        objp.store(make_boxed(hb));
+                        objp.write(hb.make_boxed());
                     } else {
-                        fac.set_cursor(hp.as_ptr());
-                        let (term, data_addr) =
-                            TermBuilder::new(&mut *fac).bitstring_with_address(size_in_bits);
-                        objp.store(term.word());
-                        hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
+                        let binary = RefcBinary::new_uninit(size_in_bits.div_ceil(8));
+                        let bytes = binary.as_ptr();
+                        let data_addr = bytes as usize;
+                        let size_words = (binary.len() / 8) as u64;
+                        objp.write(write_refc_bitstring(
+                            fac,
+                            &mut hp,
+                            binary.into_reference(),
+                            bytes,
+                            size_words,
+                            0,
+                            size_in_bits,
+                        ));
                         if let Some(c) = ctx.as_deref_mut() {
-                            let n_limit = (*reds).max(0) as usize * B2T_MEMCPY_FACTOR;
+                            let n_limit = reds.max(0) as usize * B2T_MEMCPY_FACTOR;
                             if nu > n_limit {
                                 *c.state = B2tState::DecodeBinary;
                                 c.dc.remaining_n = nu - n_limit;
                                 c.dc.remaining_bytes = data_addr + n_limit;
                                 nu = n_limit;
-                                *reds = 0;
+                                reds = 0;
                             } else {
-                                *reds -= (nu / B2T_MEMCPY_FACTOR) as i64;
+                                reds -= (nu / B2T_MEMCPY_FACTOR) as i64;
                             }
                         }
-                        copy_to_binary_payload(data_addr, r.take(nu)?);
+                        copy_to_binary_payload(data_addr, r.cur.take(nu));
                     }
                 }
                 116 => {
-                    let size = r.u32()? as usize;
+                    let size = r.cur.u32() as usize;
                     if size <= MAP_SMALL_MAP_LIMIT {
                         let keys;
-                        let mut kptr = None;
+                        let mut kptr = WordPtr::NULL;
                         if size == 0 {
                             keys = arinsal_term::global_empty_tuple().word();
                         } else {
-                            let tuple = alloc_from_hp(&mut hp, size + 1);
-                            tuple.store((size as u64) << 6);
-                            keys = make_boxed(tuple);
-                            kptr = Some(tuple.offset(size));
+                            let tuple = hp.bump(size + 1);
+                            tuple.write((size as u64) << 6);
+                            keys = tuple.make_boxed();
+                            kptr = tuple.offset(size);
                         }
-                        let mp = alloc_from_hp(&mut hp, MAP_HEADER_FLATMAP_SZ + size);
-                        mp.store(MAP_HEADER_FLATMAP);
-                        mp.offset(1).store(size as u64);
-                        mp.offset(2).store(keys);
-                        objp.store(make_boxed(mp));
-                        if let Some(mut kptr) = kptr {
+                        let mp = hp.bump(MAP_HEADER_FLATMAP_SZ + size);
+                        mp.write(MAP_HEADER_FLATMAP);
+                        mp.offset(1).write(size as u64);
+                        mp.offset(2).write(keys);
+                        objp.write(mp.make_boxed());
+                        if !kptr.is_null() {
                             let mut vptr = mp.offset(MAP_HEADER_FLATMAP_SZ + size - 1);
                             for _ in 0..size {
-                                vptr.store(link(next));
-                                kptr.store(vptr.address());
-                                next = Some(kptr);
+                                vptr.write(next.word());
+                                kptr.write(vptr.word());
+                                next = kptr;
                                 vptr = vptr.back(1);
                                 kptr = kptr.back(1);
                             }
                         }
                         map_array.push(DecTermMap {
-                            objp: None,
+                            objp: WordPtr::NULL,
                             size,
                             ptr: mp,
                         });
                     } else {
-                        let leaf_array = alloc_from_hp(&mut hp, 2 * size);
+                        let leaf_array = hp.bump(2 * size);
                         map_array.push(DecTermMap {
-                            objp: Some(objp),
+                            objp,
                             size,
                             ptr: leaf_array,
                         });
-                        let mut hp = leaf_array;
+                        let mut leaf = leaf_array;
                         for _ in 0..size {
-                            hp.offset(1).store(link(next));
-                            hp.store(hp.offset(1).address());
-                            next = Some(hp);
-                            hp = hp.offset(2);
+                            leaf.offset(1).write(next.word());
+                            leaf.write(leaf.offset(1).word());
+                            next = leaf;
+                            leaf = leaf.offset(2);
                         }
                     }
                 }
                 121 => {
                     flags.internal_nc = true;
-                    r.take(4)?; // 32-bit hash (verified in decoded_size())
+                    r.cur.skip(4); // 32-bit hash (verified in decoded_size())
                     continue;
                 }
                 _ => {
-                    fac.set_cursor(hp.as_ptr());
-                    let (at, rest) = dec_rare(tag, r, fac, flags, objp, next)?;
-                    hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
+                    let (at, new_hp, rest) = try_dec!(dec_rare(tag, r, fac, flags, hp, objp, next));
+                    hp = new_hp;
                     r.set_at(at);
                     next = rest;
                 }
@@ -853,19 +967,21 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
             break;
         }
 
-        *reds -= 1;
-        if *reds <= 0 {
+        reds -= 1;
+        if reds <= 0 {
             if let Some(c) = ctx.as_deref_mut() {
-                if next.is_some() || *c.state != B2tState::Decode {
+                if !next.is_null() || *c.state != B2tState::Decode {
                     fac.set_cursor(hp.as_ptr());
                     c.dc.ep = r.at();
                     c.dc.next = next;
-                    map_array.save(&mut c.dc.map_array);
-                    *reds = 0;
+                    if !map_array.is_empty() {
+                        map_array.save(&mut c.dc.map_array);
+                    }
+                    *reds_out = 0;
                     return Ok(None);
                 }
             } else {
-                *reds = i64::MAX;
+                reds = i64::MAX;
             }
         }
     }
@@ -875,40 +991,34 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     // hashmaps, check for duplicate keys and sort the keys of flatmaps. From here the factory
     // may produce heap fragments.
     while let Some(map) = map_array.top_mut().copied() {
-        match map.objp {
-            Some(objp) => {
-                let mut hxns = Vec::with_capacity(map.size);
-                for i in 0..map.size {
+        if !map.objp.is_null() {
+            let mut hxns: Vec<HxNode> = (0..map.size)
+                .map(|i| {
                     let leaf = map.ptr.offset(2 * i);
-                    let key = term_from_bits(leaf.load());
-                    hxns.push(HxNode {
+                    let key = term_from_bits(leaf.read());
+                    HxNode {
                         hx: hashmap_key_hash(key),
                         skip: 1,
                         i,
-                        val: term_from_bits(make_list(leaf)),
-                    });
-                }
-                let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-                let built = hashmap_from_unsorted_array_with_random(
-                    &mut hxns,
-                    true,
-                    &mut *fac,
-                    &mut random,
-                )
-                .ok_or(TermError::BadArg)?;
-                objp.store(built.word());
-            }
-            None => {
-                if !arinsal_term::raw::validate_and_sort_flatmap(term_from_bits(make_boxed(
-                    map.ptr,
-                ))) {
-                    return Err(TermError::BadArg);
-                }
-            }
+                        val: term_from_bits(leaf.make_list()),
+                    }
+                })
+                .collect();
+            let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
+            let built = try_dec!(
+                hashmap_from_unsorted_array_with_random(&mut hxns, true, &mut *fac, &mut random)
+                    .ok_or(TermError::BadArg)
+            );
+            map.objp.write(built.word());
+        } else if !arinsal_term::raw::validate_and_sort_flatmap(term_from_bits(
+            map.ptr.make_boxed(),
+        )) {
+            fail!(TermError::BadArg);
         }
         map_array.pop();
     }
 
+    *reds_out = reds;
     Ok(Some(r.at()))
 }
 
@@ -919,8 +1029,14 @@ fn dec_sub_term<H: HeapAlloc + ?Sized>(
     flags: &mut DecFlags<'_>,
 ) -> Result<Term, TermError> {
     let mut temp: u64 = 0;
-    let slot = HeapSlotPtr::from_ptr(&mut temp).ok_or(TermError::BadArg)?;
-    let at = dec_term(fac, r.validated, r.at(), Some(slot), flags)?.ok_or(TermError::BadArg)?;
+    let at = dec_term(
+        fac,
+        r.validated,
+        r.at(),
+        WordPtr::from_word(&mut temp),
+        flags,
+    )?
+    .ok_or(TermError::BadArg)?;
     r.set_at(at);
     Ok(term_from_bits(temp))
 }
@@ -930,6 +1046,13 @@ fn dec_sub_term<H: HeapAlloc + ?Sized>(
 const ERL_ONHEAP_BITS_LIMIT: usize = 64 * 8;
 /// `HEAP_BITS_SUBTAG` header bits.
 const HEAP_BITS: u64 = 0x20;
+/// `HEADER_FLONUM`: arity 1 float header (`(1 << 6) | FLOAT_SUBTAG`).
+// Port of erts/emulator/beam/erl_term.h (HEADER_FLONUM), OTP-29.1.1.
+const HEADER_FLONUM: u64 = (1 << 6) | 0x18;
+/// `POS_BIG_SUBTAG` and `NEG_BIG_SUBTAG`.
+// Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
+const POS_BIG_SUBTAG: u64 = 0x08;
+const NEG_BIG_SUBTAG: u64 = 0x0c;
 /// `MAP_SMALL_MAP_LIMIT`.
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 /// `MAP_HEADER_FLATMAP` and `MAP_HEADER_FLATMAP_SZ`.
@@ -938,6 +1061,51 @@ const MAP_HEADER_FLATMAP: u64 = 0x12c;
 const MAP_HEADER_FLATMAP_SZ: usize = 3;
 /// `ERL_FUN_SIZE`: header and entry words of a local fun.
 const ERL_FUN_SIZE: usize = 2;
+/// `RECORD_SUBTAG`: native record instance header subtag.
+// Port of erts/emulator/beam/erl_term.h (RECORD_SUBTAG), OTP-29.1.1.
+const RECORD_SUBTAG: u64 = 0x1c;
+/// `SUB_BITS_SUBTAG` and `BIN_REF_SUBTAG` header subtags.
+// Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
+const SUB_BITS_SUBTAG: u64 = 0x24;
+const BIN_REF_SUBTAG: u64 = 0x28;
+/// External thing header subtags and local reference headers.
+// Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
+const REF_SUBTAG: u64 = 0x10;
+const REF_THING_HEADER: u64 = (2 << 6) | REF_SUBTAG;
+const PID_REF_THING_HEADER: u64 = (3 << 6) | REF_SUBTAG;
+const EXTERNAL_PID_SUBTAG: u64 = 0x30;
+const EXTERNAL_PORT_SUBTAG: u64 = 0x34;
+const EXTERNAL_REF_SUBTAG: u64 = 0x38;
+
+/// `erts_wrap_refc_bitstring`: write the 3-word `BinRef` and 5-word `SubBits` directly through
+/// `hp` and link the `BinRef` onto the factory's off-heap list.
+// Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring) and erl_bits.h
+// (erl_sub_bits_init), OTP-29.1.1.
+#[inline]
+fn write_refc_bitstring<H: HeapAlloc + ?Sized>(
+    fac: &mut HeapReservation<'_, H>,
+    hp: &mut WordPtr,
+    owner: OwnedBinaryRef,
+    bytes: *const u8,
+    size_words: u64,
+    start_bit: usize,
+    bit_len: usize,
+) -> u64 {
+    let binary_header = owner.header_ptr() as u64;
+    let ref_ptr = hp.bump(8);
+    let sub_ptr = ref_ptr.offset(3);
+    ref_ptr.write((2 << 6) | BIN_REF_SUBTAG);
+    ref_ptr.offset(1).write(binary_header);
+    let base = bytes as usize;
+    let start = (base & 3) * 8 + start_bit;
+    sub_ptr.write((4 << 6) | SUB_BITS_SUBTAG);
+    sub_ptr.offset(1).write((base & !3) as u64);
+    sub_ptr.offset(2).write(start as u64);
+    sub_ptr.offset(3).write((start + bit_len) as u64);
+    sub_ptr.offset(4).write(ref_ptr.make_boxed());
+    fac.link_bin_ref(ref_ptr.as_ptr(), false, size_words, Some(owner));
+    sub_ptr.make_boxed()
+}
 
 /// `PORT_EXT`/`NEW_PORT_EXT`/`V4_PORT_EXT` and `REFERENCE_EXT`/`NEW_REFERENCE_EXT`/
 /// `NEWER_REFERENCE_EXT` of `dec_term`.
@@ -946,9 +1114,10 @@ const ERL_FUN_SIZE: usize = 2;
 fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
     r: &mut Reader<'_>,
     fac: &mut HeapReservation<'_, H>,
+    hp: &mut WordPtr,
     tag: u8,
     flags: &DecFlags<'_>,
-) -> Result<Term, TermError> {
+) -> Result<u64, TermError> {
     if matches!(tag, 102 | 89 | 120) {
         let sysname = dec_sysname(r, flags)?;
         let num = if tag == 120 {
@@ -966,10 +1135,16 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
             r.u32()?
         };
         return if dec_is_this_node(sysname, cre) {
-            Term::port(num).ok_or(TermError::BadArg)
+            Term::port(num).ok_or(TermError::BadArg).map(Term::word)
         } else {
-            let node = sysname.as_atom().ok_or(TermError::BadArg)?;
-            Ok(TermBuilder::new(fac).external_port(Node::new(node, cre), num))
+            let node = Node::new(sysname.as_atom().ok_or(TermError::BadArg)?, cre);
+            let etp = hp.bump(4);
+            etp.write((3 << 6) | EXTERNAL_PORT_SUBTAG);
+            etp.offset(1).write(std::ptr::from_ref(node.entry()) as u64);
+            etp.offset(2).write(0);
+            etp.offset(3).write(num);
+            fac.link_node(etp.as_ptr(), node);
+            Ok(etp.make_boxed())
         };
     }
     let (sysname, cre, ref_words, r0) = match tag {
@@ -1015,10 +1190,35 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
         *slot = r.u32()?;
     }
     if !dec_is_this_node(sysname, cre) {
-        let node = sysname.as_atom().ok_or(TermError::BadArg)?;
-        return TermBuilder::new(fac)
-            .external_ref(Node::new(node, cre), &ref_num[..ref_words])
-            .map_err(map_term_build_error);
+        if ref_words == 0 {
+            return Err(TermError::BadArg);
+        }
+        let node = Node::new(sysname.as_atom().ok_or(TermError::BadArg)?, cre);
+        let words = 3 + ref_words / 2 + 1;
+        let etp = hp.bump(words);
+        etp.write((((words - 1) as u64) << 6) | EXTERNAL_REF_SUBTAG);
+        etp.offset(1).write(std::ptr::from_ref(node.entry()) as u64);
+        etp.offset(2).write(0);
+        etp.offset(3)
+            .write((ref_words as u64) | (u64::from(ref_num[0]) << 32));
+        if ref_words > 1 {
+            let hi = if ref_words > 2 {
+                u64::from(ref_num[2]) << 32
+            } else {
+                0
+            };
+            etp.offset(4).write(u64::from(ref_num[1]) | hi);
+        }
+        if ref_words > 3 {
+            let hi = if ref_words > 4 {
+                u64::from(ref_num[4]) << 32
+            } else {
+                0
+            };
+            etp.offset(5).write(u64::from(ref_num[3]) | hi);
+        }
+        fac.link_node(etp.as_ptr(), node);
+        return Ok(etp.make_boxed());
     }
     if r0 >= MAX_REFERENCE {
         // Local refs with more than 18 bits in the first word are rejected: the magic ref
@@ -1028,16 +1228,43 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
     let mut local_ids = [0; 3];
     local_ids.copy_from_slice(&ref_num[..3]);
     if ref_words == 5 && ref_num[1] & (1 << 16) != 0 {
-        TermBuilder::new(fac)
-            .local_pid_ref_from_words(local_ids, ref_num[3], ref_num[4])
-            .map_err(map_term_build_error)
+        let pid_data = u64::from(ref_num[3]) | (u64::from(ref_num[4]) << 32);
+        if term_from_bits(pid_data).as_pid_data().is_none() {
+            return Err(TermError::BadArg);
+        }
+        let rtp = hp.bump(4);
+        rtp.write(PID_REF_THING_HEADER);
+        rtp.offset(1)
+            .write((u64::from(local_ids[0]) << 32) | 0xffff_ffff);
+        rtp.offset(2)
+            .write((u64::from(local_ids[2]) << 32) | u64::from(local_ids[1]));
+        rtp.offset(3).write(pid_data);
+        Ok(rtp.make_boxed())
     } else {
         let saved = (local_ids[1] & (1 << 17) != 0)
             .then(|| arinsal_term::MagicBin::lookup_saved_numbers(local_ids))
             .flatten();
         match saved {
-            Some(owner) => Ok(TermBuilder::new(fac).magic_ref(owner)),
-            None => Ok(TermBuilder::new(fac).local_ref(local_ids)),
+            Some(owner) => {
+                let mrtp = hp.bump(3);
+                let words = (owner.orig_size() / 8) as u64;
+                mrtp.write(REF_THING_HEADER);
+                mrtp.offset(1)
+                    .write(arinsal_term::MagicBin::as_ptr(&owner) as u64);
+                mrtp.offset(2).write(0);
+                fac.link_magic_ref(mrtp.as_ptr(), owner);
+                fac.add_bin_vheap(words);
+                Ok(mrtp.make_boxed())
+            }
+            None => {
+                let rtp = hp.bump(3);
+                rtp.write(REF_THING_HEADER);
+                rtp.offset(1)
+                    .write((u64::from(local_ids[0]) << 32) | 0xffff_ffff);
+                rtp.offset(2)
+                    .write((u64::from(local_ids[2]) << 32) | u64::from(local_ids[1]));
+                Ok(rtp.make_boxed())
+            }
         }
     }
 }
@@ -1051,6 +1278,7 @@ const ERTS_MAX_REF_NUMBERS: usize = 5;
 mod tests {
     use super::*;
     use crate::external_dec_size::{B2tSizeState, decoded_size};
+    use arinsal_term::TermBuilder;
     use similar_asserts::assert_eq;
 
     #[test]
@@ -1075,7 +1303,7 @@ mod tests {
             factory: Some(HeapFactory::proc_prealloc_init(&mut heap, words)),
             ..B2tDecodeContext::default()
         };
-        dc.next = HeapSlotPtr::from_ptr(&mut dc.res);
+        dc.next = WordPtr::from_word(&mut dc.res);
         let mut state = B2tState::Decode;
         let mut reds = 20;
         let mut flags = DecFlags {
@@ -1110,5 +1338,231 @@ mod tests {
         assert_eq!(heap.off_heap_count(), owners_before);
         assert_eq!(heap.fragment_count(), fragments_before);
         assert_eq!(heap.used_words(), used_before);
+    }
+
+    #[test]
+    fn dec_term_decodes_immediate_on_zero_word_heap() {
+        crate::init_test_runtime();
+        let bytes = [97_u8, 42];
+        let mut size = B2tSizeState::default();
+        let mut reds = i64::MAX;
+        let words = decoded_size(&bytes, &mut size, &mut reds).unwrap().unwrap();
+        assert_eq!(words, 0);
+        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let mut heap = ProcessHeap::with_words(0);
+        let mut reservation = HeapReservation::new(&mut heap, words);
+        let mut result = 0_u64;
+        let mut flags = DecFlags {
+            safe: false,
+            internal_nc: false,
+            attab: None,
+            binp: None,
+        };
+        let used = dec_term(
+            &mut reservation,
+            validated,
+            0,
+            WordPtr::from_word(&mut result),
+            &mut flags,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(term_from_bits(result).as_small(), Some(42));
+    }
+
+    #[test]
+    fn dec_term_writes_floats_and_bignums_on_single_reservation() {
+        crate::init_test_runtime();
+        // Tuple of: NEW_FLOAT_EXT(-3.5), SMALL_BIG_EXT(0 with leading zero),
+        // SMALL_BIG_EXT(MIN_SMALL), SMALL_BIG_EXT(MAX_SMALL + 1), SMALL_BIG_EXT(-(1 << 100)).
+        let mut bytes = vec![104, 5];
+        bytes.push(70);
+        bytes.extend_from_slice(&(-3.5_f64).to_bits().to_be_bytes());
+        bytes.extend_from_slice(&[110, 2, 0, 0, 0]);
+        let min_mag = MIN_SMALL.unsigned_abs().to_le_bytes();
+        bytes.extend_from_slice(&[110, 8, 1]);
+        bytes.extend_from_slice(&min_mag);
+        let above_max = (MAX_SMALL as u64 + 1).to_le_bytes();
+        bytes.extend_from_slice(&[110, 8, 0]);
+        bytes.extend_from_slice(&above_max);
+        let mut neg_pow100 = vec![0_u8; 13];
+        neg_pow100[12] = 0x10;
+        bytes.extend_from_slice(&[110, 13, 1]);
+        bytes.extend_from_slice(&neg_pow100);
+
+        let mut size = B2tSizeState::default();
+        let mut reds = i64::MAX;
+        let words = decoded_size(&bytes, &mut size, &mut reds).unwrap().unwrap();
+        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let mut heap = ProcessHeap::with_words(words + 8);
+        let mut reservation = HeapReservation::new(&mut heap, words);
+        let start = reservation.cursor();
+        let limit = reservation.limit();
+        let mut result = 0_u64;
+        let mut flags = DecFlags {
+            safe: false,
+            internal_nc: false,
+            attab: None,
+            binp: None,
+        };
+        let used = dec_term(
+            &mut reservation,
+            validated,
+            0,
+            WordPtr::from_word(&mut result),
+            &mut flags,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(used, bytes.len());
+        assert!(reservation.cursor() >= start && reservation.cursor() <= limit);
+        reservation.finish();
+
+        let tuple = term_from_bits(result);
+        let elems: Vec<_> = (0..5)
+            .map(|i| arinsal_term::erl_term::tuple_element(tuple, i).unwrap())
+            .collect();
+        assert_eq!(elems[0].float_value(), Some(-3.5));
+        assert_eq!(elems[1].as_small(), Some(0));
+        assert_eq!(elems[2].as_small(), Some(MIN_SMALL));
+        assert_eq!(elems[3].as_small(), None);
+        let expected_above_max =
+            TermBuilder::new(&mut heap).int_from_i128(i128::from(MAX_SMALL) + 1);
+        let expected_neg_pow100 = TermBuilder::new(&mut heap).int_from_i128(-(1_i128 << 100));
+        assert_eq!(arinsal_term::cmp_exact(elems[3], expected_above_max), 0);
+        assert_eq!(arinsal_term::cmp_exact(elems[4], expected_neg_pow100), 0);
+        assert_eq!(heap.fragment_count(), 0);
+    }
+
+    #[test]
+    fn dec_term_writes_external_identities_records_and_refc_bins_via_hp() {
+        crate::init_test_runtime();
+        // Tuple of 10 elements covering:
+        // 0: NEW_PID_EXT (external), 1: V4_PORT_EXT (external),
+        // 2..6: NEWER_REFERENCE_EXT (external with 1, 2, 3, 4, 5 words),
+        // 7: NEWER_REFERENCE_EXT (local ordinary),
+        // 8: RECORD_EXT (unsorted keys b, a -> values 2, 1),
+        // 9: BINARY_EXT (100 bytes -> off-heap refc binary).
+        let mut bytes = vec![104, 10];
+        let push_atom = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(119);
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        // 0: NEW_PID_EXT
+        bytes.push(88);
+        push_atom(&mut bytes, "peer@host");
+        bytes.extend_from_slice(&42u32.to_be_bytes());
+        bytes.extend_from_slice(&7u32.to_be_bytes());
+        bytes.extend_from_slice(&3u32.to_be_bytes());
+        // 1: V4_PORT_EXT
+        bytes.push(120);
+        push_atom(&mut bytes, "peer@host");
+        bytes.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        bytes.extend_from_slice(&3u32.to_be_bytes());
+        // 2..6: NEWER_REFERENCE_EXT with 1..=5 words
+        for len in 1u16..=5 {
+            bytes.push(90);
+            bytes.extend_from_slice(&len.to_be_bytes());
+            push_atom(&mut bytes, "peer@host");
+            bytes.extend_from_slice(&5u32.to_be_bytes());
+            for w in 0..u32::from(len) {
+                bytes.extend_from_slice(&(0x100 + w).to_be_bytes());
+            }
+        }
+        // 7: local NEWER_REFERENCE_EXT
+        let (this_atom, this_cre) = arinsal_term::this_node();
+        let this_name = global_atoms().text(this_atom).unwrap();
+        bytes.push(90);
+        bytes.extend_from_slice(&3u16.to_be_bytes());
+        push_atom(&mut bytes, this_name);
+        bytes.extend_from_slice(&this_cre.to_be_bytes());
+        bytes.extend_from_slice(&11u32.to_be_bytes());
+        bytes.extend_from_slice(&22u32.to_be_bytes());
+        bytes.extend_from_slice(&33u32.to_be_bytes());
+        // 8: RECORD_EXT {mod:rec, exported=1, fields=[z, a], values=[9, 4]}
+        bytes.push(67);
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.push(1);
+        push_atom(&mut bytes, "dec_rec_mod");
+        push_atom(&mut bytes, "dec_rec_name");
+        push_atom(&mut bytes, "z_field");
+        push_atom(&mut bytes, "a_field");
+        bytes.extend_from_slice(&[97, 9, 97, 4]);
+        // 9: BINARY_EXT (100 bytes -> off-heap refc binary)
+        bytes.push(109);
+        bytes.extend_from_slice(&100u32.to_be_bytes());
+        bytes.extend((0u8..100).map(|i| i.wrapping_mul(3)));
+
+        let mut size = B2tSizeState::default();
+        let mut reds = i64::MAX;
+        let words = decoded_size(&bytes, &mut size, &mut reds).unwrap().unwrap();
+        let validated = ValidatedBytes::of(size.validation, &bytes).unwrap();
+        let mut heap = ProcessHeap::with_words(words + 32);
+        let mut reservation = HeapReservation::new(&mut heap, words);
+        let start = reservation.cursor();
+        let limit = reservation.limit();
+        let mut result = 0_u64;
+        let mut flags = DecFlags {
+            safe: false,
+            internal_nc: false,
+            attab: None,
+            binp: None,
+        };
+        let used = dec_term(
+            &mut reservation,
+            validated,
+            0,
+            WordPtr::from_word(&mut result),
+            &mut flags,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(used, bytes.len());
+        assert!(reservation.cursor() >= start && reservation.cursor() <= limit);
+        reservation.finish();
+        assert_eq!(heap.fragment_count(), 0);
+
+        let tuple = term_from_bits(result);
+        let elems: Vec<_> = (0..10)
+            .map(|i| arinsal_term::erl_term::tuple_element(tuple, i).unwrap())
+            .collect();
+        let peer = global_atoms().intern("peer@host").unwrap();
+        assert_eq!(elems[0].classify(), TermKind::Pid);
+        assert_eq!(elems[1].classify(), TermKind::Port);
+        let expected_pid = TermBuilder::new(&mut heap).external_pid(Node::new(peer, 3), 42, 7);
+        let expected_port =
+            TermBuilder::new(&mut heap).external_port(Node::new(peer, 3), 0x0102_0304_0506_0708);
+        assert_eq!(arinsal_term::cmp_exact(elems[0], expected_pid), 0);
+        assert_eq!(arinsal_term::cmp_exact(elems[1], expected_port), 0);
+        for len in 1usize..=5 {
+            let ids: Vec<u32> = (0..len as u32).map(|w| 0x100 + w).collect();
+            let expected_ref = TermBuilder::new(&mut heap)
+                .external_ref(Node::new(peer, 5), &ids)
+                .unwrap();
+            assert_eq!(arinsal_term::cmp_exact(elems[1 + len], expected_ref), 0);
+        }
+        let expected_local_ref = TermBuilder::new(&mut heap).local_ref([11, 22, 33]);
+        assert_eq!(arinsal_term::cmp_exact(elems[7], expected_local_ref), 0);
+        assert_eq!(elems[8].classify(), TermKind::Record);
+        let snap = elems[8].record_snapshot().unwrap();
+        let z_atom = global_atoms().intern("z_field").unwrap();
+        let a_atom = global_atoms().intern("a_field").unwrap();
+        assert_eq!(snap.module, global_atoms().intern("dec_rec_mod").unwrap());
+        assert_eq!(snap.name, global_atoms().intern("dec_rec_name").unwrap());
+        assert!(snap.is_exported);
+        assert_eq!(snap.fields, vec![z_atom, a_atom]);
+        // `snap.values` is stored in sorted atom-index order; map each original field to its value.
+        let (z_val, a_val) = if z_atom.0 < a_atom.0 {
+            (snap.values[0], snap.values[1])
+        } else {
+            (snap.values[1], snap.values[0])
+        };
+        assert_eq!(z_val.as_small(), Some(9));
+        assert_eq!(a_val.as_small(), Some(4));
+        let span = arinsal_term::binary_span(elems[9]).unwrap();
+        assert_eq!(span.bytes().len(), 100);
+        assert_eq!(span.bytes()[17], 17u8.wrapping_mul(3));
     }
 }

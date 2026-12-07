@@ -7,13 +7,13 @@ use std::cell::Cell;
 use std::collections::HashSet as StdHashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod cpool;
 
 use crate::ddq::{DdStatus, DdTail};
 pub(crate) use cpool::{CarrierPool, CpoolStat, get_used_allctr_cpool, homecoming_carrier};
-use cpool::{carrier_list_link, carrier_list_unlink};
+use cpool::{carrier_list_link, carrier_list_relink, carrier_list_unlink};
 
 /// Multiplicative hasher for the integer keys of the allocator model; SipHash dominated the hot path.
 #[derive(Default)]
@@ -48,7 +48,216 @@ const ALIGN: usize = 8;
 pub(crate) const BLOCK_HEADER: usize = WORD;
 /// Allocation origin tag size (`sizeof(alcu_atag_t) == sizeof(UWord[2])` = 16 B on 64-bit).
 /// Port of erts/emulator/beam/erl_alloc_util.c:169,213,816 (`BLK_ATAG_SZ`), OTP-29.1.1.
-const ATAG_SIZE: usize = 2 * WORD;
+pub(crate) const ATAG_SIZE: usize = 2 * WORD;
+/// Atom index of `am_system`, verified against `arinsal_term::atoms::SYSTEM` at compile time.
+pub const AM_SYSTEM_ATOM_INDEX: u32 = 688;
+/// Number of low bits reserved in `alcu_atag_t.packed` for `ERTS_ALC_T2N(type)` (`ERTS_ALC_N_BITS`).
+// Port of erts/emulator/beam/erl_alloc_util.c:171-193, OTP-29.1.1.
+const ERTS_ALC_N_BITS: u32 = 8;
+const ERTS_ALC_N_MASK: usize = (1usize << ERTS_ALC_N_BITS) - 1;
+const MAX_ATAG_ATOM_ID: usize = usize::MAX >> ERTS_ALC_N_BITS;
+/// Yield between carriers once this many blocks have been processed (`BLOCKSCAN_REDUCTIONS`).
+// Port of erts/emulator/beam/erl_alloc_util.c:7083-7087 (`BLOCKSCAN_REDUCTIONS`), OTP-29.1.1.
+#[cfg(debug_assertions)]
+pub const BLOCKSCAN_REDUCTIONS: isize = 400;
+/// Yield between carriers once this many blocks have been processed (`BLOCKSCAN_REDUCTIONS`).
+// Port of erts/emulator/beam/erl_alloc_util.c:7083-7087 (`BLOCKSCAN_REDUCTIONS`), OTP-29.1.1.
+#[cfg(not(debug_assertions))]
+pub const BLOCKSCAN_REDUCTIONS: isize = 8000;
+/// Maximum blocks scanned in one carrier before bailing out (`BLOCKSCAN_BAILOUT_THRESHOLD`).
+// Port of erts/emulator/beam/erl_alloc_util.c:7091, OTP-29.1.1.
+const BLOCKSCAN_BAILOUT_THRESHOLD: usize = 16000;
+
+/// Current / next phase of an `alcu_blockscan` state machine.
+// Port of erts/emulator/beam/erl_alloc_util.c:7102-7103 (`blockscan_t.{current_op,next_op}`),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockscanOp {
+    /// `blockscan_sweep_cpool`
+    SweepCpool,
+    /// `blockscan_sweep_mbcs`
+    SweepMbcs,
+    /// `blockscan_sweep_sbcs`
+    SweepSbcs,
+    /// `blockscan_finish`
+    Finish,
+}
+
+/// Yielding carrier-scan cursor and alternating dummy carriers (`blockscan_t` cursor fields).
+// Port of erts/emulator/beam/erl_alloc_util.c:7093-7126 (`blockscan_t`), OTP-29.1.1.
+pub(crate) struct BlockscanCursor {
+    pub(crate) current_op: Option<BlockscanOp>,
+    pub(crate) next_op: Option<BlockscanOp>,
+    pub(super) cpool_cursor: usize,
+    clist_cursor: usize,
+    dummy_carriers: Box<[crate::raw::DummyCarrier; 2]>,
+    dummy_index: usize,
+    #[cfg(debug_assertions)]
+    linked_in_cpool: bool,
+    #[cfg(debug_assertions)]
+    linked_in_clist: bool,
+}
+
+impl BlockscanCursor {
+    /// Initialize dummy cursor carriers for `owner` and pick the initial sweep op
+    /// (`blockscan_dispatch`, erl_alloc_util.c:7453-7465).
+    pub(crate) fn new(owner: usize, cpool_enabled: bool) -> Self {
+        let dummy_carriers = Box::new([
+            crate::raw::DummyCarrier::new(),
+            crate::raw::DummyCarrier::new(),
+        ]);
+        for dummy in dummy_carriers.iter() {
+            cpool::init_dummy_carrier(owner, dummy.carrier_ref());
+        }
+        Self {
+            current_op: None,
+            next_op: Some(if cpool_enabled {
+                BlockscanOp::SweepCpool
+            } else {
+                BlockscanOp::SweepMbcs
+            }),
+            cpool_cursor: 0,
+            clist_cursor: 0,
+            dummy_carriers,
+            dummy_index: 0,
+            #[cfg(debug_assertions)]
+            linked_in_cpool: false,
+            #[cfg(debug_assertions)]
+            linked_in_clist: false,
+        }
+    }
+
+    #[inline(always)]
+    fn dummy_carrier(&self) -> CarrierRef {
+        self.dummy_carriers[self.dummy_index].carrier_ref()
+    }
+
+    #[inline(always)]
+    pub(super) fn dummy_cpool(&self) -> crate::raw::CpoolRef {
+        self.dummy_carriers[self.dummy_index].cpool_ref(cpool::CPOOL_BYTE)
+    }
+
+    #[inline(always)]
+    pub(super) fn flip_dummy(&mut self) {
+        self.dummy_index ^= 1;
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_cpool_linked(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(!self.linked_in_cpool);
+            self.linked_in_cpool = true;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_cpool_unlinked(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.linked_in_cpool);
+            self.linked_in_cpool = false;
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for BlockscanCursor {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            debug_assert!(
+                !self.linked_in_cpool,
+                "BlockscanCursor dropped while dummy carrier still linked in cpool"
+            );
+            debug_assert!(
+                !self.linked_in_clist,
+                "BlockscanCursor dropped while dummy carrier still linked in carrier list"
+            );
+        }
+    }
+}
+
+/// Global flag enabled when any allocator is configured with `+M<S>atags code`.
+// Port of erts/emulator/beam/erl_alloc_util.c:800 (`erts_alcu_enable_code_atags`), OTP-29.1.1.
+static ERTS_ALCU_ENABLE_CODE_ATAGS: AtomicBool = AtomicBool::new(false);
+
+/// Whether code allocation tags (`+M<S>atags code`) are enabled for the emulator.
+// Port of erts/emulator/beam/erl_alloc_util.h:187 (`erts_alcu_enable_code_atags`), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_alcu_enable_code_atags() -> bool {
+    ERTS_ALCU_ENABLE_CODE_ATAGS.load(Ordering::Relaxed)
+}
+
+/// Enable code allocation tags (`erts_alcu_enable_code_atags = 1`).
+// Port of erts/emulator/beam/erl_alloc.c:1411 (`+M<S>atags code`), OTP-29.1.1.
+pub(crate) fn set_code_atags_enabled() {
+    ERTS_ALCU_ENABLE_CODE_ATAGS.store(true, Ordering::Relaxed);
+}
+
+/// Per-block allocation origin tag stored at the end of a tagged block (`alcu_atag_t`).
+// Port of erts/emulator/beam/erl_alloc_util.c:166-193 (`alcu_atag_t`), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AlcuAtag {
+    /// Packed identifying atom index (`>> ERTS_ALC_N_BITS`) and `ERTS_ALC_T2N(type)`.
+    pub packed: usize,
+    /// `THE_NON_VALUE` (0), internal pid, internal port, or continuation pointer (`make_cp(p->i)`).
+    pub term: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<AlcuAtag>() == ATAG_SIZE);
+    assert!(std::mem::offset_of!(AlcuAtag, packed) == 0);
+    assert!(std::mem::offset_of!(AlcuAtag, term) == WORD);
+};
+
+impl AlcuAtag {
+    /// Atom index of the identifying NIF/driver or `system` (`ATAG_PACKED_ID`).
+    #[inline(always)]
+    pub const fn id_atom_index(self) -> u32 {
+        (self.packed >> ERTS_ALC_N_BITS) as u32
+    }
+
+    /// Allocation type number `ERTS_ALC_T2N(type)` (`ATAG_PACKED_TYPE`).
+    #[inline(always)]
+    pub const fn type_number(self) -> usize {
+        self.packed & ERTS_ALC_N_MASK
+    }
+}
+
+/// Write the allocation origin tag at the end of the allocated block whose payload starts at
+/// `payload`, and set `ATAG_BLK_HDR_FLG` in its header word.
+///
+/// Attribution priority matches `erl_alloc_util.c:802-854` (`set_alloc_tag`):
+/// 1. Default `id = am_system`, `term = THE_NON_VALUE`.
+/// 2. If `esdp->current_nif` is set and its module is still loaded, `id = mod->module`.
+/// 3. If `esdp->current_port` is set (takes precedence over `current_process` during immediate
+///    driver calls), `id = p->drv_ptr->name_atom` and `term = p->common.id`.
+/// 4. Else if `esdp->current_process` is set, `term = make_cp(p->i)` when `atags > 1`, else
+///    `term = p->common.id`.
+// Port of erts/emulator/beam/erl_alloc_util.c:802-854 (`set_alloc_tag`), OTP-29.1.1.
+#[inline(never)]
+pub(crate) fn set_alloc_tag(
+    atags: u8,
+    payload: *mut u64,
+    allocation_type: crate::typed::ErtsAlcType,
+) {
+    debug_assert!(!payload.is_null());
+    debug_assert!(atags != 0);
+    let code_atags = atags > 1;
+    debug_assert!(!code_atags || erts_alcu_enable_code_atags());
+    let (id, term) = arinsal_erts_process::current_alloc_origin(code_atags, AM_SYSTEM_ATOM_INDEX);
+
+    let atom_id = if (id as usize) <= MAX_ATAG_ATOM_ID {
+        id as usize
+    } else {
+        AM_SYSTEM_ATOM_INDEX as usize
+    };
+    let type_num = allocation_type.type_index();
+    debug_assert!(type_num <= ERTS_ALC_N_MASK);
+    let packed = (atom_id << ERTS_ALC_N_BITS) | (type_num & ERTS_ALC_N_MASK);
+    crate::raw::write_block_alloc_tag(payload, AlcuAtag { packed, term });
+}
 const FOOTER: usize = WORD;
 const ALLOCATOR_COUNT: usize = 11;
 const FREE: usize = 1;
@@ -58,7 +267,7 @@ const SBC_BLK_HDR_FLG: usize = FREE | PREV_FREE | LAST;
 const SBC: usize = 2;
 const MSEG_CARRIER: usize = 1;
 const CARRIER_FLAGS: usize = ALIGN - 1;
-const HIGH_BIT: usize = 1usize << (usize::BITS - 1);
+pub(crate) const HIGH_BIT: usize = 1usize << (usize::BITS - 1);
 const BLOCK_FLAGS: usize = CARRIER_FLAGS | HIGH_BIT;
 
 /// Superaligned multiblock carrier geometry and allocated-block offset bit-packing.
@@ -69,9 +278,9 @@ const SACRR_UNIT_MASK: usize = !0usize << SACRR_UNIT_SHIFT;
 const MBC_ABLK_OFFSET_BITS: u32 = 23;
 const MBC_ABLK_OFFSET_SHIFT: u32 = usize::BITS - 1 - MBC_ABLK_OFFSET_BITS;
 const MBC_ABLK_OFFSET_MASK: usize = ((1usize << MBC_ABLK_OFFSET_BITS) - 1) << MBC_ABLK_OFFSET_SHIFT;
-const MBC_ABLK_SZ_MASK: usize = !MBC_ABLK_OFFSET_MASK & !BLOCK_FLAGS;
+pub(crate) const MBC_ABLK_SZ_MASK: usize = !MBC_ABLK_OFFSET_MASK & !BLOCK_FLAGS;
 const MBC_FBLK_SZ_MASK: usize = !BLOCK_FLAGS;
-const SBC_BLK_SZ_MASK: usize = !BLOCK_FLAGS;
+pub(crate) const SBC_BLK_SZ_MASK: usize = !BLOCK_FLAGS;
 const MBC_SZ_MAX_LIMIT: usize = ((1usize << MBC_ABLK_OFFSET_BITS) - 1) << SACRR_UNIT_SHIFT;
 const CPOOL_MAX_DISABLE_ABANDON: i32 = 1000;
 
@@ -142,7 +351,7 @@ struct CarrierPoolLayout {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct CarrierLayout {
+pub(crate) struct CarrierLayout {
     header: usize,
     next: usize,
     prev: usize,
@@ -152,6 +361,51 @@ struct CarrierLayout {
     root: usize,
     blk_order: u32,
 }
+
+impl CarrierLayout {
+    pub(crate) const fn zeroed() -> Self {
+        const ZERO_BLK: BlockLayout = BlockLayout {
+            header: 0,
+            carrier: 0,
+        };
+        const ZERO_NODE: AoffNodeLayout = AoffNodeLayout {
+            block: ZERO_BLK,
+            parent: 0,
+            left: 0,
+            right: 0,
+            flags: 0,
+            max_size: 0,
+            next_or_birth: 0,
+        };
+        Self {
+            header: 0,
+            next: 0,
+            prev: 0,
+            allocator: 0,
+            cpool: CarrierPoolLayout {
+                homecoming: ZERO_BLK,
+                next: 0,
+                prev: 0,
+                original_allocator: 0,
+                thread_progress: 0,
+                max_size: 0,
+                abandon_limit: 0,
+                discard_limit: 0,
+                blocks: [0; ALLOCATOR_COUNT],
+                blocks_size: [0; ALLOCATOR_COUNT],
+                total_blocks_size: 0,
+                state: 0,
+                pooled_tree_node: ZERO_NODE,
+            },
+            aoff_tree_node: ZERO_NODE,
+            root: 0,
+            blk_order: 0,
+        }
+    }
+}
+
+/// Byte size of a dummy `Carrier_t` used as a yielding blockscan cursor.
+pub(crate) const DUMMY_CARRIER_SIZE: usize = std::mem::size_of::<CarrierLayout>();
 
 const CARRIER_ALLCTR_WORD: usize = std::mem::offset_of!(CarrierLayout, allocator) / WORD;
 const CRR_NEXT_BYTE: usize = std::mem::offset_of!(CarrierLayout, next);
@@ -347,8 +601,8 @@ pub struct AllocUtilOptions {
     pub acful: usize,
     /// Minimum free block size retained in the pool (`acfml`).
     pub acfml: usize,
-    /// Reserve per-block allocation origin tag (`BLK_ATAG_SZ = sizeof(alcu_atag_t)`).
-    pub atags: bool,
+    /// Allocation origin tag mode (`0` = off, `1` = `true`, `2` = `code`; `Allctr_t.atags`).
+    pub atags: u8,
 }
 
 impl Default for AllocUtilOptions {
@@ -371,7 +625,7 @@ impl Default for AllocUtilOptions {
             acnl: 0,
             acfml: 0,
             cpool: None,
-            atags: false,
+            atags: 0,
         }
     }
 }
@@ -1077,6 +1331,30 @@ impl AllocUtil {
         self.state_mut().stop();
     }
 
+    /// `allctr->atags`: `0` = off, `1` = `true`, `2` = `code`.
+    #[inline(always)]
+    pub(crate) fn atags(&self) -> u8 {
+        self.allctr.state().options.atags
+    }
+
+    /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
+    /// or `blockscan_sweep_sbcs`), updating `cursor` and `unscanned`.
+    /// Returns `true` if a sweep step ran (caller yields/continues); `false` if `cursor.next_op`
+    /// is `Finish` (or `None`).
+    // Port of erts/emulator/beam/erl_alloc_util.c:7315-7378
+    // (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`, `blockscan_sweep_sbcs`), OTP-29.1.1.
+    pub(crate) fn blockscan_step_sweep(
+        &mut self,
+        cursor: &mut BlockscanCursor,
+        thread_safe: bool,
+        exiting: bool,
+        visit: &mut impl FnMut(AlcuAtag, usize),
+        unscanned: &mut usize,
+    ) -> bool {
+        self.state_mut()
+            .blockscan_step_sweep(cursor, thread_safe, exiting, visit, unscanned)
+    }
+
     #[inline]
     pub(crate) fn alloc_blk(&mut self, size: usize) -> Result<usize, AllocError> {
         self.state_mut().alloc_blk(size)
@@ -1603,10 +1881,237 @@ impl AllctrState {
         carriers
     }
 
-    /// Every carrier of the instance, multiblock carriers first.
+    /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
+    /// or `blockscan_sweep_sbcs`) using `reductions = 1` when `thread_safe` else
+    /// `BLOCKSCAN_REDUCTIONS`.
+    // Port of erts/emulator/beam/erl_alloc_util.c:7128-7378 (`blockscan_clist_yielding`,
+    // `blockscan_cpool_yielding`, `blockscan_sweep_{cpool,mbcs,sbcs}`), OTP-29.1.1.
+    fn blockscan_step_sweep(
+        &mut self,
+        cursor: &mut BlockscanCursor,
+        thread_safe: bool,
+        exiting: bool,
+        visit: &mut impl FnMut(AlcuAtag, usize),
+        unscanned: &mut usize,
+    ) -> bool {
+        // Port of blockscan_lock_helper (erl_alloc_util.c:7298-7307): locked scans have to be as
+        // short as possible.
+        let mut reductions = if thread_safe { 1 } else { BLOCKSCAN_REDUCTIONS };
+        match cursor.next_op {
+            Some(BlockscanOp::SweepCpool) => {
+                self.blockscan_sweep_cpool(cursor, &mut reductions, exiting, visit, unscanned);
+                true
+            }
+            Some(BlockscanOp::SweepMbcs) => {
+                self.blockscan_sweep_clist(
+                    false,
+                    cursor,
+                    &mut reductions,
+                    exiting,
+                    visit,
+                    unscanned,
+                );
+                true
+            }
+            Some(BlockscanOp::SweepSbcs) => {
+                self.blockscan_sweep_clist(
+                    true,
+                    cursor,
+                    &mut reductions,
+                    exiting,
+                    visit,
+                    unscanned,
+                );
+                true
+            }
+            Some(BlockscanOp::Finish) | None => false,
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_alloc_util.c:7359-7378 (`blockscan_sweep_cpool`), OTP-29.1.1.
+    fn blockscan_sweep_cpool(
+        &mut self,
+        cursor: &mut BlockscanCursor,
+        reductions: &mut isize,
+        exiting: bool,
+        visit: &mut impl FnMut(AlcuAtag, usize),
+        unscanned: &mut usize,
+    ) {
+        let Some(pool) = self.cpool.as_ref() else {
+            cursor.current_op = Some(BlockscanOp::SweepCpool);
+            cursor.next_op = Some(BlockscanOp::SweepMbcs);
+            return;
+        };
+        let owner = self.owner_address();
+        if cursor.current_op != Some(BlockscanOp::SweepCpool) {
+            let dummy = cursor.dummy_carrier();
+            dummy.store(dummy.start(), 0);
+            dummy
+                .allctr()
+                .store(crr_allctr_word(owner, 0) as usize, Ordering::Relaxed);
+            cursor.cpool_cursor = pool.sentinel_addr();
+        }
+        cursor.current_op = Some(BlockscanOp::SweepCpool);
+        cursor.next_op = Some(BlockscanOp::SweepMbcs);
+
+        let mbc_header_size = self.mbc_header_size();
+        if pool.blockscan_cpool_yielding(owner, cursor, reductions, exiting, |crr| {
+            let (blocks, crr_unscanned) = Self::scan_carrier_atags(mbc_header_size, crr, visit);
+            *unscanned += crr_unscanned;
+            blocks
+        }) {
+            cursor.next_op = cursor.current_op;
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_alloc_util.c:7128-7186,7315-7357
+    // (`blockscan_clist_yielding`, `blockscan_sweep_mbcs`, `blockscan_sweep_sbcs`), OTP-29.1.1.
+    fn blockscan_sweep_clist(
+        &mut self,
+        sbc: bool,
+        cursor: &mut BlockscanCursor,
+        reductions: &mut isize,
+        exiting: bool,
+        visit: &mut impl FnMut(AlcuAtag, usize),
+        unscanned: &mut usize,
+    ) {
+        let op = if sbc {
+            BlockscanOp::SweepSbcs
+        } else {
+            BlockscanOp::SweepMbcs
+        };
+        let next_after = if sbc {
+            BlockscanOp::Finish
+        } else {
+            BlockscanOp::SweepSbcs
+        };
+        let owner = self.owner_address();
+        let mbc_header_size = self.mbc_header_size();
+        let list = if sbc {
+            &mut self.sbc_list
+        } else {
+            &mut self.mbc_list
+        };
+        if cursor.current_op != Some(op) {
+            let dummy = cursor.dummy_carrier();
+            dummy.store(dummy.start(), if sbc { SBC } else { 0 });
+            dummy
+                .allctr()
+                .store(crr_allctr_word(owner, 0) as usize, Ordering::Relaxed);
+            cursor.clist_cursor = list.first;
+        }
+        cursor.current_op = Some(op);
+        cursor.next_op = Some(next_after);
+
+        // blockscan_restore_clist_cursor (erl_alloc_util.c:7128-7142): always unlink any
+        // previously saved dummy cursor carrier before checking `exiting`.
+        let dummy = cursor.dummy_carrier();
+        let mut crr_addr = cursor.clist_cursor;
+        debug_assert!(crr_addr == list.first || crr_addr == dummy.start());
+        if crr_addr == dummy.start() {
+            crr_addr = dummy.next();
+            carrier_list_unlink(list, dummy);
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(cursor.linked_in_clist);
+                cursor.linked_in_clist = false;
+            }
+        }
+        if exiting {
+            return;
+        }
+        while crr_addr != 0 {
+            let crr = Self::crr_unlinked(crr_addr);
+            // Skip dummy carriers inserted by another concurrent block scan.
+            if crr.size() > 0 {
+                let (blocks_scanned, crr_unscanned) =
+                    Self::scan_carrier_atags(mbc_header_size, crr, visit);
+                *unscanned += crr_unscanned;
+                *reductions -= blocks_scanned as isize;
+                if *reductions <= 0 {
+                    // blockscan_save_clist_cursor (erl_alloc_util.c:7144-7155).
+                    dummy.set_next(crr.next());
+                    dummy.set_prev(crr.start());
+                    carrier_list_relink(list, dummy);
+                    cursor.clist_cursor = dummy.start();
+                    #[cfg(debug_assertions)]
+                    {
+                        debug_assert!(!cursor.linked_in_clist);
+                        cursor.linked_in_clist = true;
+                    }
+                    cursor.next_op = cursor.current_op;
+                    return;
+                }
+            }
+            crr_addr = crr.next();
+        }
+    }
+
+    fn read_atag(crr: CarrierRef, blk: usize, block_size: usize) -> AlcuAtag {
+        debug_assert!(block_size >= BLOCK_HEADER + ATAG_SIZE);
+        let tag_addr = blk + block_size - ATAG_SIZE;
+        AlcuAtag {
+            packed: crr.load(tag_addr),
+            term: crr.load(tag_addr + WORD) as u64,
+        }
+    }
+
+    /// Scan one carrier for allocated blocks with `ATAG_BLK_HDR_FLG`.
+    /// Returns `(blocks_scanned, unscanned_size)` matching `gather_ahist_scan`
+    /// (`erl_alloc_util.c:7747-7802`).
+    fn scan_carrier_atags(
+        mbc_header_size: usize,
+        crr: CarrierRef,
+        visit: &mut impl FnMut(AlcuAtag, usize),
+    ) -> (usize, usize) {
+        if crr.is_sbc() {
+            let blk = crr.first_blk(0);
+            let bhdr = crr.load(blk);
+            if bhdr & HIGH_BIT != 0 {
+                let block_size = bhdr & SBC_BLK_SZ_MASK;
+                visit(Self::read_atag(crr, blk, block_size), block_size);
+            }
+            return (1, 0);
+        }
+        let mut scanned_bytes = mbc_header_size;
+        let mut blk = crr.first_blk(scanned_bytes);
+        let mut blocks_scanned = 1usize;
+        loop {
+            let bhdr = crr.load(blk);
+            let free = bhdr & FREE != 0;
+            let block_size = if free {
+                bhdr & MBC_FBLK_SZ_MASK
+            } else {
+                bhdr & MBC_ABLK_SZ_MASK
+            };
+            if !free && bhdr & HIGH_BIT != 0 {
+                visit(Self::read_atag(crr, blk, block_size), block_size);
+            }
+            scanned_bytes += block_size;
+            if blocks_scanned >= BLOCKSCAN_BAILOUT_THRESHOLD {
+                return (blocks_scanned, crr.size().saturating_sub(scanned_bytes));
+            }
+            if bhdr & LAST != 0 {
+                return (blocks_scanned, 0);
+            }
+            blk += block_size;
+            blocks_scanned += 1;
+        }
+    }
+
+    /// Every real carrier of the instance, multiblock carriers first (skips zero-sized dummy
+    /// blockscan cursors).
     fn all_carriers(&self) -> Vec<CarrierRef> {
-        let mut carriers = self.carriers_of(self.mbc_list);
-        carriers.extend(self.carriers_of(self.sbc_list));
+        let mut carriers: Vec<CarrierRef> = self
+            .carriers_of(self.mbc_list)
+            .into_iter()
+            .filter(|c| c.size() > 0)
+            .collect();
+        carriers.extend(
+            self.carriers_of(self.sbc_list)
+                .into_iter()
+                .filter(|c| c.size() > 0),
+        );
         carriers
     }
 
@@ -1855,7 +2360,11 @@ impl AllctrState {
             return false;
         }
         let (mut mbc_allocated, mut mbc_size) = (0, 0);
-        for entry in self.carriers_of(self.mbc_list) {
+        for entry in self
+            .carriers_of(self.mbc_list)
+            .into_iter()
+            .filter(|c| c.size() > 0)
+        {
             mbc_size += entry.size();
             mbc_allocated += self
                 .carrier_blocks(entry)
@@ -2607,7 +3116,11 @@ impl AllctrState {
             // A multiblock carrier is in the carrier tree exactly while it is in `mbc_list`.
             let mut in_tree = HashSet::default();
             self.carrier_tree_nodes(self.aoff_carrier_root.get(), &mut in_tree)?;
-            let mbcs = self.carriers_of(self.mbc_list);
+            let mbcs: Vec<CarrierRef> = self
+                .carriers_of(self.mbc_list)
+                .into_iter()
+                .filter(|c| c.size() > 0)
+                .collect();
             if in_tree.len() != mbcs.len() {
                 return Err(AllocError::Corrupt);
             }
@@ -4197,6 +4710,7 @@ impl AllctrState {
         let roots: Vec<usize> = if is_aoff(self.strategy) {
             self.carriers_of(self.mbc_list)
                 .into_iter()
+                .filter(|c| c.size() > 0)
                 .map(|carrier| carrier.aoff_root().get())
                 .collect()
         } else {
@@ -4520,8 +5034,8 @@ fn align_to_unit(n: usize, unit: usize) -> Result<usize, AllocError> {
         .ok_or(AllocError::Overflow)
 }
 // Port of erts/emulator/beam/erl_alloc_util.c:213-218 (`BLK_ATAG_SZ`, `UMEMSZ2BLKSZ`), OTP-29.1.1.
-fn block_size(n: usize, strategy: Strategy, atags: bool) -> Result<usize, AllocError> {
-    let overhead = BLOCK_HEADER + if atags { ATAG_SIZE } else { 0 };
+fn block_size(n: usize, strategy: Strategy, atags: u8) -> Result<usize, AllocError> {
+    let overhead = BLOCK_HEADER + if atags != 0 { ATAG_SIZE } else { 0 };
     align_up(
         overhead
             .checked_add(n)
@@ -4553,15 +5067,9 @@ mod tests {
         similar_asserts::assert_eq!(AOFF_MBC_HEADER, 424);
         similar_asserts::assert_eq!(AOFF_ROOT_WORD * WORD, 408);
         similar_asserts::assert_eq!(ATAG_SIZE, 2 * WORD);
-        similar_asserts::assert_eq!(
-            block_size(200_032, Strategy::BestFit, false).unwrap(),
-            200_040
-        );
-        similar_asserts::assert_eq!(
-            block_size(200_032, Strategy::BestFit, true).unwrap(),
-            200_056
-        );
-        similar_asserts::assert_eq!(block_size(16, Strategy::BestFit, true).unwrap(), 64);
+        similar_asserts::assert_eq!(block_size(200_032, Strategy::BestFit, 0).unwrap(), 200_040);
+        similar_asserts::assert_eq!(block_size(200_032, Strategy::BestFit, 1).unwrap(), 200_056);
+        similar_asserts::assert_eq!(block_size(16, Strategy::BestFit, 1).unwrap(), 64);
     }
     #[test]
     fn aoff_carrier_header_holds_block_root_and_order() {
@@ -4847,7 +5355,7 @@ mod tests {
         allocator.free(small).unwrap();
         allocator.free(fitting).unwrap();
         similar_asserts::assert_eq!(
-            allocator.choose_free(block_size(400, Strategy::GoodFit, false).unwrap()),
+            allocator.choose_free(block_size(400, Strategy::GoodFit, 0).unwrap()),
             Some(fitting_offset)
         );
         allocator.validate().unwrap();
@@ -5726,5 +6234,302 @@ erlang:halt(0).";
             .collect();
         similar_asserts::assert_eq!(arinsal_sizes, erl_sizes);
         similar_asserts::assert_eq!(arinsal_sizes, vec![64, 72, 80, 88]);
+    }
+
+    #[test]
+    fn set_alloc_tag_priority_and_scan_match_erts() {
+        use arinsal_erts_process::{
+            ERTS_NIF_MOD_UNLOADED, ERTS_PROCESS_I_OFFSET, ErtsAuxWorkData, ErtsDriverHead,
+            ErtsNifEnvHead, ErtsNifModHead, ErtsPortHead, ErtsProcessHead, ErtsSchedulerData,
+            SchedulerType, ssi, unique,
+        };
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+
+        crate::typed::configure(1, 0).unwrap();
+
+        // Construct a synthetic Process buffer whose `self_pid` (offset 0) and `i` (offset 248)
+        // match `ErtsProcessHead`.
+        #[repr(C, align(8))]
+        struct FakeProc([u8; ERTS_PROCESS_I_OFFSET + 8]);
+        let fake_pid: u64 = (1u64 << 4) | 3; // internal pid tag = 3
+        let fake_cp: u64 = 0x1000_0000; // aligned CP tag = 0b00
+        let mut fake_proc = FakeProc([0u8; ERTS_PROCESS_I_OFFSET + 8]);
+        fake_proc.0[0..8].copy_from_slice(&fake_pid.to_ne_bytes());
+        fake_proc.0[ERTS_PROCESS_I_OFFSET..ERTS_PROCESS_I_OFFSET + 8]
+            .copy_from_slice(&(fake_cp as usize).to_ne_bytes());
+        let proc_head = (&raw const fake_proc).cast::<ErtsProcessHead>();
+
+        let fake_port_id: u64 = (2u64 << 4) | 7; // internal port tag = 7
+        let fake_drv = ErtsDriverHead { name_atom: 42 };
+        let fake_port = ErtsPortHead {
+            id: AtomicU64::new(fake_port_id),
+            drv_ptr: &raw const fake_drv,
+        };
+
+        let fake_nif_mod = ErtsNifModHead {
+            module_atom: AtomicU32::new(99),
+        };
+        let fake_nif_env = ErtsNifEnvHead {
+            mod_nif: &raw const fake_nif_mod,
+        };
+
+        let ssi_entry = Box::leak(Box::new(ssi::ErtsSchedulerSleepInfo::new(0)));
+        let esdp = ErtsSchedulerData {
+            worker: Some(0),
+            sched_type: SchedulerType::Normal,
+            flxctr_slot_no: Cell::new(0),
+            current_process: Cell::new(std::ptr::null()),
+            current_nif: Cell::new(std::ptr::null()),
+            current_port: Cell::new(std::ptr::null()),
+            ref_unique: unique::SchedRefUnique::new_normal(1),
+            worker_count: 1,
+            virtual_reds: Cell::new(0),
+            rand_state: Cell::new(0),
+            nif_select_fds: [const { Cell::new(-1) }; 5],
+            reductions: AtomicU64::new(0),
+            last_monotonic_time: Cell::new(0),
+            last_os_monotonic_time: Cell::new(0),
+            check_time_reds: Cell::new(0),
+            ssi: ssi_entry,
+            aux_work_data: ErtsAuxWorkData::new(1, ssi_entry, 2),
+            timer_wheel: Cell::new(None),
+            next_tmo_ref: Cell::new(None),
+        };
+
+        let opts = AllocUtilOptions {
+            atags: 1,
+            sbct: 4096,
+            ..AllocUtilOptions::default()
+        };
+        let mut alloc = AllocUtil::new(Strategy::AoffCbf, opts);
+
+        // 1. Off-scheduler -> id = system, term = THE_NON_VALUE (0).
+        let h_sys = alloc.alloc(128).unwrap();
+        let p_sys = alloc.allocation_ptr(h_sys).unwrap();
+        set_alloc_tag(1, p_sys, crate::typed::ErtsAlcType::BINARY);
+
+        let (h_proc, h_nif, h_unloaded, h_port, h_code) =
+            crate::raw::with_test_scheduler_data(&esdp, || {
+                // 2. Process only -> id = system, term = pid.
+                esdp.current_process.set(proc_head);
+                let h_proc = alloc.alloc(128).unwrap();
+                let p_proc = alloc.allocation_ptr(h_proc).unwrap();
+                set_alloc_tag(1, p_proc, crate::typed::ErtsAlcType::BINARY);
+
+                // 3. Process + NIF -> id = nif module atom (99), term = pid.
+                esdp.current_nif.set(&raw const fake_nif_env);
+                let h_nif = alloc.alloc(128).unwrap();
+                let p_nif = alloc.allocation_ptr(h_nif).unwrap();
+                set_alloc_tag(1, p_nif, crate::typed::ErtsAlcType::NIF);
+
+                // 4. Unloaded NIF module -> id falls back to system, term = pid.
+                fake_nif_mod
+                    .module_atom
+                    .store(ERTS_NIF_MOD_UNLOADED, Ordering::Relaxed);
+                let h_unloaded = alloc.alloc(128).unwrap();
+                let p_unloaded = alloc.allocation_ptr(h_unloaded).unwrap();
+                set_alloc_tag(1, p_unloaded, crate::typed::ErtsAlcType::NIF);
+                fake_nif_mod.module_atom.store(99, Ordering::Relaxed);
+
+                // 5. Port takes precedence over both process and NIF (immediate driver call).
+                // Also test SBC (>= sbct) tagging + scanning.
+                esdp.current_port.set(&raw const fake_port);
+                let h_port = alloc.alloc(8192).unwrap();
+                let p_port = alloc.allocation_ptr(h_port).unwrap();
+                set_alloc_tag(1, p_port, crate::typed::ErtsAlcType::DRV);
+                esdp.current_port.set(std::ptr::null());
+                esdp.current_nif.set(std::ptr::null());
+
+                // 6. Code tags (`atags == 2`) -> term = make_cp(p->i).
+                set_code_atags_enabled();
+                let h_code = alloc.alloc(128).unwrap();
+                let p_code = alloc.allocation_ptr(h_code).unwrap();
+                set_alloc_tag(2, p_code, crate::typed::ErtsAlcType::BINARY);
+
+                (h_proc, h_nif, h_unloaded, h_port, h_code)
+            });
+
+        let mut scanned = Vec::new();
+        let mut unscanned = 0usize;
+        let mut cursor = BlockscanCursor::new(alloc.owner_address(), alloc.cpool_enabled());
+        let mut ticks = 0usize;
+        while alloc.blockscan_step_sweep(
+            &mut cursor,
+            false,
+            false,
+            &mut |tag, sz| {
+                scanned.push((tag.id_atom_index(), tag.type_number(), tag.term, sz));
+            },
+            &mut unscanned,
+        ) {
+            ticks += 1;
+            alloc.validate().unwrap();
+        }
+        assert!(
+            ticks >= 2,
+            "must yield between mbc_list and sbc_list sweeps"
+        );
+        assert_eq!(cursor.next_op, Some(BlockscanOp::Finish));
+        assert_eq!(unscanned, 0);
+        assert_eq!(scanned.len(), 6);
+        assert!(scanned.iter().any(|&(id, ty, term, _)| {
+            id == AM_SYSTEM_ATOM_INDEX
+                && ty == crate::typed::ErtsAlcType::BINARY.type_index()
+                && term == 0
+        }));
+        assert!(scanned.iter().any(|&(id, ty, term, _)| {
+            id == AM_SYSTEM_ATOM_INDEX
+                && ty == crate::typed::ErtsAlcType::BINARY.type_index()
+                && term == fake_pid
+        }));
+        assert!(scanned.iter().any(|&(id, ty, term, _)| {
+            id == 99 && ty == crate::typed::ErtsAlcType::NIF.type_index() && term == fake_pid
+        }));
+        assert!(scanned.iter().any(|&(id, ty, term, _)| {
+            id == AM_SYSTEM_ATOM_INDEX
+                && ty == crate::typed::ErtsAlcType::NIF.type_index()
+                && term == fake_pid
+        }));
+        assert!(scanned.iter().any(|&(id, ty, term, sz)| {
+            id == 42
+                && ty == crate::typed::ErtsAlcType::DRV.type_index()
+                && term == fake_port_id
+                && sz >= 8192
+        }));
+        assert!(scanned.iter().any(|&(id, ty, term, _)| {
+            id == AM_SYSTEM_ATOM_INDEX
+                && ty == crate::typed::ErtsAlcType::BINARY.type_index()
+                && term == fake_cp
+        }));
+
+        for h in [h_sys, h_proc, h_nif, h_unloaded, h_port, h_code] {
+            alloc.free(h).unwrap();
+        }
+        let mut after_free = 0usize;
+        let mut unscanned_after = 0usize;
+        let mut cursor = BlockscanCursor::new(alloc.owner_address(), alloc.cpool_enabled());
+        while alloc.blockscan_step_sweep(
+            &mut cursor,
+            false,
+            false,
+            &mut |_, _| after_free += 1,
+            &mut unscanned_after,
+        ) {}
+        assert_eq!(after_free, 0);
+    }
+
+    #[test]
+    fn blockscan_yielding_cursor_survives_interleaved_alloc_free_and_abort() {
+        crate::typed::configure(1, 0).unwrap();
+        let opts = AllocUtilOptions {
+            atags: 1,
+            sbct: 4096,
+            lmbcs: 64 * 1024,
+            smbcs: 64 * 1024,
+            ..AllocUtilOptions::default()
+        };
+        let mut alloc = AllocUtil::new(Strategy::AoffCbf, opts);
+
+        // Allocate enough tagged blocks across multiple MBCs (> BLOCKSCAN_REDUCTIONS) plus 3 SBCs.
+        let mut mbc_handles = Vec::new();
+        for _ in 0..600 {
+            let h = alloc.alloc(512).unwrap();
+            let p = alloc.allocation_ptr(h).unwrap();
+            set_alloc_tag(1, p, crate::typed::ErtsAlcType::BINARY);
+            mbc_handles.push(h);
+        }
+        let mut sbc_handles = Vec::new();
+        for _ in 0..3 {
+            let h = alloc.alloc(8192).unwrap();
+            let p = alloc.allocation_ptr(h).unwrap();
+            set_alloc_tag(1, p, crate::typed::ErtsAlcType::DRV);
+            sbc_handles.push(h);
+        }
+
+        // 1. Thread-safe yielding (`reductions = 1` per tick): yields after every single carrier
+        // in both mbc_list and sbc_list, with interleaved alloc/free while dummy carrier is linked.
+        let mut cursor = BlockscanCursor::new(alloc.owner_address(), alloc.cpool_enabled());
+        let mut mbc_ticks = 0usize;
+        let mut sbc_ticks = 0usize;
+        let mut seen_bin = 0usize;
+        let mut seen_drv = 0usize;
+        let mut unscanned = 0usize;
+        let mut extra_sbc = None;
+        while cursor.next_op != Some(BlockscanOp::Finish) {
+            let op_before = cursor.next_op;
+            assert!(alloc.blockscan_step_sweep(
+                &mut cursor,
+                true,
+                false,
+                &mut |tag, _| {
+                    if tag.type_number() == crate::typed::ErtsAlcType::BINARY.type_index() {
+                        seen_bin += 1;
+                    } else if tag.type_number() == crate::typed::ErtsAlcType::DRV.type_index() {
+                        seen_drv += 1;
+                    }
+                },
+                &mut unscanned,
+            ));
+            alloc.validate().unwrap();
+            match op_before {
+                Some(BlockscanOp::SweepMbcs) => mbc_ticks += 1,
+                Some(BlockscanOp::SweepSbcs) => {
+                    sbc_ticks += 1;
+                    // While yielded mid-sbc_list, free the first SBC and allocate a new SBC.
+                    if sbc_ticks == 1 {
+                        let freed = sbc_handles.remove(0);
+                        alloc.free(freed).unwrap();
+                        let h = alloc.alloc(8192).unwrap();
+                        let p = alloc.allocation_ptr(h).unwrap();
+                        set_alloc_tag(1, p, crate::typed::ErtsAlcType::DRV);
+                        extra_sbc = Some(h);
+                        alloc.validate().unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            mbc_ticks >= 3,
+            "expected multi-tick MBC scan, got {mbc_ticks}"
+        );
+        assert!(
+            sbc_ticks >= 4,
+            "expected multi-tick SBC scan, got {sbc_ticks}"
+        );
+        assert_eq!(seen_bin, 600);
+        assert_eq!(seen_drv, 4);
+        assert_eq!(unscanned, 0);
+
+        // 2. Abort mid-scan (`exiting = true`): unlinks dummy carrier cleanly and reaches Finish.
+        let mut abort_cursor = BlockscanCursor::new(alloc.owner_address(), alloc.cpool_enabled());
+        assert!(alloc.blockscan_step_sweep(
+            &mut abort_cursor,
+            true,
+            false,
+            &mut |_, _| {},
+            &mut unscanned,
+        ));
+        assert_eq!(abort_cursor.next_op, Some(BlockscanOp::SweepMbcs));
+        while abort_cursor.next_op != Some(BlockscanOp::Finish) {
+            assert!(alloc.blockscan_step_sweep(
+                &mut abort_cursor,
+                true,
+                true,
+                &mut |_, _| {},
+                &mut unscanned,
+            ));
+        }
+        alloc.validate().unwrap();
+
+        if let Some(h) = extra_sbc {
+            alloc.free(h).unwrap();
+        }
+        for h in sbc_handles {
+            alloc.free(h).unwrap();
+        }
+        for h in mbc_handles {
+            alloc.free(h).unwrap();
+        }
     }
 }

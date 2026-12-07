@@ -2,8 +2,6 @@
 //! populated on `op_nif_start` (erts/emulator/beam/jit/asm_load.c:651-661 and
 //! jit/{x86,arm}/generators.tab `gen.func_end`).
 mod common;
-use arinsal_beam::parse;
-use arinsal_beamops::transform_module;
 use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::{fs, process::Command};
@@ -33,8 +31,8 @@ fn compile_erl(dir: &std::path::Path, module: &str, source: &str) -> Option<Vec<
 }
 
 fn padding_flags_from_transform(beam_bytes: &[u8]) -> Vec<bool> {
-    let beam = parse(beam_bytes).unwrap();
-    let functions = transform_module(&beam).unwrap();
+    let beam = arinsal_beamops::disasm::read(beam_bytes).unwrap();
+    let functions = beam.transform(false).unwrap();
     functions
         .iter()
         .filter(|ops| ops.iter().any(|op| op.name() == "i_func_info"))

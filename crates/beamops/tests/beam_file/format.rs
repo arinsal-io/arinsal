@@ -4,7 +4,8 @@ use flate2::{
 };
 use std::{fs, io::Write};
 
-mod support;
+use crate::support;
+use arinsal_beamops::BeamFileReadError;
 
 fn lists() -> Option<Vec<u8>> {
     let path = support::otp_root()?.join("lib/stdlib-8.1/ebin/lists.beam");
@@ -17,25 +18,27 @@ fn lists() -> Option<Vec<u8>> {
     }
 }
 
+// erts reads no gzip container: `erlang:load_module/2` unzips one before
+// `erlang:prepare_loading/2`, which rejects it (`{error, badfile}`).
 #[test]
-fn gzip_container_preserves_contents() {
+fn gzip_container_is_a_corrupt_file_header() {
+    crate::common::init_test_runtime();
     let Some(bytes) = lists() else { return };
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&bytes).unwrap();
     let compressed = encoder.finish().unwrap();
-    let normal = arinsal_beam::parse(&bytes).unwrap();
-    let decoded = arinsal_beam::parse(&compressed).unwrap();
-    assert_eq!(decoded.module, normal.module);
+    assert!(crate::read(&bytes).is_ok());
     assert_eq!(
-        decoded.code.instructions.len(),
-        normal.code.instructions.len()
+        crate::beamfile_read(&compressed),
+        Err(BeamFileReadError::CorruptFileHeader)
     );
 }
 
 #[test]
 fn compressed_literals_match_otp29_uncompressed_literals() {
+    crate::common::init_test_runtime();
     let Some(bytes) = lists() else { return };
-    let old = arinsal_beam::parse(&bytes).unwrap();
+    let old = crate::read(&bytes).unwrap();
     let mut rewritten = b"FOR1\0\0\0\0BEAM".to_vec();
     let mut pos = 12;
     while pos < bytes.len() {
@@ -62,38 +65,30 @@ fn compressed_literals_match_otp29_uncompressed_literals() {
     }
     let form_size = (rewritten.len() - 8) as u32;
     rewritten[4..8].copy_from_slice(&form_size.to_be_bytes());
-    let new = arinsal_beam::parse(&rewritten).unwrap();
-    assert_eq!(new.literals.len(), old.literals.len());
-    for (new, old) in new.literals.iter().zip(old.literals.iter()) {
-        assert_eq!(new.0, old.0);
-        assert_eq!(new.0[0], 131);
+    let new = crate::read(&rewritten).unwrap();
+    let count = old.beam.static_literals.count();
+    assert_eq!(new.beam.static_literals.count(), count);
+    for index in 0..count as u32 {
+        assert_eq!(new.literal(index), old.literal(index));
     }
 }
 
+// A file with the pre-OTP 21 `Atom` chunk and no `AtU8` chunk:
+// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` (beam_file.c beamfile_read).
 #[test]
-fn legacy_atom_chunk_decodes_latin1() {
+fn legacy_atom_chunk_is_obsolete() {
+    crate::common::init_test_runtime();
     let Some(bytes) = lists() else { return };
-    let normal = arinsal_beam::parse(&bytes).unwrap();
-    let mut atom_data = (normal.atoms.len() as u32).to_be_bytes().to_vec();
-    for (index, atom) in normal.atoms.iter().enumerate() {
-        let text = if index == 0 { "lïsts" } else { atom };
-        let latin1: Vec<u8> = text
-            .chars()
-            .map(|c| u8::try_from(c as u32).unwrap())
-            .collect();
-        atom_data.push(u8::try_from(latin1.len()).unwrap());
-        atom_data.extend(latin1);
-    }
     let mut rewritten = b"FOR1\0\0\0\0BEAM".to_vec();
     let mut pos = 12;
     while pos < bytes.len() {
         let id = &bytes[pos..pos + 4];
         let size = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let data = &bytes[pos + 8..pos + 8 + size];
-        let (id, data) = if id == b"AtU8" {
-            (b"Atom".as_slice(), atom_data.as_slice())
+        let id = if id == b"AtU8" {
+            b"Atom".as_slice()
         } else {
-            (id, data)
+            id
         };
         rewritten.extend(id);
         rewritten.extend((data.len() as u32).to_be_bytes());
@@ -103,8 +98,8 @@ fn legacy_atom_chunk_decodes_latin1() {
     }
     let form_size = (rewritten.len() - 8) as u32;
     rewritten[4..8].copy_from_slice(&form_size.to_be_bytes());
-    let beam = arinsal_beam::parse(&rewritten).unwrap();
-    assert_eq!(beam.module, "lïsts");
-    assert_eq!(beam.atoms.len(), normal.atoms.len());
-    assert_eq!(beam.code.instructions.len(), normal.code.instructions.len());
+    assert_eq!(
+        crate::beamfile_read(&rewritten),
+        Err(BeamFileReadError::ObsoleteAtomTable)
+    );
 }

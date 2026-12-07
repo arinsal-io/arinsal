@@ -586,8 +586,8 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         Ok(magic) => magic,
         Err(error) => {
             match error {
-                PrepareLoadingError::Decode(cause) => {
-                    report_beam_load_error(p.process(), &name, beam_load_reason(&cause));
+                PrepareLoadingError::Load { line, text } => {
+                    report_beam_load_error(p.process(), &name, BeamLoadReason { line, text });
                 }
                 PrepareLoadingError::Compile(
                     arinsal_beamjit::CompileError::Parse(message)
@@ -598,7 +598,7 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                         &name,
                         BeamLoadReason {
                             line: 436,
-                            text: "invalid opcode",
+                            text: "invalid opcode".to_owned(),
                         },
                     );
                 }
@@ -627,55 +627,9 @@ fn report_beam_load_error(p: &Process, module: &str, reason: BeamLoadReason) {
     crate::utils::send_error_to_logger_str(pid, group_leader, &text);
 }
 
-#[derive(Clone, Copy)]
 struct BeamLoadReason {
     line: u16,
-    text: &'static str,
-}
-
-fn beam_load_reason(error: &arinsal_beam::BeamError) -> BeamLoadReason {
-    let (context, message) = match error {
-        arinsal_beam::BeamError::Invalid {
-            context, message, ..
-        } => {
-            if context == "Code" && message.contains("opcode") {
-                return BeamLoadReason {
-                    line: 436,
-                    text: "invalid opcode",
-                };
-            }
-            (context.as_str(), message.as_str())
-        }
-        arinsal_beam::BeamError::Literal(_) => ("LitT", ""),
-    };
-    let (line, text) = if context == "IFF" {
-        match message
-            .strip_prefix("missing ")
-            .and_then(|message| message.strip_suffix(" chunk"))
-        {
-            Some("AtU8" | "Atom") => (148, "missing atom table"),
-            Some("Code") => (154, "missing code chunk"),
-            Some("ExpT") => (158, "missing export table"),
-            Some("ImpT") => (162, "missing import table"),
-            _ => (146, "corrupt file header"),
-        }
-    } else {
-        match context {
-            "AtU8" | "Atom" => (152, "corrupt atom table"),
-            "Code" => (156, "corrupt code chunk"),
-            "ExpT" => (160, "corrupt export table"),
-            "ImpT" => (164, "corrupt import table"),
-            "FunT" => (166, "corrupt lambda table"),
-            "Line" => (168, "corrupt line table"),
-            value if value.starts_with("LitT") => (170, "corrupt literal table"),
-            "LocT" => (172, "corrupt locals table"),
-            "Type" => (174, "corrupt type table"),
-            "DbgB" => (176, "corrupt BEAM debug information table"),
-            "Recs" => (178, "corrupt record table"),
-            _ => (146, "corrupt file header"),
-        }
-    };
-    BeamLoadReason { line, text }
+    text: String,
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:340-372 (finish_loading_1), OTP-29.1.1.
@@ -905,10 +859,15 @@ fn beamfile_module_md5(p: &mut crate::CP<'_>, binary: Term) -> Term {
     let OwnedTerm::Binary(bytes) = &owned else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let Ok(beam) = arinsal_beam::read(bytes) else {
+    // Port of erts/emulator/beam/beam_bif_load.c:205-229 (erts_internal_beamfile_module_md5_1),
+    // OTP-29.1.1.
+    let mut beam = arinsal_beam::BeamFile::default();
+    if arinsal_beamops::beamfile_read(bytes, &mut beam).is_err() {
         return Term::atom(arinsal_term::atoms::UNDEFINED);
-    };
-    owned_term(p, &OwnedTerm::Binary(beam.checksum.to_vec()))
+    }
+    let checksum = beam.checksum;
+    arinsal_beam::beamfile_free(&mut beam);
+    owned_term(p, &OwnedTerm::Binary(checksum.to_vec()))
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1275-1450, OTP-29.1.1.
@@ -1441,7 +1400,10 @@ mod tests {
     /// `erlang:finish_loading/1` of `binaries` in a process of the node, which commits after
     /// its code barrier.
     fn loaded(vm: &mut Vm, bytes: &[u8]) -> OwnedTerm {
-        let module = arinsal_beam::parse(bytes).unwrap().module;
+        let module = arinsal_beamops::disasm::read(bytes)
+            .unwrap()
+            .module()
+            .to_owned();
         let mut owner = crate::boot::test_empty_process();
         let p = &mut owner.c_p();
         let binary = from_owned(

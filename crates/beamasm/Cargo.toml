@@ -11,15 +11,15 @@ workspace = true
 
 [dependencies]
 arinsal_a64 = { path = "../a64" }
+arinsal_alloc = { path = "../alloc" }
 arinsal_term = { path = "../term" }
 arinsal_beamops = { path = "../beamops" }
+arinsal_beam.workspace = true
 arinsal_x64 = { path = "../x64" }
 arinsal_erts_process = { path = "../erts_process" }
 
 [dev-dependencies]
 arinsal_test_child.workspace = true
-arinsal_alloc = { path = "../alloc" }
-arinsal_beam.workspace = true
 similar-asserts = "2"
 
 arinsal_vm = { path = "../vm" }
