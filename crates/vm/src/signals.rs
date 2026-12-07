@@ -101,18 +101,6 @@ pub(crate) fn reference(p: &mut crate::CP<'_>, id: u64) -> Term {
     Term::local_ref(&mut heap, crate::unique::ordinary_ref_words(id))
 }
 
-/// Create a local PID reference whose creator is `owner`.
-// Port of erts_make_pid_ref (erl_bif_unique.c), OTP-29.1.1.
-pub(crate) fn pid_reference(p: &mut crate::CP<'_>, id: u64, owner: Pid) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    Term::local_pid_ref(
-        &mut heap,
-        crate::unique::ordinary_ref_words(id),
-        Term::from(owner),
-    )
-    .expect("local pid ref from Pid")
-}
-
 pub(crate) fn ref_id(term: Term) -> Option<u64> {
     if let Some(ids) = term.local_ref_numbers() {
         return Some(crate::unique::ordinary_ref_key(ids));
@@ -235,11 +223,10 @@ pub(crate) fn monitor_port(
     tag: Term,
     alias_mode: Option<crate::proc_create::AliasMode>,
 ) -> Term {
-    let reference_id = p.process().next_ref();
     let reference_term = if alias_mode.is_some() {
-        pid_reference(p, reference_id, me)
+        crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
-        reference(p, reference_id)
+        crate::natives::erl_bif_unique::erts_make_ref(p)
     };
     // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
     let local_node = || global_atoms().get(crate::node_tables::this_node().0);
@@ -567,8 +554,7 @@ fn dispatch_system_task(
         Term::atom(arinsal_term::atoms::SYSTEM),
         words + 5,
         |hp| {
-            let operation = arinsal_term::copy_struct(operation, hp, words)
-                .expect("system task operation size");
+            let operation = arinsal_term::copy_struct(operation, hp, words);
             TermBuilder::new(hp).tuple4(task.requester(), target.into(), task.prio(), operation)
         },
         |node, locks| {
@@ -900,10 +886,8 @@ pub(crate) fn notify_sys_task_executed(
             sender.pid().into(),
             id_words + result_words + 4,
             |heap| {
-                let id = arinsal_term::copy_struct(pending.req_id(), heap, id_words)
-                    .expect("system task request id size");
-                let result = arinsal_term::copy_struct(result, heap, result_words)
-                    .expect("system task result size");
+                let id = arinsal_term::copy_struct(pending.req_id(), heap, id_words);
+                let result = arinsal_term::copy_struct(result, heap, result_words);
                 TermBuilder::new(heap).tuple3(pending.reply_tag(), id, result)
             },
             |node, locks| {
@@ -997,8 +981,7 @@ fn group_leader_reply(
             from,
             ref_words + 3,
             |heap| {
-                let reference = arinsal_term::copy_struct(reference, heap, ref_words)
-                    .expect("group leader reply reference size");
+                let reference = arinsal_term::copy_struct(reference, heap, ref_words);
                 TermBuilder::new(heap).tuple2(reference, result)
             },
             |node, locks| {
@@ -1023,8 +1006,7 @@ pub(crate) fn reply_request_failure(
             c_p.pid().into(),
             6,
             |heap| {
-                let reference = arinsal_term::copy_struct(request.reference(), heap, 3)
-                    .expect("ordinary reference fits in its reservation");
+                let reference = arinsal_term::copy_struct(request.reference(), heap, 3);
                 TermBuilder::new(heap).tuple2(reference, result)
             },
             |node, locks| {
@@ -1344,8 +1326,7 @@ pub(crate) fn trace_delivered(
     if target != Term::atom(arinsal_term::atoms::ALL) && Pid::from_term(target).is_none() {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     }
-    let id = p.process().next_ref();
-    let reference = reference(p, id);
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
     let (Ok(owned_target), Ok(owned_ref)) = (to_owned(target), to_owned(reference)) else {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };

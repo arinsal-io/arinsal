@@ -57,8 +57,8 @@ pub fn erts_sig_group_leader<S: SignalHost>(
             leader_words + ref_words,
         );
         let mut heap = BlockHeap::over_uninit(trailing);
-        let group_leader = copy_struct(group_leader, &mut heap, leader_words).expect("leader size");
-        let reference = copy_struct(reference, &mut heap, ref_words).expect("reference size");
+        let group_leader = copy_struct(group_leader, &mut heap, leader_words);
+        let reference = copy_struct(reference, &mut heap, ref_words);
         ptr.as_ptr().write(ErtsSigGroupLeader {
             common: [0; NODE_HEADER_BYTES / size_of::<usize>()],
             flags: AtomicUsize::new(flags),

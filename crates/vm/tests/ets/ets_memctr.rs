@@ -7,7 +7,7 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(ets_memctr_diff).
--export([matrix/0, mechanisms/0, fixers/0]).
+-export([matrix/0, mechanisms/0, fixers/0, revival/0]).
 
 types() -> [set, bag, duplicate_bag, ordered_set].
 opts() ->
@@ -150,6 +150,41 @@ fixers() ->
      M3 = mem(),
      {Type, {E1, E2}, {delta(MFixed, M0), delta(MExited, M0), delta(M3, M0)}}
    end || Type <- [set, bag, ordered_set]].
+
+%% Deleting and re-inserting keys of a fixed table revives the pseudo-deleted records (db_put_hash,
+%% db_put_dbterm_hash): `info(memory)` after every step of a seeded op sequence.
+revival() ->
+  [begin
+     T = ets:new(t, [Type, public | Opts]),
+     S0 = rand:seed_s(exsss, {1, 2, 3}),
+     true = ets:safe_fixtable(T, true),
+     {Ms, _} = lists:foldl(fun(_, {Acc, S}) ->
+                               S1 = revival_op(T, S),
+                               {[ets:info(T, memory) | Acc], S1}
+                           end, {[], S0}, lists:seq(1, 60)),
+     true = ets:safe_fixtable(T, false),
+     {{Type, Opts}, lists:reverse([ets:info(T, memory) | Ms])}
+   end || {Type, Opts} <- [{set, []}, {bag, []}, {duplicate_bag, []},
+                           {set, [{write_concurrency, true}]},
+                           {bag, [{write_concurrency, true}]}, {set, [compressed]}]].
+
+revival_op(T, S0) ->
+  {K, S1} = rand:uniform_s(8, S0),
+  {O, S2} = rand:uniform_s(9, S1),
+  {N, S3} = rand:uniform_s(5, S2),
+  V = {v, lists:seq(1, N * N), lists:duplicate(N, <<"abcdefghijklmnopqrstuvwxyz0123456789">>)},
+  case O of
+    1 -> ets:delete(T, K);
+    2 -> ets:insert(T, {K, V});
+    3 -> ets:insert(T, [{K, V}, {K + 1, V}, {K + 2, V}, {K, element(1, V)}]);
+    4 -> ets:insert_new(T, {K, V});
+    5 -> ets:delete_object(T, {K, V});
+    6 -> ets:take(T, K);
+    7 -> try ets:update_element(T, K, {2, V}) catch error:badarg -> badarg end;
+    8 -> ets:select_delete(T, [{{K, '_'}, [], [true]}]);
+    9 -> ets:insert(T, [{J, V} || J <- lists:seq(K, K + 40)])
+  end,
+  S3.
 "#;
 
 /// Two schedulers and no async threads leave nothing else allocating from `ets_alloc` while a
@@ -244,4 +279,21 @@ fn ets_table_memory_counter_matches_otp_29() {
         let actual = crate::common::peer_eval(FLAGS, &[&beam], &expr);
         assert_rows_match(function, &expected, &actual);
     }
+}
+
+/// Revived pseudo-deleted records free the replaced record and subtract its size, as
+/// erl_db_hash.c db_put_hash / db_put_dbterm_hash: every `info(memory)` value equals `erl`'s.
+#[test]
+fn ets_fixed_table_revival_memory_matches_otp_29() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping ets fixed-table revival scenario");
+        return;
+    };
+    let beam = reference
+        .compile_named("ets_memctr_diff", SOURCE, &[])
+        .unwrap();
+    let expr = "ets_memctr_diff:revival()";
+    let expected = reference_eval(&beam, expr);
+    let actual = crate::common::peer_eval(FLAGS, &[&beam], expr);
+    assert_eq!(expected, actual);
 }

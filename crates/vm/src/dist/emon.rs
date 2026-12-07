@@ -103,8 +103,7 @@ pub(super) fn incoming_demonitor(
             reference,
             &mut node.heap_fragment().expect("distributed demonitor heap"),
             words,
-        )
-        .expect("distributed demonitor reference size");
+        );
         node.payload = Signal::DistDemonitor(reference);
         let _ = crate::proc_queue_signal(None, remote, Pid::from_data(pid), node);
     } else if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {

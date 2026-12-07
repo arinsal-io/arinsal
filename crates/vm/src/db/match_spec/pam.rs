@@ -469,7 +469,7 @@ fn run_program(
                 dmc::MATCH_PUSH_EXPR => {
                     if copy_result {
                         push_esp!(match dbterm {
-                            Some(stored) => stored.copy_uncompressed(build_proc!())?,
+                            Some(stored) => stored.copy_uncompressed(build_proc!()),
                             None => copy_term(term, build_proc!()),
                         });
                     } else {

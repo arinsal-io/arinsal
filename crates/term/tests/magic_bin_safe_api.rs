@@ -21,7 +21,7 @@ mod support;
 
 #[test]
 fn trailing_pointer_rejects_invalid_alignment() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_term::init_term_test_runtime();
     let bin = MagicBin::with_trailing_and_refn(Payload, 1, 1, 0, [0; 3]);
     assert!(bin.trailing_ptr::<Payload>(0).is_none());
     assert!(bin.trailing_ptr::<Payload>(usize::MAX).is_none());
@@ -29,7 +29,7 @@ fn trailing_pointer_rejects_invalid_alignment() {
 
 #[test]
 fn exclusive_payload_mutation_uses_the_inline_magic_data() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_term::init_term_test_runtime();
     let owner = MagicBin::new(TrapState(3));
     similar_asserts::assert_eq!(
         owner.with_payload_mut::<TrapState, _>(|state| {

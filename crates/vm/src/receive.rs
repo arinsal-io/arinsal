@@ -996,7 +996,6 @@ mod tests {
         let copy = {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::copy_struct(reference, &mut heap, arinsal_term::size_object(reference))
-                .unwrap()
         };
         assert_ne!(copy, reference);
         process.c_p().bind_receive_marker(marker, reference);

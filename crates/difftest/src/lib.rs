@@ -9,6 +9,7 @@ pub use arinsal_test_child as child;
 mod codec;
 pub mod gens;
 pub use arinsal_alloc::typed::start_test_allocators;
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod raw;

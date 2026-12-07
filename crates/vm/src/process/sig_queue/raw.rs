@@ -775,14 +775,12 @@ pub(crate) unsafe fn handle_cont_signals(
                         for _ in 1..count {
                             let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
                                 arinsal_term::copy_struct(term, heap, words)
-                                    .expect("monitor message size")
                             };
                             let node = if super::super::erts_try_alloc_message_on_heap(
                                 &*c_p, state, words,
                             ) {
                                 let mut heap = arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
-                                let message = arinsal_term::copy_struct(term, &mut heap, words)
-                                    .expect("monitor message size");
+                                let message = arinsal_term::copy_struct(term, &mut heap, words);
                                 let mut mp = crate::erts_alloc_message_term(message);
                                 mp.set_from(from);
                                 mp

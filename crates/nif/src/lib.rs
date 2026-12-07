@@ -721,7 +721,6 @@ pub fn make_copy_counted(dst_env: *mut ErlNifEnv, src_term: Term, copy_sz: &mut 
     let sz = arinsal_term::size_object(src_term);
     *copy_sz += sz;
     arinsal_term::copy_struct(src_term, &mut raw::deref_mut(dst_env).heap, sz)
-        .expect("a live term has a valid copy layout")
 }
 /// Module name and argument term passed to the load callback.
 pub struct LoadInfo<'a> {

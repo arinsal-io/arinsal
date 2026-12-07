@@ -8,8 +8,7 @@ use std::ptr::NonNull;
 pub(super) fn retain_literal_bin_ref(node: usize) {
     // SAFETY: literal GC has just copied this BinRef. The published literal area
     // still holds its Binary reference and the copy has the same owner pointer.
-    let (_, _, _, owner) = unsafe { crate::bits::clone_binary_owner(Term(node as u64 | 2)) }
-        .expect("literal BinRef has a live Binary");
+    let (_, _, _, owner) = unsafe { crate::bits::clone_binary_owner(Term(node as u64 | 2)) };
     debug_assert!(!owner.is_writable());
     owner.transfer_to_bin_ref(node as *mut u64);
 }

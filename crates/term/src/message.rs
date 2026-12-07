@@ -433,7 +433,7 @@ impl MessageWords {
         debug_assert!(!self.combined(), "a combined message sizes its token");
         let words = crate::size_object(token);
         let mut heap = MessageHeapBlock::with_words(words);
-        self.token = crate::copy_struct(token, &mut heap, words).expect("sized token");
+        self.token = crate::copy_struct(token, &mut heap, words);
         let block = heap.into_fragment();
         if let Some(mut heap_frag) = self.take_heap_frag() {
             heap_frag.prepend(block);
@@ -858,8 +858,7 @@ impl<T: SignalHost> OwnedSignal<T> {
             header,
             _node: PhantomData,
         };
-        let token = crate::copy_struct(token, &mut fragment, token_sz)
-            .expect("fragment sized for the token");
+        let token = crate::copy_struct(token, &mut fragment, token_sz);
         crate::raw::message_fragment_set_used_size(header.as_ptr(), token_sz);
         crate::raw::dist_ext::place_dist_ext(header, edep);
         crate::raw::node_write_message_words(
@@ -1277,8 +1276,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         };
         let mut words = [Term::NIL; 3];
         for (ix, (&term, &size)) in terms.iter().zip(&sizes).enumerate() {
-            words[ix] = crate::copy_struct(term, &mut fragment, size)
-                .expect("fragment sized for the alternative-action data");
+            words[ix] = crate::copy_struct(term, &mut fragment, size);
         }
         debug_assert_eq!(crate::raw::message_fragment_used_size(header.as_ptr()), usz);
         crate::raw::message_fragment_set_used_size(header.as_ptr(), usz);

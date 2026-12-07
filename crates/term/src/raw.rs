@@ -625,7 +625,7 @@ pub fn copy_shallow_x<H: HeapAlloc + ?Sized>(
     block: &[u64],
     hpp: &mut *mut u64,
     dst: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     let mut tp = block.as_ptr();
     let end = tp.wrapping_add(block.len());
     let mut hp = *hpp;
@@ -661,7 +661,7 @@ pub fn copy_shallow_x<H: HeapAlloc + ?Sized>(
                         // Binary its owner list retains; the token goes straight to `dst`.
                         unsafe {
                             let (ptr, flags, overhead, owner) =
-                                crate::bits::clone_binary_owner(Term::from_ptr(tp.cast_mut(), 2))?;
+                                crate::bits::clone_binary_owner(Term::from_ptr(tp.cast_mut(), 2));
                             crate::bits::retain_cloned_binary_owner(
                                 dst, hp, ptr, flags, overhead, owner,
                             );
@@ -690,7 +690,7 @@ pub fn copy_shallow_x<H: HeapAlloc + ?Sized>(
         hp = hp.wrapping_add(1);
     }
     *hpp = hp;
-    Ok(Term(root.0.wrapping_add(offset)))
+    Term(root.0.wrapping_add(offset))
 }
 
 /// `br->val` of an off-heap bitstring: the address of its `Binary`, read without taking a

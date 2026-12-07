@@ -801,7 +801,6 @@ fn process_info_extra(
         info_produce(factory, p, *reserve, words, |block| {
             block.copy_struct(extra, words)
         })
-        .expect("process_info reserves the words it builds")
     } else {
         extra
     }
@@ -901,7 +900,7 @@ fn process_info_aux(
             let value = if words == 0 {
                 value
             } else {
-                block.copy_struct(value, words)?
+                block.copy_struct(value, words)
             };
             Ok::<_, TermError>((block.tuple2(PI_ARGS[9].atom, extra), value))
         })
@@ -1010,7 +1009,6 @@ fn process_info_aux(
                 info_produce(factory, p, *reserve, words, |block| {
                     block.copy_struct(leader, words)
                 })
-                .expect("process_info reserves the words it builds")
             }
         }
         6 => process_info_item_links(factory, p, reserve, info_reds),
@@ -1105,7 +1103,6 @@ fn process_info_aux(
             info_produce(factory, p, *reserve, words, |block| {
                 arinsal_term::copy_struct(token, block.heap_alloc(), words)
             })
-            .expect("process_info reserves the words it builds")
         }
         26 => suspending_term(factory, p, reserve),
         19 => Term::small(crate::trace::flags(src.read(p.process()), src.pid(p.process())) as i64)
@@ -1134,7 +1131,6 @@ fn process_info_aux(
                 info_produce(factory, p, *reserve, words, |block| {
                     block.copy_struct(parent, words)
                 })
-                .expect("process_info reserves the words it builds")
             }
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2274-2283 (ERTS_PI_IX_MAGIC_REF), OTP-29.1.1.
@@ -1188,7 +1184,7 @@ fn process_info_item_messages(
             let copied = if copy_words == 0 {
                 message
             } else {
-                block.copy_struct(message, copy_words)?
+                block.copy_struct(message, copy_words)
             };
             Ok::<_, TermError>(block.cons(copied, result))
         })
@@ -1283,9 +1279,7 @@ fn process_info_item_links(
     for pid in external {
         info_unreserve(reserve, 6);
         result = info_produce(factory, p, *reserve, 6, |block| {
-            let entity = block
-                .copy_struct(pid, 4)
-                .expect("an external PID occupies four heap words");
+            let entity = block.copy_struct(pid, 4);
             block.cons(entity, result)
         });
     }
@@ -1435,7 +1429,7 @@ fn process_info_item_monitored_by(
         result = info_produce(factory, p, *reserve, words, |block| {
             let term = match &item {
                 Item::Term(term) => *term,
-                Item::ExternalPid(pid) => block.copy_struct(*pid, 4)?,
+                Item::ExternalPid(pid) => block.copy_struct(*pid, 4),
                 Item::Magic(owner) => block.magic_ref(owner.clone()),
             };
             Ok::<_, TermError>(block.cons(term, result))
@@ -1832,12 +1826,11 @@ fn process_info_item_label(
     };
     info_produce(factory, p, reserve, words, |block| {
         if words == 0 {
-            Ok(label)
+            label
         } else {
             block.copy_struct(label, words)
         }
     })
-    .expect("process_info reserves the words it builds")
 }
 
 #[inline(never)]
@@ -2285,8 +2278,7 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
     }
     // Port of erts/emulator/beam/erl_bif_info.c:1491-1500 (erts_proc_sig_send_process_info_request,
     // then ERTS_BIF_PREP_TRAP1(erts_await_result, ref)), OTP-29.1.1.
-    let id = p.process().next_ref();
-    let reference = crate::signals::reference(p, id);
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
     crate::proc_create::raw::fetch_signals(p);
     p.msgq_set_save_end();
     let requester = p.process().self_pid().expect("running process");
@@ -2345,9 +2337,7 @@ pub(crate) fn handle_process_info(
             &mut reds,
         );
         let mut reply = info_produce(&mut factory, p, 0, 6, |block| {
-            let reference = block
-                .copy_struct(request.reference(), 3)
-                .expect("ordinary reference fits in its reservation");
+            let reference = block.copy_struct(request.reference(), 3);
             block.tuple2(reference, info)
         });
         let fragment = factory.trim_and_close(&mut reply);
@@ -2578,8 +2568,7 @@ fn suspend_core(
         atoms::FALSE
     });
     let reference = if outcome.sync {
-        let id = crate::unique::next_ref_id();
-        let reference = crate::signals::reference(p, id);
+        let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
         crate::proc_create::raw::fetch_signals(p);
         p.msgq_set_save_end();
         Some(reference)

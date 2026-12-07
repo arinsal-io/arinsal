@@ -34,11 +34,7 @@ static MISC_AUX_WORK_QUEUES: OnceLock<&'static [ErtsThrQ]> = OnceLock::new();
 /// Initialize the permanent, cache-aligned queue array and the scheduler-preferred item pool.
 // Port of erts/emulator/beam/erl_process.c:1825 (init_misc_aux_work), OTP-29.1.1.
 pub fn init_misc_aux_work(ssi: &'static [ErtsSchedulerSleepInfo], schedulers: usize) {
-    let prealloc_size = if cfg!(debug_assertions) {
-        200 / 10 + 10
-    } else {
-        200
-    };
+    let prealloc_size = 200;
     let pool = SspaPool::new(size_of::<ErtsMiscAuxWork>(), prealloc_size, schedulers)
         .expect("init_misc_aux_work runs after erts_thr_progress_init");
     assert!(MISC_AUX_WORK_PRE_ALLOC.set(pool).is_ok());
@@ -192,12 +188,11 @@ pub unsafe fn misc_aux_work_clean(tid: usize) -> (CleanState, u64) {
 mod tests {
     use super::*;
     use arinsal_erts_process::erl_poll::{
-        ErtsPollThread, PollThreadBuffers, erts_poll_init, erts_poll_wait,
+        ERTS_POLL_NO_TIMEOUT, ErtsPollThread, PollThreadBuffers, erts_poll_init, erts_poll_wait,
     };
     use std::io::ErrorKind;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     #[test]
     fn notification_pokes_once_for_each_misc_flag_transition() {
@@ -216,7 +211,7 @@ mod tests {
         let mut buffers = psi.buffers.lock().unwrap();
         let PollThreadBuffers { wait, events } = buffers.as_mut().unwrap();
         let mut poll = || {
-            erts_poll_wait(psi.kernel_pollset(), wait, Some(Duration::ZERO), events)
+            erts_poll_wait(psi.kernel_pollset(), wait, ERTS_POLL_NO_TIMEOUT, events)
                 .unwrap_err()
                 .kind()
         };

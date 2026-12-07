@@ -253,11 +253,7 @@ static XPORTS_LIST_PRE: OnceLock<SspaPool> = OnceLock::new();
 /// Initialize the scheduler-preferred storage for `ErtsXPortsList`.
 // Port of erts/emulator/beam/io.c (init_xports_list_alloc), OTP-29.1.1.
 pub fn init_xports_list_alloc(schedulers: usize) {
-    let prealloc = if cfg!(debug_assertions) {
-        50 / 10 + 10
-    } else {
-        50
-    };
+    let prealloc = 50;
     let pool = SspaPool::new(std::mem::size_of::<XPort>(), prealloc, schedulers)
         .expect("erts_init_io initializes the extra port pool");
     assert!(XPORTS_LIST_PRE.set(pool).is_ok());

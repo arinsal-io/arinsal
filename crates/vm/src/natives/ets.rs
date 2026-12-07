@@ -186,43 +186,6 @@ pub(crate) fn with_current_fixed_tables<R>(
     result
 }
 
-/// Release a detached fixation from the target's MAIN-owned fixation list.
-// Port of erts/emulator/beam/erl_db.c (erts_db_execute_free_fixation), OTP-29.1.1.
-pub(crate) fn erts_db_execute_free_fixation(
-    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    address: usize,
-) -> i32 {
-    use crate::proc_create::raw::{
-        ERTS_PSD_ETS_FIXED_TABLES, erts_psd_get_word, erts_psd_set_word,
-    };
-    let word = erts_psd_get_word(psd, ERTS_PSD_ETS_FIXED_TABLES);
-    let mut fixations = crate::raw::ets::process_fixations_from_word(word);
-    fixations.remove_address(address);
-    erts_psd_set_word(psd, ERTS_PSD_ETS_FIXED_TABLES, fixations.word());
-    1
-}
-
-/// Free each process-side node as the write-locked table destroys its fixation tree.
-// Port of erts/emulator/beam/erl_db.c (`free_fixations_op`) and erl_process.c
-// (`erts_schedule_ets_free_fixation`), OTP-29.1.1.
-pub(crate) fn free_table_fixations(
-    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    esdp: &ErtsSchedulerData,
-    current: Pid,
-    table: &mut crate::db::TableWriteGuard<'_>,
-) -> usize {
-    table.free_fixations_locked(|fixation| {
-        let pid = Pid::from_term(fixation.pid).expect("DbFixation stores a local process id");
-        if pid == current {
-            with_current_fixed_tables(psd, |process_fixations| {
-                assert!(process_fixations.remove_address(fixation.address));
-            });
-        } else {
-            crate::signals::erts_schedule_ets_free_fixation(esdp, pid, fixation.address);
-        }
-    })
-}
-
 /// Return the write guard when the exiting process still owns the table.
 // Port of erts/emulator/beam/erl_db.c (give_away_to_heir), OTP-29.1.1.
 pub(crate) fn give_away_to_heir<'a>(
@@ -437,38 +400,4 @@ pub(crate) fn continue_busy_table(
     let finished = table.continue_busy(&mut reds);
     bump_direct(p, if finished { initial - reds } else { isize::MAX });
     finished
-}
-
-/// Fix a table for `caller`, stamping the first fixation with the current times.
-///
-/// Port of erts/emulator/beam/erl_db.c, fix_table_locked, OTP-29.1.1.
-pub(crate) fn fix_table(
-    p: &mut crate::CP<'_>,
-    table: &TableReadGuard<'_>,
-    common: &crate::db::DbTableCommon,
-    caller: Term,
-) -> Result<(), EtsError> {
-    let inserted = with_current_fixed_tables(p.process().psd(), |fixations| {
-        crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-            table.fix_table_locked(common, caller, esdp, fixations)
-        })
-        .expect("ETS fixation runs on a scheduler")
-    })?;
-    if inserted {
-        p.heap_mut()
-            .set_flag(arinsal_term::pflags::F_USING_DB, true);
-    }
-    Ok(())
-}
-
-// Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
-pub(crate) fn unfix_table_locked(
-    table: &mut TableGuard<'_>,
-    caller: Term,
-    p: &mut crate::db::raw::ProcessFixations,
-) -> Result<(), EtsError> {
-    match table {
-        TableGuard::Read(table) => table.unfix_table_for_shared(caller, p),
-        TableGuard::Write(table) => table.unfix_table_write_locked(caller, p),
-    }
 }

@@ -4,17 +4,15 @@
 use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::{MagicBin, Term, cmp};
 
-use crate::db::db_alloc::{erts_db_alloc, ets_misc_mem_add};
-use crate::db::flxctr::FlxCtr;
-use crate::db::{DbTableCommon, FixationState, TableWriteGuard, Tid, db_lock_free};
+use crate::db::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, ets_misc_mem_add};
+use crate::db::{DbTableCommon, FixationState, TableWriteGuard, db_lock_free};
 
-pub(in crate::db) struct FixationGuard<'a> {
+pub(crate) struct FixationGuard<'a> {
     state: &'a mut FixationState,
     _lock: Option<EthrMutexGuard<'a>>,
 }
@@ -30,7 +28,7 @@ pub(in crate::db) fn db_init_fixlock() -> MaybeUninit<ErtsMtx> {
 
 impl DbTableCommon {
     // Port of erts/emulator/beam/erl_db.c (fix_table_locked), OTP-29.1.1.
-    pub(in crate::db) fn lock_fixation(&self) -> FixationGuard<'_> {
+    pub(crate) fn lock_fixation(&self) -> FixationGuard<'_> {
         let lock = if db_lock_free() {
             None
         } else {
@@ -54,7 +52,7 @@ impl DbTableCommon {
 
 impl TableWriteGuard<'_> {
     // Port of erts/emulator/beam/erl_db.c (free_fixations_locked), OTP-29.1.1.
-    pub(in crate::db) fn fixation_mut(&mut self) -> &mut FixationState {
+    pub(crate) fn fixation_mut(&mut self) -> &mut FixationState {
         // SAFETY: this exclusive table lock excludes fixation operations by other threads.
         unsafe { &mut *self.common().fixation.get() }
     }
@@ -76,7 +74,7 @@ impl std::ops::DerefMut for FixationGuard<'_> {
 
 /// One `DbFixation`, linked in a table's `fixing_procs` tree and a process's PSD list.
 #[repr(C)]
-pub(in crate::db) struct DbFixation {
+pub(crate) struct DbFixation {
     pid: Term,
     table: MagicBin,
     count: usize,
@@ -89,11 +87,100 @@ pub(in crate::db) struct DbFixation {
 }
 
 /// `sizeof(DbFixation)`, the bytes charged to the table counter and to the misc ETS memory.
-pub(in crate::db) const SIZEOF_DB_FIXATION: usize = size_of::<DbFixation>();
+pub(crate) const SIZEOF_DB_FIXATION: usize = size_of::<DbFixation>();
 
-/// `erts_free(ERTS_ALC_T_DB_FIXATION, fix)` and `ERTS_ETS_MISC_MEM_ADD(-sizeof(DbFixation))`,
-/// after the node's table reference is released as `erts_bin_release(fix->tabs.btid)`. `node`
-/// is an unlinked `DbFixation` from [`FixingProcs::fix`] that no other path frees.
+impl DbFixation {
+    /// `erts_db_alloc(ERTS_ALC_T_DB_FIXATION, tb, sizeof(DbFixation))`, `ERTS_ETS_MISC_MEM_ADD`
+    /// and the field setup of `fix_table_locked`: `fix->tabs.btid = tb->common.btid` with its
+    /// `erts_refc_inc(&btid->intern.refc, 2)`, `fix->procs.p`, `fix->counter = 1`.
+    // Port of erts/emulator/beam/erl_db.c (fix_table_locked), OTP-29.1.1.
+    pub(crate) fn alloc(common: &DbTableCommon, pid: Term) -> NonNull<DbFixation> {
+        let node = erts_db_alloc(
+            ErtsAlcType::DB_FIXATION,
+            &common.counters,
+            SIZEOF_DB_FIXATION,
+        )
+        .cast::<DbFixation>();
+        ets_misc_mem_add(SIZEOF_DB_FIXATION as isize);
+        // SAFETY: the allocation has the size and word alignment of `DbFixation` and is unpublished.
+        unsafe {
+            node.as_ptr().write(DbFixation {
+                pid,
+                table: super::TableBtid::new(&common.btid).retain(),
+                count: 1,
+                parent: std::ptr::null_mut(),
+                left: std::ptr::null_mut(),
+                right: std::ptr::null_mut(),
+                red: true,
+                tabs_prev: std::ptr::null_mut(),
+                tabs_next: std::ptr::null_mut(),
+            });
+        }
+        node
+    }
+
+    /// `erts_bin_release(fix->tabs.btid)`, `erts_db_free(ERTS_ALC_T_DB_FIXATION, tb, fix,
+    /// sizeof(DbFixation))` and `ERTS_ETS_MISC_MEM_ADD(-sizeof(DbFixation))`.
+    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked, free_fixations_op), OTP-29.1.1.
+    pub(crate) fn db_free(common: &DbTableCommon, node: NonNull<DbFixation>) {
+        erts_db_alc_mem_update(&common.counters, SIZEOF_DB_FIXATION, 0);
+        free_fixation(node.as_ptr());
+    }
+
+    /// `ERTS_DB_ALC_MEM_UPDATE_(tb, sizeof(DbFixation), 0)`: the table gives up the node's bytes
+    /// while another process still owns the allocation.
+    // Port of erts/emulator/beam/erl_db.c (free_fixations_op, proc_cleanup_fixed_table),
+    // OTP-29.1.1.
+    pub(crate) fn mem_update_free(common: &DbTableCommon) {
+        erts_db_alc_mem_update(&common.counters, SIZEOF_DB_FIXATION, 0);
+    }
+
+    /// `erts_bin_release(fix->tabs.btid)`, `erts_free(ERTS_ALC_T_DB_FIXATION, fix)` and
+    /// `ERTS_ETS_MISC_MEM_ADD(-sizeof(DbFixation))` of a node the table no longer accounts for.
+    // Port of erts/emulator/beam/erl_db.c (erts_db_execute_free_fixation,
+    // proc_cleanup_fixed_table), OTP-29.1.1.
+    pub(crate) fn free_detached(node: NonNull<DbFixation>) {
+        free_fixation(node.as_ptr());
+    }
+
+    /// `fix->procs.p->common.id`.
+    pub(crate) fn pid(node: NonNull<DbFixation>) -> Term {
+        // SAFETY: a fixation node stays allocated while it is linked in a table tree or
+        // process list, and its pid never changes.
+        unsafe { (*node.as_ptr()).pid }
+    }
+
+    /// `fix->tabs.btid`: the table the node fixates, as the owner of a new reference.
+    pub(crate) fn btid(node: NonNull<DbFixation>) -> MagicBin {
+        // SAFETY: the node is allocated; the table reference it holds is released only by free.
+        unsafe { (*node.as_ptr()).table.clone() }
+    }
+
+    /// `++(fix->counter)`; the caller holds the table's fixation lock.
+    pub(crate) fn counter_inc(node: NonNull<DbFixation>) {
+        // SAFETY: the fixation lock (or the sole normal scheduler) protects the counter.
+        unsafe { (*node.as_ptr()).count += 1 };
+    }
+
+    /// `--(fix->counter)`, returning the new value; the caller holds the fixation lock.
+    pub(crate) fn counter_dec(node: NonNull<DbFixation>) -> usize {
+        // SAFETY: the fixation lock (or the sole normal scheduler) protects the counter.
+        unsafe {
+            (*node.as_ptr()).count -= 1;
+            (*node.as_ptr()).count
+        }
+    }
+
+    /// `diff = -fix->counter; fix->counter = 0`, returning the old counter.
+    pub(crate) fn counter_clear(node: NonNull<DbFixation>) -> usize {
+        // SAFETY: the table lock protects the counter of a node still in its tree.
+        unsafe { std::mem::replace(&mut (*node.as_ptr()).count, 0) }
+    }
+}
+
+/// `erts_bin_release(fix->tabs.btid)`, `erts_free(ERTS_ALC_T_DB_FIXATION, fix)` and
+/// `ERTS_ETS_MISC_MEM_ADD(-sizeof(DbFixation))`. `node` is an unlinked `DbFixation` that no
+/// other path frees.
 // Port of erts/emulator/beam/erl_db.c (erts_db_execute_free_fixation), OTP-29.1.1.
 fn free_fixation(node: *mut DbFixation) {
     // SAFETY: the callers own the unlinked allocation and its initialized fields.
@@ -129,8 +216,14 @@ impl ProcessFixations {
         self.0 as usize
     }
 
+    /// `erts_psd_get(p, ERTS_PSD_ETS_FIXED_TABLES)`: the first node of the process list.
+    pub(crate) fn first(&self) -> Option<NonNull<DbFixation>> {
+        NonNull::new(self.0)
+    }
+
     /// Insert a new node into the process's circular fixation list.
-    pub(in crate::db) fn insert(&mut self, node: NonNull<DbFixation>) {
+    // Port of erts/emulator/beam/erl_db.c (fixed_tabs_insert), OTP-29.1.1.
+    pub(crate) fn fixed_tabs_insert(&mut self, node: NonNull<DbFixation>) {
         let node = node.as_ptr();
         // SAFETY: `node` is a live fixation allocation and the PSD head is protected by its main lock.
         unsafe {
@@ -149,71 +242,11 @@ impl ProcessFixations {
         }
     }
 
-    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
-    pub(in crate::db) fn unfix(&mut self, node: NonNull<DbFixation>) {
-        // SAFETY: the table tree unlinked this live node. The current process main lock
-        // protects its process list, where it stays linked until this call.
-        unsafe { self.remove_node(node.as_ptr()) };
-    }
-
-    /// Remove and free one node by its table identity; a concurrent exit may already have done it.
-    pub fn remove_table(&mut self, tid: &Tid) -> bool {
-        // SAFETY: the process main lock protects every link; each linked node remains allocated
-        // until it is removed from this list.
-        unsafe {
-            let mut node = self.0;
-            if node.is_null() {
-                return false;
-            }
-            loop {
-                let next = (*node).tabs_next;
-                let same_table = MagicBin::ptr_eq(&(*node).table, &tid.0.0);
-                if same_table {
-                    self.remove_node(node);
-                    return true;
-                }
-                if next == self.0 {
-                    return false;
-                }
-                node = next;
-            }
-        }
-    }
-
-    /// Remove one node from the process list and release its allocation.
-    pub fn remove_first(&mut self) {
-        assert!(!self.0.is_null());
-        // SAFETY: the process main lock protects the head and its links.
-        unsafe { self.remove_node(self.0) };
-    }
-
-    /// Unlink the first process node while leaving its allocation for table cleanup.
-    pub(in crate::db) fn take_first(&mut self) -> Option<FixationInfo> {
-        if self.0.is_null() {
-            return None;
-        }
-        // SAFETY: the process main lock protects the list and its linked allocations.
-        unsafe {
-            let node = self.0;
-            let info = FixationInfo {
-                table: (*node).table.clone(),
-                address: node as usize,
-            };
-            self.unlink_node(node);
-            Some(info)
-        }
-    }
-
-    unsafe fn remove_node(&mut self, node: *mut DbFixation) {
+    /// Unlink one node from the process list, leaving its allocation to the caller.
+    // Port of erts/emulator/beam/erl_db.c (fixed_tabs_delete), OTP-29.1.1.
+    pub(crate) fn fixed_tabs_delete(&mut self, node: NonNull<DbFixation>) {
+        let node = node.as_ptr();
         // SAFETY: the caller holds the process main lock and `node` is linked in this list.
-        unsafe {
-            self.unlink_node(node);
-            free_fixation(node);
-        }
-    }
-
-    unsafe fn unlink_node(&mut self, node: *mut DbFixation) {
-        // SAFETY: caller holds the process main lock and `node` is in this list.
         unsafe {
             let next = (*node).tabs_next;
             let prev = (*node).tabs_prev;
@@ -231,29 +264,6 @@ impl ProcessFixations {
             (*node).tabs_next = std::ptr::null_mut();
         }
     }
-
-    /// Remove a detached table node by the pointer carried in its ETS free-fixation task.
-    pub fn remove_address(&mut self, address: usize) -> bool {
-        // SAFETY: the task carries an address formerly linked in this process list. We compare
-        // the address before dereferencing, so process-exit cleanup may already have freed it.
-        unsafe {
-            let mut node = self.0;
-            if node.is_null() {
-                return false;
-            }
-            loop {
-                let next = (*node).tabs_next;
-                if node as usize == address {
-                    self.remove_node(node);
-                    return true;
-                }
-                if next == self.0 {
-                    return false;
-                }
-                node = next;
-            }
-        }
-    }
 }
 
 impl Default for ProcessFixations {
@@ -262,21 +272,8 @@ impl Default for ProcessFixations {
     }
 }
 
-/// The process-side view of the first `DbFixation` node.
-pub(in crate::db) struct FixationInfo {
-    pub(in crate::db) table: MagicBin,
-    pub(in crate::db) address: usize,
-}
-
-/// A table deletion work item equivalent to the pointer in `ERTS_PSTT_ETS_FREE_FIXATION`.
-#[derive(Clone, Copy)]
-pub struct DetachedFixation {
-    pub pid: Term,
-    pub address: usize,
-}
-
 /// The root of a table's `fixing_procs` red-black tree.
-pub(in crate::db) struct FixingProcs {
+pub(crate) struct FixingProcs {
     root: *mut DbFixation,
 }
 
@@ -285,74 +282,34 @@ unsafe impl Send for FixingProcs {}
 
 impl FixingProcs {
     /// Whether no process owns a fixation node.
-    pub(in crate::db) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.root.is_null()
     }
 
-    pub(in crate::db) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             root: std::ptr::null_mut(),
         }
     }
 
-    /// Increment the process's fixation, returning a fresh node for the process list.
-    pub(in crate::db) fn fix(
-        &mut self,
-        pid: Term,
-        table: super::TableBtid,
-        counters: &FlxCtr,
-    ) -> Option<NonNull<DbFixation>> {
-        if let Some(node) = self.lookup(pid) {
-            // SAFETY: the tree root and node links are protected by the table lock.
-            unsafe { (*node).count += 1 };
-            return None;
-        }
-        let node = erts_db_alloc(ErtsAlcType::DB_FIXATION, counters, SIZEOF_DB_FIXATION)
-            .cast::<DbFixation>();
-        ets_misc_mem_add(SIZEOF_DB_FIXATION as isize);
-        // SAFETY: the allocation has the size and word alignment of `DbFixation` and is unpublished.
-        unsafe {
-            node.as_ptr().write(DbFixation {
-                pid,
-                table: table.retain(),
-                count: 1,
-                parent: std::ptr::null_mut(),
-                left: std::ptr::null_mut(),
-                right: std::ptr::null_mut(),
-                red: true,
-                tabs_prev: std::ptr::null_mut(),
-                tabs_next: std::ptr::null_mut(),
-            });
-        }
+    /// `fixing_procs_rbt_insert(&tb->common.fixing_procs, fix)`.
+    pub(crate) fn fixing_procs_rbt_insert(&mut self, node: NonNull<DbFixation>) {
         self.insert_node(node.as_ptr());
-        Some(node)
     }
 
-    /// Decrement one fixation and unlink the process node when its count reaches zero.
-    pub(in crate::db) fn unfix(
-        &mut self,
-        pid: Term,
-        fixed: &AtomicUsize,
-    ) -> Option<NonNull<DbFixation>> {
-        let node = self.lookup(pid)?;
-        fixed.fetch_sub(1, Ordering::AcqRel);
-        // SAFETY: the fixation lock (or the sole normal scheduler) protects the tree and count.
-        unsafe {
-            (*node).count -= 1;
-            if (*node).count == 0 {
-                self.delete_node(node);
-                return NonNull::new(node);
-            }
-        }
-        None
+    /// `fixing_procs_rbt_delete(&tb->common.fixing_procs, fix)`.
+    pub(crate) fn fixing_procs_rbt_delete(&mut self, node: NonNull<DbFixation>) {
+        // SAFETY: the caller holds the table's fixation lock and `node` is in this tree.
+        unsafe { self.delete_node(node.as_ptr()) };
     }
 
-    // Port of erts/emulator/beam/erl_rbtree.h (foreach_destroy, foreach_unordered__) and
-    // erl_db.c (free_fixations_op), OTP-29.1.1.
-    pub(in crate::db) fn foreach_destroy(
+    /// `fixing_procs_rbt_foreach_destroy` of `free_fixations_locked`: visit every node, leaves
+    /// first, after it was unlinked from the tree. `visit` takes over each node.
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_destroy, foreach_unordered__),
+    // OTP-29.1.1.
+    pub(crate) fn fixing_procs_rbt_foreach_destroy(
         &mut self,
-        fixed: &AtomicUsize,
-        mut visit: impl FnMut(DetachedFixation),
+        mut visit: impl FnMut(NonNull<DbFixation>),
     ) {
         let mut node = self.root;
         self.root = std::ptr::null_mut();
@@ -376,19 +333,14 @@ impl FixingProcs {
                         (*parent).right = std::ptr::null_mut();
                     }
                 }
-                fixed.fetch_sub((*node).count, Ordering::AcqRel);
-                (*node).count = 0;
-                visit(DetachedFixation {
-                    pid: (*node).pid,
-                    address: node as usize,
-                });
+                visit(NonNull::new_unchecked(node));
                 node = parent;
             }
         }
     }
 
-    /// Find a process node in the table's tree.
-    fn lookup(&self, pid: Term) -> Option<*mut DbFixation> {
+    /// `fixing_procs_rbt_lookup(tb->common.fixing_procs, p)`: find a process node in the tree.
+    pub(crate) fn fixing_procs_rbt_lookup(&self, pid: Term) -> Option<NonNull<DbFixation>> {
         // SAFETY: the table lock protects every node reached from the root.
         unsafe {
             let mut node = self.root;
@@ -396,30 +348,11 @@ impl FixingProcs {
                 match cmp(pid, (*node).pid) {
                     res if res < 0 => node = (*node).left,
                     res if res > 0 => node = (*node).right,
-                    _ => return Some(node),
+                    _ => return NonNull::new(node),
                 }
             }
         }
         None
-    }
-
-    /// Remove a process-exit node from the tree after its PSD link was cleared.
-    pub(in crate::db) fn cleanup_exit(&mut self, address: usize, fixed: &AtomicUsize) {
-        // SAFETY: the caller holds the table lock; a live tree node remains allocated until this
-        // operation removes it.
-        unsafe {
-            let node = address as *mut DbFixation;
-            fixed.fetch_sub((*node).count, Ordering::AcqRel);
-            (*node).count = 0;
-            self.delete_node(node);
-        }
-    }
-
-    /// Free a node removed from the table tree by `foreach_destroy`.
-    pub(in crate::db) fn free_detached(address: usize) {
-        // `foreach_destroy` removed this allocation from the table tree and exactly one process
-        // cleanup or free-fixation task owns its deallocation.
-        free_fixation(address as *mut DbFixation);
     }
 
     /// Visit each process fixation while the caller holds the fixation lock.
@@ -459,7 +392,7 @@ impl FixingProcs {
     }
 
     fn insert_node(&mut self, node: *mut DbFixation) {
-        // SAFETY: the table lock protects the root, and `node` is a fresh Box allocation.
+        // SAFETY: the table lock protects the root, and `node` is a fresh `erts_db_alloc` allocation.
         unsafe {
             let mut parent = std::ptr::null_mut();
             let mut cursor = self.root;

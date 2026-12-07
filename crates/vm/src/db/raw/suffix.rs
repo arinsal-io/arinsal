@@ -94,7 +94,7 @@ impl DbTable {
 
     /// `IS_HASH_TABLE(tb->common.type)`: the `hash` member is the live one.
     #[inline(always)]
-    pub(in crate::db) fn is_hash_table(&self) -> bool {
+    pub(crate) fn is_hash_table(&self) -> bool {
         self.common().r#type & (DB_ORDERED_SET | DB_CA_ORDERED_SET) == 0
     }
 

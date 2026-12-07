@@ -397,12 +397,24 @@ pub(super) fn mutex_unlock(mtx: *mut libc::pthread_mutex_t) {
     assert_eq!(rc, 0, "pthread_mutex_unlock");
 }
 
-/// Wait on the fallback set's `pollfd` array: `poll(2)`, the `ERTS_USE_POLL` fallback.
+/// Wait on the fallback set's `pollfd` array with `ppoll(2)` (`ERTS_POLL_USE_POLL` with
+/// `HAVE_PPOLL`, nanosecond timeout).
+// Port of erts/emulator/sys/common/erl_poll.c (check_fd_events, ppoll), OTP-29.1.1.
 #[cfg(not(target_os = "macos"))]
-pub(super) fn poll(fds: *mut libc::pollfd, nfds: libc::nfds_t, timeout: i32) -> i32 {
+pub(super) fn ppoll(
+    fds: *mut libc::pollfd,
+    nfds: libc::nfds_t,
+    timeout: Option<&rustix::event::Timespec>,
+) -> i32 {
+    let ts = timeout.map(|t| libc::timespec {
+        tv_sec: t.tv_sec as _,
+        tv_nsec: t.tv_nsec as _,
+    });
+    let tsp = ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     // SAFETY: `fds` is the live `poll_fds` array of length `nfds`, not mutated by other
-    // threads while the waiter is in `poll` (updates only enqueue and write the wake pipe).
-    unsafe { libc::poll(fds, nfds, timeout) }
+    // threads while the waiter is in `ppoll` (updates only enqueue and write the wake pipe);
+    // `tsp` is null or points at `ts`, alive for the call; a null sigmask keeps the mask.
+    unsafe { libc::ppoll(fds, nfds, tsp, std::ptr::null()) }
 }
 
 /// Wait on the fallback set's `pollfd` array with `select(2)`. erts builds the Darwin fallback
@@ -412,11 +424,7 @@ pub(super) fn poll(fds: *mut libc::pollfd, nfds: libc::nfds_t, timeout: i32) -> 
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait and check_fd_events, select),
 // OTP-29.1.1.
 #[cfg(target_os = "macos")]
-pub(super) fn select_poll(fds: &mut [libc::pollfd], timeout: i32) -> i32 {
-    let timeout = (timeout >= 0).then(|| Timespec {
-        tv_sec: (timeout / 1000).into(),
-        tv_nsec: ((timeout % 1000) * 1_000_000).into(),
-    });
+pub(super) fn select_poll(fds: &mut [libc::pollfd], timeout: Option<Timespec>) -> i32 {
     for pollfd in fds.iter_mut() {
         pollfd.revents = 0;
     }

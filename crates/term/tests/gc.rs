@@ -192,9 +192,7 @@ fn gc_moves_a_heap_frag_message_onto_the_heap_and_roots_it() {
 
 #[test]
 fn magic_reference_survives_copy_and_gc_then_releases() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(DropCounter(count.clone()));
     let mut source = VecHeap::new();
@@ -216,9 +214,7 @@ fn magic_reference_survives_copy_and_gc_then_releases() {
 
 #[test]
 fn magic_reference_is_freed_with_its_last_reference() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     let count = Arc::new(AtomicUsize::new(0));
     let mut heap = ProcessHeap::with_words(1 << 16);
     let mut ids = Vec::new();
@@ -236,9 +232,7 @@ fn magic_reference_is_freed_with_its_last_reference() {
 
 #[test]
 fn magic_reference_stays_alive_while_any_heap_holds_it() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(DropCounter(count.clone()));
     let id = owner.id();
@@ -258,9 +252,7 @@ fn magic_reference_stays_alive_while_any_heap_holds_it() {
 
 #[test]
 fn collections_with_many_live_magic_references_stay_linear() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     // A mailbox of messages carrying sockets keeps thousands of magic references live; each
     // collection used to search the owner list once per live reference.
     let count = Arc::new(AtomicUsize::new(0));
@@ -300,9 +292,7 @@ arinsal_term::magic_payload!(ExternalPayload => destroy_external_payload);
 // count keeps the resource's bytes alive through a copy and a collection.
 #[test]
 fn resource_binary_keeps_magic_binary_through_copy_and_gc() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(ExternalPayload {
         bytes: vec![1, 2, 3].into_boxed_slice(),

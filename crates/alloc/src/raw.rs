@@ -703,7 +703,7 @@ pub unsafe fn erts_magic_binary_free(bp: std::ptr::NonNull<u64>) {
             base.add(MAGIC_ATYPE_OFFSET).cast::<u32>().read(),
         )
     };
-    crate::magic_ref::erts_magic_ref_remove_bin(crate::magic_ref::refn_key(refn));
+    crate::magic_ref::erts_magic_ref_remove_bin(refn);
     let alloc_type =
         crate::typed::ErtsAlcType::from_number(atype).expect("magic binary allocation type");
     crate::typed::erts_free(alloc_type, bp.cast());
@@ -937,6 +937,24 @@ impl OwnedBinaryRef {
         };
         // SAFETY: the forwarded contract keeps the header and its payload live.
         Self::from_owned_view(unsafe { BinaryView::from_header(header, words) })
+    }
+
+    /// `erts_refc_inc(&bin->intern.refc, 2)`: one more count on the `Binary` a live BinRef
+    /// names, owned by the returned reference. The live BinRef already holds a count, so the
+    /// increment cannot meet a released Binary.
+    ///
+    /// # Safety
+    /// `header` is a live ordinary, driver or magic `Binary` that a live BinRef retains.
+    // Port of erts/emulator/beam/copy.c (copy_struct_x, copy_shallow_x, copy_shared_perform:
+    // the BIN_REF case), OTP-29.1.1.
+    #[inline]
+    pub unsafe fn inc_from_header(header: *const u64) -> Self {
+        // SAFETY: the caller supplies a live Binary header; word two is `intern.refc`.
+        let refc = unsafe { &*header.add(2).cast::<AtomicU64>() };
+        let previous = refc.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(previous >= 1, "erts_refc_inc on a released Binary");
+        // SAFETY: the count taken above is owned by the returned reference.
+        unsafe { Self::from_raw_held(header) }
     }
 
     /// Give up this count without releasing it: the `Binary*` a NIF `ref_bin`, an I/O vector

@@ -82,23 +82,20 @@ pub(crate) fn spawn_mfa_unscheduled(
                     group_leader,
                     &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
                     group_leader_words,
-                )
-                .expect("sized distributed child group leader");
+                );
                 let copied_args = arinsal_term::copy_struct_litopt(
                     decoded_args,
                     &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
                     arg_size,
                     &literals,
-                )
-                .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?;
+                );
                 // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process),
                 // OTP-29.1.1: copy the external parent PID onto the child heap.
                 child.heap_mut().abi.parent = arinsal_term::copy_struct(
                     parent,
                     &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
                     arinsal_term::size_object(parent),
-                )
-                .expect("copy the parent PID into the child heap");
+                );
                 // erl_create_process: every MFA starts at beam_run_process, which
                 // applies X0..X2 through the export.
                 child.start_at_run_process(module_atom, function_atom, copied_args, arity)

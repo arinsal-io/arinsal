@@ -638,7 +638,10 @@ pub(crate) fn save_gc_task(c_p: *mut Process, task: crate::SysTask, prio: crate:
 pub(crate) fn execute_free_fixation(c_p: *const Process, address: usize) -> i32 {
     // SAFETY: MAIN covers the process's fixation list slot.
     unsafe {
-        crate::natives::ets::erts_db_execute_free_fixation(&*crate::Process::psd_at(c_p), address)
+        crate::natives::erl_db::erts_db_execute_free_fixation(
+            &*crate::Process::psd_at(c_p),
+            address,
+        )
     }
 }
 

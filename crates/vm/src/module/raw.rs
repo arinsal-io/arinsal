@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::ethread::ErtsRwMtx;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{Atom, HashEntry, HashFunctions, HashValue, IndexEntry, IndexSlot, IndexTable};
 
 use super::{Module, ModuleInstance};
@@ -44,9 +44,9 @@ impl HashFunctions for ModuleFunctions {
 
     // Port of module.c (module_alloc), OTP-29.1.1.
     fn alloc(&self, atom: &Atom) -> *mut Module {
-        let ptr = AllocBlock::new(ErtsAlcType::MODULE, size_of::<Module>().div_ceil(8))
-            .expect("module allocation")
-            .into_raw()
+        let size = size_of::<Module>();
+        let ptr = erts_alloc_fnf(ErtsAlcType::MODULE, size)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MODULE, size))
             .as_ptr()
             .cast::<Module>();
         // SAFETY: this is a fresh, word-aligned allocation large enough for Module.
@@ -74,14 +74,26 @@ pub(super) fn on_load(module: &Module) -> Option<&ModuleInstance> {
     unsafe { pending.as_ref() }
 }
 
+// Port of erts/emulator/beam/beam_load.c:309 (erts_finish_loading), OTP-29.1.1.
+pub(super) fn alloc_on_load(instance: ModuleInstance) -> *mut ModuleInstance {
+    let size = size_of::<ModuleInstance>();
+    let ptr = erts_alloc_fnf(ErtsAlcType::PREPARED_CODE, size)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PREPARED_CODE, size))
+        .as_ptr()
+        .cast::<ModuleInstance>();
+    // SAFETY: this is a fresh, word-aligned allocation large enough for ModuleInstance.
+    unsafe { ptr.write(instance) };
+    ptr
+}
+
 pub(super) fn take_on_load(module: &Module) -> Option<ModuleInstance> {
     let pending = module.on_load.swap(std::ptr::null_mut(), Ordering::Relaxed);
-    if pending.is_null() {
-        return None;
-    }
+    let ptr = NonNull::new(pending)?;
     // SAFETY: only the permission holder moves the pending instance out of the selected
     // entry. Other code indexes cannot read this instance after the code barrier.
-    Some(*unsafe { Box::from_raw(pending) })
+    let instance = unsafe { ptr.as_ptr().read() };
+    erts_free(ErtsAlcType::PREPARED_CODE, ptr.cast());
+    Some(instance)
 }
 
 pub(super) fn nif(instance: &ModuleInstance) -> Option<Arc<ModuleNif>> {
@@ -288,5 +300,34 @@ mod tests {
         assert!(std::ptr::eq(staged.curr().unwrap().code(), erlang_code));
         assert!(std::ptr::eq(staged.old().unwrap().code(), internal_code));
         assert_eq!(tables.put(new, 1).slot.index(), start as i32);
+    }
+
+    #[test]
+    fn module_tables_allocate_from_ll_alloc() {
+        crate::boot::test_init_atoms();
+        let ll_before = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        let tables = ModuleTables::new();
+        let ll_after_init = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        assert!(
+            ll_after_init > ll_before,
+            "ModuleTables::new should allocate MODULE_TABLE blocks in ll_alloc"
+        );
+        assert_eq!(tables.bytes(), 0);
+
+        for i in 1..=200u32 {
+            tables.put(Atom(i), 0);
+        }
+        let ll_after_put = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
+        let delta_ll = ll_after_put - ll_after_init;
+        let reported = tables.bytes() as u64;
+        assert!(
+            delta_ll >= reported,
+            "ll_alloc delta ({delta_ll}) must cover reported module_table_sz ({reported})"
+        );
+        // Header overhead is ~8 bytes per block, well below a second copy of the table bytes.
+        assert!(
+            delta_ll < reported + reported / 4,
+            "ll_alloc delta ({delta_ll}) should not double-count module_table_sz ({reported})"
+        );
     }
 }

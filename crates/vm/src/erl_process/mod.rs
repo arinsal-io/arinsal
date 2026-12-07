@@ -77,7 +77,9 @@ pub use arinsal_drv::misc_aux_work::{
     ErtsMiscAuxWorkFunction, erts_schedule_misc_aux_work, erts_schedule_multi_misc_aux_work,
     schedule_owned,
 };
-use arinsal_erts_process::erl_poll::erts_create_pollset_thread;
+use arinsal_erts_process::erl_poll::{
+    ERTS_POLL_INF_TIMEOUT, ERTS_POLL_NO_TIMEOUT, erts_create_pollset_thread,
+};
 use arinsal_erts_process::{
     CONTEXT_REDS_SYS, DebugWaitCompleted, ErtsSchedulerData as SchedulerData, aux_work_tmo,
     erts_time2reds,
@@ -7395,16 +7397,143 @@ pub fn erts_halt(_esdp: &ErtsSchedulerData, code: i32, timeout: Option<(u64, Tim
     begin_halt(code, timeout);
 }
 
-/// Apply an msacc action on every managed thread and reply to `requester_pid` from each one.
+/// Request shared by `reply_msacc` across aux-work threads and unmanaged gather replies.
+// Port of erts/emulator/beam/erl_msacc.c:214 (ErtsMSAccReq), OTP-29.1.1.
+pub(super) struct ErtsMsAccReq {
+    pub(super) action: Option<MsAccAction>,
+    pub(super) proc: ProcRef,
+    pub(super) ref_ids: [u32; 3],
+    pub(super) req_sched: usize,
+    pub(super) refc: AtomicUsize,
+}
+
+const MSACC_STATES: [&str; 7] = [
+    "aux", "check_io", "emulator", "gc", "other", "port", "sleep",
+];
+
+// Port of erts/emulator/beam/erl_msacc.c:168 (erts_msacc_gather_stats), OTP-29.1.1.
+fn msacc_gather_stats_words(snapshot: &MsAccSnapshot, counter_values: &[i64; 7]) -> usize {
+    use crate::natives::sys::{flatmap_words, sint_words};
+    let counter_words: usize = counter_values.iter().map(|&v| sint_words(v)).sum();
+    flatmap_words(3) + sint_words(snapshot.id) + flatmap_words(7) + counter_words
+}
+
+// Port of erts/emulator/beam/erl_msacc.c:168 (erts_msacc_gather_stats), OTP-29.1.1.
+fn erts_msacc_gather_stats<H: arinsal_term::HeapAlloc + ?Sized>(
+    builder: &mut arinsal_term::TermBuilder<'_, H>,
+    snapshot: &MsAccSnapshot,
+    counter_values: &[i64; 7],
+) -> arinsal_term::Term {
+    let counter_pairs: [_; 7] = std::array::from_fn(|ix| {
+        (
+            crate::atom_cache::put(MSACC_STATES[ix]),
+            builder.int_from_i64(counter_values[ix]),
+        )
+    });
+    let counters = crate::natives::sys::bld_flatmap(builder, counter_pairs);
+    let id = builder.int_from_i64(snapshot.id);
+    crate::natives::sys::bld_flatmap(
+        builder,
+        [
+            (crate::atom_cache::put("counters"), counters),
+            (crate::atom_cache::put("id"), id),
+            (
+                crate::atom_cache::put("type"),
+                crate::atom_cache::put(&snapshot.thread_type),
+            ),
+        ],
+    )
+}
+
+/// Build one thread's msacc reply via `erts_alloc_message_heap` and queue it on the receiver.
+// Port of erts/emulator/beam/erl_msacc.c:235 (send_reply), OTP-29.1.1.
+pub(super) fn send_msacc_reply(snapshot: Option<&MsAccSnapshot>, request: &ErtsMsAccReq) {
+    const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
+    let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
+    sched_data_key::with_scheduler_data(|esdp| {
+        let current = esdp
+            .filter(|esdp| esdp.scheduler_id() == Some(request.req_sched))
+            .map(|_| request.proc.ptr().as_non_null().as_ptr());
+        let queue = |node: MessageNode, locks: ErtsProcLocks| {
+            let _ = request
+                .proc
+                .erts_queue_proc_message(locks, node.from(), node, None);
+        };
+        if let Some(snapshot) = snapshot {
+            let counter_values: [i64; 7] = snapshot
+                .counters
+                .map(|value| value.min(i64::MAX as u64) as i64);
+            let sz = REF_WORDS + 3 + msacc_gather_stats_words(snapshot, &counter_values);
+            crate::process::Message::alloc_message_heap(
+                &request.proc,
+                current,
+                from,
+                sz,
+                |hp| {
+                    let reply_ref = arinsal_term::Term::local_ref(hp, request.ref_ids);
+                    let mut builder = arinsal_term::TermBuilder::new(hp);
+                    let map = erts_msacc_gather_stats(&mut builder, snapshot, &counter_values);
+                    builder.tuple2(reply_ref, map)
+                },
+                queue,
+            );
+        } else {
+            crate::process::Message::alloc_message_heap(
+                &request.proc,
+                current,
+                from,
+                REF_WORDS,
+                |hp| arinsal_term::Term::local_ref(hp, request.ref_ids),
+                queue,
+            );
+        }
+    });
+}
+
+// Port of erts/emulator/beam/erl_msacc.c:276 (reply_msacc), OTP-29.1.1.
+pub(super) fn reply_msacc(request: &ErtsMsAccReq) {
+    if let Some(action) = request.action {
+        crate::msacc::erts_msacc_apply_current_managed(action);
+        send_msacc_reply(None, request);
+    } else {
+        let snapshot = crate::msacc::erts_msacc_gather_current_managed();
+        send_msacc_reply(Some(&snapshot), request);
+    }
+}
+
+// Port of erts/emulator/beam/erl_msacc.c:364-465 (erts_msacc_request), OTP-29.1.1.
+fn start_msacc_request(
+    p: &mut CP<'_>,
+    esdp: &ErtsSchedulerData,
+    action: Option<MsAccAction>,
+) -> (arinsal_term::Term, usize) {
+    let ref_ids = crate::unique::ordinary_ref_words(p.process().next_ref());
+    let reference =
+        arinsal_term::Term::local_ref(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()), ref_ids);
+    let managed = ssi::erts_no_aux_work_threads() as usize;
+    let request = ErtsMsAccReq {
+        action,
+        proc: erts_current_proc_ref(esdp),
+        ref_ids,
+        req_sched: esdp
+            .scheduler_id()
+            .expect("msacc request runs on a normal scheduler"),
+        refc: AtomicUsize::new(managed),
+    };
+    let threads = msacc_request_raw::request(request);
+    (reference, threads)
+}
+
+/// Apply an msacc action on every managed and unmanaged thread and reply to `p` from each
+/// managed thread.
 ///
 /// Returns `None` for a double enable or double disable, as `THE_NON_VALUE`.
 // Port of erts/emulator/beam/erl_msacc.c:342 (`erts_msacc_request`), OTP-29.1.1.
 pub fn erts_msacc_request(
+    p: &mut CP<'_>,
     esdp: &ErtsSchedulerData,
-    requester_pid: Pid,
     action: MsAccAction,
-    make_reply: impl Fn() -> MessageNode + Send + Sync + 'static,
-) -> Option<usize> {
+) -> Option<(arinsal_term::Term, usize)> {
     // Port of erl_msacc.c:356-361: double enable/disable uses the requester's TSD,
     // not `erts_msacc_enabled`.
     let msacc = crate::msacc::erts_msacc_tsd();
@@ -7413,26 +7542,19 @@ pub fn erts_msacc_request(
         MsAccAction::Disable if !msacc => return None,
         _ => {}
     }
-    let threads =
-        msacc_request_raw::request(esdp, requester_pid, Some(action), move |_| make_reply());
+    let (reference, threads) = start_msacc_request(p, esdp, Some(action));
     match action {
         MsAccAction::Enable => crate::msacc::erts_msacc_set_enabled(true),
         MsAccAction::Disable => crate::msacc::erts_msacc_set_enabled(false),
         MsAccAction::Reset => {}
     }
-    Some(threads)
+    Some((reference, threads))
 }
 
 /// Gather counters and send one reply from each managed and unmanaged thread.
-// Port of erts/emulator/beam/erl_msacc.c:329 (`erts_msacc_request`, ERTS_MSACC_GATHER), OTP-29.1.1.
-pub fn erts_msacc_gather(
-    esdp: &ErtsSchedulerData,
-    requester_pid: Pid,
-    make_reply: impl Fn(MsAccSnapshot) -> MessageNode + Send + Sync + 'static,
-) -> usize {
-    msacc_request_raw::request(esdp, requester_pid, None, move |snapshot| {
-        make_reply(snapshot.expect("a gather reply has a snapshot"))
-    })
+// Port of erts/emulator/beam/erl_msacc.c:342 (`erts_msacc_request`, ERTS_MSACC_GATHER), OTP-29.1.1.
+pub fn erts_msacc_gather(p: &mut CP<'_>, esdp: &ErtsSchedulerData) -> (arinsal_term::Term, usize) {
+    start_msacc_request(p, esdp, None)
 }
 
 /// Cancel the exiting process's BIF timers by destroying its intrusive tree in place.
@@ -10246,10 +10368,8 @@ fn erts_schedule(
         // Port of erts/emulator/beam/erl_process.c:9812-9822 (check_activities_to_run:
         // check_balance and immigrate), OTP-29.1.1.
         if own_rq.check_balance_reds.load(Ordering::Relaxed) <= 0 {
-            // check_balance unlocks the run queue while it computes.
-            rq.unlock();
-            balance::check_balance(own_rq);
-            rq.lock();
+            // Entered and left with rq locked; it unlocks rq only when it does the check.
+            balance::check_balance(&mut rq);
         }
         let path = balance::migration_path_managed(id);
         if path.flags & balance::IMMIGRATE_QMASK != 0 {
@@ -10360,7 +10480,7 @@ fn erts_schedule(
                         rq.unlock();
                         erts_check_io(
                             esdp.ssi.poll_thread().expect("scheduler poll thread"),
-                            Some(Duration::ZERO),
+                            ERTS_POLL_NO_TIMEOUT,
                             false,
                         );
                         poll_timers(esdp, true);
@@ -10372,7 +10492,7 @@ fn erts_schedule(
                     // Port of erts/emulator/beam/erl_process.c:9973-9974 (`if (flags &
                     // ERTS_RUNQ_FLG_MISC_OP) exec_misc_ops(rq)`), OTP-29.1.1.
                     if own_rq.misc_ops_pending() {
-                        let ops = rq.locked().detach_misc_ops(run_queue::MISC_OPS_PER_PASS);
+                        let ops = rq.locked().detach_misc_ops(run_queue::ERTS_MAX_MISC_OPS);
                         if ops.is_some() {
                             rq.unlock();
                             run_queue::raw::execute_misc_ops(ops);
@@ -10687,12 +10807,10 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
                 if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
                     flgs = ssi::sched_set_sleeptype(ssi, ssi::ERTS_SSI_FLG_POLL_SLEEPING);
                     if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
-                        current_time = scheduler_time(esdp, true);
                         erts_check_io(
                             ssi.poll_thread().expect("scheduler poll thread"),
-                            Some(Duration::from_nanos(
-                                timeout_time.saturating_sub(current_time),
-                            )),
+                            // The i64 from check_next_timeout_time, round-tripped.
+                            timeout_time as i64,
                             false,
                         );
                         current_time = scheduler_time(esdp, true);
@@ -11064,7 +11182,7 @@ fn aux_thread_loop(tid: usize, id: usize) -> ! {
                 if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
                     let flgs = ssi::sched_set_sleeptype(ssi, ssi::ERTS_SSI_FLG_POLL_SLEEPING);
                     if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
-                        erts_check_io(psi, None, false);
+                        erts_check_io(psi, ERTS_POLL_INF_TIMEOUT, false);
                     }
                 }
             }

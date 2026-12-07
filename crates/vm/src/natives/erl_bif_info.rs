@@ -931,8 +931,7 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
 // Port of erts/emulator/beam/erl_process.c:1459 (erts_system_check_request) and
 // erl_bif_info.c:4952-4956 (`BIF_TRAP1(gather_system_check_res_trap, …)`), OTP-29.1.1.
 fn erts_system_check_request(p: &mut crate::CP<'_>) -> Term {
-    let id = p.process().next_ref();
-    let reference = crate::signals::reference(p, id);
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
     let owned =
         arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
     crate::erts_proc_sched_data(p, |_, esdp| {

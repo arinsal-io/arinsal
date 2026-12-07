@@ -397,7 +397,7 @@ impl CATree {
         key: Term,
         compressed: bool,
         new_only: bool,
-    ) -> Result<bool, EtsError> {
+    ) -> bool {
         let (found, mut root) = self.find_wlock_valid_base_node(key);
         let result = put_tree_term(
             &common.counters,
@@ -407,10 +407,10 @@ impl CATree {
             common.keypos as usize,
             compressed,
             new_only,
-        )
-        .map(|result| self.account_insert(common, result));
+        );
+        let inserted = self.account_insert(common, result);
         self.adapt(common, found, root);
-        result
+        inserted
     }
 
     fn account_insert(&self, common: &DbTableCommon, result: InsertResult) -> bool {
@@ -451,10 +451,9 @@ impl CATree {
         update: &mut crate::db::DbUpdateTerm,
         ok: bool,
         tb: &DbTable,
-    ) -> Result<(), EtsError> {
-        let ((found, root), result) = handle.finalize_common(update, ok, tb);
+    ) {
+        let (found, root) = handle.finalize_common(update, ok, tb);
         self.adapt(common, found, root);
-        result
     }
 
     // Port of erl_db_catree.c (db_get_binary_info_catree), OTP-29.1.1.
@@ -1224,13 +1223,13 @@ pub(super) fn db_put_catree(
     key_clash_fail: bool,
 ) -> Result<bool, EtsError> {
     let key = key_of(obj, tb.keypos())?;
-    tb.catree().insert_term(
+    Ok(tb.catree().insert_term(
         tb.common(),
         obj,
         key,
         tb.db_table().is_compressed(),
         key_clash_fail,
-    )
+    ))
 }
 
 /// `db_print` of `db_catree`: `db_print_tree_common` for the root of every base node.
@@ -1268,10 +1267,7 @@ pub(super) fn db_lookup_dbterm_catree<'h, 'o>(
 
 /// `db_finalize_dbterm` of `db_catree`.
 // Port of erts/emulator/beam/erl_db_catree.c (db_finalize_dbterm_catree), OTP-29.1.1.
-pub(super) fn db_finalize_dbterm_catree(
-    ok: bool,
-    handle: &mut DbUpdateHandle<'_>,
-) -> Result<(), EtsError> {
+pub(super) fn db_finalize_dbterm_catree(ok: bool, handle: &mut DbUpdateHandle<'_>) {
     let DbUpdateHandle { tb, update, u } = handle;
     let DbUpdateU::CATree(held, tree) = u else {
         unreachable!("db_catree method on a CA tree table handle")
@@ -1495,7 +1491,7 @@ mod tests {
         for value in 0..3000 {
             let key = Term::small(value).unwrap();
             let row = arinsal_term::TermBuilder::new(&mut heap).tuple2(key, key);
-            assert!(tree.insert_term(&common, row, key, false, false).unwrap());
+            assert!(tree.insert_term(&common, row, key, false, false));
         }
         assert_eq!(tree.stats().0, 1);
         let key = Term::small(0).unwrap();

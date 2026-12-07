@@ -365,7 +365,7 @@ pub(super) fn create_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
                     if words == 0 {
                         term
                     } else {
-                        arinsal_term::copy_struct(term, &mut hp, words).expect("monitor term size")
+                        arinsal_term::copy_struct(term, &mut hp, words)
                     }
                 };
                 let reference = copy(reference, rsz);
@@ -734,8 +734,7 @@ pub(super) fn set_spawn_result<I: MonitorDataPart, O: MonitorDataPart, S>(
             result,
             &mut InlineHeapAlloc::new(words_storage, &mut owners),
             words,
-        )
-        .expect("reserved external PID heap");
+        );
         *off_heap = owners.take_monitor_off_heap_head();
         let word = std::ptr::addr_of_mut!((*origin.as_ptr()).other).cast::<u64>();
         std::sync::atomic::AtomicU64::from_ptr(word).store(result.word(), Ordering::Release);

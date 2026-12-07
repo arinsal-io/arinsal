@@ -148,15 +148,10 @@ pub(super) fn init_tw_timer_alloc(schedulers: usize) {
     );
 }
 
-// Port of erts/emulator/beam/erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1, as the release
+// erts (the reference) defines it: a debug profile does not shrink the pools.
 const fn pre_alloc_size(size: usize) -> usize {
-    if cfg!(debug_assertions) {
-        if size < 1000 { size / 10 + 10 } else { 100 }
-    } else if size > 1 {
-        size
-    } else {
-        1
-    }
+    if size > 1 { size } else { 1 }
 }
 
 /// `bif_timer_pre`: the scheduler-preferred pool of short BIF timers.

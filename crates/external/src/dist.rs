@@ -1357,8 +1357,7 @@ impl DsigEncode {
             let size = arinsal_term::size_object(self.ctl);
             let mut heap = arinsal_term::VecHeap::with_initial_chunk_words(size.max(1));
             // erts HAlloc into a heap sized by size_object never fails.
-            self.ctl = arinsal_term::copy_struct(self.ctl, &mut heap, size)
-                .expect("control heap sized by size_object");
+            self.ctl = arinsal_term::copy_struct(self.ctl, &mut heap, size);
             self.ctl_heap = Some(heap);
         }
         if self.acm.is_none()

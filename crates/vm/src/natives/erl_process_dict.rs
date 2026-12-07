@@ -505,7 +505,7 @@ pub(crate) fn erts_dictionary_copy(
         let size = size as usize;
         reserve -= size;
         result = factory.produce(heap, size, reserve, |builder| {
-            let copy = builder.copy_struct(tuple, size - 2)?;
+            let copy = builder.copy_struct(tuple, size - 2);
             Ok(builder.cons(copy, result))
         })?;
     }

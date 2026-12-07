@@ -335,7 +335,7 @@ impl PortDataCell {
         // section. Writers atomically exchange the word and defer freeing the old block until
         // every such lookup has passed a later thread-progress point, as erts does for port data.
         let block = unsafe { &*pointer };
-        copy_struct(block.term, heap, block.hsize)
+        Ok(copy_struct(block.term, heap, block.hsize))
     }
 
     /// Size in bytes of the stored port data heap block, or 0 for an immediate term.
@@ -397,18 +397,9 @@ pub(super) fn new_data_word(term: Term, hsize: usize) -> Result<u64, TermError> 
         let mut heap = arinsal_term::message::InlineHeapAlloc::new(words, owners);
         copy_struct(term, &mut heap, hsize)
     };
-    match copied {
-        Ok(copied) => {
-            // SAFETY: this allocation remains exclusively owned until published in the atomic word.
-            unsafe { (*block).term = copied };
-            Ok(allocation.into_raw().as_ptr() as u64)
-        }
-        Err(error) => {
-            // SAFETY: the header was initialized above; dropping it releases linked off-heap owners.
-            unsafe { std::ptr::drop_in_place(block) };
-            Err(error)
-        }
-    }
+    // SAFETY: this allocation remains exclusively owned until published in the atomic word.
+    unsafe { (*block).term = copied };
+    Ok(allocation.into_raw().as_ptr() as u64)
 }
 
 /// Release an old heap block after any thread that loaded its `prt->data` word has quiesced.

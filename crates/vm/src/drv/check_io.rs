@@ -10,9 +10,10 @@ use crate::drv::port_task::{
 use crate::drv::select::{self, SelSlot};
 use arinsal_erts_process::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT,
-    ErtsPollEvent, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
-    erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk, erts_poll_init,
-    erts_poll_init_flbk, erts_poll_max_fds, erts_poll_wait, erts_poll_wait_flbk, init_poll_threads,
+    ERTS_POLL_INF_TIMEOUT, ErtsPollEvent, ErtsPollOp, ErtsPollSet, ErtsPollThread,
+    PollThreadBuffers, erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk,
+    erts_poll_init, erts_poll_init_flbk, erts_poll_max_fds, erts_poll_wait, erts_poll_wait_flbk,
+    init_poll_threads,
 };
 use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
 use arinsal_erts_process::{ErtsSchedulerData, MsaccState, with_head};
@@ -24,7 +25,6 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
 
 mod raw;
 
@@ -495,20 +495,21 @@ fn poll_thread(thread_data: &'static PollThread) {
             psi.kernel_pollset(),
             &io.states,
             &mut buffers,
-            None,
+            ERTS_POLL_INF_TIMEOUT,
             true,
             PollSetKind::Main,
         );
     }
 }
 
-/// Wait for readiness on `psi` and process the ready descriptors.
+/// Wait for readiness on `psi` until `timeout_time` (internal monotonic nanoseconds,
+/// `ERTS_POLL_NO_TIMEOUT` or `ERTS_POLL_INF_TIMEOUT`) and process the ready descriptors.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
-pub fn erts_check_io(psi: &ErtsPollThread, timeout: Option<Duration>, needs_thread_progress: bool) {
+pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progress: bool) {
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
     let io = check_io();
     if psi.is_fallback() {
-        for (fd, events) in erts_poll_wait_flbk(timeout) {
+        for (fd, events) in erts_poll_wait_flbk(timeout_time) {
             check_event(
                 &io.states,
                 fd,
@@ -537,7 +538,7 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout: Option<Duration>, needs_thre
         pollset,
         &io.states,
         buffers.as_mut().expect("poll result array"),
-        timeout,
+        timeout_time,
         needs_thread_progress,
         from,
     );
@@ -547,30 +548,23 @@ fn check_kernel_io(
     pollset: &ErtsPollSet,
     states: &FdStateTable,
     buffers: &mut PollThreadBuffers,
-    timeout: Option<Duration>,
+    timeout_time: i64,
     needs_thread_progress: bool,
     from: PollSetKind,
 ) {
-    let deadline = timeout
-        .filter(|duration| !duration.is_zero())
-        .and_then(|duration| std::time::Instant::now().checked_add(duration));
     let PollThreadBuffers { wait, events } = buffers;
-    let mut remaining = timeout;
+    // `restart:` of erts_check_io: EAGAIN polls again with the same absolute timeout.
     loop {
         if needs_thread_progress {
             erts_thr_progress_active(false);
         }
-        let result = erts_poll_wait(pollset, wait, remaining, events);
+        let result = erts_poll_wait(pollset, wait, timeout_time, events);
         if needs_thread_progress {
             erts_thr_progress_active(true);
         }
         match result {
             Ok(()) => break,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Some(end) = deadline {
-                    remaining = Some(end.saturating_duration_since(std::time::Instant::now()));
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error)
                 if matches!(
                     error.kind(),

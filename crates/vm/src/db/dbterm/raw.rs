@@ -23,9 +23,9 @@ pub(in crate::db) struct HeirData(Term);
 
 impl HeirData {
     // Port of erts/emulator/beam/erl_db.c (set_heir), OTP-29.1.1.
-    pub(in crate::db) fn new(counters: &FlxCtr, term: Term) -> Result<Self, EtsError> {
+    pub(in crate::db) fn new(counters: &FlxCtr, term: Term) -> Self {
         if term.is_non_value() || term.is_immed() {
-            return Ok(Self(term));
+            return Self(term);
         }
         let term_words = size_object(term);
         let size = term_words + 2;
@@ -44,12 +44,9 @@ impl HeirData {
         };
         let owner = Self(boxed);
         let mut copy = BlockHeap::over_uninit(words);
-        if let Err(error) = copy_ets_tuple(&mut copy, 1, std::iter::once((term, term_words))) {
-            owner.free(counters);
-            return Err(error);
-        }
+        copy_ets_tuple(&mut copy, 1, std::iter::once((term, term_words)));
         data.first_oh = copy.into_off_heap();
-        Ok(owner)
+        owner
     }
 
     /// `erts_db_free(ERTS_ALC_T_DB_HEIR_DATA, tb, p, ERTS_SIZEOF_DBTERM(p->size))`.
@@ -539,7 +536,7 @@ impl StoredTerm {
         *hpp = hp.wrapping_add(arity + 1);
         let key = self.key(keypos);
         // SAFETY: the block has `size_object(key)` words after the tuple fields.
-        let copied_key = unsafe { copy_struct_at(key, size_object(key), hpp, dst)? };
+        let copied_key = unsafe { copy_struct_at(key, size_object(key), hpp, dst) };
         // SAFETY: the key slot lies inside the tuple.
         unsafe { hp.add(keypos).write(copied_key.word()) };
         let end = hpp.wrapping_add(self.term_size_words() - (arity + 1));
@@ -666,10 +663,11 @@ pub(in crate::db) fn store_term<P: Prefix>(
     fresh: &mut Option<DbTerm<P>>,
     term: Term,
     counters: Option<&FlxCtr>,
-) -> Result<(), EtsError> {
-    let tuple = Tuple::try_from(term).map_err(|_| EtsError::BadArg)?;
-    let arity = tuple.arity();
-    let source = (tuple.term().tagged_word() & !7) as *const u64;
+) {
+    // `tuple_val(obj)`, `arityval(*tup)`: every caller stores a validated tuple.
+    let source = (term.tagged_word() & !7) as *const u64;
+    // SAFETY: the caller's live tuple starts with its arity header.
+    let arity = (unsafe { source.read() } >> 6) as usize;
     let mut inline_sizes = [MaybeUninit::<usize>::uninit(); 8];
     let default = NonNull::from(&mut inline_sizes).cast::<usize>();
     let sizes = if arity > inline_sizes.len() {
@@ -706,7 +704,7 @@ pub(in crate::db) fn store_term<P: Prefix>(
         fresh.insert(super::new_block(counters, size))
     };
 
-    let result = (|| {
+    {
         let mut top = block.tpl_ptr();
         // SAFETY: the resized payload has size words, the source is independent of it,
         // and the sizing pass initialized every field size used by the copy.
@@ -721,36 +719,30 @@ pub(in crate::db) fn store_term<P: Prefix>(
             for i in 0..arity {
                 let element = Term::from_raw_bits(source.add(i + 1).read());
                 let words = sizes.as_ptr().add(i).read();
-                let copied = copy_ets_element_into(element, words, &mut hpp, &mut off_heap)?;
+                let copied = copy_ets_element_into(element, words, &mut hpp, &mut off_heap);
                 top.write(copied.tagged_word());
                 top = top.add(1);
             }
             debug_assert_eq!(hpp, block.tpl_ptr().add(size));
             block.data.first_oh = off_heap.into_off_heap();
         }
-        Ok(())
-    })();
+    }
 
     if sizes != default {
         erts_free(ErtsAlcType::TMP, sizes.cast());
     }
-    result
 }
 
 // Port of erl_db_util.c (db_store_term), OTP-29.1.1.
 #[inline]
-pub(super) fn fill_block<P: Prefix>(
-    block: &mut DbTerm<P>,
-    fill: impl FnOnce(&mut BlockHeap<'_>) -> Result<(), EtsError>,
-) -> Result<(), EtsError> {
+pub(super) fn fill_block<P: Prefix>(block: &mut DbTerm<P>, fill: impl FnOnce(&mut BlockHeap<'_>)) {
     let size = block.data.term_size_words();
     let top = block.tpl_ptr();
     // SAFETY: this unpublished or exclusively locked row has size trailing heap words.
     let words = unsafe { std::slice::from_raw_parts_mut(top.cast::<MaybeUninit<u64>>(), size) };
     let mut copy = BlockHeap::over_uninit(words);
-    fill(&mut copy)?;
+    fill(&mut copy);
     block.data.first_oh = copy.into_off_heap();
-    Ok(())
 }
 
 // Port of erl_db_util.c (db_store_term, db_finalize_resize), OTP-29.1.1.
@@ -759,7 +751,7 @@ pub(in crate::db) fn copy_ets_tuple(
     heap: &mut BlockHeap<'_>,
     arity: usize,
     fields: impl Iterator<Item = (Term, usize)>,
-) -> Result<(), EtsError> {
+) {
     // SAFETY: the store and resize paths retain every field and reserve their measured sizes.
-    unsafe { heap.copy_ets_tuple(arity, fields) }.map_err(EtsError::from)
+    unsafe { heap.copy_ets_tuple(arity, fields) }
 }

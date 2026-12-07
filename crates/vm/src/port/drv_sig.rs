@@ -198,7 +198,7 @@ pub(super) fn port_sched_op_reply(
             if value.is_immed() {
                 Some(value)
             } else {
-                Some(arinsal_term::copy_struct(value, heap, words).expect("sized reply term"))
+                Some(arinsal_term::copy_struct(value, heap, words))
             }
         });
     });
@@ -883,7 +883,7 @@ pub(super) fn info(p: &mut crate::CP<'_>, handle: &Port, item: Option<Term>) -> 
                 let used = fragment_heap.used();
                 drop(imm);
                 MessageHeapBuilder::with_process_heap(p.heap_mut(), used, |heap| {
-                    arinsal_term::copy_struct(value, heap, used).expect("sized port info")
+                    arinsal_term::copy_struct(value, heap, used)
                 })
             };
             let (heap, _, psd) = p.rootset_mut();
@@ -1046,9 +1046,9 @@ fn exit_signal_payload(from: Pid, reason: Term) -> ProcSigPayload {
     } else {
         let words = arinsal_term::size_object(reason);
         let mut fragment = NodeFragment::new_message_buffer(words);
-        let reason = fragment.fragment_mut().build_message_heap(|heap| {
-            arinsal_term::copy_struct(reason, heap, words).expect("sized port exit reason")
-        });
+        let reason = fragment
+            .fragment_mut()
+            .build_message_heap(|heap| arinsal_term::copy_struct(reason, heap, words));
         (reason, Some(fragment))
     };
     ProcSigPayload::Exit {

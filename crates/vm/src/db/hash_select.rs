@@ -222,7 +222,7 @@ impl TableReadGuard<'_> {
                                     result,
                                     compressed,
                                     keypos,
-                                )?;
+                                );
                                 crate::db::hash::HashModifyAction::Replace(replacement)
                             }
                             _ => crate::db::hash::HashModifyAction::Keep,

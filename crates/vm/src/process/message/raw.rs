@@ -11,44 +11,64 @@ use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicPtr;
 
-/// Run the on-heap allocation under MAIN. Preserve the state read that selects
-/// the fragment layout when the receiver's heap is unavailable.
+/// The receiver's young heap that `erts_alloc_message_heap_state` reserved a message on, with
+/// the MAIN lock the call took (`*plp |= ERTS_PROC_LOCK_MAIN`). The caller copies the message
+/// and queues it under that lock; dropping this releases it (`erts_proc_unlock` in the caller
+/// of `erts_send_message`).
+pub(in crate::process) struct OnHeap<'p> {
+    c_p: *mut Process,
+    _main: Option<crate::MainLock<'p>>,
+}
+
+impl OnHeap<'_> {
+    /// `HEAP_TOP(pp)` and `pp`'s PSD, for the copy and `erts_adjust_memory_break`.
+    #[inline(always)]
+    pub(in crate::process) fn heap_psd(&mut self) -> (&mut ProcessHeap, &mut AtomicPtr<ErtsPSD>) {
+        // SAFETY: MAIN is held, by this value or by the sender when it is the receiver, for as
+        // long as `self` is mutably borrowed; the heap and the PSD slot are disjoint fields.
+        unsafe {
+            (
+                &mut (*self.c_p).heap,
+                &mut *crate::Process::psd_at(self.c_p),
+            )
+        }
+    }
+}
+
+/// `erts_alloc_message_heap_state(pp, psp, plp, sz, ..)` for the on-heap case: with MAIN held
+/// (`current`, the sender is the receiver) or taken by trylock, reserve room for `words` on
+/// the receiver's heap. `None` selects the message fragment; `*state` then holds the state
+/// that selects its layout (read again under MAIN when the trylock succeeded).
 // Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state) and
 // erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
 #[inline]
-pub(in crate::process) fn erts_alloc_message_heap_state(
-    receiver: &ProcRef,
+pub(in crate::process) fn erts_alloc_message_heap_state<'p>(
+    receiver: &'p ProcRef,
     current: Option<*mut Process>,
     state: &mut u32,
     words: usize,
-    on_heap: impl FnOnce(&mut ProcessHeap, &mut AtomicPtr<ErtsPSD>),
-) -> bool {
-    let initial_state = *state;
-    if initial_state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) != 0 {
-        return false;
+) -> Option<OnHeap<'p>> {
+    if *state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) != 0 {
+        return None;
     }
-    let try_on_heap = |c_p: *mut Process, locked_state| {
-        *state = locked_state;
-        // SAFETY: the caller holds MAIN for a self-send and the try-lock holds it otherwise.
-        // Neither field borrow can outlive the allocation.
-        unsafe {
-            if !erts_try_alloc_message_on_heap_fields(
-                &(*c_p).heap,
-                locked_state & !psflg::OFF_HEAP_MSGQ,
-                words,
-            ) {
-                return false;
+    let mut on_heap = match current {
+        Some(c_p) => OnHeap { c_p, _main: None },
+        None => {
+            let main = receiver.try_lock_main()?;
+            *state = receiver
+                .proc_state()
+                .load(std::sync::atomic::Ordering::Relaxed);
+            OnHeap {
+                c_p: receiver.ptr().task_ptr(),
+                _main: Some(main),
             }
-            on_heap(&mut (*c_p).heap, &mut *crate::Process::psd_at(c_p));
         }
-        true
     };
-    if let Some(c_p) = current {
-        try_on_heap(c_p, initial_state)
-    } else {
-        crate::erts_proc_trylock_main(receiver, |p, state| try_on_heap(p.as_ptr(), state))
-            .unwrap_or(false)
-    }
+    // `in_message_fragment` after `erts_proc_unlock(pp, ERTS_PROC_LOCK_MAIN)`: dropping
+    // `on_heap` releases a MAIN this call took.
+    let (heap, _) = on_heap.heap_psd();
+    erts_try_alloc_message_on_heap_fields(heap, *state & !psflg::OFF_HEAP_MSGQ, words)
+        .then_some(on_heap)
 }
 
 impl super::Message {

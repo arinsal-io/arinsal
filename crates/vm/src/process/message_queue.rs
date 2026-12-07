@@ -206,7 +206,7 @@ impl MessageQueue<'_> {
             let mut buffer = arinsal_term::message::NodeFragment::new_message_buffer(words);
             let mut heap = buffer.fragment_mut();
             if term_words != 0 {
-                message.term = arinsal_term::copy_struct_litopt_infallible(
+                message.term = arinsal_term::copy_struct_litopt(
                     message.term,
                     &mut heap,
                     term_words,
@@ -214,8 +214,7 @@ impl MessageQueue<'_> {
                 );
             }
             if token_words != 0 {
-                message.token = arinsal_term::copy_struct(token, &mut heap, token_words)
-                    .expect("sized message token copy");
+                message.token = arinsal_term::copy_struct(token, &mut heap, token_words);
             }
             message.data = Some(MessageData::heap_frag(buffer));
             words

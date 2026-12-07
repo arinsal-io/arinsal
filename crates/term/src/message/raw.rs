@@ -648,11 +648,11 @@ impl<T: SignalHost> OwnedSignal<T> {
             header: super::erts_msg_hfrag(node),
         };
         let mut heap = fragment.fragment_mut();
-        let reference = crate::copy_struct(reference, &mut heap, ref_sz).expect("reply reference");
+        let reference = crate::copy_struct(reference, &mut heap, ref_sz);
         let result = if result_sz == 0 {
             result
         } else {
-            crate::copy_struct(result, &mut heap, result_sz).expect("reply result")
+            crate::copy_struct(result, &mut heap, result_sz)
         };
         let patch_point = heap.as_ptr().wrapping_add(ref_sz + result_sz + 1);
         let message = crate::TermBuilder::new(&mut heap).tuple4(
@@ -664,7 +664,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let token = if token_sz == 0 {
             token
         } else {
-            crate::copy_struct(token, &mut heap, token_sz).expect("reply token")
+            crate::copy_struct(token, &mut heap, token_sz)
         };
         debug_assert_eq!(heap.used(), used);
         let trailer = heap
@@ -986,8 +986,7 @@ impl HeapFragmentTerm {
         let word = if term.is_pointer() {
             let words = crate::size_object(term);
             let mut buffer = NodeFragment::new_message_buffer(words + 1);
-            let term = crate::copy_struct(term, &mut buffer.fragment_mut(), words)
-                .expect("tag fragment sized by size_object");
+            let term = crate::copy_struct(term, &mut buffer.fragment_mut(), words);
             let tail = buffer.as_ptr().wrapping_add(words);
             store(tail.addr(), term.word());
             let header = buffer.header.as_ptr().expose_provenance();
@@ -1324,8 +1323,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let mut fragment = node
             .heap_fragment()
             .expect("an is-alive request has a fragment");
-        let reference =
-            crate::copy_struct(reference, &mut fragment, ref_size).expect("reserved reference");
+        let reference = crate::copy_struct(reference, &mut fragment, ref_size);
         let message = crate::TermBuilder::new(&mut fragment)
             .tuple2(reference, Term::atom(crate::atoms::FALSE));
         let header = fragment.header.as_ptr();

@@ -24,6 +24,23 @@ pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
     result.word()
 }
 
+/// `erts_make_ref(c_p)`: a new ordinary reference on `c_p`'s heap, its numbers made by the
+/// current scheduler straight into the ref thing.
+// Port of erts/emulator/beam/erl_bif_unique.c:134-147 (erts_make_ref), OTP-29.1.1.
+pub(crate) fn erts_make_ref(c_p: &mut crate::CP<'_>) -> Term {
+    Term::local_ref_with_process_heap(c_p.heap_mut(), crate::unique::next_ref_words)
+}
+
+/// `erts_make_pid_ref(c_p)`: a new reference carrying `c_p`'s pid (an alias or a spawn
+/// request reference).
+// Port of erts/emulator/beam/erl_bif_unique.c:149-170 (erts_make_pid_ref), OTP-29.1.1.
+pub(crate) fn erts_make_pid_ref(c_p: &mut crate::CP<'_>) -> Term {
+    let pid = c_p.pid();
+    let mut heap = ProcessHeapHandle(c_p.heap_mut());
+    Term::local_pid_ref(&mut heap, crate::unique::next_ref_words(), pid.into())
+        .expect("c_p's pid is a local pid")
+}
+
 fn option_flags(options: Term) -> Option<(bool, bool)> {
     // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_1), OTP-29.1.1: the option
     // list is walked comparing each element with `am_monotonic` and `am_positive`.

@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn atomics_array_lifetime_follows_its_magic_ref_heap_owner() {
-        arinsal_difftest::start_test_allocators();
+        let _ = crate::boot::test_scheduler_unstarted(1);
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut heap = ProcessHeap::with_words(64);
         let reference = {
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn counters_rows_share_the_magic_allocation_until_its_last_release() {
-        arinsal_difftest::start_test_allocators();
+        let _ = crate::boot::test_scheduler_unstarted(1);
         let (cell_count, _, memory) = counters_layout(9, 3).unwrap();
         let owner = new_counter_array(9, 3).unwrap();
         similar_asserts::assert_eq!(cell_count, 3 * 2 * ATOMICS_PER_CACHE_LINE);

@@ -71,8 +71,7 @@ pub fn do_send_logger_message(
     let literals = arinsal_term::copy_literal_areas();
     let words = arinsal_term::size_object_litopt(term, &literals);
     let mut message_heap = MessageHeapBlock::with_words(words);
-    let term =
-        arinsal_term::copy_struct_litopt_infallible(term, &mut message_heap, words, &literals);
+    let term = arinsal_term::copy_struct_litopt(term, &mut message_heap, words, &literals);
     erts_queue_error_logger_message(
         from.unwrap_or(Term::NIL),
         (term, Some(MessageHeap::Heap(message_heap))),

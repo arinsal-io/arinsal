@@ -157,7 +157,7 @@ impl<'a> TableReadGuard<'a> {
     }
 
     // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
-    pub(in crate::db) fn unlock_and_write(self) -> TableWriteGuard<'a> {
+    pub(crate) fn unlock_and_write(self) -> TableWriteGuard<'a> {
         let table = self.table;
         self.unlock();
         table.write()

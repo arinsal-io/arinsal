@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/error.h:222-230 and beam_common.c:880-1055, OTP-29.1.1.
 
 use arinsal_term::{
-    ErtsCodeMfa, HeapAlloc, ProcessHeap, Term, atoms, map1_at, neg_bignum_prefix_at, tuple2_at,
+    ErtsCodeMfa, ProcessHeap, Term, atoms, map1_at, neg_bignum_prefix_at, tuple2_at,
 };
 use std::ffi::c_void;
 
@@ -302,19 +302,27 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
         return None;
     }
 
-    let max_depth = crate::erl_init::erts_backtrace_depth();
-    if max_depth < depth {
-        depth = max_depth.max(1);
+    // `erts_backtrace_depth < depth`: at depth 0 one element is still kept, for consistency
+    // with the stacktraces generated automatically.
+    let backtrace_depth = crate::erl_init::erts_backtrace_depth();
+    if backtrace_depth < depth {
+        depth = backtrace_depth;
+        if depth == 0 {
+            depth = 1;
+        }
         must_copy = true;
     }
-    let copied_depth = if must_copy { depth } else { 0 };
-    heap.abi.ftrace = if must_copy {
-        Term::NIL.word()
+    let cnt;
+    if must_copy {
+        cnt = depth;
+        heap.abi.ftrace = Term::NIL.word();
     } else {
-        stacktrace.word()
-    };
+        // No need to copy the stacktrace.
+        cnt = 0;
+        heap.abi.ftrace = stacktrace.word();
+    }
     let mut tail_slot = std::ptr::addr_of_mut!(heap.abi.ftrace);
-    let allocation_words = STACKTRACE_TRACE_OFFSET_WORDS + 4 + 8 * (copied_depth + 1);
+    let allocation_words = STACKTRACE_TRACE_OFFSET_WORDS + 4 + (2 + 6) * (cnt + 1);
     let mut hp = heap.alloc_halloc(allocation_words);
     let hp_end = hp.wrapping_add(allocation_words);
     let stack = neg_bignum_prefix_at(hp, STACKTRACE_TRACE_OFFSET_WORDS - 1, [reason, 0, 0, 0]);
@@ -367,7 +375,7 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
     let ftrace = boxed_term(hp);
     hp = hp.wrapping_add(4);
     heap.abi.ftrace = ftrace.word();
-    heap.release(hp_end, hp);
+    heap.hrelease(hp_end, hp);
     Some(ftrace)
 }
 

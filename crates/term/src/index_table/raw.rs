@@ -1,14 +1,6 @@
 //! Hash access for the owner-synchronized IndexTable of index.c, OTP-29.1.1.
 
-use super::{Hash, HashBucket, HashFunctions, HashValue, IndexEntry, IndexTable};
-
-// Port of hash.h:133-145 (hash_fetch), OTP-29.1.1.
-#[inline(always)]
-pub(super) fn matches_hash(bucket: &HashBucket, hash: HashValue) -> bool {
-    // SAFETY: hash_fetch holds a shared borrow of the table. The stored hash is set before
-    // its entry is linked and cannot change while the hash table is readable.
-    unsafe { bucket.hvalue.as_ptr().read() == hash }
-}
+use super::{Hash, HashFunctions, IndexEntry, IndexTable};
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     pub(super) fn hash(&self) -> &Hash {

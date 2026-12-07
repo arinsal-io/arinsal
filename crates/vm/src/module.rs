@@ -140,7 +140,7 @@ impl Module {
         let instance = ModuleInstance::new(code, catches);
         if on_load {
             self.on_load
-                .store(Box::into_raw(Box::new(instance)), Ordering::Relaxed);
+                .store(raw::alloc_on_load(instance), Ordering::Relaxed);
         } else {
             debug_assert!(self.curr().is_none());
             self.curr.copy_from(&instance);

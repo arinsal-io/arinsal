@@ -97,8 +97,7 @@ impl ProcessInfoRequest {
         // SAFETY: the unpublished header is initialized and exclusively owned.
         let sig = unsafe { request.0.as_mut() };
         let mut ref_heap = arinsal_term::raw::BlockHeap::over_uninit(&mut sig.oref_thing);
-        sig.reference = copy_struct(reference, &mut ref_heap, OREF_WORDS)
-            .expect("ordinary reference fits in ErtsORefThing");
+        sig.reference = copy_struct(reference, &mut ref_heap, OREF_WORDS);
         // SAFETY: item_ix is the aligned, unpublished array of len indices.
         unsafe { item_ix.copy_from_nonoverlapping(items.as_ptr(), len) };
         if let Some(extras) = extras {
@@ -118,7 +117,6 @@ impl ProcessInfoRequest {
                     extra
                 } else {
                     copy_struct(extra, heap.as_mut().expect("extra heap"), words as usize)
-                        .expect("sized process info selector fits in the signal")
                 };
                 // SAFETY: item_extra has an unpublished slot at every index below len.
                 unsafe { item_extra.add(index).write(extra) };

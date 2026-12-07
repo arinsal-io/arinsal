@@ -163,7 +163,7 @@ impl TreeRoot {
         keypos: usize,
         compressed: bool,
         key_clash_fail: bool,
-    ) -> Result<InsertResult, EtsError> {
+    ) -> InsertResult {
         self.static_stack.get_mut().reset();
         let result = put_tree_term(
             counters,
@@ -173,11 +173,11 @@ impl TreeRoot {
             keypos,
             compressed,
             key_clash_fail,
-        )?;
+        );
         if result == InsertResult::Inserted {
             counters.add(NITEMS_COUNTER_ID, 1);
         }
-        Ok(result)
+        result
     }
 
     /// Locate the update slot in the root protected by the table write lock.
@@ -312,18 +312,18 @@ pub(super) fn put_tree_term(
     keypos: usize,
     compressed: bool,
     key_clash_fail: bool,
-) -> Result<InsertResult, EtsError> {
+) -> InsertResult {
     tree_put(root, key, keypos, key_clash_fail, |old| match old {
         Some(old) => {
-            StoredTerm::replace_from_input(counters, old, term, compressed, keypos)?;
-            Ok(None)
+            StoredTerm::replace_from_input(counters, old, term, compressed, keypos);
+            None
         }
-        None => Ok(Some(StoredTerm::copy_for_table(
+        None => Some(StoredTerm::copy_for_table(
             Some(counters),
             term,
             compressed,
             keypos,
-        )?)),
+        )),
     })
 }
 
@@ -557,7 +557,7 @@ pub(super) fn db_put_tree(
     let compressed = tb.db_table().is_compressed();
     let result = tb
         .tree_mut()
-        .put_term(counters, obj, key, keypos, compressed, key_clash_fail)?;
+        .put_term(counters, obj, key, keypos, compressed, key_clash_fail);
     Ok(!matches!(result, InsertResult::Exists))
 }
 
@@ -601,10 +601,7 @@ pub(super) fn db_lookup_dbterm_tree<'h, 'o>(
 
 /// `db_finalize_dbterm` of `db_tree`.
 // Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree), OTP-29.1.1.
-pub(super) fn db_finalize_dbterm_tree(
-    ok: bool,
-    handle: &mut DbUpdateHandle<'_>,
-) -> Result<(), EtsError> {
+pub(super) fn db_finalize_dbterm_tree(ok: bool, handle: &mut DbUpdateHandle<'_>) {
     let DbUpdateHandle { tb, update, u } = handle;
     let DbUpdateU::Tree(tree) = u else {
         unreachable!("db_tree method on a tree table handle")
@@ -843,7 +840,7 @@ mod tests {
         let tuple = TermBuilder::new(heap)
             .tuple(&[Term::small(key).unwrap(), Term::small(key * 2).unwrap()])
             .unwrap();
-        StoredTerm::copy_for_table::<crate::db::TreePrefix>(None, tuple, false, 1).unwrap()
+        StoredTerm::copy_for_table::<crate::db::TreePrefix>(None, tuple, false, 1)
     }
 
     fn keys(root: &Link) -> Vec<i64> {

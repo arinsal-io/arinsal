@@ -1,0 +1,355 @@
+//! Port of erts/emulator/beam/hash.c and hash.h (hash_init, hash_get, hash_put, hash_erase,
+//! rehash, hash_foreach, hash_get_info), OTP-29.1.1.
+//!
+//! `Hash` is an array of bucket-chain heads under a fibonacci slot map, grown at 160% load and
+//! shrunk at 20%. Entries start with a [`HashBucket`], are allocated by the table's
+//! [`HashFunctions`] through `erts_alloc`, and are linked by address, exactly as the C objects
+//! are linked by pointer. It lives in this crate because `erts_bin_free` removes the magic
+//! reference table entries (erl_bif_unique.c), which are hash.c entries.
+
+mod raw;
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use crate::typed::{AllocBlock, ErtsAlcType};
+use raw::matches_hash;
+pub use raw::{entry_ref, free_words};
+
+/// `HashValue` of this 64-bit build.
+pub type HashValue = u64;
+
+const MAX_SHIFT: i32 = 64; // ERTS_SIZEOF_TERM * 8
+const FIBONACCI: u64 = 11_400_714_819_323_198_485;
+
+/// `HashBucket` (hash.h): the chain link and the stored hash value. `next` holds the address of
+/// the next entry. Both fields change only under the write lock; they are atomics because lock-free
+/// readers hold shared references to the entries meanwhile.
+#[repr(C)]
+#[derive(Debug)]
+pub struct HashBucket {
+    next: AtomicUsize,
+    hvalue: AtomicU64,
+}
+
+impl HashBucket {
+    /// A bucket not yet linked, as `atom_alloc` leaves it before `hash_put` fills it in.
+    pub const fn new() -> Self {
+        Self {
+            next: AtomicUsize::new(0),
+            hvalue: AtomicU64::new(0),
+        }
+    }
+
+    /// The hash value `hash_put` stored.
+    #[inline(always)]
+    pub fn hvalue(&self) -> HashValue {
+        self.hvalue.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for HashBucket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An object stored in a [`Hash`]: `#[repr(C)]` with a [`HashBucket`] as its first field (directly
+/// or through an `IndexSlot`), so the address of the entry is the address of its bucket.
+pub trait HashEntry {}
+
+/// `HashFunctions` (hash.h), minus the meta allocator callbacks: the table allocates its own
+/// bucket arrays from the type given to [`Hash::init`].
+pub trait HashFunctions {
+    /// The stored object.
+    type Entry: HashEntry;
+    /// What a lookup is keyed by (`tmpl`).
+    type Template<'a>;
+    /// `HashFunctions.hash`.
+    fn hash(&self, tmpl: &Self::Template<'_>) -> HashValue;
+    /// `HashFunctions.cmp`; true when `obj` matches `tmpl` (the C function returns 0).
+    fn cmp(&self, tmpl: &Self::Template<'_>, obj: &Self::Entry) -> bool;
+    /// `HashFunctions.alloc`: a new pointer-stable entry for the hash table.
+    fn alloc(&self, tmpl: &Self::Template<'_>) -> *mut Self::Entry;
+    /// `HashFunctions.free`, called for an unlinked entry under the table's write lock.
+    fn free(&self, addr: usize);
+}
+
+/// `hash_get_info` result.
+pub struct HashStats {
+    pub size: i32,
+    pub used: i32,
+    pub objs: i32,
+    pub depth: i32,
+}
+
+/// `Hash` (hash.h). `bucket` is the address of `1 << (MAX_SHIFT - shift)` chain-head addresses
+/// allocated from `ty`.
+pub struct Hash {
+    ty: ErtsAlcType,
+    shift: i32,
+    max_shift: i32,
+    grow_threshold: i32,
+    shrink_threshold: i32,
+    nobjs: i32,
+    bucket: usize,
+}
+
+impl Hash {
+    fn slots_for(shift: i32) -> usize {
+        // Port of hash.c:41 (hash_get_slots).
+        1_usize << (MAX_SHIFT - shift)
+    }
+
+    fn slots(&self) -> usize {
+        Self::slots_for(self.shift)
+    }
+
+    /// Number of objects linked into the hash (`Hash.nobjs`).
+    pub fn num_objects(&self) -> usize {
+        self.nobjs as usize
+    }
+
+    fn set_thresholds(&mut self) {
+        // Port of hash.c:108 (set_thresholds).
+        let slots = self.slots() as i32;
+        self.grow_threshold = (8 * slots) / 5;
+        self.shrink_threshold = if self.shift < self.max_shift {
+            slots / 5
+        } else {
+            -1
+        };
+    }
+
+    /// Port of hash.c:121 (hash_init), without the `is_allocated` / meta allocator parts.
+    pub fn init(ty: ErtsAlcType, size: i32) -> Self {
+        let mut shift = 1;
+        while (1_i64 << shift) < i64::from(size) {
+            shift += 1;
+        }
+        let shift = MAX_SHIFT - shift;
+        let mut hash = Self {
+            ty,
+            shift,
+            max_shift: shift,
+            grow_threshold: 0,
+            shrink_threshold: -1,
+            nobjs: 0,
+            bucket: 0,
+        };
+        hash.set_thresholds();
+        hash.bucket = alloc_zeroed(ty, hash.slots());
+        hash
+    }
+
+    #[inline(always)]
+    pub fn slot_of(&self, mut hv: HashValue) -> usize {
+        // Port of hash.h:108 (hash_get_slot), the fibonacci mapping.
+        let shift = self.shift as u32;
+        hv ^= hv >> shift;
+        (FIBONACCI.wrapping_mul(hv) >> shift) as usize
+    }
+
+    #[inline(always)]
+    fn head(&self, ix: usize) -> usize {
+        debug_assert!(ix < self.slots());
+        raw::head(self.bucket, ix)
+    }
+
+    fn set_head(&mut self, ix: usize, addr: usize) {
+        debug_assert!(ix < self.slots());
+        raw::set_head(self.bucket, ix, addr)
+    }
+
+    /// Port of hash.c:43 (hash_get_info).
+    pub fn stats(&self) -> HashStats {
+        let size = self.slots();
+        let mut max_depth = 0;
+        let mut used = 0;
+        for ix in 0..size {
+            let mut depth = 0;
+            let mut b = self.head(ix);
+            while b != 0 {
+                depth += 1;
+                b = bucket_ref(b).next.load(Ordering::Relaxed);
+            }
+            if depth > 0 {
+                used += 1;
+                max_depth = max_depth.max(depth);
+            }
+        }
+        HashStats {
+            size: size as i32,
+            used,
+            objs: self.nobjs,
+            depth: max_depth,
+        }
+    }
+
+    /// Port of hash.c:300 (hash_foreach): `f` on every object.
+    pub fn foreach<E: HashEntry>(&self, mut f: impl FnMut(&E)) {
+        for ix in 0..self.slots() {
+            let mut b = self.head(ix);
+            while b != 0 {
+                let next = bucket_ref(b).next.load(Ordering::Relaxed);
+                f(entry_ref::<E>(b));
+                b = next;
+            }
+        }
+    }
+
+    /// Bytes of the bucket array of `hash_table_sz`, without the `Hash` header and name.
+    pub fn bucket_bytes(&self) -> usize {
+        self.slots() * std::mem::size_of::<usize>()
+    }
+
+    /// Port of hash.c:187 (rehash).
+    fn rehash(&mut self, grow: bool) {
+        let old_size = self.slots();
+        if grow {
+            self.shift -= 1;
+        } else {
+            if self.shift == self.max_shift {
+                return;
+            }
+            self.shift += 1;
+        }
+        let new_bucket = alloc_zeroed(self.ty, self.slots());
+        let old_bucket = std::mem::replace(&mut self.bucket, new_bucket);
+        for ix in 0..old_size {
+            let mut b = raw::head(old_bucket, ix);
+            while b != 0 {
+                let bucket = bucket_ref(b);
+                let b_next = bucket.next.load(Ordering::Relaxed);
+                let slot = self.slot_of(bucket.hvalue());
+                bucket.next.store(self.head(slot), Ordering::Relaxed);
+                self.set_head(slot, b);
+                b = b_next;
+            }
+        }
+        free_words(self.ty, old_bucket, old_size);
+        self.set_thresholds();
+    }
+
+    /// Port of hash.h:133 (hash_fetch) / hash.c:226 (hash_get).
+    #[inline]
+    pub fn get<F: HashFunctions>(&self, fun: &F, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
+        let hval = fun.hash(tmpl);
+        let mut b = self.head(self.slot_of(hval));
+        while b != 0 {
+            let bucket = bucket_ref(b);
+            if matches_hash(bucket, hval) {
+                let obj = entry_ref::<F::Entry>(b);
+                if fun.cmp(tmpl, obj) {
+                    return Some(obj);
+                }
+            }
+            b = bucket.next.load(Ordering::Relaxed);
+        }
+        None
+    }
+
+    /// Port of hash.c:235 (hash_put).
+    pub fn put<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> usize {
+        let hval = fun.hash(tmpl);
+        let ix = self.slot_of(hval);
+        let mut b = self.head(ix);
+        while b != 0 {
+            let bucket = bucket_ref(b);
+            if bucket.hvalue() == hval && fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
+                return b;
+            }
+            b = bucket.next.load(Ordering::Relaxed);
+        }
+        let addr = fun.alloc(tmpl) as usize;
+        let bucket = bucket_ref(addr);
+        bucket.hvalue.store(hval, Ordering::Relaxed);
+        bucket.next.store(self.head(ix), Ordering::Relaxed);
+        self.set_head(ix, addr);
+        self.nobjs += 1;
+        if self.nobjs > self.grow_threshold {
+            self.rehash(true);
+        }
+        addr
+    }
+
+    /// Port of hash.c (hash_remove): unlink the object matching `tmpl` and return its address,
+    /// without calling `HashFunctions.free`.
+    pub fn remove<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> Option<usize> {
+        let hval = fun.hash(tmpl);
+        let ix = self.slot_of(hval);
+        let mut b = self.head(ix);
+        let mut prev = 0;
+        while b != 0 {
+            let bucket = bucket_ref(b);
+            let next = bucket.next.load(Ordering::Relaxed);
+            if bucket.hvalue() == hval && fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
+                if prev != 0 {
+                    bucket_ref(prev).next.store(next, Ordering::Relaxed);
+                } else {
+                    self.set_head(ix, next);
+                }
+                self.nobjs -= 1;
+                if self.nobjs < self.shrink_threshold {
+                    self.rehash(false);
+                }
+                return Some(b);
+            }
+            prev = b;
+            b = next;
+        }
+        None
+    }
+
+    /// Port of hash.c:262 (hash_erase). The entry is its own template: the object is found by
+    /// address, which is what `cmp(obj, obj)` establishes for unique keys.
+    pub fn erase<F: HashFunctions>(&mut self, fun: &F, addr: usize) {
+        let bucket = bucket_ref(addr);
+        let ix = self.slot_of(bucket.hvalue());
+        let mut b = self.head(ix);
+        let mut prev = 0;
+        while b != 0 {
+            let next = bucket_ref(b).next.load(Ordering::Relaxed);
+            if b == addr {
+                if prev != 0 {
+                    bucket_ref(prev).next.store(next, Ordering::Relaxed);
+                } else {
+                    self.set_head(ix, next);
+                }
+                fun.free(b);
+                self.nobjs -= 1;
+                if self.nobjs < self.shrink_threshold {
+                    self.rehash(false);
+                }
+                return;
+            }
+            prev = b;
+            b = next;
+        }
+    }
+}
+
+/// `erts_alloc(type, words * 8)` followed by `memzero`; returns the address. `erts_alloc` exits
+/// the emulator when memory is exhausted, as `expect` does here.
+pub fn alloc_zeroed(ty: ErtsAlcType, words: usize) -> usize {
+    let mut block = AllocBlock::new(ty, words).expect("erts_alloc: out of memory");
+    block.as_mut_slice().fill(0);
+    block.into_raw().as_ptr() as usize
+}
+
+#[inline(always)]
+fn bucket_ref<'a>(addr: usize) -> &'a HashBucket {
+    entry_ref::<HashBucket>(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `hash_init` for the atom table's `3 * 3000 / 4` expected entries picks shift 52.
+    #[test]
+    fn hash_init_picks_the_shift_of_hash_c() {
+        let _ = crate::typed::configure(1, 0);
+        let hash = Hash::init(ErtsAlcType::ATOM_TABLE, 3 * 3000 / 4);
+        assert_eq!(hash.shift, 52);
+    }
+}

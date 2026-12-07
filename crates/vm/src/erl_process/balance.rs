@@ -19,7 +19,7 @@ use std::sync::atomic::{
 use crate::run_queue::raw::{
     erts_get_migration_paths, erts_get_migration_paths_managed, migration_paths, runq_from_ptr,
 };
-use crate::run_queue::{ErtsRunQueue, normal_run_queues, runq};
+use crate::run_queue::{ErtsRunQueue, RqHold, normal_run_queues, runq};
 use crate::thr_progress::ThreadEvent;
 use raw::{BalanceArray, sort_run_queue_compare};
 
@@ -833,10 +833,14 @@ pub(crate) fn change_no_used_runqs(used: usize) {
 
 /// Port of erts/emulator/beam/erl_process.c:4894 (check_balance), OTP-29.1.1.
 ///
-/// `c_rq` is the run queue whose scheduler ran out of balance reductions.
+/// `c_rq` is the run queue whose scheduler ran out of balance reductions; it is locked on entry
+/// and on return. A balance check already running elsewhere, or a single balanced run queue,
+/// returns with it still locked; otherwise it is unlocked while every run queue is read and
+/// reset (each of them is locked in turn, `c_rq` too).
 // Out of line, as check_balance is in erts: erts_schedule's loop keeps only its own state live.
 #[inline(never)]
-pub(crate) fn check_balance(c_rq: &ErtsRunQueue) {
+pub(crate) fn check_balance(rq: &mut RqHold<'_>) {
+    let c_rq = rq.run_queue();
     let bi = balance_info();
     if bi.checking_balance.swap(true, Ordering::AcqRel) {
         c_rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
@@ -848,19 +852,21 @@ pub(crate) fn check_balance(c_rq: &ErtsRunQueue) {
         bi.checking_balance.store(false, Ordering::Release);
         return;
     }
+    rq.unlock();
     if bi.halftime.swap(false, Ordering::AcqRel) {
         bi.checking_balance.store(false, Ordering::Release);
-        for rq in normal_run_queues() {
-            if rq.waiting.load(Ordering::Acquire) != 0 {
-                rq.flags
+        for orq in normal_run_queues() {
+            if orq.waiting.load(Ordering::Acquire) != 0 {
+                orq.flags
                     .fetch_or(FLG_HALFTIME_OUT_OF_WORK, Ordering::AcqRel);
             } else {
-                rq.flags
+                orq.flags
                     .fetch_and(!FLG_HALFTIME_OUT_OF_WORK, Ordering::AcqRel);
             }
-            rq.check_balance_reds
+            orq.check_balance_reds
                 .store(CALL_CHECK_BALANCE_REDS, Ordering::Relaxed);
         }
+        rq.lock();
         return;
     }
     let mut state = bi.state.lock();
@@ -868,6 +874,7 @@ pub(crate) fn check_balance(c_rq: &ErtsRunQueue) {
     let (current_active, blnc_no_rqs) = no_runqs();
     if blnc_no_rqs == 1 {
         drop(state);
+        rq.lock();
         c_rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
         bi.checking_balance.store(false, Ordering::Release);
         return;
@@ -944,6 +951,8 @@ pub(crate) fn check_balance(c_rq: &ErtsRunQueue) {
     }
     bi.checking_balance.store(false, Ordering::Release);
     bi.n.fetch_add(1, Ordering::Relaxed);
+    drop(state);
+    rq.lock();
 }
 
 impl BalanceInfo {
@@ -1395,6 +1404,19 @@ mod tests {
         crate::boot::test_scheduler_unstarted(workers)
     }
 
+    /// `check_balance(c_rq)` as erts_schedule calls it: with `c_rq` locked, which it is again
+    /// on return.
+    fn locked_check_balance(c_rq: &ErtsRunQueue) {
+        let mut rq = RqHold::new(c_rq);
+        rq.lock();
+        check_balance(&mut rq);
+        assert!(
+            c_rq.try_lock().is_none(),
+            "check_balance returns with c_rq locked"
+        );
+        rq.unlock();
+    }
+
     fn busy(normal_max_len: i32) -> Sample {
         Sample {
             flags: 0,
@@ -1591,8 +1613,8 @@ mod tests {
     fn full_reds_history_rotates() {
         let _scheduler = unstarted_scheduler(2);
         let rq = runq(0);
-        check_balance(rq);
-        check_balance(rq);
+        locked_check_balance(rq);
+        locked_check_balance(rq);
         let queue = rq.lock();
         let (history_sum, history_change) = queue.full_reds_history_sample(0);
         assert_eq!(
@@ -1613,9 +1635,9 @@ mod tests {
     fn balance_counts_checks_after_halftime() {
         let _scheduler = unstarted_scheduler(2);
         let rq = runq(0);
-        check_balance(rq);
+        locked_check_balance(rq);
         assert_eq!(checks(), 0);
-        check_balance(rq);
+        locked_check_balance(rq);
         assert_eq!(checks(), 1);
         assert_eq!(
             runq(1).check_balance_reds.load(Ordering::Relaxed),
@@ -1633,11 +1655,11 @@ mod tests {
         }
         let before = migration_paths().snapshot();
 
-        check_balance(&rqs[0]);
+        locked_check_balance(&rqs[0]);
         assert_eq!(migration_paths().snapshot(), before);
         assert_eq!(checks(), 0);
 
-        check_balance(&rqs[0]);
+        locked_check_balance(&rqs[0]);
         let published = migration_paths().snapshot();
         assert_ne!(published, before);
         let emigrate = flg_emigrate(PRIORITY_NORMAL);
@@ -1695,10 +1717,40 @@ mod tests {
 
         let detached = target
             .lock()
-            .detach_misc_ops(crate::run_queue::MISC_OPS_PER_PASS);
+            .detach_misc_ops(crate::run_queue::ERTS_MAX_MISC_OPS);
         assert!(!target.misc_ops_pending());
         crate::run_queue::raw::execute_misc_ops(detached);
         assert_eq!(SUM.load(Ordering::Relaxed), 12);
+    }
+
+    /// One exec_misc_ops pass runs ERTS_MAX_MISC_OPS (5) ops; the rest stay queued with
+    /// ERTS_RUNQ_FLG_MISC_OP set (erl_process.c:12055, exec_misc_ops).
+    #[test]
+    fn exec_misc_ops_pass_runs_erts_max_misc_ops() {
+        use std::sync::atomic::AtomicUsize;
+
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        fn record(_: usize) {
+            RAN.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let _scheduler = unstarted_scheduler(2);
+        let rq = runq(0);
+        for arg in 0..6 {
+            rq.schedule_misc_op(crate::run_queue::raw::MiscOp::new(record, arg));
+        }
+        let detached = rq
+            .lock()
+            .detach_misc_ops(crate::run_queue::ERTS_MAX_MISC_OPS);
+        assert!(rq.misc_ops_pending());
+        crate::run_queue::raw::execute_misc_ops(detached);
+        assert_eq!(RAN.load(Ordering::Relaxed), 5);
+        let detached = rq
+            .lock()
+            .detach_misc_ops(crate::run_queue::ERTS_MAX_MISC_OPS);
+        assert!(!rq.misc_ops_pending());
+        crate::run_queue::raw::execute_misc_ops(detached);
+        assert_eq!(RAN.load(Ordering::Relaxed), 6);
     }
 
     #[test]

@@ -70,10 +70,10 @@ pub use bits::{
 };
 pub use copy::{
     ShCopy, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_shared_calculate,
-    copy_shared_perform, copy_struct, copy_struct_litopt, copy_struct_litopt_infallible, copy_term,
-    copy_term_litopt, nc_heap_size, shallow_copyable, size_shared, store_nc,
+    copy_shared_perform, copy_struct, copy_struct_litopt, copy_term, copy_term_litopt,
+    nc_heap_size, shallow_copyable, size_shared, store_nc,
 };
-pub use erl_init::{intern_erl_init_atoms, intern_erl_init_atoms_into};
+pub use erl_init::{init_term_test_runtime, intern_erl_init_atoms, intern_erl_init_atoms_into};
 pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,

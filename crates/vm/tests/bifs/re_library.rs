@@ -15,9 +15,7 @@ fn terms<'a>(heap: &'a mut ProcessHeap, args: &[O]) -> (ProcessHeapHandle<'a>, V
     (alloc, terms)
 }
 fn regex_heap(words: usize) -> ProcessHeap {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     ProcessHeap::with_words(words)
 }
 fn call_version() -> Result<O, TermError> {

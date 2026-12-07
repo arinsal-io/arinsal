@@ -149,8 +149,7 @@ impl Link {
         let words =
             unsafe { std::slice::from_raw_parts_mut(ptr.add(1).cast::<MaybeUninit<u64>>(), size) };
         let mut heap = BlockHeap::over_uninit(words);
-        let term =
-            arinsal_term::copy_struct(key, &mut heap, size).expect("valid CA-tree route key");
+        let term = arinsal_term::copy_struct(key, &mut heap, size);
         let route = RouteNode {
             is_base_node: false,
             free_item: ErtsThrPrgrLaterOp::new(),

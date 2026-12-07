@@ -272,7 +272,7 @@ fn link_default(
     let keypos = tb.keypos();
     with_update_default(heap, keypos, key, default, |object| {
         if let Some(node) = link.as_mut() {
-            StoredTerm::replace_from_input(counters, node, object, tb.is_compressed(), keypos)?;
+            StoredTerm::replace_from_input(counters, node, object, tb.is_compressed(), keypos);
             node.prefix.set_pseudo_deleted(false);
             add_nitems(counters, locks, hash, 1);
             return Ok(HashNewObject::Revived);
@@ -282,7 +282,7 @@ fn link_default(
             object,
             tb.is_compressed(),
             keypos,
-        )?;
+        );
         node.prefix.set_hvalue(hash);
         *link = Some(node);
         Ok(HashNewObject::Appended)
@@ -364,10 +364,7 @@ pub(super) fn db_lookup_dbterm_hash<'h, 'o>(
 /// insertion of a failed one, then `WUNLOCK_HASH` and grow or shrink the table.
 // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
 #[inline(always)]
-pub(super) fn db_finalize_dbterm_hash(
-    ok: bool,
-    handle: &mut DbUpdateHandle<'_>,
-) -> Result<(), EtsError> {
+pub(super) fn db_finalize_dbterm_hash(ok: bool, handle: &mut DbUpdateHandle<'_>) {
     let DbUpdateHandle { tb, update, u } = handle;
     let tb: &DbTable = tb;
     let DbUpdateU::Hash(handle) = u else {
@@ -375,7 +372,7 @@ pub(super) fn db_finalize_dbterm_hash(
     };
     if handle.new == HashNewObject::No && !update.must_resize() {
         handle.bp.unlock();
-        return Ok(());
+        return;
     }
     handle.finalize_flags(ok, update, tb)
 }
@@ -386,23 +383,15 @@ impl HashDbHandle<'_> {
     // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
     #[cold]
     #[inline(never)]
-    fn finalize_flags(
-        &mut self,
-        ok: bool,
-        update: &mut DbUpdateTerm,
-        tb: &DbTable,
-    ) -> Result<(), EtsError> {
-        let mut result = Ok(());
+    fn finalize_flags(&mut self, ok: bool, update: &mut DbUpdateTerm, tb: &DbTable) {
         let mut free_me = None;
         if update.must_resize() && (ok || self.new == HashNewObject::No) {
-            result = self
-                .finalize_resize(update, tb)
-                .map(|old| free_me = Some(old));
+            free_me = Some(self.finalize_resize(update, tb));
         }
         update.free_tmp();
-        if self.new != HashNewObject::No && !(ok && result.is_ok()) {
+        if self.new != HashNewObject::No && !ok {
             self.erase_new_object(tb);
-            return result;
+            return;
         }
         if self.new == HashNewObject::Appended {
             self.inc_try_grow(tb);
@@ -412,16 +401,11 @@ impl HashDbHandle<'_> {
         if let Some(old) = free_me {
             free_term(&tb.common().counters, old);
         }
-        result
     }
 
     /// `DB_MUST_RESIZE`: copy the updated record into a new block of its new size.
     // Port of erts/emulator/beam/erl_db_util.c (db_finalize_resize), OTP-29.1.1.
-    fn finalize_resize(
-        &mut self,
-        update: &mut DbUpdateTerm,
-        tb: &DbTable,
-    ) -> Result<HashDbTerm, EtsError> {
+    fn finalize_resize(&mut self, update: &mut DbUpdateTerm, tb: &DbTable) -> HashDbTerm {
         let row = self
             .bp
             .link()
@@ -678,8 +662,9 @@ impl HashTableWrite<'_> {
 
     /// Remove pseudo-deleted objects while keeping the appropriate write lock for each bucket.
     // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
-    pub(super) fn unfix(&mut self, mut is_fixed: impl FnMut() -> bool) {
+    pub(super) fn unfix(&mut self, mut is_fixed: impl FnMut() -> bool) -> isize {
         self.with_slots(|mut slots, nactive, locks, fixdel, counters| {
+            let mut work = 0;
             'restart: loop {
                 let mut detached = fixdel.detach(counters);
                 while let Some(mut entry) = detached.head() {
@@ -692,7 +677,7 @@ impl HashTableWrite<'_> {
                             if !is_fixed() {
                                 continue 'restart;
                             }
-                            return;
+                            return work;
                         }
                         let mut free_us = None;
                         if entry.slot < nactive.load(Ordering::Acquire) {
@@ -703,6 +688,7 @@ impl HashTableWrite<'_> {
                                     *link = node.prefix.next.take();
                                     node.prefix.next = free_us;
                                     free_us = Some(node);
+                                    work += 1;
                                 } else {
                                     link =
                                         &mut link.as_mut().expect("current hash link").prefix.next;
@@ -717,10 +703,11 @@ impl HashTableWrite<'_> {
                         entry.slot -= 1;
                     }
                     detached.pop_head();
+                    work += 1;
                 }
-                return;
+                return work;
             }
-        });
+        })
     }
 }
 
@@ -1626,8 +1613,8 @@ impl HashStorage {
 
     /// Remove pseudo-deleted nodes once the last table fixation ends.
     // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
-    pub(super) fn unfix(&mut self, counters: &FlxCtr, is_fixed: impl FnMut() -> bool) {
-        HashTableWrite::Exclusive(self, counters).unfix(is_fixed);
+    pub(super) fn unfix(&mut self, counters: &FlxCtr, is_fixed: impl FnMut() -> bool) -> isize {
+        HashTableWrite::Exclusive(self, counters).unfix(is_fixed)
     }
 
     /// Whether the hash table has a pending fixed-deletion chain.
@@ -2182,23 +2169,8 @@ fn put_term_in_bucket(
             return Ok((false, None));
         }
         // replace_dbterm: the stored term is rewritten in the existing block.
-        let result = StoredTerm::replace_from_input(
-            counters,
-            node,
-            term,
-            options.compressed,
-            options.keypos,
-        );
-        match result {
-            Ok(()) => return Ok((true, None)),
-            Err(error) => {
-                if revived {
-                    node.prefix.set_pseudo_deleted(true);
-                    add_nitems(counters, locks, hvalue, -1);
-                }
-                return Err(error);
-            }
-        }
+        StoredTerm::replace_from_input(counters, node, term, options.compressed, options.keypos);
+        return Ok((true, None));
     }
 
     if options.new_only {
@@ -2244,7 +2216,7 @@ fn put_term_in_bucket(
         term,
         options.compressed,
         options.keypos,
-    )?;
+    );
     object.prefix.set_hvalue(hvalue);
     object.prefix.next = link.take();
     *link = Some(object);

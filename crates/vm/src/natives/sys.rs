@@ -10,8 +10,12 @@ use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveFie
 use crate::{Event, Pid, SavedNMSignals, Signal, YieldAdjMsgQOwner};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::LiteralAreas;
+use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
 use arinsal_term::exc::EXC_BADARG;
-use arinsal_term::{HeapReservation, Term, TermBuilder, global_atoms, pflags};
+use arinsal_term::raw::{Cons, Tuple2};
+use arinsal_term::{
+    HeapAlloc, HeapReservation, ProcessHeapHandle, Term, TermBuilder, global_atoms, pflags,
+};
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -455,8 +459,7 @@ pub(crate) fn erts_proc_sig_send_cla_request(sender: &crate::Process, to: Pid, r
         req_id,
         &mut node.heap_fragment().expect("a combined CLA signal"),
         req_id_sz,
-    )
-    .expect("sized request id");
+    );
     let Signal::LiteralAreaCopy(cla) = &mut node.payload else {
         unreachable!("the node was built as a CLA request");
     };
@@ -782,50 +785,49 @@ pub(crate) fn erts_print_stdout(text: &[u8]) {
     let _ = std::io::stdout().lock().write_all(&out);
 }
 
-// Port of erts/emulator/beam/bif.c:4192 (display_string_2), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:4192 (display_string_2) and
+// erts/emulator/beam/utils.c:2945 (erts_unicode_list_to_buf_len, erts_unicode_list_to_buf),
+// OTP-29.1.1.
 // boot_loop1: logger_simple_h writes directly to stdout after a boot failure.
 fn display_string(args: &[Term]) -> Result<(), ()> {
-    use arinsal_etf::OwnedTerm;
-
-    fn append_string(value: &OwnedTerm, bytes: &mut Vec<u8>) -> Result<(), ()> {
-        match value {
-            OwnedTerm::Nil => Ok(()),
-            OwnedTerm::List { elems, tail } => {
-                for element in elems {
-                    append_string(element, bytes)?;
-                }
-                append_string(tail, bytes)
-            }
-            OwnedTerm::Int(codepoint) => {
-                let c = u32::try_from(*codepoint)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or(())?;
-                let mut buffer = [0; 4];
-                bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
-                Ok(())
-            }
-            OwnedTerm::Binary(binary) => {
-                bytes.extend_from_slice(binary);
-                Ok(())
-            }
-            _ => Err(()),
+    fn write_bytes(destination: &str, bytes: &[u8]) -> Result<(), ()> {
+        match destination {
+            "stdout" => std::io::stdout().lock().write_all(bytes),
+            "stderr" => std::io::stderr().lock().write_all(bytes),
+            _ => return Err(()),
         }
+        .map_err(|_| ())
     }
 
     let destination = args[0]
         .as_atom()
         .and_then(|atom| global_atoms().text(atom))
+        .filter(|dest| matches!(*dest, "stdout" | "stderr"))
         .ok_or(())?;
-    let value = arinsal_term::to_owned(args[1]).map_err(|_| ())?;
-    let mut bytes = Vec::new();
-    append_string(&value, &mut bytes)?;
-    match destination {
-        "stdout" => std::io::stdout().lock().write_all(&bytes),
-        "stderr" => std::io::stderr().lock().write_all(&bytes),
-        _ => return Err(()),
+
+    let string = args[1];
+    if string == Term::NIL || Cons::list_val(string).is_some() {
+        let mut bytes = Vec::new();
+        let mut current = string;
+        while current != Term::NIL {
+            let cell = Cons::list_val(current).ok_or(())?;
+            let codepoint = cell.head().as_small().ok_or(())?;
+            let ch = u32::try_from(codepoint)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or(())?;
+            let mut buf = [0_u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            current = cell.tail();
+        }
+        write_bytes(destination, &bytes)
+    } else if let Some(result) =
+        arinsal_term::erl_bits::with_aligned_bytes(string, |bytes| write_bytes(destination, bytes))
+    {
+        result
+    } else {
+        Err(())
     }
-    .map_err(|_| ())
 }
 
 /// The `system_info/1` items that need only the calling process, as erts computes them from
@@ -902,49 +904,12 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
                 .and_then(Term::small)
                 .unwrap_or_else(|| crate::atom_cache::put("infinity")),
         ),
-        Some("compile_info") => Some(owned_system_info(
-            p,
-            arinsal_etf::OwnedTerm::List {
-                elems: vec![
-                    tagged_text(
-                        "ldflags",
-                        option_env!("CARGO_ENCODED_RUSTFLAGS").unwrap_or(""),
-                    ),
-                    tagged_text("cflags", std::env::consts::ARCH),
-                    tagged_text(
-                        "config_h",
-                        if cfg!(debug_assertions) {
-                            "debug_assertions"
-                        } else {
-                            "optimized"
-                        },
-                    ),
-                ],
-                tail: Box::new(arinsal_etf::OwnedTerm::Nil),
-            },
-        )),
-        Some("embedded_3pps") => Some(owned_system_info(
-            p,
-            arinsal_etf::OwnedTerm::Map(vec![
-                (
-                    arinsal_etf::OwnedTerm::Atom("included".into()),
-                    owned_atom_list(&["ryu", "zstd", "zlib"]),
-                ),
-                (
-                    arinsal_etf::OwnedTerm::Atom("excluded".into()),
-                    owned_atom_list(&["asmjit", "pcre2", "STL"]),
-                ),
-            ]),
-        )),
-        Some("emu_args") => Some(owned_system_info(
-            p,
-            owned_list(
-                arinsal_args::active_emu_args()
-                    .iter()
-                    .map(|value| owned_text(value))
-                    .collect::<Vec<_>>(),
-            ),
-        )),
+        // Port of erts/emulator/beam/erl_bif_info.c:3487-3511 (system_info_1, compile_info), OTP-29.1.1.
+        Some("compile_info") => Some(compile_info(p)),
+        // Port of erts/emulator/beam/erl_bif_info.c:3563-3634 (system_info_1, embedded_3pps), OTP-29.1.1.
+        Some("embedded_3pps") => Some(embedded_3pps(p)),
+        // Port of erts/emulator/beam/erl_bif_info.c:3445-3447 and utils.c:3261 (erts_get_emu_args), OTP-29.1.1.
+        Some("emu_args") => Some(emu_args(p)),
         Some("thread_progress") => {
             crate::thread_progress_debug_print_state();
             Some(Term::atom(arinsal_term::atoms::TRUE))
@@ -1106,6 +1071,188 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
     }
 }
 
+/// Heap words required by `erts_bld_uint` for an unsigned 64-bit value.
+// Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.
+#[inline]
+fn uint_words(value: u64) -> usize {
+    2 * usize::from(value > arinsal_term::MAX_SMALL as u64)
+}
+
+/// Heap words required by `erts_bld_sint64` for a signed 64-bit value.
+// Port of erts/emulator/beam/utils.c (erts_bld_sint64), OTP-29.1.1.
+#[inline]
+pub(crate) fn sint_words(value: i64) -> usize {
+    2 * usize::from(Term::small(value).is_none())
+}
+
+/// Heap words required for a flatmap with `size` entries (`1..=32`): key tuple + flatmap object.
+// Port of erts/emulator/beam/erl_map.h (MAP_HEADER_FLATMAP_SZ), OTP-29.1.1.
+#[inline]
+pub(crate) const fn flatmap_words(size: usize) -> usize {
+    2 * size + 4
+}
+
+#[inline]
+fn bool_atom(value: bool) -> Term {
+    Term::atom(if value {
+        arinsal_term::atoms::TRUE
+    } else {
+        arinsal_term::atoms::FALSE
+    })
+}
+
+/// Build a Unicode codepoint list onto `Term::NIL` using `2 * text.chars().count()` words.
+// Port of erts/emulator/beam/utils.c (buf_to_intlist / erts_bld_string), OTP-29.1.1.
+fn bld_char_list<H: HeapAlloc + ?Sized>(builder: &mut TermBuilder<'_, H>, text: &str) -> Term {
+    let mut list = Term::NIL;
+    for ch in text.chars().rev() {
+        list = builder.cons(Term::make_small(ch as i64), list);
+    }
+    list
+}
+
+/// Prepend byte-valued small integers onto `tail` using `2 * bytes.len()` words.
+// Port of erts/emulator/beam/utils.c (buf_to_intlist), OTP-29.1.1.
+fn bld_bytes_list<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    bytes: &[u8],
+    mut tail: Term,
+) -> Term {
+    for &byte in bytes.iter().rev() {
+        tail = builder.cons(Term::make_small(i64::from(byte)), tail);
+    }
+    tail
+}
+
+/// Prepend `{key, value}` onto `tail` using `5` words (`TUPLE2` + `CONS`).
+// Port of erts/emulator/beam/utils.c (erts_bld_2tup_list), OTP-29.1.1.
+#[inline]
+fn bld_kv_cons<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    key: Term,
+    value: Term,
+    tail: Term,
+) -> Term {
+    let pair = builder.tuple2(key, value);
+    builder.cons(pair, tail)
+}
+
+/// Build a tuple directly in reserved heap words without a `Result` error path.
+// Port of erts/emulator/beam/utils.c (erts_bld_tuplev), OTP-29.1.1.
+fn bld_tuple<H: HeapAlloc + ?Sized>(builder: &mut TermBuilder<'_, H>, elems: &[Term]) -> Term {
+    if elems.is_empty() {
+        return arinsal_term::global_empty_tuple();
+    }
+    let mut block = builder.reserve_boxed_words(1 + elems.len(), 0);
+    block.write_header((elems.len() as u64) << 6);
+    for &elem in elems {
+        block.write_term(elem);
+    }
+    block.finish()
+}
+
+/// Build a flatmap directly in `flatmap_words(N)` reserved heap words (`1 <= N <= 32`).
+// Port of erts/emulator/beam/erl_map.c:673 (erts_map_from_ks_and_vs), OTP-29.1.1.
+pub(crate) fn bld_flatmap<const N: usize, H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    mut pairs: [(Term, Term); N],
+) -> Term {
+    // Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
+    const MAP_HEADER_FLATMAP: u64 = 0x12c;
+    debug_assert!((1..=32).contains(&N));
+    pairs.sort_by(|a, b| arinsal_term::flat_key_cmp(a.0, b.0).cmp(&0));
+    debug_assert!(
+        pairs
+            .windows(2)
+            .all(|w| arinsal_term::flat_key_cmp(w[0].0, w[1].0) < 0)
+    );
+    let mut block = builder.reserve_boxed_words(flatmap_words(N), 0);
+    block.write_header((N as u64) << 6);
+    for (key, _) in pairs {
+        block.write_term(key);
+    }
+    let key_tuple = block.term_at(0);
+    block.write_header(MAP_HEADER_FLATMAP);
+    block.write_header(N as u64);
+    block.write_term(key_tuple);
+    for (_, value) in pairs {
+        block.write_term(value);
+    }
+    block.finish_at(N + 1)
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c:3487-3511 (system_info_1, compile_info), OTP-29.1.1.
+fn compile_info(p: &mut crate::CP<'_>) -> Term {
+    let ldflags = option_env!("CARGO_ENCODED_RUSTFLAGS").unwrap_or("");
+    let cflags = std::env::consts::ARCH;
+    let config_h = if cfg!(debug_assertions) {
+        "debug_assertions"
+    } else {
+        "optimized"
+    };
+    let hsz = 3 * (2 + 3)
+        + 2 * (ldflags.chars().count() + cflags.chars().count() + config_h.chars().count());
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    let text = bld_char_list(&mut builder, config_h);
+    res = bld_kv_cons(&mut builder, crate::atom_cache::put("config_h"), text, res);
+    let text = bld_char_list(&mut builder, cflags);
+    res = bld_kv_cons(&mut builder, crate::atom_cache::put("cflags"), text, res);
+    let text = bld_char_list(&mut builder, ldflags);
+    res = bld_kv_cons(&mut builder, crate::atom_cache::put("ldflags"), text, res);
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c:3563-3634 (system_info_1, embedded_3pps), OTP-29.1.1.
+fn embedded_3pps(p: &mut crate::CP<'_>) -> Term {
+    const INCLUDED: &[&str] = &["ryu", "zstd", "zlib"];
+    const EXCLUDED: &[&str] = &["asmjit", "pcre2", "STL"];
+    let hsz = 2 * (INCLUDED.len() + EXCLUDED.len()) + flatmap_words(2);
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut included = Term::NIL;
+    for name in INCLUDED.iter().rev() {
+        included = builder.cons(crate::atom_cache::put(name), included);
+    }
+    let mut excluded = Term::NIL;
+    for name in EXCLUDED.iter().rev() {
+        excluded = builder.cons(crate::atom_cache::put(name), excluded);
+    }
+    let map = bld_flatmap(
+        &mut builder,
+        [
+            (crate::atom_cache::put("included"), included),
+            (crate::atom_cache::put("excluded"), excluded),
+        ],
+    );
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    map
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c:3445-3447 and
+// erts/emulator/beam/utils.c:3261 (erts_get_emu_args), OTP-29.1.1.
+fn emu_args(p: &mut crate::CP<'_>) -> Term {
+    let args = arinsal_args::active_emu_args();
+    let hsz: usize = args
+        .iter()
+        .map(|value| 2 * (value.chars().count() + 1))
+        .sum();
+    if hsz == 0 {
+        return Term::NIL;
+    }
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for value in args.iter().rev() {
+        let arg = bld_char_list(&mut builder, value);
+        res = builder.cons(arg, res);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
+}
+
 // Port of erts/emulator/beam/erl_gc.c (erts_heap_sizes), OTP-29.1.1.
 fn heap_sizes(p: &mut crate::CP<'_>) -> Term {
     let sizes = arinsal_term::heap_sizes();
@@ -1114,17 +1261,17 @@ fn heap_sizes(p: &mut crate::CP<'_>) -> Term {
     let mut list = Term::NIL;
     for &size in sizes.iter().rev() {
         // The capped 64-bit erts table fits in small terms.
-        let value = Term::small(size as i64).expect("heap size fits a small term");
-        list = builder.cons(value, list);
+        list = builder.cons(Term::make_small(size as i64), list);
     }
+    debug_assert_eq!(reservation.cursor(), reservation.limit());
     list
 }
 
+// Port of erts/emulator/beam/erl_alloc.c:2805 (erts_alloc_util_allocators), OTP-29.1.1.
 fn allocator_names(p: &mut crate::CP<'_>) -> Term {
-    use arinsal_etf::OwnedTerm as O;
-    // Port of erl_alloc.c:2805. Names are interned from the highest allocator down.
+    // Names are interned from the highest allocator down, as erl_alloc.c does.
     alloc_atoms::note_alloc_util_allocator_names();
-    let names = [
+    const NAMES: &[&str] = &[
         "temp_alloc",
         "sl_alloc",
         "std_alloc",
@@ -1136,13 +1283,14 @@ fn allocator_names(p: &mut crate::CP<'_>) -> Term {
         "binary_alloc",
         "driver_alloc",
     ];
-    owned_system_info(
-        p,
-        O::List {
-            elems: names.into_iter().map(|name| O::Atom(name.into())).collect(),
-            tail: Box::new(O::Nil),
-        },
-    )
+    let mut hp = HeapReservation::new(p.heap_mut(), 2 * NAMES.len());
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for name in NAMES.iter().rev() {
+        res = builder.cons(crate::atom_cache::put(name), res);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:2943 (system_info process_count), OTP-29.1.1.
@@ -1150,9 +1298,9 @@ fn process_count() -> usize {
     crate::erl_process::erts_scheduler_if_started().map_or(1, |scheduler| scheduler.process_count())
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c:2950-2979 (system_info_1: info/procs/loaded/dist),
+// OTP-29.1.1.
 pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
-    use arinsal_etf::OwnedTerm as O;
-
     let dump = match selector {
         "info" => format!("Arinsal emulator\nProcesses: {}\n", process_count()),
         "procs" => {
@@ -1186,7 +1334,7 @@ pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
         }
         _ => unreachable!("system_info_dump only handles info and procs"),
     };
-    owned_system_info(p, O::Binary(dump.into_bytes()))
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(dump.as_bytes())
 }
 
 pub(crate) fn system_logger(_process: &Process) -> Term {
@@ -1245,132 +1393,22 @@ fn allocator_reply_spec(
     Some(spec)
 }
 
-/// Builds one carrier-class section returned by `erts_alcu_info`.
-// Port of erts/emulator/beam/erl_alloc_util.c (info_carriers), OTP-29.1.1.
-fn allocator_class_info(
-    allocator: &str,
-    class: &arinsal_alloc::alloc_util::AllocatorClassInfo,
-) -> arinsal_etf::OwnedTerm {
-    use arinsal_etf::OwnedTerm as O;
-
-    let blocks = if class.blocks_max_ever == 0 {
-        O::List {
-            elems: Vec::new(),
-            tail: Box::new(O::Nil),
-        }
-    } else {
-        let entry = |key: &str, now: usize, max: usize, ever: usize| {
-            O::Tuple(vec![
-                O::Atom(key.into()),
-                O::Int(now as i64),
-                O::Int(max as i64),
-                O::Int(ever as i64),
-            ])
-        };
-        O::List {
-            elems: vec![O::Tuple(vec![
-                O::Atom(allocator.into()),
-                O::List {
-                    elems: vec![
-                        entry(
-                            "count",
-                            class.blocks,
-                            class.blocks_max,
-                            class.blocks_max_ever,
-                        ),
-                        entry(
-                            "size",
-                            class.blocks_size,
-                            class.blocks_size_max,
-                            class.blocks_size_max_ever,
-                        ),
-                    ],
-                    tail: Box::new(O::Nil),
-                },
-            ])],
-            tail: Box::new(O::Nil),
-        }
-    };
-    let scalar =
-        |key: &str, value: usize| O::Tuple(vec![O::Atom(key.into()), O::Int(value as i64)]);
-    let series = |key: &str, now: usize, max: usize, ever: usize| {
-        O::Tuple(vec![
-            O::Atom(key.into()),
-            O::Int(now as i64),
-            O::Int(max as i64),
-            O::Int(ever as i64),
-        ])
-    };
-    O::List {
-        elems: vec![
-            O::Tuple(vec![O::Atom("blocks".into()), blocks]),
-            series(
-                "carriers",
-                class.carriers,
-                class.carriers_max,
-                class.carriers_max_ever,
-            ),
-            scalar("mseg_alloc_carriers", class.mseg_alloc_carriers),
-            scalar("sys_alloc_carriers", class.sys_alloc_carriers),
-            series(
-                "carriers_size",
-                class.carriers_size,
-                class.carriers_size_max,
-                class.carriers_size_max_ever,
-            ),
-            scalar("mseg_alloc_carriers_size", class.mseg_alloc_carriers_size),
-            scalar("sys_alloc_carriers_size", class.sys_alloc_carriers_size),
-        ],
-        tail: Box::new(O::Nil),
-    }
-}
-
-/// Builds the allocator call counters returned by `erts_alcu_info`.
-// Port of erts/emulator/beam/erl_alloc_util.c (info_calls), OTP-29.1.1.
-fn allocator_calls_info(
-    allocator: &str,
-    calls: &arinsal_alloc::alloc_util::AllocatorCallCounts,
-) -> arinsal_etf::OwnedTerm {
-    use arinsal_etf::OwnedTerm as O;
-
-    let prefix = allocator.strip_suffix("alloc").unwrap_or(allocator);
-    let entries = [
-        (format!("{prefix}alloc"), calls.alloc),
-        (format!("{prefix}free"), calls.free),
-        (format!("{prefix}realloc"), calls.realloc),
-        ("mseg_alloc".into(), calls.mseg_alloc),
-        ("mseg_dealloc".into(), calls.mseg_dealloc),
-        ("mseg_realloc".into(), calls.mseg_realloc),
-        ("sys_alloc".into(), calls.sys_alloc),
-        ("sys_free".into(), calls.sys_free),
-        ("sys_realloc".into(), calls.sys_realloc),
-    ];
-    O::List {
-        elems: entries
-            .into_iter()
-            .map(|(name, count)| {
-                O::Tuple(vec![
-                    O::Atom(name),
-                    O::Int(count.giga as i64),
-                    O::Int(i64::from(count.count)),
-                ])
-            })
-            .collect(),
-        tail: Box::new(O::Nil),
-    }
-}
-
+// Port of erts/emulator/beam/erl_alloc.c:2903 (erts_allocator_options),
+// erts/emulator/beam/erl_alloc_util.c (erts_alcu_info_options, erts_alcu_au_info_options),
+// erts/emulator/sys/common/erl_mseg.c (erts_mseg_info_options) and
+// erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
 fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
-    use arinsal_etf::OwnedTerm as O;
-    // Port of erl_alloc.c:2902 (erts_allocator_options).
     alloc_atoms::note_allocator_catalog();
     let active = arinsal_args::active_allocator_options();
     let (amcbf, rmcbf, mcs, lock_memory, ycs, mmc, sac) = allocator_global_settings(&active.flags);
+    let stat = arinsal_alloc::sys_alloc_stat();
+    let mmap_opts = arinsal_alloc::mmap::default_mapper().info_options();
     let schedulers = active
         .schedulers
         .and_then(|count| usize::try_from(count).ok())
         .filter(|count| *count > 0)
         .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
+
     let mut names = vec![
         "sys_alloc",
         "temp_alloc",
@@ -1390,18 +1428,8 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     if arinsal_alloc::typed::instance_count("test_alloc").is_some() {
         names.insert(11, "test_alloc");
     }
-    let allocators = O::List {
-        elems: names.into_iter().map(|name| O::Atom(name.into())).collect(),
-        tail: Box::new(O::Nil),
-    };
-    let mut configured = vec![O::Tuple(vec![
-        O::Atom("sys_alloc".into()),
-        O::List {
-            elems: sys_alloc_option_terms(),
-            tail: Box::new(O::Nil),
-        },
-    ])];
-    for name in [
+
+    const ALLOC_UTIL_NAMES: [&str; 10] = [
         "temp_alloc",
         "sl_alloc",
         "std_alloc",
@@ -1412,119 +1440,355 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         "literal_alloc",
         "binary_alloc",
         "driver_alloc",
-    ] {
-        let Some(mut spec) = default_allocator(name, schedulers) else {
-            continue;
-        };
-        apply_allocator_overrides(&mut spec, name, &active.flags, schedulers);
-        configured.push(O::Tuple(vec![
-            O::Atom(name.into()),
-            allocator_options(&spec, true, None),
-        ]));
+    ];
+    let mut util_specs = Vec::with_capacity(ALLOC_UTIL_NAMES.len());
+    for name in ALLOC_UTIL_NAMES {
+        if let Some(mut spec) = default_allocator(name, schedulers) {
+            apply_allocator_overrides(&mut spec, name, &active.flags, schedulers);
+            util_specs.push((name, spec));
+        }
     }
     let mut test = default_allocator("test_alloc", schedulers).unwrap();
     apply_allocator_overrides(&mut test, "test_alloc", &active.flags, schedulers);
-    configured.push(O::Tuple(vec![
-        O::Atom("test_alloc".into()),
-        if test.enabled {
-            allocator_options(&test, true, None)
-        } else {
-            O::List {
-                elems: vec![option("e", O::Atom("false".into()))],
-                tail: Box::new(O::Nil),
-            }
-        },
-    ]));
-    configured.push(O::Tuple(vec![
-        O::Atom("mseg_alloc".into()),
-        O::List {
-            elems: vec![
-                option("amcbf", O::Int(amcbf)),
-                option("rmcbf", O::Int(rmcbf)),
-                option("mcs", O::Int(mcs)),
-            ],
-            tail: Box::new(O::Nil),
-        },
-    ]));
-    configured.push(O::Tuple(vec![
-        O::Atom("alloc_util".into()),
-        alloc_util_option_terms(ycs, mmc, sac),
-    ]));
-    configured.push(O::Tuple(vec![
-        O::Atom("erts_mmap".into()),
-        alloc_info::mmap_options_owned(arinsal_alloc::mmap::default_mapper().info_options()),
-    ]));
-    configured.push(O::Tuple(vec![
-        O::Atom("lock_physical_memory".into()),
-        O::Atom(lock_memory.into()),
-    ]));
-    let (malloc, malloc_version) = allocator_malloc_ident();
-    owned_system_info(
-        p,
-        O::Tuple(vec![
-            malloc,
-            malloc_version,
-            allocators,
-            O::List {
-                elems: configured,
-                tail: Box::new(O::Nil),
-            },
-        ]),
+    let glibc_version = allocator_glibc_version();
+
+    // Pass 1: exact heap size, as erts_allocator_options does with szp.
+    let mut hsz = 5; // outer 4-tuple
+    if let Some((major, minor)) = glibc_version {
+        hsz += 4 + sint_words(major) + sint_words(minor);
+    }
+    hsz += 2 * names.len(); // features list
+    // settings list entries: sys_alloc + util_specs + test_alloc + mseg_alloc + alloc_util
+    // + erts_mmap + lock_physical_memory
+    let settings_count = 6 + util_specs.len();
+    hsz += 5 * settings_count;
+    hsz += sys_alloc_options_size(&stat);
+    for (_, spec) in &util_specs {
+        hsz += allocator_options_size(spec, true, None);
+    }
+    hsz += if test.enabled {
+        allocator_options_size(&test, true, None)
+    } else {
+        5 // [{e, false}]
+    };
+    hsz += 15 + sint_words(amcbf) + sint_words(rmcbf) + sint_words(mcs); // mseg_alloc
+    hsz += 15 + uint_words(mmc) + sint_words(ycs); // alloc_util
+    hsz += mmap_options_size(&mmap_opts);
+
+    // Pass 2: single HAlloc and direct build.
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut builder = TermBuilder::new(&mut hp);
+
+    let mut settings = Term::NIL;
+    settings = bld_kv_cons(
+        &mut builder,
+        crate::atom_cache::put("lock_physical_memory"),
+        crate::atom_cache::put(lock_memory),
+        settings,
+    );
+    let mmap_term = bld_mmap_options(&mut builder, &mmap_opts);
+    settings = bld_kv_cons(
+        &mut builder,
+        crate::atom_cache::put("erts_mmap"),
+        mmap_term,
+        settings,
+    );
+    let au_term = bld_alloc_util_options(&mut builder, ycs, mmc, sac);
+    settings = bld_kv_cons(
+        &mut builder,
+        crate::atom_cache::put("alloc_util"),
+        au_term,
+        settings,
+    );
+    let mseg_term = {
+        let mut list = Term::NIL;
+        let mcs_term = builder.int_from_i64(mcs);
+        list = bld_kv_cons(&mut builder, crate::atom_cache::put("mcs"), mcs_term, list);
+        let rmcbf_term = builder.int_from_i64(rmcbf);
+        list = bld_kv_cons(
+            &mut builder,
+            crate::atom_cache::put("rmcbf"),
+            rmcbf_term,
+            list,
+        );
+        let amcbf_term = builder.int_from_i64(amcbf);
+        bld_kv_cons(
+            &mut builder,
+            crate::atom_cache::put("amcbf"),
+            amcbf_term,
+            list,
+        )
+    };
+    settings = bld_kv_cons(
+        &mut builder,
+        crate::atom_cache::put("mseg_alloc"),
+        mseg_term,
+        settings,
+    );
+    let test_term = if test.enabled {
+        bld_allocator_options(&mut builder, &test, true, None)
+    } else {
+        bld_kv_cons(
+            &mut builder,
+            crate::atom_cache::put("e"),
+            Term::atom(arinsal_term::atoms::FALSE),
+            Term::NIL,
+        )
+    };
+    settings = bld_kv_cons(
+        &mut builder,
+        crate::atom_cache::put("test_alloc"),
+        test_term,
+        settings,
+    );
+    for (name, spec) in util_specs.iter().rev() {
+        let opts = bld_allocator_options(&mut builder, spec, true, None);
+        settings = bld_kv_cons(&mut builder, crate::atom_cache::put(name), opts, settings);
+    }
+    let sys_term = bld_sys_alloc_options(&mut builder, &stat);
+    settings = bld_kv_cons(
+        &mut builder,
+        crate::atom_cache::put("sys_alloc"),
+        sys_term,
+        settings,
+    );
+
+    let mut features = Term::NIL;
+    for name in names.iter().rev() {
+        features = builder.cons(crate::atom_cache::put(name), features);
+    }
+
+    let (malloc, malloc_version) = match glibc_version {
+        Some((major, minor)) => {
+            let minor_term = builder.int_from_i64(minor);
+            let tail = builder.cons(minor_term, Term::NIL);
+            let major_term = builder.int_from_i64(major);
+            let version = builder.cons(major_term, tail);
+            (crate::atom_cache::put("glibc"), version)
+        }
+        None => (Term::atom(arinsal_term::atoms::UNDEFINED), Term::NIL),
+    };
+
+    let res = builder.tuple4(malloc, malloc_version, features, settings);
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
+}
+
+// Port of erts/emulator/beam/erl_alloc.c:2947-2972 (erts_allocator_options sys_alloc), OTP-29.1.1.
+fn sys_alloc_options_size(stat: &arinsal_alloc::SysAllocStat) -> usize {
+    let mut hsz = 10; // {e, true}, {m, libc}
+    if stat.trim_threshold >= 0 {
+        hsz += 5 + sint_words(i64::from(stat.trim_threshold));
+    }
+    if stat.top_pad >= 0 {
+        hsz += 5 + sint_words(i64::from(stat.top_pad));
+    }
+    hsz
+}
+
+fn bld_sys_alloc_options<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    stat: &arinsal_alloc::SysAllocStat,
+) -> Term {
+    let mut list = Term::NIL;
+    if stat.top_pad >= 0 {
+        let tp = builder.int_from_i64(i64::from(stat.top_pad));
+        list = bld_kv_cons(builder, crate::atom_cache::put("tp"), tp, list);
+    }
+    if stat.trim_threshold >= 0 {
+        let tt = builder.int_from_i64(i64::from(stat.trim_threshold));
+        list = bld_kv_cons(builder, crate::atom_cache::put("tt"), tt, list);
+    }
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("m"),
+        crate::atom_cache::put("libc"),
+        list,
+    );
+    bld_kv_cons(
+        builder,
+        crate::atom_cache::put("e"),
+        Term::atom(arinsal_term::atoms::TRUE),
+        list,
     )
 }
 
-/// `{e,true},{m,libc}` plus `tt`/`tp` when `sys_alloc_opt` stored them (`>= 0`).
-// Port of erts/emulator/beam/erl_alloc.c:2947-2972 (erts_allocator_options sys_alloc), OTP-29.1.1.
-fn sys_alloc_option_terms() -> Vec<arinsal_etf::OwnedTerm> {
-    use arinsal_etf::OwnedTerm as O;
-    let mut elems = vec![
-        option("e", O::Atom("true".into())),
-        option("m", O::Atom("libc".into())),
-    ];
-    let stat = arinsal_alloc::sys_alloc_stat();
-    if stat.trim_threshold >= 0 {
-        elems.push(option("tt", O::Int(i64::from(stat.trim_threshold))));
-    }
-    if stat.top_pad >= 0 {
-        elems.push(option("tp", O::Int(i64::from(stat.top_pad))));
-    }
-    elems
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1.
+fn bld_alloc_util_options<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    ycs: i64,
+    mmc: u64,
+    sac: bool,
+) -> Term {
+    let mut list = Term::NIL;
+    list = bld_kv_cons(builder, crate::atom_cache::put("sac"), bool_atom(sac), list);
+    let ycs_term = builder.int_from_i64(ycs);
+    list = bld_kv_cons(builder, crate::atom_cache::put("ycs"), ycs_term, list);
+    let mmc_term = builder.int_from_u64(mmc);
+    bld_kv_cons(builder, crate::atom_cache::put("mmc"), mmc_term, list)
 }
 
-// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1.
-fn alloc_util_option_terms(ycs: i64, mmc: u64, sac: bool) -> arinsal_etf::OwnedTerm {
-    use arinsal_etf::OwnedTerm as O;
-    owned_list(vec![
-        option(
-            "mmc",
-            i64::try_from(mmc).map_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(mmc)), O::Int),
-        ),
-        option("ycs", O::Int(ycs)),
-        option("sac", O::Atom(if sac { "true" } else { "false" }.into())),
-    ])
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
+fn mmap_options_size(options: &arinsal_alloc::mmap::MmapOptions) -> usize {
+    let mut hsz = 5 + uint_words(options.scs as u64);
+    if let Some(sc) = options.supercarrier {
+        hsz += 15 + uint_words(sc.scrfsd as u64);
+    }
+    hsz
+}
+
+fn bld_mmap_options<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    options: &arinsal_alloc::mmap::MmapOptions,
+) -> Term {
+    let mut list = Term::NIL;
+    if let Some(sc) = options.supercarrier {
+        let scrfsd = builder.int_from_u64(sc.scrfsd as u64);
+        list = bld_kv_cons(builder, crate::atom_cache::put("scrfsd"), scrfsd, list);
+        list = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("scrpm"),
+            bool_atom(sc.scrpm),
+            list,
+        );
+        list = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("sco"),
+            bool_atom(sc.sco),
+            list,
+        );
+    }
+    let scs = builder.int_from_u64(options.scs as u64);
+    bld_kv_cons(builder, crate::atom_cache::put("scs"), scs, list)
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_info_options), OTP-29.1.1.
+fn allocator_options_size(
+    spec: &AllocatorSystemInfo,
+    global: bool,
+    pool_options: Option<&arinsal_alloc::alloc_util::AllocUtilOptions>,
+) -> usize {
+    let mut hsz = 21 * 5; // 20 base entries + `as`
+    if spec.atags > 1 {
+        hsz += uint_words(spec.atags);
+    }
+    hsz += uint_words(spec.sbct)
+        + uint_words(spec.asbcst)
+        + uint_words(spec.rsbcst)
+        + uint_words(spec.rsbcmt)
+        + uint_words(spec.rmbcmt)
+        + uint_words(spec.mmbcs)
+        + uint_words(spec.mmmbc)
+        + uint_words(spec.mmsbc)
+        + uint_words(spec.lmbcs)
+        + uint_words(spec.smbcs);
+    if let Some(opts) = pool_options {
+        hsz += uint_words(opts.acful as u64)
+            + uint_words(opts.acul as u64)
+            + uint_words(opts.acnl as u64)
+            + uint_words(opts.acfml as u64);
+    }
+    if let Some(mbsd) = spec.mbsd
+        && (global || spec.shared_profile)
+    {
+        hsz += 5 + uint_words(mbsd);
+    }
+    hsz
+}
+
+fn bld_allocator_options<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    spec: &AllocatorSystemInfo,
+    global: bool,
+    pool_options: Option<&arinsal_alloc::alloc_util::AllocUtilOptions>,
+) -> Term {
+    let mut list = Term::NIL;
+    let strategy = if global || spec.shared_profile {
+        spec.global_strategy
+    } else {
+        spec.strategy
+    };
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("as"),
+        crate::atom_cache::put(strategy),
+        list,
+    );
+    if let Some(mbsd) = spec.mbsd
+        && (global || spec.shared_profile)
+    {
+        let v = builder.int_from_u64(mbsd);
+        list = bld_kv_cons(builder, crate::atom_cache::put("mbsd"), v, list);
+    }
+    let mut cp_buf = [0u8; 4];
+    let cp_term = pool_options.and_then(|opts| opts.cpool).map_or_else(
+        || Term::atom(arinsal_term::atoms::UNDEFINED),
+        |cp| crate::atom_cache::put(cp.encode_utf8(&mut cp_buf)),
+    );
+    list = bld_kv_cons(builder, crate::atom_cache::put("cp"), cp_term, list);
+    for (key, value) in [
+        ("acfml", pool_options.map_or(0, |opts| opts.acfml as u64)),
+        ("acnl", pool_options.map_or(0, |opts| opts.acnl as u64)),
+        ("acul", pool_options.map_or(0, |opts| opts.acul as u64)),
+        ("acful", pool_options.map_or(0, |opts| opts.acful as u64)),
+    ] {
+        let v = builder.int_from_u64(value);
+        list = bld_kv_cons(builder, crate::atom_cache::put(key), v, list);
+    }
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("mbcgs"),
+        Term::make_small(10),
+        list,
+    );
+    for (key, value) in [
+        ("smbcs", spec.smbcs),
+        ("lmbcs", spec.lmbcs),
+        ("mmsbc", spec.mmsbc),
+        ("mmmbc", spec.mmmbc),
+        ("mmbcs", spec.mmbcs),
+        ("rmbcmt", spec.rmbcmt),
+        ("rsbcmt", spec.rsbcmt),
+        ("rsbcst", spec.rsbcst),
+        ("asbcst", spec.asbcst),
+        ("sbct", spec.sbct),
+    ] {
+        let v = builder.int_from_u64(value);
+        list = bld_kv_cons(builder, crate::atom_cache::put(key), v, list);
+    }
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("ramv"),
+        Term::atom(arinsal_term::atoms::FALSE),
+        list,
+    );
+    let atags = if spec.atags > 1 {
+        builder.int_from_u64(spec.atags)
+    } else {
+        bool_atom(spec.atags == 1)
+    };
+    list = bld_kv_cons(builder, crate::atom_cache::put("atags"), atags, list);
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("t"),
+        bool_atom(spec.thread_specific),
+        list,
+    );
+    bld_kv_cons(
+        builder,
+        crate::atom_cache::put("e"),
+        bool_atom(spec.enabled),
+        list,
+    )
 }
 
 /// First two elements of `erts_allocator_options`: `{glibc, [major, minor]}` when the C
 /// headers define `__GLIBC__`, otherwise `{undefined, []}`.
 // Port of erts/emulator/beam/erl_alloc.c:3029-3054, OTP-29.1.1.
-fn allocator_malloc_ident() -> (arinsal_etf::OwnedTerm, arinsal_etf::OwnedTerm) {
-    use arinsal_etf::OwnedTerm as O;
-    match (
-        option_env!("ARINSAL_GLIBC_MAJOR"),
-        option_env!("ARINSAL_GLIBC_MINOR"),
-    ) {
-        (Some(major), Some(minor)) => (
-            O::Atom("glibc".into()),
-            O::List {
-                elems: vec![
-                    O::Int(major.parse().expect("glibc major")),
-                    O::Int(minor.parse().expect("glibc minor")),
-                ],
-                tail: Box::new(O::Nil),
-            },
-        ),
-        _ => (O::Atom("undefined".into()), O::Nil),
-    }
+fn allocator_glibc_version() -> Option<(i64, i64)> {
+    let major = option_env!("ARINSAL_GLIBC_MAJOR")?.parse::<i64>().ok()?;
+    let minor = option_env!("ARINSAL_GLIBC_MINOR")?.parse::<i64>().ok()?;
+    Some((major, minor))
 }
 
 #[derive(Clone, Copy)]
@@ -1925,122 +2189,10 @@ fn parse_flag_integer(value: &str) -> Option<u64> {
     })
 }
 
-fn allocator_options(
-    spec: &AllocatorSystemInfo,
-    global: bool,
-    pool_options: Option<&arinsal_alloc::alloc_util::AllocUtilOptions>,
-) -> arinsal_etf::OwnedTerm {
-    use arinsal_etf::OwnedTerm as O;
-    let number = |value: u64| {
-        if value <= i64::MAX as u64 {
-            O::Int(value as i64)
-        } else {
-            O::BigInt(arinsal_etf::BigInt::from(value))
-        }
-    };
-    let bool_atom = |value| O::Atom(if value { "true" } else { "false" }.into());
-    let cp = pool_options.and_then(|options| options.cpool);
-    let mut values = vec![
-        option("e", bool_atom(spec.enabled)),
-        option("t", bool_atom(spec.thread_specific)),
-        option(
-            "atags",
-            if spec.atags > 1 {
-                O::Int(spec.atags as i64)
-            } else {
-                bool_atom(spec.atags == 1)
-            },
-        ),
-        option("ramv", bool_atom(false)),
-        option("sbct", number(spec.sbct)),
-        option("asbcst", number(spec.asbcst)),
-        option("rsbcst", number(spec.rsbcst)),
-        option("rsbcmt", number(spec.rsbcmt)),
-        option("rmbcmt", number(spec.rmbcmt)),
-        option("mmbcs", number(spec.mmbcs)),
-        option("mmmbc", number(spec.mmmbc)),
-        option("mmsbc", number(spec.mmsbc)),
-        option("lmbcs", number(spec.lmbcs)),
-        option("smbcs", number(spec.smbcs)),
-        option("mbcgs", O::Int(10)),
-        option(
-            "acful",
-            number(pool_options.map_or(0, |opts| opts.acful as u64)),
-        ),
-        option(
-            "acul",
-            number(pool_options.map_or(0, |opts| opts.acul as u64)),
-        ),
-        option(
-            "acnl",
-            number(pool_options.map_or(0, |opts| opts.acnl as u64)),
-        ),
-        option(
-            "acfml",
-            number(pool_options.map_or(0, |opts| opts.acfml as u64)),
-        ),
-        option(
-            "cp",
-            O::Atom(cp.map_or_else(|| "undefined".into(), |cp| cp.to_string())),
-        ),
-    ];
-    if let Some(mbsd) = spec.mbsd
-        && (global || spec.shared_profile)
-    {
-        values.push(option("mbsd", number(mbsd)));
-    }
-    values.push(option(
-        "as",
-        O::Atom(
-            if global || spec.shared_profile {
-                spec.global_strategy
-            } else {
-                spec.strategy
-            }
-            .into(),
-        ),
-    ));
-    O::List {
-        elems: values,
-        tail: Box::new(O::Nil),
-    }
-}
-
-fn option(name: &str, value: arinsal_etf::OwnedTerm) -> arinsal_etf::OwnedTerm {
-    arinsal_etf::OwnedTerm::Tuple(vec![arinsal_etf::OwnedTerm::Atom(name.into()), value])
-}
-
-fn owned_list(elems: Vec<arinsal_etf::OwnedTerm>) -> arinsal_etf::OwnedTerm {
-    arinsal_etf::OwnedTerm::List {
-        elems,
-        tail: Box::new(arinsal_etf::OwnedTerm::Nil),
-    }
-}
-
-fn owned_atom_list<const N: usize>(atoms: &[&str; N]) -> arinsal_etf::OwnedTerm {
-    owned_list(
-        atoms
-            .iter()
-            .map(|atom| arinsal_etf::OwnedTerm::Atom((*atom).into()))
-            .collect(),
-    )
-}
-
-fn owned_text(text: &str) -> arinsal_etf::OwnedTerm {
-    owned_list(
-        text.chars()
-            .map(|ch| arinsal_etf::OwnedTerm::Int(ch as i64))
-            .collect(),
-    )
-}
-
-fn tagged_text(name: &str, text: &str) -> arinsal_etf::OwnedTerm {
-    option(name, owned_text(text))
-}
-
 fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Term {
-    // Port of erts/emulator/beam/erl_bif_info.c (system_info_1 dist_ctrl), OTP-29.1.1:
-    // enumerate the distribution table under its membership lock, then read each entry.
+    // Port of erts/emulator/beam/erl_bif_info.c:2984-3012 (system_info_1 dist_ctrl), OTP-29.1.1:
+    // enumerate the distribution table under its membership lock, HAlloc i*(3+2) once, and
+    // build `{dep->sysname, dep->cid}` pairs directly.
     let entries = crate::node_tables::dist_entries()
         .into_iter()
         .filter_map(|(_, dep)| {
@@ -2051,79 +2203,104 @@ fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Term {
                 .as_ref()
                 .filter(|_| entry.connected)
                 .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))?;
-            Some((entry.name.clone(), cid))
+            Some((crate::atom_cache::put(&entry.name), cid))
         })
         .collect::<Vec<_>>();
-    let entries = entries
-        .into_iter()
-        .map(|(node, cid)| {
-            let node = crate::atom_cache::put(&node);
-            tuple(p, &[node, cid])
-        })
-        .collect::<Vec<_>>();
-    cons_list(p, &entries)
+    if entries.is_empty() {
+        return Term::NIL;
+    }
+    let mut hp = HeapReservation::new(p.heap_mut(), entries.len() * 5);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for (node, cid) in entries.into_iter().rev() {
+        res = bld_kv_cons(&mut builder, node, cid, res);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
-fn owned_system_info(p: &mut crate::CP<'_>, value: arinsal_etf::OwnedTerm) -> Term {
-    let built =
-        arinsal_term::from_owned(&value, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()));
-    term_or_system_limit(p, built)
-}
-
-/// A builder that refused its size leaves `BIF_ERROR(p, SYSTEM_LIMIT)`.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-fn term_or_system_limit(
-    p: &mut crate::CP<'_>,
-    built: Result<Term, arinsal_term::TermError>,
-) -> Term {
-    built.unwrap_or_else(|_| erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT))
-}
-
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1, max_integer), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_info.c:3549-3553 (system_info_1, max_integer), OTP-29.1.1.
 fn max_integer(p: &mut crate::CP<'_>) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    let built = TermBuilder::new(&mut heap)
-        .pos_bignum_fill(arinsal_term::erl_term::BIG_ARITY_MAX, |_| u64::MAX);
-    term_or_system_limit(p, built)
+    // Port of erts/emulator/beam/erl_term.h (POS_BIG_SUBTAG = 0x08), OTP-29.1.1.
+    const POS_BIG: u64 = 0x08;
+    let arity = arinsal_term::erl_term::BIG_ARITY_MAX;
+    let mut hp = HeapReservation::new(p.heap_mut(), 1 + arity);
+    let mut block = TermBuilder::new(&mut hp).reserve_boxed_words(1 + arity, 0);
+    block.write_header(((arity as u64) << 6) | POS_BIG);
+    for _ in 0..arity {
+        block.write_header(u64::MAX);
+    }
+    let res = block.finish();
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:5484 (erts_get_ethread_info), OTP-29.1.1.
 fn ethread_info(p: &mut crate::CP<'_>) -> Term {
-    use arinsal_etf::OwnedTerm as O;
+    enum Entry<'a> {
+        Pair(&'a str, &'a str),
+        Atomic {
+            label: &'a str,
+            impl_name: &'a str,
+            prefix: &'a str,
+            ops_c_order: &'a [&'a str],
+        },
+    }
 
-    fn list(items: Vec<O>) -> O {
-        O::List {
-            elems: items,
-            tail: Box::new(O::Nil),
+    impl Entry<'_> {
+        fn words(&self) -> usize {
+            match *self {
+                Self::Pair(label, value) => 2 + 3 + 2 * (label.len() + value.len()),
+                Self::Atomic {
+                    label,
+                    impl_name,
+                    prefix,
+                    ops_c_order,
+                } => {
+                    let ops_words: usize = ops_c_order
+                        .iter()
+                        .map(|op| 2 + 2 * (prefix.len() + op.len() + 2))
+                        .sum();
+                    2 + 4 + 2 * (label.len() + impl_name.len()) + ops_words
+                }
+            }
         }
-    }
-    fn string(value: &str) -> O {
-        list(value.bytes().map(|byte| O::Int(i64::from(byte))).collect())
-    }
-    /// `erts_bld_cons` of `ethr_native_*_ops()`: the C array is consed so the last HAVE
-    /// name is the head of the Erlang list.
-    fn ops_list(prefix: &str, ops_c_order: &[&str]) -> O {
-        list(
-            ops_c_order
-                .iter()
-                .rev()
-                .map(|operation| string(&format!("{prefix}{operation}()")))
-                .collect(),
-        )
-    }
-    fn atomic_entry(label: &str, width: &str, name: &str, operations: &[&str]) -> O {
-        O::Tuple(vec![
-            string(label),
-            string(name),
-            ops_list(&format!("ethr_native_atomic{width}_"), operations),
-        ])
+
+        fn build<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
+            match *self {
+                Self::Pair(label, value) => {
+                    let a = bld_bytes_list(builder, label.as_bytes(), Term::NIL);
+                    let b = bld_bytes_list(builder, value.as_bytes(), Term::NIL);
+                    builder.tuple2(a, b)
+                }
+                Self::Atomic {
+                    label,
+                    impl_name,
+                    prefix,
+                    ops_c_order,
+                } => {
+                    let a = bld_bytes_list(builder, label.as_bytes(), Term::NIL);
+                    let b = bld_bytes_list(builder, impl_name.as_bytes(), Term::NIL);
+                    // `erts_bld_cons` of `ethr_native_*_ops()`: the C array is consed in order
+                    // so the last HAVE name becomes the head of the Erlang list.
+                    let mut ops = Term::NIL;
+                    for &op in ops_c_order {
+                        let tail = bld_bytes_list(builder, b"()", Term::NIL);
+                        let tail = bld_bytes_list(builder, op.as_bytes(), tail);
+                        let name = bld_bytes_list(builder, prefix.as_bytes(), tail);
+                        ops = builder.cons(name, ops);
+                    }
+                    builder.tuple3(a, b, ops)
+                }
+            }
+        }
     }
 
     // Native-atomic impl selected the way `ethread.h` includes a backend (OTP-29.1.1):
     // unless `ETHR_PREFER_GCC_NATIVE_IMPLS`, x86_64 takes `x86_64/ethread.h` → `i386/ethread.h`;
     // other arches take `gcc/ethread.h`.
     #[cfg(target_arch = "x86_64")]
-    let entries = {
+    let entries: Vec<Entry<'_>> = {
         // i386/atomic.h HAVE_* names, in `ethr_atomics.c` `native_atomic32_ops` order.
         const I386_ATOMIC_OPS: &[&str] = &[
             "cmpxchg_mb",
@@ -2149,26 +2326,35 @@ fn ethread_info(p: &mut crate::CP<'_>) -> Term {
         // `erts_get_ethread_info` conses from the tail: membar tuples first, then
         // rw-spinlocks, spinlocks, DW, 64-bit, 32-bit. Display order is the reverse.
         vec![
-            atomic_entry("32-bit native atomics", "32", "ethread", I386_ATOMIC_OPS),
-            atomic_entry("64-bit native atomics", "64", "ethread", I386_ATOMIC_OPS),
-            O::Tuple(vec![
-                string("Double word native atomics"),
-                string(if have_dw { "ethread" } else { "no" }),
-                if have_dw {
-                    ops_list("ethr_native_dw_atomic_", I386_DW_OPS)
-                } else {
-                    list(Vec::new())
-                },
-            ]),
-            O::Tuple(vec![string("Native spinlocks"), string("ethread")]),
-            O::Tuple(vec![string("Native rw-spinlocks"), string("ethread")]),
+            Entry::Atomic {
+                label: "32-bit native atomics",
+                impl_name: "ethread",
+                prefix: "ethr_native_atomic32_",
+                ops_c_order: I386_ATOMIC_OPS,
+            },
+            Entry::Atomic {
+                label: "64-bit native atomics",
+                impl_name: "ethread",
+                prefix: "ethr_native_atomic64_",
+                ops_c_order: I386_ATOMIC_OPS,
+            },
+            Entry::Atomic {
+                label: "Double word native atomics",
+                impl_name: if have_dw { "ethread" } else { "no" },
+                prefix: "ethr_native_dw_atomic_",
+                ops_c_order: if have_dw { I386_DW_OPS } else { &[] },
+            },
+            Entry::Pair("Native spinlocks", "ethread"),
+            Entry::Pair("Native rw-spinlocks", "ethread"),
             // ETHR_X86_MEMBAR_H__: `ETHR_X86_OUT_OF_ORDER` is undefined by default.
-            O::Tuple(vec![string("x86_64 OOO"), string("no")]),
-            O::Tuple(vec![string("sse2"), string(sse2)]),
+            Entry::Pair("x86_64 OOO", "no"),
+            Entry::Pair("sse2", sse2),
         ]
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let entries = {
+    let (su_dw_ops, entries_holder);
+    #[cfg(not(target_arch = "x86_64"))]
+    let entries: Vec<Entry<'_>> = {
         // gcc/ethr_atomic.h HAVE_* names, in `ethr_atomics.c` array order, cons-reversed.
         const GCC_ATOMIC_OPS: &[&str] = &[
             "cmpxchg",
@@ -2206,54 +2392,63 @@ fn ethread_info(p: &mut crate::CP<'_>) -> Term {
             _ => "gcc_sync_builtins",
         };
         // `native_su_dw_atomic_ops` order of `ethr_atomics.c`.
-        let mut su_dw_ops: Vec<&str> = Vec::new();
+        let mut ops: Vec<&str> = Vec::new();
         if have_atomic_dw {
-            su_dw_ops.extend(["cmpxchg", "cmpxchg_acqb"]);
+            ops.extend(["cmpxchg", "cmpxchg_acqb"]);
         }
         if have_sync_dw && MB_MOD_VERSIONS & DW != 0 {
-            su_dw_ops.push("cmpxchg_mb");
+            ops.push("cmpxchg_mb");
         }
         if have_atomic_dw {
-            su_dw_ops.extend(["set", "set_relb", "read", "read_acqb"]);
+            ops.extend(["set", "set_relb", "read", "read_acqb"]);
         }
+        su_dw_ops = ops;
         // ethr_optimized_fallbacks.h: ETHR_HAVE_PTHREAD_SPIN_LOCK (absent on Apple) selects
         // "pthread" before the native-atomics spinlock.
         let spinlock_impl = if APPLE { "native-atomics" } else { "pthread" };
+        entries_holder = (dw_impl, spinlock_impl);
         vec![
-            atomic_entry(
-                "32-bit native atomics",
-                "32",
-                "gcc_atomic_and_sync_builtins",
-                GCC_ATOMIC_OPS,
-            ),
-            atomic_entry(
-                "64-bit native atomics",
-                "64",
-                "gcc_atomic_and_sync_builtins",
-                GCC_ATOMIC_OPS,
-            ),
-            O::Tuple(vec![
-                string("Double word native atomics"),
-                string(dw_impl),
-                ops_list("ethr_native_su_dw_atomic_", &su_dw_ops),
-            ]),
-            O::Tuple(vec![string("Native spinlocks"), string(spinlock_impl)]),
-            O::Tuple(vec![
-                string("Native rw-spinlocks"),
-                string("native-atomics"),
-            ]),
+            Entry::Atomic {
+                label: "32-bit native atomics",
+                impl_name: "gcc_atomic_and_sync_builtins",
+                prefix: "ethr_native_atomic32_",
+                ops_c_order: GCC_ATOMIC_OPS,
+            },
+            Entry::Atomic {
+                label: "64-bit native atomics",
+                impl_name: "gcc_atomic_and_sync_builtins",
+                prefix: "ethr_native_atomic64_",
+                ops_c_order: GCC_ATOMIC_OPS,
+            },
+            Entry::Atomic {
+                label: "Double word native atomics",
+                impl_name: entries_holder.0,
+                prefix: "ethr_native_su_dw_atomic_",
+                ops_c_order: &su_dw_ops,
+            },
+            Entry::Pair("Native spinlocks", entries_holder.1),
+            Entry::Pair("Native rw-spinlocks", "native-atomics"),
         ]
     };
-    owned_system_info(p, list(entries))
+
+    let hsz: usize = entries.iter().map(Entry::words).sum();
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut res = Term::NIL;
+    for entry in entries.iter().rev() {
+        let tup = entry.build(&mut builder);
+        res = builder.cons(tup, res);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
 pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1:
     // gather all sizes before interning the area-name atoms for the return list.
-    let sources = MemorySources::gather();
+    let code = crate::load::code_table_bytes();
     let (reserved_atom_space, atom_space) = global_atoms().text_space_sizes();
     let atom_table = global_atoms().table_sz();
-    let code = sources.code;
     alloc_atoms::note_allocated_areas();
     // `external_alloc` is the data no alloc_util allocator holds, which `erlang:memory/0` adds
     // to `total` (the JIT keeps its code outside the allocators).
@@ -2300,55 +2495,20 @@ fn atom_term(name: &str) -> Term {
     crate::atom_cache::put(name)
 }
 
-/// Memory Arinsal keeps in its own structures that erts holds in `erts_alloc` blocks: each field
-/// is attributed to the allocator erts would allocate it from ([`MemorySources::blocks_in`]).
-#[derive(Clone, Copy)]
-pub(crate) struct MemorySources {
-    pub(crate) code: crate::load::CodeTableBytes,
-}
-
-impl MemorySources {
-    pub(crate) fn gather() -> Self {
-        Self {
-            code: crate::load::code_table_bytes(),
-        }
-    }
-
-    /// Bytes Arinsal holds in its own structures that erts allocates from `allocator`.
-    // Port of the ERTS_ALC_T_* to allocator mapping of erts/emulator/beam/erl_alloc.types
-    // (runtime tables in ll_alloc; atom table/entries are already allocated from ll_alloc),
-    // OTP-29.1.1.
-    pub(crate) fn blocks_in(&self, allocator: &str) -> u64 {
-        match allocator {
-            "ll_alloc" => self
-                .code
-                .module_table
-                .saturating_add(self.code.export_table)
-                .saturating_add(self.code.export_list)
-                .saturating_add(self.code.fun_table)
-                .saturating_add(self.code.fun_list),
-            _ => 0,
-        }
-    }
-}
-
 /// `erlang:memory/0` for the process: the formulas of erts_memory.
 // Port of erts/emulator/beam/erl_alloc.c:2190 (erts_memory) and erlang.erl (`memory/0`),
 // OTP-29.1.1: totals are sums of allocator block sizes, not of carriers.
 pub(crate) fn memory_values() -> [(&'static str, u64); 9] {
-    let sources = MemorySources::gather();
-    let blocks = |allocator: &str| {
-        arinsal_alloc::typed::allocator_blocks_bytes(allocator)
-            .unwrap_or(0)
-            .saturating_add(sources.blocks_in(allocator))
-    };
+    let code_tables = crate::load::code_table_bytes();
+    let blocks =
+        |allocator: &str| arinsal_alloc::typed::allocator_blocks_bytes(allocator).unwrap_or(0);
     // The temporary allocator is skipped (erts_memory: "Often not thread safe").
     let mut total = arinsal_alloc::typed::allocator_names()
         .iter()
         .filter(|name| **name != "temp_alloc")
         .fold(0_u64, |sum, name| sum.saturating_add(blocks(name)));
     // `external_alloc`: JIT code is not held by an alloc_util allocator.
-    total = total.saturating_add(sources.code.loaded_code);
+    total = total.saturating_add(code_tables.loaded_code);
     let (fix_allocated, fix_used) = fix_process_bytes();
     let process_table = crate::erl_process::erts_scheduler_if_started()
         .map_or(0, |scheduler| scheduler.process_table_bytes());
@@ -2359,15 +2519,14 @@ pub(crate) fn memory_values() -> [(&'static str, u64); 9] {
     let atom_table = global_atoms().table_sz();
     let atom = atom_table.saturating_add(reserved_atom_space);
     let atom_used = atom_table.saturating_add(atom_space);
-    let code = sources
-        .code
+    let code = code_tables
         .module_table
-        .saturating_add(sources.code.export_table)
-        .saturating_add(sources.code.export_list)
-        .saturating_add(sources.code.fun_table)
-        .saturating_add(sources.code.fun_list)
-        .saturating_add(sources.code.module_refs)
-        .saturating_add(sources.code.loaded_code);
+        .saturating_add(code_tables.export_table)
+        .saturating_add(code_tables.export_list)
+        .saturating_add(code_tables.fun_table)
+        .saturating_add(code_tables.fun_list)
+        .saturating_add(code_tables.module_refs)
+        .saturating_add(code_tables.loaded_code);
     [
         ("total", total),
         ("processes", processes),
@@ -2535,30 +2694,16 @@ fn system_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, args: &[T
 }
 
 /// The cpu_topology selectors are answered by the system_info BIF body on OTP's direct path.
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_info.c:2520-2546 (info_1_tuple) and system_info_1, OTP-29.1.1.
 pub(crate) fn system_info_topology_item(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
-    if selector
-        .as_atom()
-        .and_then(|atom| global_atoms().text(atom))
-        == Some("cpu_topology")
-    {
+    if atom_name(selector) == Some("cpu_topology") {
         return crate::natives::erl_cpu_topology::system_info_topology_item(p, selector);
     }
-    let owned = arinsal_term::to_owned(selector).ok()?;
-    let arinsal_etf::OwnedTerm::Tuple(parts) = &owned else {
-        return None;
-    };
-    let [
-        arinsal_etf::OwnedTerm::Atom(name),
-        arinsal_etf::OwnedTerm::Atom(kind),
-    ] = parts.as_slice()
-    else {
-        return None;
-    };
-    match (name.as_str(), kind.as_str()) {
+    let (name, kind) = Tuple2::try_from(selector).ok()?.pair();
+    match (atom_name(name)?, atom_name(kind)?) {
         // Port of erts/emulator/beam/erl_bif_info.c:2520-2526 (`sizeof(Eterm)` / `sizeof(UWord)`).
-        ("wordsize", "internal") => Some(Term::small(std::mem::size_of::<Term>() as i64).unwrap()),
-        ("wordsize", "external") => Some(Term::small(std::mem::size_of::<usize>() as i64).unwrap()),
+        ("wordsize", "internal") => Some(Term::make_small(std::mem::size_of::<Term>() as i64)),
+        ("wordsize", "external") => Some(Term::make_small(std::mem::size_of::<usize>() as i64)),
         ("wordsize", _) => Some(erts_bif_prep_error(p, EXC_BADARG)),
         ("cpu_topology", _) => {
             crate::natives::erl_cpu_topology::system_info_topology_item(p, selector)
@@ -2573,375 +2718,29 @@ pub(crate) fn fake_scheduler_bindings(p: &mut crate::CP<'_>, how: &str) -> Term 
     if how == "unbound" {
         return Term::atom(arinsal_term::atoms::FALSE);
     }
-    let entries = {
-        #[cfg(target_os = "linux")]
-        {
-            super::erl_cpu_topology::used_cpudata()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            super::erl_cpu_topology::system_cpudata()
-        }
-    };
+    let entries = super::erl_cpu_topology::used_cpudata();
     let Some(sorted) = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(&entries, how) else {
         return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     if sorted.is_empty() {
         return Term::atom(arinsal_term::atoms::FALSE);
     }
-    let logicals = sorted
-        .iter()
-        .map(|entry| Term::make_small(i64::from(entry.logical)));
-    TermBuilder::new(p.heap_mut())
-        .tuple_iter(sorted.len(), logicals)
-        .expect("the supported topology fits a tuple")
+    let hsz = 1 + sorted.len();
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut block = TermBuilder::new(&mut hp).reserve_boxed_words(hsz, 0);
+    block.write_header((sorted.len() as u64) << 6);
+    for entry in &sorted {
+        block.write_term(Term::make_small(i64::from(entry.logical)));
+    }
+    let res = block.finish();
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }
 
 /// `erlang:system_info(reader_groups_map)`.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1853-1869 and :1710-1721, OTP-29.1.1.
 fn cpu_groups_map_info(p: &mut crate::CP<'_>) -> Term {
     super::erl_cpu_topology::reader_groups_map(p)
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_avail_cput), OTP-29.1.1.
-pub(super) struct AvailableCpu {
-    pub(super) level: [i32; 6],
-}
-
-/// Build OTP's test reader-group assignment for the currently defined topology.
-// Port of erts/emulator/beam/erl_cpu_topology.c:1834-1848 and :1918-2256, OTP-29.1.1.
-pub(crate) fn reader_groups_map(p: &mut crate::CP<'_>, groups: i64) -> Term {
-    use arinsal_etf::OwnedTerm as O;
-
-    let topology = super::erl_cpu_topology::user_cpudata();
-
-    fn visit(term: &O, parent: [i32; 6], parent_tag: &str, rows: &mut Vec<AvailableCpu>) -> bool {
-        let O::Tuple(fields) = term else { return false };
-        let (tag, child) = match fields.as_slice() {
-            [O::Atom(tag), child] => (tag.as_str(), child),
-            [O::Atom(tag), O::Nil, child] => (tag.as_str(), child),
-            _ => return false,
-        };
-        let rank = match tag {
-            "node" => 0,
-            "processor" => 1,
-            "core" => 3,
-            "thread" => 4,
-            "logical" => 5,
-            _ => return false,
-        };
-        let allowed = matches!(
-            (parent_tag, tag),
-            ("root", "node" | "processor" | "core" | "thread")
-                | ("node", "processor" | "core" | "thread" | "logical")
-                | ("processor", "node" | "core" | "thread" | "logical")
-                | ("core", "thread" | "logical")
-                | ("thread", "logical")
-        );
-        if !allowed {
-            return false;
-        }
-        if rank == 5 {
-            let O::Int(id) = child else { return false };
-            let Ok(id) = i32::try_from(*id) else {
-                return false;
-            };
-            let mut level = parent;
-            level[5] = id;
-            if level[1] < 0 {
-                level[1] = 0;
-            }
-            if level[3] < 0 {
-                level[3] = 0;
-            }
-            if level[4] < 0 {
-                level[4] = 0;
-            }
-            rows.push(AvailableCpu { level });
-            return true;
-        }
-        let mut level = parent;
-        let field = if rank == 0 && parent_tag == "processor" {
-            2
-        } else {
-            rank as usize
-        };
-        level[field] = parent[field].max(0);
-        if field == 2 {
-            level[0] = parent[0];
-        }
-        let children = match child {
-            O::List { elems, tail } if matches!(tail.as_ref(), O::Nil) => elems.clone(),
-            other => vec![other.clone()],
-        };
-        if children.is_empty() {
-            return false;
-        }
-        let sibling_tag = children.first().and_then(|child| match child {
-            O::Tuple(fields) => fields.first().and_then(|tag| match tag {
-                O::Atom(tag) => Some(tag.clone()),
-                _ => None,
-            }),
-            _ => None,
-        });
-        if sibling_tag.is_none() {
-            return false;
-        }
-        for (next, child) in children.into_iter().enumerate() {
-            let O::Tuple(fields) = &child else {
-                return false;
-            };
-            let child_tag = match fields.first() {
-                Some(O::Atom(tag)) => tag.as_str(),
-                _ => return false,
-            };
-            if sibling_tag.as_deref() != Some(child_tag) {
-                return false;
-            }
-            let child_rank = match child_tag {
-                "node" => 0,
-                "processor" => 1,
-                "core" => 3,
-                "thread" => 4,
-                "logical" => 5,
-                _ => return false,
-            };
-            let target_field = if child_rank == 0 && rank == 1 {
-                2
-            } else {
-                child_rank as usize
-            };
-            let mut child_parent = level;
-            child_parent[target_field] = i32::try_from(next).unwrap_or(i32::MAX);
-            if !visit(&child, child_parent, tag, rows) {
-                return false;
-            }
-        }
-        true
-    }
-
-    let mut rows = Vec::new();
-    match topology.as_ref() {
-        Some(O::List { elems, tail }) if matches!(tail.as_ref(), O::Nil) => {
-            let root = [-1; 6];
-            let mut root_ids = [0_i32; 6];
-            for term in elems {
-                let O::Tuple(fields) = term else {
-                    return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-                };
-                let tag = match fields.first() {
-                    Some(O::Atom(tag)) => tag.as_str(),
-                    _ => {
-                        return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-                    }
-                };
-                let field = match tag {
-                    "node" => 0,
-                    "processor" => 1,
-                    "core" => 3,
-                    "thread" => 4,
-                    _ => {
-                        return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-                    }
-                };
-                let mut parent = root;
-                parent[field] = root_ids[field];
-                root_ids[field] += 1;
-                if !visit(term, parent, "root", &mut rows) {
-                    return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-                }
-            }
-        }
-        _ => {
-            // erts_debug_reader_groups_map: make_cpu_groups_map uses the used (detected) topology
-            // when none is defined.
-            for entry in arinsal_alloc::cpuinfo::cpu_topology() {
-                rows.push(AvailableCpu {
-                    level: [
-                        entry.node,
-                        entry.processor,
-                        entry.processor_node,
-                        entry.core,
-                        entry.thread,
-                        entry.logical,
-                    ],
-                });
-            }
-        }
-    }
-    let Some(mut pairs) = assign_cpu_groups(rows, groups as usize) else {
-        return super::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    pairs.sort_unstable_by_key(|(logical, _)| *logical);
-    cpu_groups_term(p, pairs)
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (make_available_cpu_topology,
-// make_cpu_groups_map, write_cpu_groups), OTP-29.1.1.
-pub(super) fn assign_cpu_groups(
-    mut rows: Vec<AvailableCpu>,
-    groups: usize,
-) -> Option<Vec<(i32, i32)>> {
-    if rows.is_empty() {
-        return Some(Vec::new());
-    }
-    // Port of make_available_cpu_topology: count changes at each level.
-    let mut counts = [-1_i32; 6];
-    let mut previous = [-2_i32; 6];
-    for row in &mut rows {
-        let raw_levels = row.level;
-        let mut changed_at = 5;
-        for level in 0..5 {
-            if previous[level] != raw_levels[level] {
-                changed_at = level;
-                break;
-            }
-        }
-        for count in counts.iter_mut().skip(changed_at) {
-            *count += 1;
-        }
-        row.level[..5].copy_from_slice(&counts[..5]);
-        previous = raw_levels;
-    }
-    let mut no = counts;
-    for count in &mut no {
-        *count += 1;
-    }
-
-    // Port of erts/emulator/beam/erl_cpu_topology.c:2087-2256 (make_cpu_groups_map,
-    // sub_levels, write_cpu_groups), OTP-29.1.1.
-    let spread = (0..4)
-        .find(|&level| no[level] as usize > groups)
-        .unwrap_or(3);
-    let mut assigned = vec![0_i32; rows.len()];
-    if no[spread] as usize <= groups {
-        let mut cg = -1;
-        let mut last = -1;
-        for (ix, row) in rows.iter().enumerate() {
-            if last != row.level[spread] {
-                cg += 1;
-                last = row.level[spread];
-            }
-            assigned[ix] = cg;
-        }
-    } else {
-        // (id, sub_levels, cpu_groups); `tl` is the level above the spread level, -1 for none.
-        let tl = spread as isize - 1;
-        let toplevels = if spread == 0 {
-            1
-        } else {
-            no[spread - 1] as usize
-        };
-        let mut counts: Vec<(i32, usize, usize)> = Vec::with_capacity(toplevels);
-        if toplevels == 1 {
-            counts.push((0, no[spread] as usize, groups));
-        } else {
-            let tl = tl as usize;
-            let mut cgs = groups;
-            let cgs_per_tl = cgs / toplevels;
-            let mut a = 0;
-            for _ in 0..toplevels {
-                let id = rows[a].level[tl];
-                let mut last = -1;
-                let mut sub = 0;
-                loop {
-                    if last != rows[a].level[spread] {
-                        sub += 1;
-                        last = rows[a].level[spread];
-                    }
-                    a += 1;
-                    if !(a < rows.len() && id == rows[a].level[tl]) {
-                        break;
-                    }
-                }
-                counts.push((id, sub, 0));
-            }
-            counts.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
-            for entry in &mut counts {
-                if entry.1 < cgs_per_tl {
-                    entry.2 = entry.1;
-                    cgs -= entry.1;
-                } else {
-                    entry.2 = cgs_per_tl;
-                    cgs -= cgs_per_tl;
-                }
-            }
-            while cgs > 0 {
-                let mut progressed = false;
-                for entry in &mut counts {
-                    if entry.1 == entry.2 {
-                        break;
-                    }
-                    entry.2 += 1;
-                    progressed = true;
-                    cgs -= 1;
-                    if cgs == 0 {
-                        break;
-                    }
-                }
-                // The C loop spins forever here; no group can be placed, so it is badarg.
-                if !progressed {
-                    return None;
-                }
-            }
-            counts.sort_by_key(|entry| entry.0);
-        }
-        let mut a = 0;
-        let mut cg = -1_i32;
-        let mut ix = 0;
-        while a < rows.len() {
-            let (id, sub_levels, cpu_groups) = counts[ix];
-            // The C code divides by zero when fewer groups than top levels were requested.
-            let (Some(per_group), Some(xsl)) = (
-                sub_levels.checked_div(cpu_groups),
-                sub_levels.checked_rem(cpu_groups),
-            ) else {
-                return None;
-            };
-            let xsl_cg_lim = (cpu_groups - xsl) as i32 + cg + 1;
-            let mut sls = 0;
-            let mut last = -1;
-            loop {
-                if last != rows[a].level[spread] {
-                    if sls == 0 {
-                        sls = per_group;
-                        cg += 1;
-                        if cg >= xsl_cg_lim {
-                            sls += 1;
-                        }
-                    }
-                    last = rows[a].level[spread];
-                    sls -= 1;
-                }
-                assigned[a] = cg;
-                a += 1;
-                if !(a < rows.len() && (tl < 0 || rows[a].level[tl as usize] == id)) {
-                    break;
-                }
-            }
-            ix += 1;
-        }
-    }
-    Some(
-        rows.into_iter()
-            .zip(assigned)
-            .map(|(row, group)| (row.level[5], group))
-            .collect(),
-    )
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_groups_map), OTP-29.1.1.
-pub(super) fn cpu_groups_term(p: &mut crate::CP<'_>, pairs: Vec<(i32, i32)>) -> Term {
-    // get_cpu_groups_map: walk backwards and write each tuple and cons in the same HAlloc.
-    let pairs = pairs.into_iter().rev().map(|(logical, group)| {
-        (
-            Term::make_small(i64::from(logical)),
-            Term::make_small(i64::from(group + 1)),
-        )
-    });
-    TermBuilder::new(p.heap_mut())
-        .tuple2_list_from_iter_reversed(pairs.len(), pairs)
-        .expect("the topology supplies one tuple per logical processor")
 }
 
 // Port of erts/emulator/beam/bif.c (system_flag_2: `erts_send_warning_to_logger_str` with
@@ -2970,28 +2769,19 @@ fn warn_deprecated_cpu_topology(p: &mut crate::CP<'_>) {
 
 // Port of erts/emulator/beam/erl_alloc.c:3445 (`erts_alloc_set_dyn_param`), OTP-29.1.1.
 fn erts_alloc_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
-    let Ok(owned) = arinsal_term::to_owned(value) else {
+    if tuple_arity(value) != Some(3) {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    }
+    let (Some(allocator), Some(parameter), Some(integer)) = (
+        tuple_element(value, 0).and_then(atom_name),
+        tuple_element(value, 1).and_then(atom_name),
+        tuple_element(value, 2),
+    ) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let arinsal_etf::OwnedTerm::Tuple(ref items) = owned else {
+    if !matches!(tag_val_def(integer), TagValDef::Small | TagValDef::Big) {
         return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let [
-        arinsal_etf::OwnedTerm::Atom(allocator),
-        arinsal_etf::OwnedTerm::Atom(parameter),
-        integer,
-    ] = items.as_slice()
-    else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let amount = match integer {
-        arinsal_etf::OwnedTerm::Int(amount) => u64::try_from(*amount).ok(),
-        arinsal_etf::OwnedTerm::BigInt(amount) => amount.to_u64(),
-        _ => None,
-    };
-    let Some(amount) = amount else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
+    }
     const ALLOCATORS: &[&str] = &[
         "temp_alloc",
         "sl_alloc",
@@ -3006,7 +2796,7 @@ fn erts_alloc_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
         "sys_alloc",
         "test_alloc",
     ];
-    if !ALLOCATORS.contains(&allocator.as_str()) {
+    if !ALLOCATORS.contains(&allocator) {
         return erts_bif_prep_error(p, EXC_BADARG);
     }
     // Only alloc_util allocators accept dynamic parameters, and only `sbct`.
@@ -3020,6 +2810,9 @@ fn erts_alloc_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
     if !enabled || parameter != "sbct" {
         return Term::atom(arinsal_term::atoms::NOTSUP);
     }
+    let Some(amount) = arinsal_arith::big::term_to_uint(integer) else {
+        return erts_bif_prep_error(p, EXC_BADARG);
+    };
     let accepted = usize::try_from(amount)
         .ok()
         .and_then(|amount| arinsal_alloc::typed::try_set_dyn_sbct(allocator, amount));
@@ -3043,52 +2836,121 @@ struct ErtsSchedWallTimeReq {
     refc: AtomicUsize,
     set: bool,
     enable: bool,
-    proc: crate::Pid,
-    reference: arinsal_etf::OwnedTerm,
+    proc: crate::ProcRef,
+    ref_ids: [u32; 3],
     req_sched: usize,
     want_dirty_cpu: bool,
     want_dirty_io: bool,
 }
 
-/// Builds one scheduler's message and sends it from misc aux work.
-// Port of erts/emulator/beam/erl_process.c (reply_sched_wall_time), OTP-29.1.1.
+#[inline]
+fn wall_time_row_words(snapshot: crate::SchedulerWallTimeSnapshot) -> usize {
+    4 + uint_words(snapshot.working_ns / 1_000) + uint_words(snapshot.total_ns / 1_000)
+}
+
+fn bld_wall_time_row<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    snapshot: crate::SchedulerWallTimeSnapshot,
+) -> Term {
+    let working = builder.int_from_u64(snapshot.working_ns / 1_000);
+    let total = builder.int_from_u64(snapshot.total_ns / 1_000);
+    builder.tuple3(
+        Term::make_small(i64::from(snapshot.scheduler)),
+        working,
+        total,
+    )
+}
+
+/// Builds one scheduler's reply via `erts_alloc_message_heap` and queues it directly.
+// Port of erts/emulator/beam/erl_process.c:1209 (reply_sched_wall_time), OTP-29.1.1.
 fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWallTimeReq) {
     if request.set {
         esdp.set_wall_time_enabled(request.enable);
     }
 
-    let message = if request.set {
-        request.reference.clone()
+    const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
+    let current = (esdp.scheduler_id() == Some(request.req_sched))
+        .then(|| request.proc.ptr().as_non_null().as_ptr());
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    let queue = |node, locks| {
+        let _ = crate::erts_queue_message(esdp, &request.proc, locks, node);
+    };
+
+    if request.set {
+        Message::alloc_message_heap(
+            &request.proc,
+            current,
+            from,
+            REF_WORDS,
+            |hp| Term::local_ref(hp, request.ref_ids),
+            queue,
+        );
     } else if !esdp.scheduler_wall_time_enabled() {
-        arinsal_etf::OwnedTerm::Tuple(vec![
-            request.reference.clone(),
-            arinsal_etf::OwnedTerm::Atom("undefined".into()),
-        ])
+        let sz = REF_WORDS + 3;
+        Message::alloc_message_heap(
+            &request.proc,
+            current,
+            from,
+            sz,
+            |hp| {
+                let reference = Term::local_ref(hp, request.ref_ids);
+                TermBuilder::new(hp).tuple2(reference, Term::atom(arinsal_term::atoms::UNDEFINED))
+            },
+            queue,
+        );
     } else {
         let snapshot = esdp.scheduler_wall_time_snapshot();
-        let row = scheduler_wall_time_row(snapshot);
-        let result = if esdp.scheduler_id() == Some(request.req_sched)
+        if esdp.scheduler_id() == Some(request.req_sched)
             && (request.want_dirty_cpu || request.want_dirty_io)
         {
-            let mut rows = vec![row];
-            rows.extend(
-                esdp.dirty_scheduler_wall_time_snapshots(request.want_dirty_io)
-                    .into_iter()
-                    .map(scheduler_wall_time_row),
+            let dirty = esdp.dirty_scheduler_wall_time_snapshots(request.want_dirty_io);
+            let sz = REF_WORDS
+                + 3
+                + (2 + wall_time_row_words(snapshot))
+                + dirty
+                    .iter()
+                    .map(|row| 2 + wall_time_row_words(*row))
+                    .sum::<usize>();
+            Message::alloc_message_heap(
+                &request.proc,
+                current,
+                from,
+                sz,
+                |hp| {
+                    let reference = Term::local_ref(hp, request.ref_ids);
+                    let mut builder = TermBuilder::new(hp);
+                    let mut list = Term::NIL;
+                    for row in dirty.into_iter().rev() {
+                        let row_term = bld_wall_time_row(&mut builder, row);
+                        list = builder.cons(row_term, list);
+                    }
+                    let row_term = bld_wall_time_row(&mut builder, snapshot);
+                    list = builder.cons(row_term, list);
+                    builder.tuple2(reference, list)
+                },
+                queue,
             );
-            arinsal_etf::OwnedTerm::list(rows)
         } else {
-            row
-        };
-        arinsal_etf::OwnedTerm::Tuple(vec![request.reference.clone(), result])
-    };
-    let message = crate::process::Message::system_message_owned(&message)
-        .expect("scheduler wall-time reply fits its message heap");
-    crate::erl_trace::send_sys_msg_proc(request.proc, request.proc, message);
+            let sz = REF_WORDS + 3 + wall_time_row_words(snapshot);
+            Message::alloc_message_heap(
+                &request.proc,
+                current,
+                from,
+                sz,
+                |hp| {
+                    let reference = Term::local_ref(hp, request.ref_ids);
+                    let mut builder = TermBuilder::new(hp);
+                    let row_term = bld_wall_time_row(&mut builder, snapshot);
+                    builder.tuple2(reference, row_term)
+                },
+                queue,
+            );
+        }
+    }
 }
 
 /// Requests one `reply_sched_wall_time` per normal scheduler and traps to the preloaded gatherer.
-// Port of erts/emulator/beam/erl_process.c (erts_sched_wall_time_request), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c:1375 (erts_sched_wall_time_request), OTP-29.1.1.
 fn erts_sched_wall_time_request(
     p: &mut crate::CP<'_>,
     esdp: &crate::ErtsSchedulerData,
@@ -3101,20 +2963,15 @@ fn erts_sched_wall_time_request(
         return Term::atom(arinsal_term::atoms::UNDEFINED);
     }
 
-    let reference_id = p.process().next_ref();
-    let reference = crate::signals::reference(p, reference_id);
-    let owned_reference =
-        arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
+    let ref_ids = crate::unique::next_ref_words();
+    let reference = Term::local_ref(&mut ProcessHeapHandle(p.heap_mut()), ref_ids);
     let scheduler_count = esdp.scheduler_count();
     let request = ErtsSchedWallTimeReq {
         refc: AtomicUsize::new(scheduler_count),
         set: set.is_some(),
         enable: set.unwrap_or(false),
-        proc: p
-            .process()
-            .self_pid()
-            .expect("scheduler wall-time requester has a pid"),
-        reference: owned_reference,
+        proc: crate::erts_current_proc_ref(esdp),
+        ref_ids,
         req_sched: esdp
             .scheduler_id()
             .expect("scheduler wall-time request runs on a normal scheduler"),
@@ -3127,14 +2984,7 @@ fn erts_sched_wall_time_request(
         erts_bif_prep_trap_ret(
             p,
             await_sched_wall_time_modifications_export(),
-            &[
-                reference,
-                Term::atom(if previous {
-                    arinsal_term::atoms::TRUE
-                } else {
-                    arinsal_term::atoms::FALSE
-                }),
-            ],
+            &[reference, bool_atom(previous)],
         )
     } else {
         erts_bif_prep_trap_ret(p, gather_sched_wall_time_result_export(), &[reference])
@@ -3143,21 +2993,6 @@ fn erts_sched_wall_time_request(
 
 #[path = "sys/wall_time_raw.rs"]
 mod wall_time_raw;
-
-fn scheduler_wall_time_row(snapshot: crate::SchedulerWallTimeSnapshot) -> arinsal_etf::OwnedTerm {
-    arinsal_etf::OwnedTerm::Tuple(vec![
-        arinsal_etf::OwnedTerm::Int(i64::from(snapshot.scheduler)),
-        scheduler_wall_time_integer(snapshot.working_ns / 1_000),
-        scheduler_wall_time_integer(snapshot.total_ns / 1_000),
-    ])
-}
-
-fn scheduler_wall_time_integer(value: u64) -> arinsal_etf::OwnedTerm {
-    i64::try_from(value).map_or_else(
-        |_| arinsal_etf::OwnedTerm::BigInt(value.into()),
-        arinsal_etf::OwnedTerm::Int,
-    )
-}
 
 fn multi_scheduling_blockers(p: &mut crate::CP<'_>, normal: bool) -> Term {
     crate::erts_multi_scheduling_blockers(normal, |max_entries, pids| {
@@ -3415,39 +3250,30 @@ fn max_heap_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, value: 
     previous
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c (system_info_1 max_heap_size) and
+// erts/emulator/beam/bif.c (system_flag_2 max_heap_size), OTP-29.1.1.
 fn max_heap_map(p: &mut crate::CP<'_>, limit: crate::process::MaxHeap) -> Term {
-    let size = non_neg(p, limit.size);
-    let pairs = [
-        (
-            Term::atom(arinsal_term::atoms::ERROR_LOGGER),
-            Term::atom(if limit.log {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            }),
-        ),
-        (
-            Term::atom(arinsal_term::atoms::INCLUDE_SHARED_BINARIES),
-            Term::atom(if limit.include_shared_binaries {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            }),
-        ),
-        (
-            Term::atom(arinsal_term::atoms::KILL),
-            Term::atom(if limit.kill {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            }),
-        ),
-        (Term::atom(arinsal_term::atoms::SIZE), size),
-    ];
-    let mut random = || crate::erts_sched_local_random(0);
-    let built = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .flatmap_from_pairs_with_random(&pairs, &mut random);
-    term_or_system_limit(p, built)
+    let hsz = flatmap_words(4) + uint_words(limit.size);
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut builder = TermBuilder::new(&mut hp);
+    let size = builder.int_from_u64(limit.size);
+    let map = bld_flatmap(
+        &mut builder,
+        [
+            (
+                Term::atom(arinsal_term::atoms::ERROR_LOGGER),
+                bool_atom(limit.log),
+            ),
+            (
+                Term::atom(arinsal_term::atoms::INCLUDE_SHARED_BINARIES),
+                bool_atom(limit.include_shared_binaries),
+            ),
+            (Term::atom(arinsal_term::atoms::KILL), bool_atom(limit.kill)),
+            (Term::atom(arinsal_term::atoms::SIZE), size),
+        ],
+    );
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    map
 }
 
 /// `static erts_atomic32_t msacc` in bif.c: the BIF-visible previous enable/disable.
@@ -3480,23 +3306,8 @@ fn set_microstate(
             Ordering::Relaxed,
         )
     };
-    let previous_atom = Term::atom(if previous != 0 {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::FALSE
-    });
-    let reference = msacc_reference(p);
-    let owned_reference =
-        arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
-    let reply_reference = owned_reference.clone();
-    let requester = p
-        .process()
-        .self_pid()
-        .expect("microstate requester has a pid");
-    let Some(threads) = crate::erts_msacc_request(esdp, requester, action, move || {
-        crate::process::Message::from_owned(&reply_reference)
-            .expect("microstate request reference fits in a message")
-    }) else {
+    let previous_atom = bool_atom(previous != 0);
+    let Some((reference, threads)) = crate::erts_msacc_request(p, esdp, action) else {
         return previous_atom;
     };
     erts_bif_prep_trap_ret(
@@ -3540,17 +3351,16 @@ fn schedulers_state(p: &mut crate::CP<'_>, name: &str) -> Term {
                 .rev()
             {
                 if total != 0 {
-                    let state = builder
-                        .tuple(&[
-                            crate::atom_cache::put(kind),
-                            small(total as i64),
-                            small(online as i64),
-                            small(active as i64),
-                        ])
-                        .expect("scheduler state tuple fits its reservation");
+                    let state = builder.tuple4(
+                        crate::atom_cache::put(kind),
+                        small(total as i64),
+                        small(online as i64),
+                        small(active as i64),
+                    );
                     result = builder.cons(state, result);
                 }
             }
+            debug_assert_eq!(hp.cursor(), hp.limit());
             result
         }
         _ => unreachable!("scheduler state selector"),
@@ -3568,25 +3378,11 @@ fn scheduler_wall(
     erts_sched_wall_time_request(p, esdp, None, true, include_dirty_io)
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c:4223 (am_microstate_accounting) and
+// erl_msacc.c:341 (erts_msacc_request), OTP-29.1.1.
 fn microstate(p: &mut crate::CP<'_>, esdp: Option<&crate::process::ErtsSchedulerData>) -> Term {
-    // Port of erts/emulator/beam/erl_msacc.c result layout, OTP-29.1.1.
     if let Some(esdp) = esdp {
-        let reference = msacc_reference(p);
-        let owned_reference =
-            arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
-        let reply_reference = owned_reference.clone();
-        let requester = p
-            .process()
-            .self_pid()
-            .expect("microstate requester has a pid");
-        let threads = crate::erts_msacc_gather(esdp, requester, move |snapshot| {
-            let reply = arinsal_etf::OwnedTerm::tuple(vec![
-                reply_reference.clone(),
-                msacc_snapshot_owned(snapshot),
-            ]);
-            crate::process::Message::from_owned(&reply)
-                .expect("microstate snapshot fits in a message")
-        });
+        let (reference, threads) = crate::erts_msacc_gather(p, esdp);
         return erts_bif_prep_trap_ret(
             p,
             gather_microstate_result_export(),
@@ -3594,30 +3390,6 @@ fn microstate(p: &mut crate::CP<'_>, esdp: Option<&crate::process::ErtsScheduler
         );
     }
     Term::atom(arinsal_term::atoms::UNDEFINED)
-}
-
-fn msacc_reference(p: &mut crate::CP<'_>) -> Term {
-    Term::local_ref_with_process_heap(p.heap_mut(), crate::unique::next_ref_words)
-}
-
-fn msacc_snapshot_owned(snapshot: crate::MsAccSnapshot) -> arinsal_etf::OwnedTerm {
-    use arinsal_etf::OwnedTerm as O;
-
-    let states = [
-        "aux", "check_io", "emulator", "gc", "other", "port", "sleep",
-    ];
-    let counters = O::Map(
-        states
-            .into_iter()
-            .zip(snapshot.counters)
-            .map(|(state, value)| (O::atom(state), O::Int(value.min(i64::MAX as u64) as i64)))
-            .collect(),
-    );
-    O::Map(vec![
-        (O::atom("counters"), counters),
-        (O::atom("id"), O::Int(snapshot.id)),
-        (O::atom("type"), O::atom(&snapshot.thread_type)),
-    ])
 }
 
 fn io_counters(p: &mut crate::CP<'_>) -> Term {
@@ -3743,10 +3515,8 @@ fn tagged(p: &mut crate::CP<'_>, name: &str, value: u64) -> Term {
 }
 
 fn tuple(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap)
-        .tuple(terms)
-        .expect("a system_info tuple is far below the tuple arity limit")
+    let mut heap = ProcessHeapHandle(p.heap_mut());
+    bld_tuple(&mut TermBuilder::new(&mut heap), terms)
 }
 
 fn cons_list(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
@@ -4554,5 +4324,115 @@ sample(Key) ->
             vm.eval_scheduled("erlang", "statistics", &[invalid], 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn system_info_heap_terms_match_otp() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping system_info heap terms differential test");
+            return;
+        };
+        let mut vm = crate::boot::test_node();
+        let module = "sys_heap_terms_diff";
+        let source = r#"
+-module(sys_heap_terms_diff).
+-export([run/0]).
+
+run() ->
+    AllocUtils = erlang:system_info(alloc_util_allocators),
+    MaxHeap = erlang:system_info(max_heap_size),
+    MaxHeapSize = maps:get(size, MaxHeap),
+    MaxHeapKill = maps:get(kill, MaxHeap),
+    MaxHeapLog = maps:get(error_logger, MaxHeap),
+    MaxHeapBin = maps:get(include_shared_binaries, MaxHeap),
+    CompileInfo = erlang:system_info(compile_info),
+    CompileKeys = [K || {K, V} <- CompileInfo, is_list(V)],
+    Embedded = erlang:system_info(embedded_3pps),
+    EmbeddedOk = is_map(Embedded)
+        andalso lists:sort(maps:keys(Embedded)) =:= [excluded, included]
+        andalso is_list(maps:get(included, Embedded))
+        andalso is_list(maps:get(excluded, Embedded)),
+    EmuArgs = erlang:system_info(emu_args),
+    EmuArgsOk = is_list(EmuArgs) andalso lists:all(fun is_list/1, EmuArgs),
+    DumpsOk = is_binary(erlang:system_info(info))
+        andalso is_binary(erlang:system_info(procs))
+        andalso is_binary(erlang:system_info(loaded))
+        andalso is_binary(erlang:system_info(dist)),
+    WordInt = erlang:system_info({wordsize, internal}),
+    WordExt = erlang:system_info({wordsize, external}),
+    WordBad = try erlang:system_info({wordsize, bogus}) catch error:R -> R end,
+    {AllocUtils,
+     {MaxHeapSize, MaxHeapKill, MaxHeapLog, MaxHeapBin},
+     CompileKeys,
+     EmbeddedOk,
+     EmuArgsOk,
+     DumpsOk,
+     {WordInt, WordExt, WordBad}}.
+"#;
+        let beam = reference.compile_named(module, source, &[]).unwrap();
+        reference.load(module, &beam).unwrap();
+        let expected = reference.call(module, "run", &[]);
+        let name = Term::atom(global_atoms().intern(module).unwrap());
+        let mut heap = VecHeap::new();
+        let code = from_owned(&OwnedTerm::Binary(beam), &mut heap).unwrap();
+        vm.eval_scheduled("erlang", "load_module", &[name, code], 1)
+            .unwrap();
+        let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+    }
+
+    #[test]
+    fn display_string_and_erts_alloc_flag_match_otp() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping display_string/erts_alloc differential test");
+            return;
+        };
+        let mut vm = crate::boot::test_node();
+        let module = "sys_display_alloc_diff";
+        let source = r#"
+-module(sys_display_alloc_diff).
+-export([run/0]).
+
+catch_err(Fun) ->
+    try Fun() of
+        V -> {ok, V}
+    catch
+        C:R -> {C, R}
+    end.
+
+run() ->
+    <<_:1, UnalignedEmpty:0/bits, _:7>> = <<0>>,
+    Display = [
+        catch_err(fun() -> erlang:display_string(stderr, []) end),
+        catch_err(fun() -> erlang:display_string(stderr, <<>>) end),
+        catch_err(fun() -> erlang:display_string(stderr, UnalignedEmpty) end),
+        catch_err(fun() -> erlang:display_string(stderr, ["a", "b"]) end),
+        catch_err(fun() -> erlang:display_string(stderr, [65 | 66]) end),
+        catch_err(fun() -> erlang:display_string(stderr, [16#D800]) end),
+        catch_err(fun() -> erlang:display_string(stderr, [-1]) end),
+        catch_err(fun() -> erlang:display_string(stderr, <<1:3>>) end),
+        catch_err(fun() -> erlang:display_string(bogus, []) end)
+    ],
+    AllocFlag = [
+        catch_err(fun() -> erlang:system_flag(erts_alloc, {sys_alloc, sbct, 1024}) end),
+        catch_err(fun() -> erlang:system_flag(erts_alloc, {eheap_alloc, bogus, -1}) end),
+        catch_err(fun() -> erlang:system_flag(erts_alloc, {eheap_alloc, sbct, -1}) end),
+        catch_err(fun() -> erlang:system_flag(erts_alloc, {eheap_alloc, bogus, foo}) end),
+        catch_err(fun() -> erlang:system_flag(erts_alloc, {bogus_alloc, sbct, 1024}) end),
+        catch_err(fun() -> erlang:system_flag(erts_alloc, {eheap_alloc, sbct}) end),
+        catch_err(fun() -> erlang:system_flag(erts_alloc, not_a_tuple) end)
+    ],
+    {Display, AllocFlag}.
+"#;
+        let beam = reference.compile_named(module, source, &[]).unwrap();
+        reference.load(module, &beam).unwrap();
+        let expected = reference.call(module, "run", &[]);
+        let name = Term::atom(global_atoms().intern(module).unwrap());
+        let mut heap = VecHeap::new();
+        let code = from_owned(&OwnedTerm::Binary(beam), &mut heap).unwrap();
+        vm.eval_scheduled("erlang", "load_module", &[name, code], 1)
+            .unwrap();
+        let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
     }
 }

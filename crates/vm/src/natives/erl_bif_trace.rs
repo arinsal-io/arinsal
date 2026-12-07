@@ -1423,9 +1423,7 @@ fn trace_info_tracee(
             };
             let words = arinsal_term::size_object(tracer);
             let mut fragment = MessageHeapBlock::with_words(3 + words);
-            let value = TermBuilder::new(&mut fragment)
-                .copy_struct(tracer, words)
-                .expect("sized tracer fragment");
+            let value = TermBuilder::new(&mut fragment).copy_struct(tracer, words);
             (fragment, value)
         }
     } else {

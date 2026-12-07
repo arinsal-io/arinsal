@@ -165,7 +165,9 @@ pub extern "C" fn handle_error(
             p.heap_mut().abi.ftrace = Term::NIL.word();
             return handler;
         }
-        assert_eq!(p.heap().abi.catches, 0, "Catch not found");
+        if p.heap().abi.catches > 0 {
+            crate::natives::node::erts_exit_dump("Catch not found");
+        }
     }
     terminate_proc(p, value);
     0
@@ -196,12 +198,8 @@ fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
         args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), Term::from(pid), args);
         crate::utils::send_error_term_to_logger(pid, p.heap().abi.group_leader, format, args);
     }
-    if crate::calls::trace_boot_enabled() {
-        eprintln!(
-            "arinsal boot: process {:?} exited: {value:?}",
-            p.process().self_pid()
-        );
-    }
+    // No live registers.
+    p.heap_mut().abi.arity = 0;
     p.erts_do_exit_process(value);
 }
 

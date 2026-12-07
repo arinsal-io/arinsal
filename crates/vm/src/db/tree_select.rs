@@ -23,7 +23,7 @@ impl SavedKey {
     pub fn new(key: Term) -> Result<Self, EtsError> {
         let size = arinsal_term::size_object(key);
         let mut heap = VecHeap::with_initial_chunk_words(size);
-        let term = arinsal_term::copy_struct(key, &mut heap, size)?;
+        let term = arinsal_term::copy_struct(key, &mut heap, size);
         Ok(Self { heap, term })
     }
 
@@ -42,7 +42,7 @@ impl SavedKey {
             if key.is_pointer() && key != saved.term {
                 let size = arinsal_term::size_object(key);
                 saved.heap.reset(size);
-                saved.term = arinsal_term::copy_struct(key, &mut saved.heap, size)?;
+                saved.term = arinsal_term::copy_struct(key, &mut saved.heap, size);
             } else {
                 saved.term = key;
             }
@@ -238,7 +238,7 @@ impl TableReadGuard<'_> {
                                 result,
                                 compressed,
                                 keypos,
-                            )?)
+                            ))
                         }
                         _ => catree::SelectModifyAction::Keep,
                     })

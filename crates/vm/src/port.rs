@@ -2791,7 +2791,7 @@ fn bld_port_info_list<H: HeapAlloc + ?Sized>(
                 TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::PROCESS), entry)
             } else {
                 let size = arinsal_term::size_object(entry);
-                arinsal_term::copy_struct(entry, heap, size).ok()?
+                arinsal_term::copy_struct(entry, heap, size)
             };
             list = TermBuilder::new(heap).cons(entry, list);
         }

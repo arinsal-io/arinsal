@@ -1913,9 +1913,7 @@ mod tests {
     use similar_asserts::assert_eq;
 
     fn test_heap(words: usize) -> ProcessHeap {
-        arinsal_difftest::start_test_allocators();
-        arinsal_term::init_global_literals();
-        arinsal_term::init_atom_table();
+        arinsal_term::init_term_test_runtime();
         ProcessHeap::with_words(words)
     }
 

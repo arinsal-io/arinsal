@@ -765,9 +765,7 @@ pub(crate) fn gather_allocator_info(p: &mut crate::CP<'_>, arg: Term, carrier: b
     let message = {
         let mut alloc = frag.fragment_mut();
         let mut builder = TermBuilder::new(&mut alloc);
-        let copied_ref = builder
-            .copy_struct(reference, ref_sz)
-            .expect("message buffer sized for reference");
+        let copied_ref = builder.copy_struct(reference, ref_sz);
         if carrier {
             // OTP's default ETS allocator has no carrier records on this host.
             builder.tuple2(copied_ref, Term::NIL)
@@ -965,7 +963,7 @@ fn internal_state_tuple_get(
             if !(1..=i64::from(i32::MAX)).contains(&groups) {
                 return None;
             }
-            Some(crate::natives::sys::reader_groups_map(p, groups))
+            Some(crate::natives::erl_cpu_topology::erts_debug_reader_groups_map(p, groups))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4821-4823, OTP-29.1.1.
         "fake_scheduler_bindings" => {

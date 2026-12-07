@@ -369,11 +369,7 @@ pub fn binary_owner(term: Term) -> Option<BinaryOwner> {
         return None;
     }
     // SAFETY: a live BinRef owns the Binary it names; the clone is handed to the caller.
-    unsafe {
-        clone_binary_owner(original)
-            .ok()
-            .map(|(_, _, _, owner)| owner)
-    }
+    Some(unsafe { clone_binary_owner(original) }.3)
 }
 
 /// A retained `Binary*` (`br->val`) and the bytes of one byte-aligned bitstring it keeps
@@ -445,33 +441,22 @@ pub fn bitstring_magic_binary<'a>(term: Term) -> Option<&'a crate::MagicRef> {
     }
 }
 
-/// Clone the Binary reference behind a BinRef and return its header and owner token.
+/// Take one more count on the Binary behind a BinRef (`erts_refc_inc(&br->val->intern.refc, 2)`)
+/// and return its header, flags, `ERTS_BR_OVERHEAD` words and owner token.
 ///
 /// # Safety
 /// The source BinRef and owner must remain live.
+// Port of erts/emulator/beam/copy.c (copy_struct_x, BIN_REF case), OTP-29.1.1.
 pub(crate) unsafe fn clone_binary_owner(
     bin_ref: Term,
-) -> Result<(u64, u64, u64, arinsal_alloc::raw::OwnedBinaryRef), TermError> {
+) -> (u64, u64, u64, arinsal_alloc::raw::OwnedBinaryRef) {
     // SAFETY: source is a live BinRef and its Binary is retained by the source heap.
     unsafe {
-        let p = bin_ref.raw_ptr();
-        let header = *p.add(1) as *const u64;
-        let capacity = *header.add(3) as usize;
-        let payload_words = if *header & BIN_FLAG_MAGIC != 0 {
-            0
-        } else {
-            capacity.div_ceil(8)
-        };
-        let view = BinaryView::from_header(header, BINARY_HEADER_WORDS + payload_words);
-        let flags = view.flags().ok_or(TermError::BadArg)?;
-        let owner = arinsal_alloc::raw::OwnedBinaryRef::clone_from_view(view)
-            .ok_or(TermError::SystemLimit)?;
-        Ok((
-            owner.header_ptr() as u64,
-            flags,
-            (capacity / 8) as u64,
-            owner,
-        ))
+        let header = *bin_ref.raw_ptr().add(1) as *const u64;
+        let flags = *header;
+        let capacity = *header.add(3);
+        let owner = arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(header);
+        (header as u64, flags, capacity / 8, owner)
     }
 }
 

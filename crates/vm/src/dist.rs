@@ -2091,8 +2091,7 @@ pub(crate) fn send_nodes_monitor_events(events: Vec<node_tables::NodesMonitorEve
             term,
             &mut node.heap_fragment().expect("node monitor fragment"),
             words,
-        )
-        .expect("node monitor message size");
+        );
         node.payload = crate::Signal::PersistentMonitorMessage {
             key: event.key,
             message,
@@ -3010,11 +3009,10 @@ pub(crate) fn monitor_remote(
     if named.is_some() && !node_tables::is_alive() {
         return badarg(p);
     }
-    let id = crate::unique::next_ref_id();
     let reference = if alias_mode.is_some() {
-        crate::signals::pid_reference(p, id, caller)
+        crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
-        crate::signals::reference(p, id)
+        crate::natives::erl_bif_unique::erts_make_ref(p)
     };
     // DOP_MONITOR_P ToProc is a pid or registered name atom (not {Name,Node}).
     let wire_target = named.map_or(target, |(name, _)| Term::atom(name));

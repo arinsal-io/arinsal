@@ -31,7 +31,7 @@ pub(crate) fn copy_struct_own_heap<const N: usize>(
     let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(words);
     let mut hp = heap.fragment_mut();
     for (term, sz) in terms.iter_mut().zip(sizes) {
-        *term = arinsal_term::copy_struct(*term, &mut hp, sz).expect("a heap sized for the terms");
+        *term = arinsal_term::copy_struct(*term, &mut hp, sz);
     }
     (terms, Some(heap))
 }
@@ -105,7 +105,7 @@ impl Message {
         if words != 0 {
             let message = mp.message_words_mut();
             let mut heap_frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
-            message.term = arinsal_term::copy_struct_litopt_infallible(
+            message.term = arinsal_term::copy_struct_litopt(
                 term,
                 &mut heap_frag.fragment_mut(),
                 words,
@@ -131,7 +131,7 @@ impl Message {
         node.set_from(from);
         let copied = match node.heap_fragment() {
             Some(mut fragment) => {
-                arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals)
+                arinsal_term::copy_struct_litopt(term, &mut fragment, words, literals)
             }
             None => term,
         };
@@ -217,9 +217,10 @@ impl Message {
             0
         };
         let mut state = receiver.proc_state().load(Ordering::Relaxed);
-        let mut build_and_queue = Some((build, queue));
-        erts_alloc_message_heap_state(receiver, current, &mut state, words, |heap, psd| {
-            let (build, queue) = build_and_queue.take().expect("one message allocation");
+        if let Some(mut on_heap) =
+            erts_alloc_message_heap_state(receiver, current, &mut state, words)
+        {
+            let (heap, psd) = on_heap.heap_psd();
             let mp = MessageHeapBuilder::with_process_heap(heap, words, |hp| {
                 let mut mp = crate::erts_alloc_message(0);
                 crate::trace_bp::adjust_memory_break(psd, -(words as i64));
@@ -228,18 +229,18 @@ impl Message {
                 mp
             });
             queue(mp, crate::ERTS_PROC_LOCK_MAIN);
-        });
-        if let Some((build, queue)) = build_and_queue {
-            queue(
-                Self::alloc_message_fragment(
-                    from,
-                    words,
-                    state & crate::psflg::OFF_HEAP_MSGQ != 0,
-                    |fragment| fragment.build_message_heap(build),
-                ),
-                receiver_locks,
-            );
+            drop(on_heap);
+            return;
         }
+        queue(
+            Self::alloc_message_fragment(
+                from,
+                words,
+                state & crate::psflg::OFF_HEAP_MSGQ != 0,
+                |fragment| fragment.build_message_heap(build),
+            ),
+            receiver_locks,
+        );
     }
 
     /// Build and close a message factory, undoing the heap allocation if the build fails.
@@ -256,48 +257,45 @@ impl Message {
         let mut state = receiver.map_or(crate::psflg::OFF_HEAP_MSGQ, |receiver| {
             receiver.proc_state().load(Ordering::Relaxed)
         });
-        let mut build_and_queue = Some((build, queue));
-        let mut built = false;
-        if let Some(receiver) = receiver {
-            erts_alloc_message_heap_state(receiver, None, &mut state, words, |heap, psd| {
-                let (build, queue) = build_and_queue.take().expect("one message allocation");
-                let mark = heap.factory_mark();
-                let mp = MessageHeapBuilder::with_process_factory(heap, words, |hp| {
-                    let mut mp = crate::erts_alloc_message(0);
-                    crate::trace_bp::adjust_memory_break(psd, -(words as i64));
-                    mp.message_words_mut().term = build(hp)?;
-                    mp.set_from(from);
-                    Some(mp)
-                });
-                let Some(mp) = mp else {
-                    heap.factory_undo(mark);
-                    return;
-                };
-                queue(mp, crate::ERTS_PROC_LOCK_MAIN);
-                built = true;
+        if let Some(receiver) = receiver
+            && let Some(mut on_heap) =
+                erts_alloc_message_heap_state(receiver, None, &mut state, words)
+        {
+            let (heap, psd) = on_heap.heap_psd();
+            let mark = heap.factory_mark();
+            let mp = MessageHeapBuilder::with_process_factory(heap, words, |hp| {
+                let mut mp = crate::erts_alloc_message(0);
+                crate::trace_bp::adjust_memory_break(psd, -(words as i64));
+                mp.message_words_mut().term = build(hp)?;
+                mp.set_from(from);
+                Some(mp)
             });
-        }
-        if let Some((build, queue)) = build_and_queue {
-            let mut node = if state & crate::psflg::OFF_HEAP_MSGQ != 0 {
-                crate::erts_alloc_message(words)
-            } else {
-                let mut node = crate::erts_alloc_message(0);
-                if words != 0 {
-                    let fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
-                    node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
-                }
-                node
-            };
-            let Some(term) = node.build_message_factory(build) else {
+            let Some(mp) = mp else {
+                heap.factory_undo(mark);
                 return false;
             };
-            node.set_from(from);
-            node.message_words_mut().term = term;
-            Self::factory_trim_and_close(&mut node);
-            queue(node, 0);
+            queue(mp, crate::ERTS_PROC_LOCK_MAIN);
+            drop(on_heap);
             return true;
         }
-        built
+        let mut node = if state & crate::psflg::OFF_HEAP_MSGQ != 0 {
+            crate::erts_alloc_message(words)
+        } else {
+            let mut node = crate::erts_alloc_message(0);
+            if words != 0 {
+                let fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
+                node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
+            }
+            node
+        };
+        let Some(term) = node.build_message_factory(build) else {
+            return false;
+        };
+        node.set_from(from);
+        node.message_words_mut().term = term;
+        Self::factory_trim_and_close(&mut node);
+        queue(node, 0);
+        true
     }
 
     /// Build a message in the fragment selected by `erts_alloc_message_heap_state`.
@@ -370,8 +368,7 @@ impl Message {
             return (term, None);
         }
         let mut bp = arinsal_term::message::NodeFragment::new_message_buffer(words);
-        let term = arinsal_term::copy_struct(term, &mut bp.fragment_mut(), words)
-            .expect("message buffer sized for the term");
+        let term = arinsal_term::copy_struct(term, &mut bp.fragment_mut(), words);
         (term, Some(arinsal_term::message::MessageHeap::Node(bp)))
     }
 

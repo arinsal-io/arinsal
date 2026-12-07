@@ -629,7 +629,7 @@ mod tests {
         scope: (usize, usize),
         first_only: bool,
     ) -> Vec<(usize, usize)> {
-        arinsal_difftest::start_test_allocators();
+        let _ = crate::boot::test_scheduler_unstarted(1);
         let bin = BoyerMoore::create(needle).unwrap();
         let pattern = SearchPattern::from_binary(&bin).unwrap();
         let mut walk = SearchWalk::new(bytes.len(), pattern, scope, first_only);

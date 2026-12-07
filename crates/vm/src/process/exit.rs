@@ -45,13 +45,16 @@ impl Process {
             // GET_OWNED_TABLE, then UNFIX_TABLES once the owner list is empty.
             let Some(owned_table) = crate::natives::ets::with_owned_tables(&c_p, |first| *first)
             else {
-                let work = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
-                    crate::db::Db.release_fixation(fixations)
+                // UNFIX_TABLES
+                let fix = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
+                    let fix = fixations.first()?;
+                    fixations.fixed_tabs_delete(fix);
+                    Some(fix)
                 });
-                let Some(work) = work else {
+                let Some(fix) = fix else {
                     return true;
                 };
-                *reds -= work as isize;
+                *reds -= crate::natives::erl_db::proc_cleanup_fixed_table(fix) as isize;
                 continue;
             };
             let shared = owned_table.table();
@@ -66,7 +69,8 @@ impl Process {
             table.mark_deleted();
             let mut table = crate::db::Db::remove_named_tab(shared, table);
             table.free_heir_data();
-            *reds -= crate::natives::ets::free_table_fixations(psd, esdp, me, &mut table) as isize;
+            *reds -=
+                crate::natives::erl_db::free_fixations_locked(psd, esdp, me, &mut table) as isize;
             crate::natives::erl_db::tid_clear(esdp, shared);
             drop(table);
             *interrupted = Some(owned_table);

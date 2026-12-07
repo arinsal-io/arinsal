@@ -165,7 +165,7 @@ impl DbUpdateTerm {
         row: &mut DbTerm<P>,
         tb: &DbTable,
         counters: &FlxCtr,
-    ) -> Result<DbTerm<P>, EtsError> {
+    ) -> DbTerm<P> {
         // `erts_db_alloc(ERTS_ALC_T_DB_TERM, tbl, alloc_sz)` charges the replacement; the caller
         // frees the returned old row with `db_free_term`.
         let replacement = if let Some(temporary) = &self.temporary {
@@ -193,12 +193,12 @@ impl DbUpdateTerm {
                     (value, words)
                 });
                 copy_ets_tuple(heap, len - 1, fields)
-            })?
+            })
         };
         let old = row.replace_row(replacement);
         drop(self.temporary.take());
         self.old_tpl.free();
-        Ok(old)
+        old
     }
 }
 
@@ -519,17 +519,11 @@ pub(in crate::db) fn db_free_term<P>(counters: &FlxCtr, term: DbTerm<P>) {
 pub(in crate::db) fn build_block<P: Prefix>(
     counters: Option<&FlxCtr>,
     nwords: usize,
-    fill: impl FnOnce(&mut BlockHeap<'_>) -> Result<(), EtsError>,
-) -> Result<DbTerm<P>, EtsError> {
+    fill: impl FnOnce(&mut BlockHeap<'_>),
+) -> DbTerm<P> {
     let mut block = new_block(counters, nwords);
-    if let Err(error) = raw::fill_block(&mut block, fill) {
-        match counters {
-            Some(counters) => db_free_term(counters, block),
-            None => drop(block),
-        }
-        return Err(error);
-    }
-    Ok(block)
+    raw::fill_block(&mut block, fill);
+    block
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -677,8 +671,8 @@ impl<'a> TreeDbHandle<'a> {
         update: &mut DbUpdateTerm,
         ok: bool,
         tb: &DbTable,
-    ) -> Result<(), EtsError> {
-        self.finalize_common(update, ok, tb).1
+    ) {
+        self.finalize_common(update, ok, tb);
     }
 }
 
@@ -719,14 +713,13 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 let inserted = super::with_update_default(heap, keypos, key, default, |tuple| {
                     reset_update_stack(&mut static_stack);
                     tree_put(root.link(), key, keypos, true, |_| {
-                        StoredTerm::copy_for_table(
+                        Some(StoredTerm::copy_for_table(
                             Some(counters),
                             tuple,
                             tb.is_compressed(),
                             keypos,
-                        )
-                        .map(Some)
-                    })?;
+                        ))
+                    });
                     counters.add(NITEMS_COUNTER_ID, 1);
                     Ok(find_node2(root, key, keypos).expect("the default was just inserted"))
                 });
@@ -759,32 +752,16 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
         update: &mut DbUpdateTerm,
         ok: bool,
         tb: &DbTable,
-    ) -> (Base, Result<(), EtsError>) {
-        let result = if self.new_object && !ok {
+    ) -> Base {
+        if self.new_object && !ok {
             self.erase_default(tb.keypos());
-            Ok(())
         } else if update.must_resize() {
-            match update.finalize_resize(node(self.bp.link()), tb, self.counters) {
-                Ok(old) => {
-                    reset_update_stack(&mut self.static_stack);
-                    db_free_term(self.counters, old);
-                    Ok(())
-                }
-                Err(error) => {
-                    if self.new_object {
-                        self.erase_default(tb.keypos());
-                    }
-                    Err(error)
-                }
-            }
-        } else {
-            Ok(())
-        };
+            let old = update.finalize_resize(node(self.bp.link()), tb, self.counters);
+            reset_update_stack(&mut self.static_stack);
+            db_free_term(self.counters, old);
+        }
         update.free_tmp();
-        (
-            self.base.take().expect("the handle is finalized once"),
-            result,
-        )
+        self.base.take().expect("the handle is finalized once")
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_erase_tree_common), OTP-29.1.1.
@@ -1040,11 +1017,10 @@ pub(in crate::db) fn tree_insert(
             value.prefix.left = old.prefix.left.take();
             value.prefix.right = old.prefix.right.take();
             displaced = Some(std::mem::replace(old, value));
-            Ok(None)
+            None
         }
-        None => Ok(value.take()),
-    })
-    .expect("storing an existing block cannot fail");
+        None => value.take(),
+    });
     (result, displaced.or(value))
 }
 
@@ -1077,21 +1053,21 @@ pub(in crate::db) fn tree_put(
     key: Term,
     keypos: usize,
     key_clash_fail: bool,
-    make: impl FnOnce(Option<&mut TreeDbTerm>) -> Result<Option<TreeDbTerm>, EtsError>,
-) -> Result<InsertResult, EtsError> {
+    make: impl FnOnce(Option<&mut TreeDbTerm>) -> Option<TreeDbTerm>,
+) -> InsertResult {
     let mut path = Path::new();
     let mut this = Slot::of(root);
     loop {
         let slot = this.link();
         let order = match slot.as_ref() {
             None => {
-                let mut new = make(None)?.expect("a new block is made without an old one");
+                let mut new = make(None).expect("a new block is made without an old one");
                 new.prefix.balance = 0;
                 new.prefix.left = None;
                 new.prefix.right = None;
                 *slot = Some(new);
                 rebalance_after_insert(&mut path);
-                return Ok(InsertResult::Inserted);
+                return InsertResult::Inserted;
             }
             Some(current) => cmp(key, current.key(keypos)),
         };
@@ -1105,10 +1081,10 @@ pub(in crate::db) fn tree_put(
                 this = Slot::of(&mut node(slot).prefix.right);
             }
             0 if !key_clash_fail => {
-                make(Some(node(slot)))?;
-                return Ok(InsertResult::Replaced);
+                make(Some(node(slot)));
+                return InsertResult::Replaced;
             }
-            _ => return Ok(InsertResult::Exists),
+            _ => return InsertResult::Exists,
         }
     }
 }

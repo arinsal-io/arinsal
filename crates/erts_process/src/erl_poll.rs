@@ -24,7 +24,6 @@ use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 /// No poll events are enabled.
 pub const ERTS_POLL_EV_NONE: u32 = 0;
@@ -191,8 +190,82 @@ struct PollControl {
     kqueue: OwnedFd,
     wake_read: Option<OwnedFd>,
     wake_write: Option<OwnedFd>,
+    /// `ps->timer_fd`: armed with the wait's timeout so `epoll_wait` blocks with -1 and the
+    /// timeout keeps nanosecond accuracy (`ERTS_POLL_USE_TIMERFD`).
+    #[cfg(target_os = "linux")]
+    timer_fd: OwnedFd,
     wakeup_state: AtomicI32,
     oneshot: bool,
+}
+
+/// `ERTS_POLL_NO_TIMEOUT`: poll without waiting.
+// Port of erts/emulator/sys/common/erl_poll.h (ERTS_POLL_NO_TIMEOUT), OTP-29.1.1.
+pub const ERTS_POLL_NO_TIMEOUT: i64 = i64::MIN;
+/// `ERTS_POLL_INF_TIMEOUT`: wait until an event or a wake-up.
+// Port of erts/emulator/sys/common/erl_poll.h (ERTS_POLL_INF_TIMEOUT), OTP-29.1.1.
+pub const ERTS_POLL_INF_TIMEOUT: i64 = i64::MAX;
+
+/// Timeout left until `timeout_time` (internal monotonic time) in units of `1/resolution`
+/// seconds; 0 polls, -1 waits forever.
+// Port of erts/emulator/sys/common/erl_poll.c (get_timeout), OTP-29.1.1.
+fn get_timeout(resolution: i64, timeout_time: i64) -> i64 {
+    if timeout_time == ERTS_POLL_NO_TIMEOUT {
+        return 0;
+    }
+    if timeout_time == ERTS_POLL_INF_TIMEOUT {
+        return -1;
+    }
+    let diff_time = timeout_time.saturating_sub(crate::erl_time_sup::monotonic_time_raw_nanos());
+    if diff_time <= 0 {
+        return 0;
+    }
+    // Round up to the next unit of the resolution; the native time unit is nanoseconds.
+    let mut timeout = (diff_time - 1) / (1_000_000_000 / resolution) + 1;
+    if resolution == 1000 && timeout > i64::from(i32::MAX) {
+        timeout = i64::from(i32::MAX);
+    }
+    timeout - erts_premature_timeout(timeout, resolution)
+}
+
+/// How much earlier than asked the OS may end a timed wait.
+// Port of erts/include/internal/erl_misc_utils.h (ERTS_PREMATURE_TIMEOUT), OTP-29.1.1.
+fn erts_premature_timeout(timeout: i64, unit: i64) -> i64 {
+    if cfg!(target_os = "macos") {
+        if timeout >= unit / 1000 {
+            if timeout >= 20 * (unit / 1000) {
+                15 * (unit / 1000)
+            } else if timeout >= 5 * (unit / 1000) {
+                3 * (unit / 1000)
+            } else {
+                5 * (unit / 10000)
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// The timeout as a `timeval` in a `Timespec` (microsecond resolution): `None` waits forever.
+// Port of erts/emulator/sys/common/erl_poll.c (get_timeout_timeval), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn get_timeout_timeval(timeout_time: i64) -> Option<Timespec> {
+    let timeout = get_timeout(1_000_000, timeout_time);
+    (timeout >= 0).then_some(Timespec {
+        tv_sec: timeout / 1_000_000,
+        tv_nsec: ((timeout % 1_000_000) * 1000) as _,
+    })
+}
+
+/// The timeout as a `timespec`: `None` waits forever, a zero value polls.
+// Port of erts/emulator/sys/common/erl_poll.c (get_timeout_timespec), OTP-29.1.1.
+fn get_timeout_timespec(timeout_time: i64) -> Option<Timespec> {
+    let timeout = get_timeout(1_000_000_000, timeout_time);
+    (timeout >= 0).then_some(Timespec {
+        tv_sec: timeout / 1_000_000_000,
+        tv_nsec: (timeout % 1_000_000_000) as _,
+    })
 }
 
 const EVENT_CAPACITY: usize = 512;
@@ -259,6 +332,12 @@ pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
     } else {
         (None, None, ERTS_POLL_WOKEN)
     };
+    // Port of erl_poll.c (create_timerfd): a CLOCK_MONOTONIC timer in every pollset.
+    #[cfg(target_os = "linux")]
+    let timer_fd = rustix::time::timerfd_create(
+        rustix::time::TimerfdClockId::Monotonic,
+        rustix::time::TimerfdFlags::empty(),
+    )?;
     let pollset = ErtsPollSet {
         control: PollControl {
             #[cfg(target_os = "linux")]
@@ -267,6 +346,8 @@ pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
             kqueue,
             wake_read,
             wake_write,
+            #[cfg(target_os = "linux")]
+            timer_fd,
             wakeup_state: AtomicI32::new(wakeup_state),
             oneshot: id != -1,
         },
@@ -279,6 +360,13 @@ pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
             ERTS_POLL_EV_IN,
         )?;
     }
+    #[cfg(target_os = "linux")]
+    erts_poll_control_inner(
+        &pollset,
+        pollset.control.timer_fd.as_raw_fd(),
+        ErtsPollOp::Add,
+        ERTS_POLL_EV_IN,
+    )?;
     Ok((
         pollset,
         PollWaitBuffer {
@@ -299,6 +387,10 @@ pub fn erts_poll_control(
     events: u32,
     wake_poller: bool,
 ) -> u32 {
+    // poll_control: the pollset's internal descriptors are never user descriptors.
+    if pollset.control.is_internal_fd(fd) {
+        return ERTS_POLL_EV_NVAL;
+    }
     match erts_poll_control_inner(pollset, fd, op, events) {
         Ok(()) => {
             if wake_poller {
@@ -359,57 +451,34 @@ fn erts_poll_control_inner(
     }
 }
 
-/// Wait for native readiness and copy the batch into a reusable result buffer.
+/// Wait for native readiness until `timeout_time` (internal monotonic nanoseconds,
+/// [`ERTS_POLL_NO_TIMEOUT`] or [`ERTS_POLL_INF_TIMEOUT`]) and translate the batch.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait), OTP-29.1.1.
 pub fn erts_poll_wait(
     pollset: &ErtsPollSet,
     wait_buffer: &mut PollWaitBuffer,
-    timeout: Option<Duration>,
+    timeout_time: i64,
     results: &mut Vec<ErtsPollEvent>,
 ) -> io::Result<()> {
     results.clear();
     let control = &pollset.control;
     let is_woken = control.wake_read.is_some()
         && control.wakeup_state.load(Ordering::Acquire) != ERTS_POLL_NOT_WOKEN;
-    let do_wait = !is_woken && timeout != Some(Duration::ZERO);
-    let timeout = if do_wait {
-        timeout
-    } else {
-        Some(Duration::ZERO)
-    };
-    let mut kernel_timeout = timeout
-        .map(Timespec::try_from)
-        .transpose()
-        .map_err(|_| Errno::INVAL)?;
-    let deadline = timeout
-        .filter(|_| do_wait)
-        .and_then(|duration| Instant::now().checked_add(duration));
-    if do_wait {
+    let do_wait = !is_woken && timeout_time != ERTS_POLL_NO_TIMEOUT;
+    let timeout_time = if do_wait {
         arinsal_thr_progress::erts_thr_progress_prepare_wait();
         crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
-    }
+        timeout_time
+    } else {
+        ERTS_POLL_NO_TIMEOUT
+    };
     let polled = loop {
-        #[cfg(target_os = "linux")]
-        let result = epoll::wait(
-            &control.epoll,
-            spare_capacity(&mut wait_buffer.events),
-            kernel_timeout.as_ref(),
-        );
-        #[cfg(target_os = "macos")]
-        let result = raw::kqueue_wait(
-            &control.kqueue,
-            &mut wait_buffer.events,
-            kernel_timeout.as_ref(),
-        );
-        if result.is_err() || !wait_buffer.events.is_empty() || !do_wait {
-            break result;
-        }
-        if let Some(end) = deadline {
-            let remaining = end.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break result;
-            }
-            kernel_timeout = Some(Timespec::try_from(remaining).expect("shorter poll timeout"));
+        let res = control.check_fd_events(wait_buffer, timeout_time);
+        if !matches!(res, Ok(0))
+            || timeout_time == ERTS_POLL_NO_TIMEOUT
+            || crate::erl_time_sup::monotonic_time_raw_nanos() >= timeout_time
+        {
+            break res;
         }
     };
     if do_wait {
@@ -431,6 +500,10 @@ pub fn erts_poll_wait(
                 && fd == wake_read.as_raw_fd() as u64
             {
                 cleanup_wakeup_pipe(wake_read, &control.wakeup_state)?;
+                continue;
+            }
+            // save_result: the timer fired together with other descriptors.
+            if fd == control.timer_fd.as_raw_fd() as u64 {
                 continue;
             }
             let fd = i32::try_from(fd).map_err(|_| Errno::INVAL)?;
@@ -510,6 +583,95 @@ fn erts_poll_interrupt(pollset: &ErtsPollSet, set: bool) -> io::Result<()> {
 }
 
 impl PollControl {
+    // Port of erts/emulator/sys/common/erl_poll.c (poll_control, the wake_fds and timer_fd
+    // checks), OTP-29.1.1.
+    fn is_internal_fd(&self, fd: RawFd) -> bool {
+        let is = |owned: &Option<OwnedFd>| owned.as_ref().is_some_and(|o| o.as_raw_fd() == fd);
+        #[cfg(target_os = "linux")]
+        if self.timer_fd.as_raw_fd() == fd {
+            return true;
+        }
+        is(&self.wake_read) || is(&self.wake_write)
+    }
+
+    /// One wait on the native poller; returns the number of native results.
+    // Port of erts/emulator/sys/common/erl_poll.c (check_fd_events, epoll with
+    // ERTS_POLL_USE_TIMERFD, and kqueue), OTP-29.1.1.
+    fn check_fd_events(
+        &self,
+        wait_buffer: &mut PollWaitBuffer,
+        timeout_time: i64,
+    ) -> io::Result<usize> {
+        wait_buffer.events.clear();
+        let timeout = get_timeout_timespec(timeout_time);
+        #[cfg(target_os = "linux")]
+        {
+            let positive = timeout.is_some_and(|t| t.tv_sec != 0 || t.tv_nsec != 0);
+            if let Some(it_value) = timeout.filter(|_| positive) {
+                self.timerfd_set(it_value)?;
+                let res = epoll::wait(&self.epoll, spare_capacity(&mut wait_buffer.events), None);
+                return self.timerfd_clear(wait_buffer, res);
+            }
+            epoll::wait(
+                &self.epoll,
+                spare_capacity(&mut wait_buffer.events),
+                timeout.as_ref(),
+            )
+            .map_err(Into::into)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            raw::kqueue_wait(&self.kqueue, &mut wait_buffer.events, timeout.as_ref())?;
+            Ok(wait_buffer.events.len())
+        }
+    }
+
+    // Port of erts/emulator/sys/common/erl_poll.c (timerfd_set), OTP-29.1.1.
+    #[cfg(target_os = "linux")]
+    fn timerfd_set(&self, it_value: Timespec) -> io::Result<()> {
+        let its = rustix::time::Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value,
+        };
+        rustix::time::timerfd_settime(
+            &self.timer_fd,
+            rustix::time::TimerfdTimerFlags::empty(),
+            &its,
+        )?;
+        Ok(())
+    }
+
+    /// Disarm the timer and drop a result that is only the timer firing.
+    // Port of erts/emulator/sys/common/erl_poll.c (timerfd_clear), OTP-29.1.1.
+    #[cfg(target_os = "linux")]
+    fn timerfd_clear(
+        &self,
+        wait_buffer: &mut PollWaitBuffer,
+        res: Result<usize, Errno>,
+    ) -> io::Result<usize> {
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        rustix::time::timerfd_settime(
+            &self.timer_fd,
+            rustix::time::TimerfdTimerFlags::empty(),
+            &rustix::time::Itimerspec {
+                it_interval: zero,
+                it_value: zero,
+            },
+        )?;
+        let res = res?;
+        if res == 1 && wait_buffer.events[0].data.u64() == self.timer_fd.as_raw_fd() as u64 {
+            wait_buffer.events.clear();
+            return Ok(0);
+        }
+        Ok(res)
+    }
+
     // Port of erts/emulator/sys/common/erl_poll.c (wake_poller), OTP-29.1.1.
     fn wake_poller(&self, interrupted: bool) -> io::Result<()> {
         let Some(wake_write) = &self.wake_write else {
@@ -567,7 +729,7 @@ mod wakeup_tests {
 
         erts_poll_interrupt(&pollset, false).unwrap();
         let error =
-            erts_poll_wait(&pollset, &mut wait, Some(Duration::ZERO), &mut events).unwrap_err();
+            erts_poll_wait(&pollset, &mut wait, ERTS_POLL_NO_TIMEOUT, &mut events).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(
             pollset.control.wakeup_state.load(Ordering::Relaxed),
@@ -577,7 +739,7 @@ mod wakeup_tests {
         erts_poll_interrupt(&pollset, false).unwrap();
         erts_poll_interrupt(&pollset, true).unwrap();
         let error =
-            erts_poll_wait(&pollset, &mut wait, Some(Duration::ZERO), &mut events).unwrap_err();
+            erts_poll_wait(&pollset, &mut wait, ERTS_POLL_NO_TIMEOUT, &mut events).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert!(events.is_empty());
         assert_eq!(
@@ -588,14 +750,40 @@ mod wakeup_tests {
         erts_poll_interrupt(&pollset, true).unwrap();
         assert_eq!(read_fd(read, &mut bytes).unwrap(), 1);
     }
+
+    // erl_poll.c check_fd_events with ERTS_POLL_USE_TIMERFD: a timed wait sleeps in
+    // epoll_wait(-1) until the armed timerfd fires, the timer-only result is dropped, and the
+    // timer is disarmed again; the timer fd is not a user descriptor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_wait_sleeps_on_the_timerfd() {
+        let (pollset, mut wait) = erts_poll_init(-1).unwrap();
+        let start = crate::erl_time_sup::monotonic_time_raw_nanos();
+        let timeout_time = start + 3_000_000;
+        let mut res = pollset.control.check_fd_events(&mut wait, timeout_time);
+        while matches!(res, Ok(0)) && crate::erl_time_sup::monotonic_time_raw_nanos() < timeout_time
+        {
+            res = pollset.control.check_fd_events(&mut wait, timeout_time);
+        }
+        assert_eq!(res.unwrap(), 0);
+        assert!(wait.events.is_empty());
+        assert!(crate::erl_time_sup::monotonic_time_raw_nanos() >= timeout_time);
+        let armed = rustix::time::timerfd_gettime(&pollset.control.timer_fd).unwrap();
+        assert_eq!((armed.it_value.tv_sec, armed.it_value.tv_nsec), (0, 0));
+        let timer_fd = pollset.control.timer_fd.as_raw_fd();
+        assert_eq!(
+            erts_poll_control(&pollset, timer_fd, ErtsPollOp::Add, ERTS_POLL_EV_IN, false),
+            ERTS_POLL_EV_NVAL
+        );
+    }
 }
 
-/// `erts_poll_wait` on the fallback pollset: wait up to `timeout` (`None` waits for an event
-/// or an interrupt) and return the ready descriptors with their events. Called by the
+/// `erts_poll_wait` on the fallback pollset: wait until `timeout_time` (as for
+/// [`erts_poll_wait`]) and return the ready descriptors with their events. Called by the
 /// standard aux thread, which sleeps in it.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait_flbk), OTP-29.1.1.
-pub fn erts_poll_wait_flbk(timeout: Option<Duration>) -> Vec<(RawFd, u32)> {
-    fallback::wait(timeout)
+pub fn erts_poll_wait_flbk(timeout_time: i64) -> Vec<(RawFd, u32)> {
+    fallback::wait(timeout_time)
 }
 
 /// `erts_poll_info` `memory_size` of the nkp/poll fallback set.
@@ -1019,7 +1207,7 @@ mod fallback {
     // Port of erts_poll_wait (poll) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1:
     // apply queued updates, poll(2), then collect the results; an interrupted poll returns
     // no events and the caller (the aux thread loop) checks its work and polls again.
-    pub(super) fn wait(timeout: Option<std::time::Duration>) -> Vec<(RawFd, u32)> {
+    pub(super) fn wait(timeout_time: i64) -> Vec<(RawFd, u32)> {
         let set = set();
         let mut ready = Vec::new();
         lock(set);
@@ -1038,12 +1226,12 @@ mod fallback {
         // do_wait of erts_poll_wait: a zero timeout, or readiness already found while handling
         // the update requests, never sleeps.
         let do_wait = set.ps.wakeup_state.load(Ordering::Acquire) == ERTS_POLL_NOT_WOKEN
-            && timeout != Some(std::time::Duration::ZERO)
+            && timeout_time != super::ERTS_POLL_NO_TIMEOUT
             && ready.is_empty();
-        let timeout = if do_wait {
-            timeout.map_or(-1, |t| i32::try_from(t.as_millis()).unwrap_or(i32::MAX))
+        let timeout_time = if do_wait {
+            timeout_time
         } else {
-            0
+            super::ERTS_POLL_NO_TIMEOUT
         };
         // erl_poll.c:1955,2001: only the blocking poll counts as a thread progress wait; the
         // aux thread handles the returned events with a confirmed progress value.
@@ -1051,10 +1239,24 @@ mod fallback {
             arinsal_thr_progress::erts_thr_progress_prepare_wait();
             crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
         }
-        #[cfg(not(target_os = "macos"))]
-        let polled = raw::poll(fds, nfds, timeout);
-        #[cfg(target_os = "macos")]
-        let polled = raw::select_poll(fds, timeout);
+        // check_fd_events: ppoll on Linux (HAVE_PPOLL), select on Darwin, with the same
+        // retry on an early zero result as the kernel pollset.
+        let polled = loop {
+            #[cfg(not(target_os = "macos"))]
+            let res = raw::ppoll(
+                fds,
+                nfds,
+                super::get_timeout_timespec(timeout_time).as_ref(),
+            );
+            #[cfg(target_os = "macos")]
+            let res = raw::select_poll(fds, super::get_timeout_timeval(timeout_time));
+            if res != 0
+                || timeout_time == super::ERTS_POLL_NO_TIMEOUT
+                || crate::erl_time_sup::monotonic_time_raw_nanos() >= timeout_time
+            {
+                break res;
+            }
+        };
         if do_wait {
             arinsal_thr_progress::erts_thr_progress_finalize_wait();
             crate::msacc::erts_msacc_set_state(crate::MsaccState::CheckIo);

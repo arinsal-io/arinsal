@@ -933,8 +933,7 @@ fn init_btm_message(message: Term) -> (Term, Option<NodeFragment>) {
         return (message, None);
     }
     let mut bp = NodeFragment::new_message_buffer(words);
-    let message = arinsal_term::copy_struct(message, &mut bp.fragment_mut(), words)
-        .expect("a live BIF timer term has a valid copy layout");
+    let message = arinsal_term::copy_struct(message, &mut bp.fragment_mut(), words);
     (message, Some(bp))
 }
 

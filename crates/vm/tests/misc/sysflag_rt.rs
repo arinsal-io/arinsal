@@ -9,6 +9,7 @@ const SOURCE: &str = r#"
          topology/0, bind_type/0, allocator/0, invalid_topology/0,
          bind_default/0, bind_orderings/0, bind_defined_orderings/0,
          topology_round_trip/0, topology_legacy_form/0, topology_root_levels/0,
+         topology_forms_and_errors/0,
          blocked_scheduler_run_queue/0,
          microstate_after_disable/0, blocker_exit/0, multi_blockers/0,
          block_normal_dirty/0, change_flags/0,
@@ -255,6 +256,45 @@ topology_root_levels() ->
     erlang:system_flag(cpu_topology, Old),
     R.
 
+topology_forms_and_errors() ->
+    Valid = [
+        {logical, 0},
+        [{processor, [{node, {logical, 0}}]}],
+        [{node, [{processor, {logical, 0}}]}, {node, [{processor, {logical, 1}}]}],
+        [{processor, [{node, {logical, 0}}]}, {node, [{processor, {logical, 1}}]}],
+        [{core, {logical, 0}}, {core, {logical, 65535}}],
+        [{processor, [{core, [{thread, {logical, 0}}, {thread, {logical, 1}}]}]}],
+        [{node, [{core, [{thread, {logical, 0}}, {thread, {logical, 1}}]},
+                 {core, [{thread, {logical, 2}}, {thread, {logical, 3}}]}]},
+         {node, [{core, [{thread, {logical, 4}}, {thread, {logical, 5}}]}]}],
+        [{processor, [{core, [], {logical, 0}}, {core, [], {logical, 1}}]}]
+    ],
+    _ = erlang:system_flag(cpu_topology, undefined),
+    ValidResults = [begin
+                        Prev = erlang:system_flag(cpu_topology, T),
+                        {Prev,
+                         erlang:system_info(cpu_topology),
+                         erlang:system_info({cpu_topology, defined}),
+                         erlang:system_info({cpu_topology, used})}
+                    end || T <- Valid],
+    Invalid = [
+        [{logical, 0}],
+        [{processor, []}],
+        [{processor, [{core, {logical, 0}}, {thread, {logical, 1}}]}],
+        [{processor, {logical, 0}}, {processor, {logical, 0}}],
+        [{processor, {logical, -1}}],
+        [{processor, {logical, 65536}}],
+        [{processor, [{node, {logical, 0}}]}, {processor, {logical, 1}}],
+        [{processor, [bad_info], {logical, 0}}],
+        [{processor, {logical, 0}} | bad_tail]
+    ],
+    InvalidResults = [outcome(fun() -> erlang:system_flag(cpu_topology, T) end)
+                      || T <- Invalid],
+    BadSelectors = [outcome(fun() -> erlang:system_info({cpu_topology, bogus}) end),
+                    outcome(fun() -> erlang:system_info({cpu_topology, 123}) end)],
+    _ = erlang:system_flag(cpu_topology, undefined),
+    {ValidResults, InvalidResults, BadSelectors}.
+
 blocked_scheduler_run_queue() ->
     Previous = erlang:system_flag(multi_scheduling, block),
     Pid = spawn(fun Hog() -> Hog() end),
@@ -391,6 +431,11 @@ fn sysflag_rt_cpu_topology_legacy_nested_form_matches_otp() {
 #[test]
 fn sysflag_rt_cpu_topology_root_levels_and_reader_groups_match_otp() {
     compare("topology_root_levels");
+}
+
+#[test]
+fn sysflag_rt_cpu_topology_forms_and_errors_match_otp() {
+    compare("topology_forms_and_errors");
 }
 
 #[test]

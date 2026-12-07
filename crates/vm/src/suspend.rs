@@ -151,7 +151,7 @@ pub(crate) fn send_sync_suspend(
     let tag_words = size_object(tag);
     let mut node = crate::plain_event_node_with_fragment(Signal::SyncSuspend, 3 + tag_words + 3);
     let mut heap = node.heap_fragment().expect("sync suspend fragment");
-    let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words).expect("sync suspend tag");
+    let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words);
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
     heap.set_sync_suspend_data(message, me.into(), asynchronous);
     match crate::proc_queue_signal(None, me.into(), target, node) {

@@ -19,6 +19,7 @@ use crate::drv::check_io::with_sel;
 use crate::drv::port_task::{ErtsPortTaskHandle, erts_port_task_abort};
 use crate::drv::task::{call2, event_of};
 use crate::drv::{Port, PortRef, REDS_INPUT, layout};
+use arinsal_alloc::typed::{ErtsAlcType, FixAllocBox};
 use arinsal_term::Term;
 
 /// `ERL_DRV_READ`.
@@ -32,18 +33,56 @@ pub(crate) const USE_NO_CALLBACK: c_int = layout::ERL_DRV_USE_NO_CALLBACK as c_i
 
 const DIRS: [c_int; 2] = [READ, WRITE];
 
-/// `inport`/`outport` with the armed and in-flight state of that direction.
+/// `inport`/`outport` and `iniotask`/`outiotask` of one direction of an
+/// `ErtsDrvSelectDataState`.
 #[derive(Default)]
-struct Dir {
+struct DrvDir {
     /// Port that selected this direction (`select->inport`/`outport`).
     owner: Option<PortRef>,
-    /// Registration of the armed event or of its ready task (`active_events`).
+    /// `ErtsIoTask.task`; the fix-allocated `ErtsDrvSelectDataState` keeps it in place while a
+    /// task is scheduled.
+    task: ErtsPortTaskHandle,
+}
+
+/// `ErtsDrvSelectDataState` (erl_check_io.c): the driver side of a selection, allocated from
+/// `ERTS_ALC_T_DRV_SEL_D_STATE` by `alloc_drv_select_data`.
+#[derive(Default)]
+struct ErtsDrvSelectDataState {
+    dirs: [DrvDir; 2],
+}
+
+/// The armed and in-flight registration of one direction (`state->active_events`).
+#[derive(Default)]
+struct ArmedDir {
+    /// Registration of the armed event or of its ready task.
     reg: Option<u64>,
     /// The poll set holds this direction (`reg` is set and no readiness was seen yet).
     polled: bool,
-    /// `ErtsIoTask.task` in `ErtsDrvSelectDataState`; the boxed `FdSel` keeps it in place while
-    /// a task is scheduled.
-    task: ErtsPortTaskHandle,
+}
+
+const DRV_SEL_D_STATE: u32 = ErtsAlcType::DRV_SEL_D_STATE.number();
+const NIF_SEL_D_STATE: u32 = ErtsAlcType::NIF_SEL_D_STATE.number();
+
+type DrvSelectData = FixAllocBox<ErtsDrvSelectDataState, DRV_SEL_D_STATE>;
+type NifSelectData = FixAllocBox<NifSel, NIF_SEL_D_STATE>;
+
+/// `alloc_drv_select_data`: `erts_alloc(ERTS_ALC_T_DRV_SEL_D_STATE, ...)`, freed by dropping the
+/// box (`free_drv_select_data`).
+// Port of erts/emulator/sys/common/erl_check_io.c (alloc_drv_select_data), OTP-29.1.1.
+fn alloc_drv_select_data() -> DrvSelectData {
+    FixAllocBox::new_with(ErtsDrvSelectDataState::default)
+        .expect("fixed-size driver select data state")
+}
+
+/// `alloc_nif_select_data` with `state->driver.stop.resource = resource`: `erts_alloc(
+/// ERTS_ALC_T_NIF_SEL_D_STATE, ...)`, freed by dropping the box (`free_nif_select_data`).
+// Port of erts/emulator/sys/common/erl_check_io.c (alloc_nif_select_data), OTP-29.1.1.
+fn alloc_nif_select_data(resource: ErtsResource) -> NifSelectData {
+    FixAllocBox::new_with(|| NifSel {
+        resource,
+        events: Default::default(),
+    })
+    .expect("fixed-size NIF select data state")
 }
 
 /// `ErtsResource *` of `state->driver.stop.resource`: the data pointer of the resource that
@@ -176,14 +215,44 @@ struct NifSel {
 pub struct FdSel {
     /// `state->driver.nif` while the type is `ERTS_EV_TYPE_NIF`. It lives in the descriptor's
     /// state allocation, which is made with the selection and freed by `check_fd_cleanup`.
-    nif: Option<NifSel>,
+    nif: Option<NifSelectData>,
+    /// `state->driver.select` while the type is `ERTS_EV_TYPE_DRV_SEL`.
+    drv: Option<DrvSelectData>,
     /// `state->driver.stop.resource` while the type is `ERTS_EV_TYPE_STOP_NIF`.
     stop_nif: Option<ErtsResource>,
     /// `state->events`: `READ | WRITE`.
     events: c_int,
     /// `ERTS_EV_FLAG_USED`: `ERL_DRV_USE` was given when the events were set.
     used: bool,
-    dirs: [Dir; 2],
+    armed: [ArmedDir; 2],
+}
+
+impl FdSel {
+    /// `select->inport`/`outport` of direction `dir`.
+    fn owner(&self, dir: usize) -> Option<&PortRef> {
+        self.drv.as_ref()?.dirs[dir].owner.as_ref()
+    }
+
+    /// `select->iniotask`/`outiotask` of direction `dir`.
+    fn task(&self, dir: usize) -> Option<&ErtsPortTaskHandle> {
+        self.drv.as_ref().map(|drv| &drv.dirs[dir].task)
+    }
+
+    /// Whether the io task of direction `dir` is scheduled.
+    fn task_is_scheduled(&self, dir: usize) -> bool {
+        self.task(dir).is_some_and(ErtsPortTaskHandle::is_scheduled)
+    }
+
+    /// Set or clear the selecting port of `dir`; the first selection allocates the driver data
+    /// (`alloc_drv_select_data`).
+    fn set_owner(&mut self, dir: usize, owner: Option<PortRef>) {
+        if owner.is_some() && self.drv.is_none() {
+            self.drv = Some(alloc_drv_select_data());
+        }
+        if let Some(drv) = self.drv.as_mut() {
+            drv.dirs[dir].owner = owner;
+        }
+    }
 }
 
 /// The selection state of one descriptor in the table: allocated by the first selection,
@@ -211,7 +280,7 @@ pub(crate) fn finish_nif_stop(slot: &mut SelSlot) -> Option<ErtsResource> {
 /// The directions the poll set must hold for `slot` (`active_events`), as `(read, write)`.
 pub fn wanted(slot: &SelSlot) -> (bool, bool) {
     slot.as_ref().map_or((false, false), |sel| {
-        (sel.dirs[0].polled, sel.dirs[1].polled)
+        (sel.armed[0].polled, sel.armed[1].polled)
     })
 }
 
@@ -225,7 +294,7 @@ pub fn selection_counts(slot: &SelSlot) -> (usize, usize) {
     let Some(sel) = slot else {
         return (0, 0);
     };
-    let polled = sel.dirs.iter().filter(|dir| dir.polled).count();
+    let polled = sel.armed.iter().filter(|dir| dir.polled).count();
     if sel.nif.is_some() {
         (0, polled)
     } else {
@@ -241,7 +310,7 @@ pub fn rejected(slot: &mut SelSlot) -> c_int {
     };
     let mut mask = 0;
     for (dir, bit) in DIRS.iter().enumerate() {
-        if std::mem::take(&mut sel.dirs[dir].polled) {
+        if std::mem::take(&mut sel.armed[dir].polled) {
             mask |= bit;
         }
     }
@@ -257,7 +326,7 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
         return;
     };
     let events = state.events & (READ | WRITE);
-    let [inport, outport] = [&state.dirs[0].owner, &state.dirs[1].owner];
+    let [inport, outport] = [state.owner(0), state.owner(1)];
     let port_text = |port: &Port| {
         let name = port.command_name();
         let name = if name.is_empty() { "<unknown>" } else { name };
@@ -270,11 +339,11 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
     let text = if events != 0 {
         let (io_str, port) = if events == READ | WRITE {
             let same = matches!((inport, outport), (Some(a), Some(b)) if a.id() == b.id());
-            ("input/output", if same { inport.as_ref() } else { None })
+            ("input/output", if same { inport } else { None })
         } else if events & READ != 0 {
-            ("input", inport.as_ref())
+            ("input", inport)
         } else {
-            ("output", outport.as_ref())
+            ("output", outport)
         };
         let mut text = format!("Bad {io_str} fd in erts_poll()! fd={fd}, ");
         if let Some(nif) = &state.nif {
@@ -283,8 +352,8 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
             let (id, driver, name) = port_text(port);
             text.push_str(&format!("port={id}, driver={driver}, name={name}\n"));
         } else {
-            let part = |port: &Option<PortRef>| {
-                port.as_ref().map_or(
+            let part = |port: Option<&PortRef>| {
+                port.map_or(
                     (
                         "undefined".to_owned(),
                         "<unknown>".to_owned(),
@@ -304,7 +373,7 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
     };
     if state.nif.is_some() {
         nif_log_error(&text);
-    } else if let Some(port) = inport.as_ref().or(outport.as_ref()) {
+    } else if let Some(port) = inport.or(outport) {
         crate::port::io::log_error(port, &text);
     }
     // "unmap entry"
@@ -375,15 +444,14 @@ fn ready_now(fd: i32, mask: c_int) {
             let Some(state) = table.get_mut() else {
                 break;
             };
-            let slot = &mut state.dirs[dir];
             if mask & bit != 0
                 && state.nif.is_none()
-                && !slot.task.is_scheduled()
-                && let Some(owner) = slot.owner.clone()
+                && !state.task_is_scheduled(dir)
+                && let Some(owner) = state.owner(dir).cloned()
             {
-                slot.reg = Some(next_registration());
-                slot.polled = false;
-                if !schedule_ready(&owner, fd, dir, slot, in_scheduler) {
+                state.armed[dir].reg = Some(next_registration());
+                state.armed[dir].polled = false;
+                if !schedule_ready(&owner, fd, dir, state, in_scheduler) {
                     report_stale(&owner, *bit);
                     deselect(table, *bit);
                 }
@@ -396,9 +464,14 @@ fn ready_now(fd: i32, mask: c_int) {
 // Port of erts/emulator/sys/common/erl_check_io.c:1874 (iready) and :1893 (oready),
 // OTP-29.1.1: an input event is a scheduler event when the descriptor is in the scheduler
 // pollset (`ERTS_EV_FLAG_IN_SCHEDULER`); an output event never is.
-fn schedule_ready(port: &Port, fd: i32, dir: usize, slot: &mut Dir, in_scheduler: bool) -> bool {
-    let reg = slot.reg.expect("selected direction has a registration");
-    port.schedule_io(fd, dir, reg, dir == 0 && in_scheduler, &slot.task)
+fn schedule_ready(port: &Port, fd: i32, dir: usize, state: &FdSel, in_scheduler: bool) -> bool {
+    let reg = state.armed[dir]
+        .reg
+        .expect("selected direction has a registration");
+    let task = state
+        .task(dir)
+        .expect("a driver selection has its select data");
+    port.schedule_io(fd, dir, reg, dir == 0 && in_scheduler, task)
 }
 
 fn next_registration() -> u64 {
@@ -410,7 +483,7 @@ fn next_registration() -> u64 {
 /// (`state->active_events |= ...` plus `erts_io_control`); the table updates the poll set when
 /// the slot is released.
 fn arm_dir(state: &mut FdSel, dir: usize) {
-    let slot = &mut state.dirs[dir];
+    let slot = &mut state.armed[dir];
     if state.events & DIRS[dir] == 0 || slot.reg.is_some() {
         return;
     }
@@ -420,11 +493,14 @@ fn arm_dir(state: &mut FdSel, dir: usize) {
 
 fn disarm(state: &mut FdSel, dir: usize) {
     // erl_check_io.c (abort_tasks): abort through ErtsIoTask.task before clearing selection.
-    let slot = &mut state.dirs[dir];
-    if !slot.task.is_scheduled() || erts_port_task_abort(None, &slot.task) {
-        slot.reg = None;
+    let aborted = match state.task(dir) {
+        Some(task) if task.is_scheduled() => erts_port_task_abort(None, task),
+        _ => true,
+    };
+    if aborted {
+        state.armed[dir].reg = None;
     }
-    slot.polled = false;
+    state.armed[dir].polled = false;
 }
 
 /// Port of erl_check_io.c:878 (deselect): drop `mode` (all when zero); an entry without
@@ -437,7 +513,7 @@ fn deselect(table: &mut Table, mode: c_int) {
     for (dir, bit) in DIRS.iter().enumerate() {
         if mode & bit != 0 {
             disarm(state, dir);
-            state.dirs[dir].owner = None;
+            state.set_owner(dir, None);
             state.events &= !bit;
         }
     }
@@ -508,7 +584,7 @@ fn need_to_steal(table: &mut Table, mode: c_int) -> bool {
         if mode & bit == 0 {
             continue;
         }
-        let Some(owner) = table.get().and_then(|s| s.dirs[dir].owner.clone()) else {
+        let Some(owner) = table.get().and_then(|s| s.owner(dir).cloned()) else {
             continue;
         };
         if owner.live() {
@@ -540,7 +616,7 @@ fn steal(table: &mut Table, fd: i32, port: &Port, mode: c_int, on: bool) {
             if mode & bit == 0 {
                 continue;
             }
-            if let Some(owner) = &state.dirs[dir].owner {
+            if let Some(owner) = state.owner(dir) {
                 if deselect_mode != 0 {
                     text.push_str("and ");
                 }
@@ -608,7 +684,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mode: c_int, on: bool) -> c_in
             if mode & bit == 0 {
                 continue;
             }
-            let other = table.get().and_then(|s| s.dirs[dir].owner.as_ref());
+            let other = table.get().and_then(|s| s.owner(dir));
             if other.is_some_and(|owner| owner.id() != port.id()) {
                 steal(table, fd, port, mode, on);
             }
@@ -621,7 +697,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mode: c_int, on: bool) -> c_in
             state.events |= ctl;
             for (dir, bit) in DIRS.iter().enumerate() {
                 if ctl & bit != 0 {
-                    state.dirs[dir].owner = Some(port.arc());
+                    state.set_owner(dir, Some(port.arc()));
                     arm_dir(state, dir);
                 }
             }
@@ -634,7 +710,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mode: c_int, on: bool) -> c_in
             for (dir, bit) in DIRS.iter().enumerate() {
                 if ctl & bit != 0 {
                     disarm(state, dir);
-                    state.dirs[dir].owner = None;
+                    state.set_owner(dir, None);
                 }
             }
             // Keep a used entry; the fd will probably be selected again.
@@ -852,7 +928,7 @@ pub(crate) fn nif_select(
                     if mode & bit == 0 {
                         continue;
                     }
-                    if let Some(owner) = &state.dirs[dir].owner {
+                    if let Some(owner) = state.owner(dir) {
                         if deselect_mode != 0 {
                             text.push_str("and ");
                         }
@@ -915,13 +991,11 @@ pub(crate) fn nif_select(
                 }
             }
             // `alloc_nif_select_data` and `state->driver.stop.resource = resource`.
-            let nif = state.nif.get_or_insert_with(|| {
+            if state.nif.is_none() {
                 resource.keep();
-                NifSel {
-                    resource,
-                    events: Default::default(),
-                }
-            });
+                state.nif = Some(alloc_nif_select_data(resource));
+            }
+            let nif = state.nif.as_mut().expect("the selection has its NIF data");
             for (dir, name) in [(0, "ready_input"), (1, "ready_output")] {
                 if mode & DIRS[dir] != 0 {
                     prev[dir] = std::mem::take(&mut nif.events[dir]);
@@ -1028,7 +1102,7 @@ pub(crate) fn nif_select(
             if let Some(state) = table.get_mut() {
                 for (dir, bit) in DIRS.iter().enumerate() {
                     if rejected_mask & ctl & bit != 0 {
-                        state.dirs[dir].reg = None;
+                        state.armed[dir].reg = None;
                     }
                 }
                 if old_events == 0 {
@@ -1100,26 +1174,26 @@ pub(crate) fn poll_event(
             break;
         };
         let seen = if dir == 0 { readable } else { writable };
-        if !state.dirs[dir].polled || !(error || seen) {
+        if !state.armed[dir].polled || !(error || seen) {
             continue;
         }
-        state.dirs[dir].polled = false;
-        if state.dirs[dir].reg.is_none() {
+        state.armed[dir].polled = false;
+        if state.armed[dir].reg.is_none() {
             continue;
         }
         if let Some(nif) = state.nif.as_mut() {
             // erl_check_io.c:2121 (`ERTS_EV_TYPE_NIF` in erts_check_io): the selection is
             // one-shot; the prepared message goes to its recipient.
-            state.dirs[dir].reg = None;
+            state.armed[dir].reg = None;
             state.events &= !DIRS[dir];
             *message = std::mem::take(&mut nif.events[dir]);
             continue;
         }
-        let Some(owner) = state.dirs[dir].owner.clone() else {
-            state.dirs[dir].reg = None;
+        let Some(owner) = state.owner(dir).cloned() else {
+            state.armed[dir].reg = None;
             continue;
         };
-        if !schedule_ready(&owner, fd, dir, &mut state.dirs[dir], in_scheduler) {
+        if !schedule_ready(&owner, fd, dir, state, in_scheduler) {
             // erl_check_io.c:1884 (stale_drv_select): the port died with the fd selected.
             report_stale(&owner, DIRS[dir]);
             deselect(&mut Table(slot), DIRS[dir]);
@@ -1138,11 +1212,13 @@ pub(crate) fn ready(port: &Port, fd: i32, dir: usize, reg: u64) -> i32 {
     port.run_io(dir, fd);
     let rearm = |table: &mut Table| {
         if let Some(state) = table.get_mut()
-            && state.dirs[dir].reg == Some(reg)
+            && state.armed[dir].reg == Some(reg)
         {
             // erts_io_notify_port_task_executed(.., reset_port_task_handle).
-            state.dirs[dir].task.reset();
-            state.dirs[dir].reg = None;
+            if let Some(task) = state.task(dir) {
+                task.reset();
+            }
+            state.armed[dir].reg = None;
             arm_dir(state, dir);
         }
     };
@@ -1160,9 +1236,11 @@ pub(crate) fn ready(port: &Port, fd: i32, dir: usize, reg: u64) -> i32 {
 pub(crate) fn stale_io_task(port: &Port, fd: i32, dir: usize, reg: u64) {
     locked_driver(fd, |table| {
         if let Some(state) = table.get_mut()
-            && state.dirs[dir].reg == Some(reg)
+            && state.armed[dir].reg == Some(reg)
         {
-            state.dirs[dir].task.reset();
+            if let Some(task) = state.task(dir) {
+                task.reset();
+            }
             report_stale(port, DIRS[dir]);
             deselect(table, DIRS[dir]);
         }
@@ -1249,34 +1327,38 @@ mod tests {
 
     #[test]
     fn deselect_cancels_a_queued_ready_callback() {
+        crate::drv::start_test_allocators();
         let mut state = FdSel {
             events: READ,
             ..FdSel::default()
         };
-        state.dirs[0].reg = Some(17);
-        let task = scheduled_io(&state.dirs[0].task, 17);
+        state.drv = Some(super::alloc_drv_select_data());
+        state.armed[0].reg = Some(17);
+        let task = scheduled_io(state.task(0).unwrap(), 17);
 
-        assert!(state.dirs[0].task.is_scheduled());
+        assert!(state.task_is_scheduled(0));
         disarm(&mut state, 0);
-        assert!(!state.dirs[0].task.is_scheduled());
-        assert_eq!(state.dirs[0].reg, None);
+        assert!(!state.task_is_scheduled(0));
+        assert_eq!(state.armed[0].reg, None);
         drop(task);
     }
 
     #[test]
     fn deselect_keeps_an_executing_callback_serialized() {
+        crate::drv::start_test_allocators();
         let mut state = FdSel {
             events: READ,
             ..FdSel::default()
         };
-        state.dirs[0].reg = Some(17);
-        let task = scheduled_io(&state.dirs[0].task, 17);
+        state.drv = Some(super::alloc_drv_select_data());
+        state.armed[0].reg = Some(17);
+        let task = scheduled_io(state.task(0).unwrap(), 17);
         assert!(task.claim_for_execution());
 
         disarm(&mut state, 0);
-        assert_eq!(state.dirs[0].reg, Some(17));
-        assert!(state.dirs[0].task.is_scheduled());
-        state.dirs[0].task.reset();
+        assert_eq!(state.armed[0].reg, Some(17));
+        assert!(state.task_is_scheduled(0));
+        state.task(0).unwrap().reset();
         drop(task);
     }
 }

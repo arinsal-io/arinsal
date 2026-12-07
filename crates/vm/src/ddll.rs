@@ -392,8 +392,7 @@ fn notify_proc(
             from,
             words,
             |heap| {
-                let name = arinsal_term::copy_struct(name, heap, name_words)
-                    .expect("driver name heap size");
+                let name = arinsal_term::copy_struct(name, heap, name_words);
                 let mut builder = TermBuilder::new(heap);
                 let reference = builder.local_ref(crate::unique::ordinary_ref_words(reference));
                 let tag = if let Some((code, atom)) = error {

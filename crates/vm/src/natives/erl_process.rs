@@ -317,13 +317,9 @@ pub(crate) fn erl_create_process(
     let alias = so.monitor.as_ref().and_then(|monitor| monitor.alias);
     // The reference is made before the arguments are checked, as erts does.
     let spawn_ref = if alias.is_some() {
-        let id = p.process().next_ref();
-        crate::signals::pid_reference(p, id, parent_pid)
-    } else if so.monitor.is_some() || so.r#async {
-        let id = p.process().next_ref();
-        crate::signals::reference(p, id)
-    } else if crate::seq_trace::has_token(p.process()) {
-        crate::signals::reference(p, p.process().next_ref())
+        crate::natives::erl_bif_unique::erts_make_pid_ref(p)
+    } else if so.monitor.is_some() || so.r#async || crate::seq_trace::has_token(p.process()) {
+        crate::natives::erl_bif_unique::erts_make_ref(p)
     } else {
         Term::NIL
     };
@@ -597,7 +593,6 @@ fn create_child(
                 &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
                 group_leader_words,
             )
-            .expect("sized child group leader")
         };
         child.heap_mut().abi.parent = parent_pid.into();
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func
@@ -605,7 +600,6 @@ fn create_child(
         let copied_args = {
             let mut heap = arinsal_term::ProcessHeapHandle(child.heap_mut());
             arinsal_term::copy_struct_litopt(args, &mut heap, arg_size.get(), &literals)
-                .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?
         };
         let arg_reg = crate::proc_create::arg_reg_mut(&mut child.heap_mut().abi);
         arg_reg[0] = module;

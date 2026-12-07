@@ -263,6 +263,20 @@ impl ErtsAlcType {
     pub const SYS_MSG_Q: Self = Self::named("SYS_MSG_Q");
     /// Yield markers of an adjust-message-queue signal (`ERTS_ALC_T_SIG_YIELD_DATA`).
     pub const SIG_YIELD_DATA: Self = Self::named("SIG_YIELD_DATA");
+    /// `ErtsDrvSelectDataState` of a driver selection (`ERTS_ALC_T_DRV_SEL_D_STATE`), served by
+    /// fix_alloc.
+    pub const DRV_SEL_D_STATE: Self = Self::named("DRV_SEL_D_STATE");
+    /// `ErtsNifSelectDataState` of an `enif_select` selection (`ERTS_ALC_T_NIF_SEL_D_STATE`),
+    /// served by fix_alloc.
+    pub const NIF_SEL_D_STATE: Self = Self::named("NIF_SEL_D_STATE");
+    /// Magic reference table entry of a scheduler (`ERTS_ALC_T_MREF_NSCHED_ENT`), served by fix_alloc.
+    pub const MREF_NSCHED_ENT: Self = Self::named("MREF_NSCHED_ENT");
+    /// Magic reference table 0 entry (`ERTS_ALC_T_MREF_ENT`).
+    pub const MREF_ENT: Self = Self::named("MREF_ENT");
+    /// The permanent array of magic reference tables (`ERTS_ALC_T_MREF_TAB`).
+    pub const MREF_TAB: Self = Self::named("MREF_TAB");
+    /// Magic reference table bucket arrays (`ERTS_ALC_T_MREF_TAB_BKTS`).
+    pub const MREF_TAB_BKTS: Self = Self::named("MREF_TAB_BKTS");
     /// Receive marker block (`ERTS_ALC_T_RECV_MARK_BLK`), served by fix_alloc.
     pub const RECV_MARK_BLK: Self = Self::named("RECV_MARK_BLK");
     /// Message queue mode change (`ERTS_ALC_T_MSGQ_CHNG`), served by sl_alloc.
@@ -2359,12 +2373,8 @@ static THR_Q_ELEMENT_POOL: OnceLock<crate::sspa::SspaPool> = OnceLock::new();
 // Port of `init_message_ref_alloc` (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(message_ref, ...,
 // ERL_MESSAGE_BUF_SZ, ...)), run by `init_message`, erl_message.c, OTP-29.1.1.
 pub fn init_message_ref_alloc(bytes: usize, schedulers: usize) -> bool {
-    // erl_message.h ERL_MESSAGE_BUF_SZ is 500; erl_alloc.h ERTS_PRE_ALLOC_SIZE under DEBUG.
-    let prealloc_size = if cfg!(debug_assertions) {
-        500 / 10 + 10
-    } else {
-        500
-    };
+    // erl_message.h ERL_MESSAGE_BUF_SZ is 500; erl_alloc.h ERTS_PRE_ALLOC_SIZE(SZ) is SZ.
+    let prealloc_size = 500;
     match crate::sspa::SspaPool::new(bytes, prealloc_size, schedulers) {
         Some(pool) => MSG_REF_POOL.set(pool).is_ok(),
         None => false,
@@ -2376,8 +2386,8 @@ pub fn init_message_ref_alloc(bytes: usize, schedulers: usize) -> bool {
 // Port of `init_sl_element_alloc` (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(sl_element, ..., 1000, ...)),
 // run by `erts_thr_q_init`, erl_thr_queue.c, OTP-29.1.1.
 pub fn init_thr_q_element_alloc(bytes: usize, schedulers: usize) -> bool {
-    // erl_alloc.h ERTS_PRE_ALLOC_SIZE(1000): `(SZ) < 1000 ? (SZ)/10 + 10 : 100` under DEBUG.
-    let prealloc_size = if cfg!(debug_assertions) { 100 } else { 1000 };
+    // erl_alloc.h ERTS_PRE_ALLOC_SIZE(1000) is 1000.
+    let prealloc_size = 1000;
     match crate::sspa::SspaPool::new(bytes, prealloc_size, schedulers) {
         Some(pool) => THR_Q_ELEMENT_POOL.set(pool).is_ok(),
         None => false,

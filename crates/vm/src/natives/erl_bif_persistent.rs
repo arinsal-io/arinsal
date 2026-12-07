@@ -236,7 +236,7 @@ fn do_get_all(
         let mut builder = TermBuilder::new(&mut reservation);
         for (key_size, bucket) in copy_data {
             let (key, value) = bucket.pair();
-            let key = builder.copy_struct(key, key_size)?;
+            let key = builder.copy_struct(key, key_size);
             let pair = builder.tuple2(key, value);
             list = builder.cons(pair, list);
         }

@@ -356,8 +356,7 @@ fn monitor(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         if target != Term::atom(atoms::CLOCK_SERVICE) {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
-        let id = p.process().next_ref();
-        return crate::signals::reference(p, id);
+        return crate::natives::erl_bif_unique::erts_make_ref(p);
     }
     badarg_ext(p, Term::atom(atoms::BADTYPE))
 }
@@ -375,11 +374,10 @@ fn monitor_process(
     (tag, alias_mode, priority): (Term, Option<AliasMode>, bool),
 ) -> Term {
     let me = p.process().pid();
-    let id = p.process().next_ref();
     let ref_term = if alias_mode.is_some() {
-        crate::signals::pid_reference(p, id, me)
+        crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
-        crate::signals::reference(p, id)
+        crate::natives::erl_bif_unique::erts_make_ref(p)
     };
     // No monitoring of self.
     if pid == Some(me) {
@@ -661,13 +659,11 @@ pub(crate) fn erts_set_group_leader(p: &mut crate::CP<'_>, leader: Term) -> bool
                 &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
                 arinsal_term::size_object(leader),
             )
-            .expect("group leader heap size")
         }
     } else {
         let words = arinsal_term::size_object(leader);
         let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
-        let leader = arinsal_term::copy_struct(leader, &mut fragment.fragment_mut(), words)
-            .expect("group leader heap size");
+        let leader = arinsal_term::copy_struct(leader, &mut fragment.fragment_mut(), words);
         p.heap_mut().link_message_buffer(fragment);
         leader
     };
@@ -1971,7 +1967,7 @@ fn spawn_request(
         }
     };
     // send_error: `{Tag, Ref, error, Error}` to the caller unless SPO_NO_EMSG.
-    let reference = crate::signals::reference(p, p.process().next_ref());
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
     if !so.no_emsg
         && crate::natives::erl_process::erts_send_local_spawn_reply(
             p,
@@ -2039,8 +2035,7 @@ fn alias(p: &mut crate::CP<'_>, opts: Term) -> Term {
     let Some(me) = p.process().self_pid() else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
-    let id = p.process().next_ref();
-    let reference = crate::signals::pid_reference(p, id, me);
+    let reference = crate::natives::erl_bif_unique::erts_make_pid_ref(p);
     p.monitors_mut()
         .insert(crate::proc_create::ProcessMonitor::create_alias(
             crate::proc_create::monitor_reference(reference, Some(mode), priority),
@@ -2608,15 +2603,17 @@ pub(crate) extern "C" fn raise_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     let p = &mut crate::CP::bif_p(c_p);
     let [class, value, stacktrace] = bif_args::<3>(reg);
     let reason = if class == Term::atom(atoms::ERROR) {
+        p.heap_mut().abi.exc.fvalue = value.word();
         EXC_ERROR
     } else if class == Term::atom(atoms::EXIT) {
+        p.heap_mut().abi.exc.fvalue = value.word();
         EXC_EXIT
     } else if class == Term::atom(atoms::THROW) {
+        p.heap_mut().abi.exc.fvalue = value.word();
         EXC_THROWN
     } else {
         return Term::atom(atoms::BADARG).word();
     };
-    p.heap_mut().abi.exc.fvalue = value.word();
     let reason = reason & !EXF_SAVETRACE;
     if crate::raw::stacktrace::raise_3_store(p.heap_mut(), reason, stacktrace).is_none() {
         return Term::atom(atoms::BADARG).word();

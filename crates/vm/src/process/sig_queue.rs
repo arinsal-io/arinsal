@@ -1090,26 +1090,22 @@ fn send_gen_exit_signal(
         token
     } else {
         arinsal_term::copy_struct(token, &mut heap, token_words)
-            .expect("exit fragment sized for token")
     };
     let s_from = if from_words == 0 {
         from
     } else {
         arinsal_term::copy_struct(from, &mut heap, from_words)
-            .expect("exit fragment sized for sender")
     };
     let s_ref = if reference_words == 0 {
         reference
     } else {
         arinsal_term::copy_struct(reference, &mut heap, reference_words)
-            .expect("exit fragment sized for reference")
     };
     let (s_message, s_reason) = if !reason.is_non_value() {
         let s_reason = if reason_words == 0 {
             reason
         } else {
             arinsal_term::copy_struct(reason, &mut heap, reason_words)
-                .expect("exit fragment sized for reason")
         };
         let s_message = if op == sigtag::OP_MONITOR_DOWN {
             TermBuilder::new(&mut heap).tuple5(

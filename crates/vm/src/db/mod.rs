@@ -82,7 +82,7 @@ pub use tree_select::{
 };
 
 use arinsal_arith::{ArithError, big};
-use arinsal_erts_process::{ErtsSchedulerData, erl_time_sup};
+use arinsal_erts_process::erl_time_sup;
 use arinsal_term::{
     Atom, HeapAlloc, HeapReservation, Identity, MagicBin, ProcessHeapHandle, Term, TermBuilder,
     TermError, TermKind, VecHeap, atoms, cmp, cons_at, copy_term, exact_eq, global_atoms,
@@ -121,7 +121,7 @@ impl std::hash::Hash for Tid {
 }
 
 impl Tid {
-    fn from_magic(magic: MagicBin) -> Self {
+    pub(crate) fn from_magic(magic: MagicBin) -> Self {
         Self(SharedTable::from_magic(magic))
     }
 
@@ -459,15 +459,6 @@ fn db_add_counter<H: HeapAlloc>(
     }
 }
 
-/// Release the block of a `db_store_term` that failed after it was allocated.
-#[cold]
-#[inline(never)]
-fn free_failed_store<P>(counters: Option<&FlxCtr>, fresh: &mut Option<DbTerm<P>>) {
-    if let (Some(counters), Some(block)) = (counters, fresh.take()) {
-        dbterm::db_free_term(counters, block);
-    }
-}
-
 impl StoredTerm {
     /// `db_store_term` of a new term: charged to `counters` as `erts_db_alloc(DB_TERM, tb, ..)`,
     /// or not at all (`tb == NULL`) when the caller adds the size at the put.
@@ -476,10 +467,10 @@ impl StoredTerm {
         term: Term,
         compressed: bool,
         keypos: usize,
-    ) -> Result<DbTerm<P>, EtsError> {
+    ) -> DbTerm<P> {
         let mut fresh = None;
-        Self::store_term(counters, None, &mut fresh, term, compressed, keypos)?;
-        Ok(fresh.expect("new DbTerm"))
+        Self::store_term(counters, None, &mut fresh, term, compressed, keypos);
+        fresh.expect("new DbTerm")
     }
 
     /// `db_store_term(tb, old, ..)`: the old block is reallocated in place and the table counter
@@ -490,7 +481,7 @@ impl StoredTerm {
         term: Term,
         compressed: bool,
         keypos: usize,
-    ) -> Result<(), EtsError> {
+    ) {
         Self::store_term(
             Some(counters),
             Some(old),
@@ -509,15 +500,13 @@ impl StoredTerm {
         term: Term,
         compressed: bool,
         keypos: usize,
-    ) -> Result<(), EtsError> {
-        let result = if compressed {
+    ) {
+        if compressed {
             let expanded_words = arinsal_term::size_object(term);
             dbterm::store_term_comp(old, fresh, term, keypos, expanded_words, counters);
-            Ok(())
         } else {
-            dbterm::store_term(old, fresh, term, counters)
-        };
-        result.inspect_err(|_| free_failed_store(counters, fresh))
+            dbterm::store_term(old, fresh, term, counters);
+        }
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_eq_comp), OTP-29.1.1.
@@ -573,7 +562,7 @@ impl StoredTerm {
             element,
             &words[start..][..size],
             dst,
-        )?)
+        ))
     }
 
     /// `HAlloc(p, size)` followed by `db_copy_object_from_ets` on the block.
@@ -605,12 +594,12 @@ impl StoredTerm {
             self.words(),
             hpp,
             dst,
-        )?)
+        ))
     }
 
     // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
-    fn copy_uncompressed<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?)
+    fn copy_uncompressed<H: HeapAlloc>(&self, dst: &mut H) -> Term {
+        arinsal_term::copy_shallow(self.term(), self.words(), dst)
     }
 
     /// One object as a one-element list.
@@ -791,9 +780,9 @@ impl StoredObject {
         term: Term,
     ) -> Result<Self, EtsError> {
         Ok(if table_type == TableType::OrderedSet {
-            Self::Tree(StoredTerm::copy_for_table(None, term, compressed, keypos)?)
+            Self::Tree(StoredTerm::copy_for_table(None, term, compressed, keypos))
         } else {
-            Self::Hash(StoredTerm::copy_for_table(None, term, compressed, keypos)?)
+            Self::Hash(StoredTerm::copy_for_table(None, term, compressed, keypos))
         })
     }
 
@@ -819,16 +808,16 @@ impl StoredObject {
     }
 }
 
-struct FixationState {
-    time: FixationTime,
-    fixing_procs: raw::FixingProcs,
+pub(crate) struct FixationState {
+    pub(crate) time: FixationTime,
+    pub(crate) fixing_procs: raw::FixingProcs,
 }
 
 // Port of erts/emulator/beam/erl_db_util.h (DbTableCommon.time), OTP-29.1.1.
 #[repr(C)]
-struct FixationTime {
-    monotonic: i64,
-    offset: i64,
+pub(crate) struct FixationTime {
+    pub(crate) monotonic: i64,
+    pub(crate) offset: i64,
 }
 
 /// Saved list-insert work that helpers may run while holding the table write lock.
@@ -866,7 +855,7 @@ impl TableReadGuard<'_> {
         self.common().fix_count.load(AtomicOrdering::Acquire)
     }
 
-    fn is_fixed(&self) -> bool {
+    pub(crate) fn is_fixed(&self) -> bool {
         self.fixed_count() != 0
     }
 
@@ -1529,7 +1518,7 @@ impl TableWriteGuard<'_> {
                 .map_or(Term::NON_VALUE, |heir| heir.data);
             // `free_heir_data` then `set_heir`, which allocates the wrapped data with
             // `erts_db_alloc(ERTS_ALC_T_DB_HEIR_DATA, tb, ..)`.
-            let data = dbterm::HeirData::new(self.counters(), data)?;
+            let data = dbterm::HeirData::new(self.counters(), data);
             common.heir_data.replace(data).free(self.counters());
             common
                 .heir
@@ -1547,149 +1536,33 @@ impl TableWriteGuard<'_> {
     }
 }
 
-impl TableReadGuard<'_> {}
-
 impl TableReadGuard<'_> {
-    /// Fix one process node under the table read lock. Returns whether it added a process node.
-    // Port of erts/emulator/beam/erl_db.c (`fix_table_locked`), OTP-29.1.1.
-    pub fn fix_table_locked(
-        &self,
-        common: &DbTableCommon,
-        pid: Term,
-        esdp: &ErtsSchedulerData,
-        process: &mut raw::ProcessFixations,
-    ) -> Result<bool, EtsError> {
-        if !matches!(pid.identity(), Some(Identity::Pid { .. })) {
-            return Err(EtsError::BadArg);
-        }
-        let mut state = common.lock_fixation();
-        self.common().fix_count.fetch_add(1, AtomicOrdering::AcqRel);
-        if state.fixing_procs.is_empty() {
-            state.time.monotonic = erl_time_sup::erts_get_monotonic_time(esdp) as i64;
-            state.time.offset = erl_time_sup::time_offset_raw_nanos()
-                .expect("the ETS fixation clock has a time offset")
-                as i64;
-        }
-        let node = state
-            .fixing_procs
-            .fix(pid, raw::TableBtid::new(&common.btid), self.counters());
-        drop(state);
-        if let Some(node) = node {
-            process.insert(node);
-        }
-        Ok(node.is_some())
+    /// Remove pseudo-deleted objects of a fine-locked hash table under its read lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
+    pub(crate) fn db_unfix_table_hash(&self) -> isize {
+        hash::HashTableWrite::FineLocked(
+            self.hash(),
+            &self.common().counters,
+            self.hash_resize_state(),
+        )
+        .unfix(|| self.is_fixed())
+    }
+
+    /// `IS_HASH_TABLE(tb->common.status) && erts_atomic_read_nob(&tb->hash.fixdel) != NULL`.
+    pub(crate) fn has_fixdel(&self) -> bool {
+        self.db_table().is_hash_table() && self.hash().has_fixed_deletions()
     }
 }
 
 impl TableWriteGuard<'_> {
-    /// Unfix one process node while its table write lock and PSD lock are held.
-    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
-    pub fn unfix_table_write_locked(
-        &mut self,
-        pid: Term,
-        process: &mut raw::ProcessFixations,
-    ) -> Result<(), EtsError> {
-        let counters = &self.common().counters;
+    /// Remove pseudo-deleted objects of a hash table under its write lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
+    pub(crate) fn db_unfix_table_hash(&mut self) -> isize {
         let common = self.common();
-        if self.release_fixation(common, pid, process)? && self.db_table().is_hash_table() {
-            let fixed = &common.fix_count;
-            self.hash_mut()
-                .unfix(counters, || fixed.load(AtomicOrdering::Acquire) != 0);
-        }
-        Ok(())
-    }
-}
-
-impl TableReadGuard<'_> {
-    /// Release a process fixation under the shared lock of a fine-locked hash table.
-    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
-    pub fn unfix_table_for_shared(
-        &self,
-        pid: Term,
-        process: &mut raw::ProcessFixations,
-    ) -> Result<(), EtsError> {
-        if self.release_fixation(self.common(), pid, process)? {
-            self.unfix_hash();
-        }
-        Ok(())
-    }
-}
-
-impl TableReadGuard<'_> {
-    /// Release a fixation at the end of a read BIF, using its existing table lock.
-    // Port of erts/emulator/beam/erl_db.c:5194 (unfix_table_locked), OTP-29.1.1.
-    pub fn unfix_table_read_locked(
-        table: TableReadGuard<'_>,
-        pid: Term,
-        process: &mut raw::ProcessFixations,
-    ) -> Result<(), EtsError> {
-        table.release_fixation(table.common(), pid, process)?;
-        if !table.db_table().is_hash_table() {
-            return Ok(());
-        }
-        if !table.is_fixed() && table.hash().has_fixed_deletions() {
-            if !table.common().is_thread_safe.get() {
-                table.unfix_hash();
-            } else {
-                let mut table = table.unlock_and_write();
-                if !table.is_busy() && !table.is_detached() {
-                    let fixed = &table.common().fix_count;
-                    let counters = &table.common().counters;
-                    table
-                        .hash_mut()
-                        .unfix(counters, || fixed.load(AtomicOrdering::Acquire) != 0);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Pin the hash buckets for the duration of a fine-locked traversal.
-    // Port of erts/emulator/beam/erl_db.c (local_fix_table), OTP-29.1.1.
-    pub fn local_fix_hash(&self) {
-        self.common().fix_count.fetch_add(1, AtomicOrdering::AcqRel);
-    }
-}
-
-impl TableReadGuard<'_> {
-    /// Release the hash traversal's local fixation before releasing the table lock.
-    // Port of erts/emulator/beam/erl_db.c (local_unfix_table), OTP-29.1.1.
-    pub fn local_unfix_hash(&self) {
-        if self.common().fix_count.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
-            self.unfix_hash();
-        }
-    }
-
-    fn unfix_hash(&self) {
-        if self.db_table().is_hash_table() {
-            hash::HashTableWrite::FineLocked(
-                self.hash(),
-                &self.common().counters,
-                self.hash_resize_state(),
-            )
-            .unfix(|| self.is_fixed());
-        }
-    }
-}
-
-impl TableReadGuard<'_> {
-    fn release_fixation(
-        &self,
-        common: &DbTableCommon,
-        pid: Term,
-        process: &mut raw::ProcessFixations,
-    ) -> Result<bool, EtsError> {
-        if !matches!(pid.identity(), Some(Identity::Pid { .. })) {
-            return Err(EtsError::BadArg);
-        }
-        let mut state = common.lock_fixation();
-        let node = state.fixing_procs.unfix(pid, &common.fix_count);
-        drop(state);
-        if let Some(node) = node {
-            process.unfix(node);
-            erts_db_alc_mem_update(self.counters(), raw::SIZEOF_DB_FIXATION, 0);
-        }
-        Ok(!self.is_fixed())
+        let counters = &common.counters;
+        let fixed = &common.fix_count;
+        self.hash_mut()
+            .unfix(counters, || fixed.load(AtomicOrdering::Acquire) != 0)
     }
 }
 
@@ -1697,54 +1570,12 @@ impl TableWriteGuard<'_> {
     /// Drop the inheritance data before deletion clears the table's identity.
     // Port of erts/emulator/beam/erl_db.c (free_heir_data), OTP-29.1.1.
     pub fn free_heir_data(&mut self) {
-        let immediate =
-            dbterm::HeirData::new(self.counters(), Term::NON_VALUE).expect("immediate heir data");
+        let immediate = dbterm::HeirData::new(self.counters(), Term::NON_VALUE);
         self.common()
             .heir_data
             .replace(immediate)
             .free(self.counters());
         self.common().heir.set(Term::NON_VALUE);
-    }
-
-    /// Remove every table-side fixation and visit its process node for cleanup.
-    // Port of erts/emulator/beam/erl_db.c (free_fixations_locked), OTP-29.1.1.
-    pub fn free_fixations_locked(&mut self, mut visit: impl FnMut(raw::DetachedFixation)) -> usize {
-        let mut fixations = std::mem::take(&mut self.fixation_mut().fixing_procs);
-        let counters = self.counters();
-        let fixed = &self.common().fix_count;
-        let mut count = 0;
-        fixations.foreach_destroy(fixed, |fixation| {
-            erts_db_alc_mem_update(counters, raw::SIZEOF_DB_FIXATION, 0);
-            visit(fixation);
-            count += 1;
-        });
-        debug_assert_eq!(fixed.load(AtomicOrdering::Relaxed), 0);
-        count
-    }
-
-    /// Finish process-exit cleanup after the process PSD node was unlinked.
-    // Port of erts/emulator/beam/erl_db.c (`proc_cleanup_fixed_table`), OTP-29.1.1.
-    fn release_exit_fixation(&mut self, address: usize) -> usize {
-        let counters = &self.common().counters;
-        let common = self.common();
-        let mut state = common.lock_fixation();
-        state.fixing_procs.cleanup_exit(address, &common.fix_count);
-        drop(state);
-        if !self.is_fixed() && self.db_table().is_hash_table() {
-            let fixed_count = &common.fix_count;
-            self.hash_mut()
-                .unfix(counters, || fixed_count.load(AtomicOrdering::Acquire) != 0);
-        }
-        erts_db_alc_mem_update(self.counters(), raw::SIZEOF_DB_FIXATION, 0);
-        raw::FixingProcs::free_detached(address);
-        1
-    }
-}
-
-impl TableReadGuard<'_> {
-    /// Current fixation count.
-    pub fn fixation_count(&self) -> usize {
-        self.fixed_count()
     }
 }
 
@@ -1992,7 +1823,7 @@ pub(crate) struct DbTableMethod {
     pub(crate) db_lookup_dbterm: DbLookupDbterm,
     /// Required after every `db_lookup_dbterm` that returned a handle. A new object of a
     /// failed update (`ok` false) is removed again.
-    pub(crate) db_finalize_dbterm: fn(bool, &mut DbUpdateHandle<'_>) -> Result<(), EtsError>,
+    pub(crate) db_finalize_dbterm: fn(bool, &mut DbUpdateHandle<'_>),
 }
 
 /// `db_lookup_dbterm(p, tb, key, obj, handle)`: the handle is the caller's uninitialized stack
@@ -2221,7 +2052,7 @@ pub struct DbTableCommon {
     /// `DbTable.common.refc`: one for being alive (dropped by `tid_clear`), one for the table's
     /// deletion (dropped when `free_table_continue` finishes), and one for each table list.
     refc: std::sync::atomic::AtomicIsize,
-    fix_count: AtomicUsize,
+    pub(crate) fix_count: AtomicUsize,
     /// `DbTable.common.all`, changed only by the creating scheduler.
     all: raw::TableListLinks,
     /// `DbTable.common.owned`, changed under the owning process STATUS lock.
@@ -2230,7 +2061,7 @@ pub struct DbTableCommon {
     rwlock: std::mem::MaybeUninit<arinsal_alloc::ethread::ErtsRwMtx>,
     /// `DbTable.common.fixlock`. Single-scheduler nodes leave it uninitialized.
     fixlock: std::mem::MaybeUninit<arinsal_alloc::ethread::ErtsMtx>,
-    is_thread_safe: Cell<bool>,
+    pub(crate) is_thread_safe: Cell<bool>,
     /// `DbTable.common.type`: the immutable copy of the status at creation.
     r#type: u32,
     owner: Cell<Term>,
@@ -2429,7 +2260,7 @@ impl DbTable {
                 .heir
                 .filter(|heir| heir.transfer)
                 .map_or(Term::NON_VALUE, |heir| heir.data),
-        )?;
+        );
         let common = DbTableCommon {
             // Port of erts/emulator/beam/erl_db.c (make_btid: erts_refc_init(&refc, 2)).
             refc: std::sync::atomic::AtomicIsize::new(2),
@@ -2574,16 +2405,6 @@ impl Db {
         Self
     }
 
-    // Port of erts/emulator/beam/erl_db.c (free_fixations_op), OTP-29.1.1.
-    fn get_for_exit_fixation<'a>(&self, tid: &'a Tid) -> Result<TableWriteGuard<'a>, EtsError> {
-        let table = tid.0.table_ref().ok_or(EtsError::NoTable)?;
-        let table = table.write();
-        if table.is_detached() {
-            return Err(EtsError::NoTable);
-        }
-        Ok(table)
-    }
-
     /// Remove a named-table entry while retaining or reacquiring LCK_WRITE.
     // Port of erts/emulator/beam/erl_db.c (remove_named_tab), OTP-29.1.1.
     pub fn remove_named_tab<'a>(
@@ -2677,21 +2498,6 @@ impl Db {
         raw::table_dec_refc(table, 1);
         Ok(())
     }
-
-    /// Release the first fixation in the exiting process's `ERTS_PSD_ETS_FIXED_TABLES` list.
-    // Port of erts/emulator/beam/erl_db.c (`free_fixations_op`, `erts_db_process_exiting`).
-    pub fn release_fixation(&self, process: &mut raw::ProcessFixations) -> Option<usize> {
-        debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
-        let fixation = process.take_first()?;
-        let tid = Tid::from_magic(fixation.table.clone());
-        let work = if let Ok(mut table) = self.get_for_exit_fixation(&tid) {
-            table.release_exit_fixation(fixation.address)
-        } else {
-            raw::FixingProcs::free_detached(fixation.address);
-            1
-        };
-        Some(work)
-    }
 }
 
 fn count_external_identities(term: Term, counts: &mut HashMap<(Atom, u32), usize>) {
@@ -2740,7 +2546,7 @@ mod stored_size_tests {
                 Term::small(1).unwrap(),
             ])
             .unwrap();
-        let stored = StoredTerm::copy_for_table::<()>(None, object, true, 2).unwrap();
+        let stored = StoredTerm::copy_for_table::<()>(None, object, true, 2);
         let mut out = VecHeap::new();
         let copy = stored.copy_out(2, 0, &mut out).unwrap();
         assert_eq!(out.used_words(), arinsal_term::size_object(copy));
@@ -2760,10 +2566,10 @@ mod stored_size_tests {
         let object = TermBuilder::new(&mut source)
             .tuple(&[Term::small(1).unwrap(), list])
             .unwrap();
-        let mut stored = StoredTerm::copy_for_table::<()>(None, object, false, 1).unwrap();
+        let mut stored = StoredTerm::copy_for_table::<()>(None, object, false, 1);
         let expected = arinsal_term::size_object(object);
         let own = stored.term();
-        let replacement = StoredTerm::copy_for_table(None, own, false, 1).unwrap();
+        let replacement = StoredTerm::copy_for_table(None, own, false, 1);
         stored.replace_row(replacement);
         let mut out = VecHeap::new();
         let copy = stored.copy_out(1, 0, &mut out).unwrap();
@@ -2838,7 +2644,7 @@ mod stored_size_tests {
             b.export_fun(Arc::new(ExportEntry::new(module, function, 1)))
         });
         for (name, object, shallow) in cases {
-            let stored = StoredTerm::copy_for_table::<()>(None, object, false, 1).unwrap();
+            let stored = StoredTerm::copy_for_table::<()>(None, object, false, 1);
             similar_asserts::assert_eq!(
                 arinsal_term::shallow_copyable(stored.term(), stored.words()),
                 shallow,
@@ -2897,9 +2703,9 @@ mod stored_size_tests {
                 .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
                 .unwrap();
             let before = arinsal_alloc::typed::ets_allocation_bytes();
-            let hash_row = StoredTerm::copy_for_table::<HashPrefix>(None, pair, false, 1).unwrap();
+            let hash_row = StoredTerm::copy_for_table::<HashPrefix>(None, pair, false, 1);
             let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
-            let tree_row = StoredTerm::copy_for_table::<TreePrefix>(None, pair, false, 1).unwrap();
+            let tree_row = StoredTerm::copy_for_table::<TreePrefix>(None, pair, false, 1);
             let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
             drop((hash_row, tree_row));
             let after_drop = arinsal_alloc::typed::ets_allocation_bytes();

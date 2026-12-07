@@ -2894,6 +2894,34 @@ impl ProcessHeap {
     pub fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
         self.alloc_halloc_with_extra(words, 0)
     }
+    /// `HRelease(p, endp, ptr)`: give back `ptr..endp`, the unused tail of the newest `HAlloc`.
+    ///
+    /// A block with a later allocation after it is not the newest one: its builder writes a
+    /// filler instead ([`release_halloc_tail`]).
+    // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
+    #[inline(always)]
+    pub fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr == endp {
+        } else if self.abi.heap <= ptr && ptr < self.abi.htop {
+            debug_assert_eq!(self.abi.htop, endp);
+            self.abi.htop = ptr;
+        } else {
+            self.erts_heap_frag_shrink(ptr);
+        }
+    }
+    /// Shrink the newest heap fragment, that of the last `HAlloc`, to end at `ptr`.
+    // Port of erts/emulator/beam/erl_process.h:1584-1596 (erts_heap_frag_shrink), OTP-29.1.1.
+    fn erts_heap_frag_shrink(&mut self, ptr: *mut u64) {
+        let hf = self
+            .abi
+            .mbuf
+            .head()
+            .expect("HRelease off the young heap shrinks a fragment");
+        let size = (ptr.addr() - hf.mem().addr()) / std::mem::size_of::<u64>();
+        debug_assert!(size <= hf.used_size());
+        self.abi.mbuf_sz -= hf.used_size() - size;
+        hf.set_used_size(size);
+    }
     /// Build a two-element tuple with the process-heap `HAlloc(3)` path.
     ///
     /// Port of `HAlloc` in erts/emulator/beam/erl_vm.h and `TUPLE2` in
@@ -3501,9 +3529,7 @@ impl HeapAlloc for ProcessHeap {
             && end as usize == mem_end
             && (address - mem).is_multiple_of(8)
         {
-            let new_used = (address - mem) / 8;
-            self.abi.mbuf_sz -= used - new_used;
-            bp.set_used_size(new_used);
+            self.erts_heap_frag_shrink(start);
         }
     }
     #[inline]
@@ -4235,7 +4261,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// Copy one already sized term into this builder's exact destination block.
     ///
     /// Port of erts/emulator/beam/copy.c (`copy_struct_x`), OTP-29.1.1.
-    pub fn copy_struct(&mut self, root: Term, words: usize) -> Result<Term, TermError> {
+    pub fn copy_struct(&mut self, root: Term, words: usize) -> Term {
         crate::copy::copy_struct(root, self.heap, words)
     }
     /// Build a tuple with OTP's arity header.
@@ -7142,6 +7168,25 @@ mod heap_block_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn hrelease_returns_the_tail_to_the_young_heap_or_the_newest_fragment() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        let mut heap = ProcessHeap::with_words(64);
+        let block = heap.alloc_halloc(8);
+        let endp = block.wrapping_add(8);
+        heap.hrelease(endp, endp);
+        similar_asserts::assert_eq!(heap.abi.htop, endp);
+        heap.hrelease(endp, block.wrapping_add(3));
+        similar_asserts::assert_eq!(heap.abi.htop, block.wrapping_add(3));
+
+        // Larger than the young heap: `HAlloc` takes a heap fragment.
+        let fragment = heap.alloc_halloc(200);
+        similar_asserts::assert_eq!(heap.mbuf_size(), 200);
+        heap.hrelease(fragment.wrapping_add(200), fragment.wrapping_add(5));
+        similar_asserts::assert_eq!(heap.mbuf_size(), 5);
+        similar_asserts::assert_eq!(heap.abi.htop, block.wrapping_add(3));
     }
 
     #[test]

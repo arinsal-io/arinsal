@@ -3,42 +3,20 @@
 //! Port of erts/emulator/beam/erl_msacc.c (erts_msacc_request, reply_msacc), OTP-29.1.1.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
-use super::{
-    ErtsSchedulerData, MessageNode, MsAccAction, MsAccSnapshot, Pid, erts_queue_message_pid,
-    erts_schedule_multi_misc_aux_work, erts_send_message, ssi,
-};
+use super::{ErtsMsAccReq, erts_schedule_multi_misc_aux_work};
 use crate::msacc;
 
-struct ErtsMsAccReq<F> {
-    refc: AtomicUsize,
-    requester: Pid,
-    action: Option<MsAccAction>,
-    make_reply: F,
-}
-
 // Port of erts/emulator/beam/erl_msacc.c:342 (erts_msacc_request), OTP-29.1.1.
-pub(super) fn request<F>(
-    esdp: &ErtsSchedulerData,
-    requester: Pid,
-    action: Option<MsAccAction>,
-    make_reply: F,
-) -> usize
-where
-    F: Fn(Option<MsAccSnapshot>) -> MessageNode + Send + Sync + 'static,
-{
-    let managed = ssi::erts_no_aux_work_threads() as usize;
-    let ptr = Box::into_raw(Box::new(ErtsMsAccReq {
-        refc: AtomicUsize::new(managed),
-        requester,
-        action,
-        make_reply,
-    }));
+pub(super) fn request(request: ErtsMsAccReq) -> usize {
+    let managed = request.refc.load(Ordering::Relaxed);
+    let action = request.action;
+    let ptr = Box::into_raw(Box::new(request));
     // SAFETY: all managed recipients have a reference. The current scheduler replies
     // synchronously and keeps its reference through the unmanaged replies.
     unsafe {
-        erts_schedule_multi_misc_aux_work(true, 0, managed - 1, reply_msacc::<F>, ptr.cast());
+        erts_schedule_multi_misc_aux_work(true, 0, managed - 1, reply_msacc, ptr.cast());
     }
 
     let mut total = managed;
@@ -47,34 +25,23 @@ where
     } else {
         let unmanaged = msacc::erts_msacc_gather_unmanaged();
         total += unmanaged.len();
-        for snapshot in unmanaged {
-            // SAFETY: the requester still holds its own reference to the shared work.
-            let reply = unsafe { ((*ptr).make_reply)(Some(snapshot)) };
-            let _ = erts_send_message(esdp, requester, requester, reply);
+        // SAFETY: the requester still holds its own reference to the shared request.
+        let req = unsafe { &*ptr };
+        for snapshot in &unmanaged {
+            super::send_msacc_reply(Some(snapshot), req);
         }
     }
-    // SAFETY: this is the requester's synchronous acknowledgement.
-    unsafe { reply_msacc::<F>(ptr.cast()) };
+    // SAFETY: this is the requester's synchronous reply.
+    unsafe { reply_msacc(ptr.cast()) };
     total
 }
 
-// Port of erts/emulator/beam/erl_msacc.c (reply_msacc), OTP-29.1.1.
-unsafe fn reply_msacc<F>(arg: *mut c_void)
-where
-    F: Fn(Option<MsAccSnapshot>) -> MessageNode + Send + Sync + 'static,
-{
-    let ptr = arg.cast::<ErtsMsAccReq<F>>();
+// Port of erts/emulator/beam/erl_msacc.c:276 (reply_msacc), OTP-29.1.1.
+unsafe fn reply_msacc(arg: *mut c_void) {
+    let ptr = arg.cast::<ErtsMsAccReq>();
     // SAFETY: request gave this reply one reference to the shared work.
     let request = unsafe { &*ptr };
-    let snapshot = if let Some(action) = request.action {
-        msacc::erts_msacc_apply_current_managed(action);
-        None
-    } else {
-        Some(msacc::erts_msacc_gather_current_managed())
-    };
-    let mut reply = (request.make_reply)(snapshot);
-    reply.set_from(request.requester.into());
-    let _ = erts_queue_message_pid(request.requester, reply, None);
+    super::reply_msacc(request);
     if request.refc.fetch_sub(1, Ordering::AcqRel) == 1 {
         // SAFETY: all recipients finished using the request; this thread owns the box.
         drop(unsafe { Box::from_raw(ptr) });

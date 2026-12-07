@@ -814,22 +814,22 @@ impl crate::Term {
 impl MagicBin {
     /// `erts_magic_ref_save_bin`: make the reference numbers resolvable on this node.
     pub fn save_in_table(&self) {
-        arinsal_alloc::magic_ref::erts_magic_ref_save_bin(self.id(), self.0);
+        arinsal_alloc::magic_ref::erts_magic_ref_save_bin(self.ref_numbers(), self.0);
     }
 
     /// `erts_magic_ref_lookup_bin`: the live magic binary saved under this identity.
     pub fn lookup_saved(id: u64) -> Option<Self> {
-        arinsal_alloc::magic_ref::erts_magic_ref_lookup_bin(id, |block| {
+        Self::lookup_saved_numbers(refn_for_key(id))
+    }
+
+    /// The live magic binary addressed by its local reference numbers.
+    pub fn lookup_saved_numbers(refn: [u32; 3]) -> Option<Self> {
+        arinsal_alloc::magic_ref::erts_magic_ref_lookup_bin(refn, |block| {
             let block = NonNull::new(block as *mut MagicRef).expect("magic table block");
             // SAFETY: an entry is removed under the write lock before its block is freed, and
             // the lookup runs under the read lock.
             unsafe { retain_unless_dead(block) }
         })
-    }
-
-    /// The live magic binary addressed by its local reference numbers.
-    pub fn lookup_saved_numbers(refn: [u32; 3]) -> Option<Self> {
-        Self::lookup_saved(refn_key(refn))
     }
 }
 
@@ -857,7 +857,7 @@ mod tests {
     /// `ErtsMagicBinary` words (erl_binary.h), and the payload at `ERTS_MAGIC_BIN_DATA`.
     #[test]
     fn header_words_follow_erts_magic_binary() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_term_test_runtime();
         let drops = Arc::new(AtomicUsize::new(0));
         let bin = MagicBin::with_erts_payload_size_and_refn(
             Counted(drops.clone(), 0x5a5a),
@@ -891,7 +891,7 @@ mod tests {
     /// The destructor runs once, at the last release, and the block is gone with it.
     #[test]
     fn destructor_runs_once_at_the_last_release() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_term_test_runtime();
         let drops = Arc::new(AtomicUsize::new(0));
         let bin = MagicBin::new(Counted(drops.clone(), 0));
         let copy = bin.clone();
@@ -907,7 +907,7 @@ mod tests {
     /// offset after the payload, which stays inside the allocation.
     #[test]
     fn trailing_data_follows_the_payload_at_a_fixed_offset() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_term_test_runtime();
         let drops = Arc::new(AtomicUsize::new(0));
         let bin = MagicBin::with_trailing_and_refn(Counted(drops, 0), 24, 8, 0, [0; 3]);
         let base = std::ptr::from_ref::<MagicRef>(&bin) as usize;

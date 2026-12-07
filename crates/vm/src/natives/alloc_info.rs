@@ -1,15 +1,24 @@
 //! The reply protocol used by `erlang:alloc_info/1` and `erlang:memory/0,1`.
 //!
-//! Port of erts/emulator/beam/erl_bif_info.c:2499 and
-//! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info), OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_bif_info.c:2499,
+//! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info),
+//! erts/emulator/beam/erl_alloc_util.c (erts_alcu_info, erts_alcu_sz_info, info_carriers,
+//! info_cpool, info_calls, sz_info_fix, add_fix_types),
+//! erts/emulator/sys/common/erl_mseg.c (erts_mseg_info), and
+//! erts/emulator/sys/common/erl_mmap.c (erts_mmap_info), OTP-29.1.1.
 
-use super::MemorySources;
+use super::{
+    AllocatorSystemInfo, allocator_options_size, bld_alloc_util_options, bld_allocator_options,
+    bld_bytes_list, bld_char_list, bld_kv_cons, bld_mmap_options, bld_sys_alloc_options,
+    mmap_options_size, sint_words, sys_alloc_options_size, uint_words,
+};
 use crate::ProcRef;
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret};
-use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats, Strategy};
-use arinsal_etf::OwnedTerm;
+use arinsal_alloc::alloc_util::{
+    AllocatorCallCounts, AllocatorClassInfo, AllocatorInfo, CarrierPoolStats, Strategy,
+};
 use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
-use arinsal_term::{Term, global_atoms};
+use arinsal_term::{HeapAlloc, MagicBin, Term, TermBuilder, atoms, global_atoms};
 use std::sync::atomic::AtomicUsize;
 
 #[path = "alloc_info/raw.rs"]
@@ -68,19 +77,60 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, selector: Term) -> Option<Term>
     })
 }
 
+/// Thread-safe storage for an internal reference copied into each reply.
+// Port of erts/emulator/beam/erl_bif_unique.h:346-451 (ErtsIRefStorage, erts_iref_storage_*),
+// OTP-29.1.1.
+enum ErtsIRefStorage {
+    Ordinary([u32; 3]),
+    PidRef([u32; 3], u64),
+    Magic(MagicBin),
+}
+
+impl ErtsIRefStorage {
+    fn save(reference: Term) -> Option<Self> {
+        if !reference.is_internal_ref() {
+            return None;
+        }
+        if let Some(owner) = reference.magic_owner() {
+            return Some(Self::Magic(owner));
+        }
+        let ids = reference.local_ref_numbers()?;
+        match reference.local_pid_ref_pid_word()? {
+            Some(pid_word) => Some(Self::PidRef(ids, pid_word)),
+            None => Some(Self::Ordinary(ids)),
+        }
+    }
+
+    fn heap_size(&self) -> usize {
+        match self {
+            Self::Ordinary(_) | Self::Magic(_) => 3,
+            Self::PidRef(_, _) => 4,
+        }
+    }
+
+    fn make_ref<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
+        match self {
+            Self::Ordinary(ids) => builder.local_ref(*ids),
+            Self::PidRef(ids, pid_word) => builder
+                .local_pid_ref_from_words(*ids, *pid_word as u32, (*pid_word >> 32) as u32)
+                .expect("saved PID ref has a valid local PID"),
+            Self::Magic(owner) => builder.magic_ref(owner.clone()),
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_alloc.c (ErtsAllocInfoReq), OTP-29.1.1.
 struct ErtsAllocInfoReq {
     refc: AtomicUsize,
     proc: ProcRef,
-    reference: OwnedTerm,
-    allocators: Vec<(&'static str, Option<super::AllocatorSystemInfo>)>,
-    sources: Option<MemorySources>,
+    iref: ErtsIRefStorage,
+    allocators: Vec<(&'static str, Option<AllocatorSystemInfo>)>,
     requester: usize,
     only_sizes: bool,
     internal: bool,
 }
 
-// Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_alloc.c:3362 (erts_request_alloc_info), OTP-29.1.1.
 fn erts_request_alloc_info(
     p: &mut crate::CP<'_>,
     reference: Term,
@@ -88,21 +138,13 @@ fn erts_request_alloc_info(
     only_sizes: bool,
     internal: bool,
 ) -> Term {
-    let Some(names) = validate_request(reference, allocators) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    let Ok(reference) = arinsal_term::to_owned(reference) else {
+    let Some((iref, names)) = validate_request(reference, allocators) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     // Port of erl_alloc.c:3102 (reply_alloc_info) atom initialization. Done on
     // the caller before aux workers build replies, so the intern order matches
     // the aux-thread-then-requester order and does not race.
     super::alloc_atoms::note_memory_internal(&names, only_sizes);
-    let sources = (only_sizes
-        && names.iter().any(|name| {
-            *name == "test_alloc" || arinsal_alloc::typed::allocator_names().contains(name)
-        }))
-    .then(MemorySources::gather);
     let configured = arinsal_args::active_allocator_options();
     let allocators = names
         .into_iter()
@@ -115,41 +157,60 @@ fn erts_request_alloc_info(
     let request = ErtsAllocInfoReq {
         refc: AtomicUsize::new(aux_threads - 1),
         proc,
-        reference,
+        iref,
         allocators,
-        sources,
         requester,
         only_sizes,
         internal,
     };
     raw::request_replies(aux_threads - 1, request);
-    Term::atom(arinsal_term::atoms::TRUE)
+    Term::atom(atoms::TRUE)
 }
 
 // The requester and the queued workers both report the allocator index of the executing thread.
-// Port of erts/emulator/beam/erl_alloc.c (reply_alloc_info), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_alloc.c:3102 (reply_alloc_info), OTP-29.1.1.
 fn send_alloc_info_reply(request: &ErtsAllocInfoReq) {
     let ix = arinsal_alloc::thread_alloc_ix();
-    let data = allocator_data_owned(
+    let entries = gather_allocator_entries(
         &request.allocators,
-        request.sources.as_ref(),
         ix,
         request.requester,
         request.only_sizes,
         request.internal,
     );
-    let reply = OwnedTerm::Tuple(vec![
-        request.reference.clone(),
-        OwnedTerm::Int(ix as i64),
-        data,
-    ]);
-    let message = super::Message::from_owned(&reply).expect("allocator info reply encodes on heap");
-    let _ = crate::erl_process::erts_scheduler().erts_queue_system_message(&request.proc, message);
+    // Pass 1: exact message heap size, as reply_alloc_info does with szp.
+    let hsz = 4 // outer {Ref, Ix, AiList}
+        + request.iref.heap_size()
+        + uint_words(ix as u64)
+        + allocator_entries_size(&entries);
+    // Pass 2: single message heap via erts_alloc_message_heap and direct build.
+    let current = (ix == request.requester).then(|| request.proc.ptr().as_non_null().as_ptr());
+    super::Message::alloc_message_heap(
+        &request.proc,
+        current,
+        Term::atom(atoms::SYSTEM),
+        hsz,
+        |hp| {
+            let mut builder = TermBuilder::new(hp);
+            let reference = request.iref.make_ref(&mut builder);
+            let ai_list = bld_allocator_entries(&mut builder, &entries);
+            let ix_term = builder.int_from_u64(ix as u64);
+            builder.tuple3(reference, ix_term, ai_list)
+        },
+        |node, locks| {
+            let _ =
+                crate::erl_process::erts_scheduler().erts_queue_message(&request.proc, locks, node);
+        },
+    );
 }
 
-// Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
-fn validate_request(reference: Term, allocators: Term) -> Option<Vec<&'static str>> {
-    if tag_val_def(reference) != TagValDef::Ref || tag_val_def(allocators) != TagValDef::List {
+// Port of erts/emulator/beam/erl_alloc.c:3381-3426 (erts_request_alloc_info), OTP-29.1.1.
+fn validate_request(
+    reference: Term,
+    allocators: Term,
+) -> Option<(ErtsIRefStorage, Vec<&'static str>)> {
+    let iref = ErtsIRefStorage::save(reference)?;
+    if tag_val_def(allocators) != TagValDef::List {
         return None;
     }
     let mut names = Vec::new();
@@ -174,59 +235,129 @@ fn validate_request(reference: Term, allocators: Term) -> Option<Vec<&'static st
         Ok(())
     })
     .ok()?;
-    Some(names)
+    Some((iref, names))
 }
 
-/// The replying thread reports its own instances. The requester also reports index zero.
-// Port of erts/emulator/beam/erl_alloc.c:3102 (reply_alloc_info with `air->only_sz`), OTP-29.1.1.
-fn allocator_data_owned(
-    allocators: &[(&str, Option<super::AllocatorSystemInfo>)],
-    sources: Option<&MemorySources>,
+const FIX_TYPE_SPECS: [(&str, arinsal_alloc::typed::ErtsAlcType); 10] = [
+    ("proc", arinsal_alloc::typed::ErtsAlcType::PROC),
+    ("msg_ref", arinsal_alloc::typed::ErtsAlcType::MSG_REF),
+    ("ll_ptimer", arinsal_alloc::typed::ErtsAlcType::LL_PTIMER),
+    ("hl_ptimer", arinsal_alloc::typed::ErtsAlcType::HL_PTIMER),
+    ("bif_timer", arinsal_alloc::typed::ErtsAlcType::BIF_TIMER),
+    (
+        "magic_indirection",
+        arinsal_alloc::typed::ErtsAlcType::MINDIRECTION,
+    ),
+    (
+        "process_signal_queue_buffers",
+        arinsal_alloc::typed::ErtsAlcType::SIGQ_BUFFERS,
+    ),
+    (
+        "sl_thr_q_element",
+        arinsal_alloc::typed::ErtsAlcType::THR_Q_EL_SL,
+    ),
+    ("monitor", arinsal_alloc::typed::ErtsAlcType::MONITOR),
+    ("link", arinsal_alloc::typed::ErtsAlcType::LINK),
+];
+
+struct FixTypesSnapshot {
+    pooled: bool,
+    entries: [(&'static str, usize, usize); FIX_TYPE_SPECS.len()],
+}
+
+enum AllocEntry {
+    Disabled(&'static str),
+    SysAlloc(Option<arinsal_alloc::SysAllocStat>),
+    AllocUtil(Option<(i64, u64, bool)>),
+    ErtsMmap {
+        name: &'static str,
+        info: Option<arinsal_alloc::mmap::MmapInfo>,
+    },
+    Mseg {
+        index: usize,
+        info: arinsal_alloc::mseg::InstanceInfo,
+        only_sizes: bool,
+    },
+    InstanceInfo {
+        allocator: &'static str,
+        instance: usize,
+        spec: AllocatorSystemInfo,
+        global: bool,
+        info: AllocatorInfo,
+        fix_types: Option<FixTypesSnapshot>,
+    },
+    InstanceSizes {
+        allocator: &'static str,
+        instance: usize,
+        info: AllocatorInfo,
+        fix_types: Option<FixTypesSnapshot>,
+    },
+}
+
+/// Snapshot the replying thread's instances once before Pass 1 sizing and Pass 2 building.
+// Port of erts/emulator/beam/erl_alloc.c:3146-3333 (reply_alloc_info), OTP-29.1.1.
+fn gather_allocator_entries(
+    allocators: &[(&'static str, Option<AllocatorSystemInfo>)],
     ix: usize,
     requester: usize,
     only_sizes: bool,
     internal: bool,
-) -> OwnedTerm {
-    use OwnedTerm as O;
+) -> Vec<AllocEntry> {
     let mut entries = Vec::new();
     let global_instances = ix == requester;
     for &(name, spec) in allocators {
         match name {
             "mseg_alloc" => {
-                entries.push(mseg_instance_owned(ix, only_sizes));
+                entries.push(AllocEntry::Mseg {
+                    index: ix,
+                    info: arinsal_alloc::mseg::erts_mseg_info(ix),
+                    only_sizes,
+                });
                 if global_instances {
-                    entries.push(mseg_instance_owned(0, only_sizes));
+                    entries.push(AllocEntry::Mseg {
+                        index: 0,
+                        info: arinsal_alloc::mseg::erts_mseg_info(0),
+                        only_sizes,
+                    });
                 }
             }
             "erts_mmap" => {
                 if global_instances {
-                    entries.extend(mmap_instances_owned(only_sizes));
+                    use arinsal_alloc::mmap::{default_mapper, literal_mapper};
+                    entries.push(AllocEntry::ErtsMmap {
+                        name: "literal_mmap",
+                        info: (!only_sizes).then(|| literal_mapper().info()),
+                    });
+                    entries.push(AllocEntry::ErtsMmap {
+                        name: "default_mmap",
+                        info: (!only_sizes).then(|| default_mapper().info()),
+                    });
                 }
             }
-            "sys_alloc" | "alloc_util" => {
+            "sys_alloc" => {
                 if global_instances {
-                    let info = match (name, only_sizes) {
-                        ("sys_alloc", false) => owned_list(vec![super::option(
-                            "options",
-                            owned_list(super::sys_alloc_option_terms()),
-                        )]),
-                        ("alloc_util", false) => {
-                            let configured = arinsal_args::active_allocator_options();
-                            let (_, _, _, _, ycs, mmc, sac) =
-                                super::allocator_global_settings(&configured.flags);
-                            super::alloc_util_option_terms(ycs, mmc, sac)
-                        }
-                        _ => O::Nil,
-                    };
-                    entries.push(O::Tuple(vec![O::Atom(name.into()), O::Int(0), info]));
+                    entries.push(AllocEntry::SysAlloc(
+                        (!only_sizes).then(arinsal_alloc::sys_alloc_stat),
+                    ));
+                }
+            }
+            "alloc_util" => {
+                if global_instances {
+                    let opts = (!only_sizes).then(|| {
+                        let configured = arinsal_args::active_allocator_options();
+                        let (_, _, _, _, ycs, mmc, sac) =
+                            super::allocator_global_settings(&configured.flags);
+                        (ycs, mmc, sac)
+                    });
+                    entries.push(AllocEntry::AllocUtil(opts));
                 }
             }
             _ => {
-                let Some(spec) = spec.filter(|spec| {
+                let Some(mut spec) = spec.filter(|spec| {
                     spec.enabled && arinsal_alloc::typed::instance_count(name).is_some()
                 }) else {
                     if global_instances {
-                        entries.push(super::option(name, O::Atom("false".into())));
+                        entries.push(AllocEntry::Disabled(name));
                     }
                     continue;
                 };
@@ -236,343 +367,832 @@ fn allocator_data_owned(
                 for instance in local.into_iter().chain(global) {
                     let info = arinsal_alloc::typed::allocator_info(name, instance)
                         .expect("allocator instance for replying thread");
-                    let details = if only_sizes {
-                        let external = if instance == 0 {
-                            sources
-                                .expect("memory sources for requested allocator")
-                                .blocks_in(name)
-                        } else {
-                            0
-                        };
-                        instance_sizes_owned(name, &info, external, internal)
+                    if only_sizes {
+                        let fix_types = (name == "fix_alloc"
+                            && (internal || info.mbcs_pool.is_none()))
+                        .then(|| snapshot_fix_types(info.instance, info.mbcs_pool.is_some()));
+                        entries.push(AllocEntry::InstanceSizes {
+                            allocator: name,
+                            instance,
+                            info,
+                            fix_types,
+                        });
                     } else {
-                        instance_info_owned(name, &info, spec)
-                    };
-                    entries.push(O::Tuple(vec![
-                        O::Atom(name.into()),
-                        O::Int(instance as i64),
-                        details,
-                    ]));
+                        // erl_alloc.c (start_au_allocator): shared temp_alloc instances use GoodFit.
+                        let is_global = info.instance == 0
+                            || (name == "temp_alloc" && info.strategy == Strategy::GoodFit);
+                        spec.sbct = info.options.sbct as u64;
+                        let fix_types = (name == "fix_alloc" && info.mbcs_pool.is_none())
+                            .then(|| snapshot_fix_types(info.instance, false));
+                        entries.push(AllocEntry::InstanceInfo {
+                            allocator: name,
+                            instance,
+                            spec,
+                            global: is_global,
+                            info,
+                            fix_types,
+                        });
+                    }
                 }
             }
         }
     }
-    owned_list(entries)
+    entries
 }
 
-// Port of reply_alloc_info (ERTS_ALC_INFO_A_ERTS_MMAP), erl_alloc.c, OTP-29.1.1.
-fn mmap_instances_owned(only_sizes: bool) -> [OwnedTerm; 2] {
-    use OwnedTerm as O;
-    use arinsal_alloc::mmap::{default_mapper, literal_mapper};
+fn snapshot_fix_types(instance: usize, pooled: bool) -> FixTypesSnapshot {
+    let entries = FIX_TYPE_SPECS.map(|(name, allocation_type)| {
+        let (allocated, used) = arinsal_alloc::typed::fix_bytes(allocation_type, instance)
+            .expect("registered fixed-size type");
+        (name, allocated, used)
+    });
+    FixTypesSnapshot { pooled, entries }
+}
 
-    let instance = |name: &str, mapper: &arinsal_alloc::mmap::MemMapper| {
-        let info = if only_sizes {
-            O::Nil
-        } else {
-            mmap_info_owned(mapper.info())
-        };
-        O::Tuple(vec![
-            O::Atom("erts_mmap".into()),
-            O::Atom(name.into()),
+fn allocator_entries_size(entries: &[AllocEntry]) -> usize {
+    entries.iter().map(alloc_entry_size).sum()
+}
+
+fn bld_allocator_entries<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    entries: &[AllocEntry],
+) -> Term {
+    let mut list = Term::NIL;
+    for entry in entries.iter().rev() {
+        list = bld_alloc_entry(builder, entry, list);
+    }
+    list
+}
+
+fn alloc_entry_size(entry: &AllocEntry) -> usize {
+    match entry {
+        AllocEntry::Disabled(_) => 5,
+        AllocEntry::SysAlloc(stat) => {
+            6 + stat
+                .as_ref()
+                .map_or(0, |stat| 5 + sys_alloc_options_size(stat))
+        }
+        AllocEntry::AllocUtil(opts) => {
+            6 + opts.map_or(0, |(ycs, mmc, _)| 15 + uint_words(mmc) + sint_words(ycs))
+        }
+        AllocEntry::ErtsMmap { info, .. } => 6 + info.as_ref().map_or(0, mmap_info_size),
+        AllocEntry::Mseg {
+            index,
             info,
-        ])
-    };
-    let default = instance("default_mmap", default_mapper());
-    let literal = instance("literal_mmap", literal_mapper());
-    [literal, default]
+            only_sizes,
+        } => 6 + uint_words(*index as u64) + mseg_details_size(info, *only_sizes),
+        AllocEntry::InstanceInfo {
+            instance,
+            spec,
+            global,
+            info,
+            fix_types,
+            ..
+        } => {
+            6 + uint_words(*instance as u64)
+                + instance_info_size(info, spec, *global, fix_types.as_ref())
+        }
+        AllocEntry::InstanceSizes {
+            instance,
+            info,
+            fix_types,
+            ..
+        } => 6 + uint_words(*instance as u64) + instance_sizes_size(info, fix_types.as_ref()),
+    }
 }
 
-// Port of erts_mmap_info, erts/emulator/sys/common/erl_mmap.c, OTP-29.1.1.
-fn mmap_info_owned(info: arinsal_alloc::mmap::MmapInfo) -> OwnedTerm {
-    use super::option;
-    let mut groups = vec![option("options", mmap_options_owned(info.options))];
+fn bld_alloc_entry<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    entry: &AllocEntry,
+    tail: Term,
+) -> Term {
+    match entry {
+        AllocEntry::Disabled(name) => bld_kv_cons(
+            builder,
+            crate::atom_cache::put(name),
+            Term::atom(atoms::FALSE),
+            tail,
+        ),
+        AllocEntry::SysAlloc(stat) => {
+            let info = match stat {
+                Some(stat) => {
+                    let opts = bld_sys_alloc_options(builder, stat);
+                    bld_kv_cons(builder, crate::atom_cache::put("options"), opts, Term::NIL)
+                }
+                None => Term::NIL,
+            };
+            let item = builder.tuple3(
+                crate::atom_cache::put("sys_alloc"),
+                Term::make_small(0),
+                info,
+            );
+            builder.cons(item, tail)
+        }
+        AllocEntry::AllocUtil(opts) => {
+            let info = match *opts {
+                Some((ycs, mmc, sac)) => bld_alloc_util_options(builder, ycs, mmc, sac),
+                None => Term::NIL,
+            };
+            let item = builder.tuple3(
+                crate::atom_cache::put("alloc_util"),
+                Term::make_small(0),
+                info,
+            );
+            builder.cons(item, tail)
+        }
+        AllocEntry::ErtsMmap { name, info } => {
+            let details = match info {
+                Some(info) => bld_mmap_info(builder, info),
+                None => Term::NIL,
+            };
+            let item = builder.tuple3(
+                crate::atom_cache::put("erts_mmap"),
+                crate::atom_cache::put(name),
+                details,
+            );
+            builder.cons(item, tail)
+        }
+        AllocEntry::Mseg {
+            index,
+            info,
+            only_sizes,
+        } => {
+            let details = bld_mseg_details(builder, info, *only_sizes);
+            let idx = builder.int_from_u64(*index as u64);
+            let item = builder.tuple3(crate::atom_cache::put("mseg_alloc"), idx, details);
+            builder.cons(item, tail)
+        }
+        AllocEntry::InstanceInfo {
+            allocator,
+            instance,
+            spec,
+            global,
+            info,
+            fix_types,
+        } => {
+            let details =
+                bld_instance_info(builder, allocator, info, spec, *global, fix_types.as_ref());
+            let inst = builder.int_from_u64(*instance as u64);
+            let item = builder.tuple3(crate::atom_cache::put(allocator), inst, details);
+            builder.cons(item, tail)
+        }
+        AllocEntry::InstanceSizes {
+            allocator,
+            instance,
+            info,
+            fix_types,
+        } => {
+            let details = bld_instance_sizes(builder, allocator, info, fix_types.as_ref());
+            let inst = builder.int_from_u64(*instance as u64);
+            let item = builder.tuple3(crate::atom_cache::put(allocator), inst, details);
+            builder.cons(item, tail)
+        }
+    }
+}
+
+#[inline]
+fn series4_size(current: u64, max: u64, ever: u64) -> usize {
+    5 + uint_words(current) + uint_words(max) + uint_words(ever)
+}
+
+#[inline]
+fn bld_series4<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    name: &str,
+    current: u64,
+    max: u64,
+    ever: u64,
+) -> Term {
+    let cur = builder.int_from_u64(current);
+    let max = builder.int_from_u64(max);
+    let ever = builder.int_from_u64(ever);
+    builder.tuple4(crate::atom_cache::put(name), cur, max, ever)
+}
+
+#[inline]
+fn call_entry_size(giga: u64, count: u32) -> usize {
+    6 + uint_words(giga) + uint_words(u64::from(count))
+}
+
+#[inline]
+fn bld_call_entry<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    name: &str,
+    giga: u64,
+    count: u32,
+    tail: Term,
+) -> Term {
+    let g = builder.int_from_u64(giga);
+    let c = builder.int_from_u64(u64::from(count));
+    let item = builder.tuple3(crate::atom_cache::put(name), g, c);
+    builder.cons(item, tail)
+}
+
+// Port of erts/emulator/sys/common/erl_mmap.c:2462 (erts_mmap_info), OTP-29.1.1.
+fn mmap_info_size(info: &arinsal_alloc::mmap::MmapInfo) -> usize {
+    let mut hsz = 5 + mmap_options_size(&info.options);
     if let Some(sc) = info.supercarrier {
-        let sizes = [
-            "total",
-            "total_sa",
-            "total_sua",
-            "used",
-            "used_sa",
-            "used_sua",
-        ];
-        let segments = [
-            "used",
-            "max",
-            "allocated",
-            "reserved",
-            "used_sa",
-            "used_sua",
-        ];
-        let fields = |tags: [&str; 6], values: [usize; 6]| {
-            owned_list(
-                tags.into_iter()
-                    .zip(values)
-                    .map(|(tag, value)| option(tag, mmap_uint(value)))
-                    .collect(),
-            )
-        };
-        groups.push(option(
-            "supercarrier",
-            owned_list(vec![
-                option("sizes", fields(sizes, sc.sizes)),
-                option("free_segs", fields(segments, sc.free_segs)),
-            ]),
-        ));
+        hsz += 5; // {supercarrier, ...}
+        hsz += 5
+            + 6 * 5
+            + sc.sizes
+                .iter()
+                .map(|&v| uint_words(v as u64))
+                .sum::<usize>();
+        hsz += 5
+            + 6 * 5
+            + sc.free_segs
+                .iter()
+                .map(|&v| uint_words(v as u64))
+                .sum::<usize>();
     }
     if let Some(used) = info.os_used {
-        groups.push(option(
-            "os",
-            owned_list(vec![option(
-                "sizes",
-                owned_list(vec![option("used", mmap_uint(used))]),
-            )]),
-        ));
+        hsz += 15 + uint_words(used as u64);
     }
-    owned_list(groups)
+    hsz
 }
 
-// Port of erts_mmap_info_options, erts/emulator/sys/common/erl_mmap.c, OTP-29.1.1.
-pub(super) fn mmap_options_owned(options: arinsal_alloc::mmap::MmapOptions) -> OwnedTerm {
-    use super::option;
-    let mut fields = vec![option("scs", mmap_uint(options.scs))];
-    if let Some(sc) = options.supercarrier {
-        let boolean = |value| OwnedTerm::Atom(if value { "true" } else { "false" }.into());
-        fields.extend([
-            option("sco", boolean(sc.sco)),
-            option("scrpm", boolean(sc.scrpm)),
-            option("scrfsd", mmap_uint(sc.scrfsd)),
-        ]);
+// Port of erts/emulator/sys/common/erl_mmap.c:2462 (erts_mmap_info), OTP-29.1.1.
+fn bld_mmap_info<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    info: &arinsal_alloc::mmap::MmapInfo,
+) -> Term {
+    const SIZES: [&str; 6] = [
+        "total",
+        "total_sa",
+        "total_sua",
+        "used",
+        "used_sa",
+        "used_sua",
+    ];
+    const SEGMENTS: [&str; 6] = [
+        "used",
+        "max",
+        "allocated",
+        "reserved",
+        "used_sa",
+        "used_sua",
+    ];
+    let mut groups = Term::NIL;
+    if let Some(used) = info.os_used {
+        let used_term = builder.int_from_u64(used as u64);
+        let used_list = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("used"),
+            used_term,
+            Term::NIL,
+        );
+        let sizes_list = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("sizes"),
+            used_list,
+            Term::NIL,
+        );
+        groups = bld_kv_cons(builder, crate::atom_cache::put("os"), sizes_list, groups);
     }
-    owned_list(fields)
+    if let Some(sc) = info.supercarrier {
+        let mut free_segs = Term::NIL;
+        for (tag, value) in SEGMENTS.into_iter().zip(sc.free_segs).rev() {
+            let v = builder.int_from_u64(value as u64);
+            free_segs = bld_kv_cons(builder, crate::atom_cache::put(tag), v, free_segs);
+        }
+        let mut sizes = Term::NIL;
+        for (tag, value) in SIZES.into_iter().zip(sc.sizes).rev() {
+            let v = builder.int_from_u64(value as u64);
+            sizes = bld_kv_cons(builder, crate::atom_cache::put(tag), v, sizes);
+        }
+        let mut sc_list = Term::NIL;
+        sc_list = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("free_segs"),
+            free_segs,
+            sc_list,
+        );
+        sc_list = bld_kv_cons(builder, crate::atom_cache::put("sizes"), sizes, sc_list);
+        groups = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("supercarrier"),
+            sc_list,
+            groups,
+        );
+    }
+    let options = bld_mmap_options(builder, &info.options);
+    bld_kv_cons(builder, crate::atom_cache::put("options"), options, groups)
 }
 
-fn mmap_uint(value: usize) -> OwnedTerm {
-    i64::try_from(value).map_or_else(
-        |_| OwnedTerm::BigInt(arinsal_etf::BigInt::from_digits(vec![value as u64], false)),
-        OwnedTerm::Int,
-    )
-}
-
-// Port of erts/emulator/sys/common/erl_mseg.c
+// Port of erts/emulator/sys/common/erl_mseg.c:1199
 // (erts_mseg_info, info_memkind, info_options, info_status, info_calls), OTP-29.1.1.
-fn mseg_instance_owned(index: usize, only_sizes: bool) -> OwnedTerm {
-    use OwnedTerm as O;
-    let info = arinsal_alloc::mseg::erts_mseg_info(index);
+fn mseg_details_size(info: &arinsal_alloc::mseg::InstanceInfo, only_sizes: bool) -> usize {
     let status = info.status;
-    let uint = |value: u64| {
-        i64::try_from(value).map_or_else(
-            |_| O::BigInt(arinsal_etf::BigInt::from_digits(vec![value], false)),
-            O::Int,
+    let sizes_sz = series4_size(
+        status.size_current as u64,
+        status.size_max as u64,
+        status.size_max_ever as u64,
+    );
+    if only_sizes {
+        return 2 + sizes_sz;
+    }
+    let status_sz = (5 + uint_words(status.cached_segments as u64))
+        + (5 + uint_words(status.cache_hits))
+        + (2 + series4_size(
+            status.segments_current as u64,
+            status.segments_max as u64,
+            status.segments_max_ever as u64,
+        ))
+        + (5 + uint_words(status.segments_watermark as u64))
+        + (2 + sizes_sz);
+    let calls = info.calls;
+    let calls_sz = [
+        calls.alloc,
+        calls.dealloc,
+        calls.realloc,
+        calls.create_resize,
+        calls.create,
+        calls.destroy,
+        calls.recreate,
+        calls.clear_cache,
+        calls.check_cache,
+    ]
+    .into_iter()
+    .map(|c| call_entry_size(c.giga, c.count))
+    .sum::<usize>();
+    let config = info.config;
+    let options_sz = (5 + uint_words(config.absolute_bad_fit as u64))
+        + (5 + uint_words(config.relative_bad_fit as u64))
+        + (5 + uint_words(config.max_cache_size as u64));
+    let memkind_sz = (5 + 2 * "all memory".len()) + (5 + status_sz) + (5 + calls_sz);
+    (5 + 2 * info.version.len()) + (5 + options_sz) + (5 + memkind_sz)
+}
+
+// Port of erts/emulator/sys/common/erl_mseg.c:1199
+// (erts_mseg_info, info_memkind, info_options, info_status, info_calls), OTP-29.1.1.
+fn bld_mseg_details<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    info: &arinsal_alloc::mseg::InstanceInfo,
+    only_sizes: bool,
+) -> Term {
+    let status = info.status;
+    let sizes = bld_series4(
+        builder,
+        "segments_size",
+        status.size_current as u64,
+        status.size_max as u64,
+        status.size_max_ever as u64,
+    );
+    if only_sizes {
+        return builder.cons(sizes, Term::NIL);
+    }
+    let mut status_list = builder.cons(sizes, Term::NIL);
+    let watermark = builder.int_from_u64(status.segments_watermark as u64);
+    status_list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("segments_watermark"),
+        watermark,
+        status_list,
+    );
+    let segs = bld_series4(
+        builder,
+        "segments",
+        status.segments_current as u64,
+        status.segments_max as u64,
+        status.segments_max_ever as u64,
+    );
+    status_list = builder.cons(segs, status_list);
+    let cache_hits = builder.int_from_u64(status.cache_hits);
+    status_list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("cache_hits"),
+        cache_hits,
+        status_list,
+    );
+    let cached = builder.int_from_u64(status.cached_segments as u64);
+    status_list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("cached_segments"),
+        cached,
+        status_list,
+    );
+
+    let calls = info.calls;
+    let call_entries = [
+        ("mseg_alloc", calls.alloc),
+        ("mseg_dealloc", calls.dealloc),
+        ("mseg_realloc", calls.realloc),
+        ("mseg_create_resize", calls.create_resize),
+        ("mseg_create", calls.create),
+        ("mseg_destroy", calls.destroy),
+        ("mseg_recreate", calls.recreate),
+        ("mseg_clear_cache", calls.clear_cache),
+        ("mseg_check_cache", calls.check_cache),
+    ];
+    let mut calls_list = Term::NIL;
+    for (name, count) in call_entries.into_iter().rev() {
+        calls_list = bld_call_entry(builder, name, count.giga, count.count, calls_list);
+    }
+
+    let mut memkind = Term::NIL;
+    memkind = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("calls"),
+        calls_list,
+        memkind,
+    );
+    memkind = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("status"),
+        status_list,
+        memkind,
+    );
+    let memkind_name = bld_bytes_list(builder, b"all memory", Term::NIL);
+    memkind = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("name"),
+        memkind_name,
+        memkind,
+    );
+
+    let config = info.config;
+    let mut options = Term::NIL;
+    let mcs = builder.int_from_u64(config.max_cache_size as u64);
+    options = bld_kv_cons(builder, crate::atom_cache::put("mcs"), mcs, options);
+    let rmcbf = builder.int_from_u64(config.relative_bad_fit as u64);
+    options = bld_kv_cons(builder, crate::atom_cache::put("rmcbf"), rmcbf, options);
+    let amcbf = builder.int_from_u64(config.absolute_bad_fit as u64);
+    options = bld_kv_cons(builder, crate::atom_cache::put("amcbf"), amcbf, options);
+
+    let mut details = Term::NIL;
+    details = bld_kv_cons(builder, crate::atom_cache::put("memkind"), memkind, details);
+    details = bld_kv_cons(builder, crate::atom_cache::put("options"), options, details);
+    let version = bld_bytes_list(builder, info.version.as_bytes(), Term::NIL);
+    bld_kv_cons(builder, crate::atom_cache::put("version"), version, details)
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5834 (erts_alcu_info), OTP-29.1.1.
+fn instance_info_size(
+    info: &AllocatorInfo,
+    spec: &AllocatorSystemInfo,
+    global: bool,
+    fix_types: Option<&FixTypesSnapshot>,
+) -> usize {
+    let (strategy_version, util_version) = info.version;
+    let mut hsz = 6
+        + 2 * strategy_version.chars().count()
+        + 2 * util_version.chars().count()
+        + 5
+        + allocator_options_size(spec, global, Some(&info.options));
+    if let Some(fix) = fix_types {
+        hsz += fix_types_size(fix);
+    }
+    hsz += 5 + info_carriers_size(&info.mbcs);
+    if let Some(pool) = &info.mbcs_pool {
+        hsz += info_cpool_size(pool, false);
+    }
+    hsz += 5 + info_carriers_size(&info.sbcs);
+    hsz += 5 + info_calls_size(&info.call_counts);
+    hsz
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5834 (erts_alcu_info), OTP-29.1.1.
+fn bld_instance_info<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    allocator: &str,
+    info: &AllocatorInfo,
+    spec: &AllocatorSystemInfo,
+    global: bool,
+    fix_types: Option<&FixTypesSnapshot>,
+) -> Term {
+    let (strategy_version, util_version) = info.version;
+    let mut sections = Term::NIL;
+    let calls = bld_info_calls(builder, allocator, &info.call_counts);
+    sections = bld_kv_cons(builder, crate::atom_cache::put("calls"), calls, sections);
+    let sbcs = bld_info_carriers(builder, allocator, &info.sbcs);
+    sections = bld_kv_cons(builder, crate::atom_cache::put("sbcs"), sbcs, sections);
+    if let Some(pool) = &info.mbcs_pool {
+        sections = bld_info_cpool(builder, allocator, pool, false, sections);
+    }
+    let mbcs = bld_info_carriers(builder, allocator, &info.mbcs);
+    sections = bld_kv_cons(builder, crate::atom_cache::put("mbcs"), mbcs, sections);
+    if let Some(fix) = fix_types {
+        sections = bld_fix_types(builder, fix, sections);
+    }
+    let options = bld_allocator_options(builder, spec, global, Some(&info.options));
+    sections = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("options"),
+        options,
+        sections,
+    );
+    let strat_str = bld_char_list(builder, strategy_version);
+    let util_str = bld_char_list(builder, util_version);
+    let versions = builder.tuple3(crate::atom_cache::put("versions"), strat_str, util_str);
+    builder.cons(versions, sections)
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5200 (info_carriers), OTP-29.1.1.
+fn info_carriers_size(class: &AllocatorClassInfo) -> usize {
+    let blocks_sz = if class.blocks_max_ever == 0 {
+        0
+    } else {
+        5 + (2 + series4_size(
+            class.blocks as u64,
+            class.blocks_max as u64,
+            class.blocks_max_ever as u64,
+        )) + (2 + series4_size(
+            class.blocks_size as u64,
+            class.blocks_size_max as u64,
+            class.blocks_size_max_ever as u64,
+        ))
+    };
+    (5 + blocks_sz)
+        + (2 + series4_size(
+            class.carriers as u64,
+            class.carriers_max as u64,
+            class.carriers_max_ever as u64,
+        ))
+        + (5 + uint_words(class.mseg_alloc_carriers as u64))
+        + (5 + uint_words(class.sys_alloc_carriers as u64))
+        + (2 + series4_size(
+            class.carriers_size as u64,
+            class.carriers_size_max as u64,
+            class.carriers_size_max_ever as u64,
+        ))
+        + (5 + uint_words(class.mseg_alloc_carriers_size as u64))
+        + (5 + uint_words(class.sys_alloc_carriers_size as u64))
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5200 (info_carriers), OTP-29.1.1.
+fn bld_info_carriers<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    allocator: &str,
+    class: &AllocatorClassInfo,
+) -> Term {
+    let mut list = Term::NIL;
+    let sys_sz = builder.int_from_u64(class.sys_alloc_carriers_size as u64);
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("sys_alloc_carriers_size"),
+        sys_sz,
+        list,
+    );
+    let mseg_sz = builder.int_from_u64(class.mseg_alloc_carriers_size as u64);
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("mseg_alloc_carriers_size"),
+        mseg_sz,
+        list,
+    );
+    let carriers_size = bld_series4(
+        builder,
+        "carriers_size",
+        class.carriers_size as u64,
+        class.carriers_size_max as u64,
+        class.carriers_size_max_ever as u64,
+    );
+    list = builder.cons(carriers_size, list);
+    let sys_c = builder.int_from_u64(class.sys_alloc_carriers as u64);
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("sys_alloc_carriers"),
+        sys_c,
+        list,
+    );
+    let mseg_c = builder.int_from_u64(class.mseg_alloc_carriers as u64);
+    list = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("mseg_alloc_carriers"),
+        mseg_c,
+        list,
+    );
+    let carriers = bld_series4(
+        builder,
+        "carriers",
+        class.carriers as u64,
+        class.carriers_max as u64,
+        class.carriers_max_ever as u64,
+    );
+    list = builder.cons(carriers, list);
+
+    let blocks = if class.blocks_max_ever == 0 {
+        Term::NIL
+    } else {
+        let size = bld_series4(
+            builder,
+            "size",
+            class.blocks_size as u64,
+            class.blocks_size_max as u64,
+            class.blocks_size_max_ever as u64,
+        );
+        let stats = builder.cons(size, Term::NIL);
+        let count = bld_series4(
+            builder,
+            "count",
+            class.blocks as u64,
+            class.blocks_max as u64,
+            class.blocks_max_ever as u64,
+        );
+        let stats = builder.cons(count, stats);
+        bld_kv_cons(builder, crate::atom_cache::put(allocator), stats, Term::NIL)
+    };
+    bld_kv_cons(builder, crate::atom_cache::put("blocks"), blocks, list)
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5387 (info_calls), OTP-29.1.1.
+fn info_calls_size(calls: &AllocatorCallCounts) -> usize {
+    [
+        calls.alloc,
+        calls.free,
+        calls.realloc,
+        calls.mseg_alloc,
+        calls.mseg_dealloc,
+        calls.mseg_realloc,
+        calls.sys_alloc,
+        calls.sys_free,
+        calls.sys_realloc,
+    ]
+    .into_iter()
+    .map(|c| call_entry_size(c.giga, c.count))
+    .sum()
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5387 (info_calls), OTP-29.1.1.
+fn bld_info_calls<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    allocator: &str,
+    calls: &AllocatorCallCounts,
+) -> Term {
+    let prefix = allocator.strip_suffix("alloc").unwrap_or(allocator);
+    let (alloc_name, free_name, realloc_name) = match prefix {
+        "temp_" => ("temp_alloc", "temp_free", "temp_realloc"),
+        "sl_" => ("sl_alloc", "sl_free", "sl_realloc"),
+        "std_" => ("std_alloc", "std_free", "std_realloc"),
+        "ll_" => ("ll_alloc", "ll_free", "ll_realloc"),
+        "eheap_" => ("eheap_alloc", "eheap_free", "eheap_realloc"),
+        "ets_" => ("ets_alloc", "ets_free", "ets_realloc"),
+        "fix_" => ("fix_alloc", "fix_free", "fix_realloc"),
+        "literal_" => ("literal_alloc", "literal_free", "literal_realloc"),
+        "binary_" => ("binary_alloc", "binary_free", "binary_realloc"),
+        "driver_" => ("driver_alloc", "driver_free", "driver_realloc"),
+        "test_" => ("test_alloc", "test_free", "test_realloc"),
+        _ => unreachable!("unknown alloc_util allocator {allocator}"),
+    };
+    let entries = [
+        (alloc_name, calls.alloc),
+        (free_name, calls.free),
+        (realloc_name, calls.realloc),
+        ("mseg_alloc", calls.mseg_alloc),
+        ("mseg_dealloc", calls.mseg_dealloc),
+        ("mseg_realloc", calls.mseg_realloc),
+        ("sys_alloc", calls.sys_alloc),
+        ("sys_free", calls.sys_free),
+        ("sys_realloc", calls.sys_realloc),
+    ];
+    let mut list = Term::NIL;
+    for (name, count) in entries.into_iter().rev() {
+        list = bld_call_entry(builder, name, count.giga, count.count, list);
+    }
+    list
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5765 (erts_alcu_sz_info), :4897 (sz_info_fix) and
+// :4969 (sz_info_carriers), OTP-29.1.1.
+fn instance_sizes_size(info: &AllocatorInfo, fix_types: Option<&FixTypesSnapshot>) -> usize {
+    let mut hsz = 0;
+    if let Some(fix) = fix_types {
+        hsz += fix_types_size(fix);
+    }
+    hsz += sz_info_carriers_size(&info.mbcs);
+    if let Some(pool) = &info.mbcs_pool {
+        hsz += info_cpool_size(pool, true);
+    }
+    hsz += sz_info_carriers_size(&info.sbcs);
+    hsz
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5765 (erts_alcu_sz_info), OTP-29.1.1.
+fn bld_instance_sizes<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    allocator: &str,
+    info: &AllocatorInfo,
+    fix_types: Option<&FixTypesSnapshot>,
+) -> Term {
+    let mut sections = Term::NIL;
+    sections = bld_sz_info_carriers(builder, "sbcs", allocator, &info.sbcs, sections);
+    if let Some(pool) = &info.mbcs_pool {
+        sections = bld_info_cpool(builder, allocator, pool, true, sections);
+    }
+    sections = bld_sz_info_carriers(builder, "mbcs", allocator, &info.mbcs, sections);
+    if let Some(fix) = fix_types {
+        sections = bld_fix_types(builder, fix, sections);
+    }
+    sections
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:4969 (sz_info_carriers), OTP-29.1.1.
+fn sz_info_carriers_size(class: &AllocatorClassInfo) -> usize {
+    let blocks_sz = if class.blocks_size == 0
+        && class.blocks_size_max == 0
+        && class.blocks_size_max_ever == 0
+    {
+        0
+    } else {
+        5 + 2
+            + series4_size(
+                class.blocks_size as u64,
+                class.blocks_size_max as u64,
+                class.blocks_size_max_ever as u64,
+            )
+    };
+    let carriers_sz = 2 + series4_size(
+        class.carriers_size as u64,
+        class.carriers_size_max as u64,
+        class.carriers_size_max_ever as u64,
+    );
+    5 + (5 + blocks_sz) + carriers_sz
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:4969 (sz_info_carriers), OTP-29.1.1.
+fn bld_sz_info_carriers<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    name: &str,
+    allocator: &str,
+    class: &AllocatorClassInfo,
+    tail: Term,
+) -> Term {
+    let carriers = bld_series4(
+        builder,
+        "carriers_size",
+        class.carriers_size as u64,
+        class.carriers_size_max as u64,
+        class.carriers_size_max_ever as u64,
+    );
+    let inner = builder.cons(carriers, Term::NIL);
+    let blocks = if class.blocks_size == 0
+        && class.blocks_size_max == 0
+        && class.blocks_size_max_ever == 0
+    {
+        Term::NIL
+    } else {
+        let size = bld_series4(
+            builder,
+            "size",
+            class.blocks_size as u64,
+            class.blocks_size_max as u64,
+            class.blocks_size_max_ever as u64,
+        );
+        let size_list = builder.cons(size, Term::NIL);
+        bld_kv_cons(
+            builder,
+            crate::atom_cache::put(allocator),
+            size_list,
+            Term::NIL,
         )
     };
-    let int = |value: usize| uint(value as u64);
-    let series = |name: &str, current, max, ever| {
-        O::Tuple(vec![
-            O::Atom(name.into()),
-            int(current),
-            int(max),
-            int(ever),
-        ])
-    };
-    let pair = |name: &str, value| O::Tuple(vec![O::Atom(name.into()), value]);
-    let chars =
-        |value: &str| owned_list(value.bytes().map(|byte| O::Int(i64::from(byte))).collect());
-    let sizes = series(
-        "segments_size",
-        status.size_current,
-        status.size_max,
-        status.size_max_ever,
-    );
-    let details = if only_sizes {
-        owned_list(vec![sizes])
-    } else {
-        let status = owned_list(vec![
-            pair("cached_segments", int(status.cached_segments)),
-            pair("cache_hits", uint(status.cache_hits)),
-            series(
-                "segments",
-                status.segments_current,
-                status.segments_max,
-                status.segments_max_ever,
-            ),
-            pair("segments_watermark", int(status.segments_watermark)),
-            sizes,
-        ]);
-        let calls = info.calls;
-        let calls = [
-            ("mseg_alloc", calls.alloc),
-            ("mseg_dealloc", calls.dealloc),
-            ("mseg_realloc", calls.realloc),
-            ("mseg_create_resize", calls.create_resize),
-            ("mseg_create", calls.create),
-            ("mseg_destroy", calls.destroy),
-            ("mseg_recreate", calls.recreate),
-            ("mseg_clear_cache", calls.clear_cache),
-            ("mseg_check_cache", calls.check_cache),
-        ];
-        let calls = owned_list(
-            calls
-                .into_iter()
-                .map(|(name, count)| {
-                    O::Tuple(vec![
-                        O::Atom(name.into()),
-                        uint(count.giga),
-                        O::Int(i64::from(count.count)),
-                    ])
-                })
-                .collect(),
-        );
-        let config = info.config;
-        owned_list(vec![
-            pair("version", chars(info.version)),
-            pair(
-                "options",
-                owned_list(vec![
-                    pair("amcbf", int(config.absolute_bad_fit)),
-                    pair("rmcbf", int(config.relative_bad_fit)),
-                    pair("mcs", int(config.max_cache_size)),
-                ]),
-            ),
-            pair(
-                "memkind",
-                owned_list(vec![
-                    pair("name", chars("all memory")),
-                    pair("status", status),
-                    pair("calls", calls),
-                ]),
-            ),
-        ])
-    };
-    O::Tuple(vec![O::Atom("mseg_alloc".into()), int(index), details])
+    let inner = bld_kv_cons(builder, crate::atom_cache::put("blocks"), blocks, inner);
+    bld_kv_cons(builder, crate::atom_cache::put(name), inner, tail)
 }
 
-/// Full allocator information uses one snapshot of the owner's class and call counters.
-// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_info), OTP-29.1.1.
-fn instance_info_owned(
-    allocator: &str,
-    info: &AllocatorInfo,
-    mut spec: super::AllocatorSystemInfo,
-) -> OwnedTerm {
-    // erl_alloc.c (start_au_allocator): the shared temp_alloc instances use GoodFit.
-    let global =
-        info.instance == 0 || (allocator == "temp_alloc" && info.strategy == Strategy::GoodFit);
-    let (strategy_version, util_version) = info.version;
-    spec.sbct = info.options.sbct as u64;
-    let mut sections = vec![
-        owned_tuple(vec![
-            OwnedTerm::Atom("versions".into()),
-            super::owned_text(strategy_version),
-            super::owned_text(util_version),
-        ]),
-        super::option(
-            "options",
-            super::allocator_options(&spec, global, Some(&info.options)),
-        ),
-    ];
-    if allocator == "fix_alloc" && info.mbcs_pool.is_none() {
-        sections.push(fix_types_owned(info.instance, false));
-    }
-    sections.push(super::option(
-        "mbcs",
-        super::allocator_class_info(allocator, &info.mbcs),
-    ));
-    if let Some(pool) = &info.mbcs_pool {
-        sections.push(pool_info_owned(allocator, pool, false));
-    }
-    sections.push(super::option(
-        "sbcs",
-        super::allocator_class_info(allocator, &info.sbcs),
-    ));
-    sections.push(super::option(
-        "calls",
-        super::allocator_calls_info(allocator, &info.call_counts),
-    ));
-    owned_list(sections)
-}
-
-/// `erts_alcu_sz_info` of one instance: fixed-size types, then the `mbcs`, `mbcs_pool` and
-/// `sbcs` carrier classes with their block and carrier sizes.
-// Port of erts/emulator/beam/erl_alloc_util.c:5765 (erts_alcu_sz_info), :4897 (sz_info_fix) and
-// :4969 (sz_info_carriers), OTP-29.1.1. `external` are the bytes Arinsal keeps outside this
-// allocator that erts allocates from it.
-fn instance_sizes_owned(
-    allocator: &str,
-    info: &AllocatorInfo,
-    external: u64,
-    internal: bool,
-) -> OwnedTerm {
-    use arinsal_alloc::alloc_util::AllocatorClassInfo;
-    let class = |name: &str, class: &AllocatorClassInfo, external: u64| {
-        let size = |current: usize, max: usize, max_ever: usize| {
-            owned_tuple(vec![
-                OwnedTerm::Atom("size".into()),
-                OwnedTerm::Int(current as i64 + external as i64),
-                OwnedTerm::Int(max as i64 + external as i64),
-                OwnedTerm::Int(max_ever as i64 + external as i64),
-            ])
-        };
-        let blocks = if class.blocks_size == 0
-            && class.blocks_size_max == 0
-            && class.blocks_size_max_ever == 0
-            && external == 0
-        {
-            owned_list(Vec::new())
-        } else {
-            owned_list(vec![owned_tuple(vec![
-                OwnedTerm::Atom(allocator.into()),
-                owned_list(vec![size(
-                    class.blocks_size,
-                    class.blocks_size_max,
-                    class.blocks_size_max_ever,
-                )]),
-            ])])
-        };
-        let carriers = owned_tuple(vec![
-            OwnedTerm::Atom("carriers_size".into()),
-            OwnedTerm::Int(class.carriers_size as i64),
-            OwnedTerm::Int(class.carriers_size_max as i64),
-            OwnedTerm::Int(class.carriers_size_max_ever as i64),
-        ]);
-        owned_tuple(vec![
-            OwnedTerm::Atom(name.into()),
-            owned_list(vec![
-                owned_tuple(vec![OwnedTerm::Atom("blocks".into()), blocks]),
-                carriers,
-            ]),
-        ])
-    };
-    let mut sections = Vec::new();
-    if allocator == "fix_alloc" && (internal || info.mbcs_pool.is_none()) {
-        sections.push(fix_types_owned(info.instance, info.mbcs_pool.is_some()));
-    }
-    sections.push(class("mbcs", &info.mbcs, external));
-    if let Some(pool) = &info.mbcs_pool {
-        sections.push(pool_info_owned(allocator, pool, true));
-    }
-    sections.push(class("sbcs", &info.sbcs, 0));
-    owned_list(sections)
-}
-
-// Port of erts/emulator/beam/erl_alloc_util.c (info_cpool), OTP-29.1.1.
-fn pool_info_owned(allocator: &str, pool: &CarrierPoolStats, only_sizes: bool) -> OwnedTerm {
-    use OwnedTerm as O;
-    let mut blocks = Vec::new();
-    if pool.blocks_size != 0 || (!only_sizes && pool.blocks != 0) {
-        let mut stats = Vec::new();
+// Port of erts/emulator/beam/erl_alloc_util.c:5060 (info_cpool), OTP-29.1.1.
+fn info_cpool_size(pool: &CarrierPoolStats, only_sizes: bool) -> usize {
+    let blocks_sz = if pool.blocks_size != 0 || (!only_sizes && pool.blocks != 0) {
+        let mut stats = 5 + uint_words(pool.blocks_size as u64);
         if !only_sizes {
-            stats.push(super::option("count", O::Int(pool.blocks as i64)));
+            stats += 5 + uint_words(pool.blocks as u64);
         }
-        stats.push(super::option("size", O::Int(pool.blocks_size as i64)));
-        blocks.push(super::option(allocator, owned_list(stats)));
-    }
-    let mut sections = vec![super::option("blocks", owned_list(blocks))];
+        5 + stats
+    } else {
+        0
+    };
+    let mut sections = (5 + blocks_sz) + (5 + uint_words(pool.carriers_size as u64));
     if !only_sizes {
-        sections.push(super::option("carriers", O::Int(pool.carriers as i64)));
+        sections += 5 + uint_words(pool.carriers as u64);
+        for count in [
+            pool.entrance_removed,
+            pool.skip_race,
+            pool.skip_homecoming,
+            pool.skip_not_pooled,
+            pool.skip_busy,
+            pool.skip_size,
+            pool.fetch,
+            pool.fail,
+            pool.fail_pend_dealloc,
+            pool.fail_shared,
+            pool.fail_pooled,
+        ] {
+            sections += call_entry_size(count.giga, count.count);
+        }
     }
-    sections.push(super::option(
-        "carriers_size",
-        O::Int(pool.carriers_size as i64),
-    ));
+    5 + sections
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:5060 (info_cpool), OTP-29.1.1.
+fn bld_info_cpool<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    allocator: &str,
+    pool: &CarrierPoolStats,
+    only_sizes: bool,
+    tail: Term,
+) -> Term {
+    let mut sections = Term::NIL;
     if !only_sizes {
         let calls = [
             ("entrance_removed", pool.entrance_removed),
@@ -587,68 +1207,73 @@ fn pool_info_owned(allocator: &str, pool: &CarrierPoolStats, only_sizes: bool) -
             ("fail_shared", pool.fail_shared),
             ("fail_pooled", pool.fail_pooled),
         ];
-        sections.extend(calls.into_iter().map(|(name, count)| {
-            owned_tuple(vec![
-                O::Atom(name.into()),
-                O::Int(count.giga as i64),
-                O::Int(i64::from(count.count)),
-            ])
-        }));
+        for (name, count) in calls.into_iter().rev() {
+            sections = bld_call_entry(builder, name, count.giga, count.count, sections);
+        }
     }
-    super::option("mbcs_pool", owned_list(sections))
-}
-
-/// The `fix_types` entry from fix_alloc's per-type counters.
-// Port of erts/emulator/beam/erl_alloc_util.c (sz_info_fix, add_fix_types), OTP-29.1.1.
-fn fix_types_owned(instance: usize, pooled: bool) -> OwnedTerm {
-    use OwnedTerm as O;
-    use arinsal_alloc::typed::{ErtsAlcType, fix_bytes};
-    // Follow erl_alloc.types declaration order. ALLOC-FIX-TYPES-1 tracks the missing owners.
-    let types = [
-        ("proc", ErtsAlcType::PROC),
-        ("msg_ref", ErtsAlcType::MSG_REF),
-        ("ll_ptimer", ErtsAlcType::LL_PTIMER),
-        ("hl_ptimer", ErtsAlcType::HL_PTIMER),
-        ("bif_timer", ErtsAlcType::BIF_TIMER),
-        ("magic_indirection", ErtsAlcType::MINDIRECTION),
-        ("process_signal_queue_buffers", ErtsAlcType::SIGQ_BUFFERS),
-        ("sl_thr_q_element", ErtsAlcType::THR_Q_EL_SL),
-        ("monitor", ErtsAlcType::MONITOR),
-        ("link", ErtsAlcType::LINK),
-    ];
-    let types = owned_list(
-        types
-            .into_iter()
-            .map(|(name, allocation_type)| {
-                let (allocated, used) =
-                    fix_bytes(allocation_type, instance).expect("registered fixed-size type");
-                let uint = |bytes: usize| {
-                    i64::try_from(bytes)
-                        .map(O::Int)
-                        .unwrap_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(bytes as u64)))
-                };
-                owned_tuple(vec![O::Atom(name.into()), uint(allocated), uint(used)])
-            })
-            .collect(),
+    let carriers_size = builder.int_from_u64(pool.carriers_size as u64);
+    sections = bld_kv_cons(
+        builder,
+        crate::atom_cache::put("carriers_size"),
+        carriers_size,
+        sections,
     );
-    if pooled {
-        owned_tuple(vec![
-            O::Atom("fix_types".into()),
-            O::BigInt(arinsal_etf::BigInt::from(u64::MAX)),
-            types,
-        ])
+    if !only_sizes {
+        let carriers = builder.int_from_u64(pool.carriers as u64);
+        sections = bld_kv_cons(
+            builder,
+            crate::atom_cache::put("carriers"),
+            carriers,
+            sections,
+        );
+    }
+    let blocks = if pool.blocks_size != 0 || (!only_sizes && pool.blocks != 0) {
+        let size = builder.int_from_u64(pool.blocks_size as u64);
+        let mut stats = bld_kv_cons(builder, crate::atom_cache::put("size"), size, Term::NIL);
+        if !only_sizes {
+            let count = builder.int_from_u64(pool.blocks as u64);
+            stats = bld_kv_cons(builder, crate::atom_cache::put("count"), count, stats);
+        }
+        bld_kv_cons(builder, crate::atom_cache::put(allocator), stats, Term::NIL)
     } else {
-        super::option("fix_types", types)
+        Term::NIL
+    };
+    sections = bld_kv_cons(builder, crate::atom_cache::put("blocks"), blocks, sections);
+    bld_kv_cons(builder, crate::atom_cache::put("mbcs_pool"), sections, tail)
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:4882-4966 (add_fix_types, sz_info_fix), OTP-29.1.1.
+fn fix_types_size(fix: &FixTypesSnapshot) -> usize {
+    let entries_sz: usize = fix
+        .entries
+        .iter()
+        .map(|&(_, allocated, used)| 6 + uint_words(allocated as u64) + uint_words(used as u64))
+        .sum();
+    if fix.pooled {
+        6 + uint_words(u64::MAX) + entries_sz
+    } else {
+        5 + entries_sz
     }
 }
 
-fn owned_tuple(fields: Vec<OwnedTerm>) -> OwnedTerm {
-    OwnedTerm::Tuple(fields)
-}
-
-fn owned_list(elements: Vec<OwnedTerm>) -> OwnedTerm {
-    OwnedTerm::List {
-        elems: elements,
-        tail: Box::new(OwnedTerm::Nil),
+// Port of erts/emulator/beam/erl_alloc_util.c:4882-4966 (add_fix_types, sz_info_fix), OTP-29.1.1.
+fn bld_fix_types<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    fix: &FixTypesSnapshot,
+    tail: Term,
+) -> Term {
+    let mut types = Term::NIL;
+    for &(name, allocated, used) in fix.entries.iter().rev() {
+        let alloc_term = builder.int_from_u64(allocated as u64);
+        let used_term = builder.int_from_u64(used as u64);
+        let item = builder.tuple3(crate::atom_cache::put(name), alloc_term, used_term);
+        types = builder.cons(item, types);
+    }
+    if fix.pooled {
+        let mask = builder.int_from_u64(u64::MAX);
+        let item = builder.tuple3(crate::atom_cache::put("fix_types"), mask, types);
+        builder.cons(item, tail)
+    } else {
+        bld_kv_cons(builder, crate::atom_cache::put("fix_types"), types, tail)
     }
 }

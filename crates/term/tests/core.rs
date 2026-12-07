@@ -590,9 +590,7 @@ fn external_reference_id_counts_survive_copy_and_compare() {
 
 #[test]
 fn owned_magic_reference_keeps_its_owner_and_a_decoded_reference_is_plain() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     use arinsal_term::{Identity, MagicBin, TermBuilder};
     let mut heap = VecHeap::new();
     let owner = MagicBin::new(TestU32(7));
@@ -915,6 +913,36 @@ fn offheap_sub_binary_retains_data_after_source_drops() {
     assert!(exact_eq(copy, reference));
 }
 
+// copy.c (copy_struct_x, BIN_REF): each copy takes one `erts_refc_inc` on the Binary and the
+// copy's off-heap sweep releases it again.
+#[test]
+fn offheap_sub_binary_copy_takes_one_binary_count() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_term::init_global_literals();
+    arinsal_term::init_atom_table();
+    let mut source = VecHeap::new();
+    let source_binary = TermBuilder::new(&mut source).binary(&[0xcd; 256]);
+    let slice = TermBuilder::new(&mut source)
+        .sub_binary(source_binary, 8, 1024)
+        .unwrap();
+    let refc = |term| {
+        let owner = arinsal_term::binary_owner(term).expect("off-heap binary");
+        owner.ref_count().expect("live Binary") - 1
+    };
+    assert_eq!(refc(slice), 1);
+    let mut first = VecHeap::new();
+    let first_copy = copy_term(slice, &mut first);
+    assert_eq!(refc(slice), 2);
+    let mut second = VecHeap::new();
+    let second_copy = copy_term(first_copy, &mut second);
+    assert_eq!(refc(slice), 3);
+    assert!(exact_eq(slice, second_copy));
+    drop(first);
+    assert_eq!(refc(slice), 2);
+    drop(second);
+    assert_eq!(refc(slice), 1);
+}
+
 #[test]
 #[cfg(not(miri))]
 fn differential_term_order_two_thousand_terms() {
@@ -1203,9 +1231,7 @@ fn differential_hashes_ten_thousand_identities_and_funs() {
 
 #[test]
 fn magic_reference_uses_erts_ref_thing_header_and_marker() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
+    arinsal_term::init_term_test_runtime();
     // erl_term.h: ErtsMRefThing shares ERTS_REF_THING_HEADER with ErtsORefThing on 64-bit
     // little endian; the ordinary marker in word one tells them apart.
     use arinsal_term::{MagicBin, TermBuilder};
@@ -1293,7 +1319,7 @@ fn to_owned_copies_aligned_unaligned_and_partial_byte_bitstrings() {
 
 #[test]
 fn magic_binary_block_refc_destructor_and_table() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_term::init_term_test_runtime();
     // erl_binary.h: the destructor runs once when the last count is released.
     use arinsal_term::MagicBin;
     use std::sync::Arc;

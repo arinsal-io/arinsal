@@ -129,7 +129,7 @@ impl SysTask {
                 if words == 0 {
                     term
                 } else {
-                    copy_struct(term, &mut hp, words).expect("a task heap sized for its terms")
+                    copy_struct(term, &mut hp, words)
                 }
             };
             (*st).req_id = copy(req_id, req_id_sz);
@@ -399,11 +399,7 @@ static PROC_SYS_TASK_QUEUES_PRE: OnceLock<SspaPool> = OnceLock::new();
 
 /// `ERTS_PRE_ALLOC_SIZE(50)`.
 // Port of erts/emulator/beam/erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1.
-const PROC_SYS_TASK_QUEUES_PREALC_SZ: usize = if cfg!(debug_assertions) {
-    50 / 10 + 10
-} else {
-    50
-};
+const PROC_SYS_TASK_QUEUES_PREALC_SZ: usize = 50;
 
 /// `init_proc_sys_task_queues_alloc()`, run by `erts_init_scheduling` after thread progress is
 /// set up.

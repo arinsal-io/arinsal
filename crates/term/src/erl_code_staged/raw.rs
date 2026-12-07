@@ -5,7 +5,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 
-use arinsal_alloc::typed::{AllocBlock, erts_free};
+use arinsal_alloc::typed::{erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
 use super::StagedObject;
 use crate::code_ix::{erts_active_code_ix, erts_staging_code_ix};
@@ -74,9 +74,8 @@ impl<S: StagedObject> HashFunctions for Functions<S> {
             source.object.cast_mut().cast::<Blob<S::Object>>()
         } else {
             let size = size_of::<Blob<S::Object>>();
-            let blob = AllocBlock::new(S::OBJECT_ALLOC, size.div_ceil(8))
-                .expect("staged code object allocation")
-                .into_raw()
+            let blob = erts_alloc_fnf(S::OBJECT_ALLOC, size)
+                .unwrap_or_else(|_| erts_alloc_enomem(S::OBJECT_ALLOC, size))
                 .as_ptr()
                 .cast::<Blob<S::Object>>();
             // SAFETY: this is a fresh allocation of the blob, invisible until hash_put.

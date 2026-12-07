@@ -5,7 +5,7 @@ use crate::raw::DEF_WSTACK_SIZE;
 use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FUN, HEAP_BITS, HeapAlloc, MAP,
-    Node, RECORD, REF, SUB_BITS, Term, TermError, size_object,
+    Node, RECORD, REF, SUB_BITS, Term, size_object,
 };
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -60,20 +60,19 @@ impl<'h> BlockHeap<'h> {
         &mut self,
         arity: usize,
         fields: impl Iterator<Item = (Term, usize)>,
-    ) -> Result<(), TermError> {
+    ) {
         let mut top = self.top;
         store(top, ((arity as u64) << 6) | ARITY);
         top = top.wrapping_add(1);
         let mut hpp = top.wrapping_add(arity);
         for (element, size) in fields {
             // SAFETY: the caller provided live fields and their reserved copy space.
-            let copied = unsafe { copy_ets_element_into(element, size, &mut hpp, self) }?;
+            let copied = unsafe { copy_ets_element_into(element, size, &mut hpp, self) };
             store(top, copied.0);
             top = top.wrapping_add(1);
         }
         debug_assert_eq!(hpp, self.end);
         self.top = hpp;
-        Ok(())
     }
 }
 
@@ -240,7 +239,7 @@ pub fn copy_term<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Term {
         return root;
     }
     let size = size_object(root);
-    copy_struct_alloc(root, size, dst, None).expect("a live term has a valid copy layout")
+    copy_struct_alloc(root, size, dst, None)
 }
 
 /// `NC_HEAP_SIZE(nc)`: heap words `store_nc` needs for a node container (pid, port or reference);
@@ -294,13 +293,9 @@ pub fn store_nc<H: HeapAlloc + ?Sized>(nc: Term, dst: &mut H) -> Term {
 
 /// `copy_struct` into `dst` using a size already returned by [`crate::size_object`] for `root`.
 /// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
-pub fn copy_struct<H: HeapAlloc + ?Sized>(
-    root: Term,
-    dst: &mut H,
-    size: usize,
-) -> Result<Term, TermError> {
+pub fn copy_struct<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H, size: usize) -> Term {
     if root.is_immed() || size == 0 {
-        return Ok(root);
+        return root;
     }
     copy_struct_alloc(root, size, dst, None)
 }
@@ -308,13 +303,9 @@ pub fn copy_struct<H: HeapAlloc + ?Sized>(
 /// Copy one ETS tuple element into its sized destination block.
 ///
 /// Port of `copy_ets_element` in erts/emulator/beam/erl_db_util.c:3521, OTP-29.1.1.
-pub fn copy_ets_element<H: HeapAlloc + ?Sized>(
-    root: Term,
-    dst: &mut H,
-    size: usize,
-) -> Result<Term, TermError> {
+pub fn copy_ets_element<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H, size: usize) -> Term {
     if size == 0 {
-        return Ok(root);
+        return root;
     }
     let mut hpp = dst.alloc_halloc(size);
     // SAFETY: hpp points to the reservation for the live, previously sized term.
@@ -334,7 +325,7 @@ pub unsafe fn copy_struct_at<H: HeapAlloc + ?Sized>(
     size: usize,
     hpp: &mut *mut u64,
     off_heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     copy_struct_x(root, hpp, size, off_heap, None)
 }
 
@@ -350,22 +341,22 @@ pub unsafe fn copy_ets_element_into<H: HeapAlloc + ?Sized>(
     size: usize,
     hpp: &mut *mut u64,
     off_heap: &mut H,
-) -> Result<Term, TermError> {
+) -> Term {
     if size == 0 {
-        return Ok(root);
+        return root;
     }
     let start = *hpp;
     let copy = if let Some((head, tail)) = immediate_head(root) {
         crate::heap::store(start, head.0);
         *hpp = start.wrapping_add(2);
-        let tail = copy_struct_x(tail, hpp, size - 2, off_heap, None)?;
+        let tail = copy_struct_x(tail, hpp, size - 2, off_heap, None);
         crate::heap::store(start.wrapping_add(1), tail.0);
         Term::from_ptr(start, 1)
     } else {
-        copy_struct_x(root, hpp, size, off_heap, None)?
+        copy_struct_x(root, hpp, size, off_heap, None)
     };
     debug_assert_eq!(copy.0 & !7, start as u64);
-    Ok(copy)
+    copy
 }
 
 /// Whether `block` is a self-contained heap block that [`copy_shallow`] can copy word by word:
@@ -439,11 +430,7 @@ pub fn shallow_copyable(root: Term, block: &[u64]) -> bool {
 /// of `root`.
 // Port of erts/emulator/beam/copy.c (copy_shallow_x, copy_shallow_obj_x), OTP-29.1.1, as used by
 // erl_db_util.h (db_copy_object_from_ets).
-pub fn copy_shallow<H: HeapAlloc + ?Sized>(
-    root: Term,
-    block: &[u64],
-    dst: &mut H,
-) -> Result<Term, TermError> {
+pub fn copy_shallow<H: HeapAlloc + ?Sized>(root: Term, block: &[u64], dst: &mut H) -> Term {
     let mut hpp = dst.alloc_halloc(block.len());
     crate::raw::copy_shallow_x(root, block, &mut hpp, dst)
 }
@@ -482,7 +469,6 @@ pub fn copy_term_litopt<H: HeapAlloc + ?Sized>(
     }
     let size = crate::size_object_litopt(root, literals);
     copy_struct_alloc(root, size, dst, Some(literals))
-        .expect("a live literal-aware term has a valid copy layout")
 }
 
 /// `copy_struct` into `dst` using a size already returned by [`crate::size_object_litopt`]
@@ -493,27 +479,11 @@ pub fn copy_struct_litopt<H: HeapAlloc + ?Sized>(
     dst: &mut H,
     size: usize,
     literals: &LiteralAreas,
-) -> Result<Term, TermError> {
+) -> Term {
     if root.is_immed() || size == 0 {
-        return Ok(root);
+        return root;
     }
     copy_struct_alloc(root, size, dst, Some(literals))
-}
-
-/// Copy a valid live term into an HAlloc destination using a previously computed size.
-///
-/// A live message term and its `size_object_litopt` result describe the same graph, so the
-/// `copy_struct_x` layout checks cannot fail. HAlloc itself is infallible in erts.
-// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
-#[inline]
-pub fn copy_struct_litopt_infallible<H: HeapAlloc + ?Sized>(
-    root: Term,
-    dst: &mut H,
-    size: usize,
-    literals: &LiteralAreas,
-) -> Term {
-    copy_struct_litopt(root, dst, size, literals)
-        .expect("a live message term has a valid literal-aware copy layout")
 }
 
 /// `erts_shcopy_t`: what [`copy_shared_calculate`] leaves for [`copy_shared_perform`].
@@ -578,9 +548,9 @@ fn copy_struct_alloc<H: HeapAlloc + ?Sized>(
     size: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-) -> Result<Term, TermError> {
+) -> Term {
     if root.is_immed() || size == 0 {
-        return Ok(root);
+        return root;
     }
     let mut hpp = dst.alloc_halloc(size);
     copy_struct_x(root, &mut hpp, size, dst, litopt)
@@ -595,13 +565,13 @@ fn copy_struct_x<H: HeapAlloc + ?Sized>(
     size: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-) -> Result<Term, TermError> {
+) -> Term {
     if root.is_immed() || size == 0 {
-        return Ok(root);
+        return root;
     }
-    let layout = copy_struct_into_layout::<H, true>(root, *hpp, size, dst, litopt)?;
+    let layout = copy_struct_into_layout::<H, true>(root, *hpp, size, dst, litopt);
     *hpp = hpp.wrapping_add(size);
-    Ok(layout.root)
+    layout.root
 }
 
 struct CopyLayout {
@@ -616,7 +586,7 @@ fn copy_struct_into_partial<H: HeapAlloc + ?Sized>(
     available: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-) -> Result<CopyLayout, TermError> {
+) -> CopyLayout {
     copy_struct_into_layout::<H, false>(root, base, available, dst, litopt)
 }
 
@@ -643,7 +613,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
     size: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-) -> Result<CopyLayout, TermError> {
+) -> CopyLayout {
     let (literal_start, literal_end) = litopt.map_or((0, 0), |_| crate::literal::literal_area());
     let literal_size = literal_end - literal_start;
     let hstart = base;
@@ -655,11 +625,11 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
     let mut res = 0u64;
     let mut const_tuple: *mut u64 = std::ptr::null_mut();
     if root.0 & 3 != 1 && root.0 & 3 != 2 {
-        return Ok(CopyLayout {
+        return CopyLayout {
             root,
             front_words: 0,
             back_words: 0,
-        });
+        };
     }
     // The pending pointer to copy and the word that receives the copy (copy.c `obj`, `argp`).
     let mut argp: *mut u64 = &mut res;
@@ -765,7 +735,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                             htop = htop.add(words);
                         }
                         SUB_BITS => {
-                            hbot = copy_sub_bits(obj, objp, argp, hbot, dst)?;
+                            hbot = copy_sub_bits(obj, objp, argp, hbot, dst);
                         }
                         FUN => {
                             let nfree = ((hdr >> 16) & 255) as usize;
@@ -807,11 +777,11 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                         );
                     }
                     let end = base.wrapping_add(size);
-                    return Ok(CopyLayout {
+                    return CopyLayout {
                         root: Term(res),
                         front_words: (htop as usize - base as usize) / 8,
                         back_words: (end as usize - hbot as usize) / 8,
-                    });
+                    };
                 }
                 let word = *hp;
                 match word & 3 {
@@ -908,7 +878,7 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
     argp: *mut u64,
     mut hbot: *mut u64,
     dst: &mut H,
-) -> Result<*mut u64, TermError> {
+) -> *mut u64 {
     // Port of copy.c:812-864. A BinRef is copied with its sub-bits; a match
     // context over a heap bitstring becomes a heap bitstring of that window.
     // SAFETY: `obj` is a live sub-bits. Word 4 is its original boxed term. The
@@ -928,11 +898,11 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
             *to_sb.add(4) = Term::from_ptr(to_br, 2).0;
             *argp = Term::from_ptr(to_sb, 2).0;
             let (ptr, flags, overhead, owner) =
-                crate::bits::clone_binary_owner(Term::from_ptr(underlying.cast_mut(), 2))?;
+                crate::bits::clone_binary_owner(Term::from_ptr(underlying.cast_mut(), 2));
             crate::bits::retain_cloned_binary_owner(dst, to_br, ptr, flags, overhead, owner);
-            return Ok(hbot);
+            return hbot;
         }
-        Ok(copy_match_context_bits(objp, argp, hbot))
+        copy_match_context_bits(objp, argp, hbot)
     }
 }
 
@@ -1345,8 +1315,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                             } else {
                                 let available = (hbot as usize - hp as usize) / 8;
                                 let layout =
-                                    copy_struct_into_partial(Term(obj), hp, available, dst, None)
-                                        .expect("a live literal has a valid copy layout");
+                                    copy_struct_into_partial(Term(obj), hp, available, dst, None);
                                 *resp = layout.root.0;
                                 hp = hp.add(layout.front_words);
                                 hbot = hbot.sub(layout.back_words);
@@ -1409,8 +1378,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                             } else {
                                 let available = (hbot as usize - hp as usize) / 8;
                                 let layout =
-                                    copy_struct_into_partial(Term(obj), hp, available, dst, None)
-                                        .expect("a live literal has a valid copy layout");
+                                    copy_struct_into_partial(Term(obj), hp, available, dst, None);
                                 *resp = layout.root.0;
                                 hp = hp.add(layout.front_words);
                                 hbot = hbot.sub(layout.back_words);
@@ -1495,8 +1463,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 *to = hdr;
                                 // The binary was pinned by copy_shared_calculate.
                                 let (binary, flags, overhead, owner) =
-                                    crate::bits::clone_binary_owner(Term(obj))
-                                        .expect("a live BinRef has a binary to share");
+                                    crate::bits::clone_binary_owner(Term(obj));
                                 crate::bits::retain_cloned_binary_owner(
                                     dst, to, binary, flags, overhead, owner,
                                 );
@@ -1897,7 +1864,7 @@ mod shallow_tests {
         let root = block_root(&block);
         assert!(shallow_copyable(root, &block));
         let mut dst = VecHeap::new();
-        let copy = copy_shallow(root, &block, &mut dst).unwrap();
+        let copy = copy_shallow(root, &block, &mut dst);
         assert_ne!(copy.0, root.0);
         assert_eq!(
             crate::to_owned(copy).unwrap(),
@@ -1954,7 +1921,7 @@ mod ets_element_tests {
         let mut destination = VecHeap::new();
         let first = destination.alloc(1).unwrap();
         let expected = (first.wrapping_add(1) as u64) | 1;
-        let copied = copy_ets_element(root, &mut destination, size).unwrap();
+        let copied = copy_ets_element(root, &mut destination, size);
 
         similar_asserts::assert_eq!(copied.tagged_word(), expected);
         similar_asserts::assert_eq!(
@@ -1970,7 +1937,7 @@ mod ets_element_tests {
         let mut destination = VecHeap::new();
         let first = destination.alloc(1).unwrap();
         let expected = (first.wrapping_add(1) as u64) | 1;
-        let copied = copy_ets_element(root, &mut destination, 2).unwrap();
+        let copied = copy_ets_element(root, &mut destination, 2);
 
         similar_asserts::assert_eq!(copied.tagged_word(), expected);
         similar_asserts::assert_eq!(destination.used_words(), 3);

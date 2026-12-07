@@ -299,8 +299,7 @@ pub(crate) fn spawn_prepare(p: &mut crate::CP<'_>, child: &mut crate::CP<'_>) {
     let token = token_of(p.process());
     let words = arinsal_term::size_object(token);
     let heap = child.heap_mut();
-    heap.abi.seq_trace_token =
-        arinsal_term::copy_struct(token, heap, words).expect("token fits HAlloc");
+    heap.abi.seq_trace_token = arinsal_term::copy_struct(token, heap, words);
     // The counters behave the same way on spawning as they do on messages.
     let serial = t_unsigned(token, T_SERIAL);
     heap.abi.seq_trace_clock = serial;

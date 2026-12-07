@@ -19,9 +19,12 @@ use crate::drv::ports::raw::PortPtr;
 use crate::proc_ref::ProcPtr;
 pub(crate) use raw::{RunPrioQueue, free_proxy_proc, make_proxy_proc};
 
-/// Four callbacks are detached by one exec_misc_ops pass (ERTS_MAX_MISC_OPS - 1).
-// Port of erts/emulator/beam/erl_process.h:375, OTP-29.1.1.
-pub(crate) const MISC_OPS_PER_PASS: usize = 4;
+/// `ERTS_MAX_MISC_OPS`: the misc ops one exec_misc_ops pass detaches and runs. Its loop steps
+/// `ERTS_MAX_MISC_OPS - 1` links from the first op, so the detached prefix holds
+/// `ERTS_MAX_MISC_OPS` ops.
+// Port of erts/emulator/beam/erl_process.h:375 (ERTS_MAX_MISC_OPS) and erl_process.c:12055
+// (exec_misc_ops), OTP-29.1.1.
+pub(crate) const ERTS_MAX_MISC_OPS: usize = 5;
 
 // Port of erts/emulator/beam/erl_process.h (ERTS_NUM_DIRTY_RUNQS, ERTS_DIRTY_CPU_RUNQ,
 // ERTS_DIRTY_IO_RUNQ), OTP-29.1.1.
