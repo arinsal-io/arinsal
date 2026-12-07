@@ -814,9 +814,9 @@ impl WeakPortRef {
 #[derive(Default)]
 pub(crate) struct PortCold {
     linebuf: Option<LineBuf>,
-    /// `prt->async_open_port`: the `open_port` reference id and opener waiting for
+    /// `prt->async_open_port`: the `open_port` reference numbers and opener waiting for
     /// `erl_drv_init_ack`.
-    pub(crate) async_open: Option<(u64, crate::Pid)>,
+    pub(crate) async_open: Option<([u32; 3], crate::Pid)>,
 }
 
 impl Port {

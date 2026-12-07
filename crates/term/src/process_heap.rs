@@ -84,19 +84,13 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
         HeapAlloc::alloc_fragment_only(self.0, words)
     }
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        HeapAlloc::release(self.0, end, start)
-    }
     #[inline(always)]
-    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
-        HeapAlloc::release_halloc_tail(self.0, end, start);
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        self.0.hrelease(endp, ptr)
     }
     #[inline(always)]
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
         HeapAlloc::shrink_fragment_tail(self.0, start, allocated, used)
-    }
-    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        HeapAlloc::release_needs_filler(self.0, end, start)
     }
     fn retain_binary(&mut self, binary: Arc<crate::RefcBinary>) {
         HeapAlloc::retain_binary(self.0, binary)

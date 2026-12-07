@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 mod raw;
 
-/// `the_active_code_index` is also read by the BeamAsm dispatch fragments.
+/// `the_active_code_index` (code_ix.c); BeamAsm embeds its address in generated code.
+/// A Rust item, not an exported C symbol, so LTO keeps every access a direct load.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
-static the_active_code_index: AtomicU32 = AtomicU32::new(0);
+pub static the_active_code_index: AtomicU32 = AtomicU32::new(0);
 
 /// `the_staging_code_index`, changed under the staged table write locks.
 #[allow(non_upper_case_globals)]

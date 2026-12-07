@@ -1477,7 +1477,13 @@ fn open_driver_port(
             );
         }
         let init_ack = driver.flags() & ERL_DRV_FLAG_USE_INIT_ACK != 0;
-        let reference = init_ack.then(crate::unique::next_ref_id);
+        let reference = init_ack.then(|| {
+            // Port of erts/emulator/beam/erl_bif_port.c:107 (erts_internal_open_port_2,
+            // erts_make_ref_in_array), OTP-29.1.1.
+            let mut refn = [0; 3];
+            crate::unique::erts_make_ref_in_array(&mut refn);
+            refn
+        });
         if let Some(reference) = reference {
             handle.with_cold(|cold| cold.async_open = Some((reference, caller)));
             // Port of erts/emulator/beam/erl_bif_port.c (erts_internal_open_port_2,
@@ -1491,8 +1497,7 @@ fn open_driver_port(
             // Port of erts/emulator/beam/erl_bif_port.c:102: the opener gets a
             // reference and the port, or the error, in `{Ref, Result}` from `erl_drv_init_ack`.
             let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-            return TermBuilder::new(&mut heap)
-                .local_ref(crate::unique::ordinary_ref_words(reference));
+            return Term::local_ref(&mut heap, reference);
         }
         port_id
     })

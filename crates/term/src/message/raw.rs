@@ -61,7 +61,7 @@ impl MessageHeapBuilder<'_> {
         };
         let result = build(&mut builder);
         let used_end = builder.hp;
-        heap.release_halloc_tail(end, used_end);
+        heap.hrelease(end, used_end);
         result
     }
 
@@ -81,7 +81,7 @@ impl MessageHeapBuilder<'_> {
         };
         let result = build(&mut builder);
         let (end, hp) = (builder.end, builder.hp);
-        heap.release_halloc_tail(end, hp);
+        heap.hrelease(end, hp);
         result
     }
 
@@ -131,7 +131,7 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
             match &mut self.destination {
                 MessageHeapDestination::Fixed(_) => return None,
                 MessageHeapDestination::Halloc(heap) => {
-                    heap.release_halloc_tail(self.end, self.hp);
+                    heap.hrelease(self.end, self.hp);
                     self.hp = heap.alloc_halloc_with_extra(words, extra);
                     self.end = self.hp.wrapping_add(words);
                 }
@@ -145,13 +145,10 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
         Some(hp)
     }
 
-    fn release_needs_filler(&self, end: *mut u64, _start: *mut u64) -> bool {
-        end != self.hp
-    }
-
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        if end == self.hp {
-            self.hp = start;
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.hp, endp);
+            self.hp = ptr;
         }
     }
 
@@ -255,6 +252,20 @@ impl MessageHeapFactory {
         (start, start.wrapping_add(words))
     }
 
+    /// Run `build` on the factory's `hp`/`hp_end`, then store the cursor in the current
+    /// fragment's `used_size`.
+    fn build<R>(&mut self, build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R) -> R {
+        let mut builder = MessageHeapBuilder {
+            hp: self.hp,
+            end: self.end,
+            destination: MessageHeapDestination::Message(self),
+        };
+        let result = build(&mut builder);
+        let hp = builder.hp;
+        self.commit(hp);
+        result
+    }
+
     pub(crate) fn produce(&mut self, words: usize, extra: usize) -> (*mut u64, FragmentMut<'_>) {
         if words > (self.end.addr() - self.hp.addr()) / size_of::<u64>() {
             (self.hp, self.end) = self.reserve(self.hp, words, extra);
@@ -289,14 +300,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let inline = self.header();
         let mut factory =
             MessageHeapFactory::from_fragments(inline, self.message_words_mut().take_heap_frag());
-        let mut builder = MessageHeapBuilder {
-            hp: factory.hp,
-            end: factory.end,
-            destination: MessageHeapDestination::Message(&mut factory),
-        };
-        let result = build(&mut builder);
-        let hp = builder.hp;
-        factory.commit(hp);
+        let result = factory.build(build);
         if let Some(fragments) = factory.fragments {
             if let Some(header) = inline {
                 crate::raw::message_fragment_set_next(
@@ -308,6 +312,63 @@ impl<T: SignalHost> OwnedSignal<T> {
             }
         }
         result
+    }
+}
+
+impl NodeFragment {
+    /// Build on a standalone fragment with an `ErtsHeapFactory` in `FACTORY_HEAP_FRAGS` mode:
+    /// an allocation past `bp` chains a newer fragment in front of it. Returns the build result
+    /// and `factory.heap_frags` as `erts_factory_close` leaves it, newest first, `bp` last
+    /// unless it was freed for holding nothing. Dropping the chain is `erts_factory_undo`.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_heap_frag_init, erts_reserve_heap__
+    // and erts_factory_close, FACTORY_HEAP_FRAGS), OTP-29.1.1.
+    pub fn heap_frag_factory<R>(
+        self,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> (R, NodeFragment) {
+        debug_assert!(self.is_message_buffer() && !self.has_next());
+        let mut factory = MessageHeapFactory::from_fragments(None, Some(self));
+        let result = factory.build(build);
+        let heap_frags = factory
+            .fragments
+            .take()
+            .expect("a heap fragment factory keeps a fragment");
+        (result, heap_frags)
+    }
+
+    /// [`Self::heap_frag_factory`] over a buffer its owner keeps and whose factory is never
+    /// closed: `used_size` of the buffer follows the factory cursor, and a fragment chained
+    /// past the buffer is never freed.
+    // Port of erts/emulator/beam/dist.c (erts_net_message, a completed sequence:
+    // `ede_hfrag = &seq->hfrag` and no erts_factory_close), OTP-29.1.1.
+    pub(crate) fn unclosed_heap_frag_factory<R>(
+        &mut self,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        let mut factory = MessageHeapFactory::from_fragments(Some(self.header), None);
+        let result = factory.build(build);
+        std::mem::forget(factory.fragments.take());
+        result
+    }
+
+    /// `last->next = older`: put this chain in front of `older`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
+    pub(super) fn append(&mut self, older: NodeFragment) {
+        crate::raw::message_fragment_set_next(
+            last_fragment(self.header.as_ptr()),
+            into_message_buffer(older).as_ptr(),
+        );
+    }
+}
+
+/// The oldest fragment of the chain at `header`.
+fn last_fragment(mut header: *mut HeapFragment) -> *mut HeapFragment {
+    loop {
+        let next = crate::raw::message_fragment_next(header);
+        if next.is_null() {
+            return header;
+        }
+        header = next;
     }
 }
 
@@ -959,15 +1020,17 @@ impl FragmentMut<'_> {
         self.attach_message_buffer(hfrag);
     }
 
-    /// Put a standalone fragment after this combined message's inline fragment.
+    /// Put a standalone fragment chain after this combined message's inline fragment:
+    /// `last->next = msgp->hfrag.next; msgp->hfrag.next = factory.heap_frags`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
     pub fn attach_message_buffer(&mut self, buffer: NodeFragment) {
         debug_assert!(buffer.is_message_buffer());
         let header = self.header.as_ptr();
-        let old_next = crate::raw::message_fragment_next(header);
-        debug_assert!(!buffer.has_next());
-        crate::raw::message_fragment_set_next(buffer.header.as_ptr(), old_next);
-        crate::raw::message_fragment_set_next(header, buffer.header.as_ptr());
-        std::mem::forget(buffer);
+        crate::raw::message_fragment_set_next(
+            last_fragment(buffer.header.as_ptr()),
+            crate::raw::message_fragment_next(header),
+        );
+        crate::raw::message_fragment_set_next(header, into_message_buffer(buffer).as_ptr());
     }
 }
 

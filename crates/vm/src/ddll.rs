@@ -188,18 +188,33 @@ fn num_procs(state: &HandleState, awaiting: Awaiting) -> usize {
         .count()
 }
 
-// Port of erl_bif_ddll.c (add_proc_loaded, add_proc_loaded_deref, add_proc_waiting), OTP-29.1.1.
-fn add_proc(state: &mut HandleState, pid: Term, awaiting: Awaiting, dereferenced: bool) -> u64 {
-    let reference = if awaiting == Awaiting::Loaded {
-        0
-    } else {
-        crate::unique::next_ref_id()
-    };
+// Port of erl_bif_ddll.c (add_proc_loaded, add_proc_loaded_deref), OTP-29.1.1.
+fn add_proc(state: &mut HandleState, pid: Term, awaiting: Awaiting, dereferenced: bool) {
+    debug_assert_eq!(awaiting, Awaiting::Loaded);
     state.procs = Some(Box::new(ProcEntry {
         pid,
         awaiting,
         dereferenced,
-        reference,
+        reference: 0,
+        next: state.procs.take(),
+    }));
+}
+
+// Port of erl_bif_ddll.c:1436 (add_monitor, add_proc_waiting), OTP-29.1.1.
+fn add_monitor(
+    p: &mut crate::CP<'_>,
+    state: &mut HandleState,
+    pid: Term,
+    awaiting: Awaiting,
+) -> Term {
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
+    let id = crate::signals::ref_id(reference)
+        .expect("erts_make_ref returns an ordinary local reference");
+    state.procs = Some(Box::new(ProcEntry {
+        pid,
+        awaiting,
+        dereferenced: false,
+        reference: id,
         next: state.procs.take(),
     }));
     reference
@@ -524,7 +539,7 @@ pub(crate) fn try_load(p: &mut crate::CP<'_>, [path, name, options]: [Term; 3]) 
     dereference_driver(scheduler, handle);
     p.heap_mut().set_flag(pflags::F_USING_DDLL, true);
     let reference =
-        (monitor > 0).then(|| add_proc(list.state_mut(handle), pid, Awaiting::AwaitLoad, false));
+        (monitor > 0).then(|| add_monitor(p, list.state_mut(handle), pid, Awaiting::AwaitLoad));
     load_result(p, ok_term, reference)
 }
 
@@ -729,7 +744,7 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
     dereference_driver(scheduler, handle);
     p.heap_mut().set_flag(pflags::F_USING_DDLL, true);
     let reference =
-        (monitor > 0).then(|| add_proc(list.state_mut(handle), pid, Awaiting::AwaitUnload, false));
+        (monitor > 0).then(|| add_monitor(p, list.state_mut(handle), pid, Awaiting::AwaitUnload));
     let result = load_result(p, ok_term, reference);
     if kill > 1 && Process::erts_proc_is_exiting(p.process()) {
         p.heap_mut().abi.catches = 0;
@@ -770,11 +785,10 @@ fn unload_options([name, options]: [Term; 2]) -> Option<(Vec<u8>, i32, i32)> {
 }
 
 // Port of erl_bif_ddll.c (erl_ddll_try_load_3, erl_ddll_try_unload_2), OTP-29.1.1.
-fn load_result(p: &mut crate::CP<'_>, ok_term: O, reference: Option<u64>) -> Term {
+fn load_result(p: &mut crate::CP<'_>, ok_term: O, reference: Option<Term>) -> Term {
     match reference {
         None => build(p, &ok_or_error("ok", ok_term)),
         Some(reference) => {
-            let reference = crate::signals::reference(p, reference);
             let ok_term = build(p, &ok_term);
             if ok_term == Term::NON_VALUE {
                 return Term::NON_VALUE;
@@ -964,14 +978,16 @@ pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> 
                 }
                 _ => {
                     p.heap_mut().set_flag(pflags::F_USING_DDLL, true);
-                    let reference = add_proc(state, pid.into(), flag, false);
-                    return crate::signals::reference(p, reference);
+                    return add_monitor(p, state, pid.into(), flag);
                 }
             }
         }
     };
-    let id = crate::unique::next_ref_id();
-    let reference = crate::signals::reference(p, id);
+    // Port of erts/emulator/beam/erl_bif_ddll.c:1270,1303 (notify_when_loaded,
+    // notify_when_unloaded), OTP-29.1.1.
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
+    let id = crate::signals::ref_id(reference)
+        .expect("erts_make_ref returns an ordinary local reference");
     p.process().erts_proc_unlock_main();
     notify_proc(scheduler, pid, id, name_term, kind, tag, None);
     drop(list);

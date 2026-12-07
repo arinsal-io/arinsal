@@ -13,8 +13,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const REF_MASK: u64 = (1 << 18) - 1;
 /// Scheduler ID field in `ref[1]` (`ERTS_REF1_THR_ID_MASK__`).
 const THR_ID_MASK: u32 = (1 << 16) - 1;
-/// Counter bits held in the three reference words.
-const REF1_NUM_MASK: u32 = !(THR_ID_MASK | (1 << 17) | (1 << 16));
+/// PID-reference marker bit in `ref[1]` (`ERTS_REF1_PID_MARKER_BIT__`).
+const REF1_PID_MARKER_BIT: u32 = 1 << 16;
+/// Magic-reference marker bit in `ref[1]` (`ERTS_REF1_MAGIC_MARKER_BIT__`).
+const REF1_MAGIC_MARKER_BIT: u32 = 1 << 17;
+/// Counter bits held in the three reference words (`ERTS_REF1_NUM_MASK__`).
+const REF1_NUM_MASK: u32 = !(THR_ID_MASK | REF1_MAGIC_MARKER_BIT | REF1_PID_MARKER_BIT);
 /// Counter bits in the internal ordinary-reference identifier.
 const VALUE_BITS: u32 = 48;
 const VALUE_MASK: u64 = (1 << VALUE_BITS) - 1;
@@ -59,13 +63,25 @@ impl SchedRefUnique {
         }
     }
 
-    /// Next ordinary-reference words from this scheduler's `esdp->ref` counter.
-    // Port of erts/emulator/beam/erl_bif_unique.h (`erts_sched_make_ref_in_array`), OTP-29.1.1.
+    /// Write the next ordinary-reference numbers from this scheduler's `esdp->ref` counter into
+    /// `ref_n`.
+    // Port of erts/emulator/beam/erl_bif_unique.h:170 (`erts_sched_make_ref_in_array`), OTP-29.1.1.
     #[inline]
-    pub fn erts_sched_make_ref_in_array(&self) -> [u32; 3] {
+    pub fn erts_sched_make_ref_in_array(&self, ref_n: &mut [u32; 3]) {
         let value = self.ref_n.get();
         self.ref_n.set(value.wrapping_add(1));
-        set_ref_numbers(self.thr_id.get(), value)
+        erts_set_ref_numbers(ref_n, self.thr_id.get(), value);
+    }
+
+    /// Write the next magic-reference numbers from this scheduler's `esdp->ref` counter into
+    /// `ref_n`.
+    // Port of erts/emulator/beam/erl_bif_unique.h:181 (`erts_sched_make_magic_ref_in_array`),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn erts_sched_make_magic_ref_in_array(&self, ref_n: &mut [u32; 3]) {
+        self.erts_sched_make_ref_in_array(ref_n);
+        debug_assert_eq!(ref_n[1] & REF1_MAGIC_MARKER_BIT, 0);
+        ref_n[1] |= REF1_MAGIC_MARKER_BIT;
     }
 
     /// Advance this scheduler's unique-integer counter.
@@ -119,7 +135,9 @@ fn ref_key(thr_id: u32, value: u64) -> u64 {
 pub fn ordinary_ref_words(id: u64) -> [u32; 3] {
     let thr_id = (id >> VALUE_BITS) as u32;
     let value = id & VALUE_MASK;
-    set_ref_numbers(thr_id, value)
+    let mut ref_n = [0; 3];
+    erts_set_ref_numbers(&mut ref_n, thr_id, value);
+    ref_n
 }
 
 /// Identifier recovered from three ordinary-reference words.
@@ -144,38 +162,75 @@ pub fn erts_get_ref_numbers_thr_id(numbers: [u32; 3]) -> usize {
     (numbers[1] & THR_ID_MASK) as usize
 }
 
+/// Write `thr_id` and `value` into the three reference words `ref_n`.
+// Port of erts/emulator/beam/erl_bif_unique.h:118 (`erts_set_ref_numbers`), OTP-29.1.1.
 #[inline]
-fn set_ref_numbers(thr_id: u32, value: u64) -> [u32; 3] {
-    [
-        (value & REF_MASK) as u32,
-        (value as u32 & REF1_NUM_MASK) | (thr_id & THR_ID_MASK),
-        (value >> 32) as u32,
-    ]
+pub fn erts_set_ref_numbers(ref_n: &mut [u32; 3], thr_id: u32, value: u64) {
+    debug_assert_eq!(thr_id, thr_id & THR_ID_MASK);
+    ref_n[0] = (value & REF_MASK) as u32;
+    ref_n[1] = (value as u32 & REF1_NUM_MASK) | (thr_id & THR_ID_MASK);
+    ref_n[2] = (value >> 32) as u32;
+}
+
+/// Write the next ordinary-reference numbers from the current scheduler, or the global counter
+/// off-scheduler, into `ref_n`.
+// Port of erts/emulator/beam/erl_bif_unique.c:101-114 (`make_ref_in_array`,
+// `erts_make_ref_in_array`), OTP-29.1.1.
+#[inline]
+pub fn erts_make_ref_in_array(ref_n: &mut [u32; 3]) {
+    if crate::sched_data_key::with_head(|esdp| {
+        esdp.ref_unique.erts_sched_make_ref_in_array(ref_n);
+    })
+    .is_none()
+    {
+        global_make_ref_in_array(0, ref_n);
+    }
+}
+
+/// Write the next magic-reference numbers from the current scheduler, or the global counter
+/// off-scheduler, into `ref_n`.
+// Port of erts/emulator/beam/erl_bif_unique.c:117-122 (`erts_make_magic_ref_in_array`),
+// OTP-29.1.1.
+#[inline]
+pub fn erts_make_magic_ref_in_array(ref_n: &mut [u32; 3]) {
+    erts_make_ref_in_array(ref_n);
+    debug_assert_eq!(ref_n[1] & REF1_MAGIC_MARKER_BIT, 0);
+    ref_n[1] |= REF1_MAGIC_MARKER_BIT;
 }
 
 /// Next ordinary-reference words from the current scheduler, or the global counter off-scheduler.
-// Port of erts/emulator/beam/erl_bif_unique.c (`make_ref_in_array`) and erl_bif_unique.h
-// (`erts_sched_make_ref_in_array`), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_unique.c (`make_ref_in_array`), OTP-29.1.1.
 #[inline]
 pub fn next_ref_words() -> [u32; 3] {
-    crate::sched_data_key::with_head(|esdp| esdp.ref_unique.erts_sched_make_ref_in_array())
-        .unwrap_or_else(global_ref_words)
+    let mut ref_n = [0; 3];
+    erts_make_ref_in_array(&mut ref_n);
+    ref_n
 }
 
 /// Next ordinary-reference identifier.
 #[inline]
 pub fn next_ref_id() -> u64 {
-    ordinary_ref_key(next_ref_words())
+    let mut ref_n = [0; 3];
+    erts_make_ref_in_array(&mut ref_n);
+    ordinary_ref_key(ref_n)
 }
 
+// Keep the atomic increment out of line while leaving `global_make_ref_in_array` inline so the
+// caller's `ref_n` array never escapes to memory on the hot scheduler path.
 #[cold]
 #[inline(never)]
-fn global_ref_words() -> [u32; 3] {
-    let value = GLOBAL_REFERENCE
+fn global_ref_next_value() -> u64 {
+    GLOBAL_REFERENCE
         .count
         .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    set_ref_numbers(0, value)
+        .wrapping_add(1)
+}
+
+// Port of erts/emulator/beam/erl_bif_unique.c:91 (`global_make_ref_in_array`), OTP-29.1.1.
+#[inline]
+fn global_make_ref_in_array(thr_id: u32, ref_n: &mut [u32; 3]) {
+    let value = global_ref_next_value();
+    erts_set_ref_numbers(ref_n, thr_id, value);
 }
 
 static NORMAL_SCHEDULERS: AtomicU64 = AtomicU64::new(1);
@@ -282,7 +337,8 @@ mod tests {
     #[test]
     fn ref_words_roundtrip_the_id() {
         let value = 0x1234_5678_9abc;
-        let words = set_ref_numbers(3, value);
+        let mut words = [0; 3];
+        erts_set_ref_numbers(&mut words, 3, value);
         assert_eq!(ordinary_ref_key(words), ref_key(3, value));
         assert_eq!(words[1] & THR_ID_MASK, 3);
         assert_eq!(ordinary_ref_words(ordinary_ref_key(words)), words);
@@ -295,9 +351,33 @@ mod tests {
             ref_n: Cell::new(9),
             unique_n: Cell::new(0),
         };
-        let first = data.erts_sched_make_ref_in_array();
-        let second = data.erts_sched_make_ref_in_array();
-        assert_eq!(first, set_ref_numbers(7, 9));
-        assert_eq!(second, set_ref_numbers(7, 10));
+        let mut first = [0; 3];
+        let mut second = [0; 3];
+        let mut expected_first = [0; 3];
+        let mut expected_second = [0; 3];
+        data.erts_sched_make_ref_in_array(&mut first);
+        data.erts_sched_make_ref_in_array(&mut second);
+        erts_set_ref_numbers(&mut expected_first, 7, 9);
+        erts_set_ref_numbers(&mut expected_second, 7, 10);
+        assert_eq!(first, expected_first);
+        assert_eq!(second, expected_second);
+
+        let mut magic = [0; 3];
+        let mut expected_magic = [0; 3];
+        data.erts_sched_make_magic_ref_in_array(&mut magic);
+        erts_set_ref_numbers(&mut expected_magic, 7, 11);
+        expected_magic[1] |= REF1_MAGIC_MARKER_BIT;
+        assert_eq!(magic, expected_magic);
+    }
+
+    #[test]
+    fn off_scheduler_make_ref_in_array_advances_global_counter() {
+        let mut a = [0; 3];
+        let mut b = [0; 3];
+        erts_make_ref_in_array(&mut a);
+        erts_make_ref_in_array(&mut b);
+        assert_eq!(a[1] & THR_ID_MASK, 0);
+        assert_eq!(b[1] & THR_ID_MASK, 0);
+        assert_ne!(a, b);
     }
 }

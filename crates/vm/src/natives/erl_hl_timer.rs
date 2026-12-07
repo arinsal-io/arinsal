@@ -135,12 +135,11 @@ fn bif_timer(p: &mut crate::CP<'_>, args: &[Term], wrap: bool) -> Term {
         if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
-        // erts_sched_make_ref_in_buffer(esdp, hp): allocate, then advance esdp->ref.
-        let mut ref_words = [0; 3];
-        let reference = Term::local_ref_with_process_heap(p.heap_mut(), || {
-            ref_words = esdp.erts_sched_make_ref_in_array();
-            ref_words
-        });
+        // Port of erts/emulator/beam/erl_hl_timer.c:1820 (setup_bif_timer), OTP-29.1.1.
+        let reference = crate::natives::erl_bif_unique::erts_sched_make_ref_in_buffer(esdp, p);
+        let ref_words = reference
+            .local_ref_numbers()
+            .expect("erts_sched_make_ref_in_buffer returns an ordinary local reference");
         let setup = |message| {
             crate::erts_setup_bif_timer(c_p, esdp, receiver, deadline, message, ref_words);
         };
@@ -217,14 +216,14 @@ fn access_bif_timer(
     let result = if asynchronous {
         Term::atom(atoms::OK)
     } else {
-        request.rrefn = crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-            esdp.erts_sched_make_ref_in_array()
+        // Port of erts/emulator/beam/erl_hl_timer.c:2301 (access_bif_timer), OTP-29.1.1.
+        let rref = crate::erts_proc_sched_data(p, |p, esdp| {
+            crate::natives::erl_bif_unique::erts_sched_make_ref_in_buffer(esdp, p)
         })
         .expect("BIF timer runs on a normal scheduler");
-        let rref = Term::local_ref(
-            &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
-            request.rrefn,
-        );
+        request.rrefn = rref
+            .local_ref_numbers()
+            .expect("erts_sched_make_ref_in_buffer returns an ordinary local reference");
         // erts_msgq_set_save_end: no message with `rref` can be in the queue yet.
         p.msgq_set_save_end();
         erts_bif_prep_trap_ret(p, crate::natives::sys::await_result_export(), &[rref])

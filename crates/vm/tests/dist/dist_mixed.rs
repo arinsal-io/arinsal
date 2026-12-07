@@ -1732,3 +1732,68 @@ fn dist_mixed_queued_payloads_decode_after_disconnect() {
     let expected = outcome(otp_eval(&cookie, &expression));
     assert_eq!(outcome(arinsal_eval(&cookie, &host, &expression)), expected);
 }
+
+/// The client of [`dist_mixed_hashmap_overflows_decode_estimate`]. `Map` has 33 keys whose
+/// trie is 16 words larger than `HASHMAP_ESTIMATED_HEAP_SIZE`; `Many` overflows by thousands
+/// of words, past the 200 spare words of one chained fragment. Every signal that carries a
+/// term is sent: the receiver decodes it, the control message of the unfragmented seq_trace
+/// send included. A fragmented control message with such a map is not sent: it crashes `erl`
+/// 29.1.1 itself.
+const HASHMAP_OVERFLOW_CLIENT: &str = concat!(
+    "N=@N@, pong=net_adm:ping(N), Me=self(), ",
+    "Map=maps:from_list([{K,0} || K <- lists:seq(65769,65801)]), ",
+    "true=erts_debug:flat_size(Map) > 3*33 + 8*33 div 10, ",
+    "Many=lists:duplicate(300,Map), Big={binary:copy(<<7>>,300000),Many}, ",
+    "Wait=fun(Tag) -> receive {Tag,V} -> V after 10000 -> exit({no_reply,Tag,nodes()}) end end, ",
+    "Echo=spawn(N,fun() -> process_flag(trap_exit,true), (fun L() -> receive ",
+    "{echo,F,X} -> erlang:garbage_collect(), F ! {echoed,X}, L(); ",
+    "{alias,F} -> A=erlang:alias(), F ! {alias_is,A}, L(); ",
+    "{hold,F,A} -> F ! {held,A}, L(); ",
+    "{'EXIT',_,{r,F,X}} -> erlang:garbage_collect(), F ! {exited,X}, L() end end)() end), ",
+    // Messages, unfragmented and fragmented, and a send to an alias.
+    "[begin Echo ! {echo,Me,X}, X=Wait(echoed) end || X <- [Map,Many,Big]], ",
+    "Echo ! {alias,Me}, Alias=Wait(alias_is), Alias ! {echo,Me,Many}, Many=Wait(echoed), ",
+    // Exit signals: exit/2 and a broken link.
+    "[begin exit(Echo,{r,Me,X}), X=Wait(exited) end || X <- [Many,Big]], ",
+    "[begin spawn(fun() -> link(Echo), Echo ! {hold,self(),x}, receive {held,x} -> ok end, ",
+    "exit({r,Me,X}) end), X=Wait(exited) end || X <- [Many,Big]], ",
+    // A monitor exit reason decoded by the watcher.
+    "[begin P=spawn(fun() -> receive {die,R} -> exit(R) end end), ",
+    "spawn(N,fun() -> R=monitor(process,P), Me ! {watching,go}, ",
+    "receive {'DOWN',R,process,P,Why} -> erlang:garbage_collect(), Me ! {down,Why} end end), ",
+    "go=Wait(watching), P ! {die,X}, X=Wait(down) end || X <- [Many,Big]], ",
+    // Messages inspected in the queue while still encoded, then received.
+    "Q=spawn(N,fun() -> receive go -> receive {q,X} -> Me ! {queued,X} end end end), ",
+    "Q ! {q,Many}, {messages,[{q,Many}]}=erpc:call(N,erlang,process_info,[Q,messages]), ",
+    "Q ! go, Many=Wait(queued), ",
+    // Spawn arguments.
+    "spawn(N,erlang,send,[Me,{spawned,Many}]), Many=Wait(spawned), ",
+    // The control message itself: a seq_trace token whose label is the map.
+    "seq_trace:set_token(label,Map), Echo ! {echo,Me,token}, token=Wait(echoed), ",
+    "{_,Map,_,_,_}=seq_trace:get_token(), seq_trace:set_token([]), ",
+    "pong=net_adm:ping(N), io:format(\"DIST_MIXED_OK hashmap_overflow~n\")"
+);
+
+/// A hashmap's heap size is an estimate (`HASHMAP_ESTIMATED_HEAP_SIZE`), so the factories that
+/// decode distribution input chain heap fragments (erl_message.c erts_reserve_heap__,
+/// FACTORY_HEAP_FRAGS and FACTORY_TMP): the same OTP client against an OTP and an Arinsal
+/// receiver.
+#[test]
+fn dist_mixed_hashmap_overflows_decode_estimate() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, _) = start_erl();
+    let output = otp_eval(
+        &cookie,
+        &HASHMAP_OVERFLOW_CLIENT.replace("@N@", &node_literal(&node)),
+    );
+    assert!(output.contains("DIST_MIXED_OK"), "{output}");
+    drop(_erl);
+    let id = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
+    let cookie = format!("dm_cookie_{}_{id:04x}", std::process::id() % 100_000);
+    let (_arinsal, node) = start_arinsal_server(&cookie, &short_hostname());
+    let output = otp_eval(
+        &cookie,
+        &HASHMAP_OVERFLOW_CLIENT.replace("@N@", &node_literal(&node)),
+    );
+    assert!(output.contains("DIST_MIXED_OK"), "{output}");
+}

@@ -83,6 +83,13 @@ impl Drop for BlockHeap<'_> {
 }
 
 impl HeapAlloc for BlockHeap<'_> {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.top, endp);
+            self.top = ptr;
+        }
+    }
+
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         if words > self.remaining_words() {
             return None;

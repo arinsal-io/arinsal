@@ -19,6 +19,13 @@ mod tests;
 /// are published as erts' `beam_*` globals.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
 pub(crate) fn beamasm_init() {
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:198-242,313 (pick_allocator):
+    // +JMsingle true, or any +JPperf mode, forces single-mapped RWX memory.
+    let flags = arinsal_args::active_emulator_flags();
+    let single_map =
+        flags.jit_single_map || (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_ENABLED) != 0;
+    arinsal_a64::exec::pick_allocator(single_map)
+        .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
     // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
     let fragments = global_assembler().expect("beamasm_init: the arm fragments");
     let stubs = erts_beamasm_module(fragments);
@@ -160,7 +167,7 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
         OnceLock::new();
     GLOBAL
         .get_or_init(|| {
-            arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
+            let ga = arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
                 arinsal_beamasm::beam_asm_global::ProcessOffsets {
                     state: crate::PROCESS_STATE_OFFSET as u32,
                     sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
@@ -168,7 +175,12 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
                     def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
                 },
             )
-            .ok()
+            .ok()?;
+            // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:85
+            // (beamasm_metadata_insert("global", ...)), OTP-29.1.1.
+            let ranges = ga.metadata_ranges();
+            crate::native_bridge::beamasm_metadata_insert_global(&ranges);
+            Some(ga)
         })
         .as_ref()
 }

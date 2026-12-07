@@ -180,7 +180,7 @@ pub fn remove_resource_monitor(bin: &MagicBin, id: u64) -> Option<ResourceMonito
 
 /// `enif_monitor_process`: 0 on success, 1 when the process is gone, -1 without `down`.
 // Port of erts/emulator/beam/erl_nif.c (enif_monitor_process), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_monitor_process(
     _: *mut ErlNifEnv,
     obj: *mut c_void,
@@ -214,7 +214,7 @@ pub extern "C" fn enif_monitor_process(
 
 /// `enif_demonitor_process`: 0 when the monitor was removed, 1 when it was not found.
 // Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_demonitor_process(
     _: *mut ErlNifEnv,
     obj: *mut c_void,
@@ -232,4 +232,28 @@ pub extern "C" fn enif_demonitor_process(
         0
     })
     .unwrap_or(1)
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_monitor_process(
+        a0: *mut ErlNifEnv,
+        a1: *mut c_void,
+        a2: *const Term,
+        a3: *mut [u8; 32],
+    ) -> c_int {
+        super::enif_monitor_process(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_demonitor_process(
+        a0: *mut ErlNifEnv,
+        a1: *mut c_void,
+        a2: *const [u8; 32],
+    ) -> c_int {
+        super::enif_demonitor_process(a0, a1, a2)
+    }
 }

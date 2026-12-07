@@ -7,6 +7,8 @@
 //! the rest of the crate holds a [`HeapFrag`] and calls its safe accessors.
 
 use std::alloc::{Layout, handle_alloc_error};
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -197,67 +199,67 @@ impl HeapFrag {
     pub(crate) fn off_heap_first(self) -> usize {
         self.load(OFF_HEAP_FIRST) as usize
     }
-
-    #[inline(always)]
-    fn set_off_heap_first(self, first: usize) {
-        self.store(OFF_HEAP_FIRST, first as u64);
-    }
-
-    #[inline(always)]
-    fn off_heap_overhead(self) -> u64 {
-        self.load(OFF_HEAP_OVERHEAD)
-    }
-
-    #[inline(always)]
-    fn set_off_heap_overhead(self, overhead: u64) {
-        self.store(OFF_HEAP_OVERHEAD, overhead);
-    }
 }
 
 /// `ErtsHeapFactory` with `mode == FACTORY_TMP`: its head is the linked TMP `ErlHeapFragment` list.
+/// `'a` borrows a block the caller gave `erts_factory_tmp_init`.
 // Port of erts/emulator/beam/erl_message.c:1346-1357, 1371-1440, 1543-1627, OTP-29.1.1.
-pub struct TemporaryHeapFactory {
+pub struct TemporaryHeapFactory<'a> {
     heap_frags: *mut ErlHeapFragment,
     hp: *mut u64,
     hp_end: *mut u64,
     alloc_type: ErtsAlcType,
-    buffer: Option<AllocBlock>,
+    /// The `erts_alloc`ed initial block, freed with the factory.
+    _owned_block: Option<AllocBlock>,
     off_heap_saved: ErlOffHeap,
+    borrowed_block: PhantomData<&'a mut [MaybeUninit<u64>]>,
 }
 
-impl Default for TemporaryHeapFactory {
+impl Default for TemporaryHeapFactory<'_> {
     fn default() -> Self {
-        Self {
-            heap_frags: std::ptr::null_mut(),
-            hp: std::ptr::null_mut(),
-            hp_end: std::ptr::null_mut(),
-            alloc_type: ErtsAlcType::TMP,
-            buffer: None,
-            off_heap_saved: ErlOffHeap::default(),
-        }
+        Self::init(std::ptr::null_mut(), 0, ErtsAlcType::TMP, None)
     }
 }
 
-impl TemporaryHeapFactory {
+impl<'a> TemporaryHeapFactory<'a> {
     /// `erts_factory_tmp_init(factory, NULL, 0, ERTS_ALC_T_TMP)`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Initialize the temporary driver heap used solely for tracing delivery to a dead pid.
-    // Port of erts/emulator/beam/io.c:5898 and erl_message.c:1346 (erts_factory_tmp_init),
-    // OTP-29.1.1.
-    pub fn with_driver_buffer(words: usize) -> Self {
-        let mut buffer =
-            AllocBlock::new(ErtsAlcType::DRIVER, words).expect("erts_alloc ERTS_ALC_T_DRIVER");
+    /// `erts_factory_tmp_init(factory, hp, size, atype)` over a block of the caller (a stack
+    /// `TmpHeap`).
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_tmp_init), OTP-29.1.1.
+    pub fn tmp_init(block: &'a mut [MaybeUninit<u64>], alloc_type: ErtsAlcType) -> Self {
+        let hp = block.as_mut_ptr().cast::<u64>();
+        Self::init(hp, block.len(), alloc_type, None)
+    }
+
+    /// `erts_factory_tmp_init(factory, erts_alloc(atype, words), words, atype)`, the block
+    /// freed with the factory.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_tmp_init) and its callers in io.c
+    // (driver_deliver_term), dist.c (erts_net_message) and external.c
+    // (transcode_decode_ctl_msg), OTP-29.1.1.
+    pub fn with_alloc_block(words: usize, alloc_type: ErtsAlcType) -> Self {
+        let mut buffer = AllocBlock::new(alloc_type, words).expect("erts_alloc of a factory block");
         let hp = buffer.as_mut_ptr();
+        Self::init(hp, words, alloc_type, Some(buffer))
+    }
+
+    fn init(
+        hp: *mut u64,
+        words: usize,
+        alloc_type: ErtsAlcType,
+        buffer: Option<AllocBlock>,
+    ) -> Self {
         Self {
             heap_frags: std::ptr::null_mut(),
             hp,
             hp_end: hp.wrapping_add(words),
-            alloc_type: ErtsAlcType::DRIVER,
-            buffer: Some(buffer),
+            alloc_type,
+            _owned_block: buffer,
             off_heap_saved: ErlOffHeap::default(),
+            borrowed_block: PhantomData,
         }
     }
 
@@ -294,46 +296,30 @@ impl TemporaryHeapFactory {
         self.hp_end = fragment.mem().wrapping_add(size);
         fragment.mem()
     }
-
-    fn produce_fragment_only(&mut self, need: usize, extra: usize) -> *mut u64 {
-        if let Some(fragment) = HeapFrag::from_ptr(self.heap_frags) {
-            let mem = fragment.mem();
-            assert!((self.hp as usize) >= (mem as usize));
-            assert!((self.hp as usize) <= (self.hp_end as usize));
-            assert_eq!(self.hp_end, mem.wrapping_add(fragment.alloc_size()));
-            let used = (self.hp as usize - mem as usize) / std::mem::size_of::<u64>();
-            fragment.set_used_size(used);
-        }
-        let size = need
-            .checked_add(extra)
-            .expect("erts temporary heap fragment size");
-        let fragment = HeapFrag::new_tmp_buffer(size, size, self.alloc_type);
-        fragment.set_next(self.heap_frags);
-        self.heap_frags = fragment.as_ptr();
-        self.hp = fragment.mem().wrapping_add(need);
-        self.hp_end = fragment.mem().wrapping_add(size);
-        fragment.mem()
-    }
-
-    fn current(&self) -> Option<HeapFrag> {
-        HeapFrag::from_ptr(self.heap_frags)
-    }
 }
 
-impl Drop for TemporaryHeapFactory {
+impl Drop for TemporaryHeapFactory<'_> {
     fn drop(&mut self) {
         crate::gc::release_off_heap_chain(self.off_heap_saved.first);
-        // `erts_factory_undo` cleans each fragment's off-heap chain before ERTS_ALC_T_TMP free.
+        // `erts_factory_undo`: `ASSERT(bp->off_heap.first == NULL)` for every fragment.
         while let Some(fragment) = HeapFrag::from_ptr(self.heap_frags) {
             self.heap_frags = fragment.next();
-            crate::gc::release_off_heap_chain(fragment.off_heap_first());
-            fragment.set_off_heap_first(0);
+            debug_assert!(!fragment.has_off_heap());
             fragment.free_tmp_buffer(self.alloc_type);
         }
     }
 }
 
-impl HeapAlloc for TemporaryHeapFactory {
+impl HeapAlloc for TemporaryHeapFactory<'_> {
+    // `factory->hp` moves back inside the current block.
+    // Port of erts/emulator/beam/erl_message.c (erts_reserve_heap__, FACTORY_TMP), OTP-29.1.1.
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.hp, endp);
+            self.hp = ptr;
+        }
+    }
+
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         Some(self.produce(words, 200))
     }
@@ -350,10 +336,6 @@ impl HeapAlloc for TemporaryHeapFactory {
         Some(self.produce(words, extra))
     }
 
-    fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
-        Some(self.produce_fragment_only(words, 512))
-    }
-
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
         drop(binary);
     }
@@ -365,26 +347,14 @@ impl HeapAlloc for TemporaryHeapFactory {
         overhead_words: u64,
         owner: Option<OwnedBinaryRef>,
     ) {
-        if self.buffer.is_some() {
-            let ohp = &mut self.off_heap_saved;
-            crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
-            ohp.first = bin_ref.addr();
-            if let Some(owner) = owner {
-                owner.transfer_to_bin_ref(bin_ref);
-            }
-            ohp.overhead = ohp.overhead.saturating_add(overhead_words);
-            return;
-        }
-        let fragment = self
-            .current()
-            .expect("temporary BinRef follows its allocation");
-        let next = fragment.off_heap_first();
-        crate::heap::store(bin_ref.wrapping_add(2), next as u64);
-        fragment.set_off_heap_first(bin_ref as usize);
+        // `factory->off_heap = &factory->off_heap_saved`: the fragments have none.
+        let ohp = &mut self.off_heap_saved;
+        crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
+        ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
             owner.transfer_to_bin_ref(bin_ref);
         }
-        fragment.set_off_heap_overhead(fragment.off_heap_overhead().saturating_add(overhead_words));
+        ohp.overhead = ohp.overhead.saturating_add(overhead_words);
     }
 
     fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
@@ -396,32 +366,12 @@ impl HeapAlloc for TemporaryHeapFactory {
     }
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        if self.buffer.is_some() {
-            crate::heap::link_node_thing(&mut self.off_heap_saved.first, thing, node);
-            return;
-        }
-        let fragment = self
-            .current()
-            .expect("temporary node follows its allocation");
-        let mut first = fragment.off_heap_first();
-        crate::heap::link_node_thing(&mut first, thing, node);
-        fragment.set_off_heap_first(first);
+        crate::heap::link_node_thing(&mut self.off_heap_saved.first, thing, node);
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
-        if self.buffer.is_some() {
-            let ohp = &mut self.off_heap_saved;
-            crate::heap::link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
-            return;
-        }
-        let fragment = self
-            .current()
-            .expect("temporary magic ref follows its allocation");
-        let mut first = fragment.off_heap_first();
-        let mut overhead = fragment.off_heap_overhead();
-        crate::heap::link_magic_thing(&mut first, &mut overhead, thing, owner);
-        fragment.set_off_heap_first(first);
-        fragment.set_off_heap_overhead(overhead);
+        let ohp = &mut self.off_heap_saved;
+        crate::heap::link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {

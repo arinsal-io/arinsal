@@ -104,46 +104,6 @@ pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity:
     crate::beam_common::erts_hibernate(p, &mut registers.x_reg_array, arity);
 }
 
-/// Implements the x86 BeamAsm `apply` C ABI through the shared apply resolver.
-// Port of erts/emulator/beam/beam_common.c:1434-1527 (`apply`), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn apply(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    return_ip: *const core::ffi::c_void,
-    stack_offset: u64,
-) -> *const arinsal_term::ExportEntry {
-    let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    crate::native_helpers::resolve_apply(p, registers, return_ip as usize as u64, stack_offset)
-        .map_or(core::ptr::null(), core::ptr::from_ref)
-}
-
-/// Implements the x86 BeamAsm fixed-arity apply C ABI through the shared resolver.
-// Port of erts/emulator/beam/beam_common.c:1529-1566 (`fixed_apply`), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn fixed_apply(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    arity: u64,
-    return_ip: *const core::ffi::c_void,
-    stack_offset: u64,
-) -> *const arinsal_term::ExportEntry {
-    let Ok(arity) = usize::try_from(arity) else {
-        return core::ptr::null();
-    };
-    let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    crate::native_helpers::resolve_fixed_apply(
-        p,
-        registers,
-        arity,
-        return_ip as usize as u64,
-        stack_offset,
-    )
-    .map_or(core::ptr::null(), core::ptr::from_ref)
-}
-
 /// Reads a caller-owned word at `index`.
 pub(crate) fn read_word(words: *const u64, index: usize) -> u64 {
     // SAFETY: generated BeamAsm operations pass aligned operand, X-register, or stack arrays;

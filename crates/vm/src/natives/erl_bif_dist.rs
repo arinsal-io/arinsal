@@ -195,8 +195,8 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         }
         _ => return badarg(p),
     }
-    let id = crate::unique::next_ref_id();
-    let reference = crate::signals::reference(p, id);
+    // Port of erts/emulator/beam/dist.c:6070 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
     let result = if kind == "spawn_opt" {
         crate::natives::proc::make_tuple(
             p,

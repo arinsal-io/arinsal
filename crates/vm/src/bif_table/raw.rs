@@ -4,8 +4,6 @@
 //! Port of erts/emulator/beam/erl_bif_table.c (`bif_table[].f`), OTP-29.1.1.
 
 use arinsal_spec::erl_bif_table::{BIF_SIZE, Bif, BifEntry};
-use arinsal_term::ExportEntry;
-use std::sync::OnceLock;
 
 use super::{bif_functions, bif_implementations, predefined_atom};
 
@@ -17,12 +15,6 @@ pub(crate) static BIF_TABLE: [BifEntry; BIF_SIZE] = {
     let functions = bif_functions(implementations);
     arinsal_spec::bif_entries!(predefined_atom, functions, implementations)
 };
-
-/// Hidden exports installed in BIF table order at boot.
-// SAFETY: this is the unique definition of the symbol declared by BeamJIT with the same type.
-#[unsafe(export_name = "bif_trap_exports__")]
-pub(super) static BIF_TRAP_EXPORTS: [OnceLock<ExportEntry>; BIF_SIZE] =
-    [const { OnceLock::new() }; BIF_SIZE];
 
 /// The [`Bif`] whose address is `address`.
 ///

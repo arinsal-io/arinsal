@@ -91,16 +91,13 @@ fn emit_apply_common(
     }
 }
 
-/// `apply3_mfa` (instr_call.cpp): the MFA an `apply` that cannot resolve its target raises
-/// with.
-fn apply3_mfa() -> &'static crate::bif::ErtsCodeMfa {
-    static APPLY3_MFA: std::sync::OnceLock<crate::bif::ErtsCodeMfa> = std::sync::OnceLock::new();
-    APPLY3_MFA.get_or_init(|| crate::bif::ErtsCodeMfa {
-        module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-        function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
-        arity: 3,
-    })
-}
+/// `apply3_mfa`: the MFA an `apply` that cannot resolve its target raises with.
+// Port of erts/emulator/beam/jit/arm/instr_call.cpp:210 (apply3_mfa), OTP-29.1.1.
+static APPLY3_MFA: crate::bif::ErtsCodeMfa = crate::bif::ErtsCodeMfa {
+    module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
+    function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
+    arity: 3,
+};
 
 const APPLY_UPDATE: Update = Update::HEAP_ALLOC
     .union(Update::REDUCTIONS)
@@ -139,7 +136,7 @@ impl BeamModuleAssembler {
         // Any number of X registers can be live at this point.
         emit_leave_runtime(&mut self.code, 6, APPLY_UPDATE)?;
         self.code.cbnz(Gpr::x(0), dispatch)?;
-        self.emit_raise_exception(entry, apply3_mfa())?;
+        self.emit_raise_exception(entry, &APPLY3_MFA)?;
         self.code.bind(dispatch)?;
         Ok(())
     }
@@ -150,9 +147,6 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:264-300 (emit_fixed_apply),
     // OTP-29.1.1.
     fn emit_fixed_apply(&mut self, arity: u32, include_i: bool) -> Result<(), ModuleError> {
-        if arity > 255 {
-            return Err(ModuleError::InvalidOperand("apply arity exceeds 255"));
-        }
         let dispatch = self.code.new_label();
         let entry = self.code.new_label();
         self.code.bind(entry)?;
@@ -173,7 +167,7 @@ impl BeamModuleAssembler {
         // All X registers are reloaded in case there has been an error.
         emit_leave_runtime(&mut self.code, 6, APPLY_UPDATE)?;
         self.code.cbnz(Gpr::x(0), dispatch)?;
-        self.emit_raise_exception(entry, apply3_mfa())?;
+        self.emit_raise_exception(entry, &APPLY3_MFA)?;
         self.code.bind(dispatch)?;
         Ok(())
     }

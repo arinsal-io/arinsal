@@ -494,6 +494,24 @@ fn parses_jpperf_flags() {
 
     let bad = parse(&["erl", "+JPperf", "bogus"], &env);
     assert!(matches!(bad, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JPperf")));
+
+    let dir = parse(&["erl", "+JPperfdirectory", "/var/tmp"], &env).unwrap();
+    assert_eq!(dir.emulator.jit_perf_directory.as_deref(), Some("/var/tmp"));
+    assert!(dir.emulator.ignored.is_empty());
+
+    assert!(!default.emulator.jit_single_map);
+    let single_on = parse(&["erl", "+JMsingle", "true"], &env).unwrap();
+    assert!(single_on.emulator.jit_single_map);
+    let single_inline = parse(&["erl", "+JMsingletrue"], &env).unwrap();
+    assert!(single_inline.emulator.jit_single_map);
+    let single_off = parse(&["erl", "+JMsingle", "true", "+JMsingle", "false"], &env).unwrap();
+    assert!(!single_off.emulator.jit_single_map);
+    let bad_single = parse(&["erl", "+JMsingle", "bogus"], &env);
+    assert!(
+        matches!(bad_single, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JMsingle"))
+    );
+    let bad_jm = parse(&["erl", "+JMfoo"], &env);
+    assert!(matches!(bad_jm, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JM")));
 }
 
 #[test]

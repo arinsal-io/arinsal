@@ -457,8 +457,7 @@ pub(super) fn unlink_external(
     dep: &node_tables::DistEntryRef,
     target: Term,
 ) -> Term {
-    let id = p.process().next_ref();
-    let (connection_id, was_priority) = {
+    let (id, connection_id, was_priority) = {
         let Some(mut link) = p.links_mut().get_external_mut(target) else {
             return Term::atom(arinsal_term::atoms::TRUE);
         };
@@ -467,11 +466,15 @@ pub(super) fn unlink_external(
         }
         let was_priority = link.view().is_priority();
         link.set_priority(false);
-        link.set_unlinking(id);
-        (
-            link.view().external_dist().map(|dist| dist.connection_id),
-            was_priority,
-        )
+        let connection_id = link.view().external_dist().map(|dist| dist.connection_id);
+        // Port of erts/emulator/beam/bif.c:1320 (unlink_1, erts_proc_sig_new_unlink_id),
+        // OTP-29.1.1.
+        let id = crate::process::erts_proc_sig_new_unlink_id(&mut p.heap_mut().abi.uniq);
+        p.links_mut()
+            .get_external_mut(target)
+            .expect("external link checked under MAIN")
+            .set_unlinking(id);
+        (id, connection_id, was_priority)
     };
     // Port of bif.c:1318 (unlink_clear_prio): the process stops accepting priority link
     // messages as soon as unlink starts, before the unlink acknowledgement.

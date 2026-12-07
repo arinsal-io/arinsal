@@ -275,8 +275,11 @@ impl Port {
         let Some(pid) = termspec::pid_data(process) else {
             return 1;
         };
+        // Port of erts/emulator/beam/io.c:7017 (do_driver_monitor_process):
         // erts_make_ref_in_buffer; erts_ref_to_driver_monitor copies its numbers.
-        let id = arinsal_erts_process::unique::next_ref_id();
+        let mut refn = [0; 3];
+        arinsal_erts_process::unique::erts_make_ref_in_array(&mut refn);
+        let id = arinsal_erts_process::unique::ordinary_ref_key(refn);
         if !crate::port::io::monitor_process(self, pid, id) {
             return 1;
         }

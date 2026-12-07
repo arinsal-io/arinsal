@@ -15,7 +15,8 @@ id(X) -> X.
 run() ->
     [{K, st(K)} || K <- [apply3, apply2, funlast, applyfixed, fixedmf, extlast, applybif,
                          applyfunbif, funbif, self_ext_last, fixederr, fixedexit, fixedthrow,
-                         funerr, applyfunerr, apply3throw, apply2_arith, apply3_badarg,
+                         funerr, applyfunerr, apply3throw, apply3exit, apply3error2, apply3error3,
+                         nestederr, fixederr2, apply2_arith, apply3_badarg,
                          funlast_badarg, fixedbad, apply3bad, apply2badlist]].
 %% Failures of the fun call itself in tail position.
 run_jit() -> [{K, st(K)} || K <- [funbadarity, funbadfun]].
@@ -40,6 +41,11 @@ inner(fixedthrow) -> Z = id(1), _ = Z, M = id(erlang), M:throw(oops);
 inner(funerr) -> Z = id(1), _ = Z, F = id(fun erlang:error/1), F(oops);
 inner(applyfunerr) -> Z = id(1), _ = Z, erlang:apply(fun erlang:error/1, id([oops]));
 inner(apply3throw) -> Z = id(1), _ = Z, erlang:apply(erlang, throw, id([oops]));
+inner(apply3exit) -> Z = id(1), _ = Z, erlang:apply(erlang, exit, id([oops]));
+inner(apply3error2) -> Z = id(1), _ = Z, erlang:apply(erlang, error, id([oops, none]));
+inner(apply3error3) -> Z = id(1), _ = Z, erlang:apply(erlang, error, id([oops, none, []]));
+inner(nestederr) -> Z = id(1), _ = Z, erlang:apply(erlang, apply, id([erlang, error, [oops]]));
+inner(fixederr2) -> Z = id(1), _ = Z, M = id(erlang), M:error(oops, none);
 inner(apply2_arith) -> Z = id(1), _ = Z, erlang:apply(fun erlang:'-'/2, id([a, 1]));
 inner(apply3_badarg) -> Z = id(1), _ = Z, erlang:apply(erlang, length, id([a]));
 inner(funlast_badarg) -> Z = id(1), _ = Z, F = id(fun erlang:length/1), F(a);

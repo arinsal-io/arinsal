@@ -263,6 +263,8 @@ pub struct BeamGlobalAssembler {
     /// The `offsetof` values of the VM's `Process` the fragments compile in.
     pub(super) offsets: ProcessOffsets,
     memory: Option<CodeMemory>,
+    /// Exact byte size of the emitted global code image (`code.code_size()`).
+    code_size: usize,
     /// The offset of every bound label in `memory`, indexed by [`GlobalLabels`].
     ptrs: Vec<Option<usize>>,
 }
@@ -281,6 +283,7 @@ impl BeamGlobalAssembler {
             labels,
             offsets,
             memory: None,
+            code_size: 0,
             ptrs: Vec::new(),
         };
         ga.emit_garbage_collect()?;
@@ -360,8 +363,43 @@ impl BeamGlobalAssembler {
             );
             let _ = std::fs::write(directory.join("fragments.map"), map);
         }
+        self.code_size = size;
         self.memory = Some(memory);
         Ok(())
+    }
+
+    /// The `AsmRange`s of the emitted global fragments after codegen: `(start, stop,
+    /// fragment_name)` with executable addresses in code order up to `base + code_size`.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:65-88 (the `ranges` loop and
+    // `beamasm_metadata_insert("global", ...)`), OTP-29.1.1.
+    pub fn metadata_ranges(&self) -> Vec<(usize, usize, &'static str)> {
+        let Some(memory) = self.memory.as_ref() else {
+            return Vec::new();
+        };
+        let base = memory.as_ptr() as usize;
+        let end = base + self.code_size;
+        let mut starts: Vec<(usize, &'static str)> = GLOBAL_LABELS
+            .iter()
+            .filter(|label| {
+                !matches!(
+                    label,
+                    GlobalLabels::ContextSwitch
+                        | GlobalLabels::ContextSwitchSimplified
+                        | GlobalLabels::DoSchedule
+                        | GlobalLabels::ILineBreakpointCleanup
+                )
+            })
+            .filter_map(|&label| Some((self.get_ptr(label)?, label.erts_name())))
+            .collect();
+        starts.sort_unstable_by_key(|&(start, _)| start);
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, name))| {
+                let stop = starts.get(i + 1).map_or(end, |next| next.0);
+                (start, stop, name)
+            })
+            .collect()
     }
 
     /// `get_<fragment>()`: the address of a fragment's label, if the fragment is emitted.
@@ -1113,6 +1151,7 @@ mod tests {
                 def_arg_reg5: 184,
             },
             memory: None,
+            code_size: 0,
             ptrs: Vec::new(),
         };
 

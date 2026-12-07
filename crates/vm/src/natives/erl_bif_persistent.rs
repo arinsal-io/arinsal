@@ -585,18 +585,8 @@ fn table_updater(data: *mut ()) {
 // Port of erl_bif_persistent.c (scheduled_deleter, delete_tuple) and beam_bif_load.c
 // (erts_queue_release_literals with c_p == NULL).
 fn scheduled_deleter(data: *mut ()) {
-    let literals = raw::delete_ready(data);
-    if literals != 0 {
-        crate::erts_get_scheduler_data(|esdp| {
-            let Some(collector) = crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR.get() else {
-                return;
-            };
-            for _ in 0..literals {
-                let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
-                let _ = crate::erts_queue_system_message(esdp, collector, message);
-            }
-        })
-        .expect("persistent-term delete op runs on a scheduler");
+    for _ in 0..raw::delete_ready(data) {
+        crate::natives::code::notify_release_literals(None);
     }
 }
 

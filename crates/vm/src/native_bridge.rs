@@ -22,15 +22,14 @@ fn perf_map_file() -> Option<&'static File> {
 fn open_perf_map() -> Option<File> {
     let flags = arinsal_args::active_emulator_flags();
     let enabled = (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_MAP) != 0;
-    let mut directory = PathBuf::from("/tmp");
-    for flag in &flags.ignored {
-        if let ("+JPperfdirectory", Some(path)) = (flag.name.as_str(), flag.value.as_deref()) {
-            directory = PathBuf::from(path);
-        }
-    }
     if !enabled {
         return None;
     }
+    let directory = flags
+        .jit_perf_directory
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     let path = std::env::var_os("ERL_SYM_MAP_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| directory.join(format!("perf-{}.map", std::process::id())));
@@ -53,9 +52,24 @@ fn perf_map_enabled() -> bool {
     perf_map_file().is_some()
 }
 
+/// Records the global fragment ranges (`$global::<fragment>`) in the perf map.
+// Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:500-507,577-593
+// (JitPerfMap::update, beamasm_metadata_insert) and
+// erts/emulator/beam/jit/x86/beam_asm_global.cpp:65-90, OTP-29.1.1.
+pub(crate) fn beamasm_metadata_insert_global(ranges: &[(usize, usize, &str)]) {
+    let Some(mut file) = perf_map_file() else {
+        return;
+    };
+    let _held = Pin::static_ref(&PERF_MUTEX).lock();
+    for &(start, stop, name) in ranges {
+        let _ = writeln!(file, "{start:#x} {:x} $global::{name}", stop - start);
+    }
+    let _ = file.flush();
+}
+
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:535-552 (JitPerfSupport::update), OTP-29.1.1:
 // one line per function of the module's code header.
-fn update_perf_map(code_hdr: usize, code_end: usize) {
+pub(crate) fn update_perf_map(code_hdr: usize, code_end: usize) {
     let Some(mut file) = perf_map_file() else {
         return;
     };

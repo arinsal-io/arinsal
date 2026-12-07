@@ -1,9 +1,10 @@
 mod common;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_maps::{
-    flatmap_next, from_list, from_pairs, get, iter, merge, put, remove, take, update,
+    erts_internal_map_next_3, flatmap_next, from_list, from_pairs, get, iter, merge, put, remove,
+    take, update,
 };
-use arinsal_term::{Term, VecHeap, internal_hash};
+use arinsal_term::{Term, VecHeap, atoms, internal_hash};
 use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::process::Command;
@@ -410,4 +411,211 @@ fn take_and_flatmap_next_vs_erl() {
 
 fn size_eq(a: Term, b: Term) -> bool {
     arinsal_maps::size(a) == arinsal_maps::size(b)
+}
+
+#[test]
+fn erts_internal_map_next_3_collision_bignum_ordered_and_errors() {
+    common::init_test_runtime();
+    let mut heap = VecHeap::new();
+    let iterator_atom = Term::atom(atoms::ITERATOR);
+    let none_atom = Term::atom(atoms::NONE);
+
+    // 1. Deep 16-level HAMT with a 20-element collision node plus sibling branches.
+    // Stepping with fcalls = 4 (elems = 1) forces both bignum path encoding (depth >= 15)
+    // and collision-node regrow (`elems < sz` on a >16-entry collision tuple).
+    let mut entries = Vec::new();
+    for k in 1_i64..=20 {
+        entries.push((0xfedc_ba98_7654_3210_u64, small(k), small(k * 10)));
+    }
+    // Diverges at level 15 (top nibble 0xe vs 0xf) to exercise bignum path continuations.
+    entries.push((0xeedc_ba98_7654_3210_u64, small(21), small(210)));
+    entries.push((0x0000_0000_0000_0001_u64, small(100), small(1000)));
+    entries.push((0x0000_0000_0000_000f_u64, small(200), small(2000)));
+
+    let mut leaves = arinsal_term::hashmap_leaves_hashed(&entries, &mut heap);
+    let deep_map =
+        arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap).unwrap();
+    assert!(deep_map.is_hashmap());
+
+    // List mode with fcalls = 4 per call (elems = 1, regrows to 20 at collision node).
+    let mut path = small(0);
+    let mut acc = Term::NIL;
+    let mut saw_bignum_path = false;
+    let mut steps = 0usize;
+    loop {
+        let mut fcalls = 4;
+        let res = erts_internal_map_next_3(&mut heap, &mut fcalls, [path, deep_map, acc])
+            .expect("valid deep HAMT list step");
+        steps += 1;
+        // Check whether res is `[NextPath, Map | Acc]` (continuation) or final list of `{K, V}`.
+        let owned = arinsal_term::to_owned(res).unwrap();
+        let O::List { elems, tail } = &owned else {
+            panic!("expected list from map_next list mode");
+        };
+        assert_eq!(**tail, O::Nil);
+        if elems.len() >= 2 && matches!(elems[0], O::Int(_) | O::BigInt(_)) {
+            if matches!(elems[0], O::BigInt(_))
+                || matches!(elems[0], O::Int(v) if v > arinsal_term::MAX_SMALL)
+            {
+                saw_bignum_path = true;
+            }
+            path = arinsal_term::from_owned(&elems[0], &mut heap).unwrap();
+            let rest_list = O::list(elems[2..].to_vec());
+            acc = arinsal_term::from_owned(&rest_list, &mut heap).unwrap();
+        } else {
+            assert_eq!(elems.len(), entries.len());
+            break;
+        }
+        assert!(steps < 64, "too many list-mode steps");
+    }
+    assert!(
+        saw_bignum_path,
+        "expected depth-16 continuation to produce a bignum path"
+    );
+
+    // Iterator mode with fcalls = 4 per call on the same deep collision HAMT.
+    let mut iter_pairs = Vec::new();
+    let mut path = small(0);
+    let mut saw_iter_bignum = false;
+    let mut steps = 0usize;
+    loop {
+        let mut fcalls = 4;
+        let res = erts_internal_map_next_3(&mut heap, &mut fcalls, [path, deep_map, iterator_atom])
+            .expect("valid deep HAMT iterator step");
+        steps += 1;
+        let owned = arinsal_term::to_owned(res).unwrap();
+        let mut cur = &owned;
+        let mut done = false;
+        loop {
+            match cur {
+                O::Atom(s) if s == "none" => {
+                    done = true;
+                    break;
+                }
+                O::Tuple(fields) => {
+                    assert_eq!(fields.len(), 3);
+                    let O::Int(k) = fields[0] else {
+                        panic!("expected int key");
+                    };
+                    let O::Int(v) = fields[1] else {
+                        panic!("expected int value");
+                    };
+                    iter_pairs.push((k, v));
+                    cur = &fields[2];
+                }
+                O::List { elems, .. } => {
+                    assert_eq!(elems.len(), 1);
+                    if matches!(elems[0], O::BigInt(_))
+                        || matches!(elems[0], O::Int(v) if v > arinsal_term::MAX_SMALL)
+                    {
+                        saw_iter_bignum = true;
+                    }
+                    path = arinsal_term::from_owned(&elems[0], &mut heap).unwrap();
+                    break;
+                }
+                other => panic!("unexpected iterator term: {other:?}"),
+            }
+        }
+        if done {
+            break;
+        }
+        assert!(steps < 64, "too many iterator-mode steps");
+    }
+    assert!(
+        saw_iter_bignum,
+        "expected depth-16 iterator continuation to produce a bignum path"
+    );
+    assert_eq!(iter_pairs.len(), entries.len());
+    let mut sorted = iter_pairs.clone();
+    sorted.sort_unstable();
+    let mut expected_pairs: Vec<(i64, i64)> = entries
+        .iter()
+        .map(|(_, k, v)| (k.as_small().unwrap(), v.as_small().unwrap()))
+        .collect();
+    expected_pairs.sort_unstable();
+    assert_eq!(sorted, expected_pairs);
+
+    // 2. Ordered iterator mode: chunking, completion, missing key, and improper list tail.
+    let flat = from_pairs(
+        &[
+            (small(1), small(10)),
+            (small(2), small(20)),
+            (small(3), small(30)),
+        ],
+        &mut heap,
+    );
+    let key_list = {
+        let mut b = arinsal_term::TermBuilder::new(&mut heap);
+        let t = b.cons(small(3), Term::NIL);
+        let t = b.cons(small(2), t);
+        b.cons(small(1), t)
+    };
+    let mut fcalls = 64; // 64 / 32 = 2 elements per call
+    let step1 = erts_internal_map_next_3(&mut heap, &mut fcalls, [key_list, flat, iterator_atom])
+        .expect("ordered step 1");
+    assert_eq!(fcalls, 0);
+    let owned1 = arinsal_term::to_owned(step1).unwrap();
+    let O::Tuple(t1) = &owned1 else {
+        panic!("expected 3-tuple");
+    };
+    assert_eq!((&t1[0], &t1[1]), (&O::Int(1), &O::Int(10)));
+    let O::Tuple(t2) = &t1[2] else {
+        panic!("expected nested 3-tuple");
+    };
+    assert_eq!((&t2[0], &t2[1]), (&O::Int(2), &O::Int(20)));
+    let O::List { elems, .. } = &t2[2] else {
+        panic!("expected continuation cons");
+    };
+    let rem_keys = arinsal_term::from_owned(&elems[0], &mut heap).unwrap();
+
+    let mut fcalls = 100;
+    let step2 = erts_internal_map_next_3(&mut heap, &mut fcalls, [rem_keys, flat, iterator_atom])
+        .expect("ordered step 2");
+    assert_eq!(fcalls, 100 - 32);
+    assert_eq!(
+        arinsal_term::to_owned(step2).unwrap(),
+        O::tuple(vec![O::Int(3), O::Int(30), O::Atom("none".into())])
+    );
+
+    // Missing key and improper tail return None without touching fcalls.
+    let missing = arinsal_term::TermBuilder::new(&mut heap).cons(small(99), Term::NIL);
+    let mut fcalls = 100;
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [missing, flat, iterator_atom]),
+        None
+    );
+    assert_eq!(fcalls, 100);
+
+    let improper = arinsal_term::TermBuilder::new(&mut heap).cons(small(1), small(2));
+    let mut fcalls = 100;
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [improper, flat, iterator_atom]),
+        None
+    );
+    assert_eq!(fcalls, 100);
+
+    // 3. Error cases: non-map, bad mode, negative bignum path, out-of-range flatmap path.
+    let neg_big = arinsal_term::TermBuilder::new(&mut heap).int_from_i128(-(1_i128 << 70));
+    let mut fcalls = 4000;
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [small(0), small(1), Term::NIL]),
+        None
+    );
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [small(0), flat, none_atom]),
+        None
+    );
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [small(4), flat, Term::NIL]),
+        None
+    );
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [small(-1), flat, Term::NIL]),
+        None
+    );
+    assert_eq!(
+        erts_internal_map_next_3(&mut heap, &mut fcalls, [neg_big, deep_map, Term::NIL]),
+        None
+    );
+    assert_eq!(fcalls, 4000);
 }

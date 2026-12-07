@@ -67,27 +67,27 @@ fn built(
 ) -> Term {
     f(&mut TermBuilder::new(&mut e.heap)).unwrap_or_else(|_| enif_make_badarg(e))
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_priv_data(e: *mut ErlNifEnv) -> *mut c_void {
     // Port of erts/emulator/beam/erl_nif.c (enif_priv_data), OTP-29.1.1.
     env(e).module_nif().expect("a module NIF").priv_data()
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_alloc(n: usize) -> *mut c_void {
     // Port of erts/emulator/beam/erl_nif.c (enif_alloc: erts_alloc_fnf ERTS_ALC_T_NIF), OTP-29.1.1.
     arinsal_alloc::typed::driver_alloc(n).cast()
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_realloc(p: *mut c_void, n: usize) -> *mut c_void {
     arinsal_alloc::typed::driver_realloc(p.cast(), n).cast()
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_free(p: *mut c_void) {
     arinsal_alloc::typed::driver_free(p.cast());
 }
 
 macro_rules! is_kind { ($name:ident, $($pat:pat_param)|+) => {
-    #[unsafe(no_mangle)] pub extern "C" fn $name(_: *mut ErlNifEnv, t: Term) -> c_int { i32::from(matches!(t.classify(), $($pat)|+)) }
+    #[inline(never)] pub extern "C" fn $name(_: *mut ErlNifEnv, t: Term) -> c_int { i32::from(matches!(t.classify(), $($pat)|+)) }
 }; }
 is_kind!(enif_is_atom, TermKind::Atom);
 is_kind!(enif_is_ref, TermKind::Ref);
@@ -98,27 +98,27 @@ is_kind!(enif_is_map, TermKind::Map);
 is_kind!(enif_is_tuple, TermKind::Tuple);
 is_kind!(enif_is_number, TermKind::Number);
 is_kind!(enif_is_list, TermKind::List | TermKind::Nil);
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_is_empty_list(_: *mut ErlNifEnv, t: Term) -> c_int {
     i32::from(t == Term::NIL)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_is_binary(_: *mut ErlNifEnv, t: Term) -> c_int {
     // Port of erts/emulator/beam/erl_nif.c:1248-1251 (enif_is_binary), OTP-29.1.1:
     // `is_bitstring(term) && TAIL_BITS(bitstring_size(term)) == 0`. An unaligned
     // sub-binary whose size is a whole number of bytes is still a binary.
     i32::from(binary_view(t).is_some_and(|view| view.bit_len().is_multiple_of(8)))
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_is_identical(a: Term, b: Term) -> c_int {
     i32::from(exact_eq(a, b))
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_compare(a: Term, b: Term) -> c_int {
     // Port of erts/emulator/beam/erl_nif.c (enif_compare), OTP-29.1.1.
     cmp(a, b).signum() as c_int
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_hash(kind: c_int, t: Term, salt: u64) -> u64 {
     match kind {
         1 => internal_salted_hash(t, salt),
@@ -126,11 +126,11 @@ pub extern "C" fn enif_hash(kind: c_int, t: Term, salt: u64) -> u64 {
         _ => 0,
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_term_size(t: Term) -> usize {
     size_object(t) * size_of::<u64>()
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_term_type(_: *mut ErlNifEnv, t: Term) -> c_int {
     match t.classify() {
         TermKind::Atom => 1,
@@ -149,7 +149,7 @@ pub extern "C" fn enif_term_type(_: *mut ErlNifEnv, t: Term) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_long(_: *mut ErlNifEnv, t: Term, out: *mut c_long) -> c_int {
     if let Some(n) = integer(t).and_then(|n| c_long::try_from(n).ok()) {
         if !out.is_null() {
@@ -160,7 +160,7 @@ pub extern "C" fn enif_get_long(_: *mut ErlNifEnv, t: Term, out: *mut c_long) ->
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_int(_: *mut ErlNifEnv, t: Term, out: *mut c_int) -> c_int {
     if let Some(n) = integer(t).and_then(|n| c_int::try_from(n).ok()) {
         if !out.is_null() {
@@ -171,7 +171,7 @@ pub extern "C" fn enif_get_int(_: *mut ErlNifEnv, t: Term, out: *mut c_int) -> c
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_ulong(_: *mut ErlNifEnv, t: Term, out: *mut c_ulong) -> c_int {
     if let Some(n) = integer(t).and_then(|n| c_ulong::try_from(n).ok()) {
         if !out.is_null() {
@@ -182,7 +182,7 @@ pub extern "C" fn enif_get_ulong(_: *mut ErlNifEnv, t: Term, out: *mut c_ulong) 
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_uint(_: *mut ErlNifEnv, t: Term, out: *mut c_uint) -> c_int {
     if let Some(n) = integer(t).and_then(|n| c_uint::try_from(n).ok()) {
         if !out.is_null() {
@@ -193,7 +193,7 @@ pub extern "C" fn enif_get_uint(_: *mut ErlNifEnv, t: Term, out: *mut c_uint) ->
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_double(_: *mut ErlNifEnv, t: Term, out: *mut f64) -> c_int {
     if let Some(n) =
         // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
@@ -207,39 +207,39 @@ pub extern "C" fn enif_get_double(_: *mut ErlNifEnv, t: Term, out: *mut f64) -> 
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_long(e: *mut ErlNifEnv, n: c_long) -> Term {
     TermBuilder::new(&mut env(e).heap).int_from_i64(n)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_int(e: *mut ErlNifEnv, n: c_int) -> Term {
     enif_make_long(e, n as c_long)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_ulong(e: *mut ErlNifEnv, n: c_ulong) -> Term {
     TermBuilder::new(&mut env(e).heap).int_from_i128(n as i128)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_uint(e: *mut ErlNifEnv, n: c_uint) -> Term {
     enif_make_ulong(e, n as c_ulong)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_int64(e: *mut ErlNifEnv, t: Term, out: *mut i64) -> c_int {
     enif_get_long(e, t, out)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_uint64(e: *mut ErlNifEnv, t: Term, out: *mut u64) -> c_int {
     enif_get_ulong(e, t, out)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_int64(e: *mut ErlNifEnv, n: i64) -> Term {
     enif_make_long(e, n)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_uint64(e: *mut ErlNifEnv, n: u64) -> Term {
     enif_make_ulong(e, n)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_double(e: *mut ErlNifEnv, n: f64) -> Term {
     // Port of erts/emulator/beam/erl_nif.c:2203 (enif_make_double): NaN and infinity raise badarg.
     if !n.is_finite() {
@@ -248,7 +248,7 @@ pub extern "C" fn enif_make_double(e: *mut ErlNifEnv, n: f64) -> Term {
     TermBuilder::new(&mut env(e).heap).float(n)
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_atom(e: *mut ErlNifEnv, name: *const c_char) -> Term {
     if name.is_null() {
         return enif_make_badarg(e);
@@ -257,7 +257,7 @@ pub extern "C" fn enif_make_atom(e: *mut ErlNifEnv, name: *const c_char) -> Term
     let bytes = cstr(name).to_bytes();
     enif_make_atom_len(e, bytes.as_ptr().cast(), bytes.len())
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_atom_len(e: *mut ErlNifEnv, name: *const c_char, len: usize) -> Term {
     if name.is_null() {
         return enif_make_badarg(e);
@@ -272,7 +272,7 @@ pub extern "C" fn enif_make_atom_len(e: *mut ErlNifEnv, name: *const c_char, len
         .map(Term::atom)
         .unwrap_or_else(|_| enif_make_badarg(e))
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_existing_atom(
     e: *mut ErlNifEnv,
     name: *const c_char,
@@ -286,7 +286,7 @@ pub extern "C" fn enif_make_existing_atom(
     let bytes = cstr(name).to_bytes();
     enif_make_existing_atom_len(e, bytes.as_ptr().cast(), bytes.len(), out, enc)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_existing_atom_len(
     _: *mut ErlNifEnv,
     name: *const c_char,
@@ -311,7 +311,7 @@ pub extern "C" fn enif_make_existing_atom_len(
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_new_atom(
     e: *mut ErlNifEnv,
     name: *const c_char,
@@ -325,7 +325,7 @@ pub extern "C" fn enif_make_new_atom(
     let bytes = cstr(name).to_bytes();
     enif_make_new_atom_len(e, bytes.as_ptr().cast(), bytes.len(), out, enc)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_new_atom_len(
     _: *mut ErlNifEnv,
     name: *const c_char,
@@ -350,7 +350,7 @@ pub extern "C" fn enif_make_new_atom_len(
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_atom_length(
     _: *mut ErlNifEnv,
     t: Term,
@@ -365,7 +365,7 @@ pub extern "C" fn enif_get_atom_length(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_atom(
     _: *mut ErlNifEnv,
     t: Term,
@@ -386,7 +386,7 @@ pub extern "C" fn enif_get_atom(
     };
     (bytes.len() + 1) as c_int
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_atom_cache_index(_: *mut ErlNifEnv, t: Term, out: *mut c_uint) -> c_int {
     if let Some(a) = t.as_atom() {
         if !out.is_null() {
@@ -398,12 +398,12 @@ pub extern "C" fn enif_get_atom_cache_index(_: *mut ErlNifEnv, t: Term, out: *mu
     }
 }
 // Port of erts/emulator/beam/external.c:233 (erts_debug_max_atom_out_cache_index).
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_max_atom_cache_index() -> c_uint {
     2038
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_list_cell(
     _: *mut ErlNifEnv,
     t: Term,
@@ -428,7 +428,7 @@ pub extern "C" fn enif_get_list_cell(
         0
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_list_length(_: *mut ErlNifEnv, t: Term, out: *mut c_uint) -> c_int {
     let mut next = t;
     let mut n = 0u32;
@@ -448,7 +448,7 @@ pub extern "C" fn enif_get_list_length(_: *mut ErlNifEnv, t: Term, out: *mut c_u
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_tuple(
     _: *mut ErlNifEnv,
     t: Term,
@@ -468,11 +468,11 @@ pub extern "C" fn enif_get_tuple(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_list_cell(e: *mut ErlNifEnv, h: Term, t: Term) -> Term {
     TermBuilder::new(&mut env(e).heap).cons(h, t)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_list_from_array(
     e: *mut ErlNifEnv,
     arr: *const Term,
@@ -485,7 +485,7 @@ pub extern "C" fn enif_make_list_from_array(
     let items = slice(arr, n as usize);
     TermBuilder::new(&mut env(e).heap).list_from_iter(items.iter().copied())
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_tuple_from_array(
     e: *mut ErlNifEnv,
     arr: *const Term,
@@ -506,7 +506,7 @@ pub extern "C" fn arinsal_nif_tuple(e: *mut ErlNifEnv, arr: *const Term, n: c_ui
 pub extern "C" fn arinsal_nif_list(e: *mut ErlNifEnv, arr: *const Term, n: c_uint) -> Term {
     enif_make_list_from_array(e, arr, n)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_reverse_list(e: *mut ErlNifEnv, mut t: Term, out: *mut Term) -> c_int {
     let mut result = Term::NIL;
     while let Some((h, tail)) =
@@ -524,7 +524,7 @@ pub extern "C" fn enif_make_reverse_list(e: *mut ErlNifEnv, mut t: Term, out: *m
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_string(e: *mut ErlNifEnv, s: *const c_char, enc: c_int) -> Term {
     if s.is_null() {
         return enif_make_badarg(e);
@@ -533,7 +533,7 @@ pub extern "C" fn enif_make_string(e: *mut ErlNifEnv, s: *const c_char, enc: c_i
     let b = cstr(s).to_bytes();
     enif_make_string_len(e, b.as_ptr().cast(), b.len(), enc)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_string_len(
     e: *mut ErlNifEnv,
     s: *const c_char,
@@ -550,7 +550,7 @@ pub extern "C" fn enif_make_string_len(
     };
     TermBuilder::new(&mut env(e).heap).string_to_list(&text)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_string_length(
     _: *mut ErlNifEnv,
     t: Term,
@@ -580,7 +580,7 @@ pub extern "C" fn enif_get_string_length(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_string(
     e: *mut ErlNifEnv,
     t: Term,
@@ -626,11 +626,11 @@ pub extern "C" fn enif_get_string(
         (copy + 1) as c_int
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_copy(e: *mut ErlNifEnv, t: Term) -> Term {
     copy_term(t, &mut env(e).heap)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_ref(e: *mut ErlNifEnv) -> Term {
     Term::local_ref_with_ids(
         &mut env(e).heap,
@@ -639,14 +639,14 @@ pub extern "C" fn enif_make_ref(e: *mut ErlNifEnv) -> Term {
     .unwrap_or_else(|| enif_make_badarg(e))
 }
 // Port of erts/emulator/beam/erl_nif.c:1791-1794 (enif_make_badarg), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_badarg(e: *mut ErlNifEnv) -> Term {
     let bad = Term::atom(global_atoms().get("badarg").expect("preloaded badarg"));
     enif_raise_exception(e, bad)
 }
 // Port of erts/emulator/beam/erl_nif.c:1796-1801 (enif_raise_exception: exception_thrown,
 // `env->proc->fvalue = reason`, BIF_ERROR(env->proc, EXC_ERROR)), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_raise_exception(e: *mut ErlNifEnv, reason: Term) -> Term {
     let env = env(e);
     env.exception_thrown = true;
@@ -656,7 +656,7 @@ pub extern "C" fn enif_raise_exception(e: *mut ErlNifEnv, reason: Term) -> Term 
     Term::NON_VALUE
 }
 // Port of erts/emulator/beam/erl_nif.c:1803-1808 (enif_has_pending_exception), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_has_pending_exception(e: *mut ErlNifEnv, reason: *mut Term) -> c_int {
     let env = env(e);
     if env.exception_thrown && !reason.is_null() {
@@ -665,14 +665,14 @@ pub extern "C" fn enif_has_pending_exception(e: *mut ErlNifEnv, reason: *mut Ter
     c_int::from(env.exception_thrown)
 }
 // Port of erts/emulator/beam/erl_nif.c:1288-1291 (enif_is_exception), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_is_exception(e: *mut ErlNifEnv, t: Term) -> c_int {
     c_int::from(env(e).exception_thrown && t.is_non_value())
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1409 (enif_alloc_binary: `erts_bin_drv_alloc_fnf`,
 // `ref_bin` is the Binary and `data` its `orig_bytes`), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_alloc_binary(size: usize, out: *mut ErlNifBinary) -> c_int {
     if out.is_null() {
         return 0;
@@ -690,7 +690,7 @@ pub extern "C" fn enif_alloc_binary(size: usize, out: *mut ErlNifBinary) -> c_in
     1
 }
 // Port of erts/emulator/beam/erl_nif.c:1424 (enif_realloc_binary), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_realloc_binary(bin: *mut ErlNifBinary, size: usize) -> c_int {
     let b = deref_mut(bin);
     if !b.ref_bin.is_null() {
@@ -715,12 +715,12 @@ pub extern "C" fn enif_realloc_binary(bin: *mut ErlNifBinary, size: usize) -> c_
 }
 // Port of erts/emulator/beam/erl_nif.c:1451 (enif_release_binary: `erts_bin_release`),
 // OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_release_binary(bin: *mut ErlNifBinary) {
     let b = deref_mut(bin);
     crate::binref::handle_free(b.ref_bin);
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlNifBinary) -> c_int {
     // Port of erts/emulator/beam/erl_nif.c:1351 (ERTS_PIN_BITSTRING): a writable binary is
     // shrunk in place and can no longer be reallocated, so the inspected view stays valid
@@ -757,7 +757,7 @@ pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlN
     1
 }
 // Port of erts/emulator/beam/erl_nif.c:1698 (enif_make_binary), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_binary(e: *mut ErlNifEnv, bin: *mut ErlNifBinary) -> Term {
     let b = deref_mut(bin);
     if !b.ref_bin.is_null() {
@@ -787,7 +787,7 @@ pub extern "C" fn enif_make_binary(e: *mut ErlNifEnv, bin: *mut ErlNifBinary) ->
     }
 }
 // Port of erts/emulator/beam/erl_nif.c:1463 (enif_make_new_binary), OTP-29.1.1.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_new_binary(e: *mut ErlNifEnv, size: usize, out: *mut Term) -> *mut u8 {
     let Some(bit_len) = size.checked_mul(8) else {
         return ptr::null_mut();
@@ -803,7 +803,7 @@ pub extern "C" fn enif_make_new_binary(e: *mut ErlNifEnv, size: usize, out: *mut
     put(out, binary);
     address as *mut u8
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_sub_binary(
     e: *mut ErlNifEnv,
     t: Term,
@@ -818,7 +818,7 @@ pub extern "C" fn enif_make_sub_binary(
     };
     built(env(e), |b| b.extracted_sub_binary(t, start, len))
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_inspect_iolist_as_binary(
     e: *mut ErlNifEnv,
     t: Term,
@@ -852,7 +852,7 @@ pub extern "C" fn enif_inspect_iolist_as_binary(
     1
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_local_pid(_: *mut ErlNifEnv, t: Term, out: *mut Term) -> c_int {
     if t.as_pid().is_none() || out.is_null() {
         return 0;
@@ -860,7 +860,7 @@ pub extern "C" fn enif_get_local_pid(_: *mut ErlNifEnv, t: Term, out: *mut Term)
     put(out, t);
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_set_pid_undefined(out: *mut Term) {
     if !out.is_null() {
         put(out, undefined_pid())
@@ -870,14 +870,14 @@ pub extern "C" fn enif_set_pid_undefined(out: *mut Term) {
 fn undefined_pid() -> Term {
     Term::atom(arinsal_term::atoms::UNDEFINED)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_is_pid_undefined(pid: *const Term) -> c_int {
     i32::from(
         // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
         !pid.is_null() && unsafe { bits(*pid) } == bits(undefined_pid()),
     )
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_local_port(_: *mut ErlNifEnv, t: Term, out: *mut Term) -> c_int {
     if t.as_port().is_none() || out.is_null() {
         return 0;
@@ -885,7 +885,7 @@ pub extern "C" fn enif_get_local_port(_: *mut ErlNifEnv, t: Term, out: *mut Term
     put(out, t);
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_consume_timeslice(e: *mut ErlNifEnv, percent: c_int) -> c_int {
     // Port of erts/emulator/beam/erl_nif.c:3341-3360 (enif_consume_timeslice), OTP-29.1.1:
     // a no-op on a dirty scheduler; otherwise BUMP_REDS of `percent` of CONTEXT_REDS, and 1
@@ -903,11 +903,11 @@ pub extern "C" fn enif_consume_timeslice(e: *mut ErlNifEnv, percent: c_int) -> c
     super::bump_reds(proc, ((CONTEXT_REDS + 99) / 100) * percent);
     c_int::from(proc.abi.fcalls == 0)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_new_map(e: *mut ErlNifEnv) -> Term {
     built(env(e), |b| b.flatmap_from_pairs(&[]))
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_map_size(_: *mut ErlNifEnv, t: Term, out: *mut usize) -> c_int {
     let Ok(size) = arinsal_maps::size(t) else {
         return 0;
@@ -917,7 +917,7 @@ pub extern "C" fn enif_get_map_size(_: *mut ErlNifEnv, t: Term, out: *mut usize)
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_map_value(
     _: *mut ErlNifEnv,
     t: Term,
@@ -932,7 +932,7 @@ pub extern "C" fn enif_get_map_value(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_map_put(
     e: *mut ErlNifEnv,
     t: Term,
@@ -948,7 +948,7 @@ pub extern "C" fn enif_make_map_put(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_map_update(
     e: *mut ErlNifEnv,
     t: Term,
@@ -964,7 +964,7 @@ pub extern "C" fn enif_make_map_update(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_map_remove(
     e: *mut ErlNifEnv,
     t: Term,
@@ -979,7 +979,7 @@ pub extern "C" fn enif_make_map_remove(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_map_from_arrays(
     e: *mut ErlNifEnv,
     keys: *const Term,
@@ -1061,4 +1061,424 @@ pub extern "C" fn arinsal_nif_free_formatted(p: *mut c_char) {
             drop(std::ffi::CString::from_raw(p));
         }
     }
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_priv_data(a0: *mut ErlNifEnv) -> *mut c_void {
+        super::enif_priv_data(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_alloc(a0: usize) -> *mut c_void {
+        super::enif_alloc(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_realloc(a0: *mut c_void, a1: usize) -> *mut c_void {
+        super::enif_realloc(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_free(a0: *mut c_void) {
+        super::enif_free(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_is_empty_list(a0: *mut ErlNifEnv, a1: Term) -> c_int {
+        super::enif_is_empty_list(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_is_binary(a0: *mut ErlNifEnv, a1: Term) -> c_int {
+        super::enif_is_binary(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_is_identical(a0: Term, a1: Term) -> c_int {
+        super::enif_is_identical(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_compare(a0: Term, a1: Term) -> c_int {
+        super::enif_compare(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_hash(a0: c_int, a1: Term, a2: u64) -> u64 {
+        super::enif_hash(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_term_size(a0: Term) -> usize {
+        super::enif_term_size(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_term_type(a0: *mut ErlNifEnv, a1: Term) -> c_int {
+        super::enif_term_type(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_long(a0: *mut ErlNifEnv, a1: Term, a2: *mut c_long) -> c_int {
+        super::enif_get_long(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_int(a0: *mut ErlNifEnv, a1: Term, a2: *mut c_int) -> c_int {
+        super::enif_get_int(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_ulong(a0: *mut ErlNifEnv, a1: Term, a2: *mut c_ulong) -> c_int {
+        super::enif_get_ulong(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_uint(a0: *mut ErlNifEnv, a1: Term, a2: *mut c_uint) -> c_int {
+        super::enif_get_uint(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_double(a0: *mut ErlNifEnv, a1: Term, a2: *mut f64) -> c_int {
+        super::enif_get_double(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_long(a0: *mut ErlNifEnv, a1: c_long) -> Term {
+        super::enif_make_long(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_int(a0: *mut ErlNifEnv, a1: c_int) -> Term {
+        super::enif_make_int(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_ulong(a0: *mut ErlNifEnv, a1: c_ulong) -> Term {
+        super::enif_make_ulong(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_uint(a0: *mut ErlNifEnv, a1: c_uint) -> Term {
+        super::enif_make_uint(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_int64(a0: *mut ErlNifEnv, a1: Term, a2: *mut i64) -> c_int {
+        super::enif_get_int64(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_uint64(a0: *mut ErlNifEnv, a1: Term, a2: *mut u64) -> c_int {
+        super::enif_get_uint64(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_int64(a0: *mut ErlNifEnv, a1: i64) -> Term {
+        super::enif_make_int64(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_uint64(a0: *mut ErlNifEnv, a1: u64) -> Term {
+        super::enif_make_uint64(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_double(a0: *mut ErlNifEnv, a1: f64) -> Term {
+        super::enif_make_double(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_atom(a0: *mut ErlNifEnv, a1: *const c_char) -> Term {
+        super::enif_make_atom(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_atom_len(a0: *mut ErlNifEnv, a1: *const c_char, a2: usize) -> Term {
+        super::enif_make_atom_len(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_existing_atom(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: *mut Term,
+        a3: c_int,
+    ) -> c_int {
+        super::enif_make_existing_atom(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_existing_atom_len(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: usize,
+        a3: *mut Term,
+        a4: c_int,
+    ) -> c_int {
+        super::enif_make_existing_atom_len(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_new_atom(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: *mut Term,
+        a3: c_int,
+    ) -> c_int {
+        super::enif_make_new_atom(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_new_atom_len(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: usize,
+        a3: *mut Term,
+        a4: c_int,
+    ) -> c_int {
+        super::enif_make_new_atom_len(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_atom_length(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_uint,
+        a3: c_int,
+    ) -> c_int {
+        super::enif_get_atom_length(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_atom(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_char,
+        a3: c_uint,
+        a4: c_int,
+    ) -> c_int {
+        super::enif_get_atom(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_atom_cache_index(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_uint,
+    ) -> c_int {
+        super::enif_get_atom_cache_index(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_max_atom_cache_index() -> c_uint {
+        super::enif_max_atom_cache_index()
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_list_cell(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut Term,
+        a3: *mut Term,
+    ) -> c_int {
+        super::enif_get_list_cell(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_list_length(a0: *mut ErlNifEnv, a1: Term, a2: *mut c_uint) -> c_int {
+        super::enif_get_list_length(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_tuple(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_int,
+        a3: *mut *const Term,
+    ) -> c_int {
+        super::enif_get_tuple(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_list_cell(a0: *mut ErlNifEnv, a1: Term, a2: Term) -> Term {
+        super::enif_make_list_cell(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_list_from_array(
+        a0: *mut ErlNifEnv,
+        a1: *const Term,
+        a2: c_uint,
+    ) -> Term {
+        super::enif_make_list_from_array(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_tuple_from_array(
+        a0: *mut ErlNifEnv,
+        a1: *const Term,
+        a2: c_uint,
+    ) -> Term {
+        super::enif_make_tuple_from_array(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_reverse_list(a0: *mut ErlNifEnv, a1: Term, a2: *mut Term) -> c_int {
+        super::enif_make_reverse_list(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_string(a0: *mut ErlNifEnv, a1: *const c_char, a2: c_int) -> Term {
+        super::enif_make_string(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_string_len(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: usize,
+        a3: c_int,
+    ) -> Term {
+        super::enif_make_string_len(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_string_length(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_uint,
+        a3: c_int,
+    ) -> c_int {
+        super::enif_get_string_length(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_string(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_char,
+        a3: c_uint,
+        a4: c_int,
+    ) -> c_int {
+        super::enif_get_string(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_copy(a0: *mut ErlNifEnv, a1: Term) -> Term {
+        super::enif_make_copy(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_ref(a0: *mut ErlNifEnv) -> Term {
+        super::enif_make_ref(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_badarg(a0: *mut ErlNifEnv) -> Term {
+        super::enif_make_badarg(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_raise_exception(a0: *mut ErlNifEnv, a1: Term) -> Term {
+        super::enif_raise_exception(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_has_pending_exception(a0: *mut ErlNifEnv, a1: *mut Term) -> c_int {
+        super::enif_has_pending_exception(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_is_exception(a0: *mut ErlNifEnv, a1: Term) -> c_int {
+        super::enif_is_exception(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_alloc_binary(a0: usize, a1: *mut ErlNifBinary) -> c_int {
+        super::enif_alloc_binary(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_realloc_binary(a0: *mut ErlNifBinary, a1: usize) -> c_int {
+        super::enif_realloc_binary(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_release_binary(a0: *mut ErlNifBinary) {
+        super::enif_release_binary(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_inspect_binary(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut ErlNifBinary,
+    ) -> c_int {
+        super::enif_inspect_binary(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_binary(a0: *mut ErlNifEnv, a1: *mut ErlNifBinary) -> Term {
+        super::enif_make_binary(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_new_binary(a0: *mut ErlNifEnv, a1: usize, a2: *mut Term) -> *mut u8 {
+        super::enif_make_new_binary(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_sub_binary(a0: *mut ErlNifEnv, a1: Term, a2: usize, a3: usize) -> Term {
+        super::enif_make_sub_binary(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_inspect_iolist_as_binary(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut ErlNifBinary,
+    ) -> c_int {
+        super::enif_inspect_iolist_as_binary(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_local_pid(a0: *mut ErlNifEnv, a1: Term, a2: *mut Term) -> c_int {
+        super::enif_get_local_pid(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_set_pid_undefined(a0: *mut Term) {
+        super::enif_set_pid_undefined(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_is_pid_undefined(a0: *const Term) -> c_int {
+        super::enif_is_pid_undefined(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_local_port(a0: *mut ErlNifEnv, a1: Term, a2: *mut Term) -> c_int {
+        super::enif_get_local_port(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_consume_timeslice(a0: *mut ErlNifEnv, a1: c_int) -> c_int {
+        super::enif_consume_timeslice(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_new_map(a0: *mut ErlNifEnv) -> Term {
+        super::enif_make_new_map(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_map_size(a0: *mut ErlNifEnv, a1: Term, a2: *mut usize) -> c_int {
+        super::enif_get_map_size(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_map_value(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: Term,
+        a3: *mut Term,
+    ) -> c_int {
+        super::enif_get_map_value(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_map_put(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: Term,
+        a3: Term,
+        a4: *mut Term,
+    ) -> c_int {
+        super::enif_make_map_put(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_map_update(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: Term,
+        a3: Term,
+        a4: *mut Term,
+    ) -> c_int {
+        super::enif_make_map_update(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_map_remove(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: Term,
+        a3: *mut Term,
+    ) -> c_int {
+        super::enif_make_map_remove(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_map_from_arrays(
+        a0: *mut ErlNifEnv,
+        a1: *const Term,
+        a2: *const Term,
+        a3: usize,
+        a4: *mut Term,
+    ) -> c_int {
+        super::enif_make_map_from_arrays(a0, a1, a2, a3, a4)
+    }
+    // The `is_kind!` predicates above.
+    macro_rules! is_kind_export { ($($name:ident),+) => { $(
+        #[unsafe(no_mangle)]
+        extern "C" fn $name(a0: *mut ErlNifEnv, a1: Term) -> c_int {
+            super::$name(a0, a1)
+        }
+    )+ }; }
+    is_kind_export!(
+        enif_is_atom,
+        enif_is_ref,
+        enif_is_fun,
+        enif_is_pid,
+        enif_is_port,
+        enif_is_map,
+        enif_is_tuple,
+        enif_is_number,
+        enif_is_list
+    );
 }

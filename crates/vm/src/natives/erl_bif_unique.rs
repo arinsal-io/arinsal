@@ -10,35 +10,53 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms};
 
+/// `erts_sched_make_ref_in_buffer(esdp, hp)` on `c_p`'s heap: `HAlloc` three words and fill them
+/// from `esdp->ref++`.
+// Port of erts/emulator/beam/erl_bif_unique.h:190-199 (erts_sched_make_ref_in_buffer), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_sched_make_ref_in_buffer(
+    esdp: &crate::ErtsSchedulerData,
+    c_p: &mut crate::CP<'_>,
+) -> Term {
+    Term::local_ref_with_process_heap(c_p.heap_mut(), || {
+        let mut ref_n = [0; 3];
+        esdp.erts_sched_make_ref_in_array(&mut ref_n);
+        ref_n
+    })
+}
+
 /// `erlang:make_ref/0`.
 // Port of erts/emulator/beam/erl_bif_unique.c:822 (make_ref_0) and
 // erl_bif_unique.h (erts_sched_make_ref_in_buffer), OTP-29.1.1.
 pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let scheduler_data = p.process().scheduler_data();
-    let result = Term::local_ref_with_process_heap(p.heap_mut(), || {
-        scheduler_data
-            .erts_proc_sched_data(|esdp| esdp.erts_sched_make_ref_in_array())
-            .expect("make_ref_0 runs on a scheduler")
-    });
-    result.word()
+    crate::erts_proc_sched_data(p, |p, esdp| erts_sched_make_ref_in_buffer(esdp, p))
+        .expect("make_ref_0 runs on a scheduler")
+        .word()
 }
 
 /// `erts_make_ref(c_p)`: a new ordinary reference on `c_p`'s heap, its numbers made by the
 /// current scheduler straight into the ref thing.
 // Port of erts/emulator/beam/erl_bif_unique.c:134-147 (erts_make_ref), OTP-29.1.1.
+#[inline]
 pub(crate) fn erts_make_ref(c_p: &mut crate::CP<'_>) -> Term {
-    Term::local_ref_with_process_heap(c_p.heap_mut(), crate::unique::next_ref_words)
+    Term::local_ref_with_process_heap(c_p.heap_mut(), || {
+        let mut ref_n = [0; 3];
+        crate::unique::erts_make_ref_in_array(&mut ref_n);
+        ref_n
+    })
 }
 
 /// `erts_make_pid_ref(c_p)`: a new reference carrying `c_p`'s pid (an alias or a spawn
 /// request reference).
 // Port of erts/emulator/beam/erl_bif_unique.c:149-170 (erts_make_pid_ref), OTP-29.1.1.
+#[inline]
 pub(crate) fn erts_make_pid_ref(c_p: &mut crate::CP<'_>) -> Term {
     let pid = c_p.pid();
     let mut heap = ProcessHeapHandle(c_p.heap_mut());
-    Term::local_pid_ref(&mut heap, crate::unique::next_ref_words(), pid.into())
-        .expect("c_p's pid is a local pid")
+    let mut ref_n = [0; 3];
+    crate::unique::erts_make_ref_in_array(&mut ref_n);
+    Term::local_pid_ref(&mut heap, ref_n, pid.into()).expect("c_p's pid is a local pid")
 }
 
 fn option_flags(options: Term) -> Option<(bool, bool)> {

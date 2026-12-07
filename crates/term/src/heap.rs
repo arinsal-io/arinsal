@@ -232,27 +232,26 @@ pub trait HeapAlloc {
     fn supports_magic(&self) -> bool {
         false
     }
-    /// Whether `HRelease` must mark this unused block with a heap filler.
-    ///
-    /// Process heaps omit the filler when the block ends at `HEAP_TOP`; fragments and
-    /// non-top blocks need one so heap scans do not mistake the hole for terms.
-    fn release_needs_filler(&self, _end: *mut u64, _start: *mut u64) -> bool {
-        true
-    }
-    /// Give back the unused words `[start, end)` at the end of the latest allocation.
+    /// `HRelease(p, endp, ptr)`: give back `[ptr, endp)`, the unused tail of the newest
+    /// allocation. Releasing any other block is not allowed.
     // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
-    fn release(&mut self, _end: *mut u64, _start: *mut u64) {}
-    /// Return the unused tail of an HAlloc reservation.
-    #[inline]
-    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
-        release_with_filler(self, end, start);
-    }
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64);
     /// Trim a result built in the most recent fragment-only allocation.
     ///
     /// Port of `maybe_shrink` in `erts/emulator/beam/erl_arith.c:43-49`, OTP-29.1.1.
     #[inline(always)]
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
-        self.release(start.wrapping_add(allocated), start.wrapping_add(used));
+        self.hrelease(start.wrapping_add(allocated), start.wrapping_add(used));
+    }
+}
+
+/// `HRelease` on a single bump block `[base, base + *used)`.
+// Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
+#[inline]
+pub(crate) fn hrelease_bump(base: *const u64, used: &mut usize, endp: *mut u64, ptr: *mut u64) {
+    if ptr != endp {
+        debug_assert_eq!(base.wrapping_add(*used), endp.cast_const());
+        *used = (ptr.addr() - base.addr()) / std::mem::size_of::<u64>();
     }
 }
 
@@ -341,15 +340,9 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     fn supports_magic(&self) -> bool {
         (**self).supports_magic()
     }
-    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        (**self).release_needs_filler(end, start)
-    }
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        (**self).release(end, start)
-    }
     #[inline(always)]
-    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
-        (**self).release_halloc_tail(end, start);
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        (**self).hrelease(endp, ptr)
     }
 }
 
@@ -462,25 +455,6 @@ pub fn neg_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix:
         store(hp.wrapping_add(index + 1), value);
     }
     Term::from_ptr(hp, 2)
-}
-
-/// `HRelease(c_p, hp_end, hp)`: return the unused tail of a process heap allocation.
-// Port of erts/emulator/beam/erl_vm.h:164-173 (`HRelease`) and erl_term.h:1500
-// (`erts_write_heap_filler`), OTP-29.1.1.
-#[inline(always)]
-pub fn release_halloc_tail(heap: &mut ProcessHeap, end: *mut u64, used: *mut u64) {
-    heap.release_halloc_tail(end, used);
-}
-
-#[inline]
-fn release_with_filler<H: HeapAlloc + ?Sized>(heap: &mut H, end: *mut u64, used: *mut u64) {
-    let words = (end as usize - used as usize) / std::mem::size_of::<u64>();
-    if words > 0 {
-        if HeapAlloc::release_needs_filler(heap, end, used) {
-            store(used, ((words as u64 - 1) << 6) | POS_BIG);
-        }
-        HeapAlloc::release(heap, end, used);
-    }
 }
 
 /// `heap_bits_size(num_bits)`.
@@ -699,16 +673,27 @@ impl Default for ConsHeapChain {
     }
 }
 
-/// A block taken from a heap in one `HAlloc` whose unused tail is handed back on drop.
+/// A block taken from a heap in one `HAlloc` whose unused tail is handed back on drop: the
+/// `hp`/`hp_end` of an `ErtsHeapFactory`.
 ///
 /// Port of the `HAlloc(worst case)` / `HRelease(hp_end, hp)` idiom used by BIFs such as
 /// erts/emulator/beam/erl_map.c:3636-4130 (erts_internal_map_next_3), OTP-29.1.1: one block
-/// (one heap fragment when the heap is full) instead of one allocation per term.
+/// (one heap fragment when the heap is full) instead of one allocation per term. An
+/// allocation past the block replaces it as erl_message.c (`erts_reserve_heap__`) does, so the
+/// block is always the newest one of its allocator and can be `HRelease`d.
 pub struct HeapReservation<'a, H: HeapAlloc + ?Sized> {
     heap: &'a mut H,
     start: *mut u64,
     cur: *mut u64,
     end: *mut u64,
+    mode: ReservationMode,
+}
+
+// `FACTORY_HALLOC` / `FACTORY_STATIC` of `ErtsHeapFactory.mode` in erl_message.h, OTP-29.1.1.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReservationMode {
+    Halloc,
+    Static,
 }
 
 /// Allocation state of a [`ProcessHeap`] taken before a builder runs, to undo a failed build.
@@ -772,184 +757,6 @@ impl HeapTermSlot {
     }
 }
 
-/// A small heap binary reserved across a BIF trap while GC is disabled.
-/// Port of `erts_new_bitstring` plus the retained `to` cursor in
-/// `erts/emulator/beam/erl_iolist.c` (`list_to_bitstring_engine`), OTP-29.1.1.
-pub struct HeapBinaryWriter {
-    reservation: HeapReservationState,
-    term: Term,
-    bytes: usize,
-    written: usize,
-    restore_gc: bool,
-    finished: bool,
-}
-
-impl HeapBinaryWriter {
-    /// Reserve the final heap binary. The owning process heap must remain live and GC disabled
-    /// until [`Self::finish`] is called.
-    // Port of erts/emulator/beam/erl_bits.c:2841-2860 (`erts_new_bitstring`), OTP-29.1.1.
-    pub fn new(heap: &mut ProcessHeap, bytes: usize) -> Result<Self, TermError> {
-        if bytes > 64 {
-            return Err(TermError::BadArg);
-        }
-        let words = 2 + bytes.div_ceil(8);
-        let restore_gc = heap.gc_enabled();
-        let start = heap.alloc_halloc(words);
-        let reservation = HeapReservation {
-            heap,
-            start,
-            cur: start,
-            end: start.wrapping_add(words),
-        };
-        let start = reservation.cursor();
-        store(start, (((words - 1) as u64) << 6) | HEAP_BITS);
-        store(start.wrapping_add(1), (bytes * 8) as u64);
-        for index in 0..bytes.div_ceil(8) {
-            store(start.wrapping_add(2 + index), 0);
-        }
-        let term = Term::from_ptr(start, 2);
-        let state = reservation.suspend();
-        heap.set_gc_enabled(false);
-        Ok(Self {
-            reservation: state,
-            term,
-            bytes,
-            written: 0,
-            restore_gc,
-            finished: false,
-        })
-    }
-
-    /// Reserved payload length in bytes.
-    pub fn len(&self) -> usize {
-        self.bytes
-    }
-
-    /// Whether the reserved binary has an empty payload.
-    pub fn is_empty(&self) -> bool {
-        self.bytes == 0
-    }
-
-    /// The reserved payload, which `erts_iolist_to_buf` fills in place: the heap binary
-    /// `erts_new_bitstring` returned together with its data pointer (`to_base`).
-    // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring), OTP-29.1.1.
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
-        assert!(!self.finished, "heap binary writer is finalized");
-        let data = (self.term.0 & !7) as *mut u64;
-        // SAFETY: `new` reserved `2 + ceil(bytes / 8)` words at `start` on the young heap or in
-        // a heap fragment of the process, zeroed the payload words, and disabled GC, so the
-        // block neither moves nor is shared while this writer, which borrows `self`, lives.
-        unsafe { std::slice::from_raw_parts_mut(data.wrapping_add(2).cast::<u8>(), self.bytes) }
-    }
-
-    /// `erts_shrink_binary_term` of the reserved heap binary: only `used` bytes are visible.
-    // Port of erts/emulator/beam/erl_bits.c (erts_shrink_binary_term), OTP-29.1.1.
-    pub fn shrink_to(&mut self, used: usize) {
-        assert!(!self.finished, "heap binary writer is finalized");
-        assert!(used <= self.bytes, "shrink beyond the reservation");
-        let start = (self.term.0 & !7) as *mut u64;
-        store(start.wrapping_add(1), (used * 8) as u64);
-        self.written = self.bytes;
-    }
-
-    /// Record that the payload was filled through [`Self::bytes_mut`].
-    pub fn set_written(&mut self, bytes: usize) {
-        assert!(bytes <= self.bytes, "written bytes exceed the reservation");
-        self.written = bytes;
-    }
-
-    /// Append the next source chunk at the retained write offset.
-    // Port of erts/emulator/beam/erl_iolist.c:425-620 (`generic_iolist_copy`), OTP-29.1.1.
-    pub fn write(&mut self, heap: &mut ProcessHeap, chunk: &[u8]) -> Result<(), TermError> {
-        assert!(!self.finished, "heap binary writer is finalized");
-        assert!(
-            !heap.gc_enabled(),
-            "heap binary writer requires GC disabled"
-        );
-        let end = self
-            .written
-            .checked_add(chunk.len())
-            .ok_or(TermError::SystemLimit)?;
-        if end > self.bytes {
-            return Err(TermError::BadArg);
-        }
-        assert_eq!(heap.allocator_identity(), self.reservation.allocator);
-        let start = (self.term.0 & !7) as *mut u64;
-        let mut input = 0;
-        while input < chunk.len() {
-            let offset = self.written + input;
-            let in_word = offset % 8;
-            let count = (8 - in_word).min(chunk.len() - input);
-            let word = start.wrapping_add(2 + offset / 8);
-            if in_word == 0 && count == 8 {
-                let bytes: [u8; 8] = chunk[input..input + 8]
-                    .try_into()
-                    .expect("eight bytes remain in the chunk");
-                store(word, u64::from_le_bytes(bytes));
-            } else {
-                let mut bytes = load(word).to_le_bytes();
-                bytes[in_word..in_word + count].copy_from_slice(&chunk[input..input + count]);
-                store(word, u64::from_le_bytes(bytes));
-            }
-            input += count;
-        }
-        self.written = end;
-        Ok(())
-    }
-
-    /// Publish the fully written binary and release the retained reservation.
-    // Port of erts/emulator/beam/erl_iolist.c:765-834 (`list_to_bitstring_dispatch`), OTP-29.1.1.
-    pub fn finish(&mut self, heap: &mut ProcessHeap) -> Result<Term, TermError> {
-        assert!(!self.finished, "heap binary writer is finalized");
-        assert!(
-            !heap.gc_enabled(),
-            "heap binary writer requires GC disabled"
-        );
-        if self.written != self.bytes {
-            return Err(TermError::BadArg);
-        }
-        let state = std::mem::replace(
-            &mut self.reservation,
-            HeapReservationState {
-                start: 0,
-                cur: 0,
-                end: 0,
-                allocator: 0,
-            },
-        );
-        let mut reservation = HeapReservation::resume(heap, state);
-        reservation.set_cursor(reservation.limit());
-        drop(reservation);
-        heap.set_gc_enabled(self.restore_gc);
-        self.finished = true;
-        Ok(self.term)
-    }
-
-    /// Discard a partial result and restore the process's previous GC state.
-    // Port of erts/emulator/beam/erl_iolist.c:806-821 (trapped error cleanup), OTP-29.1.1.
-    pub fn cancel(&mut self, heap: &mut ProcessHeap) {
-        if self.finished {
-            return;
-        }
-        assert!(
-            !heap.gc_enabled(),
-            "heap binary writer requires GC disabled"
-        );
-        let state = std::mem::replace(
-            &mut self.reservation,
-            HeapReservationState {
-                start: 0,
-                cur: 0,
-                end: 0,
-                allocator: 0,
-            },
-        );
-        drop(HeapReservation::resume(heap, state));
-        heap.set_gc_enabled(self.restore_gc);
-        self.finished = true;
-    }
-}
-
 impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
     /// Reserve `words` words from `heap`.
     #[inline(always)]
@@ -971,6 +778,7 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
             start: cur,
             cur,
             end,
+            mode: ReservationMode::Halloc,
         }
     }
     /// A static factory over the caller's `[hp, end)` block: nothing is allocated.
@@ -983,6 +791,7 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
             start: hp,
             cur: hp,
             end,
+            mode: ReservationMode::Static,
         }
     }
     /// Close a static factory and return its cursor; the block stays the caller's.
@@ -1003,10 +812,12 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
             start: state.start as *mut u64,
             cur: state.cur as *mut u64,
             end: state.end as *mut u64,
+            mode: ReservationMode::Halloc,
         }
     }
     /// Suspend this reservation without returning its unused words.
     pub fn suspend(self) -> HeapReservationState {
+        debug_assert!(self.mode == ReservationMode::Halloc);
         let state = HeapReservationState {
             start: self.start as usize,
             cur: self.cur as usize,
@@ -1041,6 +852,8 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
         std::mem::forget(self);
     }
     /// Give back the unused tail and reserve a fresh block of `words` words.
+    // Port of erts/emulator/beam/erl_map.c (erts_internal_map_next_3: `HRelease` then
+    // `HAlloc` for a collision node), OTP-29.1.1.
     pub fn regrow(&mut self, words: usize) {
         self.release_tail();
         let cur = self.heap.alloc_halloc(words);
@@ -1048,12 +861,39 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
         self.end = cur.wrapping_add(words);
         self.cur = cur;
     }
-    /// Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease) with erl_term.h:1500
-    /// (erts_write_heap_filler), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_close): `HRelease` for
+    // FACTORY_HALLOC, nothing for FACTORY_STATIC, OTP-29.1.1.
     #[inline(always)]
     fn release_tail(&mut self) {
-        self.heap.release_halloc_tail(self.end, self.cur);
+        if self.mode == ReservationMode::Halloc {
+            self.heap.hrelease(self.end, self.cur);
+            self.end = self.cur;
+        }
+    }
+    /// Take `words` from the block, `None` when it has no room.
+    #[inline(always)]
+    fn bump(&mut self, words: usize) -> Option<*mut u64> {
+        (words <= (self.end.addr() - self.cur.addr()) / std::mem::size_of::<u64>()).then(|| {
+            let ptr = self.cur;
+            self.cur = ptr.wrapping_add(words);
+            ptr
+        })
+    }
+    /// The overflow arm: release the unused tail of the block, then `HAllocX` the next one.
+    // Port of erts/emulator/beam/erl_message.c (erts_reserve_heap__, FACTORY_HALLOC; a
+    // FACTORY_STATIC factory aborts), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    fn reserve_heap(&mut self, words: usize, extra: usize) -> *mut u64 {
+        if self.mode == ReservationMode::Static {
+            panic!("Invalid factory mode: a static factory cannot grow");
+        }
+        self.release_tail();
+        let start = self.heap.alloc_halloc_with_extra(words, extra);
+        self.start = start;
+        self.end = start.wrapping_add(words);
         self.cur = self.end;
+        start
     }
 }
 
@@ -1248,7 +1088,7 @@ impl HeapFactory {
         let block = slot.as_mut().expect("factory block is parked");
         // erts returns the unused factory tail before HAllocX, allowing the allocation to
         // use the young heap again before it falls back to a heap fragment.
-        release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
+        heap.hrelease(block.end as *mut u64, block.cur as *mut u64);
         let start = heap.alloc_halloc_with_extra(words, extra) as usize;
         let end = start + words * std::mem::size_of::<u64>();
         *slot = Some(HeapReservationState {
@@ -1292,7 +1132,7 @@ impl HeapFactory {
             block: Some(block), ..
         } = mode
         {
-            release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
+            heap.hrelease(block.end as *mut u64, block.cur as *mut u64);
         }
     }
 
@@ -1458,16 +1298,10 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         true
     }
 
-    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        match &self.off_heap {
-            Some(fragment) => fragment.release_needs_filler(end, start),
-            None => self.heap.release_needs_filler(end, start),
-        }
-    }
-
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        if self.off_heap.is_none() {
-            self.heap.release(end, start);
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.cur, endp);
+            self.cur = ptr;
         }
     }
 }
@@ -1484,71 +1318,31 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     }
     #[inline(always)]
     fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        if words <= (self.end as usize - self.cur as usize) / 8 {
-            let ptr = self.cur;
-            self.cur = ptr.wrapping_add(words);
-            ptr
-        } else {
-            self.heap.alloc_halloc_with_extra(words, 0)
-        }
+        self.alloc_halloc_with_extra(words, 0)
     }
     #[inline(always)]
     fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        if words <= (self.end as usize - self.cur as usize) / 8 {
-            let ptr = self.cur;
-            self.cur = ptr.wrapping_add(words);
-            ptr
-        } else {
-            // Port of erts/emulator/beam/erl_message.c:1385-1388
-            // (erts_reserve_heap__, FACTORY_HALLOC), OTP-29.1.1.
-            self.release_tail();
-            let start = self.heap.alloc_halloc_with_extra(words, extra);
-            self.start = start;
-            self.end = start.wrapping_add(words);
-            self.cur = self.end;
-            start
+        match self.bump(words) {
+            Some(ptr) => ptr,
+            None => self.reserve_heap(words, extra),
         }
     }
-    #[inline]
+    #[inline(always)]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        if words <= (self.end as usize - self.cur as usize) / 8 {
-            let ptr = self.cur;
-            self.cur = ptr.wrapping_add(words);
-            Some(ptr)
-        } else {
-            self.heap.alloc_with_extra(words, 0)
-        }
+        Some(self.alloc_halloc_with_extra(words, 0))
     }
-    #[inline]
-    fn alloc_with_extra(&mut self, words: usize, extra_words: usize) -> Option<*mut u64> {
-        // Port of `HAllocX`'s young-heap check and `erts_heap_alloc` fallback.
-        if words <= (self.end as usize - self.cur as usize) / 8 {
-            let ptr = self.cur;
-            self.cur = ptr.wrapping_add(words);
-            Some(ptr)
-        } else {
-            self.heap.alloc_with_extra(words, extra_words)
-        }
+    #[inline(always)]
+    fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
+        Some(self.alloc_halloc_with_extra(words, extra))
     }
-    // Port of erts/emulator/beam/erl_vm.h (HRelease): trim the latest cursor, either in
-    // the reserved block or in the backing heap when an allocation used that heap directly.
-    #[inline]
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        if end == self.cur && (self.start as usize..=end as usize).contains(&(start as usize)) {
-            self.cur = start;
-        } else {
-            self.heap.release(end, start);
+    // Port of erts/emulator/beam/erl_vm.h (HRelease): the newest block ends at the factory
+    // cursor.
+    #[inline(always)]
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.cur, endp);
+            self.cur = ptr;
         }
-    }
-    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        if end == self.cur && (self.start as usize..=end as usize).contains(&(start as usize)) {
-            false
-        } else {
-            self.heap.release_needs_filler(end, start)
-        }
-    }
-    fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
-        self.heap.alloc_fragment_only(words)
     }
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
         self.heap.retain_binary(binary)
@@ -2895,9 +2689,6 @@ impl ProcessHeap {
         self.alloc_halloc_with_extra(words, 0)
     }
     /// `HRelease(p, endp, ptr)`: give back `ptr..endp`, the unused tail of the newest `HAlloc`.
-    ///
-    /// A block with a later allocation after it is not the newest one: its builder writes a
-    /// filler instead ([`release_halloc_tail`]).
     // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
     #[inline(always)]
     pub fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
@@ -2906,6 +2697,9 @@ impl ProcessHeap {
             debug_assert_eq!(self.abi.htop, endp);
             self.abi.htop = ptr;
         } else {
+            debug_assert!(self.abi.mbuf.head().is_some_and(|hf| {
+                hf.mem().wrapping_add(hf.used_size()).cast_const() == endp.cast_const()
+            }));
             self.erts_heap_frag_shrink(ptr);
         }
     }
@@ -3485,52 +3279,9 @@ impl HeapAlloc for ProcessHeap {
     fn words_left(&self) -> Option<usize> {
         self.alloc_words_left()
     }
-    // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease) and erl_process.h:1586-1598
-    // (erts_heap_frag_shrink), OTP-29.1.1.
-    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        if start == end {
-            return false;
-        }
-        let base = self.abi.heap as usize;
-        let top = base + self.htop_index() * 8;
-        let address = start as usize;
-        !(address >= base && address < top && end as usize == top)
-    }
-    // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
     #[inline(always)]
-    fn release_halloc_tail(&mut self, end: *mut u64, start: *mut u64) {
-        if start == end {
-            return;
-        }
-        if end == self.abi.htop && start >= self.abi.heap && start < end {
-            self.abi.htop = start;
-        } else {
-            release_with_filler(self, end, start);
-        }
-    }
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease): on the heap the top moves
-        // back, else the newest fragment shrinks (erts_heap_frag_shrink).
-        let base = self.abi.heap as usize;
-        let top = base + self.htop_index() * 8;
-        let address = start as usize;
-        if address >= base && address < top && end as usize == top {
-            self.set_htop_index((address - base) / 8);
-            return;
-        }
-        let Some(bp) = self.abi.mbuf.head() else {
-            return;
-        };
-        let used = bp.used_size();
-        let mem = bp.mem() as usize;
-        let mem_end = mem + used * 8;
-        if address >= mem
-            && address <= mem_end
-            && end as usize == mem_end
-            && (address - mem).is_multiple_of(8)
-        {
-            self.erts_heap_frag_shrink(start);
-        }
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        ProcessHeap::hrelease(self, endp, ptr)
     }
     #[inline]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
@@ -3669,6 +3420,12 @@ impl HeapChunk {
         }
     }
 
+    fn truncate(&mut self, words: usize) {
+        if let Self::Ordinary(chunk) = self {
+            chunk.truncate(words);
+        }
+    }
+
     fn initialize_until(&mut self, start: usize, end: usize) -> bool {
         match self {
             Self::Ordinary(chunk) => {
@@ -3802,6 +3559,20 @@ impl Drop for VecHeap {
     }
 }
 impl HeapAlloc for VecHeap {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr == endp {
+            return;
+        }
+        let chunk = self
+            .chunks
+            .last_mut()
+            .expect("HRelease of an allocated block");
+        let used = self.used;
+        hrelease_bump(chunk.as_ptr().cast(), &mut self.used, endp, ptr);
+        self.total_used -= used - self.used;
+        // `move_literals` walks every initialized word of an ordinary chunk.
+        chunk.truncate(self.used);
+    }
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         let needed = self.used.checked_add(words)?;
         if self.chunks.is_empty() || needed > self.chunks.last()?.capacity() {
@@ -3950,6 +3721,11 @@ impl Drop for TemporaryHeap {
 }
 
 impl HeapAlloc for TemporaryHeap {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        let base = self.block.as_mut_ptr().wrapping_add(2);
+        hrelease_bump(base, &mut self.used, endp, ptr);
+    }
+
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         let end = self.used.checked_add(words)?;
         if end > self.capacity {
@@ -4042,6 +3818,11 @@ impl Drop for TemporaryTermBuffer {
 }
 
 impl HeapAlloc for TemporaryTermBuffer {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        let base = self.block.as_mut_ptr();
+        hrelease_bump(base, &mut self.used, endp, ptr);
+    }
+
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         let end = self.used.checked_add(words)?;
         if end > self.capacity {
@@ -5524,13 +5305,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             }
         }
         assert!(hp <= hp_end);
-        let words = (hp_end as usize - hp as usize) / 8;
-        if words > 0 {
-            if self.heap.release_needs_filler(hp_end, hp) {
-                store(hp, ((words as u64 - 1) << 6) | POS_BIG);
-            }
-            self.heap.release(hp_end, hp);
-        }
+        self.heap.hrelease(hp_end, hp);
         if referenced_cbin {
             // Ownership has been transferred to the result_ref.
             self.heap
@@ -7238,7 +7013,7 @@ mod heap_block_tests {
         similar_asserts::assert_eq!(heap.mbuf_size(), 5);
         let released_to = second as usize + std::mem::size_of::<u64>();
         let end = (second as usize + 3 * std::mem::size_of::<u64>()) as *mut u64;
-        heap.release(end, released_to as *mut u64);
+        heap.hrelease(end, released_to as *mut u64);
         similar_asserts::assert_eq!(heap.mbuf_size(), 3);
         similar_asserts::assert_eq!(heap.heap_fragment_with_extra(1, 200) as usize, released_to);
     }

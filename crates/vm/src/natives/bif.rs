@@ -1208,7 +1208,10 @@ fn do_send(
             }
             PortOp::BusyScheduled(reference) | PortOp::Scheduled(reference) => {
                 if let Some(reference) = reference {
-                    reply_ref = crate::signals::reference(p, reference);
+                    reply_ref = Term::local_ref(
+                        &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
+                        reference,
+                    );
                     result = SEND_AWAIT_RESULT;
                 }
             }

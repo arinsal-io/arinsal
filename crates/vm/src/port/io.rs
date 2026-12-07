@@ -260,7 +260,10 @@ pub(crate) fn deliver_term(
     }
     if trace_send && crate::trace::is_port_tracer_ref_enabled_send(port) {
         let checked = checked.expect("missing receiver leaves the checked specification");
-        let mut factory = arinsal_term::TemporaryHeapFactory::with_driver_buffer(checked.need);
+        let mut factory = arinsal_term::TemporaryHeapFactory::with_alloc_block(
+            checked.need,
+            arinsal_alloc::typed::ErtsAlcType::DRIVER,
+        );
         let Ok(term) = drv_term::build(spec, checked, &mut factory) else {
             return -1;
         };

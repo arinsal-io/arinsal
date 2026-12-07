@@ -618,11 +618,11 @@ impl StoredTerm {
         match self.db_copy_object_from_ets(keypos, offset, &mut hp, dst) {
             Ok(copy) => {
                 let list = arinsal_term::cons_at(hp, copy, Term::NIL);
-                dst.release_halloc_tail(hend, hp.wrapping_add(2));
+                dst.hrelease(hend, hp.wrapping_add(2));
                 Ok(list)
             }
             Err(error) => {
-                dst.release_halloc_tail(hend, start);
+                dst.hrelease(hend, start);
                 Err(error)
             }
         }

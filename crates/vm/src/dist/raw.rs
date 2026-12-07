@@ -49,11 +49,10 @@ pub(crate) fn decode_control(
     external: &mut DistExtFragment,
     ctl_len: usize,
 ) -> Option<arinsal_term::Term> {
-    let control = {
-        let (mut target, edep) = external.control_area();
-        let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
-        crate::natives::external_dist::erts_decode_dist_ext(&mut factory, edep, false)?
-    };
+    let control = external.decode_control(|target, edep| {
+        let mut factory = arinsal_term::HeapReservation::new(target, ctl_len);
+        crate::natives::external_dist::erts_decode_dist_ext(&mut factory, edep, false)
+    })?;
     external.close_control_area(ctl_len.max(NODE_WORDS));
     Some(control)
 }

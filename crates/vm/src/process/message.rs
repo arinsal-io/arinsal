@@ -566,7 +566,7 @@ pub(crate) fn erts_proc_sig_decode_dist(
     let Some(edep) = MessageNode::message_words_mut_of(msgp).dist_ext_mut() else {
         return false;
     };
-    let Some((msg, hfrag)) = decode_dist_ext_buffer(edep, 0) else {
+    let Some((msg, (), hfrag)) = decode_dist_ext_buffer(edep, 0, |_, _| ()) else {
         return false;
     };
     MessageNode::set_decoded_dist_of(msgp, msg, hfrag);
@@ -574,13 +574,16 @@ pub(crate) fn erts_proc_sig_decode_dist(
 }
 
 /// The decode steps of `erts_proc_sig_decode_dist`: `need` (`edep->heap_size`, or the size
-/// pass), `new_message_buffer(need + extra)` and `erts_decode_dist_ext` into it. `None` is a
-/// bad signal.
+/// pass), `new_message_buffer(need + extra)`, a heap fragment factory over it for
+/// `erts_decode_dist_ext` and then `wrap`, and the factory close. `heap_size` is an estimate
+/// for hashmaps, so the factory may chain fragments; the returned chain is
+/// `factory.heap_frags`. `None` is a bad signal.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
-fn decode_dist_ext_buffer(
+fn decode_dist_ext_buffer<R>(
     edep: &mut arinsal_term::dist_ext::ExternalHeader,
     extra: usize,
-) -> Option<(Term, arinsal_term::message::NodeFragment)> {
+    wrap: impl FnOnce(&mut MessageHeapBuilder<'_>, Term) -> R,
+) -> Option<(Term, R, arinsal_term::message::NodeFragment)> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let need = if edep.heap_size >= 0 {
         edep.heap_size
@@ -594,14 +597,18 @@ fn decode_dist_ext_buffer(
         edep.heap_size = need;
         need
     } as usize;
-    let mut hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need + extra);
-    let msg = {
-        let mut target = hfrag.fragment_mut();
-        let mut factory = arinsal_term::HeapReservation::new(&mut target, need);
-        erts_decode_dist_ext(&mut factory, edep, true)
-    };
-    // erts_factory_undo: the buffer is freed with `hfrag`.
-    Some((msg?, hfrag))
+    let hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need + extra);
+    let (decoded, heap_frags) = hfrag.heap_frag_factory(|factory| {
+        let msg = erts_decode_dist_ext(
+            &mut arinsal_term::HeapReservation::new(&mut *factory, need),
+            edep,
+            true,
+        )?;
+        Some((msg, wrap(factory, msg)))
+    });
+    // erts_factory_undo: a failed decode frees the chain with `heap_frags`.
+    let (msg, wrapped) = decoded?;
+    Some((msg, wrapped, heap_frags))
 }
 
 /// `erts_proc_sig_decode_dist` of an exit or DOWN signal from another node
@@ -617,28 +624,29 @@ pub(super) fn erts_proc_sig_decode_dist_exit(
     use arinsal_term::message::sigtag;
     let data = exit_signal_data(&fragment);
     let down = sigtag::op(tag) == sigtag::OP_MONITOR_DOWN;
-    let Some((msg, mut hfrag)) =
-        decode_dist_ext_buffer(fragment.exit_dist_ext(tag), if down { 6 } else { 4 })
+    let words = if down { 6 } else { 4 };
+    let Some((msg, message, hfrag)) =
+        decode_dist_ext_buffer(fragment.exit_dist_ext(tag), words, |factory, msg| {
+            // `erts_reserve_heap(&factory, words)`.
+            let mut heap = arinsal_term::HeapReservation::with_extra(factory, words, 200);
+            if down {
+                TermBuilder::new(&mut heap).tuple5(
+                    Term::atom(arinsal_term::atoms::DOWN),
+                    data.reference,
+                    Term::atom(arinsal_term::atoms::PROCESS),
+                    data.from,
+                    msg,
+                )
+            } else {
+                TermBuilder::new(&mut heap).tuple3(
+                    Term::atom(arinsal_term::atoms::EXIT_2),
+                    data.from,
+                    msg,
+                )
+            }
+        })
     else {
         return false;
-    };
-    let message = {
-        let mut heap = hfrag.fragment_mut();
-        if down {
-            TermBuilder::new(&mut heap).tuple5(
-                Term::atom(arinsal_term::atoms::DOWN),
-                data.reference,
-                Term::atom(arinsal_term::atoms::PROCESS),
-                data.from,
-                msg,
-            )
-        } else {
-            TermBuilder::new(&mut heap).tuple3(
-                Term::atom(arinsal_term::atoms::EXIT_2),
-                data.from,
-                msg,
-            )
-        }
     };
     fragment.set_decoded_exit(tag, message, msg, hfrag);
     true

@@ -46,9 +46,9 @@ pub(crate) enum PortOp {
     /// `ERTS_PORT_OP_BUSY`: nothing was sent.
     Busy,
     /// `ERTS_PORT_OP_BUSY_SCHEDULED`: sent, but the port is busy now.
-    BusyScheduled(Option<u64>),
+    BusyScheduled(Option<[u32; 3]>),
     /// `ERTS_PORT_OP_SCHEDULED`, with the reply reference of a synchronous operation.
-    Scheduled(Option<u64>),
+    Scheduled(Option<[u32; 3]>),
 }
 
 /// `ERTS_PORT_SIG_FLG_*` of an output signal.
@@ -70,7 +70,7 @@ const SIG_BROKEN_LINK: u32 = 1 << 9;
 pub(crate) struct ProcSigData {
     flags: u32,
     pub(crate) caller: u64,
-    reference: u64,
+    reference: [u32; 3],
     pub(crate) payload: ProcSigPayload,
 }
 
@@ -129,7 +129,7 @@ pub(crate) enum ProcSigPayload {
 }
 
 impl ProcSigData {
-    fn new(caller: u64, flags: u32, reference: Option<u64>, payload: ProcSigPayload) -> Self {
+    fn new(caller: u64, flags: u32, reference: Option<[u32; 3]>, payload: ProcSigPayload) -> Self {
         Self {
             flags: flags | if reference.is_some() { SIG_REPLY } else { 0 },
             caller,
@@ -161,10 +161,11 @@ impl ProcSigData {
     }
 }
 
-/// The reference term of a reply on the caller's heap.
-pub(crate) fn reference_term(p: &mut crate::CP<'_>, reference: u64) -> Term {
+/// The reference term of a reply on the caller's heap (`erts_proc_store_ref`).
+// Port of erts/emulator/beam/io.c:1188 (erts_schedule_proc2port_signal), OTP-29.1.1.
+pub(crate) fn reference_term(p: &mut crate::CP<'_>, reference: [u32; 3]) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap).local_ref(crate::unique::ordinary_ref_words(reference))
+    Term::local_ref(&mut heap, reference)
 }
 
 // Port of erts/emulator/beam/io.c (port_sched_op_reply), OTP-29.1.1.
@@ -185,7 +186,7 @@ pub(super) fn port_sched_op_reply(
     scheduler: &Scheduler,
     to: Pid,
     from: Term,
-    reference: u64,
+    reference: [u32; 3],
     value: Term,
 ) {
     scheduler.with_proc_lookup_raw(to, |receiver| {
@@ -209,7 +210,7 @@ fn queue_port_sched_op_reply(
     scheduler: &Scheduler,
     receiver: &ProcRef,
     from: Term,
-    reference: u64,
+    reference: [u32; 3],
     words: usize,
     build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
 ) -> bool {
@@ -225,9 +226,9 @@ fn queue_port_sched_op_reply(
 }
 
 // Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
-fn wrap_port_reply(heap: &mut MessageHeapBuilder<'_>, reference: u64, value: Term) -> Term {
+fn wrap_port_reply(heap: &mut MessageHeapBuilder<'_>, reference: [u32; 3], value: Term) -> Term {
     let mut builder = TermBuilder::new(heap);
-    let reference = builder.local_ref(crate::unique::ordinary_ref_words(reference));
+    let reference = builder.local_ref(reference);
     builder.tuple2(reference, value)
 }
 
@@ -322,7 +323,7 @@ fn schedule_output(
     from: Pid,
     command: CommandData,
     flags: u32,
-    reference: Option<u64>,
+    reference: Option<[u32; 3]>,
     task_flags: u32,
     handle: Option<&ErtsPortTaskHandle>,
 ) {
@@ -751,11 +752,15 @@ pub(super) fn call(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, op: u32, da
                 drop(imm);
                 let result = result.as_deref().and_then(|bytes| {
                     let (words, body) = erts_decode_ext_size(bytes)?;
+                    // `erts_factory_proc_prealloc_init(&factory, c_p, hsz)` ... close.
                     let mark = p.heap_mut().factory_mark();
-                    let term =
-                        MessageHeapBuilder::with_process_heap(p.heap_mut(), words + 3, |heap| {
-                            decode_port_call_result(heap, words, body)
-                        });
+                    let term = {
+                        let mut factory = HeapReservation::new(p.heap_mut(), words + 3);
+                        erts_decode_ext(&mut factory, body).map(|term| {
+                            TermBuilder::new(&mut factory)
+                                .tuple2(Term::atom(arinsal_term::atoms::OK), term)
+                        })
+                    };
                     if term.is_none() {
                         p.heap_mut().factory_undo(mark);
                     }
@@ -842,14 +847,16 @@ fn call_driver_call(
     Some(reply)
 }
 
-// Port of erts/emulator/beam/io.c (port_sig_call and erts_port_call), OTP-29.1.1.
+// Port of erts/emulator/beam/io.c (port_sig_call), OTP-29.1.1.
 fn decode_port_call_result(
     heap: &mut MessageHeapBuilder<'_>,
     words: usize,
     body: arinsal_external::external_dec_size::ValidatedBytes<'_>,
 ) -> Option<Term> {
-    let term = erts_decode_ext(&mut HeapReservation::new(heap, words), body)?;
-    Some(TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::OK), term))
+    let term = erts_decode_ext(&mut HeapReservation::new(&mut *heap, words), body)?;
+    // `erts_produce_heap(&factory, 3, ERTS_QUEUE_PORT_SCHED_OP_REPLY_SIZE)`.
+    let mut tuple = HeapReservation::with_extra(heap, 3, REPLY_WORDS);
+    Some(TermBuilder::new(&mut tuple).tuple2(Term::atom(arinsal_term::atoms::OK), term))
 }
 
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
@@ -1168,9 +1175,11 @@ fn port_sig_connect(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigD
 }
 
 /// `erts_schedule_proc2port_signal` prepares the reply before scheduling the port task.
-// Port of erts/emulator/beam/io.c (erts_schedule_proc2port_signal), OTP-29.1.1.
-fn prepare_port_reply(p: &mut crate::CP<'_>) -> u64 {
-    let reference = p.process().next_ref();
+// Port of erts/emulator/beam/io.c:1187 (erts_schedule_proc2port_signal, erts_make_ref_in_array),
+// OTP-29.1.1.
+fn prepare_port_reply(p: &mut crate::CP<'_>) -> [u32; 3] {
+    let mut reference = [0; 3];
+    crate::unique::erts_make_ref_in_array(&mut reference);
     set_save_end(p);
     reference
 }
@@ -1180,7 +1189,7 @@ fn schedule(
     port: &Port,
     caller: Pid,
     flags: u32,
-    reference: Option<u64>,
+    reference: Option<[u32; 3]>,
     payload: ProcSigPayload,
     callback: SigCallback,
 ) {

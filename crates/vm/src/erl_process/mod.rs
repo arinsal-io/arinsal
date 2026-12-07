@@ -5757,7 +5757,9 @@ fn start_callback_timer(
 // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer,
 // erts_resume_paused_bif_timers: "Lifted from setup_bif_timer"), OTP-29.1.1.
 fn btm_refn(esdp: &ErtsSchedulerData) -> [u32; 3] {
-    esdp.erts_sched_make_ref_in_array()
+    let mut refn = [0; 3];
+    esdp.erts_sched_make_ref_in_array(&mut refn);
+    refn
 }
 
 /// `setup_bif_timer`: the timer of reference `refn` is created on this scheduler, then
@@ -6217,11 +6219,21 @@ impl ErtsSchedulerData {
         enqueue_later_op_args(args);
     }
 
-    /// Next ordinary-reference words from `esdp->ref` (`esdp->ref++`, no lock).
-    // Port of erts/emulator/beam/erl_bif_unique.h (`erts_sched_make_ref_in_array`), OTP-29.1.1.
+    /// Write the next ordinary-reference numbers from `esdp->ref` (`esdp->ref++`, no lock) into
+    /// `ref_n`.
+    // Port of erts/emulator/beam/erl_bif_unique.h:170 (`erts_sched_make_ref_in_array`), OTP-29.1.1.
     #[inline]
-    pub fn erts_sched_make_ref_in_array(&self) -> [u32; 3] {
-        self.ref_unique.erts_sched_make_ref_in_array()
+    pub fn erts_sched_make_ref_in_array(&self, ref_n: &mut [u32; 3]) {
+        self.ref_unique.erts_sched_make_ref_in_array(ref_n);
+    }
+
+    /// Write the next magic-reference numbers from `esdp->ref` (`esdp->ref++`, no lock) into
+    /// `ref_n`.
+    // Port of erts/emulator/beam/erl_bif_unique.h:181 (`erts_sched_make_magic_ref_in_array`),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn erts_sched_make_magic_ref_in_array(&self, ref_n: &mut [u32; 3]) {
+        self.ref_unique.erts_sched_make_magic_ref_in_array(ref_n);
     }
 }
 
@@ -7507,9 +7519,11 @@ fn start_msacc_request(
     esdp: &ErtsSchedulerData,
     action: Option<MsAccAction>,
 ) -> (arinsal_term::Term, usize) {
-    let ref_ids = crate::unique::ordinary_ref_words(p.process().next_ref());
-    let reference =
-        arinsal_term::Term::local_ref(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()), ref_ids);
+    // Port of erts/emulator/beam/erl_msacc.c:364 (erts_msacc_request), OTP-29.1.1.
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
+    let ref_ids = reference
+        .local_ref_numbers()
+        .expect("erts_make_ref returns an ordinary local reference");
     let managed = ssi::erts_no_aux_work_threads() as usize;
     let request = ErtsMsAccReq {
         action,

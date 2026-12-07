@@ -5,7 +5,7 @@
 use crate::Process;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::MapError;
-use arinsal_term::{ErtsCodeMfa, Term, TermBuilder, atoms, exc};
+use arinsal_term::{ErtsCodeMfa, ExportEntry, Term, TermBuilder, atoms, exc};
 
 mod raw;
 #[cfg(test)]
@@ -26,6 +26,174 @@ pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
         registers as *mut arinsal_beamasm::SchedulerRegisters,
     ))
     .x_reg_array[..]
+}
+
+/// A tail apply of `error`, `exit` or `throw` pushes the calling function's continuation
+/// pointer, so that the stacktrace of the BIF's exception starts in the caller.
+// Port of erts/emulator/beam/beam_common.c:1344-1431 (apply_bif_error_adjustment), OTP-29.1.1.
+#[inline(always)]
+fn apply_bif_error_adjustment(
+    p: &mut crate::CP<'_>,
+    export: &ExportEntry,
+    reg: &mut [Term],
+    arity: usize,
+    i: u64,
+    stack_offset: u64,
+) {
+    use crate::bif_table::bif_index;
+    use crate::raw::beam_common_ffi::write_word;
+    const BIF_ERROR_1: i32 = bif_index("erlang", "error", 1) as i32;
+    const BIF_ERROR_2: i32 = bif_index("erlang", "error", 2) as i32;
+    const BIF_ERROR_3: i32 = bif_index("erlang", "error", 3) as i32;
+    const BIF_EXIT_1: i32 = bif_index("erlang", "exit", 1) as i32;
+    const BIF_THROW_1: i32 = bif_index("erlang", "throw", 1) as i32;
+
+    // `I` is only set when the apply is a tail call.
+    if i == 0
+        || !matches!(
+            export.bif_number(),
+            BIF_ERROR_1 | BIF_ERROR_2 | BIF_ERROR_3 | BIF_EXIT_1 | BIF_THROW_1
+        )
+    {
+        return;
+    }
+    let apply_only = stack_offset == 0;
+    let mut need = stack_offset as usize / std::mem::size_of::<u64>();
+    if need == 0 {
+        need = arinsal_term::erts_cp_size();
+    }
+    if p.heap().heap_words_left() < need {
+        p.ensure_objv(need, &mut reg[..arity + 1]);
+    }
+    // `i_apply_only` pushes the frame. An `i_apply_last_*` instruction discards `stack_offset`
+    // bytes after this, so the continuation pointer is written first and a dummy frame added.
+    let stop = p.heap().abi.stop;
+    let new_stop = stop.wrapping_sub(need);
+    let top = if apply_only { new_stop } else { stop };
+    match arinsal_term::erts_frame_layout() {
+        arinsal_term::ErtsFrameLayout::Ra => {
+            write_word(top, i);
+        }
+        arinsal_term::ErtsFrameLayout::FpRa => {
+            write_word(top, p.heap().abi.frame_pointer as u64);
+            write_word(top.wrapping_add(1), i);
+            p.heap_mut().abi.frame_pointer = top;
+        }
+    }
+    p.heap_mut().abi.stop = new_stop;
+}
+
+/// The `error2` exit of `apply` and `fixed_apply`: the exception's arguments are left in
+/// `reg[0..3]` and no export is returned.
+// Port of erts/emulator/beam/beam_common.c:1449-1458 (`apply`, `error2`), OTP-29.1.1.
+fn apply_error(
+    p: &mut crate::CP<'_>,
+    reg: &mut [Term],
+    module: Term,
+    function: Term,
+    args: Term,
+    freason: u64,
+) -> Option<&'static ExportEntry> {
+    p.heap_mut().abi.exc.freason = freason;
+    reg[0] = module;
+    reg[1] = function;
+    reg[2] = args;
+    None
+}
+
+/// `erlang:apply/3`: `reg[0..3]` hold the module, function and argument list. Returns the
+/// export to call with the arguments in X registers, or null with the exception set.
+// Port of erts/emulator/beam/beam_common.c:1433-1526 (apply), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn apply(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+    stack_offset: u64,
+) -> Option<&'static ExportEntry> {
+    let p = &mut crate::CP::bif_p(c_p);
+    let reg = &mut crate::proc_create::raw::registers_at(reg).x_reg_array;
+    let (mut module, mut function, mut args) = (reg[0], reg[1], reg[2]);
+
+    if !function.is_atom() {
+        return apply_error(p, reg, module, function, args, exc::EXC_BADARG);
+    }
+    loop {
+        if !module.is_atom() {
+            return apply_error(p, reg, module, function, args, exc::EXC_BADARG);
+        }
+        if module != Term::atom(atoms::ERLANG) || function != Term::atom(atoms::APPLY) {
+            break;
+        }
+        // Adjust for multiple apply of apply/3.
+        let Some((m, a)) = crate::lists::split(args) else {
+            break;
+        };
+        let Some((f, a)) = crate::lists::split(a) else {
+            break;
+        };
+        let Some((a, Term::NIL)) = crate::lists::split(a) else {
+            break;
+        };
+        (module, function, args) = (m, f, a);
+        if !function.is_atom() {
+            return apply_error(p, reg, module, function, args, exc::EXC_BADARG);
+        }
+    }
+    let mut tmp = args;
+    let mut arity = 0_usize;
+    while let Some((head, tail)) = crate::lists::split(tmp) {
+        if arity >= crate::proc_create::MAX_REG - 1 {
+            return apply_error(p, reg, module, function, args, exc::EXC_SYSTEM_LIMIT);
+        }
+        reg[arity] = head;
+        arity += 1;
+        tmp = tail;
+    }
+    if tmp != Term::NIL {
+        return apply_error(p, reg, module, function, args, exc::EXC_BADARG);
+    }
+    let export = crate::export::export_entry_or_stub(&ErtsCodeMfa {
+        module: module.tagged_word(),
+        function: function.tagged_word(),
+        arity,
+    });
+    apply_bif_error_adjustment(p, export, reg, arity, i, stack_offset);
+    Some(export)
+}
+
+/// `Module:Function(Args...)` of a fixed arity: the arguments are in `reg[0..arity]`, followed
+/// by the module and the function. Returns as [`apply`].
+// Port of erts/emulator/beam/beam_common.c:1528-1566 (fixed_apply), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn fixed_apply(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    arity: u64,
+    i: u64,
+    stack_offset: u64,
+) -> Option<&'static ExportEntry> {
+    let p = &mut crate::CP::bif_p(c_p);
+    let registers = &mut crate::proc_create::raw::registers_at(reg).x_reg_array;
+    let arity = arity as usize;
+    let module = registers[arity]; // The THIS pointer already in place.
+    let function = registers[arity + 1];
+
+    if !function.is_atom() || !module.is_atom() {
+        let bad_args = crate::stacktrace::make_arglist(p, registers.as_ptr().cast(), arity);
+        return apply_error(p, registers, module, function, bad_args, exc::EXC_BADARG);
+    }
+    // Handle apply of apply/3.
+    if module == Term::atom(atoms::ERLANG) && function == Term::atom(atoms::APPLY) && arity == 3 {
+        return apply(c_p, reg, i, stack_offset);
+    }
+    let export = crate::export::export_entry_or_stub(&ErtsCodeMfa {
+        module: module.tagged_word(),
+        function: function.tagged_word(),
+        arity,
+    });
+    apply_bif_error_adjustment(p, export, registers, arity, i, stack_offset);
+    Some(export)
 }
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set

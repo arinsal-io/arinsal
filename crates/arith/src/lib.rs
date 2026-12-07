@@ -287,8 +287,8 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
     fn supports_magic(&self) -> bool {
         self.0.supports_magic()
     }
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        self.0.release(end, start)
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        self.0.hrelease(endp, ptr)
     }
 }
 

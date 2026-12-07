@@ -1,26 +1,29 @@
 // Port of erts/emulator/beam/beam_load.c.
 
-use crate::load::CodeMeta;
+use crate::beamasm_integration::CompiledVersion;
+use crate::load::PrepareLoadingError;
 use arinsal_loader::Module;
+use std::sync::Arc;
 
 /// Emits the prepared module body after its entries and imports have been resolved.
 // Port of erts/emulator/beam/beam_load.c (load_code), OTP-29.1.1.
 pub(crate) fn load_code(
+    beam: &arinsal_beam::BeamFile,
     module: &mut Module,
-    meta: &mut CodeMeta,
     literals: arinsal_beamjit::BeamFileLiterals,
-) -> Option<arinsal_beamjit::CompileError> {
-    // The BEAM was parsed in prepare_loading. erts does not parse it again here.
+) -> Result<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner), PrepareLoadingError> {
     let mut failure = None;
-    if let Some((native, literal_area)) = crate::beamasm_integration::compile(
-        &meta.beam,
+    crate::beamasm_integration::compile(
+        beam,
         module,
         literals,
         crate::trace_bp::line_breakpoints_instrumented(),
         &mut failure,
-    ) {
-        meta.beamasm = Some(native);
-        meta.literal_area = Some(literal_area);
-    }
-    failure
+    )
+    .ok_or_else(|| {
+        failure.map_or(
+            PrepareLoadingError::MissingNative,
+            PrepareLoadingError::Compile,
+        )
+    })
 }

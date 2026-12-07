@@ -88,7 +88,7 @@ impl ErlNifIOVec {
     }
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_free_iovec(iov: *mut ErlNifIOVec) {
     if iov.is_null() {
         return;
@@ -307,7 +307,7 @@ fn create(env: *mut ErlNifEnv, slice: &Slice, result: *mut *mut ErlNifIOVec) -> 
     Some(())
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_inspect_iovec(
     env: *mut ErlNifEnv,
     max_elements: usize,
@@ -329,4 +329,25 @@ pub extern "C" fn enif_inspect_iovec(
 pub(crate) fn retain_exports() {
     std::hint::black_box(enif_inspect_iovec as *const ());
     std::hint::black_box(enif_free_iovec as *const ());
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_free_iovec(a0: *mut ErlNifIOVec) {
+        super::enif_free_iovec(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_inspect_iovec(
+        a0: *mut ErlNifEnv,
+        a1: usize,
+        a2: Term,
+        a3: *mut Term,
+        a4: *mut *mut ErlNifIOVec,
+    ) -> c_int {
+        super::enif_inspect_iovec(a0, a1, a2, a3, a4)
+    }
 }

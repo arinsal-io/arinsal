@@ -656,8 +656,8 @@ impl BeamGlobalAssembler {
 
     /// Moves the emitted fragments into executable memory and publishes `ptrs`, last so that
     /// global code can only refer to its labels. The returned span holds the global code for
-    /// as long as the emulator runs (erts never releases it). `beamasm_metadata_insert` (the
-    /// gdb/perf ranges) is not done: Arinsal has no JIT metadata registry yet.
+    /// as long as the emulator runs (erts never releases it). Call [`Self::metadata_ranges`]
+    /// afterwards to report the `$global::<fragment>` ranges to `beamasm_metadata_insert`.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:57-100
     // (BeamGlobalAssembler::BeamGlobalAssembler, from codegen), OTP-29.1.1.
     pub fn codegen(&mut self) -> Result<arinsal_x64::exec::CodeMemory, AsmError> {
@@ -690,6 +690,33 @@ impl BeamGlobalAssembler {
     pub fn get(&self, base: usize, label: GlobalLabels) -> Option<usize> {
         let location = self.asm.a.label_location(self.label(label))?;
         Some(base + location.offset)
+    }
+
+    /// The `AsmRange`s of the emitted global fragments after [`Self::codegen`]: `(start, stop,
+    /// fragment_name)` with executable addresses from each fragment's label to the next
+    /// fragment's label, the last to `getBaseAddress() + code.code_size()`.
+    // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:65-90 (the `ranges` loop and
+    // `beamasm_metadata_insert("global", ...)`), OTP-29.1.1.
+    pub fn metadata_ranges(&self) -> Vec<(usize, usize, &'static str)> {
+        let Some(base) = self.asm.get_base_address() else {
+            return Vec::new();
+        };
+        let Some(code_size) = self.asm.code_size() else {
+            return Vec::new();
+        };
+        let end = base + code_size;
+        let starts: Vec<(GlobalLabels, usize)> = GLOBAL_LABELS[..GLOBAL_FRAGMENT_COUNT]
+            .iter()
+            .filter_map(|&label| Some((label, self.get_ptr(label)?)))
+            .collect();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, &(label, start))| {
+                let stop = starts.get(i + 1).map_or(end, |next| next.1);
+                (start, stop, label.name())
+            })
+            .collect()
     }
 
     /// The `AsmRange` of every emitted fragment, as code offsets: from its label to the next

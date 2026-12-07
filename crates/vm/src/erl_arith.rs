@@ -21,8 +21,8 @@ impl arinsal_term::HeapAlloc for FragmentOnlyHeap<'_> {
         arinsal_term::HeapAlloc::alloc_fragment_only(self.0, words)
     }
 
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        arinsal_term::HeapAlloc::release(self.0, end, start)
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        self.0.hrelease(endp, ptr)
     }
 
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {

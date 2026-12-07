@@ -131,9 +131,18 @@ impl ContinueExitTrap {
     }
 }
 
-impl Drop for ContinueExitTrap {
+impl ContinueExitTrap {
+    /// `erts_free(ERTS_ALC_T_CONT_EXIT_TRAP, trap_state)` of a finished exit: the state has
+    /// nothing left to release, so only its block is freed.
     // Port of erts/emulator/beam/erl_process.c:14779 (erts_continue_exit_process), OTP-29.1.1.
-    fn drop(&mut self) {
+    fn free_finished(self) {
+        // SAFETY: the trap owns one initialized, finished ExitCont.
+        debug_assert!(unsafe { self.0.as_ref() }.is_finished());
+        erts_free(ErtsAlcType::CONT_EXIT_TRAP, self.0.cast());
+    }
+
+    /// Release a continuation whose exit never finished, with what it still holds.
+    fn discard(self) {
         // SAFETY: the trap owns one initialized ExitCont and frees it exactly once.
         unsafe { self.0.as_ptr().drop_in_place() };
         erts_free(ErtsAlcType::CONT_EXIT_TRAP, self.0.cast());
@@ -1140,8 +1149,8 @@ pub(crate) fn clear_termination_data(p: &Process) {
 
 // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
 fn unblock_release_literal_area(block_rla_ref: u32) {
-    if block_rla_ref != 0 && arinsal_pterm::global_store().unblock_release(block_rla_ref) {
-        crate::natives::code::unblock_release_literal_area();
+    if block_rla_ref != 0 {
+        crate::natives::code::erts_unblock_release_literal_area(block_rla_ref);
     }
 }
 
@@ -1157,7 +1166,7 @@ pub(crate) fn discard_exit_continuation(p: &Process) {
             let saved = ContinueExitTrap(NonNull::new_unchecked(process.termination_data().cast()));
             let block_rla_ref = saved.0.as_ref().block_rla_ref;
             process.set_termination_data(std::ptr::null_mut());
-            drop(saved);
+            saved.discard();
             unblock_release_literal_area(block_rla_ref);
         }
     }
@@ -1170,11 +1179,13 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
     let saved = NonNull::<ExitCont>::new(process.termination_data().cast());
     // SAFETY: MAIN covers fvalue even on a resumed exit where GC may have moved the reason.
     let reason = unsafe { crate::native_hooks::from_raw((*c_p).heap.abi.exc.fvalue) };
-    let mut initial = None;
+    // `static_state`: a plain stack value with no destructor; a finished exit leaves nothing in
+    // it, and the first yield moves it into `p->u.terminate`.
+    let mut static_state = None;
     let state = match saved {
         // SAFETY: the saved state has its own allocation, exclusively owned under MAIN.
         Some(mut saved) => unsafe { saved.as_mut() },
-        None => initial.insert(ExitCont {
+        None => &mut **static_state.insert(std::mem::ManuallyDrop::new(ExitCont {
             reason,
             block_rla_ref: 0,
             timer_yield_state: None,
@@ -1191,7 +1202,7 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
             dist_monitors_walk: None,
             dist_state: arinsal_term::Term::NIL,
             dist_yield: false,
-        }),
+        })),
     };
     state.reason = reason;
     // SAFETY: MAIN covers teardown and the exit state is exclusively owned by this invocation.
@@ -1199,12 +1210,15 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
         let block = std::ptr::without_provenance_mut(state.block_rla_ref as usize);
         // SAFETY: the continuation no longer runs; delete_process consumes the block reference.
         unsafe { process.set_termination_data(block) };
-        drop(saved.map(ContinueExitTrap));
+        match saved {
+            Some(saved) => ContinueExitTrap(saved).free_finished(),
+            None => debug_assert!(static_state.as_deref().is_some_and(ExitCont::is_finished)),
+        }
         // SAFETY: exit is complete and MAIN remains held.
         unsafe { exit_done(c_p, esdp) };
     } else {
-        if let Some(initial) = initial {
-            let saved = std::mem::ManuallyDrop::new(ContinueExitTrap::new(initial));
+        if let Some(initial) = static_state {
+            let saved = ContinueExitTrap::new(std::mem::ManuallyDrop::into_inner(initial));
             // SAFETY: the first yield transfers the initialized continuation to p->u under MAIN.
             unsafe { process.set_termination_data(saved.0.as_ptr().cast()) };
         }
@@ -1384,8 +1398,7 @@ unsafe fn continue_exit(
         if state.phase == ExitPhase::CleanSysTasks {
             // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector.
             if state.block_rla_ref == 0 && (!state.reason.is_immed() || process.dirty_running()) {
-                let sched_ix = crate::erts_get_scheduler_id() - 1;
-                state.block_rla_ref = arinsal_pterm::global_store().block_release(sched_ix);
+                state.block_rla_ref = crate::natives::code::erts_block_release_literal_area();
             }
             erts_set_gc_state_enable(c_p);
             if !exit_cleanup_sys_tasks(c_p, esdp) {

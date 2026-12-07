@@ -7,31 +7,6 @@ use crate::module::{erts_put_module, module_table_sz};
 use arinsal_term::global_atoms;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The metadata used while preparing a code header.
-pub(crate) struct CodeMeta {
-    pub(crate) beam: BeamFile,
-    pub(crate) beamasm: Option<Arc<beamasm_integration::CompiledVersion>>,
-    /// `load_hdr->literal_area` while the code is still owned by the loader.
-    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepared_dtor), OTP-29.1.1.
-    pub(crate) literal_area: Option<arinsal_term::LiteralAreaOwner>,
-    /// The `DbgB` chunk decoded at load, one `#{frame_size, vars, calls}` map per item.
-    // erts keeps it in the code header (`BeamCodeHeader::debug`) after the file is freed.
-    pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
-}
-
-impl CodeMeta {
-    /// The metadata of a module that takes over its parsed file.
-    /// The bytes themselves are not kept: erts discards the file after `beam_load`.
-    fn from_beam_owned(beam: BeamFile) -> Self {
-        Self {
-            beamasm: None,
-            literal_area: None,
-            debug_table: beam.debug_table(),
-            beam,
-        }
-    }
-}
-
 /// Loaded `BeamCodeHeader` and the metadata retained for the code instance.
 // Port of erts/emulator/beam/beam_code.h (BeamCodeHeader), OTP-29.1.1.
 pub(crate) struct CodeHeader {
@@ -50,23 +25,37 @@ impl CodeHeader {
     }
 }
 
-/// Loader-owned code between `erts_prepare_loading` and `erts_finish_loading`.
-// Port of erts/emulator/beam/beam_load.c:125-239 and jit/asm_load.c:47-215,221,
-// OTP-29.1.1. Dropping the owner releases its parsed tables and uncommitted native code.
-pub(crate) struct PreparedLoading {
+mod raw;
+pub(crate) use raw::LoaderState;
+
+/// `load_hdr`: the code header the loader builds in `ERTS_ALC_T_PREPARED_CODE` and
+/// `beam_load_finalize_code` moves to the module instance.
+// Port of erts/emulator/beam/beam_code.h (BeamCodeHeader) as jit/asm_load.c builds it,
+// OTP-29.1.1.
+pub(crate) struct LoadHdr {
+    /// The function, export and line tables of the header.
     pub(crate) module: Module,
-    pub(crate) meta: CodeMeta,
+    /// `load_hdr->literal_area`, released by the dtor unless finalized.
+    pub(crate) literal_area: arinsal_term::LiteralAreaOwner,
+    /// `load_hdr->debug`: the `DbgB` chunk, one `#{frame_size, vars, calls}` map per item.
+    pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
+    /// The parsed file (`stp->beam`), which `beam_load_finalize_code` still reads.
+    // erts keeps `BeamFile` inline in `LoaderState`; `arinsal_beam::BeamFile` is not the
+    // beam_file.h layout and does not fit there (see report, BEAMFILE-LAYOUT).
+    pub(crate) beam: BeamFile,
 }
 
-impl PreparedLoading {
-    /// Whether the emitted code has an `on_load` entry point.
-    pub(crate) fn has_on_load(&self) -> bool {
-        self.meta
-            .beamasm
-            .as_ref()
-            .and_then(|native| native.on_load_address())
-            .is_some()
-    }
+/// `erts_alloc_loader_state`: a magic binary holding a zeroed `LoaderState`.
+// Port of erts/emulator/beam/beam_load.c:77-96 (erts_alloc_loader_state) and erl_binary.h:416
+// (erts_create_magic_binary_x -> erts_make_magic_ref_in_array), OTP-29.1.1.
+pub(crate) fn erts_alloc_loader_state() -> arinsal_term::MagicBin {
+    let mut refn = [0; 3];
+    crate::unique::erts_make_magic_ref_in_array(&mut refn);
+    arinsal_term::MagicBin::with_erts_payload_size_and_refn(
+        LoaderState::new(),
+        std::mem::size_of::<LoaderState>(),
+        refn,
+    )
 }
 
 /// Failure while preparing BEAM code before staging.
@@ -177,15 +166,25 @@ impl Vm {
     }
 }
 
-/// Parses and emits a BEAM module before a code index is staged.
+/// Parses and emits a BEAM module into `stp` before a code index is staged.
 // Port of erts/emulator/beam/beam_load.c:125-239 (erts_prepare_loading/load_code) and
 // jit/asm_load.c:47-215 (beam_load_prepare_emit/beam_load_finish_emit), OTP-29.1.1.
 pub(crate) fn erts_prepare_loading(
-    name: &str,
+    stp: &LoaderState,
+    group_leader: Term,
+    module: arinsal_term::Atom,
     bytes: &[u8],
-) -> Result<PreparedLoading, PrepareLoadingError> {
+) -> Result<(), PrepareLoadingError> {
+    stp.set_module(module, group_leader);
     let mut beam = arinsal_beam::read(bytes).map_err(PrepareLoadingError::Decode)?;
-    if beam.module != name {
+    // beamfile_read puts the atom table (parse_atom_chunk) before the module is compared.
+    let Ok(beam_module) = global_atoms().intern(&beam.module) else {
+        return Err(PrepareLoadingError::Module(VmError::Load(
+            "corrupt atom table".into(),
+        )));
+    };
+    stp.set_beam_header(beam_module, &beam);
+    if stp.beam_module() != Term::atom(module).word() {
         return Err(PrepareLoadingError::Module(VmError::Load(format!(
             "module name in object code is {}",
             beam.module
@@ -196,23 +195,16 @@ pub(crate) fn erts_prepare_loading(
     if line_breakpoints {
         beam.decode_code().map_err(PrepareLoadingError::Decode)?;
     }
-    let mut meta = CodeMeta::from_beam_owned(beam);
-    let beam = &meta.beam;
-    let (mut module, literals) = arinsal_loader::load_native(beam)
+    let (mut code, literals) = arinsal_loader::load_native(&beam)
         .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
     if line_breakpoints {
-        arinsal_loader::set_native_debug_lines(&mut module, beam);
+        arinsal_loader::set_native_debug_lines(&mut code, &beam);
     }
-    if let Some(error) = crate::beam_load::load_code(&mut module, &mut meta, literals) {
-        return Err(PrepareLoadingError::Compile(error));
-    }
-    if meta.beamasm.is_none() {
-        return Err(PrepareLoadingError::MissingNative);
-    }
+    let (native, literal_area) = crate::beam_load::load_code(&beam, &mut code, literals)?;
     // Port of erts/emulator/beam/jit/asm_load.c:1084-1105, OTP-29.1.1.
     for (chunk, name) in [
-        (&meta.beam.attributes, "attributes"),
-        (&meta.beam.compile_info, "compilation information"),
+        (&beam.attributes, "attributes"),
+        (&beam.compile_info, "compilation information"),
     ] {
         if let Some(chunk) = chunk.as_ref().filter(|chunk| !chunk.is_empty())
             && arinsal_etf::decode_ext_size(chunk).is_err()
@@ -222,41 +214,61 @@ pub(crate) fn erts_prepare_loading(
             ))));
         }
     }
-    Ok(PreparedLoading { module, meta })
+    stp.finish_emit(
+        LoadHdr {
+            module: code,
+            literal_area,
+            debug_table: beam.debug_table(),
+            beam,
+        },
+        native,
+    );
+    Ok(())
 }
 
-/// Installs prepared code into the open staging code index.
+/// Installs the code prepared in `stp` into the open staging code index, then frees what the
+/// loader still owns (`beam_load_prepared_free`).
 // Port of erts/emulator/beam/beam_load.c:243-332 (erts_finish_loading) and
 // jit/asm_load.c:1141-1242 (beam_load_finalize_code), OTP-29.1.1.
-pub(crate) fn erts_finish_loading(staging: &crate::code_ix::Staging, prepared: PreparedLoading) {
-    let on_load = prepared.has_on_load();
-    let PreparedLoading { module, meta } = prepared;
-    let CodeMeta {
-        beam,
-        beamasm,
-        literal_area,
-        debug_table,
-    } = meta;
+pub(crate) fn erts_finish_loading(staging: &crate::code_ix::Staging, stp: &LoaderState) {
+    let module_name = stp.module();
+    let on_load = stp.has_on_load();
     let ix = staging.ix();
-    let module_entry = erts_put_module(module.name_atom);
+    let module_entry = erts_put_module(module_name);
     if on_load {
-        for export in crate::export::exports_of(module.name_atom, ix) {
+        for export in crate::export::exports_of(module_name, ix) {
             crate::export::clear_export_break(export, ix);
             export.set_bif_traced(false);
         }
     } else if module_entry.curr().is_some() {
-        crate::export::delete_code(module.name_atom, ix);
-        arinsal_term::delete_module_record_definitions(module.name_atom);
+        crate::export::delete_code(module_name, ix);
+        arinsal_term::delete_module_record_definitions(module_name);
         module_entry.make_current_old();
     }
-    let mut native = beamasm.expect("prepared native code");
+    beam_load_finalize_code(stp, staging, module_entry, on_load);
+    stp.beam_load_prepared_dtor();
+}
+
+// Port of erts/emulator/beam/jit/asm_load.c:1135-1275 (beam_load_finalize_code), OTP-29.1.1.
+fn beam_load_finalize_code(
+    stp: &LoaderState,
+    staging: &crate::code_ix::Staging,
+    module_entry: &'static crate::module::Module,
+    on_load: bool,
+) {
+    let (load_hdr, mut native) = stp.finalize_code();
+    let LoadHdr {
+        module,
+        literal_area,
+        debug_table,
+        beam,
+    } = load_hdr;
     let version = Arc::get_mut(&mut native).expect("loader owns uncommitted code");
     let (start, end) = version.code_range();
     ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
     let catches = version.install(staging, &module, &beam, on_load);
     // The published code header takes over the loader's literal allocation.
-    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
-    literal_area.expect("prepared code literal area").into_raw();
+    literal_area.into_raw();
     install_record_definitions(&module);
     module_entry.install(
         CodeHeader {

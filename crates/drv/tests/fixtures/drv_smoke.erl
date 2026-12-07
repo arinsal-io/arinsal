@@ -29,6 +29,9 @@ scheduled_replies() ->
     Control = [scheduled_reply(erts_internal:port_control(P, Op, "ab")) || Op <- [1, 3, 2, 7, 5, 4]],
     CallArg = {lists:seq(1, 120), binary:copy(<<1, 2, 3>>, 80)},
     Call = [scheduled_reply(erts_internal:port_call(P, Op, CallArg)) || Op <- [7, 1, 2, 3]],
+    %% The scheduled reply's decode, past the heap size estimate of its hashmaps.
+    Maps = overflowing_maps(),
+    {ok, {7, Maps}} = scheduled_reply(erts_internal:port_call(P, 7, Maps)),
     Connect = scheduled_reply(erts_internal:port_connect(P, This)),
     Flat = cmd(P, <<"flat">>),
     Tracer = spawn(fun() -> forward_port_trace(This, P) end),
@@ -80,6 +83,10 @@ forward_port_trace(Parent, Port) ->
     after 3000 ->
         exit(missing_port_send_trace)
     end.
+
+%% Hashmaps whose trie is larger than HASHMAP_ESTIMATED_HEAP_SIZE.
+overflowing_maps() ->
+    lists:duplicate(300, maps:from_list([{K, 0} || K <- lists:seq(65769, 65801)])).
 
 scheduled_reply(Ref) when is_reference(Ref) ->
     receive {Ref, Result} -> Result after 3000 -> error(missing_scheduled_reply) end;
@@ -135,6 +142,9 @@ body(Dir) ->
                catch port_control(P, 99, ""),
                catch port_control(P, -1, ""),
                catch port_control(P, 1, [300])],
+    %% The immediate result's decode, past the heap size estimate of its hashmaps.
+    Maps = overflowing_maps(),
+    {7, Maps} = erlang:port_call(P, 7, Maps),
     Call = [erlang:port_call(P, 7, {a, [1, 2], <<"b">>, 3.5}),
             erlang:port_call(P, 200, lists:seq(1, 120)),
             catch erlang:port_call(P, 0, x),

@@ -6,19 +6,19 @@ use std::ffi::{c_char, c_int, c_uint};
 use std::hint::black_box;
 use std::ptr;
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_alloc_env() -> *mut ErlNifEnv {
     crate::raw::alloc_message_env()
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_free_env(e: *mut ErlNifEnv) {
     crate::raw::free_message_env(e);
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_clear_env(e: *mut ErlNifEnv) {
     crate::raw::clear_message_env(e);
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_compare_monitors(a: *const [u8; 32], b: *const [u8; 32]) -> c_int {
     if a.is_null() || b.is_null() {
         return 0;
@@ -26,7 +26,7 @@ pub extern "C" fn enif_compare_monitors(a: *const [u8; 32], b: *const [u8; 32]) 
     // SAFETY: The NIF caller or VM hook retains this storage for the callback.
     unsafe { (*a).cmp(&*b) as c_int }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_monitor_term(e: *mut ErlNifEnv, m: *const [u8; 32]) -> Term {
     if m.is_null() {
         return terms::enif_make_badarg(e);
@@ -39,7 +39,7 @@ pub extern "C" fn enif_make_monitor_term(e: *mut ErlNifEnv, m: *const [u8; 32]) 
     TermBuilder::new(&mut env.heap).local_ref(arinsal_erts_process::unique::ordinary_ref_words(id))
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_term_to_binary(
     _e: *mut ErlNifEnv,
     value: Term,
@@ -58,7 +58,7 @@ pub extern "C" fn enif_term_to_binary(
     unsafe { ptr::copy_nonoverlapping(encoded.as_ptr(), (*out).data, encoded.len()) };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_binary_to_term(
     e: *mut ErlNifEnv,
     data: *const u8,
@@ -133,7 +133,7 @@ fn freq(unit: c_int) -> Option<i128> {
         _ => None,
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_convert_time_unit(n: i64, from: c_int, to: c_int) -> i64 {
     let (Some(f), Some(t)) = (freq(from), freq(to)) else {
         return i64::MIN;
@@ -147,21 +147,21 @@ fn convert_nanos(nanos: i128, unit: c_int) -> i64 {
     let Some(f) = freq(unit) else { return i64::MIN };
     i64::try_from((nanos * f).div_euclid(1_000_000_000)).unwrap_or(i64::MIN)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_monotonic_time(unit: c_int) -> i64 {
     convert_nanos(
         arinsal_erts_process::erl_time_sup::monotonic_time_nanos(),
         unit,
     )
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_time_offset(unit: c_int) -> i64 {
     match arinsal_erts_process::erl_time_sup::time_offset_nanos_value() {
         Some(offset) => convert_nanos(offset, unit),
         None => i64::MIN,
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_now_time(e: *mut ErlNifEnv) -> Term {
     let Some(micros) = arinsal_erts_process::erl_time_sup::next_now_micros() else {
         return terms::enif_make_badarg(e);
@@ -173,7 +173,7 @@ pub extern "C" fn enif_now_time(e: *mut ErlNifEnv) -> Term {
     ];
     terms::enif_make_tuple_from_array(e, parts.as_ptr(), 3)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_cpu_time(e: *mut ErlNifEnv) -> Term {
     unsafe extern "C" {
         fn arinsal_nif_cpu_micros() -> i64;
@@ -192,7 +192,7 @@ pub extern "C" fn enif_cpu_time(e: *mut ErlNifEnv) -> Term {
 }
 // Port of erts/emulator/beam/erl_bif_unique.c (enif_make_unique_integer via
 // erts_make_unique_integer): ERL_NIF_UNIQUE_POSITIVE is 1, ERL_NIF_UNIQUE_MONOTONIC is 2.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_unique_integer(e: *mut ErlNifEnv, properties: c_int) -> Term {
     let positive = properties & 1 != 0;
     if properties & 2 != 0 {
@@ -208,7 +208,7 @@ pub extern "C" fn enif_make_unique_integer(e: *mut ErlNifEnv, properties: c_int)
     let env = deref_mut(e);
     TermBuilder::new(&mut env.heap).int_from_i128(value)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_getenv(key: *const c_char, value: *mut c_char, size: *mut usize) -> c_int {
     if key.is_null() || size.is_null() {
         return -1;
@@ -240,4 +240,77 @@ pub(crate) fn retain_exports() {
         enif_binary_to_term as *const () as usize,
     ];
     black_box(exports);
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_alloc_env() -> *mut ErlNifEnv {
+        super::enif_alloc_env()
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_free_env(a0: *mut ErlNifEnv) {
+        super::enif_free_env(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_clear_env(a0: *mut ErlNifEnv) {
+        super::enif_clear_env(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_compare_monitors(a0: *const [u8; 32], a1: *const [u8; 32]) -> c_int {
+        super::enif_compare_monitors(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_monitor_term(a0: *mut ErlNifEnv, a1: *const [u8; 32]) -> Term {
+        super::enif_make_monitor_term(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_term_to_binary(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut ErlNifBinary,
+    ) -> c_int {
+        super::enif_term_to_binary(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_binary_to_term(
+        a0: *mut ErlNifEnv,
+        a1: *const u8,
+        a2: usize,
+        a3: *mut Term,
+        a4: c_uint,
+    ) -> usize {
+        super::enif_binary_to_term(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_convert_time_unit(a0: i64, a1: c_int, a2: c_int) -> i64 {
+        super::enif_convert_time_unit(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_monotonic_time(a0: c_int) -> i64 {
+        super::enif_monotonic_time(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_time_offset(a0: c_int) -> i64 {
+        super::enif_time_offset(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_now_time(a0: *mut ErlNifEnv) -> Term {
+        super::enif_now_time(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_cpu_time(a0: *mut ErlNifEnv) -> Term {
+        super::enif_cpu_time(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_unique_integer(a0: *mut ErlNifEnv, a1: c_int) -> Term {
+        super::enif_make_unique_integer(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_getenv(a0: *const c_char, a1: *mut c_char, a2: *mut usize) -> c_int {
+        super::enif_getenv(a0, a1, a2)
+    }
 }

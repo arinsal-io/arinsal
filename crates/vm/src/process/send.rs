@@ -136,18 +136,6 @@ impl Process {
         mp.set_from(from.into());
         mp
     }
-
-    /// Charge the sender one reduction per `ERTS_MSG_COPY_WORDS_PER_REDUCTION` words copied,
-    /// at most one slice. A process sending to itself with an on-heap queue copies nothing.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message, the `BUMP_REDS` after
-    // `erts_queue_proc_message`), OTP-29.1.1.
-    /// A new reference id from the running scheduler's `ErtsSchedulerData`.
-    // Port of erts/emulator/beam/erl_bif_unique.h:170-177 (`erts_sched_make_ref_in_array`),
-    // OTP-29.1.1.
-    #[inline]
-    pub(crate) fn next_ref(&self) -> u64 {
-        crate::unique::next_ref_id()
-    }
 }
 
 impl crate::CP<'_> {

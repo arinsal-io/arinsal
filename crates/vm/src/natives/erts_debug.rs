@@ -2091,11 +2091,12 @@ pub(crate) fn internal_state_set(
         // Port of erts/emulator/beam/erl_bif_info.c:5296-5310 (make, magic_ref), OTP-29.1.1:
         // HAlloc(ERTS_MAGIC_REF_THING_SIZE + 3 + erts_bld_uword(bin_addr)) once.
         Some("make") if value == Term::atom(atoms::MAGIC_REF) => {
-            let owner = arinsal_term::MagicBin::with_erts_payload_size_and_refn(
-                EmptyMagicRef,
-                0,
-                crate::unique::ordinary_ref_words(p.process().next_ref()),
-            );
+            // Port of erts/emulator/beam/erl_binary.h:416 (erts_create_magic_binary_x ->
+            // erts_make_magic_ref_in_array), OTP-29.1.1.
+            let mut refn = [0; 3];
+            crate::unique::erts_make_magic_ref_in_array(&mut refn);
+            let owner =
+                arinsal_term::MagicBin::with_erts_payload_size_and_refn(EmptyMagicRef, 0, refn);
             let address = arinsal_term::MagicBin::as_ptr(&owner) as u64;
             let sz = 3 + 3 + uint_words(address);
             let mut hp = HeapReservation::new(p.heap_mut(), sz);

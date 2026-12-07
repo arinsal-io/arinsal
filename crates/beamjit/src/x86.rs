@@ -26,7 +26,7 @@ use arinsal_beamops::beam_opcodes::{
     op_line_I, op_nif_start, op_send,
 };
 use arinsal_beamops::{self as beamops, BeamOpArg, OpSink};
-pub use arinsal_x64::exec::CodeMemory;
+pub use arinsal_x64::exec::{CodeMemory, pick_allocator};
 
 /// erts' process-wide JIT state after `beamasm_init`: the global assembler `bga`, whose
 /// fragments live in `global_code`, and the `erts_beamasm` stub module in `stub_code`, both
@@ -40,6 +40,8 @@ pub struct BeamAsm {
     pub stub_code: CodeMemory,
     /// The code pointers of the `erts_beamasm` module.
     pub stubs: BeamAsmStubs,
+    /// Executable address of the `erts_beamasm` `BeamCodeHeader` (`code_hdr_ro`).
+    pub stub_hdr: usize,
     /// `bma->getCode(op_int_code_end)`: exclusive end of the `erts_beamasm` module image.
     pub stub_end: usize,
 }
@@ -144,7 +146,7 @@ pub fn beamasm_init(
         num_functions: operands.len() as u64,
         ..BeamCodeHeader::default()
     };
-    let (stub_code, _code_hdr_ro) = bma.codegen(&load_header)?;
+    let (stub_code, stub_hdr) = bma.codegen(&load_header)?;
     let code = |index: usize| {
         bma.get_code(entries[index])
             .ok_or(AsmError::Operand("erts_beamasm entry label"))
@@ -166,6 +168,7 @@ pub fn beamasm_init(
         global_code,
         stub_code,
         stubs,
+        stub_hdr,
         stub_end,
     })
 }
@@ -378,14 +381,11 @@ pub struct LineInstr {
 /// The emit half of erts' `LoaderState` (jit/load.h): the module assembler, the function
 /// and line bookkeeping of `beam_load_emit_op`, and the prepared code header with the
 /// coverage tables the emitted code counts into.
-pub struct PreparedCode<'a> {
-    beam: &'a BeamFile,
+pub struct PreparedCode {
     /// `ba`.
     pub ba: BeamModuleAssembler,
     /// The `ArgVal`s of the instruction being emitted, reused across instructions.
     args: Vec<ArgVal>,
-    /// `function_number`: the functions seen so far.
-    pub function_number: u32,
     /// The functions emitted so far, for the code header's function table that
     /// `beam_load_finalize_code` writes from the assembler's `functions`.
     pub functions: Vec<EmittedFunction>,
@@ -442,13 +442,13 @@ fn line_item_count(beam: &BeamFile) -> u32 {
 /// `beam_load_prepare_emit(stp)`: the module assembler, the code header with the coverage
 /// mode and tables, and the line tables of a module with line items.
 // Port of erts/emulator/beam/jit/asm_load.c:47-208 (beam_load_prepare_emit), OTP-29.1.1.
-pub fn beam_load_prepare_emit<'a>(
+pub fn beam_load_prepare_emit(
     jit: &BeamAsm,
-    beam: &'a BeamFile,
+    beam: &BeamFile,
     erts_coverage_mode: CoverageMode,
     erts_debugger_flags: u64,
     logger_file: Option<&str>,
-) -> Result<PreparedCode<'a>, AsmError> {
+) -> Result<PreparedCode, AsmError> {
     let ba = beamasm_new_assembler(jit, beam, logger_file)?;
     let num_functions = u64::from(beam.code.function_count);
     let flags = beam.lines.as_ref().map_or(0, |lines| lines.flags);
@@ -500,10 +500,8 @@ pub fn beam_load_prepare_emit<'a>(
     };
     let has_lines = line_item_count(beam) > 0;
     Ok(PreparedCode {
-        beam,
         ba,
         args: Vec::with_capacity(16),
-        function_number: 0,
         functions: Vec::with_capacity(beam.code.function_count as usize),
         function: 0,
         arity: 0,
@@ -544,12 +542,17 @@ fn format_specific_error(name: &str, op: u16, error: Box<str>) -> String {
     format!("{name} ({}): {error}", beamops::generic_op_name(op))
 }
 
-impl PreparedCode<'_> {
+impl PreparedCode {
     /// `add_line_entry(stp, item, insert_duplicates)`: records the code offset of a line
     /// instruction, skipping a repeat of the previous location unless asked not to.
     // Port of erts/emulator/beam/jit/asm_load.c:318-355 (add_line_entry), OTP-29.1.1.
-    fn add_line_entry(&mut self, item: u64, insert_duplicates: bool) -> Result<(), Box<str>> {
-        let Some(lines) = self.beam.lines.as_ref() else {
+    fn add_line_entry(
+        &mut self,
+        beam: &BeamFile,
+        item: u64,
+        insert_duplicates: bool,
+    ) -> Result<(), Box<str>> {
+        let Some(lines) = beam.lines.as_ref() else {
             return Ok(());
         };
         let item_count = lines.items.len() as u32 + 1;
@@ -608,7 +611,7 @@ impl PreparedCode<'_> {
     ) -> Result<(), Box<str>> {
         match specific {
             op_i_func_info_IaaI => {
-                self.function_number = state.enter_function()? as u32;
+                state.enter_function()?;
                 let atom = operands[2].val as u32;
                 let arity = operands[3].val as u8;
                 self.functions.push(EmittedFunction {
@@ -626,7 +629,7 @@ impl PreparedCode<'_> {
             }
             // The first line instruction of a function, preceding the func_info instruction.
             op_empty_func_line | op_func_line_I => {
-                let (n, li) = (self.function_number as usize, self.current_li);
+                let (n, li) = (state.function_number(), self.current_li);
                 if let Some(func_line) = self.func_line.as_mut() {
                     func_line[n] = li;
                 }
@@ -671,10 +674,10 @@ impl PreparedCode<'_> {
         match specific {
             // The beginning of a new function: insert the line entry even if it repeats the
             // previous one.
-            op_func_line_I => self.add_line_entry(arg_value(self.args[0]), true)?,
-            op_line_I => self.add_line_entry(arg_value(self.args[0]), false)?,
+            op_func_line_I => self.add_line_entry(state.beam(), arg_value(self.args[0]), true)?,
+            op_line_I => self.add_line_entry(state.beam(), arg_value(self.args[0]), false)?,
             op_executable_line_II => {
-                self.add_line_entry(arg_value(self.args[0]), false)?;
+                self.add_line_entry(state.beam(), arg_value(self.args[0]), false)?;
                 let coverage_mode = self.load_hdr.coverage_mode;
                 let coverage_size = if coverage_mode == CoverageMode::Line as u64 {
                     1
@@ -705,7 +708,7 @@ impl PreparedCode<'_> {
                 }
                 // Each i_debug_line is a distinct instrumentation point and none may be
                 // missed (so they all can be selected): keep duplicates.
-                self.add_line_entry(arg_value(self.args[0]), true)?;
+                self.add_line_entry(state.beam(), arg_value(self.args[0]), true)?;
                 debug_assert!(self.debug_location_index[index].is_none());
                 self.debug_location_index[index] = Some(self.current_li - 1);
             }
@@ -723,10 +726,10 @@ impl PreparedCode<'_> {
             op_i_test_yield => {
                 let coverage_mode = self.load_hdr.coverage_mode;
                 if coverage_mode == CoverageMode::Function as u64 {
-                    let index = u64::from(self.function_number.saturating_sub(1));
+                    let index = state.function_number().saturating_sub(1) as u64;
                     self.emit_coverage(index, 1)?;
                 } else if coverage_mode == CoverageMode::FunctionCounters as u64 {
-                    let index = u64::from(self.function_number.saturating_sub(1));
+                    let index = state.function_number().saturating_sub(1) as u64;
                     self.emit_coverage(index, 8)?;
                 }
             }
@@ -736,7 +739,7 @@ impl PreparedCode<'_> {
     }
 }
 
-impl OpSink for PreparedCode<'_> {
+impl OpSink for PreparedCode {
     // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
     fn emit(
         &mut self,
@@ -764,10 +767,10 @@ impl OpSink for PreparedCode<'_> {
 // Port of erts/emulator/beam/beam_load.c (load_code) with the BeamAsm emit of
 // erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
 pub fn load_code(
-    stp: &mut PreparedCode<'_>,
+    stp: &mut PreparedCode,
     state: &mut beamops::LoaderState<'_>,
 ) -> Result<(), CompileError> {
-    let beam = stp.beam;
+    let beam = state.beam();
     with_transform_arena(|arena| beamops::load_prepared_code(state, arena, stp))
         .map_err(|error| CompileError::Assemble(format!("{}: {error}", beam.module)))
 }

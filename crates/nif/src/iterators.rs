@@ -30,7 +30,7 @@ impl Default for ErlNifMapIterator {
 }
 /// `ERL_NIF_MAP_ITERATOR_FIRST` (`ERL_NIF_MAP_ITERATOR_HEAD`).
 pub const ERL_NIF_MAP_ITERATOR_FIRST: i32 = 1;
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_create(
     _: *mut ErlNifEnv,
     map: Term,
@@ -63,7 +63,7 @@ pub extern "C" fn enif_map_iterator_create(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_destroy(_: *mut ErlNifEnv, iter: *mut ErlNifMapIterator) {
     if iter.is_null() {
         return;
@@ -78,7 +78,7 @@ pub extern "C" fn enif_map_iterator_destroy(_: *mut ErlNifEnv, iter: *mut ErlNif
         };
     }
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_is_head(
     _: *mut ErlNifEnv,
     iter: *mut ErlNifMapIterator,
@@ -89,7 +89,7 @@ pub extern "C" fn enif_map_iterator_is_head(
     // SAFETY: The iterator remains live until its destroy call.
     i32::from(unsafe { (*iter).idx == 0 || (*iter).size == 0 })
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_is_tail(
     _: *mut ErlNifEnv,
     iter: *mut ErlNifMapIterator,
@@ -100,7 +100,7 @@ pub extern "C" fn enif_map_iterator_is_tail(
     // SAFETY: The iterator remains live until its destroy call.
     i32::from(unsafe { (*iter).idx > (*iter).size || (*iter).size == 0 })
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_next(_: *mut ErlNifEnv, iter: *mut ErlNifMapIterator) -> i32 {
     if iter.is_null() {
         return 0;
@@ -112,7 +112,7 @@ pub extern "C" fn enif_map_iterator_next(_: *mut ErlNifEnv, iter: *mut ErlNifMap
     };
     i32::from(it.idx <= it.size)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_prev(_: *mut ErlNifEnv, iter: *mut ErlNifMapIterator) -> i32 {
     if iter.is_null() {
         return 0;
@@ -124,7 +124,7 @@ pub extern "C" fn enif_map_iterator_prev(_: *mut ErlNifEnv, iter: *mut ErlNifMap
     };
     i32::from(it.idx > 0)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_map_iterator_get_pair(
     _: *mut ErlNifEnv,
     iter: *mut ErlNifMapIterator,
@@ -151,4 +151,49 @@ pub extern "C" fn enif_map_iterator_get_pair(
 }
 pub(crate) fn retain_exports() {
     black_box(enif_map_iterator_create as *const ());
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_create(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut ErlNifMapIterator,
+        a3: i32,
+    ) -> i32 {
+        super::enif_map_iterator_create(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_destroy(a0: *mut ErlNifEnv, a1: *mut ErlNifMapIterator) {
+        super::enif_map_iterator_destroy(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_is_head(a0: *mut ErlNifEnv, a1: *mut ErlNifMapIterator) -> i32 {
+        super::enif_map_iterator_is_head(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_is_tail(a0: *mut ErlNifEnv, a1: *mut ErlNifMapIterator) -> i32 {
+        super::enif_map_iterator_is_tail(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_next(a0: *mut ErlNifEnv, a1: *mut ErlNifMapIterator) -> i32 {
+        super::enif_map_iterator_next(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_prev(a0: *mut ErlNifEnv, a1: *mut ErlNifMapIterator) -> i32 {
+        super::enif_map_iterator_prev(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_map_iterator_get_pair(
+        a0: *mut ErlNifEnv,
+        a1: *mut ErlNifMapIterator,
+        a2: *mut Term,
+        a3: *mut Term,
+    ) -> i32 {
+        super::enif_map_iterator_get_pair(a0, a1, a2, a3)
+    }
 }

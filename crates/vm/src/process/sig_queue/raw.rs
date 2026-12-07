@@ -52,18 +52,14 @@ impl ProcSigRpc {
 
     // Port of erl_proc_sig_queue.c (erts_proc_sig_send_rpc_request_prio), OTP-29.1.1.
     pub(super) fn prepare_reply(&mut self, c_p: *mut Process) -> Term {
-        // SAFETY: the RPC sender holds MAIN and the heap borrow ends before setting SAVE.
-        unsafe {
-            let words = crate::unique::ordinary_ref_words(crate::unique::next_ref_id());
-            let reference = Term::local_ref(
-                &mut arinsal_term::ProcessHeapHandle(&mut (*c_p).heap),
-                words,
-            );
-            self.set_reference(reference);
-            crate::proc_create::raw::fetch_signals(&mut crate::CP::bif_p(c_p.cast()));
-            crate::CP::bif_p(c_p.cast()).msgq_set_save_end();
-            reference
-        }
+        // Port of erts/emulator/beam/erl_proc_sig_queue.c:3401
+        // (erts_proc_sig_send_rpc_request_prio), OTP-29.1.1.
+        let mut cp = crate::CP::bif_p(c_p.cast());
+        let reference = crate::natives::erl_bif_unique::erts_make_ref(&mut cp);
+        self.set_reference(reference);
+        crate::proc_create::raw::fetch_signals(&mut cp);
+        cp.msgq_set_save_end();
+        reference
     }
 
     fn set_reference(&mut self, reference: Term) {

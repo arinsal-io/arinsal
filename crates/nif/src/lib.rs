@@ -450,13 +450,11 @@ impl HeapAlloc for EnvHeap {
     fn words_left(&self) -> Option<usize> {
         Some((self.hp_end as usize).saturating_sub(self.hp as usize) / 8)
     }
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        if end == self.hp && start <= end {
-            self.hp = start;
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        if ptr != endp {
+            debug_assert_eq!(self.hp, endp);
+            self.hp = ptr;
         }
-    }
-    fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        start != end && end != self.hp
     }
     fn retain_binary(&mut self, x: Arc<arinsal_term::RefcBinary>) {
         self.proc_mut().retain_binary(x);

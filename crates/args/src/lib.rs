@@ -372,6 +372,10 @@ pub struct EmulatorFlags {
     pub jit_asm_dump: bool,
     /// `+JPperf` bitmask (`erts_jit_perf_support`, `BEAMASM_PERF_*`).
     pub jit_perf_support: u32,
+    /// `+JPperfdirectory` directory for Linux perf files (`etrs_jit_perf_directory`, default `/tmp`).
+    pub jit_perf_directory: Option<String>,
+    /// `+JMsingle` forces single-mapped RWX memory for JIT code (`erts_jit_single_map`).
+    pub jit_single_map: bool,
     /// `+D` enables the debugger BIFs.
     pub debugger_support: bool,
     /// `+Dibpl` selects line breakpoint instrumentation for subsequently loaded modules.
@@ -1621,6 +1625,11 @@ fn parse_emulator_flag(
                 }
             };
         }
+        // Port of erts/emulator/beam/erl_init.c:1732-1740 (+JPperfdirectory), OTP-29.1.1.
+        "+JPperfdirectory" => {
+            let dir = value(true, &mut consumed)?.unwrap();
+            out.jit_perf_directory = Some(dir);
+        }
         // Port of erts/emulator/beam/erl_init.c:1742-1762 (+JPperf), OTP-29.1.1.
         "+JPperf" => {
             let value = value(true, &mut consumed)?.unwrap();
@@ -1637,6 +1646,25 @@ fn parse_emulator_flag(
                     )));
                 }
             }
+        }
+        // Port of erts/emulator/beam/erl_init.c:1787-1803 (+JMsingle), OTP-29.1.1.
+        "+JMsingle" => {
+            let value = value(true, &mut consumed)?.unwrap();
+            out.jit_single_map = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(ArgsError::ErlDiagnostic(format!(
+                        "bad +JMsingle support flag {value}"
+                    )));
+                }
+            };
+        }
+        _ if name.starts_with("+JM") => {
+            return Err(ArgsError::ErlDiagnostic(format!(
+                "bad +JM sub-option {}",
+                &name[3..]
+            )));
         }
         "+Dibpl" => {
             let v = value(true, &mut consumed)?.unwrap();
@@ -2014,11 +2042,47 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
         }
     }
     const PREFIXES: &[&str] = &[
-        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+zebwt", "+hmbs", "+hms",
-        "+hpds", "+Dibpl", "+JDdump", "+dcg", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc",
-        "+pa", "+SP", "+S", "+P", "+Q", "+t", "+C", "+c", "+rg",
+        "+SDPcpu",
+        "+SDcpu",
+        "+SDio",
+        "+Spool",
+        "+zhft",
+        "+zdbbl",
+        "+zebwt",
+        "+hmbs",
+        "+hms",
+        "+hpds",
+        "+Dibpl",
+        "+JDdump",
+        "+JMsingle",
+        "+JPperfdirectory",
+        "+JPperf",
+        "+dcg",
+        "+D",
+        "+T",
+        "+s",
+        "+h",
+        "+M",
+        "+JP",
+        "+fn",
+        "+pc",
+        "+pa",
+        "+SP",
+        "+S",
+        "+P",
+        "+Q",
+        "+t",
+        "+C",
+        "+c",
+        "+rg",
         // erl_init.c reads these with get_arg(argv[i]+2, argv[i+1], &i): `+A0` as `+A 0`.
-        "+A", "+a", "+e", "+i", "+n", "+R", "+W",
+        "+A",
+        "+a",
+        "+e",
+        "+i",
+        "+n",
+        "+R",
+        "+W",
     ];
     for prefix in PREFIXES {
         if let Some(rest) = token.strip_prefix(prefix) {
@@ -2109,10 +2173,7 @@ fn ignored_kind(name: &str) -> Option<bool> {
         }
         return None;
     }
-    if matches!(
-        name,
-        "+JPperf" | "+JPperfdirectory" | "+JPcover" | "+JMsingle"
-    ) {
+    if name == "+JPcover" {
         return Some(true);
     }
     if name == "+B"

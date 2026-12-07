@@ -472,7 +472,7 @@ fn name(p: *const c_char) -> Option<String> {
     }
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_open_resource_type(
     e: *mut ErlNifEnv,
     module: *const c_char,
@@ -500,7 +500,7 @@ pub extern "C" fn enif_open_resource_type(
     };
     open_type(e, kind, &key, &init, flags, tried)
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_open_resource_type_x(
     e: *mut ErlNifEnv,
     kind: *const c_char,
@@ -539,7 +539,7 @@ pub extern "C" fn enif_open_resource_type_x(
         tried,
     )
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_init_resource_type(
     e: *mut ErlNifEnv,
     kind: *const c_char,
@@ -660,7 +660,7 @@ fn open_type_op(
 /// Port of erts/emulator/beam/erl_nif.c (enif_alloc_resource), OTP-29.1.1: one magic binary
 /// holds the `ErtsResource` head, the user data and the monitors; the caller owns the first
 /// count until `enif_release_resource`.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_alloc_resource(kind: *mut c_void, size: usize) -> *mut c_void {
     let kind = type_ref(kind);
     let has_down = kind.fn_.down().is_some();
@@ -682,17 +682,17 @@ pub extern "C" fn enif_alloc_resource(kind: *mut c_void, size: usize) -> *mut c_
     crate::raw::give_resource_count(bin)
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_keep_resource): `erts_refc_inc`.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_keep_resource(data: *mut c_void) {
     let _ = crate::raw::with_resource(data, |bin| crate::raw::give_resource_count(bin.clone()));
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_release_resource): `erts_bin_release`.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_release_resource(data: *mut c_void) {
     crate::raw::release_resource(data);
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_sizeof_resource).
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_sizeof_resource(data: *mut c_void) -> usize {
     crate::raw::with_resource(data, |bin| {
         let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
@@ -702,7 +702,7 @@ pub extern "C" fn enif_sizeof_resource(data: *mut c_void) -> usize {
     .unwrap_or(0)
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_make_resource): `erts_mk_magic_ref`.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_resource(e: *mut ErlNifEnv, data: *mut c_void) -> Term {
     let Some(bin) = crate::raw::with_resource(data, MagicBin::clone) else {
         return terms::enif_make_badarg(e);
@@ -713,7 +713,7 @@ pub extern "C" fn enif_make_resource(e: *mut ErlNifEnv, data: *mut c_void) -> Te
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_get_resource): the destructor and the type
 /// identify the resource.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_get_resource(
     _: *mut ErlNifEnv,
     t: Term,
@@ -738,7 +738,7 @@ pub extern "C" fn enif_get_resource(
     };
     1
 }
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_dynamic_resource_call(
     e: *mut ErlNifEnv,
     module: Term,
@@ -825,5 +825,82 @@ mod orig_size_tests {
         const MONITORS: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
         assert_eq!(resource_magic_orig_size(4, true), 40 + 8 + MONITORS);
         assert_eq!(resource_magic_orig_size(16, true), 40 + 16 + MONITORS);
+    }
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_open_resource_type(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: *const c_char,
+        a3: Option<DtorFn>,
+        a4: c_int,
+        a5: *mut c_int,
+    ) -> *mut c_void {
+        super::enif_open_resource_type(a0, a1, a2, a3, a4, a5)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_open_resource_type_x(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: *const ErlNifResourceTypeInit,
+        a3: c_int,
+        a4: *mut c_int,
+    ) -> *mut c_void {
+        super::enif_open_resource_type_x(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_init_resource_type(
+        a0: *mut ErlNifEnv,
+        a1: *const c_char,
+        a2: *const ErlNifResourceTypeInit,
+        a3: c_int,
+        a4: *mut c_int,
+    ) -> *mut c_void {
+        super::enif_init_resource_type(a0, a1, a2, a3, a4)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_alloc_resource(a0: *mut c_void, a1: usize) -> *mut c_void {
+        super::enif_alloc_resource(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_keep_resource(a0: *mut c_void) {
+        super::enif_keep_resource(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_release_resource(a0: *mut c_void) {
+        super::enif_release_resource(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_sizeof_resource(a0: *mut c_void) -> usize {
+        super::enif_sizeof_resource(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_resource(a0: *mut ErlNifEnv, a1: *mut c_void) -> Term {
+        super::enif_make_resource(a0, a1)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_get_resource(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: *mut c_void,
+        a3: *mut *mut c_void,
+    ) -> c_int {
+        super::enif_get_resource(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_dynamic_resource_call(
+        a0: *mut ErlNifEnv,
+        a1: Term,
+        a2: Term,
+        a3: Term,
+        a4: *mut c_void,
+    ) -> c_int {
+        super::enif_dynamic_resource_call(a0, a1, a2, a3, a4)
     }
 }

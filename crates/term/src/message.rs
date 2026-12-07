@@ -516,17 +516,8 @@ impl HeapAlloc for MessageHeapBlock {
         }
         self.alloc(words)
     }
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
-        let base = self.fragment.as_ptr() as usize;
-        let used_end = base.saturating_add(self.len().saturating_mul(8));
-        let start = start as usize;
-        if start >= base
-            && start <= used_end
-            && end as usize == used_end
-            && (start - base).is_multiple_of(8)
-        {
-            self.fragment.set_head_used((start - base) / 8);
-        }
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        self.fragment.fragment_mut().hrelease(endp, ptr);
     }
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
         self.fragment.fragment_mut().retain_binary(binary);
@@ -621,6 +612,10 @@ impl<'a> InlineHeapAlloc<'a> {
 }
 
 impl HeapAlloc for InlineHeapAlloc<'_> {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        let base = self.words.as_ptr().cast();
+        crate::heap::hrelease_bump(base, &mut self.used, endp, ptr);
+    }
     fn allocator_identity(&self) -> usize {
         self.words.as_ptr() as usize
     }
@@ -1363,11 +1358,12 @@ impl<T: SignalHost> OwnedSignal<T> {
             }
             .attach_message_buffer(hfrag);
         } else {
-            let mut heap = m
+            let heap = m
                 .take_heap_frag()
                 .expect("external data is a heap fragment");
-            heap.prepend(hfrag);
-            m.data = Some(MessageData::heap_frag(heap));
+            let mut heap_frags = hfrag;
+            heap_frags.append(heap);
+            m.data = Some(MessageData::heap_frag(heap_frags));
         }
     }
 
@@ -2303,17 +2299,9 @@ impl HeapAlloc for FragmentMut<'_> {
     }
 
     // Port of erts/emulator/beam/erl_message.c (factory hp before trim_and_close), OTP-29.1.1.
-    fn release_needs_filler(&self, end: *mut u64, _start: *mut u64) -> bool {
-        let used = crate::raw::message_fragment_used_size(self.header.as_ptr());
-        end != self.as_ptr().wrapping_add(used)
-    }
-
-    fn release(&mut self, end: *mut u64, start: *mut u64) {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
         let base = self.as_ptr();
-        let fragment = self.fragment();
-        if end == base.wrapping_add(fragment.used_size) {
-            fragment.used_size = (start.addr() - base.addr()) / size_of::<u64>();
-        }
+        crate::heap::hrelease_bump(base, &mut self.fragment().used_size, endp, ptr);
     }
 
     fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}

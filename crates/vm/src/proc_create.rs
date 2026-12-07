@@ -486,6 +486,24 @@ pub(crate) struct ExitCont {
     pub(crate) dist_yield: bool,
 }
 
+impl ExitCont {
+    /// Every phase ran to its end: the trees, lists and yield states are empty, so the state
+    /// is abandoned without a destructor, as erts leaves `static_state` or frees `trap_state`.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.timer_yield_state.is_none()
+            && self.free_table.is_none()
+            && self.dep.is_none()
+            && self.links.is_done()
+            && self.monitors.is_done()
+            && self.lt_monitors.is_done()
+            && self.pend_spawn_monitors.is_empty()
+            && self.dist_links.is_empty()
+            && self.dist_monitors.is_empty()
+            && self.dist_links_walk.is_none()
+            && self.dist_monitors_walk.is_none()
+    }
+}
+
 // Port of erts/emulator/beam/erl_process.c:14233 (ErtsContinueExitPhase), OTP-29.1.1.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitPhase {

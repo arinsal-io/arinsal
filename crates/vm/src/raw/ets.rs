@@ -51,7 +51,8 @@ pub(crate) fn schedule_snapshot(
     esdp: &ErtsSchedulerData,
     work: BegunSnapshot,
 ) -> Term {
-    let refn = esdp.erts_sched_make_ref_in_array();
+    let mut refn = [0; 3];
+    esdp.erts_sched_make_magic_ref_in_array(&mut refn);
     let bin = MagicBin::with_erts_payload_size_and_refn(
         DecentralizedReadSnapshotInfo {
             later_op: ErtsThrPrgrLaterOp::new(),
@@ -73,13 +74,15 @@ pub(crate) fn schedule_snapshot(
 /// Suspend a caller that lost the counter-array exchange until it can try again.
 // Port of erts/emulator/beam/erl_flxctr.c (suspend_until_thr_prg), OTP-29.1.1.
 pub(crate) fn suspend_until_thr_prg(p: &mut crate::CP<'_>, esdp: &ErtsSchedulerData) {
+    let mut refn = [0; 3];
+    esdp.erts_sched_make_magic_ref_in_array(&mut refn);
     let bin = MagicBin::with_erts_payload_size_and_refn(
         ErtsFlxCtrWakeUpLaterInfo {
             later_op: ErtsThrPrgrLaterOp::new(),
             process: retain_snapshot_requester(p.proc_ptr()),
         },
         std::mem::size_of::<ErtsFlxCtrWakeUpLaterInfo>(),
-        esdp.erts_sched_make_ref_in_array(),
+        refn,
     );
     let info = crate::code_ix::raw_magic_payload::<ErtsFlxCtrWakeUpLaterInfo>(&bin);
     schedule_snapshot_later_op(p, esdp, thr_prg_wake_up_later, &bin, &info.later_op);

@@ -728,23 +728,6 @@ pub(crate) fn handle_signals_from_return(c_p: &mut crate::CP<'_>, from: Term, va
     )
 }
 
-// Port of erts/emulator/beam/beam_bif_load.c:1916 (wake area-switch wait), OTP-29.1.1.
-pub(crate) fn wake_literal_collector(process: &Process, esdp: &crate::ErtsSchedulerData) {
-    let Some(collector) = crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR.get() else {
-        return;
-    };
-    if process.self_pid().is_some() {
-        let node = crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::COPY_LITERALS));
-        let c_p = process;
-        let locks = if std::ptr::eq(c_p, &**collector) {
-            crate::ERTS_PROC_LOCK_MAIN
-        } else {
-            0
-        };
-        let _ = crate::erts_queue_proc_message(esdp, c_p, collector, locks, node);
-    }
-}
-
 // Port of erts/emulator/beam/bif.c:4144 (display_1) and :4156
 // (erts_internal_term_to_string_2), OTP-29.1.1.
 // boot_loop2: init formats fatal boot errors before io_lib is available.
@@ -2963,8 +2946,11 @@ fn erts_sched_wall_time_request(
         return Term::atom(arinsal_term::atoms::UNDEFINED);
     }
 
-    let ref_ids = crate::unique::next_ref_words();
-    let reference = Term::local_ref(&mut ProcessHeapHandle(p.heap_mut()), ref_ids);
+    // Port of erts/emulator/beam/erl_process.c:1396 (erts_sched_wall_time_request), OTP-29.1.1.
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
+    let ref_ids = reference
+        .local_ref_numbers()
+        .expect("erts_make_ref returns an ordinary local reference");
     let scheduler_count = esdp.scheduler_count();
     let request = ErtsSchedWallTimeReq {
         refc: AtomicUsize::new(scheduler_count),

@@ -97,7 +97,12 @@ debug = 1
 # runtime is such a fault, so it aborts instead of unwinding.
 panic = "abort"
 codegen-units = 1
-lto = "thin"
+# One LLVM module for the whole runtime, as beam.smp is one link of -fPIE objects whose calls
+# and globals the compiler/linker bind locally: under thin LTO every cross-crate item is a
+# separate module's declaration, which rustc does not mark dso_local in a PIE, so calls and
+# global reads went through the GOT (and rustc emits non-relaxable GOTPCREL, so the linker
+# cannot turn them back into direct calls). Fat LTO makes them local definitions.
+lto = "fat"
 
 # Iteration builds for agents (OTP suite runs with --fast): release speed without the
 # single-codegen-unit LTO link. Gates and merges keep using the release profile.

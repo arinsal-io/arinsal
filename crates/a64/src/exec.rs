@@ -4,11 +4,15 @@
 //! macOS single-mapping path (task 3 of `priv-docs/arch/beamasm-port.md`).
 
 use core::fmt;
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const JIT_BLOCK_SIZE: usize = DEFAULT_CAPACITY;
 type JitPool = Arc<Mutex<Vec<Option<CodeMemory>>>>;
 static JIT_BLOCKS: OnceLock<JitPool> = OnceLock::new();
+#[cfg(not(target_os = "macos"))]
+static SINGLE_MAPPED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     #[cfg(target_os = "macos")]
@@ -43,6 +47,8 @@ pub enum ExecError {
     },
     /// The requested block was not found in registered allocations.
     BlockNotFound(usize),
+    /// Single-mapped RWX memory was explicitly requested (`+JMsingle`/`+JPperf`) and failed.
+    SingleMappingFailed,
 }
 
 impl fmt::Display for ExecError {
@@ -74,6 +80,9 @@ impl fmt::Display for ExecError {
             Self::BlockNotFound(offset) => {
                 write!(f, "no allocated code block found at offset {offset}")
             }
+            Self::SingleMappingFailed => f.write_str(
+                "jit: Failed to allocate executable+writable memory. Either allow this or disable both the '+JPperf' and '+JMsingle' options.",
+            ),
         }
     }
 }
@@ -98,6 +107,9 @@ impl From<ExecError> for std::io::Error {
                 Self::new(std::io::ErrorKind::InvalidInput, err.to_string())
             }
             ExecError::BlockNotFound(_) => Self::new(std::io::ErrorKind::NotFound, err.to_string()),
+            ExecError::SingleMappingFailed => {
+                Self::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+            }
         }
     }
 }
@@ -232,7 +244,15 @@ impl CodeMemory {
         let rw = ptr;
 
         #[cfg(not(target_os = "macos"))]
-        let (ptr, rw) = linux_dual_mapping(mapped_size)?;
+        let (ptr, rw) = if SINGLE_MAPPED.load(Ordering::Relaxed) {
+            linux_single_mapping(mapped_size)?
+        } else {
+            linux_dual_mapping(mapped_size).or_else(|_| {
+                let mapped = linux_single_mapping(mapped_size)?;
+                SINGLE_MAPPED.store(true, Ordering::Relaxed);
+                Ok(mapped)
+            })?
+        };
 
         Ok(Self {
             ptr,
@@ -485,6 +505,12 @@ impl CodeMemory {
         self.ptr
     }
 
+    /// Returns a raw pointer to the writable alias of the code memory region.
+    #[must_use]
+    pub fn as_rw_ptr(&self) -> *const u8 {
+        self.rw
+    }
+
     /// Returns a raw pointer to code memory at `offset`.
     ///
     /// # Panics
@@ -575,6 +601,78 @@ impl Drop for JitWriteGuard {
         unsafe {
             libc::pthread_jit_write_protect_np(1);
         }
+    }
+}
+
+/// Selects the process-wide JIT allocator mapping mode: on macOS AArch64, `MAP_JIT` single
+/// mapping is always used; on Linux, dual-mapped W^X is used by default (with single-mapped RWX
+/// fallback), or single-mapped RWX is forced when `single_map` is true (`+JMsingle`/`+JPperf`).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:155-243 (create_allocator, pick_allocator),
+// OTP-29.1.1.
+pub fn pick_allocator(single_map: bool) -> Result<(), ExecError> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = single_map;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let pools = JIT_BLOCKS
+            .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+            .clone();
+        let mut blocks = pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !blocks.is_empty() {
+            return Ok(());
+        }
+        let page_size = get_page_size();
+        let mapped_size = (JIT_BLOCK_SIZE + (page_size - 1)) & !(page_size - 1);
+        let mapped = if single_map {
+            linux_single_mapping(mapped_size).map_err(|_| ExecError::SingleMappingFailed)?
+        } else {
+            linux_dual_mapping(mapped_size).or_else(|_| linux_single_mapping(mapped_size))?
+        };
+        let actual_single = mapped.0 == mapped.1;
+        if single_map && !actual_single {
+            // SAFETY: both views were just mapped with `mapped_size`.
+            unsafe {
+                libc::munmap(mapped.0.cast(), mapped_size);
+                libc::munmap(mapped.1.cast(), mapped_size);
+            }
+            return Err(ExecError::SingleMappingFailed);
+        }
+        SINGLE_MAPPED.store(actual_single, Ordering::Relaxed);
+        blocks.push(Some(CodeMemory {
+            ptr: mapped.0,
+            rw: mapped.1,
+            capacity: mapped_size,
+            used: 0,
+            blocks: Vec::new(),
+            base_offset: 0,
+            backing_index: 0,
+            backing: None,
+            free_ranges: Vec::new(),
+        }));
+        Ok(())
+    }
+}
+
+/// One single-mapped anonymous RWX region of `size` bytes.
+// Port of asmjit `VirtMem::alloc` / `map_memory` (erts/emulator/asmjit/core/virtmem.cpp:857-905),
+// selected by erts/emulator/beam/jit/beam_jit_main.cpp:226-229 when `kUseDualMapping` is cleared.
+#[cfg(not(target_os = "macos"))]
+fn linux_single_mapping(size: usize) -> Result<(*mut u8, *mut u8), ExecError> {
+    // SAFETY: anonymous private RWX mapping requested with a page-aligned nonzero size.
+    unsafe {
+        let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let p = libc::mmap(core::ptr::null_mut(), size, prot, flags, -1, 0);
+        if p == libc::MAP_FAILED {
+            return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
+        }
+        let ptr = p.cast::<u8>();
+        Ok((ptr, ptr))
     }
 }
 

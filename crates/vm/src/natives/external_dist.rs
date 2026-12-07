@@ -175,13 +175,12 @@ mod tests {
         if need < 0 {
             return None;
         }
-        let mut hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need as usize);
-        let term = {
-            let mut target = hfrag.fragment_mut();
-            let mut fac = HeapReservation::new(&mut target, need as usize);
-            erts_decode_dist_ext(&mut fac, edep, false)?
-        };
-        Some((term, hfrag))
+        let hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need as usize);
+        let (term, heap_frags) = hfrag.heap_frag_factory(|factory| {
+            let mut fac = HeapReservation::new(factory, need as usize);
+            erts_decode_dist_ext(&mut fac, edep, false)
+        });
+        Some((term?, heap_frags))
     }
 
     #[test]

@@ -105,6 +105,12 @@ impl GlobalLiteralBuild {
 }
 
 impl HeapAlloc for GlobalLiteralBuild {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        let chunk = self.chunks.last().expect("global literal chunk");
+        let base = chunk.chunk.as_ptr().wrapping_add(chunk.end);
+        crate::heap::hrelease_bump(base.cast(), &mut self.used, endp, ptr);
+    }
+
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         let needed = self.used.checked_add(words)?;
         if needed > self.reserved {

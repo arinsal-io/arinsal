@@ -22,7 +22,9 @@ pub use merge::{
     HashmapFromPairs, HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, flatmap_if_small, flatmap_merge,
     from_keys, from_list, from_small_pairs, hashmap_merge, map_merge_mixed_hashmap, merge,
 };
-pub use raw::{ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, update};
+pub use raw::{
+    ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, erts_internal_map_next_3, update,
+};
 
 const MAP: u64 = 0x2c;
 /// Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
@@ -707,13 +709,7 @@ fn hashmap_delete<H: HeapAlloc + ?Sized>(
         }
         let end = start.add(need_words);
         debug_assert!(cursor <= end);
-        if cursor < end {
-            let unused = end.offset_from(cursor) as usize;
-            if heap.release_needs_filler(end, cursor) {
-                *cursor = ((unused as u64 - 1) << 6) | POS_BIG_SUBTAG;
-            }
-            heap.release(end, cursor);
-        }
+        heap.hrelease(end, cursor);
         Ok(replacement.unwrap_or(map))
     }
 }
@@ -974,11 +970,7 @@ fn flatmap_take<H: HeapAlloc + ?Sized>(
         (i < n).then_some(i)
     };
     let Some(found) = found else {
-        let end = start.wrapping_add(need_words);
-        if heap.release_needs_filler(end, start) {
-            output[0].write(((need_words as u64 - 1) << 6) | POS_BIG_SUBTAG);
-        }
-        heap.release(end, start);
+        heap.hrelease(start.wrapping_add(need_words), start);
         return Ok(None);
     };
     let keys = if n == 1 {
@@ -1008,20 +1000,6 @@ pub fn flatmap_next<H: HeapAlloc + ?Sized>(
 ) -> MapResult<Term> {
     let (ks, vs, _) = merge::flatmap_kv(map);
     Ok(flatmap_next_words(ks, vs, list_mode, acc, heap))
-}
-
-/// One flatmap iterator step with the already validated header from this call site.
-// Port of erts/emulator/beam/erl_map.c:3709-3738 (flatmap branch), OTP-29.1.1.
-#[inline(always)]
-pub fn flatmap_next_checked<H: HeapAlloc + ?Sized>(
-    map: CheckedFlatMap,
-    size: usize,
-    list_mode: bool,
-    acc: Term,
-    heap: &mut H,
-) -> Term {
-    let (ks, vs, _) = merge::flatmap_kv_with_size(map.term(), size);
-    flatmap_next_words(ks, vs, list_mode, acc, heap)
 }
 
 #[inline(always)]
@@ -1067,44 +1045,12 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
     }
 }
 
-/// `[{Key, Value} | Tail]`, the list-mode element of `erts_internal:map_next/3`: a 2-tuple
-/// followed by its cons cell in one 5-word block.
-// Port of erts/emulator/beam/erl_map.c:3733-3734 and :4002-4003 (TUPLE2 then CONS),
-// OTP-29.1.1.
-#[inline]
-pub fn cons_pair<H: HeapAlloc + ?Sized>(heap: &mut H, key: Term, value: Term, tail: Term) -> Term {
-    let (words, at) = merge::produce(heap, 5);
-    words[0].write(2 << 6);
-    words[1].write(bits(key));
-    words[2].write(bits(value));
-    words[3].write(bits(boxed(at)));
-    words[4].write(bits(tail));
-    cons(at.wrapping_add(3))
-}
-
 // erts MAP_HEADER_FLATMAP_SZ: header, size, key tuple.
 const FLATMAP_HEADER_WORDS: usize = 3;
 const POS_BIG_SUBTAG: u64 = 0x08;
 
 fn is_immed(t: Term) -> bool {
     bits(t) & 3 == 3
-}
-
-/// Covers `[start, end)` with a heap filler and gives it back to the allocator; used
-/// inside the callers' unsafe blocks.
-// Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease) and erl_term.h:1500-1504
-// (erts_write_heap_filler), OTP-29.1.1.
-macro_rules! release {
-    ($heap:expr, $end:expr, $start:expr) => {{
-        let (end, start): (*mut u64, *mut u64) = ($end, $start);
-        let words = (end as usize).saturating_sub(start as usize) / 8;
-        if words > 0 && HeapAlloc::release_needs_filler($heap, end, start) {
-            start.write(((words as u64 - 1) << 6) | POS_BIG_SUBTAG);
-        }
-        if words > 0 {
-            HeapAlloc::release($heap, end, start);
-        }
-    }};
 }
 
 /// Builds the HAMT for a flatmap that outgrew `MAP_SMALL_MAP_LIMIT`, plus an extra pair.
@@ -1206,7 +1152,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
         }
         if i < n {
             if *vs.add(i) == bits(value) {
-                release!(heap, shp.add(first), shp);
+                heap.hrelease(shp.add(first), shp);
                 return Ok(map);
             }
             *hp.add(i) = bits(value);
@@ -1216,7 +1162,7 @@ pub fn put<H: HeapAlloc + ?Sized>(
 
         // The map grows.
         if n >= LIMIT {
-            release!(heap, shp.add(first), shp);
+            heap.hrelease(shp.add(first), shp);
             let (ks, vs) = flatmap_slices!(ks, vs, n);
             return put_grow_to_hashmap(ks, vs, key, value, heap);
         }

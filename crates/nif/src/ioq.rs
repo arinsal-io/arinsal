@@ -22,7 +22,7 @@ pub const ERL_NIF_IOQ_NORMAL: c_int = 1;
 /// `ErlNifIOQueue` is `ErtsIOQueue`.
 pub type ErlNifIOQueue = ErtsIOQueue;
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_create(opts: c_int) -> *mut ErlNifIOQueue {
     if opts != ERL_NIF_IOQ_NORMAL {
         return ptr::null_mut();
@@ -36,7 +36,7 @@ pub extern "C" fn enif_ioq_create(opts: c_int) -> *mut ErlNifIOQueue {
     q.cast()
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_destroy(queue: *mut ErlNifIOQueue) {
     pin_mut(queue).clear();
     crate::terms::enif_free(queue.cast());
@@ -52,7 +52,7 @@ fn iovec_common(vec: &ErlNifIOVec) -> ErtsIOVec {
     }
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_enqv(
     queue: *mut ErlNifIOQueue,
     vec: *mut ErlNifIOVec,
@@ -65,7 +65,7 @@ pub extern "C" fn enif_ioq_enqv(
     0
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_enq_binary(
     queue: *mut ErlNifIOQueue,
     bin: *mut ErlNifBinary,
@@ -82,12 +82,12 @@ pub extern "C" fn enif_ioq_enq_binary(
     result
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_size(queue: *mut ErlNifIOQueue) -> usize {
     deref(queue).size()
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_deq(queue: *mut ErlNifIOQueue, elems: usize, size: *mut usize) -> c_int {
     if pin_mut(queue).deq(elems) == -1 {
         return 0;
@@ -99,7 +99,7 @@ pub extern "C" fn enif_ioq_deq(queue: *mut ErlNifIOQueue, elems: usize, size: *m
     1
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_peek_head(
     e: *mut ErlNifEnv,
     queue: *mut ErlNifIOQueue,
@@ -132,7 +132,7 @@ pub extern "C" fn enif_ioq_peek_head(
     1
 }
 
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_ioq_peek(queue: *mut ErlNifIOQueue, iovlen: *mut c_int) -> *mut SysIOVec {
     let (iov, len) = deref(queue).peekq();
     // SAFETY: the NIF passes a writable length.
@@ -143,4 +143,52 @@ pub extern "C" fn enif_ioq_peek(queue: *mut ErlNifIOQueue, iovlen: *mut c_int) -
 pub(crate) fn retain_exports() {
     std::hint::black_box(enif_ioq_create as *const ());
     std::hint::black_box(enif_ioq_peek_head as *const ());
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_create(a0: c_int) -> *mut ErlNifIOQueue {
+        super::enif_ioq_create(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_destroy(a0: *mut ErlNifIOQueue) {
+        super::enif_ioq_destroy(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_enqv(a0: *mut ErlNifIOQueue, a1: *mut ErlNifIOVec, a2: usize) -> c_int {
+        super::enif_ioq_enqv(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_enq_binary(
+        a0: *mut ErlNifIOQueue,
+        a1: *mut ErlNifBinary,
+        a2: usize,
+    ) -> c_int {
+        super::enif_ioq_enq_binary(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_size(a0: *mut ErlNifIOQueue) -> usize {
+        super::enif_ioq_size(a0)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_deq(a0: *mut ErlNifIOQueue, a1: usize, a2: *mut usize) -> c_int {
+        super::enif_ioq_deq(a0, a1, a2)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_peek_head(
+        a0: *mut ErlNifEnv,
+        a1: *mut ErlNifIOQueue,
+        a2: *mut usize,
+        a3: *mut Term,
+    ) -> c_int {
+        super::enif_ioq_peek_head(a0, a1, a2, a3)
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_ioq_peek(a0: *mut ErlNifIOQueue, a1: *mut c_int) -> *mut SysIOVec {
+        super::enif_ioq_peek(a0, a1)
+    }
 }

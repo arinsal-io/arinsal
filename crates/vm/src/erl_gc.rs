@@ -4,9 +4,7 @@
 use crate::{ErtsSchedulerData, ProcRef};
 use crate::{Process, process::Message};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{
-    HeapAlloc, MAX_SMALL, ProcessHeapHandle, THE_NON_VALUE, Term, TermBuilder, atoms, exc,
-};
+use arinsal_term::{HeapAlloc, MAX_SMALL, THE_NON_VALUE, Term, TermBuilder, atoms, exc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
@@ -40,8 +38,11 @@ struct ErtsGcInfoReq {
 /// Request the local GC totals of each normal scheduler.
 // Port of erts/emulator/beam/erl_gc.c:3617-3646 (erts_gc_info_request), OTP-29.1.1.
 pub(crate) fn erts_gc_info_request(p: &mut crate::CP<'_>, esdp: &ErtsSchedulerData) -> Term {
-    let reference = esdp.erts_sched_make_ref_in_array();
-    let term = Term::local_ref(&mut ProcessHeapHandle(p.heap_mut()), reference);
+    // Port of erts/emulator/beam/erl_gc.c:3626 (erts_gc_info_request), OTP-29.1.1.
+    let term = crate::natives::erl_bif_unique::erts_make_ref(p);
+    let reference = term
+        .local_ref_numbers()
+        .expect("erts_make_ref returns an ordinary local reference");
     let schedulers = esdp.scheduler_count();
     let request = ErtsGcInfoReq {
         refc: AtomicUsize::new(schedulers),

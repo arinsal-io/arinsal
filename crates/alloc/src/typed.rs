@@ -174,6 +174,8 @@ impl ErtsAlcType {
     pub const EXT_TERM_DATA: Self = Self::named("EXT_TERM_DATA");
     /// Function entries (`ERTS_ALC_T_FUN_ENTRY`).
     pub const FUN_ENTRY: Self = Self::named("FUN_ENTRY");
+    /// Distribution control message heaps (`ERTS_ALC_T_DCTRL_BUF`).
+    pub const DCTRL_BUF: Self = Self::named("DCTRL_BUF");
     /// Short-lived scratch (`ERTS_ALC_T_TMP`), the temporary allocator.
     pub const TMP: Self = Self::named("TMP");
     /// Map BIF work arrays and continuation state (`ERTS_ALC_T_MAP_TRAP`).

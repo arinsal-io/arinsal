@@ -266,7 +266,7 @@ pub unsafe fn with_callback_resource(data: *mut c_void, visit: impl FnOnce(&Magi
 
 /// Port of erts/emulator/beam/erl_nif.c:3206 (`enif_make_resource_binary`), OTP-29.1.1:
 /// a BinRef on the resource's magic Binary and a SubBits over the caller's bytes.
-#[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn enif_make_resource_binary(
     e: *mut ErlNifEnv,
     data: *mut c_void,
@@ -835,4 +835,20 @@ pub(crate) fn entry_has_function(
         let function_name = unsafe { CStr::from_ptr(function.name) };
         function_name.to_bytes() == name.as_bytes() && function.arity == arity as c_uint
     })
+}
+
+/// The exported C symbols of this file's `enif_*` functions, which dynamically loaded NIF
+/// libraries resolve by name. Static NIFs call the Rust items above directly.
+// Port of erts/emulator/beam/erl_nif.h (the `enif_*` API of a NIF library), OTP-29.1.1.
+mod dyn_export {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn enif_make_resource_binary(
+        a0: *mut ErlNifEnv,
+        a1: *mut c_void,
+        a2: *const c_void,
+        a3: usize,
+    ) -> Term {
+        super::enif_make_resource_binary(a0, a1, a2, a3)
+    }
 }

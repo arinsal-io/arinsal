@@ -511,7 +511,10 @@ pub(crate) fn build(c_p: &mut crate::CP<'_>, depth: usize) -> Term {
 
 /// Build `erts_build_stacktrace` terms in the caller's temporary factory.
 // Port of erts/emulator/beam/erl_gc.c:3777 (`erts_build_stacktrace`, include_i = 1), OTP-29.1.1.
-pub(super) fn build_tmp(c_p: &mut crate::CP<'_>, depth: usize) -> (TemporaryHeapFactory, Term) {
+pub(super) fn build_tmp(
+    c_p: &mut crate::CP<'_>,
+    depth: usize,
+) -> (TemporaryHeapFactory<'static>, Term) {
     let mut heap = TemporaryHeapFactory::new();
     let trace = erts_build_stacktrace(c_p, depth, true, None, None, Some(&mut heap));
     (heap, trace)

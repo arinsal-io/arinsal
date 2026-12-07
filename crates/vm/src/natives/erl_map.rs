@@ -1010,9 +1010,13 @@ pub(crate) extern "C" fn erts_internal_map_next_3(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    match crate::natives::maps::map_next(p, args) {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(crate::natives::maps::MapNextError::Badarg) => bif_badarg(c_p),
+    let mut fcalls = p.heap().abi.fcalls;
+    match arinsal_maps::erts_internal_map_next_3(p.heap_mut(), &mut fcalls, args) {
+        Some(value) => {
+            p.heap_mut().abi.fcalls = fcalls;
+            crate::native_hooks::raw(value)
+        }
+        None => bif_badarg(c_p),
     }
 }
 

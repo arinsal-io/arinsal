@@ -63,6 +63,23 @@ impl<'a> GcRootSet<'a> {
         self.push(std::slice::from_mut(term));
     }
 
+    /// Each descriptor as one root area (`Roots`), for `setup_rootset`.
+    // Port of erts/emulator/beam/erl_gc.c:2616-2789 (setup_rootset: `objv`), OTP-29.1.1.
+    #[inline(always)]
+    fn for_each_area_mut(
+        &mut self,
+        def_arg_reg: &mut [Term; 6],
+        mut area: impl FnMut(&mut [Term]),
+    ) {
+        for descriptor in self.inline[..self.inline_len]
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.overflow)
+        {
+            area(descriptor.terms_mut(def_arg_reg));
+        }
+    }
+
     // Port of erts/emulator/beam/erl_gc.c:1679-1720 (root ranges in do_minor), OTP-29.1.1.
     #[inline(always)]
     fn for_each_mut(&mut self, def_arg_reg: &mut [Term; 6], mut visit: impl FnMut(&mut Term)) {
@@ -160,6 +177,9 @@ impl<'a> FragmentAlloc<'a> {
 }
 
 impl HeapAlloc for FragmentAlloc<'_> {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        self.0.hrelease(endp, ptr);
+    }
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         Some(self.0.gc_fragment(words))
     }
@@ -852,9 +872,11 @@ impl ProcessHeap {
             &mut self.abi,
             roots,
             &mut GcRootSet::new(),
-            |term: &mut Term| {
-                if let Some(word) = evacuate_literal(term.word(), source, &mut top) {
-                    *term = Term(word);
+            |area: &mut [Term]| {
+                for term in area {
+                    if let Some(word) = evacuate_literal(term.word(), source, &mut top) {
+                        *term = Term(word);
+                    }
                 }
             },
         );
@@ -1718,10 +1740,13 @@ impl ProcessHeap {
         }
         // Port of erts/emulator/beam/erl_gc.c:1661-1720 (do_minor: `setup_rootset` and the
         // root loop), OTP-29.1.1.
-        setup_rootset(&mut self.abi, roots, extra, |term: &mut Term| {
-            if let Some(moved) = copier.evacuate::<true, false>(term.0, &mut n_htop, &mut old_htop)
-            {
-                term.0 = moved;
+        setup_rootset(&mut self.abi, roots, extra, |area: &mut [Term]| {
+            for term in area {
+                if let Some(moved) =
+                    copier.evacuate::<true, false>(term.0, &mut n_htop, &mut old_htop)
+                {
+                    term.0 = moved;
+                }
             }
         });
         copier.n_htop = n_htop;
@@ -2482,47 +2507,46 @@ fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
     }
 }
 
-/// `setup_rootset(p, objv, nobj, &rootset)` and the loop over its roots: each root slot of
-/// the process, in erts order, is passed to `root` and rewritten in place. `objv` is the
-/// caller's root array; `extra` holds the further caller-owned roots that follow it.
-// Port of erts/emulator/beam/erl_gc.c:2616-2789 (setup_rootset), OTP-29.1.1.
+/// `setup_rootset(p, objv, nobj, &rootset)`: each root area of the process (`Roots`: the
+/// vector `v` of `sz` words), in erts order, is passed to `area`, which rewrites its words in
+/// place. The caller's word loop runs inside one area, as erts' `while (g_sz--)` inside the
+/// loop over `rootset.roots`. `objv` is the caller's root array; `extra` holds the further
+/// caller-owned roots that follow it.
+// Port of erts/emulator/beam/erl_gc.c:2616-2789 (setup_rootset) and 1679-1720 (do_minor's
+// root loop), OTP-29.1.1.
 fn setup_rootset<'a>(
     abi: &mut crate::NativeAbi,
     objv: &mut GcRootSet<'a>,
     extra: &mut GcRootSet<'a>,
-    mut root: impl FnMut(&mut Term),
+    mut area: impl FnMut(&mut [Term]),
 ) {
     // `roots[n].v = p->stop; roots[n].sz = STACK_START(p) - p->stop`.
-    for slot in (abi.stop as usize..abi.hend as usize).step_by(size_of::<u64>()) {
-        let mut term = Term(load(slot));
-        root(&mut term);
-        store(slot, term.0);
-    }
+    area(crate::raw::heap_words::stack_terms_mut(abi));
     if let Some(dictionary) = abi.dictionary.get_mut() {
-        dictionary.buckets_mut().iter_mut().for_each(&mut root);
+        area(dictionary.buckets_mut());
     }
-    objv.for_each_mut(&mut abi.def_arg_reg, &mut root);
-    extra.for_each_mut(&mut abi.def_arg_reg, &mut root);
-    if abi.seq_trace_token.is_pointer() {
-        root(&mut abi.seq_trace_token);
-    }
-    if abi.group_leader.is_pointer() {
-        root(&mut abi.group_leader);
-    }
-    if abi.parent.is_pointer() {
-        root(&mut abi.parent);
+    objv.for_each_area_mut(&mut abi.def_arg_reg, &mut area);
+    extra.for_each_area_mut(&mut abi.def_arg_reg, &mut area);
+    for term in [
+        &mut abi.seq_trace_token,
+        &mut abi.group_leader,
+        &mut abi.parent,
+    ] {
+        if term.is_pointer() {
+            area(std::slice::from_mut(term));
+        }
     }
     // fvalue holds the EXIT reason of a terminating process; raise/3 stores the stacktrace in
     // ftrace.
     for word in [&mut abi.exc.fvalue, &mut abi.ftrace] {
         let mut term = Term(*word);
         if term.is_pointer() {
-            root(&mut term);
+            area(std::slice::from_mut(&mut term));
             *word = term.0;
         }
     }
     if let Some(refs) = raw::recv_marker_refs(abi.sig_qs.recv_mrk_blk) {
-        refs.iter_mut().for_each(&mut root);
+        area(refs);
     }
     // If a NIF or BIF has saved arguments, they need to be added.
     if let Some(argv) =
@@ -2531,9 +2555,9 @@ fn setup_rootset<'a>(
             crate::erl_process_psd::ERTS_PSD_NFUNC_TRAP_WRAPPER,
         ))
     {
-        argv.iter_mut().for_each(&mut root);
+        area(argv);
     }
-    setup_rootset_mqueue(&abi.sig_qs, root);
+    setup_rootset_mqueue(&abi.sig_qs, area);
 }
 
 /// The process fields of `offset_rootset`; the caller offsets the stack, `objv`, the signal
@@ -2578,7 +2602,7 @@ fn mqueue_in_rootset(qs: &ErtsSignalPrivQueues) -> bool {
 /// not attached, and `&mp->m[2]` (`ERL_MESSAGE_FROM`, the info tuple) of a heap alternative-
 /// action signal in the middle queue.
 // Port of erts/emulator/beam/erl_gc.c:2709-2776 (setup_rootset), OTP-29.1.1.
-fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, mut root: impl FnMut(&mut Term)) {
+fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, mut area: impl FnMut(&mut [Term])) {
     if !mqueue_in_rootset(qs) {
         return;
     }
@@ -2586,12 +2610,12 @@ fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, mut root: impl FnMut(&mut Ter
         if let Some((from, message)) = erts_msg_mut(mp) {
             // ERTS_SIG_IS_INTERNAL_MSG(mp) && !mp->data.attached
             if !message.is_external() && message.data.is_none() {
-                root(&mut message.term);
-                root(&mut message.token);
-                root(from);
+                area(std::slice::from_mut(&mut message.term));
+                area(std::slice::from_mut(&mut message.token));
+                area(std::slice::from_mut(from));
             }
         } else if let Some(from) = erts_heap_altact_from_mut(mp) {
-            root(from);
+            area(std::slice::from_mut(from));
         }
     });
 }

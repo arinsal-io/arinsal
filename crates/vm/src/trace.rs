@@ -3242,15 +3242,18 @@ pub(crate) fn create_session(name: arinsal_term::Atom, tracer: Tracer) -> (raw::
 }
 
 pub(crate) fn session_handle(
-    process: &Process,
+    _process: &Process,
     session: raw::SessionRef,
 ) -> arinsal_term::MagicBin {
-    // Port of erts/emulator/beam/erl_bif_trace.c (trace_session_create): ErtsTraceSession is
+    // Port of erts/emulator/beam/erl_bif_trace.c (trace_session_create) and
+    // erl_binary.h:416 (erts_make_magic_ref_in_array): ErtsTraceSession is
     // 248 bytes on macOS arm64 and is allocated in an aligned magic binary.
+    let mut refn = [0; 3];
+    crate::unique::erts_make_magic_ref_in_array(&mut refn);
     arinsal_term::MagicBin::with_erts_payload_size_and_refn(
         TraceSessionHandle { session },
         248,
-        crate::unique::ordinary_ref_words(process.next_ref()),
+        refn,
     )
 }
 

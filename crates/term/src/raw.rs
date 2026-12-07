@@ -1580,7 +1580,7 @@ impl Tuple<'_> {
         copy_words((self.word & !7) as usize, start as usize, words);
         store(start.wrapping_add(index + 1) as usize, value.tagged_word());
         let result = use_tuple(Term::from_ptr(start, 2));
-        heap.release_halloc_tail(start.wrapping_add(words), start);
+        heap.hrelease(start.wrapping_add(words), start);
         result
     }
 

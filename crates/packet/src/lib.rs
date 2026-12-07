@@ -28,6 +28,9 @@ pub enum DecodePacketError {
 
 struct Heap<'a, H: HeapAlloc + ?Sized>(&'a mut H);
 impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
+    fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
+        self.0.hrelease(endp, ptr)
+    }
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         self.0.alloc(words)
     }

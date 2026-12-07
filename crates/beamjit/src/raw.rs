@@ -17,17 +17,15 @@ pub(crate) fn emit_with_file<R>(
 
 mod bif {
     use arinsal_beamops::BifImport;
-    use arinsal_spec::erl_bif_table::{BIF_SEND_2, BIF_SIZE, Bif, BifEntry};
+    use arinsal_spec::erl_bif_table::{BIF_SEND_2, BIF_SIZE, Bif, BifEntry, bif_trap_exports__};
     use arinsal_term::{Atom, ExportEntry, NativeAbi};
     use std::num::NonZeroUsize;
-    use std::sync::OnceLock;
 
     // SAFETY: the VM defines these symbols with the same types and initializes the hidden
     // exports during erl_init, before a module can be prepared.
     unsafe extern "Rust" {
         safe fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
         static bif_table: [BifEntry; BIF_SIZE];
-        static bif_trap_exports__: [OnceLock<ExportEntry>; BIF_SIZE];
     }
 
     // SAFETY: the bif.c port defines send_2 with the same ABI. Emitters take its address.
@@ -56,8 +54,7 @@ mod bif {
 
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:687-705 (emit_send), OTP-29.1.1.
     pub(crate) fn send_target() -> (usize, usize) {
-        // SAFETY: the linker supplies the trap export array initialized before emission.
-        let export = unsafe { &bif_trap_exports__[BIF_SEND_2] }
+        let export = bif_trap_exports__[BIF_SEND_2]
             .get()
             .expect("send trap export initialized before loading code");
         (std::ptr::from_ref(export) as usize, send_2 as Bif as usize)

@@ -25,7 +25,7 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP, EXC_SYSTEM_LIMIT};
-use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
+use arinsal_term::{Atom, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
@@ -72,7 +72,7 @@ struct CommitterState {
 }
 
 /// Initialize the `erts_internal` continuation installed by `init_release_literal_areas`.
-// Port of erts/emulator/beam/beam_bif_load.c:1604 (`erts_export_put`), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_bif_load.c:1575,1604 (init_release_literal_areas), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
     crate::bif_traps::init_export_ref(
         &WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT,
@@ -237,7 +237,8 @@ impl PurgeState {
 }
 
 mod raw;
-use raw::{LoaderState, PurgeState};
+use crate::load::LoaderState;
+use raw::PurgeState;
 
 /// `erlang:has_prepared_code_on_load/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (has_prepared_code_on_load_1), OTP-29.1.1.
@@ -563,24 +564,20 @@ fn module_name(term: Term) -> Option<String> {
 // Port of erts/emulator/beam/beam_bif_load.c:232-264 (erts_internal_prepare_loading_2),
 // OTP-29.1.1.
 fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    let Some(name) = args.first().and_then(|arg| module_name(*arg)) else {
+    let Some(module) = args.first().and_then(|arg| arg.as_atom()) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
+    let name = global_atoms().text(module).expect("atom text").to_string();
     let Some(&binary) = args.get(1) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
+    let group_leader = p.process().heap.abi.group_leader;
     let Some(prepared) = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
-        let refn = crate::unique::ordinary_ref_words(p.process().next_ref());
-        let magic = MagicBin::with_erts_payload_size_and_refn(
-            LoaderState::new(),
-            std::mem::size_of::<LoaderState>(),
-            refn,
-        );
-        let code = crate::load::erts_prepare_loading(&name, bytes)?;
-        magic
+        let magic = crate::load::erts_alloc_loader_state();
+        let stp = magic
             .downcast_ref::<LoaderState>()
-            .expect("allocated loader state")
-            .prepare(p.process().heap.abi.group_leader, code);
+            .expect("allocated loader state");
+        crate::load::erts_prepare_loading(stp, group_leader, module, bytes)?;
         Ok(magic)
     }) else {
         return erts_bif_prep_error(p, EXC_BADARG);
@@ -769,8 +766,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
             let prepared = magic
                 .downcast_ref::<LoaderState>()
                 .expect("validated loader state");
-            let state = prepared.take_code();
-            crate::load::erts_finish_loading(&staging, state);
+            crate::load::erts_finish_loading(&staging, prepared);
             if on_load {
                 on_load_modules.push(module);
             }
@@ -1096,11 +1092,7 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
             }
             state.finish();
             if let Some(area) = literals {
-                p.process().persistent_terms().retire_module_area(area);
-                crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-                    super::sys::wake_literal_collector(p.process(), esdp);
-                })
-                .expect("purge has scheduler data");
+                erts_queue_release_literals(Some(p.process()), area);
             }
             Term::atom(if removed { atoms::TRUE } else { atoms::FALSE })
         }
@@ -1263,7 +1255,7 @@ fn finish_after_on_load_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     result
 }
 
-// Port of erts/emulator/beam/beam_bif_load.c:1804 (`BIF_P != erts_literal_area_collector`),
+// Port of erts/emulator/beam/beam_bif_load.c:1758,1804 (`BIF_P != erts_literal_area_collector`),
 // OTP-29.1.1.
 fn literal_collector(p: &Process) -> bool {
     ERTS_LITERAL_AREA_COLLECTOR
@@ -1281,7 +1273,7 @@ fn release_area_switch(p: &mut crate::CP<'_>) -> Term {
     match p.process().persistent_terms().collector_switch() {
         arinsal_pterm::RlaSwitch::Done => Term::atom(arinsal_term::atoms::FALSE),
         arinsal_pterm::RlaSwitch::Publish { new_area } => {
-            // publish_new_info (beam_bif_load.c:1830-1861): resume after thread progress, so
+            // publish_new_info (beam_bif_load.c:1835-1861): resume after thread progress, so
             // every scheduler has observed the new area and block index before scanning.
             crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
                 rla_resume,
@@ -1310,7 +1302,7 @@ fn release_area_switch(p: &mut crate::CP<'_>) -> Term {
 }
 
 /// Resume the collector when `publish_new_info` passes thread progress.
-// Port of erts/emulator/beam/beam_bif_load.c:1610 (`rla_resume`), OTP-29.1.1.
+// Port of erts/emulator/beam/beam_bif_load.c:1609 (rla_resume), OTP-29.1.1.
 fn rla_resume(_data: *mut ()) {
     let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
@@ -1319,15 +1311,26 @@ fn rla_resume(_data: *mut ()) {
         .erts_resume_process_locked(collector, &mut collector.lock_status());
 }
 
-/// Wake the literal collector after the last blocker of an old block index exits.
-// Port of erts/emulator/beam/beam_bif_load.c:1684-1724 (wakeup_literal_area_collector), OTP-29.1.1.
-pub(crate) fn unblock_release_literal_area() {
-    let scheduler = crate::erl_process::erts_scheduler();
-    let sched_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
-    scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
+/// Block literal-area release on the current normal scheduler.
+// Port of erts/emulator/beam/beam_bif_load.c:1654 (erts_block_release_literal_area), OTP-29.1.1.
+pub(crate) fn erts_block_release_literal_area() -> u32 {
+    let sched_ix = arinsal_erts_process::current_normal_scheduler()
+        .expect("erts_block_release_literal_area requires a normal scheduler");
+    arinsal_pterm::global_store().block_release(sched_ix)
 }
 
-// Port of erts/emulator/beam/beam_bif_load.c:1684 (wakeup_literal_area_collector), OTP-29.1.1.
+/// Undo [`erts_block_release_literal_area`] and wake the collector when the wait counter hits zero.
+// Port of erts/emulator/beam/beam_bif_load.c:1693 (erts_unblock_release_literal_area), OTP-29.1.1.
+pub(crate) fn erts_unblock_release_literal_area(sched_block_ix: u32) {
+    if arinsal_pterm::global_store().unblock_release(sched_block_ix) {
+        let scheduler = crate::erl_process::erts_scheduler();
+        let sched_id =
+            arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
+        scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
+    }
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:1683 (wakeup_literal_area_collector), OTP-29.1.1.
 fn wakeup_literal_area_collector() {
     let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
@@ -1339,18 +1342,53 @@ fn wakeup_literal_area_collector() {
     .expect("the collector wakeup runs on a scheduler");
 }
 
+/// Queue a `copy_literals` message to `erts_literal_area_collector` after pushing a retired area.
+// Port of erts/emulator/beam/beam_bif_load.c:2358-2372 (erts_queue_release_literals), OTP-29.1.1.
+pub(crate) fn notify_release_literals(c_p: Option<&Process>) {
+    let Some(collector) = ERTS_LITERAL_AREA_COLLECTOR.get() else {
+        return;
+    };
+    let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
+    match c_p {
+        None => {
+            crate::erts_get_scheduler_data(|esdp| {
+                let _ = crate::erts_queue_system_message(esdp, collector, message);
+            })
+            .expect("erts_queue_release_literals(NULL) runs on a scheduler");
+        }
+        Some(c_p) => {
+            crate::erts_proc_sched_data_ref(c_p, |esdp| {
+                let locks = if std::ptr::eq(c_p, &**collector) {
+                    crate::ERTS_PROC_LOCK_MAIN
+                } else {
+                    0
+                };
+                let _ = crate::erts_queue_proc_message(esdp, c_p, collector, locks, message);
+            })
+            .expect("erts_queue_release_literals(c_p) runs on a scheduler");
+        }
+    }
+}
+
+/// Queue a retired literal area and notify `erts_literal_area_collector`.
+// Port of erts/emulator/beam/beam_bif_load.c:2341 (erts_queue_release_literals), OTP-29.1.1.
+pub(crate) fn erts_queue_release_literals(
+    c_p: Option<&Process>,
+    literals: arinsal_term::LiteralAreaOwner,
+) {
+    arinsal_pterm::global_store().retire_module_area(literals);
+    notify_release_literals(c_p);
+}
+
 // Port of erts/emulator/beam/beam_bif_load.c:1750
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
 fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
     use crate::proc_create::raw;
     let p = &mut crate::CP::bif_p(c_p.cast());
-    let requester = p.pid();
-    if !ERTS_LITERAL_AREA_COLLECTOR
-        .get()
-        .is_some_and(|collector| collector.pid() == requester)
-    {
+    if !literal_collector(p.process()) {
         return erts_bif_prep_error(p, EXC_NOTSUP);
     }
+    let requester = p.pid();
     let Some(target) = Pid::from_term(to) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };

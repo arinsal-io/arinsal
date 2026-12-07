@@ -214,15 +214,19 @@ fn load_preloaded(erts_ebin: &Path) -> Result<(), VmError> {
         if crate::calls::trace_boot_enabled() {
             eprintln!("arinsal boot: load {}", path.display());
         }
-        global_atoms()
+        let name = global_atoms()
             .intern(module)
             .map_err(|error| VmError::Load(format!("cannot intern {module}: {error:?}")))?;
         let bytes = std::fs::read(&path).map_err(|e| VmError::Load(e.to_string()))?;
         let bytes = preload_strip(&bytes);
         // Port of erts/emulator/beam/beam_load.c:103-122 (erts_preload_module), OTP-29.1.1.
-        let prepared = crate::load::erts_prepare_loading(module, &bytes)
+        let magic = crate::load::erts_alloc_loader_state();
+        let stp = magic
+            .downcast_ref::<crate::load::LoaderState>()
+            .expect("allocated loader state");
+        crate::load::erts_prepare_loading(stp, Term::NIL, name, &bytes)
             .map_err(crate::load::PrepareLoadingError::into_vm_error)?;
-        crate::load::erts_finish_loading(&staging, prepared);
+        crate::load::erts_finish_loading(&staging, stp);
     }
     staging.end().commit();
     Ok(())

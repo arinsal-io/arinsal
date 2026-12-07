@@ -44,6 +44,18 @@ pub(crate) fn move_stack(source: *const u64, dest: *mut u64, words: usize) {
     unsafe { std::ptr::copy(source, dest, words) }
 }
 
+/// The live stack `stop..hend` as a root area: `roots[n].v = p->stop; roots[n].sz =
+/// STACK_START(p) - p->stop` of erts/emulator/beam/erl_gc.c (setup_rootset), OTP-29.1.1.
+pub(crate) fn stack_terms_mut(abi: &mut crate::NativeAbi) -> &mut [crate::Term] {
+    let words = (abi.hend as usize - abi.stop as usize) / size_of::<u64>();
+    if words == 0 {
+        return &mut [];
+    }
+    // SAFETY: stop..hend is the live, initialized stack of the process that owns `abi`, a
+    // `Term` is one transparent word, and the exclusive borrow of `abi` covers its stack.
+    unsafe { std::slice::from_raw_parts_mut(abi.stop.cast::<crate::Term>(), words) }
+}
+
 /// Return just the live stack suffix: the rest of the block can be uninitialized.
 pub(crate) fn stack_words(heap: &crate::ProcessHeap) -> &[u64] {
     let words = heap.stack_words();

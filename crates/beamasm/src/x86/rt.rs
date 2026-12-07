@@ -8,6 +8,10 @@
 use crate::ProcessHeader;
 use core::ffi::c_void;
 
+/// `ErtsCodeIndex the_active_code_index` (code_ix.h): the node's active code index,
+/// read by `emit_leave_runtime<eCodeIndex>`.
+pub use arinsal_term::code_ix::the_active_code_index;
+
 /// Code address of an erts runtime symbol for BeamAsm `runtime_call`.
 ///
 /// `f` is an `extern "C"` function item coerced to `*const ()` at the call site. This does
@@ -60,9 +64,6 @@ unsafe extern "C" {
         reg: *mut u64,
         func: u64,
     ) -> usize;
-    /// `ErtsCodeIndex the_active_code_index` (code_ix.h): the node's active code index,
-    /// read by `emit_leave_runtime<eCodeIndex>`.
-    pub safe static the_active_code_index: u32;
     /// `int erts_garbage_collect_nobump(Process *p, Uint need, Eterm *objv, int nobj,
     /// int fcalls)` (erl_gc.h:171): reductions spent.
     pub fn erts_garbage_collect_nobump(
@@ -163,78 +164,11 @@ unsafe extern "C" {
     pub fn erts_cmp_atoms(a: u64, b: u64) -> i32;
 }
 
-/// The perf-counter function table in erts' `ErtsSysTimeData__`.
-// Port of erts/emulator/sys/unix/erl_unix_sys.h:215-245, OTP-29.1.1.
-#[cfg(not(target_os = "windows"))]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ErtsSysTimeReadOnlyData {
-    #[cfg(target_os = "linux")]
-    /// `os_monotonic_time`, present when Linux uses the runtime function-pointer call path.
-    pub os_monotonic_time: extern "C" fn() -> u64,
-    #[cfg(target_os = "linux")]
-    /// `os_times`, present when Linux uses the runtime function-pointer call path.
-    pub os_times: extern "C" fn(*mut u64, *mut u64),
-    /// `perf_counter`.
-    pub perf_counter: extern "C" fn() -> u64,
-    /// `perf_counter_unit`.
-    pub perf_counter_unit: u64,
-    /// `ticks_per_sec`.
-    pub ticks_per_sec: i32,
-}
-
-/// The perf-counter function table in erts' Windows `ErtsSysTimeData__`.
-// Port of erts/emulator/sys/win32/erl_win_sys.h:185-201, OTP-29.1.1.
-#[cfg(target_os = "windows")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ErtsSysTimeReadOnlyData {
-    /// `os_monotonic_time`.
-    pub os_monotonic_time: extern "C" fn() -> u64,
-    /// `os_times`.
-    pub os_times: extern "C" fn(*mut u64, *mut u64),
-    /// `sys_hrtime`, the perf counter on Windows.
-    pub sys_hrtime: extern "C" fn() -> u64,
-}
-
-/// The cache-line-sized `r` union in erts' `ErtsSysTimeData__`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union ErtsSysTimeDataReadOnly {
-    /// The initialized read-only time callbacks.
-    pub o: ErtsSysTimeReadOnlyData,
-    /// The erts cache-line alignment member.
-    pub align: [u8; 64],
-}
-
-/// The `r` member of `ErtsSysTimeData__`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ErtsSysTimeData {
-    /// The callback table union.
-    pub r: ErtsSysTimeDataReadOnly,
-}
-
-unsafe extern "C" {
-    /// `ErtsSysTimeData__ erts_sys_time_data__` (erl_unix_sys.h / erl_win_sys.h).
-    pub safe static erts_sys_time_data__: ErtsSysTimeData;
-}
-
-/// Returns the initialized callback address embedded by `i_perf_counter`.
+/// Returns the initialized callback address embedded by `i_perf_counter`:
+/// `erts_sys_time_data__.r.o.perf_counter` (`sys_hrtime` on Windows).
+// Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_i_perf_counter), OTP-29.1.1.
 pub fn perf_counter_address() -> usize {
-    // SAFETY: BeamAsm compiles modules only after erts initializes this process-lifetime table;
-    // the target-specific C-layout declarations above select the same callback member as
-    // instr_common.cpp (`perf_counter` on Unix, `sys_hrtime` on Windows).
-    unsafe {
-        #[cfg(target_os = "windows")]
-        {
-            addr(erts_sys_time_data__.r.o.sys_hrtime as *const ())
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            addr(erts_sys_time_data__.r.o.perf_counter as *const ())
-        }
-    }
+    arinsal_erts_process::sys_time::perf_counter_callback() as usize
 }
 
 // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:397-399 (i_emit_nyi) and

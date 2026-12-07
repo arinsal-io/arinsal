@@ -4,8 +4,8 @@ mod test_support;
 use arinsal_term::MagicBin;
 use arinsal_term::raw::bitstring_br_val;
 use arinsal_term::{
-    ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder,
-    VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
+    ExportEntry, FunEntry, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder, VecHeap,
+    binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
     writable_bytes_mut, writable_capacity, writable_extend_private,
 };
 use similar_asserts::assert_eq;
@@ -61,7 +61,7 @@ fn hrelease_shrinks_and_reuses_the_current_heap_fragment() {
     arinsal_term::init_atom_table();
     let mut heap = ProcessHeap::with_words(16);
     let block = heap.heap_fragment(16);
-    HeapAlloc::release(&mut heap, block.wrapping_add(16), block.wrapping_add(4));
+    heap.hrelease(block.wrapping_add(16), block.wrapping_add(4));
     assert_eq!(heap.mbuf_size(), 4);
     assert_eq!(heap.fragment_count(), 1);
 

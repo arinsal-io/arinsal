@@ -9,14 +9,17 @@ use crate::natives::bif::{erts_bif_prep_error, erts_bif_yield_ret};
 use crate::natives::external_dist::{ErtsDistExternal, ErtsDistExternalData};
 use crate::node_tables::{self, DistState};
 use crate::process::{Message, MessageNode};
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_etf::{DistributionHeader, OwnedTerm};
 use arinsal_external::dist::{
     DistHeaderFinalize, DsigEncode, DsigEncodeResult, ErtsDistOutputBuf,
     erts_encode_ext_dist_header_finalize,
 };
-use arinsal_term::message::NodeFragment;
-use arinsal_term::{Atom, Term, TermBuilder, TermKind, from_owned, global_atoms, to_owned};
+use arinsal_term::{
+    Atom, TemporaryHeapFactory, Term, TermBuilder, TermKind, from_owned, global_atoms, to_owned,
+};
 use std::collections::VecDeque;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -818,6 +821,10 @@ fn dist_ext(
     }
 }
 
+/// `DIST_CTL_DEFAULT_SIZE`: words of the stack heap a control message is decoded into.
+// Port of erts/emulator/beam/dist.c, OTP-29.1.1.
+const DIST_CTL_DEFAULT_SIZE: usize = 64;
+
 /// `erts_net_message(prt, dep, conn_id, ...)`: one complete distribution signal from either
 /// input path (the port controller or `erlang:dist_ctrl_put_data/2`). The control message is
 /// decoded into a temporary heap; a message, an exit reason or a monitor-exit reason in the
@@ -839,14 +846,23 @@ fn erts_net_message(
 /// The body of [`erts_net_message`]; `None` is `erts_net_message`'s `-1`: an invalid signal.
 fn net_message(handle: u64, dep: &node_tables::DistEntry, mut edep: DistInput<'_>) -> Option<()> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
-    let mut tmp_ctl;
+    // `DeclareTmpHeapNoproc(ctl_default, DIST_CTL_DEFAULT_SIZE)`; the decoded control terms
+    // live in `factory` until the signal has been dispatched.
+    let mut ctl_default = [const { MaybeUninit::<u64>::uninit() }; DIST_CTL_DEFAULT_SIZE];
+    let mut factory;
     let arg = match &mut edep {
         DistInput::Stack(edep) => {
             let ctl_len = usize::try_from(erts_decode_dist_ext_size(edep, false)).ok()?;
-            tmp_ctl = NodeFragment::new_message_buffer(ctl_len);
-            let mut target = tmp_ctl.fragment_mut();
-            let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
-            let arg = erts_decode_dist_ext(&mut factory, edep, false);
+            factory = if ctl_len > DIST_CTL_DEFAULT_SIZE {
+                TemporaryHeapFactory::with_alloc_block(ctl_len, ErtsAlcType::DCTRL_BUF)
+            } else {
+                TemporaryHeapFactory::tmp_init(&mut ctl_default[..ctl_len], ErtsAlcType::DCTRL_BUF)
+            };
+            let arg = erts_decode_dist_ext(
+                &mut arinsal_term::HeapReservation::new(&mut factory, ctl_len),
+                edep,
+                false,
+            );
             edep.heap_size = -1;
             arg
         }
@@ -2293,12 +2309,12 @@ fn transcode_spawn_notsup(handle: u64, ctl: &[u8]) {
     let Ok(hsz) = usize::try_from(erts_decode_dist_ext_size(&mut edep, false)) else {
         return;
     };
-    let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(hsz);
-    let ctl_msg = {
-        let mut target = heap.fragment_mut();
-        let mut factory = arinsal_term::HeapReservation::new(&mut target, hsz);
-        erts_decode_dist_ext(&mut factory, &mut edep, false)
-    };
+    let mut factory = TemporaryHeapFactory::with_alloc_block(hsz, ErtsAlcType::TMP);
+    let ctl_msg = erts_decode_dist_ext(
+        &mut arinsal_term::HeapReservation::new(&mut factory, hsz),
+        &mut edep,
+        false,
+    );
     let Some(tuple) = ctl_msg.and_then(|ctl| arinsal_term::raw::Tuple::try_from(ctl).ok()) else {
         return;
     };
@@ -2318,7 +2334,6 @@ fn transcode_spawn_notsup(handle: u64, ctl: &[u8]) {
         None,
         token,
     );
-    drop(heap);
 }
 
 /// The `am_pending` other item of a spawn request still waiting for its reply.
@@ -2756,10 +2771,12 @@ fn decode_spawn_arguments(
 ) -> Option<OwnedTerm> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let need = usize::try_from(erts_decode_dist_ext_size(edep, false)).ok()?;
-    let mut hfrag = NodeFragment::new_message_buffer(need);
-    let mut target = hfrag.fragment_mut();
-    let mut factory = arinsal_term::HeapReservation::new(&mut target, need);
-    let arguments = erts_decode_dist_ext(&mut factory, edep, false)?;
+    let mut factory = TemporaryHeapFactory::with_alloc_block(need, ErtsAlcType::TMP);
+    let arguments = erts_decode_dist_ext(
+        &mut arinsal_term::HeapReservation::new(&mut factory, need),
+        edep,
+        false,
+    )?;
     to_owned(arguments).ok()
 }
 

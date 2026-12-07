@@ -19,7 +19,7 @@ union ErtsSysTimeDataReadOnly {
 }
 
 #[repr(C, align(64))]
-pub struct CacheAlignedSysTimeData {
+struct CacheAlignedSysTimeData {
     r: ErtsSysTimeDataReadOnly,
 }
 
@@ -268,9 +268,20 @@ pub(crate) fn perf_counter_unit() -> u64 {
     }
 }
 
-/// Cache-line-aligned callbacks read by x86 BeamAsm's `i_perf_counter` fragment.
-#[unsafe(no_mangle)]
-pub static mut erts_sys_time_data__: CacheAlignedSysTimeData = CacheAlignedSysTimeData {
+/// Read the configured `erts_sys_time_data__.r.o.perf_counter` callback, whose address x86
+/// BeamAsm's `i_perf_counter` embeds.
+// Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_i_perf_counter), OTP-29.1.1.
+pub(crate) fn perf_counter_callback() -> extern "C" fn() -> i64 {
+    // SAFETY: the table is initialized before worker threads start and remains immutable after.
+    unsafe {
+        let data = core::ptr::addr_of!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();
+        (*data).perf_counter
+    }
+}
+
+/// `ErtsSysTimeData__ erts_sys_time_data__` (sys_time.c), cache-line aligned.
+#[allow(non_upper_case_globals)]
+static mut erts_sys_time_data__: CacheAlignedSysTimeData = CacheAlignedSysTimeData {
     r: ErtsSysTimeDataReadOnly {
         o: ErtsSysTimeReadOnlyData {
             os_monotonic_time: monotonic,

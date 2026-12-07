@@ -260,7 +260,13 @@ mod x86 {
             };
             #[cfg(not(target_os = "linux"))]
             let frame_layout = arinsal_beamasm::beam_asm::FrameLayout::Ra;
-            arinsal_beamjit::beamasm_init(
+            // Port of erts/emulator/beam/jit/beam_jit_main.cpp:198-242,313 (pick_allocator):
+            // +JMsingle true, or any +JPperf mode, forces single-mapped RWX memory.
+            let single_map = flags.jit_single_map
+                || (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_ENABLED) != 0;
+            arinsal_beamjit::pick_allocator(single_map)
+                .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
+            let jit = arinsal_beamjit::beamasm_init(
                 ProcessOffsets {
                     state: crate::PROCESS_STATE_OFFSET as u32,
                     sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
@@ -271,7 +277,14 @@ mod x86 {
                 frame_layout,
             )
             // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
-            .unwrap_or_else(|error| panic!("beamasm_init: {error}"))
+            .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
+            // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:86
+            // (beamasm_metadata_insert("global", ...)) and beam_jit_main.cpp:374
+            // (bma->register_metadata(code_hdr_ro)), OTP-29.1.1.
+            let global_ranges = jit.bga.metadata_ranges();
+            crate::native_bridge::beamasm_metadata_insert_global(&global_ranges);
+            crate::native_bridge::update_perf_map(jit.stub_hdr, jit.stub_end);
+            jit
         });
         if !first {
             return;

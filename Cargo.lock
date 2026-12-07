@@ -68,6 +68,7 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_beam",
  "arinsal_beamops",
+ "arinsal_erts_process",
  "arinsal_term",
  "arinsal_test_child",
  "arinsal_vm",

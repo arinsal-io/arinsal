@@ -270,15 +270,19 @@ impl DistExtFragment {
         }
     }
 
-    /// The control area at the start of the buffer, emptied for the control decode, and the
-    /// descriptor to decode from.
-    // Port of erts/emulator/beam/dist.c (erts_net_message, control decode), OTP-29.1.1.
-    pub fn control_area(&mut self) -> (crate::message::FragmentMut<'_>, &mut ErtsDistExternal) {
+    /// Decode the control message at the start of the sequence's buffer, emptied for it, with
+    /// a `FACTORY_HEAP_FRAGS` factory over the buffer.
+    // Port of erts/emulator/beam/dist.c (erts_net_message: erts_factory_heap_frag_init(&factory,
+    // &seq->hfrag) and the control decode), OTP-29.1.1.
+    pub fn decode_control<R>(
+        &mut self,
+        decode: impl FnOnce(&mut crate::message::MessageHeapBuilder<'_>, &mut ErtsDistExternal) -> R,
+    ) -> R {
         self.fragment.set_head_used(0);
-        let target = self.fragment.fragment_mut();
         // SAFETY: the control heap ends before the descriptor, so these borrows are disjoint.
         let edep = unsafe { &mut self.edep.as_mut().edep };
-        (target, edep)
+        self.fragment
+            .unclosed_heap_frag_factory(|factory| decode(factory, edep))
     }
 
     /// Cover the control area up to `used` words with a heap filler after the decode.

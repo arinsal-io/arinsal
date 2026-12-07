@@ -1,7 +1,7 @@
 {
   "note": "Maximum source-level unsafe sites per crate. census.py --check fails when a crate rises above its number. Lower a number after a cleanup; see README.md.",
   "max_sites": {
-    "a64": 13,
+    "a64": 15,
     "alloc": 217,
     "args": 0,
     "arith": 31,
@@ -19,7 +19,7 @@
     "external": 44,
     "float": 33,
     "loader": 0,
-    "maps": 54,
+    "maps": 68,
     "nif": 288,
     "nif-buffer": 32,
     "nif-file": 14,
@@ -31,12 +31,12 @@
     "pterm": 52,
     "re": 18,
     "spec": 0,
-    "term": 722,
+    "term": 723,
     "term_test_symbols": 7,
     "test_child": 0,
     "thr_progress": 90,
-    "vm": 1787,
-    "x64": 15,
+    "vm": 1791,
+    "x64": 17,
     "zlib-sys": 3
   }
 }

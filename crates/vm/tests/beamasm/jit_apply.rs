@@ -25,6 +25,10 @@ a3l(M, F, A) -> X = apply(M, F, A), {X}.
 a2(F, A) -> apply(F, A).
 a2l(F, A) -> X = apply(F, A), {X}.
 n() -> node().
+%% Opaque to the compiler's type pass, so that M:F(Args) stays an `apply` instruction.
+hide(X) -> binary_to_term(term_to_binary(X)).
+m2(M, F) -> (hide(M)):(hide(F))(a, b).
+m3(M, F) -> X = (hide(M)):(hide(F))(jit_apply, f, [x]), {X}.
 run() ->
     L = lists:seq(1, 10),
     Fun7 = fun(A, B, C, D, E, F, G) -> {A, B, C, D, E, F, G} end,
@@ -70,7 +74,17 @@ run() ->
       fun() -> a2(Clo, lists:seq(1, 2000)) end,
       fun() -> n() =:= node() end,
       fun() -> P = os:perf_counter(), Q = os:perf_counter(), is_integer(P) andalso Q >= P end,
-      fun() -> erlang:yield() end
+      fun() -> erlang:yield() end,
+      fun() -> m2(jit_apply, f) end,
+      fun() -> m2(1, f) end,
+      fun() -> m2(jit_apply, "f") end,
+      fun() -> m2({jit_apply}, 2) end,
+      fun() -> m2(jit_apply, nope) end,
+      fun() -> m3(erlang, apply) end,
+      fun() -> a3(erlang, apply, [jit_apply, 1, []]) end,
+      fun() -> a3(erlang, apply, [1, f, []]) end,
+      fun() -> a3(erlang, apply, [erlang, apply, [jit_apply, f, [1 | 2]]]) end,
+      fun() -> a3(erlang, apply, [jit_apply, f, [], extra]) end
     ],
     [r(T) || T <- Tests].
 "#;

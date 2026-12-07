@@ -312,31 +312,21 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
             if n == n1 && keys1.is_literal() && !keys2.is_literal() {
                 map2.flatmap_replace_keys(keys1);
             }
-            let end = output_ptr.wrapping_add(words_needed);
-            if heap.release_needs_filler(end, output_ptr) {
-                output[0].write(heap_filler_header(words_needed));
-            }
-            heap.release(end, output_ptr);
+            heap.hrelease(output_ptr.wrapping_add(words_needed), output_ptr);
             return map2;
         } else if n == n1 {
             output[2].write(bits(keys1));
-            let release_from = values_start + n;
-            let start = output_ptr.wrapping_add(release_from);
-            let end = output_ptr.wrapping_add(words_needed);
-            if heap.release_needs_filler(end, start) {
-                output[release_from].write(heap_filler_header(words_needed - release_from));
-            }
-            heap.release(end, start);
+            heap.hrelease(
+                output_ptr.wrapping_add(words_needed),
+                output_ptr.wrapping_add(values_start + n),
+            );
             return boxed(output_ptr);
         } else {
             output[values_start + n].write(heap_filler_header(unused_size));
-            let release_from = keys_start + n;
-            let start = output_ptr.wrapping_add(release_from);
-            let end = output_ptr.wrapping_add(words_needed);
-            if heap.release_needs_filler(end, start) {
-                output[release_from].write(heap_filler_header(words_needed - release_from));
-            }
-            heap.release(end, start);
+            heap.hrelease(
+                output_ptr.wrapping_add(words_needed),
+                output_ptr.wrapping_add(keys_start + n),
+            );
         }
     }
     let merged = boxed(output_ptr);

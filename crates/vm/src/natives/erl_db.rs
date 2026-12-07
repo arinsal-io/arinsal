@@ -1289,7 +1289,8 @@ pub(crate) extern "C" fn ets_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u
 
             let data = crate::erts_sched_registers(esdp);
             let mut state = data.ets_all.borrow_mut();
-            let refn = esdp.erts_sched_make_ref_in_array();
+            let mut refn = [0; 3];
+            esdp.erts_sched_make_magic_ref_in_array(&mut refn);
             let owner = p.process();
             let created = crate::raw::ets::db_create_table(
                 &data.ets_tables,
@@ -2622,8 +2623,11 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let reference = crate::erts_proc_sched_data(p, |p, esdp| {
-        let refn = esdp.erts_sched_make_ref_in_array();
-        let reference = Term::local_ref(&mut ProcessHeapHandle(p.heap_mut()), refn);
+        // Port of erts/emulator/beam/erl_db.c:3716 (ets_internal_request_all_0), OTP-29.1.1.
+        let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
+        let refn = reference
+            .local_ref_numbers()
+            .expect("erts_make_ref returns an ordinary local reference");
         let request = crate::raw::ets::EtsAllRequest::new(
             crate::erts_current_proc_ref(esdp),
             refn,

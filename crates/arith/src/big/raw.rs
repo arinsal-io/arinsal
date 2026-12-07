@@ -92,7 +92,7 @@ impl Output {
     ) -> ArithResult {
         let allocated_words = self.capacity + 1;
         if size == 0 {
-            heap.release(self.header.wrapping_add(allocated_words), self.header);
+            heap.hrelease(self.header.wrapping_add(allocated_words), self.header);
             return Ok(Term::small(0).unwrap());
         }
         debug_assert!(size <= self.capacity);
@@ -104,7 +104,7 @@ impl Output {
             Ok(term) if !term.is_immed() => size + 1,
             _ => 0,
         };
-        heap.release(
+        heap.hrelease(
             self.header.wrapping_add(allocated_words),
             self.header.wrapping_add(used),
         );
@@ -112,7 +112,7 @@ impl Output {
     }
 
     fn discard<H: HeapAlloc + ?Sized>(self, heap: &mut H) {
-        heap.release(self.header.wrapping_add(self.capacity + 1), self.header);
+        heap.hrelease(self.header.wrapping_add(self.capacity + 1), self.header);
     }
 }
 
@@ -2023,14 +2023,14 @@ pub(super) fn div_rem<H: HeapAlloc + ?Sized>(
         }
     });
     if divided.is_none() {
-        heap.release(start.wrapping_add(total), start);
+        heap.hrelease(start.wrapping_add(total), start);
         return Err(ArithError::Badarith);
     }
     let (quotient, quotient_used) =
         match normalize_div_result(start, qdigits, qcapacity, qsize, xnegative != ynegative) {
             Ok(result) => result,
             Err(error) => {
-                heap.release(start.wrapping_add(total), start);
+                heap.hrelease(start.wrapping_add(total), start);
                 return Err(error);
             }
         };
@@ -2038,14 +2038,14 @@ pub(super) fn div_rem<H: HeapAlloc + ?Sized>(
         match normalize_div_result(rheader, rdigits, rcapacity, rsize, xnegative) {
             Ok((term, used)) => (term, used),
             Err(error) => {
-                heap.release(start.wrapping_add(total), start);
+                heap.hrelease(start.wrapping_add(total), start);
                 return Err(error);
             }
         };
     if remainder_used == 0 {
-        heap.release(start.wrapping_add(total), start.wrapping_add(quotient_used));
+        heap.hrelease(start.wrapping_add(total), start.wrapping_add(quotient_used));
     } else {
-        heap.release(
+        heap.hrelease(
             start.wrapping_add(total),
             rheader.wrapping_add(remainder_used),
         );
@@ -2411,11 +2411,11 @@ pub(super) fn to_list<H: HeapAlloc + ?Sized>(term: Term, base: usize, heap: &mut
         cells += 1;
     });
     let Some(written) = written else {
-        heap.release(start.wrapping_add(allocated_words), start);
+        heap.hrelease(start.wrapping_add(allocated_words), start);
         return Err(ArithError::Badarg);
     };
     debug_assert_eq!(written, cells);
-    heap.release(
+    heap.hrelease(
         start.wrapping_add(allocated_words),
         start.wrapping_add(written * 2),
     );

@@ -560,12 +560,16 @@ fn trace_info_trap(
     key: Term,
     want: u32,
 ) {
+    // Port of erts/emulator/beam/erl_binary.h:416 (erts_create_magic_binary_x ->
+    // erts_make_magic_ref_in_array), OTP-29.1.1.
+    let mut refn = [0; 3];
+    crate::unique::erts_make_magic_ref_in_array(&mut refn);
     let bin = MagicBin::with_erts_payload_size_and_refn(
         TraceInfoTrap {
             is_active: AtomicBool::new(true),
         },
         std::mem::size_of::<TraceInfoTrap>(),
-        crate::unique::ordinary_ref_words(p.process().next_ref()),
+        refn,
     );
     let arg =
         TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).magic_ref(bin.clone());

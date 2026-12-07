@@ -58,6 +58,8 @@ pub enum ExecError {
     },
     /// The allocator did not find the RX address being released.
     InvalidSpan,
+    /// Single-mapped RWX memory was explicitly requested (`+JMsingle`/`+JPperf`) and failed.
+    SingleMappingFailed,
     /// This target has no implementation of asmjit's dual mapping path.
     UnsupportedTarget,
 }
@@ -82,6 +84,9 @@ impl fmt::Display for ExecError {
                 offset.saturating_add(*len)
             ),
             Self::InvalidSpan => f.write_str("executable span is not allocated"),
+            Self::SingleMappingFailed => f.write_str(
+                "jit: Failed to allocate executable+writable memory. Either allow this or disable both the '+JPperf' and '+JMsingle' options.",
+            ),
             Self::UnsupportedTarget => {
                 f.write_str("dual-mapped executable memory is unsupported on this target")
             }
@@ -102,19 +107,28 @@ struct DualMapping {
 unsafe impl Send for DualMapping {}
 
 impl DualMapping {
-    // Port of asmjit `VirtMem::alloc_dual_mapping` in erts/emulator/asmjit/core/virtmem.cpp.
-    fn new(size: usize) -> Result<Self, ExecError> {
+    // Port of asmjit `VirtMem::alloc_dual_mapping` and `VirtMem::alloc` in
+    // erts/emulator/asmjit/core/virtmem.cpp, selected by beam_jit_main.cpp:pick_allocator.
+    fn new(size: usize, single_mapped: bool) -> Result<Self, ExecError> {
         #[cfg(target_os = "linux")]
         {
-            linux_dual_mapping(size)
+            if single_mapped {
+                linux_single_mapping(size)
+            } else {
+                linux_dual_mapping(size)
+            }
         }
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         {
-            macos_x86_dual_mapping(size)
+            if single_mapped {
+                macos_x86_single_mapping(size)
+            } else {
+                macos_x86_dual_mapping(size)
+            }
         }
         #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "x86_64"))))]
         {
-            let _ = size;
+            let _ = (size, single_mapped);
             Err(ExecError::UnsupportedTarget)
         }
     }
@@ -152,8 +166,8 @@ struct AllocatorBlock {
 
 impl AllocatorBlock {
     // Port of erts/emulator/asmjit/core/jitallocator.cpp:340-379 (clear_block/mark_allocated_area).
-    fn new(size: usize) -> Result<Self, ExecError> {
-        let mapping = DualMapping::new(size)?;
+    fn new(size: usize, single_mapped: bool) -> Result<Self, ExecError> {
+        let mapping = DualMapping::new(size, single_mapped)?;
         let area_count =
             u32::try_from(size / GRANULARITY).map_err(|_| ExecError::RequestTooLarge)?;
         let word_count = (area_count as usize).div_ceil(u64::BITS as usize);
@@ -305,6 +319,7 @@ impl AllocatorBlock {
 struct JitAllocator {
     blocks: Vec<AllocatorBlock>,
     initialized: bool,
+    single_mapped: bool,
 }
 
 impl JitAllocator {
@@ -312,19 +327,63 @@ impl JitAllocator {
         Self {
             blocks: Vec::new(),
             initialized: false,
+            single_mapped: false,
         }
     }
 
-    // Port of `beam_jit_main.cpp:create_allocator`: probe alloc(1), release its RX span, then
-    // use the selected allocator for all subsequent spans.
-    fn initialize(&mut self) -> Result<(), ExecError> {
+    // Port of `beam_jit_main.cpp:create_allocator`: probe alloc(1), report whether the
+    // mapping is single-mapped (`rx == rw`), then release its RX span.
+    fn probe(&mut self, single_mapped: bool) -> Result<bool, ExecError> {
+        self.single_mapped = single_mapped;
+        let (rx, _) = self.allocate(1)?;
+        let actual_single = self
+            .blocks
+            .iter()
+            .find(|block| {
+                let start = block.mapping.rx as usize;
+                (start..start + block.mapping.size).contains(&(rx as usize))
+            })
+            .is_some_and(|block| block.mapping.rx == block.mapping.rw);
+        self.release(rx)?;
+        Ok(actual_single)
+    }
+
+    // Port of `beam_jit_main.cpp:181-243` (`pick_allocator`), OTP-29.1.1.
+    fn pick(&mut self, request_single_map: bool) -> Result<(), ExecError> {
         if self.initialized {
             return Ok(());
         }
-        let (rx, _) = self.allocate(1)?;
-        self.release(rx)?;
-        self.initialized = true;
-        Ok(())
+        if !request_single_map {
+            if let Ok(actual_single) = self.probe(false) {
+                self.single_mapped = actual_single;
+                self.initialized = true;
+                return Ok(());
+            }
+            self.blocks.clear();
+        }
+        match self.probe(true) {
+            Ok(actual_single) => {
+                if request_single_map && !actual_single {
+                    self.blocks.clear();
+                    return Err(ExecError::SingleMappingFailed);
+                }
+                self.single_mapped = actual_single;
+                self.initialized = true;
+                Ok(())
+            }
+            Err(error) => {
+                self.blocks.clear();
+                if request_single_map {
+                    Err(ExecError::SingleMappingFailed)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    fn initialize(&mut self) -> Result<(), ExecError> {
+        self.pick(false)
     }
 
     // Port of erts/emulator/asmjit/core/jitallocator.cpp:888-1000 for ERTS's default single
@@ -351,7 +410,7 @@ impl JitAllocator {
         }
 
         let block_size = self.ideal_block_size(size)?;
-        let mut block = AllocatorBlock::new(block_size)?;
+        let mut block = AllocatorBlock::new(block_size, self.single_mapped)?;
         let area = block.allocate(count).ok_or(ExecError::OutOfMemory)?;
         let rx = block.mapping.rx.wrapping_add(area as usize * GRANULARITY);
         self.blocks
@@ -415,6 +474,18 @@ impl JitAllocator {
 
 fn allocator() -> &'static Mutex<JitAllocator> {
     ALLOCATOR.get_or_init(|| Mutex::new(JitAllocator::new()))
+}
+
+/// Selects the process-wide JIT allocator mapping mode: dual-mapped W^X by default (falling back
+/// to single-mapped RWX if dual mapping is unavailable), or forced single-mapped RWX when
+/// `single_map` is true (`+JMsingle true` or `+JPperf`).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:155-243 (create_allocator, pick_allocator),
+// OTP-29.1.1.
+pub fn pick_allocator(single_map: bool) -> Result<(), ExecError> {
+    let mut allocator = allocator()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    allocator.pick(single_map)
 }
 
 /// A span allocated from ERTS's process-wide 32 MiB configured JIT allocator.
@@ -534,6 +605,24 @@ impl Drop for CodeMemory {
         // purge likewise ignores JitAllocator::release's return value.
         let _ = allocator.release(self.rx);
     }
+}
+
+#[cfg(target_os = "linux")]
+// Port of asmjit `VirtMem::alloc` / `map_memory`, virtmem.cpp:857-905, selected by
+// erts/emulator/beam/jit/beam_jit_main.cpp:226-229 when `kUseDualMapping` is cleared.
+fn linux_single_mapping(size: usize) -> Result<DualMapping, ExecError> {
+    // SAFETY: anonymous private RWX mapping requested at any address and retained until unmap.
+    let rx = unsafe {
+        rustix::mm::mmap_anonymous(
+            core::ptr::null_mut(),
+            size,
+            ProtFlags::READ | ProtFlags::WRITE | ProtFlags::EXEC,
+            MapFlags::PRIVATE,
+        )
+    }
+    .map(|pointer| pointer.cast::<u8>())
+    .map_err(|error| ExecError::MappingFailed(error.into()))?;
+    Ok(DualMapping { rx, rw: rx, size })
 }
 
 #[cfg(target_os = "linux")]
@@ -751,6 +840,13 @@ unsafe extern "C" {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+// Port of asmjit `VirtMem::alloc` / `map_memory`, virtmem.cpp:857-905.
+fn macos_x86_single_mapping(size: usize) -> Result<DualMapping, ExecError> {
+    let rx = anonymous_mapping(size, ProtFlags::READ | ProtFlags::WRITE | ProtFlags::EXEC)?;
+    Ok(DualMapping { rx, rw: rx, size })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 // Port of asmjit `alloc_dual_mapping_using_mach_vm_remap`, virtmem.cpp:999-1083.
 fn macos_x86_dual_mapping(size: usize) -> Result<DualMapping, ExecError> {
     const VM_PROT_READ: i32 = 1;
@@ -814,6 +910,13 @@ fn macos_x86_dual_mapping(size: usize) -> Result<DualMapping, ExecError> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+// Port of asmjit `VirtMem::alloc` / `map_memory`, virtmem.cpp:857-905.
+fn macos_x86_single_mapping(size: usize) -> Result<DualMapping, ExecError> {
+    let rx = anonymous_mapping(size, ProtFlags::READ | ProtFlags::WRITE | ProtFlags::EXEC)?;
+    Ok(DualMapping { rx, rw: rx, size })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 // Port of asmjit `alloc_dual_mapping_using_mach_vm_remap`, virtmem.cpp:999-1083.
 fn anonymous_mapping(size: usize, protection: ProtFlags) -> Result<*mut u8, ExecError> {
     // SAFETY: a fresh private mapping is requested at any address and retained until unmapping.
@@ -822,6 +925,13 @@ fn anonymous_mapping(size: usize, protection: ProtFlags) -> Result<*mut u8, Exec
     }
     .map(|pointer| pointer.cast())
     .map_err(|error| ExecError::MappingFailed(error.into()))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+// Port of asmjit `VirtMem::alloc` / `map_memory`, virtmem.cpp:857-905.
+fn macos_x86_single_mapping(size: usize) -> Result<DualMapping, ExecError> {
+    let rx = anonymous_mapping(size, ProtFlags::READ | ProtFlags::WRITE | ProtFlags::EXEC)?;
+    Ok(DualMapping { rx, rw: rx, size })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
@@ -903,6 +1013,33 @@ mod tests {
         drop(first);
         let second = CodeMemory::new(16).unwrap();
         similar_asserts::assert_eq!(second.as_ptr(), address);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn single_mapped_allocator_shares_rx_and_rw_and_executes() {
+        let mut allocator = super::JitAllocator::new();
+        allocator.pick(true).unwrap();
+        assert!(allocator.single_mapped);
+        let (rx, _) = allocator.allocate(16).unwrap();
+        let block = allocator
+            .blocks
+            .iter()
+            .find(|b| {
+                let start = b.mapping.rx as usize;
+                (start..start + b.mapping.size).contains(&(rx as usize))
+            })
+            .unwrap();
+        similar_asserts::assert_eq!(block.mapping.rx, block.mapping.rw);
+        // SAFETY: `rx` is a live single-mapped RWX span of at least 16 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping([0xb8_u8, 42, 0, 0, 0, 0xc3].as_ptr(), rx, 6);
+            let f: extern "C" fn() -> u32 = core::mem::transmute_copy(&rx);
+            similar_asserts::assert_eq!(f(), 42);
+            core::ptr::copy_nonoverlapping([0xb8_u8, 9, 0, 0, 0, 0xc3].as_ptr(), rx, 6);
+            similar_asserts::assert_eq!(f(), 9);
+        }
+        allocator.release(rx).unwrap();
     }
 
     #[test]

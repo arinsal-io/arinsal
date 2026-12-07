@@ -5,6 +5,9 @@
 use crate::ProcessHeader;
 use core::ffi::c_void;
 
+/// `erts_atomic32_t the_active_code_index` (code_ix.c).
+pub use arinsal_term::code_ix::the_active_code_index;
+
 /// ABI of `build_stacktrace` in beam_common.c.
 pub type BuildStacktraceHook = unsafe extern "C" fn(*mut ProcessHeader, u64) -> u64;
 
@@ -602,6 +605,4 @@ unsafe extern "C" {
     pub fn copy_out_registers(c_p: *mut ProcessHeader, registers: *mut u64);
     /// `Uint erts_system_monitor_long_schedule`.
     pub safe static erts_system_monitor_long_schedule: u64;
-    /// `erts_atomic32_t the_active_code_index`.
-    pub safe static the_active_code_index: u32;
 }
