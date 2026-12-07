@@ -47,10 +47,6 @@ impl StagedObject for Fun {
         let mut entry = template.clone();
         entry.dispatch_target = Default::default();
         entry.pend_purge_address = AtomicUsize::new(0);
-        // Port of erts/emulator/beam/external.c (dec_term, NEW_FUN_EXT: "Creator pid,
-        // discarded"; enc_term encodes erts_init_process_id), OTP-29.1.1. A decoded creator
-        // pid lives on the decoder's heap, which the shared entry outlives.
-        entry.pid = arinsal_term::Term::pid(0, 0).expect("initial process pid fits");
         entry
     }
 

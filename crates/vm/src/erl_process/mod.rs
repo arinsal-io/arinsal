@@ -1143,10 +1143,11 @@ impl Signal {
 }
 
 /// The `ErtsTracerRef` list of a process (`p->common.tracee`).
-pub type ErtsTracerRefs = ErtsTracee<crate::trace::Tracer, crate::TraceSessionPointer>;
+pub type ErtsTracerRefs = ErtsTracee<crate::trace::ErtsTracer, crate::TraceSessionPointer>;
 
 /// An owning snapshot of a task's `ErtsTracerRef` list.
-pub type ErtsTracerRefOwners = Vec<TracerRefSnapshot<crate::trace::Tracer, crate::TraceSessionRef>>;
+pub type ErtsTracerRefOwners =
+    Vec<TracerRefSnapshot<crate::trace::ErtsTracer, crate::TraceSessionRef>>;
 
 /// The queue node of `signal` sent by `from`.
 fn event_node(from: arinsal_term::Term, signal: Signal) -> OwnedSignal<Event> {
@@ -1643,6 +1644,25 @@ impl SpawnedProcess {
             main_lock: Some(main_lock),
             minor_locks: process_lock::ERTS_PROC_LOCKS_ALL_MINOR,
         }
+    }
+
+    /// Queue the undecoded distributed spawn argument list followed by `dist_spawn_init` and
+    /// fetch them into the child's private queue while `MAIN` and `MSGQ` are held.
+    // Port of erts/emulator/beam/erl_process.c:13025-13058 (erl_create_process, distributed spawn),
+    // OTP-29.1.1.
+    pub(crate) fn queue_dist_spawn_messages(
+        &mut self,
+        dist_msg: MessageNode,
+        init_msg: MessageNode,
+    ) {
+        debug_assert_ne!(
+            self.minor_locks & process_lock::ERTS_PROC_LOCK_MSGQ,
+            0,
+            "erl_create_process holds MSGQ while queueing distributed spawn messages"
+        );
+        self.with_task(|child| {
+            crate::proc_create::raw::queue_dist_spawn_messages_locked(child, dist_msg, init_msg);
+        });
     }
 
     /// `locks &= ~unlock; erts_proc_unlock(p, unlock)` for minor bits the creator still

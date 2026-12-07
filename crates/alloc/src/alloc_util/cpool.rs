@@ -991,7 +991,7 @@ impl AllctrState {
             .atomic_load(0, Ordering::Relaxed)
             .expect("live block header") as usize;
         if is_sbc_blk_hdr(header) {
-            self.free_block(allocation, &mut None)?;
+            self.free_block_for_type(allocation, allocation_type, &mut None)?;
             if self.cpool_enabled()
                 && let Some(fix) = fix
             {
@@ -1000,7 +1000,7 @@ impl AllctrState {
             return Ok(true);
         }
         if !self.cpool_enabled() {
-            self.free_block(allocation, &mut None)?;
+            self.free_block_for_type(allocation, allocation_type, &mut None)?;
             return Ok(true);
         }
         let mut busy = None;
@@ -1013,7 +1013,7 @@ impl AllctrState {
             if let Some(fix) = fix {
                 account_fixed_dealloc(fix, flags);
             }
-            self.free_block(allocation, &mut busy)?;
+            self.free_block_for_type(allocation, allocation_type, &mut busy)?;
             self.clear_busy_pool_carrier(busy);
             return Ok(true);
         }

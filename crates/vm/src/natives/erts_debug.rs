@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 
 static INTERNAL_STATE: AtomicBool = AtomicBool::new(false);
 
-static JIT_ASM_DUMP: AtomicBool = AtomicBool::new(false);
 static TEST_LONG_GC_SLEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static UNIQUE_MONOTONIC_INTEGER_STATE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -707,96 +706,71 @@ pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
     }))
 }
 
-/// Port of erts/emulator/beam/erl_bif_info.c:5678-5729 (`gather_histograms_helper`) and
-/// erl_alloc_util.c:7567-7998 (`erts_alcu_gather_alloc_histograms`, `gather_ahist_*`), OTP-29.1.1.
-pub(crate) fn gather_allocator_info(p: &mut crate::CP<'_>, arg: Term, carrier: bool) -> Term {
-    const ALLOCATORS: [&str; 11] = [
-        "temp_alloc",
-        "sl_alloc",
-        "std_alloc",
-        "ll_alloc",
-        "eheap_alloc",
-        "ets_alloc",
-        "fix_alloc",
-        "literal_alloc",
-        "binary_alloc",
-        "driver_alloc",
-        "test_alloc",
-    ];
-    let Some((
-        6,
-        [
-            alloc_term,
-            aux_term,
-            width_term,
-            start_term,
-            flags_term,
-            reference,
-        ],
-    )) = crate::natives::raw::tuple_prefix::<6>(arg)
-    else {
-        return erts_bif_prep_error(p, EXC_BADARG);
+/// Schedule a yielding allocation-histogram scan (`erts_alcu_gather_alloc_histograms`).
+// Port of erts/emulator/beam/erl_alloc_util.c:7959-7998 (`erts_alcu_gather_alloc_histograms`),
+// OTP-29.1.1.
+pub(crate) fn erts_alcu_gather_alloc_histograms(
+    allocator: &'static str,
+    aux_work_tid: usize,
+    hist_width: usize,
+    hist_start: u64,
+    flags: i64,
+    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
+) -> i64 {
+    let Some(blockscan) = arinsal_alloc::typed::BlockscanState::new(allocator, aux_work_tid) else {
+        return 0;
     };
-    let Some(&allocator) = arg_name(alloc_term)
-        .and_then(|name| ALLOCATORS.iter().find(|&&candidate| candidate == name))
-    else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let (Some(aux_id), Some(width), Some(start), Some(flags)) = (
-        arinsal_arith::big::to_i64(aux_term),
-        arinsal_arith::big::to_i64(width_term),
-        arinsal_arith::big::to_i64(start_term),
-        arinsal_arith::big::to_i64(flags_term),
-    ) else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let no_aux = i64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
-    if aux_id < 0 || aux_id >= no_aux || !(1..=32).contains(&width) || start < 1 {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    }
-    let Some(iref) = crate::natives::sys::alloc_info::ErtsIRefStorage::save(reference) else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let aux_work_tid = aux_id as usize;
-    if !carrier {
-        let Some(blockscan) = arinsal_alloc::typed::BlockscanState::new(allocator, aux_work_tid)
-        else {
-            return Term::make_small(0);
-        };
-        let proc = crate::erts_get_scheduler_data(crate::erts_current_proc_ref)
-            .expect("gather_alloc_histograms runs on a scheduler");
-        let scanner = Box::new(GatherAhistState {
-            blockscan,
-            iref,
-            proc,
+    let proc = crate::erts_get_scheduler_data(crate::erts_current_proc_ref)
+        .expect("gather_alloc_histograms runs on a scheduler");
+    let scanner = Box::new(BlockscanScanner {
+        blockscan,
+        iref,
+        proc,
+        kind: BlockscanKind::Ahist(GatherAhistData {
             histograms: std::collections::HashMap::new(),
-            hist_slot_start: start as u64,
-            hist_slot_count: width as usize,
+            hist_slot_start: hist_start,
+            hist_slot_count: hist_width,
             flags,
             unscanned_size: 0,
             finish: None,
-        });
-        blockscan_dispatch(scanner, aux_work_tid);
-        return Term::make_small(1);
-    }
-    // erl_alloc_util.c (gather_cinfo_reply): size and build the reply directly into a message
-    // buffer, then queue from am_system.
-    let ref_sz = iref.heap_size();
-    let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(ref_sz + 3);
-    let message = {
-        let mut alloc = frag.fragment_mut();
-        let mut builder = TermBuilder::new(&mut alloc);
-        let copied_ref = iref.make_ref(&mut builder);
-        builder.tuple2(copied_ref, Term::NIL)
+        }),
+    });
+    blockscan_dispatch(scanner, aux_work_tid);
+    1
+}
+
+/// Schedule a yielding carrier-info scan (`erts_alcu_gather_carrier_info`).
+// Port of erts/emulator/beam/erl_alloc_util.c:8289-8328 (`erts_alcu_gather_carrier_info`),
+// OTP-29.1.1.
+pub(crate) fn erts_alcu_gather_carrier_info(
+    allocator: &'static str,
+    aux_work_tid: usize,
+    hist_width: usize,
+    hist_start: u64,
+    _flags: i64,
+    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
+) -> i64 {
+    let Some(blockscan) = arinsal_alloc::typed::BlockscanState::new(allocator, aux_work_tid) else {
+        return 0;
     };
-    let _ = crate::erl_process::erts_scheduler().send(
-        Term::atom(atoms::SYSTEM),
-        p.process()
-            .self_pid()
-            .expect("allocator info requester has a pid"),
-        Message::from_message_buffer(message, frag),
-    );
-    Term::make_small(1)
+    let proc = crate::erts_get_scheduler_data(crate::erts_current_proc_ref)
+        .expect("gather_carrier_info runs on a scheduler");
+    let allocator_atom = crate::atom_cache::put(allocator);
+    let scanner = Box::new(BlockscanScanner {
+        blockscan,
+        iref,
+        proc,
+        kind: BlockscanKind::Cinfo(GatherCinfoData {
+            allocator_atom,
+            info_list: Vec::new(),
+            // Port of erl_alloc_util.c:8321 (`gather_state->hist_slot_start = hist_start * 2`).
+            hist_slot_start: hist_start.saturating_mul(2),
+            hist_slot_count: hist_width,
+            finish: None,
+        }),
+    });
+    blockscan_dispatch(scanner, aux_work_tid);
+    1
 }
 
 const GATHER_AHIST_FLAG_PER_PID: i64 = 1 << 0;
@@ -817,10 +791,7 @@ struct GatherAhistFinishState {
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7674-7694 (`gather_ahist_t`), OTP-29.1.1.
-struct GatherAhistState {
-    blockscan: arinsal_alloc::typed::BlockscanState,
-    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
-    proc: crate::ProcRef,
+struct GatherAhistData {
     // Standard HashMap uses the system allocator, avoiding the scanned erts allocators
     // (erl_alloc_util.c:7730).
     histograms: std::collections::HashMap<(HistOrigin, usize), Vec<u64>>,
@@ -831,7 +802,37 @@ struct GatherAhistState {
     finish: Option<GatherAhistFinishState>,
 }
 
-impl GatherAhistState {
+struct GatherCinfoFinishState {
+    frag: arinsal_term::message::NodeFragment,
+    alloc_atoms: [Term; arinsal_alloc::ALLOCATOR_COUNT],
+    result_list: Term,
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:8018-8035 (`gather_cinfo_t`), OTP-29.1.1.
+struct GatherCinfoData {
+    allocator_atom: Term,
+    // Standard Vec uses the system allocator, avoiding the scanned erts allocators
+    // (erl_alloc_util.c:8048). Push during scan + pop during finish mirrors C's LIFO head list.
+    info_list: Vec<arinsal_alloc::CarrierInfoNode>,
+    hist_slot_start: u64,
+    hist_slot_count: usize,
+    finish: Option<GatherCinfoFinishState>,
+}
+
+enum BlockscanKind {
+    Ahist(GatherAhistData),
+    Cinfo(GatherCinfoData),
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:7093-7126 (`blockscan_t`), OTP-29.1.1.
+struct BlockscanScanner {
+    blockscan: arinsal_alloc::typed::BlockscanState,
+    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
+    proc: crate::ProcRef,
+    kind: BlockscanKind,
+}
+
+impl BlockscanScanner {
     #[inline]
     fn is_exiting(&self) -> bool {
         self.proc.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0
@@ -840,9 +841,9 @@ impl GatherAhistState {
 
 #[derive(Default)]
 struct BlockscanYieldQueue {
-    current: Option<Box<GatherAhistState>>,
+    current: Option<Box<BlockscanScanner>>,
     pending_next_op: Option<arinsal_alloc::BlockscanOp>,
-    waiting: std::collections::VecDeque<Box<GatherAhistState>>,
+    waiting: std::collections::VecDeque<Box<BlockscanScanner>>,
 }
 
 /// Per-aux-work-thread yielding allocator blockscan queue (`awdp->yield.alcu_blockscan`).
@@ -863,14 +864,14 @@ impl ErtsAlcuBlockscanYieldData {
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7443-7474 (`blockscan_dispatch`), OTP-29.1.1.
-fn blockscan_dispatch(scanner: Box<GatherAhistState>, aux_work_tid: usize) {
+fn blockscan_dispatch(scanner: Box<BlockscanScanner>, aux_work_tid: usize) {
     crate::erl_process::erts_scheduler().erts_schedule_misc_aux_work(aux_work_tid, move || {
         blockscan_sched_trampoline(scanner);
     });
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7419-7441 (`blockscan_sched_trampoline`), OTP-29.1.1.
-fn blockscan_sched_trampoline(scanner: Box<GatherAhistState>) {
+fn blockscan_sched_trampoline(scanner: Box<BlockscanScanner>) {
     crate::erl_process::with_current_alcu_blockscan(|aux_work_data, yield_data| {
         let mut queue = yield_data.queue.borrow_mut();
         if queue.current.is_some() {
@@ -930,24 +931,39 @@ pub(crate) fn erts_handle_yielded_alcu_blockscan(
         blockscan_finish(scanner)
     } else {
         let exiting = scanner.is_exiting();
-        let flags = scanner.flags;
-        let hist_slot_start = scanner.hist_slot_start;
-        let hist_slot_count = scanner.hist_slot_count;
-        let histograms = &mut scanner.histograms;
-        scanner.blockscan.step_sweep(
-            exiting,
-            |tag, block_size| {
-                gather_ahist_update(
-                    histograms,
-                    flags,
+        match &mut scanner.kind {
+            BlockscanKind::Ahist(data) => {
+                let flags = data.flags;
+                let hist_slot_start = data.hist_slot_start;
+                let hist_slot_count = data.hist_slot_count;
+                let histograms = &mut data.histograms;
+                scanner.blockscan.step_sweep(
+                    exiting,
+                    |tag, block_size| {
+                        gather_ahist_update(
+                            histograms,
+                            flags,
+                            hist_slot_start,
+                            hist_slot_count,
+                            tag,
+                            block_size,
+                        );
+                    },
+                    &mut data.unscanned_size,
+                )
+            }
+            BlockscanKind::Cinfo(data) => {
+                let hist_slot_start = data.hist_slot_start;
+                let hist_slot_count = data.hist_slot_count;
+                let info_list = &mut data.info_list;
+                scanner.blockscan.step_sweep_carriers(
+                    exiting,
                     hist_slot_start,
                     hist_slot_count,
-                    tag,
-                    block_size,
-                );
-            },
-            &mut scanner.unscanned_size,
-        )
+                    |node| info_list.push(node),
+                )
+            }
+        }
     };
 
     if more {
@@ -987,15 +1003,21 @@ pub(crate) fn erts_handle_yielded_alcu_blockscan(
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7286-7296 (`blockscan_finish`), OTP-29.1.1.
-fn blockscan_finish(state: &mut GatherAhistState) -> bool {
-    if state.is_exiting() {
-        gather_ahist_abort(state);
+fn blockscan_finish(scanner: &mut BlockscanScanner) -> bool {
+    if scanner.is_exiting() {
+        match &mut scanner.kind {
+            BlockscanKind::Ahist(data) => gather_ahist_abort(data),
+            BlockscanKind::Cinfo(data) => gather_cinfo_abort(data),
+        }
         return false;
     }
-    state
+    scanner
         .blockscan
         .set_current_op(arinsal_alloc::BlockscanOp::Finish);
-    gather_ahist_finish(state)
+    match &mut scanner.kind {
+        BlockscanKind::Ahist(data) => gather_ahist_finish(&scanner.iref, &scanner.proc, data),
+        BlockscanKind::Cinfo(data) => gather_cinfo_finish(&scanner.iref, &scanner.proc, data),
+    }
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7696-7745 (`gather_ahist_update`), OTP-29.1.1.
@@ -1075,28 +1097,36 @@ fn gather_ahist_append_result(
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7870-7901 (`gather_ahist_send`), OTP-29.1.1.
-fn gather_ahist_send(state: &mut GatherAhistState) {
-    let mut finish = state
+fn gather_ahist_send(
+    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    proc: &crate::ProcRef,
+    data: &mut GatherAhistData,
+) {
+    let mut finish = data
         .finish
         .take()
         .expect("gather_ahist_send called after building_result");
     let result_tuple = {
         let mut alloc = finish.frag.fragment_mut();
         let mut builder = TermBuilder::new(&mut alloc);
-        let task_ref = state.iref.make_ref(&mut builder);
-        let unscanned_term = builder.int_from_u64(state.unscanned_size as u64);
+        let task_ref = iref.make_ref(&mut builder);
+        let unscanned_term = builder.int_from_u64(data.unscanned_size as u64);
         builder.tuple3(task_ref, unscanned_term, finish.result_list)
     };
     let _ = crate::erl_process::erts_scheduler().erts_queue_system_message(
-        &state.proc,
+        proc,
         Message::from_message_buffer(result_tuple, finish.frag),
     );
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7903-7937 (`gather_ahist_finish`), OTP-29.1.1.
-fn gather_ahist_finish(state: &mut GatherAhistState) -> bool {
-    if state.finish.is_none() {
-        let entries: Vec<(HistOrigin, Term, Vec<u64>)> = state
+fn gather_ahist_finish(
+    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    proc: &crate::ProcRef,
+    data: &mut GatherAhistData,
+) -> bool {
+    if data.finish.is_none() {
+        let entries: Vec<(HistOrigin, Term, Vec<u64>)> = data
             .histograms
             .drain()
             .map(|((origin, type_num), counts)| {
@@ -1106,9 +1136,9 @@ fn gather_ahist_finish(state: &mut GatherAhistState) -> bool {
                 (origin, type_atom, counts)
             })
             .collect();
-        let mut hsz = 4 + state.iref.heap_size() + uint_words(state.unscanned_size as u64);
+        let mut hsz = 4 + iref.heap_size() + uint_words(data.unscanned_size as u64);
         for (origin, _, counts) in &entries {
-            hsz += 2 + 4 + (1 + state.hist_slot_count);
+            hsz += 2 + 4 + (1 + data.hist_slot_count);
             if matches!(origin, HistOrigin::Mfa(_, _, _)) {
                 hsz += 4;
             }
@@ -1116,16 +1146,16 @@ fn gather_ahist_finish(state: &mut GatherAhistState) -> bool {
                 hsz += uint_words(count);
             }
         }
-        state.finish = Some(GatherAhistFinishState {
+        data.finish = Some(GatherAhistFinishState {
             frag: arinsal_term::message::NodeFragment::new_message_buffer(hsz),
             entries,
             result_list: Term::NIL,
         });
     }
 
-    let finish = state.finish.as_mut().expect("finish state initialized");
+    let finish = data.finish.as_mut().expect("finish state initialized");
     let budget = arinsal_alloc::BLOCKSCAN_REDUCTIONS as usize;
-    let mut slot_terms = Vec::with_capacity(state.hist_slot_count);
+    let mut slot_terms = Vec::with_capacity(data.hist_slot_count);
     let mut processed = 0usize;
     while processed < budget {
         let Some((origin, type_atom, counts)) = finish.entries.pop() else {
@@ -1138,15 +1168,153 @@ fn gather_ahist_finish(state: &mut GatherAhistState) -> bool {
         return true;
     }
 
-    gather_ahist_send(state);
+    gather_ahist_send(iref, proc, data);
     false
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7946-7957 (`gather_ahist_abort`), OTP-29.1.1.
-fn gather_ahist_abort(state: &mut GatherAhistState) {
+fn gather_ahist_abort(data: &mut GatherAhistData) {
     // Drops any partially-built message buffer (erts_factory_undo) and remaining histogram entries.
-    state.finish = None;
-    state.histograms.clear();
+    data.finish = None;
+    data.histograms.clear();
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:8111-8204 (`gather_cinfo_append_result`), OTP-29.1.1.
+fn gather_cinfo_append_result(
+    finish: &mut GatherCinfoFinishState,
+    allocator_atom: Term,
+    info: arinsal_alloc::CarrierInfoNode,
+    slot_terms: &mut Vec<Term>,
+) {
+    slot_terms.clear();
+    let mut alloc = finish.frag.fragment_mut();
+    let mut builder = TermBuilder::new(&mut alloc);
+
+    let mut block_list = Term::NIL;
+    for ix in 0..arinsal_alloc::ALLOCATOR_COUNT {
+        let count = info.alloc_count[ix];
+        let size = info.alloc_size[ix];
+        if count > 0 {
+            let block_count = builder.int_from_u64(count as u64);
+            let block_size = builder.int_from_u64(size as u64);
+            let alloc_tuple = builder.tuple3(finish.alloc_atoms[ix], block_count, block_size);
+            block_list = builder.cons(alloc_tuple, block_list);
+        }
+    }
+
+    for &count in &info.free_histogram {
+        slot_terms.push(builder.int_from_u64(count as u64));
+    }
+    let histogram_tuple = builder
+        .tuple(slot_terms)
+        .expect("carrier free histogram tuple fits message buffer");
+
+    let carrier_size = builder.int_from_u64(info.carrier_size as u64);
+    let unscanned_size = builder.int_from_u64(info.unscanned_size as u64);
+    let in_pool = if info.in_pool {
+        Term::atom(atoms::TRUE)
+    } else {
+        Term::atom(atoms::FALSE)
+    };
+    let carrier_tuple = builder
+        .tuple(&[
+            allocator_atom,
+            in_pool,
+            carrier_size,
+            unscanned_size,
+            block_list,
+            histogram_tuple,
+        ])
+        .expect("carrier info tuple fits message buffer");
+
+    finish.result_list = builder.cons(carrier_tuple, finish.result_list);
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:8206-8232 (`gather_cinfo_send`), OTP-29.1.1.
+fn gather_cinfo_send(
+    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    proc: &crate::ProcRef,
+    data: &mut GatherCinfoData,
+) {
+    let mut finish = data
+        .finish
+        .take()
+        .expect("gather_cinfo_send called after building_result");
+    let result_tuple = {
+        let mut alloc = finish.frag.fragment_mut();
+        let mut builder = TermBuilder::new(&mut alloc);
+        let task_ref = iref.make_ref(&mut builder);
+        builder.tuple2(task_ref, finish.result_list)
+    };
+    let _ = crate::erl_process::erts_scheduler().erts_queue_system_message(
+        proc,
+        Message::from_message_buffer(result_tuple, finish.frag),
+    );
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:8234-8271 (`gather_cinfo_finish`), OTP-29.1.1.
+fn gather_cinfo_finish(
+    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    proc: &crate::ProcRef,
+    data: &mut GatherCinfoData,
+) -> bool {
+    if data.finish.is_none() {
+        let alloc_atoms =
+            std::array::from_fn(|ix| crate::atom_cache::put(arinsal_alloc::ALLOCATOR_NAMES[ix]));
+        let mut hsz = 3 + iref.heap_size();
+        for info in &data.info_list {
+            // Free block histogram (empty tuple uses static global_empty_tuple = 0 heap words).
+            if data.hist_slot_count > 0 {
+                hsz += 1 + data.hist_slot_count;
+                for &count in &info.free_histogram {
+                    hsz += uint_words(count as u64);
+                }
+            }
+            // Per-type block list: cons (2) + 3-tuple (4) + integer words.
+            for ix in 0..arinsal_alloc::ALLOCATOR_COUNT {
+                let count = info.alloc_count[ix];
+                let size = info.alloc_size[ix];
+                if count > 0 {
+                    hsz += 2 + 4 + uint_words(count as u64) + uint_words(size as u64);
+                }
+            }
+            // Carrier 6-tuple (7) + carrier_size + unscanned_size + outer cons (2).
+            hsz += 7
+                + uint_words(info.carrier_size as u64)
+                + uint_words(info.unscanned_size as u64)
+                + 2;
+        }
+        data.finish = Some(GatherCinfoFinishState {
+            frag: arinsal_term::message::NodeFragment::new_message_buffer(hsz),
+            alloc_atoms,
+            result_list: Term::NIL,
+        });
+    }
+
+    let finish = data.finish.as_mut().expect("finish state initialized");
+    let budget = arinsal_alloc::BLOCKSCAN_REDUCTIONS as usize;
+    let mut slot_terms = Vec::with_capacity(data.hist_slot_count);
+    let mut processed = 0usize;
+    while processed < budget {
+        let Some(current) = data.info_list.pop() else {
+            break;
+        };
+        gather_cinfo_append_result(finish, data.allocator_atom, current, &mut slot_terms);
+        processed += 1;
+    }
+    if !data.info_list.is_empty() {
+        return true;
+    }
+
+    gather_cinfo_send(iref, proc, data);
+    false
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c:8273-8287 (`gather_cinfo_abort`), OTP-29.1.1.
+fn gather_cinfo_abort(data: &mut GatherCinfoData) {
+    // Drops any partially-built message buffer (erts_factory_undo) and remaining carrier nodes.
+    data.finish = None;
+    data.info_list.clear();
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:4591-4928 (`erts_debug_get_internal_state_1`,
@@ -2344,7 +2512,9 @@ pub(crate) fn internal_state_set(
         Some("jit_asm_dump")
             if value == Term::atom(atoms::TRUE) || value == Term::atom(atoms::FALSE) =>
         {
-            let previous = JIT_ASM_DUMP.swap(value == Term::atom(atoms::TRUE), Ordering::Relaxed);
+            // Port of erts/emulator/beam/erl_bif_info.c:5416-5428 (jit_asm_dump), OTP-29.1.1.
+            let previous = arinsal_beamops::ERTS_JIT_ASM_DUMP
+                .swap(value == Term::atom(atoms::TRUE), Ordering::Relaxed);
             return Term::atom(if previous { atoms::TRUE } else { atoms::FALSE });
         }
         Some(op @ ("ets_force_split" | "ets_debug_random_split_join")) => {

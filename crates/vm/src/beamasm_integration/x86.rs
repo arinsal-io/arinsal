@@ -19,19 +19,21 @@ use std::sync::{Mutex, PoisonError};
 #[cfg(test)]
 mod tests;
 
+/// `beamasm_get_rodata(stp->ba, label)` of a section `beam_load_finish_emit` embedded.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:598-601 (beamasm_get_rodata), OTP-29.1.1.
+fn rodata(ba: &BeamModuleAssembler, label: &str) -> usize {
+    ba.get_rodata(label).expect("an embedded section")
+}
+
 fn raw_word(term: Term) -> u64 {
     term.tagged_word()
 }
 
 /// The loaded module instance (`struct erl_module_instance` with its code header) of x86
-/// code: the executable region, the code header in it, and the module assembler until
-/// `beam_load_finalize_code` has patched the code (`beamasm_delete_assembler`).
+/// code: the executable region and the code header in it.
 // Port of erts/emulator/beam/module.h (erl_module_instance: code_hdr, code_length,
-// executable_region, writable_region, catches) and erts/emulator/beam/jit/asm_load.c
-// (LoaderState.ba), OTP-29.1.1.
+// executable_region, writable_region, catches), OTP-29.1.1.
 pub(crate) struct CompiledVersion {
-    /// `stp->ba` until the finalize; then deleted.
-    ba: Option<BeamModuleAssembler>,
     /// `executable_region` / `writable_region`.
     memory: Mutex<CodeMemory>,
     code_start: usize,
@@ -42,13 +44,6 @@ pub(crate) struct CompiledVersion {
     lambda_literals: Vec<Option<u64>>,
     /// `inst_p->code_hdr`: executable address of the module's `BeamCodeHeader`.
     code_hdr: usize,
-    /// The coverage tables the code header points at (`hdr->coverage`).
-    _coverage_owner: Option<Box<[u64]>>,
-    _line_coverage_valid_owner: Option<Vec<u8>>,
-    _loc_index_to_cover_id_owner: Option<Vec<u32>>,
-    /// What `beam_load_finish_emit` writes into the code header of this region (the module,
-    /// its literal area, debug table and chunks) until `beam_load_finalize_code` installs it.
-    load_hdr: Option<crate::load::LoadHdr>,
 }
 
 /// Sets or clears `ERTS_ASM_BP_FLAG_BP` on the functions with code info `ci` of module
@@ -72,17 +67,6 @@ pub(crate) fn patch_native_breakpoints(version: &CompiledVersion, wanted: &[(usi
 }
 
 impl CompiledVersion {
-    /// `beam_load_finish_emit` filling the code header of the region it emitted.
-    pub(crate) fn set_load_hdr(&mut self, load_hdr: crate::load::LoadHdr) {
-        debug_assert!(self.load_hdr.is_none());
-        self.load_hdr = Some(load_hdr);
-    }
-
-    /// The code header contents `beam_load_finalize_code` installs in the module instance.
-    pub(crate) fn take_load_hdr(&mut self) -> Option<crate::load::LoadHdr> {
-        self.load_hdr.take()
-    }
-
     fn with_memory<R>(&self, f: impl FnOnce(&mut CodeMemory) -> R) -> R {
         f(&mut self.memory.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -92,26 +76,6 @@ impl CompiledVersion {
         self.with_memory(|memory| memory.read(address - self.code_start, &mut byte))
             .expect("address inside the module's code");
         byte[0]
-    }
-
-    /// Whether a location of the module names `line`.
-    // Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line), OTP-29.1.1.
-    pub(crate) fn has_line(&self, line: u32) -> bool {
-        crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut 0).is_some()
-    }
-
-    /// Reads the patched branch byte as `erts_is_line_breakpoint_code` does.
-    // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
-    pub(crate) fn line_breakpoint_enabled(&self, line: u32) -> bool {
-        let mut index = 0;
-        while let Some(address) =
-            crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr, line, &mut index)
-        {
-            if self.is_line_breakpoint_site(address) {
-                return self.read_byte(address + 1) == 0x01;
-            }
-        }
-        false
     }
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
@@ -127,6 +91,14 @@ impl CompiledVersion {
                 self.erts_asm_bp_toggle(address, enabled);
             }
         }
+    }
+
+    /// `erts_is_line_breakpoint_code(p)`: `None` for `IS_NOT_LINE_BP`, else whether the
+    /// breakpoint is enabled.
+    // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
+    pub(crate) fn erts_is_line_breakpoint_code(&self, address: usize) -> Option<bool> {
+        self.is_line_breakpoint_site(address)
+            .then(|| self.read_byte(address + 1) == 0x01)
     }
 
     fn is_line_breakpoint_site(&self, address: usize) -> bool {
@@ -215,37 +187,30 @@ impl CompiledVersion {
         self.code_hdr
     }
 
-    /// `beam_load_finalize_code`: ranges, catches, exports, imports and lambdas, then the
-    /// module assembler is deleted.
+    /// `beam_load_finalize_code`: ranges, catches, exports, imports and lambdas, patched
+    /// through `stp->ba`.
     // Port of erts/emulator/beam/jit/asm_load.c:1135-1235 (beam_load_finalize_code), OTP-29.1.1.
     pub(crate) fn install(
         &mut self,
         staging: &crate::code_ix::Staging,
-        module: &arinsal_loader::Module,
         beam: &BeamFile,
+        ba: &BeamModuleAssembler,
         deferred: bool,
     ) -> u32 {
-        let ba = self.ba.take().expect("prepared module assembler");
         // erts_update_ranges.
         crate::native_bridge::register_native_module(staging, self.code_hdr, self.code_end);
         let catches = self
-            .with_memory(|rw| arinsal_beamjit::beamasm_patch_catches(&ba, rw))
+            .with_memory(|rw| arinsal_beamjit::beamasm_patch_catches(ba, rw))
             .expect("catch sites are in the prepared code");
-        crate::export::finish_loading(
-            staging,
-            module,
-            &self.export_addresses,
-            deferred,
-            |imports| {
-                self.with_memory(|rw| {
-                    for (index, import) in imports.iter().enumerate() {
-                        let import = std::ptr::from_ref(*import) as usize;
-                        arinsal_beamjit::beamasm_patch_import(&ba, rw, index as u32, import)
-                            .expect("import slot is inside the module's code");
-                    }
-                });
-            },
-        );
+        crate::export::finish_loading(staging, beam, &self.export_addresses, deferred, |imports| {
+            self.with_memory(|rw| {
+                for (index, import) in imports.iter().enumerate() {
+                    let import = std::ptr::from_ref(*import) as usize;
+                    arinsal_beamjit::beamasm_patch_import(ba, rw, index as u32, import)
+                        .expect("import slot is inside the module's code");
+                }
+            });
+        });
         let literals = std::mem::take(&mut self.lambda_literals);
         let code_ix = staging.ix();
         self.with_memory(|rw| {
@@ -253,15 +218,15 @@ impl CompiledVersion {
                 beam.lambdas.entries().iter().zip(literals).enumerate()
             {
                 let index = index as u32;
-                let entry = put_lambda(module.name_atom, beam.checksum, index, lambda);
+                let entry = put_lambda(beam.module_atom(), beam.checksum, index, lambda);
                 if let Some(literal) = literal {
                     raw::bind_lambda_literal(literal, entry);
                 }
-                let target = arinsal_beamjit::beamasm_get_lambda(&ba, index)
+                let target = arinsal_beamjit::beamasm_get_lambda(ba, index)
                     .expect("prepared lambda trampoline");
                 entry.set_fun_code(code_ix, target);
                 arinsal_beamjit::beamasm_patch_lambda(
-                    &ba,
+                    ba,
                     rw,
                     index,
                     std::ptr::from_ref(entry) as usize,
@@ -392,19 +357,6 @@ impl CompiledVersion {
     }
 }
 
-/// `ERTS_COV_*` of the code index's coverage mode.
-fn coverage_mode(mode: arinsal_loader::CoverageMode) -> arinsal_beamjit::CoverageMode {
-    match mode {
-        arinsal_loader::CoverageMode::None => arinsal_beamjit::CoverageMode::None,
-        arinsal_loader::CoverageMode::Function => arinsal_beamjit::CoverageMode::Function,
-        arinsal_loader::CoverageMode::FunctionCounters => {
-            arinsal_beamjit::CoverageMode::FunctionCounters
-        }
-        arinsal_loader::CoverageMode::Line => arinsal_beamjit::CoverageMode::Line,
-        arinsal_loader::CoverageMode::LineCounters => arinsal_beamjit::CoverageMode::LineCounters,
-    }
-}
-
 /// `beamasm_is_line_breakpoint_trampoline`: the code at `offset` is a disabled or enabled
 /// line-breakpoint trampoline.
 // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:343-398
@@ -446,136 +398,6 @@ fn is_line_breakpoint_trampoline(memory: &CodeMemory, offset: usize) -> bool {
     target.wrapping_add_signed(6 + jump_offset) == expected_target
 }
 
-/// `stp->beam.lines.location_size`: 4 when the Line chunk names a file besides the
-/// implicit `<module>.erl` or has a line above 0xFFFF, else 2.
-// Port of erts/emulator/beam/beam_file.c:498-523 (parse_line_chunk), OTP-29.1.1.
-fn line_location_size(beam: &BeamFile) -> usize {
-    beam.lines.location_size as usize
-}
-
-/// `MAKE_LOCATION(File, Line)`.
-// Port of erts/emulator/beam/beam_code.h:32-39, OTP-29.1.1.
-fn make_location(file: u32, line: u64) -> u32 {
-    if file < 255 && line < (1 << 24) - 1 {
-        (file << 24) | line as u32
-    } else {
-        0
-    }
-}
-
-fn line_instr_location(beam: &BeamFile, loc: u32) -> u32 {
-    if loc == 0 {
-        return 0;
-    }
-    let Some(item) = beam.lines.items().get(loc as usize) else {
-        return 0;
-    };
-    make_location(item.name_index as u32, item.location as u64)
-}
-
-struct LineTableEmit<'a> {
-    line_instr: &'a [arinsal_beamops::LineInstr],
-    func_line: &'a [u32],
-    current_li: u32,
-    /// `beamfile_get_literal(lines.names[i])`: the filename term of each name.
-    fname_terms: &'a [u64],
-}
-
-/// `beamfile_get_literal(&stp->beam, lines.names[i])`: the filename literal of each name;
-/// entry 0 is the implicit `<module>.erl`.
-// Port of erts/emulator/beam/jit/asm_load.c:853 (finish_line_table), OTP-29.1.1.
-fn line_file_terms(beam: &BeamFile) -> Vec<u64> {
-    beam.lines
-        .names()
-        .iter()
-        .map(|&name| arinsal_beam::beamfile_get_literal(beam, name).tagged_word())
-        .collect()
-}
-
-/// `finish_line_table`: fills the `line` BSS with `BeamCodeLineTab`.
-// Port of erts/emulator/beam/jit/asm_load.c:795-889 (finish_line_table), OTP-29.1.1.
-fn finish_line_table(
-    memory: &mut CodeMemory,
-    ba: &arinsal_beamasm::beam_asm_module::BeamModuleAssembler,
-    beam: &BeamFile,
-    module_base: usize,
-    module_size: usize,
-    emit: LineTableEmit<'_>,
-) -> Option<usize> {
-    let line_tab_ro = ba.get_rodata("line")?;
-    let ftab_size = beam.code.function_count as usize;
-    let num_instrs = emit.current_li as usize;
-    let line_instr = emit.line_instr;
-    let func_line = emit.func_line;
-    let name_count = beam.lines.names().len();
-    let loc_size = line_location_size(beam);
-    let func_tab_ro =
-        line_tab_ro + arinsal_beamasm::beam_asm_module::BEAM_CODE_LINE_TAB_HEADER_BYTES;
-    let line_items_ro = func_tab_ro + (ftab_size + 1) * 8;
-    let fname_base_ro = line_items_ro + (num_instrs + 1) * 8;
-    let locp_base_ro = fname_base_ro + name_count * 8;
-    let write = |memory: &mut CodeMemory, addr: usize, bytes: &[u8]| {
-        memory.write(addr - module_base, bytes)
-    };
-    write(memory, line_tab_ro, &(fname_base_ro as u64).to_le_bytes()).ok()?;
-    write(memory, line_tab_ro + 8, &(loc_size as i32).to_le_bytes()).ok()?;
-    write(
-        memory,
-        line_tab_ro + 16,
-        &(locp_base_ro as u64).to_le_bytes(),
-    )
-    .ok()?;
-    for i in 0..ftab_size {
-        let li = func_line.get(i).copied().unwrap_or(0) as usize;
-        let ptr = line_items_ro + li * 8;
-        write(memory, func_tab_ro + i * 8, &(ptr as u64).to_le_bytes()).ok()?;
-    }
-    write(
-        memory,
-        func_tab_ro + ftab_size * 8,
-        &((line_items_ro + num_instrs * 8) as u64).to_le_bytes(),
-    )
-    .ok()?;
-    for i in 0..num_instrs {
-        let pos = line_instr.get(i).map_or(0, |entry| entry.pos as usize);
-        write(
-            memory,
-            line_items_ro + i * 8,
-            &((module_base + pos) as u64).to_le_bytes(),
-        )
-        .ok()?;
-    }
-    write(
-        memory,
-        line_items_ro + num_instrs * 8,
-        &((module_base + module_size) as u64).to_le_bytes(),
-    )
-    .ok()?;
-    for (i, term) in emit.fname_terms.iter().enumerate() {
-        write(memory, fname_base_ro + i * 8, &term.to_le_bytes()).ok()?;
-    }
-    for i in 0..num_instrs {
-        let loc = line_instr.get(i).map_or(0, |entry| entry.loc as u32);
-        let location = line_instr_location(beam, loc);
-        if loc_size == 2 {
-            write(
-                memory,
-                locp_base_ro + i * 2,
-                &(location as u16).to_le_bytes(),
-            )
-            .ok()?;
-        } else {
-            write(memory, locp_base_ro + i * 4, &location.to_le_bytes()).ok()?;
-        }
-    }
-    if loc_size == 2 {
-        write(memory, locp_base_ro + num_instrs * 2, &0u16.to_le_bytes()).ok()?;
-    } else {
-        write(memory, locp_base_ro + num_instrs * 4, &0u32.to_le_bytes()).ok()?;
-    }
-    Some(line_tab_ro)
-}
-
 /// Loads `beam` with the x86 module assembler: `load_code` with `stp->ba`, then
 /// `beam_load_finish_emit` (`beamasm_codegen`, the literal and string patches). The
 /// rest of the patches wait for `beam_load_finalize_code` ([`CompiledVersion::install`]).
@@ -584,249 +406,217 @@ fn finish_line_table(
 pub(crate) fn compile(
     state: &mut arinsal_beamops::LoaderState,
     input: &[u8],
-    module: &mut arinsal_loader::Module,
     line_breakpoints: bool,
-    failure: &mut Option<arinsal_beamjit::CompileError>,
-) -> Option<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner)> {
+) -> Result<Arc<CompiledVersion>, arinsal_beamjit::CompileError> {
     let module_name = global_atoms()
         .text(state.beam.module_atom())
         .unwrap_or_default();
-    let fail = |failure: &mut Option<arinsal_beamjit::CompileError>, error: String| {
-        *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
-            "{module_name}: {error}"
-        )));
-    };
+    let fail =
+        |error: String| arinsal_beamjit::CompileError::Assemble(format!("{module_name}: {error}"));
     let bif_imports = arinsal_beamjit::bif_imports(&state.beam);
-    if let Err(error) = state.beam_load_prepare_emit(&bif_imports, line_breakpoints) {
-        fail(failure, error.to_string());
-        return None;
+    if let Err(error) = state.beam_load_prepare_emit(
+        &bif_imports,
+        line_breakpoints,
+        crate::erl_init::erts_coverage_mode(),
+    ) {
+        return Err(fail(error.to_string()));
     }
-    let asm_dump = arinsal_args::active_emulator_flags().jit_asm_dump;
+    let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);
     let asm_path = asm_dump.then(|| format!("{module_name}.asm"));
-    let mut stp = match arinsal_beamjit::beam_load_prepare_emit(
+    if let Err(error) = arinsal_beamjit::beam_load_prepare_emit(
         crate::beam_jit_main::bga(),
         state,
-        coverage_mode(crate::erl_init::erts_coverage_mode()),
         asm_path.as_deref(),
     ) {
-        Ok(stp) => stp,
-        Err(error) => {
-            fail(failure, error.to_string());
-            return None;
-        }
-    };
-    if let Err(error) = arinsal_beamjit::load_code(&mut stp, state, input) {
-        *failure = Some(error);
-        return None;
+        return Err(fail(error.to_string()));
     }
+    arinsal_beamjit::load_code(state, input)?;
     let lambda_literals: Vec<Option<i64>> = state.lambda_literals().collect();
-    let mut load_hdr = *state
-        .load_hdr()
-        .expect("load_hdr of beam_load_prepare_emit");
     let beam = &state.beam;
     // Port of erts/emulator/beam/jit/asm_load.c:947-973 (beamasm_embed_bss "line"): before the
     // string table and chunks, so the table of pointers starts on a word boundary.
     // `stp->line_instr` is allocated for a module with line items.
     let has_line_table = !beam.lines.items().is_empty();
-    if has_line_table {
-        let ftab_size = beam.code.function_count as usize;
-        let num_instrs = state.current_li as usize;
-        let name_count = beam.lines.names().len();
-        let loc_size = line_location_size(beam);
-        let line_size = arinsal_beamasm::beam_asm_module::BEAM_CODE_LINE_TAB_HEADER_BYTES
-            + (ftab_size + 1) * 8
-            + (num_instrs + 1) * 8
-            + name_count * 8
-            + (num_instrs + 1) * loc_size;
-        if let Err(error) = stp.ba.embed_bss("line", line_size) {
-            fail(failure, error.to_string());
-            return None;
+    let line_size = has_line_table.then(|| super::line_table_size(state));
+    // Port of erts/emulator/beam/jit/asm_load.c:975-984: the room of the debug table.
+    let debug_size = (beam.debug.item_count() > 0).then(|| super::debug_table_size(state));
+    let (strings, attributes, compile_info, checksum) = (
+        beam.strings.slice(input),
+        beam.attributes.slice(input),
+        beam.compile_info.slice(input),
+        beam.checksum,
+    );
+    let ba = arinsal_beamjit::beamasm_ba_mut(state).expect("stp->ba of beam_load_prepare_emit");
+    for (label, size) in [("line", line_size), ("debug", debug_size)] {
+        if let Some(size) = size
+            && let Err(error) = ba.embed_bss(label, size)
+        {
+            return Err(fail(error.to_string()));
         }
     }
     // Port of erts/emulator/beam/jit/asm_load.c:987-1000: copy the string table, optional
     // ETF chunks, and module checksum into the assembler's read-only data section.
     for (label, bytes) in [
-        ("str", beam.strings.slice(input)),
-        ("attr", beam.attributes.slice(input)),
-        ("compile", beam.compile_info.slice(input)),
-        ("md5", beam.checksum.as_slice()),
+        ("str", strings),
+        ("attr", attributes),
+        ("compile", compile_info),
+        ("md5", checksum.as_slice()),
     ] {
-        if let Err(error) = stp.ba.embed_rodata(label, bytes) {
-            fail(failure, error.to_string());
-            return None;
+        if let Err(error) = ba.embed_rodata(label, bytes) {
+            return Err(fail(error.to_string()));
         }
     }
-    // Port of erts/emulator/beam/jit/asm_load.c:1002-1008: the coverage tables move to the
-    // prepared code.
-    let coverage = stp.coverage.take();
-    let line_coverage_valid = stp.line_coverage_valid.take();
-    let loc_index_to_cover_id = stp.loc_index_to_cover_id.take();
-    load_hdr.coverage = coverage.as_ref().map_or(0, |table| table.as_ptr() as usize);
-    load_hdr.line_coverage_valid = line_coverage_valid
-        .as_ref()
-        .map_or(0, |table| table.as_ptr() as usize);
-    load_hdr.loc_index_to_cover_id = loc_index_to_cover_id
-        .as_ref()
-        .map_or(0, |table| table.as_ptr() as usize);
-    if let Some(attributes) = Some(beam.attributes.slice(input)).filter(|bytes| !bytes.is_empty()) {
-        load_hdr.attr_size = attributes.len() as u64;
-        load_hdr.attr_size_on_heap = match arinsal_etf::decode_ext_size(attributes) {
-            Ok(size) => size as u64,
-            Err(error) => {
-                fail(
-                    failure,
-                    format!("bad external term representation of module attributes: {error}"),
-                );
-                return None;
-            }
-        };
-    }
-    if let Some(compile_info) =
-        Some(beam.compile_info.slice(input)).filter(|bytes| !bytes.is_empty())
-    {
-        load_hdr.compile_size = compile_info.len() as u64;
-        load_hdr.compile_size_on_heap = match arinsal_etf::decode_ext_size(compile_info) {
-            Ok(size) => size as u64,
-            Err(error) => {
-                fail(
-                    failure,
-                    format!("bad external term representation of compilation information: {error}"),
-                );
-                return None;
-            }
-        };
-    }
-    // Port of erts/emulator/beam/jit/asm_load.c:1177-1260 (beam_load_finalize_code: the code
-    // header's function table is the assembler's `functions`), OTP-29.1.1.
-    let functions: Vec<_> = std::mem::take(&mut stp.functions)
-        .into_iter()
-        .map(|function| arinsal_loader::NativeFunction {
-            atom: arinsal_term::Atom(function.atom),
-            arity: function.arity,
-            entry_label: function.entry_label,
-        })
-        .collect();
-    let mut ba = stp.ba;
-    let (mut memory, code_hdr) = match arinsal_beamjit::beamasm_codegen(&mut ba, &load_hdr) {
+    // Transfer ownership of the coverage tables to the prepared code.
+    state.transfer_coverage();
+    let load_hdr = *state
+        .load_hdr()
+        .expect("load_hdr of beam_load_prepare_emit");
+    // Move the code to its final location.
+    let ba = arinsal_beamjit::beamasm_ba_mut(state).expect("stp->ba of beam_load_prepare_emit");
+    let (mut memory, code_hdr) = match arinsal_beamjit::beamasm_codegen(ba, &load_hdr) {
         Ok(generated) => generated,
         Err(error) => {
-            fail(failure, error.to_string());
-            return None;
+            return Err(fail(error.to_string()));
         }
     };
-    let code_start = arinsal_beamjit::beamasm_get_base(&ba)?;
-    let code_end = code_start + arinsal_beamjit::beamasm_get_offset(&ba);
+    let code_start = arinsal_beamjit::beamasm_get_base(ba).expect("codegen placed the module");
+    let code_end = code_start + arinsal_beamjit::beamasm_get_offset(ba);
     // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
-    let literal_area = module.finish_literals(&mut state.beam);
+    let literal_area = arinsal_beam::beamfile_move_literals(&mut state.beam);
+    let literal_area_ptr = literal_area.as_ptr();
+    // Ensure deallocation of the literals in case the prepared code is deallocated.
+    state.set_literal_area(literal_area);
+    let ba = arinsal_beamjit::beamasm_ba(state).expect("stp->ba of beam_load_prepare_emit");
     let beam = &state.beam;
     let statics = 0..beam.static_literals.count() as i64;
     let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
     for index in statics.chain(dynamics) {
         let literal = arinsal_beam::beamfile_get_literal(beam, index);
-        arinsal_beamjit::beamasm_patch_literal(&ba, &mut memory, index, raw_word(literal)).ok()?;
+        arinsal_beamjit::beamasm_patch_literal(ba, &mut memory, index, raw_word(literal))
+            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
     }
     let lambda_literals = lambda_literals
         .into_iter()
         .map(|index| index.map(|index| raw_word(arinsal_beam::beamfile_get_literal(beam, index))))
         .collect();
-    // Port of erts/emulator/beam/jit/asm_load.c:1081-1122: fill chunk pointers after codegen,
-    // then use the embedded string table for its instruction patches.
-    let code_hdr_offset = code_hdr.checked_sub(code_start)?;
-    for (field_offset, pointer) in [
-        (
-            core::mem::offset_of!(BeamCodeHeader, attr_ptr),
-            ba.get_rodata("attr").unwrap_or(0),
-        ),
-        (
-            core::mem::offset_of!(BeamCodeHeader, compile_ptr),
-            ba.get_rodata("compile").unwrap_or(0),
-        ),
-        (
-            core::mem::offset_of!(BeamCodeHeader, md5_ptr),
-            ba.get_rodata("md5")?,
-        ),
-        (
-            core::mem::offset_of!(BeamCodeHeader, literal_area),
-            literal_area.address(),
-        ),
-    ] {
-        if let Err(error) = memory.write(
-            code_hdr_offset + field_offset,
-            &(pointer as u64).to_le_bytes(),
-        ) {
-            fail(failure, format!("writing module code header: {error}"));
-            return None;
-        }
-    }
+    // The writable view `beamasm_codegen` hands back with the executable one.
+    let span = memory.capacity();
+    let mut rw = super::raw::ModuleRw::new(
+        memory.writable(0, span).expect("the span itself"),
+        code_start,
+    );
     // Port of erts/emulator/beam/jit/asm_load.c:1072-1074
     // (`code_hdr_rw->line_table = finish_line_table`).
-    let fname_terms = line_file_terms(beam);
     let line_table = if has_line_table {
-        match finish_line_table(
-            &mut memory,
-            &ba,
-            beam,
+        let line_tab_ro = rodata(ba, "line");
+        super::finish_line_table(
+            &mut rw,
+            line_tab_ro,
+            state,
             code_start,
             code_end - code_start,
-            LineTableEmit {
-                line_instr: state.line_instr(),
-                func_line: state.func_line(),
-                current_li: state.current_li,
-                fname_terms: &fname_terms,
-            },
-        ) {
-            Some(finished) => finished,
-            None => {
-                fail(failure, "line table".to_owned());
-                return None;
-            }
-        }
+        )
     } else {
         0
     };
-    if let Err(error) = memory.write(
-        code_hdr_offset + core::mem::offset_of!(BeamCodeHeader, line_table),
-        &(line_table as u64).to_le_bytes(),
-    ) {
-        fail(failure, format!("writing module line table: {error}"));
-        return None;
+    // Port of erts/emulator/beam/jit/asm_load.c:1076-1078
+    // (`code_hdr_rw->debug = finish_debug_table`).
+    let debug = if debug_size.is_some() {
+        let debug_tab_ro = rodata(ba, "debug");
+        super::finish_debug_table(&mut rw, debug_tab_ro, state)
+    } else {
+        0
+    };
+    // Port of erts/emulator/beam/jit/asm_load.c:1081-1117: the chunk pointers and sizes of the
+    // code header after codegen.
+    let mut header_words = vec![
+        (
+            core::mem::offset_of!(BeamCodeHeader, literal_area),
+            literal_area_ptr as u64,
+        ),
+        (
+            core::mem::offset_of!(BeamCodeHeader, line_table),
+            line_table as u64,
+        ),
+        (core::mem::offset_of!(BeamCodeHeader, debug), debug as u64),
+    ];
+    if !attributes.is_empty() {
+        let Ok(size_on_heap) = arinsal_etf::decode_ext_size(attributes) else {
+            return Err(fail(
+                "bad external term representation of module attributes".to_owned(),
+            ));
+        };
+        header_words.extend([
+            (
+                core::mem::offset_of!(BeamCodeHeader, attr_ptr),
+                rodata(ba, "attr") as u64,
+            ),
+            (
+                core::mem::offset_of!(BeamCodeHeader, attr_size),
+                attributes.len() as u64,
+            ),
+            (
+                core::mem::offset_of!(BeamCodeHeader, attr_size_on_heap),
+                size_on_heap as u64,
+            ),
+        ]);
     }
+    if !compile_info.is_empty() {
+        let Ok(size_on_heap) = arinsal_etf::decode_ext_size(compile_info) else {
+            return Err(fail(
+                "bad external term representation of compilation information".to_owned(),
+            ));
+        };
+        header_words.extend([
+            (
+                core::mem::offset_of!(BeamCodeHeader, compile_ptr),
+                rodata(ba, "compile") as u64,
+            ),
+            (
+                core::mem::offset_of!(BeamCodeHeader, compile_size),
+                compile_info.len() as u64,
+            ),
+            (
+                core::mem::offset_of!(BeamCodeHeader, compile_size_on_heap),
+                size_on_heap as u64,
+            ),
+        ]);
+    }
+    header_words.push((
+        core::mem::offset_of!(BeamCodeHeader, md5_ptr),
+        rodata(ba, "md5") as u64,
+    ));
+    for (field_offset, word) in header_words {
+        rw.put(code_hdr + field_offset, word);
+    }
+    // Patch all instructions that refer to the string table.
     if beam.strings.size > 0 {
-        let string_table = ba.get_rodata("str")?;
-        arinsal_beamjit::beamasm_patch_strings(&ba, &mut memory, string_table).ok()?;
+        let string_table = rodata(ba, "str");
+        arinsal_beamjit::beamasm_patch_strings(ba, &mut memory, string_table)
+            .map_err(|error| fail(format!("string table: {error:?}")))?;
     }
-    if module.awaits_native_functions()
-        && let Err(error) = module.finish_native(beam, &functions)
-    {
-        fail(failure, format!("{error:?}"));
-        return None;
-    }
-    let module = &*module;
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1195 (exports: beamasm_get_code of each
     // export label). A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
     // is_mfa_bif), so the export enters the module code like any other.
     let mut export_addresses = Vec::with_capacity(beam.exports.count());
     for export in beam.exports.entries() {
-        let atom = export.function.as_atom()?;
-        let arity = u8::try_from(export.arity).ok()?;
-        module.export_slot_atom(atom, u32::from(arity))?;
+        let atom = export
+            .function
+            .as_atom()
+            .expect("beamfile_read checked ExpT");
         export_addresses.push((
-            (module.name_atom, atom, u32::from(arity)),
-            arinsal_beamjit::beamasm_get_code(&ba, export.label as u32)?,
+            (beam.module_atom(), atom, export.arity as u32),
+            arinsal_beamjit::beamasm_get_code(ba, export.label as u32)
+                .expect("an export label is defined"),
         ));
     }
     let version = Arc::new(CompiledVersion {
-        ba: Some(ba),
         memory: Mutex::new(memory),
         code_start,
         code_end,
         export_addresses,
         lambda_literals,
         code_hdr,
-        _coverage_owner: coverage,
-        _line_coverage_valid_owner: line_coverage_valid,
-        _loc_index_to_cover_id_owner: loc_index_to_cover_id,
-        load_hdr: None,
     });
-    Some((version, literal_area))
+    Ok(version)
 }

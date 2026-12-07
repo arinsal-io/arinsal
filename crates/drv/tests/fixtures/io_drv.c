@@ -21,8 +21,6 @@ typedef struct {
     int output_slice;
     int output_slice_calls;
     long timer_ms;
-    int zfd;
-    long zreads;
 } State;
 
 static int stop_selects = 0, frees = 0, ready_in = 0, ready_out = 0, asyncs = 0;
@@ -38,7 +36,6 @@ static ErlDrvData io_start(ErlDrvPort port, char *command) {
     State *st = driver_alloc(sizeof(State));
     memset(st, 0, sizeof(State));
     st->port = port;
-    st->zfd = -1;
     if (pipe(fds) != 0) {
         driver_free(st);
         return ERL_DRV_ERROR_ERRNO;
@@ -91,13 +88,7 @@ static void io_ready_input(ErlDrvData data, ErlDrvEvent ev) {
     State *st = (State *)data;
     int fd = (int)(long)ev;
     char buf[64], out[96];
-    ssize_t n;
-    if (fd == st->zfd) {
-        /* /dev/zero is never read, so it stays readable */
-        st->zreads++;
-        return;
-    }
-    n = read(fd, buf, sizeof(buf));
+    ssize_t n = read(fd, buf, sizeof(buf));
     __atomic_add_fetch(&ready_in, 1, __ATOMIC_SEQ_CST);
     if (n > 0) {
         int len = snprintf(out, sizeof(out), "in:%.*s", (int)n, buf);
@@ -261,17 +252,6 @@ static ErlDrvSSizeT io_control(ErlDrvData data, unsigned int cmd, char *buf, Erl
     case 60:
         st->leak = 1;
         return 0;
-    case 80: /* select /dev/zero for read: always readable, and epoll does not take it */
-        st->zfd = open("/dev/zero", O_RDONLY);
-        st->zreads = 0;
-        return reply(rbuf, rlen, "%ld",
-                     driver_select(st->port, (ErlDrvEvent)(long)st->zfd, ERL_DRV_READ, 1), 0);
-    case 81: { /* deselect it: "many" once its input fired more than 100 times */
-        long ret = driver_select(st->port, (ErlDrvEvent)(long)st->zfd, ERL_DRV_READ, 0);
-        close(st->zfd);
-        st->zfd = -1;
-        return snprintf(*rbuf, rlen, "%ld,%s", ret, st->zreads > 100 ? "many" : "few");
-    }
     case 70: /* a never selected descriptor with ERL_DRV_USE_NO_CALLBACK/USE */
         return reply(rbuf, rlen, "%ld,%ld",
                      driver_select(st->port, (ErlDrvEvent)(long)dup(st->rfd), ERL_DRV_USE, 0),

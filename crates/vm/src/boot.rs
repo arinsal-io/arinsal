@@ -160,7 +160,7 @@ pub(crate) fn early_init(workers: usize, dirty_cpu_workers: usize) -> Result<(),
     let dirty_instances = flags
         .allocator_options
         .iter()
-        .find(|flag| flag.name == "+Mdai")
+        .rfind(|flag| flag.name == "+Mdai")
         .and_then(|flag| flag.value.as_deref())
         .and_then(|value| {
             if value == "max" {

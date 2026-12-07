@@ -8,6 +8,7 @@ use crate::beam_op::{
 };
 use crate::erts_tables::{GENOP_CALL_2, GENOP_CALL_LAST_3};
 use crate::loader_state::am;
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beam::erl_md5::ErtsMd5State;
 use arinsal_beam::{
     BEAM_TYPE_ANY, BEAM_TYPES_VERSION, BEAMFILE_DEBUG_INFO_ENTRY_CALLS,
@@ -17,7 +18,8 @@ use arinsal_beam::{
     BeamFileLineEntry, BeamFileLiteralTable, BeamFileRecord, BeamType, DataChunk,
     beamfile_add_literal, beamfile_free, beamfile_get_literal, make_iff_id,
 };
-use arinsal_term::{Atom, AtomEncoding, Term, TermBuilder, VecHeap, global_atoms};
+use arinsal_term::{Atom, AtomEncoding, TemporaryHeapFactory, Term, TermBuilder, global_atoms};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `MAX_ARG`.
 const MAX_ARG: i32 = 255;
@@ -230,6 +232,13 @@ impl<'a> BeamReader<'a> {
         })
     }
 }
+
+/// `erts_jit_asm_dump`: `+JDdump`, the assembler listing of every loaded module. Set once by
+/// `erl_init` and by `erts_debug:set_internal_state(jit_asm_dump, Bool)`; `beamfile_read`
+/// reads the locals for the listing only while it is set. erts defines it in erl_init.c; it
+/// lives here, in the lowest crate that reads it.
+// Port of erts/emulator/beam/erl_init.c:150 (erts_jit_asm_dump), OTP-29.1.1.
+pub static ERTS_JIT_ASM_DUMP: AtomicBool = AtomicBool::new(false);
 
 /// An `IFF_Chunk`: the chunk's bytes, empty for a missing chunk (`size == 0`).
 type IffChunk<'a> = &'a [u8];
@@ -454,12 +463,15 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
     }
     // The implicit "module_name.erl" entry, followed by the rest of the name table.
     let module = beam.module_atom();
-    let mut name_heap = VecHeap::with_initial_chunk_words(2 * MAX_ATOM_CHARACTERS);
+    let mut default_name_buf = [std::mem::MaybeUninit::<u64>::uninit(); MAX_ATOM_CHARACTERS * 2];
+    let mut name_heap =
+        TemporaryHeapFactory::tmp_init(&mut default_name_buf, ErtsAlcType::LOADER_TMP);
     let name = TermBuilder::new(&mut name_heap).string_to_list_with_tail(
         global_atoms().text(module).expect("module atom text"),
         arinsal_term::global_erl_file_suffix(),
     );
     let default = beamfile_add_literal(beam, name, true);
+    drop(name_heap);
     beam.lines.names_mut()[0] = default;
     for i in 1..name_count as usize {
         let name_length = reader.read_i16()?;
@@ -467,7 +479,12 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
         let name_data = reader.read_bytes(name_length as usize)?;
         let index = if name_length > 0 {
             let text = std::str::from_utf8(name_data).map_err(|_| ReadError("file name"))?;
-            let mut name_heap = VecHeap::with_initial_chunk_words(2 * text.chars().count());
+            let num_chars = text.chars().count();
+            let mut name_heap = if num_chars < MAX_ATOM_CHARACTERS {
+                TemporaryHeapFactory::tmp_init(&mut default_name_buf, ErtsAlcType::LOADER_TMP)
+            } else {
+                TemporaryHeapFactory::with_alloc_block(num_chars * 2, ErtsAlcType::LOADER_TMP)
+            };
             let name = TermBuilder::new(&mut name_heap).string_to_list(text);
             beamfile_add_literal(beam, name, true)
         } else {
@@ -824,8 +841,12 @@ fn parse_record_chunk_data(
                 fields.push((key, value));
             }
             // The definition with its hash, the sorted fields and the field order, saved as
-            // the literal [Definition | Values].
-            let mut temporary = VecHeap::new();
+            // the literal [Definition | Values], built in one `erts_alloc(TMP)` block of
+            // `tmp_size`.
+            let mut temporary = TemporaryHeapFactory::with_alloc_block(
+                arinsal_term::native_record_literal_words(num_fields),
+                ErtsAlcType::TMP,
+            );
             let def = TermBuilder::new(&mut temporary)
                 .native_record_literal(module, name, is_exported, &fields)
                 .map_err(|_| ReadError("record definition"))?;
@@ -870,18 +891,16 @@ fn parse_decompressed_literals(beam: &mut BeamFile, data: &[u8]) -> Result<(), R
         let ext_data = reader.read_bytes(ext_size as usize)?;
         let term_size = arinsal_etf::decode_ext_size(ext_data).map_err(|_| ReadError("size"))?;
         if term_size > 0 {
-            let mut heap = VecHeap::with_initial_chunk_words(term_size);
+            let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
             let value =
-                arinsal_term::decode_literal(ext_data, &mut heap).ok_or(ReadError("literal"))?;
-            beam.set_static_literal(i, Some(heap), value);
+                arinsal_term::decode_literal(ext_data, &mut factory).ok_or(ReadError("literal"))?;
+            beam.set_static_literal(i, factory.close(), value);
         } else {
             // erts_decode_ext may return global literals (export funs, the empty tuple), which
             // belong to everyone and are not copied into a fragment.
-            let mut heap = VecHeap::with_initial_chunk_words(1);
-            let value =
-                arinsal_term::decode_literal(ext_data, &mut heap).ok_or(ReadError("literal"))?;
-            debug_assert_eq!(heap.used_words(), 0);
-            beam.set_static_literal(i, None, value);
+            let value = arinsal_term::decode_literal(ext_data, &mut arinsal_term::DummyHeapFactory)
+                .ok_or(ReadError("literal"))?;
+            beam.set_static_literal(i, arinsal_term::LiteralFragments::NULL, value);
         }
     }
     Ok(())
@@ -933,6 +952,16 @@ const CHUNK_IFFS: [&[u8; 4]; 16] = [
     b"AtU8", b"Code", b"StrT", b"ImpT", b"ExpT", b"FunT", b"LitT", b"Attr", b"CInf", b"Line",
     b"LocT", b"Atom", b"Type", b"Meta", b"DbgB", b"Recs",
 ];
+/// `chunk_iffs` as IFF ids.
+const CHUNK_IDS: [u32; CHUNK_IFFS.len()] = {
+    let mut ids = [0; CHUNK_IFFS.len()];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = make_iff_id(CHUNK_IFFS[i]);
+        i += 1;
+    }
+    ids
+};
 const UTF8_ATOM_CHUNK: usize = 0;
 const CODE_CHUNK: usize = 1;
 const STR_CHUNK: usize = 2;
@@ -950,13 +979,16 @@ const META_CHUNK: usize = 13;
 const DEBUG_CHUNK: usize = 14;
 const RECORD_CHUNK: usize = 15;
 
+/// `read_beam_chunks(file, count, ids, chunks)`: `chunks[i]` is the chunk `ids[i]` of the form
+/// `file`, empty when it is missing.
 // Port of erts/emulator/beam/beam_file.c:1536-1585 (read_beam_chunks), OTP-29.1.1.
 fn read_beam_chunks<'a>(
-    file: &'a [u8],
-    chunks: &mut [IffChunk<'a>; CHUNK_IFFS.len()],
+    file: &IffFile<'a>,
+    ids: &[u32],
+    chunks: &mut [IffChunk<'a>],
 ) -> Result<(), ReadError> {
-    *chunks = [&[]; CHUNK_IFFS.len()];
-    let mut reader = BeamReader::new(file);
+    chunks.fill(&[]);
+    let mut reader = BeamReader::new(file.data);
     let beam_id = reader.read_i32()?;
     if beam_id as u32 != make_iff_id(b"BEAM") {
         return Err(ReadError("not a BEAM file: IFF form type is not 'BEAM'"));
@@ -965,30 +997,52 @@ fn read_beam_chunks<'a>(
         let chunk_id = reader.read_i32()? as u32;
         let chunk_size = reader.read_i32()?;
         load_assert(chunk_size >= 0)?;
-        // Chunk storage is aligned to the next 32-bit boundary.
+        // Chunk storage is aligned to the next 32-bit boundary, so a few extra bytes are
+        // skipped (but not read) when the chunk comes up short.
         let storage_size = (chunk_size as usize + 3) & !3;
         load_assert(reader.test(storage_size))?;
         let chunk_data = reader.read_bytes(chunk_size as usize)?;
         reader.head += storage_size - chunk_size as usize;
-        if let Some(i) = CHUNK_IFFS.iter().position(|id| make_iff_id(id) == chunk_id) {
+        if let Some(i) = ids.iter().position(|&id| id == chunk_id) {
             chunks[i] = chunk_data;
         }
     }
     Ok(())
 }
 
+/// `IFF_File`: the form of an IFF file.
+// Port of erts/emulator/beam/beam_file.h (IFF_File), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct IffFile<'a> {
+    /// `form_id`.
+    pub form_id: i32,
+    /// `data` and `size`: the form's bytes.
+    pub data: &'a [u8],
+}
+
+/// `iff_init(data, size, &iff)`: the form of the IFF file `data`, `None` (0) when `data` is
+/// not one.
 // Port of erts/emulator/beam/beam_file.c:2040-2058 (iff_init), OTP-29.1.1.
-fn iff_init<'a>(data: &'a [u8], beam: &mut BeamFile) -> Result<&'a [u8], ReadError> {
+pub fn iff_init(data: &[u8]) -> Option<IffFile<'_>> {
     let mut reader = BeamReader::new(data);
-    let form_id = reader.read_i32()?;
-    load_assert(form_id as u32 == make_iff_id(b"FOR1"))?;
-    let form_size = reader.read_i32()?;
-    load_assert(form_size >= 0)?;
-    let real_data = reader.read_bytes(form_size as usize)?;
-    beam.iff.form_id = form_id;
-    beam.iff.data = real_data.as_ptr();
-    beam.iff.size = form_size;
-    Ok(real_data)
+    let form_id = reader.read_i32().ok()?;
+    (form_id as u32 == make_iff_id(b"FOR1")).then_some(())?;
+    let form_size = reader.read_i32().ok()?;
+    (form_size >= 0).then_some(())?;
+    let real_data = reader.read_bytes(form_size as usize).ok()?;
+    Some(IffFile {
+        form_id,
+        data: real_data,
+    })
+}
+
+/// `iff_read_chunk(&iff, id, &chunk)`: the chunk `id` of `iff`, empty when it is missing;
+/// `None` (0) when the form is not a BEAM file.
+// Port of erts/emulator/beam/beam_file.c:2060-2063 (iff_read_chunk), OTP-29.1.1.
+pub fn iff_read_chunk<'a>(iff: &IffFile<'a>, id: u32) -> Option<&'a [u8]> {
+    let mut chunk = [&[][..]];
+    read_beam_chunks(iff, &[id], &mut chunk).ok()?;
+    Some(chunk[0])
 }
 
 /// `beamfile_read`: reads the BEAM file `data` into `beam`. The code and the data-only chunks
@@ -1006,9 +1060,12 @@ fn beamfile_read_chunks(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFile
     use BeamFileReadError as E;
     beamfile_free(beam);
     *beam = BeamFile::default();
-    let file = iff_init(data, beam).map_err(|_| E::CorruptFileHeader)?;
+    let iff = iff_init(data).ok_or(E::CorruptFileHeader)?;
+    beam.iff.form_id = iff.form_id;
+    beam.iff.data = iff.data.as_ptr();
+    beam.iff.size = iff.data.len() as i32;
     let mut chunks = [&[][..]; CHUNK_IFFS.len()];
-    read_beam_chunks(file, &mut chunks).map_err(|_| E::CorruptFileHeader)?;
+    read_beam_chunks(&iff, &CHUNK_IDS, &mut chunks).map_err(|_| E::CorruptFileHeader)?;
     if chunks[CODE_CHUNK].is_empty() {
         return Err(E::MissingCodeChunk);
     }
@@ -1029,10 +1086,7 @@ fn beamfile_read_chunks(data: &[u8], beam: &mut BeamFile) -> Result<(), BeamFile
         return Err(E::MissingExportTable);
     }
     parse_export_chunk(beam, chunks[EXP_CHUNK]).map_err(|_| E::CorruptExportTable)?;
-    // erts reads the locals only for the `+JDdump` assembler listing (erts_jit_asm_dump); the
-    // module assembler of this runtime names every function in its listing and the
-    // `beam_asm` tables, so the locals are always read.
-    if !chunks[LOC_CHUNK].is_empty() {
+    if ERTS_JIT_ASM_DUMP.load(Ordering::Relaxed) && !chunks[LOC_CHUNK].is_empty() {
         parse_locals_chunk(beam, chunks[LOC_CHUNK]).map_err(|_| E::CorruptLocalsTable)?;
     }
     if !chunks[LAMBDA_CHUNK].is_empty() {

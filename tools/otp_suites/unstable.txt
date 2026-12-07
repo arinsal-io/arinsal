@@ -1,5 +1,0 @@
-# Cases that pass in the baseline but fail on some CI runs: `--check` reports them and does
-# not fail on them. One `app:suite:case` per line, then the reason.
-
-# Times out on the slower CI runners.
-kernel:gen_tcp_misc:send_timeout_active  no_answer_from_tc_supervisor on CI

@@ -285,7 +285,7 @@ fn aux_work_async_timer_cancel_reply_matches_erts() {
                            after 5000 -> timeout end,
             is_integer(First) andalso is_integer(Remaining) andalso Last =:= false
                 andalso ExpiredReply =:= false
-                andalso First >= Remaining."#;
+                andalso (First =:= Remaining orelse First =:= Remaining + 1)."#;
     let beam = reference
         .compile_named("aux_work_async_timer_cancel", source, &[])
         .unwrap();

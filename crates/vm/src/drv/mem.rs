@@ -8,7 +8,10 @@
 use std::ffi::{CStr, c_char};
 
 mod raw;
-pub use raw::RefcSegment;
+pub(crate) use raw::{
+    iovec_advance_first, iovec_as_erts, iovec_first_payload, iovec_segments, iovec_send_slice,
+    iovec_with_header, with_dist_iovec,
+};
 
 /// `len` elements at `ptr`; NULL or zero length is empty.
 pub(crate) fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {

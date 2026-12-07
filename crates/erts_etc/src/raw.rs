@@ -48,6 +48,20 @@ struct InAddr {
 }
 
 #[repr(C)]
+struct SockAddrIn {
+    family: u16,
+    port: u16,
+    address: InAddr,
+    zero: [u8; 8],
+}
+
+#[repr(C)]
+struct SockAddr {
+    family: u16,
+    data: [c_char; 14],
+}
+
+#[repr(C)]
 struct HostEnt {
     name: *mut c_char,
     aliases: *mut *mut c_char,
@@ -173,6 +187,17 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn dup2(source: c_int, target: c_int) -> c_int;
     fn __erl_errno_place() -> *mut c_int;
+    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+    fn setsockopt(
+        socket: c_int,
+        level: c_int,
+        option: c_int,
+        value: *const c_void,
+        length: u32,
+    ) -> c_int;
+    fn bind(socket: c_int, address: *const SockAddr, length: u32) -> c_int;
+    fn getsockname(socket: c_int, address: *mut SockAddr, length: *mut u32) -> c_int;
+    fn listen(socket: c_int, backlog: c_int) -> c_int;
 }
 
 /// A canonical host name and its first IPv4 address as returned by EI.
@@ -698,7 +723,7 @@ pub fn duplicate_descriptor(source: i32, target: i32) -> Result<(), c_int> {
 // Port of lib/erl_interface/src/prog/erl_call.c (erl_start_sys), OTP-29.1.1.
 pub fn start_listener() -> io::Result<(TcpListener, u16)> {
     // SAFETY: This requests an IPv4 stream socket with the constants used by OTP's socket call.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    let fd = unsafe { socket(2, 1, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -706,12 +731,12 @@ pub fn start_listener() -> io::Result<(TcpListener, u16)> {
     let reuse_address: c_int = 1;
     // SAFETY: `reuse_address` remains live for the call and its size matches the C integer value.
     if unsafe {
-        libc::setsockopt(
+        setsockopt(
             fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
+            1,
+            2,
             (&reuse_address as *const c_int).cast(),
-            std::mem::size_of_val(&reuse_address) as libc::socklen_t,
+            std::mem::size_of_val(&reuse_address) as u32,
         )
     } < 0
     {
@@ -721,22 +746,18 @@ pub fn start_listener() -> io::Result<(TcpListener, u16)> {
         return Err(error);
     }
 
-    let mut address = libc::sockaddr_in {
-        #[cfg(target_os = "macos")]
-        sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-        sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: 0,
-        sin_addr: libc::in_addr {
-            s_addr: libc::INADDR_ANY,
-        },
-        sin_zero: [0; 8],
+    let mut address = SockAddrIn {
+        family: 2,
+        port: 0,
+        address: InAddr { s_addr: 0 },
+        zero: [0; 8],
     };
     // SAFETY: `address` is a complete IPv4 sockaddr and `fd` is an open socket.
     if unsafe {
-        libc::bind(
+        bind(
             fd,
-            (&address as *const libc::sockaddr_in).cast(),
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            (&address as *const SockAddrIn).cast(),
+            std::mem::size_of::<SockAddrIn>() as u32,
         )
     } < 0
     {
@@ -746,12 +767,12 @@ pub fn start_listener() -> io::Result<(TcpListener, u16)> {
         return Err(error);
     }
 
-    let mut address_length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let mut address_length = std::mem::size_of::<SockAddrIn>() as u32;
     // SAFETY: `address` and its length are writable sockaddr_in outputs.
     if unsafe {
-        libc::getsockname(
+        getsockname(
             fd,
-            (&mut address as *mut libc::sockaddr_in).cast(),
+            (&mut address as *mut SockAddrIn).cast(),
             &mut address_length,
         )
     } < 0
@@ -762,7 +783,7 @@ pub fn start_listener() -> io::Result<(TcpListener, u16)> {
         return Err(error);
     }
     // SAFETY: The socket is bound and open; backlog 5 matches `erl_start_sys`.
-    if unsafe { libc::listen(fd, 5) } < 0 {
+    if unsafe { listen(fd, 5) } < 0 {
         let error = io::Error::last_os_error();
         // SAFETY: `fd` is the socket just created above and not yet owned elsewhere.
         unsafe { close(fd) };
@@ -771,7 +792,7 @@ pub fn start_listener() -> io::Result<(TcpListener, u16)> {
 
     // SAFETY: The successful socket is transferred to the returned listener exactly once.
     let listener = unsafe { TcpListener::from_raw_fd(fd as RawFd) };
-    Ok((listener, u16::from_be(address.sin_port)))
+    Ok((listener, u16::from_be(address.port)))
 }
 
 fn initialize_ei() {

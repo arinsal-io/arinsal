@@ -1797,3 +1797,71 @@ fn dist_mixed_hashmap_overflows_decode_estimate() {
     );
     assert!(output.contains("DIST_MIXED_OK"), "{output}");
 }
+
+/// Incoming `DOP_SPAWN_REQUEST` parses options from the live control Eterms
+/// (`erts_parse_spawn_opts`), records `p->u.initial = so->mfa`, and decodes the argument list on
+/// the child's heap in `erts_internal:dist_spawn_init/1` (including fragmented payloads).
+#[test]
+fn dist_mixed_spawn_request_options_and_dist_spawn_init_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        process_flag(trap_exit, true),
+        Parent = self(),
+        {module, timer} = erpc:call(N, code, ensure_loaded, [timer]),
+        Ref1 = erlang:spawn_request(N, timer, sleep, [60000], [
+            {priority, high},
+            {message_queue_data, off_heap},
+            {min_heap_size, 1000},
+            {fullsweep_after, 0},
+            {async_dist, true}
+        ]),
+        Pid1 = receive {spawn_reply, Ref1, ok, P1} -> P1 after 10000 -> exit(no_reply1) end,
+        Info1 = erpc:call(N, erlang, process_info, [Pid1, [
+            initial_call, priority, message_queue_data, async_dist, garbage_collection
+        ]]),
+        exit(Pid1, kill),
+        Gc = proplists:get_value(garbage_collection, Info1),
+        Summary1 = {
+            proplists:get_value(initial_call, Info1),
+            proplists:get_value(priority, Info1),
+            proplists:get_value(message_queue_data, Info1),
+            proplists:get_value(async_dist, Info1),
+            proplists:get_value(min_heap_size, Gc),
+            proplists:get_value(fullsweep_after, Gc)
+        },
+        BadOpts = [
+            [invalid_spawn_option],
+            [{unknown_opt, 1}],
+            [{priority, bogus}],
+            [{min_heap_size, -1}],
+            [{max_heap_size, 10}, {min_heap_size, 1000}]
+        ],
+        BadReplies = [begin
+            R = erlang:spawn_request(N, erlang, node, [], Opts),
+            receive {spawn_reply, R, Kind, Val} -> {Kind, Val}
+            after 10000 -> timeout end
+        end || Opts <- BadOpts],
+        BigBin = binary:copy(<<42>>, 200000),
+        TagAtom = list_to_atom("dist_spawn_arg_" ++ integer_to_list(erlang:unique_integer([positive]))),
+        Ref2 = erlang:spawn_request(N, erlang, apply, [
+            fun(P, Tag, Bin) ->
+                {priority, Prio} = process_info(self(), priority),
+                P ! {frag_arg_ok, self(), Tag, byte_size(Bin), Prio},
+                exit(frag_done)
+            end,
+            [Parent, TagAtom, BigBin]
+        ], [link, monitor, {priority, high}]),
+        Pid2 = receive {spawn_reply, Ref2, ok, P2} -> P2 after 10000 -> exit(no_reply2) end,
+        FragOk = receive {frag_arg_ok, Pid2, TagAtom, Size, Prio2} -> {Size, Prio2}
+                 after 10000 -> exit(no_frag_msg) end,
+        Exit2 = receive {'EXIT', Pid2, R2} -> R2 after 10000 -> exit(no_exit2) end,
+        Down2 = receive {'DOWN', Ref2, process, Pid2, D2} -> D2 after 10000 -> exit(no_down2) end,
+        io:format("DIST_SPAWN_OPTS ~w~n", [{Summary1, BadReplies, FragOk, Exit2, Down2}]),
+        io:format("DIST_MIXED_OK dist_spawn_opts~n")
+    "#;
+    let expected = emon_run(false, false, expression, "DIST_SPAWN_OPTS");
+    assert_eq!(
+        emon_run(false, true, expression, "DIST_SPAWN_OPTS"),
+        expected
+    );
+}

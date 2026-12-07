@@ -96,7 +96,7 @@ impl BeamOpArg {
 
 /// `BeamOp`.
 // Port of erts/emulator/beam/beam_file.h:260-274 (BeamOp), OTP-29.1.1.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct BeamOp {
     /// Opcode: the number of a generic instruction (`genop_*`).
     pub op: i32,
@@ -104,60 +104,18 @@ pub(crate) struct BeamOp {
     pub next: Option<OpId>,
     /// Number of arguments.
     pub arity: usize,
-    /// The separately allocated arguments when more than `ERTS_BEAM_MAX_OPARGS` (`a` pointing
-    /// away from `def_args`).
-    spilled: Option<Box<[BeamOpArg]>>,
+    /// `a`: the arguments, `def_args` while null, else an `ERTS_ALC_T_LOADER_TMP` block of
+    /// `arity` arguments (more than `ERTS_BEAM_MAX_OPARGS`).
+    a: *mut BeamOpArg,
     /// Default buffer for arguments.
     def_args: [BeamOpArg; ERTS_BEAM_MAX_OPARGS],
 }
 
 impl BeamOp {
-    /// `a[0..arity]`.
-    #[inline(always)]
-    pub(crate) fn args(&self) -> &[BeamOpArg] {
-        match &self.spilled {
-            None => &self.def_args[..self.arity],
-            Some(args) => &args[..self.arity],
-        }
-    }
-
-    /// `a[index]`.
-    #[inline(always)]
-    pub(crate) fn a(&self, index: usize) -> BeamOpArg {
-        match &self.spilled {
-            None => self.def_args[index],
-            Some(args) => args[index],
-        }
-    }
-
-    /// `a[index] = value`.
-    #[inline(always)]
-    pub(crate) fn set_a(&mut self, index: usize, value: BeamOpArg) {
-        match &mut self.spilled {
-            None => self.def_args[index] = value,
-            Some(args) => args[index] = value,
-        }
-    }
-
     /// `op->a == op->def_args`.
     #[inline(always)]
     pub(crate) fn uses_def_args(&self) -> bool {
-        self.spilled.is_none()
-    }
-
-    /// Gives the operation room for `arity` arguments in a separate allocation, keeping the
-    /// first `keep` ones (`erts_alloc` + `sys_memcpy` of beamcodereader_read_next and the
-    /// `store_rest_args` step of the transform engine).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn spill(&mut self, arity: usize, keep: usize) {
-        let mut args = vec![BeamOpArg::default(); arity].into_boxed_slice();
-        match &self.spilled {
-            None => args[..keep].copy_from_slice(&self.def_args[..keep]),
-            Some(prev) => args[..keep].copy_from_slice(&prev[..keep]),
-        }
-        self.spilled = Some(args);
-        self.arity = arity;
+        self.a.is_null()
     }
 }
 

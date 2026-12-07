@@ -7,9 +7,9 @@ use arinsal_vm::{Vm, VmError};
 /// The module name of a BEAM file: the first entry of its `AtU8` chunk, read as `beam_lib`
 /// reads it, without a runtime.
 pub(crate) fn beam_module_name(beam: &[u8]) -> String {
-    let chunk = arinsal_loader::beamfile_chunk(beam, *b"AtU8")
-        .ok()
-        .flatten()
+    let chunk = arinsal_beamops::iff_init(beam)
+        .and_then(|iff| arinsal_beamops::iff_read_chunk(&iff, arinsal_beam::make_iff_id(b"AtU8")))
+        .filter(|chunk| !chunk.is_empty())
         .expect("BEAM file with an atom chunk");
     let count = i32::from_be_bytes(chunk[..4].try_into().unwrap());
     let (len, start) = if count >= 0 {

@@ -561,7 +561,7 @@ pub(super) fn note_memory_internal(names: &[&str], only_sizes: bool) {
         }
     };
     for name in &reverse {
-        if !thread_specific(name) {
+        if !thread_specific(name) || !arinsal_alloc::typed::allocator_is_enabled(name) {
             continue;
         }
         begin();
@@ -593,11 +593,21 @@ pub(super) fn note_memory_internal(names: &[&str], only_sizes: bool) {
                 intern("libc");
                 intern_sys_alloc_mallopt_atoms();
             }
-            "test_alloc" => intern("test_alloc"),
+            "test_alloc" => {
+                intern("test_alloc");
+                if arinsal_alloc::typed::allocator_is_enabled("test_alloc") {
+                    begin();
+                    call_atoms("test_alloc");
+                    instance0_strategy("test_alloc");
+                }
+            }
             _ => {
-                begin();
-                call_atoms(name);
-                instance0_strategy(name);
+                intern(name);
+                if arinsal_alloc::typed::allocator_is_enabled(name) {
+                    begin();
+                    call_atoms(name);
+                    instance0_strategy(name);
+                }
             }
         }
     }
@@ -631,12 +641,19 @@ pub(super) fn note_allocator_catalog() {
         "driver_alloc",
     ] {
         intern(name);
-        // The options term is built from instance 0 only (erl_alloc.c:2940).
-        global_atoms_once();
-        call_atoms(name);
-        instance0_strategy(name);
+        if arinsal_alloc::typed::allocator_is_enabled(name) {
+            // The options term is built from instance 0 only (erl_alloc.c:2940).
+            global_atoms_once();
+            call_atoms(name);
+            instance0_strategy(name);
+        }
     }
     intern("test_alloc");
+    if arinsal_alloc::typed::allocator_is_enabled("test_alloc") {
+        global_atoms_once();
+        call_atoms("test_alloc");
+        instance0_strategy("test_alloc");
+    }
     intern("mseg_alloc");
     intern_all(MSEG_ATOMS);
     intern("alloc_util");

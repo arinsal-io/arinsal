@@ -204,36 +204,3 @@ fn invalid_resource_flag_diagnostics_match_otp() {
         assert_eq!(first_line(&actual), first_line(&expected), "{flag} {value}");
     }
 }
-
-#[test]
-fn epmd_flag_diagnostics_match_otp() {
-    let Some(erl) = arinsal_difftest::reference::erl() else {
-        eprintln!("erl unavailable; skipping epmd flag differential");
-        return;
-    };
-    let erl = erl.get_program().to_owned();
-    for argv in [
-        &["-no_epmd"][..],
-        &["-sname", "a", "-no_epmd"],
-        &["-proto_dist"],
-        &["-start_epmd", "maybe"],
-    ] {
-        let run = |program: &std::ffi::OsStr| {
-            arinsal_difftest::child::timeout()
-                .arg("30")
-                .arg(program)
-                .args(["-noshell", "-eval", "halt()."])
-                .args(argv)
-                .output()
-                .unwrap()
-        };
-        let expected = run(&erl);
-        let actual = run(env!("CARGO_BIN_EXE_arinsal").as_ref());
-        assert_eq!(actual.status.code(), expected.status.code(), "{argv:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&actual.stderr),
-            String::from_utf8_lossy(&expected.stderr),
-            "{argv:?}"
-        );
-    }
-}

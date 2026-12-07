@@ -294,7 +294,7 @@ mod x86 {
                     message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
                     def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
                 },
-                flags.jit_asm_dump,
+                arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed),
                 frame_layout,
             )
             // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.

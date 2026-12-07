@@ -5,10 +5,10 @@
 // jit/asm_load.c:47-195, 221-316 (beam_load_prepare_emit, beam_load_prepared_dtor), OTP-29.1.1.
 
 use super::BifImport;
-use crate::beam_code::BeamCodeHeader;
+use crate::beam_code::{BeamCodeHeader, CoverageMode};
 use crate::beam_op::{BeamOpAllocator, OpId};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_beam::BeamFile;
+use arinsal_beam::{BEAMFILE_EXECUTABLE_LINE, BEAMFILE_FORCE_LINE_COUNTERS, BeamFile};
 use arinsal_term::Term;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -171,13 +171,57 @@ impl LoaderState {
         &mut self,
         bif_imports: &[Option<BifImport>],
         debugger_flags: u64,
+        erts_coverage_mode: CoverageMode,
     ) -> bool {
         debug_assert!(self.load_hdr.is_null() && self.labels.is_null());
         let num_functions = self.beam.code.function_count as usize;
         self.codev_size = num_functions as i32 + 1;
+        let flags = self.beam.lines.flags;
+        let coverage_mode = if flags & BEAMFILE_FORCE_LINE_COUNTERS != 0 {
+            CoverageMode::LineCounters
+        } else if flags & BEAMFILE_EXECUTABLE_LINE == 0
+            && matches!(
+                erts_coverage_mode,
+                CoverageMode::Line | CoverageMode::LineCounters
+            )
+        {
+            // A line coverage mode is enabled, but there are no executable_line instructions
+            // in this module: no coverage for it.
+            CoverageMode::None
+        } else {
+            erts_coverage_mode
+        };
+        let mut line_coverage_len = 0;
+        match coverage_mode {
+            CoverageMode::Function => {
+                self.coverage = alloc_new(ErtsAlcType::CODE_COVERAGE, num_functions, |_| 0_u8);
+            }
+            CoverageMode::FunctionCounters => {
+                self.coverage =
+                    alloc_new(ErtsAlcType::CODE_COVERAGE, num_functions, |_| 0_u64).cast::<u8>();
+            }
+            CoverageMode::Line | CoverageMode::LineCounters => {
+                let alloc_size = self.beam.lines.instruction_count as usize;
+                self.coverage = if coverage_mode == CoverageMode::Line {
+                    alloc_new(ErtsAlcType::CODE_COVERAGE, alloc_size, |_| 0_u8)
+                } else {
+                    alloc_new(ErtsAlcType::CODE_COVERAGE, alloc_size, |_| 0_u64).cast::<u8>()
+                };
+                self.line_coverage_valid =
+                    alloc_new(ErtsAlcType::CODE_COVERAGE, alloc_size, |_| 0_u8);
+                if coverage_mode == CoverageMode::LineCounters {
+                    self.loc_index_to_cover_id =
+                        alloc_new(ErtsAlcType::CODE_COVERAGE, alloc_size, |_| u32::MAX);
+                }
+                line_coverage_len = alloc_size as u64;
+            }
+            CoverageMode::None => {}
+        }
         self.load_hdr = prepared_new(1, |_| BeamCodeHeader {
             num_functions: num_functions as u64,
             debugger_flags,
+            coverage_mode: coverage_mode as u64,
+            line_coverage_len,
             ..BeamCodeHeader::default()
         });
         self.ci = num_functions as i32 + 1;
@@ -265,6 +309,63 @@ impl LoaderState {
         tables_mut(self).func_line
     }
 
+    /// `stp->coverage`: the table the emitted coverage counters update, 0 without coverage.
+    pub fn coverage(&self) -> usize {
+        self.coverage as usize
+    }
+
+    /// `stp->line_coverage_valid[loc_index] = 1` and, for line counters,
+    /// `stp->loc_index_to_cover_id[loc_index] = cover_id`.
+    // Port of erts/emulator/beam/jit/asm_load.c:686-711 (beam_load_emit_op,
+    // op_executable_line_II), OTP-29.1.1.
+    pub fn set_line_coverage(&mut self, loc_index: u32, cover_id: u32) {
+        let tables = tables_mut(self);
+        tables.line_coverage_valid[loc_index as usize] = 1;
+        if let Some(slot) = tables.loc_index_to_cover_id.get_mut(loc_index as usize) {
+            *slot = cover_id;
+        }
+    }
+
+    /// `stp->load_hdr->literal_area = literal_area`: the prepared code owns the literal area
+    /// `beamfile_move_literals` filled, which the dtor releases unless the code is finalized.
+    // Port of erts/emulator/beam/jit/asm_load.c:1061-1063 (beam_load_finish_emit), OTP-29.1.1.
+    pub fn set_literal_area(&mut self, literal_area: arinsal_term::LiteralAreaOwner) {
+        let hdr = self
+            .load_hdr_mut()
+            .expect("load_hdr of beam_load_prepare_emit");
+        debug_assert!(hdr.literal_area.is_null());
+        hdr.literal_area = literal_area.into_raw();
+    }
+
+    /// Transfers ownership of the coverage tables to the prepared code (`stp->load_hdr`).
+    // Port of erts/emulator/beam/jit/asm_load.c:1002-1008 (beam_load_finish_emit), OTP-29.1.1.
+    pub fn transfer_coverage(&mut self) {
+        let coverage = std::mem::replace(&mut self.coverage, ptr::null_mut());
+        let valid = std::mem::replace(&mut self.line_coverage_valid, ptr::null_mut());
+        let ids = std::mem::replace(&mut self.loc_index_to_cover_id, ptr::null_mut());
+        let hdr = self
+            .load_hdr_mut()
+            .expect("load_hdr of beam_load_prepare_emit");
+        hdr.coverage = coverage as usize;
+        hdr.line_coverage_valid = valid as usize;
+        hdr.loc_index_to_cover_id = ids as usize;
+    }
+
+    /// The tables `beam_load_finalize_code` hands to the module instance: the code header of
+    /// the executable region owns the literal area, `are_nifs` and the coverage tables from
+    /// now on, and purge frees them (`beam_load_purge_aux`).
+    // Port of erts/emulator/beam/jit/asm_load.c:1267-1272 (beam_load_finalize_code),
+    // OTP-29.1.1.
+    pub fn release_code_tables(&mut self) {
+        if let Some(hdr) = self.load_hdr_mut() {
+            hdr.literal_area = ptr::null_mut();
+            hdr.are_nifs = 0;
+            hdr.coverage = 0;
+            hdr.line_coverage_valid = 0;
+            hdr.loc_index_to_cover_id = 0;
+        }
+    }
+
     /// `stp->load_hdr`, `None` before `beam_load_prepare_emit`.
     pub fn load_hdr(&self) -> Option<&BeamCodeHeader> {
         tables(self).load_hdr
@@ -293,16 +394,27 @@ impl LoaderState {
         tables_mut(self).are_nifs.expect("are_nifs")[index] = 1;
     }
 
-    /// What the loader still owns: the file, the operation blocks, the code header and the
-    /// tables. Safe to call more than once. `ba` and `executable_region` belong to the
-    /// assembler of the node, which frees them first.
+    /// What the loader still owns: the file, the operation blocks, the code header with the
+    /// tables it owns, and the tables. Safe to call more than once. `ba` and
+    /// `executable_region` belong to the assembler of the node, which frees them first.
     // Port of erts/emulator/beam/jit/asm_load.c:221-305 (beam_load_prepared_dtor), OTP-29.1.1.
     pub fn beam_load_prepared_dtor(&mut self) {
         debug_assert!(self.ba.is_null() && self.executable_region.is_null());
         arinsal_beam::beamfile_free(&mut self.beam);
         self.ops.dtor();
         if let Some(hdr) = self.load_hdr_mut() {
+            if let Some(literal_area) =
+                NonNull::new(std::mem::replace(&mut hdr.literal_area, ptr::null_mut()))
+            {
+                // `erts_release_literal_area(hdr->literal_area)`.
+                // SAFETY: `set_literal_area` gave the area to `load_hdr`, which owns it until
+                // `release_code_tables` hands it to the module instance; it is taken once.
+                drop(unsafe { arinsal_term::raw::take_literal_area(literal_area) });
+            }
             prepared_free(std::mem::take(&mut hdr.are_nifs) as *mut u8);
+            coverage_free(std::mem::take(&mut hdr.coverage) as *mut u8);
+            coverage_free(std::mem::take(&mut hdr.line_coverage_valid) as *mut u8);
+            coverage_free(std::mem::take(&mut hdr.loc_index_to_cover_id) as *mut u8);
         }
         prepared_free(std::mem::replace(&mut self.load_hdr, ptr::null_mut()));
         prepared_free(std::mem::replace(&mut self.labels, ptr::null_mut()));
@@ -313,11 +425,15 @@ impl LoaderState {
         prepared_free(std::mem::replace(&mut self.bif_imports, ptr::null_mut()));
         prepared_free(std::mem::replace(&mut self.line_instr, ptr::null_mut()));
         prepared_free(std::mem::replace(&mut self.func_line, ptr::null_mut()));
-        debug_assert!(
-            self.coverage.is_null()
-                && self.line_coverage_valid.is_null()
-                && self.loc_index_to_cover_id.is_null()
-        );
+        coverage_free(std::mem::replace(&mut self.coverage, ptr::null_mut()));
+        coverage_free(std::mem::replace(
+            &mut self.line_coverage_valid,
+            ptr::null_mut(),
+        ));
+        coverage_free(std::mem::replace(
+            &mut self.loc_index_to_cover_id,
+            ptr::null_mut(),
+        ));
     }
 }
 
@@ -327,16 +443,41 @@ impl Drop for LoaderState {
     }
 }
 
+/// `beam_load_purge_aux(hdr)`: frees the coverage tables the code header of a purged module
+/// owns.
+// Port of erts/emulator/beam/jit/asm_load.c:1278-1290 (beam_load_purge_aux), OTP-29.1.1.
+pub fn beam_load_purge_aux(hdr: &BeamCodeHeader) {
+    coverage_free(hdr.coverage as *mut u8);
+    coverage_free(hdr.line_coverage_valid as *mut u8);
+    coverage_free(hdr.loc_index_to_cover_id as *mut u8);
+}
+
 /// `erts_alloc(ERTS_ALC_T_PREPARED_CODE, count * sizeof(T))` with entry `i` set to `init(i)`;
 /// null for no entries.
-fn prepared_new<T>(count: usize, mut init: impl FnMut(usize) -> T) -> *mut T {
+fn prepared_new<T>(count: usize, init: impl FnMut(usize) -> T) -> *mut T {
+    alloc_new(ErtsAlcType::PREPARED_CODE, count, init)
+}
+
+/// `erts_free(ERTS_ALC_T_CODE_COVERAGE, p)` of a non-null `p`.
+fn coverage_free<T>(p: *mut T) {
+    if let Some(block) = NonNull::new(p.cast::<u8>()) {
+        erts_free(ErtsAlcType::CODE_COVERAGE, block);
+    }
+}
+
+/// `erts_alloc(ty, count * sizeof(T))` with entry `i` set to `init(i)`; null for no entries.
+pub(crate) fn alloc_new<T>(
+    ty: ErtsAlcType,
+    count: usize,
+    mut init: impl FnMut(usize) -> T,
+) -> *mut T {
     debug_assert!(std::mem::align_of::<T>() <= 8);
     let size = count * std::mem::size_of::<T>();
     if size == 0 {
         return ptr::null_mut();
     }
-    let Ok(block) = erts_alloc_fnf(ErtsAlcType::PREPARED_CODE, size) else {
-        erts_alloc_enomem(ErtsAlcType::PREPARED_CODE, size)
+    let Ok(block) = erts_alloc_fnf(ty, size) else {
+        erts_alloc_enomem(ty, size)
     };
     let table = block.as_ptr().cast::<T>();
     for i in 0..count {
@@ -369,6 +510,8 @@ struct Tables<'a> {
 /// The tables of a loader state that the emit updates.
 struct TablesMut<'a> {
     load_hdr: Option<&'a mut BeamCodeHeader>,
+    line_coverage_valid: &'a mut [u8],
+    loc_index_to_cover_id: &'a mut [u32],
     labels: &'a mut [Label],
     lambda_literals: &'a mut [i64],
     are_nifs: Option<&'a mut [u8]>,
@@ -435,7 +578,9 @@ fn tables_mut(stp: &mut LoaderState) -> TablesMut<'_> {
         stp.beam.lines.instruction_count as usize,
         stp.beam.code.function_count as usize,
     );
-    // SAFETY: as in `tables`; the tables are distinct blocks and `&mut stp` makes the views
+    // SAFETY: as in `tables`; `line_coverage_valid` and `loc_index_to_cover_id` are null or
+    // the `instruction_count` entries of `prepare_tables`, owned by `stp` until
+    // `transfer_coverage`. The tables are distinct blocks and `&mut stp` makes the views
     // exclusive.
     unsafe {
         let load_hdr = stp.load_hdr.as_mut();
@@ -446,6 +591,16 @@ fn tables_mut(stp: &mut LoaderState) -> TablesMut<'_> {
             .map(|(are_nifs, len)| std::slice::from_raw_parts_mut(are_nifs, len));
         TablesMut {
             load_hdr,
+            line_coverage_valid: if stp.line_coverage_valid.is_null() {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(stp.line_coverage_valid, counts.2)
+            },
+            loc_index_to_cover_id: if stp.loc_index_to_cover_id.is_null() {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(stp.loc_index_to_cover_id, counts.2)
+            },
             labels: if stp.labels.is_null() {
                 &mut []
             } else {

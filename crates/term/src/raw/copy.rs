@@ -1088,6 +1088,17 @@ macro_rules! unmarked_header {
     }};
 }
 
+/// `erts_exit(ERTS_ABORT_EXIT, "size_shared: bad tag for %#x\n", obj)`, out of line so the
+/// walkers keep `obj` in a register.
+#[cold]
+#[inline(never)]
+fn bad_tag(obj: u64) -> ! {
+    crate::erl_init::erts_exit(
+        crate::erl_init::ExitMode::Abort,
+        &format!("size_shared: bad tag for {obj:#x}"),
+    )
+}
+
 /// Copy object "obj" preserving sharing. First half: count size and calculate sharing.
 ///
 /// Every heap object reached from `obj` is marked in place: a visited header gets
@@ -1247,10 +1258,7 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                     }
                 }
                 3 => {}
-                _ => crate::erl_init::erts_exit(
-                    crate::erl_init::ExitMode::Abort,
-                    &format!("size_shared: bad tag for {obj:#x}"),
-                ),
+                _ => bad_tag(obj),
             }
             if queue.is_empty() {
                 break;
@@ -1515,10 +1523,7 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                         }
                     }
                     3 => *resp = obj,
-                    _ => crate::erl_init::erts_exit(
-                        crate::erl_init::ExitMode::Abort,
-                        &format!("size_shared: bad tag for {obj:#x}"),
-                    ),
+                    _ => bad_tag(obj),
                 }
             }
             // cleanup_next: the next queued object goes to the next unfilled slot.
@@ -1698,10 +1703,7 @@ pub fn size_shared(obj: Term) -> usize {
                     }
                 }
                 3 => {}
-                _ => crate::erl_init::erts_exit(
-                    crate::erl_init::ExitMode::Abort,
-                    &format!("size_shared: bad tag for {obj:#x}"),
-                ),
+                _ => bad_tag(obj),
             }
             if queue.is_empty() {
                 break;
@@ -1804,10 +1806,7 @@ pub fn size_shared(obj: Term) -> usize {
                     }
                 }
                 3 => {}
-                _ => crate::erl_init::erts_exit(
-                    crate::erl_init::ExitMode::Abort,
-                    &format!("size_shared: bad tag for {obj:#x}"),
-                ),
+                _ => bad_tag(obj),
             }
             if queue.is_empty() {
                 break;

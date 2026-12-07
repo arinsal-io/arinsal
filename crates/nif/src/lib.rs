@@ -545,9 +545,8 @@ const ERTS_MOD_NIF_FLG_ON_HALT: c_int = 1 << 2;
 pub struct ErlNifEnv {
     mod_nif: *const ErtsModuleNif,
     heap: EnvHeap,
-    scratch: Vec<Vec<u8>>,
-    /// I/O vectors attached by `enif_inspect_iovec` (`alloc_tmp_obj`).
-    tmp_iovecs: Vec<Vec<u64>>,
+    /// Temporary objects of the call (`alloc_tmp_obj`).
+    tmp_obj_list: raw::TmpObjList,
     /// `exception_thrown`: `enif_raise_exception` left the reason in `env->proc->fvalue`.
     exception_thrown: bool,
     /// `env->tracee`, a borrowed Process pointer for the duration of a tracer callback.
@@ -595,8 +594,7 @@ impl ErlNifEnv {
             tracee,
             exception_thrown: false,
             exiting: false,
-            scratch: Vec::new(),
-            tmp_iovecs: Vec::new(),
+            tmp_obj_list: raw::TmpObjList::default(),
         }
     }
 
@@ -639,9 +637,16 @@ impl ErlNifEnv {
 
     /// Release the temporary objects that are valid only during the callback.
     // Port of erts/emulator/beam/erl_nif.c (free_tmp_objs), OTP-29.1.1.
+    #[inline]
     pub fn free_tmp_objs(&mut self) {
-        self.scratch = Vec::new();
-        self.tmp_iovecs = Vec::new();
+        self.tmp_obj_list.free_tmp_objs();
+    }
+
+    /// Allocate a temporary object of the call, freed by `free_tmp_objs`.
+    // Port of erts/emulator/beam/erl_nif.c (alloc_tmp_obj, is_proc_bound), OTP-29.1.1.
+    fn alloc_tmp_obj(&mut self, size: usize) -> &mut [u8] {
+        let proc_bound = !self.mod_nif.is_null();
+        self.tmp_obj_list.alloc_tmp_obj(proc_bound, size)
     }
 
     /// Flushes the heap cursors before a dirty call merges its shadow back into the process.

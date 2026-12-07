@@ -16,9 +16,9 @@ pub mod erl_md5;
 mod raw;
 
 pub use disasm::{AllocKind, Allocation, BeamError, Instr, Operand};
-pub use raw::{Entries, LiteralHeap};
+pub use raw::Entries;
 
-use arinsal_term::{Atom, LiteralAreaOwner, Term, VecHeap};
+use arinsal_term::{Atom, LiteralAreaOwner, LiteralFragments, Term};
 
 /// `alloc`, `entries`, `entries_mut`, `count` and `is_null` of a count + pointer table: the
 /// count and the pointer are only set together.
@@ -573,6 +573,17 @@ impl BeamFileDebugTable {
         )
     }
 
+    /// `terms[0..term_count]` and `is_literal[0..term_count]`.
+    pub fn terms(&self) -> (&[u64], &[u8]) {
+        let total = self.term_count as usize;
+        (self.terms.get(total), self.is_literal.get(total))
+    }
+
+    /// `item->first - terms`: the index of the item's first term.
+    pub fn first_index(&self, item: &BeamFileDebugItem) -> usize {
+        self.terms.index_of(item.first)
+    }
+
     /// The `first` pointer of the term at `index` (`tp`).
     pub fn term_ptr(&self, index: usize) -> *const u64 {
         self.terms.at(index)
@@ -617,15 +628,15 @@ table!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BeamFileLiteralEntry {
-    /// `heap_fragments`: the heap `value` is built on, null when it needs none.
-    pub heap_fragments: LiteralHeap,
+    /// `heap_fragments`: the fragments `value` is built on, null when it needs none.
+    pub heap_fragments: LiteralFragments,
     /// `value`.
     pub value: Term,
 }
 
 impl BeamFileLiteralEntry {
     const EMPTY: Self = Self {
-        heap_fragments: LiteralHeap::NULL,
+        heap_fragments: LiteralFragments::NULL,
         value: Term::NON_VALUE,
     };
 }
@@ -820,15 +831,15 @@ impl BeamFile {
         self.types.entries()
     }
 
-    /// Reads a file's static literal into its table: the heap it was decoded on, with
-    /// `heap_size` counting its words.
-    pub fn set_static_literal(&mut self, index: usize, heap: Option<VecHeap>, value: Term) {
+    /// Reads a file's static literal into its table: the fragments it was decoded on, with
+    /// `heap_size` counting their used words (`erts_used_frag_sz`).
+    // Port of erts/emulator/beam/beam_file.c:1443-1452 (parse_decompressed_literals),
+    // OTP-29.1.1.
+    pub fn set_static_literal(&mut self, index: usize, fragments: LiteralFragments, value: Term) {
         let literals = &mut self.static_literals;
-        if let Some(heap) = &heap {
-            literals.heap_size += heap.used_words() as i64;
-        }
+        literals.heap_size += fragments.used_frag_sz() as i64;
         literals.entries.get_mut(literals.count as usize)[index] = BeamFileLiteralEntry {
-            heap_fragments: heap.map_or(LiteralHeap::NULL, LiteralHeap::new),
+            heap_fragments: fragments,
             value,
         };
     }
@@ -907,12 +918,12 @@ pub fn beamfile_add_literal(beam: &mut BeamFile, term: Term, deduplicate: bool) 
     }
     let term_size = arinsal_term::size_object(term);
     literals.heap_size += term_size as i64;
-    let mut heap = VecHeap::with_initial_chunk_words(term_size);
-    let value = arinsal_term::copy_struct(term, &mut heap, term_size);
+    let mut fragment = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
+    let value = arinsal_term::copy_struct(term, &mut fragment, term_size);
     let i = literals.count as usize;
     literals.count += 1;
     literals.entries.get_mut(i + 1)[i] = BeamFileLiteralEntry {
-        heap_fragments: LiteralHeap::new(heap),
+        heap_fragments: fragment.close(),
         value,
     };
     !(i as i64)
@@ -945,17 +956,12 @@ pub fn beamfile_move_literals(beam: &mut BeamFile) -> LiteralAreaOwner {
         .get_mut(static_count)
         .iter_mut()
         .chain(dynamics.entries.get_mut(dynamic_count).iter_mut());
-    let mut moved = Vec::with_capacity(static_count + dynamic_count);
-    for entry in entries {
-        let BeamFileLiteralEntry {
-            heap_fragments,
-            value,
-        } = entry;
-        if let Some(heap) = heap_fragments.get_mut() {
-            moved.push((heap, value));
-        }
-    }
-    let area = arinsal_term::move_literal_heaps(&mut moved);
+    let mut moved: Vec<(LiteralFragments, &mut Term)> = entries
+        .filter(|entry| !entry.heap_fragments.is_null())
+        .map(|entry| (entry.heap_fragments, &mut entry.value))
+        .collect();
+    let area = arinsal_term::move_literal_entries(&mut moved);
+    drop(moved);
     for entry in statics
         .entries
         .get_mut(static_count)

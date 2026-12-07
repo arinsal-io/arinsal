@@ -50,10 +50,10 @@ impl Settings {
 }
 
 impl SystemMonitor {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             receiver: AtomicU64::new(Term::NIL.word()),
-            limits: Default::default(),
+            limits: [const { AtomicU64::new(0) }; 4],
             long_msgq_off: AtomicI64::new(-1),
             busy_port: AtomicBool::new(false),
             busy_dist_port: AtomicBool::new(false),

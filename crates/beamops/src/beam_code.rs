@@ -77,3 +77,69 @@ impl BeamCodeHeader {
 }
 
 const _: () = assert!(core::mem::offset_of!(BeamCodeHeader, functions) == 19 * 8);
+
+/// `ERTS_COV_*`: the coverage mode of a module (`BeamCodeHeader.coverage_mode`) and of the
+/// emulator (`erts_coverage_mode`).
+// Port of erts/emulator/beam/global.h:1258-1262 (ERTS_COV_NONE .. ERTS_COV_LINE_COUNTERS),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u64)]
+pub enum CoverageMode {
+    /// `ERTS_COV_NONE`.
+    #[default]
+    None = 0,
+    /// `ERTS_COV_FUNCTION`.
+    Function = 1,
+    /// `ERTS_COV_FUNCTION_COUNTERS`.
+    FunctionCounters = 2,
+    /// `ERTS_COV_LINE`.
+    Line = 3,
+    /// `ERTS_COV_LINE_COUNTERS`.
+    LineCounters = 4,
+}
+
+impl CoverageMode {
+    /// The mode of a `coverage_mode` word, `None` for any other value.
+    pub fn from_word(word: u64) -> Self {
+        match word {
+            1 => Self::Function,
+            2 => Self::FunctionCounters,
+            3 => Self::Line,
+            4 => Self::LineCounters,
+            _ => Self::None,
+        }
+    }
+}
+
+/// `BeamDebugItem`: one item of the module's debug table in its image.
+// Port of erts/emulator/beam/beam_code.h:156-162 (BeamDebugItem), OTP-29.1.1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BeamDebugItem {
+    /// `location_index`: the line instruction of the item's `debug_line`, `u32::MAX` if none.
+    pub location_index: u32,
+    /// `frame_size`.
+    pub frame_size: i16,
+    /// `num_vars`.
+    pub num_vars: u16,
+    /// `num_calls_terms`.
+    pub num_calls_terms: u32,
+    /// `first`: the item's `2 * num_vars + num_calls_terms` terms.
+    pub first: *const u64,
+}
+
+/// `struct BeamDebugTab_`: the debug table `BeamCodeHeader.debug` points at.
+// Port of erts/emulator/beam/beam_code.h:164-167 (BeamDebugTab), OTP-29.1.1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BeamDebugTab {
+    /// `item_count`.
+    pub item_count: u32,
+    /// `items`.
+    pub items: *const BeamDebugItem,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<BeamDebugItem>() == 24);
+    assert!(core::mem::size_of::<BeamDebugTab>() == 16);
+};

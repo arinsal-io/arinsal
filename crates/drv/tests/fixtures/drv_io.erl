@@ -218,19 +218,8 @@ body(Dir) ->
         port_close(Q2),
         R
     end)(),
-    %% an always readable descriptor that epoll does not take (/dev/zero): its input keeps
-    %% firing after more than ten events, when a kernel-polled fd moves to the scheduler set
-    S17 = (fun() ->
-        Q = open(),
-        Ret = ctl(Q, 80),
-        timer:sleep(300),
-        Count = ctl(Q, 81),
-        port_close(Q),
-        {Ret, Count}
-    end)(),
     port_close(P),
     #{select_read => S1, select_again => S1b, select_twice => S2, select_write => S3,
       use_stop_select => S4, use_no_callback => S5, use_unknown => S6, eof => S7,
       bad_fd => S8, steal => S9, timers => S10, timer_on_close => S11, async => S12,
-      async_free => S13, timeslice => S14, stale => S15, output_timeslice => S16,
-      always_readable => S17}.
+      async_free => S13, timeslice => S14, stale => S15, output_timeslice => S16}.

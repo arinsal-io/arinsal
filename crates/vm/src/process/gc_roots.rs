@@ -115,26 +115,24 @@ impl CP<'_> {
             .process()
             .self_pid()
             .filter(|&pid| crate::trace::flags(self.process(), pid) & crate::trace::GC != 0);
-        if let Some(pid) = traced
-            && self.heap().minor_falls_back_to_major()
-        {
+        if traced.is_some() && self.heap().minor_falls_back_to_major() {
             // erts traces the minor attempt that returned -1 before the major collection.
-            self.trace_gc(pid, "gc_minor_start", min_free);
-            self.trace_gc(pid, "gc_minor_end", 0);
+            self.trace_gc(arinsal_term::atoms::GC_MINOR_START, min_free);
+            self.trace_gc(arinsal_term::atoms::GC_MINOR_END, 0);
         }
         let end_tag =
             if self.heap().collection_is_major() || self.heap().minor_falls_back_to_major() {
-                "gc_major_end"
+                arinsal_term::atoms::GC_MAJOR_END
             } else {
-                "gc_minor_end"
+                arinsal_term::atoms::GC_MINOR_END
             };
-        if let Some(pid) = traced {
-            let start_tag = if end_tag == "gc_major_end" {
-                "gc_major_start"
+        if traced.is_some() {
+            let start_tag = if end_tag == arinsal_term::atoms::GC_MAJOR_END {
+                arinsal_term::atoms::GC_MAJOR_START
             } else {
-                "gc_minor_start"
+                arinsal_term::atoms::GC_MINOR_START
             };
-            self.trace_gc(pid, start_tag, min_free);
+            self.trace_gc(start_tag, min_free);
         }
         // Port of erts/emulator/beam/erl_gc.c:823-825 (garbage_collect), OTP-29.1.1: the words
         // allocated so far stay counted by call_memory after the collection resets the heap.
@@ -198,8 +196,8 @@ impl CP<'_> {
             )
         };
         drop((roots, extra_rootset));
-        if let Some(pid) = traced {
-            self.trace_gc(pid, end_tag, stats.words_reclaimed as usize);
+        if traced.is_some() {
+            self.trace_gc(end_tag, stats.words_reclaimed as usize);
         }
         crate::natives::erts_debug::after_collection(self.process(), stats.nanoseconds);
         crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), false);
@@ -230,9 +228,9 @@ impl CP<'_> {
             let traced = process
                 .self_pid()
                 .filter(|&pid| crate::trace::flags(process, pid) & crate::trace::GC != 0);
-            if let Some(pid) = traced {
-                self.trace_gc(pid, "gc_minor_start", need);
-                self.trace_gc(pid, "gc_minor_end", 0);
+            if traced.is_some() {
+                self.trace_gc(arinsal_term::atoms::GC_MINOR_START, need);
+                self.trace_gc(arinsal_term::atoms::GC_MINOR_END, 0);
             }
             return Some(self.delay_garbage_collection(need, fcalls));
         }

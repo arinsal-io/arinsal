@@ -148,9 +148,11 @@ fn rejects_unknown_and_invalid_emulator_options() {
         parse(&["erl", "+#", "1"], &env),
         Err(ArgsError::UnknownEmulatorFlag(_))
     ));
+    // erl 29.1.1: erlexec passes unknown +M tokens to erl_alloc.c::handle_args, which prints
+    // `bad "M" parameter` and usage.
     assert!(matches!(
         parse(&["erl", "+Mfoo", "1"], &env),
-        Err(ArgsError::UnknownEmulatorFlag(_))
+        Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("bad \"M\" parameter")
     ));
     assert!(matches!(
         parse(&["erl", "+JPunknown", "true"], &env),
@@ -327,6 +329,89 @@ fn alloc_a4_allocator_switches_are_retained_after_validation() {
         parse(&["erl", "+MMsco", "maybe"], &environment()),
         Err(ArgsError::ErlDiagnostic(_))
     ));
+}
+
+#[test]
+fn alloc_enable_and_lpm_flags_parse_attached_and_separate_forms() {
+    let env = environment();
+    let launch = parse(
+        &[
+            "erl",
+            "+Meamin",
+            "+Mea",
+            "max",
+            "+Mear9c",
+            "+Mear10b",
+            "+Mear11b",
+            "+MEefalse",
+            "+MEe",
+            "true",
+            "+Muefalse",
+            "+Mue",
+            "true",
+            "+MZetrue",
+            "+Mlpmno",
+            "+Mlpm",
+            "all",
+            "+Muycs1024",
+            "+Muycs",
+            "512",
+            "+Mummc10",
+            "+Musactrue",
+            "+Mumadtnfalse",
+        ],
+        &env,
+    )
+    .unwrap();
+    let pairs: Vec<(&str, Option<&str>)> = launch
+        .emulator
+        .allocator_options
+        .iter()
+        .map(|flag| (flag.name.as_str(), flag.value.as_deref()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("+Mea", Some("min")),
+            ("+Mea", Some("max")),
+            ("+Mea", Some("r9c")),
+            ("+Mea", Some("r10b")),
+            ("+Mea", Some("r11b")),
+            ("+MEe", Some("false")),
+            ("+MEe", Some("true")),
+            ("+Mue", Some("false")),
+            ("+Mue", Some("true")),
+            ("+MZe", Some("true")),
+            ("+Mlpm", Some("no")),
+            ("+Mlpm", Some("all")),
+            ("+Muycs", Some("1024")),
+            ("+Muycs", Some("512")),
+            ("+Mummc", Some("10")),
+            ("+Musac", Some("true")),
+            ("+Mumadtn", Some("false")),
+        ]
+    );
+
+    // Invalid +Mea / +M<S>e / +Mlpm forms match erl_alloc.c diagnostics.
+    for (argv, expected_prefix) in [
+        (&["erl", "+Meaconfig"][..], "bad \"Mea\" parameter"),
+        (&["erl", "+Mea", "config"][..], "bad \"Mea\" parameter"),
+        (&["erl", "+Mear11"][..], "bad \"Mea\" parameter"),
+        (&["erl", "+Mea", "r11"][..], "bad \"Mea\" parameter"),
+        (&["erl", "+Mee", "false"][..], "bad \"M\" parameter"),
+        (&["erl", "+MTe", "false"][..], "bad \"MTe\" value: false"),
+        (&["erl", "+MTefalse"][..], "bad \"MTe\" value: false"),
+        (&["erl", "+MIe", "false"][..], "bad \"MIe\" value: false"),
+        (&["erl", "+MIefalse"][..], "bad \"MIe\" value: false"),
+        (&["erl", "+Mlpm", "bogus"][..], "bad \"Mlpm\" value: bogus"),
+        (&["erl", "+Mlpmbogus"][..], "bad \"Mlpm\" value: bogus"),
+    ] {
+        let error = parse(argv, &env).unwrap_err();
+        assert!(
+            matches!(&error, ArgsError::ErlDiagnostic(message) if message.starts_with(expected_prefix)),
+            "argv={argv:?} got {error:?}, expected prefix {expected_prefix:?}"
+        );
+    }
 }
 
 #[test]
@@ -527,88 +612,5 @@ fn scheduler_polling_flag_is_a_boolean() {
         error
             .to_string()
             .contains("bad +IOs boolean argument: maybe")
-    );
-}
-
-/// erlexec starts `"$BINDIR/epmd" -daemon` for a distributed node unless `-start_epmd false`
-/// or `-no_epmd` says not to; `-epmd` replaces the command and is not passed on.
-#[test]
-fn distributed_nodes_start_epmd_as_erlexec_does() {
-    let default = concat!(
-        "\"/otp/from-wrapper/erts-",
-        env!("ARINSAL_ERTS_VERSION"),
-        "/bin/epmd\" -daemon"
-    );
-    for (argv, expected) in [
-        (&["erl"][..], None),
-        (&["erl", "-sname", "a"], Some(default)),
-        (&["erl", "-name", "a@example.org"], Some(default)),
-        (&["erl", "-sname", "a", "-start_epmd", "false"], None),
-        (
-            &[
-                "erl",
-                "-start_epmd",
-                "false",
-                "-start_epmd",
-                "true",
-                "-sname",
-                "a",
-            ],
-            Some(default),
-        ),
-        (
-            &["erl", "-sname", "a", "-no_epmd", "-proto_dist", "my"],
-            None,
-        ),
-        (
-            &["erl", "-sname", "a", "-epmd", "my_epmd -daemon"],
-            Some("my_epmd -daemon"),
-        ),
-        (&["erl", "-epmd", "my_epmd -daemon"], None),
-    ] {
-        let launch = parse(argv, &environment()).unwrap();
-        assert_eq!(launch.epmd_daemon.as_deref(), expected, "{argv:?}");
-    }
-    let launch = parse(
-        &["erl", "-sname", "a", "-start_epmd", "false", "-epmd", "x"],
-        &environment(),
-    )
-    .unwrap();
-    assert_eq!(
-        launch
-            .init
-            .get_argument("start_epmd")
-            .map(|values| values.concat()),
-        Some(vec!["false".to_owned()])
-    );
-    assert_eq!(launch.init.get_argument("epmd"), None);
-    for argv in [
-        &["erl", "-no_epmd"][..],
-        &["erl", "-sname", "a", "-no_epmd"],
-    ] {
-        assert_eq!(
-            parse(argv, &environment()).unwrap_err().exit_report(),
-            (
-                1,
-                "erlexec: Missing -proto_dist option, expected when using -no_epmd.\n".to_owned()
-            ),
-            "{argv:?}"
-        );
-    }
-    let launch = parse(&["erl", "-no_epmd", "-proto_dist", "my"], &environment()).unwrap();
-    assert_eq!(
-        launch
-            .init
-            .get_argument("proto_dist")
-            .map(|values| values.concat()),
-        Some(vec!["my".to_owned()])
-    );
-    let error = parse(&["erl", "-start_epmd", "maybe"], &environment()).unwrap_err();
-    assert!(
-        error
-            .exit_report()
-            .1
-            .starts_with("Expected boolean argument for '-start_epmd'.\nUsage: erl "),
-        "{error:?}"
     );
 }

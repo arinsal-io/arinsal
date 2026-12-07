@@ -8,6 +8,7 @@
 
 mod raw;
 
+use std::borrow::Cow;
 use std::sync::{Mutex, OnceLock};
 
 use crate::drv::Driver;
@@ -16,10 +17,8 @@ use crate::drv::io::{
     driver_list_read, driver_list_write, driver_name_atom,
 };
 use crate::{Pid, Scheduler};
-use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{
-    HeapReservation, Term, TermBuilder, from_owned, global_atoms, pflags, to_owned,
-};
+use arinsal_term::erl_term::{for_each_list_term, tuple_pair};
+use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, atoms, global_atoms, pflags};
 
 use crate::Process;
 use crate::natives::bif::erts_bif_prep_error;
@@ -33,54 +32,30 @@ fn prep_badarg(p: &mut crate::CP<'_>) -> Term {
     erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
 }
 
-fn build(p: &mut crate::CP<'_>, value: &O) -> Term {
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    match from_owned(value, &mut heap) {
-        Ok(term) => term,
-        Err(_) => prep_badarg(p),
-    }
+fn error_tuple(p: &mut crate::CP<'_>, reason: Term) -> Term {
+    let mut heap = HeapReservation::new(p.heap_mut(), 3);
+    TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::ERROR), reason)
 }
 
-fn ok_or_error(tag: &str, value: O) -> O {
-    O::Tuple(vec![O::Atom(tag.into()), value])
-}
-
-fn charlist(text: &str) -> O {
-    O::list(text.bytes().map(|b| O::Int(b as i64)).collect())
-}
-
-fn flatten_bytes(value: &O, out: &mut Vec<u8>) -> Option<()> {
-    match value {
-        O::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
-        O::Binary(bytes) => out.extend_from_slice(bytes),
-        O::Nil => {}
-        O::List { elems, tail } => {
-            for elem in elems {
-                flatten_bytes(elem, out)?;
-            }
-            match tail.as_ref() {
-                O::Nil => {}
-                O::Binary(bytes) => out.extend_from_slice(bytes),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
-/// Port of erl_bif_ddll.c:1795 (pick_list_or_atom).
+/// Port of erts/emulator/beam/erl_bif_ddll.c:1792 (pick_list_or_atom), OTP-29.1.1.
 fn pick_list_or_atom(term: Term) -> Option<Vec<u8>> {
-    let owned = to_owned(term).ok()?;
-    let mut name = match &owned {
-        O::Atom(name) if !name.is_empty() => name.as_bytes().to_vec(),
-        O::Atom(_) => return None,
-        O::List { .. } | O::Nil | O::Binary(_) => {
-            let mut bytes = Vec::new();
-            flatten_bytes(&owned, &mut bytes)?;
-            bytes
+    use arinsal_drv::erl_io_queue::{IolistToBuf, erts_iolist_size, erts_iolist_to_buf};
+    let mut name = if let Some(atom) = term.as_atom() {
+        let text = global_atoms().text(atom)?;
+        if text.is_empty() {
+            return None;
         }
-        _ => return None,
+        text.as_bytes().to_vec()
+    } else {
+        let len = erts_iolist_size(term)?;
+        let mut buf = vec![0u8; len];
+        match erts_iolist_to_buf(term, &mut buf) {
+            IolistToBuf::Ok(written) => {
+                buf.truncate(written);
+                buf
+            }
+            IolistToBuf::Overflow | IolistToBuf::TypeError => return None,
+        }
     };
     if let Some(end) = name.iter().position(|byte| *byte == 0) {
         name.truncate(end);
@@ -88,29 +63,15 @@ fn pick_list_or_atom(term: Term) -> Option<Vec<u8>> {
     Some(name)
 }
 
-fn flatten_chars(value: &O, out: &mut String) -> Option<()> {
-    match value {
-        O::Int(n) => out.push(char::from_u32(u32::try_from(*n).ok()?)?),
-        O::Binary(bytes) => out.push_str(std::str::from_utf8(bytes).ok()?),
-        O::Atom(text) => out.push_str(text),
-        O::Nil => {}
-        O::List { elems, tail } => {
-            for elem in elems {
-                flatten_chars(elem, out)?;
-            }
-            flatten_chars(tail, out)?;
-        }
-        _ => return None,
+/// `erts_convert_filename_to_encoding` (`allow_empty = 1, allow_atom = 0`) for the native
+/// filename encoding.
+// Port of erts/emulator/beam/erl_unicode.c:2057 (erts_convert_filename_to_encoding) and
+// erl_bif_ddll.c:266, OTP-29.1.1.
+fn filename(term: Term) -> Option<Vec<u8>> {
+    if term.classify() == TermKind::Bitstring {
+        return arinsal_term::erl_bits::binary_bytes(term);
     }
-    Some(())
-}
-
-/// `erts_convert_filename_to_encoding` for a UTF-8 native encoding.
-fn filename(term: Term) -> Option<String> {
-    let owned = to_owned(term).ok()?;
-    let mut out = String::new();
-    flatten_chars(&owned, &mut out)?;
-    Some(out)
+    crate::natives::erl_unicode::native_filename_bytes(term)
 }
 
 // Port of erts/emulator/beam/erl_bif_ddll.c (erts_ddll_dereference_driver), OTP-29.1.1.
@@ -239,8 +200,8 @@ fn notify_all(
     state: &mut HandleState,
     name: &[u8],
     awaiting: Awaiting,
-    kind: &'static str,
-    tag: &'static str,
+    kind: Term,
+    tag: Term,
 ) {
     let name = Term::atom(driver_name_atom(name));
     retain_procs(state, |entry| {
@@ -282,8 +243,8 @@ fn ddll_no_more_references(handle: HandlePtr) {
                 Pid::from_internal(entry.pid),
                 entry.reference,
                 name,
-                "DOWN",
-                "unloaded",
+                Term::atom(atoms::DOWN),
+                Term::atom(atoms::UNLOADED),
                 None,
             );
             false
@@ -301,9 +262,9 @@ fn ddll_no_more_references(handle: HandlePtr) {
     retain_procs(state, |entry| {
         if entry.awaiting == Awaiting::AwaitLoad {
             let (kind, tag) = if result.is_ok() {
-                ("UP", "loaded")
+                (Term::atom(atoms::UP), Term::atom(atoms::LOADED))
             } else {
-                ("DOWN", "load_failure")
+                (Term::atom(atoms::DOWN), Term::atom(atoms::LOAD_FAILURE))
             };
             notify_proc(
                 scheduler,
@@ -370,10 +331,30 @@ const ERRCODE_TAB: [(&str, i32); 9] = [
     ),
 ];
 
-fn load_error(code: i32) -> O {
-    load_error_atom(code)
-        .map(|name| O::Atom(name.into()))
-        .unwrap_or_else(|| O::Tuple(vec![O::Atom("open_error".into()), O::Int(i64::from(code))]))
+enum TryLoadError {
+    /// Immediate soft-error atom (`soft_error_term` in `erl_ddll_try_load_3`).
+    Soft(Term),
+    /// Driver loader error code (`do_build_load_error` / `build_load_error`).
+    LoadCode(i32),
+}
+
+// Port of erts/emulator/beam/erl_bif_ddll.c:1747 (build_load_error), OTP-29.1.1.
+fn build_try_load_error(p: &mut crate::CP<'_>, error: TryLoadError) -> Term {
+    match error {
+        TryLoadError::Soft(atom) => error_tuple(p, atom),
+        TryLoadError::LoadCode(code) => match load_error_atom(code) {
+            Some(name) => error_tuple(p, crate::atom_cache::put(name)),
+            None => {
+                let mut heap = HeapReservation::new(p.heap_mut(), 6);
+                let mut builder = TermBuilder::new(&mut heap);
+                let reason = builder.tuple2(
+                    Term::atom(atoms::OPEN_ERROR),
+                    Term::small(i64::from(code)).expect("driver error code fits a small"),
+                );
+                builder.tuple2(Term::atom(atoms::ERROR), reason)
+            }
+        },
+    }
 }
 
 fn load_error_atom(code: i32) -> Option<&'static str> {
@@ -389,13 +370,11 @@ fn notify_proc(
     to: Pid,
     reference: u64,
     name: Term,
-    kind: &str,
-    tag: &str,
+    kind: Term,
+    tag: Term,
     error: Option<i32>,
 ) {
-    let from = Term::atom(arinsal_term::atoms::SYSTEM);
-    let kind = crate::atom_cache::put(kind);
-    let tag = crate::atom_cache::put(tag);
+    let from = Term::atom(atoms::SYSTEM);
     let error = error.map(|code| (code, load_error_atom(code).map(crate::atom_cache::put)));
     let name_words = arinsal_term::size_object(name);
     let words =
@@ -413,7 +392,7 @@ fn notify_proc(
                 let tag = if let Some((code, atom)) = error {
                     let error = atom.unwrap_or_else(|| {
                         builder.tuple2(
-                            crate::atom_cache::put("open_error"),
+                            Term::atom(atoms::OPEN_ERROR),
                             Term::small(i64::from(code)).expect("driver error code fits a small"),
                         )
                     });
@@ -421,13 +400,7 @@ fn notify_proc(
                 } else {
                     tag
                 };
-                builder.tuple5(
-                    kind,
-                    reference,
-                    Term::atom(arinsal_term::atoms::DRIVER),
-                    name,
-                    tag,
-                )
+                builder.tuple5(kind, reference, Term::atom(atoms::DRIVER), name, tag)
             },
             |node, locks| {
                 let _ = scheduler.erts_queue_message(receiver, locks, node);
@@ -447,58 +420,62 @@ fn kill_ports(handle: HandlePtr) {
 
 /// Port of erl_bif_ddll.c:178 (erl_ddll_try_load_3).
 pub(crate) fn try_load(p: &mut crate::CP<'_>, [path, name, options]: [Term; 3]) -> Term {
-    let Ok(options) = to_owned(options) else {
-        return prep_badarg(p);
-    };
+    const DRIVER_OPTIONS: Term = Term::atom(atoms::DRIVER_OPTIONS);
+    const KILL_PORTS: Term = Term::atom(atoms::KILL_PORTS);
+    const MONITOR: Term = Term::atom(atoms::MONITOR);
+    const RELOAD: Term = Term::atom(atoms::RELOAD);
+    const PENDING_DRIVER: Term = Term::atom(atoms::PENDING_DRIVER);
+    const PENDING: Term = Term::atom(atoms::PENDING);
+
     let mut flags = 0;
     let mut monitor = 0u8;
     let mut reload = 0u8;
-    let (elems, tail) = match &options {
-        O::Nil => (&[][..], &O::Nil),
-        O::List { elems, tail } => (elems.as_slice(), tail.as_ref()),
-        _ => return prep_badarg(p),
-    };
-    if *tail != O::Nil {
-        return prep_badarg(p);
-    }
-    for option in elems {
-        let O::Tuple(pair) = option else {
-            return prep_badarg(p);
-        };
-        let [O::Atom(key), value] = pair.as_slice() else {
-            return prep_badarg(p);
-        };
-        match (key.as_str(), value) {
-            ("driver_options", value) => {
-                let (items, tail) = match value {
-                    O::Nil => (&[][..], &O::Nil),
-                    O::List { elems, tail } => (elems.as_slice(), tail.as_ref()),
-                    _ => return prep_badarg(p),
-                };
-                if *tail != O::Nil {
-                    return prep_badarg(p);
+    if for_each_list_term(options, |option| {
+        let (key, value) = tuple_pair(option).ok_or(())?;
+        if key == DRIVER_OPTIONS {
+            for_each_list_term(value, |item| {
+                if item != KILL_PORTS {
+                    return Err(());
                 }
-                for item in items {
-                    if *item != O::Atom("kill_ports".into()) {
-                        return prep_badarg(p);
-                    }
-                    flags |= FL_KILL_PORTS;
-                }
+                flags |= FL_KILL_PORTS;
+                Ok(())
+            })
+            .map_err(|_| ())
+        } else if key == MONITOR {
+            if value == PENDING_DRIVER {
+                monitor = 1;
+            } else if value == PENDING {
+                monitor = 2;
+            } else {
+                return Err(());
             }
-            ("monitor", O::Atom(v)) if v == "pending_driver" => monitor = 1,
-            ("monitor", O::Atom(v)) if v == "pending" => monitor = 2,
-            ("reload", O::Atom(v)) if v == "pending_driver" => reload = 1,
-            ("reload", O::Atom(v)) if v == "pending" => reload = 2,
-            _ => return prep_badarg(p),
+            Ok(())
+        } else if key == RELOAD {
+            if value == PENDING_DRIVER {
+                reload = 1;
+            } else if value == PENDING {
+                reload = 2;
+            } else {
+                return Err(());
+            }
+            Ok(())
+        } else {
+            Err(())
         }
+    })
+    .is_err()
+    {
+        return prep_badarg(p);
     }
     let Some(name) = pick_list_or_atom(name) else {
         return prep_badarg(p);
     };
-    let Some(dir) = filename(path) else {
+    let Some(mut path) = filename(path) else {
         return prep_badarg(p);
     };
-    let mut path = dir.trim_end_matches(['/', '\\']).as_bytes().to_vec();
+    while path.last().is_some_and(|&b| b == b'/' || b == b'\\') {
+        path.pop();
+    }
     path.push(b'/');
     path.extend_from_slice(&name);
     let scheduler = crate::erl_process::erts_scheduler();
@@ -520,7 +497,7 @@ pub(crate) fn try_load(p: &mut crate::CP<'_>, [path, name, options]: [Term; 3]) 
         Err(error) => {
             drop(list);
             p.process().erts_proc_lock_main();
-            return build(p, &ok_or_error("error", error));
+            return build_try_load_error(p, error);
         }
     };
     if kill {
@@ -554,43 +531,44 @@ fn try_load_locked(
     flags: u32,
     reload: u8,
     monitor: &mut u8,
-) -> Result<(HandlePtr, O, bool), O> {
-    let soft = |tag: &str| O::Atom(tag.into());
+) -> Result<(HandlePtr, Term, bool), TryLoadError> {
     let Some(driver) = list.find(|driver| driver.name_bytes() == name) else {
         if reload != 0 {
-            return Err(soft("not_loaded"));
+            return Err(TryLoadError::Soft(Term::atom(atoms::NOT_LOADED)));
         }
         // Port of erl_bif_ddll.c:1573 (load_driver_entry).
         let handle = DeHandle::alloc();
         if let Err(code) = list.do_load_driver_entry(handle, path, name) {
             raw::free_handle(handle);
-            return Err(load_error(code));
+            return Err(TryLoadError::LoadCode(code));
         }
         let state = list.state_mut(handle);
         state.flags = flags;
         add_proc(state, pid, Awaiting::Loaded, false);
         handle.first_reference();
         *monitor = 0;
-        return Ok((handle, soft("loaded"), false));
+        return Ok((handle, Term::atom(atoms::LOADED), false));
     };
     let Some(handle) = driver.handle() else {
-        return Err(soft("linked_in_driver"));
+        return Err(TryLoadError::Soft(Term::atom(atoms::LINKED_IN_DRIVER)));
     };
     let state = list.state_mut(handle);
     match state.status {
         Status::Ok => {
             let is_last = is_last_user(state, pid);
             if reload == 1 && !is_last {
-                return Err(soft("pending_process"));
+                return Err(TryLoadError::Soft(Term::atom(atoms::PENDING_PROCESS)));
             }
             if reload != 0 {
                 if state.flags & FL_CONSISTENT_MASK != flags & FL_CONSISTENT_MASK {
-                    return Err(soft("inconsistent"));
+                    return Err(TryLoadError::Soft(Term::atom(atoms::INCONSISTENT)));
                 }
                 let Some(old) = remove_proc_entry(state, |entry| {
                     entry.pid == pid && entry.awaiting == Awaiting::Loaded
                 }) else {
-                    return Err(soft("not_loaded_by_this_process"));
+                    return Err(TryLoadError::Soft(Term::atom(
+                        atoms::NOT_LOADED_BY_THIS_PROCESS,
+                    )));
                 };
                 dereference_driver(scheduler, handle);
                 drop(old);
@@ -598,13 +576,13 @@ fn try_load_locked(
                 // Port of erl_bif_ddll.c (set_driver_reloading), OTP-29.1.1.
                 add_proc(state, pid, Awaiting::Loaded, true);
                 state.status = Status::Reload;
-                state.reload = Some((path.to_owned(), name.to_owned(), flags));
+                state.reload = Some((path.to_vec(), name.to_vec(), flags));
                 Ok((
                     handle,
-                    soft(if reload == 1 {
-                        "pending_driver"
+                    Term::atom(if reload == 1 {
+                        atoms::PENDING_DRIVER
                     } else {
-                        "pending_process"
+                        atoms::PENDING_PROCESS
                     }),
                     state.flags & FL_KILL_PORTS != 0,
                 ))
@@ -612,22 +590,24 @@ fn try_load_locked(
                 if state.full_path.as_deref() != Some(path)
                     || state.flags & FL_CONSISTENT_MASK != flags & FL_CONSISTENT_MASK
                 {
-                    return Err(soft("inconsistent"));
+                    return Err(TryLoadError::Soft(Term::atom(atoms::INCONSISTENT)));
                 }
                 add_proc(state, pid, Awaiting::Loaded, false);
                 handle.reference();
                 *monitor = 0;
-                Ok((handle, soft("already_loaded"), false))
+                Ok((handle, Term::atom(atoms::ALREADY_LOADED), false))
             }
         }
         Status::Unload | Status::ForceUnload => {
             if reload != 0 {
-                return Err(soft("not_loaded_by_this_process"));
+                return Err(TryLoadError::Soft(Term::atom(
+                    atoms::NOT_LOADED_BY_THIS_PROCESS,
+                )));
             }
             if state.full_path.as_deref() != Some(path)
                 || state.flags & FL_CONSISTENT_MASK != flags & FL_CONSISTENT_MASK
             {
-                return Err(soft("inconsistent"));
+                return Err(TryLoadError::Soft(Term::atom(atoms::INCONSISTENT)));
             }
             state.status = Status::Ok;
             notify_all(
@@ -635,29 +615,29 @@ fn try_load_locked(
                 state,
                 name,
                 Awaiting::AwaitUnload,
-                "UP",
-                "unload_cancelled",
+                Term::atom(atoms::UP),
+                Term::atom(atoms::UNLOAD_CANCELLED),
             );
             add_proc(state, pid, Awaiting::Loaded, false);
             handle.reference();
             *monitor = 0;
-            Ok((handle, soft("already_loaded"), false))
+            Ok((handle, Term::atom(atoms::ALREADY_LOADED), false))
         }
         Status::Reload | Status::ForceReload => {
             if reload != 0 {
-                return Err(soft("pending_reload"));
+                return Err(TryLoadError::Soft(Term::atom(atoms::PENDING_RELOAD)));
             }
             let (reload_path, _, reload_flags) = state.reload.as_ref().expect("reload target");
             if reload_path != path
                 || reload_flags & FL_CONSISTENT_MASK != flags & FL_CONSISTENT_MASK
             {
-                return Err(soft("inconsistent"));
+                return Err(TryLoadError::Soft(Term::atom(atoms::INCONSISTENT)));
             }
             add_proc(state, pid, Awaiting::Loaded, true);
             *monitor += 1;
-            Ok((handle, soft("pending_driver"), false))
+            Ok((handle, Term::atom(atoms::PENDING_DRIVER), false))
         }
-        Status::Permanent => Err(soft("permanent")),
+        Status::Permanent => Err(TryLoadError::Soft(Term::atom(atoms::PERMANENT))),
     }
 }
 
@@ -676,14 +656,13 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
     let pid = p.process().pid().into();
     let mut list = driver_list_write();
     let result = (|| {
-        let soft = |tag: &str| O::Atom(tag.into());
         let driver = list
             .find(|driver| driver.name_bytes() == name)
-            .ok_or_else(|| soft("not_loaded"))?;
-        let handle = driver.handle().ok_or_else(|| soft("linked_in_driver"))?;
+            .ok_or(Term::atom(atoms::NOT_LOADED))?;
+        let handle = driver.handle().ok_or(Term::atom(atoms::LINKED_IN_DRIVER))?;
         let state = list.state_mut(handle);
         if state.status == Status::Permanent {
-            return Err(soft("permanent"));
+            return Err(Term::atom(atoms::PERMANENT));
         }
         if state.flags & FL_KILL_PORTS != 0 {
             kill = 1;
@@ -692,14 +671,14 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
             entry.pid == pid && entry.awaiting == Awaiting::Loaded
         }) {
             None if num_procs(state, Awaiting::Loaded) > 0 => {
-                return Err(soft("not_loaded_by_this_process"));
+                return Err(Term::atom(atoms::NOT_LOADED_BY_THIS_PROCESS));
             }
             Some(entry) if !entry.dereferenced => dereference_driver(scheduler, handle),
             _ => {}
         }
         let ok_term = if num_procs(state, Awaiting::Loaded) > 0 {
             monitor -= 1;
-            "pending_process"
+            Term::atom(atoms::PENDING_PROCESS)
         } else {
             if matches!(state.status, Status::Reload | Status::ForceReload) {
                 notify_all(
@@ -707,8 +686,8 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
                     state,
                     driver.name_bytes(),
                     Awaiting::AwaitLoad,
-                    "DOWN",
-                    "load_cancelled",
+                    Term::atom(atoms::DOWN),
+                    Term::atom(atoms::LOAD_CANCELLED),
                 );
                 state.reload = None;
             }
@@ -716,16 +695,16 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
                 kill += 1;
             }
             state.status = Status::Unload;
-            "pending_driver"
+            Term::atom(atoms::PENDING_DRIVER)
         };
-        Ok((handle, soft(ok_term)))
+        Ok((handle, ok_term))
     })();
     let (handle, ok_term) = match result {
         Ok(outcome) => outcome,
         Err(error) => {
             drop(list);
             p.process().erts_proc_lock_main();
-            return build(p, &ok_or_error("error", error));
+            return error_tuple(p, error);
         }
     };
     if kill > 1 {
@@ -758,50 +737,46 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
 
 // Port of erl_bif_ddll.c (erl_ddll_try_unload_2), OTP-29.1.1.
 fn unload_options([name, options]: [Term; 2]) -> Option<(Vec<u8>, i32, i32)> {
-    let options = to_owned(options).ok()?;
+    const KILL_PORTS: Term = Term::atom(atoms::KILL_PORTS);
+    const MONITOR: Term = Term::atom(atoms::MONITOR);
+    const PENDING_DRIVER: Term = Term::atom(atoms::PENDING_DRIVER);
+    const PENDING: Term = Term::atom(atoms::PENDING);
+
     let mut kill = 0;
     let mut monitor: i32 = 0;
-    let (elems, tail) = match &options {
-        O::Nil => (&[][..], &O::Nil),
-        O::List { elems, tail } => (elems.as_slice(), tail.as_ref()),
-        _ => return None,
-    };
-    if *tail != O::Nil {
-        return None;
-    }
-    for option in elems {
-        match option {
-            O::Atom(a) if a == "kill_ports" => kill = 1,
-            O::Tuple(pair) => match pair.as_slice() {
-                [O::Atom(k), O::Atom(v)] if k == "monitor" && v == "pending_driver" => monitor = 1,
-                [O::Atom(k), O::Atom(v)] if k == "monitor" && v == "pending" => monitor = 2,
-                _ => return None,
-            },
-            _ => return None,
+    for_each_list_term(options, |option| {
+        if option == KILL_PORTS {
+            kill = 1;
+            return Ok(());
         }
-    }
+        let (key, value) = tuple_pair(option).ok_or(())?;
+        if key != MONITOR {
+            return Err(());
+        }
+        if value == PENDING_DRIVER {
+            monitor = 1;
+        } else if value == PENDING {
+            monitor = 2;
+        } else {
+            return Err(());
+        }
+        Ok(())
+    })
+    .ok()?;
     let name = pick_list_or_atom(name)?;
     Some((name, kill, monitor))
 }
 
 // Port of erl_bif_ddll.c (erl_ddll_try_load_3, erl_ddll_try_unload_2), OTP-29.1.1.
-fn load_result(p: &mut crate::CP<'_>, ok_term: O, reference: Option<Term>) -> Term {
+fn load_result(p: &mut crate::CP<'_>, ok_term: Term, reference: Option<Term>) -> Term {
     match reference {
-        None => build(p, &ok_or_error("ok", ok_term)),
+        None => {
+            let mut heap = HeapReservation::new(p.heap_mut(), 3);
+            TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::OK), ok_term)
+        }
         Some(reference) => {
-            let ok_term = build(p, &ok_term);
-            if ok_term == Term::NON_VALUE {
-                return Term::NON_VALUE;
-            }
-            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-            match TermBuilder::new(&mut heap).tuple(&[
-                Term::atom(arinsal_term::atoms::OK),
-                ok_term,
-                reference,
-            ]) {
-                Ok(tuple) => tuple,
-                Err(_) => prep_badarg(p),
-            }
+            let mut heap = HeapReservation::new(p.heap_mut(), 4);
+            TermBuilder::new(&mut heap).tuple3(Term::atom(atoms::OK), ok_term, reference)
         }
     }
 }
@@ -835,86 +810,83 @@ pub(crate) fn loaded_drivers(p: &mut crate::CP<'_>) -> Term {
 
 /// Port of erl_bif_ddll.c:694 (erl_ddll_info_2).
 pub(crate) fn info(p: &mut crate::CP<'_>, [name, item]: [Term; 2]) -> Term {
+    const PROCESSES: Term = Term::atom(atoms::PROCESSES);
+    const AWAITING_LOAD: Term = Term::atom(atoms::AWAITING_LOAD);
+    const AWAITING_UNLOAD: Term = Term::atom(atoms::AWAITING_UNLOAD);
+    const DRIVER_OPTIONS: Term = Term::atom(atoms::DRIVER_OPTIONS);
+    const PORT_COUNT: Term = Term::atom(atoms::PORT_COUNT);
+    const LINKED_IN_DRIVER: Term = Term::atom(atoms::LINKED_IN_DRIVER);
+    const PERMANENT: Term = Term::atom(atoms::PERMANENT);
+
     let Some(name) = pick_list_or_atom(name) else {
         return prep_badarg(p);
     };
-    let Some(item) = item
-        .as_atom()
-        .and_then(|a| global_atoms().text(a).map(|s| s.to_string()))
-    else {
+    if !item.is_atom() {
+        return prep_badarg(p);
+    }
+    let list = driver_list_write();
+    let Some(driver) = list.find(|driver| driver.name_bytes() == name) else {
         return prep_badarg(p);
     };
-    let value = {
-        let list = driver_list_write();
-        let Some(driver) = list.find(|driver| driver.name_bytes() == name) else {
-            return prep_badarg(p);
-        };
-        let handle = driver.handle();
-        let state = handle.map(|handle| list.state(handle));
-        let permanent = state.is_some_and(|state| state.status == Status::Permanent);
-        let filter = match item.as_str() {
-            "processes" => Awaiting::Loaded,
-            "awaiting_load" => Awaiting::AwaitLoad,
-            "awaiting_unload" => Awaiting::AwaitUnload,
-            "driver_options" => {
-                let value = match state {
-                    None => O::Atom("linked_in_driver".into()),
-                    Some(h) if h.flags & FL_CONSISTENT_MASK & FL_KILL_PORTS != 0 => {
-                        O::list(vec![O::Atom("kill_ports".into())])
-                    }
-                    Some(_) => O::Nil,
-                };
-                return build(p, &value);
-            }
-            "port_count" => {
-                let value = match handle {
-                    None => O::Atom("linked_in_driver".into()),
-                    Some(_) if permanent => O::Atom("permanent".into()),
-                    Some(h) => O::Int(i64::from(h.port_count())),
-                };
-                return build(p, &value);
-            }
-            "linked_in_driver" => {
-                return Term::atom(if handle.is_none() {
-                    arinsal_term::atoms::TRUE
-                } else {
-                    arinsal_term::atoms::FALSE
-                });
-            }
-            "permanent" => {
-                return Term::atom(if permanent {
-                    arinsal_term::atoms::TRUE
-                } else {
-                    arinsal_term::atoms::FALSE
-                });
-            }
-            _ => return prep_badarg(p),
-        };
-        match state {
-            None => O::Atom("linked_in_driver".into()),
-            Some(_) if permanent => O::Atom("permanent".into()),
-            Some(h) => {
-                // Port of erl_bif_ddll.c:1830 (build_proc_info).
-                let mut info: Vec<(Term, i64)> = Vec::new();
-                for entry in proc_entries(h) {
-                    let status = if entry.awaiting == Awaiting::AwaitUnloadOnly {
-                        Awaiting::AwaitUnload
-                    } else {
-                        entry.awaiting
-                    };
-                    if status != filter {
-                        continue;
-                    }
-                    match info.iter_mut().find(|(pid, _)| *pid == entry.pid) {
-                        Some((_, count)) => *count += 1,
-                        None => info.push((entry.pid, 1)),
-                    }
+    let handle = driver.handle();
+    let state = handle.map(|handle| list.state(handle));
+    let permanent = state.is_some_and(|state| state.status == Status::Permanent);
+    let filter = match item {
+        PROCESSES => Awaiting::Loaded,
+        AWAITING_LOAD => Awaiting::AwaitLoad,
+        AWAITING_UNLOAD => Awaiting::AwaitUnload,
+        DRIVER_OPTIONS => {
+            return match state {
+                None => LINKED_IN_DRIVER,
+                Some(h) if h.flags & FL_CONSISTENT_MASK & FL_KILL_PORTS != 0 => {
+                    let mut heap = HeapReservation::new(p.heap_mut(), 2);
+                    TermBuilder::new(&mut heap).cons(Term::atom(atoms::KILL_PORTS), Term::NIL)
                 }
-                return pid_counts(p, &info);
-            }
+                Some(_) => Term::NIL,
+            };
         }
+        PORT_COUNT => {
+            return match handle {
+                None => LINKED_IN_DRIVER,
+                Some(_) if permanent => PERMANENT,
+                Some(h) => Term::make_small(i64::from(h.port_count())),
+            };
+        }
+        LINKED_IN_DRIVER => {
+            return Term::atom(if handle.is_none() {
+                atoms::TRUE
+            } else {
+                atoms::FALSE
+            });
+        }
+        PERMANENT => {
+            return Term::atom(if permanent { atoms::TRUE } else { atoms::FALSE });
+        }
+        _ => return prep_badarg(p),
     };
-    build(p, &value)
+    match state {
+        None => LINKED_IN_DRIVER,
+        Some(_) if permanent => PERMANENT,
+        Some(h) => {
+            // Port of erl_bif_ddll.c:1830 (build_proc_info).
+            let mut info: Vec<(Term, i64)> = Vec::new();
+            for entry in proc_entries(h) {
+                let status = if entry.awaiting == Awaiting::AwaitUnloadOnly {
+                    Awaiting::AwaitUnload
+                } else {
+                    entry.awaiting
+                };
+                if status != filter {
+                    continue;
+                }
+                match info.iter_mut().find(|(pid, _)| *pid == entry.pid) {
+                    Some((_, count)) => *count += 1,
+                    None => info.push((entry.pid, 1)),
+                }
+            }
+            pid_counts(p, &info)
+        }
+    }
 }
 
 fn pid_counts(p: &mut crate::CP<'_>, items: &[(Term, i64)]) -> Term {
@@ -935,29 +907,23 @@ fn pid_counts(p: &mut crate::CP<'_>, items: &[(Term, i64)]) -> Term {
 /// Port of erl_bif_ddll.c:884 (erts_ddll_monitor_driver), with notify_when_loaded
 /// and notify_when_unloaded (erl_bif_ddll.c:1219-1300).
 pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> Term {
-    if kind != Term::atom(arinsal_term::atoms::DRIVER) {
+    const LOADED: Term = Term::atom(atoms::LOADED);
+    const UNLOADED: Term = Term::atom(atoms::UNLOADED);
+    const UNLOADED_ONLY: Term = Term::atom(atoms::UNLOADED_ONLY);
+
+    if kind != Term::atom(atoms::DRIVER) {
         return prep_badarg(p);
     }
-    let Ok(description) = to_owned(description) else {
+    let Some((name_term, what)) = tuple_pair(description) else {
         return prep_badarg(p);
     };
-    let O::Tuple(pair) = &description else {
-        return prep_badarg(p);
-    };
-    let [name_owned, what] = pair.as_slice() else {
-        return prep_badarg(p);
-    };
-    let name_term = build(p, name_owned);
-    if name_term == Term::NON_VALUE {
-        return Term::NON_VALUE;
-    }
     let Some(name) = pick_list_or_atom(name_term) else {
         return prep_badarg(p);
     };
     let flag = match what {
-        O::Atom(a) if a == "loaded" => Awaiting::AwaitLoad,
-        O::Atom(a) if a == "unloaded" => Awaiting::AwaitUnload,
-        O::Atom(a) if a == "unloaded_only" => Awaiting::AwaitUnloadOnly,
+        LOADED => Awaiting::AwaitLoad,
+        UNLOADED => Awaiting::AwaitUnload,
+        UNLOADED_ONLY => Awaiting::AwaitUnloadOnly,
         _ => return prep_badarg(p),
     };
     let c_p = p.proc_ptr();
@@ -966,15 +932,17 @@ pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> 
     let mut list = driver_list_write();
     let driver = list.find(|driver| driver.name_bytes() == name);
     let (kind, tag) = match driver.as_ref().map(|driver| driver.handle()) {
-        None => ("DOWN", "unloaded"),
-        Some(None) => ("UP", "permanent"),
+        None => (Term::atom(atoms::DOWN), Term::atom(atoms::UNLOADED)),
+        Some(None) => (Term::atom(atoms::UP), Term::atom(atoms::PERMANENT)),
         Some(Some(handle)) => {
             let state = list.state_mut(handle);
             match (flag, state.status) {
-                (_, Status::Permanent) => ("UP", "permanent"),
-                (Awaiting::AwaitLoad, Status::Ok) => ("UP", "loaded"),
+                (_, Status::Permanent) => (Term::atom(atoms::UP), Term::atom(atoms::PERMANENT)),
+                (Awaiting::AwaitLoad, Status::Ok) => {
+                    (Term::atom(atoms::UP), Term::atom(atoms::LOADED))
+                }
                 (Awaiting::AwaitLoad, Status::Unload | Status::ForceUnload) => {
-                    ("DOWN", "load_cancelled")
+                    (Term::atom(atoms::DOWN), Term::atom(atoms::LOAD_CANCELLED))
                 }
                 _ => {
                     p.heap_mut().set_flag(pflags::F_USING_DDLL, true);
@@ -999,7 +967,7 @@ pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> 
 pub(crate) fn demonitor(p: &mut crate::CP<'_>, reference: Term) -> Term {
     let Some(numbers) = reference.local_ref_numbers() else {
         return if reference.is_magic_ref() {
-            Term::atom(arinsal_term::atoms::TRUE)
+            Term::atom(atoms::TRUE)
         } else {
             prep_badarg(p)
         };
@@ -1029,56 +997,65 @@ pub(crate) fn demonitor(p: &mut crate::CP<'_>, reference: Term) -> Term {
         drop(list);
         p.process().erts_proc_lock_main();
     }
-    Term::atom(arinsal_term::atoms::TRUE)
+    Term::atom(atoms::TRUE)
 }
 
 /// Port of erl_bif_ddll.c:813 (erl_ddll_format_error_int_1).
 pub(crate) fn format_error(p: &mut crate::CP<'_>, code: Term) -> Term {
-    let Ok(owned) = to_owned(code) else {
-        return prep_badarg(p);
-    };
-    let message = match &owned {
-        O::Atom(key) => match key.as_str() {
-            "inconsistent" => {
-                "Driver name and/or driver options are inconsistent with currently loaded driver"
-                    .to_owned()
-            }
-            "linked_in_driver" => {
-                "Driver is statically linked and cannot be loaded/unloaded".to_owned()
-            }
-            "permanent" => "DDLL driver is permanent an cannot be unloaded/loaded".to_owned(),
-            "not_loaded" => "DDLL driver is not loaded".to_owned(),
-            "not_loaded_by_this_process" => "DDLL driver was not loaded by this process".to_owned(),
-            "not_pending" => "DDLL load not pending for this driver name".to_owned(),
-            "already_loaded" => "DDLL driver is already loaded successfully".to_owned(),
-            "pending_reload" => "Driver reloading is already pending".to_owned(),
-            "pending_process" => {
-                "Driver is loaded by others when attempting option {reload, pending_driver}"
-                    .to_owned()
-            }
-            other => {
+    const INCONSISTENT: Term = Term::atom(atoms::INCONSISTENT);
+    const LINKED_IN_DRIVER: Term = Term::atom(atoms::LINKED_IN_DRIVER);
+    const PERMANENT: Term = Term::atom(atoms::PERMANENT);
+    const NOT_LOADED: Term = Term::atom(atoms::NOT_LOADED);
+    const NOT_LOADED_BY_THIS_PROCESS: Term = Term::atom(atoms::NOT_LOADED_BY_THIS_PROCESS);
+    const NOT_PENDING: Term = Term::atom(atoms::NOT_PENDING);
+    const ALREADY_LOADED: Term = Term::atom(atoms::ALREADY_LOADED);
+    const PENDING_RELOAD: Term = Term::atom(atoms::PENDING_RELOAD);
+    const PENDING_PROCESS: Term = Term::atom(atoms::PENDING_PROCESS);
+
+    let message: Cow<'static, str> = match code {
+        INCONSISTENT => Cow::Borrowed(
+            "Driver name and/or driver options are inconsistent with currently loaded driver",
+        ),
+        LINKED_IN_DRIVER => {
+            Cow::Borrowed("Driver is statically linked and cannot be loaded/unloaded")
+        }
+        PERMANENT => Cow::Borrowed("DDLL driver is permanent an cannot be unloaded/loaded"),
+        NOT_LOADED => Cow::Borrowed("DDLL driver is not loaded"),
+        NOT_LOADED_BY_THIS_PROCESS => Cow::Borrowed("DDLL driver was not loaded by this process"),
+        NOT_PENDING => Cow::Borrowed("DDLL load not pending for this driver name"),
+        ALREADY_LOADED => Cow::Borrowed("DDLL driver is already loaded successfully"),
+        PENDING_RELOAD => Cow::Borrowed("Driver reloading is already pending"),
+        PENDING_PROCESS => Cow::Borrowed(
+            "Driver is loaded by others when attempting option {reload, pending_driver}",
+        ),
+        _ => {
+            // Port of erl_bif_ddll.c:1722 (errdesc_to_code), OTP-29.1.1.
+            let errint = if let Some(atom) = code.as_atom() {
+                let Some(text) = global_atoms().text(atom) else {
+                    return prep_badarg(p);
+                };
                 let Some(code) = ERRCODE_TAB
                     .iter()
-                    .find(|(name, _)| *name == other)
+                    .find(|(name, _)| *name == text)
                     .map(|(_, code)| *code)
                 else {
                     return prep_badarg(p);
                 };
-                crate::drv::ddll_error(code)
-            }
-        },
-        O::Tuple(items) => match items.as_slice() {
-            [O::Atom(tag), O::Int(code)] if tag == "open_error" => {
-                let Ok(code) = i32::try_from(*code) else {
+                code
+            } else if let Some((tag, code_term)) = tuple_pair(code)
+                && tag == Term::atom(atoms::OPEN_ERROR)
+            {
+                let Some(code) = code_term.as_small().and_then(|n| i32::try_from(n).ok()) else {
                     return prep_badarg(p);
                 };
-                crate::drv::ddll_error(code)
-            }
-            _ => return prep_badarg(p),
-        },
-        _ => return prep_badarg(p),
+                code
+            } else {
+                return prep_badarg(p);
+            };
+            Cow::Owned(crate::drv::ddll_error(errint))
+        }
     };
-    build(p, &charlist(&message))
+    text_term(p, &message)
 }
 
 /// Port of erl_bif_ddll.c:958 (erts_ddll_proc_dead).
@@ -1111,8 +1088,8 @@ pub(crate) fn proc_dead(scheduler: &Scheduler, c_p: &crate::Process) {
                         state,
                         driver.name_bytes(),
                         Awaiting::AwaitLoad,
-                        "DOWN",
-                        "load_cancelled",
+                        Term::atom(atoms::DOWN),
+                        Term::atom(atoms::LOAD_CANCELLED),
                     );
                     state.reload = None;
                 }
@@ -1185,8 +1162,8 @@ pub(crate) fn lock_driver(scheduler: &Scheduler, driver: &Driver) -> bool {
             state,
             driver.name_bytes(),
             awaiting,
-            "UP",
-            "permanent",
+            Term::atom(atoms::UP),
+            Term::atom(atoms::PERMANENT),
         );
     }
     retain_procs(state, |_| false);
@@ -1205,7 +1182,7 @@ fn taint_list() -> &'static Mutex<Vec<String>> {
 pub(crate) fn add_taint(name: &str) {
     let mut taints = taint_list().lock().unwrap();
     if !taints.iter().any(|known| known == name) {
-        taints.push(name.to_owned());
+        taints.push(name.to_string());
     }
 }
 
@@ -1215,13 +1192,27 @@ pub(crate) fn taints() -> Vec<String> {
 }
 
 /// `system_info(taints)` as an atom list.
+// Port of erts/emulator/beam/erl_nif.c:4492 (erts_nif_taints), OTP-29.1.1.
 pub(crate) fn taint_term(p: &mut crate::CP<'_>) -> Term {
-    let list = O::list(taints().into_iter().map(O::Atom).collect());
-    build(p, &list)
+    let taints = taints();
+    let mut heap = HeapReservation::new(p.heap_mut(), 2 * taints.len());
+    let mut builder = TermBuilder::new(&mut heap);
+    let mut list = Term::NIL;
+    for name in taints.iter().rev() {
+        list = builder.cons(crate::atom_cache::put(name), list);
+    }
+    list
 }
 
-/// A string as an Erlang list of bytes.
+/// A string as an Erlang list of bytes (`erts_bld_string_n`).
+// Port of erts/emulator/beam/utils.c (erts_bld_string_n), OTP-29.1.1.
 pub(crate) fn text_term(p: &mut crate::CP<'_>, text: &str) -> Term {
-    let list = O::list(text.bytes().map(|b| O::Int(i64::from(b))).collect());
-    build(p, &list)
+    let bytes = text.as_bytes();
+    let mut heap = HeapReservation::new(p.heap_mut(), 2 * bytes.len());
+    let mut builder = TermBuilder::new(&mut heap);
+    let mut list = Term::NIL;
+    for &byte in bytes.iter().rev() {
+        list = builder.cons(Term::make_small(i64::from(byte)), list);
+    }
+    list
 }

@@ -4,7 +4,7 @@
 pub(crate) mod raw;
 
 use crate::Pid;
-use arinsal_etf::{AtomCache, OwnedTerm};
+use arinsal_etf::AtomCache;
 use arinsal_external::EncodeError;
 use arinsal_external::dist::{
     DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, DsigEncode, DsigEncodeResult, ErtsAtomCache,
@@ -320,11 +320,50 @@ const NODES_MON_DOWN_REASON: i64 = 1 << 2;
 const NODES_MON_INFO_MAP: i64 = 1 << 3;
 const NODES_MON_CONN_ID: i64 = 1 << 4;
 
-#[derive(Clone, Debug)]
-pub(crate) struct NodesMonitorEvent {
-    pub(crate) pid: Pid,
-    pub(crate) key: Term,
-    pub(crate) message: OwnedTerm,
+/// Heap words required for a flatmap with `size` entries (`0..=32`).
+// Port of erts/emulator/beam/erl_map.c:673 (erts_map_from_ks_and_vs), OTP-29.1.1.
+#[inline]
+pub(crate) const fn info_map_words(size: usize) -> usize {
+    if size == 0 { 3 } else { 4 + 2 * size }
+}
+
+/// Build a small flatmap directly in `info_map_words(pairs.len())` reserved heap words
+/// (`0 <= pairs.len() <= 32`, unique keys).
+// Port of erts/emulator/beam/erl_map.c:673 (erts_map_from_ks_and_vs), OTP-29.1.1.
+pub(crate) fn bld_info_map<H: arinsal_term::HeapAlloc + ?Sized>(
+    builder: &mut arinsal_term::TermBuilder<'_, H>,
+    pairs: &mut [(Term, Term)],
+) -> Term {
+    // Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
+    const MAP_HEADER_FLATMAP: u64 = 0x12c;
+    let n = pairs.len();
+    debug_assert!(n <= 32);
+    if n == 0 {
+        let mut block = builder.reserve_boxed_words(3, 0);
+        block.write_header(MAP_HEADER_FLATMAP);
+        block.write_header(0);
+        block.write_term(arinsal_term::global_empty_tuple());
+        return block.finish();
+    }
+    pairs.sort_by(|a, b| arinsal_term::flat_key_cmp(a.0, b.0).cmp(&0));
+    debug_assert!(
+        pairs
+            .windows(2)
+            .all(|w| arinsal_term::flat_key_cmp(w[0].0, w[1].0) < 0)
+    );
+    let mut block = builder.reserve_boxed_words(4 + 2 * n, 0);
+    block.write_header((n as u64) << 6);
+    for &(key, _) in pairs.iter() {
+        block.write_term(key);
+    }
+    let key_tuple = block.term_at(0);
+    block.write_header(MAP_HEADER_FLATMAP);
+    block.write_header(n as u64);
+    block.write_term(key_tuple);
+    for &(_, value) in pairs.iter() {
+        block.write_term(value);
+    }
+    block.finish_at(n + 1)
 }
 
 /// Install or remove an origin monitor keyed by the node monitor options word.
@@ -340,40 +379,44 @@ pub(crate) fn erts_monitor_nodes(p: &mut crate::CP<'_>, on: Term, options: Term)
     };
     let mut opts = 0;
     if options != Term::NIL {
+        let Ok(map) = arinsal_maps::checked_map(options) else {
+            return badarg(p);
+        };
         opts = NODES_MON_INFO_MAP;
-        let mut count = 0;
-        for (name, value) in [
-            ("list", NODES_MON_INFO_MAP),
-            ("connection_id", NODES_MON_CONN_ID),
-            ("node_type", NODES_MON_VISIBLE | NODES_MON_HIDDEN),
-            ("nodedown_reason", NODES_MON_DOWN_REASON),
-        ] {
-            let Ok(option) = arinsal_maps::get(options, crate::atom_cache::put(name)) else {
+        let mut no_opts = 0;
+        if let Some(option) = map.get(Term::atom(atoms::LIST)) {
+            if option != Term::atom(atoms::TRUE) {
                 return badarg(p);
-            };
-            let Some(option) = option else {
-                continue;
-            };
-            count += 1;
-            match (name, option.as_atom()) {
-                ("list", Some(atoms::TRUE)) => opts &= !value,
-                ("node_type", Some(atom)) => {
-                    if atom == crate::atom_cache::put("visible").as_atom().expect("atom") {
-                        opts |= NODES_MON_VISIBLE;
-                    } else if atom == crate::atom_cache::put("hidden").as_atom().expect("atom") {
-                        opts |= NODES_MON_HIDDEN;
-                    } else if atom == crate::atom_cache::put("all").as_atom().expect("atom") {
-                        opts |= value;
-                    } else {
-                        return badarg(p);
-                    }
-                }
-                ("connection_id" | "nodedown_reason", Some(atoms::TRUE)) => opts |= value,
-                ("connection_id" | "nodedown_reason", Some(atoms::FALSE)) => {}
+            }
+            opts &= !NODES_MON_INFO_MAP;
+            no_opts += 1;
+        }
+        if let Some(option) = map.get(Term::atom(atoms::CONNECTION_ID)) {
+            match option.as_atom() {
+                Some(atoms::TRUE) => opts |= NODES_MON_CONN_ID,
+                Some(atoms::FALSE) => {}
                 _ => return badarg(p),
             }
+            no_opts += 1;
         }
-        if arinsal_maps::size(options).ok() != Some(count) {
+        if let Some(option) = map.get(Term::atom(atoms::NODE_TYPE)) {
+            match option.as_atom() {
+                Some(atoms::VISIBLE) => opts |= NODES_MON_VISIBLE,
+                Some(atoms::HIDDEN) => opts |= NODES_MON_HIDDEN,
+                Some(atoms::ALL) => opts |= NODES_MON_VISIBLE | NODES_MON_HIDDEN,
+                _ => return badarg(p),
+            }
+            no_opts += 1;
+        }
+        if let Some(option) = map.get(Term::atom(atoms::NODEDOWN_REASON)) {
+            match option.as_atom() {
+                Some(atoms::TRUE) => opts |= NODES_MON_DOWN_REASON,
+                Some(atoms::FALSE) => {}
+                _ => return badarg(p),
+            }
+            no_opts += 1;
+        }
+        if no_opts != map.size() {
             return badarg(p);
         }
     }
@@ -473,10 +516,6 @@ fn dist_entry_name(sysname: arinsal_term::Atom) -> String {
         .text(sysname)
         .expect("dist_table keys are atoms in the global atom table")
         .to_owned()
-}
-
-pub(crate) fn dist_entry_name_text(sysname: arinsal_term::Atom) -> String {
-    dist_entry_name(sysname)
 }
 
 /// `erts_find_or_insert_dist_entry`: atom lookup, write-lock insertion on miss, then one ref.
@@ -581,9 +620,9 @@ static IS_ALIVE: AtomicBool = AtomicBool::new(false);
 /// goes not-alive when it drops to zero.
 static NO_NODES: AtomicI64 = AtomicI64::new(0);
 
-/// `nodedown.reason` (dist.c): the reason `erts_do_net_exits` of `net_kernel` leaves for
-/// `set_node_not_alive`, which reports it with the nodedown message of this node.
-static NODEDOWN_REASON: Mutex<Option<String>> = Mutex::new(None);
+/// `nodedown` (dist.c): the reason and backing heap fragment `erts_do_net_exits` of `net_kernel`
+/// leaves for `set_node_not_alive`, which reports it with the nodedown message of this node.
+static NODEDOWN: Mutex<Option<arinsal_term::message::HeapFragmentTerm>> = Mutex::new(None);
 
 /// Makes `name` the local node of the node table and publishes it as `erts_this_node`. The
 /// caller holds the thread-progress block, so no thread reads the identity while it changes.
@@ -615,34 +654,42 @@ pub(crate) fn dec_no_nodes() {
     scheduler.erts_schedule_misc_aux_work(ix, move || set_node_not_alive(scheduler));
 }
 
-/// Remember the nodedown reason of this node (`nodedown.reason`).
-pub(crate) fn set_nodedown_reason(reason: &str) {
-    *NODEDOWN_REASON
+/// Remember the nodedown reason of this node (`nodedown.reason` / `nodedown.bp`).
+// Port of erts/emulator/beam/dist.c:1007-1019 (erts_do_net_exits), OTP-29.1.1.
+pub(crate) fn set_nodedown_reason(reason: Term) {
+    *NODEDOWN
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.to_owned());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(arinsal_term::message::HeapFragmentTerm::new(reason));
 }
 
 /// Port of erts/emulator/beam/dist.c:854 (set_node_not_alive), OTP-29.1.1: the node goes back
 /// to `nonode@nohost` under the thread-progress block and its nodes monitors get nodedown.
 fn set_node_not_alive(scheduler: &crate::Scheduler) {
-    let nodename = this_node().0.to_owned();
+    let nodename = Term::atom(arinsal_term::this_node().0);
+    let mut saved = None;
     scheduler.with_thread_progress_blocked(|| {
         debug_assert_eq!(NO_NODES.load(Ordering::Acquire), 0);
         set_this_node("nonode@nohost".into(), 0);
         set_alive(false);
-        let reason = NODEDOWN_REASON
+        saved = NODEDOWN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let events = NodeTables::nodes_monitor_events(
-            "nodedown",
-            &nodename,
-            u32::MAX,
-            true,
-            reason.as_deref().map(OwnedTerm::atom),
+        let reason = saved.as_ref().map_or(
+            Term::atom(arinsal_term::atoms::CONNECTION_CLOSED),
+            arinsal_term::message::HeapFragmentTerm::term,
         );
-        crate::dist::send_nodes_monitor_events(events);
+        send_nodes_mon_msgs(
+            Term::atom(arinsal_term::atoms::NODEDOWN),
+            nodename,
+            u32::MAX,
+            Term::atom(arinsal_term::atoms::VISIBLE),
+            reason,
+        );
     });
+    // Port of dist.c:870-871: free `nodedown.bp` after unblocking thread progress.
+    drop(saved);
 }
 
 pub(crate) fn lock() -> NodeTablesGuard {
@@ -862,94 +909,205 @@ impl NodeTables {
         entry.pending_out.clear();
         entry.mld = mld;
     }
+}
 
-    /// Build nodeup/nodedown notifications for subscriptions matching this connection.
-    /// Port of erts/emulator/beam/dist.c:7040-7090 (`send_nodes_mon_msgs`), OTP-29.1.1.
-    pub(crate) fn nodes_monitor_events(
-        what: &str,
-        node: &str,
-        connection_id: u32,
-        visible: bool,
-        reason: Option<OwnedTerm>,
-    ) -> Vec<NodesMonitorEvent> {
-        let node_type = if visible { "visible" } else { "hidden" };
-        let node_term = OwnedTerm::Atom(node.to_owned());
-        let monitors = raw::lock_nodes_monitors()
-            .iter()
-            .map(|monitor| {
-                let pid = Pid::from_internal(monitor.other());
-                let key = monitor.nodes_monitor_key();
-                (pid, key)
-            })
-            .collect::<Vec<_>>();
-        monitors
-            .into_iter()
-            .filter_map(|(pid, key)| {
-                let opts = key.as_small().expect("node monitor options");
-                let node_types = opts & (NODES_MON_VISIBLE | NODES_MON_HIDDEN);
-                if visible {
-                    if node_types != 0 && node_types & NODES_MON_VISIBLE == 0 {
-                        return None;
-                    }
-                } else if node_types & NODES_MON_HIDDEN == 0 {
-                    return None;
-                }
-                let event = if opts == 0 {
-                    OwnedTerm::Tuple(vec![OwnedTerm::atom(what), node_term.clone()])
-                } else {
-                    let mut info = Vec::new();
-                    if node_types != 0 {
-                        info.push((OwnedTerm::atom("node_type"), OwnedTerm::atom(node_type)));
-                    }
-                    if what == "nodedown" && opts & NODES_MON_DOWN_REASON != 0 {
-                        info.push((
-                            OwnedTerm::atom("nodedown_reason"),
-                            reason
-                                .clone()
-                                .unwrap_or_else(|| OwnedTerm::atom("connection_closed")),
-                        ));
-                    }
-                    let info = if opts & NODES_MON_INFO_MAP != 0 {
-                        if opts & NODES_MON_CONN_ID != 0 {
-                            info.push((
-                                OwnedTerm::atom("connection_id"),
-                                if connection_id == u32::MAX {
-                                    OwnedTerm::atom("undefined")
-                                } else {
-                                    OwnedTerm::Int(i64::from(connection_id))
-                                },
-                            ));
-                        }
-                        OwnedTerm::Map(info)
-                    } else {
-                        if opts & NODES_MON_CONN_ID != 0 {
-                            info.push((
-                                OwnedTerm::atom("connection_id"),
-                                if connection_id == u32::MAX {
-                                    OwnedTerm::atom("undefined")
-                                } else {
-                                    OwnedTerm::Int(i64::from(connection_id))
-                                },
-                            ));
-                        }
-                        OwnedTerm::List {
-                            elems: info
-                                .into_iter()
-                                .rev()
-                                .map(|(key, value)| OwnedTerm::Tuple(vec![key, value]))
-                                .collect(),
-                            tail: Box::new(OwnedTerm::Nil),
-                        }
-                    };
-                    OwnedTerm::Tuple(vec![OwnedTerm::atom(what), node_term.clone(), info])
-                };
-                Some(NodesMonitorEvent {
-                    pid,
-                    key,
-                    message: event,
-                })
-            })
-            .collect()
+/// Parameters of one `nodeup`/`nodedown` notification shared across all matching subscribers.
+// Port of erts/emulator/beam/dist.c:6908 (send_nodes_mon_msgs), OTP-29.1.1.
+#[derive(Clone, Copy)]
+struct NodesMonMsg {
+    what: Term,
+    node: Term,
+    cid: Term,
+    node_type: Term,
+    reason: Term,
+    reason_size: usize,
+}
+
+impl NodesMonMsg {
+    /// Exact heap word count for one subscriber's `opts`, or `None` when filtered out.
+    // Port of erts/emulator/beam/dist.c:6960-7080 (send_nodes_mon_msgs), OTP-29.1.1.
+    fn words(&self, opts: i64) -> Option<usize> {
+        use arinsal_term::atoms;
+        let node_types = opts & (NODES_MON_VISIBLE | NODES_MON_HIDDEN);
+        if opts == 0 {
+            if self.node_type != Term::atom(atoms::VISIBLE) {
+                return None;
+            }
+            return Some(3);
+        }
+        if self.node_type == Term::atom(atoms::HIDDEN) {
+            if opts & NODES_MON_HIDDEN == 0 {
+                return None;
+            }
+        } else {
+            debug_assert_eq!(self.node_type, Term::atom(atoms::VISIBLE));
+            if node_types != 0 && opts & NODES_MON_VISIBLE == 0 {
+                return None;
+            }
+        }
+        let include_conn_id = opts & NODES_MON_CONN_ID != 0;
+        let include_node_type = node_types != 0;
+        let include_down_reason =
+            self.what == Term::atom(atoms::NODEDOWN) && (opts & NODES_MON_DOWN_REASON != 0);
+        let reason_words = if include_down_reason {
+            self.reason_size
+        } else {
+            0
+        };
+        let info_words = if opts & NODES_MON_INFO_MAP != 0 {
+            let map_size = usize::from(include_conn_id)
+                + usize::from(include_node_type)
+                + usize::from(include_down_reason);
+            info_map_words(map_size)
+        } else {
+            let items = usize::from(include_node_type)
+                + usize::from(include_down_reason)
+                + usize::from(include_conn_id);
+            items * 5
+        };
+        Some(4 + info_words + reason_words)
+    }
+
+    /// Build the notification directly into `dst` within the word budget returned by [`Self::words`].
+    // Port of erts/emulator/beam/dist.c:6994-7080 (send_nodes_mon_msgs), OTP-29.1.1.
+    fn build<H: arinsal_term::HeapAlloc + ?Sized>(&self, dst: &mut H, opts: i64) -> Term {
+        use arinsal_term::atoms;
+        if opts == 0 {
+            let mut builder = arinsal_term::TermBuilder::new(dst);
+            return builder.tuple2(self.what, self.node);
+        }
+        let include_conn_id = opts & NODES_MON_CONN_ID != 0;
+        let include_node_type = opts & (NODES_MON_VISIBLE | NODES_MON_HIDDEN) != 0;
+        let include_down_reason =
+            self.what == Term::atom(atoms::NODEDOWN) && (opts & NODES_MON_DOWN_REASON != 0);
+        let reason_copy = if include_down_reason {
+            arinsal_term::copy_struct(self.reason, dst, self.reason_size)
+        } else {
+            Term::NIL
+        };
+        let mut builder = arinsal_term::TermBuilder::new(dst);
+        let info = if opts & NODES_MON_INFO_MAP != 0 {
+            let mut pairs = [(Term::NIL, Term::NIL); 3];
+            let mut len = 0;
+            if include_conn_id {
+                pairs[len] = (Term::atom(atoms::CONNECTION_ID), self.cid);
+                len += 1;
+            }
+            if include_node_type {
+                pairs[len] = (Term::atom(atoms::NODE_TYPE), self.node_type);
+                len += 1;
+            }
+            if include_down_reason {
+                pairs[len] = (Term::atom(atoms::NODEDOWN_REASON), reason_copy);
+                len += 1;
+            }
+            bld_info_map(&mut builder, &mut pairs[..len])
+        } else {
+            // Order matches dist.c:7041-7075: node_type, then nodedown_reason, then connection_id.
+            let mut info = Term::NIL;
+            if include_node_type {
+                let tup = builder.tuple2(Term::atom(atoms::NODE_TYPE), self.node_type);
+                info = builder.cons(tup, info);
+            }
+            if include_down_reason {
+                let tup = builder.tuple2(Term::atom(atoms::NODEDOWN_REASON), reason_copy);
+                info = builder.cons(tup, info);
+            }
+            if include_conn_id {
+                let tup = builder.tuple2(Term::atom(atoms::CONNECTION_ID), self.cid);
+                info = builder.cons(tup, info);
+            }
+            info
+        };
+        builder.tuple3(self.what, self.node, info)
+    }
+}
+
+/// Send nodeup/nodedown notifications for subscriptions matching this connection.
+///
+/// Sizes each message in one pass, allocates its combined `OP_PERSISTENT_MON_MSG` signal and
+/// inline heap fragment (`erts_alloc_message`), builds directly into that fragment, and queues
+/// it via `proc_queue_signal` (`erts_proc_sig_send_monitor_nodes_msg`).
+// Port of erts/emulator/beam/dist.c:6908-7098 (send_nodes_mon_msgs) and
+// erts/emulator/beam/erl_proc_sig_queue.c:2487 (erts_proc_sig_send_monitor_nodes_msg), OTP-29.1.1.
+pub(crate) fn send_nodes_mon_msgs(
+    what: Term,
+    node: Term,
+    connection_id: u32,
+    node_type: Term,
+    reason: Term,
+) {
+    use arinsal_term::atoms;
+    debug_assert!(what.is_immed());
+    debug_assert!(node.is_immed());
+    debug_assert!(node_type.is_immed());
+
+    let reason_size = if reason.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(reason)
+    };
+    let monitors = {
+        let guard = raw::lock_nodes_monitors();
+        let mut snapshot = Vec::new();
+        for monitor in guard.iter() {
+            snapshot.push((
+                Pid::from_internal(monitor.other()),
+                monitor.nodes_monitor_key(),
+            ));
+        }
+        snapshot
+    };
+    if monitors.is_empty() {
+        return;
+    }
+    let cid = if connection_id == u32::MAX {
+        Term::atom(atoms::UNDEFINED)
+    } else {
+        Term::make_small(i64::from(connection_id))
+    };
+    let spec = NodesMonMsg {
+        what,
+        node,
+        cid,
+        node_type,
+        reason,
+        reason_size,
+    };
+    let from = Term::atom(atoms::SYSTEM);
+    for (pid, key) in monitors {
+        let opts = key.as_small().expect("node monitor options");
+        let Some(words) = spec.words(opts) else {
+            continue;
+        };
+        let signal = crate::Signal::PersistentMonitorMessage {
+            kind: crate::monitor_link::node_type::MONITOR_NODES,
+            key,
+            message: Term::NIL,
+        };
+        let mut msg_node = crate::plain_event_node_with_fragment(signal, words);
+        // erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg):
+        // `ERL_MESSAGE_FROM(mp) = am_system`.
+        msg_node.set_from(from);
+        let message = {
+            let mut frag = msg_node
+                .heap_fragment()
+                .expect("node monitor message fragment");
+            spec.build(&mut frag, opts)
+        };
+        msg_node.payload = crate::Signal::PersistentMonitorMessage {
+            kind: crate::monitor_link::node_type::MONITOR_NODES,
+            key,
+            message,
+        };
+        let _ = crate::proc_queue_signal(
+            None,
+            from,
+            pid,
+            msg_node,
+            true,
+            arinsal_term::message::sigtag::OP_PERSISTENT_MON_MSG,
+        );
     }
 }
 
@@ -1152,5 +1310,133 @@ mod tests {
         assert_eq!(mld.unwrap().connection_id, id);
         assert_eq!(entry("b@host").lock().state, ConnState::Idle);
         assert!(abort_pending("a@host", id, eref).is_none());
+    }
+
+    #[test]
+    fn saved_reason_and_nodes_mon_msg_exact_sizing_and_layout() {
+        use super::{
+            NODES_MON_CONN_ID, NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_INFO_MAP,
+            NODES_MON_VISIBLE, NodesMonMsg,
+        };
+        use arinsal_term::{Term, TermBuilder, atoms, message::HeapFragmentTerm};
+
+        setup(-1);
+        let node = Term::atom(arinsal_term::global_atoms().intern("peer@host").unwrap());
+        let nodeup = Term::atom(atoms::NODEUP);
+        let nodedown = Term::atom(atoms::NODEDOWN);
+        let visible = Term::atom(atoms::VISIBLE);
+        let hidden = Term::atom(atoms::HIDDEN);
+
+        // Compound boxed reason survives dropping its source heap.
+        let saved = {
+            let mut src = arinsal_term::VecHeap::new();
+            let mut b = TermBuilder::new(&mut src);
+            let list = b.cons(Term::make_small(1), Term::NIL);
+            let inner = b.tuple2(Term::atom(atoms::NORMAL), list);
+            HeapFragmentTerm::new(inner)
+        };
+        let reason_size = arinsal_term::size_object(saved.term());
+        assert!(reason_size > 0);
+
+        // 1. opts == 0: filters hidden, builds 2-tuple {nodeup, Node} for visible.
+        let up_hidden = NodesMonMsg {
+            what: nodeup,
+            node,
+            cid: Term::atom(atoms::UNDEFINED),
+            node_type: hidden,
+            reason: Term::NIL,
+            reason_size: 0,
+        };
+        let up_visible = NodesMonMsg {
+            node_type: visible,
+            ..up_hidden
+        };
+        assert_eq!(up_hidden.words(0), None);
+        let words = up_visible.words(0).unwrap();
+        assert_eq!(words, 3);
+        let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
+        let msg = up_visible.build(&mut frag.fragment_mut(), 0);
+        assert_eq!(arinsal_term::size_object(msg), words);
+        let tup = arinsal_term::raw::Tuple2::try_from(msg).unwrap().pair();
+        assert_eq!(tup, (nodeup, node));
+
+        // 2. Empty info map on nodeup (#{}).
+        let opts_empty_map = NODES_MON_INFO_MAP | NODES_MON_DOWN_REASON;
+        let words = up_visible.words(opts_empty_map).unwrap();
+        let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
+        let msg = up_visible.build(&mut frag.fragment_mut(), opts_empty_map);
+        assert_eq!(arinsal_term::size_object(msg), words);
+        let tup = arinsal_term::raw::Tuple::try_from(msg).unwrap();
+        assert_eq!(tup.arity(), 3);
+        assert_eq!(tup.get(0), Some(nodeup));
+        assert_eq!(tup.get(1), Some(node));
+        let map = arinsal_maps::checked_map(tup.get(2).unwrap()).unwrap();
+        assert_eq!(map.size(), 0);
+
+        // 3. Full info map on nodedown with compound reason + numeric connection_id.
+        let opts_full_map = NODES_MON_INFO_MAP
+            | NODES_MON_VISIBLE
+            | NODES_MON_HIDDEN
+            | NODES_MON_DOWN_REASON
+            | NODES_MON_CONN_ID;
+        let cid = Term::make_small(42);
+        let down_hidden = NodesMonMsg {
+            what: nodedown,
+            node,
+            cid,
+            node_type: hidden,
+            reason: saved.term(),
+            reason_size,
+        };
+        let words = down_hidden.words(opts_full_map).unwrap();
+        let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
+        let msg = down_hidden.build(&mut frag.fragment_mut(), opts_full_map);
+        assert_eq!(arinsal_term::size_object(msg), words);
+        let tup = arinsal_term::raw::Tuple::try_from(msg).unwrap();
+        let map = arinsal_maps::checked_map(tup.get(2).unwrap()).unwrap();
+        assert_eq!(map.size(), 3);
+        assert_eq!(map.get(Term::atom(atoms::CONNECTION_ID)), Some(cid));
+        assert_eq!(map.get(Term::atom(atoms::NODE_TYPE)), Some(hidden));
+        assert!(arinsal_term::exact_eq(
+            map.get(Term::atom(atoms::NODEDOWN_REASON)).unwrap(),
+            saved.term()
+        ));
+
+        // 4. Full info list on nodedown: order matches dist.c:7041-7075
+        //    [{connection_id, undefined}, {nodedown_reason, Reason}, {node_type, visible}].
+        let opts_full_list = NODES_MON_VISIBLE | NODES_MON_DOWN_REASON | NODES_MON_CONN_ID;
+        assert_eq!(down_hidden.words(opts_full_list), None);
+        let down_visible = NodesMonMsg {
+            cid: Term::atom(atoms::UNDEFINED),
+            node_type: visible,
+            ..down_hidden
+        };
+        let words = down_visible.words(opts_full_list).unwrap();
+        let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
+        let msg = down_visible.build(&mut frag.fragment_mut(), opts_full_list);
+        assert_eq!(arinsal_term::size_object(msg), words);
+        let tup = arinsal_term::raw::Tuple::try_from(msg).unwrap();
+        let mut list = tup.get(2).unwrap();
+        let mut items = Vec::new();
+        while let Some(cell) = arinsal_term::raw::Cons::list_val(list) {
+            items.push(
+                arinsal_term::raw::Tuple2::try_from(cell.head())
+                    .unwrap()
+                    .pair(),
+            );
+            list = cell.tail();
+        }
+        assert_eq!(list, Term::NIL);
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0],
+            (
+                Term::atom(atoms::CONNECTION_ID),
+                Term::atom(atoms::UNDEFINED)
+            )
+        );
+        assert_eq!(items[1].0, Term::atom(atoms::NODEDOWN_REASON));
+        assert!(arinsal_term::exact_eq(items[1].1, saved.term()));
+        assert_eq!(items[2], (Term::atom(atoms::NODE_TYPE), visible));
     }
 }

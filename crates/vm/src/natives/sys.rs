@@ -1298,9 +1298,10 @@ pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
         "loaded" => {
             let mut dump = String::new();
             let ix = crate::code_ix::erts_active_code_ix();
-            for instance in crate::module::modules(ix).filter_map(crate::module::Module::curr) {
+            for module in crate::module::modules(ix).filter(|module| module.curr().is_some()) {
                 use std::fmt::Write as _;
-                let _ = writeln!(dump, "{}", instance.code().module.name);
+                let name = global_atoms().text(module.module).unwrap_or_default();
+                let _ = writeln!(dump, "{name}");
             }
             dump
         }
@@ -1383,7 +1384,12 @@ fn allocator_reply_spec(
 fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     alloc_atoms::note_allocator_catalog();
     let active = arinsal_args::active_allocator_options();
-    let (amcbf, rmcbf, mcs, lock_memory, ycs, mmc, sac) = allocator_global_settings(&active.flags);
+    let (amcbf, rmcbf, mcs, _lock_memory, ycs, mmc, sac) = allocator_global_settings(&active.flags);
+    let lock_memory = if arinsal_alloc::typed::lock_all_physical_memory() {
+        "all"
+    } else {
+        "no"
+    };
     let stat = arinsal_alloc::sys_alloc_stat();
     let mmap_opts = arinsal_alloc::mmap::default_mapper().info_options();
     let schedulers = active
@@ -1391,26 +1397,6 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         .and_then(|count| usize::try_from(count).ok())
         .filter(|count| *count > 0)
         .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-
-    let mut names = vec![
-        "sys_alloc",
-        "temp_alloc",
-        "sl_alloc",
-        "std_alloc",
-        "ll_alloc",
-        "eheap_alloc",
-        "ets_alloc",
-        "fix_alloc",
-        "literal_alloc",
-        "binary_alloc",
-        "driver_alloc",
-        "mseg_alloc",
-        "sys_aligned_alloc",
-        "literal_mmap",
-    ];
-    if arinsal_alloc::typed::instance_count("test_alloc").is_some() {
-        names.insert(11, "test_alloc");
-    }
 
     const ALLOC_UTIL_NAMES: [&str; 10] = [
         "temp_alloc",
@@ -1425,14 +1411,42 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         "driver_alloc",
     ];
     let mut util_specs = Vec::with_capacity(ALLOC_UTIL_NAMES.len());
+    let mut use_mseg = false;
     for name in ALLOC_UTIL_NAMES {
         if let Some(mut spec) = default_allocator(name, schedulers) {
             apply_allocator_overrides(&mut spec, name, &active.flags, schedulers);
+            spec.enabled = arinsal_alloc::typed::allocator_is_enabled(name);
+            if spec.enabled {
+                use_mseg = true;
+            }
             util_specs.push((name, spec));
         }
     }
     let mut test = default_allocator("test_alloc", schedulers).unwrap();
     apply_allocator_overrides(&mut test, "test_alloc", &active.flags, schedulers);
+    test.enabled = arinsal_alloc::typed::allocator_is_enabled("test_alloc");
+    if test.enabled {
+        use_mseg = true;
+    }
+
+    // Port of erts/emulator/beam/erl_alloc.c:3010-3027 (`features`), OTP-29.1.1.
+    let mut names = Vec::with_capacity(15);
+    if arinsal_alloc::typed::allocator_is_enabled("sys_alloc") {
+        names.push("sys_alloc");
+    }
+    for (name, spec) in &util_specs {
+        if spec.enabled {
+            names.push(*name);
+        }
+    }
+    if test.enabled {
+        names.push("test_alloc");
+    }
+    if use_mseg {
+        names.push("mseg_alloc");
+    }
+    names.push("sys_aligned_alloc");
+    names.push("literal_mmap");
     let glibc_version = allocator_glibc_version();
 
     // Pass 1: exact heap size, as erts_allocator_options does with szp.
@@ -1441,20 +1455,26 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         hsz += 4 + sint_words(major) + sint_words(minor);
     }
     hsz += 2 * names.len(); // features list
-    // settings list entries: sys_alloc + util_specs + test_alloc + mseg_alloc + alloc_util
+    // settings list entries: sys_alloc + util_specs + test_alloc + [mseg_alloc] + alloc_util
     // + erts_mmap + lock_physical_memory
-    let settings_count = 6 + util_specs.len();
+    let settings_count = 5 + usize::from(use_mseg) + util_specs.len();
     hsz += 5 * settings_count;
     hsz += sys_alloc_options_size(&stat);
     for (_, spec) in &util_specs {
-        hsz += allocator_options_size(spec, true, None);
+        hsz += if spec.enabled {
+            allocator_options_size(spec, true, None)
+        } else {
+            5 // [{e, false}]
+        };
     }
     hsz += if test.enabled {
         allocator_options_size(&test, true, None)
     } else {
         5 // [{e, false}]
     };
-    hsz += 15 + sint_words(amcbf) + sint_words(rmcbf) + sint_words(mcs); // mseg_alloc
+    if use_mseg {
+        hsz += 15 + sint_words(amcbf) + sint_words(rmcbf) + sint_words(mcs); // mseg_alloc
+    }
     hsz += 15 + uint_words(mmc) + sint_words(ycs); // alloc_util
     hsz += mmap_options_size(&mmap_opts);
 
@@ -1483,31 +1503,33 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         au_term,
         settings,
     );
-    let mseg_term = {
-        let mut list = Term::NIL;
-        let mcs_term = builder.int_from_i64(mcs);
-        list = bld_kv_cons(&mut builder, crate::atom_cache::put("mcs"), mcs_term, list);
-        let rmcbf_term = builder.int_from_i64(rmcbf);
-        list = bld_kv_cons(
+    if use_mseg {
+        let mseg_term = {
+            let mut list = Term::NIL;
+            let mcs_term = builder.int_from_i64(mcs);
+            list = bld_kv_cons(&mut builder, crate::atom_cache::put("mcs"), mcs_term, list);
+            let rmcbf_term = builder.int_from_i64(rmcbf);
+            list = bld_kv_cons(
+                &mut builder,
+                crate::atom_cache::put("rmcbf"),
+                rmcbf_term,
+                list,
+            );
+            let amcbf_term = builder.int_from_i64(amcbf);
+            bld_kv_cons(
+                &mut builder,
+                crate::atom_cache::put("amcbf"),
+                amcbf_term,
+                list,
+            )
+        };
+        settings = bld_kv_cons(
             &mut builder,
-            crate::atom_cache::put("rmcbf"),
-            rmcbf_term,
-            list,
+            crate::atom_cache::put("mseg_alloc"),
+            mseg_term,
+            settings,
         );
-        let amcbf_term = builder.int_from_i64(amcbf);
-        bld_kv_cons(
-            &mut builder,
-            crate::atom_cache::put("amcbf"),
-            amcbf_term,
-            list,
-        )
-    };
-    settings = bld_kv_cons(
-        &mut builder,
-        crate::atom_cache::put("mseg_alloc"),
-        mseg_term,
-        settings,
-    );
+    }
     let test_term = if test.enabled {
         bld_allocator_options(&mut builder, &test, true, None)
     } else {
@@ -1525,7 +1547,16 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         settings,
     );
     for (name, spec) in util_specs.iter().rev() {
-        let opts = bld_allocator_options(&mut builder, spec, true, None);
+        let opts = if spec.enabled {
+            bld_allocator_options(&mut builder, spec, true, None)
+        } else {
+            bld_kv_cons(
+                &mut builder,
+                crate::atom_cache::put("e"),
+                Term::atom(arinsal_term::atoms::FALSE),
+                Term::NIL,
+            )
+        };
         settings = bld_kv_cons(&mut builder, crate::atom_cache::put(name), opts, settings);
     }
     let sys_term = bld_sys_alloc_options(&mut builder, &stat);
@@ -2786,14 +2817,10 @@ fn erts_alloc_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
     if !ALLOCATORS.contains(&allocator) {
         return erts_bif_prep_error(p, EXC_BADARG);
     }
-    // Only alloc_util allocators accept dynamic parameters, and only `sbct`.
+    // Only enabled alloc_util allocators accept dynamic parameters, and only `sbct`.
     // Port of erts/emulator/beam/erl_alloc.c:3445 (`erts_alloc_set_dyn_param`), OTP-29.1.1.
-    let schedulers = arinsal_alloc::cpuinfo::default_schedulers().0;
-    let configured = arinsal_args::active_allocator_options();
-    let enabled = default_allocator(allocator, schedulers).is_some_and(|mut spec| {
-        apply_allocator_overrides(&mut spec, allocator, &configured.flags, schedulers);
-        spec.enabled
-    });
+    let enabled = arinsal_alloc::typed::allocator_info_entry(allocator)
+        .is_some_and(|info| info.enabled && info.alloc_util);
     if !enabled || parameter != "sbct" {
         return Term::atom(arinsal_term::atoms::NOTSUP);
     }
@@ -3397,50 +3424,41 @@ fn small(value: i64) -> Term {
 
 fn check_io_info(p: &mut crate::CP<'_>) -> Term {
     // Port of erts_check_io_info in erts/emulator/sys/common/erl_check_io.c:2675,
-    // OTP-29.1.1. The fallback entry is `erts_poll_info_flbk` of the fallback set (select on
-    // Darwin, poll on Linux) with no poll threads and no active descriptors.
-    let flbk = crate::erl_poll::erts_poll_info_flbk();
+    // OTP-29.1.1. The fallback and scheduler sets are part of OTP's Mac layout.
     #[cfg(target_os = "macos")]
     let entries = [
         (
-            "select",
-            "false",
-            flbk.memory_size,
-            "true",
-            "false",
-            "false",
-            "true",
-            0,
-            flbk.poll_set_size,
-            flbk.pending_updates,
+            "select", "false", 13_536, "true", "false", "false", "true", 0, 2,
         ),
         (
-            "kqueue", "kqueue", 56, "false", "false", "true", "false", 0, 1, 0,
+            "kqueue", "kqueue", 56, "false", "false", "true", "false", 0, 1,
         ),
         (
-            "kqueue", "kqueue", 65_592, "false", "false", "true", "false", 1, 1, 0,
+            "kqueue", "kqueue", 65_592, "false", "false", "true", "false", 1, 1,
         ),
     ];
     // Linux layout of OTP 29.1.1 (poll fallback set, epoll set, epoll scheduler set).
+    // Fallback `memory_size` is `erts_poll_info`: sizeof(ErtsPollSet) + grown arrays.
+    #[cfg(not(target_os = "macos"))]
+    let fallback_memory = crate::erl_poll::fallback_poll_memory_size();
     #[cfg(not(target_os = "macos"))]
     let entries = [
         (
             "poll",
             "false",
-            flbk.memory_size,
+            fallback_memory,
             "true",
             "false",
             "false",
             "true",
             0,
-            flbk.poll_set_size,
-            flbk.pending_updates,
+            1,
         ),
         (
-            "epoll", "epoll", 56u64, "false", "false", "true", "false", 0, 1, 0,
+            "epoll", "epoll", 56u64, "false", "false", "true", "false", 0, 1,
         ),
         (
-            "epoll", "epoll", 65_592u64, "false", "false", "true", "false", 1, 2, 0,
+            "epoll", "epoll", 65_592u64, "false", "false", "true", "false", 1, 2,
         ),
     ];
     let mut sets = Vec::with_capacity(entries.len());
@@ -3448,18 +3466,7 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Term {
     let scheduler_polling = crate::check_io::erts_sched_poll_enabled();
     for (
         index,
-        (
-            primary,
-            kernel_poll,
-            memory,
-            lazy,
-            batch,
-            concurrent,
-            fallback,
-            poll_threads,
-            set_size,
-            pending_updates,
-        ),
+        (primary, kernel_poll, memory, lazy, batch, concurrent, fallback, poll_threads, set_size),
     ) in entries.into_iter().enumerate()
     {
         if index == 1 && !scheduler_polling {
@@ -3470,9 +3477,9 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Term {
             ("primary", crate::atom_cache::put(primary)),
             ("kernel_poll", crate::atom_cache::put(kernel_poll)),
             ("memory_size", non_neg(p, memory)),
-            ("total_poll_set_size", non_neg(p, set_size)),
+            ("total_poll_set_size", small(set_size)),
             ("lazy_updates", crate::atom_cache::put(lazy)),
-            ("pending_updates", non_neg(p, pending_updates)),
+            ("pending_updates", small(0)),
             ("batch_updates", crate::atom_cache::put(batch)),
             ("concurrent_updates", crate::atom_cache::put(concurrent)),
             ("fallback", crate::atom_cache::put(fallback)),
@@ -4214,6 +4221,133 @@ mod tests {
             startup_term(&arinsal, &flags, eval),
             startup_term(erl, &flags, eval)
         );
+    }
+
+    #[test]
+    fn alloc_mflags_enable_and_instrument_match_otp() {
+        use OwnedTerm as O;
+
+        fn startup_term(program: &std::path::Path, arguments: &[&str], eval: &str) -> O {
+            let output = arinsal_difftest::child::timeout()
+                .args(["-s", "KILL", "120"])
+                .arg(program)
+                .args(arguments)
+                .args([
+                    "-noshell",
+                    "-noinput",
+                    "-eval",
+                    &format!(
+                        "io:put_chars(standard_io,binary:encode_hex(term_to_binary(begin {eval} end))),halt()."
+                    ),
+                ])
+                .output()
+                .expect("allocator mflags node");
+            assert!(
+                output.status.success(),
+                "{} {arguments:?} failed: {}",
+                program.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let encoded = std::str::from_utf8(&output.stdout).unwrap();
+            let bytes = encoded
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>();
+            arinsal_etf::decode(&bytes).unwrap()
+        }
+
+        let executable = std::env::current_exe().unwrap();
+        let arinsal = executable
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join("arinsal"))
+            .find(|path| path.is_file())
+            .expect("build the arinsal CLI before running allocator mflags differentials");
+        let erl = std::path::Path::new("erl");
+
+        let eval = r#"
+            Shape = fun(false) -> false; (L) when is_list(L) -> {enabled, length(L)} end,
+            AllAllocs = [temp_alloc, sl_alloc, std_alloc, ll_alloc, eheap_alloc,
+                         ets_alloc, fix_alloc, literal_alloc, binary_alloc, driver_alloc,
+                         test_alloc],
+            AllocInfos = [{A, Shape(erlang:system_info({allocator, A}))} || A <- AllAllocs],
+            AllocSizes = [{A, Shape(erlang:system_info({allocator_sizes, A}))}
+                          || A <- [ets_alloc, binary_alloc, temp_alloc, literal_alloc]],
+            AllocUtil = erlang:system_info(alloc_util_allocators),
+            AllocatorOpts = erlang:system_info(allocator),
+            DynEts = erlang:system_flag(erts_alloc, {ets_alloc, sbct, 262144}),
+            MemEts = try erlang:memory(ets) of _ -> ok catch C:R -> {C, R} end,
+            InstrAllocs = case instrument:allocations() of
+                {ok, {S1, _, M1}} -> {ok, S1, maps:size(M1) > 0};
+                Other1 -> Other1
+            end,
+            InstrAllocsEts = case instrument:allocations(#{allocator_types => [ets_alloc]}) of
+                {ok, {S2, _, _}} -> {ok, S2};
+                Other2 -> Other2
+            end,
+            InstrCarriers = case instrument:carriers() of
+                {ok, {S3, L3}} -> {ok, S3, lists:usort([element(1, T) || T <- L3])};
+                Other3 -> Other3
+            end,
+            InstrCarriersEts = case instrument:carriers(#{allocator_types => [ets_alloc]}) of
+                {ok, {S4, L4}} -> {ok, S4, length(L4) > 0};
+                Other4 -> Other4
+            end,
+            {AllocInfos, AllocSizes, AllocUtil, AllocatorOpts, DynEts, MemEts,
+             InstrAllocs, InstrAllocsEts, InstrCarriers, InstrCarriersEts}
+        "#;
+
+        for flags in [
+            &["+Meamin"][..],
+            &["+Meamax"][..],
+            &["+MEe", "false"][..],
+            &["+MEefalse"][..],
+            &["+Mue", "false"][..],
+            &["+Meamin", "+MEe", "true"][..],
+            &["+Mlpm", "no"][..],
+            &["+Mlpmno"][..],
+        ] {
+            similar_asserts::assert_eq!(
+                startup_term(&arinsal, flags, eval),
+                startup_term(erl, flags, eval),
+                "flags={flags:?}"
+            );
+        }
+
+        // Invalid flags match OTP 29.1.1 non-zero exit and diagnostic first line.
+        for bad_flags in [
+            &["+Meaconfig"][..],
+            &["+Mear11"][..],
+            &["+MTe", "false"][..],
+            &["+MIe", "false"][..],
+            &["+Mee", "false"][..],
+            &["+Mlpm", "bogus"][..],
+        ] {
+            let run_bad = |program: &std::path::Path| {
+                let output = arinsal_difftest::child::timeout()
+                    .args(["-s", "KILL", "30"])
+                    .arg(program)
+                    .args(bad_flags)
+                    .args(["-noshell", "-eval", "halt()."])
+                    .output()
+                    .expect("bad allocator flag node");
+                assert!(
+                    !output.status.success(),
+                    "{} {bad_flags:?} unexpectedly succeeded",
+                    program.display()
+                );
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('\r')
+                    .to_owned()
+            };
+            similar_asserts::assert_eq!(run_bad(&arinsal), run_bad(erl), "bad_flags={bad_flags:?}");
+        }
     }
 
     #[test]

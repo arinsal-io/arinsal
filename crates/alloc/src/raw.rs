@@ -9,10 +9,127 @@ use crate::instances::ThreadSpecificAllocators;
 use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
+
+// Port of erts/emulator/beam/erl_alloc.c:100 (`lock_all_physical_memory`), OTP-29.1.1.
+static LOCK_ALL_PHYSICAL_MEMORY: AtomicBool = AtomicBool::new(false);
+
+// Port of erts/emulator/beam/erl_alloc.h:139 (`ErtsAllocatorInfo_t`) and
+// erl_alloc.c:103 (`erts_allctrs_info`), OTP-29.1.1.
+/// Runtime allocator info published by `erts_alloc_init` / `set_au_allocator`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ErtsAllocatorInfo {
+    /// Whether the allocator uses `alloc_util` (`erts_allctrs_info[i].alloc_util`).
+    pub alloc_util: bool,
+    /// Whether the allocator is enabled (`erts_allctrs_info[i].enabled`).
+    pub enabled: bool,
+    /// Number of thread-specific/preferred instances, or `0` if shared (`erts_allctrs_info[i].thr_spec`).
+    pub thr_spec: usize,
+}
+
+pub(crate) const ERTS_ALC_A_SYSTEM: usize = 1;
+pub(crate) const ERTS_ALC_A_MAX: usize = 12;
+
+// Bit 0 = enabled, bit 1 = alloc_util, bits 2..32 = thr_spec.
+static ERTS_ALLCTRS_INFO: [AtomicU32; ERTS_ALC_A_MAX + 1] =
+    [const { AtomicU32::new(0) }; ERTS_ALC_A_MAX + 1];
+
+// Port of erts/emulator/beam/erl_alloc.c:764-785,870-943 (`erts_alloc_init`, `set_au_allocator`),
+// OTP-29.1.1.
+pub(crate) fn set_allocator_info(alloc_no: usize, info: ErtsAllocatorInfo) {
+    let packed =
+        u32::from(info.enabled) | (u32::from(info.alloc_util) << 1) | ((info.thr_spec as u32) << 2);
+    ERTS_ALLCTRS_INFO[alloc_no].store(packed, Ordering::Release);
+}
+
+// Port of erts/emulator/beam/erl_alloc.c:103 (`erts_allctrs_info`), OTP-29.1.1.
+#[inline]
+pub(crate) fn allocator_info_entry(alloc_no: usize) -> ErtsAllocatorInfo {
+    let packed = ERTS_ALLCTRS_INFO[alloc_no].load(Ordering::Acquire);
+    ErtsAllocatorInfo {
+        enabled: (packed & 1) != 0,
+        alloc_util: (packed & 2) != 0,
+        thr_spec: (packed >> 2) as usize,
+    }
+}
+
+/// Whether `erts_alloc_init` has enabled `sys_alloc` (the fallback for disabled allocators).
+#[inline]
+pub(crate) fn sys_alloc_enabled() -> bool {
+    (ERTS_ALLCTRS_INFO[ERTS_ALC_A_SYSTEM].load(Ordering::Acquire) & 1) != 0
+}
+
+// Port of erts/emulator/beam/erl_alloc.c:100,1787-1790 (`lock_all_physical_memory`), OTP-29.1.1.
+pub(crate) fn set_lock_all_physical_memory(enable: bool) {
+    LOCK_ALL_PHYSICAL_MEMORY.store(enable, Ordering::Release);
+}
+
+// Port of erts/emulator/beam/erl_alloc.c:3004 (`lock_all_physical_memory`), OTP-29.1.1.
+pub(crate) fn lock_all_physical_memory() -> bool {
+    LOCK_ALL_PHYSICAL_MEMORY.load(Ordering::Acquire)
+}
+
+// Port of erts/emulator/beam/erl_alloc.c:683-695 (`mlockall(MCL_CURRENT|MCL_FUTURE)`), OTP-29.1.1.
+pub(crate) fn mlockall_physical_memory() -> Result<(), (i32, String)> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `mlockall` with standard POSIX flags locks process memory pages; on failure
+        // `last_os_error` and `strerror` report the OS error without modifying program memory.
+        let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let errstr = if err != 0 {
+            // SAFETY: `strerror` returns a NUL-terminated static/thread-local C string for `err`.
+            let ptr = unsafe { libc::strerror(err) };
+            if ptr.is_null() {
+                "unknown".to_owned()
+            } else {
+                // SAFETY: `ptr` is a valid NUL-terminated C string from `strerror`.
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        } else {
+            "unknown".to_owned()
+        };
+        Err((err, errstr))
+    }
+    #[cfg(not(unix))]
+    {
+        Err((0, "Not supported".to_owned()))
+    }
+}
+
+// Port of erts/emulator/beam/erl_alloc.c:770-772,886-888 (`erts_sys_alloc`, `erts_sys_realloc`,
+// `erts_sys_free`), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_sys_alloc(bytes: usize) -> *mut u8 {
+    // SAFETY: `libc::malloc` returns an aligned allocation of at least `bytes.max(1)` bytes
+    // (or null on OOM).
+    unsafe { libc::malloc(bytes.max(1)).cast::<u8>() }
+}
+
+#[inline]
+pub(crate) fn erts_sys_realloc(ptr: *mut u8, bytes: usize) -> *mut u8 {
+    // SAFETY: `ptr` is null or a live `libc::malloc` allocation; `libc::realloc` resizes it
+    // preserving the prefix or returns null on OOM.
+    unsafe { libc::realloc(ptr.cast(), bytes.max(1)).cast::<u8>() }
+}
+
+#[inline]
+pub(crate) fn erts_sys_free(ptr: *mut u8) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` is a live `libc::malloc`/`libc::realloc` allocation owned by the caller.
+        unsafe { libc::free(ptr.cast()) };
+    }
+}
 
 // Port of erts/emulator/beam/erl_alloc.c:102 (erts_allctrs), OTP-29.1.1.
 // Each slot holds the permanent `extra` for one alloc_util family. Typed callers use
@@ -1207,13 +1324,22 @@ pub fn sys_alloc_stat() -> SysAllocStat {
     }
 }
 
+/// `erts_alloc_init` applies the configured trim threshold and top pad through `sys_alloc_opt`.
+// Port of erts/emulator/beam/erl_alloc.c:799-800, OTP-29.1.1.
+pub(crate) fn apply_sys_alloc_opts(trim_threshold: i32, top_pad: i32) {
+    let _ = sys_alloc_opt(SysAllocOpt::TrimThreshold, trim_threshold);
+    let _ = sys_alloc_opt(SysAllocOpt::TopPad, top_pad);
+}
+
 /// `erts_alloc_init` applies the default trim threshold and top pad through `sys_alloc_opt`.
 // Port of erts/emulator/beam/erl_alloc.c:799-800, OTP-29.1.1.
 pub fn apply_default_sys_alloc_opts() {
+    if TRIM_THRESHOLD.load(Ordering::Relaxed) >= 0 || TOP_PAD.load(Ordering::Relaxed) >= 0 {
+        return;
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = sys_alloc_opt(SysAllocOpt::TrimThreshold, ERTS_DEFAULT_TRIM_THRESHOLD);
-        let _ = sys_alloc_opt(SysAllocOpt::TopPad, ERTS_DEFAULT_TOP_PAD);
+        apply_sys_alloc_opts(ERTS_DEFAULT_TRIM_THRESHOLD, ERTS_DEFAULT_TOP_PAD);
     });
 }
 

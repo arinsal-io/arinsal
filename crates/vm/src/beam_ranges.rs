@@ -236,7 +236,7 @@ mod tests {
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
-        crate::natives::erl_nif::init_tracer_nif();
+        crate::trace::init_tracer_nif();
         let start = 0x2000;
 
         // The initial code-index pair is equal during single-threaded startup.
@@ -286,7 +286,7 @@ mod tests {
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
-        crate::natives::erl_nif::init_tracer_nif();
+        crate::trace::init_tracer_nif();
         let (start, end) = (0x1000, 0x1100);
         let initial = erts_start_staging_code_ix(1);
         initial.add_code_range(Range::new(start, end));
@@ -313,9 +313,45 @@ mod tests {
         }
     }
 
-    /// A module image head as the loaders emit it: two functions, three location items.
+    /// A module image head with its line table right behind the code header: the
+    /// `BeamCodeHeader` and its `functions[]`, then the `BeamCodeLineTab` with its `func_tab[]`,
+    /// the location items, the filename terms and `loc_tab`.
+    struct CodeHeaderLayout {
+        num_functions: usize,
+        num_lines: usize,
+        num_names: usize,
+    }
+
+    impl CodeHeaderLayout {
+        fn line_tab(&self) -> usize {
+            std::mem::size_of::<arinsal_beamasm::common::beam_code::BeamCodeHeader>()
+                + 8 * self.num_functions
+        }
+
+        fn func_tab(&self) -> usize {
+            self.line_tab() + arinsal_beamasm::common::beam_code::BEAM_CODE_LINE_TAB_HEADER_BYTES
+        }
+
+        fn items(&self) -> usize {
+            self.func_tab() + (self.num_functions + 1) * 8
+        }
+
+        fn fnames(&self) -> usize {
+            self.items() + (self.num_lines + 1) * 8
+        }
+
+        fn locs(&self) -> usize {
+            self.fnames() + self.num_names * 8
+        }
+
+        fn total(&self) -> usize {
+            (self.locs() + (self.num_lines + 1) * 4).next_multiple_of(64)
+        }
+    }
+
+    /// A module image head: two functions, three location items.
     fn image() -> (Vec<u64>, usize) {
-        use arinsal_beamasm::common::beam_code::{BeamCodeHeader, CodeHeaderLayout};
+        use arinsal_beamasm::common::beam_code::BeamCodeHeader;
         let layout = CodeHeaderLayout {
             num_functions: 2,
             num_lines: 3,

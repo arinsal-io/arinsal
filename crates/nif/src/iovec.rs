@@ -8,14 +8,10 @@
 use crate::ErlNifEnv;
 use crate::binref::{alloc_block, handle_clone, handle_free, owner_from_handle};
 use crate::raw::{binary_view, cons, copy_iovec_binary, deref_mut};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
 use arinsal_term::raw::bitstring_br_val;
 use arinsal_term::{Term, TermBuilder, writable_finalize};
 use std::ffi::{c_int, c_void};
-
-unsafe extern "C" {
-    fn malloc(n: usize) -> *mut c_void;
-    fn free(p: *mut c_void);
-}
 
 pub use arinsal_drv::erl_io_queue::SysIOVec;
 
@@ -101,8 +97,7 @@ pub extern "C" fn enif_free_iovec(iov: *mut ErlNifIOVec) {
         handle_free(unsafe { *bins.add(index) });
     }
     if flags & ERL_NIF_IOVEC_FLAGS_PREALLOC == 0 {
-        // SAFETY: a non-preallocated iovec is one malloc block.
-        unsafe { free(iov.cast()) };
+        crate::terms::enif_free(iov.cast());
     }
 }
 
@@ -270,17 +265,14 @@ fn create(env: *mut ErlNifEnv, slice: &Slice, result: *mut *mut ErlNifIOVec) -> 
         // When the user passes an environment the iovec is attached to it, so it
         // disappears with the environment; otherwise the caller frees it.
         let base: *mut u8 = if env.is_null() {
-            // SAFETY: malloc returns a block of the requested size or NULL.
-            let block = unsafe { malloc(alloc_size) }.cast::<u8>();
-            if block.is_null() {
-                return None;
-            }
-            block
+            erts_alloc_fnf(ErtsAlcType::NIF, alloc_size)
+                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::NIF, alloc_size))
+                .as_ptr()
+                .cast()
         } else {
             // SAFETY: the NIF passes its live environment.
             let env = deref_mut(env);
-            env.tmp_iovecs.push(vec![0u64; alloc_size.div_ceil(8)]);
-            env.tmp_iovecs.last_mut()?.as_mut_ptr().cast()
+            env.alloc_tmp_obj(alloc_size).as_mut_ptr()
         };
         iovec = base.cast();
         // SAFETY: the block holds the header, the SysIOVec table and the Binary table.
@@ -297,8 +289,7 @@ fn create(env: *mut ErlNifEnv, slice: &Slice, result: *mut *mut ErlNifIOVec) -> 
     v.iovcnt = c_int::try_from(slice.iovec_len).ok()?;
     if fill(env, slice, v).is_none() {
         if env.is_null() && v.flags & ERL_NIF_IOVEC_FLAGS_PREALLOC == 0 {
-            // SAFETY: the block came from malloc above.
-            unsafe { free(iovec.cast()) };
+            crate::terms::enif_free(iovec.cast());
         }
         return None;
     }

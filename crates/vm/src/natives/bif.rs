@@ -1488,7 +1488,7 @@ fn link_opt(p: &mut crate::CP<'_>, other: Term, opts: Term) -> Term {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     if crate::trace::is_c_p_traced_fl(p.process(), crate::trace::PROCS) {
-        trace_procs(p.process(), "link", other);
+        trace_procs(p.process(), arinsal_term::atoms::LINK, other);
     }
     let Some(priority) = erts_link_opts(opts) else {
         return badarg_ext(p, Term::atom(atoms::BADOPT));
@@ -1666,7 +1666,7 @@ fn link_prio_item_change(p: &mut crate::CP<'_>, before: bool, priority: bool) {
 // OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn trace_procs(process: &Process, event: &str, other: Term) {
+fn trace_procs(process: &Process, event: arinsal_term::Atom, other: Term) {
     crate::trace::trace_proc(process, event, &[other]);
 }
 
@@ -1680,7 +1680,7 @@ pub(crate) extern "C" fn unlink_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u6
     };
     // `unlink_1` traces before testing the identifier type.
     if crate::trace::is_c_p_traced_fl(p.process(), crate::trace::PROCS) {
-        trace_procs(p.process(), "unlink", other);
+        trace_procs(p.process(), arinsal_term::atoms::UNLINK, other);
     }
     if let Some(pid) = Pid::from_term(other) {
         return unlink_local_pid(p, pid);

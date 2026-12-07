@@ -40,14 +40,6 @@ pub(crate) fn copy_struct_own_heap<const N: usize>(
 pub(super) use arinsal_term::message::{MessageData, MessageWords};
 
 impl Message {
-    /// Build a scheduler-safe message from a self-contained term snapshot.
-    pub(crate) fn from_owned(term: &arinsal_etf::OwnedTerm) -> Result<MessageNode, VmError> {
-        let mut heap = ProcessHeap::with_words(4096);
-        let term = arinsal_term::from_owned(term, &mut heap)
-            .map_err(|error| VmError::Unsupported(format!("owned message term: {error:?}")))?;
-        Self::copy_from(term)
-    }
-
     /// `erts_alloc_message(0, NULL)` then `mp->data.heap_frag = new_message_buffer(sz)` and
     /// `copy_struct` of `term` into it: the message node of a send whose receiver is not
     /// known here.
@@ -391,29 +383,6 @@ impl Message {
         Self::from_message_buffer(term, heap.into_fragment())
     }
 
-    /// `msg` and `bp` of an `ErtsSysMsgQ`: `bp = new_message_buffer(size_object(msg))` and
-    /// `copy_struct` of `term` into it.
-    // Port of erts/emulator/beam/erl_trace.c (send_sys_msg_proc callers), OTP-29.1.1.
-    pub(crate) fn system_message(term: Term) -> (Term, Option<arinsal_term::message::MessageHeap>) {
-        let words = size_object(term);
-        if words == 0 {
-            return (term, None);
-        }
-        let mut bp = arinsal_term::message::NodeFragment::new_message_buffer(words);
-        let term = arinsal_term::copy_struct(term, &mut bp.fragment_mut(), words);
-        (term, Some(arinsal_term::message::MessageHeap::Node(bp)))
-    }
-
-    /// [`Message::system_message`] of a self-contained term snapshot.
-    pub(crate) fn system_message_owned(
-        term: &arinsal_etf::OwnedTerm,
-    ) -> Result<(Term, Option<arinsal_term::message::MessageHeap>), VmError> {
-        let mut heap = ProcessHeap::with_words(4096);
-        let term = arinsal_term::from_owned(term, &mut heap)
-            .map_err(|error| VmError::Unsupported(format!("owned message term: {error:?}")))?;
-        Ok(Self::system_message(term))
-    }
-
     /// The dispatcher's message of an `ErtsSysMsgQ`: `erts_alloc_message(0, NULL)` with
     /// `data.heap_frag = bp`.
     // Port of erts/emulator/beam/erl_trace.c (sys_msg_dispatcher_func, queue_message), OTP-29.1.1.
@@ -552,19 +521,14 @@ fn erts_try_alloc_message_on_heap_fields(
         && heap.halloc_words_left().is_some_and(|left| left > sz)
 }
 
-/// `erts_queue_dist_message(rcvr, rcvr_locks, dist_ext, hfrag, token, from)`: queue a
-/// distribution message on `rcvr` without decoding it; the receiver decodes it when it takes
-/// the message (`erts_proc_sig_decode_dist`).
-// Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
-pub(crate) fn erts_queue_dist_message(
-    sched: &crate::Scheduler,
-    rcvr: &crate::ProcRef,
+/// Build the undecoded distribution `ErtsMessage` node from `dist_ext` and `token`.
+// Port of erts/emulator/beam/erl_message.c:286-315 (erts_queue_dist_message), OTP-29.1.1.
+pub(crate) fn make_dist_message_node(
     dist_ext: crate::dist::DistInput<'_>,
     token: Term,
-    from: Term,
-) {
+) -> MessageNode {
     let node = Term::atom(dist_ext.dist_entry().sysname);
-    let mp = match dist_ext {
+    match dist_ext {
         // Fragmented message, a message reference (`erts_alloc_message(0, NULL)`) with
         // `ERL_MESSAGE_TERM(mp) = THE_NON_VALUE` and `data.heap_frag = hfrag`, the control
         // fragment that holds the token and the `ErtsDistExternal` after its used words.
@@ -582,7 +546,21 @@ pub(crate) fn erts_queue_dist_message(
             token,
             crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
         ),
-    };
+    }
+}
+
+/// `erts_queue_dist_message(rcvr, rcvr_locks, dist_ext, hfrag, token, from)`: queue a
+/// distribution message on `rcvr` without decoding it; the receiver decodes it when it takes
+/// the message (`erts_proc_sig_decode_dist`).
+// Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
+pub(crate) fn erts_queue_dist_message(
+    sched: &crate::Scheduler,
+    rcvr: &crate::ProcRef,
+    dist_ext: crate::dist::DistInput<'_>,
+    token: Term,
+    from: Term,
+) {
+    let mp = make_dist_message_node(dist_ext, token);
     sched.erts_queue_dist_message(rcvr, from, mp);
 }
 

@@ -1,9 +1,0 @@
-# case	erl	arinsal	erl_seconds
-alloc_blocks_size	ok	failed	0.254
-df	ok	ok	0.012
-flat_size_big	ok	ok	0.542
-instructions	ok	ok	0.000
-stack_check	ok	ok	0.000
-t_copy_shared	ok	ok	0.009
-term_type	ok	ok	0.001
-test_size	ok	ok	0.008

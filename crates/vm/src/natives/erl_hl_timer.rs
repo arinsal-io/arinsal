@@ -15,8 +15,7 @@ use crate::Pid;
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
 use crate::process::Message;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, atoms, exc, to_owned};
+use arinsal_term::{Term, TermKind, atoms, exc};
 
 macro_rules! timer_bif {
     ($name:ident, $arity:literal, $body:expr) => {
@@ -170,7 +169,7 @@ fn access_bif_timer(
     // numbers.
     let Some(refn) = tref.local_ref_numbers() else {
         // `is_not_ref(tref)` is badarg.
-        if !matches!(to_owned(tref), Ok(OwnedTerm::Ref { .. })) {
+        if !matches!(tref.classify(), TermKind::Ref) {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
         return no_timer_result(p, tref, cancel, asynchronous, info);

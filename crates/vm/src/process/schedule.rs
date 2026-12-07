@@ -180,9 +180,9 @@ pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
     let delay = crate::erts_thr_progress_unmanaged_delay();
     let (flags, name) =
         if state & crate::psflg::EXITING != 0 && !c_p.process().termination_data().is_null() {
-            (crate::trace::EXITING, "in_exiting")
+            (crate::trace::EXITING, arinsal_term::atoms::IN_EXITING)
         } else {
-            (crate::trace::SCHED_PROCS, "in")
+            (crate::trace::SCHED_PROCS, arinsal_term::atoms::IN)
         };
     crate::trace::trace_sched_in(c_p.proc_ptr(), flags, name);
     if crate::trace::is_traced_word(c_p.process().erts_trace_flags(), crate::trace::CALL) {
@@ -200,9 +200,9 @@ pub(crate) fn trace_schedule_out(c_p: &CP<'_>, state: u32, flags: u32) {
     }
     let (class, name) =
         if state & crate::psflg::EXITING != 0 && !c_p.process().termination_data().is_null() {
-            (crate::trace::EXITING, "out_exiting")
+            (crate::trace::EXITING, arinsal_term::atoms::OUT_EXITING)
         } else {
-            (crate::trace::SCHED_PROCS, "out")
+            (crate::trace::SCHED_PROCS, arinsal_term::atoms::OUT)
         };
     if crate::trace::is_traced_word(flags, class) {
         crate::trace::trace_sched(c_p.proc_ptr(), class, name);

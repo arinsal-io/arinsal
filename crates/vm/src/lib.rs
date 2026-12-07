@@ -114,7 +114,6 @@ mod stacktrace;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 // vm_binparse2
-use arinsal_loader::Module;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{ProcessHeap, Term};
 use std::path::PathBuf;
@@ -185,7 +184,10 @@ mod boot_loop1_shared_tests {
         let ix = crate::code_ix::erts_active_code_ix();
         let entry = crate::module::erts_get_module("boot_loop1_shared", ix).unwrap();
         let code = entry.curr().unwrap().code();
-        assert_eq!(code.module.name, "boot_loop1_shared");
+        assert_eq!(
+            arinsal_term::global_atoms().text(entry.module),
+            Some("boot_loop1_shared")
+        );
         assert_ne!(code.native().code_header(), 0);
     }
 }

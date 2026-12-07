@@ -570,7 +570,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             ) {
                                 crate::trace::trace_proc(
                                     probe.process(),
-                                    "getting_unlinked",
+                                    arinsal_term::atoms::GETTING_UNLINKED,
                                     &[from],
                                 );
                             }
@@ -595,7 +595,11 @@ pub(crate) unsafe fn handle_cont_signals(
                         crate::trace::PROCS,
                     ) && let Some(from) = from.to_term()
                     {
-                        crate::trace::trace_proc(probe.process(), "getting_linked", &[from]);
+                        crate::trace::trace_proc(
+                            probe.process(),
+                            arinsal_term::atoms::GETTING_LINKED,
+                            &[from],
+                        );
                     }
                     0
                 }

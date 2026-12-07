@@ -11,7 +11,9 @@ use arinsal_term_test_symbols as _;
 mod beam_file;
 mod beam_op;
 pub mod disasm;
-pub use beam_file::{BeamFileReadError, beamfile_read};
+pub use beam_file::{
+    BeamFileReadError, ERTS_JIT_ASM_DUMP, IffFile, beamfile_read, iff_init, iff_read_chunk,
+};
 pub use beam_op::{
     BeamOpArg, MAX_REG, REG_TYPE_SHIFT, TAG_A, TAG_F, TAG_H, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P,
     TAG_Q, TAG_R, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X, TAG_Y, TAG_Z,
@@ -22,9 +24,12 @@ pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
 pub use load_code::LoadCodeError;
-pub use loader_state::{BifImport, LineInstr, LoaderState};
+pub use loader_state::{
+    BifImport, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, LineInstr, LoaderState,
+    beam_load_purge_aux,
+};
 mod beam_code;
-pub use beam_code::BeamCodeHeader;
+pub use beam_code::{BeamCodeHeader, BeamDebugItem, BeamDebugTab, CoverageMode};
 mod transform_helpers;
 
 #[cfg(test)]
@@ -187,7 +192,11 @@ impl LoaderState {
         let mut stp = LoaderState::new();
         beamfile_read(input, &mut stp.beam).map_err(|error| LoadCodeError(format!("{error:?}")))?;
         let bif_imports = declared_bif_imports(&stp.beam);
-        stp.beam_load_prepare_emit(&bif_imports, instrument_line_breakpoints)?;
+        stp.beam_load_prepare_emit(
+            &bif_imports,
+            instrument_line_breakpoints,
+            CoverageMode::None,
+        )?;
         Ok(stp)
     }
 }

@@ -10,8 +10,7 @@ use crate::Process;
 use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
 use crate::{Pid, Signal, plain_event_node};
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, global_atoms};
+use arinsal_term::{Term, TermBuilder};
 use std::sync::Arc;
 
 /// The proc half of an external link in transit as a [`Signal::DistLink`] (erts queues
@@ -62,16 +61,14 @@ pub(super) fn connection_of_handle(
 /// `erts_dsig_prepare(dep)` with a connection id check, then send: queue `control` on the
 /// connection to `nodename` only if it is still connection `connection_id` (connected or
 /// pending). Never sets up a connection.
+// Port of erts/emulator/beam/dist.c (erts_dsig_prepare, dsig_send_ctl), OTP-29.1.1.
 pub(super) fn send_on_connection(
     nodename: u32,
     connection_id: u32,
     control: Term,
     payload: Option<Term>,
 ) {
-    let Some(node) = global_atoms().text(arinsal_term::Atom(nodename)) else {
-        return;
-    };
-    let Some(dep) = node_tables::find_dist_entry(node) else {
+    let Some(dep) = node_tables::find_dist_entry_atom(arinsal_term::Atom(nodename)) else {
         return;
     };
     let handle = {
@@ -99,11 +96,9 @@ pub(super) fn send_on_connection(
 }
 
 /// Whether the connection to `node` is up with this id (for a reply on the same connection).
+// Port of erts/emulator/beam/dist.c (erts_dsig_send_exit_tt, DFLAG_EXIT_PAYLOAD), OTP-29.1.1.
 pub(super) fn exit_payload_flag(nodename: u32) -> bool {
-    let Some(node) = global_atoms().text(arinsal_term::Atom(nodename)) else {
-        return false;
-    };
-    node_tables::find_dist_entry(node).is_some_and(|dep| {
+    node_tables::find_dist_entry_atom(arinsal_term::Atom(nodename)).is_some_and(|dep| {
         dep.lock()
             .dist
             .as_ref()
@@ -260,8 +255,9 @@ pub(super) fn incoming_unlink(
     Some(())
 }
 
-/// Port of erts/emulator/beam/erl_proc_sig_queue.c (reply_dist_unlink_ack), OTP-29.1.1: the
-/// ack goes out only on the connection the unlink arrived on.
+/// Port of erts/emulator/beam/erl_proc_sig_queue.c (reply_dist_unlink_ack) and
+/// dist.c:1478-1493 (erts_dsig_send_unlink_ack), OTP-29.1.1: the ack goes out only on the
+/// connection the unlink arrived on.
 pub(crate) fn reply_dist_unlink_ack(op: &crate::DistUnlinkOp) {
     if op.id == 0 {
         return;
@@ -269,7 +265,7 @@ pub(crate) fn reply_dist_unlink_ack(op: &crate::DistUnlinkOp) {
     // erts_dsig_send_unlink_ack: {DOP_UNLINK_ID_ACK, Id, Local, Remote}.
     let mut ctl = CtlHeap::new();
     let remote = op.remote.term();
-    let id = ctl.owned(&OwnedTerm::Int(op.id as i64));
+    let id = TermBuilder::new(&mut ctl.0).int_from_u64(op.id);
     let control = ctl.control(36, &[id, local_pid_term(op.local), remote]);
     send_on_connection(op.nodename, op.connection_id, control, None);
 }
@@ -516,10 +512,12 @@ pub(super) fn unlink_external(
     if let Some(cur_id) = current
         && current == connection_id
     {
-        // erts_dsig_send_unlink: {DOP_UNLINK_ID, Id, Local, Remote}.
+        // Port of erts/emulator/beam/dist.c:1461-1475 (erts_dsig_send_unlink), OTP-29.1.1:
+        // {DOP_UNLINK_ID, Id, Local, Remote}.
         let mut ctl = CtlHeap::new();
+        let unlink_id = TermBuilder::new(&mut ctl.0).int_from_u64(id);
         let fields = [
-            ctl.owned(&OwnedTerm::Int(id as i64)),
+            unlink_id,
             local_pid_term(
                 p.process()
                     .self_pid()
@@ -536,4 +534,40 @@ pub(super) fn unlink_external(
         }
     }
     Term::atom(arinsal_term::atoms::TRUE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlink_id_control_tuple_handles_small_and_big_uint64() {
+        let _node = crate::boot::test_node();
+        let local = local_pid_term(Pid::new(1, 0));
+        let remote = local_pid_term(Pid::new(2, 0));
+        for id in [
+            0u64,
+            1,
+            42,
+            (1u64 << 59) - 1,
+            1u64 << 59,
+            (i64::MAX as u64) + 1,
+            u64::MAX,
+        ] {
+            let mut ctl = CtlHeap::new();
+            let id_term = TermBuilder::new(&mut ctl.0).int_from_u64(id);
+            let control = ctl.control(35, &[id_term, local, remote]);
+            let encoded_id = arinsal_term::erl_term::tuple_element(control, 1).unwrap();
+            let decoded = encoded_id
+                .as_small()
+                .and_then(|v| u64::try_from(v).ok())
+                .or_else(|| {
+                    arinsal_term::raw::with_bignum_digits(encoded_id, |digits, negative| {
+                        (!negative && digits.len() == 1).then(|| digits[0])
+                    })
+                    .flatten()
+                });
+            assert_eq!(decoded, Some(id));
+        }
+    }
 }

@@ -8,7 +8,7 @@
 use crate::code_ix::erts_active_code_ix;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_loader::CoverageMode;
+use arinsal_beamops::CoverageMode;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms};
 

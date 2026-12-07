@@ -29,7 +29,6 @@ members = [
     "crates/nif-zlib",
     "crates/nif",
     "crates/drv",
-    "crates/loader",
     "crates/vm",
     "crates/thr_progress",
     "crates/pterm",
@@ -68,7 +67,6 @@ arinsal_zlib_sys = { path = "crates/zlib-sys" }
 arinsal_nif_zlib = { path = "crates/nif-zlib" }
 arinsal_nif = { path = "crates/nif" }
 arinsal_drv = { path = "crates/drv" }
-arinsal_loader = { path = "crates/loader" }
 arinsal_vm = { path = "crates/vm" }
 arinsal_thr_progress = { path = "crates/thr_progress" }
 arinsal_args = { path = "crates/args" }

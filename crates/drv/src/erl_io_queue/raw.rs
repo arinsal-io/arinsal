@@ -1,6 +1,8 @@
 //! Port of erts/emulator/beam/erl_io_queue.c and erl_io_queue.h (`ErtsIOQueue`,
 //! `erts_ioq_init`, `erts_ioq_clear`, `erts_ioq_enqv`, `erts_ioq_pushqv`, `erts_ioq_deq`,
-//! `erts_ioq_peekqv`, `erts_ioq_peekq`, `expandq`, `skip`), OTP-29.1.1.
+//! `erts_ioq_peekqv`, `erts_ioq_peekq`, `expandq`, `skip`, `erts_ioq_iodata_vec_len`,
+//! `erts_ioq_iolist_vec_len`, `erts_ioq_iodata_to_vec`, `erts_ioq_iolist_to_vec`) and
+//! erts/emulator/beam/erl_iolist.c (`erts_iolist_size`, `erts_iolist_to_buf`), OTP-29.1.1.
 //!
 //! One queue serves driver ports (`driver_enq*`, io.c) and NIF queues (`enif_ioq_*`,
 //! erl_nif.c). Its `SysIOVec` and `Binary*` arrays and the pointers between them are raw
@@ -9,19 +11,28 @@
 
 use std::ffi::{c_int, c_void};
 use std::marker::PhantomPinned;
-use std::mem::{MaybeUninit, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_alloc::raw::{DRIVER_BINARY_OFFSET, erts_bin_release, header_of_driver_binary};
 use arinsal_alloc::typed::{BinaryBlock, ErtsAlcType, erts_alloc_fnf, erts_free};
+use arinsal_term::raw::{
+    Cons, PinnedBitstring, bif_arg_binary_ref, bitstring_br_val, erts_pin_bitstring,
+};
+use arinsal_term::{EStack, Term, TermKind};
 
 /// `ERTS_SMALL_IO_QUEUE`.
 pub const ERTS_SMALL_IO_QUEUE: usize = 5;
 
+/// `MAX_SYSIOVEC_IOVLEN` (erl_io_queue.h:41-42): maximum byte length of one `SysIOVec` entry.
+pub const MAX_SYSIOVEC_IOVLEN: usize = i32::MAX as usize;
+
 /// `Binary.orig_bytes` and `ErlDrvBinary.orig_bytes`: the payload follows four header words.
 const ORIG_BYTES_OFFSET: usize = 4 * size_of::<u64>();
+/// `offsetof(ErlDrvBinary, orig_bytes)` = `sizeof(isize)` = 8.
+const DRV_ORIG_BYTES_OFFSET: usize = size_of::<isize>();
 
 /// `SysIOVec` (`struct iovec` on Unix).
 #[repr(C)]
@@ -33,10 +44,19 @@ pub struct SysIOVec {
     pub iov_len: usize,
 }
 
-const EMPTY_IOV: SysIOVec = SysIOVec {
-    iov_base: ptr::null_mut(),
-    iov_len: 0,
-};
+impl SysIOVec {
+    /// An empty `SysIOVec` entry (`{ NULL, 0 }`).
+    pub const EMPTY: Self = Self {
+        iov_base: ptr::null_mut(),
+        iov_len: 0,
+    };
+}
+
+const _: () = assert!(size_of::<SysIOVec>() == size_of::<libc::iovec>());
+const _: () = assert!(offset_of!(SysIOVec, iov_base) == offset_of!(libc::iovec, iov_base));
+const _: () = assert!(offset_of!(SysIOVec, iov_len) == offset_of!(libc::iovec, iov_len));
+
+const EMPTY_IOV: SysIOVec = SysIOVec::EMPTY;
 
 /// `ErtsIOQBinary`: an `ErlDrvBinary` for a driver queue, a `Binary` for a NIF queue.
 #[repr(C)]
@@ -476,6 +496,740 @@ impl ErtsIOQueue {
             (self.v_head, vlen)
         }
     }
+
+    /// Copy `bytes` into a new queue element at the tail (`driver_enq`).
+    // Port of erts/emulator/beam/io.c (driver_enq), OTP-29.1.1.
+    pub fn enq_bytes(self: Pin<&mut Self>, bytes: &[u8]) -> c_int {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let mut iov = SysIOVec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        let mut bin: *mut ErtsIOQBinary = ptr::null_mut();
+        let ev = ErtsIOVec {
+            vsize: 1,
+            size: bytes.len(),
+            iov: &mut iov,
+            binv: &mut bin,
+        };
+        self.enqv(ev, 0)
+    }
+
+    /// First queued segment's bytes (`driver_peekq` entry 0), or `None` when empty.
+    pub fn head_bytes(&self) -> Option<&[u8]> {
+        if self.v_head == self.v_tail {
+            return None;
+        }
+        // SAFETY: `v_head` points to the live head segment owned by this queue.
+        unsafe {
+            let len = (*self.v_head).iov_len;
+            if len == 0 {
+                return Some(&[]);
+            }
+            Some(std::slice::from_raw_parts(
+                (*self.v_head).iov_base.cast::<u8>(),
+                len,
+            ))
+        }
+    }
+
+    /// Borrow up to `max` queued `iovec` entries directly from the queue without copying.
+    pub fn peekq_iov(&self, max: usize) -> &[libc::iovec] {
+        let vlen = count(self.v_tail, self.v_head).min(max);
+        if vlen == 0 {
+            return &[];
+        }
+        // SAFETY: `v_head..v_tail` holds `count(v_tail, v_head)` live `SysIOVec` entries,
+        // whose layout is statically verified to match `libc::iovec`.
+        unsafe { std::slice::from_raw_parts(self.v_head.cast::<libc::iovec>(), vlen) }
+    }
+}
+
+/// Counts returned by [`erts_ioq_iodata_vec_len`] and [`erts_ioq_iolist_vec_len`].
+// Port of erts/emulator/beam/erl_io_queue.c:632-645 (erts_ioq_iolist_vec_len), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IodataVecLen {
+    /// `SysIOVec` entries needed without packing small binaries.
+    pub vsize: usize,
+    /// Bytes to copy into the common binary without packing.
+    pub csize: usize,
+    /// `SysIOVec` entries needed when packing binaries below `blimit`.
+    pub pvsize: usize,
+    /// Bytes to copy into the common binary when packing binaries below `blimit`.
+    pub pcsize: usize,
+    /// Total byte length of the iodata.
+    pub total_size: usize,
+}
+
+#[inline(always)]
+fn header_to_qbin(header: *mut u64, driver: bool) -> *mut ErtsIOQBinary {
+    if driver {
+        header
+            .cast::<u8>()
+            .wrapping_add(DRIVER_BINARY_OFFSET)
+            .cast()
+    } else {
+        header.cast()
+    }
+}
+
+#[inline(always)]
+fn qbin_bytes_ptr(cbin: *mut ErtsIOQBinary, driver: bool) -> *mut u8 {
+    let offset = if driver {
+        DRV_ORIG_BYTES_OFFSET
+    } else {
+        ORIG_BYTES_OFFSET
+    };
+    cbin.cast::<u8>().wrapping_add(offset)
+}
+
+#[inline(always)]
+unsafe fn qbin_orig_size(cbin: *mut ErtsIOQBinary, driver: bool) -> usize {
+    if driver {
+        // SAFETY: `cbin` points to a live `ErlDrvBinary` whose word 0 is `orig_size`.
+        unsafe { (*cbin.cast::<isize>()) as usize }
+    } else {
+        // SAFETY: `cbin` points to a live `Binary` whose word 3 is `orig_size`.
+        unsafe { (*cbin.cast::<u64>().add(3)) as usize }
+    }
+}
+
+/// Copy `pinned.size / 8` bytes from `pinned` into `dst` (which may be uninitialized).
+///
+/// # Safety
+/// `pinned.size` must be a multiple of 8, `pinned` must point to live bitstring bytes, and
+/// `dst` must be writable for `pinned.size / 8` bytes disjoint from `pinned`.
+#[inline]
+unsafe fn copy_pinned_bytes(dst: *mut u8, pinned: PinnedBitstring) {
+    let nbytes = pinned.size >> 3;
+    if nbytes == 0 {
+        return;
+    }
+    let src = (pinned.base as *const u8).wrapping_add(pinned.offset >> 3);
+    let shift = pinned.offset & 7;
+    if shift == 0 {
+        // SAFETY: byte-aligned non-overlapping copy of `nbytes` live bytes into `dst`.
+        unsafe { ptr::copy_nonoverlapping(src, dst, nbytes) };
+    } else {
+        let rshift = 8 - shift;
+        // SAFETY: `shift != 0` and `size % 8 == 0` guarantee `nbytes + 1` readable source bytes.
+        unsafe {
+            for i in 0..nbytes {
+                let lo = *src.add(i);
+                let hi = *src.add(i + 1);
+                *dst.add(i) = (lo << shift) | (hi >> rshift);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn io_list_to_vec_set_vec(
+    iov: &mut *mut SysIOVec,
+    binv: &mut *mut *mut ErtsIOQBinary,
+    bin: *mut ErtsIOQBinary,
+    mut base: *mut u8,
+    mut len: usize,
+    vlen: &mut c_int,
+) {
+    // SAFETY: caller sized `iov` and `binv` from `erts_ioq_iodata_vec_len` (including splits).
+    unsafe {
+        while len > MAX_SYSIOVEC_IOVLEN {
+            (**iov).iov_base = base.cast();
+            (**iov).iov_len = MAX_SYSIOVEC_IOVLEN;
+            base = base.wrapping_add(MAX_SYSIOVEC_IOVLEN);
+            len -= MAX_SYSIOVEC_IOVLEN;
+            *iov = (*iov).add(1);
+            *vlen += 1;
+            **binv = bin;
+            *binv = (*binv).add(1);
+        }
+        (**iov).iov_base = base.cast();
+        (**iov).iov_len = len;
+        **binv = bin;
+        *binv = (*binv).add(1);
+        *iov = (*iov).add(1);
+        *vlen += 1;
+    }
+}
+
+/// Port of erts/emulator/beam/erl_io_queue.c:568 (`io_list_vec_count`), OTP-29.1.1.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn io_list_vec_count(
+    obj: Term,
+    v_size: &mut usize,
+    c_size: &mut usize,
+    b_size: &mut usize,
+    in_clist: &mut bool,
+    p_v_size: &mut usize,
+    p_c_size: &mut usize,
+    p_in_clist: &mut bool,
+    blimit: usize,
+) -> bool {
+    let Some(view) = bif_arg_binary_ref(obj) else {
+        return false;
+    };
+    let bits = view.bit_len();
+    if bits & 7 != 0 {
+        return false;
+    }
+    let size = bits >> 3;
+    if view.is_off_heap() && (view.start_bit() & 7 == 0) {
+        let Some(sum) = b_size.checked_add(size) else {
+            return false;
+        };
+        *b_size = sum;
+        *in_clist = false;
+        let splits = size / MAX_SYSIOVEC_IOVLEN;
+        *v_size += 1 + splits;
+        if size >= blimit {
+            *p_in_clist = false;
+            *p_v_size += 1 + splits;
+        } else {
+            let Some(psum) = p_c_size.checked_add(size) else {
+                return false;
+            };
+            *p_c_size = psum;
+            if !*p_in_clist {
+                *p_in_clist = true;
+                *p_v_size += 1;
+            }
+        }
+    } else {
+        let Some(sum) = c_size.checked_add(size) else {
+            return false;
+        };
+        *c_size = sum;
+        if !*in_clist {
+            *in_clist = true;
+            *v_size += 1;
+        }
+        let Some(psum) = p_c_size.checked_add(size) else {
+            return false;
+        };
+        *p_c_size = psum;
+        if !*p_in_clist {
+            *p_in_clist = true;
+            *p_v_size += 1;
+        }
+    }
+    true
+}
+
+/// Port of erts/emulator/beam/erl_io_queue.h:126 (`erts_ioq_iodata_vec_len`), OTP-29.1.1.
+#[inline]
+pub fn erts_ioq_iodata_vec_len(obj: Term, blimit: usize) -> Option<IodataVecLen> {
+    if obj.classify() == TermKind::Bitstring {
+        let view = bif_arg_binary_ref(obj)?;
+        let bits = view.bit_len();
+        if (view.start_bit() & 7 == 0) && (bits & 7 == 0) {
+            let size = bits >> 3;
+            if size < MAX_SYSIOVEC_IOVLEN {
+                let csize = if view.is_off_heap() { 0 } else { size };
+                return Some(IodataVecLen {
+                    vsize: 1,
+                    csize,
+                    pvsize: 1,
+                    pcsize: csize,
+                    total_size: size,
+                });
+            }
+        }
+    }
+    erts_ioq_iolist_vec_len(obj, blimit)
+}
+
+/// Port of erts/emulator/beam/erl_io_queue.c:643 (`erts_ioq_iolist_vec_len`), OTP-29.1.1.
+pub fn erts_ioq_iolist_vec_len(mut obj: Term, blimit: usize) -> Option<IodataVecLen> {
+    let mut estack = EStack::<16>::new();
+    let mut v_size = 0usize;
+    let mut c_size = 0usize;
+    let mut b_size = 0usize;
+    let mut in_clist = false;
+    let mut p_v_size = 0usize;
+    let mut p_c_size = 0usize;
+    let mut p_in_clist = false;
+
+    loop {
+        if let Ok(mut cons) = Cons::try_from(obj) {
+            loop {
+                let (head, tail) = cons.pair();
+                if let Some(byte) = head.as_small() {
+                    if !(0..=255).contains(&byte) {
+                        return None;
+                    }
+                    c_size = c_size.checked_add(1)?;
+                    if !in_clist {
+                        in_clist = true;
+                        v_size += 1;
+                    }
+                    p_c_size = p_c_size.checked_add(1)?;
+                    if !p_in_clist {
+                        p_in_clist = true;
+                        p_v_size += 1;
+                    }
+                } else if head.classify() == TermKind::Bitstring {
+                    if !io_list_vec_count(
+                        head,
+                        &mut v_size,
+                        &mut c_size,
+                        &mut b_size,
+                        &mut in_clist,
+                        &mut p_v_size,
+                        &mut p_c_size,
+                        &mut p_in_clist,
+                        blimit,
+                    ) {
+                        return None;
+                    }
+                } else if let Ok(head_cons) = Cons::try_from(head) {
+                    estack.push(tail);
+                    cons = head_cons;
+                    continue;
+                } else if head != Term::NIL {
+                    return None;
+                }
+
+                if let Ok(tail_cons) = Cons::try_from(tail) {
+                    cons = tail_cons;
+                    continue;
+                } else if tail.classify() == TermKind::Bitstring {
+                    if !io_list_vec_count(
+                        tail,
+                        &mut v_size,
+                        &mut c_size,
+                        &mut b_size,
+                        &mut in_clist,
+                        &mut p_v_size,
+                        &mut p_c_size,
+                        &mut p_in_clist,
+                        blimit,
+                    ) {
+                        return None;
+                    }
+                } else if tail != Term::NIL {
+                    return None;
+                }
+                break;
+            }
+        } else if obj.classify() == TermKind::Bitstring {
+            if !io_list_vec_count(
+                obj,
+                &mut v_size,
+                &mut c_size,
+                &mut b_size,
+                &mut in_clist,
+                &mut p_v_size,
+                &mut p_c_size,
+                &mut p_in_clist,
+                blimit,
+            ) {
+                return None;
+            }
+        } else if obj != Term::NIL {
+            return None;
+        }
+
+        match estack.pop() {
+            Some(next) => obj = next,
+            None => break,
+        }
+    }
+
+    let total_size = c_size.checked_add(b_size)?;
+    // `vsize` plus the driver header slot must fit in `c_int` (`ErlIOVec.vsize`).
+    if v_size >= (c_int::MAX as usize) - 1 || p_v_size >= (c_int::MAX as usize) - 1 {
+        return None;
+    }
+    Some(IodataVecLen {
+        vsize: v_size,
+        csize: c_size,
+        pvsize: p_v_size,
+        pcsize: p_c_size,
+        total_size,
+    })
+}
+
+/// Port of erts/emulator/beam/erl_io_queue.h:164 (`erts_ioq_iodata_to_vec`), OTP-29.1.1.
+///
+/// # Safety
+/// - `iov` and `binv` must point to writable storage with enough slots for the iodata
+///   (as sized by [`erts_ioq_iodata_vec_len`], excluding the driver header slot 0).
+/// - If `cbin` is non-null, it must be a live `ErlDrvBinary` (`driver == true`) or `Binary`
+///   (`driver == false`) with at least `csize` writable payload bytes.
+/// - `obj` must live on an unmoved heap for the duration of this call.
+#[inline]
+pub unsafe fn erts_ioq_iodata_to_vec(
+    obj: Term,
+    iov: *mut SysIOVec,
+    binv: *mut *mut ErtsIOQBinary,
+    cbin: *mut ErtsIOQBinary,
+    bin_limit: usize,
+    driver: bool,
+) -> c_int {
+    if obj.classify() == TermKind::Bitstring {
+        let pinned = erts_pin_bitstring(obj);
+        if pinned.size & 7 != 0 {
+            return -2;
+        }
+        let size_in_bytes = pinned.size >> 3;
+        if size_in_bytes < MAX_SYSIOVEC_IOVLEN {
+            if pinned.off_heap && (pinned.offset & 7 == 0) {
+                let Some(header) = bitstring_br_val(obj) else {
+                    return -2;
+                };
+                let qbin = header_to_qbin(header.as_ptr(), driver);
+                let base = (pinned.base as *mut u8).wrapping_add(pinned.offset >> 3);
+                // SAFETY: caller provides at least 1 slot in `iov` and `binv`.
+                unsafe {
+                    (*iov).iov_base = base.cast();
+                    (*iov).iov_len = size_in_bytes;
+                    *binv = qbin;
+                }
+                return 1;
+            } else if !pinned.off_heap {
+                let buf = if cbin.is_null() {
+                    ptr::null_mut()
+                } else {
+                    qbin_bytes_ptr(cbin, driver)
+                };
+                if size_in_bytes > 0 {
+                    if cbin.is_null() {
+                        return -1;
+                    }
+                    // SAFETY: `cbin` has room for `size_in_bytes` bytes (sized by vec_len).
+                    unsafe { copy_pinned_bytes(buf, pinned) };
+                }
+                // SAFETY: caller provides at least 1 slot in `iov` and `binv`.
+                unsafe {
+                    (*iov).iov_base = buf.cast();
+                    (*iov).iov_len = size_in_bytes;
+                    *binv = cbin;
+                }
+                return 1;
+            }
+        }
+    }
+    // SAFETY: same preconditions as `erts_ioq_iodata_to_vec`.
+    unsafe { erts_ioq_iolist_to_vec(obj, iov, binv, cbin, bin_limit, driver) }
+}
+
+/// Port of erts/emulator/beam/erl_io_queue.c:442 (`erts_ioq_iolist_to_vec`), OTP-29.1.1.
+///
+/// # Safety
+/// Same as [`erts_ioq_iodata_to_vec`].
+pub unsafe fn erts_ioq_iolist_to_vec(
+    mut obj: Term,
+    mut iov: *mut SysIOVec,
+    mut binv: *mut *mut ErtsIOQBinary,
+    cbin: *mut ErtsIOQBinary,
+    bin_limit: usize,
+    driver: bool,
+) -> c_int {
+    let mut estack = EStack::<16>::new();
+    let (mut buf, mut len) = if !cbin.is_null() {
+        // SAFETY: `cbin` is a live `ErlDrvBinary` or `Binary`.
+        (qbin_bytes_ptr(cbin, driver), unsafe {
+            qbin_orig_size(cbin, driver)
+        })
+    } else {
+        (ptr::null_mut(), 0usize)
+    };
+    let mut cptr = buf;
+    let mut csize = 0usize;
+    let mut vlen: c_int = 0;
+
+    let handle_binary = |bin_term: Term,
+                         buf: &mut *mut u8,
+                         len: &mut usize,
+                         cptr: &mut *mut u8,
+                         csize: &mut usize,
+                         iov: &mut *mut SysIOVec,
+                         binv: &mut *mut *mut ErtsIOQBinary,
+                         vlen: &mut c_int|
+     -> c_int {
+        let pinned = erts_pin_bitstring(bin_term);
+        if pinned.size & 7 != 0 {
+            return -2;
+        }
+        let size_in_bytes = pinned.size >> 3;
+        if !pinned.off_heap || (pinned.offset & 7 != 0) || size_in_bytes < bin_limit {
+            if *len < size_in_bytes {
+                return -1;
+            }
+            if size_in_bytes > 0 {
+                // SAFETY: `*buf` has at least `size_in_bytes` writable bytes in `cbin`.
+                unsafe { copy_pinned_bytes(*buf, pinned) };
+                *csize += size_in_bytes;
+                *buf = buf.wrapping_add(size_in_bytes);
+                *len -= size_in_bytes;
+            }
+        } else {
+            if *csize != 0 {
+                // SAFETY: caller sized `iov`/`binv` for every flushed copied run.
+                unsafe { io_list_to_vec_set_vec(iov, binv, cbin, *cptr, *csize, vlen) };
+                *cptr = *buf;
+                *csize = 0;
+            }
+            let Some(header) = bitstring_br_val(bin_term) else {
+                return -2;
+            };
+            let qbin = header_to_qbin(header.as_ptr(), driver);
+            let base = (pinned.base as *mut u8).wrapping_add(pinned.offset >> 3);
+            // SAFETY: caller sized `iov`/`binv` for this binary (including splits).
+            unsafe { io_list_to_vec_set_vec(iov, binv, qbin, base, size_in_bytes, vlen) };
+        }
+        0
+    };
+
+    loop {
+        if let Ok(mut cons) = Cons::try_from(obj) {
+            loop {
+                let (head, tail) = cons.pair();
+                if let Some(byte) = head.as_small() {
+                    if !(0..=255).contains(&byte) {
+                        return -2;
+                    }
+                    if len == 0 {
+                        return -1;
+                    }
+                    // SAFETY: `len > 0` guarantees `*buf` is inside `cbin`'s payload.
+                    unsafe { *buf = byte as u8 };
+                    buf = buf.wrapping_add(1);
+                    csize += 1;
+                    len -= 1;
+                } else if head.classify() == TermKind::Bitstring {
+                    let rc = handle_binary(
+                        head, &mut buf, &mut len, &mut cptr, &mut csize, &mut iov, &mut binv,
+                        &mut vlen,
+                    );
+                    if rc < 0 {
+                        return rc;
+                    }
+                } else if let Ok(head_cons) = Cons::try_from(head) {
+                    estack.push(tail);
+                    cons = head_cons;
+                    continue;
+                } else if head != Term::NIL {
+                    return -2;
+                }
+
+                if let Ok(tail_cons) = Cons::try_from(tail) {
+                    cons = tail_cons;
+                    continue;
+                } else if tail.classify() == TermKind::Bitstring {
+                    let rc = handle_binary(
+                        tail, &mut buf, &mut len, &mut cptr, &mut csize, &mut iov, &mut binv,
+                        &mut vlen,
+                    );
+                    if rc < 0 {
+                        return rc;
+                    }
+                } else if tail != Term::NIL {
+                    return -2;
+                }
+                break;
+            }
+        } else if obj.classify() == TermKind::Bitstring {
+            let rc = handle_binary(
+                obj, &mut buf, &mut len, &mut cptr, &mut csize, &mut iov, &mut binv, &mut vlen,
+            );
+            if rc < 0 {
+                return rc;
+            }
+        } else if obj != Term::NIL {
+            return -2;
+        }
+
+        match estack.pop() {
+            Some(next) => obj = next,
+            None => break,
+        }
+    }
+
+    if csize != 0 {
+        // SAFETY: caller sized `iov`/`binv` for the trailing copied run.
+        unsafe { io_list_to_vec_set_vec(&mut iov, &mut binv, cbin, cptr, csize, &mut vlen) };
+    }
+    vlen
+}
+
+/// Outcome of [`erts_iolist_to_buf`] / [`erts_iolist_to_buf_raw`].
+// Port of erts/emulator/beam/erl_iolist.c (ERTS_IOLIST_TO_BUF_*), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IolistToBuf {
+    /// Flattened the entire iodata into the buffer; holds the number of bytes written.
+    Ok(usize),
+    /// The iodata exceeded the buffer capacity (`ERTS_IOLIST_TO_BUF_OVERFLOW`).
+    Overflow,
+    /// Invalid iodata (`ERTS_IOLIST_TO_BUF_TYPE_ERROR`).
+    TypeError,
+}
+
+/// Port of erts/emulator/beam/erl_iolist.c (`erts_iolist_size`), OTP-29.1.1.
+pub fn erts_iolist_size(mut obj: Term) -> Option<usize> {
+    if obj.classify() == TermKind::Bitstring {
+        let view = bif_arg_binary_ref(obj)?;
+        let bits = view.bit_len();
+        return (bits & 7 == 0).then_some(bits >> 3);
+    }
+    let mut estack = EStack::<16>::new();
+    let mut total = 0usize;
+    loop {
+        if let Ok(mut cons) = Cons::try_from(obj) {
+            loop {
+                let (head, tail) = cons.pair();
+                if let Some(byte) = head.as_small() {
+                    if !(0..=255).contains(&byte) {
+                        return None;
+                    }
+                    total = total.checked_add(1)?;
+                } else if head.classify() == TermKind::Bitstring {
+                    let bits = bif_arg_binary_ref(head)?.bit_len();
+                    if bits & 7 != 0 {
+                        return None;
+                    }
+                    total = total.checked_add(bits >> 3)?;
+                } else if let Ok(head_cons) = Cons::try_from(head) {
+                    estack.push(tail);
+                    cons = head_cons;
+                    continue;
+                } else if head != Term::NIL {
+                    return None;
+                }
+
+                if let Ok(tail_cons) = Cons::try_from(tail) {
+                    cons = tail_cons;
+                    continue;
+                } else if tail.classify() == TermKind::Bitstring {
+                    let bits = bif_arg_binary_ref(tail)?.bit_len();
+                    if bits & 7 != 0 {
+                        return None;
+                    }
+                    total = total.checked_add(bits >> 3)?;
+                } else if tail != Term::NIL {
+                    return None;
+                }
+                break;
+            }
+        } else if obj.classify() == TermKind::Bitstring {
+            let bits = bif_arg_binary_ref(obj)?.bit_len();
+            if bits & 7 != 0 {
+                return None;
+            }
+            total = total.checked_add(bits >> 3)?;
+        } else if obj != Term::NIL {
+            return None;
+        }
+
+        match estack.pop() {
+            Some(next) => obj = next,
+            None => return Some(total),
+        }
+    }
+}
+
+/// Port of erts/emulator/beam/erl_iolist.c (`erts_iolist_to_buf`), OTP-29.1.1.
+///
+/// # Safety
+/// `buf` must point to `limit` writable bytes (which may be uninitialized) disjoint from any
+/// binary payload referenced by `obj`, and `obj` must live on an unmoved heap for the call.
+pub unsafe fn erts_iolist_to_buf_raw(mut obj: Term, mut buf: *mut u8, limit: usize) -> IolistToBuf {
+    let mut rem = limit;
+    if obj.classify() == TermKind::Bitstring {
+        let pinned = erts_pin_bitstring(obj);
+        if pinned.size & 7 != 0 {
+            return IolistToBuf::TypeError;
+        }
+        let nbytes = pinned.size >> 3;
+        if nbytes > rem {
+            return IolistToBuf::Overflow;
+        }
+        // SAFETY: `buf` has at least `nbytes` writable bytes.
+        unsafe { copy_pinned_bytes(buf, pinned) };
+        return IolistToBuf::Ok(nbytes);
+    }
+
+    let mut estack = EStack::<16>::new();
+    let copy_bin = |term: Term, buf: &mut *mut u8, rem: &mut usize| -> Option<IolistToBuf> {
+        let pinned = erts_pin_bitstring(term);
+        if pinned.size & 7 != 0 {
+            return Some(IolistToBuf::TypeError);
+        }
+        let nbytes = pinned.size >> 3;
+        if nbytes > *rem {
+            return Some(IolistToBuf::Overflow);
+        }
+        if nbytes > 0 {
+            // SAFETY: `*buf` has at least `nbytes` writable bytes.
+            unsafe { copy_pinned_bytes(*buf, pinned) };
+            *buf = buf.wrapping_add(nbytes);
+            *rem -= nbytes;
+        }
+        None
+    };
+
+    loop {
+        if let Ok(mut cons) = Cons::try_from(obj) {
+            loop {
+                let (head, tail) = cons.pair();
+                if let Some(byte) = head.as_small() {
+                    if !(0..=255).contains(&byte) {
+                        return IolistToBuf::TypeError;
+                    }
+                    if rem == 0 {
+                        return IolistToBuf::Overflow;
+                    }
+                    // SAFETY: `rem > 0` guarantees `*buf` is inside the caller's buffer.
+                    unsafe { *buf = byte as u8 };
+                    buf = buf.wrapping_add(1);
+                    rem -= 1;
+                } else if head.classify() == TermKind::Bitstring {
+                    if let Some(err) = copy_bin(head, &mut buf, &mut rem) {
+                        return err;
+                    }
+                } else if let Ok(head_cons) = Cons::try_from(head) {
+                    estack.push(tail);
+                    cons = head_cons;
+                    continue;
+                } else if head != Term::NIL {
+                    return IolistToBuf::TypeError;
+                }
+
+                if let Ok(tail_cons) = Cons::try_from(tail) {
+                    cons = tail_cons;
+                    continue;
+                } else if tail.classify() == TermKind::Bitstring {
+                    if let Some(err) = copy_bin(tail, &mut buf, &mut rem) {
+                        return err;
+                    }
+                } else if tail != Term::NIL {
+                    return IolistToBuf::TypeError;
+                }
+                break;
+            }
+        } else if obj.classify() == TermKind::Bitstring {
+            if let Some(err) = copy_bin(obj, &mut buf, &mut rem) {
+                return err;
+            }
+        } else if obj != Term::NIL {
+            return IolistToBuf::TypeError;
+        }
+
+        match estack.pop() {
+            Some(next) => obj = next,
+            None => return IolistToBuf::Ok(limit - rem),
+        }
+    }
+}
+
+/// Safe wrapper over [`erts_iolist_to_buf_raw`] for an initialized destination slice.
+pub fn erts_iolist_to_buf(obj: Term, buf: &mut [u8]) -> IolistToBuf {
+    // SAFETY: `buf` is a live mutable slice disjoint from immutable Erlang terms.
+    unsafe { erts_iolist_to_buf_raw(obj, buf.as_mut_ptr(), buf.len()) }
 }
 
 /// `skip`: strip `skipbytes` bytes from the front of `vec`, editing its `iov` in place; the

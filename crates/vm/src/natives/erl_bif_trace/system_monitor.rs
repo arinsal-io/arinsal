@@ -4,7 +4,7 @@
 use super::{SessionRef, badarg, erts_trace_session_0};
 use crate::erl_trace::system_monitor::{LARGE_HEAP, LONG_GC, LONG_MSGQ, LONG_SCHEDULE, Settings};
 use crate::process::ErtsSchedulerData;
-use crate::trace::{ErtsTraceSession, Tracer, raw::reference, term_to_session};
+use crate::trace::{ErtsTraceSession, raw::reference, term_to_session, tracer_pid};
 use crate::{ERTS_PROC_LOCK_MAIN, Pid, erts_pid2proc};
 use arinsal_term::raw::Cons;
 use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, atoms};
@@ -138,10 +138,10 @@ pub(super) fn set(
     if !matches!(list.classify(), TermKind::List | TermKind::Nil) {
         return badarg(p);
     }
-    let tracer = match session.system_tracer() {
-        Tracer::Default => None,
-        Tracer::Pid(pid) => Some(pid),
-        _ => return badarg(p),
+    let system_tracer = session.tracer();
+    let tracer = match tracer_pid(system_tracer) {
+        None if system_tracer != Term::NIL => return badarg(p),
+        tracer => tracer,
     };
     let mut result = None;
     esdp.with_thread_progress_blocked(|| {

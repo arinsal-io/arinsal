@@ -3,9 +3,9 @@
 //! Miscellaneous OTP 29.1.1 BIFs whose state belongs to the VM process layer.
 
 use crate::natives::bif::erts_bif_prep_error;
-use crate::process::Message;
-use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
+use arinsal_etf::OwnedTerm;
+use arinsal_term::message::{MessageHeap, NodeFragment};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, atoms, to_owned};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Default)]
@@ -37,82 +37,83 @@ pub(crate) fn system_profile_clear() {
 }
 
 /// `system_profile_get`.
-// Port of erts/emulator/beam/erl_bif_trace.c:3725 (system_profile_get), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_trace.c:3725-3754 (system_profile_get), OTP-29.1.1.
 pub(crate) fn profile_get(p: &mut crate::CP<'_>) -> Term {
-    // Port of erts/emulator/beam/erl_bif_trace.c:3725 (system_profile_get), OTP-29.1.1.
-    let Some(target) = crate::erl_trace::get_system_profile() else {
-        return Term::atom(arinsal_term::atoms::UNDEFINED);
+    let Some(target) =
+        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
+    else {
+        return Term::atom(atoms::UNDEFINED);
     };
     let enabled = PROFILE_FLAGS.load(Ordering::Relaxed);
-    let flags = ["exclusive", "scheduler", "runnable_procs", "runnable_ports"]
-        .into_iter()
-        .filter(|name| match *name {
-            "exclusive" => enabled & PROFILE_EXCLUSIVE != 0,
-            "scheduler" => enabled & PROFILE_SCHEDULER != 0,
-            "runnable_procs" => enabled & PROFILE_RUNNABLE_PROCS != 0,
-            "runnable_ports" => enabled & PROFILE_RUNNABLE_PORTS != 0,
-            _ => false,
-        })
-        .map(|name| O::Atom(name.to_owned()))
-        .collect();
-    let result = O::Tuple(vec![
-        target,
-        O::List {
-            elems: flags,
-            tail: Box::new(O::Nil),
-        },
-    ]);
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    from_owned(&result, &mut heap).expect("profile_get builds valid terms")
+    let mut builder = TermBuilder::new(&mut heap);
+    let mut flags = Term::NIL;
+    if enabled & PROFILE_RUNNABLE_PORTS != 0 {
+        flags = builder.cons(crate::atom_cache::put("runnable_ports"), flags);
+    }
+    if enabled & PROFILE_RUNNABLE_PROCS != 0 {
+        flags = builder.cons(crate::atom_cache::put("runnable_procs"), flags);
+    }
+    if enabled & PROFILE_SCHEDULER != 0 {
+        flags = builder.cons(crate::atom_cache::put("scheduler"), flags);
+    }
+    if enabled & PROFILE_EXCLUSIVE != 0 {
+        flags = builder.cons(crate::atom_cache::put("exclusive"), flags);
+    }
+    builder.tuple2(target, flags)
 }
 
 /// `system_profile_2` body: store the profiler and flags, return the previous setting.
-// Port of erts/emulator/beam/erl_bif_trace.c:3762 (system_profile_2), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_trace.c:3762-3842 (system_profile_2), OTP-29.1.1.
 pub(crate) fn profile_set(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    // Port of erts/emulator/beam/erl_bif_trace.c:3762 (system_profile_2), OTP-29.1.1.
-    let (Ok(target), Ok(options)) = (to_owned(args[0]), to_owned(args[1])) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    if target == O::Atom("undefined".into()) || options == O::Nil {
+    let (profiler, mut list) = (args[0], args[1]);
+    if profiler == Term::atom(atoms::UNDEFINED) || list == Term::NIL {
         let previous = profile_get(p);
         system_profile_clear();
         return previous;
     }
-    let O::List { elems, tail } = &options else {
+    if !profiler.is_pid() && !profiler.is_port() {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+    }
+    if arinsal_term::erl_iolist::iolist_cons(list).is_none() {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+    }
+    let am_scheduler = crate::atom_cache::put("scheduler");
+    let am_runnable_procs = crate::atom_cache::put("runnable_procs");
+    let am_runnable_ports = crate::atom_cache::put("runnable_ports");
+    let am_exclusive = crate::atom_cache::put("exclusive");
+    let am_timestamp = crate::atom_cache::put("timestamp");
+    let am_monotonic_timestamp = crate::atom_cache::put("monotonic_timestamp");
+    let am_strict_monotonic_timestamp = crate::atom_cache::put("strict_monotonic_timestamp");
+    let mut enabled = 0u8;
+    let mut timestamp = Timestamp::Now;
+    while let Some((option, tail)) = arinsal_term::erl_iolist::iolist_cons(list) {
+        if option == am_scheduler {
+            enabled |= PROFILE_SCHEDULER;
+        } else if option == am_runnable_procs {
+            enabled |= PROFILE_RUNNABLE_PROCS;
+        } else if option == am_runnable_ports {
+            enabled |= PROFILE_RUNNABLE_PORTS;
+        } else if option == am_exclusive {
+            enabled |= PROFILE_EXCLUSIVE;
+        } else if option == am_timestamp {
+            timestamp = Timestamp::Now;
+        } else if option == am_monotonic_timestamp {
+            timestamp = Timestamp::Monotonic;
+        } else if option == am_strict_monotonic_timestamp {
+            timestamp = Timestamp::StrictMonotonic;
+        } else {
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+        }
+        list = tail;
+    }
+    if list != Term::NIL {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+    }
+    // Boundary with `crates/vm/src/erl_trace.rs` (`set_system_profile` still stores `OwnedTerm`).
+    let Ok(target) = to_owned(profiler) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
-    if **tail != O::Nil || !matches!(target, O::Pid { .. } | O::Port { .. }) {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    }
-    let allowed = [
-        "scheduler",
-        "runnable_procs",
-        "runnable_ports",
-        "exclusive",
-        "timestamp",
-        "strict_monotonic_timestamp",
-        "monotonic_timestamp",
-    ];
-    let mut enabled = 0;
-    let mut timestamp = Timestamp::Now;
-    for option in elems {
-        let O::Atom(name) = option else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-        };
-        if !allowed.contains(&name.as_str()) {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-        }
-        match name.as_str() {
-            "scheduler" => enabled |= PROFILE_SCHEDULER,
-            "runnable_procs" => enabled |= PROFILE_RUNNABLE_PROCS,
-            "runnable_ports" => enabled |= PROFILE_RUNNABLE_PORTS,
-            "exclusive" => enabled |= PROFILE_EXCLUSIVE,
-            "timestamp" => timestamp = Timestamp::Now,
-            "monotonic_timestamp" => timestamp = Timestamp::Monotonic,
-            "strict_monotonic_timestamp" => timestamp = Timestamp::StrictMonotonic,
-            _ => {}
-        }
-    }
     let previous = profile_get(p);
     // Port of erts/emulator/beam/erl_bif_trace.c:3784-3837 (system_profile_2: unlock MAIN,
     // erts_thr_progress_block, update system_profile + flags + active_sched snapshot,
@@ -147,94 +148,102 @@ pub(crate) fn profile_scheduler_enabled() -> bool {
 
 /// Build and queue a scheduler transition message without a process lock, updating `active_sched`
 /// under `smq_mtx`.
-// Port of erts/emulator/beam/erl_trace.c:1957 (profile_scheduler), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_trace.c:1957-1993 (profile_scheduler), OTP-29.1.1.
 pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool) {
     if !profile_scheduler_enabled() {
         return;
     }
-    let Some(profile) = crate::erl_trace::get_system_profile() else {
-        return;
-    };
-    let Some(target) = profile_target(&profile).and_then(crate::Pid::to_term) else {
+    let Some(target) =
+        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
+    else {
         return;
     };
     let ts_mode = profile_timestamp_mode();
+    let am_profile = crate::atom_cache::put("profile");
+    let am_scheduler = crate::atom_cache::put("scheduler");
+    let state = crate::atom_cache::put(if active { "active" } else { "inactive" });
     crate::erl_trace::enqueue_profile_scheduler(target, active, |active_schedulers| {
-        let timestamp = profile_timestamp(ts_mode)?;
-        Message::system_message_owned(&O::Tuple(vec![
-            O::Atom("profile".into()),
-            O::Atom("scheduler".into()),
-            O::Int(scheduler_id as i64),
-            O::Atom(if active { "active" } else { "inactive" }.into()),
-            O::Int(active_schedulers as i64),
-            timestamp,
-        ]))
-        .ok()
+        let ts = ProfileTimestamp::take(ts_mode);
+        let hsz = 7 + ts.heap_size();
+        let mut bp = NodeFragment::new_message_buffer(hsz);
+        let msg = {
+            let mut frag = bp.fragment_mut();
+            let mut builder = TermBuilder::new(&mut frag);
+            let ts_term = ts.write(&mut builder);
+            builder
+                .tuple(&[
+                    am_profile,
+                    am_scheduler,
+                    Term::make_small(i64::from(scheduler_id)),
+                    state,
+                    Term::make_small(active_schedulers as i64),
+                    ts_term,
+                ])
+                .expect("profile_scheduler tuple fits in message buffer")
+        };
+        Some((msg, Some(MessageHeap::Node(bp))))
     });
 }
 
 /// Emit a port queue transition from the port task's runnable boundary.
-// Port of erts/emulator/beam/erl_trace.c:2330 (profile_runnable_port), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_trace.c:2330-2353 (profile_runnable_port), OTP-29.1.1.
 /// Whether `profile(runnable_ports)` is on (hot paths test it before building an event).
 pub(crate) fn profile_ports_enabled() -> bool {
     PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PORTS != 0
 }
 
+// Port of erts/emulator/beam/erl_trace.c:2330-2353 (profile_runnable_port), OTP-29.1.1.
 pub(crate) fn profile_port_event(port_id: Term, active: bool) {
     if PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PORTS == 0 {
         return;
     }
-    let Some(profile) = crate::erl_trace::get_system_profile() else {
+    let Some(to) =
+        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
+    else {
         return;
     };
-    let Some(target) = profile_target(&profile) else {
-        return;
+    let ts = ProfileTimestamp::take(profile_timestamp_mode());
+    let hsz = 6 + ts.heap_size();
+    let mut bp = NodeFragment::new_message_buffer(hsz);
+    let msg = {
+        let mut frag = bp.fragment_mut();
+        let mut builder = TermBuilder::new(&mut frag);
+        let ts_term = ts.write(&mut builder);
+        builder.tuple5(
+            crate::atom_cache::put("profile"),
+            port_id,
+            crate::atom_cache::put(if active { "active" } else { "inactive" }),
+            Term::make_small(0),
+            ts_term,
+        )
     };
-    let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
-        return;
-    };
-    let message = O::Tuple(vec![
-        O::Atom("profile".into()),
-        O::Port {
-            node: "nonode@nohost".into(),
-            id: crate::port::internal_port_data(port_id),
-            creation: 0,
-        },
-        O::Atom(if active { "active" } else { "inactive" }.into()),
-        O::Int(0),
-        timestamp,
-    ]);
-    let mut heap = arinsal_term::ProcessHeap::new();
-    let Ok(message) = from_owned(&message, &mut arinsal_term::ProcessHeapHandle(&mut heap)) else {
-        return;
-    };
-    if let Some(to) = target.to_term() {
-        let message = Message::system_message(message);
-        crate::erl_trace::enqueue_sys_msg(
-            crate::erl_trace::SysMsgType::Sysprof,
-            // erts passes the port identifier as `from`; never the profiler process.
-            None,
-            to,
-            message,
-        );
-    }
+    crate::erl_trace::enqueue_sys_msg(
+        crate::erl_trace::SysMsgType::Sysprof,
+        // erts passes the port identifier as `from`; never the profiler process.
+        None,
+        to,
+        (msg, Some(MessageHeap::Node(bp))),
+    );
 }
 
-fn profile_target(profile: &O) -> Option<crate::Pid> {
-    let O::Pid {
-        node,
-        id,
-        serial,
-        creation,
-    } = profile
-    else {
-        return None;
-    };
-    let local_name = crate::node_tables::this_node().0.to_owned();
-    if *creation != 0 || (node != "nonode@nohost" && node != &local_name) {
-        return None;
+fn profile_target_term(profile: &OwnedTerm) -> Option<Term> {
+    let local_name = crate::node_tables::this_node().0;
+    match profile {
+        OwnedTerm::Pid {
+            node,
+            id,
+            serial,
+            creation,
+        } if *creation == 0 && (node == "nonode@nohost" || node == local_name) => {
+            Term::pid(*id, *serial)
+        }
+        OwnedTerm::Port { node, id, creation }
+            if *creation == 0 && (node == "nonode@nohost" || node == local_name) =>
+        {
+            Term::port(*id)
+        }
+        _ => None,
     }
-    Term::pid(*id, *serial).and_then(crate::Pid::from_term)
 }
 
 /// Whether runnable-process profiling is enabled (`erlang:system_profile/2`).
@@ -246,7 +255,7 @@ pub(crate) fn profile_runnable_procs() -> bool {
 /// thread: the message is built in a heap fragment of its own, never on the process' heap.
 /// `current` and `i` are `p->current` and `p->i` read without the main lock; `delay` keeps the
 /// code they point into from being purged until the function name has been read.
-// Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_trace.c:2357-2409 (profile_runnable_proc), OTP-29.1.1.
 pub(crate) fn profile_runnable_proc(
     id: crate::Pid,
     exiting: bool,
@@ -259,51 +268,56 @@ pub(crate) fn profile_runnable_proc(
     let cmfa = if exiting {
         None
     } else if current != 0 {
-        crate::raw::beam_common_ffi::code_mfa(current as u64).and_then(
-            |(module, function, arity)| {
-                let atoms = arinsal_term::global_atoms();
-                Some((atoms.text(module)?, atoms.text(function)?, arity as usize))
-            },
-        )
+        crate::raw::beam_common_ffi::code_mfa(current as u64).map(|(module, function, arity)| {
+            (Term::atom(module), Term::atom(function), arity as usize)
+        })
     } else if i != 0 {
-        crate::beam_ranges::erts_find_function_from_pc(i).map(crate::native_bridge::mfa_names)
+        crate::beam_ranges::erts_find_function_from_pc(i).map(|mfa| {
+            (
+                Term::from_immed_word(mfa.module).expect("mfa module atom"),
+                Term::from_immed_word(mfa.function).expect("mfa function atom"),
+                mfa.arity,
+            )
+        })
     } else {
         None
     };
-    let where_mfa = cmfa.map_or(O::Int(0), |(module, function, arity)| {
-        O::Tuple(vec![
-            O::Atom(module.to_owned()),
-            O::Atom(function.to_owned()),
-            O::Int(arity as i64),
-        ])
-    });
     delay.continue_();
-    let Some(pid) = id.to_term().and_then(|pid| to_owned(pid).ok()) else {
+    let Some(pid_term) = id.to_term() else {
         return;
     };
-    let Some(profile) = crate::erl_trace::get_system_profile() else {
+    let Some(target) =
+        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
+    else {
         return;
     };
-    let Some(target) = profile_target(&profile).and_then(crate::Pid::to_term) else {
-        return;
-    };
-    let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
-        return;
-    };
-    let Ok(message) = Message::system_message_owned(&O::Tuple(vec![
-        O::Atom("profile".into()),
-        pid,
-        O::Atom(if active { "active" } else { "inactive" }.into()),
-        where_mfa,
-        timestamp,
-    ])) else {
-        return;
+    let ts = ProfileTimestamp::take(profile_timestamp_mode());
+    let where_words = if cmfa.is_some() { 4 } else { 0 };
+    let hsz = where_words + 6 + ts.heap_size();
+    let mut bp = NodeFragment::new_message_buffer(hsz);
+    let msg = {
+        let mut frag = bp.fragment_mut();
+        let mut builder = TermBuilder::new(&mut frag);
+        let where_mfa = match cmfa {
+            Some((module, function, arity)) => {
+                builder.tuple3(module, function, Term::make_small(arity as i64))
+            }
+            None => Term::make_small(0),
+        };
+        let ts_term = ts.write(&mut builder);
+        builder.tuple5(
+            crate::atom_cache::put("profile"),
+            pid_term,
+            crate::atom_cache::put(if active { "active" } else { "inactive" }),
+            where_mfa,
+            ts_term,
+        )
     };
     crate::erl_trace::enqueue_sys_msg(
         crate::erl_trace::SysMsgType::Sysprof,
         Some(id),
         target,
-        message,
+        (msg, Some(MessageHeap::Node(bp))),
     );
 }
 
@@ -324,103 +338,205 @@ fn profile_timestamp_mode() -> Timestamp {
     }
 }
 
-/// Capture the system profile timestamp using the VM-wide Erlang clock.
-// Port of erts/emulator/beam/erl_trace.c (`take_timestamp`, `write_timestamp`), OTP-29.1.1.
-fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
-    match timestamp {
-        Timestamp::Now => {
-            let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
-            let seconds = micros.div_euclid(1_000_000);
-            Some(O::Tuple(vec![
-                O::Int(seconds.div_euclid(1_000_000)),
-                O::Int(seconds.rem_euclid(1_000_000)),
-                O::Int(micros.rem_euclid(1_000_000)),
-            ]))
-        }
-        Timestamp::Monotonic => Some(owned_integer(
-            i128::from(arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None))
-                + i128::from(arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
-        )),
-        Timestamp::StrictMonotonic => Some(O::Tuple(vec![
-            owned_integer(
+/// Captured system profile timestamp (`ErtsTraceTimeStamp`).
+// Port of erts/emulator/beam/erl_trace.c:136-263 (ErtsTraceTimeStamp, take_timestamp,
+// write_timestamp), OTP-29.1.1.
+enum ProfileTimestamp {
+    Now { mega: i64, secs: i64, micros: i64 },
+    Monotonic(i128),
+    StrictMonotonic { time: i128, unique: i128 },
+}
+
+impl ProfileTimestamp {
+    fn take(mode: Timestamp) -> Self {
+        match mode {
+            Timestamp::Now => {
+                let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
+                let seconds = micros.div_euclid(1_000_000);
+                Self::Now {
+                    mega: seconds.div_euclid(1_000_000),
+                    secs: seconds.rem_euclid(1_000_000),
+                    micros: micros.rem_euclid(1_000_000),
+                }
+            }
+            Timestamp::Monotonic => Self::Monotonic(
                 i128::from(arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None))
                     + i128::from(arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
             ),
-            owned_integer(crate::unique::next_unique_monotonic()),
-        ])),
+            Timestamp::StrictMonotonic => Self::StrictMonotonic {
+                time: i128::from(
+                    arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None),
+                ) + i128::from(
+                    arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE,
+                ),
+                unique: crate::unique::next_unique_monotonic(),
+            },
+        }
+    }
+
+    fn heap_size(&self) -> usize {
+        match *self {
+            Self::Now { .. } => 4,
+            Self::Monotonic(value) => int_i128_words(value),
+            Self::StrictMonotonic { time, unique } => {
+                3 + int_i128_words(time) + int_i128_words(unique)
+            }
+        }
+    }
+
+    fn write<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
+        match *self {
+            Self::Now { mega, secs, micros } => builder.tuple3(
+                Term::make_small(mega),
+                Term::make_small(secs),
+                Term::make_small(micros),
+            ),
+            Self::Monotonic(value) => builder.int_from_i128(value),
+            Self::StrictMonotonic { time, unique } => {
+                let t = builder.int_from_i128(time);
+                let u = builder.int_from_i128(unique);
+                builder.tuple2(t, u)
+            }
+        }
     }
 }
 
-fn owned_integer(value: i128) -> O {
-    i64::try_from(value).map_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(value)), O::Int)
+fn int_i128_words(value: i128) -> usize {
+    if i64::try_from(value).ok().and_then(Term::small).is_some() {
+        return 0;
+    }
+    if (value.unsigned_abs() >> 64) == 0 {
+        2
+    } else {
+        3
+    }
 }
 
+/// `string:list_to_float/1` BIF.
+// Port of erts/emulator/beam/bif.c:3517-3686 (string_list_to_float_1), OTP-29.1.1.
 pub(crate) fn string_list_to_float(p: &mut crate::CP<'_>, term: Term) -> Term {
-    // Port of erts/emulator/beam/bif.c:3517 (string_list_to_float_1), OTP-29.1.1.
-    let Ok(owned) = to_owned(term) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    if owned == O::Nil
-        || matches!(&owned, O::List { elems, tail } if elems.is_empty() && **tail == O::Nil)
-    {
+    if term == Term::NIL {
+        return tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::NO_FLOAT)]);
+    }
+    if arinsal_term::erl_iolist::iolist_cons(term).is_none() {
         return tuple(
             p,
-            &[
-                Term::atom(arinsal_term::atoms::ERROR),
-                Term::atom(arinsal_term::atoms::NO_FLOAT),
-            ],
+            &[Term::atom(atoms::ERROR), Term::atom(atoms::NOT_A_LIST)],
         );
     }
-    let O::List { elems, tail } = &owned else {
-        return tuple(
-            p,
-            &[
-                Term::atom(arinsal_term::atoms::ERROR),
-                Term::atom(arinsal_term::atoms::NOT_A_LIST),
-            ],
-        );
-    };
-    if **tail != O::Nil {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    }
-    let mut bytes = Vec::with_capacity(elems.len());
-    for item in elems {
-        let O::Int(n) = item else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+
+    let mut token = Vec::with_capacity(128);
+    let mut list = term;
+    let mut saved_list = list;
+    let mut saved_token_len = 0usize;
+    let mut part = StringFloatPart::Sign;
+
+    while let Some((head, tail)) = arinsal_term::erl_iolist::iolist_cons(list) {
+        let Some(code) = head.as_small() else {
+            break;
         };
-        let Ok(byte) = u8::try_from(*n) else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+        let mut skip_push = false;
+        let byte = match code {
+            0x2d => {
+                match part {
+                    StringFloatPart::Sign => part = StringFloatPart::Integer,
+                    StringFloatPart::ExponentSign => part = StringFloatPart::ExponentStart,
+                    StringFloatPart::ExponentStart => {
+                        token.truncate(saved_token_len);
+                        list = saved_list;
+                        part = StringFloatPart::End;
+                    }
+                    _ => part = StringFloatPart::End,
+                }
+                b'-'
+            }
+            0x2b => {
+                match part {
+                    StringFloatPart::Sign => {
+                        part = StringFloatPart::Integer;
+                        skip_push = true;
+                    }
+                    StringFloatPart::ExponentSign => part = StringFloatPart::ExponentStart,
+                    StringFloatPart::ExponentStart => {
+                        token.truncate(saved_token_len);
+                        list = saved_list;
+                        part = StringFloatPart::End;
+                    }
+                    _ => part = StringFloatPart::End,
+                }
+                b'+'
+            }
+            0x2e | 0x2c => {
+                match part {
+                    StringFloatPart::Integer => part = StringFloatPart::Fraction,
+                    StringFloatPart::ExponentSign | StringFloatPart::ExponentStart => {
+                        token.truncate(saved_token_len);
+                        list = saved_list;
+                        part = StringFloatPart::End;
+                    }
+                    _ => part = StringFloatPart::End,
+                }
+                code as u8
+            }
+            0x65 | 0x45 => {
+                match part {
+                    StringFloatPart::Fraction => {
+                        saved_token_len = token.len();
+                        saved_list = list;
+                        part = StringFloatPart::ExponentSign;
+                    }
+                    StringFloatPart::ExponentStart | StringFloatPart::ExponentSign => {
+                        token.truncate(saved_token_len);
+                        list = saved_list;
+                        part = StringFloatPart::End;
+                    }
+                    _ => part = StringFloatPart::End,
+                }
+                code as u8
+            }
+            0x30..=0x39 => {
+                match part {
+                    StringFloatPart::Sign => part = StringFloatPart::Integer,
+                    StringFloatPart::ExponentSign | StringFloatPart::ExponentStart => {
+                        part = StringFloatPart::Exponent;
+                    }
+                    _ => {}
+                }
+                code as u8
+            }
+            _ => break,
         };
-        bytes.push(byte);
+
+        if part == StringFloatPart::End {
+            if token.len() < 3 {
+                return tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::NO_FLOAT)]);
+            }
+            break;
+        }
+        if !skip_push {
+            token.push(byte);
+        }
+        list = tail;
     }
-    let Some((token, end)) = scan_string_float(&bytes) else {
-        return tuple(
-            p,
-            &[
-                Term::atom(arinsal_term::atoms::ERROR),
-                Term::atom(arinsal_term::atoms::NO_FLOAT),
-            ],
-        );
-    };
+
+    if matches!(
+        part,
+        StringFloatPart::ExponentSign | StringFloatPart::ExponentStart
+    ) {
+        token.truncate(saved_token_len);
+        list = saved_list;
+    }
+
+    if token.is_empty() {
+        return tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::NO_FLOAT)]);
+    }
     let Ok(number) = arinsal_float::list_to_float(&token) else {
-        return tuple(
-            p,
-            &[
-                Term::atom(arinsal_term::atoms::ERROR),
-                Term::atom(arinsal_term::atoms::NO_FLOAT),
-            ],
-        );
+        return tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::NO_FLOAT)]);
     };
-    let rest = O::list(bytes[end..].iter().map(|b| O::Int(i64::from(*b))).collect());
-    let (rest, float) = {
-        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-        let Ok(rest) = from_owned(&rest, &mut heap) else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-        };
-        let float = TermBuilder::new(&mut heap).float(number);
-        (rest, float)
-    };
-    tuple(p, &[float, rest])
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let mut builder = TermBuilder::new(&mut heap);
+    let float = builder.float(number);
+    builder.tuple2(float, list)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,85 +548,6 @@ enum StringFloatPart {
     ExponentStart,
     Exponent,
     End,
-}
-
-// Port of erts/emulator/beam/bif.c:3517-3664 (string_list_to_float_1), OTP-29.1.1.
-fn scan_string_float(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut part = StringFloatPart::Sign;
-    let mut index = 0;
-    let mut saved_index = 0;
-    let mut saved_token_len = 0;
-    let mut token = Vec::with_capacity(bytes.len());
-
-    while let Some(&byte) = bytes.get(index) {
-        match byte {
-            b'-' | b'+' => match part {
-                StringFloatPart::Sign => {
-                    part = StringFloatPart::Integer;
-                    if byte == b'+' {
-                        index += 1;
-                        continue;
-                    }
-                }
-                StringFloatPart::ExponentSign => part = StringFloatPart::ExponentStart,
-                StringFloatPart::ExponentStart => {
-                    index = saved_index;
-                    token.truncate(saved_token_len);
-                    part = StringFloatPart::End;
-                }
-                _ => part = StringFloatPart::End,
-            },
-            b'.' | b',' => match part {
-                StringFloatPart::Integer => part = StringFloatPart::Fraction,
-                StringFloatPart::ExponentSign | StringFloatPart::ExponentStart => {
-                    index = saved_index;
-                    token.truncate(saved_token_len);
-                    part = StringFloatPart::End;
-                }
-                _ => part = StringFloatPart::End,
-            },
-            b'e' | b'E' => match part {
-                StringFloatPart::Fraction => {
-                    saved_index = index;
-                    saved_token_len = token.len();
-                    part = StringFloatPart::ExponentSign;
-                }
-                StringFloatPart::ExponentStart | StringFloatPart::ExponentSign => {
-                    index = saved_index;
-                    token.truncate(saved_token_len);
-                    part = StringFloatPart::End;
-                }
-                _ => part = StringFloatPart::End,
-            },
-            b'0'..=b'9' => match part {
-                StringFloatPart::Sign => part = StringFloatPart::Integer,
-                StringFloatPart::ExponentSign | StringFloatPart::ExponentStart => {
-                    part = StringFloatPart::Exponent;
-                }
-                _ => {}
-            },
-            _ => break,
-        }
-
-        if part == StringFloatPart::End {
-            break;
-        }
-        token.push(byte);
-        index += 1;
-    }
-
-    if matches!(
-        part,
-        StringFloatPart::ExponentSign | StringFloatPart::ExponentStart
-    ) {
-        index = saved_index;
-        token.truncate(saved_token_len);
-    }
-    if token.is_empty() {
-        None
-    } else {
-        Some((token, index))
-    }
 }
 
 fn tuple(p: &mut crate::CP<'_>, items: &[Term]) -> Term {

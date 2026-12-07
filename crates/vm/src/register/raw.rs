@@ -166,9 +166,8 @@ impl RegWriteLock {
             }
             crate::trace::emit_port_event_scoped(
                 port,
-                port.scheduler(),
                 crate::trace::PORTS,
-                "unregister",
+                arinsal_term::atoms::UNREGISTER,
                 &[Term::atom(name)],
             );
         }

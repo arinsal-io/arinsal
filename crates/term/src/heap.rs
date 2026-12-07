@@ -366,6 +366,15 @@ pub fn tuple2_at(hp: *mut u64, a: Term, b: Term) -> Term {
     Term::from_ptr(hp, 2)
 }
 
+/// The words [`TermBuilder::native_record_literal`] builds for `num_fields` fields:
+/// `parse_record_chunk_data`'s `tmp_size` (the definition up to `keys`, the keys, the value
+/// tuple and the order tuple) plus its `tmp_cons`.
+// Port of erts/emulator/beam/beam_file.c:1224-1232 (parse_record_chunk_data), OTP-29.1.1.
+pub const fn native_record_literal_words(num_fields: usize) -> usize {
+    const KEYS_OFFSET: usize = 6;
+    KEYS_OFFSET + num_fields + 2 * (num_fields + 1) + 2
+}
+
 /// `TUPLE3(hp, a, b, c)`.
 // Port of erts/emulator/beam/erl_term.h (`TUPLE3`), OTP-29.1.1.
 #[inline(always)]
@@ -2415,7 +2424,14 @@ impl ProcessHeap {
 
     /// Free an independent NIF environment's off-heap objects and fragments.
     // Port of erts/emulator/beam/erl_nif.c (enif_clear_env), OTP-29.1.1.
+    #[inline]
     pub fn clear_nif_message_heap(&mut self) {
+        // The phony process has no heap of its own, so every off-heap object it holds is in a
+        // fragment.
+        if self.abi.mbuf.is_empty() {
+            debug_assert!(self.abi.off_heap.first == 0 && self.abi.wrt_bins == 0);
+            return;
+        }
         crate::gc::release_off_heap_chain(self.abi.off_heap.first);
         self.abi.off_heap = ErlOffHeap::default();
         crate::gc::release_off_heap_chain(std::mem::take(&mut self.abi.wrt_bins));
@@ -3500,35 +3516,28 @@ impl VecHeap {
     }
 }
 
-/// Moves the words of several staging heaps, one per literal, into one `ErtsLiteralArea` and
-/// relocates each literal's root. The heaps keep no words or off-heap objects of their own after
-/// the move.
-// Port of erts/emulator/beam/beam_file.c:2001-2028 (move_literal_entries: erts_move_multi_frags
-// per entry), OTP-29.1.1.
-pub fn move_literal_heaps(heaps: &mut [(&mut VecHeap, &mut Term)]) -> crate::LiteralAreaOwner {
-    let words = heaps.iter().map(|(heap, _)| heap.total_used).sum();
-    let fragments: Vec<(usize, usize)> = heaps
+/// `move_literal_entries`: moves the fragments of each literal into one `ErtsLiteralArea` and
+/// relocates each literal's root (`erts_move_multi_frags`). The fragments keep no off-heap
+/// objects afterwards; the caller frees them (`free_literal_fragment`).
+// Port of erts/emulator/beam/beam_file.c:2001-2028 (move_literal_entries) and copy.c
+// (erts_move_multi_frags), OTP-29.1.1.
+pub fn move_literal_entries(
+    entries: &mut [(crate::LiteralFragments, &mut Term)],
+) -> crate::LiteralAreaOwner {
+    let words = entries.iter().map(|(frags, _)| frags.used_frag_sz()).sum();
+    let fragments: Vec<(usize, usize)> = entries
         .iter()
-        .flat_map(|(heap, _)| {
-            assert!(!heap.is_literal_area());
-            heap.chunks.iter().map(|chunk| match chunk {
-                HeapChunk::Ordinary(words) => (words.as_ptr() as usize, words.len()),
-                HeapChunk::Literal(_) => {
-                    unreachable!("loader fragments use ordinary heap storage")
-                }
-            })
-        })
+        .flat_map(|(frags, _)| frags.areas())
         .collect();
     let mut off_heap = 0;
     let area = crate::gc::move_literals(
         words,
         fragments.into_iter(),
         &mut off_heap,
-        heaps.iter_mut().map(|(_, root)| &mut **root),
+        entries.iter_mut().map(|(_, root)| &mut **root),
     );
-    for (heap, _) in heaps.iter_mut() {
-        // The area owns the moved off-heap objects now.
-        heap.off_heap.first = 0;
+    for (frags, _) in entries.iter() {
+        frags.forget_off_heap();
     }
     area
 }
@@ -3850,7 +3859,9 @@ impl HeapAlloc for TemporaryTermBuffer {
     }
 }
 
-pub use crate::raw::heap_frag::TemporaryHeapFactory;
+pub use crate::raw::heap_frag::{
+    DummyHeapFactory, HeapFragsFactory, LiteralFragments, TemporaryHeapFactory,
+};
 
 /// Immutable module literals. Address-range checks avoid consuming a pointer tag bit.
 pub struct LiteralArea {

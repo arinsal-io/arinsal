@@ -99,6 +99,85 @@ pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
     .word()
 }
 
+/// Validate the 6-tuple argument shared by `erts_internal:gather_alloc_histograms/1` and
+/// `erts_internal:gather_carrier_info/1` and invoke the allocator gather entry point.
+// Port of erts/emulator/beam/erl_bif_info.c:5678-5717 (`gather_histograms_helper`), OTP-29.1.1.
+fn gather_histograms_helper(
+    c_p: *mut ProcessHeader,
+    arg_tuple: Term,
+    gather: fn(
+        &'static str,
+        usize,
+        usize,
+        u64,
+        i64,
+        crate::natives::sys::alloc_info::ErtsIRefStorage,
+    ) -> i64,
+    allow_zero_width: bool,
+) -> u64 {
+    // ERTS_ALC_A_MIN (sys_alloc) ..= ERTS_ALC_A_MAX (test_alloc).
+    const ALL_ALLOCATORS: [&str; 12] = [
+        "sys_alloc",
+        "temp_alloc",
+        "sl_alloc",
+        "std_alloc",
+        "ll_alloc",
+        "eheap_alloc",
+        "ets_alloc",
+        "fix_alloc",
+        "literal_alloc",
+        "binary_alloc",
+        "driver_alloc",
+        "test_alloc",
+    ];
+    let Some((
+        6,
+        [
+            alloc_term,
+            aux_term,
+            width_term,
+            start_term,
+            flags_term,
+            reference,
+        ],
+    )) = crate::natives::raw::tuple_prefix::<6>(arg_tuple)
+    else {
+        return bif_badarg(c_p);
+    };
+    let Some(&allocator) = alloc_term
+        .as_atom()
+        .and_then(|atom| global_atoms().text(atom))
+        .and_then(|name| ALL_ALLOCATORS.iter().find(|&&candidate| candidate == name))
+    else {
+        return bif_badarg(c_p);
+    };
+    let (Some(aux_id), Some(width), Some(start), Some(flags)) = (
+        arinsal_arith::big::to_i64(aux_term),
+        arinsal_arith::big::to_i64(width_term),
+        arinsal_arith::big::to_i64(start_term),
+        arinsal_arith::big::to_i64(flags_term),
+    ) else {
+        return bif_badarg(c_p);
+    };
+    let no_aux = i64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
+    let min_width = if allow_zero_width { 0 } else { 1 };
+    if aux_id < 0 || aux_id >= no_aux || !(min_width..=32).contains(&width) || start < 1 {
+        return bif_badarg(c_p);
+    }
+    let Some(iref) = crate::natives::sys::alloc_info::ErtsIRefStorage::save(reference) else {
+        return bif_badarg(c_p);
+    };
+    let msg_count = gather(
+        allocator,
+        aux_id as usize,
+        width as usize,
+        start as u64,
+        flags,
+        iref,
+    );
+    Term::make_small(msg_count).word()
+}
+
 /// `erts_internal:gather_alloc_histograms/1` invokes the allocator histogram gather callback.
 // Port of erts/emulator/beam/erl_bif_info.c:5719-5723, OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_gather_alloc_histograms_1(
@@ -106,9 +185,13 @@ pub(crate) extern "C" fn erts_internal_gather_alloc_histograms_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
     let [request] = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::erts_debug::gather_allocator_info(p, request, false).word()
+    gather_histograms_helper(
+        c_p,
+        request,
+        crate::natives::erts_debug::erts_alcu_gather_alloc_histograms,
+        false,
+    )
 }
 
 /// `erts_internal:gather_carrier_info/1` invokes the carrier info gather callback.
@@ -118,9 +201,13 @@ pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
     reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
     let [request] = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::erts_debug::gather_allocator_info(p, request, true).word()
+    gather_histograms_helper(
+        c_p,
+        request,
+        crate::natives::erts_debug::erts_alcu_gather_carrier_info,
+        true,
+    )
 }
 
 /// `is_process_alive_trap`: `erts_export_put(am_erts_internal, am_is_process_alive, 1)`, the
@@ -207,12 +294,23 @@ pub(crate) extern "C" fn is_process_alive_1(
         return crate::native_hooks::raw(Term::atom(result));
     }
     // is_external_pid of this node's old incarnation: `am_false`.
-    if let Ok(arinsal_etf::OwnedTerm::Pid { node, .. }) = &arinsal_term::to_owned(arg)
-        && node == crate::node_tables::this_node().0
-    {
+    if is_this_node_external_pid(arg) {
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
     }
     bif_badarg(c_p)
+}
+
+/// `is_external_pid(term) && external_pid_dist_entry(term) == erts_this_dist_entry`:
+/// a PID from an old incarnation of this node.
+// Port of erts/emulator/beam/erl_bif_info.c:4106 (`is_process_alive_1`) and
+// erl_bif_info.c:4941 (`erts_internal_is_system_process_1`), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn is_this_node_external_pid(term: Term) -> bool {
+    !term.is_pid()
+        && arinsal_term::raw::pid_node_name(term).is_some()
+        && arinsal_term::raw::external_dist_entry_addr(term)
+            == Some(arinsal_term::this_node_dist_entry_addr())
 }
 
 #[cold]
@@ -927,9 +1025,7 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
             atoms::FALSE
         }));
     }
-    if let Ok(arinsal_etf::OwnedTerm::Pid { node, .. }) = &arinsal_term::to_owned(target)
-        && node == crate::node_tables::this_node().0
-    {
+    if is_this_node_external_pid(target) {
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
     }
     crate::natives::bif::bif_badarg(c_p)
@@ -967,10 +1063,8 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
 // erl_bif_info.c:4952-4956 (`BIF_TRAP1(gather_system_check_res_trap, …)`), OTP-29.1.1.
 fn erts_system_check_request(p: &mut crate::CP<'_>) -> Term {
     let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
-    let owned =
-        arinsal_term::to_owned(reference).expect("a fresh reference converts to an owned term");
     crate::erts_proc_sched_data(p, |_, esdp| {
-        system_check_raw::request_replies(esdp, owned);
+        system_check_raw::request_replies(esdp, reference);
     })
     .expect("system check runs on a scheduler");
     erts_bif_prep_trap_ret(
@@ -1087,5 +1181,34 @@ mod os_version_tests {
         let mut release = "suffix.34";
         assert_eq!(os_version_number(&mut release), 0);
         assert_eq!(release, "suffix.34");
+    }
+
+    #[test]
+    fn is_this_node_external_pid_checks_dist_entry_and_type() {
+        crate::boot::test_init_atoms();
+        crate::node_tables::erts_init_node_tables();
+        let mut heap = arinsal_term::VecHeap::new();
+        let (this_atom, this_creation) = arinsal_term::this_node();
+        let old_incarnation = arinsal_term::Node::new(this_atom, this_creation.wrapping_add(1));
+        let old_pid = arinsal_term::TermBuilder::new(&mut heap).external_pid(old_incarnation, 1, 0);
+        assert!(super::is_this_node_external_pid(old_pid));
+
+        let other_atom = arinsal_term::global_atoms()
+            .intern("other_node@localhost")
+            .unwrap();
+        let other_node = arinsal_term::Node::new(other_atom, 1);
+        let other_pid = arinsal_term::TermBuilder::new(&mut heap).external_pid(other_node, 1, 0);
+        assert!(!super::is_this_node_external_pid(other_pid));
+
+        let old_port_node = arinsal_term::Node::new(this_atom, this_creation.wrapping_add(2));
+        let old_port = arinsal_term::TermBuilder::new(&mut heap).external_port(old_port_node, 1);
+        assert!(!super::is_this_node_external_pid(old_port));
+
+        assert!(!super::is_this_node_external_pid(
+            arinsal_term::Term::pid(1, 0).unwrap()
+        ));
+        assert!(!super::is_this_node_external_pid(arinsal_term::Term::atom(
+            arinsal_term::atoms::FALSE
+        )));
     }
 }

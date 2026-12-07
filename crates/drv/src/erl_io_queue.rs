@@ -2,7 +2,12 @@
 // Port of erts/emulator/beam/erl_io_queue.c, OTP-29.1.1.
 
 mod raw;
-pub use raw::{ERTS_SMALL_IO_QUEUE, ErtsIOQBinary, ErtsIOQueue, ErtsIOVec, SysIOVec};
+pub use raw::{
+    ERTS_SMALL_IO_QUEUE, ErtsIOQBinary, ErtsIOQueue, ErtsIOVec, IodataVecLen, IolistToBuf,
+    MAX_SYSIOVEC_IOVLEN, SysIOVec, erts_iolist_size, erts_iolist_to_buf, erts_iolist_to_buf_raw,
+    erts_ioq_iodata_to_vec, erts_ioq_iodata_vec_len, erts_ioq_iolist_to_vec,
+    erts_ioq_iolist_vec_len,
+};
 
 #[cfg(test)]
 mod tests {

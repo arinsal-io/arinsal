@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::erl_code_staged::{StagedObject, StagedTable};
 use arinsal_term::{Atom, OP_CALL_ERROR_HANDLER, OP_I_GENERIC_BREAKPOINT, TRAMPOLINE_NONE};
-use arinsal_term::{ErtsCodeMfa, ExportEntry};
+use arinsal_term::{ErtsCodeMfa, ExportEntry, Term};
 
 use crate::code_ix::erts_active_code_ix;
 
@@ -207,7 +207,7 @@ pub(crate) fn delete_code(module: Atom, ix: usize) {
 // Port of erts/emulator/beam/jit/asm_load.c:1177-1206 (beam_load_finalize_code), OTP-29.1.1.
 pub(crate) fn finish_loading(
     staging: &crate::code_ix::Staging,
-    module: &arinsal_loader::Module,
+    beam: &arinsal_beam::BeamFile,
     addresses: &[(Mfa, usize)],
     on_load: bool,
     patch_imports: impl FnOnce(&[&'static ExportEntry]),
@@ -222,14 +222,16 @@ pub(crate) fn finish_loading(
         }
     }
     // The imports are entered after the exports: the module may remote-call itself.
-    let imports = module
+    let imports = beam
         .imports
+        .entries()
         .iter()
         .map(|import| {
+            let atom = |term: Term| term.as_atom().expect("import atom of beamfile_read");
             erts_export_put((
-                import.module_atom,
-                import.function_atom,
-                u32::from(import.arity),
+                atom(import.module),
+                atom(import.function),
+                import.arity as u32,
             ))
         })
         .collect::<Vec<_>>();

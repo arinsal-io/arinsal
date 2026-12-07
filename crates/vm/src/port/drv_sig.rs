@@ -8,12 +8,12 @@
 use super::*;
 use crate::ProcRef;
 use crate::drv::port_task::{
-    ErtsPortTaskHandle, INVALID_CALLER, ImmFail, PT_FLG_ASYNC_NOSUSPEND, PT_FLG_NOSUSPEND,
-    PT_FLG_WAIT_BUSY, PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM, PTS_FLGS_BUSY,
-    PTS_FLGS_FORCE_SCHEDULE_OP, ScheduledOutputv, SigCallback, SigOp,
-    erts_port_task_tmp_handle_detach,
+    ErtsPortTaskHandle, INVALID_CALLER, ImmFail, OutputBuf, OutputvBuf, PT_FLG_ASYNC_NOSUSPEND,
+    PT_FLG_NOSUSPEND, PT_FLG_WAIT_BUSY, PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM,
+    PTS_FLGS_BUSY, PTS_FLGS_FORCE_SCHEDULE_OP, ScheduledOutput, ScheduledOutputv, SigCallback,
+    SigOp, erts_port_task_tmp_handle_detach,
 };
-use crate::drv::{ControlReply, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
+use crate::drv::{ControlReply, ErlIOVec, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use crate::natives::external_dec::{erts_decode_ext, erts_decode_ext_size};
 use arinsal_term::{Atom, HeapReservation, atoms, message::NodeFragment};
 use std::cell::Cell;
@@ -81,7 +81,7 @@ pub(crate) enum ProcSigPayload {
     Output {
         from: Pid,
         size: usize,
-        bytes: Cell<Vec<u8>>,
+        buf: ScheduledOutput,
     },
     Outputv {
         from: Pid,
@@ -239,184 +239,157 @@ fn caller_data(pid: Pid) -> u64 {
 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
 // finalize_imm_drv_call), OTP-29.1.1.
 // The caller (`c_p`) traces its own `out`/`in` around the immediate call (trace_sched).
-fn trace_immediate_process(p: &mut crate::CP<'_>, pid: Pid, name: &str) {
-    if crate::trace::is_traced_fl(p.process(), pid, crate::trace::RUNNING_PROCS) {
-        crate::trace::emit_process(p, pid, crate::trace::RUNNING_PROCS, name, &[]);
+fn trace_immediate_process(p: &mut crate::CP<'_>, what: arinsal_term::Atom) {
+    if crate::trace::is_traced_word(p.process().erts_trace_flags(), crate::trace::SCHED_PROCS) {
+        crate::trace::trace_sched(p.proc_ptr(), crate::trace::SCHED_PROCS, what);
     }
 }
 
-/// The data of one `command` signal: a native driver takes one flat buffer, a loaded driver the
-/// pieces of `erts_ioq_iolist_to_vec` (`true` marks a reference-counted binary).
-// OTP keeps the command's small I/O vector in the erts_port_output stack frame.
-#[allow(clippy::large_enum_variant)]
-enum CommandData {
-    Flat(Vec<u8>),
-    /// A native driver's vector with referenced refc binaries (`outputv`).
-    Iov(crate::drv::CommandVector),
-}
-
-impl CommandData {
-    fn size(&self) -> usize {
-        match self {
-            CommandData::Flat(bytes) => bytes.len(),
-            CommandData::Iov(pieces) => pieces.iter().map(|piece| piece.bytes().len()).sum(),
-        }
-    }
-}
-
-/// Port of erts/emulator/beam/io.c:1468 (call_driver_output) and io.c:1354
-/// (call_driver_outputv): the bang form checks the connected process first.
+/// Port of erts/emulator/beam/io.c:1468 (call_driver_output): the bang form checks the
+/// connected process first.
 fn call_driver_output(
     handle: &Port,
     drv: &Port,
     bang: bool,
     caller: Option<Pid>,
     from: Pid,
-    data: CommandData,
+    bytes: &mut [u8],
 ) {
     if bang && from != handle.owner_pid() {
         send_badsig(handle, handle.id());
         return;
     }
-    // io.c:1506 and :1379: trace_port_receive under prt->lock, before the driver callback.
+    // io.c:1507: trace_port_receive under prt->lock, before the driver callback.
     if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
-        let views = match &data {
-            CommandData::Flat(bytes) => vec![crate::drv::IoPiece::Copied(bytes)],
-            CommandData::Iov(pieces) => command_views(pieces),
-        };
-        let segments = match &data {
-            CommandData::Iov(pieces) => drv.outputv_trace_segments(pieces),
-            CommandData::Flat(_) => None,
-        };
         let tracer = if bang { from } else { caller.unwrap_or(from) };
-        trace_command_received(tracer, handle, &views, segments);
+        trace_command_received(tracer, handle, bytes);
     }
     let caller_data = caller.map_or(INVALID_CALLER, caller_data);
-    match data {
-        CommandData::Flat(bytes) => {
-            drv.output_owned(bytes, caller_data);
-        }
-        CommandData::Iov(pieces) => {
-            drv.outputv_owned(pieces, caller_data);
-        }
-    }
+    drv.output(bytes, caller_data);
 }
 
-/// Queue an NIF port command as a port task, including when the port is currently idle.
+/// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv): the bang form checks the
+/// connected process first.
+fn call_driver_outputv(
+    handle: &Port,
+    drv: &Port,
+    bang: bool,
+    caller: Option<Pid>,
+    from: Pid,
+    ev: &mut ErlIOVec,
+) {
+    if bang && from != handle.owner_pid() {
+        send_badsig(handle, handle.id());
+        return;
+    }
+    // io.c:1379: trace_port_receive under prt->lock, before the driver callback.
+    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+        let tracer = if bang { from } else { caller.unwrap_or(from) };
+        trace_commandv_received(tracer, handle, ev);
+    }
+    let caller_data = caller.map_or(INVALID_CALLER, caller_data);
+    drv.outputv(ev, caller_data);
+}
+
+/// Queue a NIF port command as a port task, including when the port is currently idle.
 // Port of erts/emulator/beam/io.c:1578-1690 (erts_port_output_async), OTP-29.1.1.
 pub(crate) fn output_async(from: Pid, drv: &Port, data: Term) -> Option<()> {
-    let command = if drv.driver().has_outputv() {
-        let pieces = super::command_pieces(data)?;
-        CommandData::Iov(pieces)
+    if drv.driver().has_outputv() {
+        drv.schedule_outputv_term(
+            data,
+            |size, vector| {
+                ProcSigData::new(
+                    INVALID_CALLER,
+                    0,
+                    None,
+                    ProcSigPayload::Outputv { from, size, vector },
+                )
+            },
+            port_sig_outputv,
+            0,
+            None,
+        )?;
     } else {
-        CommandData::Flat(super::iodata(data)?)
-    };
-    schedule_output(drv, INVALID_CALLER, from, command, 0, None, 0, None);
+        let buf = ScheduledOutput::build(data)?;
+        let size = buf.size();
+        let payload = ProcSigPayload::Output { from, size, buf };
+        drv.schedule_signal(
+            ProcSigData::new(INVALID_CALLER, 0, None, payload),
+            port_sig_output,
+            0,
+            None,
+        );
+    }
     Some(())
 }
 
-// Port of erts/emulator/beam/io.c (erts_port_output, erts_port_output_async), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)]
-fn schedule_output(
-    port: &Port,
-    caller: u64,
-    from: Pid,
-    command: CommandData,
-    flags: u32,
-    reference: Option<[u32; 3]>,
-    task_flags: u32,
-    handle: Option<&ErtsPortTaskHandle>,
-) {
-    let size = command.size();
-    match command {
-        CommandData::Flat(bytes) => {
-            let payload = ProcSigPayload::Output {
-                from,
-                size,
-                bytes: Cell::new(bytes),
-            };
-            port.schedule_signal(
-                ProcSigData::new(caller, flags, reference, payload),
-                port_sig_output,
-                task_flags,
-                handle,
-            );
-        }
-        CommandData::Iov(pieces) => {
-            let payload = ProcSigPayload::Outputv {
-                from,
-                size,
-                vector: ScheduledOutputv::default(),
-            };
-            port.schedule_outputv(
-                ProcSigData::new(caller, flags, reference, payload),
-                port_sig_outputv,
-                task_flags,
-                handle,
-                pieces,
-            );
-        }
-    }
-}
-
-// Port of erts/emulator/beam/io.c (port_sig_output), OTP-29.1.1.
+// Port of erts/emulator/beam/io.c:1530 (port_sig_output), OTP-29.1.1.
 fn port_sig_output(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
-    let ProcSigPayload::Output { from, bytes, .. } = &data.payload else {
+    let ProcSigPayload::Output { from, buf, .. } = &data.payload else {
         unreachable!("output signal payload")
     };
-    port_sig_command(
-        port,
-        state,
-        op,
-        data,
-        *from,
-        CommandData::Flat(bytes.take()),
-    )
-}
-
-// Port of erts/emulator/beam/io.c (port_sig_outputv), OTP-29.1.1.
-fn port_sig_outputv(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
-    let ProcSigPayload::Outputv { from, vector, .. } = &data.payload else {
-        unreachable!("outputv signal payload")
-    };
-    port_sig_command(
-        port,
-        state,
-        op,
-        data,
-        *from,
-        CommandData::Iov(vector.take()),
-    )
-}
-
-// Port of erts/emulator/beam/io.c (port_sig_output, port_sig_outputv), OTP-29.1.1.
-fn port_sig_command(
-    port: Option<&Port>,
-    state: u32,
-    op: SigOp,
-    data: &ProcSigData,
-    from: Pid,
-    command: CommandData,
-) -> i32 {
     let result = match op {
         SigOp::Exec if state & SFLGS_INVALID_LOOKUP == 0 => {
             let port = port.expect("executing output signal has a port");
             let caller = (data.caller != INVALID_CALLER).then(|| Pid::from_data(data.caller));
-            call_driver_output(
-                port,
-                port,
-                data.flags & SIG_BANG != 0,
-                caller,
-                from,
-                command,
-            );
+            buf.with_slice_mut(|bytes| {
+                call_driver_output(port, port, data.flags & SIG_BANG != 0, caller, *from, bytes);
+            });
             atoms::TRUE
         }
         SigOp::AbortNosuspend => atoms::FALSE,
         _ => atoms::BADARG,
     };
     data.reply_atom(port, result);
+    buf.cleanup();
     REDS_CMD_OUTPUT
+}
+
+// Port of erts/emulator/beam/io.c:1423 (port_sig_outputv), OTP-29.1.1.
+fn port_sig_outputv(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+    let ProcSigPayload::Outputv { from, vector, .. } = &data.payload else {
+        unreachable!("outputv signal payload")
+    };
+    let result = match op {
+        SigOp::Exec if state & SFLGS_INVALID_LOOKUP == 0 => {
+            let port = port.expect("executing outputv signal has a port");
+            let caller = (data.caller != INVALID_CALLER).then(|| Pid::from_data(data.caller));
+            vector.with_ev_mut(|ev| {
+                call_driver_outputv(port, port, data.flags & SIG_BANG != 0, caller, *from, ev);
+            });
+            atoms::TRUE
+        }
+        SigOp::AbortNosuspend => atoms::FALSE,
+        _ => atoms::BADARG,
+    };
+    data.reply_atom(port, result);
+    vector.cleanup();
+    REDS_CMD_OUTPUT
+}
+
+// Port of erts/emulator/beam/io.c:2138-2155 (post-schedule busy/nosuspend check), OTP-29.1.1.
+fn finish_scheduled_output(
+    drv: &Port,
+    force: bool,
+    ns_pthp: Option<&ErtsPortTaskHandle>,
+    reference: Option<[u32; 3]>,
+) -> PortOp {
+    if !force {
+        let sched_flags = drv.sched_flags();
+        if sched_flags & PTS_FLG_BUSY_PORT == 0 {
+            if let Some(ns_pthp) = ns_pthp {
+                erts_port_task_tmp_handle_detach(ns_pthp);
+            }
+        } else if let Some(ns_pthp) = ns_pthp {
+            if drv.abort_task(ns_pthp) {
+                return PortOp::Busy;
+            }
+            erts_port_task_tmp_handle_detach(ns_pthp);
+        } else {
+            return PortOp::BusyScheduled(reference);
+        }
+    }
+    PortOp::Scheduled(reference)
 }
 
 /// Port of erts/emulator/beam/io.c:1715 (erts_port_output). `want_ref` is a synchronous
@@ -448,19 +421,111 @@ pub(crate) fn output(
     }
     let async_nosuspend = asynchronous && flags.nosuspend && !flags.force;
     let try_call = sched_flags & (invalid_flags | PTS_FLGS_FORCE_SCHEDULE_OP) == 0;
-    // Port of erts/emulator/beam/io.c:1778 (erts_port_output): a driver with outputv receives
-    // the ErlIOVec, any other driver the flattened buffer.
-    let command = if drv.driver().has_outputv() {
-        command_pieces(data).map(CommandData::Iov)
+    let task_flags = if flags.force {
+        0
+    } else if async_nosuspend {
+        PT_FLG_WAIT_BUSY | PT_FLG_ASYNC_NOSUSPEND
+    } else if flags.nosuspend {
+        PT_FLG_NOSUSPEND
     } else {
-        super::iodata(data).map(CommandData::Flat)
+        PT_FLG_WAIT_BUSY
     };
-    let Some(command) = command else {
-        // io.c:2160 bad_value: bad_port_signal with ERTS_PORT_SIG_FLG_BAD_OUTPUT;
-        // badsig_received logs the bad value and, for a bang operation, signals badsig.
-        return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
-    };
-    if try_call {
+    let sig_flags = if flags.bang { SIG_BANG } else { 0 };
+    // `esdp->nosuspend_port_task_handle`: a temporary handle for an asynchronous nosuspend
+    // command, aborted or detached below before thread progress.
+    let port_task_handle = ErtsPortTaskHandle::new();
+    let ns_pthp = async_nosuspend.then_some(&port_task_handle);
+
+    // Port of erts/emulator/beam/io.c:1776 (erts_port_output): a driver with outputv receives
+    // the ErlIOVec, any other driver the flattened buffer.
+    if drv.driver().has_outputv() {
+        if try_call {
+            let Some(mut buf) = OutputvBuf::build(data) else {
+                return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
+            };
+            let reductions_left = u32::try_from(p.heap().abi.fcalls.max(0)).unwrap_or(0);
+            match drv.try_imm_call(
+                SFLGS_INVALID_LOOKUP,
+                invalid_flags,
+                asynchronous,
+                "command",
+                reductions_left,
+            ) {
+                Ok(imm) => {
+                    // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
+                    // finalize_imm_drv_call), OTP-29.1.1.
+                    trace_immediate_process(p, arinsal_term::atoms::OUT);
+                    buf.with_ev_mut(|ev| {
+                        call_driver_outputv(handle, drv, flags.bang, Some(caller), from, ev);
+                    });
+                    let reductions_used = imm.reductions_used();
+                    drop(imm);
+                    trace_immediate_process(p, arinsal_term::atoms::IN);
+                    drop(buf);
+                    // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
+                    crate::natives::bif::bump_reds(
+                        p,
+                        i32::try_from(reductions_used).unwrap_or(i32::MAX),
+                    );
+                    return PortOp::Done;
+                }
+                Err(ImmFail::InvalidPort) => return PortOp::Dropped,
+                Err(ImmFail::InvalidSchedFlags(sched_flags))
+                    if async_nosuspend && sched_flags & (busy_flgs | PTS_FLG_EXIT) != 0 =>
+                {
+                    return if sched_flags & PTS_FLG_EXIT != 0 {
+                        PortOp::Dropped
+                    } else {
+                        PortOp::Busy
+                    };
+                }
+                Err(_) => {}
+            }
+            let reference = want_ref.then(|| prepare_port_reply(p));
+            drv.schedule_outputv_buf(
+                buf,
+                |size, vector| {
+                    ProcSigData::new(
+                        caller_data(caller),
+                        sig_flags,
+                        reference,
+                        ProcSigPayload::Outputv { from, size, vector },
+                    )
+                },
+                port_sig_outputv,
+                task_flags,
+                ns_pthp,
+            );
+            return finish_scheduled_output(drv, flags.force, ns_pthp, reference);
+        }
+        let mut reference = None;
+        if drv
+            .schedule_outputv_term(
+                data,
+                |size, vector| {
+                    reference = want_ref.then(|| prepare_port_reply(p));
+                    ProcSigData::new(
+                        caller_data(caller),
+                        sig_flags,
+                        reference,
+                        ProcSigPayload::Outputv { from, size, vector },
+                    )
+                },
+                port_sig_outputv,
+                task_flags,
+                ns_pthp,
+            )
+            .is_none()
+        {
+            return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
+        }
+        return finish_scheduled_output(drv, flags.force, ns_pthp, reference);
+    }
+
+    let scheduled = if try_call {
+        let Some(mut buf) = OutputBuf::build_try_call(data) else {
+            return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
+        };
         let reductions_left = u32::try_from(p.heap().abi.fcalls.max(0)).unwrap_or(0);
         match drv.try_imm_call(
             SFLGS_INVALID_LOOKUP,
@@ -472,11 +537,19 @@ pub(crate) fn output(
             Ok(imm) => {
                 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
                 // finalize_imm_drv_call), OTP-29.1.1.
-                trace_immediate_process(p, caller, "out");
-                call_driver_output(handle, drv, flags.bang, Some(caller), from, command);
+                trace_immediate_process(p, arinsal_term::atoms::OUT);
+                call_driver_output(
+                    handle,
+                    drv,
+                    flags.bang,
+                    Some(caller),
+                    from,
+                    buf.as_slice_mut(),
+                );
                 let reductions_used = imm.reductions_used();
                 drop(imm);
-                trace_immediate_process(p, caller, "in");
+                trace_immediate_process(p, arinsal_term::atoms::IN);
+                drop(buf);
                 // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
                 crate::natives::bif::bump_reds(
                     p,
@@ -494,51 +567,29 @@ pub(crate) fn output(
                     PortOp::Busy
                 };
             }
-            Err(_) => {}
+            Err(_) => buf.into_scheduled(),
         }
-    }
-    let mut task_flags = PT_FLG_WAIT_BUSY;
-    if flags.force || flags.nosuspend {
-        task_flags = 0;
-        if flags.force {
-        } else if async_nosuspend {
-            task_flags = PT_FLG_WAIT_BUSY | PT_FLG_ASYNC_NOSUSPEND;
-        } else {
-            task_flags = PT_FLG_NOSUSPEND;
-        }
-    }
+    } else {
+        let Some(scheduled) = ScheduledOutput::build(data) else {
+            return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
+        };
+        scheduled
+    };
+
     let reference = want_ref.then(|| prepare_port_reply(p));
-    // `esdp->nosuspend_port_task_handle`: a temporary handle for an asynchronous nosuspend
-    // command, aborted or detached below before thread progress.
-    let port_task_handle = ErtsPortTaskHandle::new();
-    let ns_pthp = async_nosuspend.then_some(&port_task_handle);
-    // erts_schedule_proc2port_signal always reports ERTS_PORT_OP_SCHEDULED.
-    schedule_output(
-        drv,
-        caller_data(caller),
+    let size = scheduled.size();
+    let payload = ProcSigPayload::Output {
         from,
-        command,
-        if flags.bang { SIG_BANG } else { 0 },
-        reference,
+        size,
+        buf: scheduled,
+    };
+    drv.schedule_signal(
+        ProcSigData::new(caller_data(caller), sig_flags, reference, payload),
+        port_sig_output,
         task_flags,
         ns_pthp,
     );
-    if !flags.force {
-        let sched_flags = drv.sched_flags();
-        if sched_flags & PTS_FLG_BUSY_PORT == 0 {
-            if let Some(ns_pthp) = ns_pthp {
-                erts_port_task_tmp_handle_detach(ns_pthp);
-            }
-        } else if let Some(ns_pthp) = ns_pthp {
-            if drv.abort_task(ns_pthp) {
-                return PortOp::Busy;
-            }
-            erts_port_task_tmp_handle_detach(ns_pthp);
-        } else {
-            return PortOp::BusyScheduled(reference);
-        }
-    }
-    PortOp::Scheduled(reference)
+    finish_scheduled_output(drv, flags.force, ns_pthp, reference)
 }
 
 /// Port of erts/emulator/beam/io.c:4268 (erts_port_control) for a loaded driver:
@@ -683,7 +734,7 @@ fn call_driver_control(
             .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
             && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[id, control])
         {
-            trace_port_send(handle.scheduler(), handle, caller, message, true);
+            trace_port_send(handle, caller, message, true);
         }
     }
     Some(reply)
@@ -838,13 +889,7 @@ fn call_driver_call(
         let mut builder = TermBuilder::new(&mut heap);
         let binary = builder.new_binary_from_data(&reply);
         let call = builder.tuple2(Term::atom(arinsal_term::atoms::CALL), binary);
-        trace_port_send(
-            handle.scheduler(),
-            handle,
-            caller,
-            builder.tuple2(handle.id(), call),
-            true,
-        );
+        trace_port_send(handle, caller, builder.tuple2(handle.id(), call), true);
     }
     Some(reply)
 }
@@ -1000,9 +1045,8 @@ fn trace_close_receive(handle: &Port, from: Pid) {
     {
         crate::trace::emit_port_event_scoped(
             handle,
-            handle.scheduler(),
             crate::trace::RECEIVE,
-            "receive",
+            arinsal_term::atoms::RECEIVE,
             &[event],
         );
     }
@@ -1311,7 +1355,7 @@ fn port_link_signal(port: &Port, pid: Pid, link: crate::monitor_link::Link) {
         .with(port, |links| links.lookup_insert(link))
         .is_ok()
     {
-        trace_link(port.id(), pid, "getting_linked");
+        trace_link(port.id(), pid, arinsal_term::atoms::GETTING_LINKED);
     }
 }
 
@@ -1552,7 +1596,7 @@ pub(crate) fn demonitor_now(
 }
 
 /// `trace_port(prt, am_getting_linked | am_getting_unlinked, Pid, F_TRACE_PORTS)`.
-fn trace_link(id: Term, pid: Pid, what: &str) {
+fn trace_link(id: Term, pid: Pid, what: arinsal_term::Atom) {
     if let Some(pid_term) = pid.to_term() {
         crate::trace::emit_port_event(id, crate::trace::PORTS, what, &[pid_term]);
     }

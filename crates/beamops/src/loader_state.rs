@@ -56,29 +56,33 @@ pub struct BifImport {
 
 #[allow(unsafe_code)]
 mod raw;
+pub(crate) use raw::alloc_new;
 pub(crate) use raw::{INVALID_LAMBDA_INDEX, NO_LAMBDA_LITERAL};
-pub use raw::{LineInstr, LoaderState};
+pub use raw::{LineInstr, LoaderState, beam_load_purge_aux};
 
-/// `ERTS_DEBUGGER_ENABLED` and `ERTS_DEBUGGER_LINE_BREAKPOINTS` (erl_debugger.h).
-const ERTS_DEBUGGER_ENABLED: u64 = 1;
-const ERTS_DEBUGGER_LINE_BREAKPOINTS: u64 = 1 << 1;
+/// `ERTS_DEBUGGER_ENABLED` (erl_debugger.h).
+pub const ERTS_DEBUGGER_ENABLED: u64 = 1;
+/// `ERTS_DEBUGGER_LINE_BREAKPOINTS` (erl_debugger.h).
+pub const ERTS_DEBUGGER_LINE_BREAKPOINTS: u64 = 1 << 1;
 
 impl LoaderState {
     /// The code header, labels, lambda literals and BIF imports of `beam_load_prepare_emit`,
     /// after `beamfile_read` filled `beam`. `bif_imports` is the `bif_table` entry the active
-    /// export of each import names; `line_breakpoints` is `erts_debugger_flags`.
+    /// export of each import names; `line_breakpoints` is `erts_debugger_flags`, and
+    /// `erts_coverage_mode` the coverage the module's code counts into.
     // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
     pub fn beam_load_prepare_emit(
         &mut self,
         bif_imports: &[Option<BifImport>],
         line_breakpoints: bool,
+        erts_coverage_mode: crate::CoverageMode,
     ) -> Result<(), LoadCodeError> {
         let debugger_flags = if line_breakpoints {
             ERTS_DEBUGGER_ENABLED | ERTS_DEBUGGER_LINE_BREAKPOINTS
         } else {
             0
         };
-        if self.prepare_tables(bif_imports, debugger_flags) {
+        if self.prepare_tables(bif_imports, debugger_flags, erts_coverage_mode) {
             Ok(())
         } else {
             Err(LoadCodeError("the module's tables cannot be loaded".into()))

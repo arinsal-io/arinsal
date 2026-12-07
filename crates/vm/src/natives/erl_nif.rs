@@ -11,7 +11,7 @@ mod raw;
 pub(crate) use api::retain_exports;
 
 use crate::code_ix::erts_active_code_ix;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -27,99 +27,16 @@ use arinsal_term::{Term, TermBuilder, TermKind};
 use crate::module::ModuleInstance;
 use crate::{Process, VmError};
 
-const TRACER_FUNCTIONS: &[(&str, u8)] = &[
-    ("trace", 5),
-    ("enabled", 3),
-    ("trace_send", 5),
-    ("trace_receive", 5),
-    ("trace_call", 5),
-    ("trace_running_procs", 5),
-    ("trace_running_ports", 5),
-    ("trace_garbage_collection", 5),
-    ("trace_procs", 5),
-    ("trace_ports", 5),
-    ("enabled_send", 3),
-    ("enabled_receive", 3),
-    ("enabled_call", 3),
-    ("enabled_running_procs", 3),
-    ("enabled_running_ports", 3),
-    ("enabled_garbage_collection", 3),
-    ("enabled_procs", 3),
-    ("enabled_ports", 3),
-];
-
-type TracerCallbacks = HashMap<(String, u8), NifBinding>;
-type TracerNifCache = HashMap<String, TracerCallbacks>;
-
-/// Initializes `tracer_mtx` and the tracer NIF cache from `erts_init_trace`.
-// Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.
-pub(crate) fn init_tracer_nif() {
-    raw::init_tracer_nif();
-}
-
 /// Initializes the NIF call table.
 // Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init), OTP-29.1.1.
 pub(crate) fn erl_nif_init() {
     raw::nif_call_table_init();
 }
 
-/// Drops cached callback pointers: on NIF unload (erl_nif.c:5345) and on every code index
-/// commit (code_ix.c:169).
-// Port of erts/emulator/beam/erl_trace.c:3553-3596 (erts_tracer_nif_clear), OTP-29.1.1.
-pub(crate) fn invalidate_tracer_callbacks() {
-    raw::tracer_rwlock().clear();
-}
-
-fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBinding> {
-    let key = module_name.to_owned();
-    {
-        let cache = raw::tracer_rlock();
-        if let Some(callbacks) = cache.get(&key) {
-            return callbacks.get(&(function.to_owned(), arity)).cloned();
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_trace.c:3017-3060 (load_tracer_nif), OTP-29.1.1: the
-    // callbacks are the `ErlNifFunc`s of the library loaded into the module's current instance
-    // (`erts_nif_get_funcs(instance->nif)`), matched by name and arity.
-    let mut callbacks = HashMap::new();
-    let current = crate::module::erts_get_module(module_name, erts_active_code_ix())
-        .and_then(crate::module::Module::curr);
-    if let Some(lib) = current.and_then(ModuleInstance::nif) {
-        for (name, arity, fptr, _) in lib.library.functions() {
-            if !TRACER_FUNCTIONS
-                .iter()
-                .any(|&(wanted, wanted_arity)| name == wanted && arity == u32::from(wanted_arity))
-            {
-                continue;
-            }
-            let Ok(arity) = u8::try_from(arity) else {
-                continue;
-            };
-            callbacks.insert(
-                (name.clone(), arity),
-                NifBinding {
-                    lib: Arc::clone(&lib),
-                    arity: u32::from(arity),
-                    fptr,
-                },
-            );
-        }
-    }
-    if !callbacks.contains_key(&("trace".to_owned(), 5))
-        || !callbacks.contains_key(&("enabled".to_owned(), 3))
-    {
-        return None;
-    }
-    let selected = callbacks.get(&(function.to_owned(), arity)).cloned();
-    raw::tracer_rwlock().insert(key, callbacks);
-    selected
-}
-
 /// A NIF library bound to one module instance by `load_nif`.
 // Port of erts/emulator/beam/erl_nif.c:93-124 (struct erl_module_nif), OTP-29.1.1. The `Arc`
-// count plays `refc`: the code patched with the library's [`NifBinding`]s and the module
-// instance refer to the struct. `dynlib_refc` counts the module
+// count plays `refc`: the code patched with the library's functions, the tracer entries of
+// `tracer_hash` and the module instance refer to the struct. `dynlib_refc` counts the module
 // instance and every ongoing dirty call or scheduled continuation; when it reaches zero the
 // library is closed (`unload` runs), whatever still refers to the struct.
 #[repr(C)]
@@ -139,6 +56,12 @@ const _: () = assert!(std::mem::offset_of!(ModuleNif, library) == 0);
 impl ModuleNif {
     fn function(&self, index: usize) -> Option<&arinsal_nif::NifFunction> {
         self.library.function(index)
+    }
+
+    /// Name, arity, address and dirty flags of the library's functions.
+    // Port of erts/emulator/beam/erl_nif.c (erts_nif_get_funcs), OTP-29.1.1.
+    pub(crate) fn functions(&self) -> Vec<(String, u32, arinsal_nif::NifFn, u32)> {
+        self.library.functions()
     }
 
     /// Drop one `dynlib_refc` reference; the last one closes the library.
@@ -214,61 +137,39 @@ pub(crate) struct ErtsNifFinish {
     beam_stubv: Vec<Box<ErtsNifBeamStub>>,
 }
 
-/// A tracer callback's direct `ErlNifFunc` and its module lifetime.
-// Port of erts/emulator/beam/erl_trace.c:3017-3060 (load_tracer_nif), OTP-29.1.1.
-#[derive(Clone)]
-pub(crate) struct NifBinding {
-    lib: Arc<ModuleNif>,
-    arity: u32,
-    fptr: arinsal_nif::NifFn,
-}
-
-impl NifBinding {
-    /// Invoke the callback synchronously with the process's heap.
-    // Port of erts/emulator/beam/erl_nif.c:5417-5473 (erts_nif_call_function, p != NULL), OTP-29.1.1.
-    fn call(
-        &self,
-        c_p: *mut Process,
-        args: &[Term],
-        tracee: *const std::ffi::c_void,
-    ) -> Option<Term> {
-        let lib = &self.lib;
-        // Port of erts/emulator/beam/erl_nif.c:5109-5122 (erts_call_nif_early), OTP-29.1.1: a
-        // function reached while its library is being published waits until every function of
-        // the library is.
-        if lib.publishing.load(std::sync::atomic::Ordering::Acquire) {
-            drop(raw::nif_call_tab_rlock());
-        }
-        if args.len() != self.arity as usize {
-            return None;
-        }
-        let mut argv = [Term::NIL; 5];
-        argv[..args.len()].copy_from_slice(args);
-        let saved = crate::natives::raw::save_nif_heap(c_p);
-        let mut env = raw::erts_pre_nif(c_p, lib, tracee);
-        let value = lib
+/// Call `fun` of library `lib` synchronously for the emulator: on `c_p`'s environment, with
+/// the heap the call used released afterwards, or on a phony process when `c_p` is `None`.
+/// An exception returns `THE_NON_VALUE`. `tracee` is `env->tracee`.
+// Port of erts/emulator/beam/erl_nif.c (erts_nif_call_function), OTP-29.1.1.
+pub(crate) fn erts_nif_call_function(
+    c_p: Option<std::ptr::NonNull<Process>>,
+    tracee: Option<*const Process>,
+    lib: &Arc<ModuleNif>,
+    (fun, arity): (arinsal_nif::NifFn, u32),
+    argv: &mut [Term],
+) -> Term {
+    debug_assert_eq!(argv.len(), arity as usize);
+    let tracee = tracee.map_or(std::ptr::null(), |p| p.cast());
+    let Some(c_p) = c_p else {
+        // The environment of a phony process: `execution_state` finds no process in it.
+        return lib
             .library
-            .call(&mut env, self.fptr, (argv.as_ptr(), args.len()));
-        erts_post_nif(&mut env);
-        let exception = env.exception_thrown();
-        crate::natives::raw::restore_nif_heap(c_p, saved);
-        (!exception && !value.is_non_value()).then_some(value)
+            .call_noproc((fun, argv.as_ptr(), argv.len()), tracee);
+    };
+    let c_p = c_p.as_ptr();
+    // Port of erts/emulator/beam/erl_nif.c:5109-5122 (erts_call_nif_early), OTP-29.1.1: a
+    // function reached while its library is being published waits until every function of
+    // the library is.
+    if lib.publishing.load(std::sync::atomic::Ordering::Acquire) {
+        drop(raw::nif_call_tab_rlock());
     }
-
-    /// Run a tracer callback with no process: `env->proc` is the phony one, so
-    /// `enif_self` fails, `enif_send` has no sender and nothing is built on a process heap.
-    // Port of erts/emulator/beam/erl_nif.c:5469-5482 (erts_nif_call_function, `p == NULL`),
-    // OTP-29.1.1.
-    fn call_noproc(&self, args: &[Term], tracee: *const std::ffi::c_void) -> Option<Term> {
-        if args.len() != self.arity as usize {
-            return None;
-        }
-        let value = self
-            .lib
-            .library
-            .call_noproc((self.fptr, args.as_ptr(), args.len()), tracee);
-        (!value.is_non_value()).then_some(value)
-    }
+    let saved = crate::natives::raw::save_nif_heap(c_p);
+    let mut env = raw::erts_pre_nif(c_p, lib, tracee);
+    let value = lib.library.call(&mut env, fun, (argv.as_ptr(), argv.len()));
+    erts_post_nif(&mut env);
+    let exception = env.exception_thrown();
+    crate::natives::raw::restore_nif_heap(c_p, saved);
+    if exception { Term::NON_VALUE } else { value }
 }
 
 // Port of erts/emulator/beam/erl_nif.c:180-203 (execution_state), OTP-29.1.1.
@@ -350,7 +251,7 @@ fn erts_post_nif(env: &mut arinsal_nif::ErlNifEnv) {
 // instance drops its `dynlib_refc` reference; the library closes once no dirty call or
 // scheduled continuation of it is left.
 pub(crate) fn unload_nif(lib: Arc<ModuleNif>) {
-    invalidate_tracer_callbacks();
+    crate::trace::erts_tracer_nif_clear();
     release_beam_stubs(&lib);
     lib.library.clear_module_atom();
     lib.library.unload_resource_types();
@@ -989,35 +890,6 @@ pub(crate) fn erts_call_dirty_nif_finish(
     );
     crate::raw::dirty_shadow::dirty_continuation(c_p, shadow.i, shadow.arity);
 }
-/// Invoke one patched tracer NIF synchronously: on `c_p`'s environment when the traced
-/// process itself reports the event, with no process (null) for `enabled` callbacks and
-/// for events reported about a process, which may be running a dirty NIF.
-// Port of erts/emulator/beam/erl_trace.c:3181-3250 (send_to_tracer_nif_raw) and
-// :3270-3290 (call_enabled_tracer: `erts_nif_call_function(NULL, NULL, ...)`), OTP-29.1.1.
-pub(crate) fn invoke_tracer(
-    c_p: Option<std::ptr::NonNull<Process>>,
-    tracee: Option<&crate::Process>,
-    module: &str,
-    function: &str,
-    specialized: Option<&str>,
-    args: &[Term],
-) -> Option<Term> {
-    let tracee = tracee.map_or(std::ptr::null(), |p| std::ptr::from_ref(p).cast());
-    let arity = u8::try_from(args.len()).ok()?;
-    let native = specialized
-        .and_then(|specialized| tracer_callback(module, specialized, arity))
-        .or_else(|| tracer_callback(module, function, arity))?;
-    match c_p {
-        Some(c_p) => native.call(c_p.as_ptr(), args, tracee),
-        None => native.call_noproc(args, tracee),
-    }
-}
-
-pub(crate) fn has_tracer_nifs(module_name: &str) -> bool {
-    tracer_callback(module_name, "enabled", 3).is_some()
-        && tracer_callback(module_name, "trace", 5).is_some()
-}
-
 fn nif_open_error(
     process: *mut Process,
     path: &[u8],
@@ -1570,16 +1442,14 @@ pub(super) fn thread_type() -> std::ffi::c_int {
     }
 }
 
+// Port of erts/emulator/beam/erl_nif.c:2323 (enif_is_process_alive: one erts_proc_lookup),
+// OTP-29.1.1. An exiting process is not found; this scheduler keeps its table entry while its
+// dirty NIF runs, so the EXITING flag the lookup tests decides.
 pub(super) fn is_process_alive(target: Term) -> bool {
-    let Some(target) = Pid::from_term(target) else {
-        return false;
-    };
-    if !runtime_initialized() {
-        return false;
-    }
-    crate::erl_process::erts_scheduler_if_started()
-        .is_some_and(|scheduler| scheduler.lookup(target))
-        && !crate::signals::has_begun_exit(target)
+    Pid::from_term(target).is_some_and(|target| {
+        crate::erl_process::erts_scheduler_if_started()
+            .is_some_and(|scheduler| scheduler.erts_proc_lookup(target))
+    })
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name
@@ -1613,11 +1483,11 @@ pub(super) fn port_alive(port: Term) -> bool {
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command).
-pub(super) fn port_command(from: Option<Term>, port: Term, data: Term) -> bool {
+pub(super) fn port_command(from: Term, port: Term, data: Term) -> bool {
     if !runtime_initialized() {
         return false;
     }
-    let Some(from) = from.and_then(Pid::from_term) else {
+    let Some(from) = Pid::from_term(from) else {
         return false;
     };
     crate::port::nif_port_command(port, from, data)

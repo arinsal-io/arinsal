@@ -2,16 +2,26 @@
 //!
 //! Port of `erts/emulator/beam/erl_trace.c` and `erl_bif_trace.c` (OTP-29.1.1).
 
-use super::ErtsTraceSession;
+use super::tracer_nif::TracerFuncs;
+use super::{ErtsTraceSession, ErtsTracingEvent};
+use crate::natives::erl_nif::ModuleNif;
+use crate::trace_bp::OnLoadPattern;
 use arinsal_alloc::ethread::{
     ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexType,
 };
-use arinsal_term::{Term, atoms};
+use arinsal_alloc::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use arinsal_term::message::NodeFragment;
+use arinsal_term::raw::Cons;
+use arinsal_term::{Atom, MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin, atoms};
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
 use std::cell::UnsafeCell;
+use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use std::ops::Deref;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Walk the running process's tracer refs under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:704-714 (trace_sched), OTP-29.1.1.
@@ -130,21 +140,16 @@ impl SessionLinks {
     }
 }
 
-/// One counted reference to a dynamic trace session; the legacy session is immortal.
+/// One counted reference to a dynamic trace session: a count of the magic binary that holds it.
+/// The legacy session is a static and is not counted.
 pub struct SessionRef {
     ptr: NonNull<ErtsTraceSession>,
 }
 
 impl SessionRef {
-    /// Adopt the initial binary reference of a newly allocated session.
-    pub(crate) fn from_box(session: Box<ErtsTraceSession>) -> Self {
-        let ptr = NonNull::from(Box::leak(session));
-        Self { ptr }
-    }
-
     pub(crate) fn get(&self) -> &ErtsTraceSession {
-        // SAFETY: A dynamic session's counted reference keeps its allocation alive; the legacy
-        // session is stored inline in the process runtime, which outlives every process.
+        // SAFETY: A dynamic session's counted reference keeps its magic binary allocated; the
+        // legacy session is a static.
         unsafe { self.ptr.as_ref() }
     }
 
@@ -153,7 +158,7 @@ impl SessionRef {
     }
 
     pub(crate) fn weak_id(&self) -> i64 {
-        self.get().weak_id
+        self.get().weak_id()
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -181,32 +186,36 @@ impl SessionRef {
 
 impl Clone for SessionRef {
     fn clone(&self) -> Self {
-        // SAFETY: `self` owns a live reference, so a dynamic session cannot be at refcount zero.
-        let session = unsafe { self.ptr.as_ref() };
-        if !session.is_legacy() {
-            session
-                .ref_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    (count != 0).then_some(count + 1)
-                })
-                .expect("clone of a live trace session reference");
-        }
-        Self { ptr: self.ptr }
+        reference(self.get())
     }
 }
 
 impl Drop for SessionRef {
+    // Port of erts/emulator/beam/erl_trace.c (erts_deref_trace_session), OTP-29.1.1.
     fn drop(&mut self) {
-        // SAFETY: `self` owns the counted reference being released, so the allocation is live
-        // until the decrement below. On zero the runtime pins it for destruction or later free.
-        let session = unsafe { self.ptr.as_ref() };
-        if session.is_legacy() {
-            return;
-        }
-        if session.ref_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            super::session_reference_zero(session);
+        if !self.get().is_legacy() {
+            // `self` owns this count and gives it up.
+            drop(ManuallyDrop::into_inner(counted_bin(self.ptr)));
         }
     }
+}
+
+/// `tracer_session_destructor` identifies the magic binaries that hold a session.
+// Port of erts/emulator/beam/erl_bif_trace.c (tracer_session_destructor), OTP-29.1.1.
+fn tracer_session_destructor(bin: ZeroCountMagicBin) -> bool {
+    // Other threads may still read the session, so the destructor sees it shared.
+    let free = bin
+        .header()
+        .downcast_ref::<ErtsTraceSession>()
+        .is_some_and(super::tracer_session_destructor);
+    // `free_session`: the session is DEAD and nothing else can reach it.
+    free && bin.finalize_payload::<ErtsTraceSession>(|_, _| true)
+}
+
+// SAFETY: only this type uses `tracer_session_destructor`; it drops the payload exactly when it
+// returns `true`, which it does once, for a DEAD session whose count reached zero.
+unsafe impl MagicPayload for ErtsTraceSession {
+    const DESTRUCTOR: MagicDestructor = tracer_session_destructor;
 }
 
 /// A non-owning session address stored in an `ErtsTracerRef`, like `ErtsTracerRef.session`.
@@ -227,38 +236,35 @@ impl SessionPointer {
         }
     }
 
-    /// Take a counted reference while the stored pointer is protected by its tracee lock.
-    pub(crate) fn reference(&self) -> Option<SessionRef> {
-        // SAFETY: The caller holds the tracee lock containing this link, and a zero-ref session
-        // remains pinned until its asynchronous cleanup removes every such link.
-        try_reference(unsafe { self.ptr.as_ref() })
+    /// The session, which the lock holding the stored pointer keeps from being freed.
+    #[inline]
+    pub(super) fn pinned(&self) -> &ErtsTraceSession {
+        // SAFETY: Callers hold the lock of the tracee (or breakpoint) that stores this link, or
+        // own a snapshot; `erts_trace_cleaner` removes every link before a session is DEAD, and
+        // only a DEAD session is freed.
+        unsafe { self.ptr.as_ref() }
     }
 
-    // Port of erts/emulator/beam/erl_trace.c:3621 (erts_ref_trace_session), OTP-29.1.1.
+    /// Take a counted reference unless the session's count has reached zero.
+    pub(crate) fn reference(&self) -> Option<SessionRef> {
+        try_reference(self.pinned())
+    }
+
+    // Port of erts/emulator/beam/erl_trace.c (erts_ref_trace_session), OTP-29.1.1.
     pub(crate) fn erts_ref_trace_session(&self) -> SessionRef {
-        // SAFETY: the tracee's locks keep its tracer reference and session pinned.
-        reference(unsafe { self.ptr.as_ref() })
+        reference(self.pinned())
     }
 
     pub(crate) fn key(&self) -> u64 {
-        // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
-        unsafe { self.ptr.as_ref().key() }
+        self.pinned().key()
     }
 
     pub(crate) fn weak_id(&self) -> i64 {
-        // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
-        unsafe { self.ptr.as_ref().weak_id }
+        self.pinned().weak_id()
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
-        unsafe { self.ptr.as_ref().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE }
-    }
-
-    pub(super) fn event_pattern(&self, event: &str) -> super::EventPattern {
-        // SAFETY: the tracee's lock pins this session until its stored ref is removed.
-        let session = unsafe { self.ptr.as_ref() };
-        super::event_pattern_for_session(session, event).expect("send or receive event")
+        self.pinned().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE
     }
 
     pub(crate) fn same(&self, session: &ErtsTraceSession) -> bool {
@@ -309,10 +315,9 @@ impl PendingSessionRef {
         // SAFETY: This object owns the unique destructor pin; it remains active through the CAS.
         let session = unsafe { self.ptr.as_ref() };
         assert!(session.destroy_pending.load(Ordering::Acquire));
-        session.ref_count.fetch_add(1, Ordering::AcqRel);
+        let claimed = reference(session);
         session.destroy_pending.store(false, Ordering::Release);
-        let this = std::mem::ManuallyDrop::new(self);
-        SessionRef { ptr: this.ptr }
+        claimed
     }
 }
 
@@ -331,10 +336,16 @@ unsafe impl Send for SessionLinks {}
 // SAFETY: Shared access is restricted to list readers; link updates require the list write lock.
 unsafe impl Sync for SessionLinks {}
 
-/// `erts_trace_session_0` and its `next` chain under `erts_trace_session_list_lock`.
+/// `erts_trace_session_list_lock`, guarding `erts_trace_session_0` and its `next` chain.
 pub(crate) struct TraceSessionList {
-    lock: ErtsRwMtx,
+    lock: StaticRwMtx<()>,
 }
+
+/// `erts_rwmtx_t erts_trace_session_list_lock`.
+// Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_list_lock), OTP-29.1.1.
+pub(crate) static ERTS_TRACE_SESSION_LIST_LOCK: TraceSessionList = TraceSessionList {
+    lock: StaticRwMtx::new(()),
+};
 
 pub(crate) struct TraceSessionIter<'a> {
     next: Option<NonNull<ErtsTraceSession>>,
@@ -364,20 +375,12 @@ impl<'a> Iterator for TraceSessionIter<'a> {
 }
 
 impl TraceSessionList {
+    /// `erts_rwmtx_init_opt(&erts_trace_session_list_lock, ...)`.
     // Port of erts/emulator/beam/erl_bif_trace.c (erts_bif_trace_init), OTP-29.1.1.
-    pub(crate) fn new() -> Self {
-        Self {
-            lock: ErtsRwMtx::with_options(EthrRwMutexOptions {
-                kind: EthrRwMutexType::ExtremelyFrequentRead,
-                lived: EthrRwMutexLived::Long,
-                ..Default::default()
-            }),
-        }
-    }
-
-    fn lock(&'static self) -> Pin<&'static ErtsRwMtx> {
-        // SAFETY: erl_init places the lock in static storage before any acquisition.
-        unsafe { Pin::new_unchecked(&self.lock) }
+    pub(crate) fn init(&'static self) {
+        // SAFETY: `erts_bif_trace_init` calls this once, from `erl_init` before any thread can
+        // trace.
+        unsafe { self.lock.init() };
     }
 
     /// Visit linked sessions in list order while holding the read lock.
@@ -398,8 +401,8 @@ impl TraceSessionList {
         head: &ErtsTraceSession,
         use_list: impl FnOnce(TraceSessionIter<'_>) -> R,
     ) -> R {
-        let lock = self.lock().read();
-        use_list(TraceSessionIter::new(&lock, head))
+        self.lock
+            .with_read(|held| use_list(TraceSessionIter::new(held, head)))
     }
 
     pub(crate) fn write_with<R>(
@@ -407,8 +410,8 @@ impl TraceSessionList {
         head: &ErtsTraceSession,
         use_list: impl FnOnce(TraceSessionIter<'_>) -> R,
     ) -> R {
-        let lock = self.lock().write();
-        use_list(TraceSessionIter::new(&lock, head))
+        self.lock
+            .with_write(|held| use_list(TraceSessionIter::new(held, head)))
     }
 
     /// Find a linked session and take one owning reference to the matching object.
@@ -429,104 +432,148 @@ impl TraceSessionList {
         found
     }
 
-    /// Insert at the head, as `erts_trace_session_init` does.
+    /// Link a new session behind the head and give it its weak id.
+    // Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_init), OTP-29.1.1.
     pub(crate) fn insert_after_head(
         &'static self,
         head: &ErtsTraceSession,
-        mut session: Box<ErtsTraceSession>,
-    ) -> SessionRef {
-        static NEXT_WEAK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let _lock = self.lock().write();
-        session.weak_id = NEXT_WEAK_ID.fetch_add(1, Ordering::Relaxed) as i64;
-        let reference = SessionRef::from_box(session);
-        let session = reference.get();
+        session: &ErtsTraceSession,
+    ) {
+        static NEXT_WEAK_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let head = NonNull::from(head);
         let node = NonNull::from(session);
-        // SAFETY: The write lock excludes all readers and writers of the session links.
-        unsafe {
-            let links = &mut *session.links.0.get();
-            let next = (*head.as_ref().links.0.get()).next;
-            links.prev = Some(head);
-            links.next = next;
-            (*head.as_ref().links.0.get()).next = Some(node);
-            if let Some(next) = next {
-                (*next.as_ref().links.0.get()).prev = Some(node);
+        self.lock.with_write(|_| {
+            // `static Uint next_weak_id`, counted under the write lock.
+            session.weak_id.store(
+                NEXT_WEAK_ID.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            // SAFETY: The write lock excludes all readers and writers of the session links.
+            unsafe {
+                let links = &mut *session.links.0.get();
+                let next = (*head.as_ref().links.0.get()).next;
+                links.prev = Some(head);
+                links.next = next;
+                (*head.as_ref().links.0.get()).next = Some(node);
+                if let Some(next) = next {
+                    (*next.as_ref().links.0.get()).prev = Some(node);
+                }
             }
-        }
-        reference
+        });
     }
 
     /// Remove a dynamic session, as `trace_session_destroy` does.
     pub(crate) fn remove(&'static self, session: &ErtsTraceSession) {
-        let _lock = self.lock().write();
         let node = NonNull::from(session);
-        // SAFETY: The write lock excludes all readers and writers of the session links. The caller
-        // owns a counted reference or the destructor pin and removes the node exactly once.
-        unsafe {
-            let links = &mut *session.links.0.get();
-            let previous = links.prev.expect("trace session is linked");
-            let next = links.next;
-            (*previous.as_ref().links.0.get()).next = next;
-            if let Some(next) = next {
-                (*next.as_ref().links.0.get()).prev = Some(previous);
+        self.lock.with_write(|_| {
+            // SAFETY: The write lock excludes all readers and writers of the session links. The
+            // caller owns a counted reference and removes the node exactly once.
+            unsafe {
+                let links = &mut *session.links.0.get();
+                let previous = links.prev.expect("trace session is linked");
+                let next = links.next;
+                (*previous.as_ref().links.0.get()).next = next;
+                if let Some(next) = next {
+                    (*next.as_ref().links.0.get()).prev = Some(previous);
+                }
+                *node.as_ref().links.0.get() = Links::default();
             }
-            *node.as_ref().links.0.get() = Links::default();
-        }
+        });
     }
 }
 
-/// `erts_ref_trace_session`: take a reference for an internal tracer reference.
+/// `erts_ref_trace_session`: count one more owner of a session.
+// Port of erts/emulator/beam/erl_trace.c (erts_ref_trace_session), OTP-29.1.1.
 pub(crate) fn reference(session: &ErtsTraceSession) -> SessionRef {
-    if session.is_legacy() {
-        return SessionRef {
-            ptr: NonNull::from(session),
-        };
+    let ptr = NonNull::from(session);
+    if !session.is_legacy() {
+        std::mem::forget(MagicBin::clone(&counted_bin(ptr)));
     }
-    session.ref_count.fetch_add(1, Ordering::AcqRel);
-    SessionRef {
-        ptr: NonNull::from(session),
-    }
+    SessionRef { ptr }
+}
+
+/// `ERTS_MAGIC_BIN_FROM_DATA` of a dynamic session, without a count of its own: the caller
+/// borrows it to count another owner, or takes over a count it already has.
+fn counted_bin(session: NonNull<ErtsTraceSession>) -> ManuallyDrop<MagicBin> {
+    // SAFETY: a dynamic session is the payload of a magic binary, allocated for as long as the
+    // caller can name it. The handle releases nothing unless the caller takes it out.
+    ManuallyDrop::new(unsafe { MagicBin::from_payload_ptr_held(session) })
 }
 
 /// `term_to_session`: resolve a weak id only when it cannot resurrect a dying session.
+// Port of erts/emulator/beam/erl_bif_trace.c (term_to_session: erts_refc_inc_unless), OTP-29.1.1.
 fn try_reference(session: &ErtsTraceSession) -> Option<SessionRef> {
-    if session.is_legacy() {
-        return Some(SessionRef {
-            ptr: NonNull::from(session),
-        });
+    let ptr = NonNull::from(session);
+    if !session.is_legacy() {
+        // SAFETY: as in `reference`, the block of a session the caller can name is allocated.
+        std::mem::forget(unsafe { MagicBin::retain_payload_unless_dead(ptr) }?);
     }
-    session
-        .ref_count
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count != 0).then_some(count + 1)
-        })
-        .ok()
-        .map(|_| SessionRef {
-            ptr: NonNull::from(session),
-        })
+    Some(SessionRef { ptr })
 }
 
-/// Schedule final allocation release after every thread has crossed the later-op barrier.
-// Port of `erl_bif_trace.c:1216-1228` (`free_session`), OTP-29.1.1.
-pub(crate) fn free_after_thread_progress(session: &ErtsTraceSession) {
-    debug_assert!(!session.is_legacy());
-    debug_assert_eq!(
-        session.state.load(Ordering::Acquire),
-        super::TRACE_SESSION_DEAD
-    );
-    let scheduler = crate::erl_process::erts_scheduler();
-    let address = std::ptr::from_ref(session) as usize;
-    let later_op = std::ptr::addr_of!(session.later_op).cast_mut();
-    scheduler.erts_schedule_thr_prgr_later_op(free_session_later, address as *mut (), later_op);
+/// `ErtsTracingEvent send_tracing[ERTS_NUM_BP_IX]` (and `receive_tracing`): read without a lock
+/// in the active slot, written in the staging slot by the holder of code modification
+/// permission and published by the `finish_bp` code barriers.
+// Port of erts/emulator/beam/erl_trace.h (ErtsTraceSession) and erl_bif_trace.c
+// (set_event_trace, clear_event_trace, consolidate_event_tracing), OTP-29.1.1.
+pub(crate) struct TracingEvents(UnsafeCell<[ErtsTracingEvent; 2]>);
+
+// SAFETY: see the type: no slot is written while a thread can read it.
+unsafe impl Sync for TracingEvents {}
+
+impl TracingEvents {
+    /// Both slots on, without a match specification.
+    pub(super) const fn new() -> Self {
+        Self(UnsafeCell::new([const { ErtsTracingEvent::new(true) }; 2]))
+    }
+
+    fn slot(&self, ix: usize) -> *mut ErtsTracingEvent {
+        self.0.get().cast::<ErtsTracingEvent>().wrapping_add(ix)
+    }
+
+    /// `&te[erts_active_bp_ix()]`, valid until this thread's next thread progress. An unmanaged
+    /// thread delays thread progress while it uses it.
+    #[inline]
+    pub(super) fn active(&self) -> &ErtsTracingEvent {
+        // SAFETY: the active slot is not written; after it becomes the staging slot its next
+        // writer waits for a code barrier, which this thread has not passed.
+        unsafe { &*self.slot(crate::trace_bp::erts_active_bp_ix()) }
+    }
+
+    /// Write `te[erts_staging_bp_ix()]`. The caller holds code modification permission.
+    pub(super) fn set_staging(&self, event: ErtsTracingEvent) {
+        // SAFETY: no thread reads the staging slot, and the permission excludes other writers.
+        unsafe { *self.slot(crate::trace_bp::erts_staging_bp_ix()) = event };
+    }
 }
 
-// Port of `erl_bif_trace.c:1216-1228` (`free_session`), OTP-29.1.1.
-fn free_session_later(data: *mut ()) {
-    let session = data.cast::<ErtsTraceSession>();
-    // SAFETY: The later-op barrier has passed, the session is DEAD and unlinked, and its counted
-    // reference count reached zero before this callback was queued. Dynamic sessions originate
-    // from `Box::into_raw` in `SessionRef::from_box`.
-    unsafe { drop(Box::from_raw(session)) };
+/// The `on_load_*` fields of an `ErtsTraceSession`: written by the holder of code modification
+/// permission, read by it or with thread progress blocked.
+// Port of erts/emulator/beam/erl_trace.h (ErtsTraceSession on_load_*), OTP-29.1.1.
+pub(crate) struct OnLoadFields(UnsafeCell<OnLoadPattern>);
+
+// SAFETY: see the type.
+unsafe impl Sync for OnLoadFields {}
+
+impl OnLoadFields {
+    pub(super) const fn new() -> Self {
+        Self(UnsafeCell::new(OnLoadPattern::off()))
+    }
+
+    /// Read the fields. The caller holds code modification permission, or thread progress is
+    /// blocked.
+    pub(crate) fn with<R>(&self, read: impl FnOnce(&OnLoadPattern) -> R) -> R {
+        // SAFETY: the writers hold code modification permission, see above; `read` does not
+        // change a trace pattern of `on_load`.
+        read(unsafe { &*self.0.get() })
+    }
+
+    /// Change the fields. The caller holds code modification permission.
+    pub(crate) fn with_mut<R>(&self, change: impl FnOnce(&mut OnLoadPattern) -> R) -> R {
+        // SAFETY: the permission excludes every other writer and reader; `change` does not
+        // reach these fields again.
+        change(unsafe { &mut *self.0.get() })
+    }
 }
 
 /// `erts_trace_cleaner_lock` with the wait and do lists of erl_bif_trace.c. Every linked node
@@ -620,3 +667,464 @@ impl TraceCleanerLists {
 unsafe impl Send for TraceCleanerLists {}
 // SAFETY: As for Send.
 unsafe impl Sync for TraceCleanerLists {}
+
+/// The memory of an `ErtsTracer` that is a list: `[Module | State]` and the later-op node that
+/// frees it.
+// Port of erts/emulator/beam/erl_trace.c (erts_tracer_update_impl: the cons cell, the
+// ErtsThrPrgrLaterOp and, for a state that is not an immediate, the heap fragment of the
+// state), OTP-29.1.1.
+#[repr(C)]
+struct TracerBlock {
+    /// The cons cell; the tracer word points here.
+    cons: [u64; 2],
+    lop: ErtsThrPrgrLaterOp,
+    /// The words and off-heap list of a boxed or list state.
+    state: Option<NodeFragment>,
+}
+
+const TRACER_BLOCK_WORDS: usize = size_of::<TracerBlock>().div_ceil(size_of::<u64>());
+
+/// An `ErtsTracer` field: NIL, a local pid, or `[Module | State]` in memory the field owns.
+///
+/// [`word`](Self::word) lends the tracer as erts copies `ref->tracer`: replacing or dropping the
+/// field frees the memory only after thread progress, so a scheduler may use the word until it
+/// next reports progress.
+// Port of erts/emulator/beam/erl_trace.h (ErtsTracer, erts_tracer_update, ERTS_TRACER_CLEAR),
+// OTP-29.1.1.
+#[repr(transparent)]
+pub struct ErtsTracer(Term);
+
+impl ErtsTracer {
+    /// `erts_tracer_nil`.
+    pub(crate) const fn nil() -> Self {
+        Self(Term::NIL)
+    }
+
+    /// A field holding a copy of `tracer`.
+    pub(crate) fn new(tracer: Term) -> Self {
+        let mut field = Self::nil();
+        field.update(tracer);
+        field
+    }
+
+    /// The tracer word.
+    #[inline(always)]
+    pub(crate) fn word(&self) -> Term {
+        self.0
+    }
+
+    /// `ERTS_TRACER_IS_NIL`.
+    #[inline(always)]
+    pub(crate) fn is_nil(&self) -> bool {
+        self.0 == Term::NIL
+    }
+
+    /// `erts_tracer_update(&field, new_tracer)`.
+    // Port of erts/emulator/beam/erl_trace.c (erts_tracer_update_impl), OTP-29.1.1.
+    pub(crate) fn update(&mut self, new_tracer: Term) {
+        if self.0 == new_tracer {
+            return;
+        }
+        // The copy is made first: `new_tracer` may be part of the tracer being replaced.
+        let old = std::mem::replace(&mut self.0, copy_tracer(new_tracer));
+        free_tracer_later(old);
+    }
+}
+
+impl Default for ErtsTracer {
+    fn default() -> Self {
+        Self::nil()
+    }
+}
+
+impl Clone for ErtsTracer {
+    fn clone(&self) -> Self {
+        Self::new(self.0)
+    }
+}
+
+impl Drop for ErtsTracer {
+    fn drop(&mut self) {
+        free_tracer_later(self.0);
+    }
+}
+
+impl PartialEq for ErtsTracer {
+    // `ERTS_TRACER_COMPARE`.
+    fn eq(&self, other: &Self) -> bool {
+        arinsal_term::exact_eq(self.0, other.0)
+    }
+}
+
+impl std::fmt::Debug for ErtsTracer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The owned tracer word of `copy`: `[erl_tracer | Pid]` is the pid itself.
+// Port of erts/emulator/beam/erl_trace.c (erts_tracer_update_impl, new_tracer), OTP-29.1.1.
+fn copy_tracer(new_tracer: Term) -> Term {
+    let Ok(cell) = Cons::try_from(new_tracer) else {
+        debug_assert!(new_tracer == Term::NIL || new_tracer.is_pid());
+        return new_tracer;
+    };
+    let (module, state) = (cell.head(), cell.tail());
+    if module == Term::atom(atoms::ERL_TRACER) && state.is_pid() {
+        return state;
+    }
+    let (state, fragment) = if state.is_immed() {
+        (state, None)
+    } else {
+        let words = arinsal_term::size_object(state);
+        let mut fragment = NodeFragment::new_message_buffer(words);
+        let state = arinsal_term::copy_struct(state, &mut fragment.fragment_mut(), words);
+        (state, Some(fragment))
+    };
+    let block = alloc_value(
+        ErtsAlcType::HEAP_FRAG,
+        TRACER_BLOCK_WORDS,
+        TracerBlock {
+            cons: [0; 2],
+            lop: ErtsThrPrgrLaterOp::new(),
+            state: fragment,
+        },
+    );
+    // The cons cell is the first field, so the term's address is the block's.
+    arinsal_term::cons_at(block.cast::<u64>(), module, state)
+}
+
+/// Schedule the memory of an owned tracer word for freeing once no scheduler can still use it.
+// Port of erts/emulator/beam/erl_trace.c (erts_tracer_update_impl,
+// erts_schedule_thr_prgr_later_cleanup_op), OTP-29.1.1.
+fn free_tracer_later(tracer: Term) {
+    if tracer.is_immed() {
+        return;
+    }
+    let block = std::ptr::with_exposed_provenance_mut::<TracerBlock>((tracer.word() & !3) as usize);
+    let lop = block
+        .wrapping_byte_add(offset_of!(TracerBlock, lop))
+        .cast::<ErtsThrPrgrLaterOp>();
+    let state_words = Cons::try_from(tracer).map_or(0, |cell| {
+        let state = cell.tail();
+        if state.is_immed() {
+            0
+        } else {
+            arinsal_term::size_object(state)
+        }
+    });
+    let size = size_of::<TracerBlock>() + state_words * size_of::<u64>();
+    arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+        free_tracer,
+        block.cast(),
+        lop,
+        size,
+    );
+}
+
+// Port of erts/emulator/beam/erl_trace.c (free_tracer), OTP-29.1.1.
+fn free_tracer(data: *mut ()) {
+    free_value(
+        data.cast::<TracerBlock>(),
+        ErtsAlcType::HEAP_FRAG,
+        TRACER_BLOCK_WORDS,
+    );
+}
+
+/// An owned `ErtsTracer` field that schedulers read while its writer replaces it:
+/// `BpMetaTracer.tracer` and the tracers of an `ErtsTraceSession`.
+// Port of erts/emulator/beam/beam_bp.h (BpMetaTracer), beam_bp.c (do_session_breakpoint, the
+// meta tracer cmpxchg) and erl_trace.h (ErtsTraceSession tracer, new_procs_tracer,
+// new_ports_tracer: plain `ErtsTracer` words), OTP-29.1.1.
+pub(crate) struct AtomicErtsTracer(AtomicU64);
+
+impl AtomicErtsTracer {
+    /// A field holding `erts_tracer_nil`.
+    pub(crate) const fn nil() -> Self {
+        Self(AtomicU64::new(Term::NIL.word()))
+    }
+
+    /// Take over the tracer of `tracer`.
+    pub(crate) fn new(tracer: ErtsTracer) -> Self {
+        Self(AtomicU64::new(std::mem::ManuallyDrop::new(tracer).0.word()))
+    }
+
+    /// `erts_atomic_read_nob`: the tracer word.
+    #[inline]
+    pub(crate) fn load(&self) -> Term {
+        crate::native_hooks::from_raw(self.0.load(Ordering::Relaxed))
+    }
+
+    /// `erts_tracer_update(&field, tracer)`. The `swap` hands each replaced tracer to one
+    /// caller, which frees it.
+    pub(crate) fn update(&self, tracer: Term) {
+        if self.load() == tracer {
+            return;
+        }
+        // The copy is made first: `tracer` may be part of the tracer being replaced.
+        let new = std::mem::ManuallyDrop::new(ErtsTracer::new(tracer));
+        let old = self.0.swap(new.0.word(), Ordering::AcqRel);
+        drop(ErtsTracer(crate::native_hooks::from_raw(old)));
+    }
+
+    /// Replace the tracer `old` read by [`load`](Self::load) with nil and free it, unless
+    /// another scheduler has replaced it meanwhile.
+    pub(crate) fn clear(&self, old: Term) {
+        if self
+            .0
+            .compare_exchange(
+                old.word(),
+                Term::NIL.word(),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            drop(ErtsTracer(old));
+        }
+    }
+}
+
+impl Drop for AtomicErtsTracer {
+    fn drop(&mut self) {
+        drop(ErtsTracer(self.load()));
+    }
+}
+
+/// One tracer module of `tracer_hash`.
+// Port of erts/emulator/beam/erl_trace.c (struct ErtsTracerNif_), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsTracerNif {
+    hb: HashBucket,
+    module: Atom,
+    pub(super) nif_mod: Arc<ModuleNif>,
+    /// `tracers[].cb->fptr`; the arity is the template's.
+    pub(super) tracers: TracerFuncs,
+    /// Frees the entry after `erts_tracer_nif_clear` (see [`TracerNifRef`]).
+    lop: ErtsThrPrgrLaterOp,
+}
+
+impl HashEntry for ErtsTracerNif {}
+
+const TRACER_NIF_WORDS: usize = size_of::<ErtsTracerNif>().div_ceil(size_of::<u64>());
+
+/// `tracer_hash` is keyed by the module; `load` is the rest of the template `hash_put` copies.
+struct TracerTmpl<'a> {
+    module: Atom,
+    load: Option<(&'a Arc<ModuleNif>, &'a TracerFuncs)>,
+}
+
+// Port of erts/emulator/beam/erl_trace.c (tracer_hash_fun, tracer_cmp_fun, tracer_alloc_fun,
+// tracer_free_fun), OTP-29.1.1.
+struct TracerHashFunctions;
+
+impl HashFunctions for TracerHashFunctions {
+    type Entry = ErtsTracerNif;
+    type Template<'a> = TracerTmpl<'a>;
+
+    #[inline]
+    fn hash(&self, tmpl: &TracerTmpl<'_>) -> HashValue {
+        // `erts_internal_hash(module)`: the table's fibonacci slot map spreads the index.
+        u64::from(tmpl.module.0)
+    }
+
+    #[inline]
+    fn cmp(&self, tmpl: &TracerTmpl<'_>, entry: &ErtsTracerNif) -> bool {
+        tmpl.module == entry.module
+    }
+
+    fn alloc(&self, tmpl: &TracerTmpl<'_>) -> *mut ErtsTracerNif {
+        let (nif_mod, tracers) = tmpl.load.expect("hash_put takes a loaded template");
+        alloc_value(
+            ErtsAlcType::TRACER_NIF,
+            TRACER_NIF_WORDS,
+            ErtsTracerNif {
+                hb: HashBucket::new(),
+                module: tmpl.module,
+                nif_mod: Arc::clone(nif_mod),
+                tracers: *tracers,
+                lop: ErtsThrPrgrLaterOp::new(),
+            },
+        )
+    }
+
+    /// Deferred by thread progress for the readers holding a [`TracerNifRef`].
+    fn free(&self, addr: usize) {
+        let tnif = std::ptr::with_exposed_provenance_mut::<ErtsTracerNif>(addr);
+        let lop = tnif
+            .wrapping_byte_add(offset_of!(ErtsTracerNif, lop))
+            .cast::<ErtsThrPrgrLaterOp>();
+        arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+            destroy_tracer_nif,
+            tnif.cast(),
+            lop,
+            size_of::<ErtsTracerNif>(),
+        );
+    }
+}
+
+fn destroy_tracer_nif(data: *mut ()) {
+    free_value(
+        data.cast::<ErtsTracerNif>(),
+        ErtsAlcType::TRACER_NIF,
+        TRACER_NIF_WORDS,
+    );
+}
+
+/// `erts_alloc` a block of `ty` and move `value` into it. `words` covers `T`.
+fn alloc_value<T>(ty: ErtsAlcType, words: usize, value: T) -> *mut T {
+    assert!(words * size_of::<u64>() >= size_of::<T>() && align_of::<T>() <= align_of::<u64>());
+    let block = AllocBlock::new(ty, words)
+        .expect("erts_alloc: out of memory for tracing")
+        .into_raw()
+        .cast::<T>()
+        .as_ptr();
+    // SAFETY: the fresh block is word aligned and large enough for one `T`.
+    unsafe { block.write(value) };
+    block.expose_provenance() as *mut T
+}
+
+/// Drop and free a value of [`alloc_value`]. Only the later ops of this module call it, once
+/// for each block they were scheduled with, after thread progress.
+fn free_value<T>(value: *mut T, ty: ErtsAlcType, words: usize) {
+    let value = NonNull::new(value).expect("a scheduled block");
+    // SAFETY: the block came from `alloc_value(ty, words, _)`, thread progress has passed since
+    // its owner gave it up, and its one later op runs once.
+    unsafe {
+        std::ptr::drop_in_place(value.as_ptr());
+        drop(AllocBlock::from_raw(value.cast(), ty, words));
+    }
+}
+
+/// A `static erts_rwmtx_t` and the data it guards, set up by `erts_init_trace`: the shape of
+/// `tracer_mtx`, `sys_trace_rwmtx` and `erts_trace_session_list_lock`.
+pub(crate) struct StaticRwMtx<T> {
+    mtx: UnsafeCell<MaybeUninit<ErtsRwMtx>>,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: `init` writes `mtx` once, in single-threaded `erl_init` before any lock; `data` is
+// only reached while `mtx` is held. Every instance is a static of a trace lock above.
+unsafe impl<T> Sync for StaticRwMtx<T> {}
+
+impl<T> StaticRwMtx<T> {
+    pub(crate) const fn new(data: T) -> Self {
+        Self {
+            mtx: UnsafeCell::new(MaybeUninit::uninit()),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    /// `erts_rwmtx_init_opt` with the options of the trace locks: extremely frequent read,
+    /// long lived.
+    ///
+    /// # Safety
+    /// Called once, from `erl_init` before any other thread exists. The other methods are only
+    /// reached after that.
+    pub(crate) unsafe fn init(&self) {
+        let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+            kind: EthrRwMutexType::ExtremelyFrequentRead,
+            lived: EthrRwMutexLived::Long,
+            ..Default::default()
+        });
+        // SAFETY: the caller guarantees that nothing reads or borrows the cell now.
+        unsafe { (*self.mtx.get()).write(lock) };
+    }
+
+    #[inline]
+    fn mtx(&'static self) -> Pin<&'static ErtsRwMtx> {
+        // SAFETY: `erts_init_trace` initializes the lock during `erl_init`, before any code can
+        // be loaded or traced; it is never written again.
+        Pin::static_ref(unsafe { (*self.mtx.get()).assume_init_ref() })
+    }
+
+    /// Run `read` under the read lock.
+    #[inline]
+    pub(crate) fn with_read<R>(&'static self, read: impl FnOnce(&T) -> R) -> R {
+        let _held = self.mtx().read();
+        // SAFETY: the read lock excludes writers while `read` runs.
+        read(unsafe { &*self.data.get() })
+    }
+
+    /// Run `change` under the write lock.
+    #[inline]
+    pub(crate) fn with_write<R>(&'static self, change: impl FnOnce(&mut T) -> R) -> R {
+        let _held = self.mtx().write();
+        // SAFETY: the write lock excludes every other reader and writer while `change` runs.
+        change(unsafe { &mut *self.data.get() })
+    }
+}
+
+/// `static Hash *tracer_hash` (`None` is `NULL`) under `static erts_rwmtx_t tracer_mtx`.
+// Port of erts/emulator/beam/erl_trace.c (tracer_hash, tracer_mtx), OTP-29.1.1.
+static TRACER: StaticRwMtx<Option<Hash>> = StaticRwMtx::new(None);
+
+/// `erts_rwmtx_init_opt(&tracer_mtx, ...)`.
+// Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.
+pub(super) fn init_tracer_mtx() {
+    // SAFETY: `erts_init_trace` calls this once during `erl_init`, before any scheduler thread.
+    unsafe { TRACER.init() };
+}
+
+/// `hash_get(tracer_hash, &tnif_tmpl)` under the read lock of `tracer_mtx`.
+#[inline]
+pub(super) fn tracer_hash_get(module: Atom) -> Option<TracerNifRef> {
+    // ERTS_LC_ASSERT(erts_thr_progress_lc_is_delaying() || erts_get_scheduler_id() > 0): a
+    // managed thread takes no handle.
+    let delay = crate::erts_thr_progress_unmanaged_delay();
+    let tmpl = TracerTmpl { module, load: None };
+    TRACER.with_read(|hash| {
+        hash.as_ref()?
+            .get(&TracerHashFunctions, &tmpl)
+            .map(|entry| TracerNifRef {
+                tnif: NonNull::from(entry),
+                _delay: delay,
+            })
+    })
+}
+
+/// `hash_put(tracer_hash, &tnif_tmpl)`.
+pub(super) fn tracer_hash_put(module: Atom, nif_mod: &Arc<ModuleNif>, tracers: &TracerFuncs) {
+    let tmpl = TracerTmpl {
+        module,
+        load: Some((nif_mod, tracers)),
+    };
+    TRACER.with_write(|hash| {
+        hash.as_mut()
+            .expect("init_tracer_nif made tracer_hash")
+            .put(&TracerHashFunctions, &tmpl);
+    });
+}
+
+/// Replace a missing or non-empty `tracer_hash` by an empty one (`hash_delete`, `hash_new`).
+// Port of erts/emulator/beam/erl_trace.c (erts_tracer_nif_clear), OTP-29.1.1.
+pub(super) fn tracer_hash_clear() {
+    if TRACER.with_read(|hash| hash.as_ref().is_some_and(|hash| hash.num_objects() == 0)) {
+        return;
+    }
+    TRACER.with_write(|hash| {
+        if let Some(hash) = hash.take() {
+            hash.delete(&TracerHashFunctions);
+        }
+        *hash = Some(Hash::init(ErtsAlcType::TRACER_NIF, 10));
+    });
+}
+
+/// An `ErtsTracerNif *` found in `tracer_hash`. `erts_tracer_nif_clear` frees an entry only
+/// after thread progress, which a managed thread does not pass while it runs the callback and
+/// which an unmanaged thread delays with the handle kept here.
+pub(crate) struct TracerNifRef {
+    tnif: NonNull<ErtsTracerNif>,
+    _delay: UnmanagedDelay<'static>,
+}
+
+impl Deref for TracerNifRef {
+    type Target = ErtsTracerNif;
+
+    #[inline]
+    fn deref(&self) -> &ErtsTracerNif {
+        // SAFETY: see the type: only `tracer_hash_get` makes one, and the entry outlives the
+        // thread progress delay it holds.
+        unsafe { self.tnif.as_ref() }
+    }
+}

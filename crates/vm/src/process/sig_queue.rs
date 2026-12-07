@@ -219,7 +219,7 @@ impl crate::CP<'_> {
                 {
                     drop(duplicate);
                 } else {
-                    self.trace_link_signal("getting_linked", id);
+                    self.trace_link_signal(arinsal_term::atoms::GETTING_LINKED, id);
                 }
                 0
             }
@@ -275,7 +275,7 @@ impl crate::CP<'_> {
                     match self.links_mut().lookup_insert(link) {
                         Ok(()) => {
                             if let Some(remote) = remote {
-                                self.trace_link_signal("getting_linked", remote);
+                                self.trace_link_signal(arinsal_term::atoms::GETTING_LINKED, remote);
                             }
                         }
                         Err(duplicate) => {
@@ -303,7 +303,7 @@ impl crate::CP<'_> {
                     let deleted = link.dist_delete_other();
                     link.release_external(deleted);
                     cnt += 8;
-                    self.trace_link_signal("getting_unlinked", remote);
+                    self.trace_link_signal(arinsal_term::atoms::GETTING_UNLINKED, remote);
                 }
                 crate::dist::reply_dist_unlink_ack(&op);
                 cnt + 1
@@ -426,7 +426,7 @@ impl crate::CP<'_> {
             // `linking(c_p, result)`: emitted after the monitor half is updated, which nothing
             // observes in between, so the borrow of the monitor tree has ended.
             if linked {
-                crate::trace::trace_proc(self.process(), "link", &[result]);
+                crate::trace::trace_proc(self.process(), arinsal_term::atoms::LINK, &[result]);
             }
         }
         if !adjust_monitor {
@@ -612,7 +612,7 @@ impl crate::CP<'_> {
                     .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
             }
             if linked {
-                self.trace_link_signal("getting_unlinked", from);
+                self.trace_link_signal(arinsal_term::atoms::GETTING_UNLINKED, from);
             }
         }
 
@@ -625,7 +625,7 @@ impl crate::CP<'_> {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (linking, getting_linked,
     // getting_unlinked), OTP-29.1.1.
-    fn trace_link_signal(&mut self, operation: &str, peer: Term) {
+    fn trace_link_signal(&mut self, operation: arinsal_term::Atom, peer: Term) {
         crate::trace::trace_proc(self.process(), operation, &[peer]);
     }
 

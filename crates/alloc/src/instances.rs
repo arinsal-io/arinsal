@@ -5,7 +5,7 @@ use crate::alloc_util::CRR_ALCTR_FLG_IN_POOL;
 #[cfg(test)]
 use crate::alloc_util::get_used_allctr;
 use crate::alloc_util::{
-    AlcuAtag, AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
+    AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
     BlockscanCursor, CarrierPool, Strategy, get_used_allctr_cpool, homecoming_carrier,
     is_sbc_blk_hdr, set_alloc_tag,
 };
@@ -707,16 +707,11 @@ impl ThreadSpecificAllocators {
     pub(crate) fn blockscan_step_sweep(
         &self,
         instance: usize,
-        cursor: &mut BlockscanCursor,
-        exiting: bool,
-        visit: &mut impl FnMut(AlcuAtag, usize),
-        unscanned: &mut usize,
+        f: impl FnOnce(&mut AllocUtil, bool) -> bool,
     ) -> bool {
         let slot = &self.instances[instance];
         let mut guard = slot.lock_instance();
-        guard
-            .allocator
-            .blockscan_step_sweep(cursor, slot.thread_safe, exiting, visit, unscanned)
+        f(&mut guard.allocator, slot.thread_safe)
     }
 
     /// Whether this allocator uses delayed deallocations (`tspec->enabled && tspec->dd` in
@@ -1018,12 +1013,7 @@ impl ThreadSpecificAllocators {
         // ERTS_ALC_TS_PREF_LOCK_IF_USED: only the preferred allocator can need a mutex.
         // Carrier pooling is enabled only on the scheduler-owned, unlocked instances.
         let mut state = self.lock_instance(current);
-        do_erts_alcu_free(
-            &mut state,
-            allocation_type.fix_type_ix(),
-            allocation,
-            &mut busy,
-        )?;
+        do_erts_alcu_free(&mut state, allocation_type, allocation, &mut busy)?;
         state.allocator.clear_busy_pool_carrier(busy);
         Ok(())
     }
@@ -1451,13 +1441,16 @@ fn fix_lists(allocator: &str) -> Vec<FixList> {
 #[inline(always)]
 fn do_erts_alcu_free(
     state: &mut Instance,
-    fix_ix: usize,
+    allocation_type: ErtsAlcType,
     allocation: Allocation,
     busy: &mut Option<crate::raw::CarrierRef>,
 ) -> Result<(), AllocError> {
+    let fix_ix = allocation_type.fix_type_ix();
     state.allocator.inc_free_calls();
     if fix_ix == NOT_FIX {
-        state.allocator.free_block(allocation, busy)
+        state
+            .allocator
+            .free_block_for_type(allocation, allocation_type, busy)
     } else if state.allocator.cpool_enabled() {
         fix_cpool_free(state, fix_ix, 0, allocation, busy)
     } else {
@@ -1550,7 +1543,9 @@ fn fix_cpool_free(
         sched_fix_shrink(state, true);
         return Ok(());
     }
-    state.allocator.free_block(allocation, busy)?;
+    state
+        .allocator
+        .free_block_for_type(allocation, ErtsAlcType::from_fix_type_ix(fix_ix), busy)?;
     fix.allocated = fix.allocated.wrapping_sub(1);
     fix_cpool_check_shrink(&mut state.allocator, fix_ix, fix, Some(busy))
 }
@@ -2676,6 +2671,113 @@ mod tests {
         fixed.free_payload(ty, payload as *mut u64).unwrap();
         similar_asserts::assert_eq!(drain_with_progress(&foreign, 1, advance), 1);
         similar_asserts::assert_eq!(fixed.fix_info(1, fix_ix), (0, 0));
+        foreign.free(new_block).unwrap();
+        drain_with_progress(fixed, 1, advance);
+        foreign.stop(1);
+    }
+
+    #[test]
+    fn blockscan_carrier_info_reports_shared_pool_mixed_allocator_blocks() {
+        let _serial = registration();
+        register_current();
+        similar_asserts::assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+
+        let ty = crate::typed::ErtsAlcType::PROC;
+        let fix_ix = ty.fix_type_ix();
+        let fixed = crate::typed::allocator_for(ty).unwrap();
+        let foreign = ThreadSpecificAllocators::new_with_pool(
+            2,
+            true,
+            Strategy::AoffCbf,
+            Strategy::AoffCbf,
+            AllocUtilOptions {
+                mmbcs: 0,
+                acul: 60,
+                acnl: 1000,
+                cpool: Some('F'),
+                ..AllocUtilOptions::default()
+            },
+            "std_alloc",
+            Arc::clone(&fixed.cpool),
+        );
+        let mut blocks: Vec<_> = (0..256)
+            .map(|_| fixed.fix_alloc_with_ptr_at(1, fix_ix, 4096).unwrap().0)
+            .collect();
+        let carrier = |block: &InstanceAllocation| {
+            get_used_allctr(block.allocation.payload_address()).carrier
+        };
+        let main = carrier(&blocks[0]);
+        let ix = blocks
+            .iter()
+            .position(|block| carrier(block) != main)
+            .unwrap();
+        let live = blocks.remove(ix);
+        let live_carrier = carrier(&live);
+        blocks.sort_by_key(|block| carrier(block) != live_carrier);
+        for block in blocks {
+            fixed.fix_free_at(1, fix_ix, block).unwrap();
+        }
+        fixed.fix_shrink_at(1, 0).unwrap();
+
+        // While the carrier is in the pool, scanning `fixed` must report it with `in_pool = true`.
+        let fix_alloc_ix = crate::typed::ALLOCATOR_NAMES
+            .iter()
+            .position(|&name| name == "fix_alloc")
+            .unwrap();
+        let std_alloc_ix = crate::typed::ALLOCATOR_NAMES
+            .iter()
+            .position(|&name| name == "std_alloc")
+            .unwrap();
+        let mut cursor = fixed.init_blockscan(1).unwrap();
+        let mut pooled_nodes = Vec::new();
+        while cursor.next_op != Some(crate::BlockscanOp::Finish) {
+            fixed.blockscan_step_sweep(1, |allocator, thread_safe| {
+                allocator.blockscan_step_sweep_carriers(
+                    &mut cursor,
+                    thread_safe,
+                    false,
+                    1024,
+                    8,
+                    &mut |node| pooled_nodes.push(node),
+                )
+            });
+        }
+        assert!(
+            pooled_nodes
+                .iter()
+                .any(|n| n.in_pool && n.alloc_count[fix_alloc_ix] == 1),
+            "expected pooled fix_alloc carrier with 1 live block, got {pooled_nodes:?}"
+        );
+
+        // Fetch the carrier into `foreign` (`std_alloc`) and allocate a `std_alloc` block in it.
+        let new_block = foreign.alloc(4096).unwrap();
+        let mut fcursor = foreign.init_blockscan(1).unwrap();
+        let mut mixed_nodes = Vec::new();
+        while fcursor.next_op != Some(crate::BlockscanOp::Finish) {
+            foreign.blockscan_step_sweep(1, |allocator, thread_safe| {
+                allocator.blockscan_step_sweep_carriers(
+                    &mut fcursor,
+                    thread_safe,
+                    false,
+                    1024,
+                    8,
+                    &mut |node| mixed_nodes.push(node),
+                )
+            });
+        }
+        assert!(
+            mixed_nodes.iter().any(|n| !n.in_pool
+                && n.alloc_count[fix_alloc_ix] == 1
+                && n.alloc_size[fix_alloc_ix] >= 4096
+                && n.alloc_count[std_alloc_ix] == 1
+                && n.alloc_size[std_alloc_ix] >= 4096),
+            "expected migrated carrier with both fix_alloc and std_alloc blocks, got {mixed_nodes:?}"
+        );
+
+        fixed
+            .free_payload(ty, live.allocation.payload_address() as *mut u64)
+            .unwrap();
+        similar_asserts::assert_eq!(drain_with_progress(&foreign, 1, advance), 1);
         foreign.free(new_block).unwrap();
         drain_with_progress(fixed, 1, advance);
         foreign.stop(1);

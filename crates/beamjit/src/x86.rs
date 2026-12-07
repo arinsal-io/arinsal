@@ -14,7 +14,7 @@
 #![allow(non_upper_case_globals)]
 
 use crate::beam_asm::{CompileError, beam_load_emit_op};
-use arinsal_beam::{BEAMFILE_EXECUTABLE_LINE, BEAMFILE_FORCE_LINE_COUNTERS, BeamFile};
+use arinsal_beam::BeamFile;
 use arinsal_beamasm::beam_asm::{AsmError, FrameLayout, set_erts_frame_layout};
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 use arinsal_beamasm::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler};
@@ -321,125 +321,23 @@ pub fn beamasm_patch_strings(
     ba.patch_strings(rw, string_table)
 }
 
-/// `ERTS_COV_*`: the coverage mode of a module.
-// Port of erts/emulator/beam/global.h:1258-1262, OTP-29.1.1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[repr(u64)]
-pub enum CoverageMode {
-    /// `ERTS_COV_NONE`.
-    #[default]
-    None = 0,
-    /// `ERTS_COV_FUNCTION`.
-    Function = 1,
-    /// `ERTS_COV_FUNCTION_COUNTERS`.
-    FunctionCounters = 2,
-    /// `ERTS_COV_LINE`.
-    Line = 3,
-    /// `ERTS_COV_LINE_COUNTERS`.
-    LineCounters = 4,
-}
+pub use arinsal_beamops::CoverageMode;
 
 /// `MAX_ARG`.
 // Port of erts/emulator/beam/beam_load.h (MAX_ARG), OTP-29.1.1.
 const MAX_ARG: u64 = 255;
 
-/// What the x86 emit keeps beside erts' `LoaderState` (jit/load.h): the module assembler,
-/// the functions it emitted and the coverage tables the emitted code counts into.
-pub struct PreparedCode {
-    /// `ba`.
-    pub ba: BeamModuleAssembler,
-    /// The `ArgVal`s of the instruction being emitted, reused across instructions.
-    args: Vec<ArgVal>,
-    /// The functions emitted so far, for the code header's function table that
-    /// `beam_load_finalize_code` writes from the assembler's `functions`.
-    pub functions: Vec<EmittedFunction>,
-    /// `coverage`: byte flags or word counters, at a stable address the code counts into.
-    pub coverage: Option<Box<[u64]>>,
-    /// `line_coverage_valid`.
-    pub line_coverage_valid: Option<Vec<u8>>,
-    /// `loc_index_to_cover_id`.
-    pub loc_index_to_cover_id: Option<Vec<u32>>,
-}
-
-/// A function as the emit saw it: the name and arity of its `i_func_info`, the first
-/// `aligned_label` after it (the entry, `int_func_start`'s `Entry_Label`).
-// Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp (emit_i_func_info appends the
-// function's ErtsCodeInfo to `functions`) and generators.tab (int_func_start), OTP-29.1.1.
-#[derive(Clone, Copy, Debug)]
-pub struct EmittedFunction {
-    /// Global atom index of the function name.
-    pub atom: u32,
-    /// The function's arity.
-    pub arity: u8,
-    /// The entry label.
-    pub entry_label: u32,
-}
-
-/// `beam_load_prepare_emit(stp)` after the code header, labels and imports of `stp`: the
-/// module assembler, the coverage mode and tables of `stp->load_hdr`, and the line tables of
-/// a module with line items.
-// Port of erts/emulator/beam/jit/asm_load.c:47-208 (beam_load_prepare_emit), OTP-29.1.1.
+/// `stp->ba = beamasm_new_assembler(...)` of `beam_load_prepare_emit`, after the code header,
+/// the coverage tables, labels and imports of `stp`.
+// Port of erts/emulator/beam/jit/asm_load.c:47-53 (beam_load_prepare_emit), OTP-29.1.1.
 pub fn beam_load_prepare_emit(
     jit: &BeamAsm,
     stp: &mut beamops::LoaderState,
-    erts_coverage_mode: CoverageMode,
     logger_file: Option<&str>,
-) -> Result<PreparedCode, AsmError> {
-    let beam = &stp.beam;
-    let ba = beamasm_new_assembler(jit, beam, logger_file)?;
-    let num_functions = beam.code.function_count as u64;
-    let flags = beam.lines.flags;
-    let instruction_count = beam.lines.instruction_count as usize;
-    let coverage_mode = if flags & BEAMFILE_FORCE_LINE_COUNTERS != 0 {
-        CoverageMode::LineCounters
-    } else if flags & BEAMFILE_EXECUTABLE_LINE == 0
-        && matches!(
-            erts_coverage_mode,
-            CoverageMode::Line | CoverageMode::LineCounters
-        )
-    {
-        // A line coverage mode is enabled, but this module has no executable_line
-        // instructions: no coverage for it.
-        CoverageMode::None
-    } else {
-        erts_coverage_mode
-    };
-    let zeroed = |bytes: usize| vec![0_u64; bytes.div_ceil(8)].into_boxed_slice();
-    let (mut coverage, mut line_coverage_valid, mut loc_index_to_cover_id) = (None, None, None);
-    let mut line_coverage_len = 0;
-    match coverage_mode {
-        CoverageMode::Function => coverage = Some(zeroed(num_functions as usize)),
-        CoverageMode::FunctionCounters => coverage = Some(zeroed(num_functions as usize * 8)),
-        CoverageMode::Line | CoverageMode::LineCounters => {
-            let size = if coverage_mode == CoverageMode::Line {
-                1
-            } else {
-                8
-            };
-            coverage = Some(zeroed(instruction_count * size));
-            line_coverage_valid = Some(vec![0; instruction_count]);
-            if coverage_mode == CoverageMode::LineCounters {
-                loc_index_to_cover_id = Some(vec![0; instruction_count]);
-            }
-            line_coverage_len = instruction_count as u64;
-        }
-        CoverageMode::None => {}
-    }
-    let function_count = beam.code.function_count as usize;
-    let load_hdr = stp
-        .load_hdr_mut()
-        .expect("load_hdr of beam_load_prepare_emit");
-    debug_assert_eq!(load_hdr.num_functions, num_functions);
-    load_hdr.coverage_mode = coverage_mode as u64;
-    load_hdr.line_coverage_len = line_coverage_len;
-    Ok(PreparedCode {
-        ba,
-        args: Vec::with_capacity(16),
-        functions: Vec::with_capacity(function_count),
-        coverage,
-        line_coverage_valid,
-        loc_index_to_cover_id,
-    })
+) -> Result<(), AsmError> {
+    let ba = beamasm_new_assembler(jit, &stp.beam, logger_file)?;
+    crate::raw::set_ba(stp, ba);
+    Ok(())
 }
 
 /// `stp->load_hdr` of a prepared `stp`.
@@ -479,171 +377,143 @@ fn format_specific_error(name: &str, op: u16, error: Box<str>) -> String {
     format!("{name} ({}): {error}", beamops::generic_op_name(op))
 }
 
-impl PreparedCode {
-    /// `beamasm_emit_coverage(stp->ba, stp->coverage, index, size)`.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:534-541 (beamasm_emit_coverage),
-    // OTP-29.1.1.
-    #[cold]
-    fn emit_coverage(&mut self, index: u64, size: u64) -> Result<(), Box<str>> {
-        let coverage = self
-            .coverage
-            .as_ref()
-            .ok_or_else(|| emit_err("coverage table missing".into()))?
-            .as_ptr() as usize;
-        self.ba
-            .emit_coverage(coverage, index, size)
-            .map_err(|error| emit_err(format!("coverage: {error:?}")))
+/// `beamasm_emit_coverage(stp->ba, stp->coverage, index, size)`.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:534-541 (beamasm_emit_coverage),
+// OTP-29.1.1.
+#[cold]
+fn emit_coverage(
+    ba: &mut BeamModuleAssembler,
+    state: &beamops::LoaderState,
+    index: u64,
+    size: u64,
+) -> Result<(), Box<str>> {
+    let coverage = state.coverage();
+    if coverage == 0 {
+        return Err(emit_err("coverage table missing".into()));
     }
-
-    /// `beam_load_emit_op` from the massaged operands on: the function count and context, the
-    /// first line of each function and `-nifs()` before the emit; the line entries and
-    /// coverage counters after it, and the function count check at the end of the code.
-    // Port of erts/emulator/beam/jit/asm_load.c:609-772 (beam_load_emit_op, after the
-    // operand massaging), OTP-29.1.1.
-    fn emit_specific(
-        &mut self,
-        state: &mut beamops::LoaderState,
-        specific: u16,
-        operands: &[BeamOpArg],
-    ) -> Result<(), Box<str>> {
-        match specific {
-            op_i_func_info_IaaI => {
-                state.enter_function()?;
-                let atom = operands[2].val as u32;
-                let arity = operands[3].val as u8;
-                self.functions.push(EmittedFunction {
-                    atom,
-                    arity,
-                    entry_label: 0,
-                });
-                // Save context for error messages.
-                state.function = arg_value(self.args[2]);
-                state.arity = arg_value(self.args[3]) as u32;
-                if u64::from(state.arity) > MAX_ARG {
-                    return Err(emit_err(format!("too many arguments: {}", state.arity)));
-                }
-            }
-            // The first line instruction of a function, preceding the func_info instruction.
-            op_empty_func_line | op_func_line_I => state.set_func_line(),
-            // The first aligned label after the `i_func_info` is the entry label.
-            op_aligned_label_Lt => {
-                // `L` is massaged from `TAG_u` to the label (asm_load.c, case 'L').
-                if let (Some(function), Some(ArgVal::Label(label))) =
-                    (self.functions.last_mut(), self.args.first())
-                    && function.entry_label == 0
-                {
-                    function.entry_label = *label;
-                }
-            }
-            op_nif_start => {
-                state.mark_nif()?;
-            }
-            op_call_bif_mfa_aaI => {
-                let module = operands[0].val as u32;
-                let function = operands[1].val as u32;
-                let arity = u8::try_from(operands[2].val)
-                    .map_err(|_| emit_err("call_bif_mfa arity".into()))?;
-                let function =
-                    crate::raw::bif_mfa(module, function, u32::from(arity)).map_err(emit_err)?;
-                self.ba.set_call_bif_mfa_function(function);
-            }
-            op_send => {
-                let (export, function) = crate::raw::send_target();
-                self.ba.set_send_target(export, function);
-            }
-            _ => {}
-        }
-
-        crate::raw::emit_with_file(&mut self.ba, state.beam(), |ba| {
-            beamasm_emit(ba, usize::from(specific), &self.args)
-        })
-        .map_err(|error| emit_err(format!("failed to emit asm for {specific}: {error:?}")))?;
-
-        match specific {
-            // The beginning of a new function: insert the line entry even if it repeats the
-            // previous one.
-            op_func_line_I => {
-                state.add_line_entry(beamasm_get_offset(&self.ba), arg_value(self.args[0]), true)?
-            }
-            op_line_I => state.add_line_entry(
-                beamasm_get_offset(&self.ba),
-                arg_value(self.args[0]),
-                false,
-            )?,
-            op_executable_line_II => {
-                state.add_line_entry(
-                    beamasm_get_offset(&self.ba),
-                    arg_value(self.args[0]),
-                    false,
-                )?;
-                let coverage_mode = load_hdr(state).coverage_mode;
-                let coverage_size = if coverage_mode == CoverageMode::Line as u64 {
-                    1
-                } else if coverage_mode == CoverageMode::LineCounters as u64 {
-                    8
-                } else {
-                    0
-                };
-                if coverage_size != 0 {
-                    let loc_index = state.current_li - 1;
-                    let cover_id = arg_value(self.args[1]) as u32;
-                    if let Some(valid) = self.line_coverage_valid.as_mut() {
-                        valid[loc_index as usize] = 1;
-                    }
-                    if let Some(ids) = self.loc_index_to_cover_id.as_mut() {
-                        ids[loc_index as usize] = cover_id;
-                    }
-                    self.emit_coverage(u64::from(loc_index), coverage_size)?;
-                }
-            }
-            op_i_debug_line_IIt => {
-                let index = arg_value(self.args[1]).wrapping_sub(1) as usize;
-                let item_count = state.beam().debug.item_count();
-                if index >= item_count {
-                    return Err(emit_err(format!(
-                        "debug_line index {index} out of range (only {item_count} entries)"
-                    )));
-                }
-                // Each i_debug_line is a distinct instrumentation point and none may be
-                // missed (so they all can be selected): keep duplicates.
-                state.add_line_entry(
-                    beamasm_get_offset(&self.ba),
-                    arg_value(self.args[0]),
-                    true,
-                )?;
-                let location_index = state.current_li - 1;
-                let item = &mut state.beam_mut().debug.items_mut()[index];
-                debug_assert_eq!(item.location_index, u32::MAX);
-                item.location_index = location_index;
-            }
-            op_int_code_end => {
-                state.check_function_count()?;
-                state.function = arinsal_term::Term::NON_VALUE.word();
-                let coverage_mode = load_hdr(state).coverage_mode;
-                if coverage_mode == CoverageMode::Line as u64
-                    || coverage_mode == CoverageMode::LineCounters as u64
-                {
-                    let current_li = state.current_li;
-                    load_hdr_mut(state).line_coverage_len = u64::from(current_li);
-                }
-            }
-            op_i_test_yield => {
-                let coverage_mode = load_hdr(state).coverage_mode;
-                if coverage_mode == CoverageMode::Function as u64 {
-                    let index = state.function_number().saturating_sub(1) as u64;
-                    self.emit_coverage(index, 1)?;
-                } else if coverage_mode == CoverageMode::FunctionCounters as u64 {
-                    let index = state.function_number().saturating_sub(1) as u64;
-                    self.emit_coverage(index, 8)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
+    ba.emit_coverage(coverage, index, size)
+        .map_err(|error| emit_err(format!("coverage: {error:?}")))
 }
 
-impl OpSink for PreparedCode {
+/// `beam_load_emit_op` from the massaged operands on: the function count and context, the
+/// first line of each function and `-nifs()` before the emit; the line entries and coverage
+/// counters after it, and the function count check at the end of the code.
+// Port of erts/emulator/beam/jit/asm_load.c:609-772 (beam_load_emit_op, after the operand
+// massaging), OTP-29.1.1.
+fn emit_specific(
+    ba: &mut BeamModuleAssembler,
+    state: &mut beamops::LoaderState,
+    specific: u16,
+    operands: &[BeamOpArg],
+    args: &[ArgVal],
+) -> Result<(), Box<str>> {
+    match specific {
+        op_i_func_info_IaaI => {
+            state.enter_function()?;
+            // Save context for error messages.
+            state.function = arg_value(args[2]);
+            state.arity = arg_value(args[3]) as u32;
+            if u64::from(state.arity) > MAX_ARG {
+                return Err(emit_err(format!("too many arguments: {}", state.arity)));
+            }
+        }
+        // The first line instruction of a function, preceding the func_info instruction.
+        op_empty_func_line | op_func_line_I => state.set_func_line(),
+        op_nif_start => {
+            state.mark_nif()?;
+        }
+        op_call_bif_mfa_aaI => {
+            let module = operands[0].val as u32;
+            let function = operands[1].val as u32;
+            let arity =
+                u8::try_from(operands[2].val).map_err(|_| emit_err("call_bif_mfa arity".into()))?;
+            let function =
+                crate::raw::bif_mfa(module, function, u32::from(arity)).map_err(emit_err)?;
+            ba.set_call_bif_mfa_function(function);
+        }
+        op_send => {
+            let (export, function) = crate::raw::send_target();
+            ba.set_send_target(export, function);
+        }
+        _ => {}
+    }
+
+    crate::raw::emit_with_file(ba, state.beam(), |ba| {
+        beamasm_emit(ba, usize::from(specific), args)
+    })
+    .map_err(|error| emit_err(format!("failed to emit asm for {specific}: {error:?}")))?;
+
+    match specific {
+        // The beginning of a new function: insert the line entry even if it repeats the
+        // previous one.
+        op_func_line_I => state.add_line_entry(beamasm_get_offset(ba), arg_value(args[0]), true)?,
+        op_line_I => state.add_line_entry(beamasm_get_offset(ba), arg_value(args[0]), false)?,
+        op_executable_line_II => {
+            state.add_line_entry(beamasm_get_offset(ba), arg_value(args[0]), false)?;
+            let coverage_mode = load_hdr(state).coverage_mode;
+            let coverage_size = if coverage_mode == CoverageMode::Line as u64 {
+                1
+            } else if coverage_mode == CoverageMode::LineCounters as u64 {
+                8
+            } else {
+                0
+            };
+            if coverage_size != 0 {
+                let loc_index = state.current_li - 1;
+                state.set_line_coverage(loc_index, arg_value(args[1]) as u32);
+                emit_coverage(ba, state, u64::from(loc_index), coverage_size)?;
+            }
+        }
+        op_i_debug_line_IIt => {
+            let index = arg_value(args[1]).wrapping_sub(1) as usize;
+            let item_count = state.beam().debug.item_count();
+            if index >= item_count {
+                return Err(emit_err(format!(
+                    "debug_line index {index} out of range (only {item_count} entries)"
+                )));
+            }
+            // Each i_debug_line is a distinct instrumentation point and none may be missed (so
+            // they all can be selected): keep duplicates.
+            state.add_line_entry(beamasm_get_offset(ba), arg_value(args[0]), true)?;
+            let location_index = state.current_li - 1;
+            let item = &mut state.beam_mut().debug.items_mut()[index];
+            debug_assert_eq!(item.location_index, u32::MAX);
+            item.location_index = location_index;
+        }
+        op_int_code_end => {
+            state.check_function_count()?;
+            state.function = arinsal_term::Term::NON_VALUE.word();
+            let coverage_mode = load_hdr(state).coverage_mode;
+            if coverage_mode == CoverageMode::Line as u64
+                || coverage_mode == CoverageMode::LineCounters as u64
+            {
+                let current_li = state.current_li;
+                load_hdr_mut(state).line_coverage_len = u64::from(current_li);
+            }
+        }
+        op_i_test_yield => {
+            let coverage_mode = load_hdr(state).coverage_mode;
+            if coverage_mode == CoverageMode::Function as u64 {
+                let index = state.function_number().saturating_sub(1) as u64;
+                emit_coverage(ba, state, index, 1)?;
+            } else if coverage_mode == CoverageMode::FunctionCounters as u64 {
+                let index = state.function_number().saturating_sub(1) as u64;
+                emit_coverage(ba, state, index, 8)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The receiver of `load_code`'s specific instructions: `beam_load_emit_op` into `stp->ba`.
+/// `args` is the operand vector `beamasm_emit` converts each instruction's operands into,
+/// reused across the instructions of one load.
+struct BeamLoadEmitOp {
+    args: Vec<ArgVal>,
+}
+
+impl OpSink for BeamLoadEmitOp {
     // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
     fn emit(
         &mut self,
@@ -658,25 +528,27 @@ impl OpSink for PreparedCode {
         if let Err(error) = beam_load_emit_op(state, sign, operands, &mut self.args) {
             return Err(format_op_error(name, error));
         }
-        if let Err(error) = self.emit_specific(state, specific, operands) {
+        let args = &self.args;
+        if let Err(error) = crate::raw::with_ba(state, |ba, state| {
+            emit_specific(ba, state, specific, operands, args)
+        }) {
             return Err(format_specific_error(name, op, error));
         }
         Ok(())
     }
 }
 
-/// Emits the code of the module of `stp` into `stp.ba`: the transform engine's specific
+/// Emits the code of the module of `stp` into `stp->ba`: the transform engine's specific
 /// instructions, each through `beam_load_emit_op` and `beamasm_emit`, as erts' `load_code`
-/// does with `stp->ba`.
+/// does.
 // Port of erts/emulator/beam/beam_load.c (load_code) with the BeamAsm emit of
 // erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
-pub fn load_code(
-    stp: &mut PreparedCode,
-    state: &mut beamops::LoaderState,
-    input: &[u8],
-) -> Result<(), CompileError> {
-    let module = state.module_atom();
-    beamops::load_code(state, input, stp).map_err(|error| {
+pub fn load_code(stp: &mut beamops::LoaderState, input: &[u8]) -> Result<(), CompileError> {
+    let module = stp.module_atom();
+    let mut sink = BeamLoadEmitOp {
+        args: Vec::with_capacity(16),
+    };
+    beamops::load_code(stp, input, &mut sink).map_err(|error| {
         let name = arinsal_term::global_atoms()
             .text(module)
             .unwrap_or_default();

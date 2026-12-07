@@ -1,29 +1,50 @@
 #![allow(unsafe_code)]
 
-//! Port of erts/emulator/beam/erl_process.c (erts_system_check_request), OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_process.c (ErtsSystemCheckReq, reply_system_check,
+//! erts_system_check_request), OTP-29.1.1.
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{ErtsSchedulerData, ProcRef};
-use arinsal_etf::OwnedTerm;
+use arinsal_term::{Term, atoms, nc_heap_size, store_nc};
 
 use crate::process::Message;
 
+const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
+
+// Port of erts/emulator/beam/erl_process.c:1188 (ErtsSystemCheckReq), OTP-29.1.1.
 struct ErtsSystemCheckReq {
-    refc: AtomicUsize,
     proc: ProcRef,
-    reference: OwnedTerm,
+    reference: Term,
+    ref_heap: [MaybeUninit<u64>; REF_WORDS],
+    req_sched: usize,
+    refc: AtomicUsize,
 }
 
-pub(super) fn request_replies(esdp: &ErtsSchedulerData, reference: OwnedTerm) {
+// Port of erts/emulator/beam/erl_process.c:1459 (erts_system_check_request), OTP-29.1.1.
+pub(super) fn request_replies(esdp: &ErtsSchedulerData, reference: Term) {
+    debug_assert_eq!(nc_heap_size(reference), REF_WORDS);
     let schedulers = esdp.scheduler_count();
-    let request = Box::into_raw(Box::new(ErtsSystemCheckReq {
-        refc: AtomicUsize::new(schedulers),
+    let req_sched = esdp
+        .scheduler_id()
+        .expect("system check runs on a normal scheduler");
+    let req_ptr = Box::into_raw(Box::new(ErtsSystemCheckReq {
         proc: crate::erts_current_proc_ref(esdp),
-        reference,
-    }))
-    .cast();
+        reference: Term::NON_VALUE,
+        ref_heap: [MaybeUninit::uninit(); REF_WORDS],
+        req_sched,
+        refc: AtomicUsize::new(schedulers),
+    }));
+    // SAFETY: `req_ptr` is exclusively owned at its final heap address before publication,
+    // and `reference` is a live ordinary local reference (`ERTS_REF_THING_SIZE` words).
+    unsafe {
+        let req = &mut *req_ptr;
+        let mut ref_heap = arinsal_term::raw::BlockHeap::over_uninit(&mut req.ref_heap);
+        req.reference = store_nc(reference, &mut ref_heap);
+    }
+    let request = req_ptr.cast::<c_void>();
     // SAFETY: each selected scheduler has one reference, including the synchronous requester.
     unsafe {
         if schedulers > 1 {
@@ -39,14 +60,24 @@ pub(super) fn request_replies(esdp: &ErtsSchedulerData, reference: OwnedTerm) {
     }
 }
 
-// Port of erts/emulator/beam/erl_process.c (reply_system_check), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c:1424 (reply_system_check), OTP-29.1.1.
 unsafe fn reply_system_check(arg: *mut c_void) {
     let ptr = arg.cast::<ErtsSystemCheckReq>();
     // SAFETY: request_replies gives each recipient one reference to the shared request.
     let request = unsafe { &*ptr };
-    let message = Message::from_owned(&request.reference).expect("system check reference fits");
     crate::erts_get_scheduler_data(|esdp| {
-        let _ = crate::erts_queue_system_message(esdp, &request.proc, message);
+        let current = (esdp.scheduler_id() == Some(request.req_sched))
+            .then(|| request.proc.ptr().as_non_null().as_ptr());
+        Message::alloc_message_heap(
+            &request.proc,
+            current,
+            Term::atom(atoms::SYSTEM),
+            REF_WORDS,
+            |hp| store_nc(request.reference, hp),
+            |node, locks| {
+                let _ = crate::erts_queue_message(esdp, &request.proc, locks, node);
+            },
+        );
     })
     .expect("system check replies run on normal schedulers");
     if request.refc.fetch_sub(1, Ordering::AcqRel) == 1 {

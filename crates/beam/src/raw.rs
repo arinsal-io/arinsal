@@ -6,7 +6,6 @@
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
 };
-use arinsal_term::VecHeap;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 
@@ -94,38 +93,6 @@ impl<T: Copy> Entries<T> {
     pub(crate) fn free(&mut self) {
         if let Some(block) = NonNull::new(std::mem::replace(&mut self.0, ptr::null_mut())) {
             erts_free(ErtsAlcType::PREPARED_CODE, block.cast::<u8>());
-        }
-    }
-}
-
-/// The `heap_fragments` of a `BeamFile_LiteralEntry`: the heap one literal was built on, null
-/// when the literal needs no heap.
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct LiteralHeap(*mut VecHeap);
-
-impl LiteralHeap {
-    /// No heap.
-    pub(crate) const NULL: Self = Self(ptr::null_mut());
-
-    /// Takes ownership of `heap`.
-    pub(crate) fn new(heap: VecHeap) -> Self {
-        Self(Box::into_raw(Box::new(heap)))
-    }
-
-    /// The heap, `None` for a literal without one.
-    pub(crate) fn get_mut(&mut self) -> Option<&mut VecHeap> {
-        // SAFETY: a non-null pointer came from `Box::into_raw` in `new` and is not freed until
-        // `free`; the entry holding it is borrowed exclusively.
-        unsafe { self.0.as_mut() }
-    }
-
-    /// `free_literal_fragment`: drops the heap.
-    pub(crate) fn free(&mut self) {
-        let heap = std::mem::replace(&mut self.0, ptr::null_mut());
-        if !heap.is_null() {
-            // SAFETY: `heap` came from `Box::into_raw` in `new` and is freed once.
-            drop(unsafe { Box::from_raw(heap) });
         }
     }
 }

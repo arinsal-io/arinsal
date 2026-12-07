@@ -5,52 +5,65 @@ use std::sync::{Arc, OnceLock};
 /// `+S` for the in-process test node, recorded before `erl_start`.
 static EVAL_PLUS_S: OnceLock<usize> = OnceLock::new();
 
-/// Create a distributed child with its remote monitor (and optional link) installed before
-/// it can run.
-// Port of erts/emulator/beam/erl_process.c (erl_create_process, remote SPO_LINK and
-// SPO_MONITOR), OTP-29.1.1.
+/// Create a distributed child starting at `erts_internal:dist_spawn_init([MFA])`, with its
+/// undecoded argument list and `dist_spawn_init` queued on its private queue and its remote
+/// link / monitor installed before it can run.
+// Port of erts/emulator/beam/erl_process.c:12437-13084 (erl_create_process, distributed spawn:
+// `parent == NULL`, `so->edep`, `so->ede_hfrag`, remote SPO_LINK and SPO_MONITOR), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)] // The distributed ErlSpawnOpts fields erl_create_process reads.
 pub(crate) fn spawn_mfa_unscheduled(
-    (module, function): (&str, &str),
-    args: &[arinsal_etf::OwnedTerm],
+    mfa: Term,
+    so: &crate::natives::erl_process::ErlSpawnOpts,
+    edep: &mut Option<crate::dist::DistInput<'_>>,
+    token: Term,
     link_dist: Option<&Arc<crate::monitor_link::MonLnkDist>>,
-    monitor: Option<crate::proc_create::DistOrigin>,
+    monitor: Option<(crate::proc_create::DistOrigin, Option<Term>)>,
     parent: Term,
     group_leader: Term,
-) -> Result<crate::SpawnedProcess, VmError> {
-    let arity = args.len();
-    let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
-        .ok_or_else(|| VmError::Unsupported("spawn: bad module or function name".into()))?;
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process: `arg_size =
-    // size_object_litopt(args)`, `heap_need = arg_size + S_RESERVED`, the initial heap
-    // allocated once at `erts_next_heap_size(heap_need)` and `copy_struct_litopt` of the
-    // whole argument list into it), OTP-29.1.1. The decoded request arguments first sit
-    // apart from the child, as the dist message's heap fragment does in dist.c
-    // (DOP_SPAWN_REQUEST), so the child's heap is sized by the copied list.
-    let literals = arinsal_term::copy_literal_areas();
-    let mut decoded = arinsal_term::ProcessHeap::with_words(0);
-    let owned_args = arinsal_etf::OwnedTerm::List {
-        elems: args.to_vec(),
-        tail: Box::new(arinsal_etf::OwnedTerm::Nil),
-    };
-    let decoded_args = if args.is_empty() {
-        Term::NIL
-    } else {
-        arinsal_term::from_owned(
-            &owned_args,
-            &mut arinsal_term::ProcessHeapHandle(&mut decoded),
+) -> Result<crate::SpawnedProcess, crate::natives::erl_process::CreateError> {
+    use crate::natives::erl_process::CreateError;
+    let (m, f, mfa_arity) = so.mfa.ok_or(CreateError::Badarg)?;
+    let (min_heap, min_bin_vheap, fullsweep_after, max_heap, priority, bound) = if so.use_args {
+        (
+            so.min_heap_size,
+            so.min_vheap_size,
+            so.max_gen_gcs,
+            so.max_heap,
+            so.priority,
+            (so.scheduler != 0).then_some(so.scheduler),
         )
-        .map_err(|_| VmError::Unsupported("spawn argument decode failed".into()))?
+    } else {
+        (
+            crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize,
+            crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as usize,
+            crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16,
+            crate::erl_gc::max_heap_size(),
+            crate::Priority::Normal,
+            None,
+        )
     };
-    let arg_size = arinsal_term::size_object_litopt(decoded_args, &literals);
-    let group_leader_words = arinsal_term::size_object(group_leader);
-    let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
+    // Port of erts/emulator/beam/erl_process.c:12546-12591 (erl_create_process):
+    // `args = [mfa]` for `erts_internal:dist_spawn_init/1`; the argument list payload stays
+    // encoded in `edep` and is decoded on the child's heap when `dist_spawn_init/1` receives it.
+    let mfa_words = arinsal_term::size_object(mfa);
+    let arg_size = mfa_words + 2;
+    let group_leader_words = if group_leader.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(group_leader)
+    };
+    let parent_words = if parent.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(parent)
+    };
     let heap_words = arinsal_term::spawned_heap_words(
         arg_size
             .saturating_add(arinsal_term::s_reserved())
-            .saturating_add(group_leader_words),
+            .saturating_add(group_leader_words)
+            .saturating_add(parent_words),
         min_heap,
     );
-    let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
     let scheduler = crate::erl_process::try_erts_scheduler()?;
     let mut spawned = scheduler
         .spawn_unscheduled_init(
@@ -62,53 +75,75 @@ pub(crate) fn spawn_mfa_unscheduled(
                     3,
                     heap_words,
                     min_heap,
-                    crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
+                    min_bin_vheap as u64,
                 )
             },
             |_, child| {
-                // ERTS_SET_DEFAULT_SPAWN_OPTS: erts_max_gen_gcs and H_MAX_SIZE.
-                child.heap_mut().set_fullsweep_after(
-                    crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16,
-                );
-                child.set_max_heap(crate::erl_gc::max_heap_size());
-                child.heap_mut().set_flag(
-                    arinsal_term::pflags::F_ASYNC_DIST,
-                    flags & crate::erl_process::SPO_ASYNC_DIST != 0,
-                );
-                if flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
+                child.heap_mut().set_fullsweep_after(fullsweep_after);
+                child.set_max_heap(max_heap);
+                child
+                    .heap_mut()
+                    .set_flag(arinsal_term::pflags::F_ASYNC_DIST, so.async_dist);
+                if so.off_heap_msgq {
                     child.init_off_heap_msgq();
                 }
-                child.heap_mut().abi.group_leader = arinsal_term::copy_struct(
-                    group_leader,
-                    &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
-                    group_leader_words,
-                );
-                let copied_args = arinsal_term::copy_struct_litopt(
-                    decoded_args,
-                    &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
-                    arg_size,
-                    &literals,
-                );
+                child.heap_mut().abi.group_leader = if group_leader_words == 0 {
+                    group_leader
+                } else {
+                    arinsal_term::copy_struct(
+                        group_leader,
+                        &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
+                        group_leader_words,
+                    )
+                };
                 // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process),
                 // OTP-29.1.1: copy the external parent PID onto the child heap.
-                child.heap_mut().abi.parent = arinsal_term::copy_struct(
-                    parent,
-                    &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
-                    arinsal_term::size_object(parent),
-                );
-                // erl_create_process: every MFA starts at beam_run_process, which
-                // applies X0..X2 through the export.
-                child.start_at_run_process(module_atom, function_atom, copied_args, arity)
+                child.heap_mut().abi.parent = if parent_words == 0 {
+                    parent
+                } else {
+                    arinsal_term::copy_struct(
+                        parent,
+                        &mut arinsal_term::ProcessHeapHandle(child.heap_mut()),
+                        parent_words,
+                    )
+                };
+                let copied_args = {
+                    let mut heap = arinsal_term::ProcessHeapHandle(child.heap_mut());
+                    let copied_mfa = arinsal_term::copy_struct(mfa, &mut heap, mfa_words);
+                    TermBuilder::new(&mut heap).cons(copied_mfa, Term::NIL)
+                };
+                // erl_create_process: every MFA starts at beam_run_process, which applies
+                // X0..X2 (`erts_internal:dist_spawn_init([MFA])`), while `p->u.initial` records
+                // `so->mfa` (erl_process.c:13021-13023).
+                child.start_at_run_process(
+                    arinsal_term::atoms::ERTS_INTERNAL,
+                    arinsal_term::atoms::DIST_SPAWN_INIT,
+                    copied_args,
+                    1,
+                )?;
+                child.set_initial_mfa(m, f, mfa_arity);
+                Ok::<(), VmError>(())
             },
-            crate::Priority::Normal,
-            None,
+            priority,
+            bound,
         )
         .map_err(|error| match error {
-            crate::SpawnInitError::Init(error) => error,
-            crate::SpawnInitError::Table(error) => VmError::Unsupported(format!("spawn: {error}")),
+            crate::SpawnInitError::Init(_error) => CreateError::Init,
+            crate::SpawnInitError::Table(_) => CreateError::SystemLimit,
         })?;
-    drop(decoded);
     let pid = spawned.pid();
+    // Port of erts/emulator/beam/erl_process.c:13025-13058 (erl_create_process, distributed spawn):
+    // queue the undecoded argument list followed by `dist_spawn_init` and fetch them into the
+    // child's private message queue before releasing minor locks so no message can overtake them.
+    let dist_msg = crate::process::make_dist_message_node(
+        edep.take().expect("distributed spawn payload"),
+        token,
+    );
+    let mut init_msg = crate::erl_process::erts_alloc_message_term(Term::atom(
+        arinsal_term::atoms::DIST_SPAWN_INIT,
+    ));
+    init_msg.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
+    spawned.queue_dist_spawn_messages(dist_msg, init_msg);
     // `erts_proc_unlock(p, locks & ERTS_PROC_LOCKS_ALL_MINOR)` before the remote link and
     // monitor are made (erl_process.c:13059), OTP-29.1.1.
     spawned.unlock_minor(crate::process_lock::ERTS_PROC_LOCKS_ALL_MINOR);
@@ -130,8 +165,8 @@ pub(crate) fn spawn_mfa_unscheduled(
         // remote parent), OTP-29.1.1: the origin half goes into the connection and the target
         // half into the child's monitor tree, or both are released when the connection is
         // gone.
-        if let Some(monitor) = monitor {
-            crate::dist::insert_spawn_child_monitor(child, pid, monitor);
+        if let Some((monitor, monitor_tag)) = monitor {
+            crate::dist::insert_spawn_child_monitor(child, pid, monitor, monitor_tag);
         }
     });
     Ok(spawned)

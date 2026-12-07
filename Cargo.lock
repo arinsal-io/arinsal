@@ -86,7 +86,6 @@ dependencies = [
  "arinsal_beamops",
  "arinsal_erts_process",
  "arinsal_etf",
- "arinsal_loader",
  "arinsal_spec",
  "arinsal_term",
  "arinsal_term_test_symbols",
@@ -227,20 +226,6 @@ name = "arinsal_float"
 version = "0.0.0"
 dependencies = [
  "proptest",
- "similar-asserts",
- "thiserror",
-]
-
-[[package]]
-name = "arinsal_loader"
-version = "0.0.0"
-dependencies = [
- "arinsal_beam",
- "arinsal_beamops",
- "arinsal_difftest",
- "arinsal_spec",
- "arinsal_term",
- "arinsal_term_test_symbols",
  "similar-asserts",
  "thiserror",
 ]
@@ -469,7 +454,6 @@ dependencies = [
  "arinsal_etf",
  "arinsal_external",
  "arinsal_float",
- "arinsal_loader",
  "arinsal_maps",
  "arinsal_nif",
  "arinsal_nif_buffer",

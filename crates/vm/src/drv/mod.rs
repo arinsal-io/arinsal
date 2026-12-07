@@ -49,8 +49,7 @@ pub use asyncq::{
 pub fn flush_async_exit() {
     asyncq::flush_exit();
 }
-mod mem;
-pub use mem::RefcSegment;
+pub(crate) mod mem;
 pub mod termspec;
 mod threads;
 
@@ -572,40 +571,6 @@ pub enum StartError {
     /// `ERL_DRV_ERROR_BADARG`.
     Badarg,
 }
-
-/// One piece of an `iodata` command in order: list bytes and heap binaries are
-/// copied, reference-counted binaries may become their own `outputv` segment.
-#[derive(Clone, Copy, Debug)]
-pub enum IoPiece<'a> {
-    /// Bytes copied into the common binary.
-    Copied(&'a [u8]),
-    /// Bytes of a reference-counted binary.
-    Refc(&'a [u8]),
-}
-
-/// One element of a command vector: bytes copied out of the iolist, or a binary kept by
-/// reference.
-pub enum CommandPiece {
-    /// Bytes the command owns.
-    Bytes(Vec<u8>),
-    /// A reference-counted binary slice.
-    Refc(RefcSegment),
-}
-
-impl CommandPiece {
-    /// The bytes of this element.
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Refc(segment) => segment.bytes(),
-        }
-    }
-}
-
-/// Inline command pieces matching `io.c`'s 16-entry stack vector, less its driver header slot.
-///
-/// Port of erts/emulator/beam/io.c:1778-1818 (`erts_port_output`), OTP-29.1.1.
-pub type CommandVector = smallvec::SmallVec<[CommandPiece; 15]>;
 
 /// Result of a `control` callback (io.c:4100 write_port_control_result).
 pub enum ControlReply {
@@ -1235,125 +1200,45 @@ impl Port {
             .unwrap_or(0)
     }
 
-    /// Run `output` with the port lock held. A native driver may keep the flattened data.
+    /// Run `output` with the port lock held.
     ///
     /// Port of erts/emulator/beam/io.c:1468 (call_driver_output), OTP-29.1.1.
-    pub fn output_owned(&self, data: Vec<u8>, caller: u64) -> bool {
+    pub fn output(&self, data: &mut [u8], caller: u64) -> bool {
         if !self.accepts_signals() {
             return false;
         }
         let size = data.len();
         self.set_caller(caller);
         if let Some(native) = &self.driver.native {
-            native.output_owned(self, data);
+            native.output(self, data);
         } else if let Some(output) = self.driver.callbacks.output {
-            let mut buf = data;
-            // SAFETY: the buffer outlives the call; drv_data came from start.
-            unsafe { output(self.data(), buf.as_mut_ptr().cast(), buf.len()) };
+            // SAFETY: the buffer (with 1 guard byte) outlives the call; drv_data came from start.
+            unsafe { output(self.data(), data.as_mut_ptr().cast(), size) };
         }
         self.clear_caller();
         self.add_bytes_out(size);
         true
     }
 
-    /// Run `outputv` with the port lock held. A native driver may keep the command vector.
+    /// Run `outputv` with the port lock held.
     ///
     /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv), OTP-29.1.1.
-    pub fn outputv_owned(&self, pieces: CommandVector, caller: u64) -> bool {
+    pub fn outputv(&self, ev: &mut ErlIOVec, caller: u64) -> bool {
         if !self.accepts_signals() {
             return false;
         }
-        let size = pieces.iter().map(|piece| piece.bytes().len()).sum();
+        let size = ev.size;
         self.set_caller(caller);
         if let Some(native) = &self.driver.native {
-            native.outputv_owned(self, pieces);
+            native.outputv(self, ev);
         } else if let Some(outputv) = self.driver.callbacks.outputv {
-            self.call_outputv(outputv, &pieces);
+            // SAFETY: `ev`, its `iov`/`binv` arrays, `cbin`, and all referenced binaries outlive
+            // the call; `drv_data` came from `start`.
+            unsafe { outputv(self.data(), ev) };
         }
         self.clear_caller();
         self.add_bytes_out(size);
         true
-    }
-
-    /// The `outputv` segments of this command vector, for the `receive` trace.
-    ///
-    /// Port of erts/emulator/beam/io.c:1380 and erl_trace.c:2172, OTP-29.1.1.
-    pub fn outputv_trace_segments(&self, pieces: &[CommandPiece]) -> Option<Vec<Vec<u8>>> {
-        self.driver.callbacks.outputv?;
-        Some(
-            pieces
-                .iter()
-                .map(CommandPiece::bytes)
-                .filter(|bytes| !bytes.is_empty())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
-    }
-
-    /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv) with the `ErlIOVec` that
-    /// io.c:1778-1830 (erts_port_output, erts_ioq_iodata_to_vec) builds: element 0 is the
-    /// driver's header slot, copied bytes share one driver binary (`cbin`) and every
-    /// referenced binary's `binv` entry is `Binary2ErlDrvBinary` of its own Binary. The
-    /// segments hold their Binary for the call; the driver keeps one past it only through
-    /// `driver_binary_inc_refc`.
-    fn call_outputv(&self, outputv: OutputvFn, pieces: &[CommandPiece]) {
-        let csize: usize = pieces
-            .iter()
-            .map(|piece| match piece {
-                CommandPiece::Bytes(bytes) => bytes.len(),
-                CommandPiece::Refc(_) => 0,
-            })
-            .sum();
-        let total: usize = pieces.iter().map(|piece| piece.bytes().len()).sum();
-        let cbin = if csize > 0 {
-            let cbin = binary::alloc_binary(csize);
-            if cbin.is_null() {
-                arinsal_alloc::typed::erts_alloc_enomem(
-                    arinsal_alloc::typed::ErtsAlcType::DRV_BINARY,
-                    csize,
-                );
-            }
-            cbin
-        } else {
-            std::ptr::null_mut()
-        };
-        let mut iov: smallvec::SmallVec<[SysIOVec; SMALL_WRITE_VEC]> =
-            smallvec::smallvec![SysIOVec {
-                iov_base: std::ptr::null_mut(),
-                iov_len: 0,
-            }];
-        let mut binv: smallvec::SmallVec<[*mut ErlDrvBinary; SMALL_WRITE_VEC]> =
-            smallvec::smallvec![std::ptr::null_mut()];
-        let mut offset = 0;
-        for piece in pieces {
-            match piece {
-                CommandPiece::Bytes(bytes) if bytes.is_empty() => {}
-                CommandPiece::Bytes(bytes) => {
-                    let base = binary::bytes_ptr(cbin).wrapping_add(offset);
-                    // SAFETY: cbin holds csize bytes and the copied pieces sum to csize.
-                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len()) };
-                    offset += bytes.len();
-                    iov.push(SysIOVec {
-                        iov_base: base.cast(),
-                        iov_len: bytes.len(),
-                    });
-                    binv.push(cbin);
-                }
-                CommandPiece::Refc(segment) => {
-                    iov.push(segment.iov);
-                    binv.push(segment.bin);
-                }
-            }
-        }
-        let mut ev = ErlIOVec {
-            vsize: iov.len() as c_int,
-            size: total,
-            iov: iov.as_mut_ptr(),
-            binv: binv.as_mut_ptr(),
-        };
-        // SAFETY: the vectors, cbin and the segments' Binaries outlive the call.
-        unsafe { outputv(self.data(), &mut ev) };
-        binary::free_binary(cbin);
     }
 
     /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).

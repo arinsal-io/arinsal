@@ -373,24 +373,6 @@ pub(crate) fn sys_index(priority: Priority) -> usize {
     }
 }
 
-/// Whether `pid` of the runtime at `runtime` already began its exit.
-// Port of erts/emulator/beam/erl_nif.c:2323 (enif_is_process_alive: erts_proc_lookup),
-// OTP-29.1.1: erts removes an exiting process from the process table while its dirty NIF
-// still runs; this scheduler keeps the entry until the NIF returns, so exit start decides.
-pub(crate) fn has_begun_exit(pid: Pid) -> bool {
-    proc_is_exiting_runtime(pid)
-}
-
-fn proc_is_exiting_runtime(pid: Pid) -> bool {
-    crate::erl_process::erts_scheduler_if_started()
-        .and_then(|scheduler| {
-            scheduler.with_proc_state(pid, |state| {
-                state.load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING != 0
-            })
-        })
-        .unwrap_or(false)
-}
-
 /// Queue a process system task on `target` at `priority`; the reply goes to `requester`.
 ///
 /// Port of erts/emulator/beam/erl_process.c:11425-11460 (request_system_task, after the type
@@ -1359,15 +1341,10 @@ pub(crate) fn trace_delivered(
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     }
     let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
-    let (Ok(owned_target), Ok(owned_ref)) = (to_owned(target), to_owned(reference)) else {
-        return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    let reply = arinsal_etf::OwnedTerm::Tuple(vec![
-        arinsal_etf::OwnedTerm::Atom("trace_delivered".into()),
-        owned_target,
-        owned_ref,
-    ]);
-    trace_delivered_raw::schedule(esdp, reply);
+    let ref_ids = reference
+        .local_ref_numbers()
+        .expect("erts_make_ref returns an ordinary local reference");
+    trace_delivered_raw::schedule(esdp, target, ref_ids);
     reference
 }
 

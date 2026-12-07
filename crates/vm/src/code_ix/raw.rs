@@ -542,6 +542,22 @@ pub(crate) fn code_header_functions<'a>(hdr: usize) -> &'a [usize] {
     }
 }
 
+/// `&hdr->functions[index]->mfa`: the MFA of the `ErtsCodeInfo` of function `index`.
+pub(crate) fn code_header_function_mfa<'a>(
+    hdr: usize,
+    index: usize,
+) -> &'a arinsal_term::ErtsCodeMfa {
+    let info = code_header_functions(hdr)[..code_header_num_functions(hdr)][index];
+    // SAFETY: `functions[index]` of a live module image is the address of the function's
+    // `ErtsCodeInfo` in the same image.
+    unsafe { &(*(info as *const arinsal_term::ErtsCodeInfo)).mfa }
+}
+
+/// `hdr->num_functions`.
+pub(crate) fn code_header_num_functions(hdr: usize) -> usize {
+    code_header_functions(hdr).len() - 1
+}
+
 /// Find the CodeInfo interval containing `pc` and return its MFA and function index.
 // Port of erts/emulator/beam/beam_ranges.c:258-278 (erts_lookup_function_info), OTP-29.1.1.
 #[inline(always)]
@@ -668,6 +684,67 @@ pub(crate) fn code_header_loc_index_to_cover_id(hdr: usize, index: usize) -> u32
     // SAFETY: the module instance owns this table, and callers bound `index` by
     // `line_coverage_len`.
     unsafe { *((*(hdr as *const BeamCodeHeader)).loc_index_to_cover_id as *const u32).add(index) }
+}
+
+/// `hdr->attr_ptr[0..attr_size]`, `hdr->compile_ptr[0..compile_size]` and
+/// `hdr->md5_ptr[0..MD5_SIZE]`: the attribute and compile chunks (empty when absent) and the
+/// checksum, in the module's image.
+pub(crate) fn code_header_chunks<'a>(hdr: usize) -> (&'a [u8], &'a [u8], &'a [u8; 16]) {
+    // SAFETY: as for [`code_header_functions`]; `beam_load_finish_emit` points each non-null
+    // pointer at its section of the image, `attr_size` and `compile_size` bytes long, and
+    // `md5_ptr` at the 16-byte checksum, which live as long as the image.
+    unsafe {
+        let header = &*(hdr as *const BeamCodeHeader);
+        let chunk = |ptr: usize, size: u64| {
+            if ptr == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(ptr as *const u8, size as usize)
+            }
+        };
+        (
+            chunk(header.attr_ptr, header.attr_size),
+            chunk(header.compile_ptr, header.compile_size),
+            &*(header.md5_ptr as *const [u8; 16]),
+        )
+    }
+}
+
+/// `hdr->debug->items[0..item_count]`, `None` without a debug table. The table lies where
+/// `beamasm_embed_bss` put it, which aligns nothing (the `line` table before it may end on
+/// any even byte), so it is read unaligned.
+pub(crate) fn code_header_debug_items(hdr: usize) -> Option<Vec<arinsal_beamops::BeamDebugItem>> {
+    // SAFETY: as for [`code_header_functions`]; a non-null `debug` is the `BeamDebugTab` of
+    // `finish_debug_table` with `item_count` items, in the image.
+    unsafe {
+        let debug = (*(hdr as *const BeamCodeHeader)).debug as *const arinsal_beamops::BeamDebugTab;
+        if debug.is_null() {
+            return None;
+        }
+        let debug = debug.read_unaligned();
+        Some(
+            (0..debug.item_count as usize)
+                .map(|i| debug.items.add(i).read_unaligned())
+                .collect(),
+        )
+    }
+}
+
+/// `item->first[0..2 * num_vars + num_calls_terms]`: the terms of a debug item of
+/// [`code_header_debug_items`], read unaligned as the table.
+pub(crate) fn debug_item_terms(item: &arinsal_beamops::BeamDebugItem) -> Vec<u64> {
+    let len = 2 * item.num_vars as usize + item.num_calls_terms as usize;
+    // SAFETY: `first` points at the item's terms in the `debug` section of the image that
+    // `finish_debug_table` filled, which lives as long as the image the item is in.
+    (0..len)
+        .map(|i| unsafe { item.first.add(i).read_unaligned() })
+        .collect()
+}
+
+/// `hdr->debugger_flags`.
+pub(crate) fn code_header_debugger_flags(hdr: usize) -> u64 {
+    // SAFETY: as for [`code_header_functions`].
+    unsafe { (*(hdr as *const BeamCodeHeader)).debugger_flags }
 }
 
 /// `hdr->on_load`: the `ErtsCodeInfo` of the `-on_load` function, or 0.

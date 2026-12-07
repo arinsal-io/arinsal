@@ -3,7 +3,6 @@
 // Port of erts/emulator/beam/beam_load.c (erts_alloc_loader_state) and jit/asm_load.c
 // (beam_load_finish_emit, beam_load_finalize_code, beam_load_prepared_dtor), OTP-29.1.1.
 
-use super::LoadHdr;
 use crate::beamasm_integration::CompiledVersion;
 use arinsal_beam::BeamFile;
 use arinsal_term::{Atom, Term};
@@ -68,6 +67,14 @@ impl LoaderState {
         unsafe { &(*self.0.get()).beam }
     }
 
+    /// `stp` after preparation, for `beam_load_finalize_code` (`stp->ba`, `stp->beam`).
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn stp(&self) -> &arinsal_beamops::LoaderState {
+        // SAFETY: as for `beam`: not written after preparation, and the finalizer holds the
+        // code-load permission.
+        unsafe { &*self.0.get() }
+    }
+
     /// `stp->module`.
     pub(super) fn module(&self) -> Atom {
         // SAFETY: written by the preparer before the magic reference is reachable.
@@ -77,13 +84,10 @@ impl LoaderState {
             .expect("prepared module atom")
     }
 
-    /// What `beam_load_finish_emit` leaves in the loader state: the code header it built
-    /// (`load_hdr`), the executable region, its code header and `on_load` entry.
+    /// What `beam_load_finish_emit` leaves in the loader state: the executable region, its
+    /// code header and `on_load` entry.
     // Port of erts/emulator/beam/jit/asm_load.c:972-1132 (beam_load_finish_emit), OTP-29.1.1.
-    pub(super) fn finish_emit(&self, load_hdr: LoadHdr, mut native: Arc<CompiledVersion>) {
-        Arc::get_mut(&mut native)
-            .expect("the loader owns the code it emitted")
-            .set_load_hdr(load_hdr);
+    pub(super) fn finish_emit(&self, native: Arc<CompiledVersion>) {
         let on_load = native
             .on_load_address()
             .map_or(ptr::null(), |addr| addr as *const u8);
@@ -118,27 +122,21 @@ impl LoaderState {
         }
     }
 
-    /// The transfer of `beam_load_finalize_code`: the code header the loader built moves to
-    /// the module instance, and the executable region is no longer the loader's.
+    /// The transfer of `beam_load_finalize_code`: the executable region, and the literal area,
+    /// `are_nifs` and coverage tables its code header points at, are no longer the loader's.
     // Port of erts/emulator/beam/jit/asm_load.c:1135-1275 (beam_load_finalize_code), OTP-29.1.1.
-    pub(super) fn finalize_code(&self) -> (LoadHdr, Arc<CompiledVersion>) {
+    pub(super) fn finalize_code(&self) -> Arc<CompiledVersion> {
         // SAFETY: only the load-permission holder transfers ownership, following validation.
         let stp = unsafe { &mut *self.0.get() };
         let region = std::mem::replace(&mut stp.executable_region, ptr::null());
         assert!(!region.is_null(), "validated code header");
         stp.code_hdr = ptr::null();
         stp.writable_region = ptr::null_mut();
-        // The code header of the executable region holds `are_nifs` now, and purge frees it
-        // (`stp->load_hdr->are_nifs = NULL`).
-        if let Some(load_hdr) = stp.load_hdr_mut() {
-            load_hdr.are_nifs = 0;
-        }
+        // The code header of the executable region holds the literal area, `are_nifs` and the
+        // coverage tables now, and purge frees them.
+        stp.release_code_tables();
         // SAFETY: `region` came from `Arc::into_raw` in `finish_emit` and is taken back once.
-        let mut native = unsafe { Arc::from_raw(region.cast::<CompiledVersion>()) };
-        let load_hdr = Arc::get_mut(&mut native)
-            .and_then(CompiledVersion::take_load_hdr)
-            .expect("the code header of `finish_emit`");
-        (load_hdr, native)
+        unsafe { Arc::from_raw(region.cast::<CompiledVersion>()) }
     }
 
     /// Frees what the loader still owns; safe to call more than once.
@@ -147,6 +145,7 @@ impl LoaderState {
         // SAFETY: called by the code-load permission holder in `erts_finish_loading`, or by
         // the magic binary's destructor when no reference remains.
         let stp = unsafe { &mut *self.0.get() };
+        arinsal_beamjit::beamasm_delete_assembler(stp);
         let region = std::mem::replace(&mut stp.executable_region, ptr::null());
         stp.code_hdr = ptr::null();
         stp.writable_region = ptr::null_mut();

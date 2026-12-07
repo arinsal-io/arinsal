@@ -133,13 +133,14 @@ pub(super) fn purge(
     let literal_area = unsafe {
         let header =
             &*(native.code_header() as *const arinsal_beamasm::common::beam_code::BeamCodeHeader);
-        // `beam_load_finalize_code` moved `are_nifs` to the header.
+        // `beam_load_finalize_code` moved `are_nifs` and the coverage tables to the header.
         if let Some(are_nifs) = NonNull::new(header.are_nifs as *mut u8) {
             arinsal_alloc::typed::erts_free(
                 arinsal_alloc::typed::ErtsAlcType::PREPARED_CODE,
                 are_nifs,
             );
         }
+        arinsal_beamops::beam_load_purge_aux(header);
         NonNull::new(header.literal_area)
             .map(|address| arinsal_term::raw::take_literal_area(address))
     };

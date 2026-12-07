@@ -6,6 +6,52 @@ use arinsal_beamasm::beam_asm_module::BeamModuleAssembler;
 #[cfg(target_arch = "aarch64")]
 use arinsal_beamasm::module::BeamModuleAssembler;
 
+/// `stp->ba = beamasm_new_assembler(...)`: the loader state owns the module assembler until
+/// [`beamasm_delete_assembler`].
+// Port of erts/emulator/beam/jit/asm_load.c:50-53 (beam_load_prepare_emit), OTP-29.1.1.
+pub(crate) fn set_ba(stp: &mut arinsal_beamops::LoaderState, ba: BeamModuleAssembler) {
+    debug_assert!(stp.ba.is_null());
+    stp.ba = Box::into_raw(Box::new(ba)).cast();
+}
+
+/// `stp->ba`, `None` before `beam_load_prepare_emit` and after `beamasm_delete_assembler`.
+pub fn beamasm_ba(stp: &arinsal_beamops::LoaderState) -> Option<&BeamModuleAssembler> {
+    // SAFETY: `stp.ba` is null or the assembler `set_ba` boxed, owned by `stp` until
+    // `beamasm_delete_assembler`; the borrow of `stp` covers the view.
+    unsafe { stp.ba.cast::<BeamModuleAssembler>().as_ref() }
+}
+
+/// `stp->ba`, to emit into.
+pub fn beamasm_ba_mut(stp: &mut arinsal_beamops::LoaderState) -> Option<&mut BeamModuleAssembler> {
+    // SAFETY: as in `beamasm_ba`; `&mut stp` makes the view exclusive.
+    unsafe { stp.ba.cast::<BeamModuleAssembler>().as_mut() }
+}
+
+/// `f(stp->ba, stp)`: the emit writes the assembler and the loader state together.
+pub(crate) fn with_ba<R>(
+    stp: &mut arinsal_beamops::LoaderState,
+    f: impl FnOnce(&mut BeamModuleAssembler, &mut arinsal_beamops::LoaderState) -> R,
+) -> R {
+    let ba = stp.ba.cast::<BeamModuleAssembler>();
+    assert!(!ba.is_null(), "stp->ba of beam_load_prepare_emit");
+    // SAFETY: `ba` is the assembler `set_ba` boxed, a block of its own that `stp` reaches only
+    // through this pointer, which `f` cannot follow without `unsafe`: the two borrows are
+    // disjoint. `&mut stp` makes the assembler's borrow exclusive.
+    f(unsafe { &mut *ba }, stp)
+}
+
+/// `beamasm_delete_assembler(stp->ba); stp->ba = NULL`.
+// Port of erts/emulator/beam/jit/asm_load.c:294-297 (beam_load_prepared_dtor) and
+// beam_jit_main.cpp:607-612 (beamasm_delete_assembler), OTP-29.1.1.
+pub fn beamasm_delete_assembler(stp: &mut arinsal_beamops::LoaderState) {
+    let ba = std::mem::replace(&mut stp.ba, std::ptr::null_mut());
+    if !ba.is_null() {
+        // SAFETY: `ba` came from `Box::into_raw` in `set_ba` and is taken back once: the field
+        // is null from now on.
+        drop(unsafe { Box::from_raw(ba.cast::<BeamModuleAssembler>()) });
+    }
+}
+
 pub(crate) fn emit_with_file<R>(
     assembler: &mut BeamModuleAssembler,
     file: &arinsal_beam::BeamFile,

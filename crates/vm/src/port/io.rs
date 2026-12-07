@@ -24,9 +24,12 @@ fn trace_sched_port_slow(port: &crate::drv::Port, scheduled_in: bool, where_: Op
     let where_term = where_.map_or_else(|| Term::small(0).unwrap(), crate::atom_cache::put);
     crate::trace::emit_port_event_scoped(
         port,
-        port.scheduler(),
         crate::trace::RUNNING_PORTS,
-        if scheduled_in { "in" } else { "out" },
+        if scheduled_in {
+            arinsal_term::atoms::IN
+        } else {
+            arinsal_term::atoms::OUT
+        },
         &[where_term],
     );
 }
@@ -101,7 +104,7 @@ pub(crate) fn deliver_data(
             let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
                 fragment.build_message_heap(build)
             });
-            trace_port_send(scheduler, port, owner, node.message_words().term, true);
+            trace_port_send(port, owner, node.message_words().term, true);
             let _ = scheduler.erts_queue_message(receiver, 0, node);
         } else {
             Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
@@ -212,7 +215,7 @@ pub(crate) fn deliver_vec(
             let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
                 fragment.build_message_heap(build)
             });
-            trace_port_send(scheduler, port, owner, node.message_words().term, true);
+            trace_port_send(port, owner, node.message_words().term, true);
             let _ = scheduler.erts_queue_message(receiver, 0, node);
         } else {
             Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
@@ -257,7 +260,7 @@ pub(crate) fn deliver_term(
             |heap| drv_term::build(spec, checked, heap).ok(),
             |node, locks| {
                 if trace_send {
-                    trace_port_send(scheduler, port, target, node.message_words().term, true);
+                    trace_port_send(port, target, node.message_words().term, true);
                 }
                 let _ = scheduler.erts_queue_message(receiver, locks, node);
             },
@@ -275,7 +278,7 @@ pub(crate) fn deliver_term(
         let Ok(term) = drv_term::build(spec, checked, &mut factory) else {
             return -1;
         };
-        trace_port_send(scheduler, port, target, term, false);
+        trace_port_send(port, target, term, false);
     }
     0
 }
@@ -287,9 +290,8 @@ pub(crate) fn trace_timeout(port: &crate::drv::Port) {
     }
     crate::trace::emit_port_event_scoped(
         port,
-        port.scheduler(),
         crate::trace::RECEIVE,
-        "receive",
+        arinsal_term::atoms::RECEIVE,
         &[Term::atom(arinsal_term::atoms::TIMEOUT)],
     );
 }

@@ -113,12 +113,9 @@ pub struct FinalizedModule {
     /// Catches of this module in `patchCatches` order: the loader numbers each with
     /// `beam_catches_cons` and patches the tag into the site.
     pub catches: Vec<CatchSite>,
-    /// Native code addresses associated with the nearest source line marker.
-    pub line_table: Vec<ModuleLine>,
-    /// `stp->func_line`: the index in `line_table` of the first location of each function.
-    pub func_lines: Vec<usize>,
-    /// The distinct source files of `line_table`, in order of first use.
-    pub line_files: Vec<std::sync::Arc<str>>,
+    /// Byte offset of the code in `memory`, after the head (`beamasm_get_base`): the line
+    /// instructions of `stp->line_instr` are offsets from here.
+    pub text_offset: usize,
     /// Byte offset of the module's `BeamCodeHeader` in `memory`; the code follows the head.
     pub code_header: usize,
     /// Literal patch sites in `literals[index].patches` order.
@@ -127,6 +124,8 @@ pub struct FinalizedModule {
     string_patches: Vec<(u64, usize)>,
     /// Byte offset of the BEAM string table in the code mapping.
     string_table: Option<usize>,
+    /// The memory offset of each embedded BSS and read-only data section, by label.
+    sections: Vec<(&'static str, usize)>,
     /// `imports[index].patches`: the code-memory offsets of the literal-pool words holding the
     /// `Export` of each import-table entry, which the loader patches at the finalize
     /// (`patchImport`).
@@ -205,17 +204,6 @@ impl DefinedLabels {
     }
 }
 
-/// Source location attached to a native `line` instruction address.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModuleLine {
-    /// Byte offset from the start of the finalized code mapping.
-    pub offset: usize,
-    /// Source filename, shared by all the entries of one file.
-    pub file: std::sync::Arc<str>,
-    /// One-based source line.
-    pub line: u32,
-}
-
 impl FinalizedModule {
     /// `patchLambda(rw_base, index, entry)` writes the lambda's literal-pool words.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp (patchLambda), OTP-29.1.1.
@@ -250,6 +238,15 @@ impl FinalizedModule {
             })?;
         }
         Ok(())
+    }
+
+    /// `beamasm_get_rodata(ba, label)`: the memory offset of the embedded section `label`.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:572-577 (beamasm_get_rodata), OTP-29.1.1.
+    pub fn get_rodata(&self, label: &str) -> Option<usize> {
+        self.sections
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|&(_, at)| at)
     }
 
     /// Fills each string pointer from the loaded module's string table.
@@ -349,19 +346,16 @@ pub struct BeamModuleAssembler {
     /// Offset right after the current function's entry label (its `i_breakpoint_trampoline`).
     entry_offset: Option<usize>,
     entry_label: Option<Label>,
-    line_table: Vec<ModuleLine>,
-    /// `func_line[function_number]`: `line_table.len()` when the function's `func_line` ran.
-    func_lines: Vec<usize>,
     /// `num_functions` of the constructor: sizes the image's `BeamCodeHeader`.
     function_count: usize,
-    /// The file names of the line table, one `Arc` per distinct name.
-    line_files: Vec<std::sync::Arc<str>>,
-    /// The file of a location that names none: `<module>.erl`.
-    default_line_file: String,
+    /// `beamasm_embed_bss`: the zeroed sections of the image's head (the line and debug
+    /// tables), each with its size.
+    bss: Vec<(&'static str, usize)>,
+    /// `beamasm_embed_rodata`: the read-only data sections after the code (the string table,
+    /// the attribute and compile chunks, the checksum).
+    rodata: Vec<(&'static str, Vec<u8>)>,
     /// Return address of the latest emitted native exception branch, as used by `emit_line`.
     pub(super) last_error_offset: usize,
-    /// Location index of the latest line-table entry.
-    last_line_location: Option<u64>,
     /// Line, live count and word offset recorded by `i_debug_line` until its trampoline.
     pending_debug_line: Option<(u32, u16)>,
     next_fresh_label: u32,
@@ -628,13 +622,10 @@ impl BeamModuleAssembler {
             bif_fragments: crate::raise_frag::BifFragments::default(),
             entry_offset: None,
             entry_label: None,
-            line_table: Vec::new(),
-            func_lines: Vec::new(),
             function_count: 0,
-            line_files: Vec::new(),
-            default_line_file: String::new(),
+            bss: Vec::new(),
+            rodata: Vec::new(),
             last_error_offset: 0,
-            last_line_location: None,
             arith_fail: 0,
             pending_debug_line: None,
             next_fresh_label: 0x7000_0000,
@@ -656,40 +647,19 @@ impl BeamModuleAssembler {
         self.dump_module.is_some()
     }
 
-    /// Records the native PC corresponding to a BEAM source line marker.
-    // Port of erts/emulator/beam/jit/asm_load.c (add_line_entry), OTP-29.1.1: a repeat of the
-    // previous location index is skipped unless `insert_duplicates`.
-    pub fn record_line(
-        &mut self,
-        location: u64,
-        file: Option<&str>,
-        line: u32,
-        insert_duplicates: bool,
-    ) {
-        if !insert_duplicates && self.last_line_location == Some(location) {
-            return;
-        }
-        self.last_line_location = Some(location);
-        let name = file.unwrap_or(self.default_line_file.as_str());
-        // A module has a handful of files and a line mostly names the latest one.
-        let file = match self.line_files.iter().rposition(|known| &**known == name) {
-            Some(index) => std::sync::Arc::clone(&self.line_files[index]),
-            None => {
-                let shared: std::sync::Arc<str> = std::sync::Arc::from(name);
-                self.line_files.push(std::sync::Arc::clone(&shared));
-                shared
-            }
-        };
-        self.line_table.push(ModuleLine {
-            offset: self.code.offset(),
-            file,
-            line,
-        });
+    /// `beamasm_embed_bss(ba, label, size)`: `size` zeroed bytes in the image under `label`.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:567-570 (beamasm_embed_bss) and
+    // arm/beam_asm_module.cpp (BeamModuleAssembler::embed_zeros), OTP-29.1.1.
+    pub fn embed_bss(&mut self, label: &'static str, size: usize) {
+        self.bss.push((label, size));
     }
 
-    /// Number of emitted line-table entries (`current_li`).
-    pub fn line_count(&self) -> usize {
-        self.line_table.len()
+    /// `beamasm_embed_rodata(ba, label, data, size)`: a copy of `data` in the image under
+    /// `label`.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:560-565 (beamasm_embed_rodata) and
+    // arm/beam_asm_module.cpp (BeamModuleAssembler::embed_rodata), OTP-29.1.1.
+    pub fn embed_rodata(&mut self, label: &'static str, data: &[u8]) {
+        self.rodata.push((label, data.to_vec()));
     }
 
     /// The number of functions of the module, which sizes its `BeamCodeHeader`.
@@ -697,19 +667,6 @@ impl BeamModuleAssembler {
     // BeamModuleAssembler(ga, mod, num_labels, num_functions, file)), OTP-29.1.1.
     pub fn set_function_count(&mut self, function_count: usize) {
         self.function_count = function_count;
-    }
-
-    /// `stp->func_line[stp->function_number] = stp->current_li`: the next location entry is the
-    /// first of the function whose `func_line` this is.
-    // Port of erts/emulator/beam/jit/asm_load.c:642-648 (op_func_line_I, op_empty_func_line),
-    // OTP-29.1.1.
-    pub fn record_func_line(&mut self) {
-        self.func_lines.push(self.line_table.len());
-    }
-
-    /// Sets the file name a line location without a name gets (`<module>.erl`).
-    pub fn set_default_line_file(&mut self, file: String) {
-        self.default_line_file = file;
     }
 
     /// Moves past an exception return address before the next line mapping is registered.
@@ -2521,13 +2478,15 @@ impl BeamModuleAssembler {
 
     /// Finalizes veneers and copies the module into executable memory.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:556-610, 796-814, OTP-29.1.1
-    pub fn finalize(self) -> Result<FinalizedModule, ModuleError> {
-        self.finalize_with_strings(&[])
+    pub fn finalize(mut self) -> Result<FinalizedModule, ModuleError> {
+        self.codegen()
     }
 
-    /// Finalizes the executable mapping and embeds the module's BEAM string table.
-    // Port of erts/emulator/beam/jit/asm_load.c:988-991 (beam_load_finish_emit), OTP-29.1.1.
-    pub fn finalize_with_strings(mut self, strings: &[u8]) -> Result<FinalizedModule, ModuleError> {
+    /// `codegen`: the executable mapping of the module with its head (the code header and the
+    /// BSS sections), the code, the literal pool and the read-only data sections.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamModuleAssembler::codegen) and
+    // jit/beam_jit_main.cpp:620-633 (beamasm_codegen), OTP-29.1.1.
+    pub fn codegen(&mut self) -> Result<FinalizedModule, ModuleError> {
         self.flush_yield_stubs()?;
         if let Some((from_guard, direct)) = self.element_error.take() {
             self.emit_element_error_stubs(from_guard, direct)?;
@@ -2541,21 +2500,42 @@ impl BeamModuleAssembler {
         })?;
         self.flush_dispatch_fragments()?;
         let (mut words, labels, literal_relocations) =
-            self.code.finish_with_labels_and_relocations()?;
+            std::mem::take(&mut self.code).finish_with_labels_and_relocations()?;
         let code_bytes_len = words.len() * 4;
         let rodata_offset = (code_bytes_len + 7) & !7;
         let string_offset = rodata_offset + self.rodata_words.len() * 8;
-        let total_bytes = string_offset + strings.len();
-        // The image starts with the module's BeamCodeHeader and line table.
-        let head = crate::common::beam_code::CodeHeaderLayout {
-            num_functions: self.function_count,
-            num_lines: self.line_table.len(),
-            num_names: self.line_files.len(),
+        // The read-only data sections follow the literal pool, each on a word boundary.
+        let mut rodata_at = Vec::with_capacity(self.rodata.len());
+        let mut total_bytes = string_offset;
+        for (_, data) in &self.rodata {
+            rodata_at.push(total_bytes);
+            total_bytes = (total_bytes + data.len()).next_multiple_of(8);
         }
-        .total();
+        // The image starts with the module's BeamCodeHeader and `functions[0..=n]`, then the
+        // BSS sections; the head is rounded to 64 bytes so the code keeps its alignment.
+        let mut bss_at = Vec::with_capacity(self.bss.len());
+        let mut head = std::mem::size_of::<crate::common::beam_code::BeamCodeHeader>()
+            + 8 * self.function_count;
+        for &(_, size) in &self.bss {
+            bss_at.push(head);
+            head = (head + size).next_multiple_of(8);
+        }
+        let head = head.next_multiple_of(64);
         let mut memory = CodeMemory::new(head + total_bytes.max(4))?;
         let code_header = memory.alloc(head + total_bytes.max(4))?;
         let offset = code_header + head;
+        let mut sections: Vec<(&'static str, usize)> = self
+            .bss
+            .iter()
+            .zip(&bss_at)
+            .map(|(&(label, _), &at)| (label, code_header + at))
+            .collect();
+        sections.extend(
+            self.rodata
+                .iter()
+                .zip(&rodata_at)
+                .map(|((label, _), &at)| (*label, offset + at)),
+        );
 
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:952-974 (patchCatches), OTP-29.1.1:
         // the handler offsets are kept in `catches` order; the loader numbers them with
@@ -2571,22 +2551,26 @@ impl BeamModuleAssembler {
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
         let code_base = memory.ptr_at(offset) as usize;
         labels.relocate(&mut words, code_base);
-        for (site, label) in self.code_label_patches {
+        for (site, label) in std::mem::take(&mut self.code_label_patches) {
             let address = code_base + *labels.get(&label).expect("select label is bound");
             arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
-        for (word, label) in self.rodata_label_patches {
+        for (word, label) in std::mem::take(&mut self.rodata_label_patches) {
             self.rodata_words[word] =
                 (code_base + *labels.get(&label).expect("select label is bound")) as u64;
         }
-        for (literal_id, word) in self.rodata_pointer_patches {
+        for (literal_id, word) in std::mem::take(&mut self.rodata_pointer_patches) {
             let site = literal_relocations[literal_id];
             let address = code_base + rodata_offset + word * 8;
             arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
+        let rodata_sections = std::mem::take(&mut self.rodata);
         memory.write(offset, total_bytes, |dst| {
+            for ((_, data), &at) in rodata_sections.iter().zip(&rodata_at) {
+                dst[at..at + data.len()].copy_from_slice(data);
+            }
             let (text, rodata) = dst.split_at_mut(rodata_offset);
-            let (data, string_table) = rodata.split_at_mut(string_offset - rodata_offset);
+            let data = &mut rodata[..string_offset - rodata_offset];
             for (chunk, word) in text[..code_bytes_len]
                 .as_chunks_mut::<4>()
                 .0
@@ -2595,7 +2579,6 @@ impl BeamModuleAssembler {
             {
                 *chunk = word.to_le_bytes();
             }
-            string_table.copy_from_slice(strings);
             text[code_bytes_len..].fill(0);
             for (chunk, word) in data
                 .as_chunks_mut::<8>()
@@ -2621,8 +2604,7 @@ impl BeamModuleAssembler {
                 format!("{:x}\n", memory.ptr_at(offset) as usize),
             );
         }
-        let entry_offsets: IdMap<_> = self
-            .labels
+        let entry_offsets: IdMap<_> = std::mem::take(&mut self.labels)
             .into_pairs()
             .filter_map(|(id, label)| labels.get(&label).map(|&off| (id, offset + off)))
             .collect();
@@ -2630,8 +2612,7 @@ impl BeamModuleAssembler {
             .iter()
             .map(|(&id, &entry_offset)| (id, memory.ptr_at(entry_offset)))
             .collect();
-        let lambda_entries = self
-            .lambda_labels
+        let lambda_entries = std::mem::take(&mut self.lambda_labels)
             .into_iter()
             .filter_map(|(index, label)| {
                 labels
@@ -2646,8 +2627,20 @@ impl BeamModuleAssembler {
                 handler: memory.ptr_at(offset + handler),
             })
             .collect();
-        let mut literal_patches: std::collections::HashMap<i64, Vec<usize>> = self
-            .literals
+        let mut literal_patches: std::collections::HashMap<i64, Vec<usize>> =
+            std::mem::take(&mut self.literals)
+                .into_iter()
+                .map(|(index, relocations)| {
+                    (
+                        index,
+                        relocations
+                            .into_iter()
+                            .map(|relocation| offset + literal_relocations[relocation])
+                            .collect(),
+                    )
+                })
+                .collect();
+        let import_patches = std::mem::take(&mut self.imports)
             .into_iter()
             .map(|(index, relocations)| {
                 (
@@ -2659,26 +2652,11 @@ impl BeamModuleAssembler {
                 )
             })
             .collect();
-        let import_patches = self
-            .imports
-            .into_iter()
-            .map(|(index, relocations)| {
-                (
-                    index,
-                    relocations
-                        .into_iter()
-                        .map(|relocation| offset + literal_relocations[relocation])
-                        .collect(),
-                )
-            })
-            .collect();
-        let string_patches = self
-            .strings
+        let string_patches = std::mem::take(&mut self.strings)
             .into_iter()
             .map(|(index, relocation)| (index, offset + literal_relocations[relocation]))
             .collect();
-        let lambda_patches = self
-            .lambdas
+        let lambda_patches = std::mem::take(&mut self.lambdas)
             .into_iter()
             .map(|(index, relocations)| {
                 let sites = relocations
@@ -2688,7 +2666,7 @@ impl BeamModuleAssembler {
                 (index, sites)
             })
             .collect();
-        for (index, site) in self.literal_data_patches {
+        for (index, site) in std::mem::take(&mut self.literal_data_patches) {
             let site = match site {
                 LiteralDataSite::Text(site) => site,
                 LiteralDataSite::Rodata(word) => rodata_offset + word * 8,
@@ -2704,20 +2682,20 @@ impl BeamModuleAssembler {
             entry_offsets,
             lambda_entries,
             catches,
-            func_lines: std::mem::take(&mut self.func_lines),
-            line_files: std::mem::take(&mut self.line_files),
             code_header,
-            line_table: self
-                .line_table
-                .into_iter()
-                .map(|mut entry| {
-                    entry.offset += offset;
-                    entry
-                })
-                .collect(),
+            text_offset: offset,
             literal_patches,
             string_patches,
-            string_table: (!strings.is_empty()).then_some(offset + string_offset),
+            string_table: sections
+                .iter()
+                .find(|(label, _)| *label == "str")
+                .map(|&(_, at)| at)
+                .filter(|_| {
+                    rodata_sections
+                        .iter()
+                        .any(|(label, data)| *label == "str" && !data.is_empty())
+                }),
+            sections,
             import_patches,
             lambda_patches,
         })
@@ -2756,25 +2734,6 @@ mod runtime_sync_tests {
             words[branch / 4],
             0x1400_0000 | ((next - branch) / 4) as u32
         );
-    }
-
-    #[test]
-    fn breakpoint_sites_include_the_code_header_line_table() {
-        let mut assembler = BeamModuleAssembler::new();
-        assembler.set_function_count(1);
-        assembler.emit_i_func_label(1).unwrap();
-        assembler.emit_i_func_info(1, 0, 0, 0).unwrap();
-        assembler.emit_i_entry_label(2).unwrap();
-        let entry_in_text = assembler.code.offset();
-        assembler.emit_i_breakpoint_trampoline(0).unwrap();
-        assembler.emit_i_debug_line(7, 0).unwrap();
-        assembler.record_line(1, None, 7, true);
-        let line_in_text = assembler.code.offset();
-        assembler.emit_i_line_breakpoint_trampoline(0).unwrap();
-        let module = assembler.finalize().unwrap();
-        let text_offset = module.entry_offsets.get(&2).unwrap() - entry_in_text;
-        similar_asserts::assert_eq!(module.line_table[0].offset, text_offset + line_in_text);
-        similar_asserts::assert_eq!(module.line_table[0].line, 7);
     }
 }
 

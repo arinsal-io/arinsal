@@ -1,7 +1,7 @@
 //! Runtime-system globals set up at boot.
 // Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
-use arinsal_loader::CoverageMode;
+use arinsal_beamops::CoverageMode;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 // Port of erts/emulator/beam/erl_init.c (global GC defaults), OTP-29.1.1.
@@ -231,6 +231,9 @@ pub(crate) fn erl_init(
     }
     // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
     let flags = arinsal_args::active_emulator_flags();
+    // Port of erts/emulator/beam/erl_init.c:1715-1726 (+JDdump: erts_jit_asm_dump),
+    // OTP-29.1.1.
+    arinsal_beamops::ERTS_JIT_ASM_DUMP.store(flags.jit_asm_dump, Ordering::Relaxed);
     init_modified_timing(flags.modified_timing_level);
     crate::erl_process::init_default_spo_flags(&flags);
     // Port of erts/emulator/beam/erl_init.c:264 (erts_init_time -> erts_init_time_sup),
@@ -301,7 +304,7 @@ pub(crate) fn erl_init(
     crate::drv::erts_init_async(workers.max(1));
     crate::port::erts_init_io(workers);
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
-    crate::erl_trace::init_sys_msg_dispatcher();
+    crate::erl_trace::erts_init_trace();
     // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the

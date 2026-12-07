@@ -892,6 +892,38 @@ pub(crate) fn fetch_signals(c_p: &mut crate::CP<'_>) {
     }
 }
 
+/// Queue the undecoded distributed spawn argument list followed by `dist_spawn_init` onto the
+/// new child's outer queue and fetch them into its private queue, while the creator holds
+/// `MAIN` and `MSGQ` with no outer signal buffers installed.
+// Port of erts/emulator/beam/erl_process.c:13025-13058 (erl_create_process:
+// erts_queue_dist_message, erts_queue_message(am_dist_spawn_init, am_system),
+// erts_proc_sig_fetch), OTP-29.1.1.
+pub(crate) fn queue_dist_spawn_messages_locked(
+    child: &mut crate::CP<'_>,
+    dist_msg: crate::MessageNode,
+    init_msg: crate::MessageNode,
+) {
+    let process = child.process();
+    debug_assert!(!process.has_buffers());
+    #[cfg(debug_assertions)]
+    debug_assert!(process.lc_owns(
+        crate::process_lock::ERTS_PROC_LOCK_MAIN | crate::process_lock::ERTS_PROC_LOCK_MSGQ
+    ));
+    // SAFETY: the creator holds MAIN and MSGQ (from `adopt_init_locks`) and `sig_inq_buffers`
+    // is NULL, so this thread has exclusive access to `sig_inq` and the private `sig_qs` queues.
+    unsafe {
+        let queue = &mut *process.sig_inq_cell().get();
+        queue.push_back_node(dist_msg);
+        queue.push_back_node(init_msg);
+        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+            child.as_ptr(),
+            process,
+            process.trace_flags_word(),
+            queue,
+        );
+    }
+}
+
 /// Fetch hibernation wakeups with MSGQ and STATUS held together under MAIN.
 // Port of erts/emulator/beam/beam_common.c:1588-1601 (erts_hibernate) and
 // erl_process.c:11181-11194 (erts_execute_dirty_system_task), OTP-29.1.1.
@@ -1494,7 +1526,11 @@ unsafe fn exit_done(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData)
         let tracee = crate::CP::bif_p(c_p.cast()).proc_ptr();
         tracee.erts_proc_exit_free(esdp, &mut (*c_p).heap.abi.flags);
         if crate::trace::is_traced_word(tracee.erts_trace_flags(), crate::trace::EXITING) {
-            crate::trace::trace_sched(tracee, crate::trace::EXITING, "out_exited");
+            crate::trace::trace_sched(
+                tracee,
+                crate::trace::EXITING,
+                arinsal_term::atoms::OUT_EXITED,
+            );
         }
         tracee.flush_trace_messages(esdp);
         if tracee.erts_trace_flags() != 0 {

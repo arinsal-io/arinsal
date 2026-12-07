@@ -9,6 +9,11 @@
 // that read the pointer from a handle under a thread-progress delay may still dereference it.
 
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_drv::erl_io_queue::{
+    IolistToBuf, SysIOVec, erts_iolist_size, erts_iolist_to_buf_raw, erts_ioq_iodata_to_vec,
+    erts_ioq_iodata_vec_len,
+};
+use arinsal_term::Term;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::alloc::Layout;
 use std::cell::{Cell, UnsafeCell};
@@ -17,8 +22,8 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use super::{STATE_SCHEDULED, SigCallback, SigOp};
-use crate::drv::{CommandVector, Port};
-use crate::port::drv_sig::{ProcSigData, ProcSigPayload};
+use crate::drv::{ERL_SMALL_IO_BIN_LIMIT, ErlDrvBinary, ErlIOVec, Port, SMALL_WRITE_VEC, binary};
+use crate::port::drv_sig::ProcSigData;
 
 /// `ErtsPortTaskType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,26 +54,549 @@ pub(super) enum ErtsPortTaskTypeData {
     },
 }
 
-/// The vector placed after an outputv task by `erts_port_task_alloc_p2p_sig_data_extra`.
-#[derive(Default)]
-pub(crate) struct ScheduledOutputv(Option<NonNull<Cell<CommandVector>>>);
+/// Layout of `[ErlIOVec | SysIOVec[entries] | *mut ErlDrvBinary[entries]]` placed in `TMP` or
+/// after an `ErtsPortTask` (`erts_port_task_alloc_p2p_sig_data_extra`).
+// Port of erts/emulator/beam/io.c:1620,1793 (erts_port_output_async, erts_port_output), OTP-29.1.1.
+fn iovec_extra_layout(entries: usize) -> (Layout, usize, usize) {
+    let ev_layout = Layout::new::<ErlIOVec>();
+    let iov_layout = Layout::array::<SysIOVec>(entries).expect("SysIOVec array layout");
+    let binv_layout = Layout::array::<*mut ErlDrvBinary>(entries).expect("binv array layout");
+    let (l1, iov_offset) = ev_layout.extend(iov_layout).expect("ev + iov layout");
+    let (l2, binv_offset) = l1.extend(binv_layout).expect("ev + iov + binv layout");
+    (l2, iov_offset, binv_offset)
+}
+
+fn alloc_cbin(csize: usize) -> *mut ErlDrvBinary {
+    if csize == 0 {
+        return ptr::null_mut();
+    }
+    let cbin = binary::alloc_binary(csize);
+    if cbin.is_null() {
+        erts_alloc_enomem(ErtsAlcType::DRV_BINARY, csize);
+    }
+    cbin
+}
+
+/// The `ErlIOVec` and copy binary placed after an outputv task by
+/// `erts_port_task_alloc_p2p_sig_data_extra`.
+// Port of erts/emulator/beam/io.c:1413 (cleanup_scheduled_outputv) and erl_port.h
+// (ErtsProc2PortSigData.u.outputv), OTP-29.1.1.
+pub(crate) struct ScheduledOutputv {
+    evp: Cell<Option<NonNull<ErlIOVec>>>,
+    cbin: Cell<*mut ErlDrvBinary>,
+}
 
 impl ScheduledOutputv {
-    /// Move the vector into the driver call, or release it when the operation aborts.
-    pub(crate) fn take(&self) -> CommandVector {
-        let pieces = self.0.expect("outputv task has a vector");
-        // SAFETY: this points to the initialized tail of the live task. The atomic task
-        // state admits a single consumer, which owns the vector until the callback returns.
-        unsafe { pieces.as_ref() }.take()
+    fn new(evp: NonNull<ErlIOVec>, cbin: *mut ErlDrvBinary) -> Self {
+        Self {
+            evp: Cell::new(Some(evp)),
+            cbin: Cell::new(cbin),
+        }
+    }
+
+    /// Borrow the task's `ErlIOVec` mutably for `call_driver_outputv`.
+    pub(crate) fn with_ev_mut<R>(&self, f: impl FnOnce(&mut ErlIOVec) -> R) -> R {
+        let mut evp = self.evp.get().expect("outputv task has an ErlIOVec");
+        // SAFETY: `evp` points into the extra tail of this live task; the atomic task state
+        // admits a single consumer executing the signal callback.
+        f(unsafe { evp.as_mut() })
+    }
+
+    /// `cleanup_scheduled_outputv(ev, cbinp)`: release every referenced binary in `binv[1..]`
+    /// and the common copy binary.
+    // Port of erts/emulator/beam/io.c:1413 (cleanup_scheduled_outputv), OTP-29.1.1.
+    pub(crate) fn cleanup(&self) {
+        if let Some(evp) = self.evp.take() {
+            let cbin = self.cbin.replace(ptr::null_mut());
+            // SAFETY: `evp` points into the extra tail of this live task and holds one reference
+            // count on every non-null `binv[1..vsize]` plus `cbin`.
+            unsafe {
+                let ev = evp.as_ref();
+                for i in 1..(ev.vsize as usize) {
+                    binary::free_binary(*ev.binv.add(i));
+                }
+            }
+            binary::free_binary(cbin);
+        }
     }
 }
 
 impl Drop for ScheduledOutputv {
     fn drop(&mut self) {
-        if let Some(pieces) = self.0 {
-            // SAFETY: the task still owns its initialized tail, and thread progress has
-            // excluded callback users (or the task was never submitted).
-            unsafe { pieces.as_ptr().drop_in_place() };
+        self.cleanup();
+    }
+}
+
+/// Immediate `outputv` command buffer on the stack (`vsize < SMALL_WRITE_VEC`) or in `TMP`,
+/// promoted into an `ErtsPortTask` with extra tail if the immediate call cannot run.
+// Port of erts/emulator/beam/io.c:1777-1993 (erts_port_output outputv path), OTP-29.1.1.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum OutputvBuf {
+    Stack {
+        ev: ErlIOVec,
+        iov: [SysIOVec; SMALL_WRITE_VEC],
+        binv: [*mut ErlDrvBinary; SMALL_WRITE_VEC],
+        cbin: *mut ErlDrvBinary,
+    },
+    Tmp {
+        ptr: NonNull<u8>,
+        iov_offset: usize,
+        binv_offset: usize,
+        alloc_size: usize,
+        cbin: *mut ErlDrvBinary,
+    },
+}
+
+impl OutputvBuf {
+    /// Scan `data` once (`erts_ioq_iodata_vec_len`), decide packing, allocate one `cbin` if
+    /// needed, and fill the vector (`erts_ioq_iodata_to_vec`).
+    pub(crate) fn build(data: Term) -> Option<Self> {
+        let len = erts_ioq_iodata_vec_len(data, ERL_SMALL_IO_BIN_LIMIT)?;
+        let (vec_slots, csize, blimit) = if len.vsize < SMALL_WRITE_VEC {
+            (len.vsize, len.csize, 0)
+        } else {
+            (len.pvsize, len.pcsize, ERL_SMALL_IO_BIN_LIMIT)
+        };
+        let cbin = alloc_cbin(csize);
+        if vec_slots < SMALL_WRITE_VEC {
+            let mut iov = [SysIOVec::EMPTY; SMALL_WRITE_VEC];
+            let mut binv = [ptr::null_mut::<ErlDrvBinary>(); SMALL_WRITE_VEC];
+            // SAFETY: `iov[1..]` and `binv[1..]` have `SMALL_WRITE_VEC - 1 >= vec_slots` slots,
+            // and `cbin` holds `csize` writable bytes when non-null.
+            let vlen = unsafe {
+                erts_ioq_iodata_to_vec(
+                    data,
+                    iov.as_mut_ptr().add(1),
+                    binv.as_mut_ptr().add(1).cast(),
+                    cbin.cast(),
+                    blimit,
+                    true,
+                )
+            };
+            if vlen < 0 {
+                binary::free_binary(cbin);
+                return None;
+            }
+            let ev = ErlIOVec {
+                vsize: vlen + 1,
+                size: len.total_size,
+                iov: ptr::null_mut(),
+                binv: ptr::null_mut(),
+            };
+            Some(Self::Stack {
+                ev,
+                iov,
+                binv,
+                cbin,
+            })
+        } else {
+            let entries = vec_slots + 1;
+            let (extra_layout, iov_offset, binv_offset) = iovec_extra_layout(entries);
+            let alloc_size = extra_layout.size();
+            let ptr = erts_alloc_fnf(ErtsAlcType::TMP, alloc_size)
+                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, alloc_size));
+            let base = ptr.as_ptr();
+            // SAFETY: `ptr` holds an aligned `[ErlIOVec | SysIOVec[entries] | *mut ErlDrvBinary[entries]]`.
+            let vlen = unsafe {
+                let evp = base.cast::<ErlIOVec>();
+                let ivp = base.add(iov_offset).cast::<SysIOVec>();
+                let bvp = base.add(binv_offset).cast::<*mut ErlDrvBinary>();
+                *ivp = SysIOVec::EMPTY;
+                *bvp = ptr::null_mut();
+                let vlen = erts_ioq_iodata_to_vec(
+                    data,
+                    ivp.add(1),
+                    bvp.add(1).cast(),
+                    cbin.cast(),
+                    blimit,
+                    true,
+                );
+                if vlen < 0 {
+                    erts_free(ErtsAlcType::TMP, ptr);
+                    binary::free_binary(cbin);
+                    return None;
+                }
+                evp.write(ErlIOVec {
+                    vsize: vlen + 1,
+                    size: len.total_size,
+                    iov: ivp,
+                    binv: bvp,
+                });
+                vlen
+            };
+            let _ = vlen;
+            Some(Self::Tmp {
+                ptr,
+                iov_offset,
+                binv_offset,
+                alloc_size,
+                cbin,
+            })
+        }
+    }
+
+    /// Borrow the `ErlIOVec` mutably for an immediate `call_driver_outputv`.
+    pub(crate) fn with_ev_mut<R>(&mut self, f: impl FnOnce(&mut ErlIOVec) -> R) -> R {
+        match self {
+            Self::Stack { ev, iov, binv, .. } => {
+                ev.iov = iov.as_mut_ptr();
+                ev.binv = binv.as_mut_ptr();
+                f(ev)
+            }
+            Self::Tmp { ptr, .. } => {
+                // SAFETY: `ptr` begins with an initialized `ErlIOVec` whose arrays live in `ptr`.
+                f(unsafe { &mut *ptr.as_ptr().cast::<ErlIOVec>() })
+            }
+        }
+    }
+
+    /// Retain all binaries in `binv[1..]` and move the vector into a newly allocated
+    /// `ErtsPortTask` with inline extra tail (`erts_port_task_alloc_p2p_sig_data_extra`).
+    // Port of erts/emulator/beam/io.c:1928-1993, OTP-29.1.1.
+    pub(super) fn into_task(
+        mut self,
+        make_data: impl FnOnce(usize, ScheduledOutputv) -> ProcSigData,
+        callback: SigCallback,
+        flags: u32,
+    ) -> TaskPtr {
+        match &mut self {
+            Self::Stack {
+                ev,
+                iov,
+                binv,
+                cbin,
+            } => {
+                let vsize = ev.vsize as usize;
+                for &bin in &binv[1..vsize] {
+                    if !bin.is_null() {
+                        binary::inc_refc(bin);
+                    }
+                }
+                let (extra_layout, iov_offset, binv_offset) = iovec_extra_layout(vsize);
+                let (total_layout, extra_offset) = Layout::new::<ErtsPortTask>()
+                    .extend(extra_layout)
+                    .expect("port task + outputv layout");
+                let bytes = total_layout.size();
+                let block = erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
+                    .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
+                    .cast::<ErtsPortTask>();
+                let taken_cbin = mem_replace_null(cbin);
+                // SAFETY: `block` holds an aligned `ErtsPortTask` followed by the `ErlIOVec`,
+                // `SysIOVec[vsize]` and `*mut ErlDrvBinary[vsize]` arrays.
+                unsafe {
+                    let extra_base = block.as_ptr().cast::<u8>().add(extra_offset);
+                    let new_evp = NonNull::new_unchecked(extra_base.cast::<ErlIOVec>());
+                    let new_ivp = extra_base.add(iov_offset).cast::<SysIOVec>();
+                    let new_bvp = extra_base.add(binv_offset).cast::<*mut ErlDrvBinary>();
+                    ptr::copy_nonoverlapping(iov.as_ptr(), new_ivp, vsize);
+                    ptr::copy_nonoverlapping(binv.as_ptr(), new_bvp, vsize);
+                    new_evp.as_ptr().write(ErlIOVec {
+                        vsize: ev.vsize,
+                        size: ev.size,
+                        iov: new_ivp,
+                        binv: new_bvp,
+                    });
+                    let data = make_data(ev.size, ScheduledOutputv::new(new_evp, taken_cbin));
+                    block.as_ptr().write(ErtsPortTask {
+                        state: AtomicU32::new(STATE_SCHEDULED),
+                        ty: ErtsPortTaskType::ProcSig,
+                        next: AtomicPtr::new(ptr::null_mut()),
+                        handle: AtomicPtr::new(ptr::null_mut()),
+                        flags,
+                        td: ErtsPortTaskTypeData::Psig { callback, data },
+                        release: UnsafeCell::new(MaybeUninit::uninit()),
+                    });
+                }
+                TaskPtr(block)
+            }
+            Self::Tmp {
+                ptr,
+                iov_offset,
+                binv_offset,
+                alloc_size,
+                cbin,
+            } => {
+                // SAFETY: `ptr` holds an initialized `[ErlIOVec | iov | binv]` of `*alloc_size`.
+                let (ev_vsize, ev_size) = unsafe {
+                    let ev = &*ptr.as_ptr().cast::<ErlIOVec>();
+                    for i in 1..(ev.vsize as usize) {
+                        let bin = *ev.binv.add(i);
+                        if !bin.is_null() {
+                            binary::inc_refc(bin);
+                        }
+                    }
+                    (ev.vsize, ev.size)
+                };
+                let extra_layout =
+                    Layout::from_size_align(*alloc_size, align_of::<ErlIOVec>()).expect("layout");
+                let (total_layout, extra_offset) = Layout::new::<ErtsPortTask>()
+                    .extend(extra_layout)
+                    .expect("port task + outputv layout");
+                let bytes = total_layout.size();
+                let block = erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
+                    .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
+                    .cast::<ErtsPortTask>();
+                let taken_cbin = mem_replace_null(cbin);
+                // SAFETY: `block` holds an aligned `ErtsPortTask` followed by `*alloc_size` bytes
+                // copied verbatim from `ptr`, with `iov` and `binv` rebased to `extra_base`.
+                unsafe {
+                    let extra_base = block.as_ptr().cast::<u8>().add(extra_offset);
+                    ptr::copy_nonoverlapping(ptr.as_ptr(), extra_base, *alloc_size);
+                    let new_evp = NonNull::new_unchecked(extra_base.cast::<ErlIOVec>());
+                    let new_ivp = extra_base.add(*iov_offset).cast::<SysIOVec>();
+                    let new_bvp = extra_base.add(*binv_offset).cast::<*mut ErlDrvBinary>();
+                    (*new_evp.as_ptr()).iov = new_ivp;
+                    (*new_evp.as_ptr()).binv = new_bvp;
+                    debug_assert_eq!((*new_evp.as_ptr()).vsize, ev_vsize);
+                    debug_assert_eq!((*new_evp.as_ptr()).size, ev_size);
+                    let data = make_data(ev_size, ScheduledOutputv::new(new_evp, taken_cbin));
+                    block.as_ptr().write(ErtsPortTask {
+                        state: AtomicU32::new(STATE_SCHEDULED),
+                        ty: ErtsPortTaskType::ProcSig,
+                        next: AtomicPtr::new(ptr::null_mut()),
+                        handle: AtomicPtr::new(ptr::null_mut()),
+                        flags,
+                        td: ErtsPortTaskTypeData::Psig { callback, data },
+                        release: UnsafeCell::new(MaybeUninit::uninit()),
+                    });
+                }
+                TaskPtr(block)
+            }
+        }
+    }
+}
+
+impl Drop for OutputvBuf {
+    fn drop(&mut self) {
+        match self {
+            Self::Stack { cbin, .. } => binary::free_binary(*cbin),
+            Self::Tmp { ptr, cbin, .. } => {
+                binary::free_binary(*cbin);
+                erts_free(ErtsAlcType::TMP, *ptr);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn mem_replace_null(slot: &mut *mut ErlDrvBinary) -> *mut ErlDrvBinary {
+    std::mem::replace(slot, ptr::null_mut())
+}
+
+/// Build an outputv `ErtsPortTask` directly in one `ERTS_ALC_T_PORT_TASK` allocation (when
+/// `!try_call` or `erts_port_output_async`).
+// Port of erts/emulator/beam/io.c:1603-1660,1808-1866, OTP-29.1.1.
+pub(super) fn port_task_build_outputv(
+    data_term: Term,
+    make_data: impl FnOnce(usize, ScheduledOutputv) -> ProcSigData,
+    callback: SigCallback,
+    flags: u32,
+) -> Option<TaskPtr> {
+    let len = erts_ioq_iodata_vec_len(data_term, ERL_SMALL_IO_BIN_LIMIT)?;
+    let (vec_slots, csize, blimit) = if len.vsize < SMALL_WRITE_VEC {
+        (len.vsize, len.csize, 0)
+    } else {
+        (len.pvsize, len.pcsize, ERL_SMALL_IO_BIN_LIMIT)
+    };
+    let cbin = alloc_cbin(csize);
+    let entries = vec_slots + 1;
+    let (extra_layout, iov_offset, binv_offset) = iovec_extra_layout(entries);
+    let (total_layout, extra_offset) = Layout::new::<ErtsPortTask>()
+        .extend(extra_layout)
+        .expect("port task + outputv layout");
+    let bytes = total_layout.size();
+    let block = erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
+        .cast::<ErtsPortTask>();
+    // SAFETY: `block` holds an aligned `ErtsPortTask` and an inline `[ErlIOVec | iov | binv]`
+    // with `entries = vec_slots + 1` slots.
+    unsafe {
+        let extra_base = block.as_ptr().cast::<u8>().add(extra_offset);
+        let evp = NonNull::new_unchecked(extra_base.cast::<ErlIOVec>());
+        let ivp = extra_base.add(iov_offset).cast::<SysIOVec>();
+        let bvp = extra_base.add(binv_offset).cast::<*mut ErlDrvBinary>();
+        *ivp = SysIOVec::EMPTY;
+        *bvp = ptr::null_mut();
+        let vlen = erts_ioq_iodata_to_vec(
+            data_term,
+            ivp.add(1),
+            bvp.add(1).cast(),
+            cbin.cast(),
+            blimit,
+            true,
+        );
+        if vlen < 0 {
+            erts_free(ErtsAlcType::PORT_TASK, block.cast());
+            binary::free_binary(cbin);
+            return None;
+        }
+        let vsize = vlen + 1;
+        evp.as_ptr().write(ErlIOVec {
+            vsize,
+            size: len.total_size,
+            iov: ivp,
+            binv: bvp,
+        });
+        for i in 1..(vsize as usize) {
+            let bin = *bvp.add(i);
+            if !bin.is_null() {
+                binary::inc_refc(bin);
+            }
+        }
+        let data = make_data(len.total_size, ScheduledOutputv::new(evp, cbin));
+        block.as_ptr().write(ErtsPortTask {
+            state: AtomicU32::new(STATE_SCHEDULED),
+            ty: ErtsPortTaskType::ProcSig,
+            next: AtomicPtr::new(ptr::null_mut()),
+            handle: AtomicPtr::new(ptr::null_mut()),
+            flags,
+            td: ErtsPortTaskTypeData::Psig { callback, data },
+            release: UnsafeCell::new(MaybeUninit::uninit()),
+        });
+    }
+    Some(TaskPtr(block))
+}
+
+/// Inline stack limit for immediate flat `output` calls (single pass, no heap allocation).
+const SMALL_OUTPUT_BUF: usize = 1024;
+
+/// Flat buffer of a scheduled `output` signal (`ERTS_ALC_T_DRV_CMD_DATA`, `size + 1` bytes).
+// Port of erts/emulator/beam/io.c:1525 (cleanup_scheduled_output) and :2008, OTP-29.1.1.
+pub(crate) struct ScheduledOutput {
+    buf: Cell<Option<NonNull<u8>>>,
+    size: usize,
+}
+
+impl ScheduledOutput {
+    /// Size `data` and flatten it directly into one `ERTS_ALC_T_DRV_CMD_DATA` allocation.
+    pub(crate) fn build(data: Term) -> Option<Self> {
+        let size = erts_iolist_size(data)?;
+        let alloc = size.checked_add(1)?;
+        let ptr = erts_alloc_fnf(ErtsAlcType::DRV_CMD_DATA, alloc)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DRV_CMD_DATA, alloc));
+        // SAFETY: `ptr` has `size + 1` writable bytes.
+        match unsafe { erts_iolist_to_buf_raw(data, ptr.as_ptr(), size) } {
+            IolistToBuf::Ok(written) => {
+                debug_assert_eq!(written, size);
+                Some(Self {
+                    buf: Cell::new(Some(ptr)),
+                    size: written,
+                })
+            }
+            IolistToBuf::Overflow | IolistToBuf::TypeError => {
+                erts_free(ErtsAlcType::DRV_CMD_DATA, ptr);
+                None
+            }
+        }
+    }
+
+    /// Payload byte length.
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Borrow the flattened bytes mutably for `call_driver_output`.
+    pub(crate) fn with_slice_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let ptr = self.buf.get().expect("output task has a buffer");
+        // SAFETY: `ptr` holds `size` initialized bytes (plus 1 guard byte) owned exclusively
+        // by the signal callback consumer.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), self.size) };
+        f(slice)
+    }
+
+    /// `cleanup_scheduled_output(bufp)`: free `ERTS_ALC_T_DRV_CMD_DATA`.
+    pub(crate) fn cleanup(&self) {
+        if let Some(ptr) = self.buf.take() {
+            erts_free(ErtsAlcType::DRV_CMD_DATA, ptr);
+        }
+    }
+}
+
+impl Drop for ScheduledOutput {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Immediate flat `output` buffer: stack-allocated up to `SMALL_OUTPUT_BUF` (one pass),
+/// otherwise `ERTS_ALC_T_TMP` (`size + 1` bytes), promoted to `DRV_CMD_DATA` if scheduled.
+// Port of erts/emulator/beam/io.c:2025-2091 (erts_port_output flat path), OTP-29.1.1.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum OutputBuf {
+    Stack {
+        buf: [MaybeUninit<u8>; SMALL_OUTPUT_BUF + 1],
+        size: usize,
+    },
+    Tmp {
+        ptr: NonNull<u8>,
+        size: usize,
+    },
+}
+
+impl OutputBuf {
+    /// Flatten `data` in one pass when it fits in `SMALL_OUTPUT_BUF`, else size + `TMP` alloc.
+    pub(crate) fn build_try_call(data: Term) -> Option<Self> {
+        let mut buf = [MaybeUninit::<u8>::uninit(); SMALL_OUTPUT_BUF + 1];
+        // SAFETY: `buf` has `SMALL_OUTPUT_BUF` writable bytes (plus 1 guard byte).
+        match unsafe { erts_iolist_to_buf_raw(data, buf.as_mut_ptr().cast(), SMALL_OUTPUT_BUF) } {
+            IolistToBuf::Ok(size) => Some(Self::Stack { buf, size }),
+            IolistToBuf::TypeError => None,
+            IolistToBuf::Overflow => {
+                let size = erts_iolist_size(data)?;
+                let alloc = size.checked_add(1)?;
+                let ptr = erts_alloc_fnf(ErtsAlcType::TMP, alloc)
+                    .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, alloc));
+                // SAFETY: `ptr` has `size + 1` writable bytes.
+                match unsafe { erts_iolist_to_buf_raw(data, ptr.as_ptr(), size) } {
+                    IolistToBuf::Ok(written) => {
+                        debug_assert_eq!(written, size);
+                        Some(Self::Tmp { ptr, size: written })
+                    }
+                    IolistToBuf::Overflow | IolistToBuf::TypeError => {
+                        erts_free(ErtsAlcType::TMP, ptr);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mutable view of the flattened bytes (`0..size`, with 1 guard byte valid after `size`).
+    pub(crate) fn as_slice_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Stack { buf, size } => {
+                // SAFETY: `0..*size` were initialized by `erts_iolist_to_buf_raw`.
+                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), *size) }
+            }
+            Self::Tmp { ptr, size } => {
+                // SAFETY: `0..*size` were initialized by `erts_iolist_to_buf_raw`.
+                unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *size) }
+            }
+        }
+    }
+
+    /// Promote to a `DRV_CMD_DATA` allocation when the immediate call cannot run.
+    pub(crate) fn into_scheduled(mut self) -> ScheduledOutput {
+        let src = self.as_slice_mut();
+        let size = src.len();
+        let alloc = size + 1;
+        let ptr = erts_alloc_fnf(ErtsAlcType::DRV_CMD_DATA, alloc)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DRV_CMD_DATA, alloc));
+        if size > 0 {
+            // SAFETY: `ptr` is freshly allocated for `size + 1` bytes and disjoint from `src`.
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), size) };
+        }
+        ScheduledOutput {
+            buf: Cell::new(Some(ptr)),
+            size,
+        }
+    }
+}
+
+impl Drop for OutputBuf {
+    fn drop(&mut self) {
+        if let Self::Tmp { ptr, .. } = self {
+            erts_free(ErtsAlcType::TMP, *ptr);
         }
     }
 }
@@ -197,63 +725,12 @@ pub(super) fn port_task_alloc(
     flags: u32,
     td: ErtsPortTaskTypeData,
 ) -> TaskPtr {
-    alloc_task(ty, flags, td, None)
-}
-
-// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_alloc_p2p_sig_data,
-// erts_port_task_alloc_p2p_sig_data_extra and p2p_sig_data_init), OTP-29.1.1.
-pub(super) fn port_task_alloc_p2p_sig_data(
-    data: ProcSigData,
-    callback: SigCallback,
-    flags: u32,
-    pieces: Option<CommandVector>,
-) -> TaskPtr {
-    alloc_task(
-        ErtsPortTaskType::ProcSig,
-        flags,
-        ErtsPortTaskTypeData::Psig { callback, data },
-        pieces,
-    )
-}
-
-fn alloc_task(
-    ty: ErtsPortTaskType,
-    flags: u32,
-    mut td: ErtsPortTaskTypeData,
-    pieces: Option<CommandVector>,
-) -> TaskPtr {
-    let layout = Layout::new::<ErtsPortTask>();
-    let (layout, extra_offset) = if pieces.is_some() {
-        layout.extend(Layout::new::<Cell<CommandVector>>()).unwrap()
-    } else {
-        (layout, 0)
-    };
-    let bytes = layout.size();
+    let bytes = size_of::<ErtsPortTask>();
     let block = erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
         .cast::<ErtsPortTask>();
-    // SAFETY: this unpublished block holds an aligned ErtsPortTask and, when pieces are
-    // supplied, an aligned Cell<CommandVector> at extra_offset. The payload owns its drop.
+    // SAFETY: `block` holds an aligned, unpublished `ErtsPortTask`.
     unsafe {
-        if let Some(pieces) = pieces {
-            let ErtsPortTaskTypeData::Psig {
-                data:
-                    ProcSigData {
-                        payload: ProcSigPayload::Outputv { vector, .. },
-                        ..
-                    },
-                ..
-            } = &mut td
-            else {
-                unreachable!("only an outputv task has a vector");
-            };
-            let extra = block
-                .cast::<u8>()
-                .add(extra_offset)
-                .cast::<Cell<CommandVector>>();
-            extra.write(Cell::new(pieces));
-            *vector = ScheduledOutputv(Some(extra));
-        }
         block.as_ptr().write(ErtsPortTask {
             state: AtomicU32::new(STATE_SCHEDULED),
             ty,
@@ -265,6 +742,20 @@ fn alloc_task(
         });
     }
     TaskPtr(block)
+}
+
+// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_alloc_p2p_sig_data and
+// p2p_sig_data_init), OTP-29.1.1.
+pub(super) fn port_task_alloc_p2p_sig_data(
+    data: ProcSigData,
+    callback: SigCallback,
+    flags: u32,
+) -> TaskPtr {
+    port_task_alloc(
+        ErtsPortTaskType::ProcSig,
+        flags,
+        ErtsPortTaskTypeData::Psig { callback, data },
+    )
 }
 
 /// `port_task_free(ptp)`: the task was never published or every queue and handle released it.

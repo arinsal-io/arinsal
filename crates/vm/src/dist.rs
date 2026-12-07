@@ -16,7 +16,7 @@ use arinsal_external::dist::{
     erts_encode_ext_dist_header_finalize,
 };
 use arinsal_term::{
-    Atom, TemporaryHeapFactory, Term, TermBuilder, TermKind, from_owned, global_atoms, to_owned,
+    Atom, TemporaryHeapFactory, Term, TermBuilder, TermKind, global_atoms, to_owned,
 };
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
@@ -373,7 +373,6 @@ fn setup_connection_epiloge_rwunlock(
     entry.connected = true;
     entry.state = node_tables::ConnState::Connected;
     let conn_id = entry.connection_id;
-    let sysname = entry.name.clone();
     // The signals buffered while pending stay in the connection's output queue as encoded;
     // erts_encode_ext_dist_header_finalize transcodes them when they are output.
     let pending = std::mem::take(&mut entry.pending_out);
@@ -407,9 +406,18 @@ fn setup_connection_epiloge_rwunlock(
         });
     }
     node_tables::inc_no_nodes();
-    let nodeup_events =
-        node_tables::NodeTables::nodes_monitor_events("nodeup", &sysname, conn_id, visible, None);
-    send_nodes_monitor_events(nodeup_events);
+    let node_type = Term::atom(if visible {
+        arinsal_term::atoms::VISIBLE
+    } else {
+        arinsal_term::atoms::HIDDEN
+    });
+    node_tables::send_nodes_mon_msgs(
+        Term::atom(arinsal_term::atoms::NODEUP),
+        node,
+        conn_id,
+        node_type,
+        Term::NIL,
+    );
     true
 }
 
@@ -1168,13 +1176,14 @@ fn net_message_dispatch(
             );
         }
         // DOP_SPAWN_REQUEST {29, ReqId, From, GroupLeader, {M,F,Arity}, Opts},
-        // DOP_SPAWN_REQUEST_TT {30, .., Token} (token dropped, DIST-TOKEN-1); the argument
-        // list in the payload.
+        // DOP_SPAWN_REQUEST_TT {30, .., Token}; the argument list stays encoded in the payload
+        // and is decoded on the child's heap in erts_internal:dist_spawn_init/1.
         29 | 30 => {
             if arity != if op == 30 { 7 } else { 6 } {
                 return None;
             }
-            handle_spawn_request(handle, parts, edep)?;
+            let token = dist_token((op == 30).then(|| parts[6]))?;
+            handle_spawn_request(handle, parts, token, edep)?;
         }
         // DOP_SPAWN_REPLY {31, ReqId, To, Flags, Result}, DOP_SPAWN_REPLY_TT {32, .., Token}.
         31 | 32 => {
@@ -1617,11 +1626,10 @@ fn abort_pending_connection_locally(node: &str, conn_id: u32, entry_ref: u64) ->
 // Port of erts/emulator/beam/dist.c:922 (erts_do_net_exits, `dep == erts_this_dist_entry`
 // branch and the final dec_no_nodes), OTP-29.1.1.
 pub(crate) fn net_kernel_exited(p: &mut crate::CP<'_>, reason: Term) {
-    let no_network = global_atoms().intern("no_network").ok();
-    let nd_reason = if reason.as_atom().is_some() && reason.as_atom() == no_network {
-        "no_network"
+    let reason_term = if reason == Term::atom(arinsal_term::atoms::NO_NETWORK) {
+        Term::atom(arinsal_term::atoms::NO_NETWORK)
     } else {
-        "net_kernel_terminated"
+        Term::atom(arinsal_term::atoms::NET_KERNEL_TERMINATED)
     };
     // The controllers of the visible and hidden (connected or exiting) entries.
     let (dist_ctrl, pending) = {
@@ -1639,11 +1647,6 @@ pub(crate) fn net_kernel_exited(p: &mut crate::CP<'_>, reason: Term) {
         }
         (dist_ctrl, pending)
     };
-    let reason_term = Term::atom(
-        global_atoms()
-            .intern(nd_reason)
-            .expect("the nodedown reason atom fits the atom table"),
-    );
     for cid in dist_ctrl {
         match cid {
             (None, pid) => schedule_kill_dist_ctrl_proc(pid),
@@ -1657,7 +1660,7 @@ pub(crate) fn net_kernel_exited(p: &mut crate::CP<'_>, reason: Term) {
     for (name, conn_id, entry_ref) in pending {
         abort_pending_connection_locally(&name, conn_id, entry_ref);
     }
-    node_tables::set_nodedown_reason(nd_reason);
+    node_tables::set_nodedown_reason(reason_term);
     node_tables::dec_no_nodes();
 }
 
@@ -1827,9 +1830,9 @@ pub(crate) fn erts_do_net_exits_ctrl(
         reason = inner;
     }
     let nodedown_reason = if reason == Term::atom(arinsal_term::atoms::NORMAL) {
-        OwnedTerm::atom("connection_closed")
+        Term::atom(arinsal_term::atoms::CONNECTION_CLOSED)
     } else {
-        owned(reason).expect("a nodedown reason converts to an owned term")
+        reason
     };
     if let DistCid::Port(port_id) = cid {
         // A scheduled dist command task is aborted (erts_port_task_abort(&dep->dist_cmd));
@@ -1849,7 +1852,7 @@ pub(crate) fn erts_do_net_exits_ctrl(
             });
         }
     }
-    let (dist, seq, nodedown, suspendees) = {
+    let (dist, seq, visible, suspendees) = {
         let mut entry = dep.lock();
         let current = entry.dist.as_ref().is_some_and(|state| match cid {
             DistCid::Port(port_id) => state.port_id == Some(port_id),
@@ -1862,14 +1865,17 @@ pub(crate) fn erts_do_net_exits_ctrl(
         let dist = entry.mld.take();
         let seq = std::mem::take(&mut entry.sequences);
         let suspendees = get_suspended_on_de(&mut entry);
-        let nodedown = DistNodeDown {
-            dep: dep.clone(),
-            visible: entry.visible,
-            reason: nodedown_reason,
-        };
+        let visible = entry.visible;
         entry.set_not_connected();
         entry.pending_nodedown = true;
-        (dist, seq, nodedown, suspendees)
+        (dist, seq, visible, suspendees)
+    };
+    // Port of dist.c:494-541: copy the non-immediate reason into its cleanup fragment after
+    // releasing `dep->rwmtx`.
+    let nodedown = DistNodeDown {
+        dep: dep.clone(),
+        visible,
+        reason: arinsal_term::message::HeapFragmentTerm::new(nodedown_reason),
     };
     schedule_con_monitor_link_seq_cleanup(dist, seq, Some(nodedown));
     resume_dist_senders(suspendees);
@@ -1907,7 +1913,7 @@ const ERTS_MON_LNK_FIRE_REDS: isize = 40;
 struct DistNodeDown {
     dep: node_tables::DistEntryRef,
     visible: bool,
-    reason: OwnedTerm,
+    reason: arinsal_term::message::HeapFragmentTerm,
 }
 
 // Port of erts/emulator/beam/dist.c (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
@@ -2004,20 +2010,24 @@ fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
                     reason,
                 }) = cleanup_state.nodedown.take()
                 {
-                    let node = node_tables::dist_entry_name_text(dep.sysname);
-                    let events = node_tables::NodeTables::nodes_monitor_events(
-                        "nodedown",
-                        &node,
+                    let node_type = Term::atom(if visible {
+                        arinsal_term::atoms::VISIBLE
+                    } else {
+                        arinsal_term::atoms::HIDDEN
+                    });
+                    node_tables::send_nodes_mon_msgs(
+                        Term::atom(arinsal_term::atoms::NODEDOWN),
+                        Term::atom(dep.sysname),
                         cleanup_state.connection_id,
-                        visible,
-                        Some(reason),
+                        node_type,
+                        reason.term(),
                     );
-                    send_nodes_monitor_events(events);
                     let waiter = {
                         let mut entry = dep.lock();
                         entry.pending_nodedown = false;
                         entry.suspended_nodeup.take()
                     };
+                    drop(reason);
                     drop(dep);
                     if let Some(waiter) = waiter {
                         waiter.erts_resume();
@@ -2090,43 +2100,6 @@ fn schedule_kill_dist_ctrl_proc(pid: Pid) {
     .map_or(0, |ix| ix + 1);
     crate::erl_process::erts_scheduler()
         .erts_schedule_misc_aux_work(sched_ix, move || kill_dist_ctrl_proc(pid));
-}
-
-// Port of erts/emulator/beam/dist.c (send_nodes_mon_msgs), OTP-29.1.1.
-pub(crate) fn send_nodes_monitor_events(events: Vec<node_tables::NodesMonitorEvent>) {
-    for event in events {
-        let mut heap = arinsal_term::VecHeap::new();
-        let term = arinsal_term::from_owned(&event.message, &mut heap)
-            .expect("a nodes monitor message converts to a term");
-        let words = arinsal_term::size_object(term);
-        let signal = crate::Signal::PersistentMonitorMessage {
-            kind: crate::monitor_link::node_type::MONITOR_NODES,
-            key: event.key,
-            message: Term::NIL,
-        };
-        let mut node = crate::plain_event_node_with_fragment(signal, words);
-        // erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg):
-        // `ERL_MESSAGE_FROM(mp) = from`, the `am_system` sender.
-        node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-        let message = arinsal_term::copy_struct(
-            term,
-            &mut node.heap_fragment().expect("node monitor fragment"),
-            words,
-        );
-        node.payload = crate::Signal::PersistentMonitorMessage {
-            kind: crate::monitor_link::node_type::MONITOR_NODES,
-            key: event.key,
-            message,
-        };
-        let _ = crate::proc_queue_signal(
-            None,
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            event.pid,
-            node,
-            true,
-            arinsal_term::message::sigtag::OP_PERSISTENT_MON_MSG,
-        );
-    }
 }
 
 /// `ERTS_DIST_SPAWN_FLAG_LINK` (dist.h:185) in the flags of DOP_SPAWN_REPLY.
@@ -2742,64 +2715,19 @@ pub(crate) fn pend_spawn_exit(
     PendSpawnExit::Done
 }
 
-fn spawn_opts_acceptable(options: &OwnedTerm) -> bool {
-    match options {
-        OwnedTerm::Nil => true,
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems.iter().all(|opt| {
-            matches!(opt, OwnedTerm::Atom(_))
-                || matches!(opt, OwnedTerm::Tuple(parts) if parts.len() == 2)
-        }),
-        _ => false,
-    }
-}
-
-fn spawn_opts_want_monitor(options: &OwnedTerm) -> bool {
-    match options {
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems.iter().any(|opt| {
-            matches!(opt, OwnedTerm::Atom(name) if name == "monitor")
-                || matches!(
-                    opt,
-                    OwnedTerm::Tuple(parts)
-                        if parts.len() == 2 && parts[0] == OwnedTerm::Atom("monitor".into())
-                )
-        }),
-        _ => false,
-    }
-}
-
-fn spawn_opts_want_link(options: &OwnedTerm) -> bool {
-    match options {
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems.iter().any(|opt| {
-            matches!(opt, OwnedTerm::Atom(name) if name == "link")
-                || matches!(
-                    opt,
-                    OwnedTerm::Tuple(parts)
-                        if parts.len() == 2 && parts[0] == OwnedTerm::Atom("link".into())
-                )
-        }),
-        _ => false,
-    }
-}
-
-// Port of erts/emulator/beam/dist.c (erts_net_message, DOP_SPAWN_REQUEST) and
-// external.c (erts_decode_dist_ext), OTP-29.1.1.
-fn decode_spawn_arguments(
-    edep: &mut ErtsDistExternal<impl AsRef<node_tables::DistEntry>>,
-) -> Option<OwnedTerm> {
-    use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
-    let need = usize::try_from(erts_decode_dist_ext_size(edep, false)).ok()?;
-    let mut factory = TemporaryHeapFactory::with_alloc_block(need, ErtsAlcType::TMP);
-    let arguments = erts_decode_dist_ext(
-        &mut arinsal_term::HeapReservation::new(&mut factory, need),
-        edep,
-        false,
-    )?;
-    to_owned(arguments).ok()
-}
-
-// Port of erts/emulator/beam/dist.c:2885 (erts_net_message, DOP_SPAWN_REQUEST), OTP-29.1.1.
-fn handle_spawn_request(handle: u64, parts: &[Term], mut edep: DistInput<'_>) -> Option<()> {
-    let (ref_term, from_term, gl, mfa, opts) = (parts[1], parts[2], parts[3], parts[4], parts[5]);
+// Port of erts/emulator/beam/dist.c:2885-3011 (erts_net_message, DOP_SPAWN_REQUEST /
+// DOP_SPAWN_REQUEST_TT), OTP-29.1.1.
+fn handle_spawn_request(
+    handle: u64,
+    parts: &[Term],
+    token: Term,
+    edep: DistInput<'_>,
+) -> Option<()> {
+    use crate::natives::erl_process::{
+        CreateError, ErlSpawnOpts, ParseResult, erts_parse_spawn_opts,
+    };
+    let (ref_term, from_term, gl, mfa_term, opts) =
+        (parts[1], parts[2], parts[3], parts[4], parts[5]);
     if !ctl_is_ref(ref_term) || ctl_is_internal_ref(ref_term) {
         return None;
     }
@@ -2807,7 +2735,7 @@ fn handle_spawn_request(handle: u64, parts: &[Term], mut edep: DistInput<'_>) ->
     if !ctl_is_pid(gl) {
         return None;
     }
-    let mfa = arinsal_term::raw::Tuple::try_from(mfa).ok()?;
+    let mfa = arinsal_term::raw::Tuple::try_from(mfa_term).ok()?;
     if mfa.arity() != 3 {
         return None;
     }
@@ -2818,52 +2746,50 @@ fn handle_spawn_request(handle: u64, parts: &[Term], mut edep: DistInput<'_>) ->
     ) else {
         return None;
     };
-    let (Some(mod_name), Some(fun_name)) =
-        (global_atoms().text(module), global_atoms().text(function))
-    else {
-        return None;
-    };
-    // The argument list, the payload (erts decodes it on the child's heap in
-    // erts_internal:dist_spawn_init from `so.edep`).
-    // The sequence fragment owns the control terms used below to finish the spawn request.
-    let arguments = match &mut edep {
-        DistInput::Stack(edep) => decode_spawn_arguments(edep)?,
-        DistInput::Fragmented { external, .. } => {
-            external.join_payload_fragments();
-            decode_spawn_arguments(&mut **external)?
-        }
-    };
-    let options = &to_owned(opts).ok()?;
-    if Some(arity as u64) != list_owned_len(&arguments).map(|n| n as u64) {
-        return None;
-    }
-    let monitor = spawn_opts_want_monitor(options);
-    let link = spawn_opts_want_link(options);
-    let arg_list = match &arguments {
-        OwnedTerm::Nil => Vec::new(),
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems.clone(),
-        _ => return None,
-    };
-    let (_, _, mld) = elink::connection_of_handle(handle)?;
-    let monitor_origin =
-        monitor.then(|| crate::proc_create::DistOrigin::new(from_term, ref_term, mld.clone()));
-    let child_to_schedule = if spawn_opts_acceptable(options) {
-        crate::process::spawn_mfa_unscheduled(
-            (mod_name, fun_name),
-            &arg_list,
-            link.then_some(&mld),
-            monitor_origin,
-            from_term,
-            gl,
-        )
-        .ok()
-    } else {
-        None
-    };
+    // Keep `edep` alive until the reply is encoded: for a fragmented signal, the control
+    // terms (`ref_term`, `from_term`, `gl`, `mfa_term`, `opts`, `token`) live inside `edep`'s
+    // heap fragment (`ede_hfrag`). On success `edep` moves into the main-locked child's queue
+    // and stays alive there until `schedule_spawn(child)` runs after the reply is sent.
+    let mut edep_slot = Some(edep);
+    let mut so = ErlSpawnOpts::new();
+    let (child_to_schedule, error_atom, link, monitor) =
+        if erts_parse_spawn_opts(&mut so, opts, None, false) != ParseResult::Ok {
+            (None, arinsal_term::atoms::BADOPT, false, false)
+        } else {
+            so.mref = ref_term;
+            so.mfa = Some((module, function, arity as usize));
+            so.opts = opts;
+            let link = so.link;
+            let monitor_tag = so.monitor.as_ref().and_then(|monitor| monitor.tag);
+            let monitor = so.monitor.is_some();
+            let (_, _, mld) = elink::connection_of_handle(handle)?;
+            let monitor_origin = monitor.then(|| {
+                (
+                    crate::proc_create::DistOrigin::new(from_term, ref_term, mld.clone()),
+                    monitor_tag,
+                )
+            });
+            match crate::process::spawn_mfa_unscheduled(
+                mfa_term,
+                &so,
+                &mut edep_slot,
+                token,
+                link.then_some(&mld),
+                monitor_origin,
+                from_term,
+                gl,
+            ) {
+                Ok(child) => (Some(child), arinsal_term::atoms::OK, link, monitor),
+                Err(CreateError::SystemLimit) => {
+                    (None, arinsal_term::atoms::SYSTEM_LIMIT, false, false)
+                }
+                Err(CreateError::Badarg | CreateError::Init) => return None,
+            }
+        };
     // The child stays main-locked by this thread until the reply is sent (erl_create_process
     // sends the dist spawn reply before `erts_proc_unlock(p, locks & ERTS_PROC_LOCK_MAIN)`).
     let result = child_to_schedule.as_ref().map_or_else(
-        || Term::atom(arinsal_term::atoms::BADOPT),
+        || Term::atom(error_atom),
         |child| local_pid_term(child.pid()),
     );
     let flags = if child_to_schedule.is_some() {
@@ -2888,6 +2814,7 @@ fn handle_spawn_request(handle: u64, parts: &[Term], mut edep: DistInput<'_>) ->
         crate::process::schedule_spawn(child)
             .expect("a spawned child is scheduled on a started scheduler");
     }
+    drop(edep_slot);
     reply_result
 }
 
@@ -3118,12 +3045,6 @@ pub(crate) struct CtlHeap(arinsal_term::VecHeap);
 impl CtlHeap {
     pub(crate) fn new() -> Self {
         Self(arinsal_term::VecHeap::with_initial_chunk_words(32))
-    }
-
-    /// Place a datum Arinsal keeps as an [`OwnedTerm`] (a monitor reference, a spawn tag, a
-    /// seq_trace token, a stored exit reason) on the control heap.
-    pub(crate) fn owned(&mut self, term: &OwnedTerm) -> Term {
-        from_owned(term, &mut self.0).expect("a control message datum converts to a term")
     }
 
     /// An external pid term.
@@ -3638,15 +3559,17 @@ fn erts_port_reds_dist_cmd_data(size: usize) -> i64 {
 // Port of erts/emulator/beam/dist.c (dist_port_commandv), OTP-29.1.1.
 fn dist_port_commandv(port: &crate::port::Port, obuf: ErtsDistOutputBuf) -> (usize, bool, bool) {
     let size = obuf.size();
-    let mut eiov = crate::drv::CommandVector::new();
-    eiov.extend(obuf.into_iov().into_iter().map(|iov| {
-        let (bin, base, len) = iov.into_parts();
-        crate::drv::CommandPiece::Refc(crate::drv::RefcSegment::new(bin, base, len))
-    }));
     let Some(sock) = port.tcp_driver_data() else {
         return (size, false, true);
     };
-    crate::inet_drv::dist_outputv(&sock, eiov);
+    let parts: smallvec::SmallVec<[_; 15]> = obuf
+        .into_iov()
+        .into_iter()
+        .map(|iov| iov.into_parts())
+        .collect();
+    crate::drv::mem::with_dist_iovec(&parts, size, |ev| {
+        crate::inet_drv::dist_outputv(&sock, ev);
+    });
     let flags = port.sched_flags();
     (
         size,
@@ -4007,14 +3930,6 @@ fn owned(term: Term) -> Option<OwnedTerm> {
     to_owned(term).ok()
 }
 
-fn list_owned_len(term: &OwnedTerm) -> Option<usize> {
-    match term {
-        OwnedTerm::Nil => Some(0),
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => Some(elems.len()),
-        _ => None,
-    }
-}
-
 fn tuple(p: &mut crate::CP<'_>, values: Vec<Term>) -> Term {
     TermBuilder::new(p.heap_mut())
         .tuple(&values)
@@ -4280,7 +4195,7 @@ run() ->
     }
 
     fn heap_term(heap: &mut arinsal_term::VecHeap, term: &OwnedTerm) -> Term {
-        from_owned(term, heap).unwrap()
+        arinsal_term::from_owned(term, heap).unwrap()
     }
 
     /// Queue a signal as a send without a process does.

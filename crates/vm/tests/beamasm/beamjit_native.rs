@@ -160,15 +160,16 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
                 function.name.to_owned(),
                 u32::from(function.arity),
                 function.entry_label,
-                function.nif_stub,
             )
         })
+        .collect();
+    let has_nif_stub = expected.iter().any(|function| function.3);
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(name, arity, label, _)| (name, arity, label))
         .collect();
     assert_eq!(found, expected);
     assert_eq!(compiled.on_load, on_load);
     assert!(on_load.is_some(), "the fixture has an on_load function");
-    assert!(
-        expected.iter().any(|function| function.3),
-        "the fixture has a NIF stub"
-    );
+    assert!(has_nif_stub, "the fixture has a NIF stub");
 }

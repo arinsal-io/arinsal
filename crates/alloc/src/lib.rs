@@ -23,7 +23,8 @@ pub mod typed;
 pub mod types;
 
 pub use alloc_util::{
-    AM_SYSTEM_ATOM_INDEX, AlcuAtag, BLOCKSCAN_REDUCTIONS, BlockscanOp, erts_alcu_enable_code_atags,
+    ALLOCATOR_COUNT, AM_SYSTEM_ATOM_INDEX, AlcuAtag, BLOCKSCAN_REDUCTIONS, BlockscanOp,
+    CarrierInfoNode, erts_alcu_enable_code_atags,
 };
 pub use arinsal_erts_process::erts_alloc_notify_delayed_dealloc as notify_owner;
 pub use ddq::DdStatus;
@@ -32,4 +33,5 @@ pub use instances::{
     erts_alloc_register_delayed_dealloc_handler_thread, erts_alloc_register_scheduler,
     register_delayed_dealloc_handler_thread, register_thread, thread_alloc_ix,
 };
-pub use raw::{SysAllocStat, apply_default_sys_alloc_opts, sys_alloc_stat};
+pub use raw::{ErtsAllocatorInfo, SysAllocStat, apply_default_sys_alloc_opts, sys_alloc_stat};
+pub use typed::ALLOCATOR_NAMES;

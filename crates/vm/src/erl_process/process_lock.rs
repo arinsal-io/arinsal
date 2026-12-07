@@ -805,7 +805,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_db_util.c:3004 (matchSilent), OTP-29.1.1.
     pub fn erts_set_trace_silent(
         &self,
-        reference: &crate::ErtsTracerRef<crate::trace::Tracer, crate::TraceSessionPointer>,
+        reference: &crate::ErtsTracerRef<crate::trace::ErtsTracer, crate::TraceSessionPointer>,
         flag: u32,
         silent: bool,
     ) {

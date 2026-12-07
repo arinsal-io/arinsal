@@ -265,8 +265,8 @@ impl NativeDriver for Spawn {
         }
     }
 
-    fn output_owned(&self, port: &Port, data: Vec<u8>) {
-        output(port, &data);
+    fn output(&self, port: &Port, data: &[u8]) {
+        output(port, data);
     }
 
     fn ready_input(&self, port: &Port, fd: i32) {
@@ -707,8 +707,8 @@ impl NativeDriver for Fd {
         }
     }
 
-    fn output_owned(&self, port: &Port, data: Vec<u8>) {
-        fd_outputv(port, &data);
+    fn output(&self, port: &Port, data: &[u8]) {
+        fd_outputv(port, data);
     }
 
     fn ready_input(&self, port: &Port, fd: i32) {

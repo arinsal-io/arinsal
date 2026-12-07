@@ -54,7 +54,7 @@ impl CP<'_> {
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
     /// Port of erts/emulator/beam/erl_trace.c:1439 (`trace_gc`), OTP-29.1.1.
-    pub(super) fn trace_gc(&mut self, pid: crate::Pid, tag: &str, size: usize) {
+    pub(super) fn trace_gc(&mut self, tag: arinsal_term::Atom, size: usize) {
         // `erts_alloc(ERTS_ALC_T_TMP, (sz + 3 + 2) * sizeof(Eterm))`: the info list and the
         // `{wordsize, Size}` row it is consed onto. The block returns to the temp allocator
         // when `temp` drops, after the tracer message was copied, and stays readable: the
@@ -68,9 +68,9 @@ impl CP<'_> {
         let Some(size) = Term::small(size as i64) else {
             return;
         };
-        let tuple = builder.tuple2(crate::atom_cache::put("wordsize"), size);
+        let tuple = builder.tuple2(Term::atom(arinsal_term::atoms::WORDSIZE), size);
         let info = builder.cons(tuple, msg);
-        crate::trace::emit_process(self, pid, crate::trace::GC, tag, &[info]);
+        crate::trace::trace_gc(self.process(), tag, info);
     }
 
     /// `garbage_collect` with the root array the caller holds.

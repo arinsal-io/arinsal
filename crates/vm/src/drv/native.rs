@@ -39,21 +39,16 @@ pub trait NativeDriver: Send + Sync + 'static {
     fn ready_async(&self, _port: &Port, _async_data: *mut c_void) {}
     /// `flush`: the port closes with data left in its driver queue (io.c:3653 flush_port).
     fn flush(&self, _port: &Port) {}
-    /// `output`/`outputv` with the flattened command data.
+    /// `output` with the flattened command data.
     fn output(&self, _port: &Port, _data: &[u8]) {}
-    /// `output` with a buffer the driver may keep (`erts_port_output` hands a native driver the
-    /// flattened command without a second copy).
-    fn output_owned(&self, port: &Port, data: Vec<u8>) {
-        self.output(port, &data);
-    }
-    /// `outputv` with a command whose reference-counted binaries are referenced, not copied
-    /// (the `ErlIOVec` with `binv`). The default flattens it for `output_owned`.
-    fn outputv_owned(&self, port: &Port, pieces: crate::drv::CommandVector) {
-        let mut data = Vec::new();
-        for piece in &pieces {
-            data.extend_from_slice(piece.bytes());
+    /// `outputv` with an `ErlIOVec` (`ev.iov[0]` reserved for driver header, `ev.binv` holding
+    /// the owning `ErlDrvBinary*`s). The default flattens it for `output`.
+    fn outputv(&self, port: &Port, ev: &mut crate::drv::ErlIOVec) {
+        let mut data = Vec::with_capacity(ev.size);
+        for seg in mem::iovec_segments(ev) {
+            data.extend_from_slice(seg);
         }
-        self.output_owned(port, data);
+        self.output(port, &data);
     }
     /// `control`; `None` is `badarg`.
     fn control(&self, _port: &Port, _command: u32, _data: &[u8]) -> Option<ControlReply> {

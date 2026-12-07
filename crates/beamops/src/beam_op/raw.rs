@@ -71,7 +71,7 @@ impl BeamOpAllocator {
                     op: 0,
                     next,
                     arity: 0,
-                    spilled: None,
+                    a: ptr::null_mut(),
                     def_args: [BeamOpArg::new(0, 0); ERTS_BEAM_MAX_OPARGS],
                 });
             }
@@ -89,7 +89,7 @@ impl BeamOpAllocator {
         }
         let id = self.free.expect("expand fills the free list");
         let op = self.op(id);
-        debug_assert!(op.spilled.is_none());
+        debug_assert!(op.uses_def_args());
         self.free = op.next;
         id
     }
@@ -101,9 +101,7 @@ impl BeamOpAllocator {
     pub(crate) fn free_op(&mut self, id: OpId) {
         let free = self.free;
         let op = self.op_mut(id);
-        if op.spilled.is_some() {
-            op.spilled = None;
-        }
+        op.free_args();
         op.next = free;
         self.free = Some(id);
     }
@@ -124,8 +122,8 @@ impl BeamOpAllocator {
         unsafe { &mut *id.0.as_ptr() }
     }
 
-    /// `beamopallocator_dtor`: frees the blocks. The operations still in use drop their
-    /// separately allocated arguments with them.
+    /// `beamopallocator_dtor`: frees the blocks. The operations still in use (a load that
+    /// failed) free their separately allocated arguments with them.
     // Port of erts/emulator/beam/beam_file.c:2101-2111 (beamopallocator_dtor), OTP-29.1.1.
     pub(crate) fn dtor(&mut self) {
         let mut block = self.beamop_blocks;
@@ -133,9 +131,10 @@ impl BeamOpAllocator {
             // SAFETY: `block` is a block `expand` allocated and initialized; no `OpId` into it
             // is used after the dtor (the load that made them is over).
             let next = unsafe {
-                let next = (*block).next;
-                ptr::drop_in_place(&raw mut (*block).ops);
-                next
+                for op in &mut (*block).ops {
+                    op.free_args();
+                }
+                (*block).next
             };
             if let Some(raw) = NonNull::new(block.cast::<u8>()) {
                 erts_free(ErtsAlcType::LOADER_TMP, raw);
@@ -163,5 +162,76 @@ impl BeamOpAllocator {
 impl Drop for BeamOpAllocator {
     fn drop(&mut self) {
         self.dtor();
+    }
+}
+
+impl BeamOp {
+    /// `a[0..arity]`.
+    #[inline(always)]
+    pub(crate) fn args(&self) -> &[BeamOpArg] {
+        if self.a.is_null() {
+            &self.def_args[..self.arity]
+        } else {
+            // SAFETY: a non-null `a` is the block of `arity` initialized arguments `spill`
+            // allocated, owned by this operation until `free_args`; `&self` covers the view.
+            unsafe { std::slice::from_raw_parts(self.a, self.arity) }
+        }
+    }
+
+    /// `a[0..arity]`, to update.
+    #[inline(always)]
+    fn args_mut(&mut self) -> &mut [BeamOpArg] {
+        if self.a.is_null() {
+            &mut self.def_args[..]
+        } else {
+            // SAFETY: as in `args`; `&mut self` makes the view exclusive.
+            unsafe { std::slice::from_raw_parts_mut(self.a, self.arity) }
+        }
+    }
+
+    /// `a[index]`.
+    #[inline(always)]
+    pub(crate) fn a(&self, index: usize) -> BeamOpArg {
+        if self.a.is_null() {
+            self.def_args[index]
+        } else {
+            self.args()[index]
+        }
+    }
+
+    /// `a[index] = value`.
+    #[inline(always)]
+    pub(crate) fn set_a(&mut self, index: usize, value: BeamOpArg) {
+        self.args_mut()[index] = value;
+    }
+
+    /// `op->a = erts_alloc(ERTS_ALC_T_LOADER_TMP, arity * sizeof(op->a[0]))` keeping the
+    /// first `keep` arguments of `def_args` (`sys_memcpy`), as `beamcodereader_read_next` and
+    /// the generators of the transform engine give an operation room for `arity` arguments.
+    // Port of erts/emulator/beam/beam_file.c:2356-2362 (beamcodereader_read_next) and
+    // utils/beam_makeops:3025 (the generator's `instr->a`), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn spill(&mut self, arity: usize, keep: usize) {
+        assert!(self.a.is_null() && keep <= ERTS_BEAM_MAX_OPARGS && keep <= arity);
+        let def_args = self.def_args;
+        let a = crate::loader_state::alloc_new(ErtsAlcType::LOADER_TMP, arity, |i| {
+            if i < keep {
+                def_args[i]
+            } else {
+                BeamOpArg::default()
+            }
+        });
+        self.a = a;
+        self.arity = arity;
+    }
+
+    /// `if (op->a != op->def_args) erts_free(ERTS_ALC_T_LOADER_TMP, op->a)`.
+    // Port of erts/emulator/beam/beam_file.h:377-385 (beamopallocator_free_op), OTP-29.1.1.
+    #[inline(always)]
+    fn free_args(&mut self) {
+        if let Some(a) = NonNull::new(std::mem::replace(&mut self.a, ptr::null_mut())) {
+            erts_free(ErtsAlcType::LOADER_TMP, a.cast());
+        }
     }
 }

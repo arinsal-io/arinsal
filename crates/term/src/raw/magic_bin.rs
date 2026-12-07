@@ -587,6 +587,19 @@ impl MagicBin {
         Self(ptr as usize)
     }
 
+    /// `erts_refc_inc_unless(&bin->intern.refc, 0, 0)` of the magic binary holding `payload`:
+    /// a new count unless the last one is gone.
+    ///
+    /// # Safety
+    /// `payload` must be the inline payload of a magic binary that stays allocated for the
+    /// duration of this call.
+    // Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_FROM_DATA) and erl_threads.h
+    // (erts_refc_inc_unless), OTP-29.1.1.
+    pub unsafe fn retain_payload_unless_dead<T: MagicPayload>(payload: NonNull<T>) -> Option<Self> {
+        // SAFETY: the caller keeps the block of this inline payload allocated.
+        unsafe { retain_unless_dead(payload.byte_sub(data_offset::<T>()).cast::<MagicRef>()) }
+    }
+
     /// Recover the owner's magic binary count from `ERTS_MAGIC_BIN_DATA`.
     ///
     /// # Safety

@@ -21,12 +21,13 @@ mod intrusive;
 mod raw;
 use intrusive::{BusyCallerTablePtr, TaskQueue};
 pub use raw::ErtsPortTaskHandle;
-pub(crate) use raw::ScheduledOutputv;
 use raw::{
     ErtsPortTaskType, ErtsPortTaskTypeData, HandleListPtr, TaskPtr, port_task_alloc,
-    port_task_alloc_p2p_sig_data, port_task_free, reset_executed_io_task_handle, reset_handle,
-    schedule_port_task_free, set_handle, set_tmp_handle,
+    port_task_alloc_p2p_sig_data, port_task_build_outputv, port_task_free,
+    reset_executed_io_task_handle, reset_handle, schedule_port_task_free, set_handle,
+    set_tmp_handle,
 };
+pub(crate) use raw::{OutputBuf, OutputvBuf, ScheduledOutput, ScheduledOutputv};
 
 // Port of erts/emulator/beam/erl_port_task.h:77-82 (ERTS_PT_FLG_*), OTP-29.1.1.
 /// The task waits while the port is busy (`ERTS_PT_FLG_WAIT_BUSY`).
@@ -457,24 +458,39 @@ impl Port {
         flags: u32,
         pthp: Option<&ErtsPortTaskHandle>,
     ) -> bool {
-        let ptp = port_task_alloc_p2p_sig_data(data, callback, PT_FLG_SIG_DEP | flags, None);
+        let ptp = port_task_alloc_p2p_sig_data(data, callback, PT_FLG_SIG_DEP | flags);
         self.schedule_signal_task(ptp, pthp)
     }
 
-    /// Schedule an outputv signal with its temporary vector in the task allocation.
-    // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_alloc_p2p_sig_data_extra),
-    // OTP-29.1.1.
-    pub(crate) fn schedule_outputv(
+    /// Schedule an outputv signal from an already-built immediate `OutputvBuf`.
+    // Port of erts/emulator/beam/io.c:1928-1993 and erl_port_task.c
+    // (erts_port_task_alloc_p2p_sig_data_extra), OTP-29.1.1.
+    pub(crate) fn schedule_outputv_buf(
         &self,
-        data: ProcSigData,
+        buf: OutputvBuf,
+        make_data: impl FnOnce(usize, ScheduledOutputv) -> ProcSigData,
         callback: SigCallback,
         flags: u32,
         pthp: Option<&ErtsPortTaskHandle>,
-        pieces: super::CommandVector,
     ) -> bool {
-        let ptp =
-            port_task_alloc_p2p_sig_data(data, callback, PT_FLG_SIG_DEP | flags, Some(pieces));
+        let ptp = buf.into_task(make_data, callback, PT_FLG_SIG_DEP | flags);
         self.schedule_signal_task(ptp, pthp)
+    }
+
+    /// Build an outputv signal directly inside one `ErtsPortTask` allocation and schedule it
+    /// (when `!try_call` or `erts_port_output_async`). Returns `None` on invalid iodata.
+    // Port of erts/emulator/beam/io.c:1603-1660,1808-1866 and erl_port_task.c
+    // (erts_port_task_alloc_p2p_sig_data_extra), OTP-29.1.1.
+    pub(crate) fn schedule_outputv_term(
+        &self,
+        data_term: arinsal_term::Term,
+        make_data: impl FnOnce(usize, ScheduledOutputv) -> ProcSigData,
+        callback: SigCallback,
+        flags: u32,
+        pthp: Option<&ErtsPortTaskHandle>,
+    ) -> Option<bool> {
+        let ptp = port_task_build_outputv(data_term, make_data, callback, PT_FLG_SIG_DEP | flags)?;
+        Some(self.schedule_signal_task(ptp, pthp))
     }
 
     // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.

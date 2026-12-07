@@ -8,6 +8,7 @@ pub use beam_asm::*;
 
 #[allow(unsafe_code)]
 mod raw;
+pub use raw::{beamasm_ba, beamasm_ba_mut, beamasm_delete_assembler};
 
 #[cfg(target_arch = "aarch64")]
 mod arm;

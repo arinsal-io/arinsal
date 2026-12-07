@@ -2,8 +2,7 @@
 
 use super::ModuleNif;
 use arinsal_alloc::ethread::{
-    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
-    EthrRwMutexType, EthrRwMutexWriteGuard,
+    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
 };
 use arinsal_nif::{ErlNifEnv, NifError};
 use arinsal_term::Term;
@@ -200,83 +199,6 @@ impl DerefMut for NifCallTabWrite {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
         unsafe { &mut *erts_nif_call_tab() }
-    }
-}
-
-// Port of erts/emulator/beam/erl_trace.c (tracer_hash, tracer_mtx), OTP-29.1.1.
-struct TracerHash(UnsafeCell<super::TracerNifCache>);
-
-// SAFETY: every access to the cache holds TRACER_MTX.
-unsafe impl Sync for TracerHash {}
-
-static TRACER_MTX: OnceLock<ErtsRwMtx> = OnceLock::new();
-static TRACER_HASH: OnceLock<TracerHash> = OnceLock::new();
-
-/// Initializes `tracer_mtx` and the empty tracer NIF cache.
-// Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.
-pub(super) fn init_tracer_nif() {
-    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
-        kind: EthrRwMutexType::ExtremelyFrequentRead,
-        lived: EthrRwMutexLived::Long,
-        ..Default::default()
-    });
-    assert!(TRACER_MTX.set(lock).is_ok());
-    let hash = TracerHash(UnsafeCell::new(HashMap::new()));
-    assert!(TRACER_HASH.set(hash).is_ok());
-}
-
-fn tracer_mtx() -> Pin<&'static ErtsRwMtx> {
-    Pin::static_ref(TRACER_MTX.get().expect("erts_init_trace has run"))
-}
-
-fn tracer_hash() -> *mut super::TracerNifCache {
-    TRACER_HASH.get().expect("erts_init_trace has run").0.get()
-}
-
-/// The tracer NIF cache under the read lock of `tracer_mtx`.
-pub(super) struct TracerHashRead {
-    _held: EthrRwMutexReadGuard<'static>,
-}
-
-/// The tracer NIF cache under the write lock of `tracer_mtx`.
-pub(super) struct TracerHashWrite {
-    _held: EthrRwMutexWriteGuard<'static>,
-}
-
-pub(super) fn tracer_rlock() -> TracerHashRead {
-    TracerHashRead {
-        _held: tracer_mtx().read(),
-    }
-}
-
-pub(super) fn tracer_rwlock() -> TracerHashWrite {
-    TracerHashWrite {
-        _held: tracer_mtx().write(),
-    }
-}
-
-impl Deref for TracerHashRead {
-    type Target = super::TracerNifCache;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the read lock excludes writers for the guard's lifetime.
-        unsafe { &*tracer_hash() }
-    }
-}
-
-impl Deref for TracerHashWrite {
-    type Target = super::TracerNifCache;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the write lock excludes every other reader and writer.
-        unsafe { &*tracer_hash() }
-    }
-}
-
-impl DerefMut for TracerHashWrite {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
-        unsafe { &mut *tracer_hash() }
     }
 }
 

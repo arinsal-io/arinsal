@@ -259,7 +259,26 @@ pub(crate) fn set_alloc_tag(
     crate::raw::write_block_alloc_tag(payload, AlcuAtag { packed, term });
 }
 const FOOTER: usize = WORD;
-const ALLOCATOR_COUNT: usize = 11;
+/// Number of `alloc_util` allocators (`temp_alloc` through `test_alloc`).
+pub const ALLOCATOR_COUNT: usize = 11;
+
+/// Snapshot of one scanned carrier (`chist_node_t`), collected by `gather_cinfo_scan`.
+// Port of erts/emulator/beam/erl_alloc_util.c:8002-8016 (`chist_node_t`), OTP-29.1.1.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CarrierInfoNode {
+    /// Total carrier size in bytes (`CARRIER_SZ(carrier)`).
+    pub carrier_size: usize,
+    /// Unscanned bytes if scanning hit `BLOCKSCAN_BAILOUT_THRESHOLD`.
+    pub unscanned_size: usize,
+    /// Whether `ERTS_CRR_ALCTR_FLG_IN_POOL` was set on `carrier->allctr` (excluding `BUSY`).
+    pub in_pool: bool,
+    /// Per-allocator live block counts (`carrier->cpool.blocks`, or `1` at `alloc_ix` for SBC).
+    pub alloc_count: [usize; ALLOCATOR_COUNT],
+    /// Per-allocator live block sizes (`carrier->cpool.blocks_size`, or `carrier_size` for SBC).
+    pub alloc_size: [usize; ALLOCATOR_COUNT],
+    /// Free-block size histogram (`hist_slot_count` entries).
+    pub free_histogram: Vec<usize>,
+}
 const FREE: usize = 1;
 const PREV_FREE: usize = 2;
 const LAST: usize = 4;
@@ -941,28 +960,36 @@ impl CarrierRef {
         self.load(self.start() + CPOOL_TOTAL_BLOCKS_SIZE_BYTE)
     }
 
-    /// `crr->cpool.blocks[ix]` and `crr->cpool.blocks_size[ix]` of this allocator. A carrier
-    /// pool here serves the instances of one allocator, so every block of a carrier has the
-    /// same allocator number and slot 0 stands for `alloc_no - ERTS_ALC_A_MIN`.
+    /// Total allocated block count and size across all allocator slots in `crr->cpool.blocks`
+    /// and `crr->cpool.blocks_size`.
+    // Port of erts/emulator/beam/erl_alloc_util.c:668-690,3343-3348,3532-3551, OTP-29.1.1.
     #[inline(always)]
     fn blocks_stat(self) -> (usize, usize) {
-        (
-            self.load(self.start() + CPOOL_BLOCKS_BYTE),
-            self.load(self.start() + CPOOL_BLOCKS_SIZE_BYTE),
-        )
+        let start = self.start();
+        let mut count = 0usize;
+        let mut size = 0usize;
+        for ix in 0..ALLOCATOR_COUNT {
+            let off = ix * WORD;
+            count += self.load(start + CPOOL_BLOCKS_BYTE + off);
+            size += self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off);
+        }
+        debug_assert_eq!(size, self.blocks_size());
+        (count, size)
     }
 
-    /// Port of STAT_MBC_BLK_ALLOC's carrier half, erl_alloc_util.c, OTP-29.1.1.
+    /// Port of STAT_MBC_BLK_ALLOC's carrier half, erl_alloc_util.c:726-737, OTP-29.1.1.
     #[inline(always)]
-    fn stat_blk_alloc(self, size: usize) {
+    fn stat_blk_alloc(self, alloc_ix: usize, size: usize) {
+        debug_assert!(alloc_ix < ALLOCATOR_COUNT);
         let start = self.start();
+        let off = alloc_ix * WORD;
         self.store(
-            start + CPOOL_BLOCKS_BYTE,
-            self.load(start + CPOOL_BLOCKS_BYTE) + 1,
+            start + CPOOL_BLOCKS_BYTE + off,
+            self.load(start + CPOOL_BLOCKS_BYTE + off) + 1,
         );
         self.store(
-            start + CPOOL_BLOCKS_SIZE_BYTE,
-            self.load(start + CPOOL_BLOCKS_SIZE_BYTE) + size,
+            start + CPOOL_BLOCKS_SIZE_BYTE + off,
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off) + size,
         );
         self.store(
             start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE,
@@ -970,17 +997,21 @@ impl CarrierRef {
         );
     }
 
-    /// Port of STAT_MBC_BLK_FREE's carrier half, erl_alloc_util.c, OTP-29.1.1.
+    /// Port of STAT_MBC_BLK_FREE's carrier half, erl_alloc_util.c:739-750, OTP-29.1.1.
     #[inline(always)]
-    fn stat_blk_free(self, size: usize) {
+    fn stat_blk_free(self, alloc_ix: usize, size: usize) {
+        debug_assert!(alloc_ix < ALLOCATOR_COUNT);
         let start = self.start();
+        let off = alloc_ix * WORD;
+        debug_assert!(self.load(start + CPOOL_BLOCKS_BYTE + off) >= 1);
+        debug_assert!(self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off) >= size);
         self.store(
-            start + CPOOL_BLOCKS_BYTE,
-            self.load(start + CPOOL_BLOCKS_BYTE) - 1,
+            start + CPOOL_BLOCKS_BYTE + off,
+            self.load(start + CPOOL_BLOCKS_BYTE + off) - 1,
         );
         self.store(
-            start + CPOOL_BLOCKS_SIZE_BYTE,
-            self.load(start + CPOOL_BLOCKS_SIZE_BYTE) - size,
+            start + CPOOL_BLOCKS_SIZE_BYTE + off,
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off) - size,
         );
         self.store(
             start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE,
@@ -990,11 +1021,13 @@ impl CarrierRef {
 
     /// An in-place block resize: STAT_MBC_BLK_FREE of `old` then STAT_MBC_BLK_ALLOC of `new`.
     #[inline(always)]
-    fn stat_blk_resize(self, old: usize, new: usize) {
+    fn stat_blk_resize(self, alloc_ix: usize, old: usize, new: usize) {
+        debug_assert!(alloc_ix < ALLOCATOR_COUNT);
         let start = self.start();
+        let off = alloc_ix * WORD;
         self.store(
-            start + CPOOL_BLOCKS_SIZE_BYTE,
-            self.load(start + CPOOL_BLOCKS_SIZE_BYTE) - old + new,
+            start + CPOOL_BLOCKS_SIZE_BYTE + off,
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off) - old + new,
         );
         self.store(
             start + CPOOL_TOTAL_BLOCKS_SIZE_BYTE,
@@ -1199,6 +1232,8 @@ pub struct AllctrState {
     stats: AllocStats,
     class_stats: [ClassStats; 2],
     allocation_type: &'static str,
+    /// Zero-based index into `ALLOCATOR_NAMES` (`allctr->alloc_no - ERTS_ALC_A_TEMPORARY`).
+    alloc_ix: usize,
     /// Bucket list heads (`buckets` in erl_goodfit_alloc.c); 0 is an empty bucket.
     goodfit_heads: Vec<usize>,
     /// Bit per non-empty goodfit bucket, like `bucket_mask` in erl_goodfit_alloc.c.
@@ -1338,7 +1373,7 @@ impl AllocUtil {
     }
 
     /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
-    /// or `blockscan_sweep_sbcs`), updating `cursor` and `unscanned`.
+    /// or `blockscan_sweep_sbcs`) for `gather_ahist_scan`, updating `cursor` and `unscanned`.
     /// Returns `true` if a sweep step ran (caller yields/continues); `false` if `cursor.next_op`
     /// is `Finish` (or `None`).
     // Port of erts/emulator/beam/erl_alloc_util.c:7315-7378
@@ -1355,6 +1390,28 @@ impl AllocUtil {
             .blockscan_step_sweep(cursor, thread_safe, exiting, visit, unscanned)
     }
 
+    /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
+    /// or `blockscan_sweep_sbcs`) for `gather_cinfo_scan`.
+    // Port of erts/emulator/beam/erl_alloc_util.c:8037-8109 (`gather_cinfo_scan`), OTP-29.1.1.
+    pub(crate) fn blockscan_step_sweep_carriers(
+        &mut self,
+        cursor: &mut BlockscanCursor,
+        thread_safe: bool,
+        exiting: bool,
+        hist_slot_start: u64,
+        hist_slot_count: usize,
+        visit: &mut impl FnMut(CarrierInfoNode),
+    ) -> bool {
+        self.state_mut().blockscan_step_sweep_carriers(
+            cursor,
+            thread_safe,
+            exiting,
+            hist_slot_start,
+            hist_slot_count,
+            visit,
+        )
+    }
+
     #[inline]
     pub(crate) fn alloc_blk(&mut self, size: usize) -> Result<usize, AllocError> {
         self.state_mut().alloc_blk(size)
@@ -1367,6 +1424,17 @@ impl AllocUtil {
         busy: &mut Option<CarrierRef>,
     ) -> Result<(), AllocError> {
         self.state_mut().free_block(allocation, busy)
+    }
+
+    #[inline]
+    pub(crate) fn free_block_for_type(
+        &mut self,
+        allocation: Allocation,
+        allocation_type: crate::typed::ErtsAlcType,
+        busy: &mut Option<CarrierRef>,
+    ) -> Result<(), AllocError> {
+        self.state_mut()
+            .free_block_for_type(allocation, allocation_type, busy)
     }
 
     #[inline]
@@ -1479,6 +1547,10 @@ impl AllctrState {
             strategy,
             options,
             allocation_type,
+            alloc_ix: crate::typed::ALLOCATOR_NAMES
+                .iter()
+                .position(|&name| name == allocation_type)
+                .unwrap_or(ALLOCATOR_COUNT - 1),
             abandon: enabled,
             cpool: cpool.filter(|_| enabled),
             pooled_tree: Cell::new(0),
@@ -1594,7 +1666,7 @@ impl AllctrState {
         self.block_added(false, used);
         self.cpool_alloc_op();
         // Port of STAT_MBC_BLK_ALLOC, erl_alloc_util.c, OTP-29.1.1.
-        crr.stat_blk_alloc(used);
+        crr.stat_blk_alloc(self.alloc_ix, used);
         Ok(blk)
     }
 
@@ -1706,6 +1778,30 @@ impl AllctrState {
         allocation: Allocation,
         busy: &mut Option<CarrierRef>,
     ) -> Result<(), AllocError> {
+        self.free_block_for_ix(allocation, self.alloc_ix, busy)
+    }
+
+    /// Physical release with explicit `allocation_type` so `STAT_MBC_BLK_FREE` decrements
+    /// `crr->cpool.blocks[ERTS_ALC_T2A(type) - ERTS_ALC_A_MIN]` even when carriers migrate across
+    /// allocator types in a shared carrier pool.
+    #[inline]
+    pub(crate) fn free_block_for_type(
+        &mut self,
+        allocation: Allocation,
+        allocation_type: crate::typed::ErtsAlcType,
+        busy: &mut Option<CarrierRef>,
+    ) -> Result<(), AllocError> {
+        let free_alloc_ix = allocation_type.allocator_index().unwrap_or(self.alloc_ix);
+        self.free_block_for_ix(allocation, free_alloc_ix, busy)
+    }
+
+    #[inline]
+    fn free_block_for_ix(
+        &mut self,
+        allocation: Allocation,
+        free_alloc_ix: usize,
+        busy: &mut Option<CarrierRef>,
+    ) -> Result<(), AllocError> {
         let blk = allocation.id as usize;
         let header = WordView::new(blk as *mut u64, 1)
             .read_word(0)
@@ -1721,7 +1817,7 @@ impl AllctrState {
         debug_assert!(blk >= crr.start() + self.mbc_header_size() && crr.holds(blk));
         let busy_carrier = busy.is_some();
         self.stat_cpool_mbc_blk_free(crr, busy_carrier, size);
-        self.mbc_free(crr, blk, busy_carrier.then_some(busy))
+        self.mbc_free(crr, blk, free_alloc_ix, busy_carrier.then_some(busy))
     }
 
     /// Port of stat_cpool_mbc_blk_free, erl_alloc_util.c, OTP-29.1.1: a block of a BUSY pooled
@@ -1744,14 +1840,15 @@ impl AllctrState {
         &mut self,
         crr: CarrierRef,
         blk: usize,
+        free_alloc_ix: usize,
         busy: Option<&mut Option<CarrierRef>>,
     ) -> Result<(), AllocError> {
         let header = crr.load(blk);
         let mut start = blk;
         let mut size = header & MBC_ABLK_SZ_MASK;
         self.cpool_free_op();
-        // Port of STAT_MBC_BLK_FREE, erl_alloc_util.c, OTP-29.1.1.
-        crr.stat_blk_free(size);
+        // Port of STAT_MBC_BLK_FREE, erl_alloc_util.c:739-750, OTP-29.1.1.
+        crr.stat_blk_free(free_alloc_ix, size);
         let mut last = header & LAST;
         if header & PREV_FREE != 0 {
             let footer = crr.load(blk - WORD);
@@ -1882,8 +1979,7 @@ impl AllctrState {
     }
 
     /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
-    /// or `blockscan_sweep_sbcs`) using `reductions = 1` when `thread_safe` else
-    /// `BLOCKSCAN_REDUCTIONS`.
+    /// or `blockscan_sweep_sbcs`) for `gather_ahist_scan`.
     // Port of erts/emulator/beam/erl_alloc_util.c:7128-7378 (`blockscan_clist_yielding`,
     // `blockscan_cpool_yielding`, `blockscan_sweep_{cpool,mbcs,sbcs}`), OTP-29.1.1.
     fn blockscan_step_sweep(
@@ -1894,34 +1990,74 @@ impl AllctrState {
         visit: &mut impl FnMut(AlcuAtag, usize),
         unscanned: &mut usize,
     ) -> bool {
+        self.blockscan_step_sweep_with(
+            cursor,
+            thread_safe,
+            exiting,
+            &mut |_alloc_ix, mbc_header_size, crr| {
+                let (blocks, crr_unscanned) = Self::scan_carrier_atags(mbc_header_size, crr, visit);
+                *unscanned += crr_unscanned;
+                blocks
+            },
+        )
+    }
+
+    /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
+    /// or `blockscan_sweep_sbcs`) for `gather_cinfo_scan`.
+    // Port of erts/emulator/beam/erl_alloc_util.c:8037-8109 (`gather_cinfo_scan`), OTP-29.1.1.
+    fn blockscan_step_sweep_carriers(
+        &mut self,
+        cursor: &mut BlockscanCursor,
+        thread_safe: bool,
+        exiting: bool,
+        hist_slot_start: u64,
+        hist_slot_count: usize,
+        visit: &mut impl FnMut(CarrierInfoNode),
+    ) -> bool {
+        self.blockscan_step_sweep_with(
+            cursor,
+            thread_safe,
+            exiting,
+            &mut |alloc_ix, mbc_header_size, crr| {
+                Self::scan_carrier_info(
+                    alloc_ix,
+                    mbc_header_size,
+                    hist_slot_start,
+                    hist_slot_count,
+                    crr,
+                    visit,
+                )
+            },
+        )
+    }
+
+    /// Execute one yielding blockscan sweep tick (`blockscan_sweep_cpool`, `blockscan_sweep_mbcs`,
+    /// or `blockscan_sweep_sbcs`) using `reductions = 1` when `thread_safe` else
+    /// `BLOCKSCAN_REDUCTIONS`, invoking `scan_carrier(alloc_ix, mbc_header_size, crr)` on each
+    /// live carrier.
+    // Port of erts/emulator/beam/erl_alloc_util.c:7128-7378 (`blockscan_clist_yielding`,
+    // `blockscan_cpool_yielding`, `blockscan_sweep_{cpool,mbcs,sbcs}`), OTP-29.1.1.
+    fn blockscan_step_sweep_with(
+        &mut self,
+        cursor: &mut BlockscanCursor,
+        thread_safe: bool,
+        exiting: bool,
+        scan_carrier: &mut impl FnMut(usize, usize, CarrierRef) -> usize,
+    ) -> bool {
         // Port of blockscan_lock_helper (erl_alloc_util.c:7298-7307): locked scans have to be as
         // short as possible.
         let mut reductions = if thread_safe { 1 } else { BLOCKSCAN_REDUCTIONS };
         match cursor.next_op {
             Some(BlockscanOp::SweepCpool) => {
-                self.blockscan_sweep_cpool(cursor, &mut reductions, exiting, visit, unscanned);
+                self.blockscan_sweep_cpool(cursor, &mut reductions, exiting, scan_carrier);
                 true
             }
             Some(BlockscanOp::SweepMbcs) => {
-                self.blockscan_sweep_clist(
-                    false,
-                    cursor,
-                    &mut reductions,
-                    exiting,
-                    visit,
-                    unscanned,
-                );
+                self.blockscan_sweep_clist(false, cursor, &mut reductions, exiting, scan_carrier);
                 true
             }
             Some(BlockscanOp::SweepSbcs) => {
-                self.blockscan_sweep_clist(
-                    true,
-                    cursor,
-                    &mut reductions,
-                    exiting,
-                    visit,
-                    unscanned,
-                );
+                self.blockscan_sweep_clist(true, cursor, &mut reductions, exiting, scan_carrier);
                 true
             }
             Some(BlockscanOp::Finish) | None => false,
@@ -1934,8 +2070,7 @@ impl AllctrState {
         cursor: &mut BlockscanCursor,
         reductions: &mut isize,
         exiting: bool,
-        visit: &mut impl FnMut(AlcuAtag, usize),
-        unscanned: &mut usize,
+        scan_carrier: &mut impl FnMut(usize, usize, CarrierRef) -> usize,
     ) {
         let Some(pool) = self.cpool.as_ref() else {
             cursor.current_op = Some(BlockscanOp::SweepCpool);
@@ -1954,11 +2089,10 @@ impl AllctrState {
         cursor.current_op = Some(BlockscanOp::SweepCpool);
         cursor.next_op = Some(BlockscanOp::SweepMbcs);
 
+        let alloc_ix = self.alloc_ix;
         let mbc_header_size = self.mbc_header_size();
         if pool.blockscan_cpool_yielding(owner, cursor, reductions, exiting, |crr| {
-            let (blocks, crr_unscanned) = Self::scan_carrier_atags(mbc_header_size, crr, visit);
-            *unscanned += crr_unscanned;
-            blocks
+            scan_carrier(alloc_ix, mbc_header_size, crr)
         }) {
             cursor.next_op = cursor.current_op;
         }
@@ -1972,8 +2106,7 @@ impl AllctrState {
         cursor: &mut BlockscanCursor,
         reductions: &mut isize,
         exiting: bool,
-        visit: &mut impl FnMut(AlcuAtag, usize),
-        unscanned: &mut usize,
+        scan_carrier: &mut impl FnMut(usize, usize, CarrierRef) -> usize,
     ) {
         let op = if sbc {
             BlockscanOp::SweepSbcs
@@ -1986,6 +2119,7 @@ impl AllctrState {
             BlockscanOp::SweepSbcs
         };
         let owner = self.owner_address();
+        let alloc_ix = self.alloc_ix;
         let mbc_header_size = self.mbc_header_size();
         let list = if sbc {
             &mut self.sbc_list
@@ -2024,9 +2158,7 @@ impl AllctrState {
             let crr = Self::crr_unlinked(crr_addr);
             // Skip dummy carriers inserted by another concurrent block scan.
             if crr.size() > 0 {
-                let (blocks_scanned, crr_unscanned) =
-                    Self::scan_carrier_atags(mbc_header_size, crr, visit);
-                *unscanned += crr_unscanned;
+                let blocks_scanned = scan_carrier(alloc_ix, mbc_header_size, crr);
                 *reductions -= blocks_scanned as isize;
                 if *reductions <= 0 {
                     // blockscan_save_clist_cursor (erl_alloc_util.c:7144-7155).
@@ -2045,6 +2177,81 @@ impl AllctrState {
             }
             crr_addr = crr.next();
         }
+    }
+
+    /// Scan one carrier and produce a [`CarrierInfoNode`] snapshot for `gather_cinfo_scan`.
+    /// Returns `blocks_scanned`.
+    // Port of erts/emulator/beam/erl_alloc_util.c:8037-8109 (`gather_cinfo_scan`), OTP-29.1.1.
+    fn scan_carrier_info(
+        alloc_ix: usize,
+        mbc_header_size: usize,
+        hist_slot_start: u64,
+        hist_slot_count: usize,
+        crr: CarrierRef,
+        visit: &mut impl FnMut(CarrierInfoNode),
+    ) -> usize {
+        // ERTS_CRR_ALCTR_FLG_BUSY is ignored since we've set it ourselves during cpool scan.
+        let flags = crr.allctr().load(Ordering::Acquire)
+            & (CRR_ALCTR_FLG_MASK & !cpool::CRR_ALCTR_FLG_BUSY);
+        let in_pool = (flags & CRR_ALCTR_FLG_IN_POOL) != 0;
+        let carrier_size = crr.size();
+        let mut unscanned_size = 0usize;
+        let mut alloc_count = [0usize; ALLOCATOR_COUNT];
+        let mut alloc_size = [0usize; ALLOCATOR_COUNT];
+        let mut free_histogram = vec![0usize; hist_slot_count];
+        let mut blocks_scanned = 1usize;
+
+        if crr.is_sbc() {
+            alloc_count[alloc_ix] = 1;
+            alloc_size[alloc_ix] = carrier_size;
+        } else {
+            let start = crr.start();
+            for ix in 0..ALLOCATOR_COUNT {
+                let off = ix * WORD;
+                alloc_count[ix] = crr.load(start + CPOOL_BLOCKS_BYTE + off);
+                alloc_size[ix] = crr.load(start + CPOOL_BLOCKS_SIZE_BYTE + off);
+            }
+            let mut scanned_bytes = mbc_header_size;
+            let mut blk = crr.first_blk(mbc_header_size);
+            loop {
+                let bhdr = crr.load(blk);
+                let free = bhdr & FREE != 0;
+                let block_size = if free {
+                    bhdr & MBC_FBLK_SZ_MASK
+                } else {
+                    bhdr & MBC_ABLK_SZ_MASK
+                };
+                scanned_bytes += block_size;
+                if free && hist_slot_count > 0 {
+                    let v = (block_size as u64) / hist_slot_start;
+                    let slot = if v == 0 {
+                        0
+                    } else {
+                        64 - v.leading_zeros() as usize
+                    };
+                    let slot = (slot + 1).min(hist_slot_count - 1);
+                    free_histogram[slot] += 1;
+                }
+                if blocks_scanned >= BLOCKSCAN_BAILOUT_THRESHOLD {
+                    unscanned_size += carrier_size.saturating_sub(scanned_bytes);
+                    break;
+                } else if bhdr & LAST != 0 {
+                    break;
+                }
+                blk += block_size;
+                blocks_scanned += 1;
+            }
+        }
+
+        visit(CarrierInfoNode {
+            carrier_size,
+            unscanned_size,
+            in_pool,
+            alloc_count,
+            alloc_size,
+            free_histogram,
+        });
+        blocks_scanned
     }
 
     fn read_atag(crr: CarrierRef, blk: usize, block_size: usize) -> AlcuAtag {
@@ -2580,7 +2787,7 @@ impl AllctrState {
         );
         let busy_carrier = busy.is_some();
         self.stat_cpool_mbc_blk_free(crr, busy_carrier, old_block_size);
-        self.mbc_free(crr, blk, busy_carrier.then_some(busy))?;
+        self.mbc_free(crr, blk, self.alloc_ix, busy_carrier.then_some(busy))?;
         Ok(Allocation {
             id: new_blk as u64,
             size,
@@ -2617,7 +2824,7 @@ impl AllctrState {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.stat_cpool_mbc_blk_free(crr, true, old_block_size);
-            self.mbc_free(crr, blk, Some(busy))?;
+            self.mbc_free(crr, blk, self.alloc_ix, Some(busy))?;
             return Ok(new_blk);
         }
         let get_block_size = block_size;
@@ -2654,7 +2861,7 @@ impl AllctrState {
                         let used_size = self.mbc_alloc(new_crr, new_blk, block_size);
                         self.block_added(false, used_size);
                         self.cpool_alloc_op();
-                        new_crr.stat_blk_alloc(used_size);
+                        new_crr.stat_blk_alloc(self.alloc_ix, used_size);
                         self.copy_payload(
                             crr,
                             blk,
@@ -2663,7 +2870,7 @@ impl AllctrState {
                             size.min(old_block_size - BLOCK_HEADER),
                         );
                         self.block_removed(false, old_block_size);
-                        self.mbc_free(crr, blk, None)?;
+                        self.mbc_free(crr, blk, self.alloc_ix, None)?;
                         return Ok(new_blk);
                     }
                     return self.mbc_realloc_into_previous(
@@ -2718,7 +2925,7 @@ impl AllctrState {
             self.link_free(crr, tail.offset)?;
             self.block_resized(false, old_block_size, block_size);
             self.cpool_realloc_op();
-            crr.stat_blk_resize(old_block_size, block_size);
+            crr.stat_blk_resize(self.alloc_ix, old_block_size, block_size);
             self.check_abandon_carrier(crr)?;
             return Ok(blk);
         }
@@ -2765,7 +2972,7 @@ impl AllctrState {
                 self.set_next_prev_free(crr, &grown, false)?;
             }
             self.block_resized(false, old_block_size, used_size);
-            crr.stat_blk_resize(old_block_size, used_size);
+            crr.stat_blk_resize(self.alloc_ix, old_block_size, used_size);
             return Ok(blk);
         }
 
@@ -2796,7 +3003,7 @@ impl AllctrState {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.block_removed(false, old_block_size);
-            self.mbc_free(crr, blk, None)?;
+            self.mbc_free(crr, blk, self.alloc_ix, None)?;
             return Ok(new_blk);
         }
 
@@ -2806,7 +3013,7 @@ impl AllctrState {
             let used_size = self.mbc_alloc(new_crr, new_blk, block_size);
             self.block_added(false, used_size);
             self.cpool_alloc_op();
-            new_crr.stat_blk_alloc(used_size);
+            new_crr.stat_blk_alloc(self.alloc_ix, used_size);
             self.copy_payload(
                 crr,
                 blk,
@@ -2815,7 +3022,7 @@ impl AllctrState {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.block_removed(false, old_block_size);
-            self.mbc_free(crr, blk, None)?;
+            self.mbc_free(crr, blk, self.alloc_ix, None)?;
             return Ok(new_blk);
         }
 
@@ -2887,10 +3094,10 @@ impl AllctrState {
 
         self.block_added(false, used_size);
         self.cpool_alloc_op();
-        crr.stat_blk_alloc(used_size);
+        crr.stat_blk_alloc(self.alloc_ix, used_size);
         self.block_removed(false, old_block_size);
         self.cpool_free_op();
-        crr.stat_blk_free(old_block_size);
+        crr.stat_blk_free(self.alloc_ix, old_block_size);
         Ok(previous)
     }
 
@@ -6529,6 +6736,129 @@ erlang:halt(0).";
             alloc.free(h).unwrap();
         }
         for h in mbc_handles {
+            alloc.free(h).unwrap();
+        }
+    }
+
+    #[test]
+    fn blockscan_carrier_info_reports_mbc_sbc_free_hist_and_yielding_abort() {
+        crate::typed::configure(1, 0).unwrap();
+        let opts = AllocUtilOptions {
+            sbct: 4096,
+            mmbcs: 64 * 1024,
+            lmbcs: 64 * 1024,
+            smbcs: 64 * 1024,
+            ..AllocUtilOptions::default()
+        };
+        let mut alloc = AllocUtil::new_for_type(Strategy::AoffCbf, opts, "binary_alloc");
+        let bin_ix = crate::typed::ALLOCATOR_NAMES
+            .iter()
+            .position(|&name| name == "binary_alloc")
+            .unwrap();
+
+        // Allocate alternating blocks and free every other one to create free blocks of known size.
+        let mut mbc_handles = Vec::new();
+        for _ in 0..300 {
+            mbc_handles.push(alloc.alloc(512).unwrap());
+        }
+        let mut kept = Vec::new();
+        for (i, h) in mbc_handles.into_iter().enumerate() {
+            if i % 2 == 0 {
+                alloc.free(h).unwrap();
+            } else {
+                kept.push(h);
+            }
+        }
+        let mut sbc_handles = Vec::new();
+        for _ in 0..3 {
+            sbc_handles.push(alloc.alloc(8192).unwrap());
+        }
+
+        // hist_start = 512 -> hist_slot_start = 1024 (erl_alloc_util.c:8321), width = 14.
+        let mut cursor = BlockscanCursor::new(alloc.owner_address(), alloc.cpool_enabled());
+        let mut nodes = Vec::new();
+        let mut ticks = 0usize;
+        while cursor.next_op != Some(BlockscanOp::Finish) {
+            assert!(alloc.blockscan_step_sweep_carriers(
+                &mut cursor,
+                true,
+                false,
+                512 * 2,
+                14,
+                &mut |node| nodes.push(node),
+            ));
+            ticks += 1;
+            alloc.validate().unwrap();
+        }
+        assert!(ticks >= 5, "expected yielding across carriers, got {ticks}");
+        assert!(
+            nodes.len() >= 5,
+            "expected >= 2 MBC + 3 SBC carriers, got {}",
+            nodes.len()
+        );
+
+        let mut total_mbc_blocks = 0usize;
+        let mut sbc_count = 0usize;
+        let mut total_free_blocks = 0usize;
+        for node in &nodes {
+            assert!(!node.in_pool);
+            assert!(node.carrier_size >= 8192);
+            assert_eq!(node.unscanned_size, 0);
+            assert_eq!(node.free_histogram.len(), 14);
+            // erl_alloc_util.c:8087: slot = min(get_hist_slot(sz / (2*start)) + 1, width - 1) >= 1
+            assert_eq!(node.free_histogram[0], 0);
+            // Every allocator slot other than binary_alloc must be zero.
+            for ix in 0..ALLOCATOR_COUNT {
+                if ix != bin_ix {
+                    assert_eq!(node.alloc_count[ix], 0);
+                    assert_eq!(node.alloc_size[ix], 0);
+                }
+            }
+            let free_sum: usize = node.free_histogram.iter().sum();
+            let alloc_cnt = node.alloc_count[bin_ix];
+            let alloc_sz = node.alloc_size[bin_ix];
+            assert!(alloc_cnt + free_sum >= 1);
+            assert!(free_sum <= alloc_cnt + 1);
+            if free_sum == 0 && alloc_cnt == 1 && alloc_sz == node.carrier_size {
+                sbc_count += 1;
+            } else {
+                total_mbc_blocks += alloc_cnt;
+                total_free_blocks += free_sum;
+            }
+        }
+        assert_eq!(sbc_count, 3);
+        assert_eq!(total_mbc_blocks, kept.len());
+        assert!(
+            total_free_blocks >= 100,
+            "expected freed holes in MBC free histograms, got {total_free_blocks}"
+        );
+
+        // Abort mid-scan (`exiting = true`) unlinks dummy carrier cleanly.
+        let mut abort_cursor = BlockscanCursor::new(alloc.owner_address(), alloc.cpool_enabled());
+        assert!(alloc.blockscan_step_sweep_carriers(
+            &mut abort_cursor,
+            true,
+            false,
+            1024,
+            14,
+            &mut |_| {},
+        ));
+        while abort_cursor.next_op != Some(BlockscanOp::Finish) {
+            assert!(alloc.blockscan_step_sweep_carriers(
+                &mut abort_cursor,
+                true,
+                true,
+                1024,
+                14,
+                &mut |_| {},
+            ));
+        }
+        alloc.validate().unwrap();
+
+        for h in sbc_handles {
+            alloc.free(h).unwrap();
+        }
+        for h in kept {
             alloc.free(h).unwrap();
         }
     }

@@ -7,11 +7,11 @@ use crate::module::ModuleInstance;
 use crate::natives::bif::{
     bif_error, erts_bif_prep_error, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
-use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{Term, TermKind, exc, from_owned, global_atoms, size_object, to_owned};
+use arinsal_term::{Term, TermBuilder, TermKind, atoms, exc, size_object};
 use std::collections::BTreeMap;
 
 use arinsal_beamasm::ProcessHeader;
+use arinsal_beamops::{ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS};
 
 #[path = "erl_debugger/raw.rs"]
 mod raw;
@@ -241,75 +241,68 @@ pub(crate) extern "C" fn erts_debug_breakpoint_2(
     debug_breakpoint(p, pattern, enable).word()
 }
 
-fn integer(value: usize) -> O {
-    if let Ok(value) = i64::try_from(value) {
-        O::Int(value)
-    } else {
-        O::BigInt(arinsal_etf::BigInt::from(value))
-    }
+fn bool_term(value: bool) -> Term {
+    Term::atom(if value { atoms::TRUE } else { atoms::FALSE })
 }
 
-fn from_owned_term(p: &mut crate::CP<'_>, value: &O) -> Term {
-    from_owned(value, &mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .unwrap_or_else(|_| erts_bif_prep_error(p, exc::EXC_SYSTEM_LIMIT))
-}
-
-fn bool_term(value: bool) -> O {
-    O::Atom(if value { "true" } else { "false" }.into())
-}
-
-// Port of erts/emulator/beam/erl_debugger.c:87-99, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:69-79 (erl_debugger_instrumentations_0), OTP-29.1.1.
 fn instrumentation_map(p: &mut crate::CP<'_>) -> Term {
-    let value = O::Map(vec![(
-        O::Atom("line_breakpoint".into()),
-        bool_term(crate::trace_bp::line_breakpoints_instrumented()),
-    )]);
-    from_owned_term(p, &value)
+    let key = crate::atom_cache::put("line_breakpoint");
+    let value = bool_term(crate::trace_bp::line_breakpoints_instrumented());
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap)
+        .flatmap_from_sorted_arrays(&[key], &[value])
+        .expect("1-entry instrumentation map fits on process heap")
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:70-112, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:81-123 (erl_debugger_toggle_instrumentations_1),
+// OTP-29.1.1.
 fn toggle_instrumentations(p: &mut crate::CP<'_>, toggles: Term) -> Term {
     let _held = raw::debugger_rwlock();
     let mut line_breakpoints = crate::trace_bp::line_breakpoints_instrumented();
-    let Ok(owned) = to_owned(toggles) else {
+    let Ok(map_size) = arinsal_maps::size(toggles) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let O::Map(entries) = &owned else {
-        return erts_bif_prep_error(p, exc::EXC_BADARG);
-    };
-    for (key, value) in entries {
-        let (O::Atom(key), O::Atom(value)) = (key, value) else {
-            return erts_bif_prep_error(p, exc::EXC_BADARG);
-        };
-        if key != "line_breakpoint" || (value != "true" && value != "false") {
+    let mut count_ok = 0usize;
+    let key = crate::atom_cache::put("line_breakpoint");
+    if let Ok(Some(value)) = arinsal_maps::get(toggles, key) {
+        if value == Term::atom(atoms::TRUE) {
+            line_breakpoints = true;
+        } else if value == Term::atom(atoms::FALSE) {
+            line_breakpoints = false;
+        } else {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
-        line_breakpoints = value == "true";
+        count_ok += 1;
+    }
+    if count_ok != map_size {
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     crate::trace_bp::set_line_breakpoint_instrumentation(line_breakpoints);
-    Term::atom(arinsal_term::atoms::OK)
+    Term::atom(atoms::OK)
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:126-160, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:126-160 (erl_debugger_register_1), OTP-29.1.1.
 fn register(p: &mut crate::CP<'_>, term: Term) -> Term {
     let Some(pid) = Pid::from_term(term) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let held = raw::debugger_rwlock();
-    let result = if raw::debugger_pid().is_some_and(|old_pid| {
+    let (result_tag, result_val) = if raw::debugger_pid().is_some_and(|old_pid| {
         crate::erl_process::erts_scheduler_if_started()
             .is_some_and(|scheduler| scheduler.erts_proc_lookup(old_pid))
     }) {
-        O::Tuple(vec![
-            O::Atom("error".into()),
-            O::Atom("already_exists".into()),
-        ])
+        (
+            Term::atom(atoms::ERROR),
+            crate::atom_cache::put("already_exists"),
+        )
     } else {
         raw::set_debugger_pid(&held, Some(pid));
         let session = raw::advance_debugger_ref(&held);
-        O::Tuple(vec![O::Atom("ok".into()), O::Int(i64::from(session))])
+        (Term::atom(atoms::OK), Term::make_small(i64::from(session)))
     };
-    from_owned_term(p, &result)
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap).tuple2(result_tag, result_val)
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:163-188, OTP-29.1.1.
@@ -449,26 +442,24 @@ fn debug_bp_finisher(_ignored: *mut ()) {
     }
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:318-403, OTP-29.1.1.
-fn breakpoint(p: &mut crate::CP<'_>, module: Term, line: Term, enable: Term) -> Term {
-    let trap_args = [module, line, enable];
-    let Some(module) = atom_text(module) else {
+// Port of erts/emulator/beam/erl_debugger.c:318-403 (erl_debugger_breakpoint_3), OTP-29.1.1.
+fn breakpoint(p: &mut crate::CP<'_>, module: Term, line_term: Term, enable: Term) -> Term {
+    let trap_args = [module, line_term, enable];
+    let Some(module_atom) = module.as_atom() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(line_term) = line.as_small() else {
+    let Some(line_val) = line_term.as_small() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let line = line_term as i32;
+    let line = line_val as i32;
     if line <= 0 {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     let line = line as u32;
-    if enable != Term::atom(arinsal_term::atoms::TRUE)
-        && enable != Term::atom(arinsal_term::atoms::FALSE)
-    {
+    if enable != Term::atom(atoms::TRUE) && enable != Term::atom(atoms::FALSE) {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
-    let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
+    let enable = enable == Term::atom(atoms::TRUE);
     if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
         return erts_bif_yield_ret(
             p,
@@ -477,42 +468,38 @@ fn breakpoint(p: &mut crate::CP<'_>, module: Term, line: Term, enable: Term) -> 
         );
     }
     let release_on_error = crate::code_ix::release_code_mod_permission;
-    let Some(instance) = crate::module::erts_get_module(&module, erts_active_code_ix())
+    let Some(instance) = crate::module::erts_get_module(&module_atom, erts_active_code_ix())
         .and_then(crate::module::Module::curr)
     else {
         release_on_error();
-        return result_error(p, O::Tuple(vec![O::Atom("badkey".into()), O::Atom(module)]));
+        return result_error_pair(p, crate::atom_cache::put("badkey"), module);
     };
-    let header = instance.code();
-    let code = &header.module;
-    if !code.line_breakpoints_supported {
+    let native = instance.code().native();
+    let code_hdr = native.code_header();
+    let wanted = ERTS_DEBUGGER_ENABLED | ERTS_DEBUGGER_LINE_BREAKPOINTS;
+    if crate::code_ix::raw::code_header_debugger_flags(code_hdr) & wanted != wanted {
         release_on_error();
-        return result_error(
-            p,
-            O::Tuple(vec![O::Atom("unsupported".into()), O::Atom(module)]),
-        );
+        return result_error_pair(p, crate::atom_cache::put("unsupported"), module);
     }
-    if !code
-        .debug_line_points
-        .iter()
-        .any(|(_, candidate, _)| *candidate == line)
-    {
-        let appears_in_source = header.native().has_line(line);
+    let mut search_next_from = 0;
+    let mut found_at_least_once = false;
+    let first_target = loop {
+        let target =
+            crate::beam_ranges::erts_find_next_code_for_line(code_hdr, line, &mut search_next_from);
+        found_at_least_once |= target.is_some();
+        match target {
+            Some(target) if native.erts_is_line_breakpoint_code(target).is_none() => {}
+            target => break target,
+        }
+    };
+    if first_target.is_none() {
         release_on_error();
-        return result_error(
-            p,
-            O::Tuple(vec![
-                O::Atom(
-                    if appears_in_source {
-                        "unsupported"
-                    } else {
-                        "badkey"
-                    }
-                    .into(),
-                ),
-                O::Int(line_term),
-            ]),
-        );
+        let error_type = crate::atom_cache::put(if found_at_least_once {
+            "unsupported"
+        } else {
+            "badkey"
+        });
+        return result_error_pair(p, error_type, line_term);
     }
     FINISH_LINE_BP.with_pending(|inner| {
         inner.process = Some(p.proc_ptr().erts_proc_inc_refc());
@@ -527,135 +514,189 @@ fn breakpoint(p: &mut crate::CP<'_>, module: Term, line: Term, enable: Term) -> 
         std::ptr::null_mut(),
     );
     crate::suspend::suspend_self(p);
-    yield_return(p, Term::atom(arinsal_term::atoms::OK))
+    yield_return(p, Term::atom(atoms::OK))
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:447-555, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:447-616 (erl_debugger_breakpoints_1,
+// erl_debugger_breakpoints_3, build_breakpoints_info_for_fun), OTP-29.1.1.
 fn breakpoints(p: &mut crate::CP<'_>, module_term: Term, function: Option<(Term, Term)>) -> Term {
-    let Some(module_name) = atom_text(module_term) else {
+    let Some(module_atom) = module_term.as_atom() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let function = match function {
-        Some((function, arity)) => match (atom_text(function), arity.as_small()) {
-            (Some(function), Some(arity)) => Some((function, arity)),
+        Some((func_term, arity_term)) => match (func_term.as_atom(), arity_term.as_small()) {
+            (Some(func_atom), Some(arity)) => Some((func_term, func_atom, arity_term, arity)),
             _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
         },
         None => None,
     };
-    let Some(instance) = crate::module::erts_get_module(&module_name, erts_active_code_ix())
+    let Some(instance) = crate::module::erts_get_module(&module_atom, erts_active_code_ix())
         .and_then(crate::module::Module::curr)
     else {
         return if function.is_some() {
-            result_error(
-                p,
-                O::Tuple(vec![O::Atom("badkey".into()), O::Atom(module_name)]),
-            )
+            result_error_pair(p, crate::atom_cache::put("badkey"), module_term)
         } else {
-            result_error(p, O::Atom("badkey".into()))
+            result_error(p, crate::atom_cache::put("badkey"))
         };
     };
-    let header = instance.code();
-    let code = &header.module;
-    if let Some((function, arity)) = function {
-        let Some((start, _, _)) = code
-            .functions
-            .iter()
-            .find(|(_, name, a)| name == &function && i64::from(*a) == arity)
+    let native = instance.code().native();
+    let code_hdr = native.code_header();
+    let num_functions = crate::code_ix::raw::code_header_num_functions(code_hdr);
+    let function_of = |fun_idx: usize| {
+        let mfa = crate::code_ix::raw::code_header_function_mfa(code_hdr, fun_idx);
+        (Term::from_immed_word(mfa.function), mfa.arity as i64)
+    };
+    if let Some((func_term, _, arity_term, arity)) = function {
+        let Some(fun_idx) =
+            (0..num_functions).find(|&fun_idx| function_of(fun_idx) == (Some(func_term), arity))
         else {
-            return result_error(
-                p,
-                O::Tuple(vec![
-                    O::Atom("badkey".into()),
-                    O::Tuple(vec![O::Atom(function), O::Int(arity)]),
-                ]),
-            );
+            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+            let mut builder = TermBuilder::new(&mut heap);
+            let badkey_source = builder.tuple2(func_term, arity_term);
+            let reason = builder.tuple2(crate::atom_cache::put("badkey"), badkey_source);
+            return builder.tuple2(Term::atom(atoms::ERROR), reason);
         };
-        let lines = line_map(header, *start);
-        return from_owned_term(p, &O::Tuple(vec![O::Atom("ok".into()), lines]));
+        let lines = build_breakpoints_info_for_fun(p, native, fun_idx);
+        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+        return TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::OK), lines);
     }
-    let mut functions = Vec::new();
-    for (index, (start, name, arity)) in code.functions.iter().enumerate() {
-        let end = code
-            .functions
-            .get(index + 1)
-            .map_or(code_end(code), |next| next.0);
-        let lines = code
-            .debug_line_points
-            .iter()
-            .filter(|(ip, _, _)| *ip >= *start && *ip < end)
-            .map(|(_, line, _)| {
-                (
-                    *line,
-                    bool_term(header.native().line_breakpoint_enabled(*line)),
-                )
-            })
-            .collect::<BTreeMap<_, _>>()
-            .into_iter()
-            .map(|(line, enabled)| (O::Int(i64::from(line)), enabled))
-            .collect();
-        functions.push((
-            O::Tuple(vec![O::Atom((*name).to_owned()), O::Int(i64::from(*arity))]),
-            O::Map(lines),
-        ));
-    }
-    from_owned_term(p, &O::Tuple(vec![O::Atom("ok".into()), O::Map(functions)]))
-}
-
-/// End of the last function's range: the slot numbering of `Module::finish_native` (two per
-/// function).
-fn code_end(code: &arinsal_loader::Module) -> usize {
-    2 * code.functions.len()
-}
-
-fn line_map(header: &crate::load::CodeHeader, start: usize) -> O {
-    let code = &header.module;
-    let end = code
-        .functions
-        .iter()
-        .find(|(candidate, _, _)| *candidate > start)
-        .map_or(code_end(code), |next| next.0);
-    let lines = code
-        .debug_line_points
-        .iter()
-        .filter(|(ip, _, _)| *ip >= start && *ip < end)
-        .map(|(_, line, _)| {
-            (
-                *line,
-                bool_term(header.native().line_breakpoint_enabled(*line)),
+    let mut functions = Vec::with_capacity(num_functions);
+    for fun_idx in 0..num_functions {
+        let (name, arity) = function_of(fun_idx);
+        let lines = build_breakpoints_info_for_fun(p, native, fun_idx);
+        let fun_key = {
+            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+            TermBuilder::new(&mut heap).tuple2(
+                name.expect("code header MFA function is an atom"),
+                Term::make_small(arity),
             )
-        })
-        .collect::<BTreeMap<_, _>>()
+        };
+        functions.push((fun_key, lines));
+    }
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let mut builder = TermBuilder::new(&mut heap);
+    let result = builder
+        .flatmap_from_pairs(&functions)
+        .expect("breakpoints map fits on process heap");
+    builder.tuple2(Term::atom(atoms::OK), result)
+}
+
+/// The lines of function `fun_idx` with a line breakpoint site, each with whether it is
+/// enabled.
+// Port of erts/emulator/beam/erl_debugger.c:570-616 (build_breakpoints_info_for_fun),
+// OTP-29.1.1.
+fn build_breakpoints_info_for_fun(
+    p: &mut crate::CP<'_>,
+    native: &crate::beamasm_integration::CompiledVersion,
+    fun_idx: usize,
+) -> Term {
+    let mut fun_lines = BTreeMap::new();
+    let lt = crate::code_ix::raw::code_header_line_table(native.code_header());
+    if lt != 0 {
+        let (fun_line_starts, loc_tab_idx) =
+            crate::code_ix::raw::line_tab_function_items(lt, fun_idx);
+        let next_fun_start = fun_line_starts[fun_line_starts.len() - 1];
+        for (fun_line, &start) in fun_line_starts.iter().enumerate() {
+            if start >= next_fun_start {
+                break;
+            }
+            let loc = crate::code_ix::raw::line_tab_loc(lt, loc_tab_idx + fun_line);
+            if loc == crate::beam_ranges::LINE_INVALID_LOCATION {
+                continue;
+            }
+            let line = crate::beam_ranges::loc_line(loc);
+            let Some(enabled) = native.erts_is_line_breakpoint_code(start) else {
+                continue;
+            };
+            let previous = fun_lines.insert(line, enabled);
+            debug_assert!(previous.is_none_or(|previous| previous == enabled));
+        }
+    }
+    let pairs: Vec<(Term, Term)> = fun_lines
         .into_iter()
-        .map(|(line, enabled)| (O::Int(i64::from(line)), enabled))
+        .map(|(line, enabled)| (Term::make_small(i64::from(line)), bool_term(enabled)))
         .collect();
-    O::Map(lines)
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap)
+        .flatmap_from_pairs(&pairs)
+        .expect("line breakpoints map fits on process heap")
 }
 
-fn result_error(p: &mut crate::CP<'_>, reason: O) -> Term {
-    from_owned_term(p, &O::Tuple(vec![O::Atom("error".into()), reason]))
+fn result_error(p: &mut crate::CP<'_>, reason: Term) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap).tuple2(Term::atom(atoms::ERROR), reason)
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:625-714, OTP-29.1.1.
+fn result_error_pair(p: &mut crate::CP<'_>, error_type: Term, error_source: Term) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let mut builder = TermBuilder::new(&mut heap);
+    let inner = builder.tuple2(error_type, error_source);
+    builder.tuple2(Term::atom(atoms::ERROR), inner)
+}
+
+struct StackFrameSpan {
+    address: usize,
+    is_return: bool,
+    slot_start: usize,
+    slot_end: usize,
+}
+
+// Port of erts/emulator/beam/erl_debugger.c:754-855 (erl_debugger_stack_frames_2), OTP-29.1.1.
 fn stack_frames(p: &mut crate::CP<'_>, pid_term: Term, max_size: Term) -> Term {
     let (Some(pid), Some(max_size)) = (inspect_pid(p.process(), pid_term), nonnegative(max_size))
     else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(frames) =
-        crate::process::inspect_suspended(pid, |target| inspect_frames(target, max_size))
-    else {
-        return Term::atom(arinsal_term::atoms::RUNNING);
+    let Some(result) = crate::process::inspect_suspended(pid, |target| {
+        let (frames, reached_exit) = collect_stack_frames(target);
+        let am_code = crate::atom_cache::put("code");
+        let am_slots = crate::atom_cache::put("slots");
+        let mut result = Term::NIL;
+        let mut frame_no = 0i64;
+        if !reached_exit {
+            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+            let mut builder = TermBuilder::new(&mut heap);
+            let frame_info_map = builder
+                .flatmap_from_pairs(&[(am_code, Term::make_small(1)), (am_slots, Term::NIL)])
+                .expect("frame info map fits on process heap");
+            let this_frame = builder.tuple3(
+                Term::make_small(frame_no),
+                crate::atom_cache::put("<terminate process normally>"),
+                frame_info_map,
+            );
+            result = builder.cons(this_frame, result);
+            frame_no += 1;
+        }
+        for frame in frames.iter().rev() {
+            let mut slots = Term::NIL;
+            for slot_index in (frame.slot_start..frame.slot_end).rev() {
+                let word = target
+                    .stack_get(slot_index)
+                    .expect("stack slot index within frame span");
+                let slot_term = build_stack_slot(p, word, max_size);
+                let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+                slots = TermBuilder::new(&mut heap).cons(slot_term, slots);
+            }
+            let info = stack_frame_fun_info(p, frame.address, Some(target), frame.is_return);
+            let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+            let mut builder = TermBuilder::new(&mut heap);
+            let code_term = builder.int_from_u64(frame.address as u64);
+            let frame_info_map = builder
+                .flatmap_from_pairs(&[(am_code, code_term), (am_slots, slots)])
+                .expect("frame info map fits on process heap");
+            let this_frame = builder.tuple3(Term::make_small(frame_no), info, frame_info_map);
+            result = builder.cons(this_frame, result);
+            frame_no += 1;
+        }
+        result
+    }) else {
+        return Term::atom(atoms::RUNNING);
     };
-    from_owned_term(
-        p,
-        &O::List {
-            elems: frames,
-            tail: Box::new(O::Nil),
-        },
-    )
+    result
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:716-804, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:858-949 (erl_debugger_peek_stack_frame_slot_4),
+// OTP-29.1.1.
 fn peek_stack_frame_slot(
     p: &mut crate::CP<'_>,
     pid_term: Term,
@@ -671,33 +712,39 @@ fn peek_stack_frame_slot(
     ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(value) = crate::process::inspect_suspended(pid, |target| {
-        inspect_frames(target, max_size)
-            .iter()
-            .find(|frame_info| frame_number(frame_info) == Some(frame))
-            .and_then(|frame| frame_slots(frame).get(slot).cloned())
+    let Some(result) = crate::process::inspect_suspended(pid, |target| {
+        let (frames, reached_exit) = collect_stack_frames(target);
+        let total = frames.len() + usize::from(!reached_exit);
+        if frame >= total || (!reached_exit && frame == 0) {
+            return Term::atom(atoms::UNDEFINED);
+        }
+        let span = &frames[total - 1 - frame];
+        if slot >= span.slot_end - span.slot_start {
+            return Term::atom(atoms::UNDEFINED);
+        }
+        let word = target
+            .stack_get(span.slot_start + slot)
+            .expect("stack slot index within frame span");
+        build_stack_slot(p, word, max_size)
     }) else {
-        return Term::atom(arinsal_term::atoms::RUNNING);
+        return Term::atom(atoms::RUNNING);
     };
-    match value {
-        Some(value) => from_owned_term(p, &value),
-        None => Term::atom(arinsal_term::atoms::UNDEFINED),
-    }
+    result
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:807-831, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:951-973 (erl_debugger_xregs_count_1), OTP-29.1.1.
 fn xregs_count(p: &mut crate::CP<'_>, pid_term: Term) -> Term {
     let Some(pid) = inspect_pid(p.process(), pid_term) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let Some(count) = crate::process::inspect_suspended(pid, crate::process::switched_out_live)
     else {
-        return Term::atom(arinsal_term::atoms::RUNNING);
+        return Term::atom(atoms::RUNNING);
     };
     Term::small(count as i64).unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:833-900, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:975-1023 (erl_debugger_peek_xreg_3), OTP-29.1.1.
 fn peek_xreg(
     p: &mut crate::CP<'_>,
     pid_term: Term,
@@ -711,17 +758,16 @@ fn peek_xreg(
     ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(value) = crate::process::inspect_suspended(pid, |target| {
-        (register < crate::process::switched_out_live(target))
-            .then(|| target.arg_reg()[register])
-            .map(|term| limit_term(term, max_size))
+    let Some(result) = crate::process::inspect_suspended(pid, |target| {
+        if register >= crate::process::switched_out_live(target) {
+            Term::atom(atoms::UNDEFINED)
+        } else {
+            make_value_or_too_large_tuple(p, target.arg_reg()[register], max_size)
+        }
     }) else {
-        return Term::atom(arinsal_term::atoms::RUNNING);
+        return Term::atom(atoms::RUNNING);
     };
-    match value {
-        Some(value) => from_owned_term(p, &value),
-        None => Term::atom(arinsal_term::atoms::UNDEFINED),
-    }
+    result
 }
 
 fn inspect_pid(process: &Process, term: Term) -> Option<Pid> {
@@ -738,8 +784,7 @@ fn nonnegative(term: Term) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:754-855 (erl_debugger_stack_frames_2), OTP-29.1.1.
-fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
+fn collect_stack_frames(process: &Process) -> (Vec<StackFrameSpan>, bool) {
     let mut frames = Vec::new();
     // erts `c_p->i`.
     let mut current = process
@@ -748,8 +793,9 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
         .unwrap_or(0);
     // Only the top frame, the current pc, is not a return address.
     let mut current_is_return = false;
-    let mut slots = Vec::new();
-    let mut stack_index = 0;
+    let mut slot_start = 0usize;
+    let mut slot_end = 0usize;
+    let mut stack_index = 0usize;
     // The bottom frame's return address is `beam_normal_exit` (erl_create_process).
     let mut reached_exit = false;
     while let Some(word) = process.stack_get(stack_index) {
@@ -767,66 +813,65 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
             }
             let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
             reached_exit |= normal_exit;
-            push_frame(process, &mut frames, current, &slots, current_is_return);
-            slots.clear();
+            frames.push(StackFrameSpan {
+                address: current,
+                is_return: current_is_return,
+                slot_start,
+                slot_end,
+            });
+            slot_start = stack_index;
+            slot_end = stack_index;
             current = raw;
             current_is_return = true;
             continue;
         }
-        if let Some(handler) = crate::stacktrace::native_catch_address(word) {
-            slots.push(O::Tuple(vec![
-                O::Atom("catch".into()),
-                function_info_native(handler, false),
-            ]));
-            continue;
-        }
-        slots.push(limit_term(word, max_size));
+        slot_end = stack_index;
     }
-    push_frame(process, &mut frames, current, &slots, current_is_return);
-    if reached_exit {
-        renumber_frames(&mut frames);
-        return frames;
-    }
-    frames.push(O::Tuple(vec![
-        O::Int(-1),
-        O::Atom("<terminate process normally>".into()),
-        O::Map(vec![
-            (O::Atom("code".into()), integer(1)),
-            (
-                O::Atom("slots".into()),
-                O::List {
-                    elems: Vec::new(),
-                    tail: Box::new(O::Nil),
-                },
-            ),
-        ]),
-    ]));
-    renumber_frames(&mut frames);
-    frames
+    frames.push(StackFrameSpan {
+        address: current,
+        is_return: current_is_return,
+        slot_start,
+        slot_end,
+    });
+    (frames, reached_exit)
 }
 
-/// erts numbers frames from the bottom of the stack.
-fn renumber_frames(frames: &mut [O]) {
-    let frame_count = frames.len();
-    for (position, frame) in frames.iter_mut().enumerate() {
-        if let O::Tuple(fields) = frame {
-            fields[0] = O::Int((frame_count - position - 1) as i64);
-        }
+fn build_stack_slot(p: &mut crate::CP<'_>, word: Term, max_size: usize) -> Term {
+    if let Some(handler) = crate::stacktrace::native_catch_address(word) {
+        make_catch_tuple(p, handler)
+    } else {
+        make_value_or_too_large_tuple(p, word, max_size)
     }
 }
 
 /// Function info of a native pc; a return address is moved back into its call instruction.
 // Port of erts/emulator/beam/erl_debugger.c:660-716 (stack_frame_fun_info), OTP-29.1.1.
-fn function_info_native(address: usize, is_return_address: bool) -> O {
+fn stack_frame_fun_info(
+    p: &mut crate::CP<'_>,
+    address: usize,
+    rp: Option<&Process>,
+    is_return_address: bool,
+) -> Term {
+    if !is_return_address
+        && address == crate::beam_jit_main::beam_run_process().addr()
+        && let Some(target) = rp
+    {
+        let mut fi = std::mem::MaybeUninit::uninit();
+        let current = target.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+        return fun_info_term(
+            p,
+            crate::beam_ranges::erts_set_current_function(&mut fi, current),
+        );
+    }
     if address == crate::beam_jit_main::beam_normal_exit().addr() {
         // Port of erts/emulator/beam/erl_process.c:14938-14953
         // (erts_internal_fun_description_from_pc), OTP-29.1.1.
-        return O::Atom("<terminate process normally>".into());
+        return crate::atom_cache::put("<terminate process normally>");
     }
     if is_return_address && address == crate::beam_jit_main::beam_i_line_breakpoint_cleanup().addr()
     {
         // Port of erts/emulator/beam/erl_process.c:14945-14946, OTP-29.1.1.
-        return O::Atom("<breakpoint>".into());
+        return crate::atom_cache::put("<breakpoint>");
     }
     let lookup = if is_return_address {
         address.wrapping_sub(1)
@@ -834,124 +879,82 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
         address
     };
     let mut fi = std::mem::MaybeUninit::uninit();
-    fun_info(crate::beam_ranges::erts_lookup_function_info(
-        &mut fi, lookup, true,
-    ))
+    fun_info_term(
+        p,
+        crate::beam_ranges::erts_lookup_function_info(&mut fi, lookup, true),
+    )
 }
 
 /// The `function`/`line` map of `fi`, or the description of a pc of no function.
 // Port of erts/emulator/beam/erl_debugger.c:697-716 (stack_frame_fun_info), OTP-29.1.1.
-fn fun_info(fi: &crate::beam_ranges::FunctionInfo) -> O {
+fn fun_info_term(p: &mut crate::CP<'_>, fi: &crate::beam_ranges::FunctionInfo) -> Term {
     if !fi.present() {
-        return O::Atom("unknown function".into());
+        return crate::atom_cache::put("unknown function");
     }
-    let (module, function, arity) = crate::native_bridge::mfa_names(fi.mfa());
-    O::Map(vec![
-        (
-            O::Atom("function".into()),
-            O::Tuple(vec![
-                O::Atom(module.to_owned()),
-                O::Atom(function.to_owned()),
-                O::Int(arity as i64),
-            ]),
-        ),
-        (
-            O::Atom("line".into()),
-            if fi.loc() == crate::beam_ranges::LINE_INVALID_LOCATION {
-                O::Atom("undefined".into())
-            } else {
-                O::Int(i64::from(crate::beam_ranges::loc_line(fi.loc())))
-            },
-        ),
-    ])
-}
-
-fn push_frame(
-    process: &Process,
-    frames: &mut Vec<O>,
-    address: usize,
-    slots: &[O],
-    return_address: bool,
-) {
-    // erl_debugger.c stack_frame_fun_info: the current pc `beam_run_process` (a process
-    // parked by `hibernate/3`) is the function in `rp->current`, without a location.
-    let info = if !return_address && address == crate::beam_jit_main::beam_run_process().addr() {
-        let mut fi = std::mem::MaybeUninit::uninit();
-        let current = process.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
-        fun_info(crate::beam_ranges::erts_set_current_function(
-            &mut fi, current,
-        ))
+    let mfa = fi.mfa();
+    let module = Term::from_immed_word(mfa.module).expect("mfa module atom");
+    let function = Term::from_immed_word(mfa.function).expect("mfa function atom");
+    let arity = Term::make_small(mfa.arity as i64);
+    let line = if fi.loc() == crate::beam_ranges::LINE_INVALID_LOCATION {
+        Term::atom(atoms::UNDEFINED)
     } else {
-        function_info_native(address, return_address)
+        Term::make_small(i64::from(crate::beam_ranges::loc_line(fi.loc())))
     };
-    frames.push(O::Tuple(vec![
-        O::Int(-1),
-        info,
-        O::Map(vec![
-            (O::Atom("code".into()), integer(address)),
-            (
-                O::Atom("slots".into()),
-                O::List {
-                    elems: slots.to_vec(),
-                    tail: Box::new(O::Nil),
-                },
-            ),
-        ]),
-    ]));
-}
-
-fn frame_slots(frame: &O) -> Vec<O> {
-    let O::Tuple(fields) = frame else {
-        return Vec::new();
-    };
-    let Some(O::Map(fields)) = fields.get(2) else {
-        return Vec::new();
-    };
-    let Some((_, O::List { elems, .. })) = fields
-        .iter()
-        .find(|(key, _)| *key == O::Atom("slots".into()))
-    else {
-        return Vec::new();
-    };
-    elems.clone()
-}
-
-fn frame_number(frame: &O) -> Option<usize> {
-    let O::Tuple(fields) = frame else {
-        return None;
-    };
-    match fields.first()? {
-        O::Int(value) => usize::try_from(*value).ok(),
-        _ => None,
-    }
-}
-
-fn limit_term(term: Term, max_size: usize) -> O {
-    let size = size_object(term);
-    if size > max_size {
-        O::Tuple(vec![O::Atom("too_large".into()), integer(size)])
-    } else {
-        O::Tuple(vec![
-            O::Atom("value".into()),
-            to_owned(term).unwrap_or(O::Atom("undefined".into())),
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let mut builder = TermBuilder::new(&mut heap);
+    let mfa_tuple = builder.tuple3(module, function, arity);
+    builder
+        .flatmap_from_pairs(&[
+            (crate::atom_cache::put("function"), mfa_tuple),
+            (crate::atom_cache::put("line"), line),
         ])
+        .expect("fun_info map fits on process heap")
+}
+
+// Port of erts/emulator/beam/erl_debugger.c:718-731 (make_value_or_too_large_tuple), OTP-29.1.1.
+fn make_value_or_too_large_tuple(p: &mut crate::CP<'_>, val: Term, max_size: usize) -> Term {
+    let size = size_object(val);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let mut builder = TermBuilder::new(&mut heap);
+    if size <= max_size {
+        let copy = if size == 0 {
+            val
+        } else {
+            builder.copy_struct(val, size)
+        };
+        builder.tuple2(crate::atom_cache::put("value"), copy)
+    } else {
+        let size_term = builder.int_from_u64(size as u64);
+        builder.tuple2(crate::atom_cache::put("too_large"), size_term)
     }
 }
 
-// Port of erts/emulator/beam/erl_debugger.c:418-444, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_debugger.c:733-743 (make_catch_tuple), OTP-29.1.1.
+fn make_catch_tuple(p: &mut crate::CP<'_>, catch_addr: usize) -> Term {
+    let info = stack_frame_fun_info(p, catch_addr, None, false);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap).tuple2(crate::atom_cache::put("catch"), info)
+}
+
+// Port of erts/emulator/beam/erl_debugger.c:418-444 (erts_internal_notify_breakpoint_hit_3),
+// OTP-29.1.1.
 fn notify_breakpoint_hit(p: &mut crate::CP<'_>, mfa: Term, line: Term, resume: Term) -> Term {
     if !crate::trace_bp::debugger_supported() {
         return erts_bif_prep_error(p, exc::EXC_UNDEF);
     }
-    let Ok(owned_mfa) = to_owned(mfa) else {
+    if arinsal_term::erl_term::tuple_arity(mfa) != Some(3) {
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
+    }
+    let (Some(m), Some(f), Some(a)) = (
+        arinsal_term::erl_term::tuple_element(mfa, 0),
+        arinsal_term::erl_term::tuple_element(mfa, 1),
+        arinsal_term::erl_term::tuple_element(mfa, 2),
+    ) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let O::Tuple(fields) = &owned_mfa else {
+    if m.as_atom().is_none() || f.as_atom().is_none() || a.as_small().is_none() {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
-    };
-    let [O::Atom(module), O::Atom(function), O::Int(arity)] = fields.as_slice() else {
-        return erts_bif_prep_error(p, exc::EXC_BADARG);
-    };
+    }
     if !matches!(resume.classify(), TermKind::Fun)
         || crate::raw::beam_common_ffi::fun_ref(resume)
             .is_none_or(|_| resume.fun_arity() != Some(0))
@@ -964,55 +967,70 @@ fn notify_breakpoint_hit(p: &mut crate::CP<'_>, mfa: Term, line: Term, resume: T
         .self_pid()
         .expect("a debugger BIF runs on a process");
     if raw::debugger_pid() == Some(caller) {
-        return Term::atom(arinsal_term::atoms::ABORT);
+        return Term::atom(atoms::ABORT);
     }
     let Some(pid) = caller.to_term() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let (Ok(owned_pid), Ok(owned_resume)) = (to_owned(pid), to_owned(resume)) else {
-        return erts_bif_prep_error(p, exc::EXC_BADARG);
+    let bp_event = {
+        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+        TermBuilder::new(&mut heap).tuple5(
+            crate::atom_cache::put("breakpoint"),
+            pid,
+            mfa,
+            line,
+            resume,
+        )
     };
-    let event = O::Tuple(vec![
-        O::Atom("breakpoint".into()),
-        owned_pid,
-        O::Tuple(vec![
-            O::Atom(module.clone()),
-            O::Atom(function.clone()),
-            O::Int(*arity),
-        ]),
-        O::Int(line.as_small().unwrap()),
-        owned_resume,
-    ]);
-    // Port of erts/emulator/beam/erl_debugger.c (erts_send_debugger_event), OTP-29.1.1.
+    if !erts_send_debugger_event(p, bp_event) {
+        return Term::atom(atoms::NOPROC);
+    }
+    Term::atom(atoms::OK)
+}
+
+// Port of erts/emulator/beam/erl_debugger.c:210-255 (erts_send_debugger_event), OTP-29.1.1.
+fn erts_send_debugger_event(p: &mut crate::CP<'_>, event: Term) -> bool {
     let _held = raw::debugger_rlock();
     let Some(debugger) = raw::debugger_pid() else {
-        return Term::atom(arinsal_term::atoms::NOPROC);
+        return false;
     };
     let scheduler = crate::erl_process::erts_scheduler();
-    if !scheduler.erts_proc_lookup(debugger) {
-        return Term::atom(arinsal_term::atoms::NOPROC);
-    }
-    let envelope = O::Tuple(vec![
-        O::Atom("debugger_event".into()),
-        O::Int(i64::from(raw::debugger_ref())),
-        event,
-    ]);
-    let message = from_owned_term(p, &envelope);
-    if message.is_non_value() {
-        return message;
-    }
-    // erts_send_debugger_event queues from the debugger with an undefined token.
-    let message = crate::process::Message::copy_from(message).expect("debugger event copies");
-    let _ = scheduler.send(debugger, debugger, message);
-    Term::atom(arinsal_term::atoms::OK)
+    let Some(debugger_proc) = scheduler.erts_proc_lookup_ref(debugger) else {
+        return false;
+    };
+    let debugger_term = Term::from(debugger);
+    let current = (p.process().self_pid() == Some(debugger)).then(|| p.as_non_null().as_ptr());
+    let event_sz = size_object(event);
+    let debugger_ref = Term::make_small(i64::from(raw::debugger_ref()));
+    let am_debugger_event = crate::atom_cache::put("debugger_event");
+    crate::process::Message::alloc_message_heap(
+        &debugger_proc,
+        current,
+        debugger_term,
+        4 + event_sz,
+        |hp| {
+            let mut builder = TermBuilder::new(hp);
+            let event_copy = if event_sz == 0 {
+                event
+            } else {
+                builder.copy_struct(event, event_sz)
+            };
+            builder.tuple3(am_debugger_event, debugger_ref, event_copy)
+        },
+        |mut node, locks| {
+            // erts_send_debugger_event sets ERL_MESSAGE_TOKEN(mp) = am_undefined.
+            node.message_words_mut()
+                .set_token(Term::atom(atoms::UNDEFINED));
+            let _ = scheduler.erts_queue_message(&debugger_proc, locks, node);
+        },
+    );
+    true
 }
 
 // Port of erts/emulator/beam/beam_debug.c:269-335, OTP-29.1.1.
 fn debug_breakpoint(p: &mut crate::CP<'_>, pattern: Term, enable: Term) -> Term {
     let trap_args = [pattern, enable];
-    if enable != Term::atom(arinsal_term::atoms::TRUE)
-        && enable != Term::atom(arinsal_term::atoms::FALSE)
-    {
+    if enable != Term::atom(atoms::TRUE) && enable != Term::atom(atoms::FALSE) {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     let Some((mfa, specified)) = crate::trace_bp::get_bp_mfa(pattern) else {
@@ -1023,7 +1041,7 @@ fn debug_breakpoint(p: &mut crate::CP<'_>, pattern: Term, enable: Term) -> Term 
     }
     let functions = crate::trace_bp::erts_bp_match_functions(&mfa, specified, true);
     let matches = functions.len();
-    let enabled = enable == Term::atom(arinsal_term::atoms::TRUE);
+    let enabled = enable == Term::atom(atoms::TRUE);
     crate::trace_bp::stage_debug_breakpoints(&functions, enabled);
     let Some(result) = Term::small(matches as i64) else {
         crate::code_ix::release_code_mod_permission();
@@ -1042,10 +1060,4 @@ fn debug_breakpoint(p: &mut crate::CP<'_>, pattern: Term, enable: Term) -> Term 
     );
     crate::suspend::suspend_self(p);
     yield_return(p, result)
-}
-
-fn atom_text(term: Term) -> Option<String> {
-    global_atoms()
-        .text(term.as_atom()?)
-        .map(|text| text.to_string())
 }

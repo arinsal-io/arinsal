@@ -8,8 +8,8 @@ use crate::trace::ErtsTraceSession;
 use crate::trace::raw::SessionPointer;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{ErtsCodeMfa, Term};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 mod raw;
 pub(crate) use raw::GenericBp;
@@ -46,6 +46,20 @@ pub(crate) struct TracePatternFlags {
     pub(crate) call_count: bool,
     pub(crate) call_time: bool,
     pub(crate) call_memory: bool,
+}
+
+impl TracePatternFlags {
+    /// `erts_trace_pattern_flags_off`.
+    pub(crate) const fn off() -> Self {
+        Self {
+            breakpoint: false,
+            local: false,
+            meta: false,
+            call_count: false,
+            call_time: false,
+            call_memory: false,
+        }
+    }
 }
 
 /// A function matched by a trace pattern (erts BpFunction).
@@ -193,23 +207,24 @@ impl MatchSpec {
 /// The mutable tracer held by one function's meta breakpoint data.
 // Port of erts/emulator/beam/beam_bp.h (BpMetaTracer), OTP-29.1.1.
 pub(crate) struct MetaTracer {
-    tracer: Mutex<crate::trace::Tracer>,
+    tracer: crate::trace::AtomicErtsTracer,
 }
 
 impl MetaTracer {
-    pub(crate) fn tracer(&self) -> crate::trace::Tracer {
-        self.tracer.lock().unwrap().clone()
+    /// The tracer word, valid until this thread's next thread progress.
+    pub(crate) fn tracer(&self) -> arinsal_term::Term {
+        self.tracer.load()
     }
 
-    /// The tracer module asked to remove the tracer (`am_remove`), or it is gone.
-    pub(crate) fn clear(&self) {
-        *self.tracer.lock().unwrap() = crate::trace::Tracer::Default;
+    /// The tracer module asked to remove the tracer `old` (`am_remove`), or it is gone.
+    pub(crate) fn clear(&self, old: arinsal_term::Term) {
+        self.tracer.clear(old);
     }
 }
 
-fn new_meta_tracer(tracer: crate::trace::Tracer) -> Arc<MetaTracer> {
+fn new_meta_tracer(tracer: crate::trace::ErtsTracer) -> Arc<MetaTracer> {
     Arc::new(MetaTracer {
-        tracer: Mutex::new(tracer),
+        tracer: crate::trace::AtomicErtsTracer::new(tracer),
     })
 }
 
@@ -475,7 +490,7 @@ fn set_function_break(
     match_spec: Option<&Arc<MatchSpec>>,
     break_flags: u32,
     count_op: BreakOp,
-    tracer: Option<&crate::trace::Tracer>,
+    tracer: Option<&crate::trace::ErtsTracer>,
 ) {
     let ix = erts_staging_bp_ix();
     let session = SessionPointer::from_ref(session);
@@ -704,7 +719,7 @@ pub(crate) fn stage_trace_pattern(
     meta_match_spec: Option<&Arc<MatchSpec>>,
     on: BreakOp,
     flags: TracePatternFlags,
-    meta_tracer: &crate::trace::Tracer,
+    meta_tracer: &crate::trace::ErtsTracer,
 ) {
     // First the code breakpoints ("local" tracing), each in the staging slot of the matched
     // function's own chain.
@@ -859,7 +874,7 @@ pub(crate) struct FunctionInfo {
     pub(crate) got: u32,
     pub(crate) local_ms: Option<OwnedTerm>,
     pub(crate) meta_ms: Option<OwnedTerm>,
-    pub(crate) meta: crate::trace::Tracer,
+    pub(crate) meta: crate::trace::ErtsTracer,
     pub(crate) count: u64,
     /// `(pid, count, nanoseconds)` per process, when call_time is set.
     pub(crate) time: Option<Vec<(Pid, i64, i64)>>,
@@ -998,7 +1013,7 @@ pub(crate) fn function_info(
         meta: bp
             .meta_tracer
             .as_ref()
-            .map(|meta| meta.tracer())
+            .map(|meta| crate::trace::ErtsTracer::new(meta.tracer()))
             .unwrap_or_default(),
         count: bp
             .count
@@ -1037,13 +1052,25 @@ fn sum_all_session_flags(code_info: usize) -> u32 {
 /// is loaded.
 // Port of erts/emulator/beam/erl_bif_trace.c:2523-2603 (change_on_load_trace_pattern) and
 // erts/emulator/beam/erl_trace.h (ErtsTraceSession on_load_* fields), OTP-29.1.1.
-#[derive(Clone, Default)]
 pub(crate) struct OnLoadPattern {
     pub is_on: bool,
     pub flags: TracePatternFlags,
     pub match_spec: Option<Arc<MatchSpec>>,
     pub meta_match_spec: Option<Arc<MatchSpec>>,
-    pub meta_tracer: crate::trace::Tracer,
+    pub meta_tracer: crate::trace::ErtsTracer,
+}
+
+impl OnLoadPattern {
+    /// The fields of a session without an `on_load` pattern.
+    pub(crate) const fn off() -> Self {
+        Self {
+            is_on: false,
+            flags: TracePatternFlags::off(),
+            match_spec: None,
+            meta_match_spec: None,
+            meta_tracer: crate::trace::ErtsTracer::nil(),
+        }
+    }
 }
 
 /// Apply `trace_pattern(on_load, ...)` to a session.
@@ -1052,84 +1079,66 @@ pub(crate) fn change_on_load(
     on: BreakOp,
     mut flags: TracePatternFlags,
     match_spec: Option<Arc<MatchSpec>>,
-    meta_tracer: &crate::trace::Tracer,
+    meta_tracer: &crate::trace::ErtsTracer,
 ) {
-    let mut s = session.get().on_load.write().unwrap();
-    if flags.local || !flags.breakpoint {
-        s.match_spec = match_spec.clone();
-    }
-    if flags.meta {
-        s.meta_match_spec = match_spec;
-        s.meta_tracer = meta_tracer.clone();
-    } else if !flags.breakpoint {
-        s.meta_match_spec = None;
-        s.meta_tracer = crate::trace::Tracer::Default;
-    }
-    let on_set = on == BreakOp::Set;
-    let on_any = on != BreakOp::Nop;
-    if s.flags.breakpoint && flags.breakpoint {
-        // Breakpoint trace -> breakpoint trace.
-        if on_any {
-            s.flags.local |= flags.local;
-            s.flags.meta |= flags.meta;
-            s.flags.call_count |= on_set && flags.call_count;
-            s.flags.call_time |= on_set && flags.call_time;
-            s.flags.call_memory |= on_set && flags.call_memory;
-        } else {
-            s.flags.local &= !flags.local;
-            s.flags.meta &= !flags.meta;
-            s.flags.call_count &= !flags.call_count;
-            s.flags.call_time &= !flags.call_time;
-            s.flags.call_memory &= !flags.call_memory;
-            s.flags.breakpoint = s.flags.local
-                | s.flags.meta
-                | s.flags.call_count
-                | s.flags.call_time
-                | s.flags.call_memory;
-            if !s.flags.breakpoint {
+    session.get().on_load.with_mut(|s| {
+        if flags.local || !flags.breakpoint {
+            s.match_spec = match_spec.clone();
+        }
+        if flags.meta {
+            s.meta_match_spec = match_spec;
+            s.meta_tracer = meta_tracer.clone();
+        } else if !flags.breakpoint {
+            s.meta_match_spec = None;
+            s.meta_tracer = crate::trace::ErtsTracer::nil();
+        }
+        let on_set = on == BreakOp::Set;
+        let on_any = on != BreakOp::Nop;
+        if s.flags.breakpoint && flags.breakpoint {
+            // Breakpoint trace -> breakpoint trace.
+            if on_any {
+                s.flags.local |= flags.local;
+                s.flags.meta |= flags.meta;
+                s.flags.call_count |= on_set && flags.call_count;
+                s.flags.call_time |= on_set && flags.call_time;
+                s.flags.call_memory |= on_set && flags.call_memory;
+            } else {
+                s.flags.local &= !flags.local;
+                s.flags.meta &= !flags.meta;
+                s.flags.call_count &= !flags.call_count;
+                s.flags.call_time &= !flags.call_time;
+                s.flags.call_memory &= !flags.call_memory;
+                s.flags.breakpoint = s.flags.local
+                    | s.flags.meta
+                    | s.flags.call_count
+                    | s.flags.call_time
+                    | s.flags.call_memory;
+                if !s.flags.breakpoint {
+                    s.is_on = on_any;
+                }
+            }
+        } else if !s.flags.breakpoint && !flags.breakpoint {
+            // Global call trace -> global call trace.
+            s.is_on = on_any;
+        } else if s.flags.breakpoint && !flags.breakpoint {
+            // Breakpoint trace -> global call trace.
+            if on_any {
+                s.flags = flags;
                 s.is_on = on_any;
             }
-        }
-    } else if !s.flags.breakpoint && !flags.breakpoint {
-        // Global call trace -> global call trace.
-        s.is_on = on_any;
-    } else if s.flags.breakpoint && !flags.breakpoint {
-        // Breakpoint trace -> global call trace.
-        if on_any {
+        } else if on_any {
+            // Global call trace -> breakpoint trace.
+            if !on_set {
+                flags.call_count = false;
+                flags.call_time = false;
+                flags.call_memory = false;
+            }
+            flags.breakpoint =
+                flags.local | flags.meta | flags.call_count | flags.call_time | flags.call_memory;
             s.flags = flags;
-            s.is_on = on_any;
+            s.is_on = flags.breakpoint;
         }
-    } else if on_any {
-        // Global call trace -> breakpoint trace.
-        if !on_set {
-            flags.call_count = false;
-            flags.call_time = false;
-            flags.call_memory = false;
-        }
-        flags.breakpoint =
-            flags.local | flags.meta | flags.call_count | flags.call_time | flags.call_memory;
-        s.flags = flags;
-        s.is_on = flags.breakpoint;
-    }
-}
-
-pub(crate) fn on_load_pattern(session: u64) -> Option<OnLoadPattern> {
-    let session = crate::trace::session_object(session)?;
-    let pattern = session.get().on_load.read().unwrap().clone();
-    pattern.is_on.then_some(pattern)
-}
-
-/// The on-load patterns of all trace sessions.
-pub(crate) fn on_load_patterns_of() -> Vec<(u64, OnLoadPattern)> {
-    let mut patterns = Vec::new();
-    crate::trace::walk_sessions(|session| {
-        let pattern = session.on_load.read().unwrap().clone();
-        if pattern.is_on {
-            patterns.push((session.key(), pattern));
-        }
-        true
     });
-    patterns
 }
 
 static DEBUGGER_SUPPORT: AtomicBool = AtomicBool::new(false);

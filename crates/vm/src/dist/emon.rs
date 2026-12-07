@@ -496,7 +496,12 @@ pub(crate) fn remote_object(
 /// (the remote parent) goes into the connection, the target half into the child's monitor
 /// tree; both are released when the connection is gone.
 // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR), OTP-29.1.1.
-pub(crate) fn insert_spawn_child_monitor(child: &mut crate::CP<'_>, pid: Pid, origin: DistOrigin) {
+pub(crate) fn insert_spawn_child_monitor(
+    child: &mut crate::CP<'_>,
+    pid: Pid,
+    origin: DistOrigin,
+    tag: Option<Term>,
+) {
     let reference = origin.reference();
     let dist = origin.dist.clone();
     let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
@@ -505,7 +510,7 @@ pub(crate) fn insert_spawn_child_monitor(child: &mut crate::CP<'_>, pid: Pid, or
         origin.watcher,
         pid.into(),
         Term::NIL,
-        None,
+        tag,
     );
     origin.set_dist(dist.clone());
     match dist.monitor_insert(origin) {

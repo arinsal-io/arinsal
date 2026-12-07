@@ -3,10 +3,9 @@
 
 use crate::db::{EtsError, StoredTerm};
 use arinsal_arith::big;
-use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    Atom, HeapAlloc, Identity, MagicBin, Term, TermBuilder, TermKind, VecHeap, cmp, copy_term,
-    global_atoms, to_owned,
+    Atom, EStack, HeapAlloc, Identity, MagicBin, Term, TermBuilder, TermKind, VecHeap, atoms, cmp,
+    copy_term, exact_eq, global_atoms,
 };
 use std::collections::HashMap;
 mod dmc;
@@ -483,10 +482,13 @@ fn tuple(term: Term) -> Result<Vec<Term>, EtsError> {
 }
 
 fn variable(term: Term) -> Option<usize> {
-    // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (db_is_variable).
+    // Port of erts/emulator/beam/erl_db_util.c:3896 (db_is_variable), OTP-29.1.1.
     let text = global_atoms().text(term.as_atom()?)?;
     let digits = text.strip_prefix('$')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty()
+        || (digits.starts_with('0') && digits.len() > 1)
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     digits.parse::<usize>().ok()
@@ -904,7 +906,7 @@ impl MatchProgram {
             let Ok(replacement_key) = key_at(replacement, keypos) else {
                 return false;
             };
-            if match_eq_body(match_key, replacement_key, constant) {
+            if db_match_eq_body(match_key, replacement_key, constant) {
                 return true;
             }
             if constant {
@@ -1022,76 +1024,88 @@ fn key_at(term: Term, keypos: usize) -> Result<Term, EtsError> {
         .ok_or(EtsError::BadArg)
 }
 
-fn match_eq_body(match_term: Term, body_term: Term, constant: bool) -> bool {
-    let (Ok(match_owned), Ok(body_owned)) = (to_owned(match_term), to_owned(body_term)) else {
-        return false;
-    };
-    owned_match_eq_body(&match_owned, &body_owned, constant)
-}
+/// Whether `b` is guaranteed to always construct the same term as `a` has matched.
+// Port of erts/emulator/beam/erl_db_util.c:1333 (db_match_eq_body), OTP-29.1.1.
+fn db_match_eq_body(mut a: Term, mut b: Term, mut const_mode: bool) -> bool {
+    const CONST_MODE_OFF: Term = Term::NON_VALUE;
+    const CONST: Term = Term::atom(atoms::CONST);
+    const UNDERSCORE: Term = Term::atom(atoms::UNDERSCORE);
+    const DOLLAR_DOLLAR: Term = Term::atom(atoms::DOLLARDOLLAR);
+    const DOLLAR_UNDERSCORE: Term = Term::atom(atoms::DOLLARUNDERSCORE);
 
-/// Whether the body term rebuilds exactly the matched term.
-// Port of erts/emulator/beam/erl_db_util.c (db_match_eq_body), OTP-29.1.1.
-fn owned_match_eq_body(a: &OwnedTerm, b: &OwnedTerm, constant: bool) -> bool {
-    match b {
-        OwnedTerm::List { .. } => {
-            let (Some((a_head, a_tail)), Some((b_head, b_tail))) = (uncons(a), uncons(b)) else {
+    let mut stack = EStack::<16>::new();
+
+    loop {
+        if let Some((b_head, b_tail)) = cons(b) {
+            let Some((a_head, a_tail)) = cons(a) else {
                 return false;
             };
-            owned_match_eq_body(a_head, b_head, constant)
-                && owned_match_eq_body(&a_tail, &b_tail, constant)
-        }
-        OwnedTerm::Tuple(body) => {
-            let mut body = body.as_slice();
-            if !constant {
-                match body {
-                    [OwnedTerm::Tuple(inner)] => body = inner.as_slice(),
-                    [OwnedTerm::Atom(name), value] if name == "const" => {
-                        return owned_match_eq_body(a, value, true);
+            stack.push(a_tail);
+            stack.push(b_tail);
+            a = a_head;
+            b = b_head;
+            continue;
+        } else if !b.is_immed() {
+            if let Some(mut bp) = tuple_view(b) {
+                if !const_mode {
+                    if bp.len() == 1
+                        && let Some(inner) = bp.get(0)
+                        && let Some(inner_view) = tuple_view(inner)
+                    {
+                        bp = inner_view;
+                    } else if bp.len() == 2 && bp.get(0) == Some(CONST) {
+                        stack.push(CONST_MODE_OFF);
+                        const_mode = true;
+                        b = bp.get(1).expect("2-tuple has element 1");
+                        continue;
+                    } else {
+                        return false;
                     }
-                    _ => return false,
                 }
-            }
-            let OwnedTerm::Tuple(head) = a else {
+                let Some(ap) = tuple_view(a) else {
+                    return false;
+                };
+                if ap.len() != bp.len() {
+                    return false;
+                }
+                if !ap.is_empty() {
+                    a = ap.get(0).expect("non-empty tuple has element 0");
+                    b = bp.get(0).expect("non-empty tuple has element 0");
+                    for idx in 1..ap.len() {
+                        stack.push(ap.get(idx).expect("tuple element"));
+                        stack.push(bp.get(idx).expect("tuple element"));
+                    }
+                    continue;
+                }
+            } else if b.is_map() {
+                // We don't know what other pairs the matched map may contain.
                 return false;
+            } else if !exact_eq(a, b) {
+                return false;
+            }
+        } else if a != b
+            || a == UNDERSCORE
+            || a == DOLLAR_DOLLAR
+            || a == DOLLAR_UNDERSCORE
+            || (const_mode && variable(a).is_some())
+        {
+            return false;
+        }
+
+        loop {
+            let Some(next_b) = stack.pop() else {
+                return true;
             };
-            head.len() == body.len()
-                && head
-                    .iter()
-                    .zip(body)
-                    .all(|(left, right)| owned_match_eq_body(left, right, constant))
+            if next_b == CONST_MODE_OFF {
+                debug_assert!(const_mode);
+                const_mode = false;
+                continue;
+            }
+            b = next_b;
+            a = stack.pop().expect("ESTACK pair");
+            break;
         }
-        OwnedTerm::Map(_) => false,
-        OwnedTerm::Atom(name) => {
-            a == b
-                && !matches!(name.as_str(), "_" | "$$" | "$_")
-                && !(constant && owned_is_variable(name))
-        }
-        _ => a == b,
     }
-}
-
-/// `db_is_variable(a) >= 0`: an atom `'$N'`.
-fn owned_is_variable(name: &str) -> bool {
-    name.strip_prefix('$').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    })
-}
-
-/// Split a list into its first cell's head and tail.
-fn uncons(term: &OwnedTerm) -> Option<(&OwnedTerm, OwnedTerm)> {
-    let OwnedTerm::List { elems, tail } = term else {
-        return None;
-    };
-    let (head, rest) = elems.split_first()?;
-    let rest = if rest.is_empty() {
-        (**tail).clone()
-    } else {
-        OwnedTerm::List {
-            elems: rest.to_vec(),
-            tail: tail.clone(),
-        }
-    };
-    Some((head, rest))
 }
 
 /// `am_true` and `am_false`: atoms are compile-time constants in erts.

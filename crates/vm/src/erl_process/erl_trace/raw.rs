@@ -23,7 +23,7 @@ struct ErtsSigTraceInfo {
     common: [usize; NODE_HEADER_BYTES / size_of::<usize>()],
     flags_on: u64,
     flags_off: u64,
-    tracer: crate::trace::Tracer,
+    tracer: crate::trace::ErtsTracer,
     session: crate::TraceSessionRef,
 }
 
@@ -52,7 +52,7 @@ impl TraceInfo {
     pub(super) fn into_signal(
         flags_on: u64,
         flags_off: u64,
-        tracer: crate::trace::Tracer,
+        tracer: crate::trace::ErtsTracer,
         session: crate::TraceSessionRef,
     ) -> OwnedSignal<Event> {
         let bytes = size_of::<ErtsSigTraceInfo>();
@@ -95,7 +95,7 @@ impl TraceInfo {
     /// The header must be a live trace-info node held by the receiver.
     pub unsafe fn with_header<R>(
         header: NonNull<u8>,
-        f: impl FnOnce(u64, u64, &crate::trace::Tracer, &crate::TraceSessionRef) -> R,
+        f: impl FnOnce(u64, u64, &crate::trace::ErtsTracer, &crate::TraceSessionRef) -> R,
     ) -> R {
         // SAFETY: the receiver owns the queue node throughout this read.
         let info = unsafe { header.cast::<ErtsSigTraceInfo>().as_ref() };
@@ -213,7 +213,7 @@ impl Process {
     pub unsafe fn erts_for_each_tracer_ref(
         &self,
         mut remove: impl FnMut(
-            &super::ErtsTracerRef<crate::trace::Tracer, crate::TraceSessionPointer>,
+            &super::ErtsTracerRef<crate::trace::ErtsTracer, crate::TraceSessionPointer>,
         ) -> bool,
     ) {
         #[cfg(debug_assertions)]

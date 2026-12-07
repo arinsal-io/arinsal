@@ -22,10 +22,9 @@ use crate::natives::bif::{
 };
 use crate::psflg;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_etf::OwnedTerm;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP, EXC_SYSTEM_LIMIT};
-use arinsal_term::{Atom, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
+use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms, global_atoms};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
@@ -437,13 +436,6 @@ fn info_list(p: &mut crate::CP<'_>, items: impl IntoIterator<Item = Term>) -> Te
     make_list(p, items)
 }
 
-/// `from_owned` of a chunk or checksum: a builder refusing the size is `SYSTEM_LIMIT`.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-fn owned_term(p: &mut crate::CP<'_>, value: &OwnedTerm) -> Term {
-    let built = from_owned(value, &mut ProcessHeapHandle(p.heap_mut()));
-    built.unwrap_or_else(|_| erts_bif_prep_error(p, EXC_SYSTEM_LIMIT))
-}
-
 // Port of erts/emulator/beam/erl_bif_info.c (get_module_info, module_info_0/1), OTP-29.1.1.
 pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let ix = erts_active_code_ix();
@@ -454,7 +446,6 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
     let code = instance.code();
-    let module = &code.module;
     let value = |field: &str, p: &mut crate::CP<'_>| -> Term {
         match field {
             "module" => args[0],
@@ -483,15 +474,20 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 // Port of erts/emulator/beam/erl_bif_info.c:5735 (functions_in_module),
                 // OTP-29.1.1. The code header is walked from the end and consed, which
                 // is func_info order.
-                let mut functions = Vec::with_capacity(module.functions.len());
-                for (_, function, arity) in &module.functions {
-                    functions.push(make_tuple(
-                        p,
-                        &[
-                            crate::atom_cache::put(function),
-                            Term::small(i64::from(*arity)).unwrap(),
-                        ],
-                    ));
+                let hdr = code.native().code_header();
+                let num_functions = crate::code_ix::raw::code_header_num_functions(hdr);
+                let mut functions = Vec::with_capacity(num_functions);
+                for i in 0..num_functions {
+                    let mfa = crate::code_ix::raw::code_header_function_mfa(hdr, i);
+                    // A function named `[]` is a stub for a BIF that is ignored.
+                    if let Some(function) =
+                        Term::from_immed_word(mfa.function).filter(|term| term.is_atom())
+                    {
+                        functions.push(make_tuple(
+                            p,
+                            &[function, Term::small(mfa.arity as i64).unwrap()],
+                        ));
+                    }
                 }
                 info_list(p, functions)
             }
@@ -518,22 +514,32 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
             // Port of erts/emulator/beam/erl_bif_info.c:5866 (attributes_for_module)
             // and :5889 (compilation_info_for_module), OTP-29.1.1.
             "attributes" | "compile" => {
-                let chunk = if field == "attributes" {
-                    &code.attributes
+                let (attributes, compile_info, _) =
+                    crate::code_ix::raw::code_header_chunks(code.native().code_header());
+                let ext = if field == "attributes" {
+                    attributes
                 } else {
-                    &code.compile_info
+                    compile_info
                 };
-                let Ok(value) = chunk
-                    .as_ref()
-                    .map(|bytes| arinsal_etf::decode(bytes))
-                    .transpose()
+                if ext.is_empty() {
+                    return Term::NIL;
+                }
+                let Some((words, body)) = crate::natives::external_dec::erts_decode_ext_size(ext)
                 else {
                     return erts_bif_prep_error(p, EXC_BADARG);
                 };
-                owned_term(p, &value.unwrap_or(OwnedTerm::Nil))
+                let mut heap = ProcessHeapHandle(p.heap_mut());
+                let mut reserved = HeapReservation::new(&mut heap, words);
+                let result = crate::natives::external_dec::erts_decode_ext(&mut reserved, body);
+                reserved.finish();
+                result.unwrap_or_else(|| erts_bif_prep_error(p, EXC_BADARG))
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5913 (md5_of_module), OTP-29.1.1.
-            "md5" => owned_term(p, &OwnedTerm::Binary(code.checksum.to_vec())),
+            "md5" => {
+                let (_, _, md5) =
+                    crate::code_ix::raw::code_header_chunks(code.native().code_header());
+                TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(md5)
+            }
             _ => erts_bif_prep_error(p, EXC_BADARG),
         }
     };
@@ -698,7 +704,7 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         return staging_epilogue(p, staging, false, false, std::iter::empty(), result);
     }
 
-    let blocking = !crate::trace_bp::on_load_patterns_of().is_empty()
+    let blocking = crate::natives::erl_bif_trace::erts_is_on_load_trace_enabled()
         || modules.iter().any(|&(_, module, _)| {
             let name = global_atoms().text(module).expect("prepared module atom");
             crate::trace_bp::module_has_breakpoints(name)
@@ -818,98 +824,192 @@ pub(crate) fn check_process_code(
     (references, 3 + stack_reds)
 }
 
+/// `read_iff_list(iff_list, &res)`: the IFF id of a list of four bytes.
+// Port of erts/emulator/beam/beam_bif_load.c:135-163 (read_iff_list), OTP-29.1.1.
+fn read_iff_list(mut iff_list: Term) -> Option<u32> {
+    let mut iff = 0u32;
+    for _ in 0..4 {
+        let (octet, tail) = arinsal_term::erl_iolist::iolist_cons(iff_list)?;
+        iff_list = tail;
+        let octet = octet.as_small().filter(|octet| (0..=255).contains(octet))?;
+        iff = (iff << 8) | octet as u32;
+    }
+    (iff_list == Term::NIL).then_some(iff)
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:165-200 (erts_internal_beamfile_chunk_2),
+// OTP-29.1.1.
 fn beamfile_chunk(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    let Ok(owned) = to_owned(args[0]) else {
+    let Some(search_iff) = read_iff_list(args[1]) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let OwnedTerm::Binary(bytes) = &owned else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let Some(chunk) = list(args[1]) else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let Some(id_vec) = chunk
-        .iter()
-        .map(|byte| {
-            byte.as_small()
-                .filter(|value| (0..=255).contains(value))
-                .map(|value| value as u8)
+    let Some(found) = arinsal_term::erl_bits::with_aligned_bytes(args[0], |start| {
+        let iff = arinsal_beamops::iff_init(start)?;
+        let chunk = arinsal_beamops::iff_read_chunk(&iff, search_iff)?;
+        (!chunk.is_empty()).then(|| {
+            (
+                chunk.as_ptr() as usize - start.as_ptr() as usize,
+                chunk.len(),
+            )
         })
-        .collect::<Option<Vec<_>>>()
-    else {
+    }) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let id: Option<[u8; 4]> = id_vec.try_into().ok();
-    let Some(id) = id else {
+    let Some((offset, size)) = found else {
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
+    };
+    TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+        .sub_binary_bif(args[0], offset * 8, size * 8)
+        .unwrap_or_else(|_| erts_bif_prep_error(p, EXC_BADARG))
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:205-229 (erts_internal_beamfile_module_md5_1),
+// OTP-29.1.1.
+fn beamfile_module_md5(p: &mut crate::CP<'_>, binary: Term) -> Term {
+    let Some(checksum) = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
+        let mut beam = arinsal_beam::BeamFile::default();
+        if arinsal_beamops::beamfile_read(bytes, &mut beam).is_err() {
+            return None;
+        }
+        let checksum = beam.checksum;
+        arinsal_beam::beamfile_free(&mut beam);
+        Some(checksum)
+    }) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let Ok(result) = arinsal_loader::beamfile_chunk(bytes, id) else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    match result {
-        Some(chunk) => owned_term(p, &OwnedTerm::Binary(chunk)),
+    match checksum {
+        Some(checksum) => {
+            TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(&checksum)
+        }
         None => Term::atom(arinsal_term::atoms::UNDEFINED),
     }
 }
 
-fn beamfile_module_md5(p: &mut crate::CP<'_>, binary: Term) -> Term {
-    let Ok(owned) = to_owned(binary) else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    let OwnedTerm::Binary(bytes) = &owned else {
-        return erts_bif_prep_error(p, EXC_BADARG);
-    };
-    // Port of erts/emulator/beam/beam_bif_load.c:205-229 (erts_internal_beamfile_module_md5_1),
-    // OTP-29.1.1.
-    let mut beam = arinsal_beam::BeamFile::default();
-    if arinsal_beamops::beamfile_read(bytes, &mut beam).is_err() {
-        return Term::atom(arinsal_term::atoms::UNDEFINED);
-    }
-    let checksum = beam.checksum;
-    arinsal_beam::beamfile_free(&mut beam);
-    owned_term(p, &OwnedTerm::Binary(checksum.to_vec()))
-}
-
-// Port of erts/emulator/beam/beam_bif_load.c:1275-1450, OTP-29.1.1.
+// Port of erts/emulator/beam/beam_bif_load.c:1275-1459 (code_get_debug_info_1), OTP-29.1.1.
 fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
-    let Some(name) = module_name(module) else {
+    const MAP3_SZ: usize = 10;
+    const LOADER_X_REG: u64 = 0x3;
+    const LOADER_Y_REG: u64 = 0x7;
+
+    let Some(module) = module.as_atom() else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let Some(instance) = erts_get_module(&name, erts_active_code_ix()).and_then(Module::curr)
+    let Some(instance) = erts_get_module(&module, erts_active_code_ix()).and_then(Module::curr)
     else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let code = instance.code();
-    // The table was decoded at load (erts keeps it in the code header, `BeamCodeHeader::debug`).
-    let Some(table) = code.debug_table.as_ref() else {
-        return Term::atom(arinsal_term::atoms::NONE);
+    let hdr = instance.code().native().code_header();
+    let lt = crate::code_ix::raw::code_header_line_table(hdr);
+    let Some(items) = crate::code_ix::raw::code_header_debug_items(hdr) else {
+        return Term::atom(atoms::NONE);
     };
-    let module = &code.module;
-    // Items without an `i_debug_line` (never instrumented) have no location and are skipped.
-    let mut result = Vec::new();
-    for (index, item) in table.iter().enumerate() {
-        let Some(line) = module
-            .debug_line_items
-            .iter()
-            .find(|(item, _)| *item as usize == index)
-            .map(|(_, line)| *line)
-        else {
-            continue;
-        };
-        result.push(OwnedTerm::Tuple(vec![
-            OwnedTerm::Int(i64::from(line)),
-            item.clone(),
-        ]));
+    let small = |word: u64| crate::native_hooks::from_raw(word).as_small();
+    let mut alloc_size = 0usize;
+    let active_items: Vec<_> = items
+        .iter()
+        // An item without an `i_debug_line` (never instrumented) has no location.
+        .filter(|item| item.location_index != u32::MAX)
+        .map(|item| {
+            let terms = crate::code_ix::raw::debug_item_terms(item);
+            let num_vars = item.num_vars as usize;
+            let calls_terms = &terms[2 * num_vars..];
+            // [ {Line, #{frame_size => FrameSize, vars => Pairs, calls => Calls}} ]
+            alloc_size += 2 + 3 + MAP3_SZ + num_vars * (2 + 3 + 3);
+            let mut n = calls_terms.len();
+            while n != 0 {
+                let tp = n - 1;
+                alloc_size += 2;
+                if n > 1 && small(calls_terms[tp - 1]).is_some() {
+                    alloc_size += 3;
+                    n -= 2;
+                } else if n > 2 && small(calls_terms[tp - 2]).is_some_and(|arity| arity <= 255) {
+                    alloc_size += 4;
+                    n -= 3;
+                } else {
+                    n -= 1;
+                }
+            }
+            (item, terms)
+        })
+        .collect();
+    if active_items.is_empty() {
+        return Term::NIL;
     }
-    let list = |elems: Vec<OwnedTerm>| OwnedTerm::List {
-        elems,
-        tail: Box::new(OwnedTerm::Nil),
-    };
-    owned_term(p, &list(result))
+    let am_entry = crate::atom_cache::put("entry");
+    let am_x = crate::atom_cache::put("x");
+    let am_y = crate::atom_cache::put("y");
+    let am_value = crate::atom_cache::put("value");
+    let am_frame_size = crate::atom_cache::put("frame_size");
+    let am_vars = crate::atom_cache::put("vars");
+    let am_calls = crate::atom_cache::put("calls");
+    let mut heap = ProcessHeapHandle(p.heap_mut());
+    let mut reserved = HeapReservation::new(&mut heap, alloc_size);
+    let mut builder = TermBuilder::new(&mut reserved);
+    let mut result = Term::NIL;
+    for (item, terms) in active_items.into_iter().rev() {
+        let location = crate::code_ix::raw::line_tab_loc(lt, item.location_index as usize);
+        let frame_size = match i32::from(item.frame_size) {
+            arinsal_beam::BEAMFILE_FRAMESIZE_ENTRY => am_entry,
+            arinsal_beam::BEAMFILE_FRAMESIZE_NONE => Term::atom(atoms::NONE),
+            words => Term::make_small(i64::from(words)),
+        };
+        let num_vars = item.num_vars as usize;
+        let mut var_list = Term::NIL;
+        for pair in terms[..2 * num_vars].as_chunks::<2>().0.iter().rev() {
+            // `loader_tag`: an X or Y register, else a live literal value.
+            let (tag, value) = match pair[1] & 0xF {
+                LOADER_X_REG => (am_x, Term::make_small((pair[1] >> 4) as i64)),
+                LOADER_Y_REG => (am_y, Term::make_small((pair[1] >> 4) as i64)),
+                _ => (am_value, crate::native_hooks::from_raw(pair[1])),
+            };
+            let tagged = builder.tuple2(tag, value);
+            let var = builder.tuple2(crate::native_hooks::from_raw(pair[0]), tagged);
+            var_list = builder.cons(var, var_list);
+        }
+        // The calls are read from the last term back: `[Arity + MAX_ARG + 1, Function]` is a
+        // local call, `[Arity, Module, Function]` a remote one, anything else a live term.
+        let calls_terms = &terms[2 * num_vars..];
+        let mut calls_list = Term::NIL;
+        let mut n = calls_terms.len();
+        while n != 0 {
+            let tp = n - 1;
+            let call = if n > 1
+                && let Some(arity) = small(calls_terms[tp - 1])
+            {
+                let func = crate::native_hooks::from_raw(calls_terms[tp]);
+                n -= 2;
+                builder.tuple2(func, Term::make_small(arity - 256))
+            } else if n > 2 && small(calls_terms[tp - 2]).is_some_and(|arity| arity <= 255) {
+                let module = crate::native_hooks::from_raw(calls_terms[tp - 1]);
+                let func = crate::native_hooks::from_raw(calls_terms[tp]);
+                let arity = crate::native_hooks::from_raw(calls_terms[tp - 2]);
+                n -= 3;
+                builder.tuple3(module, func, arity)
+            } else {
+                let call = crate::native_hooks::from_raw(calls_terms[tp]);
+                n -= 1;
+                call
+            };
+            calls_list = builder.cons(call, calls_list);
+        }
+        let map = builder
+            .flatmap_from_arrays(
+                &[am_frame_size, am_vars, am_calls],
+                &[frame_size, var_list, calls_list],
+            )
+            .expect("debug info map has 3 distinct keys");
+        let entry = builder.tuple2(
+            Term::make_small(i64::from(crate::beam_ranges::loc_line(location))),
+            map,
+        );
+        result = builder.cons(entry, result);
+    }
+    reserved.finish();
+    result
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:679-736 (delete_module_1), OTP-29.1.1.
-fn delete(p: &mut crate::CP<'_>, name: &str) -> Term {
+fn delete(p: &mut crate::CP<'_>, module_term: Term, name: &str) -> Term {
     let staging = crate::code_ix::erts_start_staging_code_ix(0);
     let ix = staging.ix();
     let module = erts_get_module(name, ix);
@@ -920,13 +1020,13 @@ fn delete(p: &mut crate::CP<'_>, name: &str) -> Term {
             staging.abort();
             let pid = p.process().self_pid().expect("delete_module has a caller");
             let group_leader = p.heap().abi.group_leader;
+            let mut text = b"Module ".to_vec();
+            arinsal_term::printf_term::erts_printf_t(&mut text, module_term, -1);
+            text.extend_from_slice(b" must be purged before deleting\n");
             crate::utils::send_error_to_logger_str(
                 pid,
                 group_leader,
-                &format!(
-                    "Module {} must be purged before deleting\n",
-                    arinsal_etf::OwnedTerm::Atom(name.to_owned())
-                ),
+                &String::from_utf8_lossy(&text),
             );
             return erts_bif_prep_error(p, EXC_BADARG);
         }
@@ -1099,7 +1199,7 @@ fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Term
 
     let staging = crate::code_ix::erts_start_staging_code_ix(0);
     let ix = staging.ix();
-    let blocking = !crate::trace_bp::on_load_patterns_of().is_empty();
+    let blocking = crate::natives::erl_bif_trace::erts_is_on_load_trace_enabled();
     let scheduler = crate::erl_process::erts_scheduler();
     let finalize = || {
         let entry = erts_get_module(&module, ix).expect("module with pending on_load code");
@@ -1124,7 +1224,7 @@ fn delete_module_1_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     if !try_seize_code_load_permission(p.proc_ptr()) {
         return erts_bif_yield_ret(p, crate::bif_table::BIF_ERLANG_DELETE_MODULE_1, args);
     }
-    let result = delete(p, &name);
+    let result = delete(p, args[0], &name);
     // A delete waiting for its code barrier keeps the permission; commit_code_ix releases it.
     if !did_trap(p.process(), result) {
         release_code_load_permission();
@@ -1394,8 +1494,10 @@ mod tests {
     use super::*;
     use crate::Vm;
     use crate::natives::erl_bif_coverage::coverage_mode_from;
+    use arinsal_beamops::CoverageMode;
     use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-    use arinsal_loader::CoverageMode;
+    use arinsal_etf::OwnedTerm;
+    use arinsal_term::{from_owned, to_owned};
 
     /// `erlang:finish_loading/1` of `binaries` in a process of the node, which commits after
     /// its code barrier.
@@ -2328,7 +2430,7 @@ mod boot_loop1_tests {
     use arinsal_difftest::RefErl;
     use arinsal_difftest::{CallResult, CompareMode, compare};
     use arinsal_etf::OwnedTerm;
-    use arinsal_term::{VecHeap, from_owned};
+    use arinsal_term::{VecHeap, from_owned, to_owned};
     use similar_asserts::assert_eq;
 
     #[test]

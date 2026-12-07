@@ -1,5 +1,4 @@
 use arinsal_term_test_symbols as _;
-use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
 
 fn beams(root: &Path, files: &mut Vec<PathBuf>) {
@@ -49,22 +48,14 @@ fn otp_and_elixir_corpus_loads() {
         let mut beam = arinsal_beam::BeamFile::default();
         arinsal_beamops::beamfile_read(&bytes, &mut beam)
             .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
-        let module = arinsal_loader::load_native(&beam)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        assert_eq!(
-            arinsal_term::global_atoms().text(module.name_atom),
-            Some(module.name.as_str()),
-            "cached module atom for {}",
+        assert!(
+            arinsal_term::global_atoms()
+                .text(beam.module_atom())
+                .is_some(),
+            "module atom of {}",
             path.display()
         );
-        for (index, (_, name, _)) in module.functions.iter().enumerate() {
-            assert_eq!(
-                arinsal_term::global_atoms().text(module.function_atoms[index]),
-                Some(*name),
-                "cached function atom for {}",
-                path.display()
-            );
-        }
+        arinsal_beam::beamfile_free(&mut beam);
     }
     eprintln!(
         "loaded {} BEAM files in {:.3}s",

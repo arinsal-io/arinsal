@@ -13,7 +13,7 @@ impl Process {
         let xstate = &self.heap.abi.xstate;
         crate::code_ix::reject_code_permissions(xstate, xstate.load(Ordering::Relaxed));
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
-        crate::trace::trace_proc(self, "exit", &[reason]);
+        crate::trace::trace_proc(self, arinsal_term::atoms::EXIT, &[reason]);
         // g_proc_sched: a terminating suspender releases every suspend it acquired.
         // g_port_fix: close owned ports synchronously on the termination path.
     }

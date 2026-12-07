@@ -112,7 +112,7 @@ fn register_process(
     if !entry.process().is_some_and(|p| ptr::eq(p, &**target)) {
         return Err(atoms::NONE);
     }
-    crate::trace::trace_proc(target, "register", &[Term::atom(name)]);
+    crate::trace::trace_proc(target, arinsal_term::atoms::REGISTER, &[Term::atom(name)]);
     target.set_registered(ptr::from_ref(entry));
     Ok(())
 }
@@ -133,9 +133,8 @@ fn register_port(mut table: raw::RegWriteLock, port: &Port, name: Atom) -> Resul
     }
     crate::trace::emit_port_event_scoped(
         port,
-        port.scheduler(),
         crate::trace::PORTS,
-        "register",
+        arinsal_term::atoms::REGISTER,
         &[Term::atom(name)],
     );
     port.reg
@@ -176,7 +175,7 @@ pub(crate) fn erts_unregister_name(
         } else if let Some(p) = entry.process() {
             crate::erl_process::process_lock::erts_proc_safelock_main(c_p, held_main, p, || {
                 p.set_registered(ptr::null());
-                crate::trace::trace_proc(p, "unregister", &[Term::atom(name)]);
+                crate::trace::trace_proc(p, arinsal_term::atoms::UNREGISTER, &[Term::atom(name)]);
             });
             table.erase(name);
         }

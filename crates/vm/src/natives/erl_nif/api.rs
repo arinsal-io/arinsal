@@ -261,11 +261,11 @@ pub extern "C" fn enif_port_command(
     let Some(port) = crate::natives::raw::nif_term(port) else {
         return 0;
     };
-    c_int::from(super::port_command(
-        process_id(super::execution_state(env)),
-        port,
-        msg,
-    ))
+    // `if (!c_p) c_p = env->proc;`: without a process (a tracer callback for a receive, process
+    // or port event, a process independent environment) the sender is the phony process of
+    // the environment, `ERTS_INVALID_PID`.
+    let from = process_id(super::execution_state(env)).unwrap_or(arinsal_term::ptab::INVALID_PID);
+    c_int::from(super::port_command(from, port, msg))
 }
 
 /// Select an event in the descriptor's check-io state.

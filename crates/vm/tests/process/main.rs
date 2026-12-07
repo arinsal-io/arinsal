@@ -76,3 +76,4 @@ mod trace_native_only_export;
 mod trace_sched_in;
 mod trace_sched_outs;
 mod traced_loop_preempt;
+mod tracer_terms_differential;

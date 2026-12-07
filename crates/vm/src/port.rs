@@ -6,12 +6,9 @@ use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
 use crate::{Pid, Scheduler};
 use crate::{Process, VmError};
-use arinsal_etf::OwnedTerm;
 use arinsal_term::message::MessageHeapBuilder;
 use arinsal_term::ptab::{PtabIdRing, PtabLayout};
-use arinsal_term::{
-    HeapAlloc, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms, to_owned,
-};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms};
 pub(crate) use raw::{PortDataCell, PortRelease};
 use std::ffi::{CStr, OsStr, OsString};
 use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
@@ -589,15 +586,7 @@ fn atom_dyn(s: &str) -> Term {
     Term::atom(global_atoms().intern(s).expect("built-in atom"))
 }
 fn list(t: Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = t;
-    while cur.classify() == TermKind::List {
-        // SAFETY: The source term remains in the live caller heap for this BIF.
-        let (h, tail) = unsafe { cur.cons_ref()? };
-        out.push(h);
-        cur = tail;
-    }
-    (cur == Term::NIL).then_some(out)
+    arinsal_term::erl_term::proper_list_terms(t)
 }
 /// Append a binary's significant bytes: the window `[start_bit, start_bit + bit_len)`
 /// of its owner, which is not the owner's whole backing data for a sub-binary.
@@ -637,217 +626,35 @@ fn filename_bytes(t: Term, allow_empty: bool, allow_atom: bool) -> Option<Vec<u8
     }
     crate::natives::erl_unicode::native_filename_bytes(t)
 }
-/// Byte length of a binary that `erts_ioq_iolist_to_vec` may reference instead of copying: a
-/// byte-aligned bitstring behind a BinRef (`br != NULL && BIT_OFFSET(offset) == 0`).
-// Port of erts/emulator/beam/erl_io_queue.c:643 (erts_ioq_iolist_vec_len, io_list_vec_count),
-// OTP-29.1.1.
-fn vec_binary_len(term: Term) -> Option<usize> {
-    let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
-    let (off_heap, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
-        (view.is_off_heap(), view.start_bit())
-    })?;
-    (off_heap && start_bit.is_multiple_of(8)).then_some(bits / 8)
-}
-
-/// A binary that `erts_ioq_iolist_to_vec` places in its own `iov` entry: `binv` names its
-/// Binary and the entry points into its bytes.
-// Port of erts/emulator/beam/erl_io_queue.c:442 (erts_ioq_iolist_to_vec, handle_binary),
-// OTP-29.1.1.
-fn refc_segment(term: Term, len: usize) -> Option<crate::drv::RefcSegment> {
-    // ERTS_PIN_BITSTRING: a writable Binary is shrunk and made immutable before it is shared.
-    let span = arinsal_term::raw::erts_pin_bitstring(term);
-    let base = (span.base as *const u8).wrapping_add(span.offset / 8);
-    let owner = arinsal_term::binary_owner(term)?;
-    Some(crate::drv::RefcSegment::new(owner, base, len))
-}
-
-/// The command iolist as a driver `ErlIOVec`: bytes copied, referenceable binaries kept by
-/// reference. A command without one is one `Bytes` element, as `iodata` gives it.
-// Port of erts/emulator/beam/io.c:1778-1830 (erts_port_output: erts_ioq_iodata_vec_len, the
-// SMALL_WRITE_VEC packing decision, then erts_ioq_iodata_to_vec), OTP-29.1.1.
-fn command_pieces(t: Term) -> Option<crate::drv::CommandVector> {
-    use crate::drv::{CommandPiece, ERL_SMALL_IO_BIN_LIMIT, SMALL_WRITE_VEC};
-    // erts_ioq_iolist_vec_len: unpacked (vsize, csize) and packed csize (pcsize) counts.
-    let (mut vsize, mut csize, mut pcsize) = (0usize, 0usize, 0usize);
-    let mut in_clist = false;
-    walk_iodata(t, false, &mut |chunk| {
-        match chunk {
-            IoChunk::Byte(_) => {
-                csize += 1;
-                pcsize += 1;
-                vsize += usize::from(!in_clist);
-                in_clist = true;
-            }
-            IoChunk::Binary(term) => {
-                let size = arinsal_term::erl_bits::bitstring_bit_len(term)? / 8;
-                match vec_binary_len(term) {
-                    Some(len) => {
-                        vsize += 1;
-                        in_clist = false;
-                        if len < ERL_SMALL_IO_BIN_LIMIT {
-                            pcsize += len;
-                        }
-                    }
-                    None => {
-                        csize += size;
-                        pcsize += size;
-                        vsize += usize::from(!in_clist);
-                        in_clist = true;
-                    }
-                }
-            }
-        }
-        Some(())
-    })?;
-    // To pack or not to pack (small binaries).
-    let (blimit, copied) = if vsize < SMALL_WRITE_VEC {
-        (0, csize)
-    } else {
-        (ERL_SMALL_IO_BIN_LIMIT, pcsize)
-    };
-    let mut out = smallvec::SmallVec::new();
-    let mut current = Vec::with_capacity(copied);
-    walk_iodata(t, false, &mut |chunk| match chunk {
-        IoChunk::Byte(byte) => {
-            current.push(byte);
-            Some(())
-        }
-        IoChunk::Binary(term) => {
-            if let Some(segment) = vec_binary_len(term)
-                .filter(|len| *len >= blimit)
-                .and_then(|len| refc_segment(term, len))
-            {
-                if !current.is_empty() {
-                    out.push(CommandPiece::Bytes(std::mem::take(&mut current)));
-                }
-                out.push(CommandPiece::Refc(segment));
-                Some(())
-            } else {
-                append_binary(term, &mut current)
-            }
-        }
-    })?;
-    if !current.is_empty() || out.is_empty() {
-        out.push(CommandPiece::Bytes(current));
-    }
-    Some(out)
-}
-
-/// The command vector as trace views: copied runs and referenced binaries in order.
-fn command_views(pieces: &[crate::drv::CommandPiece]) -> Vec<crate::drv::IoPiece<'_>> {
-    pieces
-        .iter()
-        .map(|piece| match piece {
-            crate::drv::CommandPiece::Bytes(bytes) => crate::drv::IoPiece::Copied(bytes),
-            crate::drv::CommandPiece::Refc(segment) => crate::drv::IoPiece::Refc(segment.bytes()),
-        })
-        .collect()
-}
-
-/// One leaf of an iolist.
-enum IoChunk {
-    Byte(u8),
-    Binary(Term),
-}
-
-/// Visit the leaves of an iolist in order. The spine is walked in a loop: long lists must
-/// not recurse per cell.
-fn walk_iodata(
-    mut term: Term,
-    mut tail: bool,
-    visit: &mut impl FnMut(IoChunk) -> Option<()>,
-) -> Option<()> {
-    while term.classify() == TermKind::List {
-        // SAFETY: The list is traversed before the caller's process heap can move.
-        let (head, rest) = unsafe { term.cons_ref()? };
-        walk_iodata(head, false, visit)?;
-        term = rest;
-        tail = true;
-    }
-    if term == Term::NIL {
-        Some(())
-    } else if term.classify() == TermKind::Bitstring {
-        visit(IoChunk::Binary(term))
-    } else if !tail {
-        let value = term.as_small()?;
-        if !(0..=255).contains(&value) {
-            return None;
-        }
-        visit(IoChunk::Byte(value as u8))
-    } else {
-        None
-    }
-}
-
 /// The control payload in an inline buffer (`erts_port_control` converts into a temp buffer
-/// of 8 KB first, so the common small payload allocates nothing).
+/// first, so the common small payload allocates nothing).
+// Port of erts/emulator/beam/io.c:4268 (erts_port_control), OTP-29.1.1.
 fn control_input(t: Term) -> Option<smallvec::SmallVec<[u8; 256]>> {
-    let mut out = smallvec::SmallVec::new();
-    walk_iodata(t, false, &mut |chunk| match chunk {
-        IoChunk::Byte(byte) => {
-            out.push(byte);
-            Some(())
-        }
-        IoChunk::Binary(term) => {
-            let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
-            if !bits.is_multiple_of(8) {
-                return None;
+    use arinsal_drv::erl_io_queue::{IolistToBuf, erts_iolist_size, erts_iolist_to_buf};
+    let mut stack = [0u8; 256];
+    match erts_iolist_to_buf(t, &mut stack) {
+        IolistToBuf::Ok(len) => Some(smallvec::SmallVec::from_slice(&stack[..len])),
+        IolistToBuf::TypeError => None,
+        IolistToBuf::Overflow => {
+            let size = erts_iolist_size(t)?;
+            let mut out = vec![0u8; size];
+            match erts_iolist_to_buf(t, &mut out) {
+                IolistToBuf::Ok(len) => {
+                    out.truncate(len);
+                    Some(smallvec::SmallVec::from_vec(out))
+                }
+                IolistToBuf::Overflow | IolistToBuf::TypeError => None,
             }
-            let start = out.len();
-            out.resize(start + bits / 8, 0);
-            arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out[start..]).ok()
-        }
-    })?;
-    Some(out)
-}
-
-fn iodata(t: Term) -> Option<Vec<u8>> {
-    // Port of erts/emulator/beam/erl_iolist.c (erts_iolist_size, erts_iolist_to_buf): size the
-    // result first so the flat buffer is allocated once.
-    fn size(mut term: Term, mut tail: bool) -> Option<usize> {
-        let mut total = 0usize;
-        while term.classify() == TermKind::List {
-            // SAFETY: The list is traversed before the caller's process heap can move.
-            let (head, rest) = unsafe { term.cons_ref()? };
-            total = total.checked_add(size(head, false)?)?;
-            term = rest;
-            tail = true;
-        }
-        if term == Term::NIL {
-            Some(total)
-        } else if term.classify() == TermKind::Bitstring {
-            let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
-            bits.is_multiple_of(8).then_some(total + bits / 8)
-        } else if !tail && matches!(term.as_small(), Some(0..=255)) {
-            Some(total + 1)
-        } else {
-            None
         }
     }
-    if t.as_small().is_some() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(size(t, false)?);
-    walk_iodata(t, false, &mut |chunk| match chunk {
-        IoChunk::Byte(byte) => {
-            out.push(byte);
-            Some(())
-        }
-        IoChunk::Binary(term) => append_binary(term, &mut out),
-    })?;
-    Some(out)
 }
 
 fn tuple(t: Term) -> Option<Vec<Term>> {
-    // SAFETY: The borrowed tuple is collected while the caller heap remains live.
-    unsafe { t.tuple_ref() }.map(|v| v.iter().collect())
+    arinsal_term::erl_term::tuple_terms(t)
 }
+// Port of erts/emulator/beam/big.c:3505 (term_to_Uint), OTP-29.1.1.
 fn unsigned_term(term: Term) -> Option<u64> {
-    match &to_owned(term).ok()? {
-        OwnedTerm::Int(value) => u64::try_from(*value).ok(),
-        OwnedTerm::BigInt(value) => value.to_u64(),
-        _ => None,
-    }
+    arinsal_arith::big::term_to_uint(term)
 }
 struct PortOptions {
     binary: bool,
@@ -1044,7 +851,7 @@ fn deliver_result(
         {
             let mut hp = [0; 3];
             let message = arinsal_term::tuple2_at(hp.as_mut_ptr(), port, result);
-            trace_port_send(scheduler, scope, to, message, receiver.is_some());
+            trace_port_send(scope, to, message, receiver.is_some());
         }
         if let Some(receiver) = receiver {
             Message::alloc_message_heap(
@@ -1079,27 +886,20 @@ fn connected_message(handle: &Port, to: Pid, deliver: bool) {
     } else if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
         let mut hp = [0; 3];
         let message = arinsal_term::tuple2_at(hp.as_mut_ptr(), handle.id(), Term::atom(connected));
-        trace_port_send(scheduler, handle, to, message, true);
+        trace_port_send(handle, to, message, true);
     }
 }
 
-fn trace_port_send(
-    scheduler: &Scheduler,
-    trace_scope: &Port,
-    receiver: Pid,
-    message: Term,
-    exists: bool,
-) {
+fn trace_port_send(trace_scope: &Port, receiver: Pid, message: Term, exists: bool) {
     // Port of erts/emulator/beam/erl_trace.c:2221 (trace_port_send), OTP-29.1.1.
     if let Some(receiver) = receiver.to_term() {
         crate::trace::emit_port_event_scoped(
             trace_scope,
-            scheduler,
             crate::trace::SEND,
             if exists {
-                "send"
+                arinsal_term::atoms::SEND
             } else {
-                "send_to_non_existing_process"
+                arinsal_term::atoms::SEND_TO_NON_EXISTING_PROCESS
             },
             &[message, receiver],
         );
@@ -1423,9 +1223,8 @@ fn open_driver_port(
         {
             crate::trace::emit_port_event_scoped(
                 drv_port,
-                drv_port.scheduler(),
                 crate::trace::PORTS,
-                "open",
+                arinsal_term::atoms::OPEN,
                 &[
                     caller,
                     global_atoms()
@@ -1475,9 +1274,8 @@ fn open_driver_port(
         {
             crate::trace::emit_port_event_scoped(
                 drv_port,
-                drv_port.scheduler(),
                 crate::trace::PORTS,
-                "getting_linked",
+                arinsal_term::atoms::GETTING_LINKED,
                 &[caller],
             );
         }
@@ -1819,7 +1617,7 @@ pub(crate) fn driver_report_exit(handle: &Port, id: Term, status: i64) {
             let node = Message::alloc_message_fragment(id, 6, false, |fragment| {
                 fragment.build_message_heap(build)
             });
-            trace_port_send(scheduler, handle, to, node.message_words().term, true);
+            trace_port_send(handle, to, node.message_words().term, true);
             queue(node, 0);
         } else {
             Message::alloc_message_heap(receiver, None, id, 6, build, queue);
@@ -2095,13 +1893,8 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
     })
 }
 
-// Port of erts/emulator/beam/io.c:1508 (trace_port_receive command), OTP-29.1.1.
-pub(crate) fn trace_command_received(
-    caller: Pid,
-    handle: &Port,
-    pieces: &[crate::drv::IoPiece<'_>],
-    outputv_segments: Option<Vec<Vec<u8>>>,
-) {
+// Port of erts/emulator/beam/io.c:1508 (trace_port_receive am_command), OTP-29.1.1.
+pub(crate) fn trace_command_received(caller: Pid, handle: &Port, bytes: &[u8]) {
     if !crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
         return;
     }
@@ -2109,36 +1902,41 @@ pub(crate) fn trace_command_received(
         return;
     };
     let mut heap = VecHeap::new();
-    let data = if let Some(segments) = outputv_segments {
-        let mut binaries = Vec::with_capacity(segments.len());
-        for segment in segments {
-            binaries.push(TermBuilder::new(&mut heap).binary(&segment));
-        }
-        TermBuilder::new(&mut heap).list_from_iter(binaries)
-    } else {
-        let bytes = pieces
-            .iter()
-            .flat_map(|piece| match piece {
-                crate::drv::IoPiece::Copied(bytes) | crate::drv::IoPiece::Refc(bytes) => {
-                    bytes.iter().copied()
-                }
-            })
-            .collect::<Vec<_>>();
-        TermBuilder::new(&mut heap).binary(&bytes)
+    let data = TermBuilder::new(&mut heap).binary(bytes);
+    emit_port_command_trace(caller, handle, &mut heap, data);
+}
+
+// Port of erts/emulator/beam/io.c:1380 and erl_trace.c:2159 (trace_port_receive am_commandv),
+// OTP-29.1.1.
+pub(crate) fn trace_commandv_received(caller: Pid, handle: &Port, ev: &crate::drv::ErlIOVec) {
+    if !crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+        return;
+    }
+    let Some(caller) = caller.to_term() else {
+        return;
     };
+    let mut heap = VecHeap::new();
+    let mut binaries = Vec::new();
+    for seg in crate::drv::mem::iovec_segments(ev) {
+        binaries.push(TermBuilder::new(&mut heap).binary(seg));
+    }
+    let data = TermBuilder::new(&mut heap).list_from_iter(binaries);
+    emit_port_command_trace(caller, handle, &mut heap, data);
+}
+
+fn emit_port_command_trace(caller: Term, handle: &Port, heap: &mut VecHeap, data: Term) {
     let Ok(command) =
-        TermBuilder::new(&mut heap).tuple(&[Term::atom(arinsal_term::atoms::COMMAND), data])
+        TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::COMMAND), data])
     else {
         return;
     };
-    let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, command]) else {
+    let Ok(event) = TermBuilder::new(heap).tuple(&[caller, command]) else {
         return;
     };
     crate::trace::emit_port_event_scoped(
         handle,
-        handle.scheduler(),
         crate::trace::RECEIVE,
-        "receive",
+        arinsal_term::atoms::RECEIVE,
         &[event],
     );
 }
@@ -2157,9 +1955,8 @@ fn trace_port_receive_term(caller: Pid, handle: &Port, message: Term) {
     };
     crate::trace::emit_port_event_scoped(
         handle,
-        handle.scheduler(),
         crate::trace::RECEIVE,
-        "receive",
+        arinsal_term::atoms::RECEIVE,
         &[event],
     );
 }
@@ -2200,9 +1997,8 @@ fn trace_port_receive_indexed_rt_slow(
     };
     crate::trace::emit_port_event_scoped(
         handle,
-        handle.scheduler(),
         crate::trace::RECEIVE,
-        "receive",
+        arinsal_term::atoms::RECEIVE,
         &[event],
     );
 }
@@ -2229,7 +2025,7 @@ fn terminate_port(handle: &Port) {
     let closed = Term::atom(arinsal_term::atoms::CLOSED);
     drv.stop();
     if send_closed {
-        trace_port_send(handle.scheduler(), handle, connected, closed, true);
+        trace_port_send(handle, connected, closed, true);
     }
     crate::ddll::port_closed(drv.driver());
     drv.cleanup_io();
@@ -2277,9 +2073,8 @@ pub(crate) fn erts_deliver_port_exit(
     drv.enter_exiting_state(send_closed);
     crate::trace::emit_port_event_scoped(
         handle,
-        handle.scheduler(),
         crate::trace::PORTS,
-        "closed",
+        arinsal_term::atoms::CLOSED,
         &[reason],
     );
     // io.c:3887: set_busy_port(prt, 0) resumes the processes suspended on the busy port before
@@ -2388,9 +2183,8 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
             }
             crate::trace::emit_port_event_scoped(
                 handle,
-                handle.scheduler(),
                 crate::trace::PORTS,
-                "getting_linked",
+                arinsal_term::atoms::GETTING_LINKED,
                 &[to.into()],
             );
         }
@@ -2495,7 +2289,7 @@ fn port_unlink(handle: &Port, operation: UnlinkOp) {
             crate::trace::emit_port_event(
                 handle.id(),
                 crate::trace::PORTS,
-                "getting_unlinked",
+                arinsal_term::atoms::GETTING_UNLINKED,
                 &[from],
             );
             links.remove(from);
@@ -2890,4 +2684,50 @@ pub(crate) fn layout_sizes() -> Vec<String> {
             size_of::<crate::proc_create::TargetMonitorList>()
         ),
     ]
+}
+
+#[cfg(test)]
+mod term_helper_tests {
+    use super::{list, tuple, unsigned_term};
+    use arinsal_term::{Term, TermBuilder, VecHeap};
+
+    #[test]
+    fn unsigned_term_matches_term_to_uint() {
+        let mut heap = VecHeap::new();
+        assert_eq!(unsigned_term(Term::small(0).unwrap()), Some(0));
+        assert_eq!(unsigned_term(Term::small(42).unwrap()), Some(42));
+        assert_eq!(unsigned_term(Term::small(-1).unwrap()), None);
+
+        let big_u64 = arinsal_arith::big::from_u64(1_u64 << 60, &mut heap).unwrap();
+        assert_eq!(unsigned_term(big_u64), Some(1_u64 << 60));
+
+        let big_max = arinsal_arith::big::from_u64(u64::MAX - 1, &mut heap).unwrap();
+        assert_eq!(unsigned_term(big_max), Some(u64::MAX - 1));
+
+        let neg_big = arinsal_arith::big::copy_sign(big_u64, true, &mut heap).unwrap();
+        assert_eq!(unsigned_term(neg_big), None);
+
+        let too_big = TermBuilder::new(&mut heap)
+            .bignum_times(big_u64, big_u64)
+            .unwrap();
+        assert_eq!(unsigned_term(too_big), None);
+
+        assert_eq!(unsigned_term(Term::atom(arinsal_term::atoms::TRUE)), None);
+    }
+
+    #[test]
+    fn tuple_and_list_decode_live_terms_safely() {
+        let mut heap = VecHeap::new();
+        let a = Term::small(1).unwrap();
+        let b = Term::small(2).unwrap();
+        let t = TermBuilder::new(&mut heap).tuple(&[a, b]).unwrap();
+        assert_eq!(tuple(t), Some(vec![a, b]));
+        assert_eq!(tuple(a), None);
+
+        let tail = TermBuilder::new(&mut heap).cons(b, Term::NIL);
+        let l = TermBuilder::new(&mut heap).cons(a, tail);
+        assert_eq!(list(l), Some(vec![a, b]));
+        let improper = TermBuilder::new(&mut heap).cons(a, b);
+        assert_eq!(list(improper), None);
+    }
 }

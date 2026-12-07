@@ -10,6 +10,7 @@ use crate::{
     ErtsNifOnHaltData, NifError, NifMessageEnv, StandaloneRefs,
 };
 use arinsal_alloc::ethread::ErtsMtx;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
@@ -19,6 +20,75 @@ use arinsal_term::{
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
+
+/// `struct enif_tmp_obj_t`: the header of a temporary object, which follows it.
+// Port of erts/emulator/beam/erl_nif.c (struct enif_tmp_obj_t), OTP-29.1.1.
+#[repr(C, align(8))]
+struct EnifTmpObj {
+    next: Option<NonNull<EnifTmpObj>>,
+    dtor: fn(NonNull<EnifTmpObj>),
+    allocator: ErtsAlcType,
+}
+
+// Port of erts/emulator/beam/erl_nif.c (tmp_alloc_dtor, aligned_binary_dtor), OTP-29.1.1.
+fn tmp_alloc_dtor(tmp_obj: NonNull<EnifTmpObj>) {
+    // SAFETY: the list unlinked this live header, which `alloc_tmp_obj` initialized.
+    let allocator = unsafe { tmp_obj.as_ref().allocator };
+    erts_free(allocator, tmp_obj.cast());
+}
+
+/// `env->tmp_obj_list`: the objects freed when the environment is cleared.
+#[derive(Default)]
+pub(crate) struct TmpObjList(Option<NonNull<EnifTmpObj>>);
+
+impl TmpObjList {
+    /// Allocate a zeroed object of `size` bytes, 8-byte aligned, that lives until
+    /// `free_tmp_objs`. `proc_bound` selects `ERTS_ALC_T_TMP` over `ERTS_ALC_T_NIF`.
+    // Port of erts/emulator/beam/erl_nif.c (alloc_tmp_obj), OTP-29.1.1.
+    pub(crate) fn alloc_tmp_obj(&mut self, proc_bound: bool, size: usize) -> &mut [u8] {
+        let allocator = if proc_bound {
+            ErtsAlcType::TMP
+        } else {
+            ErtsAlcType::NIF
+        };
+        let bytes = size_of::<EnifTmpObj>() + size.max(1);
+        let tmp_obj = erts_alloc_fnf(allocator, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(allocator, bytes))
+            .cast::<EnifTmpObj>();
+        // SAFETY: a fresh block of `bytes` bytes, aligned for the header, with `size` bytes
+        // after it that nothing else refers to; the list owns it until the destructor runs.
+        let data = unsafe {
+            tmp_obj.write(EnifTmpObj {
+                next: self.0,
+                dtor: tmp_alloc_dtor,
+                allocator,
+            });
+            let data = tmp_obj.add(1).cast::<u8>();
+            data.write_bytes(0, size);
+            std::slice::from_raw_parts_mut(data.as_ptr(), size)
+        };
+        self.0 = Some(tmp_obj);
+        data
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c (free_tmp_objs), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn free_tmp_objs(&mut self) {
+        while let Some(free_me) = self.0 {
+            // SAFETY: a linked object is live and its header initialized.
+            let (next, dtor) = unsafe { (free_me.as_ref().next, free_me.as_ref().dtor) };
+            self.0 = next;
+            dtor(free_me);
+        }
+    }
+}
+
+impl Drop for TmpObjList {
+    #[inline]
+    fn drop(&mut self) {
+        self.free_tmp_objs();
+    }
+}
 
 // Port of erts/emulator/beam/erl_nif.c:2970 (nif_resource_dtor_prologue), OTP-29.1.1.
 pub(crate) fn schedule_run_resource_dtor(tid: usize, bin: ZeroCountMagicBin) {

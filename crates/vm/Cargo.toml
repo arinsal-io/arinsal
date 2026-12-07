@@ -42,7 +42,6 @@ arinsal_nif_tracer.workspace = true
 arinsal_nif_socket.workspace = true
 arinsal_pterm.workspace = true
 arinsal_float.workspace = true
-arinsal_loader.workspace = true
 arinsal_beamasm = { path = "../beamasm" }
 arinsal_a64 = { path = "../a64" }
 arinsal_beamjit = { path = "../beamjit" }

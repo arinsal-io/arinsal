@@ -13,7 +13,14 @@ use std::time::{Duration, Instant};
 
 const MODULE: &str = r#"
 -module(instrument_atags_probe).
--export([default_origins/0, all_atags_origins/0, code_atags_origins/0, yielding_and_abort/0]).
+-export([
+    default_origins/0,
+    all_atags_origins/0,
+    code_atags_origins/0,
+    yielding_and_abort/0,
+    carriers_shape_and_pool/0,
+    carriers_yielding_and_abort/0
+]).
 
 default_origins() ->
     C = crypto:hash_init(sha256),
@@ -133,6 +140,162 @@ yielding_and_abort() ->
     },
     io:format("~p~n", [Res]),
     halt().
+
+make_pooled_bins() ->
+    All = [binary:copy(<<I>>, 2048) || I <- lists:seq(1, 300)],
+    [B || {I, B} <- lists:zip(lists:seq(1, length(All)), All), I rem 4 =:= 0].
+
+hist_sum(H) ->
+    lists:sum(tuple_to_list(H)).
+
+verify_carrier_tuple({AllocType, InPool, TotalSize, UnscannedSize, Allocations, FreeHist}, Width, KnownAllocs) ->
+    AllocCount = lists:sum([C || {_T, C, _S} <- Allocations]),
+    FreeCount = hist_sum(FreeHist),
+    AllocEntriesOk = lists:all(
+        fun({T, C, S}) ->
+            is_atom(T) andalso lists:member(T, KnownAllocs)
+                andalso is_integer(C) andalso C > 0
+                andalso is_integer(S) andalso S > 0 andalso S =< TotalSize
+        end,
+        Allocations
+    ),
+    FreeEntriesOk = lists:all(fun(N) -> is_integer(N) andalso N >= 0 end, tuple_to_list(FreeHist)),
+    lists:member(AllocType, KnownAllocs)
+        andalso is_boolean(InPool)
+        andalso is_integer(TotalSize) andalso TotalSize > 0
+        andalso is_integer(UnscannedSize) andalso UnscannedSize >= 0 andalso UnscannedSize < TotalSize
+        andalso is_list(Allocations) andalso AllocEntriesOk
+        andalso is_tuple(FreeHist) andalso tuple_size(FreeHist) =:= Width andalso FreeEntriesOk
+        andalso (Width =< 1 orelse element(1, FreeHist) =:= 0)
+        andalso (AllocCount + FreeCount) >= 1
+        andalso FreeCount =< (AllocCount + 1).
+
+carriers_shape_and_pool() ->
+    KnownAllocs = erlang:system_info(alloc_util_allocators),
+    Parent = self(),
+    %% Create both pooled MBC carriers (25% utilization < 70% acul) and SBC carriers (> 64KB sbct).
+    PoolHolder = spawn(fun() ->
+        Keep = make_pooled_bins(),
+        SbcBins = [binary:copy(<<I>>, 70000) || I <- lists:seq(1, 5)],
+        erlang:garbage_collect(),
+        Parent ! {pool_ready, self()},
+        receive stop -> _ = {Keep, SbcBins} end
+    end),
+    receive {pool_ready, PoolHolder} -> ok end,
+    timer:sleep(20),
+    T = ets:new(carriers_probe_tab, [set]),
+    ets:insert(T, [{K, binary:copy(<<K>>, 128)} || K <- lists:seq(1, 32)]),
+
+    {ok, {Start0, AllCarriers}} = instrument:carriers(),
+    AllValid = lists:all(fun(C) -> verify_carrier_tuple(C, 14, KnownAllocs) end, AllCarriers),
+    FoundAllocs = lists:usort([A || {A, _, _, _, _, _} <- AllCarriers]),
+    AllKnownPresent = lists:all(fun(A) -> lists:member(A, FoundAllocs) end, KnownAllocs),
+
+    %% Per-scheduler carrier counts: ets_alloc instance 0 has mmbc0=0 (no initial carrier),
+    %% while scheduler instances 1..N have carriers; eheap_alloc and binary_alloc have >= 1 on 0..N.
+    {ok, {512, Ets0}} = instrument:carriers(#{allocator_types => [ets_alloc], scheduler_ids => [0]}),
+    {ok, {512, Ets1}} = instrument:carriers(#{allocator_types => [ets_alloc], scheduler_ids => [1]}),
+    {ok, {512, Ets2}} = instrument:carriers(#{allocator_types => [ets_alloc], scheduler_ids => [2]}),
+    {ok, {512, Eheap0}} = instrument:carriers(#{allocator_types => [eheap_alloc], scheduler_ids => [0]}),
+    {ok, {512, Eheap1}} = instrument:carriers(#{allocator_types => [eheap_alloc], scheduler_ids => [1]}),
+    {ok, {512, Eheap2}} = instrument:carriers(#{allocator_types => [eheap_alloc], scheduler_ids => [2]}),
+
+    {ok, {256, BinCarriers}} = instrument:carriers(#{
+        allocator_types => [binary_alloc],
+        histogram_start => 256,
+        histogram_width => 8
+    }),
+    BinValid = lists:all(fun(C) -> verify_carrier_tuple(C, 8, KnownAllocs) end, BinCarriers),
+    HasInPool = lists:any(
+        fun({binary_alloc, InPool, _Sz, 0, Allocs, _H}) ->
+            InPool =:= true andalso Allocs =/= []
+        end,
+        BinCarriers
+    ),
+    HasNotInPool = lists:any(fun({binary_alloc, InPool, _, _, _, _}) -> InPool =:= false end, BinCarriers),
+    SbcCarriers = [
+        C || {binary_alloc, false, Sz, 0, [{binary_alloc, 1, Sz}], {0,0,0,0,0,0,0,0}} = C <- BinCarriers,
+             Sz >= 70000
+    ],
+
+    SysRes = instrument:carriers(#{allocator_types => [sys_alloc]}),
+    TestRes = instrument:carriers(#{allocator_types => [test_alloc]}),
+    BogusBadarg = case catch instrument:carriers(#{allocator_types => [bogus_alloc]}) of
+        {'EXIT', {badarg, _}} -> true;
+        _ -> false
+    end,
+    Ref0 = make_ref(),
+    Count0 = erts_internal:gather_carrier_info({temp_alloc, 0, 0, 512, 0, Ref0}),
+    Cs0 = receive {Ref0, L0} -> L0 end,
+    EmptyHistOk = Count0 =:= 1 andalso Cs0 =/= []
+        andalso lists:all(fun({temp_alloc, false, Sz, 0, _, H}) -> Sz > 0 andalso H =:= {} end, Cs0),
+
+    ets:delete(T),
+    PoolHolder ! stop,
+    Res = {
+        Start0,
+        AllValid,
+        AllKnownPresent,
+        Ets0 =:= [],
+        length(Ets1) >= 1,
+        length(Ets2) >= 1,
+        length(Eheap0) >= 1,
+        length(Eheap1) >= 1,
+        length(Eheap2) >= 1,
+        BinValid,
+        HasInPool,
+        HasNotInPool,
+        length(SbcCarriers) >= 5,
+        SysRes,
+        TestRes,
+        BogusBadarg,
+        EmptyHistOk
+    },
+    io:format("~p~n", [Res]),
+    halt().
+
+carriers_yielding_and_abort() ->
+    %% Generate > 500 SBC carriers (> debug BLOCKSCAN_REDUCTIONS=400) so both blockscan_sweep_sbcs
+    %% and gather_cinfo_finish yield across aux-work ticks, and interleave concurrent aborts plus
+    %% instrument:allocations() sharing ErtsAlcuBlockscanYieldData.
+    Parent = self(),
+    Holder = spawn(fun() ->
+        Sbcs = [<<I, 0:(1 bsl 10)/unit:8>> || I <- lists:seq(1, 500)],
+        Mbcs = [<<I, 0:64/unit:8>> || I <- lists:seq(1, 500)],
+        Parent ! {ready, self()},
+        receive stop -> _ = {Sbcs, Mbcs} end
+    end),
+    receive {ready, Holder} -> ok end,
+    KillTargets = [
+        spawn(fun() ->
+            _ = instrument:carriers(#{allocator_types => [binary_alloc]}),
+            _ = instrument:allocations(#{allocator_types => [binary_alloc]}),
+            Parent ! {unexpected_finish, self()}
+        end)
+        || _ <- lists:seq(1, 8)
+    ],
+    lists:foreach(fun(Pid) -> exit(Pid, kill) end, KillTargets),
+    {ok, {1024, BinCarriers}} = instrument:carriers(#{
+        allocator_types => [binary_alloc],
+        histogram_start => 1024,
+        histogram_width => 4
+    }),
+    {ok, {512, Unscanned, Allocs}} = instrument:allocations(#{
+        allocator_types => [binary_alloc],
+        histogram_start => 512,
+        histogram_width => 4
+    }),
+    KnownAllocs = erlang:system_info(alloc_util_allocators),
+    Valid = lists:all(fun(C) -> verify_carrier_tuple(C, 4, KnownAllocs) end, BinCarriers),
+    Holder ! stop,
+    Res = {
+        Valid,
+        length(BinCarriers) >= 500,
+        Unscanned =:= 0,
+        maps:size(Allocs) >= 1
+    },
+    io:format("~p~n", [Res]),
+    halt().
 "#;
 
 fn run_vm(program: &Path, dir: &Path, extra_args: &[&str], eval: &str) -> String {
@@ -219,4 +382,25 @@ fn instrument_allocations_muatags_code_mfa_origins_match_erl() {
 #[test]
 fn instrument_allocations_yielding_multi_carrier_and_abort_match_erl() {
     run_differential(&[], "instrument_atags_probe:yielding_and_abort().");
+}
+
+#[test]
+fn instrument_carriers_muatags_true_shape_pool_and_per_scheduler_match_erl() {
+    run_differential(
+        &[
+            "+S", "2:2", "+Muatags", "true", "+MBacul", "70", "+MBsmbcs", "64", "+MBlmbcs", "64",
+            "+MBmmbcs", "64", "+MBsbct", "64",
+        ],
+        "instrument_atags_probe:carriers_shape_and_pool().",
+    );
+}
+
+#[test]
+fn instrument_carriers_yielding_and_abort_match_erl() {
+    run_differential(
+        &[
+            "+S", "2:2", "+Muatags", "true", "+MBsbct", "1", "+Muacul", "70",
+        ],
+        "instrument_atags_probe:carriers_yielding_and_abort().",
+    );
 }

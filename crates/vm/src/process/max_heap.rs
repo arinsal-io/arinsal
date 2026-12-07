@@ -108,10 +108,10 @@ pub(crate) fn reached_max_heap_size(
         if limit.log {
             report_max_heap(c_p, limit, check.total_heap_size as u64, msg);
         }
-        if let Some(pid) = traced {
+        if traced.is_some() {
             // `trace_gc(p, am_gc_max_heap_size, 0, msg)` (erl_trace.c:1439): `msg` is a value,
             // so it is sent as is, without the `{wordsize, Size}` entry.
-            crate::trace::emit_process(c_p, pid, crate::trace::GC, "gc_max_heap_size", &[msg]);
+            crate::trace::trace_gc(c_p.process(), arinsal_term::atoms::GC_MAX_HEAP_SIZE, msg);
         }
     }
     limit.kill

@@ -8,11 +8,11 @@
 use crate::Pid;
 use crate::natives::sys::{printf_t, reset_system_logger};
 use crate::process::Message;
+use crate::trace::ErtsTracer;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::io::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod raw;
@@ -64,22 +64,55 @@ pub(crate) fn erts_set_system_logger(logger: Term) -> Term {
 
 /// `system_seq_tracer` and `system_profile`, protected by `sys_trace_rwmtx`.
 struct SystemTraceGlobals {
-    system_seq_tracer: Option<Arc<OwnedTerm>>,
+    system_seq_tracer: ErtsTracer,
     system_profile: Option<OwnedTerm>,
 }
 
 use raw::{with_system_trace_read, with_system_trace_write};
 
-/// Replace the system sequential tracer and return its previous value.
-// Port of erts/emulator/beam/erl_trace.c (`erts_set_system_seq_tracer`), OTP-29.1.1.
-pub(crate) fn set_system_seq_tracer(tracer: Option<Arc<OwnedTerm>>) -> Option<Arc<OwnedTerm>> {
-    with_system_trace_write(|globals| std::mem::replace(&mut globals.system_seq_tracer, tracer))
+/// Run `f` with `sys_trace_rwmtx` held for read: it also guards the `new_procs_*` and
+/// `new_ports_*` fields of every trace session.
+pub(crate) fn with_sys_trace_rlock<R>(f: impl FnOnce() -> R) -> R {
+    with_system_trace_read(|_| f())
 }
 
-/// Read a reference-counted system sequential tracer.
-// Port of erts/emulator/beam/erl_trace.c (`erts_get_system_seq_tracer`), OTP-29.1.1.
-pub(crate) fn get_system_seq_tracer() -> Option<Arc<OwnedTerm>> {
-    with_system_trace_read(|globals| globals.system_seq_tracer.clone())
+/// Run `f` with `sys_trace_rwmtx` held for write.
+pub(crate) fn with_sys_trace_rwlock<R>(f: impl FnOnce() -> R) -> R {
+    with_system_trace_write(|_| f())
+}
+
+/// Install `new` as the system sequential tracer and return the old one; `None`
+/// (`THE_NON_VALUE`) when `new` is not enabled.
+// Port of erts/emulator/beam/erl_trace.c (erts_set_system_seq_tracer), OTP-29.1.1.
+pub(crate) fn erts_set_system_seq_tracer(new: ErtsTracer) -> Option<ErtsTracer> {
+    if !new.is_nil() && seq_tracer_status(new.word()) != Term::atom(atoms::TRACE) {
+        return None;
+    }
+    Some(with_system_trace_write(|globals| {
+        std::mem::replace(&mut globals.system_seq_tracer, new)
+    }))
+}
+
+/// The word of the system sequential tracer, which is removed first when it is gone. It is
+/// valid until this thread's next thread progress.
+// Port of erts/emulator/beam/erl_trace.c (erts_get_system_seq_tracer), OTP-29.1.1.
+pub(crate) fn erts_get_system_seq_tracer() -> Term {
+    let tracer = with_system_trace_read(|globals| globals.system_seq_tracer.word());
+    if tracer != Term::NIL && seq_tracer_status(tracer) == Term::atom(atoms::REMOVE) {
+        drop(erts_set_system_seq_tracer(ErtsTracer::nil()));
+        return Term::NIL;
+    }
+    tracer
+}
+
+fn seq_tracer_status(tracer: Term) -> Term {
+    crate::trace::call_enabled_tracer(
+        tracer,
+        None,
+        crate::trace::ErtsTracerOpt::Enabled,
+        Term::atom(atoms::TRACE_STATUS),
+        Term::atom(atoms::UNDEFINED),
+    )
 }
 
 /// Replace the process-wide system profiler destination.
@@ -120,17 +153,24 @@ pub(crate) fn erts_trace_check_exiting(exiting: Pid) {
     }
 }
 
-/// Port of erl_trace.c `init_sys_msg_dispatcher`, called from `erts_init_trace` at node start.
-/// The queue and its thread are process-wide, as in erts.
-pub(crate) fn init_sys_msg_dispatcher() {
+/// Initialize tracing once, from `erl_init`.
+// Port of erts/emulator/beam/erl_trace.c (erts_init_trace), OTP-29.1.1. The static
+// initializers of `system_profile`, `system_seq_tracer` and `system_logger` are their values.
+pub(crate) fn erts_init_trace() {
     raw::init_system_trace_lock();
     crate::natives::erl_bif_trace::erts_bif_trace_init();
+    init_sys_msg_dispatcher();
+    crate::trace::init_tracer_nif();
+}
+
+/// The queue and its thread are process-wide, as in erts.
+// Port of erts/emulator/beam/erl_trace.c (init_sys_msg_dispatcher), OTP-29.1.1.
+fn init_sys_msg_dispatcher() {
     SYS_MESSAGE_QUEUE.init();
     std::thread::Builder::new()
         .name("erts_smsg_disp".into())
         .spawn(|| sys_msg_dispatcher_func(&SYS_MESSAGE_QUEUE))
         .expect("system message dispatcher thread");
-    crate::natives::erl_nif::init_tracer_nif();
 }
 
 /// `msg` and `bp` of an `ErtsSysMsgQ`: the term and the message buffer it was built in.

@@ -9,8 +9,10 @@
 //! `tcp_inet_command`, `tcp_message`, `tcp_closed_message`), OTP-29.1.1.
 
 use crate::Pid;
-use crate::drv::{CommandPiece, ControlBytes, ControlReply, NativeDriver, Port};
+use crate::drv::{ControlBytes, ControlReply, ErlIOVec, NativeDriver, Port};
 use crate::process::{Message, MessageNode};
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_drv::erl_io_queue::ErtsIOQueue;
 use arinsal_packet::{
     HttpPacket, HttpUri, Packet, PacketOptions, PacketResult, PacketState, PacketType,
     parse_with_state,
@@ -22,6 +24,7 @@ use std::ops::Range;
 #[cfg(target_os = "linux")]
 use std::os::fd::IntoRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -245,24 +248,10 @@ impl NativeDriver for TcpInet {
         }
     }
 
-    // Port of inet_drv.c (tcp_inet_commandv).
-    fn output(&self, port: &Port, data: &[u8]) {
+    // Port of inet_drv.c:12657 (tcp_inet_commandv): refc binaries of the command stay referenced.
+    fn outputv(&self, port: &Port, ev: &mut ErlIOVec) {
         if let Some((sock, _handle)) = sock_of(port) {
-            command(&sock, Pid::from_data(port.caller()), data.to_vec());
-        }
-    }
-
-    // Port of inet_drv.c (tcp_inet_commandv): the flattened command is queued as it is.
-    fn output_owned(&self, port: &Port, data: Vec<u8>) {
-        if let Some((sock, _handle)) = sock_of(port) {
-            command(&sock, Pid::from_data(port.caller()), data);
-        }
-    }
-
-    // Port of inet_drv.c (tcp_inet_commandv): refc binaries of the command stay referenced.
-    fn outputv_owned(&self, port: &Port, pieces: crate::drv::CommandVector) {
-        if let Some((sock, _handle)) = sock_of(port) {
-            command_pieces(&sock, Pid::from_data(port.caller()), pieces);
+            commandv(&sock, Pid::from_data(port.caller()), ev);
         }
     }
 
@@ -423,44 +412,23 @@ fn control(sock: &Arc<Sock>, caller: Pid, op: u32, data: &[u8]) -> ControlBytes 
     reply
 }
 
-fn command(sock: &Arc<Sock>, caller: Pid, data: Vec<u8>) {
-    // Port of inet_drv.c:13736 (tcp_sendv) and :12629 (tcp_inet_command), OTP-29.1.1.
-    let Some((ids, payload)) = split_caller(&data) else {
-        return;
-    };
-    let start = data.len() - payload.len();
-    let outcome = {
-        let mut inner = sock.inner.lock();
-        // init_caller overwrites `desc->caller` and `desc->caller_ref`.
-        inner.caller = None;
-        accept_send(
-            sock.port().as_deref(),
-            &mut inner,
-            SendData::Owned(data, start),
-        )
-    };
-    finish_command(sock, outcome, Some((caller, ids)));
-}
-
-/// `command` for a vector: the caller reference prefix is in the first element, the packet is
+/// `tcp_inet_commandv`: the caller reference prefix is in `ev.iov[1]`, the packet is
 /// everything after it, with refc binaries referenced (`tcp_sendv` over an `ErlIOVec`).
-fn command_pieces(sock: &Arc<Sock>, caller: Pid, pieces: crate::drv::CommandVector) {
-    let Some(CommandPiece::Bytes(first)) = pieces.first() else {
+// Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv), OTP-29.1.1.
+fn commandv(sock: &Arc<Sock>, caller: Pid, ev: &mut ErlIOVec) {
+    let Some(first) = crate::drv::mem::iovec_first_payload(ev) else {
         return;
     };
     let Some((ids, payload)) = split_caller(first) else {
         return;
     };
     let start = first.len() - payload.len();
+    crate::drv::mem::iovec_advance_first(ev, start);
     let outcome = {
         let mut inner = sock.inner.lock();
         // init_caller_iov overwrites `desc->caller` and `desc->caller_ref`.
         inner.caller = None;
-        accept_send(
-            sock.port().as_deref(),
-            &mut inner,
-            SendData::Pieces(pieces, start),
-        )
+        accept_send(sock.port().as_deref(), &mut inner, ev)
     };
     finish_command(sock, outcome, Some((caller, ids)));
 }
@@ -558,14 +526,10 @@ fn cancel_send_timer(inner: &mut Inner) {
 ///
 /// Port of dist.c (`dist_port_commandv`) calling `tcp_inet_commandv` with
 /// `prt->caller = NIL`, so `init_caller` skips the ref header, OTP-29.1.1.
-pub(crate) fn dist_outputv(sock: &Arc<Sock>, eiov: crate::drv::CommandVector) {
+pub(crate) fn dist_outputv(sock: &Arc<Sock>, eiov: &mut ErlIOVec) {
     let outcome = {
         let mut inner = sock.inner.lock();
-        accept_send(
-            sock.port().as_deref(),
-            &mut inner,
-            SendData::Pieces(eiov, 0),
-        )
+        accept_send(sock.port().as_deref(), &mut inner, eiov)
     };
     finish_command(sock, outcome, None);
 }
@@ -580,73 +544,7 @@ enum SendOutcome {
     },
 }
 
-/// Bytes handed to `tcp_sendv`: the port command keeps its flattened buffer (the
-/// payload starts at the offset), or a vector with its binaries referenced.
-// OTP passes an inline ErlIOVec through tcp_inet_commandv and tcp_sendv.
-#[allow(clippy::large_enum_variant)]
-enum SendData {
-    Owned(Vec<u8>, usize),
-    /// A command vector; the payload starts at the offset in its first element.
-    Pieces(crate::drv::CommandVector, usize),
-}
-
-impl SendData {
-    /// Payload length (`ErlIOVec.size` less the caller prefix).
-    fn len(&self) -> usize {
-        match self {
-            SendData::Owned(buf, start) => buf.len() - start,
-            SendData::Pieces(pieces, start) => {
-                pieces
-                    .iter()
-                    .map(|piece| piece.bytes().len())
-                    .sum::<usize>()
-                    - start
-            }
-        }
-    }
-
-    /// The payload as `iovec` entries, appended to `iov`.
-    fn push_iov(&self, iov: &mut smallvec::SmallVec<[libc::iovec; 16]>) {
-        let mut entry = |bytes: &[u8]| {
-            if !bytes.is_empty() {
-                iov.push(libc::iovec {
-                    iov_base: bytes.as_ptr() as *mut libc::c_void,
-                    iov_len: bytes.len(),
-                });
-            }
-        };
-        match self {
-            SendData::Owned(buf, start) => entry(&buf[*start..]),
-            SendData::Pieces(pieces, start) => {
-                for (index, piece) in pieces.iter().enumerate() {
-                    entry(&piece.bytes()[if index == 0 { *start } else { 0 }..]);
-                }
-            }
-        }
-    }
-
-    /// Queue the payload from `skip` on. Owned buffers and referenced binaries move into
-    /// the queue (`driver_enqv`).
-    fn enqueue(self, q: &mut IoQueue, skip: usize) {
-        match self {
-            SendData::Owned(buf, start) => q.enq_owned(buf, start + skip),
-            SendData::Pieces(pieces, start) => {
-                let mut skip = start + skip;
-                for piece in pieces {
-                    let len = piece.bytes().len();
-                    if skip >= len {
-                        skip -= len;
-                        continue;
-                    }
-                    q.enq_piece(piece, skip);
-                    skip = 0;
-                }
-            }
-        }
-    }
-}
-
-fn accept_send(port: Option<&Port>, inner: &mut Inner, payload: SendData) -> SendOutcome {
+fn accept_send(port: Option<&Port>, inner: &mut Inner, ev: &mut ErlIOVec) -> SendOutcome {
     // Port of erts/emulator/drivers/common/inet_drv.c:13736-13847 (tcp_sendv), OTP-29.1.1.
     // With `{exit_on_close, false}` an EOF only closes the read side (desc_close_read); the
     // socket stays connected for sending until the send fails or it is closed.
@@ -660,7 +558,7 @@ fn accept_send(port: Option<&Port>, inner: &mut Inner, payload: SendData) -> Sen
     if inner.pending_shut != 0 {
         return send_or_shutdown_failed(port, inner, libc::EPIPE);
     }
-    let len = payload.len();
+    let len = ev.size;
     // inet_drv.c:13745-13761: TCP_PB_1/2/4 headers; htype 3 is TCP_PB_4.
     let mut hdr = [0u8; 4];
     let h_len = match inner.htype {
@@ -679,73 +577,61 @@ fn accept_send(port: Option<&Port>, inner: &mut Inner, payload: SendData) -> Sen
         _ => 0,
     };
     output_count(inner, len + h_len);
-    let sz = inner.sendq.size();
-    if inner.sendfile.is_some() || sz > 0 {
-        // Port of inet_drv.c:13773-13793, OTP-29.1.1: queue behind pending output, and
-        // behind the file while a sendfile (TCP_ADDF_SENDFILE) is in progress; busy at `high`.
-        inner.sendq.enq(&hdr[..h_len]);
-        payload.enqueue(inner.sendq.queue(), 0);
-        if sz + len + h_len >= inner.high.max(0) as usize {
-            if inner.send_timeout == 0 {
-                return SendOutcome::Reply(Some("timeout"));
+    crate::drv::mem::iovec_with_header(ev, &hdr[..h_len], |ev| {
+        let sz = inner.sendq.size();
+        if inner.sendfile.is_some() || sz > 0 {
+            // Port of inet_drv.c:13773-13793, OTP-29.1.1: queue behind pending output, and
+            // behind the file while a sendfile (TCP_ADDF_SENDFILE) is in progress; busy at `high`.
+            inner.sendq.enqv(ev, 0);
+            if sz + ev.size >= inner.high.max(0) as usize {
+                if inner.send_timeout == 0 {
+                    return SendOutcome::Reply(Some("timeout"));
+                }
+                // INET_F_BUSY marks the sender for the low watermark.
+                inner.busy = true;
+                if let Some(port) = port {
+                    port.set_busy_port(true);
+                }
+                if inner.send_timeout >= 0 {
+                    // busy_on_send = 1; add_multi_timer(.., tcp_inet_send_timeout).
+                    inner.send_timer = Some(Box::new(
+                        Instant::now() + Duration::from_millis(inner.send_timeout as u64),
+                    ));
+                }
+                return SendOutcome::Busy;
             }
-            // INET_F_BUSY marks the sender for the low watermark.
-            inner.busy = true;
-            if let Some(port) = port {
-                port.set_busy_port(true);
-            }
-            if inner.send_timeout >= 0 {
-                // busy_on_send = 1; add_multi_timer(.., tcp_inet_send_timeout).
-                inner.send_timer = Some(Box::new(
-                    Instant::now() + Duration::from_millis(inner.send_timeout as u64),
-                ));
-            }
-            return SendOutcome::Busy;
+            return SendOutcome::Reply(None);
         }
-        return SendOutcome::Reply(None);
-    }
-    if h_len == 0 && len == 0 {
-        return SendOutcome::Reply(None);
-    }
-    if inner.delay_send {
-        // inet_drv.c:13810-13814: queue; output runs on the next write event.
-        inner.sendq.enq(&hdr[..h_len]);
-        payload.enqueue(inner.sendq.queue(), 0);
-        return SendOutcome::Reply(None);
-    }
-    let Some(fd) = inner.fd.as_ref().map(AsRawFd::as_raw_fd) else {
-        return SendOutcome::Reply(Some("enotconn"));
-    };
-    // inet_drv.c:13815-13844: one sock_sendv of header and payload, then queue
-    // whatever was not written (driver_enqv with skip = bytes sent).
-    let mut iov = smallvec::SmallVec::<[libc::iovec; 16]>::new();
-    if h_len != 0 {
-        iov.push(libc::iovec {
-            iov_base: hdr.as_ptr() as *mut libc::c_void,
-            iov_len: h_len,
-        });
-    }
-    payload.push_iov(&mut iov);
-    let n = sock_sendv(fd, &iov);
-    let n = if n < 0 {
-        let err = last_errno();
-        if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
-            return send_failed(port, inner, err);
+        if h_len == 0 && len == 0 {
+            return SendOutcome::Reply(None);
         }
-        0
-    } else {
-        n as usize
-    };
-    if n == len + h_len {
-        return SendOutcome::Reply(None);
-    }
-    if n < h_len {
-        inner.sendq.enq(&hdr[n..h_len]);
-        payload.enqueue(inner.sendq.queue(), 0);
-    } else {
-        payload.enqueue(inner.sendq.queue(), n - h_len);
-    }
-    SendOutcome::Reply(None)
+        if inner.delay_send {
+            // inet_drv.c:13810-13814: queue; output runs on the next write event.
+            inner.sendq.enqv(ev, 0);
+            return SendOutcome::Reply(None);
+        }
+        let Some(fd) = inner.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return SendOutcome::Reply(Some("enotconn"));
+        };
+        // inet_drv.c:13815-13844: one sock_sendv of header and payload, then queue
+        // whatever was not written (driver_enqv with skip = bytes sent).
+        let iov = crate::drv::mem::iovec_send_slice(ev, max_vsize());
+        let n = sock_sendv(fd, iov);
+        let n = if n < 0 {
+            let err = last_errno();
+            if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                return send_failed(port, inner, err);
+            }
+            0
+        } else {
+            n as usize
+        };
+        if n == ev.size {
+            return SendOutcome::Reply(None);
+        }
+        inner.sendq.enqv(ev, n);
+        SendOutcome::Reply(None)
+    })
 }
 
 fn send_failed(port: Option<&Port>, inner: &mut Inner, err: i32) -> SendOutcome {
@@ -2697,7 +2583,7 @@ fn flush_send(sock: &Sock, inner: &mut Inner) -> Option<i32> {
     let fd = inner.fd.as_ref()?;
     let fd = fd.as_raw_fd();
     while !inner.sendq.is_empty() {
-        let n = sock_sendv(fd, &inner.sendq.peekq(max_vsize()));
+        let n = sock_sendv(fd, inner.sendq.peekq(max_vsize()));
         if n > 0 {
             inner.sendq.deq(n as usize);
         } else if n < 0 {
@@ -2738,99 +2624,19 @@ fn max_vsize() -> usize {
     })
 }
 
-/// Driver output queue: segments written with `writev` and released as sent.
-///
-/// Port of erts/emulator/beam/erl_io_queue.c:233-284 (`erts_ioq_enqv`), :349-379
-/// (`erts_ioq_deq`) and :400-410 (`erts_ioq_peekq`), OTP-29.1.1. A queued buffer
-/// is never copied again: `deq` drops whole segments and advances into the first.
+/// The send queue of a socket (`ErtsIOQueue`, allocated on first queued byte; an idle
+/// connection holds only the pointer, matching `prt->ioq` in erts).
+// Port of erts/emulator/beam/erl_io_queue.c (`erts_ioq_enqv`, `erts_ioq_deq`, `erts_ioq_peekq`),
+// OTP-29.1.1.
 #[derive(Default)]
-struct IoQueue {
-    segs: VecDeque<(CommandPiece, usize)>,
-    size: usize,
-}
-
-impl IoQueue {
-    /// `driver_sizeq`.
-    fn size(&self) -> usize {
-        self.size
-    }
-
-    /// `driver_enq`: copy `bytes` into a new segment; zero-length items are dropped.
-    fn enq(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.size += bytes.len();
-            self.segs
-                .push_back((CommandPiece::Bytes(bytes.to_vec()), 0));
-        }
-    }
-
-    /// `driver_enqv` with a skip: queue `buf[start..]` without copying it.
-    fn enq_owned(&mut self, buf: Vec<u8>, start: usize) {
-        if start < buf.len() {
-            self.size += buf.len() - start;
-            self.segs.push_back((CommandPiece::Bytes(buf), start));
-        }
-    }
-
-    /// `driver_enqv` of one vector element, referenced binaries included.
-    fn enq_piece(&mut self, piece: CommandPiece, start: usize) {
-        let len = piece.bytes().len();
-        if start < len {
-            self.size += len - start;
-            self.segs.push_back((piece, start));
-        }
-    }
-
-    /// First entry of `driver_peekq` (`iov[0]`): the unsent bytes of the head segment.
-    fn head(&self) -> Option<&[u8]> {
-        self.segs.front().map(|(buf, start)| &buf.bytes()[*start..])
-    }
-
-    /// `driver_peekq`, limited to `max` entries.
-    fn peekq(&self, max: usize) -> Vec<libc::iovec> {
-        self.segs
-            .iter()
-            .take(max)
-            .map(|(buf, start)| libc::iovec {
-                iov_base: buf.bytes()[*start..].as_ptr() as *mut libc::c_void,
-                iov_len: buf.bytes().len() - start,
-            })
-            .collect()
-    }
-
-    /// `driver_deq`: drop `n` bytes from the head.
-    fn deq(&mut self, mut n: usize) {
-        self.size -= n.min(self.size);
-        while n > 0 {
-            let Some((buf, start)) = self.segs.front_mut() else {
-                break;
-            };
-            let len = buf.bytes().len() - *start;
-            if len <= n {
-                n -= len;
-                self.segs.pop_front();
-            } else {
-                *start += n;
-                n = 0;
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.segs.clear();
-        self.size = 0;
-    }
-}
-
-/// The send queue of a socket, allocated by the first byte that cannot be written at once: an
-/// idle connection holds only the pointer (erts embeds `prt->ioq`, which is empty until then).
-#[derive(Default)]
-struct SendQueue(Option<Box<IoQueue>>);
+struct SendQueue(Option<Pin<Box<ErtsIOQueue>>>);
 
 impl SendQueue {
     /// The queue, allocated first when the socket has none.
-    fn queue(&mut self) -> &mut IoQueue {
-        self.0.get_or_insert_with(Default::default)
+    fn queue(&mut self) -> Pin<&mut ErtsIOQueue> {
+        self.0
+            .get_or_insert_with(|| ErtsIOQueue::boxed(ErtsAlcType::IOQ, true))
+            .as_mut()
     }
 
     fn size(&self) -> usize {
@@ -2841,31 +2647,29 @@ impl SendQueue {
         self.size() == 0
     }
 
-    fn enq(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.queue().enq(bytes);
+    fn enqv(&mut self, ev: &ErlIOVec, skip: usize) {
+        if ev.size > skip {
+            let _ = self.queue().enqv(crate::drv::mem::iovec_as_erts(ev), skip);
         }
     }
 
     fn head(&self) -> Option<&[u8]> {
-        self.0.as_ref()?.head()
+        self.0.as_ref()?.head_bytes()
     }
 
-    fn peekq(&self, max: usize) -> Vec<libc::iovec> {
-        self.0
-            .as_ref()
-            .map_or_else(Vec::new, |queue| queue.peekq(max))
+    fn peekq(&self, max: usize) -> &[libc::iovec] {
+        self.0.as_ref().map_or(&[], |queue| queue.peekq_iov(max))
     }
 
     fn deq(&mut self, n: usize) {
         if let Some(queue) = self.0.as_mut() {
-            queue.deq(n);
+            let _ = queue.as_mut().deq(n);
         }
     }
 
     fn clear(&mut self) {
         if let Some(queue) = self.0.as_mut() {
-            queue.clear();
+            queue.as_mut().clear();
         }
     }
 }
@@ -5906,11 +5710,11 @@ mod layout_tests {
             std::mem::size_of::<crate::drv::Port>(),
         );
         eprintln!(
-            "PacketState={} Option<Recv>={} IoQueue={} Option<SockFd>={} Option<RefcBinary>={} \
+            "PacketState={} Option<Recv>={} SendQueue={} Option<SockFd>={} Option<RefcBinary>={} \
              {} Mutex<Inner>={}",
             std::mem::size_of::<super::PacketState>(),
             std::mem::size_of::<Option<super::Recv>>(),
-            std::mem::size_of::<super::IoQueue>(),
+            std::mem::size_of::<super::SendQueue>(),
             std::mem::size_of::<Option<super::SockFd>>(),
             std::mem::size_of::<Option<arinsal_term::RefcBinary>>(),
             crate::port::layout_sizes().join(" "),

@@ -5,9 +5,7 @@
 use crate::ErtsSchedulerData;
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_etf::BigInt;
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, TermBuilder, exc, global_atoms, pflags};
+use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms, pflags};
 use std::io::Write;
 
 use crate::node_tables;
@@ -44,14 +42,7 @@ fn setnode(
     creation_term: Term,
 ) -> Term {
     // Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
-    let Some(creation_value) = owned(creation_term) else {
-        return erts_bif_prep_error(p, exc::EXC_BADARG);
-    };
-    let Some(mut creation) = (match &creation_value {
-        OwnedTerm::Int(value) if (0..=u32::MAX as i64).contains(value) => Some(*value as u32),
-        OwnedTerm::BigInt(value) => value.to_u64().and_then(|n| u32::try_from(n).ok()),
-        _ => None,
-    }) else {
+    let Some(mut creation) = term_to_uint32(creation_term) else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
     let Some(sysname) = name_term.as_atom() else {
@@ -72,7 +63,6 @@ fn setnode(
     // erts_thr_progress_block() .. erts_thr_progress_unblock() (dist.c:5018,5058): no managed
     // thread reads the node identity while it changes.
     let mut success = false;
-    let mut events = Vec::new();
     let Some(me) = p.process().self_pid() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
@@ -108,8 +98,6 @@ fn setnode(
             node_tables::inc_no_nodes();
             node_tables::set_this_node(name.to_owned(), creation);
             node_tables::set_alive(true);
-            events =
-                node_tables::NodeTables::nodes_monitor_events("nodeup", name, u32::MAX, true, None);
             // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits (dist.c:5045) on
             // its dist entry, the new erts_this_dist_entry.
             target.heap_mut().set_flag(pflags::F_DISTRIBUTION, true);
@@ -128,7 +116,13 @@ fn setnode(
                 .unwrap_or(false)
         };
         if success {
-            crate::dist::send_nodes_monitor_events(std::mem::take(&mut events));
+            node_tables::send_nodes_mon_msgs(
+                Term::atom(atoms::NODEUP),
+                Term::atom(sysname),
+                u32::MAX,
+                Term::atom(atoms::VISIBLE),
+                Term::NIL,
+            );
         }
     });
     if !success {
@@ -159,37 +153,34 @@ fn nodes(p: &mut crate::CP<'_>, types: Term, options: Option<Term>) -> Term {
     let mut want_hidden = false;
     let mut want_known = false;
     let mut want_this = false;
-    let mut add_type = |name: &str| -> bool {
-        match name {
-            "visible" => want_visible = true,
-            "hidden" => want_hidden = true,
-            "known" => want_known = true,
-            "connected" => {
+    let mut add_type = |atom: arinsal_term::Atom| -> bool {
+        match atom {
+            atoms::VISIBLE => want_visible = true,
+            atoms::HIDDEN => want_hidden = true,
+            atoms::KNOWN => want_known = true,
+            atoms::CONNECTED => {
                 want_visible = true;
                 want_hidden = true;
             }
-            "this" => want_this = true,
+            atoms::THIS => want_this = true,
             _ => return false,
         }
         true
     };
     if let Some(atom) = types.as_atom() {
-        let Some(name) = global_atoms().text(atom) else {
-            return erts_bif_prep_error(p, exc::EXC_BADARG);
-        };
-        if !add_type(name) {
+        if !add_type(atom) {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
     } else {
         let mut list = types;
         while list != Term::NIL {
-            let Ok(cell) = arinsal_term::raw::Cons::try_from(list) else {
+            let Some(cell) = arinsal_term::raw::Cons::list_val(list) else {
                 return erts_bif_prep_error(p, exc::EXC_BADARG);
             };
-            let Some(name) = cell.head().as_atom().and_then(|a| global_atoms().text(a)) else {
+            let Some(atom) = cell.head().as_atom() else {
                 return erts_bif_prep_error(p, exc::EXC_BADARG);
             };
-            if !add_type(name) {
+            if !add_type(atom) {
                 return erts_bif_prep_error(p, exc::EXC_BADARG);
             }
             list = cell.tail();
@@ -203,23 +194,28 @@ fn nodes(p: &mut crate::CP<'_>, types: Term, options: Option<Term>) -> Term {
     let mut connection_id = false;
     let mut node_type = false;
     if let Some(options) = options {
-        let Some(OwnedTerm::Map(ref entries)) = owned(options) else {
+        let Ok(map) = arinsal_maps::checked_map(options) else {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         };
-        for (key, value) in entries {
-            match (key, value) {
-                (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
-                    if name == "connection_id" && (value == "true" || value == "false") =>
-                {
-                    connection_id = value == "true";
-                }
-                (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
-                    if name == "node_type" && (value == "true" || value == "false") =>
-                {
-                    node_type = value == "true";
-                }
+        let mut no_opts = 0;
+        if let Some(value) = map.get(Term::atom(atoms::CONNECTION_ID)) {
+            match value.as_atom() {
+                Some(atoms::TRUE) => connection_id = true,
+                Some(atoms::FALSE) => connection_id = false,
                 _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
             }
+            no_opts += 1;
+        }
+        if let Some(value) = map.get(Term::atom(atoms::NODE_TYPE)) {
+            match value.as_atom() {
+                Some(atoms::TRUE) => node_type = true,
+                Some(atoms::FALSE) => node_type = false,
+                _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
+            }
+            no_opts += 1;
+        }
+        if no_opts != map.size() {
+            return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
     }
     let tables = node_tables::lock();
@@ -227,22 +223,19 @@ fn nodes(p: &mut crate::CP<'_>, types: Term, options: Option<Term>) -> Term {
     // The local node table does not keep per-kind counters, so reserve its maximum scan size
     // before the single pass instead of growing the temporary array as matches are found.
     let dist_entries = node_tables::dist_entries();
+    let this_atom = arinsal_term::this_node().0;
     let mut entries = Vec::with_capacity(dist_entries.len() + usize::from(want_this));
     if want_this {
-        entries.push((
-            crate::node_tables::this_node().0.to_owned(),
-            node_tables::NodeKind::This,
-            None,
-        ));
+        entries.push((this_atom, node_tables::NodeKind::This, None));
     }
-    for (_, dep) in dist_entries {
-        let entry = dep.lock();
-        if entry.name == crate::node_tables::this_node().0 {
+    for (sysname, dep) in dist_entries {
+        if sysname == this_atom {
             continue;
         }
+        let entry = dep.lock();
         if !entry.connected {
             if want_known {
-                entries.push((entry.name.clone(), node_tables::NodeKind::Known, None));
+                entries.push((sysname, node_tables::NodeKind::Known, None));
             }
             continue;
         }
@@ -254,68 +247,53 @@ fn nodes(p: &mut crate::CP<'_>, types: Term, options: Option<Term>) -> Term {
         if (kind == node_tables::NodeKind::Visible && want_visible)
             || (kind == node_tables::NodeKind::Hidden && want_hidden)
         {
-            entries.push((entry.name.clone(), kind, Some(entry.connection_id)));
+            entries.push((sysname, kind, Some(entry.connection_id)));
         }
     }
     drop(tables);
     if want_known {
         for (sysname, _creation) in arinsal_term::node_table_entries() {
-            let Some(name) = global_atoms().text(sysname) else {
-                continue;
-            };
-            if name != "nonode@nohost" && !entries.iter().any(|(known, _, _)| known == name) {
-                entries.push((name.to_owned(), node_tables::NodeKind::Known, None));
+            if sysname != atoms::NONAME && !entries.iter().any(|&(known, _, _)| known == sysname) {
+                entries.push((sysname, node_tables::NodeKind::Known, None));
             }
         }
     }
     if entries.is_empty() {
         return Term::NIL;
     }
-    let built = {
-        let mut heap = crate::ProcessHeapHandle(p.heap_mut());
-        let mut builder = TermBuilder::new(&mut heap);
-        let mut result = Vec::with_capacity(entries.len());
-        for (name, kind, cid) in entries {
-            let node = Term::atom(global_atoms().intern(&name).unwrap());
-            if options.is_none() {
-                result.push(node);
-                continue;
-            }
-            let mut pairs = Vec::new();
-            if connection_id {
-                pairs.push((
-                    Term::atom(arinsal_term::atoms::CONNECTION_ID),
-                    cid.map(|value| {
-                        Term::small(i64::from(value))
-                            .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED))
-                    })
-                    .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)),
-                ));
-            }
-            if node_type {
-                let value = match kind {
-                    node_tables::NodeKind::This => "this",
-                    node_tables::NodeKind::Visible => "visible",
-                    node_tables::NodeKind::Hidden => "hidden",
-                    node_tables::NodeKind::Known => "known",
-                };
-                pairs.push((
-                    Term::atom(arinsal_term::atoms::NODE_TYPE),
-                    crate::atom_cache::put(value),
-                ));
-            }
-            let mut random = || crate::erts_sched_local_random(0);
-            let Ok(info) = builder.flatmap_from_pairs_with_random(&pairs, &mut random) else {
-                return erts_bif_prep_error(p, exc::EXC_BADARG);
-            };
-            let Ok(entry) = builder.tuple(&[node, info]) else {
-                return erts_bif_prep_error(p, exc::EXC_BADARG);
-            };
-            result.push(entry);
+    let mut heap = crate::ProcessHeapHandle(p.heap_mut());
+    let mut builder = TermBuilder::new(&mut heap);
+    let mut result = Term::NIL;
+    for (sysname, kind, cid) in entries.into_iter().rev() {
+        let node = Term::atom(sysname);
+        if options.is_none() {
+            result = builder.cons(node, result);
+            continue;
         }
-        Some(builder.list_from_iter(result))
-    };
-    built.unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))
+        let mut pairs = [(Term::NIL, Term::NIL); 2];
+        let mut len = 0;
+        if connection_id {
+            let cid_term = cid.map_or(Term::atom(atoms::UNDEFINED), |value| {
+                Term::make_small(i64::from(value))
+            });
+            pairs[len] = (Term::atom(atoms::CONNECTION_ID), cid_term);
+            len += 1;
+        }
+        if node_type {
+            let value = match kind {
+                node_tables::NodeKind::This => atoms::THIS,
+                node_tables::NodeKind::Visible => atoms::VISIBLE,
+                node_tables::NodeKind::Hidden => atoms::HIDDEN,
+                node_tables::NodeKind::Known => atoms::KNOWN,
+            };
+            pairs[len] = (Term::atom(atoms::NODE_TYPE), Term::atom(value));
+            len += 1;
+        }
+        let info = node_tables::bld_info_map(&mut builder, &mut pairs[..len]);
+        let entry = builder.tuple2(node, info);
+        result = builder.cons(entry, result);
+    }
+    result
 }
 
 fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term) -> Term {
@@ -323,8 +301,8 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
     use arinsal_term::atoms::{BADOPT, FALSE, TRUE};
     let mut async_connect = true;
     let mut tail = options;
-    while let Ok(cell) = arinsal_term::raw::Cons::try_from(tail) {
-        if cell.head() != crate::atom_cache::put("allow_passive_connect") {
+    while let Some(cell) = arinsal_term::raw::Cons::list_val(tail) {
+        if cell.head() != Term::atom(atoms::ALLOW_PASSIVE_CONNECT) {
             return badarg_ext(p, Term::atom(BADOPT));
         }
         async_connect = false;
@@ -336,7 +314,7 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
     let Some(name) = node.as_atom() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    if node != crate::atom_cache::put("nonode@nohost") && !node_tables::is_alive() {
+    if node != Term::atom(atoms::NONAME) && !node_tables::is_alive() {
         return erts_bif_prep_error(p, EXC_NOTALIVE);
     }
     match enabled.as_atom() {
@@ -422,44 +400,19 @@ fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
     let Some((flush, flush_timeout)) = halt_options(p, options) else {
         return Term::NON_VALUE;
     };
-    let Some(code) = owned(code) else {
+    let status = if let Some(masked) = term_to_uint_mask(code) {
+        (masked & i32::MAX as u64) as i32
+    } else if code == Term::atom(atoms::ABORT) {
+        std::process::abort()
+    } else if code == Term::NIL || arinsal_term::raw::Cons::list_val(code).is_some() {
+        let Ok(text) = halt_slogan(code) else {
+            return erts_bif_prep_error(p, exc::EXC_BADARG);
+        };
+        erts_exit_dump(&text);
+    } else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let mut message = None;
-    let status = match &code {
-        OwnedTerm::Int(value) if *value >= 0 => (*value as u64 & i32::MAX as u64) as i32,
-        OwnedTerm::BigInt(value) if !value.is_negative() => mask_exit_code(value),
-        OwnedTerm::Atom(name) if name == "abort" => std::process::abort(),
-        OwnedTerm::Nil => {
-            message = Some(String::new());
-            1
-        }
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => {
-            let mut text = String::new();
-            for item in elems {
-                let OwnedTerm::Int(value) = item else {
-                    return erts_bif_prep_error(p, exc::EXC_BADARG);
-                };
-                let Ok(value) = u32::try_from(*value) else {
-                    return erts_bif_prep_error(p, exc::EXC_BADARG);
-                };
-                let Some(character) = char::from_u32(value) else {
-                    return erts_bif_prep_error(p, exc::EXC_BADARG);
-                };
-                text.push(character);
-                if text.chars().count() > 1023 {
-                    return erts_bif_prep_error(p, exc::EXC_BADARG);
-                }
-            }
-            message = Some(text);
-            1
-        }
-        _ => return erts_bif_prep_error(p, exc::EXC_BADARG),
-    };
 
-    if let Some(text) = message {
-        erts_exit_dump(&text);
-    }
     if !flush {
         crate::erts_exit(status);
     }
@@ -474,7 +427,7 @@ fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
     // with a dummy trap to its own trap export.
     crate::suspend::suspend_self(p);
     crate::bif_traps::vbump_all_reds(p);
-    let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
+    let undefined = Term::atom(atoms::UNDEFINED);
     erts_bif_prep_trap_ret(
         p,
         crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_HALT_2),
@@ -483,69 +436,90 @@ fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
 }
 
 /// The option list of `halt/2`; `None` is its `BIF_ERROR`, with `p->freason` already set.
-// Port of erts/emulator/beam/bif.c (halt_2, option parsing), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c:4316-4344 (halt_2, option parsing), OTP-29.1.1.
 fn halt_options(p: &mut crate::CP<'_>, options: Term) -> Option<(bool, Option<u32>)> {
-    let Some(options) = owned(options) else {
-        erts_bif_prep_error(p, exc::EXC_BADARG);
-        return None;
-    };
-    let (elems, tail) = match &options {
-        OwnedTerm::Nil => return Some((true, None)),
-        OwnedTerm::List { elems, tail } => (elems, tail),
-        _ => {
-            badopt(p);
-            return None;
-        }
-    };
-    if **tail != OwnedTerm::Nil {
-        badopt(p);
-        return None;
-    }
     let mut flush = true;
     let mut flush_timeout = None;
-    for option in elems {
-        let OwnedTerm::Tuple(parts) = option else {
+    let mut optlist = options;
+    while let Some(cell) = arinsal_term::raw::Cons::list_val(optlist) {
+        let Ok(pair) = arinsal_term::raw::Tuple2::try_from(cell.head()) else {
             badopt(p);
             return None;
         };
-        if parts.len() != 2 {
-            badopt(p);
-            return None;
-        }
-        match (&parts[0], &parts[1]) {
-            (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
-                if name == "flush" && value == "true" =>
-            {
-                flush = true
-            }
-            (OwnedTerm::Atom(name), OwnedTerm::Atom(value))
-                if name == "flush" && value == "false" =>
-            {
-                flush = false
-            }
-            (OwnedTerm::Atom(name), OwnedTerm::Int(value))
-                if name == "flush_timeout" && (0..=u32::MAX as i64).contains(value) =>
-            {
-                flush_timeout = Some(*value as u32)
-            }
-            (OwnedTerm::Atom(name), OwnedTerm::BigInt(value)) if name == "flush_timeout" => {
-                let Some(timeout) = value.to_u64().and_then(|n| u32::try_from(n).ok()) else {
+        let (key, val) = pair.pair();
+        match key.as_atom() {
+            Some(atoms::FLUSH) => match val.as_atom() {
+                Some(atoms::TRUE) => flush = true,
+                Some(atoms::FALSE) => flush = false,
+                _ => {
+                    badopt(p);
+                    return None;
+                }
+            },
+            Some(atoms::FLUSH_TIMEOUT) => {
+                let Some(timeout) = term_to_uint32(val) else {
                     badopt(p);
                     return None;
                 };
-                flush_timeout = Some(timeout)
+                flush_timeout = Some(timeout);
             }
             _ => {
                 badopt(p);
                 return None;
             }
         }
+        optlist = cell.tail();
+    }
+    if optlist != Term::NIL {
+        badopt(p);
+        return None;
     }
     Some((flush, flush_timeout))
 }
 
-fn mask_exit_code(value: &BigInt) -> i32 {
-    (value.digits().first().copied().unwrap_or(0) as u32 & i32::MAX as u32) as i32
+/// `term_to_Uint32` on a 64-bit build: non-negative small integer truncated to `u32`.
+// Port of erts/emulator/beam/big.c:3648 (term_to_Uint32), OTP-29.1.1.
+fn term_to_uint32(term: Term) -> Option<u32> {
+    term.as_small()
+        .and_then(|value| (value >= 0).then_some(value as u32))
+}
+
+/// `term_to_Uint_mask`: non-negative integer truncated to its low machine word.
+// Port of erts/emulator/beam/big.c:3545 (term_to_Uint_mask), OTP-29.1.1.
+fn term_to_uint_mask(term: Term) -> Option<u64> {
+    if let Some(value) = term.as_small() {
+        return u64::try_from(value).ok();
+    }
+    arinsal_term::raw::with_bignum_digits(term, |digits, negative| {
+        (!negative).then(|| digits.first().copied().unwrap_or(0))
+    })?
+}
+
+/// Decode up to `HALT_MSG_SIZE` Unicode codepoints for `halt/2` crash dump slogans.
+/// Returns `Err(())` for invalid lists or codepoints (`-1` in `erts_unicode_list_to_buf`), and
+/// truncates at `HALT_MSG_SIZE` codepoints (`-2`), matching `bif.c:4377`.
+// Port of erts/emulator/beam/utils.c:2862 (erts_unicode_list_to_buf), OTP-29.1.1.
+fn halt_slogan(mut list: Term) -> Result<String, ()> {
+    const HALT_MSG_SIZE: usize = 1023;
+    let mut text = String::new();
+    let mut remaining = HALT_MSG_SIZE;
+    loop {
+        if list == Term::NIL {
+            return Ok(text);
+        }
+        let cell = arinsal_term::raw::Cons::list_val(list).ok_or(())?;
+        if remaining == 0 {
+            return Ok(text);
+        }
+        remaining -= 1;
+        let codepoint = cell.head().as_small().ok_or(())?;
+        let ch = u32::try_from(codepoint)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or(())?;
+        text.push(ch);
+        list = cell.tail();
+    }
 }
 
 fn combined_flush_timeout(option: Option<u32>) -> Option<u64> {
@@ -598,10 +572,6 @@ fn write_halt_crash_dump(message: &[u8]) -> std::io::Result<std::path::PathBuf> 
     Ok(path)
 }
 
-fn owned(term: Term) -> Option<OwnedTerm> {
-    arinsal_term::to_owned(term).ok()
-}
-
 fn badopt(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/bif.c:4395 (halt_2): p->fvalue = am_badopt;
     // BIF_ERROR(p, BADARG | EXF_HAS_EXT_INFO).
@@ -622,13 +592,35 @@ run() ->
      safe(fun() -> nodes([], #{}) end), safe(fun() -> nodes(this, #{}) end),
      safe(fun() -> nodes(this, #{node_type => true}) end),
      safe(fun() -> nodes(this, #{connection_id => true}) end),
+     safe(fun() -> nodes(this, #{connection_id => false, node_type => false}) end),
+     safe(fun() -> nodes(this, #{connection_id => true, node_type => true}) end),
      safe(fun() -> nodes(visible, #{connection_id => true}) end), safe(fun() -> erlang:is_alive() end), safe(fun() -> erlang:get_cookie() end), safe(fun() -> erlang:get_cookie(node()) end),
      badarg(fun() -> nodes(foo) end),
      badarg(fun() -> nodes([foo]) end),
+     badarg(fun() -> nodes(visible, not_a_map) end),
      badarg(fun() -> nodes(visible, #{bad => true}) end),
+     badarg(fun() -> nodes(visible, #{connection_id => bad}) end),
+     badarg(fun() -> nodes(visible, #{node_type => bad}) end),
      badarg(fun() -> erlang:halt(-1) end),
+     badarg(fun() -> erlang:halt(-(1 bsl 100)) end),
+     badarg(fun() -> erlang:halt(make_ref()) end),
+     badarg(fun() -> erlang:halt([$a | $b]) end),
+     badarg(fun() -> erlang:halt([16#D800]) end),
+     badarg(fun() -> erlang:halt([16#110000]) end),
+     badarg(fun() -> erlang:halt([atom]) end),
+     badarg(fun() -> erlang:halt(0, not_a_list) end),
+     badarg(fun() -> erlang:halt(0, [{flush, true} | tail]) end),
+     badarg(fun() -> erlang:halt(0, [bad]) end),
+     badarg(fun() -> erlang:halt(0, [{flush, bad}]) end),
+     badarg(fun() -> erlang:halt(0, [{flush, true, extra}]) end),
+     badarg(fun() -> erlang:halt(0, [{flush_timeout, -1}]) end),
+     badarg(fun() -> erlang:halt(0, [{flush_timeout, 1 bsl 59}]) end),
+     badarg(fun() -> erlang:halt(0, [{flush_timeout, 1 bsl 100}]) end),
      badarg(fun() -> erlang:halt(3, [{unknown, true}]) end),
      badarg(fun() -> erlang:setnode(make_ref(), 0) end),
+     badarg(fun() -> erlang:setnode('a@b', -1) end),
+     badarg(fun() -> erlang:setnode('a@b', 1 bsl 59) end),
+     badarg(fun() -> erlang:setnode('a@b', 1 bsl 100) end),
      badarg(fun() -> erlang:monitor_node(make_ref(), true) end),
      caught(fun() -> erlang:monitor_node('remote@node', true) end),
      badarg(fun() -> erlang:set_cookie(node(), abc) end),

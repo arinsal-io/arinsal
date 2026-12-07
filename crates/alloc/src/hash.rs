@@ -272,6 +272,19 @@ impl Hash {
         addr
     }
 
+    /// Port of hash.c (hash_delete): free every object through `fun`, then the bucket array.
+    pub fn delete<F: HashFunctions>(self, fun: &F) {
+        for ix in 0..self.slots() {
+            let mut b = self.head(ix);
+            while b != 0 {
+                let next = bucket_ref(b).next.load(Ordering::Relaxed);
+                fun.free(b);
+                b = next;
+            }
+        }
+        free_words(self.ty, self.bucket, self.slots());
+    }
+
     /// Port of hash.c (hash_remove): unlink the object matching `tmpl` and return its address,
     /// without calling `HashFunctions.free`.
     pub fn remove<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> Option<usize> {

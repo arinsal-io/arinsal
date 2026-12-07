@@ -250,3 +250,40 @@ fn port_outputv_keeps_resource_binary_segments() {
     );
     assert_eq!(run(&arinsal), expected);
 }
+
+#[test]
+fn temporary_objects_match_otp() {
+    let Some((tmp, library)) = build_test_nif("nif_tmp_obj") else {
+        eprintln!("skipping: erl missing");
+        return;
+    };
+    // The match gives a binary of more than 64 bytes that starts 3 bits into its base.
+    let eval = "<<_:3, U:100/binary, _/bits>> = binary:copy(<<7,200,33>>, 40), \
+                R = [test_nif:tmp_obj_probe(U, [<<1,2>>, 3, U, [U | <<\"end\">>]], [U, <<1,2>>]) \
+                     || _ <- lists:seq(1, 100)], \
+                io:format(\"~w\", [lists:usort(R)]), halt().";
+    let run = |program: &std::path::Path| {
+        let output = Command::new(program)
+            .arg("-noshell")
+            .arg("-pa")
+            .arg(&tmp)
+            .arg("-eval")
+            .arg(eval)
+            .env("TEST_NIF_PATH", library.with_extension(""))
+            .output_polled()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}{}",
+            program.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = run(std::path::Path::new("erl"));
+    assert!(expected.starts_with("[{<<"), "{expected}");
+    let arinsal = crate::common::arinsal_binary()
+        .expect("arinsal binary not found; run `cargo build -p arinsal_erl_main`");
+    assert_eq!(run(&arinsal), expected);
+}

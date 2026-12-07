@@ -7,14 +7,11 @@ use crate::module::{erts_put_module, module_table_sz};
 use arinsal_term::global_atoms;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Loaded `BeamCodeHeader` and the metadata retained for the code instance.
-// Port of erts/emulator/beam/beam_code.h (BeamCodeHeader), OTP-29.1.1.
+/// The executable region of a module instance (`inst_p->executable_region`), whose image
+/// starts with the module's `BeamCodeHeader` (`inst_p->code_hdr`).
+// Port of erts/emulator/beam/module.h (erl_module_instance: code_hdr, executable_region),
+// OTP-29.1.1.
 pub(crate) struct CodeHeader {
-    pub(crate) module: Module,
-    pub(crate) attributes: Option<Vec<u8>>,
-    pub(crate) compile_info: Option<Vec<u8>>,
-    pub(crate) checksum: [u8; 16],
-    pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
     native: Arc<beamasm_integration::CompiledVersion>,
 }
 
@@ -27,25 +24,6 @@ impl CodeHeader {
 
 mod raw;
 pub(crate) use raw::LoaderState;
-
-/// What `beam_load_finish_emit` writes into the code header of the executable region and
-/// `beam_load_finalize_code` moves to the module instance: the module's function, export and
-/// line tables, its literal area (`literal_area`), debug table (`debug`) and chunks
-/// (`attr_ptr`, `compile_ptr`). The executable region holds it until the finalize.
-// Port of erts/emulator/beam/beam_code.h (BeamCodeHeader) as jit/asm_load.c builds it,
-// OTP-29.1.1.
-pub(crate) struct LoadHdr {
-    /// The function, export and line tables of the header.
-    pub(crate) module: Module,
-    /// `load_hdr->literal_area`, released by the dtor unless finalized.
-    pub(crate) literal_area: arinsal_term::LiteralAreaOwner,
-    /// `load_hdr->debug`: the `DbgB` chunk, one `#{frame_size, vars, calls}` map per item.
-    pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
-    /// The `Attr` chunk `beam_load_finish_emit` copies into the module (`attr_ptr`).
-    pub(crate) attributes: Option<Vec<u8>>,
-    /// The `CInf` chunk `beam_load_finish_emit` copies into the module (`compile_ptr`).
-    pub(crate) compile_info: Option<Vec<u8>>,
-}
 
 /// `erts_alloc_loader_state`: a magic binary holding a zeroed `LoaderState`.
 // Port of erts/emulator/beam/beam_load.c:77-96 (erts_alloc_loader_state) and erl_binary.h:416
@@ -67,9 +45,7 @@ pub(crate) enum PrepareLoadingError {
         line: u16,
         text: String,
     },
-    Module(VmError),
     Compile(arinsal_beamjit::CompileError),
-    MissingNative,
 }
 
 impl PrepareLoadingError {
@@ -77,9 +53,7 @@ impl PrepareLoadingError {
     pub(crate) fn into_vm_error(self) -> VmError {
         match self {
             Self::Load { text, .. } => VmError::Load(text),
-            Self::Module(error) => error,
             Self::Compile(error) => VmError::Load(error.to_string()),
-            Self::MissingNative => VmError::Load("native code generation failed".into()),
         }
     }
 }
@@ -121,10 +95,18 @@ pub(crate) fn code_table_bytes() -> CodeTableBytes {
     }
 }
 
-// Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
-fn install_record_definitions(module: &Module) {
-    for (&name, &cons) in module.records.iter().zip(&module.record_defs) {
-        arinsal_term::put_record_definition(module.name_atom, name, cons);
+/// The record definitions of the module: `erts_record_put` of each record of the `Recs`
+/// chunk, its definition a literal of the module.
+// Port of erts/emulator/beam/jit/asm_load.c:1246-1259 (beam_load_finalize_code), OTP-29.1.1.
+fn install_record_definitions(beam: &BeamFile) {
+    let module = beam.module_atom();
+    for record in beam.record.entries() {
+        let name = record
+            .name
+            .as_atom()
+            .expect("record name atom of beamfile_read");
+        let def = arinsal_beam::beamfile_get_literal(beam, record.def_literal);
+        arinsal_term::put_record_definition(module, name, def);
     }
 }
 
@@ -162,91 +144,6 @@ fn beamfile_read_error(error: arinsal_beamops::BeamFileReadError) -> PrepareLoad
         line,
         text: text.to_owned(),
     }
-}
-
-/// `code:get_debug_info/1`'s items, from the debug table `beamfile_read` built: one
-/// `#{frame_size, vars, calls}` map per item, with the literals resolved.
-// Port of erts/emulator/beam/jit/asm_load.c:892-944 (the debug table of
-// beam_load_finish_emit) and beam_bif_load.c (code_get_debug_info_1), OTP-29.1.1.
-fn debug_table(beam: &BeamFile) -> Option<Vec<arinsal_etf::OwnedTerm>> {
-    use arinsal_etf::OwnedTerm;
-    let items = beam.debug.items();
-    if items.is_empty() {
-        return None;
-    }
-    let term = |word: u64, literal: u8| -> OwnedTerm {
-        let term = if literal != 0 {
-            arinsal_beam::beamfile_get_literal(beam, word as i64)
-        } else {
-            Term::from_immed_word(word).expect("debug table immediate")
-        };
-        arinsal_term::to_owned(term).expect("debug table term")
-    };
-    let list = |elems: Vec<OwnedTerm>| OwnedTerm::List {
-        elems,
-        tail: Box::new(OwnedTerm::Nil),
-    };
-    let mut table = Vec::with_capacity(items.len());
-    for item in items {
-        let (terms, is_literal) = beam.debug.item_terms(item);
-        let frame_size = match item.frame_size {
-            arinsal_beam::BEAMFILE_FRAMESIZE_NONE => OwnedTerm::Atom("none".into()),
-            arinsal_beam::BEAMFILE_FRAMESIZE_ENTRY => OwnedTerm::Atom("entry".into()),
-            words => OwnedTerm::Int(i64::from(words)),
-        };
-        let num_vars = item.num_vars as usize;
-        let mut vars = Vec::with_capacity(num_vars);
-        for i in 0..num_vars {
-            let name = term(terms[2 * i], is_literal[2 * i]);
-            let (word, literal) = (terms[2 * i + 1], is_literal[2 * i + 1]);
-            let value = match word & 0xF {
-                // `make_loader_x_reg` / `make_loader_y_reg`.
-                0x3 | 0x7 if literal == 0 => OwnedTerm::Tuple(vec![
-                    OwnedTerm::Atom(if word & 0xF == 0x3 { "x" } else { "y" }.into()),
-                    OwnedTerm::Int((word >> 4) as i64),
-                ]),
-                _ => OwnedTerm::Tuple(vec![OwnedTerm::Atom("value".into()), term(word, literal)]),
-            };
-            vars.push(OwnedTerm::Tuple(vec![name, value]));
-        }
-        let calls_terms = &terms[2 * num_vars..];
-        let calls_literal = &is_literal[2 * num_vars..];
-        let mut calls = Vec::new();
-        let mut i = 0;
-        while i < calls_terms.len() {
-            let first = term(calls_terms[i], calls_literal[i]);
-            match first {
-                OwnedTerm::Int(arity) if arity <= 255 => {
-                    let module = term(calls_terms[i + 1], calls_literal[i + 1]);
-                    let function = term(calls_terms[i + 2], calls_literal[i + 2]);
-                    calls.push(OwnedTerm::Tuple(vec![
-                        module,
-                        function,
-                        OwnedTerm::Int(arity),
-                    ]));
-                    i += 3;
-                }
-                OwnedTerm::Int(arity) => {
-                    let function = term(calls_terms[i + 1], calls_literal[i + 1]);
-                    calls.push(OwnedTerm::Tuple(vec![
-                        function,
-                        OwnedTerm::Int(arity - 256),
-                    ]));
-                    i += 2;
-                }
-                name => {
-                    calls.push(name);
-                    i += 1;
-                }
-            }
-        }
-        table.push(OwnedTerm::Map(vec![
-            (OwnedTerm::Atom("frame_size".into()), frame_size),
-            (OwnedTerm::Atom("vars".into()), list(vars)),
-            (OwnedTerm::Atom("calls".into()), list(calls)),
-        ]));
-    }
-    Some(table)
 }
 
 // VM load implementation.
@@ -328,34 +225,8 @@ pub(crate) fn erts_prepare_loading(
                 .to_owned(),
         });
     }
-    let line_breakpoints = crate::trace_bp::line_breakpoints_instrumented();
-    let mut code = arinsal_loader::load_native(beam)
-        .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
-    if line_breakpoints {
-        arinsal_loader::set_native_debug_lines(&mut code, beam, bytes);
-    }
-    let (native, literal_area) = crate::beam_load::load_code(state, bytes, &mut code)?;
-    let beam = &state.beam;
-    // Port of erts/emulator/beam/jit/asm_load.c:1084-1105, OTP-29.1.1.
-    let (attributes, compile_info) = (beam.attributes.slice(bytes), beam.compile_info.slice(bytes));
-    for (chunk, name) in [
-        (attributes, "attributes"),
-        (compile_info, "compilation information"),
-    ] {
-        if !chunk.is_empty() && arinsal_etf::decode_ext_size(chunk).is_err() {
-            return Err(PrepareLoadingError::Module(VmError::Load(format!(
-                "bad external term representation of {name}"
-            ))));
-        }
-    }
-    let load_hdr = LoadHdr {
-        module: code,
-        literal_area,
-        debug_table: debug_table(beam),
-        attributes: (beam.attributes.size > 0).then(|| attributes.to_vec()),
-        compile_info: (beam.compile_info.size > 0).then(|| compile_info.to_vec()),
-    };
-    stp.finish_emit(load_hdr, native);
+    let native = crate::beam_load::load_code(state, bytes)?;
+    stp.finish_emit(native);
     Ok(())
 }
 
@@ -389,34 +260,22 @@ fn beam_load_finalize_code(
     module_entry: &'static crate::module::Module,
     on_load: bool,
 ) {
-    let (load_hdr, mut native) = stp.finalize_code();
-    let LoadHdr {
-        module,
-        literal_area,
-        debug_table,
-        attributes,
-        compile_info,
-    } = load_hdr;
+    let mut native = stp.finalize_code();
     let beam = stp.beam();
     let version = Arc::get_mut(&mut native).expect("loader owns uncommitted code");
     let (start, end) = version.code_range();
     ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
-    let catches = version.install(staging, &module, beam, on_load);
-    // The published code header takes over the loader's literal allocation.
-    literal_area.into_raw();
-    install_record_definitions(&module);
-    module_entry.install(
-        CodeHeader {
-            module,
-            attributes,
-            compile_info,
-            checksum: beam.checksum,
-            debug_table,
-            native,
-        },
-        catches,
+    #[cfg(target_arch = "x86_64")]
+    let catches = version.install(
+        staging,
+        beam,
+        arinsal_beamjit::beamasm_ba(stp.stp()).expect("stp->ba of beam_load_finish_emit"),
         on_load,
     );
+    #[cfg(target_arch = "aarch64")]
+    let catches = version.install(staging, beam, on_load);
+    install_record_definitions(beam);
+    module_entry.install(CodeHeader { native }, catches, on_load);
 }
 
 #[cfg(test)]
@@ -525,9 +384,9 @@ mod purge_free_tests {
         let native = delete(&mut vm);
         let ix = erts_active_code_ix();
         let entry = erts_get_module("purge_free_mod", ix).unwrap();
-        let code = &entry.old().unwrap().code().module;
-        assert!(!code.functions.is_empty());
-        assert!(!code.exports.is_empty());
+        let hdr = entry.old().unwrap().code().native().code_header();
+        assert!(crate::code_ix::raw::code_header_num_functions(hdr) > 0);
+        assert!(crate::export::exports_of(entry.module, ix).next().is_some());
         let module = entry.module;
         let fun_entry = crate::erl_fun::table()
             .objects(erts_active_code_ix())

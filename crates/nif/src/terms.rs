@@ -739,14 +739,11 @@ pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlN
             if view.bit_len() % 8 != 0 || e.is_null() {
                 return 0;
             }
-            let Some(bytes) = arinsal_term::erl_bits::binary_bytes(t) else {
+            let bytes = env(e).alloc_tmp_obj(view.bit_len() / 8);
+            if arinsal_term::erl_bits::copy_binary_range(t, 0, bytes).is_err() {
                 return 0;
-            };
-            let env = env(e);
-            env.scratch.push(bytes);
-            let last = env.scratch.last().unwrap();
-            // SAFETY: the buffer lives as long as the environment's scratch list, which only grows.
-            slice(last.as_ptr(), last.len())
+            }
+            &*bytes
         }
     };
     if out.is_null() {
@@ -840,15 +837,12 @@ pub extern "C" fn enif_inspect_iolist_as_binary(
         return 0;
     };
     let length = size.take_size();
-    let mut data = vec![0_u8; length];
+    let data = env(e).alloc_tmp_obj(length);
     let mut copy = arinsal_term::erl_iolist::IolistCopyWalk::new(t);
-    let Ok((true, _)) = copy.step(&mut data, usize::MAX) else {
+    let Ok((true, _)) = copy.step(data, usize::MAX) else {
         return 0;
     };
-    let env = env(e);
-    env.scratch.push(data);
-    let b = env.scratch.last().unwrap();
-    write_inspected_binary(out, b.as_ptr().cast_mut(), b.len());
+    write_inspected_binary(out, data.as_mut_ptr(), data.len());
     1
 }
 

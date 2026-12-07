@@ -16,11 +16,11 @@ use arinsal_beamasm::{
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
     types::{ArgType, TypedArg},
 };
+use arinsal_beamops::CoverageMode;
 use arinsal_beamops::{
     self as beamops, BeamOpArg, OpSink, SpecificOp, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P,
     TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y, erts_tables,
 };
-use arinsal_loader::{Coverage, CoverageLoadState, CoverageMode};
 use arinsal_term::{Atom, Term};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1125,8 +1125,16 @@ pub struct CompiledFunction {
     pub entry_label: u32,
     /// The global atom index of the function name.
     pub atom: u32,
-    /// Whether a `nif_start` follows its entry label (a stub a `load_nif` can replace).
-    pub nif_stub: bool,
+}
+
+/// What `load_code` found out while it emitted a module into `stp->ba`.
+pub struct EmittedModule {
+    /// Module name.
+    pub name: String,
+    /// The emitted functions.
+    pub functions: Vec<CompiledFunction>,
+    /// The index in `functions` of the `-on_load` function.
+    pub on_load: Option<usize>,
 }
 
 /// Parsed module and its native function entries.
@@ -1142,8 +1150,6 @@ pub struct CompiledModule {
     /// Owns the executable mapping containing `functions` entries.
     pub native: FinalizedModule,
     literal_area: Option<arinsal_term::LiteralAreaOwner>,
-    /// The coverage allocation and emitted line metadata transferred into the code header.
-    pub coverage: Option<(Coverage, CoverageLoadState)>,
 }
 
 impl CompiledModule {
@@ -1164,9 +1170,27 @@ pub fn compile_module(
     let name = module_name(&stp.beam);
     let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
     let imports = crate::bif_imports(&stp.beam);
-    stp.beam_load_prepare_emit(&imports, false)
+    stp.beam_load_prepare_emit(&imports, false, CoverageMode::None)
         .map_err(|error| fail(error.to_string()))?;
-    let mut compiled = emit_parsed_module(&mut stp, beam_bytes, ga, CoverageMode::None)?;
+    let compiled = finish_compile_module(&mut stp, beam_bytes, ga);
+    // `beam_load_prepared_dtor`.
+    crate::raw::beamasm_delete_assembler(&mut stp);
+    compiled
+}
+
+/// The emit and `beam_load_finish_emit` of [`compile_module`].
+fn finish_compile_module(
+    stp: &mut beamops::LoaderState,
+    beam_bytes: &[u8],
+    ga: &BeamGlobalAssembler,
+) -> Result<CompiledModule, CompileError> {
+    let emitted = emit_parsed_module(stp, beam_bytes, ga)?;
+    let strings = stp.strings(beam_bytes);
+    crate::raw::beamasm_ba_mut(stp)
+        .expect("stp->ba of load_code")
+        .embed_rodata("str", strings);
+    let mut compiled = beamasm_codegen(stp, emitted)?;
+    let name = &compiled.name;
     let beam = &mut stp.beam;
     let area = beam::beamfile_move_literals(beam);
     let statics = 0..beam.static_literals.count() as i64;
@@ -1176,12 +1200,14 @@ pub fn compile_module(
         compiled
             .native
             .patch_literal(index, literal.tagged_word())
-            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
+            .map_err(|error| {
+                CompileError::Assemble(format!("{name}: literal {index}: {error:?}"))
+            })?;
     }
     compiled
         .native
         .patch_strings()
-        .map_err(|error| fail(format!("string table: {error:?}")))?;
+        .map_err(|error| CompileError::Assemble(format!("{name}: string table: {error:?}")))?;
     compiled.literal_area = Some(area);
     Ok(compiled)
 }
@@ -1191,26 +1217,6 @@ fn module_name(beam: &BeamFile) -> &'static str {
     arinsal_term::global_atoms()
         .text(beam.module_atom())
         .unwrap_or_default()
-}
-
-/// The file name of line table name `index`; `None` for the module's own `.erl` (index 0).
-// Port of erts/emulator/beam/jit/asm_load.c:853 (finish_line_table:
-// `beamfile_get_literal(lines.names[i])`), OTP-29.1.1.
-pub fn line_file_name(beam: &BeamFile, index: usize) -> Option<String> {
-    if index == 0 {
-        return None;
-    }
-    let literal = beam::beamfile_get_literal(beam, *beam.lines.names().get(index)?);
-    match arinsal_term::to_owned(literal).ok()? {
-        arinsal_etf::OwnedTerm::List { ref elems, .. } => elems
-            .iter()
-            .map(|elem| match elem {
-                arinsal_etf::OwnedTerm::Int(c) => char::from_u32(*c as u32),
-                _ => None,
-            })
-            .collect(),
-        _ => None,
-    }
 }
 
 /// The operation of `beamasm_emit`: a generic operation number with its operands.
@@ -1236,8 +1242,6 @@ impl OpView<'_> {
 /// the other as the operations arrive (`beamasm_emit` of erts), with no pass over them first.
 struct ModuleCompiler<'a> {
     ga: &'a BeamGlobalAssembler,
-    coverage: Option<(Coverage, CoverageLoadState)>,
-    assembler: BeamModuleAssembler,
     compiled: Vec<CompiledFunction>,
     on_load: Option<usize>,
     massaged: Vec<ArgVal>,
@@ -1248,20 +1252,23 @@ struct ModuleCompiler<'a> {
 impl ModuleCompiler<'_> {
     /// `i_func_label` starts a function; its name and arity arrive with its `i_func_info`
     /// (`name_function`), as the `int_func_start` generator of erts orders them.
-    fn begin_function(&mut self, label: u32) {
-        self.assembler.begin_dump_function_unnamed();
+    fn begin_function(&mut self, assembler: &mut BeamModuleAssembler, label: u32) {
+        assembler.begin_dump_function_unnamed();
         self.compiled.push(CompiledFunction {
             name: "",
             arity: 0,
             label,
             entry_label: 0,
             atom: 0,
-            nif_stub: false,
         });
     }
 
     /// `i_func_info` names the function that `begin_function` started.
-    fn name_function(&mut self, operands: &[BeamOpArg]) -> Result<(), String> {
+    fn name_function(
+        &mut self,
+        assembler: &mut BeamModuleAssembler,
+        operands: &[BeamOpArg],
+    ) -> Result<(), String> {
         let (Some(atom_op), Some(arity)) = (
             operands.get(2).filter(|op| op.ty == TAG_A),
             operands.get(3).and_then(|operand| as_u32(Some(operand))),
@@ -1280,7 +1287,7 @@ impl ModuleCompiler<'_> {
         function.name = name;
         function.arity = arity;
         function.atom = atom;
-        self.assembler.name_dump_function(name, arity);
+        assembler.name_dump_function(name, arity);
         Ok(())
     }
 }
@@ -1288,6 +1295,23 @@ impl ModuleCompiler<'_> {
 impl OpSink for ModuleCompiler<'_> {
     fn emit(
         &mut self,
+        state: &mut beamops::LoaderState,
+        op: u16,
+        specific: u16,
+        operands: &[BeamOpArg],
+    ) -> Result<(), String> {
+        crate::raw::with_ba(state, |assembler, state| {
+            self.emit_op(assembler, state, op, specific, operands)
+        })
+    }
+}
+
+impl ModuleCompiler<'_> {
+    /// `beam_load_emit_op(stp, tmp_op)` into `stp->ba`.
+    // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
+    fn emit_op(
+        &mut self,
+        assembler: &mut BeamModuleAssembler,
         state: &mut beamops::LoaderState,
         op: u16,
         specific: u16,
@@ -1313,14 +1337,14 @@ impl OpSink for ModuleCompiler<'_> {
                 .filter(|arg| arg.ty == TAG_U)
                 .ok_or("i_func_label without a label")?;
             let label = state.define_label(label.val).map_err(String::from)?;
-            self.begin_function(label);
+            self.begin_function(assembler, label);
         } else if id == erts_tables::GENOP_LABEL_1 {
             if let Some(arg) = operands.first().filter(|arg| arg.ty == TAG_U) {
                 state.define_label(arg.val).map_err(String::from)?;
             }
         } else if id == erts_tables::GENOP_I_FUNC_INFO_4 {
             state.enter_function().map_err(String::from)?;
-            self.name_function(operands)?;
+            self.name_function(assembler, operands)?;
         } else if id == erts_tables::GENOP_ALIGNED_LABEL_2
             || id == erts_tables::GENOP_FUNC_PROLOGUE_2
         {
@@ -1335,9 +1359,10 @@ impl OpSink for ModuleCompiler<'_> {
             }
         } else if id == erts_tables::GENOP_NIF_START_0 {
             state.mark_nif().map_err(String::from)?;
-            if let Some(function) = self.compiled.last_mut() {
-                function.nif_stub = true;
-            }
+        } else if id == erts_tables::GENOP_FUNC_LINE_1 || id == erts_tables::GENOP_EMPTY_FUNC_LINE_0
+        {
+            // The first line instruction of a function, preceding the func_info instruction.
+            state.set_func_line();
         } else if id == erts_tables::GENOP_ON_LOAD_0 {
             self.on_load = self.compiled.len().checked_sub(1);
         } else if id == erts_tables::GENOP_INT_CODE_END_0 {
@@ -1345,9 +1370,7 @@ impl OpSink for ModuleCompiler<'_> {
         }
 
         let Self {
-            assembler,
             ga,
-            coverage,
             massaged,
             strings,
             ..
@@ -1369,40 +1392,74 @@ impl OpSink for ModuleCompiler<'_> {
             dispatch_specific_op(specific, assembler, &view, shared, ga)
         })
         .map_err(|error| describe(&view, &error))?;
-        if let Some((coverage, line_state)) = coverage {
-            let slot = match (id, coverage.mode) {
-                (
-                    erts_tables::GENOP_I_TEST_YIELD_0,
-                    CoverageMode::Function | CoverageMode::FunctionCounters,
-                ) => Some(state.function_number() - 1),
-                (
-                    erts_tables::GENOP_EXECUTABLE_LINE_2,
-                    CoverageMode::Line | CoverageMode::LineCounters,
-                ) => {
-                    let slot = assembler
-                        .line_count()
-                        .checked_sub(1)
-                        .ok_or("coverage lacks a line entry")?;
-                    line_state
-                        .line_coverage_valid
-                        .as_mut()
-                        .expect("line coverage")[slot] = 1;
-                    if let Some(ids) = &mut line_state.loc_index_to_cover_id {
-                        ids[slot] = number(operands.get(1))?;
-                    }
-                    Some(slot)
-                }
-                _ => None,
-            };
-            if let Some(slot) = slot {
-                // Port of erts/emulator/beam/jit/asm_load.c:686-709,757-769, OTP-29.1.1.
-                let address = coverage
-                    .probe_address(slot)
-                    .ok_or("coverage index overflow")?;
-                assembler
-                    .emit_coverage(address, coverage.stores_flags())
-                    .map_err(|error| format!("{error:?}"))?;
+        // Port of erts/emulator/beam/jit/asm_load.c:663-772 (beam_load_emit_op after
+        // `beamasm_emit`): the line entries, the coverage counters and the debug locations.
+        let coverage_mode = CoverageMode::from_word(
+            state
+                .load_hdr()
+                .expect("load_hdr of beam_load_prepare_emit")
+                .coverage_mode,
+        );
+        let pos = assembler.code_offset();
+        let item = || number(operands.first()).map(u64::from);
+        let mut slot = None;
+        if id == erts_tables::GENOP_FUNC_LINE_1 {
+            // The beginning of a new function: insert the line entry even if it repeats the
+            // previous one.
+            state.add_line_entry(pos, item()?, true)?;
+        } else if id == erts_tables::GENOP_LINE_1 {
+            state.add_line_entry(pos, item()?, false)?;
+        } else if id == erts_tables::GENOP_EXECUTABLE_LINE_2 {
+            state.add_line_entry(pos, item()?, false)?;
+            if matches!(
+                coverage_mode,
+                CoverageMode::Line | CoverageMode::LineCounters
+            ) {
+                let loc_index = state.current_li - 1;
+                state.set_line_coverage(loc_index, number(operands.get(1))?);
+                slot = Some(loc_index as usize);
             }
+        } else if id == erts_tables::GENOP_I_DEBUG_LINE_3 {
+            let index = u64::from(number(operands.get(1))?).wrapping_sub(1) as usize;
+            let item_count = state.beam().debug.item_count();
+            if index >= item_count {
+                return Err(format!(
+                    "debug_line index {index} out of range (only {item_count} entries)"
+                ));
+            }
+            // Each i_debug_line is a distinct instrumentation point and none may be missed (so
+            // they all can be selected): keep duplicates.
+            state.add_line_entry(pos, item()?, true)?;
+            let location_index = state.current_li - 1;
+            let item = &mut state.beam_mut().debug.items_mut()[index];
+            debug_assert_eq!(item.location_index, u32::MAX);
+            item.location_index = location_index;
+        } else if id == erts_tables::GENOP_INT_CODE_END_0 {
+            if matches!(
+                coverage_mode,
+                CoverageMode::Line | CoverageMode::LineCounters
+            ) {
+                let current_li = state.current_li;
+                state
+                    .load_hdr_mut()
+                    .expect("load_hdr of beam_load_prepare_emit")
+                    .line_coverage_len = u64::from(current_li);
+            }
+        } else if id == erts_tables::GENOP_I_TEST_YIELD_0
+            && matches!(
+                coverage_mode,
+                CoverageMode::Function | CoverageMode::FunctionCounters
+            )
+        {
+            slot = Some(state.function_number() - 1);
+        }
+        if let Some(slot) = slot {
+            // `beamasm_emit_coverage(stp->ba, stp->coverage, index, size)`.
+            let stores_flags = matches!(coverage_mode, CoverageMode::Function | CoverageMode::Line);
+            let size = if stores_flags { 1 } else { 8 };
+            assembler
+                .emit_coverage(state.coverage() + slot * size, stores_flags)
+                .map_err(|error| format!("{error:?}"))?;
         }
         if dump_enabled {
             let end = assembler.code_offset();
@@ -1420,15 +1477,15 @@ fn describe(op: &OpView<'_>, error: &EmitError) -> String {
     format!("{}: {error}; operands {:?}", op.name(), op.operands())
 }
 
-/// Emit the module and its literal patch sites before the loader moves the literals.
-// Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op and beamasm_codegen in
-// beam_load_finish_emit), OTP-29.1.1.
+/// `stp->ba = beamasm_new_assembler(...)`, then `load_code`: every function of the module
+/// emitted into `stp->ba` (`beam_load_emit_op`).
+// Port of erts/emulator/beam/jit/asm_load.c:47-53 (beam_load_prepare_emit) and
+// beam_load.c (load_code) with jit/asm_load.c (beam_load_emit_op), OTP-29.1.1.
 pub fn emit_parsed_module(
     state: &mut beamops::LoaderState,
     input: &[u8],
     ga: &BeamGlobalAssembler,
-    coverage_mode: CoverageMode,
-) -> Result<CompiledModule, CompileError> {
+) -> Result<EmittedModule, CompileError> {
     let beam = state.beam();
     let name = module_name(beam);
     let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
@@ -1446,11 +1503,8 @@ pub fn emit_parsed_module(
         ga.map_size_error(),
     );
     assembler.enable_dump(name);
-    assembler.set_default_line_file(format!("{name}.erl"));
     let mut compiler = ModuleCompiler {
         ga,
-        coverage: arinsal_loader::native_coverage(beam, coverage_mode),
-        assembler,
         compiled: Vec::new(),
         on_load: None,
         massaged: Vec::new(),
@@ -1472,36 +1526,39 @@ pub fn emit_parsed_module(
                 lambda.index, lambda.num_free
             ))
         })?;
-        compiler
-            .assembler
+        assembler
             .register_lambda(index as u32, lambda.label as u32, total_arity, num_free)
             .map_err(|error| fail(format!("lambda {index}: {error:?}")))?;
     }
+    crate::raw::set_ba(state, assembler);
     beamops::load_code(state, input, &mut compiler).map_err(|error| fail(error.to_string()))?;
 
     let ModuleCompiler {
-        mut assembler,
-        compiled,
-        on_load,
-        mut coverage,
-        ..
+        compiled, on_load, ..
     } = compiler;
-    if let Some((coverage, line_state)) = &mut coverage
-        && matches!(
-            coverage.mode,
-            CoverageMode::Line | CoverageMode::LineCounters
-        )
-    {
-        // Port of erts/emulator/beam/jit/asm_load.c:752-755 (op_int_code_end), OTP-29.1.1.
-        line_state.line_coverage_len = assembler.line_count();
-    }
+    Ok(EmittedModule {
+        name: name.to_owned(),
+        functions: compiled,
+        on_load,
+    })
+}
+
+/// `beamasm_codegen(stp->ba, ...)`: the executable mapping of the module emitted into
+/// `stp->ba`, with the sections `beam_load_finish_emit` embedded.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:620-633 (beamasm_codegen), OTP-29.1.1.
+pub fn beamasm_codegen(
+    state: &mut beamops::LoaderState,
+    emitted: EmittedModule,
+) -> Result<CompiledModule, CompileError> {
+    let fail = |error: String| CompileError::Assemble(format!("{}: {error}", emitted.name));
+    let assembler = crate::raw::beamasm_ba_mut(state).expect("stp->ba of load_code");
     assembler
         .emit_missing_lambda_trampolines()
         .map_err(|error| fail(format!("{error:?}")))?;
     let native = assembler
-        .finalize_with_strings(state.strings(input))
+        .codegen()
         .map_err(|error| fail(format!("{error:?}")))?;
-    for function in &compiled {
+    for function in &emitted.functions {
         if !native.entries.contains_key(&function.label) {
             return Err(fail(format!(
                 "function {}/{} has no native entry",
@@ -1509,14 +1566,12 @@ pub fn emit_parsed_module(
             )));
         }
     }
-    let functions = compiled;
     Ok(CompiledModule {
-        name: name.to_owned(),
-        functions,
-        on_load,
+        name: emitted.name,
+        functions: emitted.functions,
+        on_load: emitted.on_load,
         native,
         literal_area: None,
-        coverage,
     })
 }
 
@@ -1905,41 +1960,6 @@ fn erlang_get_import(beam: &BeamFile, index: u32) -> bool {
         && import.arity == 1
 }
 
-// Port of erts/emulator/beam/jit/asm_load.c:324-351 (add_line_entry), OTP-29.1.1.
-fn add_line_entry(
-    assembler: &mut BeamModuleAssembler,
-    beam: &BeamFile,
-    location: u32,
-    insert_duplicates: bool,
-) -> Result<(), EmitError> {
-    let table = &beam.lines;
-    if table.items().len() <= 1 {
-        return Ok(());
-    }
-    if assembler.line_count() >= table.instruction_count as usize {
-        return Err(EmitError::Operand("line instruction table overflow".into()));
-    }
-    let (file, line) = if location > 0 {
-        let item = table
-            .items()
-            .get(location as usize)
-            .ok_or_else(|| EmitError::Operand(format!("line instruction index {location}")))?;
-        (
-            line_file_name(beam, item.name_index as usize),
-            item.location as u32,
-        )
-    } else {
-        (None, 0)
-    };
-    assembler.record_line(
-        u64::from(location),
-        file.as_deref(),
-        line,
-        insert_duplicates,
-    );
-    Ok(())
-}
-
 include!(concat!(env!("OUT_DIR"), "/arm_specific_dispatch.rs"));
 
 fn emit_op<const GENERIC: i32, const EMITTER: u8>(
@@ -2048,13 +2068,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             | erts_tables::GENOP_FUNC_LINE_1
             | erts_tables::GENOP_EXECUTABLE_LINE_2 => {
                 // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_line,
-                // emit_func_line, emit_executable_line) for the code and of
-                // erts/emulator/beam/jit/asm_load.c (add_line_entry) for the line table,
-                // OTP-29.1.1: `line` flushes a pending exception return address first;
-                // `func_line` keeps a duplicate entry, the others skip a repeat of the
-                // previous location.
+                // emit_func_line, emit_executable_line), OTP-29.1.1: `line` flushes a pending
+                // exception return address first. `beam_load_emit_op` adds the line entry.
                 let is_line = GENERIC == erts_tables::GENOP_LINE_1;
-                let is_func_line = GENERIC == erts_tables::GENOP_FUNC_LINE_1;
                 count(if GENERIC == erts_tables::GENOP_EXECUTABLE_LINE_2 {
                     2
                 } else {
@@ -2063,10 +2079,6 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 if is_line {
                     assembler.flush_last_error()?;
                 }
-                if is_func_line {
-                    assembler.record_func_line();
-                }
-                add_line_entry(assembler, beam, n(0)?, is_func_line)?;
                 Ok(())
             }
             erts_tables::GENOP_I_BREAKPOINT_TRAMPOLINE_0 => {
@@ -2084,11 +2096,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     .unwrap_or(0);
                 let live = u16::try_from(n(2)?)
                     .map_err(|_| EmitError::Operand("debug line live exceeds u16".into()))?;
-                assembler.emit_i_debug_line(line, live)?;
-                // Each i_debug_line is a distinct line-table entry, duplicates included
-                // (asm_load.c:714-737).
-                add_line_entry(assembler, beam, n(0)?, true)?;
-                Ok(())
+                assembler.emit_i_debug_line(line, live)
             }
             erts_tables::GENOP_I_LINE_BREAKPOINT_TRAMPOLINE_0 => {
                 // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:337-348, OTP-29.1.1.

@@ -88,6 +88,34 @@ static ERL_NIF_TERM iolist_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
     if (!enif_inspect_iolist_as_binary(env, list, &inspected)) return enif_make_badarg(env);
     return enif_make_int(env, (int)(inspected.data[0] + inspected.data[1] + inspected.data[2]));
 }
+/* The temporary objects of an environment (alloc_tmp_obj): an unaligned binary, an iolist and
+ * an I/O vector (a list of binaries) in a process environment, then an independent one cleared
+ * and used again. */
+static ERL_NIF_TERM tmp_obj_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary unaligned, flat, again;
+    ERL_NIF_TERM tail, out_unaligned, out_flat;
+    ErlNifIOVec *vec = NULL;
+    if (!enif_inspect_binary(env, argv[0], &unaligned)
+        || !enif_inspect_iolist_as_binary(env, argv[1], &flat)
+        || !enif_inspect_iovec(env, 16, argv[2], &tail, &vec))
+        return enif_make_badarg(env);
+    ErlNifEnv *other = enif_alloc_env();
+    unsigned long total = 0;
+    for (int round = 0; round < 2; round++) {
+        ERL_NIF_TERM copy = enif_make_copy(other, argv[1]);
+        if (!enif_inspect_iolist_as_binary(other, copy, &again) || again.size != flat.size
+            || memcmp(again.data, flat.data, flat.size))
+            return enif_make_badarg(env);
+        total += again.size;
+        enif_clear_env(other);
+    }
+    enif_free_env(other);
+    memcpy(enif_make_new_binary(env, unaligned.size, &out_unaligned), unaligned.data, unaligned.size);
+    memcpy(enif_make_new_binary(env, flat.size, &out_flat), flat.data, flat.size);
+    return enif_make_tuple4(env, out_unaligned, out_flat, enif_make_ulong(env, vec->size),
+                            enif_make_ulong(env, total));
+}
 static ERL_NIF_TERM env_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;
     ErlNifEnv *other = enif_alloc_env();
@@ -345,6 +373,7 @@ static ErlNifFunc funcs[] = {
     {"compare_probe",0,compare_probe,0}, {"system_info_probe",0,system_info_probe,0},
     {"map_probe",0,map_probe,0}, {"iolist_probe",0,iolist_probe,0},
     {"env_probe",0,env_probe,0}, {"binary_probe",0,binary_probe,0},
+    {"tmp_obj_probe",3,tmp_obj_probe,0},
     {"resource_probe",0,resource_probe,0}, {"resource_binary_probe",0,resource_binary_probe,0},
     {"resource_binary_probe",1,resource_binary_probe,0},
     {"dynamic_probe",0,dynamic_probe,0}, {"dtor_count",0,dtor_count,0},

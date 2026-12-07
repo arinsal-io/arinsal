@@ -268,7 +268,7 @@ pub(crate) fn erts_commit_staging_code_ix() {
     set_active_code_ix(ix);
     the_staging_code_index.store(((ix + 1) % ERTS_NUM_CODE_IX) as u32, Ordering::Release);
     drop((records, funs, exports));
-    crate::natives::nif::invalidate_tracer_callbacks();
+    crate::trace::erts_tracer_nif_clear();
 }
 
 /// The code index a process runs native code with: `ERTS_SAVE_CALLS_CODE_IX` while it saves
@@ -401,7 +401,7 @@ mod tests {
         crate::beam_jit_main::beamasm_init();
         crate::beam_catches::beam_catches_init();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
-        crate::natives::erl_nif::init_tracer_nif();
+        crate::trace::init_tracer_nif();
     }
 
     #[test]

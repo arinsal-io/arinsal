@@ -108,3 +108,46 @@ mod tests {
         assert_eq!(line_breakpoint_state(address, fragment), Some(true));
     }
 }
+
+/// The writable view of a module's code span, addressed by executable address: erts
+/// `finish_line_table`/`finish_debug_table` store through `getMutableData` plus pointer
+/// arithmetic from the executable address (`beamasm_get_rw_from_rx`).
+// Port of erts/emulator/beam/jit/asm_load.c:795-944 (finish_line_table, finish_debug_table)
+// and beam_jit_common.cpp (beamasm_get_rw_from_rx), OTP-29.1.1.
+pub(super) struct ModuleRw<'a> {
+    rw: &'a mut [u8],
+    rx_base: usize,
+}
+
+/// A plain scalar the line and debug tables hold.
+pub(super) trait RwStore: Copy {
+    /// The value's bytes in memory order.
+    fn bytes(self) -> impl AsRef<[u8]>;
+}
+
+macro_rules! rw_store {
+    ($($ty:ty),*) => {$(
+        impl RwStore for $ty {
+            fn bytes(self) -> impl AsRef<[u8]> {
+                self.to_ne_bytes()
+            }
+        }
+    )*};
+}
+rw_store!(u16, i16, u32, i32, u64);
+
+impl<'a> ModuleRw<'a> {
+    /// The view of `rw`, the writable alias of the span whose executable alias starts at
+    /// `rx_base`.
+    pub(super) fn new(rw: &'a mut [u8], rx_base: usize) -> Self {
+        Self { rw, rx_base }
+    }
+
+    /// `*(T *)beamasm_get_rw_from_rx(rx) = value`.
+    pub(super) fn put<T: RwStore>(&mut self, rx: usize, value: T) {
+        let bytes = value.bytes();
+        let bytes = bytes.as_ref();
+        let at = rx - self.rx_base;
+        self.rw[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+}
