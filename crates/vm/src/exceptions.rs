@@ -1,94 +1,7 @@
 //! Port of erts/emulator/beam/beam_common.c (raw_raise, build_stacktrace), OTP-29.1.1.
 
 use crate::stacktrace;
-use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
-use arinsal_term::exc::Class;
-use std::fmt;
-
-/// An uncaught Erlang exception detached from the process heap.
-#[derive(Debug)]
-pub struct Raised {
-    /// Exception class.
-    pub class: Class,
-    /// Exception reason.
-    pub reason: OwnedTerm,
-    /// Symbolic stacktrace.
-    pub stack: OwnedTerm,
-}
-
-impl fmt::Display for Raised {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let class = match self.class {
-            Class::Error => "error",
-            Class::Exit => "exit",
-            Class::Throw => "throw",
-        };
-        write!(f, "** exception {class}: {}", self.reason)?;
-        let OwnedTerm::List { elems, .. } = &self.stack else {
-            return Ok(());
-        };
-        for (index, frame) in elems.iter().enumerate() {
-            let OwnedTerm::Tuple(parts) = frame else {
-                continue;
-            };
-            if parts.len() != 4 {
-                continue;
-            }
-            let arity = match &parts[2] {
-                OwnedTerm::Int(arity) => *arity as usize,
-                OwnedTerm::List { elems, .. } => elems.len(),
-                _ => 0,
-            };
-            if index == 0 {
-                write!(f, "\n     in function  {}:{}/{arity}", parts[0], parts[1])?;
-            } else {
-                write!(f, "\n     in call from {}:{}/{arity}", parts[0], parts[1])?;
-            }
-            if let OwnedTerm::List { elems: args, .. } = &parts[2] {
-                write!(f, "\n        called as {}:{}(", parts[0], parts[1])?;
-                for (n, arg) in args.iter().enumerate() {
-                    if n > 0 {
-                        f.write_str(",")?;
-                    }
-                    write!(f, "{arg}")?;
-                }
-                f.write_str(")")?;
-            }
-            if let OwnedTerm::List { elems: entries, .. } = &parts[3] {
-                let mut file = None;
-                let mut line = None;
-                for entry in entries {
-                    let OwnedTerm::Tuple(pair) = entry else {
-                        continue;
-                    };
-                    if pair.len() != 2 {
-                        continue;
-                    }
-                    match (&pair[0], &pair[1]) {
-                        (OwnedTerm::Atom(key), OwnedTerm::List { elems, .. }) if key == "file" => {
-                            file = elems
-                                .iter()
-                                .map(|ch| match ch {
-                                    OwnedTerm::Int(value) => char::from_u32(*value as u32),
-                                    _ => None,
-                                })
-                                .collect::<Option<String>>();
-                        }
-                        (OwnedTerm::Atom(key), OwnedTerm::Int(value)) if key == "line" => {
-                            line = Some(*value);
-                        }
-                        _ => {}
-                    }
-                }
-                if let (Some(file), Some(line)) = (file, line) {
-                    write!(f, " ({file}, line {line})")?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
 
 /// The last `{error_info, Map}` map of a proper, non-empty option list, kept as a heap term.
 // Port of erts/emulator/beam/bif.c (error_3 option validation), OTP-29.1.1.
@@ -154,7 +67,7 @@ pub extern "C" fn build_stacktrace(
 
 #[cfg(test)]
 mod tail_apply_exception_stacktrace_matches_otp {
-    use crate::VmError;
+    use crate::eval_carrier::EvalError;
     use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
     use arinsal_etf::OwnedTerm;
     use arinsal_term::{Term, VecHeap, from_owned};
@@ -188,7 +101,11 @@ mod tail_apply_exception_stacktrace_matches_otp {
         }
     }
 
-    fn call_scheduled(vm: &mut crate::Vm, function: &str, args: &[OwnedTerm]) -> CallResult {
+    fn call_scheduled(
+        vm: &mut crate::eval_carrier::Vm,
+        function: &str,
+        args: &[OwnedTerm],
+    ) -> CallResult {
         let mut heap = VecHeap::new();
         let inputs = args
             .iter()
@@ -196,7 +113,7 @@ mod tail_apply_exception_stacktrace_matches_otp {
             .collect::<Vec<Term>>();
         match vm.eval_scheduled("vm_exc_apply", function, &inputs, 2) {
             Ok(result) => CallResult::Ok(result.term),
-            Err(VmError::Raised(raised)) => CallResult::Exception {
+            Err(EvalError::Raised(raised)) => CallResult::Exception {
                 class: format!("{:?}", raised.class).to_lowercase(),
                 reason: raised.reason,
                 stack_top: Some(raised.stack),

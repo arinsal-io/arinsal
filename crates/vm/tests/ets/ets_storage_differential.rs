@@ -36,7 +36,7 @@ fn fixture(module: &str, schedulers: usize) -> RefErl {
         STORAGE => include_str!("ets_storage_fixture.erl"),
         _ => unreachable!(),
     };
-    arinsal_vm::Vm::request_eval_plus_s(schedulers);
+    crate::common::Vm::request_eval_plus_s(schedulers);
     let count = schedulers.to_string();
     let erl = RefErl::start_with_erl_args(&["+S", &count]).expect("OTP 29 reference runtime");
     let beam = erl.compile_named(module, source, &[]).unwrap();
@@ -455,7 +455,7 @@ fn ets_host_eval_returns_owned_results_from_the_scheduler() {
     let mut vm = crate::common::node();
     let input = |name| Term::atom(global_atoms().get(name).unwrap());
     let lookup = vm
-        .eval("ets", "lookup", &[input("ets_storage_host"), input("key")])
+        .eval_exported("ets", "lookup", &[input("ets_storage_host"), input("key")])
         .unwrap();
     let owned = to_owned(lookup.term).unwrap();
     drop(lookup);

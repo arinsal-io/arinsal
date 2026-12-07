@@ -24,17 +24,18 @@ fn function_entries_are_eight_byte_aligned_behind_a_forty_byte_info_slot() {
     asm.emit_label(7).unwrap();
     asm.return_().unwrap();
     asm.emit_i_func_label(4).unwrap();
-    let module = asm.finalize().unwrap();
+    asm.set_function_count(3);
+    let (_code, _hdr) = asm.codegen(&Default::default()).unwrap();
     assert_eq!(FUNC_INFO_BYTES, 40);
     for label in [1u32, 2, 3, 4] {
-        let info = module.entries[&label] as usize;
+        let info = asm.get_code(label).unwrap();
         assert_eq!(info % 8, 0, "info slot of {label}");
     }
-    let first = module.entries[&1] as usize;
+    let first = asm.get_code(1).unwrap();
     assert_eq!(
         (first + FUNC_INFO_BYTES) % 8,
         0,
         "entry of the first function"
     );
-    assert!(module.entries[&2] as usize - first > FUNC_INFO_BYTES);
+    assert!(asm.get_code(2).unwrap() - first > FUNC_INFO_BYTES);
 }

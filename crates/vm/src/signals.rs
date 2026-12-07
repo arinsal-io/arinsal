@@ -4,7 +4,7 @@
 use crate::proc_create::raw;
 use crate::process::{ErtsSchedulerData, Message};
 use crate::{Pid, Priority, Process, Signal, SysTask};
-use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
+use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms};
 use std::sync::OnceLock;
 
 // `static Export *flush_monitor_messages_trap` of erts/emulator/beam/bif.c:66, set once by
@@ -110,6 +110,7 @@ pub(crate) fn flush_monitor_trap(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn reference(p: &mut crate::CP<'_>, id: u64) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
     Term::local_ref(&mut heap, crate::unique::ordinary_ref_words(id))
@@ -267,12 +268,10 @@ pub(crate) fn monitor_port(
             crate::register::whereis_port(Some(p.process()), name),
             Some(name),
         )
-    } else if let Ok(object @ arinsal_etf::OwnedTerm::Port { .. }) = to_owned(target) {
-        // A port of another node is badarg; a port of another incarnation of this node
-        // never matches a live port (ERTS_MON_TYPE_DIST_PORT).
-        if let arinsal_etf::OwnedTerm::Port { node, .. } = &object
-            && *node != crate::node_tables::this_node().0
-        {
+    } else if target.classify() == TermKind::Port {
+        // `is_external_port`: a port of another node is badarg; a port of another incarnation
+        // of this node never matches a live port (ERTS_MON_TYPE_DIST_PORT).
+        if !crate::node_tables::external_dist_entry(target).is_some_and(|dep| dep.is_this()) {
             return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
         let (origin, target_half) = crate::proc_create::ProcessMonitor::create_with_oflags(
@@ -1337,7 +1336,8 @@ pub(crate) fn trace_delivered(
     esdp: &ErtsSchedulerData,
     target: Term,
 ) -> Term {
-    if target != Term::atom(arinsal_term::atoms::ALL) && Pid::from_term(target).is_none() {
+    // `am_all` or an internal pid: both immediates, kept as they are.
+    if target != Term::atom(arinsal_term::atoms::ALL) && !target.is_pid() {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     }
     let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
@@ -1431,7 +1431,7 @@ live() ->
             .compile_named("info_exit_reply_diff", source, &[])
             .unwrap();
         reference.load("info_exit_reply_diff", &beam).unwrap();
-        crate::Vm::request_eval_plus_s(1);
+        crate::eval_carrier::Vm::request_eval_plus_s(1);
         let mut vm = crate::boot::test_node();
         crate::fixture_code::load(&mut vm, &beam).unwrap();
         let expected = reference.call("info_exit_reply_diff", "live", &[]);
@@ -1452,7 +1452,7 @@ live() ->
         use arinsal_term::{ProcessHeap, Term};
         use std::{sync::atomic::Ordering, time::Duration};
 
-        crate::Vm::request_eval_plus_s(1);
+        crate::eval_carrier::Vm::request_eval_plus_s(1);
         crate::boot::init_test_node();
         let scheduler = crate::erl_process::erts_scheduler();
         let requester = scheduler
@@ -1523,7 +1523,7 @@ live() ->
             .expect("compile alias monitor latency probe");
         // `+S 1`: the probe measures one scheduler's wake path. `eval_scheduled`
         // honours its worker count only before the node starts, so request it first.
-        crate::Vm::request_eval_plus_s(1);
+        crate::eval_carrier::Vm::request_eval_plus_s(1);
         let mut vm = crate::boot::test_node();
         crate::fixture_code::load(&mut vm, &beam).expect("load alias monitor latency probe");
         let elapsed = vm

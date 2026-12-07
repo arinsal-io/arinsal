@@ -191,14 +191,14 @@ mod tests {
             .intern("queued_dist_external@localhost")
             .unwrap();
         for decode_payload in [true, false] {
-            let dep = crate::node_tables::find_or_insert_dist_entry_atom(sysname);
+            let dep = crate::node_tables::find_or_insert_dist_entry(sysname);
             let addr = std::ptr::from_ref(&*dep);
             let mut input = edep(&[97, 7], &[], Some(&*dep));
             let copy = erts_make_dist_ext_copy(&mut input);
             let mut msg =
                 crate::process::MessageNode::new_dist_message(Term::atom(sysname), Term::NIL, copy);
             drop(dep);
-            let retained = crate::node_tables::find_dist_entry_atom(sysname).unwrap();
+            let retained = crate::node_tables::find_dist_entry(sysname).unwrap();
             assert_eq!(std::ptr::from_ref(&*retained), addr);
             drop(retained);
             if decode_payload {
@@ -207,10 +207,10 @@ mod tests {
                     true
                 ));
                 assert_eq!(msg.message_words_mut().term, Term::small(7).unwrap());
-                assert!(crate::node_tables::find_dist_entry_atom(sysname).is_none());
+                assert!(crate::node_tables::find_dist_entry(sysname).is_none());
             }
             drop(msg);
-            assert!(crate::node_tables::find_dist_entry_atom(sysname).is_none());
+            assert!(crate::node_tables::find_dist_entry(sysname).is_none());
         }
     }
 
@@ -222,7 +222,7 @@ mod tests {
         let sysname = arinsal_term::global_atoms()
             .intern("fragmented_dist_external@localhost")
             .unwrap();
-        let dep = crate::node_tables::find_or_insert_dist_entry_atom(sysname);
+        let dep = crate::node_tables::find_or_insert_dist_entry(sysname);
         // The first fragment has the control tuple and the first two bytes of a binary.
         let mut external = edep(&[104, 1, 97, 2, 109, 0, 0, 0, 5, 11, 12], &[], Some(&*dep));
         external.data.retain_binary();
@@ -235,7 +235,7 @@ mod tests {
                 .is_none()
         );
         drop(dep);
-        assert!(crate::node_tables::find_dist_entry_atom(sysname).is_some());
+        assert!(crate::node_tables::find_dist_entry(sysname).is_some());
         let continuation = ErtsDistExternalData::input(Box::new([13, 14, 15]));
         let crate::dist::DistInput::Fragmented { mut external, .. } = sequences
             .finish_fragment(9, 1, Some(continuation))
@@ -254,7 +254,7 @@ mod tests {
             arinsal_etf::OwnedTerm::Binary(vec![11, 12, 13, 14, 15])
         );
         drop(external);
-        assert!(crate::node_tables::find_dist_entry_atom(sysname).is_none());
+        assert!(crate::node_tables::find_dist_entry(sysname).is_none());
     }
 
     /// `{ATOM_CACHE_REF 0, 1}` with `attab = [ok]` decodes to `{ok, 1}` and `extp` moves past

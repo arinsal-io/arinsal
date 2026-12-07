@@ -345,7 +345,7 @@ fn unique_bifs_match_otp_and_remain_unique_across_schedulers() {
         eprintln!("erl unavailable; skipping unique BIF differential test");
         return;
     };
-    arinsal_vm::Vm::request_eval_plus_s(4);
+    crate::common::Vm::request_eval_plus_s(4);
     let expected = run(&reference, "identities");
     assert_eq!(
         expected,

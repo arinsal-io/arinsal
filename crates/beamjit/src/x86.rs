@@ -13,7 +13,7 @@
 // The `op_*` constants keep the names beam_makeops generates.
 #![allow(non_upper_case_globals)]
 
-use crate::beam_asm::{CompileError, beam_load_emit_op};
+use crate::beam_asm::{CompileError, beam_load_massage_op};
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::beam_asm::{AsmError, FrameLayout, set_erts_frame_layout};
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
@@ -25,8 +25,11 @@ use arinsal_beamops::beam_opcodes::{
     op_func_line_I, op_i_debug_line_IIt, op_i_func_info_IaaI, op_i_test_yield, op_int_code_end,
     op_line_I, op_nif_start, op_send,
 };
-use arinsal_beamops::{self as beamops, BeamOpArg, OpSink};
-pub use arinsal_x64::exec::{CodeMemory, pick_allocator};
+use arinsal_beamops::{self as beamops, BeamOpArg};
+pub use arinsal_x64::exec::{
+    CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, pick_allocator,
+    write_code,
+};
 
 /// erts' process-wide JIT state after `beamasm_init`: the global assembler `bga`, whose
 /// fragments live in `global_code`, and the `erts_beamasm` stub module in `stub_code`, both
@@ -220,7 +223,7 @@ pub fn beamasm_emit(
     specific_op: usize,
     args: &[ArgVal],
 ) -> Result<(), AsmError> {
-    arinsal_beamops::beamasm_emit!(ba, specific_op, args)
+    ba.emit(specific_op, args)
 }
 
 /// `beamasm_codegen(instance, &executable, &writable, in_hdr, &out_exec_hdr, &out_rw_hdr)`:
@@ -323,32 +326,30 @@ pub fn beamasm_patch_strings(
 
 pub use arinsal_beamops::CoverageMode;
 
-/// `MAX_ARG`.
-// Port of erts/emulator/beam/beam_load.h (MAX_ARG), OTP-29.1.1.
-const MAX_ARG: u64 = 255;
-
-/// `stp->ba = beamasm_new_assembler(...)` of `beam_load_prepare_emit`, after the code header,
-/// the coverage tables, labels and imports of `stp`.
-// Port of erts/emulator/beam/jit/asm_load.c:47-53 (beam_load_prepare_emit), OTP-29.1.1.
+/// `beam_load_prepare_emit(stp)`: `stp->ba = beamasm_new_assembler(...)`, then the code
+/// header, the coverage tables, the labels, the lambda literals, the BIF imports and the line
+/// tables of `stp`. `line_breakpoints` is `erts_debugger_flags`, `erts_coverage_mode` the
+/// node's coverage mode.
+// Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
 pub fn beam_load_prepare_emit(
     jit: &BeamAsm,
     stp: &mut beamops::LoaderState,
     logger_file: Option<&str>,
-) -> Result<(), AsmError> {
-    let ba = beamasm_new_assembler(jit, &stp.beam, logger_file)?;
+    line_breakpoints: bool,
+    erts_coverage_mode: CoverageMode,
+) -> Result<(), CompileError> {
+    let ba = beamasm_new_assembler(jit, &stp.beam, logger_file)
+        .map_err(|error| CompileError::Assemble(error.to_string()))?;
     crate::raw::set_ba(stp, ba);
+    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
+        .map_err(|error| CompileError::Assemble(error.to_string()))?;
+    crate::resolve_bif_imports(stp);
     Ok(())
 }
 
 /// `stp->load_hdr` of a prepared `stp`.
 fn load_hdr(stp: &beamops::LoaderState) -> &BeamCodeHeader {
     stp.load_hdr().expect("load_hdr of beam_load_prepare_emit")
-}
-
-/// `stp->load_hdr` of a prepared `stp`, to update.
-fn load_hdr_mut(stp: &mut beamops::LoaderState) -> &mut BeamCodeHeader {
-    stp.load_hdr_mut()
-        .expect("load_hdr of beam_load_prepare_emit")
 }
 
 /// The value of a word or immediate operand (`tmp_op->a[n].val`).
@@ -409,13 +410,7 @@ fn emit_specific(
 ) -> Result<(), Box<str>> {
     match specific {
         op_i_func_info_IaaI => {
-            state.enter_function()?;
-            // Save context for error messages.
-            state.function = arg_value(args[2]);
-            state.arity = arg_value(args[3]) as u32;
-            if u64::from(state.arity) > MAX_ARG {
-                return Err(emit_err(format!("too many arguments: {}", state.arity)));
-            }
+            state.enter_function(operands)?;
         }
         // The first line instruction of a function, preceding the func_info instruction.
         op_empty_func_line | op_func_line_I => state.set_func_line(),
@@ -480,17 +475,7 @@ fn emit_specific(
             debug_assert_eq!(item.location_index, u32::MAX);
             item.location_index = location_index;
         }
-        op_int_code_end => {
-            state.check_function_count()?;
-            state.function = arinsal_term::Term::NON_VALUE.word();
-            let coverage_mode = load_hdr(state).coverage_mode;
-            if coverage_mode == CoverageMode::Line as u64
-                || coverage_mode == CoverageMode::LineCounters as u64
-            {
-                let current_li = state.current_li;
-                load_hdr_mut(state).line_coverage_len = u64::from(current_li);
-            }
-        }
+        op_int_code_end => state.beam_load_code_end()?,
         op_i_test_yield => {
             let coverage_mode = load_hdr(state).coverage_mode;
             if coverage_mode == CoverageMode::Function as u64 {
@@ -506,52 +491,29 @@ fn emit_specific(
     Ok(())
 }
 
-/// The receiver of `load_code`'s specific instructions: `beam_load_emit_op` into `stp->ba`.
-/// `args` is the operand vector `beamasm_emit` converts each instruction's operands into,
-/// reused across the instructions of one load.
-struct BeamLoadEmitOp {
-    args: Vec<ArgVal>,
-}
-
-impl OpSink for BeamLoadEmitOp {
-    // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
-    fn emit(
-        &mut self,
-        state: &mut beamops::LoaderState,
-        op: u16,
-        specific: u16,
-        operands: &[BeamOpArg],
-    ) -> Result<(), String> {
-        let Some((name, sign)) = beamops::specific_op(specific) else {
-            return Err(format!("no specific instruction {specific}"));
-        };
-        if let Err(error) = beam_load_emit_op(state, sign, operands, &mut self.args) {
-            return Err(format_op_error(name, error));
-        }
-        let args = &self.args;
-        if let Err(error) = crate::raw::with_ba(state, |ba, state| {
-            emit_specific(ba, state, specific, operands, args)
-        }) {
-            return Err(format_specific_error(name, op, error));
-        }
-        Ok(())
-    }
-}
-
-/// Emits the code of the module of `stp` into `stp->ba`: the transform engine's specific
-/// instructions, each through `beam_load_emit_op` and `beamasm_emit`, as erts' `load_code`
-/// does.
-// Port of erts/emulator/beam/beam_load.c (load_code) with the BeamAsm emit of
-// erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
-pub fn load_code(stp: &mut beamops::LoaderState, input: &[u8]) -> Result<(), CompileError> {
-    let module = stp.module_atom();
-    let mut sink = BeamLoadEmitOp {
-        args: Vec::with_capacity(16),
+/// `beam_load_emit_op(stp, tmp_op)` into `stp->ba`: the specific instruction
+/// `stp->specific_op` with the generic instruction `op` and its `operands`. `args` is the
+/// operand vector `beamasm_emit` converts the operands into, reused across one load.
+// Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
+#[inline]
+pub(crate) fn beam_load_emit_op(
+    state: &mut beamops::LoaderState,
+    op: u16,
+    operands: &[BeamOpArg],
+    args: &mut Vec<ArgVal>,
+) -> Result<(), String> {
+    let specific = state.specific_op as u16;
+    let Some((name, sign)) = beamops::specific_op(specific) else {
+        return Err(format!("no specific instruction {specific}"));
     };
-    beamops::load_code(stp, input, &mut sink).map_err(|error| {
-        let name = arinsal_term::global_atoms()
-            .text(module)
-            .unwrap_or_default();
-        CompileError::Assemble(format!("{name}: {error}"))
-    })
+    if let Err(error) = beam_load_massage_op(state, sign, operands, args) {
+        return Err(format_op_error(name, error));
+    }
+    let args = &*args;
+    if let Err(error) = crate::raw::with_ba(state, |ba, state| {
+        emit_specific(ba, state, specific, operands, args)
+    }) {
+        return Err(format_specific_error(name, op, error));
+    }
+    Ok(())
 }

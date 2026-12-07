@@ -11,7 +11,6 @@ use arinsal_term::{Atom, HashEntry, HashFunctions, HashValue, IndexEntry, IndexS
 
 use super::{Module, ModuleInstance};
 use crate::code_ix::ERTS_NUM_CODE_IX;
-use crate::load::CodeHeader;
 use crate::natives::nif::ModuleNif;
 use std::sync::Arc;
 
@@ -58,13 +57,6 @@ impl HashFunctions for ModuleFunctions {
     fn free(&self, addr: usize) {
         erts_free(ErtsAlcType::MODULE, NonNull::new(addr as *mut u8).unwrap());
     }
-}
-
-pub(super) fn code_header(instance: &ModuleInstance) -> &CodeHeader {
-    let header = instance.code_hdr.load(Ordering::Relaxed);
-    // SAFETY: active current code cannot be purged while this index is in use. The old
-    // instance's readers hold its old-code lock and staging readers own stage permission.
-    unsafe { &*header }
 }
 
 pub(super) fn on_load(module: &Module) -> Option<&ModuleInstance> {
@@ -122,17 +114,13 @@ pub(super) fn purge(
     instance: &ModuleInstance,
     code_ix: usize,
 ) -> Option<arinsal_term::LiteralAreaOwner> {
-    let header = instance.code_hdr.load(Ordering::Relaxed);
-    // SAFETY: the purger holds code modification permission and the active old-code write lock.
-    // Its preceding process-code checks and barrier exclude uses of this code.
-    let code = unsafe { Box::from_raw(header) };
     let length = instance.code_length();
-    let native = code.native();
-    // SAFETY: the live header owns the area and `are_nifs` until this purge. Under the old-code write
-    // lock, this is the only transfer out of the header, which is consumed below.
+    // SAFETY: the purger holds code modification permission and the active old-code write lock.
+    // Its preceding process-code checks and barrier exclude uses of this code. The live header
+    // owns the area and `are_nifs` until this purge: this is the only transfer out of it.
     let literal_area = unsafe {
         let header =
-            &*(native.code_header() as *const arinsal_beamasm::common::beam_code::BeamCodeHeader);
+            &*(instance.code_hdr() as *const arinsal_beamasm::common::beam_code::BeamCodeHeader);
         // `beam_load_finalize_code` moved `are_nifs` and the coverage tables to the header.
         if let Some(are_nifs) = NonNull::new(header.are_nifs as *mut u8) {
             arinsal_alloc::typed::erts_free(
@@ -146,11 +134,16 @@ pub(super) fn purge(
     };
     crate::beam_catches::beam_catches_delmod(
         instance.catches.load(Ordering::Relaxed),
-        native.code_range().0,
+        instance.executable_region(),
         length,
         code_ix,
     );
-    native.unpublish();
+    crate::native_bridge::unregister_native_module(instance.code_hdr());
+    crate::beamasm_integration::beamasm_purge_module(
+        instance.executable_region(),
+        instance.writable_region(),
+        length,
+    );
     literal_area
 }
 
@@ -265,8 +258,8 @@ mod tests {
         let ix = crate::code_ix::erts_active_code_ix();
         let erlang = super::super::erts_get_module("erlang", ix).unwrap();
         let erts_internal = super::super::erts_get_module("erts_internal", ix).unwrap();
-        let erlang_code = erlang.curr().unwrap().code();
-        let internal_code = erts_internal.curr().unwrap().code();
+        let erlang_code = erlang.curr().unwrap().code_hdr();
+        let internal_code = erts_internal.curr().unwrap().code_hdr();
         let tables = ModuleTables::new();
         let module = erlang.module;
         let active = tables.put(module, 0);
@@ -283,8 +276,8 @@ mod tests {
         let staged = tables.get(module, 1).unwrap();
         assert!(std::ptr::eq(staged, preexisting));
         assert!(!std::ptr::eq(staged, active));
-        assert!(std::ptr::eq(staged.curr().unwrap().code(), erlang_code));
-        assert!(std::ptr::eq(staged.old().unwrap().code(), internal_code));
+        assert_eq!(staged.curr().unwrap().code_hdr(), erlang_code);
+        assert_eq!(staged.old().unwrap().code_hdr(), internal_code);
         for i in 0..start {
             assert_eq!(
                 tables.lookup(i, 1).unwrap().module,
@@ -294,9 +287,9 @@ mod tests {
 
         staged.make_current_old();
         assert!(staged.curr().is_none());
-        assert!(std::ptr::eq(staged.old().unwrap().code(), erlang_code));
-        assert!(std::ptr::eq(active.curr().unwrap().code(), erlang_code));
-        assert!(std::ptr::eq(active.old().unwrap().code(), internal_code));
+        assert_eq!(staged.old().unwrap().code_hdr(), erlang_code);
+        assert_eq!(active.curr().unwrap().code_hdr(), erlang_code);
+        assert_eq!(active.old().unwrap().code_hdr(), internal_code);
         let new = Atom(2000);
         tables.put(new, 1);
         tables.end_staging(1, start, false);
@@ -305,8 +298,8 @@ mod tests {
 
         tables.start_staging(0, 1);
         assert!(std::ptr::eq(tables.get(module, 1).unwrap(), preexisting));
-        assert!(std::ptr::eq(staged.curr().unwrap().code(), erlang_code));
-        assert!(std::ptr::eq(staged.old().unwrap().code(), internal_code));
+        assert_eq!(staged.curr().unwrap().code_hdr(), erlang_code);
+        assert_eq!(staged.old().unwrap().code_hdr(), internal_code);
         assert_eq!(tables.put(new, 1).slot.index(), start as i32);
     }
 

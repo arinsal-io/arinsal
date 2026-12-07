@@ -917,7 +917,7 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
         .find(|pair| pair[0] == "+S")
         .and_then(|pair| pair[1].parse().ok())
     {
-        arinsal_vm::Vm::request_eval_plus_s(schedulers);
+        crate::common::Vm::request_eval_plus_s(schedulers);
     }
     let reference =
         RefErl::start_with_erl_args(erl_args).expect("OTP 29.1.1 is required for this test");

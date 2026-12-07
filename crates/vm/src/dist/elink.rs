@@ -68,7 +68,7 @@ pub(super) fn send_on_connection(
     control: Term,
     payload: Option<Term>,
 ) {
-    let Some(dep) = node_tables::find_dist_entry_atom(arinsal_term::Atom(nodename)) else {
+    let Some(dep) = node_tables::find_dist_entry(arinsal_term::Atom(nodename)) else {
         return;
     };
     let handle = {
@@ -98,7 +98,7 @@ pub(super) fn send_on_connection(
 /// Whether the connection to `node` is up with this id (for a reply on the same connection).
 // Port of erts/emulator/beam/dist.c (erts_dsig_send_exit_tt, DFLAG_EXIT_PAYLOAD), OTP-29.1.1.
 pub(super) fn exit_payload_flag(nodename: u32) -> bool {
-    node_tables::find_dist_entry_atom(arinsal_term::Atom(nodename)).is_some_and(|dep| {
+    node_tables::find_dist_entry(arinsal_term::Atom(nodename)).is_some_and(|dep| {
         dep.lock()
             .dist
             .as_ref()

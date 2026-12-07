@@ -209,7 +209,7 @@ fn apply_bif_reductions_slices_and_gc_match_otp() {
     // The probe runs on one Arinsal scheduler, so the reference runs on one too: with several
     // schedulers erts' own count of `length_var` varies run to run (381003, 381007, 381011, ...),
     // while `erl +S 1` gives 381003 every time.
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let reference =
         RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 is required for this test");
     let beam = reference.compile_named(MODULE, &source(), &[]).unwrap();

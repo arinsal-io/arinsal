@@ -118,14 +118,6 @@ const ArinsalInternalTest erts_internal_test_instance = {
 };
 
 void arinsal_nif_shim_anchor(void) {}
-long long arinsal_nif_cpu_micros(void) {
-#ifdef CLOCK_PROCESS_CPUTIME_ID
-    struct timespec ts;
-    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0)
-        return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
-#endif
-    return -1;
-}
 
 ERL_NIF_TERM enif_make_tuple(ErlNifEnv *env, unsigned cnt, ...) {
     ERL_NIF_TERM *items = malloc(cnt * sizeof(*items));

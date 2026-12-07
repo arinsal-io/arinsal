@@ -1115,9 +1115,9 @@ fn do_send(
             let Some((name, node)) = crate::dist::name_node_tuple(to) else {
                 return SEND_BADARG;
             };
-            let dep = node_tables::find_dist_entry_atom(node);
+            let dep = node_tables::find_dist_entry(node);
             if !dep.as_ref().is_some_and(node_tables::DistEntryRef::is_this) {
-                let dep = dep.unwrap_or_else(|| node_tables::find_or_insert_dist_entry_atom(node));
+                let dep = dep.unwrap_or_else(|| node_tables::find_or_insert_dist_entry(node));
                 return remote_send(p, &dep, Term::atom(name), to, msg, opts, ctxp);
             }
             if trace::is_c_p_traced_fl(p.process(), trace::SEND) {

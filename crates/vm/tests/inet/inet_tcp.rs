@@ -1,9 +1,9 @@
 //! Differential `gen_tcp` over the `tcp_inet` port driver against OTP 29.1.1.
 
+use crate::common::{EvalError, Vm};
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned};
-use arinsal_vm::{Vm, VmError};
 use std::sync::Mutex;
 
 fn source() -> &'static str {
@@ -531,7 +531,7 @@ fn run_cases(cases: &[&str]) {
 fn scheduled_result(vm: &mut Vm, module: &str, function: &str, arg: Term) -> CallResult {
     match vm.eval_scheduled(module, function, &[arg], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

@@ -2,8 +2,8 @@
 //! half to the target from the exit monitor walk (erl_process.c, erts_proc_exit_handle_monitor),
 //! so the target keeps no stale `monitored_by` entry for a dead watcher.
 
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(exit_demonitor).
@@ -52,7 +52,7 @@ fn exiting_watcher_demonitors_its_target_like_otp() {
     for workers in [1, 4] {
         let actual = match vm.eval_scheduled("exit_demonitor", "run", &[], workers) {
             Ok(outcome) => CallResult::Ok(outcome.term),
-            Err(VmError::Raised(raised)) => CallResult::Exception {
+            Err(EvalError::Raised(raised)) => CallResult::Exception {
                 class: format!("{:?}", raised.class).to_lowercase(),
                 reason: raised.reason,
                 stack_top: Some(raised.stack),

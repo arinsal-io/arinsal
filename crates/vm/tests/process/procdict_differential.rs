@@ -1,7 +1,7 @@
+use crate::common::Vm;
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
-use arinsal_vm::Vm;
 use similar_asserts::assert_eq;
 use std::io::Read;
 use std::path::{Path, PathBuf};

@@ -511,6 +511,64 @@ impl CodeMemory {
         self.rw
     }
 
+    /// Gives up the handle of a span of the process JIT allocator: the span stays allocated,
+    /// owned by its executable address (erts' `executable_region`), until
+    /// [`CodeMemory::from_raw`] takes it back. Returns the executable and the writable address
+    /// (`writable_region`).
+    pub fn into_raw(self) -> (*const u8, *mut u8) {
+        debug_assert!(
+            self.backing.is_some(),
+            "a span of the process JIT allocator"
+        );
+        let mut span = core::mem::ManuallyDrop::new(self);
+        // The span itself stays with the allocator; its handle's own allocations go.
+        drop(span.backing.take());
+        drop(core::mem::take(&mut span.blocks));
+        drop(core::mem::take(&mut span.free_ranges));
+        (span.ptr, span.rw)
+    }
+
+    /// Takes back the span [`CodeMemory::into_raw`] gave up, by its executable address, as
+    /// `beamasm_purge_module` and the module instance find it (`JitAllocator::query`).
+    ///
+    /// # Safety
+    /// `ptr` came from [`CodeMemory::into_raw`] and is taken back once.
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp:1128-1160 (JitAllocator::query),
+    // OTP-29.1.1.
+    pub unsafe fn from_raw(ptr: *const u8) -> Result<Self, ExecError> {
+        let pools = JIT_BLOCKS
+            .get()
+            .ok_or(ExecError::BlockNotFound(ptr as usize))?
+            .clone();
+        let blocks = pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (index, region) = blocks
+            .iter()
+            .enumerate()
+            .find_map(|(index, region)| {
+                let region = region.as_ref()?;
+                let start = region.ptr as usize;
+                (start..start + region.capacity)
+                    .contains(&(ptr as usize))
+                    .then_some((index, region))
+            })
+            .ok_or(ExecError::BlockNotFound(ptr as usize))?;
+        let offset = ptr as usize - region.ptr as usize;
+        let size = region
+            .block_size(offset)
+            .ok_or(ExecError::BlockNotFound(ptr as usize))?;
+        let rw = region.rw.wrapping_add(offset);
+        drop(blocks);
+        Ok(Self::from_shared(
+            pools,
+            index,
+            CodeBlock { offset, size },
+            ptr.cast_mut(),
+            rw,
+        ))
+    }
+
     /// Returns a raw pointer to code memory at `offset`.
     ///
     /// # Panics
@@ -577,6 +635,18 @@ impl Drop for CodeMemory {
     }
 }
 
+/// `VirtMem::protect_jit_memory`: this thread's access to the `MAP_JIT` region, read+write
+/// (`kReadWrite`) or read+execute (`kReadExecute`).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:430-448 (protect_jit_memory in
+// beamasm_unseal_module / beamasm_seal_module), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn protect_jit_memory(read_execute: bool) {
+    // SAFETY: only toggles the calling thread's MAP_JIT access mode.
+    unsafe {
+        libc::pthread_jit_write_protect_np(i32::from(read_execute));
+    }
+}
+
 /// RAII guard toggling per-thread JIT write permissions on macOS.
 #[cfg(target_os = "macos")]
 struct JitWriteGuard;
@@ -585,10 +655,7 @@ struct JitWriteGuard;
 impl JitWriteGuard {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:128, OTP-29.1.1
     fn enter() -> Self {
-        // SAFETY: Toggles current thread MAP_JIT access to Read+Write (0).
-        unsafe {
-            libc::pthread_jit_write_protect_np(0);
-        }
+        protect_jit_memory(false);
         Self
     }
 }
@@ -597,10 +664,7 @@ impl JitWriteGuard {
 impl Drop for JitWriteGuard {
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp:447, OTP-29.1.1
     fn drop(&mut self) {
-        // SAFETY: Restores current thread MAP_JIT access to Read+Execute (1).
-        unsafe {
-            libc::pthread_jit_write_protect_np(1);
-        }
+        protect_jit_memory(true);
     }
 }
 
@@ -750,4 +814,52 @@ fn get_page_size() -> usize {
     // SAFETY: sysconf(_SC_PAGESIZE) is safe to invoke on POSIX systems.
     let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if sz > 0 { sz as usize } else { 4096 }
+}
+
+/// `beamasm_unseal_module`: the module's code becomes writable for this thread
+/// (`VirtMem::protect_jit_memory(kReadWrite)`; the `MAP_JIT` write toggle on macOS, nothing
+/// with the dual mapping of Linux).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:430-438 (beamasm_unseal_module), OTP-29.1.1.
+pub fn beamasm_unseal_module(
+    _executable_region: *const u8,
+    _writable_region: *mut u8,
+    _size: usize,
+) {
+    #[cfg(target_os = "macos")]
+    protect_jit_memory(false);
+}
+
+/// `beamasm_seal_module`: the module's code goes back to read+execute for this thread
+/// (`VirtMem::protect_jit_memory(kReadExecute)`).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:440-448 (beamasm_seal_module), OTP-29.1.1.
+pub fn beamasm_seal_module(_executable_region: *const u8, _writable_region: *mut u8, _size: usize) {
+    #[cfg(target_os = "macos")]
+    protect_jit_memory(true);
+}
+
+/// `beamasm_flush_icache(address, size)`: the instruction cache of the code written through
+/// the writable view is invalidated before the module is sealed.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:450-485 (beamasm_flush_icache), OTP-29.1.1.
+pub fn beamasm_flush_icache(address: *const u8, size: usize) {
+    if size != 0 {
+        flush_icache(address.cast_mut(), size);
+    }
+}
+
+/// `sys_memcpy(erts_writable_code_ptr(inst, rx), bytes)`: a write to loaded code through the
+/// writable view `rw` of the executable address `rx`, without a lock, as erts does. The module
+/// is unsealed ([`beamasm_unseal_module`]) around the write, and its icache is flushed when it
+/// is sealed again.
+///
+/// # Safety
+/// `rx` and `rw` are the two views of the same `bytes.len()` bytes of a live span (see
+/// [`CodeMemory::into_raw`]) of an unsealed module, and no other thread writes the range
+/// meanwhile: the caller holds the code modification permission or the code load permission,
+/// as erts requires of every writer of loaded code.
+// Port of erts/emulator/beam/module.c:177-201 (erts_writable_code_ptr), OTP-29.1.1.
+pub unsafe fn write_code(rx: *const u8, rw: *mut u8, bytes: &[u8]) {
+    let _ = rx;
+    // SAFETY: the caller passes the writable view of `bytes.len()` live bytes of an unsealed
+    // module and excludes concurrent writers.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len()) };
 }

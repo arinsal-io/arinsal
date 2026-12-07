@@ -9,6 +9,9 @@ mod atom_cache;
 mod beam_catches;
 mod beam_jit_common;
 mod beam_jit_main;
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub use beam_jit_main::erts_bga;
 mod beamasm_integration;
 mod bif_traps;
 mod big;
@@ -31,8 +34,6 @@ mod code_ix;
 pub mod db;
 mod ddll;
 mod debug_env;
-#[cfg(feature = "difftest")]
-mod difftest;
 mod dirty;
 mod dist;
 #[doc(hidden)]
@@ -58,6 +59,9 @@ mod load;
 #[cfg(test)]
 extern crate self as arinsal_vm;
 #[cfg(test)]
+#[path = "../tests/common/eval_carrier.rs"]
+mod eval_carrier;
+#[cfg(test)]
 #[path = "../tests/common/fixture_code.rs"]
 mod fixture_code;
 mod module;
@@ -72,10 +76,10 @@ mod process;
 mod raw;
 mod register;
 pub use process::{
-    ERTS_MESSAGE_TERM_OFFSET, EntryProcess, PROCESS_DEF_ARG_REG5_OFFSET, PROCESS_FLAGS_OFFSET,
+    ERTS_MESSAGE_TERM_OFFSET, PROCESS_DEF_ARG_REG5_OFFSET, PROCESS_FLAGS_OFFSET,
     PROCESS_MBUF_OFFSET, PROCESS_MBUF_SZ_OFFSET, PROCESS_SIGQ_CONT_OFFSET,
     PROCESS_SIGQ_FIRST_OFFSET, PROCESS_SIGQ_LAST_OFFSET, PROCESS_SIGQ_MQ_LEN_OFFSET,
-    PROCESS_SIGQ_SAVE_OFFSET, PROCESS_STATE_OFFSET, ScheduledResult,
+    PROCESS_SIGQ_SAVE_OFFSET, PROCESS_STATE_OFFSET,
 };
 pub use trace::raw::SessionPointer as TraceSessionPointer;
 pub use trace::raw::SessionRef as TraceSessionRef;
@@ -117,7 +121,6 @@ use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{ProcessHeap, Term};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub(crate) use erl_gc::gc_stress_enabled;
 pub use erl_process::EmptyProcess;
@@ -183,22 +186,20 @@ mod boot_loop1_shared_tests {
         assert_eq!(loaded.text(), "{module,boot_loop1_shared}");
         let ix = crate::code_ix::erts_active_code_ix();
         let entry = crate::module::erts_get_module("boot_loop1_shared", ix).unwrap();
-        let code = entry.curr().unwrap().code();
+        let code = entry.curr().unwrap();
         assert_eq!(
             arinsal_term::global_atoms().text(entry.module),
             Some("boot_loop1_shared")
         );
-        assert_ne!(code.native().code_header(), 0);
+        assert_ne!(code.code_hdr(), 0);
     }
 }
 
-/// A VM limitation, Erlang exception, or module loading failure.
+/// A VM limitation or module loading failure.
 #[derive(Debug)]
 pub enum VmError {
     /// Instruction or external service not implemented yet.
     Unsupported(String),
-    /// Uncaught Erlang exception with a symbolic stack trace.
-    Raised(Box<exceptions::Raised>),
     /// Invalid or missing module.
     Load(String),
 }
@@ -207,22 +208,13 @@ impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
-            Self::Raised(raised) => raised.fmt(f),
             Self::Load(s) => write!(f, "{s}"),
         }
     }
 }
 impl std::error::Error for VmError {}
 
-/// Evaluation result retaining its process heap. The VM and any source argument
-/// heaps must remain alive while reading a result that refers to their terms.
-pub struct EvalResult {
-    /// Returned Erlang term.
-    pub term: Term,
-    _process: EmptyProcess,
-}
-
-/// Lazy module loader and single-process execution engine.
+/// The node's code loader, set up by `erl_start`.
 pub struct Vm {}
 
 #[test]

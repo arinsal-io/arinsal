@@ -285,3 +285,60 @@ fn trap_families_survive_switch_out_collections() {
         assert_eq!(expected, CallResult::Ok(actual.term), "slice {slice}");
     }
 }
+
+/// Exercises the multi-chunk `binary_to_list_continue/1` trap path on unaligned bitstrings
+/// (`binary_to_list/1`, `binary_to_list/3`, `bitstring_to_list/1` with trailing bits) and
+/// verifies that an async `erlang:garbage_collect/2` arriving while `F_DISABLE_GC` is set
+/// (`erts_set_gc_state(c_p, 1)` -> `bif_return_trap/2`) plus `live_hf_end` epilogue GC
+/// match OTP across custom slice widths.
+#[test]
+fn binary_to_list_continue_traps_unaligned_bitstrings_and_delayed_gc_match_otp() {
+    const MODULE: &str = "binary_to_list_continue_gc_test";
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let source = r#"-module(binary_to_list_continue_gc_test).
+        -export([run/0]).
+        run() ->
+            Base = binary:copy(<<16#12, 16#34, 16#ab, 16#cd, 16#ef, 16#56, 16#78, 16#9a>>, 131072),
+            <<_:3, Unaligned:1048576/binary, _:5>> = <<5:3, Base/binary, 19:5>>,
+            <<_:5, Bits:8388613/bits, _:6>> = <<21:5, Base/binary, 13:5, 42:6>>,
+            L1 = erlang:binary_to_list(Unaligned),
+            L3 = erlang:binary_to_list(Unaligned, 17, 1048560),
+            LB = erlang:bitstring_to_list(Bits),
+            S1 = {length(L1), lists:sum(L1), hd(L1), lists:last(L1)},
+            S3 = {length(L3), lists:sum(L3), hd(L3), lists:last(L3)},
+            LastBits = lists:last(LB),
+            SB = {length(LB), hd(LB), LastBits, bit_size(LastBits)},
+            Delayed = delayed_gc_during_trap(Unaligned),
+            {S1, S3, SB, Delayed}.
+
+        delayed_gc_during_trap(Bin) ->
+            Parent = self(),
+            Worker = spawn(fun() ->
+                %% Leave an active heap fragment before entering binary_to_list/1 so
+                %% live_hf_end is non-null on the first trap.
+                Prior = lists:seq(1, 200),
+                receive go -> ok end,
+                List = erlang:binary_to_list(Bin),
+                Parent ! {done, length(Prior), length(List), lists:sum(List), hd(List), lists:last(List)}
+            end),
+            Worker ! go,
+            %% Yield so Worker runs its first slice and traps into binary_to_list_continue/1
+            %% with F_DISABLE_GC set.
+            erlang:yield(),
+            async = erlang:garbage_collect(Worker, [{async, gc_tag}]),
+            GcReply = receive {garbage_collect, gc_tag, Res} -> Res after 30000 -> timeout end,
+            Done = receive {done, P, Len, Sum, H, T} -> {P, Len, Sum, H, T} after 30000 -> timeout end,
+            {GcReply, Done}.
+    "#;
+    let beam = reference.compile_named(MODULE, source, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let expected = reference.call(MODULE, "run", &[]);
+    for slice in [1_900u32, 2_700, 4_000] {
+        let actual = vm
+            .eval_scheduled_reductions(MODULE, "run", &[], 1, slice)
+            .unwrap();
+        assert_eq!(expected, CallResult::Ok(actual.term), "slice {slice}");
+    }
+}

@@ -1,5 +1,5 @@
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = "-module(vm_records_bifs).\n\
     -export([create_query_update/0, errors/0, definition/0, native_definitions/0, native_syntax/0, native_record_order/0, native_record_roundtrip/0, internal_hash_record/0]).\n\
@@ -65,7 +65,7 @@ fn run(function: &str) {
         crate::common::load_fixture(&mut vm, &beam).unwrap();
         match vm.eval_scheduled("vm_records_bifs", function, &[], 1) {
             Ok(outcome) => CallResult::Ok(outcome.term),
-            Err(VmError::Raised(raised)) => CallResult::Exception {
+            Err(EvalError::Raised(raised)) => CallResult::Exception {
                 class: format!("{:?}", raised.class).to_lowercase(),
                 reason: raised.reason,
                 stack_top: Some(raised.stack),

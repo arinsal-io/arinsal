@@ -3,13 +3,9 @@
 // Port of erts/emulator/beam/beam_load.c (erts_alloc_loader_state) and jit/asm_load.c
 // (beam_load_finish_emit, beam_load_finalize_code, beam_load_prepared_dtor), OTP-29.1.1.
 
-use crate::beamasm_integration::CompiledVersion;
-use arinsal_beam::BeamFile;
 use arinsal_term::{Atom, Term};
 use std::cell::UnsafeCell;
-use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
 
 // Port of erts/emulator/beam/jit/asm_load.c:215-316 (beam_load_prepared_dtor), OTP-29.1.1.
 arinsal_term::magic_payload!(LoaderState => beam_load_prepared_dtor);
@@ -28,9 +24,10 @@ const _: () = {
 // `code_hdr`, which are not written after preparation until the code-load permission holder
 // finishes the load. Dropping the last magic reference excludes all accesses.
 unsafe impl Sync for LoaderState {}
-// SAFETY: `executable_region` is an `Arc<CompiledVersion>` (`Send`); the loader state's tables
-// are `PREPARED_CODE` blocks it owns, and its other pointer fields are null or non-owning
-// pointers into the executable region.
+// SAFETY: `executable_region` / `writable_region` are the span of the emitted code, which
+// the state owns until `beam_load_finalize_code` or `beam_load_prepared_dtor` gives it up; the
+// loader state's tables are `PREPARED_CODE` blocks it owns, and its other pointer fields are
+// null or non-owning pointers into the executable region.
 unsafe impl Send for LoaderState {}
 
 impl LoaderState {
@@ -60,15 +57,8 @@ impl LoaderState {
         unsafe { &mut *self.0.get() }
     }
 
-    /// `stp->beam` after preparation.
-    pub(super) fn beam(&self) -> &BeamFile {
-        // SAFETY: the file is not written after preparation; `erts_finish_loading` holds the
-        // code-load permission while it reads it.
-        unsafe { &(*self.0.get()).beam }
-    }
-
-    /// `stp` after preparation, for `beam_load_finalize_code` (`stp->ba`, `stp->beam`).
-    #[cfg(target_arch = "x86_64")]
+    /// `stp` after preparation, for `beam_load_finalize_code` (`stp->ba`, `stp->beam`,
+    /// `stp->lambda_literals`).
     pub(super) fn stp(&self) -> &arinsal_beamops::LoaderState {
         // SAFETY: as for `beam`: not written after preparation, and the finalizer holds the
         // code-load permission.
@@ -82,26 +72,6 @@ impl LoaderState {
         Term::from_immed_word(word)
             .and_then(Term::as_atom)
             .expect("prepared module atom")
-    }
-
-    /// What `beam_load_finish_emit` leaves in the loader state: the executable region, its
-    /// code header and `on_load` entry.
-    // Port of erts/emulator/beam/jit/asm_load.c:972-1132 (beam_load_finish_emit), OTP-29.1.1.
-    pub(super) fn finish_emit(&self, native: Arc<CompiledVersion>) {
-        let on_load = native
-            .on_load_address()
-            .map_or(ptr::null(), |addr| addr as *const u8);
-        let (start, end) = native.code_range();
-        let code_hdr = native.code_header() as *const u8;
-        // SAFETY: only the preparer writes `self` here, before the magic reference is
-        // reachable, after its `stp_mut` borrow ended.
-        let stp = unsafe { &mut *self.0.get() };
-        debug_assert!(stp.executable_region.is_null());
-        stp.code_hdr = code_hdr;
-        stp.on_load = on_load;
-        stp.loaded_size = (end - start) as u32;
-        stp.max_opcode = stp.beam.code.max_opcode as u32;
-        stp.executable_region = Arc::into_raw(native).cast::<c_void>();
     }
 
     // Port of erts/emulator/beam/beam_load.c:338-349 (erts_has_code_on_load), OTP-29.1.1.
@@ -123,20 +93,26 @@ impl LoaderState {
     }
 
     /// The transfer of `beam_load_finalize_code`: the executable region, and the literal area,
-    /// `are_nifs` and coverage tables its code header points at, are no longer the loader's.
+    /// `are_nifs` and coverage tables its code header points at, are no longer the loader's;
+    /// the module instance holds them (`inst_p->executable_region`, `writable_region`,
+    /// `code_hdr`, `code_length`).
     // Port of erts/emulator/beam/jit/asm_load.c:1135-1275 (beam_load_finalize_code), OTP-29.1.1.
-    pub(super) fn finalize_code(&self) -> Arc<CompiledVersion> {
+    pub(super) fn finalize_code(&self) -> crate::module::ModuleInstance {
         // SAFETY: only the load-permission holder transfers ownership, following validation.
         let stp = unsafe { &mut *self.0.get() };
         let region = std::mem::replace(&mut stp.executable_region, ptr::null());
         assert!(!region.is_null(), "validated code header");
-        stp.code_hdr = ptr::null();
-        stp.writable_region = ptr::null_mut();
+        let code_hdr = std::mem::replace(&mut stp.code_hdr, ptr::null());
+        let writable = std::mem::replace(&mut stp.writable_region, ptr::null_mut());
         // The code header of the executable region holds the literal area, `are_nifs` and the
         // coverage tables now, and purge frees them.
         stp.release_code_tables();
-        // SAFETY: `region` came from `Arc::into_raw` in `finish_emit` and is taken back once.
-        unsafe { Arc::from_raw(region.cast::<CompiledVersion>()) }
+        crate::module::ModuleInstance::new(
+            region as usize,
+            writable as usize,
+            code_hdr as usize,
+            stp.loaded_size as usize,
+        )
     }
 
     /// Frees what the loader still owns; safe to call more than once.
@@ -148,11 +124,14 @@ impl LoaderState {
         arinsal_beamjit::beamasm_delete_assembler(stp);
         let region = std::mem::replace(&mut stp.executable_region, ptr::null());
         stp.code_hdr = ptr::null();
-        stp.writable_region = ptr::null_mut();
+        let writable = std::mem::replace(&mut stp.writable_region, ptr::null_mut());
         if !region.is_null() {
-            // SAFETY: `region` came from `Arc::into_raw` in `finish_emit` and was not taken;
-            // dropping the uncommitted version purges its code (`beamasm_purge_module`).
-            drop(unsafe { Arc::from_raw(region.cast::<CompiledVersion>()) });
+            // The uncommitted code is freed.
+            crate::beamasm_integration::beamasm_purge_module(
+                region as usize,
+                writable as usize,
+                stp.loaded_size as usize,
+            );
         }
         stp.beam_load_prepared_dtor();
     }

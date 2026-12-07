@@ -1,8 +1,5 @@
 use super::*;
 
-#[cfg(feature = "pf-mem-counters")]
-static PF_MONITOR_DOWN: AtomicU64 = AtomicU64::new(0);
-
 /// VM part of one scheduler's data: `esdp->registers` and the per-scheduler state erts keeps in
 /// `ErtsSchedulerData` (`current_nif`, the allocator index). It
 /// lives inline in [`crate::ErtsSchedulerData`] and is

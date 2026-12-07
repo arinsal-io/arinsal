@@ -96,7 +96,7 @@ fn setnode(
                 }
             }
             node_tables::inc_no_nodes();
-            node_tables::set_this_node(name.to_owned(), creation);
+            node_tables::set_this_node(sysname, creation);
             node_tables::set_alive(true);
             // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits (dist.c:5045) on
             // its dist entry, the new erts_this_dist_entry.
@@ -320,7 +320,7 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
     match enabled.as_atom() {
         Some(FALSE) => p.monitors_mut().demonitor_node(node),
         Some(TRUE) => {
-            let dep = node_tables::find_or_insert_dist_entry_atom(name);
+            let dep = node_tables::find_or_insert_dist_entry(name);
             if node != local_node_term() {
                 match crate::dist::dsig_prepare_locked(p, &dep, async_connect, true) {
                     Ok(entry)

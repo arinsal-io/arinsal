@@ -397,6 +397,24 @@ pub fn dec_term<H: HeapAlloc + ?Sized>(
     dec_term_body(fac, validated, ep, objp, None, flags, &mut reds)
 }
 
+/// `erts_decode_ext(factory, &ext, 0)` on a body `erts_decode_ext_size` validated: the term
+/// built on `heap`, `None` (`THE_NON_VALUE`) when `dec_term` fails.
+// Port of erts/emulator/beam/external.c:1313 (erts_decode_ext), OTP-29.1.1.
+pub fn erts_decode_ext<H: HeapAlloc + ?Sized>(
+    heap: &mut HeapReservation<'_, H>,
+    body: ValidatedBytes<'_>,
+) -> Option<Term> {
+    let mut result = 0;
+    let mut flags = DecFlags {
+        safe: false,
+        internal_nc: false,
+        attab: None,
+        binp: None,
+    };
+    dec_term(heap, body, 0, WordPtr::from_word(&mut result), &mut flags).ok()??;
+    Some(term_from_bits(result))
+}
+
 /// The rare tags of `dec_term`, outlined so the hot loop keeps its cursor, `hp`, `next` and
 /// `reds` in registers: the cursor, `hp` and `next` go in by value and come back.
 // Port of erts/emulator/beam/external.c (dec_term, the cases off the hot path), OTP-29.1.1.
@@ -1280,6 +1298,71 @@ mod tests {
     use crate::external_dec_size::{B2tSizeState, decoded_size};
     use arinsal_term::TermBuilder;
     use similar_asserts::assert_eq;
+
+    /// `erts_decode_ext_size` is `-1` exactly where erts rejects the bytes, and does not look
+    /// past the term.
+    #[test]
+    fn erts_decode_ext_size_rejects_what_erts_rejects() {
+        crate::init_test_runtime();
+        use crate::external_dec_size::erts_decode_ext_size;
+        for bad in [
+            &[][..],
+            &[130, 97, 1],
+            &[131],
+            &[131, 104, 2, 97, 1],
+            &[131, 108, 0, 0, 0, 5, 97, 1],
+            &[131, 255],
+        ] {
+            assert!(erts_decode_ext_size(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(erts_decode_ext_size(&[131, 97, 1, 97, 2]).unwrap().0, 0);
+        // `LARGE_BIG_EXT` is limited to `BIG_ARITY_MAX` words, leading zeroes included.
+        let big = |n: u32| {
+            let mut bytes = vec![131, 111];
+            bytes.extend_from_slice(&n.to_be_bytes());
+            bytes.resize(bytes.len() + 1 + n as usize, 0);
+            bytes
+        };
+        assert!(erts_decode_ext_size(&big(524_280)).is_some());
+        assert!(erts_decode_ext_size(&big(524_281)).is_none());
+    }
+
+    /// `parse_decompressed_literals` (beam_file.c): a literal with a heap size decodes into one
+    /// `ERTS_ALC_T_PREPARED_CODE` fragment of exactly that size; one of size 0 (a global
+    /// literal) decodes on the dummy factory. Both re-encode to the bytes `erl` produced.
+    #[test]
+    fn literal_entries_decode_into_the_literal_fragment() {
+        crate::init_test_runtime();
+        use crate::external_dec_size::erts_decode_ext_size;
+        // term_to_binary({a, [1,2|b], #{k => <<"x">>}, 1 bsl 70, 1.5, "str", fun lists:map/2})
+        let rich: &[u8] = &[
+            131, 104, 7, 119, 1, 97, 108, 0, 0, 0, 2, 97, 1, 97, 2, 119, 1, 98, 116, 0, 0, 0, 1,
+            119, 1, 107, 109, 0, 0, 0, 1, 120, 110, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 70, 63, 248,
+            0, 0, 0, 0, 0, 0, 107, 0, 3, 115, 116, 114, 113, 119, 5, 108, 105, 115, 116, 115, 119,
+            3, 109, 97, 112, 97, 2,
+        ];
+        let (words, body) = erts_decode_ext_size(rich).unwrap();
+        assert!(words > 0);
+        let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(words);
+        let value = erts_decode_ext(&mut HeapReservation::new(&mut factory, words), body).unwrap();
+        assert_eq!(crate::encode_term_to_binary(value).unwrap(), rich);
+        assert_eq!(factory.close().used_frag_sz(), words);
+
+        // term_to_binary(fun lists:map/2)
+        let export: &[u8] = &[
+            131, 113, 119, 5, 108, 105, 115, 116, 115, 119, 3, 109, 97, 112, 97, 2,
+        ];
+        let (words, body) = erts_decode_ext_size(export).unwrap();
+        assert_eq!(words, 0);
+        let mut dummy = arinsal_term::DummyHeapFactory;
+        let null = std::ptr::null_mut();
+        let value = erts_decode_ext(
+            &mut HeapReservation::static_init(&mut dummy, null, null),
+            body,
+        )
+        .unwrap();
+        assert_eq!(crate::encode_term_to_binary(value).unwrap(), export);
+    }
 
     #[test]
     fn binary_to_term_producer_undoes_failed_resumed_factory() {

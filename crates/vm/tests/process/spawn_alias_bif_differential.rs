@@ -4,8 +4,8 @@
 //! child reports for it, bad options and bad MFAs in erts's failure order, the spawn_request
 //! replies, and every alias option.
 
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(spawn_alias_bif).
@@ -271,7 +271,7 @@ fn spawn_and_alias_bifs_match_otp() {
     crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     let actual = match vm.eval_scheduled("spawn_alias_bif", "run", &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

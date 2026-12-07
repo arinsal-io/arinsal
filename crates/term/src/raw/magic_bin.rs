@@ -250,6 +250,30 @@ impl MagicRef {
     pub fn refc(&self) -> usize {
         self.refc.load(Ordering::Relaxed)
     }
+
+    /// `erts_refc_read(&bin->intern.refc, min)` as signed `erts_aint_t`.
+    // Port of erts/emulator/beam/erl_node_tables.c (de_refc_read), OTP-29.1.1.
+    pub fn signed_refc(&self) -> isize {
+        self.refc.load(Ordering::Acquire) as isize
+    }
+
+    /// `erts_refc_inctest(&bin->intern.refc, min)` as signed `erts_aint_t`.
+    // Port of erts/emulator/beam/erl_node_tables.c (de_refc_inc_read), OTP-29.1.1.
+    pub fn inc_refc_read(&self) -> isize {
+        self.refc.fetch_add(1, Ordering::AcqRel).wrapping_add(1) as isize
+    }
+
+    /// `erts_refc_inc(&bin->intern.refc, min)`.
+    // Port of erts/emulator/beam/erl_node_tables.c (de_refc_inc), OTP-29.1.1.
+    pub fn inc_refc(&self) {
+        self.refc.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// `erts_refc_dectest(&bin->intern.refc, min)` as signed `erts_aint_t`, without freeing.
+    // Port of erts/emulator/beam/erl_node_tables.c (de_refc_dec_read), OTP-29.1.1.
+    pub fn dec_refc_read(&self) -> isize {
+        self.refc.fetch_sub(1, Ordering::AcqRel).wrapping_sub(1) as isize
+    }
 }
 
 /// The zero-count `Binary *` passed to a magic destructor, with disposal authority.
@@ -457,6 +481,31 @@ impl MagicBin {
         block.with_payload_mut(visit)
     }
 
+    /// `erts_create_magic_binary_x(sizeof(T), T::DESTRUCTOR, alloc_type, 0)` for a table-owned
+    /// magic binary whose `intern.refc` starts at `initial_refc` (e.g. `-1` in
+    /// `erl_node_tables.c:dist_table_alloc`), returning `ERTS_MAGIC_BIN_DATA(bin)`.
+    // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x) and
+    // erts/emulator/beam/erl_node_tables.c (dist_table_alloc), OTP-29.1.1.
+    pub fn create_table_owned<T: MagicPayload>(
+        alloc_type: ErtsAlcType,
+        payload: T,
+        mut refn: [u32; 3],
+        initial_refc: isize,
+    ) -> NonNull<T> {
+        refn[1] |= 1 << 17;
+        let (_, payload_ptr) = Self::create_x_block(
+            alloc_type,
+            payload,
+            0,
+            1,
+            MAGIC_BIN_DATA_OFFSET + size_of::<T>(),
+            refn,
+            false,
+            initial_refc as usize,
+        );
+        payload_ptr
+    }
+
     // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1: the
     // block comes from `erts_alloc_fnf(alloc_type)` and starts at count zero; the first
     // count is the `erts_refc_inc` of the caller that makes the reference (`erts_mk_magic_ref`,
@@ -470,6 +519,30 @@ impl MagicBin {
         refn: [u32; 3],
         zero_trailing: bool,
     ) -> Self {
+        let (block, _) = Self::create_x_block(
+            alloc_type,
+            payload,
+            trailing,
+            trailing_align,
+            orig_size,
+            refn,
+            zero_trailing,
+            1,
+        );
+        Self(block.as_ptr() as usize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_x_block<T: MagicPayload>(
+        alloc_type: ErtsAlcType,
+        payload: T,
+        trailing: usize,
+        trailing_align: usize,
+        orig_size: usize,
+        refn: [u32; 3],
+        zero_trailing: bool,
+        initial_refc: usize,
+    ) -> (NonNull<MagicRef>, NonNull<T>) {
         const { assert!(align_of::<T>() <= MAGIC_BIN_ALIGN) };
         assert!(
             trailing_align.is_power_of_two() && trailing_align <= MAGIC_BIN_ALIGN,
@@ -483,26 +556,24 @@ impl MagicBin {
         let block = raw.cast::<MagicRef>();
         // SAFETY: `raw` is a live allocator block of `size` bytes, 8-byte aligned, which covers
         // the header, the `T` payload and the trailing bytes; nothing else can see it yet.
-        unsafe {
+        let payload_ptr = unsafe {
             block.write(MagicRef {
                 flags: BIN_FLAG_MAGIC as usize,
                 apparent_size: size - MAGIC_BIN_HEADER_SIZE,
-                refc: AtomicUsize::new(0),
+                refc: AtomicUsize::new(initial_refc),
                 orig_size,
                 destructor: T::DESTRUCTOR,
                 refn,
                 alloc_type: alloc_type.number(),
             });
-            raw.as_ptr()
-                .add(data_offset::<T>())
-                .cast::<T>()
-                .write(payload);
+            let payload_ptr = raw.as_ptr().add(data_offset::<T>()).cast::<T>();
+            payload_ptr.write(payload);
             if zero_trailing {
                 raw.as_ptr().add(tail).write_bytes(0, size - tail);
             }
-            block.as_ref().refc.fetch_add(1, Ordering::Relaxed);
-        }
-        Self(block.as_ptr() as usize)
+            NonNull::new_unchecked(payload_ptr)
+        };
+        (block, payload_ptr)
     }
 
     /// Adopts the count owned by the NIF C pointer at `data`.
@@ -598,6 +669,22 @@ impl MagicBin {
     pub unsafe fn retain_payload_unless_dead<T: MagicPayload>(payload: NonNull<T>) -> Option<Self> {
         // SAFETY: the caller keeps the block of this inline payload allocated.
         unsafe { retain_unless_dead(payload.byte_sub(data_offset::<T>()).cast::<MagicRef>()) }
+    }
+
+    /// `erts_bin_free(ERTS_MAGIC_BIN_FROM_DATA(payload))` for a table-owned magic binary
+    /// whose entry has just been unlinked at `refc == -1`.
+    ///
+    /// # Safety
+    /// The caller must own the sole remaining disposal authority for this block (`refc == -1`,
+    /// unlinked from its table, no live references remain).
+    // Port of erts/emulator/beam/erl_node_tables.c (dist_table_free: erts_bin_free), OTP-29.1.1.
+    pub unsafe fn free_table_owned<T: MagicPayload>(payload: NonNull<T>) {
+        // SAFETY: `payload` sits at `data_offset::<T>()` inside the magic binary block, and the
+        // caller transfers sole disposal authority to `erts_bin_free`.
+        unsafe {
+            let block = payload.byte_sub(data_offset::<T>()).cast::<MagicRef>();
+            Self::bin_free(block);
+        }
     }
 
     /// Recover the owner's magic binary count from `ERTS_MAGIC_BIN_DATA`.
@@ -776,7 +863,7 @@ unsafe fn retain_unless_dead(block: NonNull<MagicRef>) -> Option<MagicBin> {
     let refc = unsafe { &block.as_ref().refc };
     let mut current = refc.load(Ordering::Relaxed);
     loop {
-        if current == 0 {
+        if (current as isize) <= 0 {
             return None;
         }
         match refc.compare_exchange_weak(current, current + 1, Ordering::Acquire, Ordering::Relaxed)

@@ -606,3 +606,21 @@ unsafe extern "C" {
     /// `Uint erts_system_monitor_long_schedule`.
     pub safe static erts_system_monitor_long_schedule: u64;
 }
+
+/// `BEAM_CATCHES_NIL`.
+// Port of erts/emulator/beam/beam_catches.h:28 (BEAM_CATCHES_NIL), OTP-29.1.1.
+pub const BEAM_CATCHES_NIL: u32 = u32::MAX;
+
+// Port of erts/emulator/beam/beam_catches.h:38 (beam_catches_cons), OTP-29.1.1: called by the
+// loader side of `patchCatches`; the VM owns the catch table and defines the symbol, as on x86.
+unsafe extern "C" {
+    /// `unsigned beam_catches_cons(ErtsCodePtr cp, unsigned cdr, ErtsCodePtr **)`: a new
+    /// catch index for the handler `cp`, chained to `cdr`.
+    pub fn beam_catches_cons(cp: usize, cdr: u32, cdrpp: *mut *mut usize) -> u32;
+}
+
+/// `patchCatches` (`beam_jit_common.cpp:506-531`): `beam_catches_cons(cp, cdr, NULL)`.
+pub fn beam_catches_cons_nil(cp: usize, cdr: u32) -> u32 {
+    // SAFETY: erts `patchCatches` passes a null `cdrpp`; the VM owns the catch table.
+    unsafe { beam_catches_cons(cp, cdr, core::ptr::null_mut()) }
+}

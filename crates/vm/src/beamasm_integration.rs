@@ -2,10 +2,6 @@
 //! alongside the global code pointers in [`crate::beam_jit_main`].
 //! Port of erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
 
-// Port of erts/emulator/beam/export.c:59-72 (export_hash, export_cmp), OTP-29.1.1: exports
-// are keyed by their module and function atoms.
-type Mfa = (arinsal_term::Atom, arinsal_term::Atom, u32);
-
 #[cfg(test)]
 mod export_entry_tests {
     use arinsal_term::global_atoms;
@@ -62,6 +58,19 @@ fn put_lambda(
 }
 
 mod raw;
+pub(crate) use raw::beamasm_purge_module;
+
+impl crate::module::ModuleInstance {
+    /// `code_hdr_rw->on_load = NULL` through the writable view of the unsealed instance, once
+    /// its on_load function has run.
+    // Port of erts/emulator/beam/beam_bif_load.c:902-911 (erts_internal_finish_after_on_load_2),
+    // OTP-29.1.1.
+    pub(crate) fn clear_on_load(&self) {
+        let at = self.code_hdr()
+            + std::mem::offset_of!(arinsal_beamasm::common::beam_code::BeamCodeHeader, on_load);
+        raw::erts_write_code(self, at, &0usize.to_ne_bytes());
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 mod x86;

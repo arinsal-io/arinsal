@@ -17,7 +17,7 @@ pub(super) use queue::{SYS_MESSAGE_QUEUE, SysMessageQueue};
 // Port of erts/emulator/beam/erl_trace.c (sys_trace_rwmtx), OTP-29.1.1.
 static SYS_TRACE: StaticRwMtx<SystemTraceGlobals> = StaticRwMtx::new(SystemTraceGlobals {
     system_seq_tracer: crate::trace::ErtsTracer::nil(),
-    system_profile: None,
+    system_profile: arinsal_term::Term::NIL,
 });
 
 /// `erts_rwmtx_init_opt(&sys_trace_rwmtx, ...)`.

@@ -279,9 +279,16 @@ fn node_flags(node: NodePtr) -> u32 {
     unsafe { (*node.as_ptr()).flags }
 }
 
+/// `ml->flags = flags` as one 32-bit store, the width gcc gives every erts
+/// `ml->flags |= / &= ERTS_ML_FLG_*` (`orl $0x100,0x2c(..)` in erts_monitor_tree_insert). LLVM
+/// otherwise narrows the read-modify-write to the one byte that changes (`orb $0x1,0x2d(..)`),
+/// and the next 32-bit `flags` read of the same node (insert then demonitor in one signal batch)
+/// cannot forward from it and stalls until the byte store retires.
+// Port of erts/emulator/beam/erl_monitor_link.h:668,692 (erts_ml_dl_list_insert__,
+// erts_ml_dl_list_delete__: `ml->flags |= / &= ~ERTS_ML_FLG_IN_TABLE`), OTP-29.1.1.
 fn set_node_flags(node: NodePtr, flags: u32) {
     // SAFETY: as in `node_flags`; the caller holds exclusive access to the node.
-    unsafe { (*node.as_ptr()).flags = flags }
+    unsafe { (&raw mut (*node.as_ptr()).flags).write_volatile(flags) }
 }
 
 fn node_other(node: NodePtr) -> Term {

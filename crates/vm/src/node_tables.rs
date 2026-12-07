@@ -10,10 +10,10 @@ use arinsal_external::dist::{
     DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, DsigEncode, DsigEncodeResult, ErtsAtomCache,
     ErtsAtomCacheMap, ErtsDistOutputBuf,
 };
-use arinsal_term::{HashBucket, HashEntry, HashFunctions, HashValue, Term};
+use arinsal_term::{Atom, HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(crate) const DFLAG_FRAGMENTS: u64 = 0x0080_0000;
@@ -41,8 +41,6 @@ pub(crate) struct NodeEntry {
     pub(crate) creation: u32,
     /// Current connection id (masked to 24 bits, matching `ERTS_DIST_CON_ID_MASK`).
     pub(crate) connection_id: u32,
-    /// Stable id used as the magic-ref half of a distribution handle.
-    pub(crate) entry_ref: u64,
     pub(crate) state: ConnState,
     pub(crate) visible: bool,
     pub(crate) connected: bool,
@@ -63,13 +61,13 @@ pub(crate) struct NodeEntry {
 impl NodeEntry {
     /// Take a connection id and create the link/monitor lists for an idle entry.
     // Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_pending), OTP-29.1.1.
-    pub(crate) fn set_pending(&mut self) {
+    pub(crate) fn set_pending(&mut self, sysname: Atom) {
         debug_assert_eq!(self.state, ConnState::Idle);
         self.connection_id = (self.connection_id + 1) & CON_ID_MASK;
         self.state = ConnState::Pending;
         self.connected = false;
         self.dist = None;
-        self.mld = Some(new_mld(&self.name, self.connection_id));
+        self.mld = Some(new_mld(sysname, self.connection_id));
     }
 
     /// `erts_set_dist_entry_not_connected` after the connection's lists have been detached.
@@ -82,28 +80,39 @@ impl NodeEntry {
     }
 }
 
-/// One element of the dist table: a (potential) connection to a node, keyed by name.
+/// One element of the dist table: a (potential) connection to a node, keyed by atom.
 ///
-/// Port of erts/emulator/beam/erl_node_tables.h (`struct dist_entry_`), OTP-29.1.1. The
-/// `Arc` strong count is `dep->refc`: the table, the controlling port
-/// (`ERTS_PRTSD_DIST_ENTRY`) and in-flight senders each hold a reference, and the table only
-/// erases an entry nobody else references (`try_delete_dist_entry`). `rwmtx` protects the
-/// connection state; the table lock protects membership only. Lock order: table, then entry;
-/// code holding an entry lock never takes the table lock.
-#[derive(Debug)]
+/// Port of erts/emulator/beam/erl_node_tables.h (`struct dist_entry_`), OTP-29.1.1. Each entry
+/// lives inline in its `ERTS_ALC_T_DIST_ENTRY` magic binary (`ErtsDistEntry2Bin(dep)`), whose
+/// `intern.refc` counts `DistEntryRef`s, `ErlNode`s, controlling ports/processes, and live
+/// dhandle magic refs. `erts_dist_entry_destructor` defers removal via
+/// `erts_schedule_delete_dist_entry` (`erts_schedule_thr_prgr_later_op` ->
+/// `start_timer_delete_dist_entry` -> `prepare_try_delete_dist_entry` -> `try_delete_dist_entry`)
+/// until `try_delete_dist_entry` unlinks the entry at `refc == -1`. `rwmtx` protects connection
+/// state; `erts_dist_table_rwmtx` protects membership only. Lock order: entry, then table.
 #[repr(C)]
 pub(crate) struct DistEntry {
     /// First field, as required by `hash_bucket` in erl_node_tables.h.
     hash_bucket: HashBucket,
-    /// `dep->refc`, excluding the table's ownership of the allocation.
-    refc: AtomicIsize,
     /// `dep->sysname`: atom identity is the key of `erts_dist_table`.
-    pub(crate) sysname: arinsal_term::Atom,
+    pub(crate) sysname: Atom,
     /// `dep->dist_cmd`: the handle of the scheduled dist command task, read and reset
     /// without the entry lock.
     pub(crate) dist_cmd: crate::drv::port_task::ErtsPortTaskHandle,
+    /// `dep->later_op`: intrusive node queued by `erts_schedule_delete_dist_entry` on
+    /// `erts_schedule_thr_prgr_later_op`.
+    later_op: crate::ErtsThrPrgrLaterOp,
     /// `dep->rwmtx`: state, connection id, `mld`, the controller's queues and caches.
     rwmtx: parking_lot::Mutex<NodeEntry>,
+}
+
+impl std::fmt::Debug for DistEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DistEntry")
+            .field("sysname", &self.sysname)
+            .field("rwmtx", &self.rwmtx)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HashEntry for DistEntry {}
@@ -113,23 +122,23 @@ struct DistTableFunctions;
 
 impl HashFunctions for DistTableFunctions {
     type Entry = DistEntry;
-    type Template<'a> = arinsal_term::Atom;
+    type Template<'a> = Atom;
 
-    fn hash(&self, sysname: &arinsal_term::Atom) -> HashValue {
+    fn hash(&self, sysname: &Atom) -> HashValue {
         arinsal_term::global_atoms().hvalue(*sysname).unwrap_or(0)
     }
 
-    fn cmp(&self, sysname: &arinsal_term::Atom, entry: &DistEntry) -> bool {
+    fn cmp(&self, sysname: &Atom, entry: &DistEntry) -> bool {
         entry.sysname == *sysname
     }
 
-    fn alloc(&self, sysname: &arinsal_term::Atom) -> *mut DistEntry {
+    fn alloc(&self, sysname: &Atom) -> *mut DistEntry {
         let name = dist_entry_name(*sysname);
         raw::alloc_dist_entry(DistEntry {
             hash_bucket: HashBucket::new(),
-            refc: AtomicIsize::new(-1),
             sysname: *sysname,
             dist_cmd: crate::drv::port_task::ErtsPortTaskHandle::new(),
+            later_op: crate::ErtsThrPrgrLaterOp::new(),
             rwmtx: parking_lot::Mutex::new(fresh_entry(name)),
         })
     }
@@ -152,19 +161,29 @@ impl AsRef<DistEntry> for DistEntry {
     }
 }
 
-/// A counted `DistEntry *` reference, separate from the hash table's owning allocation.
+/// A counted `DistEntry *` reference, sharing `ErtsDistEntry2Bin(dep)->intern.refc`.
 pub(crate) struct DistEntryRef(usize);
 
 impl DistEntryRef {
     fn from_table(dep: &DistEntry, min: isize) -> Self {
-        let refc = dep.refc.fetch_add(1, Ordering::AcqRel) + 1;
+        let refc = raw::de_refc_inc_read(dep);
         debug_assert!(refc >= min);
         if refc < 2 {
-            dep.refc.fetch_add(1, Ordering::AcqRel);
+            raw::de_refc_inc(dep);
         }
         Self(dep as *const DistEntry as usize)
     }
 
+    /// Retain one reference from an already-live `DistEntry` borrow (e.g. a live dhandle).
+    // Port of erts/emulator/beam/erl_node_tables.c:110 (erts_ref_dist_entry), OTP-29.1.1.
+    fn from_live(dep: &DistEntry) -> Self {
+        if raw::de_refc_inc_read(dep) == 1 {
+            raw::de_refc_inc(dep);
+        }
+        Self(dep as *const DistEntry as usize)
+    }
+
+    #[cfg(test)]
     fn address(&self) -> *mut DistEntry {
         self.0 as *mut DistEntry
     }
@@ -181,10 +200,7 @@ impl DistEntryRef {
 
 impl Clone for DistEntryRef {
     fn clone(&self) -> Self {
-        let entry = raw::dist_entry_ref(self);
-        let refc = entry.refc.fetch_add(1, Ordering::AcqRel) + 1;
-        debug_assert!(refc >= 2);
-        Self(self.0)
+        Self::from_live(raw::dist_entry_ref(self))
     }
 }
 
@@ -204,10 +220,7 @@ impl Deref for DistEntryRef {
 
 impl Drop for DistEntryRef {
     fn drop(&mut self) {
-        let entry = raw::dist_entry_ref(self);
-        if entry.refc.fetch_sub(1, Ordering::AcqRel) - 1 == 0 {
-            schedule_delete_dist_entry(self.address());
-        }
+        raw::de_refc_dec(raw::dist_entry_ref(self));
     }
 }
 
@@ -490,7 +503,6 @@ impl Default for NodeTables {
 }
 
 static TABLES: OnceLock<Mutex<NodeTables>> = OnceLock::new();
-static NEXT_ENTRY_REF: AtomicU64 = AtomicU64::new(1);
 /// `ERTS_NODE_TAB_DELAY_GC_INFINITY` (erl_node_tables.h): `ERTS_NODE_TAB_DELAY_GC_MAX + 1`.
 pub(crate) const NODE_TAB_DELAY_GC_INFINITY: u64 = 100 * 1000 * 1000 + 1;
 static NEXT_CONN_SEED: AtomicU32 = AtomicU32::new(1);
@@ -507,11 +519,7 @@ pub(crate) fn init_dist() {
     raw::init_nodes_monitors();
 }
 
-fn intern_node_atom(sysname: &str) -> Option<arinsal_term::Atom> {
-    arinsal_term::global_atoms().intern(sysname).ok()
-}
-
-fn dist_entry_name(sysname: arinsal_term::Atom) -> String {
+fn dist_entry_name(sysname: Atom) -> String {
     arinsal_term::global_atoms()
         .text(sysname)
         .expect("dist_table keys are atoms in the global atom table")
@@ -519,8 +527,8 @@ fn dist_entry_name(sysname: arinsal_term::Atom) -> String {
 }
 
 /// `erts_find_or_insert_dist_entry`: atom lookup, write-lock insertion on miss, then one ref.
-// Port of erts/emulator/beam/erl_node_tables.c (erts_find_or_insert_dist_entry), OTP-29.1.1.
-pub(crate) fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> DistEntryRef {
+// Port of erts/emulator/beam/erl_node_tables.c:352 (erts_find_or_insert_dist_entry), OTP-29.1.1.
+pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> DistEntryRef {
     {
         let table = raw::dist_table_rlock();
         if let Some(dep) = table.get(&DistTableFunctions, &sysname) {
@@ -537,14 +545,50 @@ pub(crate) fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> Dis
 }
 
 /// `erts_find_dist_entry`: atom lookup with one owned reference for the Rust caller.
-pub(crate) fn find_dist_entry_atom(sysname: arinsal_term::Atom) -> Option<DistEntryRef> {
+// Port of erts/emulator/beam/erl_node_tables.c:373 (erts_find_dist_entry), OTP-29.1.1.
+pub(crate) fn find_dist_entry(sysname: Atom) -> Option<DistEntryRef> {
     let table = raw::dist_table_rlock();
     table
         .get(&DistTableFunctions, &sysname)
         .map(|dep| DistEntryRef::from_table(dep, 1))
 }
 
-fn dist_table_entries() -> Vec<(arinsal_term::Atom, DistEntryRef)> {
+/// `ERTS_DHANDLE_SIZE` (`erl_node_tables.h`): 2-tuple (3 words) + `ErtsMRefThing` (3 words).
+pub(crate) const ERTS_DHANDLE_SIZE: usize = 3 + 3;
+
+/// `erts_build_dhandle`: `{ConnId, MagicRef}` pointing to `ErtsDistEntry2Bin(dep)`.
+// Port of erts/emulator/beam/erl_node_tables.c:401 (erts_build_dhandle), OTP-29.1.1.
+pub(crate) fn erts_build_dhandle<H: arinsal_term::HeapAlloc + ?Sized>(
+    heap: &mut H,
+    dep: &DistEntry,
+    conn_id: u32,
+) -> Term {
+    let mbin = raw::retain_dist_entry_magic_bin(dep);
+    let mut builder = arinsal_term::TermBuilder::new(heap);
+    let mref = builder.magic_ref(mbin);
+    builder.tuple2(
+        Term::small(i64::from(conn_id)).expect("a connection id is a small"),
+        mref,
+    )
+}
+
+/// `erts_make_dhandle`: allocate `ERTS_DHANDLE_SIZE` words on `p` and build `{ConnId, MagicRef}`.
+// Port of erts/emulator/beam/erl_node_tables.c:419 (erts_make_dhandle), OTP-29.1.1.
+pub(crate) fn erts_make_dhandle(p: &mut crate::CP<'_>, dep: &DistEntry, conn_id: u32) -> Term {
+    let mut hp = arinsal_term::HeapReservation::new(p.heap_mut(), ERTS_DHANDLE_SIZE);
+    erts_build_dhandle(&mut hp, dep, conn_id)
+}
+
+/// `erts_dhandle_to_dist_entry`: resolve `{ConnId, MagicRef}` via `ERTS_MAGIC_BIN_*`.
+// Port of erts/emulator/beam/erl_node_tables.c:382 (erts_dhandle_to_dist_entry), OTP-29.1.1.
+pub(crate) fn dhandle_to_dist_entry(dhandle: Term) -> Option<(DistEntryRef, u32)> {
+    let (conn_id_term, ref_term) = arinsal_term::raw::Tuple2::try_from(dhandle).ok()?.pair();
+    let conn_id = conn_id_term.as_small()? as u32;
+    let dep = ref_term.with_magic_payload::<DistEntry, DistEntryRef>(DistEntryRef::from_live)?;
+    Some((dep, conn_id))
+}
+
+fn dist_table_entries() -> Vec<(Atom, DistEntryRef)> {
     let table = raw::dist_table_rlock();
     let mut entries = Vec::new();
     table.foreach::<DistEntry>(|dep| {
@@ -553,64 +597,100 @@ fn dist_table_entries() -> Vec<(arinsal_term::Atom, DistEntryRef)> {
     entries
 }
 
-/// `erts_schedule_delete_dist_entry` / `start_timer_delete_dist_entry`.
-fn schedule_delete_dist_entry(dep: *mut DistEntry) {
+/// Schedule deferred deletion of `dep` after a thread-progress cycle and `node_tab_delete_delay`.
+// Port of erts/emulator/beam/erl_node_tables.c:429 (schedule_delete_dist_entry) and
+// erl_node_tables.h:253 (erts_schedule_delete_dist_entry), OTP-29.1.1.
+pub(crate) fn erts_schedule_delete_dist_entry(dep: *mut DistEntry) {
+    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
+        let lop = raw::with_dist_entry(dep, |entry| entry.later_op.as_list_node());
+        // On a normal scheduler this enqueues directly onto `esdp->aux_work_data.later_op`;
+        // on a dirty scheduler or unmanaged thread it jumps to scheduler 1 via
+        // `erts_schedule_misc_aux_work(1, ...)` (erl_node_tables.c:437-455).
+        scheduler.erts_schedule_thr_prgr_later_op(start_timer_delete_dist_entry, dep.cast(), lop);
+    } else {
+        // Unit tests without a booted scheduler runtime have no other managed threads or
+        // aux-work queues, so thread progress is already satisfied.
+        start_timer_delete_dist_entry(dep.cast());
+    }
+}
+
+/// Start `node_tab_delete_delay` after thread progress has completed.
+// Port of erts/emulator/beam/erl_node_tables.c:459 (start_timer_delete_dist_entry), OTP-29.1.1.
+fn start_timer_delete_dist_entry(vdep: *mut ()) {
     let delay = arinsal_term::node_tab_delete_delay();
     if delay == 0 {
-        prepare_try_delete_dist_entry(dep);
+        prepare_try_delete_dist_entry(vdep.cast());
     } else if delay > 0 {
         crate::natives::erl_hl_timer::raw::start_timer_callback(
             delay as u64,
-            try_delete_dist_entry_callback,
-            dep as usize,
+            prepare_try_delete_dist_entry_callback,
+            vdep as usize,
         );
     }
 }
 
-fn try_delete_dist_entry_callback(dep: usize) {
+fn prepare_try_delete_dist_entry_callback(dep: usize) {
     prepare_try_delete_dist_entry(dep as *mut DistEntry);
 }
 
-/// `prepare_try_delete_dist_entry`: recheck before taking the table lock.
+/// Fast-path refc recheck without `erts_dist_table_rwmtx` before attempting deletion.
+// Port of erts/emulator/beam/erl_node_tables.c:473 (prepare_try_delete_dist_entry), OTP-29.1.1.
 fn prepare_try_delete_dist_entry(dep: *mut DistEntry) {
-    let refc = raw::with_dist_entry(dep, |entry| entry.refc.load(Ordering::Acquire));
+    let refc = raw::with_dist_entry(dep, raw::de_refc_read);
     if refc == 0 {
         try_delete_dist_entry(dep);
-    } else if raw::with_dist_entry(dep, |entry| entry.refc.fetch_sub(1, Ordering::AcqRel) - 1) == 0
-    {
-        schedule_delete_dist_entry(dep);
+    } else if raw::with_dist_entry(dep, raw::de_refc_dec_read) == 0 {
+        erts_schedule_delete_dist_entry(dep);
     }
 }
 
-/// `try_delete_dist_entry`: remove only after the pending timer reference is the last one.
+/// Abort any abandoned pending connection, log it, then erase `dep` if `refc` reaches `-1`.
+// Port of erts/emulator/beam/erl_node_tables.c:496 (try_delete_dist_entry), OTP-29.1.1.
 fn try_delete_dist_entry(dep: *mut DistEntry) {
-    let sysname = raw::with_dist_entry(dep, |entry| {
-        let mut state = entry.lock();
-        if state.state != ConnState::Idle && entry.refc.load(Ordering::Acquire) == 0 {
-            debug_assert_eq!(state.state, ConnState::Pending);
-            state.state = ConnState::Idle;
-            state.connected = false;
-            state.mld = None;
-            state.dist = None;
-            state.pending_out.clear();
+    raw::with_dist_entry(dep, |entry| {
+        let guard = entry.lock();
+        if guard.state != ConnState::Idle && raw::de_refc_read(entry) == 0 {
+            let sysname = entry.sysname;
+            let state = guard.state;
+            if state != ConnState::Pending {
+                panic!("Garbage collecting connected distribution entry");
+            }
+            crate::dist::erts_abort_pending_connection_rwunlock(guard);
+            report_gc_active_dist_entry(sysname, state);
+        } else {
+            drop(guard);
         }
-        entry.sysname
     });
-    let mut table = raw::dist_table_rwlock();
-    let Some(current) = table.get(&DistTableFunctions, &sysname) else {
-        return;
+
+    let refc = {
+        let mut table = raw::dist_table_rwlock();
+        let refc = raw::with_dist_entry(dep, raw::de_refc_dec_read);
+        if refc == -1 {
+            table.erase(&DistTableFunctions, dep as usize);
+        }
+        refc
     };
-    if !std::ptr::eq(current as *const DistEntry, dep as *const DistEntry) {
-        return;
-    }
-    let refc = raw::with_dist_entry(dep, |entry| entry.refc.fetch_sub(1, Ordering::AcqRel) - 1);
-    if refc == -1 {
-        table.erase(&DistTableFunctions, dep as usize);
-    }
-    drop(table);
+
     if refc == 0 {
-        schedule_delete_dist_entry(dep);
+        erts_schedule_delete_dist_entry(dep);
     }
+}
+
+/// Report garbage collection of a non-idle distribution entry to the error logger.
+// Port of erts/emulator/beam/erl_node_tables.c:539 (report_gc_active_dist_entry), OTP-29.1.1.
+fn report_gc_active_dist_entry(sysname: Atom, state: ConnState) {
+    let state_str = match state {
+        ConnState::Connected => "connected",
+        ConnState::Pending => "pending connect",
+        ConnState::Exiting => "exiting",
+        ConnState::Idle => "idle",
+    };
+    let mut buf = b"Garbage collecting distribution entry for node ".to_vec();
+    arinsal_term::printf_term::erts_printf_t(&mut buf, Term::atom(sysname), -1);
+    buf.extend_from_slice(b" in state: ");
+    buf.extend_from_slice(state_str.as_bytes());
+    let text = String::from_utf8_lossy(&buf);
+    crate::utils::send_error_to_logger_nogl(None, &text);
 }
 
 /// `erts_is_alive`: set by `setnode/2` and `set_node_not_alive` under the thread-progress block.
@@ -624,11 +704,13 @@ static NO_NODES: AtomicI64 = AtomicI64::new(0);
 /// leaves for `set_node_not_alive`, which reports it with the nodedown message of this node.
 static NODEDOWN: Mutex<Option<arinsal_term::message::HeapFragmentTerm>> = Mutex::new(None);
 
-/// Makes `name` the local node of the node table and publishes it as `erts_this_node`. The
+/// Makes `sysname` the local node of the node table and publishes it as `erts_this_node`. The
 /// caller holds the thread-progress block, so no thread reads the identity while it changes.
 // Port of erts/emulator/beam/erl_node_tables.c:1042-1075 (erts_set_this_node), OTP-29.1.1.
-pub(crate) fn set_this_node(name: String, creation: u32) -> bool {
-    lock().set_local_node(name, creation)
+pub(crate) fn set_this_node(sysname: Atom, creation: u32) {
+    arinsal_term::set_this_node(sysname, creation);
+    let dist_entry = find_or_insert_dist_entry(sysname);
+    dist_entry.lock().creation = creation;
 }
 
 /// `erts_is_alive = value`.
@@ -670,7 +752,7 @@ fn set_node_not_alive(scheduler: &crate::Scheduler) {
     let mut saved = None;
     scheduler.with_thread_progress_blocked(|| {
         debug_assert_eq!(NO_NODES.load(Ordering::Acquire), 0);
-        set_this_node("nonode@nohost".into(), 0);
+        set_this_node(arinsal_term::atoms::NONAME, 0);
         set_alive(false);
         saved = NODEDOWN
             .lock()
@@ -720,13 +802,6 @@ pub(crate) fn is_alive() -> bool {
     IS_ALIVE.load(Ordering::Acquire)
 }
 
-/// `find_dist_entry`: a reference to the entry for `sysname`, holding the table lock only for
-/// the lookup.
-// Port of erts/emulator/beam/erl_node_tables.c (erts_find_dist_entry), OTP-29.1.1.
-pub(crate) fn find_dist_entry(sysname: &str) -> Option<DistEntryRef> {
-    find_dist_entry_atom(arinsal_term::global_atoms().get(sysname)?)
-}
-
 /// `external_dist_entry(term)`, while the boxed term still holds its node reference.
 // Port of erts/emulator/beam/erl_term.h (external_dist_entry), OTP-29.1.1.
 pub(crate) fn external_dist_entry(term: Term) -> Option<DistEntryRef> {
@@ -734,7 +809,7 @@ pub(crate) fn external_dist_entry(term: Term) -> Option<DistEntryRef> {
 }
 
 /// Atom-keyed snapshot of `erts_dist_table`; every returned entry owns one reference.
-pub(crate) fn dist_entries() -> Vec<(arinsal_term::Atom, DistEntryRef)> {
+pub(crate) fn dist_entries() -> Vec<(Atom, DistEntryRef)> {
     dist_table_entries()
 }
 
@@ -767,14 +842,11 @@ const CON_ID_MASK: u32 = 0x00ff_ffff;
 /// Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_pending: the new
 /// connection's `ErtsMonLnkDist`), OTP-29.1.1.
 pub(crate) fn new_mld(
-    node: &str,
+    sysname: Atom,
     connection_id: u32,
 ) -> std::sync::Arc<crate::monitor_link::MonLnkDist> {
-    let sysname = arinsal_term::global_atoms()
-        .intern(node)
-        .map_or(0, |atom| atom.0);
     std::sync::Arc::new(crate::monitor_link::MonLnkDist::with_connection(
-        sysname,
+        sysname.0,
         connection_id,
     ))
 }
@@ -784,7 +856,6 @@ fn fresh_entry(name: String) -> NodeEntry {
         name,
         creation: 0,
         connection_id: NEXT_CONN_SEED.fetch_add(1, Ordering::Relaxed) & CON_ID_MASK,
-        entry_ref: NEXT_ENTRY_REF.fetch_add(1, Ordering::Relaxed),
         state: ConnState::Idle,
         visible: true,
         connected: false,
@@ -795,6 +866,25 @@ fn fresh_entry(name: String) -> NodeEntry {
         pending_nodedown: false,
         suspended_nodeup: None,
     }
+}
+
+/// Find or insert `sysname`'s distribution entry and transition `Idle` -> `Pending`.
+///
+/// Returns `None` when `sysname` is `erts_this_dist_entry`.
+// Port of erts/emulator/beam/dist.c:5588 (erts_internal_new_connection_1), OTP-29.1.1.
+pub(crate) fn new_connection(sysname: Atom) -> Option<(DistEntryRef, u32)> {
+    let dep = find_or_insert_dist_entry(sysname);
+    if dep.is_this() {
+        return None;
+    }
+    let conn_id = {
+        let mut entry = dep.lock();
+        if entry.state == ConnState::Idle {
+            entry.set_pending(sysname);
+        }
+        entry.connection_id
+    };
+    Some((dep, conn_id))
 }
 
 impl NodeTables {
@@ -817,86 +907,17 @@ impl NodeTables {
         })
     }
 
-    /// The entry a distribution handle `{ConnId, Ref}` names, while that connection is up
-    /// (erts `erts_dhandle_to_dist_entry` plus its connection id check).
-    pub(crate) fn dep_by_dhandle(&self, conn_id: u32, entry_ref: u64) -> Option<DistEntryRef> {
-        dist_entries().into_iter().find_map(|(_, dep)| {
-            let entry = dep.lock();
-            let matches = entry.entry_ref == entry_ref
-                && entry.connection_id == conn_id
-                && entry.dist.is_some();
-            drop(entry);
-            matches.then_some(dep)
-        })
-    }
-
-    /// `erts_find_or_insert_dist_entry`.
-    // Port of erts/emulator/beam/erl_node_tables.c (erts_find_or_insert_dist_entry), OTP-29.1.1.
-    pub(crate) fn find_or_insert(&mut self, sysname: &str) -> Option<DistEntryRef> {
-        Some(find_or_insert_dist_entry_atom(intern_node_atom(sysname)?))
-    }
-
-    /// Return whether a pid's distribution entry advertises Unicode I/O.
-    ///
-    /// Port of erts/emulator/beam/dist.c:6670 (net_kernel_dflag_unicode_io_1), OTP-29.1.1.
-    pub(crate) fn pid_unicode_io(&self, node: &str) -> bool {
-        if node == this_node().0 {
-            return true;
-        }
-        find_dist_entry(node).is_some_and(|dep| {
-            dep.lock()
-                .dist
-                .as_ref()
-                .is_some_and(|dist| dist.flags & DFLAG_UNICODE_IO != 0)
-        })
-    }
-
-    /// Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
-    pub(crate) fn set_local_node(&mut self, name: String, creation: u32) -> bool {
-        if !is_node_name(&name) {
-            return false;
-        }
-        let Ok(sysname) = arinsal_term::global_atoms().intern(&name) else {
-            return false;
-        };
-        // `node_table_alloc` obtains the canonical dist entry while `erts_set_this_node`
-        // publishes the matching `(sysname, creation)` node entry.
-        arinsal_term::set_this_node(sysname, creation);
-        let dist_entry = find_or_insert_dist_entry_atom(sysname);
-        let mut dep = dist_entry.lock();
-        dep.name = name;
-        dep.creation = creation;
-        true
-    }
-
-    /// Port of erts/emulator/beam/dist.c:5588 (erts_internal_new_connection_1), OTP-29.1.1.
-    ///
-    /// Returns `(connection_id, entry_ref)` for the distribution handle.
-    pub(crate) fn new_connection(&mut self, node: &str) -> Option<(u32, u64)> {
-        if node == this_node().0 {
-            return None;
-        }
-        let dep = self.find_or_insert(node)?;
-        let mut entry = dep.lock();
-        if entry.state == ConnState::Idle {
-            entry.set_pending();
-        }
-        Some((entry.connection_id, entry.entry_ref))
-    }
-
     /// Port of erts/emulator/beam/erl_node_tables.c:733 (set connected dist entry), OTP-29.1.1.
     #[cfg(test)]
     pub(crate) fn connect(
         &mut self,
-        name: String,
+        sysname: Atom,
         creation: u32,
         connection_id: u32,
         visible: bool,
     ) {
-        let mld = Some(new_mld(&name, connection_id));
-        let Some(dep) = self.find_or_insert(&name) else {
-            return;
-        };
+        let mld = Some(new_mld(sysname, connection_id));
+        let dep = find_or_insert_dist_entry(sysname);
         let mut entry = dep.lock();
         // Port of erl_node_tables.c (erts_set_dist_entry_connected), OTP-29.1.1: the entry is
         // updated in place; references to it stay valid.
@@ -1111,39 +1132,6 @@ pub(crate) fn send_nodes_mon_msgs(
     }
 }
 
-/// Detach the aborted pending connection's monitor/link roots under the entry lock.
-// Port of erts/emulator/beam/dist.c (abort_pending_connection), OTP-29.1.1.
-pub(crate) fn abort_pending(
-    node: &str,
-    conn_id: u32,
-    entry_ref: u64,
-) -> Option<(
-    bool,
-    Option<std::sync::Arc<crate::monitor_link::MonLnkDist>>,
-)> {
-    if node == this_node().0 {
-        return None;
-    }
-    let dep = find_dist_entry(node)?;
-    let mut entry = dep.lock();
-    if entry.entry_ref != entry_ref {
-        return None;
-    }
-    if entry.connection_id != conn_id {
-        return Some((true, None));
-    }
-    let was_connected = entry.state == ConnState::Connected;
-    let mld = if entry.state == ConnState::Pending {
-        let mld = entry.mld.take();
-        entry.set_not_connected();
-        entry.pending_out.clear();
-        mld
-    } else {
-        None
-    };
-    Some((!was_connected, mld))
-}
-
 pub(crate) fn is_node_name(name: &str) -> bool {
     let Some((short, host)) = name.split_once('@') else {
         return false;
@@ -1204,9 +1192,11 @@ pub(crate) fn test_node_tab_delayed_delete(milliseconds: i64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnState, DistEntryRef, NodeTables, abort_pending, find_dist_entry,
-        test_node_tab_delayed_delete,
+        ConnState, DistEntryRef, NodeTables, dhandle_to_dist_entry, erts_build_dhandle,
+        find_dist_entry, is_node_name, new_connection, prepare_try_delete_dist_entry,
+        set_this_node, test_node_tab_delayed_delete,
     };
+    use arinsal_term::Atom;
     use similar_asserts::assert_eq;
 
     fn setup(milliseconds: i64) {
@@ -1215,16 +1205,18 @@ mod tests {
         test_node_tab_delayed_delete(milliseconds);
     }
 
+    fn atom(name: &str) -> Atom {
+        arinsal_term::global_atoms().intern(name).unwrap()
+    }
+
     fn entry(node: &str) -> DistEntryRef {
-        find_dist_entry(node).expect("test node has a distribution entry")
+        find_dist_entry(atom(node)).expect("test node has a distribution entry")
     }
 
     #[test]
     fn node_table_entries_share_the_atom_keyed_dist_entry() {
         setup(0);
-        let sysname = arinsal_term::global_atoms()
-            .intern("dist_entry_node_table@localhost")
-            .unwrap();
+        let sysname = atom("dist_entry_node_table@localhost");
         let first = arinsal_term::Node::new(sysname, 4);
         let second = arinsal_term::Node::new(sysname, 5);
         let entry = entry("dist_entry_node_table@localhost");
@@ -1238,27 +1230,29 @@ mod tests {
     #[test]
     fn set_local_node_replaces_the_local_entry() {
         setup(0);
-        let mut tables = NodeTables::default();
-        assert!(tables.set_local_node("test@localhost".into(), 4));
+        let test_atom = atom("test@localhost");
+        set_this_node(test_atom, 4);
         assert_eq!(super::this_node(), ("test@localhost", 4));
         assert_eq!(entry("test@localhost").lock().creation, 4);
-        assert!(tables.set_local_node("nonode@nohost".into(), 0));
+        set_this_node(arinsal_term::atoms::NONAME, 0);
         assert_eq!(super::this_node(), ("nonode@nohost", 0));
-        assert!(find_dist_entry("test@localhost").is_none());
+        assert!(find_dist_entry(test_atom).is_none());
     }
 
     #[test]
-    fn set_local_node_rejects_invalid_names() {
-        setup(-1);
-        let mut tables = NodeTables::default();
-        assert!(!tables.set_local_node("missing-host".into(), 4));
+    fn node_name_validation_rejects_invalid_names() {
+        assert!(!is_node_name("missing-host"));
+        assert!(!is_node_name("@host"));
+        assert!(!is_node_name("name@"));
+        assert!(!is_node_name("a@b@c"));
+        assert!(is_node_name("a@host"));
     }
 
     #[test]
     fn connected_node_is_reported_with_connection_metadata() {
         setup(-1);
         let mut tables = NodeTables::default();
-        tables.connect("peer@localhost".into(), 9, 12, true);
+        tables.connect(atom("peer@localhost"), 9, 12, true);
         let dep = entry("peer@localhost");
         let entry = dep.lock();
         assert!(entry.connected);
@@ -1271,45 +1265,123 @@ mod tests {
     #[test]
     fn new_connection_moves_idle_to_pending_and_reuses_id() {
         setup(-1);
-        let mut tables = NodeTables::default();
-        assert!(tables.set_local_node("a@host".into(), 4));
-        let (id1, ref1) = tables.new_connection("b@host").unwrap();
+        set_this_node(atom("a@host"), 4);
+        let (dep1, id1) = new_connection(atom("b@host")).unwrap();
         {
             let dep = entry("b@host");
+            assert!(dep.ptr_eq(&dep1));
             let entry = dep.lock();
             assert_eq!(entry.state, ConnState::Pending);
             assert_eq!(entry.connection_id, id1);
-            assert_eq!(entry.entry_ref, ref1);
         }
-        let (id2, ref2) = tables.new_connection("b@host").unwrap();
+        let (dep2, id2) = new_connection(atom("b@host")).unwrap();
         assert_eq!(id1, id2);
-        assert_eq!(ref1, ref2);
+        assert!(dep1.ptr_eq(&dep2));
+        assert!(new_connection(atom("a@host")).is_none());
     }
 
     #[test]
     fn new_connection_accepts_unqualified_node_atoms() {
         setup(-1);
-        let mut tables = NodeTables::default();
-        assert!(tables.set_local_node("a@host".into(), 4));
-        let (id, entry_ref) = tables.new_connection("gurka").unwrap();
-        let dep = entry("gurka");
-        let entry = dep.lock();
+        set_this_node(atom("a@host"), 4);
+        let (dep, id) = new_connection(atom("gurka")).unwrap();
+        let found = entry("gurka");
+        assert!(dep.ptr_eq(&found));
+        let entry = found.lock();
         assert_eq!(entry.state, ConnState::Pending);
         assert_eq!(entry.connection_id, id);
-        assert_eq!(entry.entry_ref, entry_ref);
     }
 
     #[test]
-    fn abort_pending_clears_pending_and_rejects_local() {
+    fn abort_pending_clears_pending() {
         setup(-1);
-        let mut tables = NodeTables::default();
-        assert!(tables.set_local_node("a@host".into(), 4));
-        let (id, eref) = tables.new_connection("b@host").unwrap();
-        let (aborted, mld) = abort_pending("b@host", id, eref).unwrap();
+        set_this_node(atom("a@host"), 4);
+        let (dep, id) = new_connection(atom("b@host")).unwrap();
+        let (aborted, reds) = crate::dist::abort_pending_connection_locally(&dep, id);
         assert!(aborted);
-        assert_eq!(mld.unwrap().connection_id, id);
-        assert_eq!(entry("b@host").lock().state, ConnState::Idle);
-        assert!(abort_pending("a@host", id, eref).is_none());
+        assert_eq!(reds, 0);
+        let found = entry("b@host");
+        let locked = found.lock();
+        assert_eq!(locked.state, ConnState::Idle);
+        assert!(locked.mld.is_none());
+    }
+
+    #[test]
+    fn prepare_try_delete_revival_and_reschedule() {
+        setup(-1);
+        let peer = atom("revive_peer@host");
+        let dep = super::find_or_insert_dist_entry(peer);
+        let raw_dep = dep.address();
+        // Drop with delay = -1: refc reaches 0, entry remains pending deletion.
+        drop(dep);
+        assert_eq!(
+            super::raw::with_dist_entry(raw_dep, super::raw::de_refc_read),
+            0
+        );
+
+        // Revive the entry: refc bumps 0 -> 1 -> 2 (caller + pending delete).
+        let revived = find_dist_entry(peer).expect("pending entry still in table");
+        assert_eq!(revived.address(), raw_dep);
+        assert_eq!(super::raw::de_refc_read(&revived), 2);
+
+        // Simulated delayed callback sees refc == 2, decrements pending delete -> 1, keeps entry.
+        prepare_try_delete_dist_entry(raw_dep);
+        assert_eq!(super::raw::de_refc_read(&revived), 1);
+
+        // Drop revived ref with delay = -1 -> refc back to 0, then revive & drop before callback:
+        // refc is 1 (pending delete still owns its extra count).
+        drop(revived);
+        let raced = find_dist_entry(peer).expect("entry stays until erased");
+        assert_eq!(super::raw::de_refc_read(&raced), 2);
+        drop(raced);
+        assert_eq!(
+            super::raw::with_dist_entry(raw_dep, super::raw::de_refc_read),
+            1
+        );
+
+        // Switch delay to 0: prepare_try_delete_dist_entry decrements 1 -> 0 and reschedules,
+        // which reaches try_delete_dist_entry (0 -> -1) and erases the entry.
+        test_node_tab_delayed_delete(0);
+        prepare_try_delete_dist_entry(raw_dep);
+        assert!(find_dist_entry(peer).is_none());
+    }
+
+    #[test]
+    fn dhandle_magic_ref_resolves_dist_entry_and_retains_lifetime() {
+        setup(0);
+        set_this_node(atom("a@host"), 4);
+        let peer = atom("dhandle_peer@host");
+        let (dep, id) = new_connection(peer).unwrap();
+        let expected_addr = dep.address() as usize;
+
+        let mut heap = arinsal_term::VecHeap::new();
+        let dhandle = erts_build_dhandle(&mut heap, &dep, id);
+        drop(dep);
+
+        // The dhandle's magic ref keeps the DistEntry alive even with delete_delay == 0.
+        let (resolved, resolved_id) = dhandle_to_dist_entry(dhandle).unwrap();
+        assert_eq!(resolved_id, id);
+        assert_eq!(resolved.address() as usize, expected_addr);
+        assert!(find_dist_entry(peer).unwrap().ptr_eq(&resolved));
+        drop(resolved);
+
+        // Reject ordinary local refs and magic refs with a different destructor.
+        let ord_ref = arinsal_term::Term::local_ref(&mut heap, [1, 2, 3]);
+        let bad_ord = arinsal_term::TermBuilder::new(&mut heap)
+            .tuple2(arinsal_term::Term::make_small(1), ord_ref);
+        assert!(dhandle_to_dist_entry(bad_ord).is_none());
+
+        struct OtherPayload;
+        arinsal_term::magic_payload!(OtherPayload => destroy_other_dhandle_test_payload);
+        let other_bin = arinsal_term::MagicBin::new(OtherPayload);
+        let other_mref = arinsal_term::TermBuilder::new(&mut heap).magic_ref(other_bin);
+        let bad_magic = arinsal_term::TermBuilder::new(&mut heap)
+            .tuple2(arinsal_term::Term::make_small(1), other_mref);
+        assert!(dhandle_to_dist_entry(bad_magic).is_none());
+
+        // Dropping the heap releases the dhandle magic ref -> pending delete erases entry.
+        drop(heap);
+        assert!(find_dist_entry(peer).is_none());
     }
 
     #[test]

@@ -3,7 +3,7 @@ use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
 
 fn render(
-    vm: &mut arinsal_vm::Vm,
+    vm: &mut crate::common::Vm,
     reference: &RefErl,
     function: &str,
     input: &OwnedTerm,

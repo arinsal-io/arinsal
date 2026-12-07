@@ -9,11 +9,10 @@ use crate::Pid;
 use crate::natives::sys::{printf_t, reset_system_logger};
 use crate::process::Message;
 use crate::trace::ErtsTracer;
-use arinsal_etf::OwnedTerm;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod raw;
 pub(crate) mod system_monitor;
@@ -62,10 +61,16 @@ pub(crate) fn erts_set_system_logger(logger: Term) -> Term {
         .expect("system_logger is an atom or pid")
 }
 
+/// `erts_cpu_timestamp`: set by `trace(all, true, [cpu_timestamp])`; a `timestamp` of a trace
+/// or profile message is then the CPU time.
+// Port of erts/emulator/beam/erl_trace.c (erts_cpu_timestamp), OTP-29.1.1.
+pub(crate) static ERTS_CPU_TIMESTAMP: AtomicBool = AtomicBool::new(false);
+
 /// `system_seq_tracer` and `system_profile`, protected by `sys_trace_rwmtx`.
 struct SystemTraceGlobals {
     system_seq_tracer: ErtsTracer,
-    system_profile: Option<OwnedTerm>,
+    /// `NIL`, or the internal pid or port of the system profiler.
+    system_profile: Term,
 }
 
 use raw::{with_system_trace_read, with_system_trace_write};
@@ -117,14 +122,15 @@ fn seq_tracer_status(tracer: Term) -> Term {
 
 /// Replace the process-wide system profiler destination.
 // Port of erts/emulator/beam/erl_trace.c (`erts_set_system_profile`), OTP-29.1.1.
-pub(crate) fn set_system_profile(profile: Option<OwnedTerm>) {
+pub(crate) fn erts_set_system_profile(profile: Term) {
+    debug_assert!(profile == Term::NIL || profile.is_pid() || profile.is_port());
     with_system_trace_write(|globals| globals.system_profile = profile);
 }
 
 /// Read the process-wide system profiler destination.
 // Port of erts/emulator/beam/erl_trace.c (`erts_get_system_profile`), OTP-29.1.1.
-pub(crate) fn get_system_profile() -> Option<OwnedTerm> {
-    with_system_trace_read(|globals| globals.system_profile.clone())
+pub(crate) fn erts_get_system_profile() -> Term {
+    with_system_trace_read(|globals| globals.system_profile)
 }
 
 /// Reset system trace receivers that are exiting and leave cleanup to the dispatcher.
@@ -177,12 +183,12 @@ fn init_sys_msg_dispatcher() {
 pub(crate) type SysMsg = (Term, Option<arinsal_term::message::MessageHeap>);
 
 /// Port of erl_trace.c `enqueue_sys_msg`: append to the queue and wake the dispatcher.
-pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, (term, heap): SysMsg) {
+pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Term, to: Term, (term, heap): SysMsg) {
     SYS_MESSAGE_QUEUE.lock().push(
         SysMsgQ {
             ty,
             session: None,
-            from: from.and_then(Pid::to_term).unwrap_or(Term::NIL),
+            from,
             to,
             term,
             heap,
@@ -201,28 +207,34 @@ pub(crate) fn erts_system_profile_setup_active_schedulers() {
 
 /// Update `active_sched`, build the `{profile, scheduler, ...}` tuple, and enqueue it under one
 /// `smq_mtx` critical section so active counts stay strictly ordered in the profiler mailbox.
-// Port of erts/emulator/beam/erl_trace.c:1957-1993 (profile_scheduler), OTP-29.1.1.
-pub(crate) fn enqueue_profile_scheduler(
-    to: Term,
-    active: bool,
-    build: impl FnOnce(usize) -> Option<SysMsg>,
-) {
+// Port of erts/emulator/beam/erl_trace.c (profile_scheduler), OTP-29.1.1.
+pub(crate) fn enqueue_profile_scheduler(active: bool, build: impl FnOnce(usize) -> SysMsg) {
     let mut locked = SYS_MESSAGE_QUEUE.lock();
     let count = locked.update_active_sched(active);
-    let Some((term, heap)) = build(count) else {
-        return;
-    };
-    locked.push(
-        SysMsgQ {
-            ty: SysMsgType::Sysprof,
-            session: None,
-            from: Term::NIL,
-            to,
-            term,
-            heap,
-        },
-        None,
-    );
+    let (term, heap) = build(count);
+    locked.push(sysprof(Term::NIL, term, heap), None);
+}
+
+/// Finish a `{profile, ...}` message of the port or process `from` and enqueue it under
+/// `smq_mtx`, so the timestamps `build` takes are in queue order.
+// Port of erts/emulator/beam/erl_trace.c (profile_runnable_port, profile_runnable_proc),
+// OTP-29.1.1.
+pub(crate) fn enqueue_sysprof(from: Term, build: impl FnOnce() -> SysMsg) {
+    let mut locked = SYS_MESSAGE_QUEUE.lock();
+    let (term, heap) = build();
+    locked.push(sysprof(from, term, heap), None);
+}
+
+/// A `SYS_MSG_TYPE_SYSPROF` entry: the dispatcher reads the receiver when it delivers.
+fn sysprof(from: Term, term: Term, heap: Option<arinsal_term::message::MessageHeap>) -> SysMsgQ {
+    SysMsgQ {
+        ty: SysMsgType::Sysprof,
+        session: None,
+        from,
+        to: Term::NIL,
+        term,
+        heap,
+    }
 }
 
 /// Queue a monitor event under the trace-session list read lock.
@@ -267,7 +279,7 @@ pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: SysMsg) {
     let Some(to) = to.to_term() else {
         return;
     };
-    enqueue_sys_msg(SysMsgType::ProcMsg, Some(from), to, msg);
+    enqueue_sys_msg(SysMsgType::ProcMsg, from.into(), to, msg);
 }
 
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
@@ -318,7 +330,11 @@ fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue) {
 
 // The per-message body of `sys_msg_dispatcher_func`.
 fn dispatch(smqp: &mut SysMsgQ) {
-    let mut receiver = smqp.to;
+    let mut receiver = if smqp.ty == SysMsgType::Sysprof {
+        erts_get_system_profile()
+    } else {
+        smqp.to
+    };
     // SYSMON and SYSPROF: `smqp->from == receiver` drops the message.
     if matches!(smqp.ty, SysMsgType::Sysmon | SysMsgType::Sysprof) && smqp.from == receiver {
         return;
@@ -349,9 +365,25 @@ fn dispatch(smqp: &mut SysMsgQ) {
         if queued != Some(true) {
             disp_failure(smqp, receiver);
         }
-    } else if receiver != Term::atom(atoms::UNDEFINED) {
+    } else if receiver == Term::atom(atoms::UNDEFINED) {
+    } else if !receiver.is_port()
+        || crate::port::erts_port()
+            .id2port_sflgs(receiver, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+                write_sys_msg_to_port(port, smqp.term);
+            })
+            .is_none()
+    {
         disp_failure(smqp, receiver);
     }
+}
+
+// Port of erl_trace.c (write_sys_msg_to_port), OTP-29.1.1.
+fn write_sys_msg_to_port(trace_port: &crate::port::Port, message: Term) {
+    let mut buffer =
+        arinsal_external::encode_term_to_binary(message).expect("Internal error: System limit");
+    let size = buffer.len();
+    buffer.push(0);
+    trace_port.erts_raw_port_command(&mut buffer[..size]);
 }
 
 // Port of erl_trace.c `sys_msg_disp_failure`.
@@ -375,7 +407,16 @@ fn disp_failure(smqp: &SysMsgQ, receiver: Term) {
             }
             arinsal_thr_progress::erts_thr_progress_unblock();
         }
-        SysMsgType::Sysprof => crate::natives::misc::system_profile_clear(),
+        SysMsgType::Sysprof => {
+            if receiver == Term::NIL && !crate::natives::misc::profile_any_enabled() {
+                return;
+            }
+            arinsal_thr_progress::erts_thr_progress_block();
+            if receiver == erts_get_system_profile() || receiver == Term::NIL {
+                crate::natives::misc::system_profile_clear();
+            }
+            arinsal_thr_progress::erts_thr_progress_unblock();
+        }
         SysMsgType::Errlgr => {
             // erts_fprintf(stderr, ...) of an erl node ends the line with CR LF.
             const NO_LOGGER: &str = "(no logger present)";

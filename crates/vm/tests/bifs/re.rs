@@ -32,7 +32,7 @@ fn eval(
     beam: &[u8],
     function: &str,
     values: &[O],
-) -> Result<arinsal_vm::ScheduledResult, arinsal_vm::VmError> {
+) -> Result<crate::common::ScheduledResult, crate::common::EvalError> {
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, beam)?;
     let mut heap = ProcessHeap::with_words(1024);

@@ -243,7 +243,7 @@ fn heap_words(term: &O) -> usize {
     }
 }
 
-fn run_vm(vm: &mut arinsal_vm::Vm, function: &str, values: &[O]) -> CallResult {
+fn run_vm(vm: &mut crate::common::Vm, function: &str, values: &[O]) -> CallResult {
     let words = values.iter().fold(4096usize, |words, term| {
         words.saturating_add(heap_words(term))
     });
@@ -251,7 +251,7 @@ fn run_vm(vm: &mut arinsal_vm::Vm, function: &str, values: &[O]) -> CallResult {
     let args = args_to_terms(values, &mut heap);
     match vm.eval_scheduled(MODULE, function, &args, 1) {
         Ok(result) => CallResult::Ok(result.term),
-        Err(arinsal_vm::VmError::Raised(raised)) => CallResult::Exception {
+        Err(crate::common::EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),
@@ -262,7 +262,7 @@ fn run_vm(vm: &mut arinsal_vm::Vm, function: &str, values: &[O]) -> CallResult {
 
 /// Evaluate a chunk fixture (`*_all/1`) on the VM: one process runs every call and returns the
 /// list of per-call results, like `RefErl::call_chunk`.
-fn run_vm_chunk(vm: &mut arinsal_vm::Vm, function: &str, calls: &[Vec<O>]) -> Vec<CallResult> {
+fn run_vm_chunk(vm: &mut crate::common::Vm, function: &str, calls: &[Vec<O>]) -> Vec<CallResult> {
     let lists = O::list(calls.iter().cloned().map(O::list).collect());
     let mut result = run_vm(vm, function, &[lists]);
     match &mut result {
@@ -289,7 +289,13 @@ fn reference_bif(operation: &str) -> &'static str {
     }
 }
 
-fn compare_case(reference: &RefErl, vm: &mut arinsal_vm::Vm, operation: &str, value: O, opts: O) {
+fn compare_case(
+    reference: &RefErl,
+    vm: &mut crate::common::Vm,
+    operation: &str,
+    value: O,
+    opts: O,
+) {
     let args = [value, opts];
     let expected_raw = reference.call("erlang", reference_bif(operation), &args);
     compare_case_expected(reference, vm, operation, args, expected_raw);
@@ -298,7 +304,7 @@ fn compare_case(reference: &RefErl, vm: &mut arinsal_vm::Vm, operation: &str, va
 /// `compare_case` against a reference result the caller already has (from a chunked call).
 fn compare_case_expected(
     reference: &RefErl,
-    vm: &mut arinsal_vm::Vm,
+    vm: &mut crate::common::Vm,
     operation: &str,
     args: [O; 2],
     expected_raw: CallResult,
@@ -359,7 +365,13 @@ fn wrap_success(result: CallResult) -> CallResult {
     }
 }
 
-fn compare_error(reference: &RefErl, vm: &mut arinsal_vm::Vm, operation: &str, value: O, opts: O) {
+fn compare_error(
+    reference: &RefErl,
+    vm: &mut crate::common::Vm,
+    operation: &str,
+    value: O,
+    opts: O,
+) {
     let args = [O::atom(operation), value, opts];
     let expected = reference.call("erlang", reference_bif(operation), &args[1..]);
     let actual = run_vm(vm, "run_raw", &args);

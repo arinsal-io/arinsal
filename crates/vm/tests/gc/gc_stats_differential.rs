@@ -190,7 +190,7 @@ fn same_order(actual: i64, expected: i64) -> bool {
 
 #[test]
 fn garbage_collection_statistics_count_and_reclaimed_words_match_otp() {
-    arinsal_vm::Vm::request_eval_plus_s(2);
+    crate::common::Vm::request_eval_plus_s(2);
     let Ok(reference) = RefErl::start_with_erl_args(&["+S", "2"]) else {
         eprintln!("erl unavailable; skipping GC statistics differential test");
         return;
@@ -213,7 +213,7 @@ fn garbage_collection_statistics_count_and_reclaimed_words_match_otp() {
 #[test]
 fn garbage_collection_statistics_match_otp() {
     // `statistics(garbage_collection)` is VM-wide; match the single Arinsal worker below.
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let Ok(reference) = RefErl::start_with_erl_args(&["+S", "1"]) else {
         eprintln!("erl unavailable; skipping GC statistics differential test");
         return;

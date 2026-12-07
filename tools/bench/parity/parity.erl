@@ -55,6 +55,7 @@ iters(Op) ->
         ext_size_1k -> 50000; spawn_exit -> 20000; spawn_monitor_down -> 20000;
         ping_list_100 -> 50000; selective_recv_10 -> 50000; send_after_cancel -> 50000;
         gen_server_call -> 50000; io_format_small -> 50000; bignum_mul -> 200000;
+        code_load -> 500;
         _ -> 300000
     end.
 
@@ -106,6 +107,19 @@ loop(Op, St, N) when N >= 16 ->
 loop(Op, St, N) -> _ = op(Op, St), loop(Op, St, N - 1).
 
 seq(N) -> lists:seq(1, N).
+
+%% Object code of a generated 40-function module for code_load (not in ops/0: A/B only).
+load_mod() ->
+    M = parity_load_mod,
+    Names = [list_to_atom("f" ++ integer_to_list(I)) || I <- seq(40)],
+    Fs = [{function, 1, F, 1,
+           [{clause, 1, [{var, 1, 'X'}], [],
+             [{tuple, 1, [{atom, 1, ok}, {op, 1, '+', {var, 1, 'X'}, {integer, 1, I}},
+                          {string, 1, atom_to_list(F)}]}]}]}
+          || {I, F} <- lists:zip(seq(40), Names)],
+    Forms = [{attribute, 1, module, M}, {attribute, 1, export, [{F, 1} || F <- Names]} | Fs],
+    {ok, M, Bin} = compile:forms(Forms, [binary]),
+    {M, Bin}.
 big_term() -> {[{I, <<I:32>>, integer_to_list(I)} || I <- seq(40)], #{a => 1, b => [1, 2, 3]}}.
 nested() -> [<<"abc">>, [$d, [<<"efgh">>, $i], <<"jklmno">>], [[$p, $q], <<"rst">>]].
 
@@ -166,6 +180,7 @@ setup(Op) ->
         dict_get_all -> dict:from_list([{I, I} || I <- seq(100)]);
         fun_info_arity -> fun(X) -> X end;
         erlang_send2 -> spawn(fun sink/0);
+        code_load -> load_mod();
         gen_server_call -> {ok, P} = gen_server:start(?MODULE, [], []), P;
         _ -> L100
     end.
@@ -266,6 +281,10 @@ op(exit_try, _) -> try exit(x) catch exit:_ -> ok end;
 op(raise3, _) -> try erlang:raise(error, x, []) catch _:_ -> ok end;
 %% Send one message to a benchmark-owned sink process.
 op(erlang_send2, P) -> erlang:send(P, msg);
+%% Purge the old instance, then load a 40-function module again (prepare + finish).
+op(code_load, {M, Bin}) ->
+    _ = erlang:check_old_code(M) andalso erlang:purge_module(M),
+    ok = erlang:finish_loading([erlang:prepare_loading(M, Bin)]);
 op(io_format_small, _) -> io_lib:format("~p ~s ~b", [{a, 1}, "str", 42]);
 op(string_split, S) -> string:split(S, ",", all);
 op(unicode_chars_to_bin, S) -> unicode:characters_to_binary(S);

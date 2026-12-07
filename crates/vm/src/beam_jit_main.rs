@@ -241,6 +241,14 @@ pub(crate) fn beamasm_emit_call_nif(
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::bga;
+
+/// `bga` of the running node, for the tests that drive the real `load_code` of a module
+/// (`tests/beamasm/x86_module_dump.rs`).
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub fn erts_bga() -> &'static arinsal_beamjit::BeamAsm {
+    bga()
+}
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::process_main_ptr;
 

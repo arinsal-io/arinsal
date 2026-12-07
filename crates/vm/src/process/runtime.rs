@@ -2,24 +2,6 @@
 
 use super::*;
 
-/// Value and process info returned by a scheduler-backed entry process.
-pub struct ScheduledResult {
-    /// Owned result for differential tests and callers that need structure.
-    pub term: arinsal_etf::OwnedTerm,
-    /// `process_info(self(), total_heap_size)` after the call, in words.
-    pub heap_words: usize,
-    /// `process_info(self(), garbage_collection)`'s `minor_gcs` value, reset by a major GC.
-    pub minor_gcs: u64,
-}
-
-impl ScheduledResult {
-    /// The printed Erlang result, rendered when asked for: printing a bignum in decimal is
-    /// quadratic in its size, as erts' `write_big` is, so no result is printed unread.
-    pub fn text(&self) -> String {
-        self.term.to_string()
-    }
-}
-
 /// Read a suspended process while holding its main process lock.
 /// Port of erts/emulator/beam/erl_debugger.c:570-600, OTP-29.1.1.
 pub(crate) fn inspect_suspended<R>(pid: Pid, inspect: impl FnOnce(&Process) -> R) -> Option<R> {

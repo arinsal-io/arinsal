@@ -1865,3 +1865,121 @@ fn dist_mixed_spawn_request_options_and_dist_spawn_init_match_otp() {
         expected
     );
 }
+
+/// Distribution handles carry a magic ref pointing directly at the `DistEntry` magic binary
+/// (`erts_make_dhandle` / `erts_dhandle_to_dist_entry`), and `new_connection` /
+/// `abort_pending_connection` resolve entries by node atom.
+#[test]
+fn dist_dhandle_magic_ref_and_atom_lookup_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        erts_debug:set_internal_state(available_internal_state, true),
+        N = dhandle_magic_diff@localhost,
+        H = {C, R} = erts_internal:new_connection(N),
+        {Addr, Refc, Empty} = erts_debug:get_internal_state({magic_ref, R}),
+        H2 = {C2, R2} = erts_internal:new_connection(N),
+        HDec = binary_to_term(term_to_binary(H)),
+        {AddrDec, _, _} = erts_debug:get_internal_state({magic_ref, element(2, HDec)}),
+        A = atomics:new(1, []),
+        T = ets:new(t, []),
+        Bad = fun(F) -> try F() of V -> {ok, V} catch error:Reason -> {error, Reason} end end,
+        Res = {
+            is_integer(C), is_reference(R), is_integer(Addr), Refc >= 1, Empty,
+            C =:= C2, R =:= R2, HDec =:= H, Addr =:= AddrDec,
+            Bad(fun() -> erts_internal:abort_pending_connection(N, {C, make_ref()}) end),
+            Bad(fun() -> erts_internal:abort_pending_connection(N, {C, A}) end),
+            Bad(fun() -> erts_internal:abort_pending_connection(N, {C, T}) end),
+            Bad(fun() -> erts_internal:abort_pending_connection(other@localhost, H) end),
+            Bad(fun() -> erts_internal:abort_pending_connection(node(), H) end),
+            Bad(fun() -> erlang:dist_get_stat({C, A}) end),
+            erts_internal:abort_pending_connection(N, HDec),
+            net_kernel:dflag_unicode_io(self()),
+            Bad(fun() -> net_kernel:dflag_unicode_io(not_a_pid) end)
+        },
+        io:format("DIST_DHANDLE_MAGIC ~w~n", [Res])
+    "#;
+    let marker = "DIST_DHANDLE_MAGIC";
+    let expected = local_eval(false, true, expression, marker);
+    assert_eq!(local_eval(true, true, expression, marker), expected);
+}
+
+/// Dist entry deletion follows the erts thread-progress + `node_tab_delete_delay` pipeline:
+/// `erts_schedule_delete_dist_entry` -> `erts_schedule_thr_prgr_later_op` ->
+/// `start_timer_delete_dist_entry` -> `prepare_try_delete_dist_entry` -> `try_delete_dist_entry`
+/// (aborting & logging pending connections, reviving during delay, and erasing at `refc == -1`).
+#[test]
+fn dist_entry_thr_prgr_delayed_delete_matches_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        erts_debug:set_internal_state(available_internal_state, true),
+        Self = self(),
+        OldLogger = erlang:system_flag(system_logger, Self),
+
+        %% 1. Pending connection GC at delay=0: aborts pending connection (notifying monitors),
+        %%    reports active GC to system_logger, and erases entry after thread progress.
+        erts_debug:set_internal_state(node_tab_delayed_delete, 0),
+        N1 = gc_pending_mon@localhost,
+        {P1, P1Ref} = spawn_monitor(fun() ->
+            {_, R1} = _H = erts_internal:new_connection(N1),
+            Self ! {p1_ready, ref_to_list(R1)},
+            receive release -> ok end
+        end),
+        R1Str = receive {p1_ready, S1} -> S1 end,
+        MRef = erlang:monitor(process, {foo, N1}),
+        P1 ! release,
+        receive {'DOWN', P1Ref, process, P1, normal} -> ok end,
+        erts_debug:set_internal_state(wait, thread_progress),
+        Down = receive {'DOWN', MRef, process, {foo, N1}, Rsn} -> {down, Rsn}
+               after 2000 -> timeout end,
+        LogMsg = receive {log, error, Fmt, Args, _Md} ->
+                     lists:flatten(io_lib:format(Fmt, Args))
+                 after 2000 -> timeout end,
+        erlang:system_flag(system_logger, OldLogger),
+        {_, R1New} = H1New = erts_internal:new_connection(N1),
+        true = erts_internal:abort_pending_connection(N1, H1New),
+
+        %% 2. Revival during delay > 0 preserves the same DistEntry magic binary.
+        erts_debug:set_internal_state(node_tab_delayed_delete, 5000),
+        N2 = gc_revive_delay@localhost,
+        {P2, P2Ref} = spawn_monitor(fun() ->
+            {_, R2} = H2 = erts_internal:new_connection(N2),
+            true = erts_internal:abort_pending_connection(N2, H2),
+            Self ! {r2, ref_to_list(R2)},
+            ok
+        end),
+        R2Str = receive {r2, S2} -> S2 end,
+        receive {'DOWN', P2Ref, process, P2, normal} -> ok end,
+        erts_debug:set_internal_state(wait, thread_progress),
+        {_, R2Revived} = H2Revived = erts_internal:new_connection(N2),
+        true = erts_internal:abort_pending_connection(N2, H2Revived),
+
+        %% 3. Timer callback fires after delay > 0 and erases the unreferenced entry.
+        erts_debug:set_internal_state(node_tab_delayed_delete, 100),
+        N3 = gc_timer_expire@localhost,
+        {P3, P3Ref} = spawn_monitor(fun() ->
+            {_, R3} = H3 = erts_internal:new_connection(N3),
+            true = erts_internal:abort_pending_connection(N3, H3),
+            Self ! {r3, ref_to_list(R3)},
+            ok
+        end),
+        R3Str = receive {r3, S3} -> S3 end,
+        receive {'DOWN', P3Ref, process, P3, normal} -> ok end,
+        erts_debug:set_internal_state(wait, thread_progress),
+        timer:sleep(350),
+        erts_debug:set_internal_state(wait, thread_progress),
+        {_, R3After} = H3After = erts_internal:new_connection(N3),
+        true = erts_internal:abort_pending_connection(N3, H3After),
+
+        Res = {
+            Down,
+            LogMsg,
+            ref_to_list(R1New) =/= R1Str,
+            ref_to_list(R2Revived) =:= R2Str,
+            ref_to_list(R3After) =/= R3Str
+        },
+        io:format("DIST_ENTRY_GC ~p~n", [Res])
+    "#;
+    let marker = "DIST_ENTRY_GC";
+    let expected = local_eval(false, true, expression, marker);
+    assert_eq!(local_eval(true, true, expression, marker), expected);
+}

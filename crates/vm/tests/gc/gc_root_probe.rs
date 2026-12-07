@@ -80,7 +80,7 @@ traces(Pid, Acc) ->
 fn gc_trace_roots_for_map_and_reverse_workloads_match_otp() {
     // One scheduler: with several, erl's schedule-in GC check (erts_schedule, scheduler_gc_proc)
     // fires at timing-dependent points and the traced start count wanders by a few per run.
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let reference = RefErl::start_with_erl_args(&["+S", "1"]).expect("start OTP 29.1.1");
     let beam = reference
         .compile_named(MODULE, SOURCE, &[])

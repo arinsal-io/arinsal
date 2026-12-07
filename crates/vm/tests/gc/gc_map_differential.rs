@@ -1,8 +1,8 @@
 //! GC and heap-size differential for a persistent map-building loop.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
-use arinsal_vm::Vm;
 
 const MODULE: &str = "gc_map_differential";
 const SOURCE: &str = r#"

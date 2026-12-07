@@ -442,6 +442,27 @@ const fn is_int32(value: i64) -> bool {
 }
 
 impl BeamModuleAssembler {
+    /// `emit(specific_op, args)`: the instruction's name logged as a comment
+    /// (`comment(opc[specific_op].name)`, the instruction lines of a `+JDdump` listing), then
+    /// its emitter (`beamasm_emit.h`).
+    // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:419-445
+    // (BeamModuleAssembler::emit), OTP-29.1.1.
+    #[inline]
+    pub fn emit(&mut self, specific_op: usize, args: &[ArgVal]) -> Result<(), AsmError> {
+        if self.asm.a.logger_text().is_some()
+            && let Some((name, _)) = arinsal_beamops::specific_op(specific_op as u16)
+        {
+            self.asm.a.comment(name);
+        }
+        arinsal_beamops::beamasm_emit!(self, specific_op, args)
+    }
+
+    /// The text the logger collected so far (`+JDdump`), taken: the module's listing up to
+    /// here. `None` without a logger.
+    pub fn take_logger_text(&mut self) -> Option<String> {
+        self.asm.a.take_logger_text()
+    }
+
     /// A module assembler for `num_labels` BEAM labels, unnamed as when no assembly dump is
     /// requested.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:275-355

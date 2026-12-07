@@ -2,10 +2,10 @@
 //! signals that run immediately or queue behind a busy port, readiness tasks, port timers
 //! and the busy port, against OTP 29.1.1.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::Vm;
 
 fn source() -> &'static str {
     r#"

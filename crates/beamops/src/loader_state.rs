@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 
 /// `TE_OK`, `TE_FAIL` and `TE_SHORT_WINDOW`: what `erts_transform_engine` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TeResult {
+pub enum TeResult {
     /// The window was rewritten.
     Ok,
     /// No rule applies to the first instruction.
@@ -66,14 +66,14 @@ pub const ERTS_DEBUGGER_ENABLED: u64 = 1;
 pub const ERTS_DEBUGGER_LINE_BREAKPOINTS: u64 = 1 << 1;
 
 impl LoaderState {
-    /// The code header, labels, lambda literals and BIF imports of `beam_load_prepare_emit`,
-    /// after `beamfile_read` filled `beam`. `bif_imports` is the `bif_table` entry the active
-    /// export of each import names; `line_breakpoints` is `erts_debugger_flags`, and
-    /// `erts_coverage_mode` the coverage the module's code counts into.
-    // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
-    pub fn beam_load_prepare_emit(
+    /// The code header, coverage tables, labels, lambda literals, line tables and the empty
+    /// `bif_imports` of `beam_load_prepare_emit`, after `beamfile_read` filled `beam`; the
+    /// caller resolves each import with [`Self::set_bif_import`]. `line_breakpoints` is
+    /// `erts_debugger_flags`, and `erts_coverage_mode` the coverage the module's code counts
+    /// into.
+    // Port of erts/emulator/beam/jit/asm_load.c:54-195 (beam_load_prepare_emit), OTP-29.1.1.
+    pub fn prepare_code_tables(
         &mut self,
-        bif_imports: &[Option<BifImport>],
         line_breakpoints: bool,
         erts_coverage_mode: crate::CoverageMode,
     ) -> Result<(), LoadCodeError> {
@@ -82,7 +82,7 @@ impl LoaderState {
         } else {
             0
         };
-        if self.prepare_tables(bif_imports, debugger_flags, erts_coverage_mode) {
+        if self.prepare_tables(debugger_flags, erts_coverage_mode) {
             Ok(())
         } else {
             Err(LoadCodeError("the module's tables cannot be loaded".into()))
@@ -140,16 +140,24 @@ impl LoaderState {
         Ok(label as u32)
     }
 
-    /// Records the next `i_func_info` (`stp->function_number++`) in `beam_load_emit_op`.
-    // Port of erts/emulator/beam/jit/asm_load.c:624-631 (beam_load_emit_op, op_i_func_info_IaaI),
+    /// The `op_i_func_info_IaaI` case of `beam_load_emit_op` for `tmp_op` (`operands`): the
+    /// next function (`stp->function_number++`), and its name and arity kept in
+    /// `stp->function` / `stp->arity` as the context of error messages.
+    // Port of erts/emulator/beam/jit/asm_load.c:624-640 (beam_load_emit_op, op_i_func_info_IaaI),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn enter_function(&mut self) -> Result<usize, Box<str>> {
+    pub fn enter_function(&mut self, operands: &[BeamOpArg]) -> Result<usize, Box<str>> {
         let count = self.beam.code.function_count as usize;
         if self.function_number() >= count {
             return Err(err_too_many_functions(count));
         }
         self.function_number += 1;
+        // Save context for error messages.
+        self.function = Term::atom(Atom(operands[2].val as u32)).word();
+        self.arity = operands[3].val as u32;
+        if u64::from(self.arity) > MAX_ARG {
+            return Err(err_too_many_arguments(self.arity));
+        }
         Ok(self.function_number())
     }
 
@@ -167,14 +175,25 @@ impl LoaderState {
         Ok(())
     }
 
-    /// Verifies that all header-declared functions were emitted (`op_int_code_end`).
-    // Port of erts/emulator/beam/jit/asm_load.c:739-746 (beam_load_emit_op, op_int_code_end),
+    /// The `op_int_code_end` case of `beam_load_emit_op`: every function the header declared
+    /// was emitted; the context and the chain are cleared, `specific_op = -1` ends `load_code`,
+    /// and a line coverage table covers the line instructions recorded.
+    // Port of erts/emulator/beam/jit/asm_load.c:738-754 (beam_load_emit_op, op_int_code_end),
     // OTP-29.1.1.
-    #[inline(always)]
-    pub fn check_function_count(&self) -> Result<(), Box<str>> {
+    pub fn beam_load_code_end(&mut self) -> Result<(), Box<str>> {
         let count = self.beam.code.function_count as usize;
         if self.function_number() != count {
             return Err(err_too_few_functions(self.function_number(), count));
+        }
+        self.function = Term::NON_VALUE.word();
+        self.genop = None;
+        self.specific_op = -1;
+        let current_li = self.current_li;
+        if let Some(hdr) = self.load_hdr_mut()
+            && (hdr.coverage_mode == crate::CoverageMode::Line as u64
+                || hdr.coverage_mode == crate::CoverageMode::LineCounters as u64)
+        {
+            hdr.line_coverage_len = u64::from(current_li);
         }
         Ok(())
     }
@@ -304,6 +323,16 @@ fn err_duplicate_label(label: u64) -> Box<str> {
 #[inline(never)]
 fn err_too_many_functions(count: usize) -> Box<str> {
     format!("too many functions in module (header said {count})").into_boxed_str()
+}
+
+/// `MAX_ARG`.
+// Port of erts/emulator/beam/beam_load.h (MAX_ARG), OTP-29.1.1.
+const MAX_ARG: u64 = 255;
+
+#[cold]
+#[inline(never)]
+fn err_too_many_arguments(arity: u32) -> Box<str> {
+    format!("too many arguments: {arity}").into_boxed_str()
 }
 
 #[cold]

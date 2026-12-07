@@ -1,8 +1,8 @@
 //! Scheduler-path differential checks for global refcounted binary memory.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, decode, encode};
-use arinsal_vm::Vm;
 
 const SOURCE: &str = r#"
 -module(bin_accounting_diff).

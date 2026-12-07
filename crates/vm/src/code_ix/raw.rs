@@ -686,27 +686,43 @@ pub(crate) fn code_header_loc_index_to_cover_id(hdr: usize, index: usize) -> u32
     unsafe { *((*(hdr as *const BeamCodeHeader)).loc_index_to_cover_id as *const u32).add(index) }
 }
 
-/// `hdr->attr_ptr[0..attr_size]`, `hdr->compile_ptr[0..compile_size]` and
-/// `hdr->md5_ptr[0..MD5_SIZE]`: the attribute and compile chunks (empty when absent) and the
-/// checksum, in the module's image.
-pub(crate) fn code_header_chunks<'a>(hdr: usize) -> (&'a [u8], &'a [u8], &'a [u8; 16]) {
+/// `hdr->attr_ptr[0..attr_size]` with `hdr->attr_size_on_heap`,
+/// `hdr->compile_ptr[0..compile_size]` with `hdr->compile_size_on_heap`, and
+/// `hdr->md5_ptr[0..MD5_SIZE]`, in the module's image.
+// Port of erts/emulator/beam/beam_code.h:66-78 and erl_bif_info.c:5866-5916, OTP-29.1.1.
+pub(crate) struct CodeHeaderChunks<'a> {
+    pub(crate) attr: Option<(&'a [u8], usize)>,
+    pub(crate) compile: Option<(&'a [u8], usize)>,
+    pub(crate) md5: &'a [u8; 16],
+}
+
+/// Read the attribute, compile-info and md5 fields of a loaded module's `BeamCodeHeader`.
+pub(crate) fn code_header_chunks<'a>(hdr: usize) -> CodeHeaderChunks<'a> {
     // SAFETY: as for [`code_header_functions`]; `beam_load_finish_emit` points each non-null
-    // pointer at its section of the image, `attr_size` and `compile_size` bytes long, and
+    // pointer at its section of the image, `attr_size` and `compile_size` bytes long with
+    // `attr_size_on_heap` and `compile_size_on_heap` computed by `erts_decode_ext_size`, and
     // `md5_ptr` at the 16-byte checksum, which live as long as the image.
     unsafe {
         let header = &*(hdr as *const BeamCodeHeader);
-        let chunk = |ptr: usize, size: u64| {
+        let chunk = |ptr: usize, size: u64, size_on_heap: u64| {
             if ptr == 0 {
-                &[][..]
+                None
             } else {
-                std::slice::from_raw_parts(ptr as *const u8, size as usize)
+                Some((
+                    std::slice::from_raw_parts(ptr as *const u8, size as usize),
+                    size_on_heap as usize,
+                ))
             }
         };
-        (
-            chunk(header.attr_ptr, header.attr_size),
-            chunk(header.compile_ptr, header.compile_size),
-            &*(header.md5_ptr as *const [u8; 16]),
-        )
+        CodeHeaderChunks {
+            attr: chunk(header.attr_ptr, header.attr_size, header.attr_size_on_heap),
+            compile: chunk(
+                header.compile_ptr,
+                header.compile_size,
+                header.compile_size_on_heap,
+            ),
+            md5: &*(header.md5_ptr as *const [u8; 16]),
+        }
     }
 }
 

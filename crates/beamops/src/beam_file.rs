@@ -18,7 +18,11 @@ use arinsal_beam::{
     BeamFileLineEntry, BeamFileLiteralTable, BeamFileRecord, BeamType, DataChunk,
     beamfile_add_literal, beamfile_free, beamfile_get_literal, make_iff_id,
 };
-use arinsal_term::{Atom, AtomEncoding, TemporaryHeapFactory, Term, TermBuilder, global_atoms};
+use arinsal_external::external_dec_size::erts_decode_ext_size;
+use arinsal_external::external_dec_term::erts_decode_ext;
+use arinsal_term::{
+    Atom, AtomEncoding, HeapReservation, TemporaryHeapFactory, Term, TermBuilder, global_atoms,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `MAX_ARG`.
@@ -889,17 +893,22 @@ fn parse_decompressed_literals(beam: &mut BeamFile, data: &[u8]) -> Result<(), R
         let ext_size = reader.read_i32()?;
         load_assert(ext_size >= 0)?;
         let ext_data = reader.read_bytes(ext_size as usize)?;
-        let term_size = arinsal_etf::decode_ext_size(ext_data).map_err(|_| ReadError("size"))?;
+        let (term_size, body) = erts_decode_ext_size(ext_data).ok_or(ReadError("size"))?;
         if term_size > 0 {
             let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
-            let value =
-                arinsal_term::decode_literal(ext_data, &mut factory).ok_or(ReadError("literal"))?;
+            let value = erts_decode_ext(&mut HeapReservation::new(&mut factory, term_size), body)
+                .ok_or(ReadError("literal"))?;
             beam.set_static_literal(i, factory.close(), value);
         } else {
             // erts_decode_ext may return global literals (export funs, the empty tuple), which
             // belong to everyone and are not copied into a fragment.
-            let value = arinsal_term::decode_literal(ext_data, &mut arinsal_term::DummyHeapFactory)
-                .ok_or(ReadError("literal"))?;
+            let mut factory = arinsal_term::DummyHeapFactory;
+            let null = std::ptr::null_mut();
+            let value = erts_decode_ext(
+                &mut HeapReservation::static_init(&mut factory, null, null),
+                body,
+            )
+            .ok_or(ReadError("literal"))?;
             beam.set_static_literal(i, arinsal_term::LiteralFragments::NULL, value);
         }
     }

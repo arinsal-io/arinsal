@@ -75,7 +75,7 @@ pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
 
 // Port of erts/emulator/beam/beam_common.c (next_catch) and erl_trace.c
 // (get_tracer_ref_from_weak_id), OTP-29.1.1.
-pub(super) fn with_tracee_refs<R>(
+pub(crate) fn with_tracee_refs<R>(
     probe: &crate::Process,
     read: impl FnOnce(&super::TracerRefs) -> R,
 ) -> R {
@@ -157,16 +157,8 @@ impl SessionRef {
         self.get().key()
     }
 
-    pub(crate) fn weak_id(&self) -> i64 {
-        self.get().weak_id()
-    }
-
     pub(crate) fn is_alive(&self) -> bool {
         self.get().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE
-    }
-
-    pub(crate) fn name(&self) -> String {
-        self.get().name()
     }
 
     /// Transfer the cleaner-list reference into its intrusive pointer chain.
@@ -261,6 +253,10 @@ impl SessionPointer {
 
     pub(crate) fn weak_id(&self) -> i64 {
         self.pinned().weak_id()
+    }
+
+    pub(crate) fn name_atom(&self) -> arinsal_term::Atom {
+        self.pinned().name_atom
     }
 
     pub(crate) fn is_alive(&self) -> bool {

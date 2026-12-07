@@ -38,14 +38,6 @@ impl Disassembly {
         (&mut self.beam, &self.bytes)
     }
 
-    /// [`crate::transform_module_with_line_breakpoints`] of the file.
-    pub fn transform(
-        &self,
-        instrument_line_breakpoints: bool,
-    ) -> Result<Vec<Vec<crate::SpecificOp>>, crate::LoadCodeError> {
-        crate::transform_module_with_line_breakpoints(&self.bytes, instrument_line_breakpoints)
-    }
-
     /// The module name.
     pub fn module(&self) -> &'static str {
         global_atoms()

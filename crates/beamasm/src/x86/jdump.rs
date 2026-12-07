@@ -3,41 +3,83 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// `ECHILD` (Linux and macOS).
+const ECHILD: i32 = 10;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The directory holding the `.asm` files of one `erl +JDdump true` boot, plus `atoms.bin`
-/// dumped from that same process after boot (so `i_get_hash` / map hashes match the dumps).
-/// Shared by all test processes: the first one dumps into a private directory and renames
-/// it into place. `None` without `erl`. Extra stdlib modules (`compile`, …) are loaded in
-/// the same node when this cache is rebuilt so their dumps share `atoms.bin`.
+/// The boot script both the reference `erl` and the vm tests' node boot with:
+/// `start_clean.boot` with one `{progress, Atoms}` instruction first, `Atoms` being every atom
+/// an `erl` has after booting and loading [`DUMP_EXTRA_MODULES`]. `init` reads the script with
+/// `binary_to_term` before any other process runs, which interns these atoms in this order;
+/// whatever boot processes intern later (concurrently, in an order that differs from run to
+/// run in erts as in Arinsal) already exists. Both nodes thus get the same atom table, which
+/// the code depends on (`i_get_hash`, atom-sorted `i_select_val` tables, map key hashes).
+const DUMP_BOOT: &str = "arinsal_jdump";
+
+/// stdlib/kernel modules beyond the boot set loaded in the reference node and dumped.
+const DUMP_EXTRA_MODULES: &str = "[compile, gen_statem, ets, maps]";
+
+/// The directory holding the `.asm` files of one `erl +JDdump true` boot with [`DUMP_BOOT`],
+/// plus `atoms.bin` dumped from that same process after boot. Shared by all test processes:
+/// the first one dumps into a private directory and renames it into place. `None` without
+/// `erl`. Extra stdlib modules (`compile`, …) are loaded in the same node so their dumps
+/// share `atoms.bin`.
 fn dump_dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp/x86-jdump-otp29");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp/x86-jdump-otp29-boot");
         if dump_dir_ready(&dir) {
             return Some(dir);
         }
-        let private = dir.with_file_name(format!("x86-jdump-otp29-{}", std::process::id()));
+        let private =
+            dir.with_file_name(format!("x86-jdump-otp29-boot-{}", std::process::id()));
         std::fs::create_dir_all(&private).ok()?;
-        // Boot modules are dumped while they load. Extra stdlib/kernel modules are loaded
-        // in this same node so their dumps share the atoms.bin written afterwards.
-        let eval = "erts_debug:set_internal_state(available_internal_state,true),\
-                    lists:foreach(fun(M)-> code:ensure_loaded(M) end,\
-                      [compile, gen_statem, ets, maps]),\
-                    N=erlang:system_info(atom_count),\
-                    {ok,Fd}=file:open(\"atoms.bin\",[write,raw,binary]),\
-                    lists:foreach(fun(I)->\
-                      A=erts_debug:get_internal_state({atom,I}),\
-                      B=atom_to_binary(A,utf8),\
-                      ok=file:write(Fd,<<(byte_size(B)):32/little,B/binary>>)\
-                    end, lists:seq(0,N-1)),\
-                    ok=file:close(Fd), halt().";
-        let dumped = Command::new("timeout")
-            .args(["60", "erl", "+JDdump", "true", "-noshell", "-eval", eval])
+        let script = format!(
+            "erts_debug:set_internal_state(available_internal_state,true),\
+             lists:foreach(fun(M)-> code:ensure_loaded(M) end, {DUMP_EXTRA_MODULES}),\
+             N=erlang:system_info(atom_count),\
+             As=[erts_debug:get_internal_state({{atom,I}}) || I <- lists:seq(0,N-1)],\
+             {{ok,B}}=file:read_file(filename:join([code:root_dir(),\"bin\",\"start_clean.boot\"])),\
+             {{script,Id,Is}}=binary_to_term(B),\
+             ok=file:write_file(\"{DUMP_BOOT}.boot\",term_to_binary({{script,Id,[{{progress,As}}|Is]}})),\
+             halt()."
+        );
+        let scripted = Command::new("timeout")
+            .args(["60", "erl", "-noshell", "-noinput", "-eval", &script])
+            .stdin(std::process::Stdio::null())
             .current_dir(&private)
             .status()
             .is_ok_and(|status| status.success());
+        // Boot modules are dumped while they load. Extra stdlib/kernel modules are loaded
+        // in this same node so their dumps share the atoms.bin written afterwards.
+        let eval = format!(
+            "erts_debug:set_internal_state(available_internal_state,true),\
+             lists:foreach(fun(M)-> code:ensure_loaded(M) end, {DUMP_EXTRA_MODULES}),\
+             N=erlang:system_info(atom_count),\
+             {{ok,Fd}}=file:open(\"atoms.bin\",[write,raw,binary]),\
+             lists:foreach(fun(I)->\
+               A=erts_debug:get_internal_state({{atom,I}}),\
+               B=atom_to_binary(A,utf8),\
+               ok=file:write(Fd,<<(byte_size(B)):32/little,B/binary>>)\
+             end, lists:seq(0,N-1)),\
+             ok=file:close(Fd), halt()."
+        );
+        // The argv of the vm tests' node ([`erts_dump_boot_args`] after `-noshell -noinput`,
+        // then the eval carrier's `-pa` and `-run`), so that erts boots through the same init
+        // sequence. The carrier's fd port reads the closed stdin and ends; `-eval` runs last.
+        let carrier = concat!(env!("CARGO_MANIFEST_DIR"), "/../vm/eval_carrier");
+        let dumped = scripted
+            && Command::new("timeout")
+                .args(["60", "erl", "+JDdump", "true", "-noshell", "-noinput"])
+                .args(boot_args(&private))
+                .args(["-pa", carrier, "-run", "arinsal_eval_carrier", "start", "0", "1"])
+                .args(["-eval", &eval])
+                .stdin(std::process::Stdio::null())
+                .current_dir(&private)
+                .status()
+                .is_ok_and(|status| status.success());
         if dumped && dump_dir_ready(&private) {
             let _ = std::fs::remove_dir_all(&dir);
             if std::fs::rename(&private, &dir).is_err() {
@@ -51,14 +93,28 @@ fn dump_dir() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+fn boot_args(dir: &Path) -> [String; 2] {
+    [
+        "-boot".to_owned(),
+        dir.join(DUMP_BOOT).display().to_string(),
+    ]
+}
+
+/// The init arguments (`-boot <dir>/arinsal_jdump`) the node whose code is compared with
+/// [`erts_dump`] boots with, as the reference `erl` did. `None` without `erl`.
+pub fn erts_dump_boot_args() -> Option<[String; 2]> {
+    Some(boot_args(dump_dir()?))
+}
+
 fn dump_dir_ready(dir: &Path) -> bool {
     dir.join("beam_asm_global.asm").exists()
         && dir.join("atoms.bin").exists()
         && dir.join("compile.asm").exists()
+        && dir.join(format!("{DUMP_BOOT}.boot")).exists()
 }
 
 /// Atom names of [`dump_dir`]'s `erl` process, in index order (`atom.c` slot `i`).
-pub(crate) fn erts_boot_atom_names() -> Option<Vec<String>> {
+pub fn erts_boot_atom_names() -> Option<Vec<String>> {
     let blob = std::fs::read(dump_dir()?.join("atoms.bin")).ok()?;
     let mut names = Vec::new();
     let mut rest = blob.as_slice();
@@ -75,7 +131,7 @@ pub(crate) fn erts_boot_atom_names() -> Option<Vec<String>> {
 }
 
 /// Returns the tagged atom word used by the reference dump for `name`.
-pub(crate) fn erts_boot_atom_word(name: &str) -> u64 {
+pub fn erts_boot_atom_word(name: &str) -> u64 {
     let names = erts_boot_atom_names().expect("OTP 29 +JDdump atoms.bin unavailable");
     let index = names
         .iter()
@@ -85,7 +141,7 @@ pub(crate) fn erts_boot_atom_word(name: &str) -> u64 {
 }
 
 /// The `<module>.asm` erts emitted for a module loaded at boot (`lists`, `beam_asm_global`, ...).
-pub(crate) fn erts_dump(module: &str) -> Option<String> {
+pub fn erts_dump(module: &str) -> Option<String> {
     // Atom and string comments may hold bytes that are not UTF-8.
     let bytes = std::fs::read(dump_dir()?.join(format!("{module}.asm"))).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -93,7 +149,7 @@ pub(crate) fn erts_dump(module: &str) -> Option<String> {
 
 /// Returns the BEAM files that the reference node loaded at boot, in the same OTP build that
 /// produced [`erts_dump`].
-pub(crate) fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
+pub fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
     if modules.iter().any(|module| {
         module.is_empty()
             || !module
@@ -137,7 +193,7 @@ pub(crate) fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
 }
 
 /// Emits old-style BEAM instructions that OTP 29's compiler no longer generates.
-pub(crate) fn generated_misc_emitters_dump() -> Option<String> {
+pub fn generated_misc_emitters_dump() -> Option<String> {
     static DUMP: OnceLock<Option<String>> = OnceLock::new();
     DUMP.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!(
@@ -248,7 +304,7 @@ pub(crate) fn generated_misc_emitters_dump() -> Option<String> {
 /// writes. Interior `a.comment("done")` / `comment("get_tail")` / `comment("yield")` lines are
 /// the same `# word` shape but are not opcodes (erts/emulator/beam/jit/x86/instr_bs.cpp,
 /// instr_bif.cpp).
-pub(crate) fn is_op_header(line: &str) -> bool {
+pub fn is_op_header(line: &str) -> bool {
     let Some(name) = line.strip_prefix("# ") else {
         return false;
     };
@@ -269,7 +325,7 @@ fn specific_opc_names() -> &'static std::collections::HashSet<&'static str> {
 /// One function in an `erl +JDdump true` module dump: the `opc[].name` blocks from its
 /// `i_func_label` / `i_func_info` through the op before the next function.
 #[derive(Debug, Clone)]
-pub(crate) struct DumpFunction {
+pub struct DumpFunction {
     /// `comment("%T:%T/%d")` from `emit_i_func_info`, e.g. `lists:reverse/2`.
     pub name: String,
     /// Specific-op print names and their instruction lines (inner `#` comments dropped).
@@ -278,7 +334,7 @@ pub(crate) struct DumpFunction {
 
 /// Splits a module dump into functions, in emit order. `int_code_end` and later (dispatch
 /// table, `.section .rodata`) are not a function.
-pub(crate) fn dump_functions(dump: &str) -> Vec<DumpFunction> {
+pub fn dump_functions(dump: &str) -> Vec<DumpFunction> {
     let mut functions = Vec::new();
     let mut pending: Vec<(String, Vec<String>)> = Vec::new();
     let mut current: Option<DumpFunction> = None;
@@ -358,7 +414,7 @@ fn dump_mfa_comments(dump: &str) -> Vec<String> {
 
 /// Every `# <op>` block in emit order. A block ends at the next instruction header;
 /// `# comment text` and `.section` lines inside it are dropped.
-pub(crate) fn dump_op_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
+pub fn dump_op_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
     let mut blocks = Vec::new();
     let mut current: Option<(String, Vec<String>)> = None;
     let mut in_code = true;
@@ -390,7 +446,7 @@ pub(crate) fn dump_op_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
 
 /// The instruction lines of every `# <op>` block in a module dump. A block ends at the next
 /// instruction header or label; `# comment text` lines inside it are dropped.
-pub(crate) fn op_blocks(dump: &str, op: &str) -> Vec<Vec<String>> {
+pub fn op_blocks(dump: &str, op: &str) -> Vec<Vec<String>> {
     let is_header = is_op_header;
     let mut blocks = Vec::new();
     let mut current: Option<Vec<String>> = None;
@@ -540,7 +596,7 @@ fn mfa_ident_at(line: &str, start: usize) -> Option<(usize, String)> {
 
 /// Assembles erts' Intel-syntax dump `lines` with GNU `as`; `None` without binutils. asmjit's
 /// `long` prefix (forced imm64) is spelled `movabs`.
-pub(crate) fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
+pub fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
     let dir = std::env::temp_dir().join(format!(
         "arinsal-x86-as-{}-{}",
         std::process::id(),
@@ -557,7 +613,12 @@ pub(crate) fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
     let src = format!(".intel_syntax noprefix\n.text\n{}\n", text.join("\n"));
     let (s, o, bin) = (dir.join("f.s"), dir.join("f.o"), dir.join("f.bin"));
     std::fs::write(&s, src).ok()?;
-    let ok = |cmd: &mut Command| cmd.status().map(|s| s.success()).unwrap_or(false);
+    // A node in the same process ignores SIGCHLD as erts does, so the kernel reaps the
+    // child and `wait` reports ECHILD: the output file then tells whether it ran.
+    let ok = |cmd: &mut Command| match cmd.status() {
+        Ok(status) => status.success(),
+        Err(error) => error.raw_os_error() == Some(ECHILD),
+    };
     let built = ok(Command::new("as").arg("--64").arg("-o").arg(&o).arg(&s))
         && ok(Command::new("objcopy")
             .args(["-O", "binary", "-j", ".text"])
@@ -573,7 +634,7 @@ pub(crate) fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
 }
 
 /// The X or Y register a dump operand `qword ptr [rbx+N]` / `[rsp+N]` addresses.
-pub(crate) fn beam_register(operand: &str) -> Option<crate::common::args::ArgVal> {
+pub fn beam_register(operand: &str) -> Option<crate::common::args::ArgVal> {
     use crate::common::args::ArgVal;
     let inner = operand.strip_prefix("qword ptr [")?.strip_suffix(']')?;
     let (base, disp) = match inner.split_once('+') {
@@ -592,7 +653,7 @@ pub(crate) fn beam_register(operand: &str) -> Option<crate::common::args::ArgVal
 
 /// erts 29.1.1 x86-64 `Process` field offsets in the dumps (`[r13+N]`), with Arinsal's
 /// `ProcessHeader` offset of the same field.
-pub(crate) const ERTS_PROCESS_OFFSETS: [(i32, i32); 20] = {
+pub const ERTS_PROCESS_OFFSETS: [(i32, i32); 20] = {
     use crate::x86::beam_asm::process;
     [
         (0, process::SELF_PID),
@@ -704,7 +765,7 @@ fn asmjit_compact_qword_cmp(line: &str) -> Option<String> {
 
 /// Displacement from `registers` (rbx) in an erts dump operand, e.g. `[rbx-56]` or
 /// `[rbx+8256]`.
-pub(crate) fn rbx_disp(line: &str) -> Option<i32> {
+pub fn rbx_disp(line: &str) -> Option<i32> {
     let start = line.find("[rbx")?;
     let inner = line[start + 1..].split(']').next()?;
     let rest = inner.strip_prefix("rbx")?;
@@ -718,7 +779,7 @@ pub(crate) fn rbx_disp(line: &str) -> Option<i32> {
 /// Rewrites one erts dump line to Arinsal's layouts: `Process` fields (`[r13+N]`). Scheduler
 /// register displacements (`[rbx±N]`) match erts after the `ErtsSchedulerRegisters` layout
 /// port, so they are left alone.
-pub(crate) fn erts_to_arinsal(line: &str) -> String {
+pub fn erts_to_arinsal(line: &str) -> String {
     let mut line = asmjit_size_optimized(line.trim_start_matches("rex "))
         .replace(".db ", ".byte ")
         // asmjit's explicit no-base marker has no GNU `as` spelling.
@@ -965,7 +1026,7 @@ const ASMJIT_ALIGN_NOPS: [&[u8]; 9] = [
     &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
 ];
 
-pub(crate) fn asmjit_align_nop_bytes(padding: usize) -> String {
+pub fn asmjit_align_nop_bytes(padding: usize) -> String {
     if padding == 0 {
         return String::new();
     }
@@ -986,7 +1047,7 @@ pub(crate) fn asmjit_align_nop_bytes(padding: usize) -> String {
     )
 }
 
-pub(crate) fn parse_align_directive(line: &str) -> Option<usize> {
+pub fn parse_align_directive(line: &str) -> Option<usize> {
     let rest = line
         .strip_prefix(".balign ")
         .or_else(|| line.strip_prefix("align "))?;
@@ -1179,7 +1240,7 @@ fn branch_placeholder(op: &str, fill: u8) -> String {
 
 /// Absolute immediate too large to be a tagged small / displacement: erts' literals,
 /// exports, BIF/NIF pointers, and this crate's dummy function pointers.
-pub(crate) fn is_address_immediate(value: u64) -> bool {
+pub fn is_address_immediate(value: u64) -> bool {
     value >= (1 << 32)
 }
 
@@ -1224,16 +1285,12 @@ fn rewrite_embedded_atoms(line: &str, atom_variant: usize) -> Option<String> {
 /// Compares `ours` with erts' assembler text, ignoring out-of-span branch relocations,
 /// absolute runtime-call targets, process-local atom indices, and absolute immediates for
 /// literals/exports/BIF pointers (`>= 1<<32`). `None` without binutils.
-pub(crate) fn matches_with_global_jumps(
-    lines: &[String],
-    ours: &[u8],
-    unbound: &[&str],
-) -> Option<bool> {
+pub fn matches_with_global_jumps(lines: &[String], ours: &[u8], unbound: &[&str]) -> Option<bool> {
     matches_with_global_jumps_at(lines, ours, unbound, 0)
 }
 
 /// Compares a module instruction at its real code-section offset, preserving erts' alignment.
-pub(crate) fn matches_with_global_jumps_at(
+pub fn matches_with_global_jumps_at(
     lines: &[String],
     ours: &[u8],
     unbound: &[&str],
@@ -1243,7 +1300,7 @@ pub(crate) fn matches_with_global_jumps_at(
 }
 
 /// First unmasked byte that differs from erts' dump (`Some(None)` if the snippet matches).
-pub(crate) fn first_mismatch_with_global_jumps_at(
+pub fn first_mismatch_with_global_jumps_at(
     lines: &[String],
     ours: &[u8],
     unbound: &[&str],
@@ -1465,6 +1522,7 @@ fn dump_first_mismatch(
 }
 
 /// True when any `.asm` in the erts dump directory contains a `[rbx±disp]` operand.
+#[cfg(test)]
 fn dump_has_rbx_disp(disp: i32) -> bool {
     let Some(dir) = dump_dir() else {
         return false;
@@ -1556,6 +1614,193 @@ fn scheduler_register_displacements_match_erts_dump() {
             "erl_scan.asm / dump dir should address f_reg_array at [rbx+{f0}] (or f[8])"
         );
     }
+}
+
+/// A dummy function pointer that stands in for a BIF or NIF body in an emitted snippet.
+pub const TEST_FUNCTION_POINTER: usize = 0x1234_5678_9abc_def0;
+/// A dummy export pointer that stands in for an `Export *` in an emitted snippet.
+pub const TEST_EXPORT_POINTER: usize = 0x2345_6789_abcd_ef01;
+
+/// The instruction blocks of a whole dump, `# <print name>` each with its lines.
+pub fn full_dump_blocks(dump: &str) -> Vec<(String, Vec<String>)> {
+    let is_header = |line: &str| {
+        line.strip_prefix("# ").is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+    };
+    let mut blocks = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    for line in dump.lines() {
+        if line.starts_with("global::") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            continue;
+        }
+        if is_header(line) {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            current = Some((line[2..].to_owned(), Vec::new()));
+        } else if let Some((_, lines)) = current.as_mut()
+            && !line.starts_with('#')
+        {
+            lines.push(line.trim().to_owned());
+        }
+    }
+    blocks.extend(current);
+    blocks
+}
+
+/// The code lines of one dumped instruction block, as GNU `as` reads them at `code_offset`.
+pub fn module_code_lines(lines: &[String], op_name: &str, code_offset: usize) -> Vec<String> {
+    let mut in_code = true;
+    let mut result = lines
+        .iter()
+        .filter_map(|line| {
+            if line.starts_with(".section .rodata") {
+                in_code = false;
+                return None;
+            }
+            if line.starts_with(".section .text") {
+                in_code = true;
+                return None;
+            }
+            if !in_code {
+                return None;
+            }
+            let line = if let Some((prefix, address)) = line.split_once("ptr [") {
+                let address = address.trim_end_matches(']');
+                if address.starts_with('L')
+                    || address.starts_with("label_")
+                    || address.contains('/')
+                {
+                    format!("{prefix}ptr [rip + 0]")
+                } else {
+                    erts_to_arinsal(line)
+                }
+            } else {
+                erts_to_arinsal(line)
+            };
+            let line = line
+                .strip_prefix("align ")
+                .map(|alignment| format!(".balign {alignment}"))
+                .unwrap_or(line);
+            let line = line
+                .strip_prefix(".dq ")
+                .map(|value| format!(".quad {value}"))
+                .unwrap_or(line);
+            let line = if let Some((op, value)) = line.split_once(", ")
+                && op.starts_with("mov ")
+                && value
+                    .parse::<u64>()
+                    .is_ok_and(|value| (1 << 32..1 << 47).contains(&value))
+            {
+                let register = op.trim_start_matches("mov ");
+                let pointer = if (op_name.starts_with("call_light_bif") || op_name == "send")
+                    && register == "rcx"
+                {
+                    TEST_EXPORT_POINTER
+                } else if op_name == "i_call_on_load_function" && register == "rcx" {
+                    std::ptr::from_ref(&crate::x86::instr_bif::CALL_ON_LOAD_MFA) as usize
+                } else {
+                    TEST_FUNCTION_POINTER
+                };
+                format!("{op}, {pointer}")
+            } else {
+                line
+            };
+            Some(line)
+        })
+        .collect::<Vec<_>>();
+    let Some((align_at, alignment)) = result.iter().enumerate().find_map(|(index, line)| {
+        line.strip_prefix(".balign ")
+            .and_then(|alignment| alignment.parse::<usize>().ok())
+            .map(|alignment| (index, alignment))
+    }) else {
+        return result;
+    };
+    if result[..align_at].iter().any(|line| !line.ends_with(':')) {
+        return result;
+    }
+    let pad = (alignment - code_offset % alignment) % alignment;
+    if pad == 0 {
+        result.remove(align_at);
+        return result;
+    }
+    let nops: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0f, 0x1f, 0x00],
+        &[0x0f, 0x1f, 0x40, 0x00],
+        &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    let mut bytes = Vec::new();
+    let mut remaining = pad;
+    while remaining > 0 {
+        let count = remaining.min(nops.len());
+        bytes.extend_from_slice(nops[count - 1]);
+        remaining -= count;
+    }
+    result[align_at] = format!(
+        ".byte {}",
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:#04x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    result
+}
+
+/// Compiles `modules` (name, source, extra `erlc` flags) and loads them into
+/// `erl +D +JDdump true` (the debugger with line breakpoints on), returning erts' dump of
+/// each; `None` (the test is skipped) without `erlc`/`erl`.
+pub fn erts_dump_of(modules: &[(&str, &str, &[&str])]) -> Option<Vec<String>> {
+    let dir = std::env::temp_dir().join(format!("arinsal-x86-meta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut loads = String::from("code:add_patha(\".\"), ");
+    for (name, source, flags) in modules {
+        std::fs::write(dir.join(format!("{name}.erl")), source).unwrap();
+        let compiled = Command::new("timeout")
+            .args(["60", "erlc"])
+            .args(*flags)
+            .arg(format!("{name}.erl"))
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !compiled {
+            eprintln!("skipping: erlc failed or is not available");
+            return None;
+        }
+        loads.push_str(&format!("{{module, _}} = code:load_file({name}), "));
+    }
+    // A one-shot node: `halt()` ends it once the modules are loaded and dumped.
+    let dumped = Command::new("timeout")
+        .args(["60", "erl", "+D", "+JDdump", "true", "-noshell", "-eval"])
+        .arg(format!("{loads}halt()."))
+        .current_dir(&dir)
+        .status()
+        .is_ok_and(|status| status.success());
+    let dumps = modules
+        .iter()
+        .map(|(name, _, _)| {
+            let bytes = std::fs::read(dir.join(format!("{name}.asm"))).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect::<Option<Vec<_>>>();
+    let _ = std::fs::remove_dir_all(&dir);
+    if !dumped || dumps.is_none() {
+        eprintln!("skipping: erl +JDdump failed or is not available");
+    }
+    dumps.filter(|_| dumped)
 }
 
 #[cfg(test)]

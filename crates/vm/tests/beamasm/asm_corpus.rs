@@ -90,8 +90,9 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
         let beam = arinsal_beamops::disasm::read(&bytes)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         match compile_module(&bytes, global_assembler()) {
-            Ok(compiled) => {
-                native_count += compiled.functions.len();
+            Ok((mut stp, _code)) => {
+                native_count += stp.beam.code.function_count as usize;
+                arinsal_beamjit::beamasm_delete_assembler(&mut stp);
             }
             Err(error) => {
                 *reason_counts
@@ -156,11 +157,12 @@ fn extended_x_fixtures_compile_with_beamasm() {
     let _node = crate::common::node();
     for (file, module) in modules {
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
-        let compiled = compile_module(&bytes, global_assembler()).unwrap();
+        let (mut stp, _code) = compile_module(&bytes, global_assembler()).unwrap();
         assert!(
-            !compiled.functions.is_empty(),
+            stp.beam.code.function_count > 0,
             "{file}: no native functions"
         );
+        arinsal_beamjit::beamasm_delete_assembler(&mut stp);
     }
 }
 
@@ -215,24 +217,23 @@ fn beamasm_compile_time_per_module() {
             allocation_samples.push(allocation_stats.allocations + allocation_stats.reallocations);
         }
         // The layout must not change with a faster compiler: hash the entry offsets.
-        if let Ok(compiled) = compiled {
+        if let Ok((mut stp, code)) = compiled {
             use std::hash::{Hash, Hasher};
-            let base = compiled
-                .native
-                .entries
-                .values()
-                .map(|ptr| *ptr as usize)
-                .min()
-                .unwrap_or(0);
-            let mut offsets: Vec<_> = compiled
-                .native
-                .entries
+            let ba = arinsal_beamjit::beamasm_ba(&stp).expect("stp->ba");
+            let base = code.as_ptr() as usize;
+            let mut offsets: Vec<_> = ba
+                .functions()
                 .iter()
-                .map(|(label, ptr)| (*label, *ptr as usize - base))
+                .map(|&label| {
+                    let ci = arinsal_beamjit::beamasm_get_code(ba, label).expect("function label");
+                    (label, ci - base)
+                })
                 .collect();
             offsets.sort();
             offsets.hash(&mut layout_hash);
-            compiled.functions.len().hash(&mut layout_hash);
+            let name = arinsal_term::global_atoms()
+                .text(stp.beam.module_atom())
+                .unwrap_or_default();
             if let Some(dump) = std::env::var_os("ARINSAL_BENCH_DUMP") {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new()
@@ -240,13 +241,7 @@ fn beamasm_compile_time_per_module() {
                     .append(true)
                     .open(dump)
                     .unwrap();
-                writeln!(
-                    file,
-                    "MOD {} total={}",
-                    compiled.name,
-                    compiled.native.memory.capacity()
-                )
-                .unwrap();
+                writeln!(file, "MOD {name} total={}", code.capacity()).unwrap();
                 for (label, offset) in &offsets {
                     writeln!(file, "{label} {offset}").unwrap();
                 }
@@ -254,13 +249,9 @@ fn beamasm_compile_time_per_module() {
             if std::env::var_os("ARINSAL_BENCH_PRINT").is_some() {
                 let mut one = std::collections::hash_map::DefaultHasher::new();
                 offsets.hash(&mut one);
-                println!(
-                    "MOD {} {:x} fns={}",
-                    compiled.name,
-                    one.finish(),
-                    compiled.functions.len()
-                );
+                println!("MOD {name} {:x} fns={}", one.finish(), offsets.len());
             }
+            arinsal_beamjit::beamasm_delete_assembler(&mut stp);
         }
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());

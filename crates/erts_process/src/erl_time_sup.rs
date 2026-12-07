@@ -436,6 +436,25 @@ pub fn get_now_micros() -> i64 {
         .unwrap_or_else(|| crate::raw::erl_time_sup::get_now_micros(None))
 }
 
+/// `sys_get_cputime`: the CPU time of the calling thread.
+// Port of erts/emulator/sys/unix/erl_unix_sys.h (sys_get_cputime with
+// HAVE_CLOCK_GETTIME_CPU_TIME), OTP-29.1.1.
+pub fn sys_get_cputime() -> rustix::time::Timespec {
+    rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime)
+}
+
+/// `erts_get_now_cpu(&megasec, &sec, &microsec)` (`enif_cpu_time`, CPU trace timestamps).
+// Port of erts/emulator/beam/erl_time_sup.c (erts_get_now_cpu), OTP-29.1.1.
+pub fn erts_get_now_cpu() -> (i64, i64, i64) {
+    let tp = sys_get_cputime();
+    let seconds = tp.tv_sec;
+    (
+        (seconds / 1_000_000) % 1_000_000,
+        seconds % 1_000_000,
+        tp.tv_nsec / 1000,
+    )
+}
+
 /// Native API monotonic time (`enif_monotonic_time` / `erl_drv_monotonic_time`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_napi_monotonic_time`), OTP-29.1.1.
 pub fn erts_napi_monotonic_time(time_unit: i32) -> i64 {

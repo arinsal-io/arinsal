@@ -1,4 +1,4 @@
-%% Test-harness carrier of Vm::eval_scheduled / spawn_entry: the host evaluates
+%% Test-harness carrier of Vm::eval_scheduled (tests/common/eval_carrier.rs): the host evaluates
 %% M:F(Args) in an ordinary process of the booted node and gets the result as
 %% external term format over a {fd,R,W} port, as arinsal_difftest::RefErl talks
 %% to a real erl node. Started by init's `-run arinsal_eval_carrier start R W`.
@@ -45,10 +45,7 @@ loop(Port, Pending) ->
 eval(Carrier, M, F, Args) ->
     Result =
         try apply(M, F, Args) of
-            Value ->
-                [{total_heap_size, Heap}, {garbage_collection, Gc}] =
-                    process_info(self(), [total_heap_size, garbage_collection]),
-                {ok, Value, Heap, proplists:get_value(minor_gcs, Gc, 0)}
+            Value -> {ok, Value}
         catch
             Class:Reason:Stack -> {Class, Reason, own_frames(Stack)}
         end,

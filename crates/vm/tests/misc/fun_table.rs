@@ -1,7 +1,7 @@
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, exact_eq, from_owned, global_atoms, phash2};
-use arinsal_vm::Vm;
 use similar_asserts::assert_eq;
 use std::sync::{Arc, Barrier};
 

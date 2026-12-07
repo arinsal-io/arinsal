@@ -16,15 +16,6 @@ pub fn run(
     run_with_debugger_flags(root, boot_args, workers, false, true, None, &[])
 }
 
-/// Creates the eval carrier's pipes and returns the boot arguments that start it on the node
-/// (`-pa <code_dir> -run arinsal_eval_carrier start R W`, `code_dir` holding
-/// `arinsal_eval_carrier.beam`): an embedder appends them to the command line before
-/// [`erl_start`], and [`Vm::eval_scheduled`] then evaluates in processes of the node and
-/// receives results over that port. Callable once per OS process.
-pub fn eval_carrier_args(code_dir: &Path) -> Result<Vec<String>, VmError> {
-    crate::process::eval_carrier_args(code_dir)
-}
-
 /// [`run`] with the emulator's debugger startup flags.
 // Port of erts/emulator/beam/erl_init.c:1295-2617 (erl_start ending in
 // `erts_sys_main_thread()`), OTP-29.1.1.
@@ -318,14 +309,6 @@ pub(crate) fn erl_init_atoms() -> Result<(), VmError> {
         .map_err(|error| VmError::Load(format!("cannot intern erl_init atom: {error:?}")))
 }
 
-/// Insert `+S N:N` into a test-node argv when [`crate::Vm::request_eval_plus_s`] ran first,
-/// the same way `peer_eval(&["+S", "N:N"], …)` and the CLI pass scheduler counts.
-pub fn apply_eval_plus_s_argv(argv: &mut Vec<String>) {
-    if let Some(n) = crate::Vm::requested_eval_plus_s() {
-        argv.splice(1..1, ["+S".to_owned(), format!("{n}:{n}")]);
-    }
-}
-
 /// Scheduler threads for a parsed launch, as the CLI resolves `+S`.
 // Port of erts/emulator/beam/erl_init.c (`+S` / default CPU count), OTP-29.1.1.
 pub fn workers_from_emulator_flags(flags: &arinsal_args::EmulatorFlags) -> usize {
@@ -403,6 +386,7 @@ pub(crate) fn test_init_atoms() {
         early_init_thread_topology(1);
         arinsal_term::init_global_literals();
         arinsal_term::init_atom_table();
+        arinsal_alloc::magic_ref::init_magic_ref_tables(1);
     });
 }
 
@@ -438,8 +422,9 @@ pub(crate) fn init_test_node() {
 /// returned once `init:get_status()` is `{started, started}`: erts has no bare VM to evaluate
 /// in. Each test runs in its own OS process (nextest), so every test gets a fresh node.
 #[cfg(test)]
-pub(crate) fn test_node() -> std::sync::MutexGuard<'static, Vm> {
-    static NODE: std::sync::OnceLock<std::sync::Mutex<Vm>> = std::sync::OnceLock::new();
+pub(crate) fn test_node() -> std::sync::MutexGuard<'static, crate::eval_carrier::Vm> {
+    use crate::eval_carrier::{Vm as TestNode, apply_eval_plus_s_argv, eval_carrier_args};
+    static NODE: std::sync::OnceLock<std::sync::Mutex<TestNode>> = std::sync::OnceLock::new();
     NODE.get_or_init(|| {
         let root = arinsal_difftest::reference::otp_root().expect("OTP root (erl on PATH)");
         let bindir = test_bindir();
@@ -461,16 +446,18 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, Vm> {
         ];
         arinsal_args::configure_emulator_flags(launch.emulator.clone());
         let workers = workers_from_emulator_flags(&launch.emulator);
-        let mut vm = erl_start(
-            Path::new(&launch.root_dir),
-            &launch.boot_args,
-            workers,
-            false,
-            true,
-            None,
-            &initial_env,
-        )
-        .expect("start test node");
+        let mut vm = TestNode::new(
+            erl_start(
+                Path::new(&launch.root_dir),
+                &launch.boot_args,
+                workers,
+                false,
+                true,
+                None,
+                &initial_env,
+            )
+            .expect("start test node"),
+        );
         let init = Term::atom(global_atoms().intern("init").expect("intern init"));
         for _ in 0..12_000 {
             // `init:get_status/0` calls the registered `init`, which `init:boot/1` registers first.

@@ -11,38 +11,13 @@ mod raw;
 
 use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
 pub(crate) use arinsal_external::external_dec_term::B2tState;
-use arinsal_external::external_dec_term::{B2tDecodeContext, DecCtx, DecFlags, WordPtr, dec_term};
+use arinsal_external::external_dec_term::{
+    B2tDecodeContext, DecCtx, DecFlags, WordPtr, erts_decode_ext,
+};
 use arinsal_term::dist_ext::B2tValidation;
 use arinsal_term::{HeapFactory, MAX_SMALL, ProcessHeap, Term, TermError, atoms};
 use flate2::{Decompress, FlushDecompress, Status};
 use raw::ExtTermData;
-
-/// Size a driver reply and retain the validated ETF body for `erts_decode_ext`.
-// Port of erts/emulator/beam/external.c:1252 (erts_decode_ext_size), OTP-29.1.1.
-pub(crate) fn erts_decode_ext_size(bytes: &[u8]) -> Option<(usize, ValidatedBytes<'_>)> {
-    let body = bytes.strip_prefix(&[131])?;
-    let mut state = B2tSizeState::default();
-    let mut reds = i64::MAX;
-    let words = decoded_size(body, &mut state, &mut reds).ok()??;
-    Some((words, ValidatedBytes::of(state.validation, body)?))
-}
-
-/// Decode a sized driver reply on the supplied heap factory.
-// Port of erts/emulator/beam/external.c:1313 (erts_decode_ext), OTP-29.1.1.
-pub(crate) fn erts_decode_ext<H: arinsal_term::HeapAlloc + ?Sized>(
-    heap: &mut arinsal_term::HeapReservation<'_, H>,
-    body: ValidatedBytes<'_>,
-) -> Option<Term> {
-    let mut result = 0;
-    let mut flags = DecFlags {
-        safe: false,
-        internal_nc: false,
-        attab: None,
-        binp: None,
-    };
-    dec_term(heap, body, 0, WordPtr::from_word(&mut result), &mut flags).ok()??;
-    Some(arinsal_term::raw::term_from_bits(result))
-}
 
 /// `ErtsBinary2TermState` for one validated `ERL_DRV_EXT2TERM` operand.
 pub(crate) struct ErtsBinary2TermState<'a> {

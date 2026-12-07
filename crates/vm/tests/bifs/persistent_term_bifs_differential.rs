@@ -1,7 +1,7 @@
+use crate::common::EvalError;
 use arinsal_difftest::{CallOptions, CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(persistent_term_bifs_differential).
@@ -205,7 +205,7 @@ measured(Fun) ->
     {Value, After - Before}.
 "#;
 
-fn local(vm: &mut arinsal_vm::Vm, function: &str, args: &[OwnedTerm]) -> CallResult {
+fn local(vm: &mut crate::common::Vm, function: &str, args: &[OwnedTerm]) -> CallResult {
     let mut heap = VecHeap::new();
     let terms: Vec<_> = args
         .iter()
@@ -213,7 +213,7 @@ fn local(vm: &mut arinsal_vm::Vm, function: &str, args: &[OwnedTerm]) -> CallRes
         .collect();
     match vm.eval_scheduled("persistent_term_bifs_differential", function, &terms, 1) {
         Ok(value) => CallResult::Ok(value.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),
@@ -304,7 +304,7 @@ fn persistent_term_large_table_traps_and_charges_reductions_like_erts() {
     let CallResult::Ok(OwnedTerm::Tuple(expected)) = &expected else {
         panic!("OTP persistent-term copy fixture failed: {expected:?}");
     };
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
@@ -471,7 +471,7 @@ fn persistent_term_bifs_advance_make_ref_like_otp() {
         .expect("compile fixture");
     reference.load(module, &beam).expect("load reference");
     let expected = reference.call(module, "ref_numbers", &[]);
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     similar_asserts::assert_eq!(local(&mut vm, "ref_numbers", &[]), expected);

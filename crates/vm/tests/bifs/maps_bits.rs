@@ -1,7 +1,7 @@
+use crate::common::{EvalError, Vm};
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned, to_owned};
-use arinsal_vm::{Vm, VmError};
 
 fn compare_call(vm: &mut Vm, reference: &RefErl, name: &str, arg: i64) {
     let input = OwnedTerm::Int(arg);
@@ -152,7 +152,7 @@ fn map_and_bit_error_reasons_match_otp_for_immediate_terms() {
             .err()
             .unwrap();
         // The structured reason must equal erts' reason term exactly.
-        let VmError::Raised(raised) = error else {
+        let EvalError::Raised(raised) = error else {
             panic!("expected a raised exception: {error:?}");
         };
         similar_asserts::assert_eq!(raised.reason, expected_reason, "{name}");
@@ -169,7 +169,7 @@ fn map_and_bit_error_reasons_match_otp_for_immediate_terms() {
         )
         .err()
         .unwrap();
-    let VmError::Raised(raised) = error else {
+    let EvalError::Raised(raised) = error else {
         panic!("expected a raised exception: {error:?}");
     };
     similar_asserts::assert_eq!(raised.reason, OwnedTerm::Atom("badarg".into()));

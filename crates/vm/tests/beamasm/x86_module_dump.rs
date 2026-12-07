@@ -1,13 +1,13 @@
 //! Whole-module byte comparison of x86 BeamAsm output with erts 29.1.1 `erl +JDdump true`.
 //!
-//! Assembles each boot module through `arinsal_beamops::load_code` and `beamasm_emit!` (the
-//! same `beam_load_emit_op` / `beamasm_emit` path as `beamasm_integration/x86.rs`) and
-//! compares erts' dump function by function. Address-dependent bytes are normalised:
+//! Loads each boot module on this node through the real loader (`load_code` with the
+//! transformation engine and the node's `beam_load_emit_op`, `x86_load_spans`) and compares
+//! erts' dump function by function. Address-dependent bytes are normalised:
 //!
 //! * absolute immediates for **atoms** (tag `0x0b`: `mov`/`cmp` immediates and 8-byte `.db`
 //!   MFA words; index bits vary, tag bits compared)
 //! * absolute immediates for **literals/exports/BIF/NIF pointers** (`>= 1<<32`: `mov`
-//!   immediates and `.dq`/`.quad`; includes dummy test pointers above `1<<47`)
+//!   immediates and `.dq`/`.quad`; the NIF stub keeps dummy pointers above `1<<47`)
 //! * **rel32 to runtime symbols** (`call`/`jmp` with a numeric target; asmjit's 6-byte
 //!   `REX call/jmp rel32`), `global::` fragment displacements, and rel32 to code labels
 //!   not bound in the function (`L*`, `label_*`, MFA `foo/3`)
@@ -20,26 +20,20 @@
 //! (`beamasm_emit_call_nif`). A dump whose only function is `call_nif` is compared against
 //! that stub, not the original `.beam`.
 
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use arinsal_beam::BeamFile;
-use arinsal_beamops::{
-    BeamOpArg, OpSink, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
+use arinsal_beamasm::beam_asm_module::BeamModuleAssembler;
+use arinsal_beamasm::common::args::ArgVal;
+use arinsal_beamasm::jdump::{
+    DumpFunction, TEST_FUNCTION_POINTER, asmjit_align_nop_bytes, dump_functions,
+    erts_boot_atom_names, erts_dump, erts_dump_boot_args, erts_to_arinsal,
+    first_mismatch_with_global_jumps_at, gnu_as, parse_align_directive,
 };
 use arinsal_term::{Term, global_atoms};
 
-use super::beam_asm::AsmError;
-use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
-use super::beam_asm_module::BeamModuleAssembler;
-use super::jdump::{
-    DumpFunction, asmjit_align_nop_bytes, dump_functions, erts_boot_atom_names, erts_dump,
-    erts_to_arinsal, first_mismatch_with_global_jumps_at, gnu_as, parse_align_directive,
-};
-use crate::common::args::{ArgVal, REG_MASK};
-use crate::common::types::ArgType;
+use crate::x86_load_spans::OpSpan;
 
 const BOOT_MODULES: &[&str] = &[
     "erts_internal",
@@ -58,10 +52,6 @@ const BOOT_MODULES: &[&str] = &[
 
 /// stdlib/kernel modules beyond the boot set, dumped from the same `+JDdump` node.
 const EXTRA_MODULES: &[&str] = &["compile", "gen_statem", "ets"];
-
-const NIL: u64 = 0x3b;
-const TEST_FUNCTION_POINTER: usize = 0x1234_5678_9abc_def0;
-const TEST_EXPORT_POINTER: usize = 0x2345_6789_abcd_ef01;
 
 fn otp_root() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -106,59 +96,36 @@ fn otp_beam(module: &str) -> Option<PathBuf> {
     None
 }
 
-fn make_small(value: i64) -> u64 {
-    ((value as u64) << 4) | 0xf
-}
-
-fn word(operand: BeamOpArg, sign: char) -> Result<u64, String> {
-    if operand.ty == TAG_U {
-        Ok(operand.val)
-    } else {
-        Err(format!("bad tag {} for '{sign}'; expected u", operand.ty))
-    }
-}
-
-fn register(beam: &BeamFile, operand: BeamOpArg) -> Result<ArgVal, String> {
-    if operand.ty != TAG_X && operand.ty != TAG_Y {
-        return Err(format!("{operand:?} is not a register"));
-    }
-    let index = operand.reg_index();
-    let type_index = operand.reg_type();
-    if type_index != 0 && beam.types.fallback == 0 && (type_index as usize) >= beam.types.count() {
-        return Err(format!(
-            "type index {type_index} out of range ({} entries)",
-            beam.types.count()
-        ));
-    }
-    if index > REG_MASK {
-        return Err(format!("register {index} out of range"));
-    }
-    Ok(if operand.ty == TAG_X {
-        ArgVal::X(operand.val as u32)
-    } else {
-        ArgVal::Y(operand.val as u32)
-    })
-}
-
 fn atom_word(index: u32) -> u64 {
     Term::atom(arinsal_term::Atom(index)).word()
 }
 
-/// Interns every atom of the `erl +JDdump true` process that produced [`erts_dump`], in
-/// index order. `i_get_hash` embeds `atom_val` unmasked and `erts_internal_hash` of an
-/// atom is `mix64` of the tagged word, so a second `erl` boot's table does not match.
+/// Interns the atoms of the `erl +JDdump true` process that produced [`erts_dump`] which this
+/// node has not created, at erts' indices. `i_get_hash` embeds `atom_val` unmasked,
+/// `erts_internal_hash` of an atom is `mix64` of the tagged word and `i_select_val` tables are
+/// sorted by atom word, so the comparison needs erts' table: the node boots with the same boot
+/// script ([`erts_dump_boot_args`]), which fixes the order of every boot atom, and its table
+/// must equal erts' up to its length.
 fn intern_erts_boot_atoms(_modules: &[&str]) {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(intern_erts_boot_atoms_once);
 }
 
 fn intern_erts_boot_atoms_once() {
-    let Some(names) = erts_boot_atom_names() else {
-        eprintln!("erts boot-atom dump missing (no `erl +JDdump true` atoms.bin)");
-        return;
-    };
+    let names = erts_boot_atom_names().expect("`erl +JDdump true` atoms.bin");
     let table = global_atoms();
     let start = table.len();
+    let differing = (0..start.min(names.len()))
+        .filter(|&at| table.text(arinsal_term::Atom(at as u32)) != Some(names[at].as_str()))
+        .collect::<Vec<_>>();
+    if let Some(&first) = differing.first() {
+        panic!(
+            "{} of the node's {start} atoms differ from erts' booted with the same script; first at {first}: {:?} vs erts {:?}",
+            differing.len(),
+            table.text(arinsal_term::Atom(first as u32)),
+            names[first]
+        );
+    }
     if start > names.len() {
         eprintln!(
             "erts boot-atom dump has {} names, table already {}",
@@ -198,168 +165,6 @@ fn intern_erts_boot_atoms_once() {
     );
 }
 
-fn module_types(beam: &BeamFile) -> Vec<ArgType> {
-    use arinsal_beam::{BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND};
-    beam.types()
-        .iter()
-        .map(|entry| ArgType {
-            union_bits: entry.type_union as u16,
-            min: (entry.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(entry.min),
-            max: (entry.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(entry.max),
-            unit: if entry.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
-                u16::from(entry.size_unit)
-            } else {
-                1
-            },
-        })
-        .collect()
-}
-
-fn global_assembler() -> (BeamGlobalAssembler, arinsal_x64::exec::CodeMemory) {
-    let mut ga =
-        BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64)
-            .unwrap();
-    for label in GLOBAL_LABELS {
-        let label_id = ga.label(label);
-        if ga.asm.a.label_location(label_id).is_none() {
-            ga.asm.align_code(8).unwrap();
-            ga.asm.bind(label_id).unwrap();
-            ga.asm.emit(|e| e.ud2()).unwrap();
-        }
-    }
-    let memory = ga.codegen().unwrap();
-    (ga, memory)
-}
-
-/// `beam_load_emit_op` for this module: dummy BIF/export pointers, real literal terms.
-fn massage(beam: &BeamFile, sign: &str, operands: &[BeamOpArg]) -> Result<Vec<ArgVal>, String> {
-    let mut args = Vec::new();
-    let mut rest = operands.iter();
-    for letter in sign.chars() {
-        let curr = *rest
-            .next()
-            .ok_or_else(|| format!("operand '{letter}' missing"))?;
-        args.push(match (letter, curr.ty) {
-            ('n', TAG_N) => ArgVal::Immediate(NIL),
-            ('x' | 'd' | 'S' | 's', TAG_X) | ('y' | 'd' | 'S' | 's', TAG_Y) => {
-                register(beam, curr)?
-            }
-            ('a' | 'c' | 's', TAG_A) => ArgVal::Immediate(atom_word(curr.val as u32)),
-            ('c' | 's', TAG_I) => ArgVal::Immediate(make_small(curr.val as i64)),
-            ('c' | 's', TAG_N) => ArgVal::Immediate(NIL),
-            ('c' | 's' | 'q', TAG_Q) => ArgVal::Literal(curr.val as i64),
-            ('t' | 'I' | 'W', _) => ArgVal::Word(word(curr, letter)?),
-            ('A', _) => ArgVal::Word(word(curr, letter)? << 6),
-            ('f' | 'j', TAG_F) => ArgVal::Label(curr.val as u32),
-            ('j', TAG_P) => ArgVal::Label(0),
-            ('L', _) => ArgVal::Label(
-                u32::try_from(word(curr, letter)?).map_err(|_| "label number overflow")?,
-            ),
-            ('e', _) => {
-                let index = word(curr, letter)?;
-                if index >= beam.imports.count() as u64 {
-                    return Err(format!("invalid import table index {index}"));
-                }
-                ArgVal::Export(index as u32)
-            }
-            ('b', _) => {
-                let index = word(curr, letter)?;
-                if index >= beam.imports.count() as u64 {
-                    return Err(format!("invalid import table index {index}"));
-                }
-                ArgVal::Word(TEST_FUNCTION_POINTER as u64)
-            }
-            ('P', _) => ArgVal::Word((word(curr, letter)? + 1) * 8),
-            ('l', TAG_L) => ArgVal::FReg((curr.val as u32) * 8),
-            ('F', _) => ArgVal::FunEntry(
-                u32::try_from(word(curr, letter)?).map_err(|_| "lambda index overflow")?,
-            ),
-            ('H', TAG_F) => ArgVal::Catch(curr.val as u32),
-            ('M', _) => ArgVal::BytePtr(word(curr, letter)?),
-            ('i', TAG_I | TAG_U) => ArgVal::Immediate(curr.val),
-            ('i', TAG_A) => ArgVal::Immediate(atom_word(curr.val as u32)),
-            (letter, other) => return Err(format!("bad tag {other} for '{letter}'")),
-        });
-    }
-    for &curr in rest {
-        args.push(match curr.ty {
-            TAG_I => ArgVal::Immediate(make_small(curr.val as i64)),
-            TAG_N => ArgVal::Immediate(NIL),
-            TAG_A => ArgVal::Immediate(atom_word(curr.val as u32)),
-            TAG_U => ArgVal::Word(curr.val),
-            TAG_V => ArgVal::Immediate(curr.val),
-            TAG_F => ArgVal::Label(curr.val as u32),
-            TAG_X | TAG_Y => register(beam, curr)?,
-            TAG_Q => ArgVal::Literal(curr.val as i64),
-            other => return Err(format!("unsupported primitive type {other}")),
-        });
-    }
-    Ok(args)
-}
-
-struct OpSpan {
-    function: String,
-    name: &'static str,
-    code: Range<usize>,
-}
-
-struct Loader<'a> {
-    ba: &'a mut BeamModuleAssembler,
-    spans: Vec<OpSpan>,
-    function: String,
-}
-
-impl OpSink for Loader<'_> {
-    fn emit(
-        &mut self,
-        state: &mut arinsal_beamops::LoaderState,
-        _op: u16,
-        specific: u16,
-        operands: &[BeamOpArg],
-    ) -> Result<(), String> {
-        let info = arinsal_beamops::specific_op_info(specific).ok_or("no specific op")?;
-        let args = massage(state.beam(), info.sign, operands)?;
-        if info.name.starts_with("call_bif_mfa") {
-            self.ba.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
-        }
-        if info.name == "send" || info.name.starts_with("send_") {
-            self.ba
-                .set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
-        }
-        if info.name.starts_with("i_func_info") {
-            state.enter_function().map_err(String::from)?;
-            if let Some(name_op) = operands.get(2).filter(|op| op.ty == TAG_A)
-                && let Some(arity_op) = operands.get(3).filter(|op| op.ty == TAG_U)
-            {
-                let function = arinsal_term::global_atoms()
-                    .text(arinsal_term::Atom(name_op.val as u32))
-                    .unwrap_or("?");
-                let module = arinsal_term::global_atoms()
-                    .text(state.module_atom())
-                    .unwrap_or("?");
-                let arity = arity_op.val;
-                self.function = format!("{module}:{function}/{arity}");
-            }
-        } else if info.name == "nif_start" {
-            state.mark_nif().map_err(String::from)?;
-        } else if info.name == "int_code_end" {
-            state.check_function_count().map_err(String::from)?;
-        }
-        let start = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-        crate::common::raw::assemble_with_literals(self.ba, state.beam(), |ba| {
-            arinsal_beamops::beamasm_emit!(ba, usize::from(specific), &args)
-        })
-        .map_err(|error: AsmError| format!("{}: {error:?}", info.name))?;
-        let end = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-        self.spans.push(OpSpan {
-            function: self.function.clone(),
-            name: info.name,
-            code: start..end,
-        });
-        Ok(())
-    }
-}
-
 /// `+JDdump` of a NIF replacement stub (`beamasm_emit_call_nif`), not of the original module.
 /// erts writes that stub to the same `<module>.asm` as the module, overwriting it.
 fn dump_is_nif_stub(functions: &[DumpFunction]) -> bool {
@@ -372,10 +177,7 @@ fn dump_is_nif_stub(functions: &[DumpFunction]) -> bool {
 
 /// Assembles the NIF stub erts dumped: `aligned_label`, `i_func_info`, `aligned_label`,
 /// `i_breakpoint_trampoline`, `call_nif` (beam_jit_main.cpp:542-574 `beamasm_emit_call_nif`).
-fn assemble_nif_stub(
-    ga: &BeamGlobalAssembler,
-    dump_function: &DumpFunction,
-) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
+fn assemble_nif_stub(dump_function: &DumpFunction) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
     let (module_name, rest) = dump_function
         .name
         .split_once(':')
@@ -408,7 +210,8 @@ fn assemble_nif_stub(
             words.copy_from_slice(&parsed);
         }
     }
-    let mut ba = BeamModuleAssembler::with_fragment_addresses(3, ga.ptrs().to_vec());
+    let mut ba =
+        BeamModuleAssembler::with_fragment_addresses(3, arinsal_vm::erts_bga().bga.ptrs().to_vec());
     let mut spans = Vec::new();
     let mut push = |ba: &BeamModuleAssembler, name: &'static str, start: usize| {
         let end = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
@@ -416,6 +219,7 @@ fn assemble_nif_stub(
             function: dump_function.name.clone(),
             name,
             code: start..end,
+            data: 0..0,
         });
     };
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
@@ -451,38 +255,12 @@ fn assemble_nif_stub(
     Ok((code, spans))
 }
 
-fn assemble(
-    ga: &BeamGlobalAssembler,
-    module: &mut arinsal_beamops::disasm::Disassembly,
-) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
-    let (beam, bytes) = module.split_mut();
-    let mut ba = BeamModuleAssembler::new_module_with_module(
-        ga,
-        beam.code.label_count as u32,
-        beam.code.function_count as usize,
-        module_types(beam),
-        beam.lambdas.entries().iter().map(|lambda| {
-            (
-                lambda.index as u32,
-                lambda.label as u32,
-                lambda.num_free as u32,
-            )
-        }),
-        Some(beam.module_atom()),
-    )
-    .map_err(|error| format!("assembler: {error:?}"))?;
-    let mut loader = Loader {
-        ba: &mut ba,
-        spans: Vec::new(),
-        function: String::new(),
-    };
-    arinsal_beamops::LoaderState::read_outside_node(bytes, false)
-        .and_then(|mut stp| arinsal_beamops::load_code(&mut stp, bytes, &mut loader))
-        .map_err(|error| error.to_string())?;
-    let spans = std::mem::take(&mut loader.spans);
-    drop(loader);
-    let code = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
-    Ok((code, spans))
+/// The module loaded through the node's `load_code`: its text section and the code of each
+/// instruction.
+fn assemble(bytes: &[u8]) -> Result<(Vec<u8>, Vec<OpSpan>), String> {
+    let mut loaded = crate::x86_load_spans::load(bytes)?;
+    let code = loaded.code();
+    Ok((code, std::mem::take(&mut loaded.spans)))
 }
 
 fn function_dump_lines(ops: &[(String, Vec<String>)], starts: &[usize]) -> Vec<String> {
@@ -671,7 +449,7 @@ fn dump_uses_erts_catches(ops: &[(String, Vec<String>)]) -> bool {
         .any(|(_, lines)| lines.iter().any(|line| line.contains("[r13+256]")))
 }
 
-fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleReport {
+fn compare_module(module: &'static str) -> ModuleReport {
     let fail = |error: String| ModuleReport {
         module,
         equal: 0,
@@ -688,7 +466,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
     };
     let dump_functions = dump_functions(&dump);
     let (code, spans) = if dump_is_nif_stub(&dump_functions) {
-        match assemble_nif_stub(ga, &dump_functions[0]) {
+        match assemble_nif_stub(&dump_functions[0]) {
             Ok(assembled) => assembled,
             Err(error) => return fail(format!("nif stub: {error}")),
         }
@@ -700,11 +478,7 @@ fn compare_module(ga: &BeamGlobalAssembler, module: &'static str) -> ModuleRepor
             Ok(bytes) => bytes,
             Err(error) => return fail(format!("read {}: {error}", path.display())),
         };
-        let mut beam = match arinsal_beamops::disasm::read(&bytes) {
-            Ok(beam) => beam,
-            Err(error) => return fail(format!("parse: {error:?}")),
-        };
-        match assemble(ga, &mut beam) {
+        match assemble(&bytes) {
             Ok(assembled) => assembled,
             Err(error) => return fail(format!("assemble: {error}")),
         }
@@ -833,13 +607,15 @@ const MIN_EQUAL_FUNCTIONS: usize = 1658;
 
 #[test]
 fn boot_modules_match_erts_dump_function_by_function() {
-    crate::init_test_runtime();
+    // `erl` runs before this process's node starts: the node ignores SIGCHLD as erts does.
     let Some(_) = erts_dump("lists") else {
         eprintln!("skipping: `erl +JDdump true` unavailable");
         return;
     };
+    otp_root();
+    let boot = erts_dump_boot_args().expect("`erl +JDdump true` boot script");
+    let _node = crate::common::node_booted_with(&boot);
     intern_erts_boot_atoms(&[]);
-    let (ga, _global) = global_assembler();
     let mut counts = Vec::new();
     let mut diffs = Vec::new();
     let mut examples = Vec::new();
@@ -849,7 +625,7 @@ fn boot_modules_match_erts_dump_function_by_function() {
     let mut not_layout = 0usize;
     let mut not_layout_diffs = Vec::new();
     for module in BOOT_MODULES {
-        let report = compare_module(&ga, module);
+        let report = compare_module(module);
         if let Some(error) = &report.error {
             diffs.push(format!("{module}: {error}"));
             counts.push(format!("{module}: error"));
@@ -967,19 +743,37 @@ fn boot_modules_match_erts_dump_function_by_function() {
 
 #[test]
 fn extra_stdlib_modules_match_erts_dump_function_by_function() {
-    crate::init_test_runtime();
+    // `erl` runs before this process's node starts: the node ignores SIGCHLD as erts does.
     let Some(_) = erts_dump("compile") else {
         eprintln!("skipping: `erl +JDdump true` unavailable");
         return;
     };
+    otp_root();
+    let boot = erts_dump_boot_args().expect("`erl +JDdump true` boot script");
+    let _node = crate::common::node_booted_with(&boot);
+    {
+        let t = global_atoms();
+        let text = (0..t.len())
+            .map(|i| {
+                t.text(arinsal_term::Atom(i as u32))
+                    .unwrap_or("?")
+                    .to_owned()
+                    + "\n"
+            })
+            .collect::<String>();
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp/node_atoms.txt"),
+            text,
+        )
+        .unwrap();
+    }
     intern_erts_boot_atoms(&[]);
-    let (ga, _global) = global_assembler();
     let mut counts = Vec::new();
     let mut equal = 0usize;
     let mut total = 0usize;
     let mut diffs = Vec::new();
     for module in EXTRA_MODULES {
-        let report = compare_module(&ga, module);
+        let report = compare_module(module);
         if let Some(error) = &report.error {
             diffs.push(format!("{module}: {error}"));
             counts.push(format!("{module}: error ({error})"));

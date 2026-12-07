@@ -2,10 +2,10 @@
 //! re-arming after each port task) against OTP 29.1.1: many sockets, receive
 //! timers, `{active, once}` re-arming, accept bursts and descriptor reuse.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::Vm;
 
 fn source() -> &'static str {
     r#"

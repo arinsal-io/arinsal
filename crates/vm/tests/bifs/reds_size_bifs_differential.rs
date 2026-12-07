@@ -478,7 +478,7 @@ fn trapped_calls_return_what_otp_returns() {
 #[test]
 fn size_proportional_bifs_charge_and_yield_like_otp() {
     // Count schedule-ins on one worker on both nodes. The in-process node takes +S at boot.
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let reference =
         RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 is required for this test");
     let source = arinsal_difftest::scale_hang_limits(&source());

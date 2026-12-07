@@ -148,21 +148,11 @@ pub extern "C" fn enif_now_time(e: *mut ErlNifEnv) -> Term {
     ];
     terms::enif_make_tuple_from_array(e, parts.as_ptr(), 3)
 }
+// Port of erts/emulator/beam/erl_nif.c (enif_cpu_time), OTP-29.1.1.
 #[inline(never)]
 pub extern "C" fn enif_cpu_time(e: *mut ErlNifEnv) -> Term {
-    unsafe extern "C" {
-        fn arinsal_nif_cpu_micros() -> i64;
-    }
-    // SAFETY: the shim reads the OS process clock and owns no Rust state.
-    let micros = unsafe { arinsal_nif_cpu_micros() };
-    if micros < 0 {
-        return terms::enif_make_badarg(e);
-    }
-    let parts = [
-        Term::small(micros / 1_000_000_000).unwrap(),
-        Term::small((micros / 1_000_000) % 1000).unwrap(),
-        Term::small(micros % 1_000_000).unwrap(),
-    ];
+    let (mega, sec, micro) = arinsal_erts_process::erl_time_sup::erts_get_now_cpu();
+    let parts = [mega, sec, micro].map(Term::make_small);
     terms::enif_make_tuple_from_array(e, parts.as_ptr(), 3)
 }
 // Port of erts/emulator/beam/erl_bif_unique.c (enif_make_unique_integer via

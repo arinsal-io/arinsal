@@ -217,7 +217,13 @@ pub(crate) fn send_to_tracer_nif_raw(
         Term::small(crate::erts_get_scheduler_id() as i64).expect("scheduler ID is small")
     });
     let timestamp = if tracee_flags & super::TIMESTAMP != 0 {
-        Some(Term::atom(atoms::TIMESTAMP))
+        Some(Term::atom(
+            if crate::erl_trace::ERTS_CPU_TIMESTAMP.load(std::sync::atomic::Ordering::Relaxed) {
+                atoms::CPU_TIMESTAMP
+            } else {
+                atoms::TIMESTAMP
+            },
+        ))
     } else if tracee_flags & super::STRICT_MONOTONIC_TIMESTAMP != 0 {
         Some(Term::atom(atoms::STRICT_MONOTONIC))
     } else if tracee_flags & super::MONOTONIC_TIMESTAMP != 0 {

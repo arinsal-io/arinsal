@@ -3,9 +3,9 @@
 //! Miscellaneous OTP 29.1.1 BIFs whose state belongs to the VM process layer.
 
 use crate::natives::bif::erts_bif_prep_error;
-use arinsal_etf::OwnedTerm;
 use arinsal_term::message::{MessageHeap, NodeFragment};
-use arinsal_term::{HeapAlloc, Term, TermBuilder, atoms, to_owned};
+use arinsal_term::raw::Cons;
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, atoms};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Default)]
@@ -29,114 +29,107 @@ const PROFILE_TIMESTAMP_STRICT_MONOTONIC: u8 = 1 << 1;
 const PROFILE_TIMESTAMP_MONOTONIC: u8 = 1 << 2;
 static PROFILE_TIMESTAMP: AtomicU8 = AtomicU8::new(PROFILE_TIMESTAMP_NOW);
 
-/// `erts_system_profile_clear`.
-// Port of erts/emulator/beam/erl_trace.c (erts_system_profile_clear), OTP-29.1.1.
+/// `erts_system_profile_clear(NULL)`: the caller has thread progress blocked.
+// Port of erts/emulator/beam/erl_bif_trace.c (erts_system_profile_clear), OTP-29.1.1.
 pub(crate) fn system_profile_clear() {
-    crate::erl_trace::set_system_profile(None);
+    crate::erl_trace::erts_set_system_profile(Term::NIL);
     PROFILE_FLAGS.store(0, Ordering::Relaxed);
 }
 
 /// `system_profile_get`.
-// Port of erts/emulator/beam/erl_bif_trace.c:3725-3754 (system_profile_get), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_trace.c (system_profile_get), OTP-29.1.1.
 pub(crate) fn profile_get(p: &mut crate::CP<'_>) -> Term {
-    let Some(target) =
-        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
-    else {
+    let profile = crate::erl_trace::erts_get_system_profile();
+    if profile == Term::NIL {
         return Term::atom(atoms::UNDEFINED);
-    };
+    }
     let enabled = PROFILE_FLAGS.load(Ordering::Relaxed);
     let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    let mut builder = TermBuilder::new(&mut heap);
-    let mut flags = Term::NIL;
-    if enabled & PROFILE_RUNNABLE_PORTS != 0 {
-        flags = builder.cons(crate::atom_cache::put("runnable_ports"), flags);
+    let mut hp = TermBuilder::new(&mut heap);
+    let mut res = Term::NIL;
+    for (flag, name) in [
+        (PROFILE_RUNNABLE_PORTS, atoms::RUNNABLE_PORTS),
+        (PROFILE_RUNNABLE_PROCS, atoms::RUNNABLE_PROCS),
+        (PROFILE_SCHEDULER, atoms::SCHEDULER),
+        (PROFILE_EXCLUSIVE, atoms::EXCLUSIVE),
+    ] {
+        if enabled & flag != 0 {
+            res = hp.cons(Term::atom(name), res);
+        }
     }
-    if enabled & PROFILE_RUNNABLE_PROCS != 0 {
-        flags = builder.cons(crate::atom_cache::put("runnable_procs"), flags);
-    }
-    if enabled & PROFILE_SCHEDULER != 0 {
-        flags = builder.cons(crate::atom_cache::put("scheduler"), flags);
-    }
-    if enabled & PROFILE_EXCLUSIVE != 0 {
-        flags = builder.cons(crate::atom_cache::put("exclusive"), flags);
-    }
-    builder.tuple2(target, flags)
+    hp.tuple2(profile, res)
 }
 
-/// `system_profile_2` body: store the profiler and flags, return the previous setting.
-// Port of erts/emulator/beam/erl_bif_trace.c:3762-3842 (system_profile_2), OTP-29.1.1.
+/// `system_profile_2`: store the profiler and flags, return the previous setting. The profiler
+/// is a live local process or port.
+// Port of erts/emulator/beam/erl_bif_trace.c (system_profile_2: unlock MAIN,
+// erts_thr_progress_block, check the profiler, parse the flags, update system_profile, the
+// flags and the active_sched snapshot, erts_thr_progress_unblock, lock MAIN), OTP-29.1.1.
 pub(crate) fn profile_set(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
-    let (profiler, mut list) = (args[0], args[1]);
-    if profiler == Term::atom(atoms::UNDEFINED) || list == Term::NIL {
-        let previous = profile_get(p);
-        system_profile_clear();
-        return previous;
-    }
-    if !profiler.is_pid() && !profiler.is_port() {
+    let (profiler, list) = (args[0], args[1]);
+    let clear = profiler == Term::atom(atoms::UNDEFINED) || list == Term::NIL;
+    if !clear && list.classify() != TermKind::List {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     }
-    if arinsal_term::erl_iolist::iolist_cons(list).is_none() {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    }
-    let am_scheduler = crate::atom_cache::put("scheduler");
-    let am_runnable_procs = crate::atom_cache::put("runnable_procs");
-    let am_runnable_ports = crate::atom_cache::put("runnable_ports");
-    let am_exclusive = crate::atom_cache::put("exclusive");
-    let am_timestamp = crate::atom_cache::put("timestamp");
-    let am_monotonic_timestamp = crate::atom_cache::put("monotonic_timestamp");
-    let am_strict_monotonic_timestamp = crate::atom_cache::put("strict_monotonic_timestamp");
-    let mut enabled = 0u8;
-    let mut timestamp = Timestamp::Now;
-    while let Some((option, tail)) = arinsal_term::erl_iolist::iolist_cons(list) {
-        if option == am_scheduler {
-            enabled |= PROFILE_SCHEDULER;
-        } else if option == am_runnable_procs {
-            enabled |= PROFILE_RUNNABLE_PROCS;
-        } else if option == am_runnable_ports {
-            enabled |= PROFILE_RUNNABLE_PORTS;
-        } else if option == am_exclusive {
-            enabled |= PROFILE_EXCLUSIVE;
-        } else if option == am_timestamp {
-            timestamp = Timestamp::Now;
-        } else if option == am_monotonic_timestamp {
-            timestamp = Timestamp::Monotonic;
-        } else if option == am_strict_monotonic_timestamp {
-            timestamp = Timestamp::StrictMonotonic;
-        } else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        if clear {
+            let previous = profile_get(p);
+            crate::erts_thr_progress_block_with_main_released(esdp, system_profile_clear);
+            return previous;
         }
-        list = tail;
-    }
-    if list != Term::NIL {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    }
-    // Boundary with `crates/vm/src/erl_trace.rs` (`set_system_profile` still stores `OwnedTerm`).
-    let Ok(target) = to_owned(profiler) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    let previous = profile_get(p);
-    // Port of erts/emulator/beam/erl_bif_trace.c:3784-3837 (system_profile_2: unlock MAIN,
-    // erts_thr_progress_block, update system_profile + flags + active_sched snapshot,
-    // erts_thr_progress_unblock, lock MAIN), OTP-29.1.1.
-    let mut apply = Some(|| {
-        crate::erl_trace::set_system_profile(Some(target));
-        PROFILE_FLAGS.store(enabled, Ordering::Relaxed);
-        if enabled & PROFILE_SCHEDULER != 0 {
-            crate::erl_trace::erts_system_profile_setup_active_schedulers();
-        }
-        PROFILE_TIMESTAMP.store(timestamp_flag(timestamp), Ordering::Relaxed);
-    });
-    if crate::erts_get_scheduler_data(|esdp| {
+        let mut previous = None;
         crate::erts_thr_progress_block_with_main_released(esdp, || {
-            apply.take().expect("apply system_profile")();
+            let alive = if let Some(pid) = crate::Pid::from_term(profiler) {
+                crate::erts_proc_lookup(esdp, pid, |_| ()).is_some()
+            } else {
+                profiler.is_port()
+                    && crate::port::erts_port()
+                        .lookup(profiler, crate::drv::SFLGS_INVALID_LOOKUP, |_| ())
+                        .is_some()
+            };
+            if !alive {
+                return;
+            }
+            let Some((enabled, timestamp)) = profile_flags(list) else {
+                return;
+            };
+            previous = Some(profile_get(p));
+            crate::erl_trace::erts_set_system_profile(profiler);
+            PROFILE_FLAGS.store(enabled, Ordering::Relaxed);
+            if enabled & PROFILE_SCHEDULER != 0 {
+                crate::erl_trace::erts_system_profile_setup_active_schedulers();
+            }
+            PROFILE_TIMESTAMP.store(timestamp_flag(timestamp), Ordering::Relaxed);
         });
+        previous.unwrap_or_else(|| erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG))
     })
-    .is_none()
-        && let Some(apply) = apply.take()
-    {
-        apply();
+    .expect("system_profile runs on a scheduler")
+}
+
+/// The flags and the timestamp type of a `system_profile/2` option list.
+// Port of erts/emulator/beam/erl_bif_trace.c (system_profile_2: the option loop), OTP-29.1.1.
+fn profile_flags(mut list: Term) -> Option<(u8, Timestamp)> {
+    let mut enabled = 0;
+    let mut timestamp = Timestamp::Now;
+    while let Ok(cell) = Cons::try_from(list) {
+        match cell.head().as_atom()? {
+            atoms::RUNNABLE_PROCS => enabled |= PROFILE_RUNNABLE_PROCS,
+            atoms::RUNNABLE_PORTS => enabled |= PROFILE_RUNNABLE_PORTS,
+            atoms::EXCLUSIVE => enabled |= PROFILE_EXCLUSIVE,
+            atoms::SCHEDULER => enabled |= PROFILE_SCHEDULER,
+            atoms::TIMESTAMP => timestamp = Timestamp::Now,
+            atoms::STRICT_MONOTONIC_TIMESTAMP => timestamp = Timestamp::StrictMonotonic,
+            atoms::MONOTONIC_TIMESTAMP => timestamp = Timestamp::Monotonic,
+            _ => return None,
+        }
+        list = cell.tail();
     }
-    previous
+    (list == Term::NIL).then_some((enabled, timestamp))
+}
+
+/// Whether any of `erts_system_profile_flags` is set.
+pub(crate) fn profile_any_enabled() -> bool {
+    PROFILE_FLAGS.load(Ordering::Relaxed) != 0
 }
 
 /// Whether `system_profile` scheduler profiling is enabled (`erts_system_profile_flags.scheduler`).
@@ -153,19 +146,13 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool) {
     if !profile_scheduler_enabled() {
         return;
     }
-    let Some(target) =
-        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
-    else {
-        return;
-    };
     let ts_mode = profile_timestamp_mode();
     let am_profile = crate::atom_cache::put("profile");
     let am_scheduler = crate::atom_cache::put("scheduler");
     let state = crate::atom_cache::put(if active { "active" } else { "inactive" });
-    crate::erl_trace::enqueue_profile_scheduler(target, active, |active_schedulers| {
+    let mut bp = NodeFragment::new_message_buffer(7 + patch_ts_size(ts_mode) - 1);
+    crate::erl_trace::enqueue_profile_scheduler(active, |active_schedulers| {
         let ts = ProfileTimestamp::take(ts_mode);
-        let hsz = 7 + ts.heap_size();
-        let mut bp = NodeFragment::new_message_buffer(hsz);
         let msg = {
             let mut frag = bp.fragment_mut();
             let mut builder = TermBuilder::new(&mut frag);
@@ -181,7 +168,7 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool) {
                 ])
                 .expect("profile_scheduler tuple fits in message buffer")
         };
-        Some((msg, Some(MessageHeap::Node(bp))))
+        (msg, Some(MessageHeap::Node(bp)))
     });
 }
 
@@ -194,56 +181,27 @@ pub(crate) fn profile_ports_enabled() -> bool {
 
 // Port of erts/emulator/beam/erl_trace.c:2330-2353 (profile_runnable_port), OTP-29.1.1.
 pub(crate) fn profile_port_event(port_id: Term, active: bool) {
-    if PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PORTS == 0 {
+    if !profile_ports_enabled() {
         return;
     }
-    let Some(to) =
-        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
-    else {
-        return;
-    };
-    let ts = ProfileTimestamp::take(profile_timestamp_mode());
-    let hsz = 6 + ts.heap_size();
-    let mut bp = NodeFragment::new_message_buffer(hsz);
-    let msg = {
-        let mut frag = bp.fragment_mut();
-        let mut builder = TermBuilder::new(&mut frag);
-        let ts_term = ts.write(&mut builder);
-        builder.tuple5(
-            crate::atom_cache::put("profile"),
-            port_id,
-            crate::atom_cache::put(if active { "active" } else { "inactive" }),
-            Term::make_small(0),
-            ts_term,
-        )
-    };
-    crate::erl_trace::enqueue_sys_msg(
-        crate::erl_trace::SysMsgType::Sysprof,
-        // erts passes the port identifier as `from`; never the profiler process.
-        None,
-        to,
-        (msg, Some(MessageHeap::Node(bp))),
-    );
-}
-
-fn profile_target_term(profile: &OwnedTerm) -> Option<Term> {
-    let local_name = crate::node_tables::this_node().0;
-    match profile {
-        OwnedTerm::Pid {
-            node,
-            id,
-            serial,
-            creation,
-        } if *creation == 0 && (node == "nonode@nohost" || node == local_name) => {
-            Term::pid(*id, *serial)
-        }
-        OwnedTerm::Port { node, id, creation }
-            if *creation == 0 && (node == "nonode@nohost" || node == local_name) =>
-        {
-            Term::port(*id)
-        }
-        _ => None,
-    }
+    let ts_mode = profile_timestamp_mode();
+    let mut bp = NodeFragment::new_message_buffer(6 + patch_ts_size(ts_mode) - 1);
+    crate::erl_trace::enqueue_sysprof(port_id, || {
+        let ts = ProfileTimestamp::take(ts_mode);
+        let msg = {
+            let mut frag = bp.fragment_mut();
+            let mut builder = TermBuilder::new(&mut frag);
+            let ts_term = ts.write(&mut builder);
+            builder.tuple5(
+                Term::atom(atoms::PROFILE),
+                port_id,
+                crate::atom_cache::put(if active { "active" } else { "inactive" }),
+                Term::make_small(0),
+                ts_term,
+            )
+        };
+        (msg, Some(MessageHeap::Node(bp)))
+    });
 }
 
 /// Whether runnable-process profiling is enabled (`erlang:system_profile/2`).
@@ -282,43 +240,48 @@ pub(crate) fn profile_runnable_proc(
     } else {
         None
     };
-    delay.continue_();
-    let Some(pid_term) = id.to_term() else {
-        return;
-    };
-    let Some(target) =
-        crate::erl_trace::get_system_profile().and_then(|profile| profile_target_term(&profile))
-    else {
-        return;
-    };
-    let ts = ProfileTimestamp::take(profile_timestamp_mode());
-    let where_words = if cmfa.is_some() { 4 } else { 0 };
-    let hsz = where_words + 6 + ts.heap_size();
+    let ts_mode = profile_timestamp_mode();
+    let mut hsz = 4 + 6 + patch_ts_size(ts_mode) - 1;
+    if cmfa.is_none() {
+        hsz -= 4;
+    }
     let mut bp = NodeFragment::new_message_buffer(hsz);
-    let msg = {
-        let mut frag = bp.fragment_mut();
-        let mut builder = TermBuilder::new(&mut frag);
-        let where_mfa = match cmfa {
-            Some((module, function, arity)) => {
-                builder.tuple3(module, function, Term::make_small(arity as i64))
-            }
-            None => Term::make_small(0),
-        };
-        let ts_term = ts.write(&mut builder);
-        builder.tuple5(
-            crate::atom_cache::put("profile"),
-            pid_term,
-            crate::atom_cache::put(if active { "active" } else { "inactive" }),
-            where_mfa,
-            ts_term,
-        )
+    let where_mfa = match cmfa {
+        Some((module, function, arity)) => TermBuilder::new(&mut bp.fragment_mut()).tuple3(
+            module,
+            function,
+            Term::make_small(arity as i64),
+        ),
+        None => Term::make_small(0),
     };
-    crate::erl_trace::enqueue_sys_msg(
-        crate::erl_trace::SysMsgType::Sysprof,
-        Some(id),
-        target,
-        (msg, Some(MessageHeap::Node(bp))),
-    );
+    delay.continue_();
+    let pid_term = Term::from(id);
+    crate::erl_trace::enqueue_sysprof(pid_term, || {
+        let ts = ProfileTimestamp::take(ts_mode);
+        let msg = {
+            let mut frag = bp.fragment_mut();
+            let mut builder = TermBuilder::new(&mut frag);
+            let ts_term = ts.write(&mut builder);
+            builder.tuple5(
+                Term::atom(atoms::PROFILE),
+                pid_term,
+                crate::atom_cache::put(if active { "active" } else { "inactive" }),
+                where_mfa,
+                ts_term,
+            )
+        };
+        (msg, Some(MessageHeap::Node(bp)))
+    });
+}
+
+/// `patch_ts_size(ts_type)`: the element's word and the largest timestamp of the type.
+// Port of erts/emulator/beam/erl_trace.c (patch_ts_size, ERTS_TRACE_TS_*_MAX_SIZE), OTP-29.1.1.
+fn patch_ts_size(mode: Timestamp) -> usize {
+    1 + match mode {
+        Timestamp::Now => 4,
+        Timestamp::Monotonic => 2,
+        Timestamp::StrictMonotonic => 3 + 2 + 2,
+    }
 }
 
 fn timestamp_flag(timestamp: Timestamp) -> u8 {
@@ -350,6 +313,10 @@ enum ProfileTimestamp {
 impl ProfileTimestamp {
     fn take(mode: Timestamp) -> Self {
         match mode {
+            Timestamp::Now if crate::erl_trace::ERTS_CPU_TIMESTAMP.load(Ordering::Relaxed) => {
+                let (mega, secs, micros) = arinsal_erts_process::erl_time_sup::erts_get_now_cpu();
+                Self::Now { mega, secs, micros }
+            }
             Timestamp::Now => {
                 let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
                 let seconds = micros.div_euclid(1_000_000);
@@ -374,16 +341,6 @@ impl ProfileTimestamp {
         }
     }
 
-    fn heap_size(&self) -> usize {
-        match *self {
-            Self::Now { .. } => 4,
-            Self::Monotonic(value) => int_i128_words(value),
-            Self::StrictMonotonic { time, unique } => {
-                3 + int_i128_words(time) + int_i128_words(unique)
-            }
-        }
-    }
-
     fn write<H: HeapAlloc + ?Sized>(&self, builder: &mut TermBuilder<'_, H>) -> Term {
         match *self {
             Self::Now { mega, secs, micros } => builder.tuple3(
@@ -398,17 +355,6 @@ impl ProfileTimestamp {
                 builder.tuple2(t, u)
             }
         }
-    }
-}
-
-fn int_i128_words(value: i128) -> usize {
-    if i64::try_from(value).ok().and_then(Term::small).is_some() {
-        return 0;
-    }
-    if (value.unsigned_abs() >> 64) == 0 {
-        2
-    } else {
-        3
     }
 }
 

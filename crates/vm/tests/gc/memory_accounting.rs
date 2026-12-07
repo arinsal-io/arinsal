@@ -2,8 +2,8 @@
 //! have the shapes of OTP 29.1.1, the totals add up as erts_memory defines them, and queued
 //! messages are accounted in `processes` (empty nodes use `MSG_REF`; nodes with combined heap
 //! fragments use `MSG` blocks of eheap_alloc).
+use crate::common::{EvalError, Vm};
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-use arinsal_vm::{Vm, VmError};
 
 const SOURCE: &str = r#"
 -module(vm_memory_accounting).
@@ -112,7 +112,7 @@ code_loading() ->
 fn eval(vm: &mut Vm, function: &str) -> CallResult {
     match vm.eval_scheduled("vm_memory_accounting", function, &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

@@ -7,21 +7,6 @@ use crate::module::{erts_put_module, module_table_sz};
 use arinsal_term::global_atoms;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The executable region of a module instance (`inst_p->executable_region`), whose image
-/// starts with the module's `BeamCodeHeader` (`inst_p->code_hdr`).
-// Port of erts/emulator/beam/module.h (erl_module_instance: code_hdr, executable_region),
-// OTP-29.1.1.
-pub(crate) struct CodeHeader {
-    native: Arc<beamasm_integration::CompiledVersion>,
-}
-
-impl CodeHeader {
-    /// The executable region reached through this header.
-    pub(crate) fn native(&self) -> &Arc<beamasm_integration::CompiledVersion> {
-        &self.native
-    }
-}
-
 mod raw;
 pub(crate) use raw::LoaderState;
 
@@ -225,9 +210,7 @@ pub(crate) fn erts_prepare_loading(
                 .to_owned(),
         });
     }
-    let native = crate::beam_load::load_code(state, bytes)?;
-    stp.finish_emit(native);
-    Ok(())
+    crate::beam_load::load_code(state, bytes)
 }
 
 /// Installs the code prepared in `stp` into the open staging code index, then frees what the
@@ -260,22 +243,15 @@ fn beam_load_finalize_code(
     module_entry: &'static crate::module::Module,
     on_load: bool,
 ) {
-    let mut native = stp.finalize_code();
-    let beam = stp.beam();
-    let version = Arc::get_mut(&mut native).expect("loader owns uncommitted code");
-    let (start, end) = version.code_range();
-    ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
-    #[cfg(target_arch = "x86_64")]
-    let catches = version.install(
-        staging,
-        beam,
-        arinsal_beamjit::beamasm_ba(stp.stp()).expect("stp->ba of beam_load_finish_emit"),
-        on_load,
-    );
-    #[cfg(target_arch = "aarch64")]
-    let catches = version.install(staging, beam, on_load);
-    install_record_definitions(beam);
-    module_entry.install(CodeHeader { native }, catches, on_load);
+    let inst_p = stp.finalize_code();
+    let stp = stp.stp();
+    ERTS_TOTAL_CODE_SIZE.fetch_add(inst_p.code_length(), Ordering::Relaxed);
+    // Make the code writable until we're done with it.
+    inst_p.erts_unseal_module();
+    inst_p.install(staging, stp, on_load);
+    inst_p.erts_seal_module();
+    install_record_definitions(&stp.beam);
+    module_entry.install(inst_p, on_load);
 }
 
 #[cfg(test)]
@@ -302,7 +278,8 @@ mod purge_free_tests {
         bytes
     }
 
-    fn delete(vm: &mut crate::Vm) -> std::sync::Arc<crate::beamasm_integration::CompiledVersion> {
+    /// `erlang:delete_module/1`; the old instance's first function (`code_hdr->functions[0]`).
+    fn delete(vm: &mut crate::eval_carrier::Vm) -> usize {
         let name = crate::atom_cache::put("purge_free_mod");
         let result = vm
             .eval_scheduled("erlang", "delete_module", &[name], 1)
@@ -310,10 +287,10 @@ mod purge_free_tests {
         similar_asserts::assert_eq!(result.term, arinsal_etf::OwnedTerm::atom("true"));
         let entry = erts_get_module("purge_free_mod", erts_active_code_ix()).unwrap();
         let old = entry.old().expect("deleted code is old");
-        std::sync::Arc::clone(old.code().native())
+        old.function(0).expect("a function")
     }
 
-    fn purge(vm: &mut crate::Vm) {
+    fn purge(vm: &mut crate::eval_carrier::Vm) {
         let name = crate::atom_cache::put("purge_free_mod");
         let ix = erts_active_code_ix();
         let result = vm
@@ -335,39 +312,20 @@ mod purge_free_tests {
         );
     }
 
-    // Freeing old code is explicit (purge `complete`): dropping the last reference to a
-    // version never stages, so it cannot wait for the permission a prepared purge holds.
-    #[test]
-    fn dropping_freed_native_code_does_not_wait_for_the_purge_permission() {
-        let Some(beam) = beam("-module(purge_free_mod).\n-export([f/0]).\nf() -> ok.\n") else {
-            eprintln!("erlc unavailable; skipping purge free test");
-            return;
-        };
-        let mut vm = crate::boot::test_node();
-        crate::fixture_code::load(&mut vm, &beam).unwrap();
-        let native = delete(&mut vm);
-        purge(&mut vm);
-        let staging = crate::code_ix::erts_start_staging_code_ix(0);
-        drop(native);
-        staging.abort();
-    }
-
     // erts_internal:purge_module/2 `complete` queues the old code's literals for release when
-    // it frees the code, even while another user still holds its compiled version.
+    // it frees the code (`beamasm_purge_module`).
     #[test]
-    fn explicit_free_of_native_code_queues_its_literals_while_the_version_is_shared() {
+    fn purge_of_native_code_queues_its_literals() {
         let Some(beam) = beam("-module(purge_free_mod).\n-export([f/0]).\nf() -> ok.\n") else {
             eprintln!("erlc unavailable; skipping purge free test");
             return;
         };
         let mut vm = crate::boot::test_node();
         crate::fixture_code::load(&mut vm, &beam).unwrap();
-        let native = delete(&mut vm);
+        delete(&mut vm);
         let store = arinsal_pterm::global_store();
         let before = store.retired_generation();
         purge(&mut vm);
-        similar_asserts::assert_eq!(store.retired_generation(), before + 1);
-        drop(native);
         similar_asserts::assert_eq!(store.retired_generation(), before + 1);
     }
 
@@ -381,10 +339,10 @@ mod purge_free_tests {
         };
         let mut vm = crate::boot::test_node();
         crate::fixture_code::load(&mut vm, &beam).unwrap();
-        let native = delete(&mut vm);
+        let first_function = delete(&mut vm);
         let ix = erts_active_code_ix();
         let entry = erts_get_module("purge_free_mod", ix).unwrap();
-        let hdr = entry.old().unwrap().code().native().code_header();
+        let hdr = entry.old().unwrap().code_hdr();
         assert!(crate::code_ix::raw::code_header_num_functions(hdr) > 0);
         assert!(crate::export::exports_of(entry.module, ix).next().is_some());
         let module = entry.module;
@@ -397,9 +355,7 @@ mod purge_free_tests {
 
         purge(&mut vm);
         assert!(crate::export::exports_of(module, ix).next().is_some());
-        assert!(
-            crate::beam_ranges::erts_find_function_from_pc(native.function(0).unwrap()).is_none()
-        );
+        assert!(crate::beam_ranges::erts_find_function_from_pc(first_function).is_none());
         assert!(
             crate::erl_fun::table()
                 .objects(erts_active_code_ix())

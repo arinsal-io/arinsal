@@ -4,7 +4,7 @@ use super::*;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
 };
-use arinsal_term::{Atom, TermBuilder};
+use arinsal_term::Atom;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -102,15 +102,6 @@ pub(crate) fn set_process_dist_entry(
             entry,
         );
     }
-}
-
-/// Create the direct distribution-controller reply on the caller's heap.
-// Port of erts/emulator/beam/dist.c (setup_connection_distctrl, erts_make_dhandle), OTP-29.1.1.
-pub(crate) fn make_dhandle_term(c_p: *mut Process, conn_id: u32, entry_ref: u64) -> Term {
-    // SAFETY: MAIN covers the caller's heap and the allocation has no external callbacks.
-    let mut heap = arinsal_term::ProcessHeapHandle(unsafe { &mut (*c_p).heap });
-    let reference = Term::local_ref(&mut heap, crate::unique::ordinary_ref_words(entry_ref));
-    TermBuilder::new(&mut heap).tuple2(Term::small(i64::from(conn_id)).unwrap(), reference)
 }
 
 /// The owned continuation saved in `p->u.terminate` when an exit yields.

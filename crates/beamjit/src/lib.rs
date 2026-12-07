@@ -5,6 +5,8 @@
 //! assembler driver of the target is `arm` or `x86`, re-exported here as one facade.
 mod beam_asm;
 pub use beam_asm::*;
+mod beam_load;
+pub use beam_load::{beam_load_emit_genop, load_code};
 
 #[allow(unsafe_code)]
 mod raw;

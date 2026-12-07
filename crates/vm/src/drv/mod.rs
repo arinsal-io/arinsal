@@ -1209,15 +1209,29 @@ impl Port {
         }
         let size = data.len();
         self.set_caller(caller);
+        self.call_output(data);
+        self.clear_caller();
+        self.add_bytes_out(size);
+        true
+    }
+
+    /// Hand `data` to the `output` callback of a port the caller has locked, with no calling
+    /// process.
+    // Port of erts/emulator/beam/io.c (erts_raw_port_command), OTP-29.1.1.
+    pub(crate) fn erts_raw_port_command(&self, data: &mut [u8]) {
+        self.clear_caller();
+        self.call_output(data);
+    }
+
+    // `data` is followed by the one guard byte the callback's buffer has.
+    fn call_output(&self, data: &mut [u8]) {
+        let size = data.len();
         if let Some(native) = &self.driver.native {
             native.output(self, data);
         } else if let Some(output) = self.driver.callbacks.output {
             // SAFETY: the buffer (with 1 guard byte) outlives the call; drv_data came from start.
             unsafe { output(self.data(), data.as_mut_ptr().cast(), size) };
         }
-        self.clear_caller();
-        self.add_bytes_out(size);
-        true
     }
 
     /// Run `outputv` with the port lock held.

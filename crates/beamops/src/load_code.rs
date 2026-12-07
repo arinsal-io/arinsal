@@ -1,12 +1,14 @@
-//! Port of `load_code` of erts/emulator/beam/beam_load.c (OTP-29.1.1): the loop that reads the
-//! generic instructions, runs the transformation engine on the window at the head of the chain,
-//! selects the specific instruction, and hands the `BeamOp` operands directly to
-//! `beam_load_emit_op` (`OpSink::emit`).
+//! The pieces of `load_code` of erts/emulator/beam/beam_load.c (OTP-29.1.1) that work on the
+//! chain of generic instructions: the code reader with `last_op_next`, the transformation
+//! engine on the window at the head of the chain, the selection of the specific instruction
+//! and the deletion of the loaded one. The loop itself, which hands each instruction to
+//! `beam_load_emit_op`, is in the JIT (`arinsal_beamjit::load_code`), next to the emit.
 
-use crate::OpSink;
 use crate::beam_op::*;
 use crate::erts_tables::*;
-use crate::loader_state::{LoaderState, TeResult, erts_transform_engine};
+use crate::loader_state::{LoaderState, erts_transform_engine};
+
+pub use crate::loader_state::TeResult;
 
 /// Why a module cannot be loaded: the `BeamLoadError*` messages of `load_code`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,113 +28,129 @@ fn error(message: impl Into<String>) -> LoadCodeError {
     LoadCodeError(message.into())
 }
 
-/// `load_code`: transforms the module's code and hands its specific instructions to `sink`.
-// Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
-pub(crate) fn load_code<S: OpSink>(
-    st: &mut LoaderState,
-    input: &[u8],
-    sink: &mut S,
-) -> Result<(), LoadCodeError> {
-    let result = run(st, input, sink);
-    st.ops.dtor();
-    result
+/// The locals of `load_code` that hold the chain: the code reader (`beamcodereader_new`) and
+/// `last_op_next`. `Some(tail)` is the last operation of the chain, `None` with an empty chain
+/// is `&stp->genop`; `tail_unknown` is C's NULL, found again by walking the chain.
+// Port of erts/emulator/beam/beam_load.c:417-470 (load_code locals), OTP-29.1.1.
+pub struct LoadCode<'a> {
+    reader: BeamCodeReader<'a>,
+    tail: Option<OpId>,
+    tail_unknown: bool,
 }
 
-fn run<S: OpSink>(st: &mut LoaderState, input: &[u8], sink: &mut S) -> Result<(), LoadCodeError> {
-    let mut reader = BeamCodeReader::new(st.beam.code.slice(input), &st.beam);
-    // `last_op_next`: `Some(tail)` is the last operation of the chain, `None` with an empty chain
-    // is `&stp->genop`; `tail_unknown` is C's NULL, found again by walking the chain.
-    let mut tail: Option<OpId> = None;
-    let mut tail_unknown = false;
-    'get_next_instr: loop {
-        let last_op = reader
+impl<'a> LoadCode<'a> {
+    /// `beamcodereader_new(&stp->beam, &stp->beam.code)`, `last_op_next = &stp->genop`.
+    pub fn new(stp: &LoaderState, input: &'a [u8]) -> Self {
+        Self {
+            reader: BeamCodeReader::new(stp.beam.code.slice(input), &stp.beam),
+            tail: None,
+            tail_unknown: false,
+        }
+    }
+
+    /// `get_next_instr:` the next generic instruction, put last in the chain, and
+    /// `stp->specific_op = -1`.
+    // Port of erts/emulator/beam/beam_load.c:470-490 (load_code), OTP-29.1.1.
+    #[inline]
+    pub fn get_next_instr(&mut self, st: &mut LoaderState) -> Result<(), LoadCodeError> {
+        let last_op = self
+            .reader
             .next(&mut st.beam, &mut st.ops)
             .map_err(|ReadError(message)| error(message))?;
-
         // Create a new generic operation and put it last in the chain.
-        if tail_unknown {
-            tail = None;
+        if self.tail_unknown {
+            self.tail = None;
             let mut cursor = st.genop;
             while let Some(id) = cursor {
-                tail = Some(id);
+                self.tail = Some(id);
                 cursor = st.ops.op(id).next;
             }
-            tail_unknown = false;
+            self.tail_unknown = false;
         }
         st.ops.op_mut(last_op).next = None;
-        match tail {
+        match self.tail {
             Some(previous) => st.ops.op_mut(previous).next = Some(last_op),
             None => st.genop = Some(last_op),
         }
-        tail = Some(last_op);
-
-        'do_transform: loop {
-            let genop = st.genop.expect("the chain has an instruction");
-            let generic = st.ops.op(genop).op as usize;
-            if GEN_OPC[generic].transform {
-                if st.ops.op(genop).next.is_none() {
-                    // Simple heuristic: most transformations require at least two
-                    // instructions, so make sure that there are. That reduces the number of
-                    // TE_SHORT_WINDOWs.
-                    continue 'get_next_instr;
-                }
-                match erts_transform_engine(st, input) {
-                    // No transformation found: load the instruction.
-                    TeResult::Fail => {}
-                    TeResult::Ok => {
-                        // Some transformation was applied. The tail is no longer valid and the
-                        // chain may be empty. Try to transform again.
-                        if st.genop.is_none() {
-                            tail = None;
-                            tail_unknown = false;
-                            continue 'get_next_instr;
-                        }
-                        tail_unknown = true;
-                        continue 'do_transform;
-                    }
-                    // Fetch a new instruction before trying the transformation again.
-                    TeResult::ShortWindow => continue 'get_next_instr,
-                }
-            }
-
-            // From the collected generic instruction, find the specific instruction and pass its
-            // `BeamOp` arguments straight to `beam_load_emit_op` (`OpSink::emit`).
-            let genop = st.genop.expect("the chain has an instruction");
-            let ops = std::mem::take(&mut st.ops);
-            let o = ops.op(genop);
-            let op = o.op;
-            let args = o.args();
-            let specific = match select_specific(op, args) {
-                Ok(specific) => specific,
-                Err(err) => {
-                    st.ops = ops;
-                    return Err(err);
-                }
-            };
-            let is_end = op == GENOP_INT_CODE_END_0;
-            let emit_result = sink.emit(st, op as u16, specific as u16, args);
-            st.ops = ops;
-            if let Err(err) = emit_result {
-                return Err(error(err));
-            }
-
-            if !is_end {
-                // Delete the generic instruction just loaded.
-                let next = st.ops.op(genop).next;
-                st.ops.free_op(genop);
-                st.genop = next;
-                if next.is_some() {
-                    continue 'do_transform;
-                }
-                tail = None;
-                tail_unknown = false;
-                continue 'get_next_instr;
-            }
-            // End of code found.
-            break 'get_next_instr;
-        }
+        self.tail = Some(last_op);
+        st.specific_op = -1;
+        Ok(())
     }
-    Ok(())
+
+    /// `erts_transform_engine(stp)` on the window at the head of the chain. After `TE_OK` the
+    /// tail is no longer valid (`last_op_next = NULL`), or the chain is empty
+    /// (`last_op_next = &stp->genop`).
+    // Port of erts/emulator/beam/beam_load.c:500-530 (load_code, do_transform), OTP-29.1.1.
+    #[inline]
+    pub fn erts_transform_engine(&mut self, st: &mut LoaderState, input: &[u8]) -> TeResult {
+        let result = erts_transform_engine(st, input);
+        if result == TeResult::Ok {
+            if st.genop.is_none() {
+                self.tail = None;
+                self.tail_unknown = false;
+            } else {
+                self.tail_unknown = true;
+            }
+        }
+        result
+    }
+
+    /// The generic instruction just loaded deleted: `stp->genop = tmp_op->next`,
+    /// `beamopallocator_free_op(tmp_op)`. `false` when the chain is now empty
+    /// (`last_op_next = &stp->genop`).
+    // Port of erts/emulator/beam/beam_load.c:652-668 (load_code), OTP-29.1.1.
+    #[inline]
+    pub fn delete_genop(&mut self, st: &mut LoaderState) -> bool {
+        let genop = st.genop.expect("the chain has an instruction");
+        let next = st.ops.op(genop).next;
+        st.ops.free_op(genop);
+        st.genop = next;
+        if next.is_some() {
+            return true;
+        }
+        self.tail = None;
+        self.tail_unknown = false;
+        false
+    }
+}
+
+impl LoaderState {
+    /// `gen_opc[stp->genop->op].transform != -1`.
+    #[inline]
+    pub fn genop_transform(&self) -> bool {
+        let genop = self.genop.expect("the chain has an instruction");
+        GEN_OPC[self.ops.op(genop).op as usize].transform
+    }
+
+    /// `stp->genop->next == NULL`.
+    #[inline]
+    pub fn genop_is_last(&self) -> bool {
+        let genop = self.genop.expect("the chain has an instruction");
+        self.ops.op(genop).next.is_none()
+    }
+
+    /// `stp->genop == NULL`.
+    #[inline]
+    pub fn genop_is_empty(&self) -> bool {
+        self.genop.is_none()
+    }
+
+    /// From the collected generic instruction, find the specific instruction:
+    /// `stp->specific_op`.
+    // Port of erts/emulator/beam/beam_load.c:532-648 (load_code), OTP-29.1.1.
+    #[inline]
+    pub fn select_specific(&mut self) -> Result<(), LoadCodeError> {
+        let genop = self.genop.expect("the chain has an instruction");
+        let o = self.ops.op(genop);
+        self.specific_op = select_specific(o.op, o.args())? as i32;
+        Ok(())
+    }
+
+    /// `beamopallocator_dtor(&stp->op_allocator)`: every generic instruction freed.
+    // Port of erts/emulator/beam/beam_file.c:2083-2096 (beamopallocator_dtor), OTP-29.1.1.
+    pub fn beamopallocator_dtor(&mut self) {
+        self.ops.dtor();
+    }
 }
 
 /// The selection of the specific instruction in `load_code` (the BeamAsm variant: the first

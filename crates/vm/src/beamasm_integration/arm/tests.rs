@@ -101,7 +101,7 @@ fn allocate_heap_initializes_the_scheduled_frame_after_gc() {
         )
     );
 
-    crate::Vm::request_eval_plus_s(1);
+    crate::eval_carrier::Vm::request_eval_plus_s(1);
     let mut vm = crate::boot::test_node();
     crate::fixture_code::load(&mut vm, &fixture).unwrap();
     crate::fixture_code::load(&mut vm, &driver).unwrap();
@@ -175,7 +175,7 @@ fn catch_tags_are_counted_on_the_scheduled_process() {
     let expected = reference.call(module, "run", &[]);
     assert_eq!(expected, CallResult::Ok(OwnedTerm::Int(77)));
 
-    crate::Vm::request_eval_plus_s(1);
+    crate::eval_carrier::Vm::request_eval_plus_s(1);
     let mut vm = crate::boot::test_node();
     crate::fixture_code::load(&mut vm, &beam).unwrap();
     let child = vm.eval_scheduled(module, "start", &[], 1).unwrap().term;

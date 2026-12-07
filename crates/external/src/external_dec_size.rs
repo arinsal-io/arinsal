@@ -67,6 +67,18 @@ pub fn decoded_size(
     decoded_size_int(bytes, sc, reds, false)
 }
 
+/// `erts_decode_ext_size(ext, size)`: the heap words `erts_decode_ext` needs for the external
+/// term in `bytes` (the version byte first) and the body `decoded_size` validated, `None`
+/// where erts returns `-1`.
+// Port of erts/emulator/beam/external.c:1252 (erts_decode_ext_size), OTP-29.1.1.
+pub fn erts_decode_ext_size(bytes: &[u8]) -> Option<(usize, ValidatedBytes<'_>)> {
+    let body = bytes.strip_prefix(&[131])?;
+    let mut state = B2tSizeState::default();
+    let mut reds = i64::MAX;
+    let words = decoded_size(body, &mut state, &mut reds).ok()??;
+    Some((words, ValidatedBytes::of(state.validation, body)?))
+}
+
 /// Count the words needed to decode the first stored ETS field.
 // Port of erts/emulator/beam/external.c (erts_decode_ext_size_ets), OTP-29.1.1.
 pub fn erts_decode_ext_size_ets(bytes: &[u8]) -> Result<usize, TermError> {

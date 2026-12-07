@@ -14,20 +14,20 @@ use arinsal_beamops::{
 pub use arinsal_beamops::{BifImport, LoaderState};
 use arinsal_term::{Atom, Term};
 
-/// Resolves each import's BIF entry from the active export table before emission.
-// Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit), OTP-29.1.1.
-pub fn bif_imports(beam: &BeamFile) -> Vec<Option<BifImport>> {
-    beam.imports
-        .entries()
-        .iter()
-        .map(|import| {
-            crate::raw::active_bif_import((
-                import.module.as_atom()?,
-                import.function.as_atom()?,
-                import.arity as u32,
-            ))
-        })
-        .collect()
+/// `stp->bif_imports[i] = &bif_table[export->bif_number]` for each import whose active export
+/// (`erts_active_export_entry`) is a BIF.
+// Port of erts/emulator/beam/jit/asm_load.c:166-193 (beam_load_prepare_emit), OTP-29.1.1.
+pub fn resolve_bif_imports(stp: &mut LoaderState) {
+    for i in 0..stp.beam.imports.count() {
+        let import = &stp.beam.imports.entries()[i];
+        let (Some(module), Some(function)) = (import.module.as_atom(), import.function.as_atom())
+        else {
+            continue;
+        };
+        if let Some(bif) = crate::raw::active_bif_import((module, function, import.arity as u32)) {
+            stp.set_bif_import(i, bif);
+        }
+    }
 }
 
 /// `beam->types.entries` as the module assembler's types: the module's type table, or
@@ -148,11 +148,11 @@ fn verify_tag(tag: u8, wanted: u8, slot: u8) -> Result<(), Box<str>> {
     }
 }
 
-/// `beam_load_emit_op`: single-pass verification and operand massaging directly from `BeamOp`
-/// arguments into `ArgVal`s, returning an 8-byte `Box<str>` error so the common `Ok(())` path
+/// The operand part of `beam_load_emit_op`: single-pass verification and operand massaging
+/// directly from `BeamOp` arguments into `ArgVal`s, returning an 8-byte `Box<str>` error so the common `Ok(())` path
 /// needs no 24-byte `String` return slot on the stack.
 // Port of erts/emulator/beam/jit/asm_load.c:357-620 (beam_load_emit_op), OTP-29.1.1.
-pub(crate) fn beam_load_emit_op(
+pub(crate) fn beam_load_massage_op(
     state: &mut LoaderState,
     sign: &str,
     operands: &[BeamOpArg],

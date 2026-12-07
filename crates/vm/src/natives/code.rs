@@ -445,7 +445,7 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let Some(instance) = erts_get_module(&name, ix).and_then(Module::curr) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let code = instance.code();
+    let code = instance;
     let value = |field: &str, p: &mut crate::CP<'_>| -> Term {
         match field {
             "module" => args[0],
@@ -474,7 +474,7 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 // Port of erts/emulator/beam/erl_bif_info.c:5735 (functions_in_module),
                 // OTP-29.1.1. The code header is walked from the end and consed, which
                 // is func_info order.
-                let hdr = code.native().code_header();
+                let hdr = code.code_hdr();
                 let num_functions = crate::code_ix::raw::code_header_num_functions(hdr);
                 let mut functions = Vec::with_capacity(num_functions);
                 for i in 0..num_functions {
@@ -514,31 +514,42 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
             // Port of erts/emulator/beam/erl_bif_info.c:5866 (attributes_for_module)
             // and :5889 (compilation_info_for_module), OTP-29.1.1.
             "attributes" | "compile" => {
-                let (attributes, compile_info, _) =
-                    crate::code_ix::raw::code_header_chunks(code.native().code_header());
-                let ext = if field == "attributes" {
-                    attributes
+                let chunks = crate::code_ix::raw::code_header_chunks(code.code_hdr());
+                let chunk = if field == "attributes" {
+                    chunks.attr
                 } else {
-                    compile_info
+                    chunks.compile
                 };
-                if ext.is_empty() {
+                let Some((ext, size_on_heap)) = chunk else {
                     return Term::NIL;
-                }
-                let Some((words, body)) = crate::natives::external_dec::erts_decode_ext_size(ext)
-                else {
+                };
+                let Some(body) = ext.strip_prefix(&[131]) else {
                     return erts_bif_prep_error(p, EXC_BADARG);
                 };
-                let mut heap = ProcessHeapHandle(p.heap_mut());
-                let mut reserved = HeapReservation::new(&mut heap, words);
-                let result = crate::natives::external_dec::erts_decode_ext(&mut reserved, body);
-                reserved.finish();
+                // `beam_load_finish_emit` ran `erts_decode_ext_size` on `ext` and stored
+                // `size_on_heap` in the code header, rejecting any invalid chunk at load.
+                let body = arinsal_external::external_dec_size::ValidatedBytes::of(
+                    Some(arinsal_term::dist_ext::B2tValidation::new(body)),
+                    body,
+                )
+                .expect("chunk validated at load");
+                let result = {
+                    let mut heap = ProcessHeapHandle(p.heap_mut());
+                    let mut reserved = HeapReservation::new(&mut heap, size_on_heap);
+                    let result =
+                        arinsal_external::external_dec_term::erts_decode_ext(&mut reserved, body);
+                    if result.is_some() {
+                        reserved.finish();
+                    }
+                    result
+                };
                 result.unwrap_or_else(|| erts_bif_prep_error(p, EXC_BADARG))
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5913 (md5_of_module), OTP-29.1.1.
             "md5" => {
-                let (_, _, md5) =
-                    crate::code_ix::raw::code_header_chunks(code.native().code_header());
-                TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(md5)
+                let chunks = crate::code_ix::raw::code_header_chunks(code.code_hdr());
+                TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+                    .new_binary_from_data(chunks.md5)
             }
             _ => erts_bif_prep_error(p, EXC_BADARG),
         }
@@ -704,16 +715,18 @@ fn finish_stage(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         return staging_epilogue(p, staging, false, false, std::iter::empty(), result);
     }
 
+    let ix = staging.ix();
     let blocking = crate::natives::erl_bif_trace::erts_is_on_load_trace_enabled()
         || modules.iter().any(|&(_, module, _)| {
-            let name = global_atoms().text(module).expect("prepared module atom");
-            crate::trace_bp::module_has_breakpoints(name)
+            erts_get_module(&module, ix).is_some_and(Module::has_breakpoints)
         });
     let finalize = |p: &mut crate::CP<'_>| {
         if blocking {
             for &(_, module, _) in &modules {
-                let name = global_atoms().text(module).expect("prepared module atom");
-                crate::trace_bp::module_code_changed(name);
+                let entry = erts_get_module(&module, ix).expect("prepared module entry");
+                if entry.has_breakpoints() {
+                    crate::trace_bp::module_code_changed(entry);
+                }
             }
         }
         let mut on_load_modules = Vec::new();
@@ -806,7 +819,7 @@ pub(crate) fn check_process_code(
     let Some(old) = module.old() else {
         return (false, 1);
     };
-    let native = old.code().native();
+    let native = old;
     let in_native = |address| native.contains_code(address);
     // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
     // the current instruction pointer is checked after the two fixed reductions.
@@ -898,7 +911,7 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
     else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let hdr = instance.code().native().code_header();
+    let hdr = instance.code_hdr();
     let lt = crate::code_ix::raw::code_header_line_table(hdr);
     let Some(items) = crate::code_ix::raw::code_header_debug_items(hdr) else {
         return Term::atom(atoms::NONE);
@@ -1034,12 +1047,11 @@ fn delete(p: &mut crate::CP<'_>, module_term: Term, name: &str) -> Term {
         Some(_) => (true, Term::atom(atoms::TRUE)),
     };
     // Tracing needs to go single threaded.
-    let blocking =
-        module.and_then(Module::curr).is_some() && crate::trace_bp::module_has_breakpoints(name);
+    let blocking = module.is_some_and(|module| module.curr().is_some() && module.has_breakpoints());
     let finalize = |p: &mut crate::CP<'_>| {
         if let Some(module) = module {
             if blocking {
-                crate::trace_bp::module_code_changed(name);
+                crate::trace_bp::module_code_changed(module);
             }
             // delete_code.
             crate::export::delete_code(module.module, ix);
@@ -1077,7 +1089,7 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
                 return Term::atom(atoms::FALSE);
             };
             let prepare = |old: &crate::module::ModuleInstance, saved_old| {
-                let (start, end) = old.code().native().code_range();
+                let (start, end) = old.code_range();
                 state.prepare(name, saved_old, code_ix, Some(start..end));
             };
             let prepared = if phase == "prepare_on_load" {
@@ -1205,6 +1217,10 @@ fn finish_after_on_load(p: &mut crate::CP<'_>, module: Atom, keep: bool) -> Term
         let entry = erts_get_module(&module, ix).expect("module with pending on_load code");
         entry.finish_on_load();
         crate::export::finish_after_on_load(module, true, ix);
+        let curr = entry.curr().expect("current code after finish_on_load");
+        curr.erts_unseal_module();
+        curr.clear_on_load();
+        curr.erts_seal_module();
         staging_epilogue(p, staging, true, blocking, std::iter::once(module), result)
     };
     if blocking {
@@ -1492,7 +1508,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Vm;
+    use crate::eval_carrier::Vm;
     use crate::natives::erl_bif_coverage::coverage_mode_from;
     use arinsal_beamops::CoverageMode;
     use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
@@ -1615,7 +1631,7 @@ mod tests {
         let mut vm = crate::boot::test_node();
         crate::erl_init::set_erts_coverage_mode(CoverageMode::FunctionCounters);
         loaded(&mut vm, &beam);
-        vm.eval_exported(module, "run", &[]).unwrap();
+        vm.eval_scheduled(module, "run", &[], 1).unwrap();
         let actual = vm
             .eval_scheduled(
                 "code",
@@ -1657,7 +1673,7 @@ mod tests {
         let mut vm = crate::boot::test_node();
         crate::erl_init::set_erts_coverage_mode(CoverageMode::LineCounters);
         loaded(&mut vm, &beam);
-        vm.eval_exported(module, "run", &[]).unwrap();
+        vm.eval_scheduled(module, "run", &[], 1).unwrap();
         let module = crate::atom_cache::put(module);
         let line = vm
             .eval_scheduled(
@@ -1764,7 +1780,7 @@ mod tests {
         let mut vm = crate::boot::test_node();
         crate::erl_init::set_erts_coverage_mode(CoverageMode::Function);
         loaded(&mut vm, &beam);
-        vm.eval_exported(module, "run", &[]).unwrap();
+        vm.eval_scheduled(module, "run", &[], 1).unwrap();
         let actual = vm
             .eval_scheduled(
                 "code",
@@ -2006,6 +2022,191 @@ load(A,B) ->
             .eval_scheduled("arinsal_hot_info", "module_info", &[], 1)
             .unwrap();
         compare(&CallResult::Ok(actual.term), &expected, CompareMode::Exact).unwrap();
+    }
+
+    fn rewrite_beam_chunk(beam: &[u8], tag: &[u8; 4], replacement: Option<&[u8]>) -> Vec<u8> {
+        assert_eq!(&beam[0..4], b"FOR1");
+        assert_eq!(&beam[8..12], b"BEAM");
+        let mut out = Vec::with_capacity(beam.len());
+        out.extend_from_slice(&beam[0..12]);
+        let mut at = 12;
+        while at + 8 <= beam.len() {
+            let chunk_tag = &beam[at..at + 4];
+            let len = u32::from_be_bytes(beam[at + 4..at + 8].try_into().unwrap()) as usize;
+            let padded = (len + 3) & !3;
+            let body = &beam[at + 8..at + 8 + len];
+            if chunk_tag == tag {
+                if let Some(new_body) = replacement {
+                    out.extend_from_slice(chunk_tag);
+                    out.extend_from_slice(&(new_body.len() as u32).to_be_bytes());
+                    out.extend_from_slice(new_body);
+                    let pad = ((new_body.len() + 3) & !3) - new_body.len();
+                    out.resize(out.len() + pad, 0);
+                }
+            } else {
+                out.extend_from_slice(chunk_tag);
+                out.extend_from_slice(&(len as u32).to_be_bytes());
+                out.extend_from_slice(body);
+                let pad = padded - len;
+                out.resize(out.len() + pad, 0);
+            }
+            at += 8 + padded;
+        }
+        let form_len = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&form_len.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn module_info_attr_and_compile_sizes_in_code_header() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping code header attr/compile size test");
+            return;
+        };
+        let bytes = reference
+            .compile_named(
+                "arinsal_hdr_sizes",
+                concat!(
+                    "-module(arinsal_hdr_sizes). ",
+                    "-rich({1.5, <<1,2,3,4>>, #{k => [1, 2, 1000000000000000000000000]}}). ",
+                    "-export([value/0]). ",
+                    "value() -> ok."
+                ),
+                &[],
+            )
+            .unwrap();
+        reference.load("arinsal_hdr_sizes", &bytes).unwrap();
+        let mut vm = crate::boot::test_node();
+        crate::fixture_code::load(&mut vm, &bytes).unwrap();
+        let mod_atom = arinsal_term::global_atoms()
+            .intern("arinsal_hdr_sizes")
+            .unwrap();
+        let instance = erts_get_module(&mod_atom, erts_active_code_ix())
+            .and_then(Module::curr)
+            .expect("loaded module");
+        let chunks = crate::code_ix::raw::code_header_chunks(instance.code_hdr());
+        let (attr_bytes, attr_words) = chunks.attr.expect("attr chunk present");
+        let (compile_bytes, compile_words) = chunks.compile.expect("compile chunk present");
+        assert_eq!(
+            attr_words,
+            arinsal_external::external_dec_size::erts_decode_ext_size(attr_bytes)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            compile_words,
+            arinsal_external::external_dec_size::erts_decode_ext_size(compile_bytes)
+                .unwrap()
+                .0
+        );
+        for field in [None, Some("attributes"), Some("compile")] {
+            let mut args = vec![OwnedTerm::Atom("arinsal_hdr_sizes".into())];
+            if let Some(field) = field {
+                args.push(OwnedTerm::Atom(field.into()));
+            }
+            let expected = reference.call("erlang", "get_module_info", &args);
+            let mut owner = crate::boot::test_empty_process();
+            let p = &mut owner.c_p();
+            let terms: Vec<_> = args
+                .iter()
+                .map(|arg| {
+                    let mut heap = ProcessHeapHandle(p.heap_mut());
+                    from_owned(arg, &mut heap).unwrap()
+                })
+                .collect();
+            let value = module_info(p, &terms);
+            assert_ne!(value, Term::NON_VALUE);
+            compare(
+                &CallResult::Ok(to_owned(value).unwrap()),
+                &expected,
+                CompareMode::Exact,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn module_info_stripped_and_corrupt_attr_compile_chunks_match_erl() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping stripped/corrupt attr/compile chunk test");
+            return;
+        };
+        let base = reference
+            .compile_named(
+                "arinsal_chunk_edge",
+                "-module(arinsal_chunk_edge). -author(test). -export([v/0]). v() -> ok.",
+                &[],
+            )
+            .unwrap();
+
+        // Stripped Attr and CInf chunks load cleanly and yield [] for attributes and compile.
+        let stripped = rewrite_beam_chunk(&rewrite_beam_chunk(&base, b"Attr", None), b"CInf", None);
+        reference.load("arinsal_chunk_edge", &stripped).unwrap();
+        let mut vm = crate::boot::test_node();
+        crate::fixture_code::load(&mut vm, &stripped).unwrap();
+        let mod_atom = arinsal_term::global_atoms()
+            .intern("arinsal_chunk_edge")
+            .unwrap();
+        let instance = erts_get_module(&mod_atom, erts_active_code_ix())
+            .and_then(Module::curr)
+            .expect("loaded module");
+        let chunks = crate::code_ix::raw::code_header_chunks(instance.code_hdr());
+        assert!(chunks.attr.is_none());
+        assert!(chunks.compile.is_none());
+        for field in ["attributes", "compile"] {
+            let args = [
+                OwnedTerm::Atom("arinsal_chunk_edge".into()),
+                OwnedTerm::Atom(field.into()),
+            ];
+            let expected = reference.call("erlang", "get_module_info", &args);
+            let mut owner = crate::boot::test_empty_process();
+            let p = &mut owner.c_p();
+            let terms: Vec<_> = args
+                .iter()
+                .map(|arg| {
+                    let mut heap = ProcessHeapHandle(p.heap_mut());
+                    from_owned(arg, &mut heap).unwrap()
+                })
+                .collect();
+            let value = module_info(p, &terms);
+            assert_eq!(value, Term::NIL);
+            compare(
+                &CallResult::Ok(to_owned(value).unwrap()),
+                &expected,
+                CompareMode::Exact,
+            )
+            .unwrap();
+        }
+
+        // Corrupted Attr or CInf chunks fail prepare_loading with {error, badfile} as in erts.
+        for (tag, bad_bytes) in [
+            (b"Attr", &[131u8, 255u8][..]),
+            (b"Attr", &[130u8, 106u8][..]),
+            (b"CInf", &[131u8, 255u8][..]),
+        ] {
+            let corrupt = rewrite_beam_chunk(&base, tag, Some(bad_bytes));
+            let expected = reference.call(
+                "erlang",
+                "prepare_loading",
+                &[
+                    OwnedTerm::Atom("arinsal_chunk_edge".into()),
+                    OwnedTerm::Binary(corrupt.clone()),
+                ],
+            );
+            let mut owner = crate::boot::test_empty_process();
+            let p = &mut owner.c_p();
+            let bin = {
+                let mut heap = ProcessHeapHandle(p.heap_mut());
+                from_owned(&OwnedTerm::Binary(corrupt), &mut heap).unwrap()
+            };
+            let result = prepare(p, &[Term::atom(mod_atom), bin]);
+            compare(
+                &CallResult::Ok(to_owned(result).unwrap()),
+                &expected,
+                CompareMode::Exact,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

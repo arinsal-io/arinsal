@@ -75,7 +75,7 @@ fn unstarted_process_info_uses_initial_code_mfa() {
         eprintln!("erl unavailable; skipping initial_call test");
         return;
     };
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let (expected, actual) = run(&reference, "unstarted");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
@@ -84,7 +84,7 @@ fn unstarted_process_info_uses_initial_code_mfa() {
 fn run_queue_proxy_preserves_the_real_process_initial_mfa() {
     let reference =
         RefErl::start_with_erl_args(&["+S", "1:1"]).expect("OTP 29.1.1 is required for this test");
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let (expected, actual) = run(&reference, "proxy");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

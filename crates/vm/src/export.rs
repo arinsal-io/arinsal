@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::erl_code_staged::{StagedObject, StagedTable};
 use arinsal_term::{Atom, OP_CALL_ERROR_HANDLER, OP_I_GENERIC_BREAKPOINT, TRAMPOLINE_NONE};
-use arinsal_term::{ErtsCodeMfa, ExportEntry, Term};
+use arinsal_term::{ErtsCodeMfa, ExportEntry};
 
 use crate::code_ix::erts_active_code_ix;
 
@@ -201,44 +201,6 @@ pub(crate) fn delete_code(module: Atom, ix: usize) {
     }
 }
 
-/// The export and import part of `beam_load_finalize_code` for one module.
-/// Each exported function's address is written into
-/// `addresses[staging_ix]`, or into `trampoline.not_loaded.deferred` for on_load code.
-// Port of erts/emulator/beam/jit/asm_load.c:1177-1206 (beam_load_finalize_code), OTP-29.1.1.
-pub(crate) fn finish_loading(
-    staging: &crate::code_ix::Staging,
-    beam: &arinsal_beam::BeamFile,
-    addresses: &[(Mfa, usize)],
-    on_load: bool,
-    patch_imports: impl FnOnce(&[&'static ExportEntry]),
-) {
-    let ix = staging.ix();
-    for &(mfa, address) in addresses {
-        let ep = erts_export_put(mfa);
-        if on_load {
-            ep.set_trampoline_address(address);
-        } else {
-            ep.set_address(ix, address);
-        }
-    }
-    // The imports are entered after the exports: the module may remote-call itself.
-    let imports = beam
-        .imports
-        .entries()
-        .iter()
-        .map(|import| {
-            let atom = |term: Term| term.as_atom().expect("import atom of beamfile_read");
-            erts_export_put((
-                atom(import.module),
-                atom(import.function),
-                import.arity as u32,
-            ))
-        })
-        .collect::<Vec<_>>();
-    // `beamasm_patch_import` of each import, still inside the staging area.
-    patch_imports(&imports);
-}
-
 /// `erts_export_put` on the staging export table: the export of `mfa`, made as a stub entering
 /// the export trampoline when no code index has one yet.
 // Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
@@ -273,14 +235,17 @@ pub(crate) fn finish_after_on_load(module: Atom, keep: bool, ix: usize) {
 // erts_finish_breakpointing, each after a code barrier, switch `addresses[active_code_ix]`.
 
 /// The export part of `erts_set_trace_pattern` turning global tracing on: the trampoline holds
-/// `op_i_generic_breakpoint` and the address it continues with, not yet entered.
+/// `op_i_generic_breakpoint` and the address it continues with, not yet entered. False when the
+/// trampoline is already active (the export is traced already).
 // Port of erts/emulator/beam/erl_bif_trace.c:2692-2706 (erts_set_trace_pattern), OTP-29.1.1.
-pub(crate) fn set_export_trace_breakpoint(ep: &ExportEntry) {
+pub(crate) fn set_export_trace_breakpoint(ep: &ExportEntry) -> bool {
     let ix = erts_active_code_ix();
-    if !is_export_trampoline_active(ep, ix) {
-        ep.set_trampoline_op(OP_I_GENERIC_BREAKPOINT);
-        ep.set_trampoline_address(ep.address(ix));
+    if is_export_trampoline_active(ep, ix) {
+        return false;
     }
+    ep.set_trampoline_op(OP_I_GENERIC_BREAKPOINT);
+    ep.set_trampoline_address(ep.address(ix));
+    true
 }
 
 /// `install_exp_breakpoints`: calls through `ep` enter its trampoline.

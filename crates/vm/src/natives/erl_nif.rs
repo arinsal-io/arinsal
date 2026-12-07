@@ -132,7 +132,8 @@ impl ErtsNifBeamStub {
 /// `lib->mi_copy`).
 // Port of erts/emulator/beam/erl_nif.c:4643-4646 (ErtsNifFinish), OTP-29.1.1.
 pub(crate) struct ErtsNifFinish {
-    version: Arc<crate::beamasm_integration::CompiledVersion>,
+    /// `lib->mi_copy`: a copy of the module instance the stubs patch.
+    mi_copy: crate::module::ModuleInstance,
     #[allow(clippy::vec_box)] // erts_call_nif_early hands out addresses into the stubs.
     beam_stubv: Vec<Box<ErtsNifBeamStub>>,
 }
@@ -943,7 +944,7 @@ fn nif_open_error(
 // Port of erts/emulator/beam/erl_nif.c:4840-4899 (erts_load_nif: resolve the stubs
 // through this_mi->code_hdr->functions), OTP-29.1.1.
 fn validate_image(
-    version: &crate::beamasm_integration::CompiledVersion,
+    version: &crate::module::ModuleInstance,
     caller: &str,
     image: &arinsal_nif::NifImage,
 ) -> Result<Vec<usize>, String> {
@@ -957,7 +958,7 @@ fn validate_image(
                 function.name, function.arity
             ));
         };
-        let index = get_func_ix(version.code_header(), atom, arity).ok_or_else(|| {
+        let index = get_func_ix(version.code_hdr(), atom, arity).ok_or_else(|| {
             format!(
                 "Function not found {caller}:{}/{}",
                 function.name, function.arity
@@ -966,7 +967,7 @@ fn validate_image(
         let ci = version
             .function(index)
             .expect("resolved NIF function index");
-        if !crate::code_ix::raw::check_is_nifable(version.code_header(), index) {
+        if !crate::code_ix::raw::check_is_nifable(version.code_hdr(), index) {
             return Err(format!(
                 "Function not declared as nif {caller}:{}/{}",
                 function.name, function.arity
@@ -992,7 +993,7 @@ fn validate_image(
 // Port of erts/emulator/beam/erl_nif.c:4840-4942 (erts_load_nif, beamasm_emit_call_nif and
 // erts_nif_call_tab), OTP-29.1.1.
 fn prepare_stubs(
-    version: Arc<crate::beamasm_integration::CompiledVersion>,
+    mi_copy: crate::module::ModuleInstance,
     lib: &Arc<ModuleNif>,
     code_infos: &[usize],
 ) -> Result<(), VmError> {
@@ -1013,7 +1014,7 @@ fn prepare_stubs(
         tab.insert(stub.code_info_ptr, address);
     }
     *raw::lock_load_finish(lib) = Some(ErtsNifFinish {
-        version,
+        mi_copy,
         beam_stubv,
     });
     Ok(())
@@ -1029,12 +1030,15 @@ fn publish_nif(instance: &ModuleInstance, lib: &Arc<ModuleNif>) {
     let publication = raw::nif_call_tab_rwlock();
     lib.library.commit_opened_rt();
     if let Some(finish) = &*raw::lock_load_finish(lib) {
+        // patch_call_nif_early.
+        instance.erts_unseal_module();
         for stub in &finish.beam_stubv {
-            finish.version.erts_asm_bp_set_flag(
+            instance.erts_asm_bp_set_flag(
                 stub.code_info_ptr,
                 arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_CALL_NIF_EARLY,
             );
         }
+        instance.erts_seal_module();
     }
     lib.publishing
         .store(false, std::sync::atomic::Ordering::Release);
@@ -1123,13 +1127,15 @@ fn load_nif_1st_finisher(data: *mut ()) {
     let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
     let fin = raw::lock_load_finish(&lib);
     if let Some(fin) = &*fin {
+        fin.mi_copy.erts_unseal_module();
         for stub in &fin.beam_stubv {
-            fin.version.copy_call_nif(
+            fin.mi_copy.copy_call_nif(
                 stub.code_info_ptr,
                 &stub.info[FUNC_INFO_BYTES..],
                 arinsal_beamasm::common::beam_asm_h::BEAM_ASM_FUNC_PROLOGUE_SIZE,
             );
         }
+        fin.mi_copy.erts_seal_module();
     }
     let unloaded = fin.is_none();
     drop(fin);
@@ -1146,12 +1152,14 @@ fn load_nif_2nd_finisher(data: *mut ()) {
     let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
     let fin = raw::lock_load_finish(&lib);
     if let Some(fin) = &*fin {
+        fin.mi_copy.erts_unseal_module();
         for stub in &fin.beam_stubv {
-            fin.version.erts_asm_bp_unset_flag(
+            fin.mi_copy.erts_asm_bp_unset_flag(
                 stub.code_info_ptr,
                 arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_CALL_NIF_EARLY,
             );
         }
+        fin.mi_copy.erts_seal_module();
     }
     let nstubs = fin.as_ref().map_or(0, |fin| fin.beam_stubv.len());
     let unloaded = fin.is_none();
@@ -1280,9 +1288,9 @@ fn load_image(
     image: arinsal_nif::NifImage,
     info: Term,
 ) -> Result<Term, VmError> {
-    let code = instance.code();
-    let version = Arc::clone(code.native());
-    let code_infos = match validate_image(&version, caller, &image) {
+    // `lib->mi_copy = *this_mi`.
+    let mi_copy = instance.copy();
+    let code_infos = match validate_image(&mi_copy, caller, &image) {
         Ok(code_infos) => code_infos,
         Err(message) => return error_reason(process, "bad_lib", &message),
     };
@@ -1295,7 +1303,7 @@ fn load_image(
         finish: raw::NifLoadFinish::new(),
         barrier: crate::code_ix::ErtsCodeBarrier::new(),
     });
-    prepare_stubs(version, &lib, &code_infos)?;
+    prepare_stubs(mi_copy, &lib, &code_infos)?;
     let previous = previous.and_then(ModuleInstance::nif);
     if let Err(error) = raw::load_callbacks(process, &lib, previous.as_deref(), info) {
         lib.library.rollback_resource_types();
@@ -1334,7 +1342,7 @@ pub(crate) fn erts_load_nif(
         .ok_or_else(|| VmError::Unsupported("load_nif caller".into()))?;
     let caller = function_module.to_owned();
     let old = entry.old();
-    if old.is_some_and(|old| old.code().native().contains_code(pc)) {
+    if old.is_some_and(|old| old.contains_code(pc)) {
         return error_reason(
             process,
             "old_code",

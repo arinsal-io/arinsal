@@ -1385,7 +1385,7 @@ fn internal_state_tuple_get(
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4609-4625 ({connection_id, Node}), OTP-29.1.1.
         "connection_id" => {
-            let Some(node) = arg_name(value) else {
+            let Some(node) = value.as_atom() else {
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             };
             let Some(dep) = crate::node_tables::find_dist_entry(node) else {
@@ -1460,8 +1460,8 @@ fn internal_state_tuple_get(
             }
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4751-4761 ({channel_number, Node}), OTP-29.1.1.
-        "channel_number" => match arg_name(value) {
-            Some("nonode@nohost") => Some(Term::make_small(0)),
+        "channel_number" => match value.as_atom() {
+            Some(atoms::NONAME) => Some(Term::make_small(0)),
             Some(node) => {
                 let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
                     let entry = dep.lock();
@@ -1479,7 +1479,7 @@ fn internal_state_tuple_get(
         },
         // Port of erts/emulator/beam/erl_bif_info.c:4802-4812 ({dist_ctrl, Node}), OTP-29.1.1.
         "dist_ctrl" => {
-            let controller = arg_name(value).and_then(|node| {
+            let controller = value.as_atom().and_then(|node| {
                 let dep = crate::node_tables::find_dist_entry(node)?;
                 let entry = dep.lock();
                 entry.connected.then(|| {
@@ -2576,7 +2576,7 @@ pub(crate) fn internal_state_set(
         // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_set_internal_state_2,
         // "kill_dist_connection") and dist.c (erts_kill_dist_connection), OTP-29.1.1.
         Some("kill_dist_connection") => {
-            let Some(node) = arg_name(value) else {
+            let Some(node) = value.as_atom() else {
                 return Term::atom(atoms::FALSE);
             };
             let Some(dep) = crate::node_tables::find_dist_entry(node) else {

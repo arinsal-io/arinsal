@@ -1,7 +1,7 @@
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
-use arinsal_vm::VmError;
 use similar_asserts::assert_eq;
 
 const MODULE: &str = "vm_map_update_exact";
@@ -83,7 +83,7 @@ fn atom_key_single_exact_updates_match_otp() {
         panic!("missing-key update unexpectedly succeeded in OTP: {expected:?}");
     };
     let raised = match actual {
-        Err(VmError::Raised(raised)) => raised,
+        Err(EvalError::Raised(raised)) => raised,
         Err(error) => panic!("missing-key update raised the wrong error: {error:?}"),
         Ok(_) => panic!("missing-key update unexpectedly succeeded in Arinsal"),
     };

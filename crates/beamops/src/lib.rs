@@ -1,8 +1,7 @@
 //! The BeamAsm loader's instruction pipeline: the generic instructions of a BEAM file go through
-//! the transformation engine and the specific-instruction selection of erts (`load_code`), a
-//! port of beam_load.c, beam_file.c and the code `beam_makeops` generates, and come out one by
-//! one as the specific operations the module assembler emits (`beam_load_emit_op` handing each
-//! to `beamasm_emit`).
+//! the transformation engine and the specific-instruction selection of erts, a port of
+//! beam_load.c, beam_file.c and the code `beam_makeops` generates. The `load_code` loop that
+//! hands each specific instruction to `beam_load_emit_op` is in `arinsal_beamjit`.
 
 #![deny(unsafe_code)]
 #[cfg(test)]
@@ -23,7 +22,7 @@ pub mod erts_tables;
 pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
-pub use load_code::LoadCodeError;
+pub use load_code::{LoadCode, LoadCodeError, TeResult};
 pub use loader_state::{
     BifImport, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, LineInstr, LoaderState,
     beam_load_purge_aux,
@@ -42,24 +41,11 @@ pub(crate) fn init_test_runtime() {
     arinsal_term::init_atom_table();
     arinsal_beam::beamfile_init();
 }
-use arinsal_beam::BeamFile;
 
 /// The opcode tables of the erts build, as text (for comparison with a real erts's tables).
 #[doc(hidden)]
 pub fn erts_tables_dump() -> String {
     erts_tables::dump()
-}
-
-/// What the loader hands the module assembler: the receiver of `beam_load_emit_op`.
-pub trait OpSink {
-    /// `beam_load_emit_op`: one selected specific operation with its `BeamOp` arguments.
-    fn emit(
-        &mut self,
-        state: &mut LoaderState,
-        op: u16,
-        specific: u16,
-        operands: &[BeamOpArg],
-    ) -> Result<(), String>;
 }
 
 /// The generated opcode-table entry selected by the loader for one generic operation.
@@ -134,153 +120,43 @@ pub const NUM_GENERIC_OPS: usize = erts_tables::NUM_GENERIC_OPS;
 /// `MAX_GENERIC_OPCODE`: the highest generic opcode a BEAM file may use.
 pub const MAX_GENERIC_OPCODE: usize = erts_tables::MAX_GENERIC_OPCODE;
 
-/// A specific operation, owned: what a tool that collects the output of the loader gets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpecificOp {
-    op: u16,
-    specific: u16,
-    operands: Vec<BeamOpArg>,
-}
-
-impl SpecificOp {
-    /// The generic operation number.
-    pub fn id(&self) -> u16 {
-        self.op
-    }
-
-    /// The selected OTP specific operation number.
-    pub fn specific_id(&self) -> u16 {
-        self.specific
-    }
-
-    /// The OTP operation name.
-    pub fn name(&self) -> &'static str {
-        generic_op_name(self.op)
-    }
-
-    /// The operands.
-    pub fn operands(&self) -> &[BeamOpArg] {
-        &self.operands
-    }
-}
-
 include!(concat!(env!("OUT_DIR"), "/specific_ops.rs"));
 
 // `beamasm_emit!` and `BEAMASM_PROTOS`: the BeamAsm dispatch glue of the target JIT.
 include!(concat!(env!("OUT_DIR"), "/beamasm_emit.rs"));
 
-/// Loads the code of a module like `load_code` of erts: the operations go to `sink` one by one,
-/// as the engine produces them.
-/// `stp` holds the file `beamfile_read` read from `input`, prepared by
-/// [`LoaderState::beam_load_prepare_emit`].
-// Port of erts/emulator/beam/beam_load.c:load_code, OTP-29.1.1.
-pub fn load_code<S: OpSink>(
-    stp: &mut LoaderState,
-    input: &[u8],
-    sink: &mut S,
-) -> Result<(), LoadCodeError> {
-    load_code::load_code(stp, input, sink)
-}
-
 impl LoaderState {
     /// `beamfile_read` and `beam_load_prepare_emit` of a module inspected outside a node: the
     /// BIF imports are the `bif.tab` identities, without entry points.
+    // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
     pub fn read_outside_node(
         input: &[u8],
         instrument_line_breakpoints: bool,
     ) -> Result<Self, LoadCodeError> {
         let mut stp = LoaderState::new();
         beamfile_read(input, &mut stp.beam).map_err(|error| LoadCodeError(format!("{error:?}")))?;
-        let bif_imports = declared_bif_imports(&stp.beam);
-        stp.beam_load_prepare_emit(
-            &bif_imports,
-            instrument_line_breakpoints,
-            CoverageMode::None,
-        )?;
+        stp.prepare_code_tables(instrument_line_breakpoints, CoverageMode::None)?;
+        let atoms = arinsal_term::global_atoms();
+        for i in 0..stp.beam.imports.count() {
+            let import = &stp.beam.imports.entries()[i];
+            let bif = (|| {
+                let module = atoms.text(import.module.as_atom()?)?;
+                let function = atoms.text(import.function.as_atom()?)?;
+                let arity = u8::try_from(import.arity).ok()?;
+                arinsal_spec::bif_lookup(module, function, arity)
+            })();
+            if let Some(bif) = bif {
+                stp.set_bif_import(
+                    i,
+                    BifImport {
+                        number: bif.index,
+                        function: None,
+                    },
+                );
+            }
+        }
         Ok(stp)
     }
-}
-
-// The standalone opcode dump only needs BIF identities. Native loading passes the entries
-// resolved in the node's active code index instead.
-/// BIF identities for inspecting a module outside a running node.
-pub fn declared_bif_imports(beam: &BeamFile) -> Vec<Option<BifImport>> {
-    let atoms = arinsal_term::global_atoms();
-    beam.imports
-        .entries()
-        .iter()
-        .map(|import| {
-            let module = atoms.text(import.module.as_atom()?)?;
-            let function = atoms.text(import.function.as_atom()?)?;
-            let arity = u8::try_from(import.arity).ok()?;
-            let bif = arinsal_spec::bif_lookup(module, function, arity)?;
-            Some(BifImport {
-                number: bif.index,
-                function: None,
-            })
-        })
-        .collect()
-}
-
-/// Collects the operations of a module per function; a function starts at its
-/// `i_func_label`, and the operations before the first one form the first range.
-struct Collect {
-    functions: Vec<Vec<SpecificOp>>,
-}
-
-impl OpSink for Collect {
-    fn emit(
-        &mut self,
-        state: &mut LoaderState,
-        op: u16,
-        specific: u16,
-        operands: &[BeamOpArg],
-    ) -> Result<(), String> {
-        let id = i32::from(op);
-        if id == erts_tables::GENOP_I_FUNC_INFO_4 {
-            state.enter_function().map_err(String::from)?;
-        } else if id == erts_tables::GENOP_NIF_START_0 {
-            state.mark_nif().map_err(String::from)?;
-        } else if id == erts_tables::GENOP_INT_CODE_END_0 {
-            state.check_function_count().map_err(String::from)?;
-        }
-        if id == erts_tables::GENOP_I_FUNC_LABEL_1
-            && self.functions.last().is_some_and(|range| !range.is_empty())
-        {
-            self.functions.push(Vec::new());
-        }
-        self.functions
-            .last_mut()
-            .expect("a first range")
-            .push(SpecificOp {
-                op,
-                specific,
-                operands: operands.to_vec(),
-            });
-        Ok(())
-    }
-}
-
-/// Transforms a module like `load_code` of erts and returns its operations per function; the
-/// operations before the first function label (the module preamble) form the first range.
-pub fn transform_module(input: &[u8]) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
-    transform_module_with_line_breakpoints(input, false)
-}
-
-/// Like [`transform_module`] for a node whose debugger instruments line breakpoints.
-// Port of erts/emulator/beam/beam_load.c:125-239 (erts_prepare_loading) and
-// predicates.tab (instrumenting_line_breakpoints), OTP-29.1.1.
-pub fn transform_module_with_line_breakpoints(
-    input: &[u8],
-    instrument_line_breakpoints: bool,
-) -> Result<Vec<Vec<SpecificOp>>, LoadCodeError> {
-    let mut stp = LoaderState::read_outside_node(input, instrument_line_breakpoints)?;
-    let mut sink = Collect {
-        functions: vec![Vec::new()],
-    };
-    load_code(&mut stp, input, &mut sink)?;
-    sink.functions.retain(|range| !range.is_empty());
-    Ok(sink.functions)
 }
 
 /// The compiled transformation programs as text (see `tests/erts_programs.rs`).

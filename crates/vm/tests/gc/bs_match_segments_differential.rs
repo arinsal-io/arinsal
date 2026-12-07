@@ -5,9 +5,9 @@
 //! runs on aligned binaries, sub-binaries, bitstrings at every bit offset and bitstrings with
 //! trailing bits, and must give the same result as OTP 29.1.1 `erl`.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
-use arinsal_vm::Vm;
 
 const MODULE: &str = "bs_match_segments_differential";
 

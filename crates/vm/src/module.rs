@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use arinsal_term::{Atom, IndexSlot, global_atoms};
 
-use crate::load::CodeHeader;
 use crate::natives::nif::ModuleNif;
 
 use raw::ModuleTables;
@@ -82,14 +81,35 @@ pub(crate) struct Module {
     on_load: AtomicPtr<ModuleInstance>,
 }
 
-/// `erl_module_instance` in module.h. The code header owns the emitted code and its metadata.
-/// The staging index copies these fields. Purge frees the old header after the code barrier.
+/// `struct erl_module_instance`: the module's code header and code in the executable region
+/// the JIT allocated (and its writable view), the catches, the NIF, the breakpoint counts and
+/// the seal state. The staging index copies these fields; purge frees the old instance's code
+/// after the code barrier (`beamasm_purge_module`).
+// Port of erts/emulator/beam/module.h:29-43 (struct erl_module_instance), OTP-29.1.1.
 #[derive(Default)]
 pub(crate) struct ModuleInstance {
-    code_hdr: AtomicPtr<CodeHeader>,
+    /// `code_hdr`: the `BeamCodeHeader` in the executable region.
+    code_hdr: AtomicUsize,
+    /// `code_length`.
     code_length: AtomicUsize,
+    /// `catches`.
     catches: AtomicU32,
+    /// `nif`.
     nif: AtomicPtr<ModuleNif>,
+    /// `num_breakpoints`: functions of this code with `ERTS_ASM_BP_FLAG_BP` set.
+    num_breakpoints: AtomicI32,
+    /// `num_traced_exports`: exports of the module whose trampoline is a breakpoint.
+    num_traced_exports: AtomicI32,
+    /// `executable_region`.
+    executable_region: AtomicUsize,
+    /// `writable_region`.
+    writable_region: AtomicUsize,
+    /// `metadata`: the handle `beamasm_register_metadata` returned (the GDB JIT entry; null
+    /// without GDB support, as in this build).
+    metadata: AtomicUsize,
+    /// `unsealed`: the code is writable through `erts_writable_code_ptr`. Protected by the code
+    /// modification permission.
+    unsealed: AtomicI32,
 }
 
 impl Module {
@@ -118,6 +138,19 @@ impl Module {
         self.curr.loaded()
     }
 
+    /// `&modp->curr`, also while no code is loaded (its breakpoint counts are then zero).
+    pub(crate) fn curr_instance(&self) -> &ModuleInstance {
+        &self.curr
+    }
+
+    /// `modp->curr.num_breakpoints > 0 || modp->curr.num_traced_exports > 0`: tracing needs
+    /// thread blocking before this module's current code changes.
+    // Port of erts/emulator/beam/beam_bif_load.c:463-464,710-711 (finish_loading,
+    // delete_module), OTP-29.1.1.
+    pub(crate) fn has_breakpoints(&self) -> bool {
+        self.curr.num_breakpoints() > 0 || self.curr.num_traced_exports() > 0
+    }
+
     /// The old code instance, protected by this index's old-code lock when active.
     pub(crate) fn old(&self) -> Option<&ModuleInstance> {
         self.old.loaded()
@@ -136,8 +169,7 @@ impl Module {
 
     /// Installs the finalized code into the staging instance selected by the loader.
     // Port of jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
-    pub(crate) fn install(&self, code: CodeHeader, catches: u32, on_load: bool) {
-        let instance = ModuleInstance::new(code, catches);
+    pub(crate) fn install(&self, instance: ModuleInstance, on_load: bool) {
         if on_load {
             self.on_load
                 .store(raw::alloc_on_load(instance), Ordering::Relaxed);
@@ -188,21 +220,34 @@ impl ModuleInstance {
         }
     }
 
-    fn new(code: CodeHeader, catches: u32) -> Self {
-        let (start, end) = code.native().code_range();
-        Self {
-            code_hdr: AtomicPtr::new(Box::into_raw(Box::new(code))),
-            code_length: AtomicUsize::new(end - start),
-            catches: AtomicU32::new(catches),
-            nif: AtomicPtr::new(std::ptr::null_mut()),
-        }
+    /// The instance `beam_load_finalize_code` fills in: `inst_p->executable_region`,
+    /// `writable_region`, `code_hdr` and `code_length` from the loader state, catches unset.
+    // Port of erts/emulator/beam/jit/asm_load.c:1141-1160 (beam_load_finalize_code),
+    // OTP-29.1.1.
+    pub(crate) fn new(
+        executable_region: usize,
+        writable_region: usize,
+        code_hdr: usize,
+        code_length: usize,
+    ) -> Self {
+        let instance = Self::empty();
+        instance
+            .executable_region
+            .store(executable_region, Ordering::Relaxed);
+        instance
+            .writable_region
+            .store(writable_region, Ordering::Relaxed);
+        instance.code_hdr.store(code_hdr, Ordering::Relaxed);
+        instance.code_length.store(code_length, Ordering::Relaxed);
+        instance
     }
 
     fn loaded(&self) -> Option<&Self> {
-        (!self.code_hdr.load(Ordering::Relaxed).is_null()).then_some(self)
+        (self.code_hdr() != 0).then_some(self)
     }
 
-    fn copy(&self) -> Self {
+    /// A copy of the instance's fields (`*inst_p`), as `erl_nif.c` keeps `lib->mi_copy`.
+    pub(crate) fn copy(&self) -> Self {
         let copy = Self::empty();
         copy.copy_from(self);
         copy
@@ -219,11 +264,129 @@ impl ModuleInstance {
             .store(source.catches.load(Ordering::Relaxed), Ordering::Relaxed);
         self.nif
             .store(source.nif.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.executable_region.store(
+            source.executable_region.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.writable_region.store(
+            source.writable_region.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.num_breakpoints.store(
+            source.num_breakpoints.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.num_traced_exports.store(
+            source.num_traced_exports.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.metadata
+            .store(source.metadata.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.unsealed
+            .store(source.unsealed.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    /// Loaded code header and metadata.
-    pub(crate) fn code(&self) -> &CodeHeader {
-        raw::code_header(self)
+    /// `modi->num_breakpoints`.
+    pub(crate) fn num_breakpoints(&self) -> i32 {
+        self.num_breakpoints.load(Ordering::Relaxed)
+    }
+
+    /// `modi->num_traced_exports`.
+    pub(crate) fn num_traced_exports(&self) -> i32 {
+        self.num_traced_exports.load(Ordering::Relaxed)
+    }
+
+    /// `mi->num_breakpoints += delta` under the code modification permission.
+    // Port of erts/emulator/beam/beam_bp.c:474,631 (consolidate_bp_data,
+    // erts_install_breakpoints), OTP-29.1.1.
+    pub(crate) fn add_num_breakpoints(&self, delta: i32) {
+        let count = self.num_breakpoints.load(Ordering::Relaxed) + delta;
+        debug_assert!(count >= 0);
+        self.num_breakpoints.store(count, Ordering::Relaxed);
+    }
+
+    /// `mi->num_traced_exports += delta` under the code modification permission.
+    // Port of erts/emulator/beam/beam_bp.c:476 (consolidate_bp_data) and
+    // erl_bif_trace.c:2695 (erts_set_trace_pattern), OTP-29.1.1.
+    pub(crate) fn add_num_traced_exports(&self, delta: i32) {
+        let count = self.num_traced_exports.load(Ordering::Relaxed) + delta;
+        debug_assert!(count >= 0);
+        self.num_traced_exports.store(count, Ordering::Relaxed);
+    }
+
+    /// Opens the module's code for modification; one module at a time, sealed again before
+    /// Erlang code runs or another module is unsealed.
+    // Port of erts/emulator/beam/module.c:211-227 (erts_unseal_module), OTP-29.1.1.
+    pub(crate) fn erts_unseal_module(&self) {
+        debug_assert_eq!(self.unsealed.load(Ordering::Relaxed), 0);
+        arinsal_beamjit::beamasm_unseal_module(
+            self.executable_region() as *const u8,
+            self.writable_region() as *mut u8,
+            self.code_length(),
+        );
+        self.unsealed.store(1, Ordering::Relaxed);
+    }
+
+    /// Seals a previously unsealed module: flushes the instruction cache over its code and
+    /// restores the page permissions. The caller sets up the code barrier.
+    // Port of erts/emulator/beam/module.c:229-247 (erts_seal_module), OTP-29.1.1.
+    pub(crate) fn erts_seal_module(&self) {
+        debug_assert_eq!(self.unsealed.load(Ordering::Relaxed), 1);
+        arinsal_beamjit::beamasm_flush_icache(
+            self.executable_region() as *const u8,
+            self.code_length(),
+        );
+        arinsal_beamjit::beamasm_seal_module(
+            self.executable_region() as *const u8,
+            self.writable_region() as *mut u8,
+            self.code_length(),
+        );
+        self.unsealed.store(0, Ordering::Relaxed);
+    }
+
+    /// `erts_writable_code_ptr(modi, ptr)`: the writable view of the executable address `ptr`
+    /// of this unsealed module's code.
+    // Port of erts/emulator/beam/module.c:177-201 (erts_writable_code_ptr), OTP-29.1.1.
+    pub(crate) fn erts_writable_code_ptr(&self, ptr: usize) -> usize {
+        debug_assert_eq!(self.unsealed.load(Ordering::Relaxed), 1);
+        debug_assert!(
+            self.contains_code(ptr),
+            "a pointer inside the module's code"
+        );
+        self.writable_region() + (ptr - self.executable_region())
+    }
+
+    /// `inst_p->code_hdr`: the address of the module's `BeamCodeHeader`.
+    pub(crate) fn code_hdr(&self) -> usize {
+        self.code_hdr.load(Ordering::Relaxed)
+    }
+
+    /// `inst_p->executable_region`.
+    pub(crate) fn executable_region(&self) -> usize {
+        self.executable_region.load(Ordering::Relaxed)
+    }
+
+    /// `inst_p->writable_region`.
+    pub(crate) fn writable_region(&self) -> usize {
+        self.writable_region.load(Ordering::Relaxed)
+    }
+
+    /// `inst_p->catches`, set once the catches are patched in.
+    pub(crate) fn set_catches(&self, catches: u32) {
+        self.catches.store(catches, Ordering::Relaxed);
+    }
+
+    /// The half-open address range of the instance's code:
+    /// `[executable_region, executable_region + code_length)`.
+    pub(crate) fn code_range(&self) -> (usize, usize) {
+        let start = self.executable_region();
+        (start, start + self.code_length())
+    }
+
+    /// Whether `address` lies in the instance's code.
+    pub(crate) fn contains_code(&self, address: usize) -> bool {
+        let (start, end) = self.code_range();
+        (start..end).contains(&address)
     }
 
     /// The length of loaded code in bytes.

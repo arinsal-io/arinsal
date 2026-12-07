@@ -390,8 +390,6 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
                 .instance
                 .take()
                 .expect("pending line breakpoint module")
-                .code()
-                .native()
                 .set_line_breakpoint(inner.line, inner.enable);
             return (true, None);
         }
@@ -474,8 +472,8 @@ fn breakpoint(p: &mut crate::CP<'_>, module: Term, line_term: Term, enable: Term
         release_on_error();
         return result_error_pair(p, crate::atom_cache::put("badkey"), module);
     };
-    let native = instance.code().native();
-    let code_hdr = native.code_header();
+    let native = instance;
+    let code_hdr = native.code_hdr();
     let wanted = ERTS_DEBUGGER_ENABLED | ERTS_DEBUGGER_LINE_BREAKPOINTS;
     if crate::code_ix::raw::code_header_debugger_flags(code_hdr) & wanted != wanted {
         release_on_error();
@@ -539,8 +537,8 @@ fn breakpoints(p: &mut crate::CP<'_>, module_term: Term, function: Option<(Term,
             result_error(p, crate::atom_cache::put("badkey"))
         };
     };
-    let native = instance.code().native();
-    let code_hdr = native.code_header();
+    let native = instance;
+    let code_hdr = native.code_hdr();
     let num_functions = crate::code_ix::raw::code_header_num_functions(code_hdr);
     let function_of = |fun_idx: usize| {
         let mfa = crate::code_ix::raw::code_header_function_mfa(code_hdr, fun_idx);
@@ -587,11 +585,11 @@ fn breakpoints(p: &mut crate::CP<'_>, module_term: Term, function: Option<(Term,
 // OTP-29.1.1.
 fn build_breakpoints_info_for_fun(
     p: &mut crate::CP<'_>,
-    native: &crate::beamasm_integration::CompiledVersion,
+    native: &crate::module::ModuleInstance,
     fun_idx: usize,
 ) -> Term {
     let mut fun_lines = BTreeMap::new();
-    let lt = crate::code_ix::raw::code_header_line_table(native.code_header());
+    let lt = crate::code_ix::raw::code_header_line_table(native.code_hdr());
     if lt != 0 {
         let (fun_line_starts, loc_tab_idx) =
             crate::code_ix::raw::line_tab_function_items(lt, fun_idx);

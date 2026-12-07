@@ -1,25 +1,22 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_beamasm::module::{ArgVal, BeamModuleAssembler};
-use similar_asserts::assert_eq;
 
-fn catch_module(labels: [u32; 2]) -> arinsal_beamasm::module::FinalizedModule {
+/// A module whose catch handler is a function label: `patchCatches` of the loader resolves
+/// it with `getCode` after codegen (the VM's load tests patch and run the catches).
+#[test]
+fn catch_handler_resolves_after_codegen() {
     let mut assembler = BeamModuleAssembler::new();
-    assembler.emit_i_func_label(labels[0]).unwrap();
+    assembler.emit_i_func_label(1).unwrap();
     assembler.allocate(2, 0).unwrap();
     assembler.init_yregs(0, 2).unwrap();
-    assembler.emit_catch(ArgVal::Y(0), labels[1]).unwrap();
+    assembler.emit_catch(ArgVal::Y(0), 2).unwrap();
     assembler.emit_try_end(ArgVal::Y(0)).unwrap();
     assembler.deallocate_return(2).unwrap();
-    assembler.emit_i_func_label(labels[1]).unwrap();
+    assembler.emit_i_func_label(2).unwrap();
     assembler.deallocate_return(2).unwrap();
-    assembler.finalize().unwrap()
-}
-
-#[test]
-fn module_lists_its_catches_for_the_loader() {
-    let module = catch_module([1, 2]);
-    // The loader numbers each catch with `beam_catches_cons` and patches the tag.
-    assert_eq!(module.catches.len(), 1);
-    let handler = module.entries[&2];
-    assert_eq!(module.catches[0].handler, handler);
+    let (code, _hdr) = assembler.codegen(&Default::default()).unwrap();
+    let handler = assembler.get_code(2).unwrap();
+    let base = code.as_ptr() as usize;
+    assert!((base..base + code.capacity()).contains(&handler));
+    assert!(assembler.get_code(1).unwrap() < handler);
 }

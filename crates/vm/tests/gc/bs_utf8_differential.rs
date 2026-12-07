@@ -1,9 +1,9 @@
 //! Differential checks for UTF bit syntax matching and construction.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::Vm;
 
 const MODULE: &str = "bs_utf8_differential";
 const SOURCE: &str = r#"

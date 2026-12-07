@@ -21,10 +21,11 @@ pub mod instr_msg;
 pub mod instr_records;
 pub mod instr_select;
 pub mod instr_trace;
-#[cfg(test)]
-mod jdump;
-#[cfg(test)]
-mod module_dump_tests;
+/// Test support: erts' own x86 code (`erl +JDdump true`) and GNU `as`, also for the
+/// `arinsal_vm` tests that compare modules loaded through the real `load_code`.
+#[cfg(any(test, feature = "jdump"))]
+#[doc(hidden)]
+pub mod jdump;
 pub mod process_main;
 #[allow(unsafe_code)]
 mod raw;

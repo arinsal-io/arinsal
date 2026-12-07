@@ -4,10 +4,11 @@
 //! beam_debug.c, and erl_debugger.c, OTP-29.1.1.
 
 use crate::Pid;
+use crate::db::match_spec::MatchProgram;
 use crate::trace::ErtsTraceSession;
 use crate::trace::raw::SessionPointer;
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{ErtsCodeMfa, Term};
+use arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_BP;
+use arinsal_term::{Atom, ErtsCodeMfa, Term};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -76,8 +77,34 @@ impl BpFunction {
     // Port of erts/emulator/beam/beam_bp.c:2087 (set_break), OTP-29.1.1.
     fn local_instance(&self) -> &'static crate::module::ModuleInstance {
         self.module
-            .and_then(crate::module::Module::curr)
-            .expect("matched local function still has current code")
+            .expect("matched local function has a module")
+            .curr_instance()
+    }
+}
+
+/// `prev_mi` of the per-module loops of beam_bp.c: the one module whose code is unsealed,
+/// sealed before the next module is unsealed and once the loop is done.
+#[derive(Default)]
+struct PrevMi(Option<&'static crate::module::ModuleInstance>);
+
+impl PrevMi {
+    /// `if (prev_mi != mi) { if (prev_mi) erts_seal_module(prev_mi); erts_unseal_module(mi); }`.
+    fn unseal(&mut self, mi: &'static crate::module::ModuleInstance) {
+        if self.0.is_some_and(|prev| std::ptr::eq(prev, mi)) {
+            return;
+        }
+        if let Some(prev) = self.0 {
+            prev.erts_seal_module();
+        }
+        mi.erts_unseal_module();
+        self.0 = Some(mi);
+    }
+
+    /// `if (prev_mi != NULL) erts_seal_module(prev_mi)`.
+    fn seal(self) {
+        if let Some(prev) = self.0 {
+            prev.erts_seal_module();
+        }
     }
 }
 
@@ -174,8 +201,7 @@ pub(crate) fn erts_bp_match_export(mfa: &ErtsCodeMfa, specified: usize) -> Vec<B
 }
 
 fn code_infos(instance: &crate::module::ModuleInstance) -> &[usize] {
-    let functions =
-        crate::code_ix::raw::code_header_functions(instance.code().native().code_header());
+    let functions = crate::code_ix::raw::code_header_functions(instance.code_hdr());
     &functions[..functions.len() - 1]
 }
 
@@ -188,20 +214,6 @@ pub(crate) fn erts_find_local_func(mfa: &ErtsCodeMfa) -> Option<usize> {
         let current = &crate::natives::raw::code_info(ci).mfa;
         current.function == mfa.function && current.arity == mfa.arity
     })
-}
-
-/// A trace match specification and the program compiled by `trace_pattern`.
-// Port of erts/emulator/beam/beam_bp.c (MatchSetRef / erts_match_set_compile), OTP-29.1.1: erts
-// compiles the match set once in `trace_pattern` and every call runs the stored Binary.
-pub(crate) struct MatchSpec {
-    pub(crate) source: OwnedTerm,
-    pub(crate) program: crate::db::match_spec::MatchProgram,
-}
-
-impl MatchSpec {
-    pub(crate) fn new(source: OwnedTerm, program: crate::db::match_spec::MatchProgram) -> Self {
-        Self { source, program }
-    }
 }
 
 /// The mutable tracer held by one function's meta breakpoint data.
@@ -377,8 +389,8 @@ impl TimemTrace {
 #[derive(Clone, Default)]
 pub(crate) struct GenericBpData {
     pub(crate) flags: u32,
-    pub(crate) local_ms: Option<Arc<MatchSpec>>,
-    pub(crate) meta_ms: Option<Arc<MatchSpec>>,
+    pub(crate) local_ms: Option<MatchProgram>,
+    pub(crate) meta_ms: Option<MatchProgram>,
     pub(crate) meta_tracer: Option<Arc<MetaTracer>>,
     pub(crate) count: Option<Arc<AtomicU64>>,
     pub(crate) time: Option<Arc<TimemTrace>>,
@@ -400,77 +412,72 @@ pub(crate) fn erts_staging_bp_ix() -> usize {
 
 /// The `ErtsCodeInfo` of every function in `code_hdr->functions`.
 fn local_code_infos(instance: &crate::module::ModuleInstance) -> Vec<usize> {
-    let version = instance.code().native();
+    let version = instance;
     (0..).map_while(|index| version.function(index)).collect()
 }
 
-/// The `Export.info` of every export of `module`.
-fn export_code_infos(module: &str, ix: usize) -> Vec<usize> {
-    let Some(atom) = arinsal_term::global_atoms().get(module) else {
-        return Vec::new();
-    };
-    crate::export::exports_of(atom, ix)
-        .map(|export| std::ptr::from_ref(&export.info) as usize)
-        .collect()
-}
-
-/// The code infos of the functions and exports of `module` that this node has breakpoints on.
-fn module_breakpoint_infos(
-    module: &str,
-) -> (
-    Option<&'static crate::module::ModuleInstance>,
-    Vec<usize>,
-    Vec<usize>,
-) {
-    let ix = crate::code_ix::erts_active_code_ix();
-    let instance = crate::module::erts_get_module(module, ix).and_then(crate::module::Module::curr);
-    let has_bp = |ci: &usize| raw::head(*ci).is_some();
-    let locals = instance
-        .map(local_code_infos)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(has_bp)
-        .collect();
-    let exports = export_code_infos(module, ix)
-        .into_iter()
-        .filter(has_bp)
-        .collect();
-    (instance, locals, exports)
-}
-
 /// Breakpoints belong to a code instance: breakpoints set before a module was loaded,
-/// upgraded or deleted never apply to the module's later code.
-// Port of erts/emulator/beam/beam_bp.c:854-921 (erts_clear_module_break,
-// erts_clear_all_export_break), called from erts/emulator/beam/beam_bif_load.c:470-480 and
-// 714-720 and beam_load.c:283-296, OTP-29.1.1.
-pub(crate) fn module_code_changed(module: &str) {
-    let (instance, locals, exports) = module_breakpoint_infos(module);
-    if locals.is_empty() && exports.is_empty() {
-        return;
+/// upgraded or deleted never apply to the module's later code. Runs with thread progress
+/// blocked, for a module whose current code has breakpoints ([`crate::module::Module::has_breakpoints`]).
+// Port of erts/emulator/beam/beam_bif_load.c:470-480 and 714-720 (erts_clear_module_break of
+// finish_loading and delete_module) and 2418-2426 / beam_load.c:283-296 (erts_clear_all_export_break
+// of each traced export), OTP-29.1.1.
+pub(crate) fn module_code_changed(modp: &'static crate::module::Module) {
+    if modp.curr_instance().num_breakpoints() > 0 {
+        erts_clear_module_break(modp);
+        debug_assert_eq!(modp.curr_instance().num_breakpoints(), 0);
     }
-    for &ci in locals.iter().chain(&exports) {
+    let ix = crate::code_ix::erts_active_code_ix();
+    for export in crate::export::exports_of(modp.module, ix) {
+        let ci = std::ptr::from_ref(&export.info) as usize;
+        if raw::head(ci).is_some() {
+            erts_clear_all_export_break(modp, ci);
+        }
+    }
+}
+
+/// Clears every breakpoint of the module's current code.
+// Port of erts/emulator/beam/beam_bp.c:854-896 (erts_clear_module_break), OTP-29.1.1.
+fn erts_clear_module_break(modp: &'static crate::module::Module) -> usize {
+    let mi = modp.curr_instance();
+    if mi.code_hdr() == 0 {
+        return 0;
+    }
+    let functions = local_code_infos(mi);
+    for &ci in &functions {
         clear_all_sessions_function_break(ci);
     }
     erts_commit_staged_bp();
-    // `uninstall_breakpoint`: the code of a cleared function stops calling the breakpoint.
-    let flags = locals.iter().map(|&ci| (ci, false)).collect::<Vec<_>>();
-    if let Some(instance) = instance {
-        crate::beamasm_integration::patch_native_breakpoints(instance.code().native(), &flags);
-        for ci in locals {
-            raw::consolidate(ci, Some(instance));
-        }
+    mi.erts_unseal_module();
+    for &ci in &functions {
+        uninstall_breakpoint(mi, ci);
+        raw::consolidate(ci, Some(mi), true);
+        debug_assert!(raw::head(ci).is_none());
     }
-    for ci in exports {
-        raw::consolidate(ci, None);
-    }
-    raw::erts_free_breakpoints();
+    mi.erts_seal_module();
+    erts_free_breakpoints();
+    functions.len()
 }
 
-/// Whether functions of `module` have breakpoints
-/// (`modp->curr.num_breakpoints > 0 || modp->curr.num_traced_exports > 0`).
-pub(crate) fn module_has_breakpoints(module: &str) -> bool {
-    let (_, locals, exports) = module_breakpoint_infos(module);
-    !locals.is_empty() || !exports.is_empty()
+/// Clears every breakpoint of the export whose `Export.info` is `ci`.
+// Port of erts/emulator/beam/beam_bp.c:898-921 (erts_clear_all_export_break), OTP-29.1.1.
+fn erts_clear_all_export_break(modp: &'static crate::module::Module, ci: usize) {
+    for g in raw::chain(ci) {
+        clear_function_break_session(g, BPF_ALL);
+    }
+    erts_commit_staged_bp();
+    raw::consolidate(ci, Some(modp.curr_instance()), false);
+    erts_free_breakpoints();
+    debug_assert!(raw::head(ci).is_none());
+}
+
+/// `uninstall_breakpoint(ci_rw, ci_exec)`: the code of a function no session breaks on any
+/// more stops calling the breakpoint.
+// Port of erts/emulator/beam/beam_bp.c:725-733 (uninstall_breakpoint), OTP-29.1.1.
+fn uninstall_breakpoint(mi: &crate::module::ModuleInstance, ci: usize) {
+    if mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP != 0 && sum_all_session_flags(ci) == 0 {
+        mi.erts_asm_bp_unset_flag(ci, ERTS_ASM_BP_FLAG_BP);
+    }
 }
 
 /// Port of erts/emulator/beam/beam_bp.c:2300-2308 (clear_all_sessions_function_break),
@@ -487,7 +494,7 @@ fn set_function_break(
     ci: usize,
     instance: Option<&crate::module::ModuleInstance>,
     session: &ErtsTraceSession,
-    match_spec: Option<&Arc<MatchSpec>>,
+    match_spec: Option<&MatchProgram>,
     break_flags: u32,
     count_op: BreakOp,
     tracer: Option<&crate::trace::ErtsTracer>,
@@ -612,11 +619,22 @@ pub(crate) fn erts_consolidate_all_bp_data(functions: &[BpFunction], exports: &[
     for ci in exports.iter().map(|m| m.code_info) {
         crate::export::clean_export_entry(crate::natives::raw::export_of_info(ci));
     }
+    // erts_consolidate_local_bp_data.
+    let mut prev_mi = PrevMi::default();
     for function in functions {
-        raw::consolidate(function.code_info, Some(function.local_instance()));
+        let mi = function.local_instance();
+        prev_mi.unseal(mi);
+        raw::consolidate(function.code_info, Some(mi), true);
     }
-    for ci in exports.iter().map(|m| m.code_info) {
-        raw::consolidate(ci, None);
+    prev_mi.seal();
+    // consolidate_export_bp_data.
+    for function in exports {
+        let ci = function.code_info;
+        raw::consolidate(
+            ci,
+            function.module.map(crate::module::Module::curr_instance),
+            false,
+        );
         let export = crate::natives::raw::export_of_info(ci);
         export.set_bif_traced(erts_export_is_bif_traced(export));
     }
@@ -656,31 +674,35 @@ fn erts_export_is_bif_traced(export: &arinsal_term::ExportEntry) -> bool {
 /// Install the breakpoint instruction and link the staged session for each local function.
 // Port of erts/emulator/beam/beam_bp.c (erts_install_breakpoints), OTP-29.1.1.
 pub(crate) fn erts_install_breakpoints(functions: &[BpFunction]) {
+    let mut prev_mi = PrevMi::default();
     for function in functions {
-        if raw::head(function.code_info).is_none() {
+        let mi = function.local_instance();
+        prev_mi.unseal(mi);
+        let ci = function.code_info;
+        if raw::head(ci).is_none() {
             continue;
         }
-        let instance = function.local_instance();
-        crate::beamasm_integration::patch_native_breakpoints(
-            instance.code().native(),
-            &[(function.code_info, true)],
-        );
-        raw::install_additional_session(function.code_info, Some(instance), None);
+        if mi.erts_asm_bp_get_flags(ci) & ERTS_ASM_BP_FLAG_BP == 0 {
+            // The breakpoint is disabled in the active data and enabled in the staging data:
+            // it becomes enabled when the breakpoint index is switched.
+            mi.erts_asm_bp_set_flag(ci, ERTS_ASM_BP_FLAG_BP);
+            mi.add_num_breakpoints(1);
+        }
+        raw::install_additional_session(ci, Some(mi), None);
     }
+    prev_mi.seal();
 }
 
 /// Remove the breakpoint instruction wherever every active session has disabled it.
 // Port of erts/emulator/beam/beam_bp.c (erts_uninstall_breakpoints), OTP-29.1.1.
 pub(crate) fn erts_uninstall_breakpoints(functions: &[BpFunction]) {
+    let mut prev_mi = PrevMi::default();
     for function in functions {
-        if sum_all_session_flags(function.code_info) == 0 {
-            let code = function.local_instance().code();
-            crate::beamasm_integration::patch_native_breakpoints(
-                code.native(),
-                &[(function.code_info, false)],
-            );
-        }
+        let mi = function.local_instance();
+        prev_mi.unseal(mi);
+        uninstall_breakpoint(mi, function.code_info);
     }
+    prev_mi.seal();
 }
 
 /// Activate each export trampoline and link its staged breakpoint session.
@@ -715,15 +737,17 @@ pub(crate) fn stage_trace_pattern(
     session: &ErtsTraceSession,
     functions: &[BpFunction],
     exports: &[BpFunction],
-    match_spec: Option<&Arc<MatchSpec>>,
-    meta_match_spec: Option<&Arc<MatchSpec>>,
+    match_spec: Option<&MatchProgram>,
+    meta_match_spec: Option<&MatchProgram>,
     on: BreakOp,
     flags: TracePatternFlags,
     meta_tracer: &crate::trace::ErtsTracer,
 ) {
     // First the code breakpoints ("local" tracing), each in the staging slot of the matched
-    // function's own chain.
+    // function's own chain, written through the module's unsealed code (set_break).
+    let mut prev_mi = PrevMi::default();
     for function in functions {
+        prev_mi.unseal(function.local_instance());
         let ci = function.code_info;
         let set = |break_flags, match_spec, count_op, tracer| {
             set_function_break(
@@ -780,13 +804,19 @@ pub(crate) fn stage_trace_pattern(
             }
         }
     }
+    prev_mi.seal();
     // Then the export entries, once the code breakpoints are set and `Export.is_bif_traced`
     // can be updated.
     for function in exports {
         let ci = function.code_info;
         let export = crate::natives::raw::export_of_info(ci);
         if on != BreakOp::Nop && !flags.breakpoint {
-            crate::export::set_export_trace_breakpoint(export);
+            // Turn on global call tracing.
+            if crate::export::set_export_trace_breakpoint(export)
+                && let Some(module) = function.module
+            {
+                module.curr_instance().add_num_traced_exports(1);
+            }
             set_function_break(
                 ci,
                 None,
@@ -811,7 +841,9 @@ pub(crate) fn stage_trace_pattern(
 // OTP-29.1.1.
 pub(crate) fn stage_debug_breakpoints(functions: &[BpFunction], enabled: bool) {
     let session = crate::natives::erl_bif_trace::erts_trace_session_0();
+    let mut prev_mi = PrevMi::default();
     for function in functions {
+        prev_mi.unseal(function.local_instance());
         if enabled {
             set_function_break(
                 function.code_info,
@@ -826,6 +858,7 @@ pub(crate) fn stage_debug_breakpoints(functions: &[BpFunction], enabled: bool) {
             clear_function_break(function.code_info, session, BPF_DEBUG);
         }
     }
+    prev_mi.seal();
 }
 
 /// `BeamInstr erts_generic_breakpoint(Process *c_p, ErtsCodeInfo *info, Eterm *reg)`, called
@@ -872,8 +905,10 @@ pub extern "C" fn erts_generic_breakpoint(
 pub(crate) struct FunctionInfo {
     /// Breakpoint flags of the session restricted to the ones the key asks for.
     pub(crate) got: u32,
-    pub(crate) local_ms: Option<OwnedTerm>,
-    pub(crate) meta_ms: Option<OwnedTerm>,
+    /// `ms` and `ms_meta` of `function_is_traced`: the match programs, whose `source` the
+    /// reply copies.
+    pub(crate) local_ms: Option<MatchProgram>,
+    pub(crate) meta_ms: Option<MatchProgram>,
     pub(crate) meta: crate::trace::ErtsTracer,
     pub(crate) count: u64,
     /// `(pid, count, nanoseconds)` per process, when call_time is set.
@@ -995,7 +1030,6 @@ pub(crate) fn function_info(
     if got & BPF_GLOBAL_TRACE != 0 {
         got = BPF_GLOBAL_TRACE;
     }
-    let source = |spec: &Option<Arc<MatchSpec>>| spec.as_deref().map(|spec| spec.source.clone());
     let time = (got & BPF_TIME_TRACE != 0 && bp.flags & BPF_TIME_TRACE_ACTIVE == 0)
         .then(|| bp.time.as_ref().map(|bdt| bdt.snapshot()))
         .flatten();
@@ -1008,8 +1042,8 @@ pub(crate) fn function_info(
             & ((BPF_TIME_TRACE_ACTIVE | BPF_MEM_TRACE_ACTIVE)
                 & ((want & BPF_TIME_TRACE) << 1 | (want & BPF_MEM_TRACE) << 1))
             != 0,
-        local_ms: source(&bp.local_ms),
-        meta_ms: source(&bp.meta_ms),
+        local_ms: bp.local_ms.clone(),
+        meta_ms: bp.meta_ms.clone(),
         meta: bp
             .meta_tracer
             .as_ref()
@@ -1024,22 +1058,12 @@ pub(crate) fn function_info(
     }
 }
 
-/// Trace sessions with an active pattern on the specified function.
-// Port of erts/emulator/beam/erl_bif_trace.c:2427-2468 (trace_info_sessions), OTP-29.1.1.
-pub(crate) fn sessions_for_function(local_ci: usize, export_ci: Option<usize>) -> Vec<u64> {
-    let ix = erts_active_bp_ix();
-    let mut sessions = export_ci
-        .into_iter()
-        .chain([local_ci])
-        .flat_map(|ci| {
-            raw::chain(ci)
-                .filter(|g| g.data(ix).flags != 0)
-                .map(|g| g.session.key())
-        })
-        .collect::<Vec<_>>();
-    sessions.sort_unstable();
-    sessions.dedup();
-    sessions
+/// Hand the weak ref of each live session on the breakpoint chain of `ci` to `cons`.
+// Port of erts/emulator/beam/beam_bp.c (erts_make_bp_session_list), OTP-29.1.1.
+pub(crate) fn erts_make_bp_session_list(ci: usize, mut cons: impl FnMut((Atom, i64))) {
+    for g in raw::chain(ci).filter(|g| g.session.is_alive()) {
+        cons((g.session.name_atom(), g.session.weak_id()));
+    }
 }
 
 // Port of erts/emulator/beam/beam_bp.c (erts_sum_all_session_flags), OTP-29.1.1.
@@ -1055,8 +1079,8 @@ fn sum_all_session_flags(code_info: usize) -> u32 {
 pub(crate) struct OnLoadPattern {
     pub is_on: bool,
     pub flags: TracePatternFlags,
-    pub match_spec: Option<Arc<MatchSpec>>,
-    pub meta_match_spec: Option<Arc<MatchSpec>>,
+    pub match_spec: Option<MatchProgram>,
+    pub meta_match_spec: Option<MatchProgram>,
     pub meta_tracer: crate::trace::ErtsTracer,
 }
 
@@ -1078,7 +1102,7 @@ pub(crate) fn change_on_load(
     session: &crate::trace::raw::SessionRef,
     on: BreakOp,
     mut flags: TracePatternFlags,
-    match_spec: Option<Arc<MatchSpec>>,
+    match_spec: Option<MatchProgram>,
     meta_tracer: &crate::trace::ErtsTracer,
 ) {
     session.get().on_load.with_mut(|s| {

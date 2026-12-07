@@ -2,8 +2,8 @@
 //! `send_exit_signal_bif`) against erl: self, local, dead, port, trapping and alias targets, the
 //! `exit/2` suicide cases, and the badarg/badopt/noproc errors with their `error_info`.
 
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(link_exit_bif).
@@ -178,7 +178,7 @@ fn compare_call(function: &str) {
     crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     let actual = match vm.eval_scheduled("link_exit_bif", function, &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

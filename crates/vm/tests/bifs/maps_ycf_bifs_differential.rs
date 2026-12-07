@@ -1,9 +1,9 @@
 //! Results and errors of the YCF map BIFs of erl_map.c against OTP 29.1.1: flatmaps, hashmaps
 //! (above 32 keys), trapping sizes, duplicate keys, improper lists and non-map arguments.
 
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
-use arinsal_vm::VmError;
 
 const MODULE: &str = "vm_map_ycf_bifs_diff";
 const SOURCE: &str = r#"
@@ -69,7 +69,7 @@ fn ycf_map_bifs_match_otp() {
     crate::common::load_fresh(&mut vm, &beam);
     let actual = match vm.eval_scheduled(MODULE, "cases", &[], 1) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

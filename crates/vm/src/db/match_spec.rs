@@ -3,6 +3,7 @@
 
 use crate::db::{EtsError, StoredTerm};
 use arinsal_arith::big;
+use arinsal_term::message::HeapFragmentTerm;
 use arinsal_term::{
     Atom, EStack, HeapAlloc, Identity, MagicBin, Term, TermBuilder, TermKind, VecHeap, atoms, cmp,
     copy_term, exact_eq, global_atoms,
@@ -47,7 +48,9 @@ pub(in crate::db) enum TreeKeys {
     Bound(Term),
 }
 
-/// An immutable match program reusable by ETS and tracing.
+/// An immutable match program reusable by ETS and tracing: a reference to its magic binary
+/// (`Binary *`), so a clone is `MatchSetRef`.
+#[derive(Clone)]
 pub struct MatchProgram(MagicBin);
 
 // Port of erts/emulator/beam/erl_db_util.h (MatchProg), OTP-29.1.1.
@@ -57,8 +60,11 @@ struct MatchProg {
     // Clauses point into this stable, private heap.
     _heap: Box<VecHeap>,
     clauses: Vec<Clause>,
-    num_bindings: usize,
-    stack_need: usize,
+    num_bindings: u32,
+    stack_need: u32,
+    /// `prog->saved_program_buf` and `prog->saved_program`: the match specification of a
+    /// tracing program, copied into a heap fragment the program owns; `NIL` otherwise.
+    saved_program: HeapFragmentTerm,
     /// `prog->trace_session`: the key of the session the trace operations of the program act
     /// in, `0` for a program of no session.
     trace_session: u64,
@@ -528,7 +534,10 @@ impl MatchProgram {
     // Port of erts/emulator/beam/erl_db_util.c (get_match_pseudo_process), OTP-29.1.1.
     pub(in crate::db) fn runner(&self, c_p: Option<&crate::Process>) -> MatchRunner<'_> {
         let program = self.data();
-        let mpsp = raw::get_match_pseudo_process(c_p, program.num_bindings + program.stack_need);
+        let mpsp = raw::get_match_pseudo_process(
+            c_p,
+            program.num_bindings as usize + program.stack_need as usize,
+        );
         let text = self
             .0
             .trailing_ptr::<MatchProg>(8)
@@ -588,7 +597,7 @@ impl MatchProgram {
     // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace), OTP-29.1.1:
     // `session` is `prog->trace_session`.
     pub fn compile_trace(specification: Term, session: u64) -> Result<Self, EtsError> {
-        Self::compile_with_session(
+        Self::erts_match_set_compile_trace(
             specification,
             dmc::DCOMP_TRACE | dmc::DCOMP_CALL_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS,
             session,
@@ -606,7 +615,7 @@ impl MatchProgram {
         receive: bool,
         session: u64,
     ) -> Result<Self, EtsError> {
-        Self::compile_with_session(
+        Self::erts_match_set_compile_trace(
             specification,
             if receive {
                 dmc::DCOMP_TRACE
@@ -617,18 +626,29 @@ impl MatchProgram {
         )
     }
 
-    fn compile_with_flags(specification: Term, cflags: u32) -> Result<Self, EtsError> {
-        Self::compile_with_session(specification, cflags, 0)
+    /// The match specification a tracing program was compiled from, in the program's own
+    /// heap fragment: valid while the program is referenced.
+    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_get_source), OTP-29.1.1.
+    pub fn source(&self) -> Term {
+        self.data().saved_program.term()
     }
 
-    fn compile_with_session(
+    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace: the program,
+    // then `copy_struct(matchexpr)` into `saved_program_buf`), OTP-29.1.1.
+    fn erts_match_set_compile_trace(
         specification: Term,
         cflags: u32,
         session: u64,
     ) -> Result<Self, EtsError> {
         let mut heap = VecHeap::new();
+        let copy = copy_term(specification, &mut heap);
+        Self::compile_in(heap, copy, cflags, (specification, session))
+    }
+
+    fn compile_with_flags(specification: Term, cflags: u32) -> Result<Self, EtsError> {
+        let mut heap = VecHeap::new();
         let specification = copy_term(specification, &mut heap);
-        Self::compile_in(heap, specification, cflags, session)
+        Self::compile_in(heap, specification, cflags, (Term::NIL, 0))
     }
 
     /// Compile a specification that already lives in `heap`, which the program then owns.
@@ -637,7 +657,7 @@ impl MatchProgram {
         mut heap: VecHeap,
         specification: Term,
         cflags: u32,
-        trace_session: u64,
+        (saved_program, trace_session): (Term, u64),
     ) -> Result<Self, EtsError> {
         let trace = cflags & dmc::DCOMP_TRACE != 0;
         if specification.classify() != TermKind::List {
@@ -730,8 +750,9 @@ impl MatchProgram {
         let payload = MatchProg {
             _heap: Box::new(heap),
             clauses,
-            num_bindings: compiled.num_bindings,
-            stack_need: compiled.stack_need,
+            num_bindings: compiled.num_bindings as u32,
+            stack_need: compiled.stack_need as u32,
+            saved_program: HeapFragmentTerm::new(saved_program),
             trace_session,
         };
         Ok(Self(raw::make_match_program(payload, &compiled.text)))
@@ -1002,7 +1023,10 @@ impl MatchRunner<'_> {
             esdp,
             self.text,
             mpsp,
-            (self.program.num_bindings, self.program.trace_session),
+            (
+                self.program.num_bindings as usize,
+                self.program.trace_session,
+            ),
             (object, stored),
             args,
             in_flags,

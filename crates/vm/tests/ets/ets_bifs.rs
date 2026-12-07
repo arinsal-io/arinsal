@@ -291,7 +291,7 @@ fn ets_bifs_setopts_and_delete_all_match_otp_29() {
 
 #[test]
 fn ets_internal_request_all_lists_tables_on_their_creating_schedulers() {
-    arinsal_vm::Vm::request_eval_plus_s(2);
+    crate::common::Vm::request_eval_plus_s(2);
     let reference = RefErl::start_with_erl_args(&["+S", "2:2"]).expect("OTP 29 reference runtime");
     let beam = reference
         .compile_named("ets_bifs_diff", SOURCE, &[])
@@ -302,7 +302,7 @@ fn ets_internal_request_all_lists_tables_on_their_creating_schedulers() {
 
 #[test]
 fn ets_internal_request_all_resumes_scheduler_auxiliary_work() {
-    arinsal_vm::Vm::request_eval_plus_s(2);
+    crate::common::Vm::request_eval_plus_s(2);
     let reference = RefErl::start_with_erl_args(&["+S", "2:2"]).expect("OTP 29 reference runtime");
     let beam = reference
         .compile_named("ets_bifs_diff", SOURCE, &[])

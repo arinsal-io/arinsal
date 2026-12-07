@@ -1,7 +1,7 @@
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::VmError;
 
 fn map(size: usize) -> OwnedTerm {
     OwnedTerm::Map(
@@ -156,7 +156,7 @@ fn maps_iterator_operations_match_otp_for_flatmaps_and_hamts() {
             let term = from_owned(&input, &mut heap).unwrap();
             let actual = match vm.eval_scheduled("vm_map_iter_diff", function, &[term], 1) {
                 Ok(outcome) => CallResult::Ok(outcome.term),
-                Err(VmError::Raised(raised)) => CallResult::Exception {
+                Err(EvalError::Raised(raised)) => CallResult::Exception {
                     class: format!("{:?}", raised.class).to_lowercase(),
                     reason: raised.reason,
                     stack_top: Some(raised.stack),
@@ -186,7 +186,7 @@ fn maps_iterator_operations_match_otp_for_flatmaps_and_hamts() {
                     .collect();
                 let actual = match vm.eval_scheduled("vm_map_iter_diff", function, &terms, 1) {
                     Ok(outcome) => CallResult::Ok(outcome.term),
-                    Err(VmError::Raised(raised)) => CallResult::Exception {
+                    Err(EvalError::Raised(raised)) => CallResult::Exception {
                         class: format!("{:?}", raised.class).to_lowercase(),
                         reason: raised.reason,
                         stack_top: Some(raised.stack),
@@ -221,7 +221,7 @@ fn maps_iterator_operations_match_otp_for_flatmaps_and_hamts() {
             .collect();
         let actual = match vm.eval_scheduled("vm_map_iter_diff", function, &terms, 1) {
             Ok(outcome) => CallResult::Ok(outcome.term),
-            Err(VmError::Raised(raised)) => CallResult::Exception {
+            Err(EvalError::Raised(raised)) => CallResult::Exception {
                 class: format!("{:?}", raised.class).to_lowercase(),
                 reason: raised.reason,
                 stack_top: Some(raised.stack),
@@ -231,4 +231,97 @@ fn maps_iterator_operations_match_otp_for_flatmaps_and_hamts() {
         compare(&expected, &actual, CompareMode::Exact)
             .unwrap_or_else(|diff| panic!("{function}: {diff}"));
     }
+}
+
+#[test]
+fn maps_iterator_reductions_and_edge_cases_match_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping map iterator reductions differential test");
+        return;
+    };
+    let source = "-module(vm_map_iter_reds_diff).\n\
+        -export([run/0, worker/3]).\n\
+        run() ->\n\
+            M3 = maps:from_list([{I, I} || I <- lists:seq(1, 3)]),\n\
+            M1000 = maps:from_list([{I, I} || I <- lists:seq(1, 1000)]),\n\
+            M5000 = maps:from_list([{I, I} || I <- lists:seq(1, 5000)]),\n\
+            [OrdKs | _] = maps:iterator(M1000, ordered),\n\
+            {\n\
+                call_worker(to_list_reds, M1000),\n\
+                call_worker(iter_reds, M1000),\n\
+                call_worker(ordered_reds, M1000),\n\
+                call_worker(to_list_reds, M5000),\n\
+                call_worker(hamt_list_chunks, M5000),\n\
+                call_worker(hamt_iter_chunks, M5000),\n\
+                call_worker(ordered_chunk, {OrdKs, M1000}),\n\
+                try_op(fun() -> erts_internal:map_next(1, M3, iterator) end),\n\
+                try_op(fun() -> erts_internal:map_next(3, M3, iterator) end),\n\
+                try_op(fun() -> erts_internal:map_next(0, M3, [a | b]) end),\n\
+                try_op(fun() -> erts_internal:map_next([], M3, []) end),\n\
+                try_op(fun() -> erts_internal:map_next([], M3, iterator) end),\n\
+                try_op(fun() -> erts_internal:map_next([], M1000, []) end),\n\
+                try_op(fun() -> erts_internal:map_next([], M1000, iterator) end),\n\
+                try_op(fun() -> erts_internal:map_next(-1, M1000, []) end),\n\
+                try_op(fun() -> erts_internal:map_next(-1, M1000, iterator) end),\n\
+                try_op(fun() -> erts_internal:map_next(-(1 bsl 70), M1000, []) end),\n\
+                try_op(fun() -> erts_internal:map_next([1, 9999], M1000, iterator) end),\n\
+                try_op(fun() -> erts_internal:map_next([1 | bad], M1000, iterator) end)\n\
+            }.\n\
+        try_op(F) -> try {ok, F()} catch C:R -> {C, R} end.\n\
+        call_worker(Kind, Arg) ->\n\
+            {Pid, Ref} = spawn_monitor(vm_map_iter_reds_diff, worker, [self(), Kind, Arg]),\n\
+            receive\n\
+                {res, Pid, Val} ->\n\
+                    receive {'DOWN', Ref, process, Pid, normal} -> Val end\n\
+            end.\n\
+        worker(Parent, to_list_reds, M) ->\n\
+            {reductions, R0} = process_info(self(), reductions),\n\
+            L = maps:to_list(M),\n\
+            {reductions, R1} = process_info(self(), reductions),\n\
+            Parent ! {res, self(), {length(L), R1 - R0}};\n\
+        worker(Parent, iter_reds, M) ->\n\
+            {reductions, R0} = process_info(self(), reductions),\n\
+            L = maps:to_list(maps:iterator(M)),\n\
+            {reductions, R1} = process_info(self(), reductions),\n\
+            Parent ! {res, self(), {length(L), R1 - R0}};\n\
+        worker(Parent, ordered_reds, M) ->\n\
+            {reductions, R0} = process_info(self(), reductions),\n\
+            L = maps:to_list(maps:iterator(M, ordered)),\n\
+            {reductions, R1} = process_info(self(), reductions),\n\
+            Parent ! {res, self(), {length(L), R1 - R0}};\n\
+        worker(Parent, hamt_list_chunks, M) ->\n\
+            [P1, M | A1] = erts_internal:map_next(0, M, []),\n\
+            [P2, M | A2] = erts_internal:map_next(P1, M, []),\n\
+            Parent ! {res, self(), {length(A1), length(A2), P1, P2}};\n\
+        worker(Parent, hamt_iter_chunks, M) ->\n\
+            R1 = erts_internal:map_next(0, M, iterator),\n\
+            {N1, [P1 | M]} = iter_chunk_len(R1, 0),\n\
+            R2 = erts_internal:map_next(P1, M, iterator),\n\
+            {N2, [P2 | M]} = iter_chunk_len(R2, 0),\n\
+            Parent ! {res, self(), {N1, N2, P1, P2}};\n\
+        worker(Parent, ordered_chunk, {Ks, M}) ->\n\
+            R = erts_internal:map_next(Ks, M, iterator),\n\
+            {N, [Rem | M]} = iter_chunk_len(R, 0),\n\
+            Parent ! {res, self(), {N, length(Rem)}}.\n\
+        iter_chunk_len({_, _, Next}, N) -> iter_chunk_len(Next, N + 1);\n\
+        iter_chunk_len(Tail, N) -> {N, Tail}.\n";
+    let beam = reference
+        .compile_named("vm_map_iter_reds_diff", source, &[])
+        .unwrap();
+    reference.load("vm_map_iter_reds_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let expected = reference.call("vm_map_iter_reds_diff", "run", &[]);
+    let actual = match vm.eval_scheduled("vm_map_iter_reds_diff", "run", &[], 1) {
+        Ok(outcome) => CallResult::Ok(outcome.term),
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
+            class: format!("{:?}", raised.class).to_lowercase(),
+            reason: raised.reason,
+            stack_top: Some(raised.stack),
+        },
+        Err(error) => CallResult::TransportError(error.to_string()),
+    };
+    compare(&expected, &actual, CompareMode::Exact)
+        .unwrap_or_else(|diff| panic!("map_next reductions/edge cases: {diff}"));
+    assert!(matches!(expected, CallResult::Ok(_)));
 }

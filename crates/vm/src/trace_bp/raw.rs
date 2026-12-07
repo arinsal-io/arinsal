@@ -59,7 +59,7 @@ fn deref(chain: *mut GenericBp) -> Option<&'static GenericBp> {
 // consolidate_bp_data), OTP-29.1.1.
 fn set_head(ci: usize, instance: Option<&ModuleInstance>, value: usize) {
     match instance {
-        Some(mi) => mi.code().native().write_gen_bp(ci, value),
+        Some(mi) => mi.write_gen_bp(ci, value),
         None => info(ci).gen_bp.store(value, Ordering::Release),
     }
 }
@@ -174,13 +174,19 @@ impl GenericBp {
 }
 
 /// Copy the active data to the staging area and unlink disabled breakpoints into the free
-/// list while holding the code modification permission.
+/// list while holding the code modification permission. When the last one goes, the
+/// function no longer counts in `mi->num_breakpoints` (a local function, `local`) or
+/// `mi->num_traced_exports` (an export).
 // Port of erts/emulator/beam/beam_bp.c:443-560 (consolidate_bp_data, consolidate_bp_data_session),
 // OTP-29.1.1.
-pub(super) fn consolidate(ci: usize, instance: Option<&ModuleInstance>) {
+pub(super) fn consolidate(ci: usize, mi: Option<&ModuleInstance>, local: bool) {
+    let Some(first) = head(ci) else {
+        return;
+    };
     let (active, staging) = (erts_active_bp_ix(), erts_staging_bp_ix());
+    let code_mi = if local { mi } else { None };
     let mut prev: Option<&'static GenericBp> = None;
-    let mut cursor = head(ci);
+    let mut cursor = Some(first);
     while let Some(g) = cursor {
         let next = g.next();
         // SAFETY: the permission is held; the slots differ.
@@ -191,7 +197,7 @@ pub(super) fn consolidate(ci: usize, instance: Option<&ModuleInstance>) {
             let link = next.map_or(std::ptr::null_mut(), |n| std::ptr::from_ref(n).cast_mut());
             match prev {
                 Some(p) => p.next.store(link, Ordering::Release),
-                None => set_head(ci, instance, link as usize),
+                None => set_head(ci, code_mi, link as usize),
             }
             let free = BREAKPOINT_FREE_LIST.load(Ordering::Relaxed);
             g.next_to_free.store(free, Ordering::Relaxed);
@@ -200,6 +206,15 @@ pub(super) fn consolidate(ci: usize, instance: Option<&ModuleInstance>) {
             prev = Some(g);
         }
         cursor = next;
+    }
+    if head(ci).is_none()
+        && let Some(mi) = mi
+    {
+        if local {
+            mi.add_num_breakpoints(-1);
+        } else {
+            mi.add_num_traced_exports(-1);
+        }
     }
 }
 

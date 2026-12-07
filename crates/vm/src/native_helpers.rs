@@ -16,7 +16,7 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
         .as_atom()
         .and_then(|module| {
             let instance = crate::module::erts_get_module(&module, ix)?.on_load()?;
-            instance.code().native().on_load_address()
+            instance.on_load_address()
         });
     match address {
         Some(address) => address,

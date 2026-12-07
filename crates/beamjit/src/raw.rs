@@ -40,6 +40,19 @@ pub(crate) fn with_ba<R>(
     f(unsafe { &mut *ba }, stp)
 }
 
+/// `beam_load_emit_op(stp, tmp_op)` with `tmp_op = stp->genop`: `f` gets the generic
+/// instruction's number and operands and `stp`.
+// Port of erts/emulator/beam/beam_load.c:648-650 (load_code), OTP-29.1.1.
+pub(crate) fn with_genop<R>(
+    stp: &mut arinsal_beamops::LoaderState,
+    f: impl FnOnce(u16, &[arinsal_beamops::BeamOpArg], &mut arinsal_beamops::LoaderState) -> R,
+) -> R {
+    // SAFETY: the callers' `f` is the JIT's `beam_load_emit_op`, which emits into `stp->ba`
+    // and records lines, labels and functions in `stp`; it never reads, frees or rewrites a
+    // generic instruction (no `LoadCode` method, `select_specific` or `beamopallocator_dtor`).
+    unsafe { stp.with_genop(f) }
+}
+
 /// `beamasm_delete_assembler(stp->ba); stp->ba = NULL`.
 // Port of erts/emulator/beam/jit/asm_load.c:294-297 (beam_load_prepared_dtor) and
 // beam_jit_main.cpp:607-612 (beamasm_delete_assembler), OTP-29.1.1.

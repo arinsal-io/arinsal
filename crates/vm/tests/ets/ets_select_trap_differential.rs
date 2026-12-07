@@ -627,7 +627,7 @@ fn family(chunked: bool) {
     let source = arinsal_difftest::scale_hang_limits(&source());
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);
 

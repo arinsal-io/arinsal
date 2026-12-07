@@ -2,10 +2,10 @@
 //! reductions, with the reductions left varying between iterations: the result must be the
 //! BIF's value, never the non-value of an installed continuation. Funs of BIF exports reach
 //! the same BIFs through the export trampoline.
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::VmError;
 
 #[allow(dead_code)]
 #[path = "common/mod.rs"]
@@ -75,7 +75,7 @@ fn trapping_bifs_through_apply_match_otp() {
         let term = from_owned(&args[0], &mut heap).unwrap();
         let actual = match vm.eval_scheduled("vm_apply_trap_diff", "run", &[term], 1) {
             Ok(outcome) => CallResult::Ok(outcome.term),
-            Err(VmError::Raised(raised)) => CallResult::Exception {
+            Err(EvalError::Raised(raised)) => CallResult::Exception {
                 class: format!("{:?}", raised.class).to_lowercase(),
                 reason: raised.reason,
                 stack_top: Some(raised.stack),

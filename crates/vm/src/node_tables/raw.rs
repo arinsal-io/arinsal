@@ -1,20 +1,20 @@
 //! Raw `DistEntry *` operations from erl_node_tables.c.
 
-use super::{DistEntry, DistEntryRef, find_or_insert_dist_entry_atom};
+use super::{DistEntry, DistEntryRef, find_or_insert_dist_entry};
 use arinsal_alloc::ethread::{
     ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
     EthrRwMutexType, EthrRwMutexWriteGuard,
 };
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use arinsal_term::Term;
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::{MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 /// Build the debug view of the global `monitor_nodes` subscription list.
 // Port of erts/emulator/beam/dist.c (erts_processes_monitoring_nodes, nodes_monitor_info), OTP-29.1.1.
@@ -92,36 +92,89 @@ pub(super) fn with_dist_entry<R>(
     f(unsafe { &*dep })
 }
 
-/// Allocate one `ERTS_ALC_T_DIST_ENTRY` payload for the dist table hash.
-pub(super) fn alloc_dist_entry(entry: DistEntry) -> *mut DistEntry {
-    let words = size_of::<DistEntry>().div_ceil(size_of::<u64>());
-    let block = AllocBlock::new(ErtsAlcType::DIST_ENTRY, words)
-        .expect("erts_alloc: out of memory for DistEntry");
-    let ptr = block.into_raw().cast::<DistEntry>();
-    // SAFETY: the fresh typed allocation is aligned and large enough for one DistEntry.
-    unsafe { ptr.as_ptr().write(entry) };
-    ptr.as_ptr()
+/// `erts_dist_entry_destructor`: identifies the magic binaries that own a `DistEntry` and
+/// defers deallocation until `try_delete_dist_entry` unlinks the entry at `refc == -1`.
+// Port of erts/emulator/beam/erl_node_tables.c:567 (erts_dist_entry_destructor), OTP-29.1.1.
+#[inline(never)]
+fn erts_dist_entry_destructor(bin: ZeroCountMagicBin) -> bool {
+    static MARKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    std::hint::black_box(&MARKER);
+    let header = bin.header();
+    if header.signed_refc() == -1 {
+        return bin.finalize_payload::<DistEntry>(|_, _| true);
+    }
+    if let Some(dep) = header.downcast_ref::<DistEntry>() {
+        super::erts_schedule_delete_dist_entry(std::ptr::from_ref(dep).cast_mut());
+    }
+    false
 }
 
-/// Free the entry payload after `hash_erase` unlinks it from `dist_table`.
+// SAFETY: only `DistEntry` uses `erts_dist_entry_destructor`; it drops the payload exactly once,
+// when `dist_table_free` calls `erts_bin_free` at `refc == -1`.
+unsafe impl MagicPayload for DistEntry {
+    const DESTRUCTOR: MagicDestructor = erts_dist_entry_destructor;
+}
+
+/// `ErtsDistEntry2Bin(dep)`, without taking a count of its own.
+// Port of erts/emulator/beam/erl_node_tables.c:73 (ErtsDistEntry2Bin), OTP-29.1.1.
+fn counted_bin(dep: NonNull<DistEntry>) -> ManuallyDrop<MagicBin> {
+    // SAFETY: every live `DistEntry` is the inline payload of its magic binary block.
+    ManuallyDrop::new(unsafe { MagicBin::from_payload_ptr_held(dep) })
+}
+
+// Port of erts/emulator/beam/erl_node_tables.c:76-107 (de_refc_*), OTP-29.1.1.
+pub(super) fn de_refc_read(dep: &DistEntry) -> isize {
+    counted_bin(NonNull::from(dep)).signed_refc()
+}
+
+pub(super) fn de_refc_inc_read(dep: &DistEntry) -> isize {
+    counted_bin(NonNull::from(dep)).inc_refc_read()
+}
+
+pub(super) fn de_refc_inc(dep: &DistEntry) {
+    counted_bin(NonNull::from(dep)).inc_refc();
+}
+
+pub(super) fn de_refc_dec_read(dep: &DistEntry) -> isize {
+    counted_bin(NonNull::from(dep)).dec_refc_read()
+}
+
+pub(super) fn de_refc_dec(dep: &DistEntry) {
+    // Releases the caller's count (`erts_bin_release(ErtsDistEntry2Bin(dep))`).
+    drop(ManuallyDrop::into_inner(counted_bin(NonNull::from(dep))));
+}
+
+/// Retain a `MagicBin` count on `ErtsDistEntry2Bin(dep)` for `erts_build_dhandle`.
+// Port of erts/emulator/beam/erl_node_tables.c:404-412 (erts_build_dhandle), OTP-29.1.1.
+pub(super) fn retain_dist_entry_magic_bin(dep: &DistEntry) -> MagicBin {
+    let bin = counted_bin(NonNull::from(dep));
+    if bin.inc_refc_read() < 2 {
+        bin.inc_refc();
+    }
+    ManuallyDrop::into_inner(bin)
+}
+
+/// Allocate one `ERTS_ALC_T_DIST_ENTRY` magic binary owning `entry` with `refc = -1`.
+// Port of erts/emulator/beam/erl_node_tables.c:151 (dist_table_alloc), OTP-29.1.1.
+pub(super) fn alloc_dist_entry(entry: DistEntry) -> *mut DistEntry {
+    let mut refn = [0u32; 3];
+    crate::unique::erts_make_magic_ref_in_array(&mut refn);
+    MagicBin::create_table_owned(ErtsAlcType::DIST_ENTRY, entry, refn, -1).as_ptr()
+}
+
+/// Free the entry's magic binary after `hash_erase` unlinks it from `erts_dist_table`.
+// Port of erts/emulator/beam/erl_node_tables.c:233 (dist_table_free), OTP-29.1.1.
 pub(super) fn free_dist_entry(ptr: *mut DistEntry) {
-    let words = size_of::<DistEntry>().div_ceil(size_of::<u64>());
-    let allocation = std::ptr::NonNull::new(ptr.cast::<u8>()).expect("live DistEntry pointer");
-    // SAFETY: hash_erase holds the dist table write lock and verified refc == -1, so no counted
-    // reader can access this entry after it is unlinked.
-    unsafe { std::ptr::drop_in_place(ptr) };
-    // SAFETY: this pointer and size are the live `DIST_ENTRY` block returned by alloc_dist_entry.
-    unsafe {
-        drop(AllocBlock::from_raw(
-            allocation,
-            ErtsAlcType::DIST_ENTRY,
-            words,
-        ))
-    };
+    let dep = NonNull::new(ptr).expect("live DistEntry pointer");
+    debug_assert_eq!(counted_bin(dep).signed_refc(), -1);
+    // SAFETY: `hash_erase` holds `erts_dist_table_rwmtx` and verified `refc == -1`, so no counted
+    // reader can reach this entry after it is unlinked; `erts_bin_free` runs
+    // `erts_dist_entry_destructor` to drop `DistEntry` and `erts_magic_binary_free` to free it.
+    unsafe { MagicBin::free_table_owned(dep) };
 }
 
 pub(crate) fn dist_entry_into_raw(dep: DistEntryRef) -> *mut DistEntry {
-    let dep = std::mem::ManuallyDrop::new(dep);
+    let dep = ManuallyDrop::new(dep);
     dep.0 as *mut DistEntry
 }
 
@@ -129,15 +182,17 @@ pub(crate) fn dist_entry_from_raw(dep: *mut DistEntry) -> DistEntryRef {
     DistEntryRef(dep as usize)
 }
 
-/// Clone the entry reference held by `erts_this_node`.
+/// Clone the entry reference held by `erts_this_node`, an external term, or a port.
+// Port of erts/emulator/beam/erl_node_tables.c:110 (erts_ref_dist_entry), OTP-29.1.1.
 pub(crate) fn dist_entry_ref_from_addr(addr: usize) -> Option<DistEntryRef> {
     if addr == 0 {
         return None;
     }
     let dep = addr as *mut DistEntry;
     with_dist_entry(dep, |entry| {
-        let refc = entry.refc.fetch_add(1, Ordering::AcqRel) + 1;
-        debug_assert!(refc >= 2);
+        if de_refc_inc_read(entry) == 1 {
+            de_refc_inc(entry);
+        }
     });
     Some(DistEntryRef(addr))
 }
@@ -149,7 +204,7 @@ pub extern "Rust" fn erts_find_or_insert_dist_entry(sysname: u64) -> *mut c_void
     let sysname = unsafe { Term::from_raw_bits(sysname) }
         .as_atom()
         .expect("ErlNode sysname is an atom");
-    let dep = find_or_insert_dist_entry_atom(sysname);
+    let dep = find_or_insert_dist_entry(sysname);
     dist_entry_into_raw(dep).cast()
 }
 
@@ -160,11 +215,13 @@ pub extern "Rust" fn erts_deref_dist_entry(dep: *mut c_void) {
 }
 
 /// `erts_ref_dist_entry`: retain a distribution entry.
+// Port of erts/emulator/beam/erl_node_tables.c:110 (erts_ref_dist_entry), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_ref_dist_entry(dep: *mut c_void) {
     with_dist_entry(dep.cast(), |entry| {
-        let refc = entry.refc.fetch_add(1, Ordering::AcqRel) + 1;
-        debug_assert!(refc >= 2);
+        if de_refc_inc_read(entry) == 1 {
+            de_refc_inc(entry);
+        }
     });
 }
 

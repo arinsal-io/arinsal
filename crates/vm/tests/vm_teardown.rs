@@ -29,14 +29,14 @@ fn beam() -> Option<Vec<u8>> {
     )
 }
 
-fn run(vm: &mut arinsal_vm::Vm) -> OwnedTerm {
+fn run(vm: &mut crate::common::Vm) -> OwnedTerm {
     let arg = Term::small(1000).unwrap();
     vm.eval_scheduled(MODULE, "run", &[arg], 2)
         .expect("run")
         .term
 }
 
-fn total_memory(vm: &mut arinsal_vm::Vm) -> i64 {
+fn total_memory(vm: &mut crate::common::Vm) -> i64 {
     let total = Term::atom(global_atoms().intern("total").unwrap());
     match vm
         .eval_scheduled("erlang", "memory", &[total], 1)

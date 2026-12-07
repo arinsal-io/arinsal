@@ -1,38 +1,21 @@
 //! Optional machine-code dump support for assembled BeamAsm modules.
 
+#[cfg(test)]
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io,
-    io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
+use std::{
+    fs::{self, OpenOptions},
+    io,
+    io::Write,
+    path::Path,
+};
 
+#[cfg(test)]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-/// A BEAM operation and the byte range emitted for it.
-#[derive(Clone, Debug)]
-pub struct InstructionRecord {
-    /// Operation name and its specialized operands.
-    pub text: String,
-    /// Inclusive start byte offset in the module.
-    pub start: usize,
-    /// Exclusive end byte offset in the module.
-    pub end: usize,
-}
-
-/// A function and its recorded BEAM operation ranges.
-#[derive(Clone, Debug)]
-pub struct FunctionRecord {
-    /// BEAM function name.
-    pub name: String,
-    /// Function arity.
-    pub arity: u8,
-    /// Recorded operations in emission order.
-    pub instructions: Vec<InstructionRecord>,
-}
 
 /// Failure while creating an optional assembler dump.
 #[derive(Debug)]
@@ -52,62 +35,6 @@ impl From<io::Error> for DumpError {
     }
 }
 
-/// Writes a raw code image, operation offset map, and annotated AArch64 listing.
-pub fn write_module(
-    directory: &Path,
-    module: &str,
-    functions: &[FunctionRecord],
-    bytes: &[u8],
-) -> Result<(), DumpError> {
-    fs::create_dir_all(directory)?;
-    let base = safe_module_name(module)?;
-    fs::write(directory.join(format!("{base}.bin")), bytes)?;
-    let decoded = disassemble(bytes)?;
-    let mut listing = String::new();
-    let mut offsets = String::new();
-    let mut covered = BTreeMap::new();
-
-    for function in functions {
-        listing.push_str(&format!(
-            "# {module}:{}/{}\n",
-            function.name, function.arity
-        ));
-        for instruction in &function.instructions {
-            listing.push_str(&format!("# {}\n", instruction.text));
-            offsets.push_str(&format!(
-                "{}:{}/{}  {}..{}  {}\n",
-                function.name,
-                function.arity,
-                module,
-                instruction.start,
-                instruction.end,
-                instruction.text
-            ));
-            let mut offset = instruction.start;
-            while offset.saturating_add(4) <= instruction.end {
-                if let Some((word, mnemonic)) = decoded.get(&offset) {
-                    listing.push_str(&format!("    {offset:08x}: {word}  {mnemonic}\n"));
-                    covered.insert(offset, (word.clone(), mnemonic.clone()));
-                }
-                offset += 4;
-            }
-        }
-    }
-
-    if covered.len() * 4 < bytes.len() {
-        listing.push_str("# assembler epilogue and unassociated code\n");
-        for (&offset, (word, mnemonic)) in &decoded {
-            if !covered.contains_key(&offset) {
-                listing.push_str(&format!("    {offset:08x}: {word}  {mnemonic}\n"));
-            }
-        }
-    }
-
-    fs::write(directory.join(format!("{base}.map")), offsets)?;
-    fs::write(directory.join(format!("{base}.asm")), listing)?;
-    Ok(())
-}
-
 /// Creates the required shared-fragment note once when no read-only code image is exposed.
 pub fn write_global_note(directory: &Path) -> Result<(), DumpError> {
     fs::create_dir_all(directory)?;
@@ -121,49 +48,52 @@ pub fn write_global_note(directory: &Path) -> Result<(), DumpError> {
     Ok(())
 }
 
-fn safe_module_name(module: &str) -> Result<&str, DumpError> {
-    // Elixir module names contain dots; a name made only of dots would escape the directory.
-    if module.bytes().all(|byte| byte == b'.')
-        || !module
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'.'))
-    {
-        return Err(DumpError("invalid module name for dump path".to_owned()));
-    }
-    Ok(module)
-}
-
+#[cfg(test)]
 #[cfg(target_vendor = "apple")]
 const ASSEMBLER: &str = "clang";
+#[cfg(test)]
 #[cfg(target_vendor = "apple")]
 const ASSEMBLER_ARGS: &[&str] = &["-target", "arm64-apple-macos", "-c"];
+#[cfg(test)]
 #[cfg(target_vendor = "apple")]
 const OBJDUMP: &str = "/usr/bin/objdump";
+#[cfg(test)]
 #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 const OBJDUMP: &str = "aarch64-linux-gnu-objdump";
+#[cfg(test)]
 #[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
 const OBJDUMP: &str = "objdump";
+#[cfg(test)]
 #[cfg(target_vendor = "apple")]
 const OBJDUMP_ARCH: &[&str] = &["--arch=arm64"];
+#[cfg(test)]
 #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 const OBJDUMP_ARCH: &[&str] = &[];
+#[cfg(test)]
 #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 const ASSEMBLER: &str = "aarch64-linux-gnu-gcc";
+#[cfg(test)]
 #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 const ASSEMBLER_ARGS: &[&str] = &["-c"];
+#[cfg(test)]
 #[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
 const ASSEMBLER: &str = "cc";
+#[cfg(test)]
 #[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
 const ASSEMBLER_ARGS: &[&str] = &["-c"];
+#[cfg(test)]
 #[cfg(all(not(target_arch = "aarch64"), not(target_vendor = "apple")))]
 const OBJDUMP_ARCH: &[&str] = &[];
 
+#[cfg(test)]
 #[cfg(target_vendor = "apple")]
 const DUMP_PROLOGUE: &str =
     ".section __TEXT,__text,regular,pure_instructions\n.globl _arinsal_dump\n_arinsal_dump:\n";
+#[cfg(test)]
 #[cfg(not(target_vendor = "apple"))]
 const DUMP_PROLOGUE: &str = ".text\n.globl arinsal_dump\narinsal_dump:\n";
 
+#[cfg(test)]
 pub(super) fn disassemble(bytes: &[u8]) -> Result<BTreeMap<usize, (String, String)>, DumpError> {
     let temp = TempDirectory::new()?;
     let assembly = temp.path.join("code.s");
@@ -203,6 +133,7 @@ pub(super) fn disassemble(bytes: &[u8]) -> Result<BTreeMap<usize, (String, Strin
     Ok(parse_disassembly(&String::from_utf8_lossy(&objdump.stdout)))
 }
 
+#[cfg(test)]
 fn parse_disassembly(output: &str) -> BTreeMap<usize, (String, String)> {
     let mut decoded = BTreeMap::new();
     for line in output.lines() {
@@ -223,10 +154,12 @@ fn parse_disassembly(output: &str) -> BTreeMap<usize, (String, String)> {
     decoded
 }
 
+#[cfg(test)]
 struct TempDirectory {
     path: PathBuf,
 }
 
+#[cfg(test)]
 impl TempDirectory {
     fn new() -> Result<Self, DumpError> {
         for _ in 0..8 {
@@ -247,6 +180,7 @@ impl TempDirectory {
     }
 }
 
+#[cfg(test)]
 impl Drop for TempDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);

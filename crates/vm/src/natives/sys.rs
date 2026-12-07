@@ -3575,7 +3575,7 @@ mod tests {
     static SCHEDULER_FLAGS: Mutex<()> = Mutex::new(());
 
     fn system_info_test_item(
-        _vm: &crate::Vm,
+        _vm: &crate::eval_carrier::Vm,
         p: &mut crate::CP<'_>,
         selector: Term,
     ) -> Option<Term> {

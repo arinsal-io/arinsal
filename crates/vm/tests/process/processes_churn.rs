@@ -1,10 +1,10 @@
 //! `erlang:processes/0` (a trapping, chunked scan of the process table) called repeatedly while
 //! other processes spawn and exit: the result must be a duplicate-free snapshot that holds every
 //! process alive for the whole call, and the call must neither hang nor crash.
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(vm_processes_churn).
@@ -51,7 +51,7 @@ fn processes_snapshot_under_spawn_churn_matches_otp() {
         .collect();
     let actual = match vm.eval_scheduled("vm_processes_churn", "result", &terms, 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

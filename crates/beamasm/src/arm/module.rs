@@ -2,6 +2,7 @@
 //! Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp, OTP-29.1.1.
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, SUPER_TMP, TMP1, is_register_backed};
+pub use crate::common::beam_code::BeamCodeHeader;
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon};
 use crate::common::{args::REG_MASK, process};
 use arinsal_a64::buf::IdMap;
@@ -77,8 +78,6 @@ pub enum ModuleError {
     InvalidOperand(&'static str),
     /// A label was defined more than once.
     DuplicateLabel(u32),
-    /// Optional machine-code dump could not be written.
-    Dump(crate::DumpError),
 }
 
 impl From<BufferError> for ModuleError {
@@ -90,49 +89,6 @@ impl From<ExecError> for ModuleError {
     fn from(value: ExecError) -> Self {
         Self::Exec(value)
     }
-}
-
-/// One `catches` entry of the module assembler (`BeamModuleAssembler::catches`).
-#[derive(Clone, Copy, Debug)]
-pub struct CatchSite {
-    /// Code-memory offset of the `movz`/`movk` pair that loads the `make_catch` tag.
-    pub patch: usize,
-    /// Address of the catch handler (`getCode(c.handler)`).
-    pub handler: *const u8,
-}
-
-/// Finalized executable module and native entry addresses.
-pub struct FinalizedModule {
-    /// Owns the executable mapping; entry addresses remain valid while this is alive.
-    pub memory: CodeMemory,
-    /// Native entry address by BEAM label number.
-    pub entries: IdMap<*const u8>,
-    entry_offsets: IdMap<usize>,
-    /// Native trampoline by zero-based BEAM lambda-table index.
-    pub lambda_entries: IdMap<*const u8>,
-    /// Catches of this module in `patchCatches` order: the loader numbers each with
-    /// `beam_catches_cons` and patches the tag into the site.
-    pub catches: Vec<CatchSite>,
-    /// Byte offset of the code in `memory`, after the head (`beamasm_get_base`): the line
-    /// instructions of `stp->line_instr` are offsets from here.
-    pub text_offset: usize,
-    /// Byte offset of the module's `BeamCodeHeader` in `memory`; the code follows the head.
-    pub code_header: usize,
-    /// Literal patch sites in `literals[index].patches` order.
-    literal_patches: std::collections::HashMap<i64, Vec<usize>>,
-    /// String-table offsets and their corresponding literal-pool words.
-    string_patches: Vec<(u64, usize)>,
-    /// Byte offset of the BEAM string table in the code mapping.
-    string_table: Option<usize>,
-    /// The memory offset of each embedded BSS and read-only data section, by label.
-    sections: Vec<(&'static str, usize)>,
-    /// `imports[index].patches`: the code-memory offsets of the literal-pool words holding the
-    /// `Export` of each import-table entry, which the loader patches at the finalize
-    /// (`patchImport`).
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
-    pub import_patches: std::collections::HashMap<u32, Vec<usize>>,
-    /// `lambdas[index].patches`: the literal-pool words loaded by `ArgLambda` operands.
-    pub lambda_patches: IdMap<Vec<usize>>,
 }
 
 /// Where an embedded literal word lives (`literals[index].patches` of a data word).
@@ -169,16 +125,13 @@ impl LabelIds {
         }
     }
 
-    fn into_pairs(self) -> impl Iterator<Item = (u32, Label)> {
-        self.dense
-            .into_iter()
-            .enumerate()
-            .filter_map(|(id, label)| Some((id as u32, label?)))
-            .chain(
-                self.sparse
-                    .into_iter()
-                    .filter_map(|(id, label)| Some((id, label?))),
-            )
+    /// `rawLabels[id]`, when the label was used.
+    fn get(&self, id: u32) -> Option<Label> {
+        if id < DENSE_LABEL_IDS {
+            self.dense.get(id as usize).copied().flatten()
+        } else {
+            self.sparse.get(&id).copied().flatten()
+        }
     }
 }
 
@@ -204,80 +157,6 @@ impl DefinedLabels {
     }
 }
 
-impl FinalizedModule {
-    /// `patchLambda(rw_base, index, entry)` writes the lambda's literal-pool words.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (patchLambda), OTP-29.1.1.
-    pub fn patch_lambda(
-        memory: &mut CodeMemory,
-        sites: &[usize],
-        entry: usize,
-    ) -> Result<(), ExecError> {
-        for &offset in sites {
-            memory.write_bytes(offset, &entry.to_le_bytes())?;
-        }
-        Ok(())
-    }
-
-    /// Callable entry of the function at `label`: the code after its `i_func_info` slot.
-    pub fn function_entry(&self, label: u32) -> Option<crate::NativeEntry<'_>> {
-        self.entry_offsets
-            .get(&label)
-            .copied()
-            .map(|offset| crate::NativeEntry {
-                memory: &self.memory,
-                offset: offset + FUNC_INFO_BYTES,
-            })
-    }
-
-    /// `patchLiteral(rw_base, index, lit)`.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:557-567, OTP-29.1.1.
-    pub fn patch_literal(&mut self, index: i64, literal: u64) -> Result<(), ModuleError> {
-        for &offset in self.literal_patches.get(&index).into_iter().flatten() {
-            self.memory.write(offset, 8, |bytes| {
-                bytes.copy_from_slice(&literal.to_le_bytes());
-            })?;
-        }
-        Ok(())
-    }
-
-    /// `beamasm_get_rodata(ba, label)`: the memory offset of the embedded section `label`.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:572-577 (beamasm_get_rodata), OTP-29.1.1.
-    pub fn get_rodata(&self, label: &str) -> Option<usize> {
-        self.sections
-            .iter()
-            .find(|(name, _)| *name == label)
-            .map(|&(_, at)| at)
-    }
-
-    /// Fills each string pointer from the loaded module's string table.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:569-579 (patchStrings), OTP-29.1.1.
-    pub fn patch_strings(&mut self) -> Result<(), ModuleError> {
-        // `beam_load_finish_emit` patches only modules with a nonempty string table.
-        let Some(string_table) = self.string_table else {
-            return Ok(());
-        };
-        let string_table = self.memory.ptr_at(string_table) as u64;
-        for &(index, offset) in &self.string_patches {
-            let pointer = string_table + index;
-            self.memory.write(offset, 8, |bytes| {
-                bytes.copy_from_slice(&pointer.to_le_bytes());
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Returns a native entry handle that keeps this module's executable mapping alive.
-    pub fn entry(&self, label: u32) -> Option<crate::NativeEntry<'_>> {
-        self.entry_offsets
-            .get(&label)
-            .copied()
-            .map(|offset| crate::NativeEntry {
-                memory: &self.memory,
-                offset,
-            })
-    }
-}
-
 /// Builds one module's native code and associates BEAM labels with code offsets.
 pub struct BeamModuleAssembler {
     pub(super) code: CodeBuffer,
@@ -297,6 +176,9 @@ pub struct BeamModuleAssembler {
     /// `literals[index].patches` entries that are embedded data words rather than literal-pool
     /// loads: inline text data (byte offset) or read-only words (word index).
     literal_data_patches: Vec<(i64, LiteralDataSite)>,
+    /// The `literal_data_patches` after codegen: span-text offsets of the data words of each
+    /// literal index.
+    literal_data_sites: std::collections::HashMap<i64, Vec<usize>>,
     /// `beam`: the file the assembler is currently emitting.
     pub(crate) beam_file: crate::common::raw::BeamFileRef,
     /// `beam->types.entries`, indexed by the type index carried in typed register operands.
@@ -359,9 +241,35 @@ pub struct BeamModuleAssembler {
     /// Line, live count and word offset recorded by `i_debug_line` until its trampoline.
     pending_debug_line: Option<(u32, u16)>,
     next_fresh_label: u32,
-    dump_module: Option<String>,
-    dump_functions: Vec<crate::dump::FunctionRecord>,
-    dump_recording_function: bool,
+    /// `logger`: the `+JDdump` listing (`setLogger(<module>.asm)`), written at codegen.
+    logger: Option<(std::path::PathBuf, String)>,
+    /// `functions`: the label of each function, in emission order, whose `ErtsCodeInfo`
+    /// fills the code header's function table.
+    functions: Vec<u32>,
+    /// `current_label`: the BEAM label bound last.
+    current_label: u32,
+    /// `on_load`: the entry label of the `-on_load` function.
+    on_load: Option<u32>,
+    /// The code holder after `codegen`: where the module was placed, which the `getCode` and
+    /// `patch*` calls of the loader resolve labels and patch sites against.
+    placed: Option<Placed>,
+}
+
+/// The state of erts' `CodeHolder` after `BeamAssembler::codegen` relocated the code to its
+/// base: the label offsets and the literal-pool sites, against the executable span.
+struct Placed {
+    /// Executable address of the span (`getBaseAddress()` is `base + text_offset`).
+    base: usize,
+    /// Byte offset in the span of the text, after the head (code header, function table, BSS).
+    text_offset: usize,
+    /// Byte length of the text (`a.offset()` after codegen).
+    text_size: usize,
+    /// `code.label_offset_from_base(label)`, from the text start.
+    labels: arinsal_a64::buf::LabelTable,
+    /// Byte offset from the text start of each literal-pool word, by relocation id.
+    literal_relocations: Vec<usize>,
+    /// The span offset of each embedded BSS and read-only data section, by label.
+    sections: Vec<(&'static str, usize)>,
 }
 
 /// One entry of the module's dispatch table: a thunk that jumps to a process-wide fragment.
@@ -597,6 +505,7 @@ impl BeamModuleAssembler {
             imports: std::collections::HashMap::new(),
             lambdas: IdMap::default(),
             literal_data_patches: Vec::new(),
+            literal_data_sites: std::collections::HashMap::new(),
             beam_file: Default::default(),
             beam_types: vec![ArgType::ANY],
             code_label_patches: Vec::new(),
@@ -629,22 +538,47 @@ impl BeamModuleAssembler {
             arith_fail: 0,
             pending_debug_line: None,
             next_fresh_label: 0x7000_0000,
-            dump_module: None,
-            dump_functions: Vec::new(),
-            dump_recording_function: false,
+            logger: None,
+            functions: Vec::new(),
+            current_label: 0,
+            on_load: None,
+            placed: None,
         }
     }
 
-    /// Enables optional instruction-range capture for one module.
-    pub fn enable_dump(&mut self, module: &str) {
-        if crate::dump::dump_directory().is_some() {
-            self.dump_module = Some(module.to_owned());
+    /// `setLogger(path)`: the listing of the module goes to `path` when the file can be
+    /// created.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:198-215 (BeamAssemblerCommon::
+    // setLogger), OTP-29.1.1.
+    pub fn set_logger_file(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref();
+        if std::fs::File::create(path).is_ok() {
+            self.logger = Some((path.to_owned(), String::new()));
         }
     }
 
-    /// Reports whether this assembler is collecting optional dump metadata.
-    pub fn dump_enabled(&self) -> bool {
-        self.dump_module.is_some()
+    /// `logger.file()`: whether a listing is being written.
+    #[inline]
+    pub fn has_logger(&self) -> bool {
+        self.logger.is_some()
+    }
+
+    /// `comment(text)`: a `# text` line in the listing.
+    // Port of erts/emulator/beam/jit/beam_jit_common.hpp:94-99 (BeamAssemblerCommon::comment),
+    // OTP-29.1.1.
+    pub fn comment(&mut self, text: &str) {
+        if let Some((_, listing)) = &mut self.logger {
+            listing.push_str("# ");
+            listing.push_str(text);
+            listing.push('\n');
+        }
+    }
+
+    /// The listing collected so far, taken. `None` without a logger.
+    pub fn take_logger_text(&mut self) -> Option<String> {
+        self.logger
+            .as_mut()
+            .map(|(_, listing)| std::mem::take(listing))
     }
 
     /// `beamasm_embed_bss(ba, label, size)`: `size` zeroed bytes in the image under `label`.
@@ -681,59 +615,9 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Starts collecting BEAM operation records for a function.
-    pub fn begin_dump_function(&mut self, name: &str, arity: u8) {
-        self.dump_recording_function = self.dump_module.is_some() && name != "<unknown>";
-        if self.dump_recording_function {
-            self.dump_functions.push(crate::dump::FunctionRecord {
-                name: name.to_owned(),
-                arity,
-                instructions: Vec::new(),
-            });
-        }
-    }
-
-    /// Starts collecting records for a function whose name arrives with its `i_func_info`.
-    pub fn begin_dump_function_unnamed(&mut self) {
-        self.dump_recording_function = self.dump_module.is_some();
-        if self.dump_recording_function {
-            self.dump_functions.push(crate::dump::FunctionRecord {
-                name: String::new(),
-                arity: 0,
-                instructions: Vec::new(),
-            });
-        }
-    }
-
-    /// Names the function that [`begin_dump_function_unnamed`](Self::begin_dump_function_unnamed)
-    /// started.
-    pub fn name_dump_function(&mut self, name: &str, arity: u8) {
-        if !self.dump_recording_function {
-            return;
-        }
-        if name == "<unknown>" {
-            self.dump_recording_function = false;
-            self.dump_functions.pop();
-        } else if let Some(function) = self.dump_functions.last_mut() {
-            function.name = name.to_owned();
-            function.arity = arity;
-        }
-    }
-
     /// Returns the current module-local machine-code offset.
     pub fn code_offset(&self) -> usize {
         self.code.offset()
-    }
-
-    /// Records the code range emitted for one BEAM operation.
-    pub fn record_dump_instruction(&mut self, text: String, start: usize, end: usize) {
-        if self.dump_recording_function
-            && let Some(function) = self.dump_functions.last_mut()
-        {
-            function
-                .instructions
-                .push(crate::dump::InstructionRecord { text, start, end });
-        }
     }
 
     pub(super) fn label(&mut self, id: u32) -> Label {
@@ -823,7 +707,16 @@ impl BeamModuleAssembler {
         }
         let label = self.label(id);
         self.code.bind(label)?;
+        self.current_label = id;
         Ok(())
+    }
+
+    /// `emit_on_load`: the function whose entry label was bound last is the `-on_load`
+    /// function.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:561-563 (emit_on_load),
+    // OTP-29.1.1.
+    pub fn emit_on_load(&mut self) {
+        self.on_load = Some(self.current_label);
     }
 
     /// Returns a label id that no BEAM label uses, for code the compiler synthesizes.
@@ -840,6 +733,7 @@ impl BeamModuleAssembler {
         }
         let label = self.label(id);
         self.code.bind(label)?;
+        self.current_label = id;
         self.entry_label = Some(label);
         self.entry_offset = Some(self.code.offset());
         Ok(())
@@ -1111,11 +1005,12 @@ impl BeamModuleAssembler {
     // into the slot, where the global fragment derives the MFA and sets `c_p->current`.
     pub fn emit_i_func_info(
         &mut self,
-        _label: u32,
+        label: u32,
         module: u64,
         function: u64,
         arity: u8,
     ) -> Result<(), ModuleError> {
+        self.functions.push(label);
         self.function_arity = arity;
         let func_info_shared = self.yield_fragments.i_func_info_shared;
         let start = self.code.offset();
@@ -2476,17 +2371,22 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Finalizes veneers and copies the module into executable memory.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:556-610, 796-814, OTP-29.1.1
-    pub fn finalize(mut self) -> Result<FinalizedModule, ModuleError> {
-        self.codegen()
-    }
-
-    /// `codegen`: the executable mapping of the module with its head (the code header and the
-    /// BSS sections), the code, the literal pool and the read-only data sections.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (BeamModuleAssembler::codegen) and
-    // jit/beam_jit_main.cpp:620-633 (beamasm_codegen), OTP-29.1.1.
-    pub fn codegen(&mut self) -> Result<FinalizedModule, ModuleError> {
+    /// `codegen(allocator, &executable, &writable, in_hdr, &out_exec_hdr, &out_rw_hdr)`:
+    /// moves the module into executable memory (the head with the code header and the BSS
+    /// sections, the code, the literal pool and the read-only data sections), copies `in_hdr`
+    /// into the module's header and fills its `on_load` and function table (each function's
+    /// `ErtsCodeInfo`, then the end of the module code). Returns the span (both views) and the
+    /// executable header address. The assembler keeps the placement for the `get_code` and
+    /// `patch_*` calls of `beam_load_finish_emit` and `beam_load_finalize_code`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:217-256 (BeamModuleAssembler::codegen)
+    // and 108-140 (BeamAssembler::codegen), jit/beam_jit_main.cpp:620-633 (beamasm_codegen),
+    // OTP-29.1.1.
+    pub fn codegen(&mut self, in_hdr: &BeamCodeHeader) -> Result<(CodeMemory, usize), ModuleError> {
+        if self.functions.len() > self.function_count {
+            return Err(ModuleError::InvalidOperand(
+                "more functions than the code header holds",
+            ));
+        }
         self.flush_yield_stubs()?;
         if let Some((from_guard, direct)) = self.element_error.take() {
             self.emit_element_error_stubs(from_guard, direct)?;
@@ -2537,17 +2437,6 @@ impl BeamModuleAssembler {
                 .map(|((label, _), &at)| (*label, offset + at)),
         );
 
-        // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:952-974 (patchCatches), OTP-29.1.1:
-        // the handler offsets are kept in `catches` order; the loader numbers them with
-        // `beam_catches_cons` and patches the tag (beam_jit_common.cpp:507-530).
-        let catch_sites = self
-            .catch_patches
-            .iter()
-            .map(|(offset, handler)| {
-                let handler_offset = *labels.get(handler).expect("catch handler label is bound");
-                (*offset, handler_offset)
-            })
-            .collect::<Vec<_>>();
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
         let code_base = memory.ptr_at(offset) as usize;
         labels.relocate(&mut words, code_base);
@@ -2588,117 +2477,211 @@ impl BeamModuleAssembler {
             {
                 *chunk = word.to_le_bytes();
             }
-            if let Some(module) = &self.dump_module {
-                let directory = crate::dump::dump_directory()
-                    .expect("dump output directory was checked when enabled");
-                crate::dump::write_module(Path::new(directory), module, &self.dump_functions, dst)
-                    .map_err(ModuleError::Dump)?;
-            }
-            Ok::<(), ModuleError>(())
-        })??;
-        if let Some(module) = &self.dump_module
-            && let Some(directory) = crate::dump::dump_directory()
-        {
-            let _ = std::fs::write(
-                Path::new(directory).join(format!("{module}.base")),
-                format!("{:x}\n", memory.ptr_at(offset) as usize),
-            );
+        })?;
+        if let Some((path, listing)) = &self.logger {
+            let _ = std::fs::write(path, listing);
         }
-        let entry_offsets: IdMap<_> = std::mem::take(&mut self.labels)
-            .into_pairs()
-            .filter_map(|(id, label)| labels.get(&label).map(|&off| (id, offset + off)))
-            .collect();
-        let entries = entry_offsets
-            .iter()
-            .map(|(&id, &entry_offset)| (id, memory.ptr_at(entry_offset)))
-            .collect();
-        let lambda_entries = std::mem::take(&mut self.lambda_labels)
-            .into_iter()
-            .filter_map(|(index, label)| {
-                labels
-                    .get(&label)
-                    .map(|&lambda_offset| (index, memory.ptr_at(offset + lambda_offset)))
-            })
-            .collect();
-        let catches = catch_sites
-            .into_iter()
-            .map(|(patch, handler)| CatchSite {
-                patch: offset + patch,
-                handler: memory.ptr_at(offset + handler),
-            })
-            .collect();
-        let mut literal_patches: std::collections::HashMap<i64, Vec<usize>> =
-            std::mem::take(&mut self.literals)
-                .into_iter()
-                .map(|(index, relocations)| {
-                    (
-                        index,
-                        relocations
-                            .into_iter()
-                            .map(|relocation| offset + literal_relocations[relocation])
-                            .collect(),
-                    )
-                })
-                .collect();
-        let import_patches = std::mem::take(&mut self.imports)
-            .into_iter()
-            .map(|(index, relocations)| {
-                (
-                    index,
-                    relocations
-                        .into_iter()
-                        .map(|relocation| offset + literal_relocations[relocation])
-                        .collect(),
-                )
-            })
-            .collect();
-        let string_patches = std::mem::take(&mut self.strings)
-            .into_iter()
-            .map(|(index, relocation)| (index, offset + literal_relocations[relocation]))
-            .collect();
-        let lambda_patches = std::mem::take(&mut self.lambdas)
-            .into_iter()
-            .map(|(index, relocations)| {
-                let sites = relocations
-                    .into_iter()
-                    .map(|relocation| offset + literal_relocations[relocation])
-                    .collect();
-                (index, sites)
-            })
-            .collect();
-        for (index, site) in std::mem::take(&mut self.literal_data_patches) {
+        let literal_data_patches = std::mem::take(&mut self.literal_data_patches);
+        for (index, site) in literal_data_patches {
             let site = match site {
                 LiteralDataSite::Text(site) => site,
                 LiteralDataSite::Rodata(word) => rodata_offset + word * 8,
             };
-            literal_patches
-                .entry(index)
-                .or_default()
-                .push(offset + site);
+            self.literal_data_sites.entry(index).or_default().push(site);
         }
-        Ok(FinalizedModule {
-            memory,
-            entries,
-            entry_offsets,
-            lambda_entries,
-            catches,
-            code_header,
+        self.placed = Some(Placed {
+            base: memory.as_ptr() as usize,
             text_offset: offset,
-            literal_patches,
-            string_patches,
-            string_table: sections
-                .iter()
-                .find(|(label, _)| *label == "str")
-                .map(|&(_, at)| at)
-                .filter(|_| {
-                    rodata_sections
-                        .iter()
-                        .any(|(label, data)| *label == "str" && !data.is_empty())
-                }),
+            text_size: code_bytes_len,
+            labels,
+            literal_relocations,
             sections,
-            import_patches,
-            lambda_patches,
-        })
+        });
+        // `code_hdr_rw` is the header in the writable view; `in_hdr`, `on_load` and the
+        // function table go through it.
+        let mut hdr = *in_hdr;
+        hdr.on_load = self.get_on_load().unwrap_or(0);
+        let mut head = hdr.head_words().to_vec();
+        for &label in &self.functions {
+            let ci = self
+                .get_code(label)
+                .ok_or(ModuleError::InvalidOperand("function label is unbound"))?;
+            head.push(ci as u64);
+        }
+        let module_end = self.get_base_address().expect("placed") + code_bytes_len;
+        head.push(module_end as u64);
+        memory.write(code_header, head.len() * 8, |dst| {
+            for (chunk, word) in dst.as_chunks_mut::<8>().0.iter_mut().zip(&head) {
+                *chunk = word.to_le_bytes();
+            }
+        })?;
+        let code_hdr = memory.ptr_at(code_header) as usize;
+        Ok((memory, code_hdr))
+    }
+
+    fn placed(&self) -> Result<&Placed, ModuleError> {
+        self.placed
+            .as_ref()
+            .ok_or(ModuleError::InvalidOperand("module is not generated"))
+    }
+
+    /// `getBaseAddress()`: the address the code offsets (`a.offset()`, the line instructions'
+    /// positions) count from.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:78-80 (getBaseAddress), OTP-29.1.1.
+    pub fn get_base_address(&self) -> Option<usize> {
+        let placed = self.placed.as_ref()?;
+        Some(placed.base + placed.text_offset)
+    }
+
+    /// `a.offset()` after codegen: the size of the module code from the base address.
+    pub fn get_offset(&self) -> usize {
+        self.placed
+            .as_ref()
+            .map_or_else(|| self.code.offset(), |placed| placed.text_size)
+    }
+
+    /// `getCode(BeamLabel)`: the executable address of a BEAM label after codegen.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:74-77 (getCode), OTP-29.1.1.
+    pub fn get_code(&self, label: u32) -> Option<usize> {
+        let label = self.labels.get(label)?;
+        let placed = self.placed.as_ref()?;
+        Some(placed.base + placed.text_offset + *placed.labels.get(&label)?)
+    }
+
+    /// `getLambda(index)`: the code of lambda `index` (its trampoline).
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:79-82 (getLambda), OTP-29.1.1.
+    pub fn get_lambda(&self, index: u32) -> Option<usize> {
+        let label = *self.lambda_labels.get(&index)?;
+        let placed = self.placed.as_ref()?;
+        Some(placed.base + placed.text_offset + *placed.labels.get(&label)?)
+    }
+
+    /// `functions`: the label of each function, in emission order.
+    pub fn functions(&self) -> &[u32] {
+        &self.functions
+    }
+
+    /// `getOnLoad()`: the `ErtsCodeInfo` of the `-on_load` function, if any.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:498-504 (getOnLoad), OTP-29.1.1.
+    pub fn get_on_load(&self) -> Option<usize> {
+        Some(self.get_code(self.on_load?)? - FUNC_INFO_BYTES)
+    }
+
+    /// `beamasm_get_rodata(ba, label)`: the executable address of the embedded section
+    /// `label`.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:598-601 (beamasm_get_rodata), OTP-29.1.1.
+    pub fn get_rodata(&self, label: &str) -> Option<usize> {
+        let placed = self.placed.as_ref()?;
+        placed
+            .sections
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|&(_, at)| placed.base + at)
+    }
+
+    /// The span offset of the literal-pool word of `relocation`.
+    fn literal_site(placed: &Placed, relocation: usize) -> usize {
+        placed.text_offset + placed.literal_relocations[relocation]
+    }
+
+    /// `patchCatches(rw_base)`: allocates a catch index for every `catch` handler, chaining
+    /// them from `BEAM_CATCHES_NIL`, and patches each site's `movz`/`movk` with its catch tag.
+    /// Returns the head of the module's catch chain.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:506-531 (patchCatches), OTP-29.1.1.
+    pub fn patch_catches(&self, rw: &mut CodeMemory) -> Result<u32, ModuleError> {
+        let placed = self.placed()?;
+        let mut catch_no = crate::raw::BEAM_CATCHES_NIL;
+        for &(site, handler) in &self.catch_patches {
+            let handler = placed.base
+                + placed.text_offset
+                + *placed
+                    .labels
+                    .get(&handler)
+                    .ok_or(ModuleError::InvalidOperand("catch handler is unbound"))?;
+            catch_no = crate::raw::beam_catches_cons_nil(handler, catch_no);
+            let tag = crate::catch::make_catch(catch_no);
+            // With the current tag scheme, more than 33 million catches can exist at once.
+            assert!(tag >> 31 == 0, "catch table exhausted");
+            // `movz w9, #lo; movk w9, #hi, lsl 16`.
+            let movz = 0x5280_0009_u32 | (((tag & 0xffff) as u32) << 5);
+            let movk = 0x72a0_0009_u32 | ((((tag >> 16) & 0xffff) as u32) << 5);
+            let mut words = [0u8; 8];
+            words[..4].copy_from_slice(&movz.to_le_bytes());
+            words[4..].copy_from_slice(&movk.to_le_bytes());
+            rw.write_bytes(placed.text_offset + site, &words)?;
+        }
+        Ok(catch_no)
+    }
+
+    /// `patchImport(rw_base, index, import)`: the `Export` into every use of the import
+    /// entry `index`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
+    pub fn patch_import(
+        &self,
+        rw: &mut CodeMemory,
+        index: u32,
+        import: usize,
+    ) -> Result<(), ModuleError> {
+        let placed = self.placed()?;
+        for &relocation in self.imports.get(&index).into_iter().flatten() {
+            rw.write_bytes(
+                Self::literal_site(placed, relocation),
+                &import.to_le_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `patchLambda(rw_base, index, fe)`: the fun entry `fe` into every use of lambda `index`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:545-555 (patchLambda), OTP-29.1.1.
+    pub fn patch_lambda(
+        &self,
+        rw: &mut CodeMemory,
+        index: u32,
+        fe: usize,
+    ) -> Result<(), ModuleError> {
+        let placed = self.placed()?;
+        for &relocation in self.lambdas.get(&index).into_iter().flatten() {
+            rw.write_bytes(Self::literal_site(placed, relocation), &fe.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// `patchLiteral(rw_base, index, lit)`: the moved literal `lit` into every use of `index`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:557-567 (patchLiteral), OTP-29.1.1.
+    pub fn patch_literal(
+        &self,
+        rw: &mut CodeMemory,
+        index: i64,
+        lit: u64,
+    ) -> Result<(), ModuleError> {
+        let placed = self.placed()?;
+        for &relocation in self.literals.get(&index).into_iter().flatten() {
+            rw.write_bytes(Self::literal_site(placed, relocation), &lit.to_le_bytes())?;
+        }
+        for &site in self.literal_data_sites.get(&index).into_iter().flatten() {
+            rw.write_bytes(placed.text_offset + site, &lit.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// `patchStrings(rw_base, string_table)`: the address of each string in the module's
+    /// string table into its uses.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:569-579 (patchStrings), OTP-29.1.1.
+    pub fn patch_strings(
+        &self,
+        rw: &mut CodeMemory,
+        string_table: usize,
+    ) -> Result<(), ModuleError> {
+        let placed = self.placed()?;
+        for &(index, relocation) in &self.strings {
+            let pointer = string_table as u64 + index;
+            rw.write_bytes(
+                Self::literal_site(placed, relocation),
+                &pointer.to_le_bytes(),
+            )?;
+        }
+        Ok(())
     }
 }
 

@@ -1,7 +1,7 @@
+use crate::common::{EvalError, Vm};
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned, global_atoms, to_owned};
-use arinsal_vm::{Vm, VmError};
 use similar_asserts::assert_eq;
 
 #[test]
@@ -13,7 +13,7 @@ fn direct_bif_raise_preserves_class_and_reason() {
     // is 0 (beam_common.c:509-515).
     for (function, class) in [("error", "Error"), ("exit", "Exit"), ("throw", "Throw")] {
         let expected = OwnedTerm::Atom("direct_reason".into());
-        let Err(VmError::Raised(raised)) = vm.eval_exported("erlang", function, &[value]) else {
+        let Err(EvalError::Raised(raised)) = vm.eval_exported("erlang", function, &[value]) else {
             panic!("{function}/1 did not raise a structured exception");
         };
         assert_eq!(format!("{:?}", raised.class), class);
@@ -29,7 +29,7 @@ fn vm_call(vm: &mut Vm, function: &str, args: &[OwnedTerm], module: &str) -> Cal
         .collect::<Vec<_>>();
     match vm.eval_exported(module, function, &inputs) {
         Ok(outcome) => CallResult::Ok(to_owned(outcome.term).expect("test result")),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

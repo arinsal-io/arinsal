@@ -50,12 +50,12 @@ pub(crate) fn coverage_mode_from(term: Term) -> Option<CoverageMode> {
 
 /// `modp->curr.code_hdr` of `erts_get_module(module)`.
 // Port of erts/emulator/beam/erl_bif_coverage.c:133-141, OTP-29.1.1.
-fn coverage_version(module: Term) -> Option<&'static crate::beamasm_integration::CompiledVersion> {
+fn coverage_version(module: Term) -> Option<&'static crate::module::ModuleInstance> {
     let name = global_atoms().text(module.as_atom()?)?;
     let instance = crate::module::erts_get_module(name, erts_active_code_ix())
         .and_then(crate::module::Module::curr)?;
-    let version = instance.code().native();
-    version.has_code_hdr().then(|| version.as_ref())
+    let version = instance;
+    (version.code_hdr() != 0).then_some(version)
 }
 
 fn coverage_mode_from_hdr(mode: u64) -> CoverageMode {
@@ -91,10 +91,7 @@ fn skip_module_info(function: arinsal_term::Atom, arity: u8) -> bool {
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:164-279 (get_function_coverage), OTP-29.1.1.
-fn get_function_coverage(
-    p: &mut crate::CP<'_>,
-    hdr: &crate::beamasm_integration::CompiledVersion,
-) -> Term {
+fn get_function_coverage(p: &mut crate::CP<'_>, hdr: &crate::module::ModuleInstance) -> Term {
     let mode = hdr.coverage_mode();
     let n = hdr.coverage_num_functions();
     let mut rows = Vec::new();
@@ -146,10 +143,7 @@ fn get_function_coverage(
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:284-342 (get_line_coverage), OTP-29.1.1.
-fn get_line_coverage(
-    p: &mut crate::CP<'_>,
-    hdr: &crate::beamasm_integration::CompiledVersion,
-) -> Term {
+fn get_line_coverage(p: &mut crate::CP<'_>, hdr: &crate::module::ModuleInstance) -> Term {
     let mode = hdr.coverage_mode();
     if !matches!(mode, ERTS_COV_LINE | ERTS_COV_LINE_COUNTERS) {
         p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
@@ -180,10 +174,7 @@ fn get_line_coverage(
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:347-404 (get_cover_id_line), OTP-29.1.1.
-fn get_cover_id_line(
-    p: &mut crate::CP<'_>,
-    hdr: &crate::beamasm_integration::CompiledVersion,
-) -> Term {
+fn get_cover_id_line(p: &mut crate::CP<'_>, hdr: &crate::module::ModuleInstance) -> Term {
     if hdr.coverage_mode() != ERTS_COV_LINE_COUNTERS {
         p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
         return Term::NON_VALUE;

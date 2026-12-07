@@ -40,7 +40,7 @@ fn return_publishes_cursors_on_the_scheduled_process() {
         panic!("OTP did not report the waiting process's stack size");
     };
 
-    crate::Vm::request_eval_plus_s(1);
+    crate::eval_carrier::Vm::request_eval_plus_s(1);
     let mut vm = crate::boot::test_node();
     crate::fixture_code::load(&mut vm, &beam).unwrap();
     let start = vm.eval_scheduled(MODULE, "start", &[], 1).unwrap();

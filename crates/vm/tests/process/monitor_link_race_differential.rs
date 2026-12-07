@@ -3,8 +3,8 @@
 //! gets exactly one DOWN, every link left exactly one EXIT, and that the monitor and link
 //! bookkeeping on both ends is empty afterwards. Run on one scheduler and on four.
 
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(monitor_link_race).
@@ -67,7 +67,7 @@ fn run_on(vm_workers: usize, beam: &[u8]) -> CallResult {
     crate::common::load_fixture(&mut vm, beam).expect("load VM module");
     match vm.eval_scheduled("monitor_link_race", "run", &[], vm_workers) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

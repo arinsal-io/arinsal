@@ -80,7 +80,7 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
     let Some(node_atom) = node.as_atom() else {
         return Term::atom(atoms::BADARG);
     };
-    let dep = crate::node_tables::find_or_insert_dist_entry_atom(node_atom);
+    let dep = crate::node_tables::find_or_insert_dist_entry(node_atom);
     if dep.is_this() {
         return Term::atom(atoms::BADARG);
     }

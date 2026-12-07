@@ -1,7 +1,7 @@
+use crate::common::EvalError;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(vm_append_trap_diff).
@@ -29,7 +29,7 @@ fn large_append_continuation_matches_otp() {
     let term = from_owned(&args[0], &mut heap).unwrap();
     let actual = match vm.eval_scheduled("vm_append_trap_diff", "result", &[term], 1) {
         Ok(outcome) => CallResult::Ok(outcome.term),
-        Err(VmError::Raised(raised)) => CallResult::Exception {
+        Err(EvalError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),
             reason: raised.reason,
             stack_top: Some(raised.stack),

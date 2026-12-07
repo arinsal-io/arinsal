@@ -14,7 +14,8 @@ use crate::drv::port_task::{
     SigOp, erts_port_task_tmp_handle_detach,
 };
 use crate::drv::{ControlReply, ErlIOVec, Port, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
-use crate::natives::external_dec::{erts_decode_ext, erts_decode_ext_size};
+use arinsal_external::external_dec_size::erts_decode_ext_size;
+use arinsal_external::external_dec_term::erts_decode_ext;
 use arinsal_term::{Atom, HeapReservation, atoms, message::NodeFragment};
 use std::cell::Cell;
 

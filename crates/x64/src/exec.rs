@@ -282,6 +282,16 @@ impl AllocatorBlock {
         self.empty = false;
     }
 
+    /// The number of areas of the span allocated at `start`: up to its stop bit.
+    fn span_areas(&self, start: u32) -> Option<u32> {
+        if start == 0 || start >= self.area_count || !self.is_used(start) {
+            return None;
+        }
+        let end_bit = (start..self.area_count)
+            .find(|area| self.stop[*area as usize / 64] & (1_u64 << (*area % 64)) != 0)?;
+        Some(end_bit + 1 - start)
+    }
+
     // Port of asmjit `JitAllocatorBlock::mark_released_area`, jitallocator.cpp:383-415.
     fn release(&mut self, start: u32) -> Result<(), ExecError> {
         if start == 0 || start >= self.area_count || !self.is_used(start) {
@@ -440,6 +450,32 @@ impl JitAllocator {
         Ok(block_size)
     }
 
+    /// `JitAllocator::query(span, rx)`: the writable alias and the size of the span that
+    /// starts at `rx`.
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp:1128-1160 (JitAllocator::query),
+    // OTP-29.1.1.
+    fn query(&self, rx: *const u8) -> Result<(*mut u8, usize), ExecError> {
+        let block = self
+            .blocks
+            .iter()
+            .find(|block| {
+                let start = block.mapping.rx as usize;
+                (start..start + block.mapping.size).contains(&(rx as usize))
+            })
+            .ok_or(ExecError::InvalidSpan)?;
+        let offset = rx as usize - block.mapping.rx as usize;
+        if !offset.is_multiple_of(GRANULARITY) {
+            return Err(ExecError::InvalidSpan);
+        }
+        let areas = block
+            .span_areas((offset / GRANULARITY) as u32)
+            .ok_or(ExecError::InvalidSpan)?;
+        Ok((
+            block.mapping.rw.wrapping_add(offset),
+            areas as usize * GRANULARITY,
+        ))
+    }
+
     // Port of erts/emulator/asmjit/core/jitallocator.cpp:1009-1045: identify the owner from the RX address and use
     // each span's stop bit as its end sentinel. One empty block remains available for reuse.
     fn release(&mut self, rx: *mut u8) -> Result<(), ExecError> {
@@ -573,6 +609,31 @@ impl CodeMemory {
     /// Returns the RX alias address.
     pub fn as_ptr(&self) -> *const u8 {
         self.rx
+    }
+
+    /// Gives up the handle: the span stays allocated, owned by its executable address (erts'
+    /// `executable_region`), until [`CodeMemory::from_raw`] takes it back. Returns the
+    /// executable and the writable address (`writable_region`).
+    pub fn into_raw(self) -> (*const u8, *mut u8) {
+        let span = core::mem::ManuallyDrop::new(self);
+        (span.rx, span.rw)
+    }
+
+    /// Takes back the span [`CodeMemory::into_raw`] gave up, by its executable address, as
+    /// `beamasm_purge_module` and the module instance find it (`JitAllocator::query`).
+    ///
+    /// # Safety
+    /// `rx` came from [`CodeMemory::into_raw`] and is taken back once.
+    pub unsafe fn from_raw(rx: *const u8) -> Result<Self, ExecError> {
+        let allocator = allocator()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (rw, capacity) = allocator.query(rx)?;
+        Ok(Self {
+            rx: rx.cast_mut(),
+            rw,
+            capacity,
+        })
     }
 
     /// Returns the RW alias address for identity checks and allocator integrations.
@@ -943,6 +1004,42 @@ fn mach_vm_protect(task: u32, address: u64, size: u64, set_maximum: i32, protect
 
 // x86 instruction and data caches are coherent, so publishing RX after an RW-alias write needs
 // no cache invalidation. macOS x86 uses asmjit's mach_vm_remap path above; Linux uses shared fd maps.
+
+/// `beamasm_unseal_module`: nothing to change with the dual (or `mach_vm_remap`) mapping of
+/// x86-64, whose writable view stays writable (`VirtMem::protect_jit_memory` is a no-op there).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:430-438 (beamasm_unseal_module), OTP-29.1.1.
+pub fn beamasm_unseal_module(
+    _executable_region: *const u8,
+    _writable_region: *mut u8,
+    _size: usize,
+) {
+}
+
+/// `beamasm_seal_module`, the counterpart of [`beamasm_unseal_module`].
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:440-448 (beamasm_seal_module), OTP-29.1.1.
+pub fn beamasm_seal_module(_executable_region: *const u8, _writable_region: *mut u8, _size: usize) {
+}
+
+/// `beamasm_flush_icache(address, size)`: x86-64 keeps the instruction cache coherent.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:450-485 (beamasm_flush_icache), OTP-29.1.1.
+pub fn beamasm_flush_icache(_address: *const u8, _size: usize) {}
+
+/// `sys_memcpy(erts_writable_code_ptr(inst, rx), bytes)`: a write to loaded code through the
+/// writable view `rw` of the executable address `rx`, without a lock, as erts does (x86-64
+/// keeps the instruction cache coherent).
+///
+/// # Safety
+/// `rx` and `rw` are the two views of the same `bytes.len()` bytes of a live span (see
+/// [`CodeMemory::into_raw`]), and no other thread writes the range meanwhile: the caller holds
+/// the code modification permission or the code load permission, as erts requires of every
+/// writer of loaded code.
+// Port of erts/emulator/beam/module.c:177-201 (erts_writable_code_ptr), OTP-29.1.1.
+pub unsafe fn write_code(rx: *const u8, rw: *mut u8, bytes: &[u8]) {
+    let _ = rx;
+    // SAFETY: the caller passes the writable view of `bytes.len()` live bytes and excludes
+    // concurrent writers.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len()) };
+}
 
 #[cfg(test)]
 mod tests {

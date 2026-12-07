@@ -17,8 +17,10 @@ use crate::proc_create::AliasMode;
 use crate::process::{MaxHeap, Message};
 use crate::{Pid, Priority};
 use crate::{Process, VmError};
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Atom, Term, TermBuilder, TermKind, atoms};
+use arinsal_term::{Atom, TemporaryHeapFactory, Term, TermBuilder, TermKind, atoms};
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
 
 /// `ErlSpawnOpts`: the options `erl_create_process` takes.
@@ -420,29 +422,30 @@ fn seq_spawn_request_events(
     spawn_ref: Term,
 ) {
     let (module, function, args, arity) = call;
-    let child = spawned.pid();
-    let Some(parent_term) = parent_pid.to_term() else {
-        return;
-    };
-    let owned = |term: Term| {
-        arinsal_term::to_owned(term).unwrap_or_else(|_| arinsal_etf::OwnedTerm::atom("undefined"))
-    };
-    let group_leader = p.heap().abi.group_leader;
-    let arity = Term::small(arity as i64).unwrap_or(Term::NIL);
-    let request_message = arinsal_etf::OwnedTerm::tuple(vec![
-        arinsal_etf::OwnedTerm::atom("spawn_request"),
-        owned(spawn_ref),
-        owned(parent_term),
-        owned(group_leader),
-        arinsal_etf::OwnedTerm::tuple(vec![owned(module), owned(function), owned(arity)]),
-        owned(so.opts),
-        owned(so.tag),
-        owned(args),
-    ]);
+    let child = Term::from(spawned.pid());
+    // `tmp_heap2[4]` (the MFA) and `tmp_heap[9]` (the 8-tuple).
+    let mut tmp_heap = [const { MaybeUninit::<u64>::uninit() }; 4 + 9];
+    let mut factory = TemporaryHeapFactory::tmp_init(&mut tmp_heap, ErtsAlcType::TMP);
+    let mut hp = TermBuilder::new(&mut factory);
+    let mfa = hp.tuple3(module, function, Term::make_small(arity as i64));
+    let seq_msg = hp
+        .tuple(&[
+            Term::atom(atoms::SPAWN_REQUEST),
+            spawn_ref,
+            Term::from(parent_pid),
+            p.heap().abi.group_leader,
+            mfa,
+            so.opts,
+            so.tag,
+            args,
+        ])
+        .expect("an 8-tuple fits the temporary heap");
     // The child is not yet scheduled: its token is read under the main lock the creator
     // holds.
-    let request = spawned.with_task(|child| crate::seq_trace::token_of(child.process()));
-    crate::seq_trace::spawn_request_events(p.process(), request, child, request_message);
+    let token = spawned.with_task(|child| crate::seq_trace::token_of(child.process()));
+    for kind in [crate::seq_trace::SEND, crate::seq_trace::RECEIVE] {
+        crate::seq_trace::seq_trace_output(token, seq_msg, kind, child, p.process());
+    }
 }
 
 /// The seq_trace part of a spawn after links and monitors: `seq_trace_update_serial(p)` of the
@@ -459,25 +462,39 @@ fn seq_spawn_reply_events(
     so: &ErlSpawnOpts,
     spawn_ref: Term,
 ) -> Term {
-    let child = spawned.pid();
-    let (Some(child_term), Some(_)) = (child.to_term(), parent_pid.to_term()) else {
-        return Term::NIL;
-    };
-    let owned = |term: Term| {
-        arinsal_term::to_owned(term).unwrap_or_else(|_| arinsal_etf::OwnedTerm::atom("undefined"))
-    };
-    let reply_message = arinsal_etf::OwnedTerm::tuple(vec![
-        owned(so.tag),
-        owned(spawn_ref),
-        arinsal_etf::OwnedTerm::atom("ok"),
-        owned(child_term),
-    ]);
+    let child = Term::from(spawned.pid());
     let reply = spawned.with_task(|child| {
         crate::seq_trace::update_serial(child.as_ptr());
         crate::seq_trace::token_of(child.process())
     });
     if !so.r#async {
-        crate::seq_trace::spawn_reply_events(p, reply, reply_message);
+        // Simulate spawn reply message...
+        let mut tmp_heap = [const { MaybeUninit::<u64>::uninit() }; 5];
+        let mut factory = TemporaryHeapFactory::tmp_init(&mut tmp_heap, ErtsAlcType::TMP);
+        let seq_msg = TermBuilder::new(&mut factory)
+            .tuple(&[so.tag, spawn_ref, Term::atom(atoms::OK), child])
+            .expect("a 4-tuple fits the temporary heap");
+        let parent_id = Term::from(parent_pid);
+        // `Uint serial = SEQ_TRACE_T_SERIAL(token)`: erts stores the tagged word, not its
+        // value, in the parent's counters, and `erl` reports it in the next token.
+        let serial = crate::seq_trace::token_serial(reply).word();
+        crate::seq_trace::seq_trace_output(
+            reply,
+            seq_msg,
+            crate::seq_trace::SEND,
+            parent_id,
+            p.process(),
+        );
+        // Update parent as if receive...
+        p.heap_mut().abi.seq_trace_lastcnt = serial;
+        p.heap_mut().abi.seq_trace_clock = serial;
+        crate::seq_trace::seq_trace_output(
+            reply,
+            seq_msg,
+            crate::seq_trace::RECEIVE,
+            parent_id,
+            p.process(),
+        );
     }
     reply
 }
@@ -512,7 +529,13 @@ pub(crate) fn erts_send_local_spawn_reply(
             // `ERL_MESSAGE_TOKEN(mp) = token_copy`.
             envelope.message_words_mut().copy_token(token);
             let token = envelope.message_words().token();
-            crate::seq_trace::spawn_reply_send_event(p.process(), token, message);
+            crate::seq_trace::seq_trace_output(
+                token,
+                message,
+                crate::seq_trace::SEND,
+                Term::from(parent_pid),
+                p.process(),
+            );
         }
         scheduler.send(child, parent_pid, envelope)
     } else {

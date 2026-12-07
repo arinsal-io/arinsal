@@ -205,8 +205,16 @@ pub(crate) fn erl_beam(module: &str, source: &str) -> Option<Vec<u8>> {
 /// `init:boot/1` with the `start_clean` boot script; cases run once `init:get_status()` is
 /// `{started, started}`. Panics when no OTP root is found.
 #[allow(dead_code)]
-pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
-    static NODE: std::sync::OnceLock<std::sync::Mutex<arinsal_vm::Vm>> = std::sync::OnceLock::new();
+pub(crate) fn node() -> std::sync::MutexGuard<'static, Vm> {
+    node_booted_with(&[])
+}
+
+/// [`node`] booted with the init arguments `init_args` after `-noshell -noinput` (`-boot
+/// <script>`), for a case that compares with an `erl` started with the same arguments. The
+/// first caller in the test process decides the arguments; the node is the process's only one.
+#[allow(dead_code)]
+pub(crate) fn node_booted_with(init_args: &[String]) -> std::sync::MutexGuard<'static, Vm> {
+    static NODE: std::sync::OnceLock<std::sync::Mutex<Vm>> = std::sync::OnceLock::new();
     NODE.get_or_init(|| {
         let root = arinsal_difftest::reference::otp_root().expect("OTP root (erl on PATH)");
         let bindir = test_bindir();
@@ -214,11 +222,11 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
         env.insert("ERL_ROOTDIR".into(), root.display().to_string());
         env.insert("BINDIR".into(), bindir.display().to_string());
         let mut argv = vec!["arinsal".to_owned(), "-noshell".into(), "-noinput".into()];
-        arinsal_vm::boot::apply_eval_plus_s_argv(&mut argv);
+        argv.extend_from_slice(init_args);
+        eval_carrier::apply_eval_plus_s_argv(&mut argv);
         let carrier = concat!(env!("CARGO_MANIFEST_DIR"), "/eval_carrier");
         argv.extend(
-            arinsal_vm::boot::eval_carrier_args(std::path::Path::new(carrier))
-                .expect("eval carrier"),
+            eval_carrier::eval_carrier_args(std::path::Path::new(carrier)).expect("eval carrier"),
         );
         let launch = arinsal_args::parse(&argv, &env)
             .unwrap_or_else(|error| panic!("test node arguments: {error:?}"));
@@ -231,16 +239,18 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
         ];
         arinsal_args::configure_emulator_flags(launch.emulator.clone());
         let workers = arinsal_vm::boot::workers_from_emulator_flags(&launch.emulator);
-        let mut vm = arinsal_vm::boot::erl_start(
-            std::path::Path::new(&launch.root_dir),
-            &launch.boot_args,
-            workers,
-            false,
-            true,
-            None,
-            &initial_env,
-        )
-        .expect("start test node");
+        let mut vm = Vm::new(
+            arinsal_vm::boot::erl_start(
+                std::path::Path::new(&launch.root_dir),
+                &launch.boot_args,
+                workers,
+                false,
+                true,
+                None,
+                &initial_env,
+            )
+            .expect("start test node"),
+        );
         // `init:get_status/0` calls the registered `init`, which `init:boot/1` registers first.
         let init = arinsal_term::Term::atom(
             arinsal_term::global_atoms()
@@ -275,7 +285,7 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
 /// `erts_code_purger:purge/1` and `erlang:delete_module/1` (what code_server runs for
 /// `code:purge/1` and `code:delete/1`), then `erlang:load_module/2`.
 #[allow(dead_code)]
-pub(crate) fn load_fresh(vm: &mut arinsal_vm::Vm, beam: &[u8]) {
+pub(crate) fn load_fresh(vm: &mut Vm, beam: &[u8]) {
     use arinsal_term::{Term, global_atoms};
     let module = beam_module_name(beam);
     let atom = Term::atom(global_atoms().intern(&module).unwrap());
@@ -346,16 +356,11 @@ pub(crate) use fixture_code::beam_module_name;
 
 /// The file read by `beamfile_read` with its decoded instructions. The node (whose atom table
 /// the reader puts the atoms in) must be up: the caller passes it.
-pub(crate) fn read_beam(
-    _node: &arinsal_vm::Vm,
-    beam: &[u8],
-) -> arinsal_beamops::disasm::Disassembly {
+pub(crate) fn read_beam(_node: &Vm, beam: &[u8]) -> arinsal_beamops::disasm::Disassembly {
     arinsal_beamops::disasm::read(beam).expect("read beam")
 }
 
-pub(crate) fn node_with_dir(
-    dir: &std::path::Path,
-) -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
+pub(crate) fn node_with_dir(dir: &std::path::Path) -> std::sync::MutexGuard<'static, Vm> {
     let mut vm = node();
     for entry in std::fs::read_dir(dir).expect("read code dir") {
         let path = entry.expect("code dir entry").path();
@@ -380,3 +385,37 @@ pub(crate) fn peer_eval_dir(
 mod fixture_code;
 #[allow(unused_imports)]
 pub(crate) use fixture_code::{load as load_fixture, load_over};
+mod eval_carrier;
+#[allow(unused_imports)]
+pub(crate) use eval_carrier::{EvalError, ScheduledResult, Vm};
+
+/// Evaluation result as a term on a heap of its own.
+#[allow(dead_code)]
+pub(crate) struct EvalResult {
+    /// Returned Erlang term, valid while this value lives.
+    pub term: arinsal_term::Term,
+    _process: arinsal_vm::EmptyProcess,
+}
+
+impl Vm {
+    /// Run an exported function and keep the result as a term.
+    #[allow(dead_code)]
+    pub(crate) fn eval_exported(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[arinsal_term::Term],
+    ) -> Result<EvalResult, EvalError> {
+        let scheduled = self.eval_scheduled(module, function, args, 1)?;
+        let mut process = self.new_process();
+        let term = {
+            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+            arinsal_term::from_owned(&scheduled.term, &mut heap)
+                .map_err(|error| EvalError::Unsupported(format!("eval result: {error:?}")))?
+        };
+        Ok(EvalResult {
+            term,
+            _process: process,
+        })
+    }
+}

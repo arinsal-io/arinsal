@@ -111,7 +111,7 @@ raise_catch_state(Class) ->
     end.
 "#;
 
-fn vm_call(vm: &mut arinsal_vm::Vm, function: &str, args: &[OwnedTerm]) -> CallResult {
+fn vm_call(vm: &mut crate::common::Vm, function: &str, args: &[OwnedTerm]) -> CallResult {
     let mut heap = VecHeap::new();
     let args = args
         .iter()

@@ -1,7 +1,7 @@
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{VecHeap, from_owned};
-use arinsal_vm::Vm;
 
 const SOURCE: &str = r#"
 -module(list_tuple_construction_differential).

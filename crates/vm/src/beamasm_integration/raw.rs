@@ -10,6 +10,61 @@ pub(super) fn bind_lambda_literal(literal: u64, entry: &arinsal_term::FunEntry) 
     unsafe { arinsal_term::raw::bind_lambda_literal(literal, entry) };
 }
 
+/// The span `beam_load_finish_emit` left in `stp->executable_region`, taken back by its
+/// executable address to patch it (`beam_load_finalize_code`) or to free it
+/// (`beamasm_purge_module`).
+pub(super) fn code_memory_from_region(executable_region: usize) -> arinsal_beamjit::CodeMemory {
+    // SAFETY: `executable_region` came from `CodeMemory::into_raw` in `beam_load_finish_emit`,
+    // and its one owner (the loader state, then the module instance) takes it back here only
+    // to give it up again (`into_raw`) or to free it once, in purge or the loader's dtor.
+    unsafe { arinsal_beamjit::CodeMemory::from_raw(executable_region as *const u8) }
+        .expect("executable_region of beam_load_finish_emit")
+}
+
+/// `*erts_writable_code_ptr(inst, exec) = bytes`: writes the loaded code at the executable
+/// address `exec` through the writable region of the unsealed instance, without a lock, as
+/// erts does.
+// Port of erts/emulator/beam/module.c:177-201 (erts_writable_code_ptr), OTP-29.1.1.
+pub(super) fn erts_write_code(instance: &crate::module::ModuleInstance, exec: usize, bytes: &[u8]) {
+    assert!(
+        instance.contains_code(exec) && instance.contains_code(exec + bytes.len() - 1),
+        "a site inside the module's code"
+    );
+    let rw = instance.erts_writable_code_ptr(exec);
+    // SAFETY: `exec` and `rw` are the two views of the same bytes of the instance's live span
+    // (checked above), unsealed by the caller. The writers of loaded code (breakpoints, line
+    // breakpoints, `gen_bp`, NIF loading) hold the code modification or the code load
+    // permission, as in erts, so no other thread writes the range meanwhile.
+    unsafe { arinsal_beamjit::write_code(exec as *const u8, rw as *mut u8, bytes) };
+}
+
+/// Reads `bytes.len()` bytes of loaded code at `address`.
+pub(crate) fn read_code(address: usize, bytes: &mut [u8]) {
+    // SAFETY: callers pass an address inside a module instance's live code (its
+    // `ErtsCodeInfo`, code header or a line-breakpoint site), which stays mapped while the
+    // instance is reachable.
+    unsafe { std::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+}
+
+/// Read one byte of loaded code (`ci_exec->u.metadata.breakpoint_flag`).
+pub(crate) fn read_code_u8(address: usize) -> u8 {
+    let mut byte = [0];
+    read_code(address, &mut byte);
+    byte[0]
+}
+
+/// `beamasm_purge_module(executable_region, writable_region, size)`: the module's code freed
+/// (`jit_allocator->release(executable_region)`).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:581-586 (beamasm_purge_module),
+// OTP-29.1.1.
+pub(crate) fn beamasm_purge_module(
+    executable_region: usize,
+    _writable_region: usize,
+    _size: usize,
+) {
+    drop(code_memory_from_region(executable_region));
+}
+
 /// Zero `len` bytes of the coverage table the JIT counts into.
 pub(crate) fn memset(base: *mut u8, len: usize) {
     if base.is_null() || len == 0 {
@@ -24,8 +79,8 @@ pub(crate) fn memset(base: *mut u8, len: usize) {
 /// Read one native instruction from an active line-breakpoint site.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn read_code_u32(address: *const u8) -> u32 {
-    // SAFETY: callers provide live readable instruction memory; module readers hold the
-    // CompiledVersion memory lock and derive addresses from its line table or validated veneer.
+    // SAFETY: callers provide live readable instruction memory; module readers derive
+    // addresses from its line table or validated veneer.
     u32::from_le(unsafe { address.cast::<u32>().read_unaligned() })
 }
 

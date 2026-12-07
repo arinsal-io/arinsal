@@ -1,5 +1,3 @@
-#![cfg(feature = "difftest")]
-
 use arinsal_difftest::{RefErl, Vm as _, compare, suites};
 use std::collections::HashSet;
 

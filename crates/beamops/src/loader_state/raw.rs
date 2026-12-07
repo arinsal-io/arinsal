@@ -6,7 +6,7 @@
 
 use super::BifImport;
 use crate::beam_code::{BeamCodeHeader, CoverageMode};
-use crate::beam_op::{BeamOpAllocator, OpId};
+use crate::beam_op::{BeamOpAllocator, BeamOpArg, OpId};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_beam::{BEAMFILE_EXECUTABLE_LINE, BEAMFILE_FORCE_LINE_COUNTERS, BeamFile};
 use arinsal_term::Term;
@@ -163,13 +163,12 @@ impl LoaderState {
         }
     }
 
-    /// The code header, the labels, the lambda literals and the BIF imports of
-    /// `beam_load_prepare_emit`. `false` when a lambda label is defined twice or is not a label
-    /// of the module; what was allocated is freed by [`Self::beam_load_prepared_dtor`].
+    /// The code header, the labels, the lambda literals, the (empty) BIF imports and the line
+    /// tables of `beam_load_prepare_emit`. `false` when a lambda label is defined twice or is not
+    /// a label of the module; what was allocated is freed by [`Self::beam_load_prepared_dtor`].
     // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
     pub(crate) fn prepare_tables(
         &mut self,
-        bif_imports: &[Option<BifImport>],
         debugger_flags: u64,
         erts_coverage_mode: CoverageMode,
     ) -> bool {
@@ -232,23 +231,6 @@ impl LoaderState {
             lambda_index: INVALID_LAMBDA_INDEX,
         });
         self.lambda_literals = prepared_new(self.beam.lambdas.count(), |_| NO_LAMBDA_LITERAL);
-        debug_assert_eq!(bif_imports.len(), self.beam.imports.count());
-        self.bif_imports = prepared_new(self.beam.imports.count(), |i| {
-            bif_imports.get(i).copied().flatten()
-        });
-        self.current_li = 0;
-        if !self.beam.lines.items().is_empty() {
-            self.line_instr = prepared_new(self.beam.lines.instruction_count as usize, |_| {
-                LineInstr { pos: 0, loc: 0 }
-            });
-            self.func_line = prepared_new(num_functions, |_| 0_u32);
-        }
-        self.may_load_nif = i32::from(
-            self.bif_imports()
-                .iter()
-                .flatten()
-                .any(|bif| bif.number == super::bif_id("load_nif_2")),
-        );
         for i in 0..self.beam.lambdas.count() {
             let label = self.beam.lambdas.entries()[i].label as usize;
             let Some(label) = self.labels_mut().get_mut(label) else {
@@ -259,7 +241,49 @@ impl LoaderState {
             }
             label.lambda_index = i as i32;
         }
+        // `stp->bif_imports[i] = NULL`; the caller resolves each import ([`Self::set_bif_import`]).
+        self.bif_imports = prepared_new(self.beam.imports.count(), |_| None);
+        self.current_li = 0;
+        if !self.beam.lines.items().is_empty() {
+            self.line_instr = prepared_new(self.beam.lines.instruction_count as usize, |_| {
+                LineInstr { pos: 0, loc: 0 }
+            });
+            self.func_line = prepared_new(num_functions, |_| 0_u32);
+        }
         true
+    }
+
+    /// `stp->bif_imports[index] = &bif_table[bif_number]` for an import whose active export is
+    /// a BIF, noting `may_load_nif` for `erlang:load_nif/2`.
+    // Port of erts/emulator/beam/jit/asm_load.c:166-193 (beam_load_prepare_emit), OTP-29.1.1.
+    pub fn set_bif_import(&mut self, index: usize, bif: BifImport) {
+        if bif.number == super::bif_id("load_nif_2") {
+            self.may_load_nif = 1;
+        }
+        tables_mut(self).bif_imports[index] = Some(bif);
+    }
+
+    /// `f(tmp_op->op, tmp_op->a, stp)` with `tmp_op = stp->genop`, as `load_code` hands the
+    /// selected instruction to `beam_load_emit_op(stp, tmp_op)`.
+    ///
+    /// # Safety
+    ///
+    /// `f` must not change the chain of generic instructions while it holds the operands: it
+    /// must not call [`LoadCode`](crate::LoadCode)'s methods, [`Self::select_specific`] or
+    /// [`Self::beamopallocator_dtor`] on `stp`, which free or rewrite operations.
+    // Port of erts/emulator/beam/beam_load.c:648-650 (load_code), OTP-29.1.1.
+    pub unsafe fn with_genop<R>(
+        &mut self,
+        f: impl FnOnce(u16, &[BeamOpArg], &mut LoaderState) -> R,
+    ) -> R {
+        let genop = self.genop.expect("the chain has an instruction");
+        let op: *const crate::beam_op::BeamOp = self.ops.op(genop);
+        // SAFETY: `op` is in a `LOADER_TMP` block of `stp->op_allocator`, not inside `stp`, and
+        // its operands are its own `def_args` or a block of their own. The blocks stay until
+        // `beamopallocator_dtor`, and the caller guarantees `f` neither frees nor rewrites an
+        // operation, so the operation stays as it is while the view lives.
+        let (opcode, args) = unsafe { ((*op).op as u16, (*op).args()) };
+        f(opcode, args, self)
     }
 
     /// `stp->labels`.
@@ -514,6 +538,7 @@ struct TablesMut<'a> {
     loc_index_to_cover_id: &'a mut [u32],
     labels: &'a mut [Label],
     lambda_literals: &'a mut [i64],
+    bif_imports: &'a mut [Option<BifImport>],
     are_nifs: Option<&'a mut [u8]>,
     line_instr: &'a mut [LineInstr],
     func_line: &'a mut [u32],
@@ -577,6 +602,7 @@ fn tables_mut(stp: &mut LoaderState) -> TablesMut<'_> {
         stp.beam.lambdas.count(),
         stp.beam.lines.instruction_count as usize,
         stp.beam.code.function_count as usize,
+        stp.beam.imports.count(),
     );
     // SAFETY: as in `tables`; `line_coverage_valid` and `loc_index_to_cover_id` are null or
     // the `instruction_count` entries of `prepare_tables`, owned by `stp` until
@@ -610,6 +636,11 @@ fn tables_mut(stp: &mut LoaderState) -> TablesMut<'_> {
                 &mut []
             } else {
                 std::slice::from_raw_parts_mut(stp.lambda_literals, counts.1)
+            },
+            bif_imports: if stp.bif_imports.is_null() {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(stp.bif_imports, counts.4)
             },
             line_instr: if stp.line_instr.is_null() {
                 &mut []

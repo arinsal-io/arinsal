@@ -251,7 +251,7 @@ fn alloc_info_differential(function: &str, erl_args: &[OwnedTerm], args: &[arins
     let expected = reference.call(module, function, erl_args);
     assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
 
-    arinsal_vm::Vm::request_eval_plus_s(2);
+    crate::common::Vm::request_eval_plus_s(2);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, function, args, 2).unwrap();

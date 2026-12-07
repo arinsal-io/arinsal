@@ -98,7 +98,7 @@ fn eval_scheduled_workers_are_plus_s() {
         CallResult::Ok(term) => term,
         other => panic!("reference system_info(schedulers): {other:?}"),
     };
-    arinsal_vm::Vm::request_eval_plus_s(2);
+    crate::common::Vm::request_eval_plus_s(2);
     let mut vm = crate::common::node();
     let schedulers = Term::atom(
         global_atoms()

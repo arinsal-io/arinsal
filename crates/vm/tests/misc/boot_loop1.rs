@@ -364,7 +364,7 @@ reply(Ref) ->
     let beam = reference.compile_named(module, source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
-    arinsal_vm::Vm::request_eval_plus_s(1);
+    crate::common::Vm::request_eval_plus_s(1);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
@@ -419,7 +419,7 @@ invalid(Flag, Value) ->
     let beam = reference.compile_named(module, source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, "run", &[]);
-    arinsal_vm::Vm::request_eval_plus_s(2);
+    crate::common::Vm::request_eval_plus_s(2);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 2).unwrap();

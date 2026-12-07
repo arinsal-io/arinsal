@@ -117,7 +117,7 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
     )
     .expect("compile emit_facts with OTP 29.1.1");
     let _node = crate::common::node();
-    let compiled =
+    let (mut stp, _code) =
         arinsal_beamjit::compile_module(&bytes, super::asm_corpus::global_assembler()).unwrap();
     let beam = arinsal_beamops::disasm::read(&bytes).unwrap();
     let mut expected: Vec<(String, u32, u32, bool)> = Vec::new();
@@ -152,24 +152,22 @@ fn emitter_reports_functions_entry_labels_nif_stubs_and_on_load() {
             _ => {}
         }
     }
-    let found: Vec<_> = compiled
-        .functions
+    // Each function's entry label follows its `ErtsCodeInfo`.
+    let ba = arinsal_beamjit::beamasm_ba(&stp).expect("stp->ba");
+    let code = |label| arinsal_beamjit::beamasm_get_code(ba, label).expect("bound label");
+    let info_bytes = arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES;
+    let found: Vec<_> = ba.functions().iter().map(|&label| code(label)).collect();
+    let entries: Vec<_> = expected
         .iter()
-        .map(|function| {
-            (
-                function.name.to_owned(),
-                u32::from(function.arity),
-                function.entry_label,
-            )
-        })
+        .map(|&(_, _, label, _)| code(label) - info_bytes)
         .collect();
+    assert_eq!(found, entries);
     let has_nif_stub = expected.iter().any(|function| function.3);
-    let expected: Vec<_> = expected
-        .into_iter()
-        .map(|(name, arity, label, _)| (name, arity, label))
-        .collect();
-    assert_eq!(found, expected);
-    assert_eq!(compiled.on_load, on_load);
+    assert_eq!(
+        arinsal_beamjit::beamasm_get_on_load(ba),
+        on_load.map(|index: usize| entries[index])
+    );
     assert!(on_load.is_some(), "the fixture has an on_load function");
     assert!(has_nif_stub, "the fixture has a NIF stub");
+    arinsal_beamjit::beamasm_delete_assembler(&mut stp);
 }

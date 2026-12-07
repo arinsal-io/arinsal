@@ -11,8 +11,7 @@ pub(crate) type CP<'a> = crate::CP<'a>;
 // Port of erts/emulator/beam/erl_process.h:687 (struct ErtsSchedulerData_), OTP-29.1.1.
 pub(crate) type ErtsSchedulerData = crate::ErtsSchedulerData;
 use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, size_object};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 mod executor;
 pub(crate) mod executor_run;
@@ -40,8 +39,8 @@ pub(crate) use sig_queue::{
 };
 mod spawn_eval;
 pub(crate) use self::spawn_eval::{
-    erl_init_tables, erts_init_scheduling, erts_start_schedulers, eval_carrier_args,
-    schedule_spawn, spawn_mfa_unscheduled,
+    erl_init_tables, erts_init_scheduling, erts_start_schedulers, schedule_spawn,
+    spawn_mfa_unscheduled,
 };
 
 pub(crate) use self::executor::*;
@@ -50,10 +49,8 @@ pub(crate) use self::max_heap::*;
 pub(crate) use self::message::*;
 pub(crate) use self::message_queue::*;
 pub(crate) use self::receive::*;
-pub use self::runtime::ScheduledResult;
 pub(crate) use self::runtime::*;
 pub(crate) use self::sig_queue::*;
-pub use self::spawn_eval::EntryProcess;
 
 /// Offset of the process state word (`c_p->state`, [`crate::psflg`]) from `c_p`, the
 /// native prefix at the start of a process. Generated code tests `ERTS_PSFLG_*` bits at this

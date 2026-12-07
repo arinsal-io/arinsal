@@ -4,16 +4,15 @@
 
 use crate::natives::erl_bif_trace::{
     ERTS_NEW_PORTS_TRACE_CNT, ERTS_NEW_PROCS_TRACE_CNT, ERTS_TRACE_CLEANER,
-    ERTS_TRACE_CLEANER_LISTS, erts_trace_session_0, erts_trace_session_list_lock,
+    ERTS_TRACE_CLEANER_LISTS, erts_trace_flag2bit, erts_trace_flags, erts_trace_session_0,
+    erts_trace_session_list_lock,
 };
 use crate::{ErtsProcLocks, ErtsSchedulerData, Pid, ProcRef};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{Atom, Term, TermBuilder, VecHeap, atoms, copy_term, global_atoms, to_owned};
+use arinsal_term::{Atom, Term, TermBuilder, VecHeap, atoms, copy_term, global_atoms};
 use smallvec::SmallVec;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub(crate) mod raw;
@@ -589,6 +588,21 @@ const TRACE_SESSION_DEAD: u32 = 2;
 const ERTS_TRACE_SESSION_SIZE: usize = 248;
 
 impl ErtsTraceSession {
+    /// `session->name_atom`.
+    pub(crate) fn name_atom(&self) -> Atom {
+        self.name_atom
+    }
+
+    /// `session->new_procs_trace_flags`.
+    pub(crate) fn new_procs_trace_flags(&self) -> u64 {
+        self.new_procs.flags()
+    }
+
+    /// `session->new_ports_trace_flags`.
+    pub(crate) fn new_ports_trace_flags(&self) -> u64 {
+        self.new_ports.flags()
+    }
+
     /// The stable weak id stored in per-process system monitor records.
     #[inline]
     pub(crate) fn weak_id(&self) -> i64 {
@@ -645,12 +659,6 @@ impl ErtsTraceSession {
     /// The weak id a [`key`](Self::key) was made from.
     pub(crate) fn weak_id_of_key(key: u64) -> i64 {
         key as i64 - 1
-    }
-
-    fn name(&self) -> String {
-        global_atoms()
-            .text(self.name_atom)
-            .map_or_else(String::new, |name| name.to_string())
     }
 }
 
@@ -828,7 +836,7 @@ fn get_new_p_tracing(default: &NewTracing) -> (u64, ErtsTracer) {
 // Port of erts/emulator/beam/erl_trace.h (ErtsTracingEvent), OTP-29.1.1.
 pub(crate) struct ErtsTracingEvent {
     on: bool,
-    match_spec: Option<Arc<crate::trace_bp::MatchSpec>>,
+    match_spec: Option<crate::db::match_spec::MatchProgram>,
 }
 
 impl ErtsTracingEvent {
@@ -1155,53 +1163,6 @@ pub(crate) fn new_port_tracing(session: u64) -> (u64, ErtsTracer) {
     })
 }
 
-/// Sessions that trace new processes, newest first.
-// Port of erts/emulator/beam/erl_bif_trace.c:2441-2465 (trace_info_new), OTP-29.1.1.
-pub(crate) fn new_process_session_refs() -> Vec<(String, i64)> {
-    new_session_refs(|s| &s.new_procs)
-}
-
-/// Sessions that trace new ports, newest first.
-pub(crate) fn new_port_session_refs() -> Vec<(String, i64)> {
-    new_session_refs(|s| &s.new_ports)
-}
-
-fn new_session_refs(which: impl Fn(&ErtsTraceSession) -> &NewTracing) -> Vec<(String, i64)> {
-    let mut refs = Vec::new();
-    walk_sessions(|session| {
-        if session.key() != 0 && which(session).flags() != 0 {
-            refs.push((session.name(), session.weak_id()));
-        }
-        true
-    });
-    refs.sort_unstable_by_key(|(_, weak_id)| std::cmp::Reverse(*weak_id));
-    refs
-}
-
-pub(crate) fn port_session_refs(port: Term) -> Vec<(String, i64)> {
-    let port_refs = crate::port::erts_port()
-        .id2port_sflgs(
-            port,
-            crate::drv::SFLGS_INVALID_LOOKUP,
-            port_handle_tracee_refs,
-        )
-        .unwrap_or_default();
-    let mut refs = port_refs
-        .iter()
-        .filter(|tracer_ref| tracer_ref.flags != 0 && trace_session_alive(tracer_ref))
-        .filter(|tracer_ref| tracer_ref.session.weak_id() >= 0)
-        .map(|tracer_ref| (tracer_ref.session.name(), tracer_ref.session.weak_id()))
-        .collect::<Vec<_>>();
-    if port_refs
-        .iter()
-        .any(|tracer_ref| trace_ref_session_key(tracer_ref) == 0 && tracer_ref.flags != 0)
-    {
-        refs.push(("legacy".to_owned(), -1));
-    }
-    refs.sort_unstable_by_key(|(_, weak_id)| std::cmp::Reverse(*weak_id));
-    refs
-}
-
 /// Whether `pid` is already traced in `session` by a live tracer other than `tracer`.
 // Port of erts/emulator/beam/erl_bif_trace.c:853-863 (start_trace), OTP-29.1.1.
 fn traced_by_other(id: Term, current: &ErtsTracer, tracer: &ErtsTracer) -> bool {
@@ -1236,7 +1197,7 @@ fn tracing_events(session: &ErtsTraceSession, event: arinsal_term::Atom) -> &raw
 pub(crate) fn stage_trace_event_pattern(
     session: &raw::SessionRef,
     event: arinsal_term::Atom,
-    match_spec: Option<Arc<crate::trace_bp::MatchSpec>>,
+    match_spec: Option<crate::db::match_spec::MatchProgram>,
     on: bool,
 ) {
     tracing_events(session.get(), event).set_staging(ErtsTracingEvent { on, match_spec });
@@ -1263,17 +1224,21 @@ pub(crate) fn consolidate_event_tracing(session: &raw::SessionRef) {
     }
 }
 
-// Port of erts/emulator/beam/erl_bif_trace.c (trace_info_event), OTP-29.1.1.
+/// `session->send_tracing[bp_ix].on` or `receive_tracing`.
+// Port of erts/emulator/beam/erl_bif_trace.c (trace_info_sessions), OTP-29.1.1.
+pub(crate) fn event_is_on(session: &ErtsTraceSession, event: arinsal_term::Atom) -> bool {
+    tracing_events(session, event).active().on
+}
+
+/// `session->send_tracing` or `receive_tracing` of the session with key `session`: whether it
+/// is on, and its match program.
 pub(crate) fn event_match_spec(
     session: u64,
     event: arinsal_term::Atom,
-) -> (bool, Option<OwnedTerm>) {
+) -> (bool, Option<crate::db::match_spec::MatchProgram>) {
     session_object(session).map_or((true, None), |session| {
         let pattern = tracing_events(session.get(), event).active();
-        (
-            pattern.on,
-            pattern.match_spec.as_ref().map(|spec| spec.source.clone()),
-        )
+        (pattern.on, pattern.match_spec.clone())
     })
 }
 
@@ -1289,61 +1254,11 @@ pub(crate) fn trace_info_tracee(process: &Process, session: u64) -> (u64, ErtsTr
         })
 }
 
-fn trace_action_target(current: Pid, value: Term) -> Option<Pid> {
-    if let Some(pid) = Pid::from_term(value) {
-        return Some(pid);
-    }
-    let owned = to_owned(value).ok()?;
-    let OwnedTerm::Atom(name) = &owned else {
-        return None;
-    };
-    crate::register::whereis_proc_str(name).or_else(|| (name == "self").then_some(current))
-}
-
-fn trace_action_flags(value: Term) -> Option<(u64, Option<ErtsTracer>)> {
-    let mut flags = 0;
-    let mut tracer = None;
-    let owned = to_owned(value).ok()?;
-    let values = match &owned {
-        OwnedTerm::Atom(name) => {
-            if name == "all" {
-                return crate::natives::erl_bif_trace::trace_flag_bit("all")
-                    .map(|bits| (bits, None));
-            }
-            std::slice::from_ref(&owned)
-        }
-        OwnedTerm::Nil => &[],
-        OwnedTerm::List { elems, tail } if **tail == OwnedTerm::Nil => elems.as_slice(),
-        _ => return None,
-    };
-    for flag in values {
-        if let OwnedTerm::Atom(name) = flag {
-            flags |= crate::natives::erl_bif_trace::trace_flag_bit(name)?;
-            continue;
-        }
-        match flag {
-            OwnedTerm::Tuple(fields)
-                if fields.len() == 2
-                    && fields.first() == Some(&OwnedTerm::Atom("tracer".into())) =>
-            {
-                let OwnedTerm::Pid {
-                    node,
-                    id,
-                    serial,
-                    creation,
-                } = &fields[1]
-                else {
-                    return None;
-                };
-                if node != "nonode@nohost" || *creation != 0 {
-                    return None;
-                }
-                tracer = Some(ErtsTracer::new(Term::pid(*id, *serial)?));
-            }
-            _ => return None,
-        }
-    }
-    Some((flags, tracer))
+/// `get_proc(c_p, .., id, ..)`: a pid, else the process registered under the name `id`. A
+/// dead pid is found out when the process is locked.
+// Port of erts/emulator/beam/erl_db_util.c (get_proc), OTP-29.1.1.
+fn get_proc(c_p: &Process, id: Term) -> Option<Pid> {
+    Pid::from_term(id).or_else(|| crate::register::whereis_proc(Some(c_p), id.as_atom()?))
 }
 
 /// `get_proc_tracer`: the session's own tracer, else the tracer of the session's ref in `refs`.
@@ -1395,7 +1310,7 @@ fn set_tracee_flags(
 
 /// `TRACEE_FLAGS`: every process trace flag (`erts_trace_flag2bit(am_all)`).
 // Port of erts/emulator/beam/erl_process.h:1786 (TRACEE_FLAGS), OTP-29.1.1.
-const TRACEE_FLAGS: u64 = SEND
+pub(crate) const TRACEE_FLAGS: u64 = SEND
     | RECEIVE
     | SET_ON_SPAWN
     | SET_ON_FIRST_SPAWN
@@ -1417,13 +1332,6 @@ const TRACEE_FLAGS: u64 = SEND
     | SCHEDULER_ID
     | EXITING;
 
-/// `erts_trace_flag2bit`: the bit of one flag atom.
-// Port of erts/emulator/beam/erl_bif_trace.c:746 (erts_trace_flag2bit), OTP-29.1.1.
-fn trace_flag2bit(flag: Term) -> Option<u64> {
-    let name = global_atoms().text(flag.as_atom()?)?;
-    crate::natives::erl_bif_trace::trace_flag_bit(name)
-}
-
 /// `matchEnableTrace`, `matchEnableTrace2`, `matchDisableTrace` and `matchDisableTrace2` of
 /// `db_prog_match`: change one trace flag of `c_p`, or of `target` (a pid or registered name),
 /// in the program's session while the program runs, so the tracee's next event sees it. The
@@ -1444,11 +1352,12 @@ pub(crate) fn match_enable_disable_trace(
         return false;
     };
     let session = session.get();
-    let Some(n) = trace_flag2bit(flag) else {
+    let n = erts_trace_flag2bit(flag);
+    if n == 0 {
         return false;
-    };
+    }
     let target = match target {
-        Some(target) => match trace_action_target(current, target) {
+        Some(target) => match get_proc(c_p.process(), target) {
             Some(target) => target,
             None => return false,
         },
@@ -1483,13 +1392,16 @@ pub(crate) fn match_trace(
     let probe = c_p.process();
     // The default tracer is sampled before the target is locked.
     let mut tracer = raw::with_tracee_refs(probe, |refs| get_proc_tracer(session, refs));
-    let (d_flags, d_tracer) = trace_action_flags(disable)?;
-    let (e_flags, e_tracer) = trace_action_flags(enable)?;
-    if let Some(explicit) = e_tracer.or(d_tracer) {
-        tracer = explicit;
+    let (mut d_flags, mut e_flags) = (0, 0);
+    let mut cputs = false;
+    if !erts_trace_flags(session, disable, &mut d_flags, &mut tracer, &mut cputs)
+        || !erts_trace_flags(session, enable, &mut e_flags, &mut tracer, &mut cputs)
+        || cputs
+    {
+        return None;
     }
     let target = match target {
-        Some(target) => trace_action_target(current, target)?,
+        Some(target) => get_proc(probe, target)?,
         None => current,
     };
     // Port of erts/emulator/beam/erl_db_util.c:251-264 (set_match_trace), OTP-29.1.1.
@@ -1630,7 +1542,7 @@ enum CallTracer {
 fn erts_call_trace(
     p: &mut crate::CP<'_>,
     (module, function): (Atom, Atom),
-    match_spec: Option<&std::sync::Arc<crate::trace_bp::MatchSpec>>,
+    match_spec: Option<&crate::db::match_spec::MatchProgram>,
     args: &[Term],
     local: bool,
     tracer: &mut CallTracer,
@@ -1692,7 +1604,6 @@ fn erts_call_trace(
         // The call's arguments are the program's argument array. No matching clause is
         // `false`.
         pam_result = spec
-            .program
             .run_trace(p, args, 0, &mut return_flags)
             .map_err(|error| {
                 VmError::Unsupported(format!("trace match spec execution: {error:?}"))
@@ -1794,7 +1705,7 @@ fn do_call_trace(
     function_pc: usize,
     reg: &mut [Term],
     local: bool,
-    match_spec: Option<&std::sync::Arc<crate::trace_bp::MatchSpec>>,
+    match_spec: Option<&crate::db::match_spec::MatchProgram>,
     session: u64,
     mut tracer: CallTracer,
 ) -> Result<CallTracer, VmError> {
@@ -2581,13 +2492,9 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
             let extra = match &te.match_spec {
                 None => None,
                 Some(spec) => {
-                    let Some(extra) = run_event_match(
-                        None,
-                        id,
-                        &spec.program,
-                        &[node, sender, msg],
-                        &mut scratch,
-                    ) else {
+                    let Some(extra) =
+                        run_event_match(None, id, spec, &[node, sender, msg], &mut scratch)
+                    else {
                         continue;
                     };
                     if reference.flags() & SILENT != 0 {
@@ -2649,7 +2556,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
                 let result = run_event_match(
                     Some(&mut crate::CP::bif_p(c_p.cast())),
                     id,
-                    &spec.program,
+                    spec,
                     &[to, msg],
                     &mut scratch,
                 );
@@ -2908,39 +2815,6 @@ pub(crate) fn session_tracer(session: u64) -> Option<Term> {
     session_object(session).map(|session| session.get().tracer())
 }
 
-/// Return the sessions that trace `pid` for `trace:session_info/1`.
-// Port of erts/emulator/beam/erl_bif_trace.c:1667-1737 (trace_info_pid), OTP-29.1.1.
-pub(crate) fn process_session_refs(process: &Process) -> Vec<(String, i64)> {
-    let pid = process.self_pid().expect("trace-info receiver has a pid");
-    let mut refs = tracee_refs(process, pid)
-        .iter()
-        .filter(|tracer_ref| tracer_ref.flags != 0 && trace_session_alive(tracer_ref))
-        .map(|tracer_ref| (tracer_ref.session.name(), tracer_ref.session.weak_id()))
-        .collect::<Vec<_>>();
-    refs.sort_unstable_by_key(|(_, weak_id)| std::cmp::Reverse(*weak_id));
-    refs
-}
-
-pub(crate) fn session_refs() -> Vec<(String, i64)> {
-    let mut refs = Vec::new();
-    walk_sessions(|session| {
-        if session.key() != 0 {
-            refs.push((session.name(), session.weak_id()));
-        }
-        true
-    });
-    refs.sort_unstable_by_key(|(_, weak_id)| std::cmp::Reverse(*weak_id));
-    refs.push(("legacy".to_owned(), -1));
-    refs
-}
-
-pub(crate) fn session_ref(session: u64) -> Option<(String, i64)> {
-    if session == 0 {
-        return Some(("legacy".to_owned(), -1));
-    }
-    session_object(session).map(|entry| (entry.name(), entry.weak_id()))
-}
-
 /// Resolve a weak or strong trace session term and retain the session.
 // Port of erts/emulator/beam/erl_bif_trace.c:201-265 (term_to_session), OTP-29.1.1.
 pub(crate) fn term_to_session(term: Term, allow_dead: bool) -> Option<raw::SessionRef> {
@@ -3034,6 +2908,85 @@ mod tests {
         crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(name, "run", &[], 1).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+    }
+
+    /// Run one scenario of `tests/fixtures/trace_terms.erl` on both runtimes.
+    fn trace_terms(scenario: &str) {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping trace term differential test");
+            return;
+        };
+        let source = include_str!("../tests/fixtures/trace_terms.erl");
+        let beam = reference.compile_named("trace_terms", source, &[]).unwrap();
+        reference.load("trace_terms", &beam).unwrap();
+        let argument = [arinsal_etf::OwnedTerm::atom(scenario)];
+        let expected = reference.call("trace_terms", "run", &argument);
+        let mut vm = crate::boot::test_node();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
+        let scenario = arinsal_term::Term::atom(
+            arinsal_term::global_atoms()
+                .intern(scenario)
+                .expect("scenario atom"),
+        );
+        let actual = vm
+            .eval_scheduled("trace_terms", "run", &[scenario], 2)
+            .unwrap();
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+    }
+
+    #[test]
+    fn seq_trace_events_carry_any_term_like_otp() {
+        trace_terms("seq_terms");
+    }
+
+    #[test]
+    fn seq_trace_spawn_messages_match_otp() {
+        trace_terms("spawn_events");
+    }
+
+    #[test]
+    fn seq_trace_serial_after_synchronous_spawn_matches_otp() {
+        trace_terms("spawn_serial");
+    }
+
+    #[test]
+    fn match_spec_trace_actions_match_otp() {
+        trace_terms("match_actions");
+    }
+
+    #[test]
+    fn trace_info_match_spec_source_matches_otp() {
+        trace_terms("ms_source");
+    }
+
+    #[test]
+    fn system_profile_arguments_match_otp() {
+        trace_terms("profile_args");
+    }
+
+    #[test]
+    fn system_profile_port_receiver_matches_otp() {
+        trace_terms("profile_port");
+    }
+
+    #[test]
+    fn trace_delivered_and_external_port_monitor_match_otp() {
+        trace_terms("delivered");
+    }
+
+    #[test]
+    fn trace_session_info_order_matches_otp() {
+        trace_terms("session_info");
+    }
+
+    #[test]
+    fn trace_info_flag_lists_match_otp() {
+        trace_terms("flag_lists");
+    }
+
+    #[test]
+    fn trace_cpu_timestamp_matches_otp() {
+        trace_terms("cpu_timestamp");
     }
 
     #[test]

@@ -34,7 +34,6 @@ mod identity;
 mod index_table;
 mod internal_hash;
 mod literal;
-mod literal_decode;
 mod magic;
 pub mod message;
 pub mod monitor_link;
@@ -124,7 +123,6 @@ pub use index_table::{
 };
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
 pub use literal::{ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas};
-pub use literal_decode::decode_literal;
 pub use magic::{magic_handle, magic_handle_owner};
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 

@@ -87,18 +87,27 @@ fn compile_xmem(file: &str) -> Vec<u8> {
     beam
 }
 
-/// Each family exercised by the differential tests must still address X6 or above.
+/// Each family exercised by the differential tests must still address X6 or above: the
+/// function whose loaded instructions (the listing the real load writes with `+JDdump true`)
+/// include the family's instruction addresses X6 or above in its generic code.
 #[test]
 #[cfg(target_arch = "aarch64")]
 fn extended_x_fixtures_cover_op_families() {
-    use arinsal_beamops::TAG_X;
+    use arinsal_beam::disasm::Operand;
 
-    let erlang = compile_xmem("jit_xmem.erl");
-    let assembly = compile_xmem("jit_xmem_asm.S");
-    let _node = crate::common::node();
-    for (bytes, required) in [
+    fn high_x(operand: &Operand) -> bool {
+        match operand {
+            Operand::X(index) => *index >= 6,
+            Operand::List(items) => items.iter().any(high_x),
+            Operand::TypedReg { reg, .. } => high_x(reg),
+            _ => false,
+        }
+    }
+
+    for (module, bytes, required) in [
         (
-            erlang,
+            "jit_xmem",
+            compile_xmem("jit_xmem.erl"),
             &[
                 "i_plus",
                 "i_bxor",
@@ -114,7 +123,8 @@ fn extended_x_fixtures_cover_op_families() {
             ][..],
         ),
         (
-            assembly,
+            "jit_xmem_asm",
+            compile_xmem("jit_xmem_asm.S"),
             &[
                 "swap",
                 "store_two_values",
@@ -126,19 +136,32 @@ fn extended_x_fixtures_cover_op_families() {
             ][..],
         ),
     ] {
-        let operations = arinsal_beamops::transform_module(&bytes).unwrap();
-        let used: std::collections::BTreeSet<_> = operations
-            .iter()
-            .flatten()
-            .filter(|op| {
-                op.operands()
-                    .iter()
-                    .any(|operand| operand.ty == TAG_X && operand.reg_index() >= 6)
-            })
-            .map(|op| op.name())
-            .collect();
+        let listing =
+            crate::listing::module_listing(&crate::listing::arinsal(), &[], module, &bytes)
+                .unwrap();
+        let loaded = crate::listing::listing_functions(&listing)
+            .into_iter()
+            .filter(|ops| ops.iter().any(|op| op.name == "i_func_info"))
+            .collect::<Vec<_>>();
+        let file = crate::common::read_beam(&crate::common::node(), &bytes);
+        let mut generic: Vec<Vec<&arinsal_beam::Instr>> = Vec::new();
+        for instr in &file.code {
+            if instr.op.name() == "func_info" {
+                generic.push(Vec::new());
+            }
+            if let Some(function) = generic.last_mut() {
+                function.push(instr);
+            }
+        }
+        assert_eq!(loaded.len(), generic.len(), "{module}: functions");
         for name in required {
-            assert!(used.contains(*name), "{name} does not use X6+ ({used:?})");
+            assert!(
+                loaded.iter().zip(&generic).any(|(ops, instrs)| {
+                    ops.iter().any(|op| op.name == *name)
+                        && instrs.iter().any(|instr| instr.args.iter().any(high_x))
+                }),
+                "{module}: {name} does not use X6+"
+            );
         }
     }
 }

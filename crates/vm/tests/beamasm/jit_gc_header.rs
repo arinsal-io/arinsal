@@ -48,7 +48,7 @@ nested(N, Seed, Acc) ->
     nested(N + 1, Seed, lists:sublist([Joined | Acc], 12)).
 "#;
 
-fn run_case(reference: &RefErl, vm: &mut arinsal_vm::Vm, case_name: &str) {
+fn run_case(reference: &RefErl, vm: &mut crate::common::Vm, case_name: &str) {
     let input = OwnedTerm::Atom(case_name.into());
     let expected = reference
         .call_opts(

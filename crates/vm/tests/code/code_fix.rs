@@ -1,9 +1,9 @@
 //! Code-loading loose ends, compared with OTP 29.1.1.
 
+use crate::common::Vm;
 use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned};
-use arinsal_vm::Vm;
 
 /// Boot modules whose `module_info` parts (not exports) are compared. Export order of
 /// these depends on each node's load order; that is covered by a unique post-boot module.
