@@ -15,9 +15,11 @@ use super::CleanState;
 const MAX_CLEAN_REACHED_HEAD_COUNT: i32 = 100;
 const MAX_SCHED_CLEAN_OPS: usize = 50;
 const MAX_DEQUEUE_CLEAN_OPS: usize = 3;
+const MAX_FINI_DEQ_OPS: usize = 50;
 const CACHE_LINE_SIZE: usize = 64;
 
-pub(super) type Notify = unsafe extern "C" fn(*mut ());
+/// The `notify` callback of `ErtsThrQInit_t`, called with its `arg`.
+pub type Notify = unsafe extern "C" fn(*mut ());
 
 /// The default queue callback used when the owner handles notifications itself.
 // Port of erts/emulator/beam/erl_thr_queue.c:noop_callback, OTP-29.1.1.
@@ -37,8 +39,9 @@ pub(crate) unsafe extern "C" fn notify_misc_aux_work(arg: *mut ()) {
     }
 }
 
+/// `ErtsThrQElement_t`.
 #[repr(C)]
-struct Element {
+pub struct Element {
     next: AtomicPtr<Element>,
     data: UnsafeCell<*mut ()>,
 }
@@ -78,11 +81,78 @@ struct NextCleanup {
     unref_end: *mut Element,
 }
 
+/// `ErtsThrQLive_t`: the expected lifetime of a queue or of its elements.
 #[repr(i32)]
-#[derive(Clone, Copy)]
-enum Live {
-    Undefined = 0,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErtsThrQLive {
+    /// `ERTS_THR_Q_LIVE_UNDEF`.
+    Undef = 0,
+    /// `ERTS_THR_Q_LIVE_SHORT`.
     Short = 1,
+    /// `ERTS_THR_Q_LIVE_LONG`.
+    Long = 2,
+}
+
+type Live = ErtsThrQLive;
+
+/// `ErtsThrQInit_t`.
+#[derive(Clone, Copy, Debug)]
+pub struct ErtsThrQInit {
+    /// `live.queue`.
+    pub live_queue: ErtsThrQLive,
+    /// `live.objects`.
+    pub live_objects: ErtsThrQLive,
+    /// `arg` passed to `notify`.
+    pub arg: *mut (),
+    /// `notify`; `None` is `noop_callback`.
+    pub notify: Option<Notify>,
+    /// `auto_finalize_dequeue`: cleanup frees retired elements itself; otherwise the consumer
+    /// collects them with [`ErtsThrQ::get_finalize_dequeue_data`].
+    pub auto_finalize_dequeue: bool,
+}
+
+impl Default for ErtsThrQInit {
+    /// `ERTS_THR_Q_INIT_DEFAULT`.
+    fn default() -> Self {
+        Self {
+            live_queue: ErtsThrQLive::Undef,
+            live_objects: ErtsThrQLive::Short,
+            arg: ptr::null_mut(),
+            notify: None,
+            auto_finalize_dequeue: true,
+        }
+    }
+}
+
+/// `ErtsThrQPrepEnQ_t`: an element allocated by [`ErtsThrQ::prepare_enqueue`] and consumed by
+/// [`ErtsThrQ::enqueue_prepared`].
+#[derive(Debug)]
+pub struct ErtsThrQPrepEnQ(ptr::NonNull<Element>);
+
+/// `ErtsThrQFinDeQ_t`: retired elements of a queue without automatic dequeue finalization,
+/// freed by [`erts_thr_q_finalize_dequeue`] on the thread that runs it.
+#[derive(Debug)]
+pub struct ErtsThrQFinDeQ {
+    start: *mut Element,
+    end: *mut Element,
+}
+
+impl Default for ErtsThrQFinDeQ {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ErtsThrQFinDeQ {
+    /// An empty chain (`erts_thr_q_finalize_dequeue_state_init`).
+    // Port of erts/emulator/beam/erl_thr_queue.c:625 (erts_thr_q_finalize_dequeue_state_init),
+    // OTP-29.1.1.
+    pub const fn new() -> Self {
+        Self {
+            start: ptr::null_mut(),
+            end: ptr::null_mut(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -114,9 +184,9 @@ struct QueueState {
     blk: *mut (),
 }
 
-/// Cache-line-separated producer tail and consumer-owned cleanup state.
+/// `ErtsThrQ_t`: cache-line-separated producer tail and consumer-owned cleanup state.
 #[repr(C, align(64))]
-pub(crate) struct ErtsThrQ {
+pub struct ErtsThrQ {
     tail: TailLine,
     head: Head,
     q: QueueState,
@@ -141,34 +211,35 @@ const _: () = assert!(std::mem::size_of::<TailLine>().is_multiple_of(CACHE_LINE_
 impl ErtsThrQ {
     /// Builds the pinned queue header and initializes the embedded marker.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
-    pub(crate) fn new(notify: Notify, arg: *mut ()) -> Pin<Box<Self>> {
-        let mut queue = Box::pin(Self::unlinked(notify, arg));
+    pub fn new(qi: &ErtsThrQInit) -> Pin<Box<Self>> {
+        let mut queue = Box::pin(Self::unlinked(qi));
         queue.as_mut().initialize_marker();
         queue
     }
 
     /// Build the queue header before placing it at its permanent address.
-    // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
-    pub(crate) fn unlinked(notify: Notify, arg: *mut ()) -> Self {
+    // Port of erts/emulator/beam/erl_thr_queue.c:116 (erts_thr_q_initialize), OTP-29.1.1.
+    pub fn unlinked(qi: &ErtsThrQInit) -> Self {
+        let notify = qi.notify.unwrap_or(noop_notify);
         Self {
             tail: TailLine(TailData {
                 marker: Element::empty(),
                 last: AtomicPtr::new(ptr::null_mut()),
                 unmanaged_refc: [AtomicUsize::new(0), AtomicUsize::new(0)],
                 unmanaged_refc_ix: AtomicU32::new(0),
-                live: Live::Short,
+                live: qi.live_objects,
                 _thr_prgr_clean_scheduled: AtomicU32::new(0),
-                arg,
+                arg: qi.arg,
                 notify,
             }),
             head: Head {
                 head: AtomicPtr::new(ptr::null_mut()),
-                live: Live::Short,
+                live: qi.live_objects,
                 first: Cell::new(ptr::null_mut()),
                 unref_end: Cell::new(ptr::null_mut()),
                 clean_reached_head_count: Cell::new(0),
                 deq_fini: Cell::new(DequeueFinalize {
-                    automatic: 1,
+                    automatic: i32::from(qi.auto_finalize_dequeue),
                     start: ptr::null_mut(),
                     end: ptr::null_mut(),
                 }),
@@ -179,12 +250,12 @@ impl ErtsThrQ {
                     unref_end: ptr::null_mut(),
                 }),
                 used_marker: Cell::new(1),
-                arg,
+                arg: qi.arg,
                 notify,
             },
             q: QueueState {
                 finalizing: Cell::new(0),
-                live: Live::Undefined,
+                live: qi.live_queue,
                 blk: ptr::null_mut(),
             },
             _pin: PhantomPinned,
@@ -193,7 +264,7 @@ impl ErtsThrQ {
 
     /// Link the embedded marker once the queue header can no longer move.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
-    pub(crate) fn initialize_marker(self: Pin<&mut Self>) {
+    pub fn initialize_marker(self: Pin<&mut Self>) {
         // SAFETY: `queue` is pinned, so its embedded marker address remains stable for its life.
         let queue_mut = unsafe { self.get_unchecked_mut() };
         let marker = ptr::from_mut(&mut queue_mut.tail.0.marker);
@@ -213,15 +284,44 @@ impl ErtsThrQ {
     }
 
     /// Publish an opaque data pointer in a queue element.
-    // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_enqueue, OTP-29.1.1.
-    pub(crate) fn enqueue_data(&self, data: *mut ()) {
-        debug_assert_eq!(self.q.finalizing.get(), 0);
-        let element = allocate_element(self.tail.0.live);
-        // SAFETY: this producer owns a fresh, unpublished node until the link CAS publishes it.
-        unsafe { (*element).data.get().write(data) };
-        if enqueue(self, element) {
-            notify(self.tail.0.notify, self.tail.0.arg);
+    // Port of erts/emulator/beam/erl_thr_queue.c:549 (erts_thr_q_enqueue), OTP-29.1.1.
+    pub fn enqueue_data(&self, data: *mut ()) {
+        enqueue(self, data, allocate_element(self.tail.0.live));
+    }
+
+    /// Allocate the element a later [`ErtsThrQ::enqueue_prepared`] links, on this thread.
+    // Port of erts/emulator/beam/erl_thr_queue.c:555 (erts_thr_q_prepare_enqueue), OTP-29.1.1.
+    pub fn prepare_enqueue(&self) -> ErtsThrQPrepEnQ {
+        ErtsThrQPrepEnQ(
+            ptr::NonNull::new(allocate_element(self.tail.0.live))
+                .expect("element allocation is non-null"),
+        )
+    }
+
+    /// Publish `data` in the element `prep` from [`ErtsThrQ::prepare_enqueue`] of this queue.
+    // Port of erts/emulator/beam/erl_thr_queue.c:633 (erts_thr_q_enqueue_prepared), OTP-29.1.1.
+    pub fn enqueue_prepared(&self, data: *mut (), prep: ErtsThrQPrepEnQ) {
+        enqueue(self, data, prep.0.as_ptr());
+    }
+
+    /// Take the elements cleanup retired since the last call (queues without automatic dequeue
+    /// finalization); `true` when there were any.
+    // Port of erts/emulator/beam/erl_thr_queue.c:561 (erts_thr_q_get_finalize_dequeue_data),
+    // OTP-29.1.1.
+    pub fn get_finalize_dequeue_data(&self, fdp: &mut ErtsThrQFinDeQ) -> bool {
+        let deq_fini = self.head.deq_fini.get();
+        fdp.start = deq_fini.start;
+        fdp.end = deq_fini.end;
+        if !fdp.end.is_null() {
+            // SAFETY: retired elements are off the queue chain and owned by the consumer.
+            unsafe { (*fdp.end).next.store(ptr::null_mut(), Ordering::Relaxed) };
         }
+        self.head.deq_fini.set(DequeueFinalize {
+            automatic: deq_fini.automatic,
+            start: ptr::null_mut(),
+            end: ptr::null_mut(),
+        });
+        !fdp.start.is_null()
     }
 
     /// Removes one payload and performs the bounded automatic cleanup pass.
@@ -234,25 +334,25 @@ impl ErtsThrQ {
 
     /// Remove one opaque data pointer, leaving ownership to the queue's caller.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_dequeue, OTP-29.1.1.
-    pub(crate) fn dequeue_data(&self) -> Option<*mut ()> {
+    pub fn dequeue_data(&self) -> Option<*mut ()> {
         dequeue(self)
     }
 
     /// Runs the scheduler's bounded element cleanup pass.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_clean, OTP-29.1.1.
-    pub(crate) fn clean(&self) -> CleanState {
+    pub fn clean(&self) -> CleanState {
         clean(self, MAX_SCHED_CLEAN_OPS, false)
     }
 
     /// Checks queue contents, optionally stepping over an empty trailing marker.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_inspect, OTP-29.1.1.
-    pub(crate) fn inspect(&self, ensure_empty: bool) -> CleanState {
+    pub fn inspect(&self, ensure_empty: bool) -> CleanState {
         inspect(self, ensure_empty)
     }
 
     /// Returns the next progress value stored in `head.next`.
     // Port of erts/emulator/beam/erl_thr_queue.h:erts_thr_q_need_thr_progress, OTP-29.1.1.
-    pub(crate) fn need_thr_progress(&self) -> u64 {
+    pub fn need_thr_progress(&self) -> u64 {
         self.head.next.get().thr_progress
     }
 
@@ -267,7 +367,7 @@ impl ErtsThrQ {
     /// Releases the remaining retired chain after finalization has excluded all queue users.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_finalize/destroy, OTP-29.1.1.
     pub(crate) fn reclaim_finalized_tail(&self) {
-        debug_assert_eq!(self.q.live as i32, Live::Undefined as i32);
+        debug_assert_eq!(self.q.live as i32, Live::Undef as i32);
         debug_assert!(self.q.blk.is_null());
         let marker = ptr::from_ref(&self.tail.0.marker).cast_mut();
         let head = self.head.head.load(Ordering::Relaxed);
@@ -307,12 +407,19 @@ pub(super) fn init_sl_element_alloc(schedulers: usize) {
     );
 }
 
-/// Allocates an `ErtsThrQElement_t` from the short-lived queue element class.
-// Port of erts/emulator/beam/erl_thr_queue.c:element_live_alloc, OTP-29.1.1.
+/// Allocates an `ErtsThrQElement_t` of the element class `live`.
+// Port of erts/emulator/beam/erl_thr_queue.c:220 (element_live_alloc), OTP-29.1.1.
 fn allocate_element(live: Live) -> *mut Element {
-    debug_assert_eq!(live as i32, Live::Short as i32);
-    let payload = arinsal_alloc::typed::thr_q_element_alloc(std::mem::size_of::<Element>())
-        .expect("erts_thr_q element allocation succeeds");
+    let size = std::mem::size_of::<Element>();
+    let payload = match live {
+        Live::Short => arinsal_alloc::typed::thr_q_element_alloc(size)
+            .expect("erts_thr_q element allocation succeeds"),
+        Live::Undef | Live::Long => {
+            let kind = arinsal_alloc::typed::ErtsAlcType::THR_Q_EL;
+            arinsal_alloc::typed::erts_alloc_fnf(kind, size)
+                .unwrap_or_else(|_| arinsal_alloc::typed::erts_alloc_enomem(kind, size))
+        }
+    };
     let element = payload.cast::<Element>().as_ptr();
     // SAFETY: the allocator returns a word-aligned payload of the requested size.
     unsafe { element.write(Element::empty()) };
@@ -320,12 +427,65 @@ fn allocate_element(live: Live) -> *mut Element {
 }
 
 /// Frees an element after queue cleanup has crossed its reference boundary.
-// Port of erts/emulator/beam/erl_thr_queue.c:element_live_free, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_thr_queue.c:240 (element_live_free), OTP-29.1.1.
 fn free_element(live: Live, element: *mut Element) {
-    debug_assert_eq!(live as i32, Live::Short as i32);
-    // SAFETY: callers pass only non-null nodes allocated by `thr_q_element_alloc`.
+    // SAFETY: callers pass only non-null nodes allocated by `allocate_element(live)`.
     let payload = unsafe { std::ptr::NonNull::new_unchecked(element.cast::<u8>()) };
-    arinsal_alloc::typed::thr_q_element_free(payload);
+    match live {
+        Live::Short => arinsal_alloc::typed::thr_q_element_free(payload),
+        Live::Undef | Live::Long => {
+            arinsal_alloc::typed::erts_free(arinsal_alloc::typed::ErtsAlcType::THR_Q_EL, payload)
+        }
+    }
+}
+
+/// Append the chain `fdp1` to `fdp0`.
+// Port of erts/emulator/beam/erl_thr_queue.c:588 (erts_thr_q_append_finalize_dequeue_data),
+// OTP-29.1.1.
+pub fn erts_thr_q_append_finalize_dequeue_data(fdp0: &mut ErtsThrQFinDeQ, fdp1: &ErtsThrQFinDeQ) {
+    if !fdp1.start.is_null() {
+        if fdp0.end.is_null() {
+            fdp0.start = fdp1.start;
+        } else {
+            // SAFETY: `fdp0.end` is a retired element owned by the chain's holder.
+            unsafe { (*fdp0.end).next.store(fdp1.start, Ordering::Relaxed) };
+        }
+        fdp0.end = fdp1.end;
+    }
+}
+
+/// Free up to `ERTS_THR_Q_MAX_FINI_DEQ_OPS` retired elements; `true` when more remain.
+// Port of erts/emulator/beam/erl_thr_queue.c:601 (erts_thr_q_finalize_dequeue), OTP-29.1.1.
+pub fn erts_thr_q_finalize_dequeue(state: &mut ErtsThrQFinDeQ) -> bool {
+    let mut start = state.start;
+    if !start.is_null() {
+        for _ in 0..MAX_FINI_DEQ_OPS {
+            if start.is_null() {
+                break;
+            }
+            let element = start;
+            // SAFETY: the chain holds retired elements; cleanup stored each element's class in
+            // its data word, and the successor is read before the element is freed.
+            let live = unsafe {
+                start = (*element).next.load(Ordering::Relaxed);
+                *(*element).data.get() as usize
+            };
+            let live = if live == Live::Short as usize {
+                Live::Short
+            } else if live == Live::Long as usize {
+                Live::Long
+            } else {
+                Live::Undef
+            };
+            free_element(live, element);
+        }
+        state.start = start;
+        if !start.is_null() {
+            return true;
+        }
+        state.end = ptr::null_mut();
+    }
+    false
 }
 
 /// Links one node at the producer tail and advances `last` after publication.
@@ -415,7 +575,23 @@ fn clean(q: &ErtsThrQ, max_ops: usize, do_notify: bool) -> CleanState {
         // SAFETY: only the consumer advances and frees `first`, after loading its successor.
         let next = unsafe { (*first).next.load(Ordering::Relaxed) };
         q.head.first.set(next);
-        free_element(q.head.live, first);
+        let mut deq_fini = q.head.deq_fini.get();
+        if deq_fini.automatic != 0 {
+            free_element(q.head.live, first);
+        } else {
+            // SAFETY: `first` is retired: no producer or the consumer's head references it.
+            // The chain keeps its class in the data word and skips the embedded marker.
+            unsafe {
+                (*first).data.get().write(q.head.live as usize as *mut ());
+                if deq_fini.start.is_null() {
+                    deq_fini.start = first;
+                } else if (*deq_fini.end).next.load(Ordering::Relaxed) == marker {
+                    (*deq_fini.end).next.store(first, Ordering::Relaxed);
+                }
+            }
+            deq_fini.end = first;
+            q.head.deq_fini.set(deq_fini);
+        }
         ops += 1;
     }
 
@@ -587,9 +763,14 @@ fn dequeue(q: &ErtsThrQ) -> Option<*mut ()> {
     Some(data)
 }
 
-/// Accounts for an unmanaged producer and emits the queue transition notification when needed.
-// Port of erts/emulator/beam/erl_thr_queue.c:enqueue, OTP-29.1.1.
-fn enqueue(q: &ErtsThrQ, this: *mut Element) -> bool {
+/// Publishes `data` in `this`, accounting for an unmanaged producer, and notifies the consumer
+/// on the queue's empty-to-nonempty transition.
+// Port of erts/emulator/beam/erl_thr_queue.c:504 (enqueue), OTP-29.1.1.
+fn enqueue(q: &ErtsThrQ, data: *mut (), this: *mut Element) {
+    debug_assert_eq!(q.q.finalizing.get(), 0);
+    // SAFETY: this producer owns the fresh or prepared, unpublished node until the link CAS
+    // publishes it.
+    unsafe { (*this).data.get().write(data) };
     let unmanaged = !crate::thr_progress::is_managed_thread();
     let mut refc_ix = 0;
     if unmanaged {
@@ -612,7 +793,9 @@ fn enqueue(q: &ErtsThrQ, this: *mut Element) -> bool {
             should_notify = true;
         }
     }
-    should_notify
+    if should_notify {
+        notify(q.tail.0.notify, q.tail.0.arg);
+    }
 }
 
 /// Invokes the queue callback paired with its opaque initialization argument.
@@ -621,10 +804,4 @@ fn notify(notify: Notify, arg: *mut ()) {
     // SAFETY: queue initialization pairs the callback with a live SSI pointer, or the no-op
     // callback with null; `ThrQueue` retains the SSI through finalization.
     unsafe { notify(arg) };
-}
-
-/// Returns the no-op callback used by queue owners with an external notification path.
-// Port of erts/emulator/beam/erl_thr_queue.c:noop_callback, OTP-29.1.1.
-pub(crate) fn noop_callback() -> Notify {
-    noop_notify
 }

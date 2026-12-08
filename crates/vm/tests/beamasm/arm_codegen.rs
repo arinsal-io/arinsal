@@ -5,7 +5,7 @@ use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm::{self, Float, Int, Tuple};
 use arinsal_term::{VecHeap, from_owned};
 use similar_asserts::assert_eq;
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 fn cons(head: OwnedTerm, tail: OwnedTerm) -> OwnedTerm {
     OwnedTerm::List {
@@ -43,7 +43,7 @@ fn compile_assembly() -> Vec<u8> {
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("arm_codegen-{}", std::process::id()));
     std::fs::create_dir_all(&output_dir).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arm_codegen.S");
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["120", "erlc", "-o"])
         .arg(&output_dir)
         .arg(source)

@@ -8,8 +8,10 @@
 //! `*_polled` calls poll. Before the node boots they return what the `std::process` calls they
 //! replace return.
 
+use rustix::event::{PollFd, PollFlags, poll};
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,19 +61,12 @@ impl ChildExt for Child {
 
     fn wait_with_output_polled(mut self) -> io::Result<Output> {
         drop(self.stdin.take());
-        let stdout = self
-            .stdout
-            .take()
-            .map(|pipe| read_in_thread(Box::new(pipe)));
-        let stderr = self
-            .stderr
-            .take()
-            .map(|pipe| read_in_thread(Box::new(pipe)));
+        let (stdout, stderr) = read2(self.stdout.take(), self.stderr.take())?;
         let status = self.wait_polled()?;
         Ok(Output {
             status,
-            stdout: join_reader(stdout),
-            stderr: join_reader(stderr),
+            stdout,
+            stderr,
         })
     }
 
@@ -180,16 +175,57 @@ if ($status & 127) {
 exit($status >> 8);
 "#;
 
-fn read_in_thread(mut pipe: Box<dyn Read + Send>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        bytes
-    })
+/// Read both pipes to EOF on the calling thread, as std's `Child::wait_with_output` does
+/// (library/std/src/sys/pal/unix/pipe.rs `read2`): reader threads would exit inside the test
+/// process, and glibc hands their cached stacks to the next thread the in-process node creates,
+/// so a node thread would not get the stack size `ethr_thr_create` asked for.
+fn read2(
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut pipes: [Option<Box<dyn ReadFd>>; 2] = [
+        stdout.map(|pipe| Box::new(pipe) as Box<dyn ReadFd>),
+        stderr.map(|pipe| Box::new(pipe) as Box<dyn ReadFd>),
+    ];
+    let mut output = [Vec::new(), Vec::new()];
+    let mut buffer = [0u8; 8192];
+    loop {
+        let open: Vec<usize> = (0..2).filter(|&ix| pipes[ix].is_some()).collect();
+        if open.is_empty() {
+            return Ok(output.into());
+        }
+        let mut fds: Vec<PollFd<'_>> = open
+            .iter()
+            .filter_map(|&ix| pipes[ix].as_ref())
+            .map(|pipe| PollFd::from_borrowed_fd(pipe.fd(), PollFlags::IN))
+            .collect();
+        match poll(&mut fds, None) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
+        drop(fds);
+        for (ix, _) in open.into_iter().zip(ready).filter(|&(_, ready)| ready) {
+            let Some(pipe) = pipes[ix].as_mut() else {
+                continue;
+            };
+            match pipe.read(&mut buffer) {
+                Ok(0) => pipes[ix] = None,
+                Ok(n) => output[ix].extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
-fn join_reader(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    reader
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default()
+/// A child's output pipe: readable, and pollable through its descriptor.
+trait ReadFd: Read {
+    fn fd(&self) -> BorrowedFd<'_>;
+}
+
+impl<T: Read + AsFd> ReadFd for T {
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.as_fd()
+    }
 }

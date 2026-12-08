@@ -2,9 +2,13 @@
 
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::ptr;
 
 pub(crate) mod raw;
+
+pub use raw::{
+    ErtsThrQ, ErtsThrQFinDeQ, ErtsThrQInit, ErtsThrQLive, ErtsThrQPrepEnQ, Notify,
+    erts_thr_q_append_finalize_dequeue_data, erts_thr_q_finalize_dequeue,
+};
 
 /// The result of cleaning or inspecting an `ErtsThrQ_t` queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,7 +44,7 @@ impl<T> ThrQueue<T> {
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
     pub fn new() -> Self {
         Self {
-            raw: raw::ErtsThrQ::new(raw::noop_callback(), ptr::null_mut()),
+            raw: raw::ErtsThrQ::new(&ErtsThrQInit::default()),
             item: PhantomData,
         }
     }

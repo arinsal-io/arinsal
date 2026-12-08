@@ -3,6 +3,7 @@
 // The erts functions the tested code calls are the VM's.
 use arinsal_vm as _;
 
+mod alc_test;
 mod alloc_util;
 mod alloc_util_carriers;
 mod allocator;

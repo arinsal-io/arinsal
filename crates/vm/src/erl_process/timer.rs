@@ -1484,6 +1484,7 @@ mod tests {
         let progress = crate::erts_thr_progress();
         std::thread::scope(|scope| {
             park_other_managed_threads(scope, progress, &[worker + 1]);
+            fetch_ssi_event(esdp.ssi);
             let managed =
                 crate::ssi::raw::register_managed(progress, esdp.ssi, Some(worker + 1), false);
             assert!(esdp.thr_progress_data.set(managed).is_ok());
@@ -1493,6 +1494,13 @@ mod tests {
             scheduler,
             esdp,
         }
+    }
+
+    /// `ssi->event = erts_tse_fetch(); erts_tse_return(ssi->event)`, as the scheduler thread
+    /// funcs do before they register with thread progress.
+    fn fetch_ssi_event(ssi: &crate::ssi::ErtsSchedulerSleepInfo) {
+        ssi.set_event(arinsal_thr_progress::ethread::erts_tse_fetch());
+        arinsal_thr_progress::ethread::erts_tse_return(ssi.event());
     }
 
     fn init_test_time_sup(esdp: &crate::ErtsSchedulerData) {
@@ -1513,6 +1521,7 @@ mod tests {
         for (id, ssi) in crate::ssi::aligned_sched_sleep_info().iter().enumerate() {
             if !active.contains(&id) {
                 scope.spawn(move || {
+                    fetch_ssi_event(ssi);
                     let _managed =
                         crate::ssi::raw::register_managed(progress, ssi, Some(id), false);
                     crate::thr_progress::scheduler_prepare_wait();
@@ -1575,6 +1584,7 @@ mod tests {
             let freed_ref = &freed;
             let target_ref = &target;
             scope.spawn(move || {
+                fetch_ssi_event(source_ssi);
                 let managed =
                     crate::ssi::raw::register_managed(&progress_ref, source_ssi, Some(2), false);
                 let timer = TimerPtr::from_word(timer_word);
@@ -1593,6 +1603,7 @@ mod tests {
                 }
             });
 
+            fetch_ssi_event(esdp.ssi);
             let managed = crate::ssi::raw::register_managed(progress, esdp.ssi, Some(1), false);
             ready_rx.recv().unwrap();
             let handle = || {

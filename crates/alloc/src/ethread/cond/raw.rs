@@ -34,7 +34,8 @@ impl EthrCond {
     pub(in crate::ethread) fn wait(self: Pin<&Self>, mutex: &mut EthrMutexGuard<'_>) {
         // SAFETY: the pinned condition is initialized and the non-Send token owns the
         // associated pthread mutex. The wait reacquires that same mutex before returning.
-        let error = unsafe { libc::pthread_cond_wait(self.pt_cond.get(), mutex.0.pt_mtx.get()) };
+        let error =
+            unsafe { libc::pthread_cond_wait(self.pt_cond.get(), mutex.mutex().pthread_mutex()) };
         assert_eq!(error, 0);
     }
 
@@ -61,7 +62,7 @@ impl EthrCond {
 // Port of ethr_mutex.c (ethr_cond_wait), OTP-29.1.1.
 pub unsafe fn ethr_cond_wait(cond: Pin<&EthrCond>, mutex: Pin<&EthrMutex>) -> i32 {
     // SAFETY: both objects are initialized and pinned, and the caller owns the mutex.
-    unsafe { libc::pthread_cond_wait(cond.pt_cond.get(), mutex.pt_mtx.get()) }
+    unsafe { libc::pthread_cond_wait(cond.pt_cond.get(), mutex.pthread_mutex()) }
 }
 
 /// `ethr_cond_destroy`; returns the pthread result.

@@ -349,3 +349,23 @@ impl DriverListWrite {
         name
     }
 }
+
+/// `async_ready` on the locked port `p`: run the driver's `ready_async` with the job data;
+/// `true` when the driver has none and the data still needs `async_free`.
+// Port of erts/emulator/beam/io.c:5368 (async_ready), OTP-29.1.1.
+pub(crate) fn async_ready(p: &crate::drv::Port, data: *mut std::ffi::c_void) -> bool {
+    use arinsal_erts_process::MsaccState;
+    use arinsal_erts_process::msacc::erts_msacc_push_and_set_state;
+    let mut need_free = true;
+    if let Some(native) = &p.driver.native {
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
+        native.ready_async(p, data);
+        need_free = false;
+    } else if let Some(ready_async) = p.driver.callbacks.ready_async {
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
+        crate::drv::task::call2(ready_async, p.data(), data);
+        need_free = false;
+    }
+    p.driver_callback_epilogue();
+    need_free
+}

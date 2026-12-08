@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::task::fd_of;
-use crate::drv::{DrvFn1, ExitReason, asyncq, errno_id, mem, port_of, select};
+use crate::drv::{DrvFn1, ExitReason, erl_async, errno_id, mem, port_of, select};
 
 fn c_string(ptr: *const c_char) -> String {
     mem::cstr(ptr).map_or_else(String::new, |text| text.to_string_lossy().into_owned())
@@ -200,7 +200,7 @@ export! {
     /// Port of erl_async.c:518 (driver_async_port_key): `internal_port_data` of the id
     /// spreads ports over the async queues.
     fn driver_async_port_key(port: *mut c_void) -> c_uint {
-        port_of(port).map_or(0, |port| port.number() as c_uint)
+        port_of(port).map_or(0, |port| erl_async::driver_async_port_key(&port))
     }
 
     /// Port of erl_async.c:541 (driver_async).
@@ -214,7 +214,7 @@ export! {
         let (Some(port), Some(invoke)) = (port_of(port), async_invoke) else {
             return -1;
         };
-        asyncq::driver_async(port, mem::deref_mut(key), invoke, async_data, async_free)
+        erl_async::driver_async(&port, mem::deref_mut(key), invoke, async_data, async_free)
     }
 }
 

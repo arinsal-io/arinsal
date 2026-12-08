@@ -152,16 +152,6 @@ pub(crate) fn unlink_connected(port: &crate::drv::Port) {
     }
 }
 
-pub(crate) fn ddll_reference(port: &crate::drv::Port) {
-    crate::ddll::reference_referenced(port.driver());
-}
-
-pub(crate) fn ddll_dereference(port: &crate::drv::Port) {
-    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
-        crate::ddll::dereference_referenced(scheduler, port.driver());
-    }
-}
-
 // Port of erts/emulator/beam/io.c:3496 (deliver_vec_message), OTP-29.1.1.
 pub(crate) fn deliver_vec(
     port: &crate::drv::Port,

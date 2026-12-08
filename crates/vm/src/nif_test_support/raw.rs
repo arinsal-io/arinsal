@@ -1,18 +1,9 @@
-//! Port of erts/emulator/beam/erl_thr_progress.c (unmanaged registration) and erl_process.c
-//! (the `struct debug_lop` later op of debug wait), OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_process.c (the `struct debug_lop` later op of debug wait),
+//! OTP-29.1.1.
 
-use crate::{
-    ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, UnmanagedRegistration,
-    erts_schedule_thr_prgr_later_op, erts_thr_progress_register_unmanaged_thread,
-};
+use crate::{ErtsThrPrgrLaterOp, erts_schedule_thr_prgr_later_op};
 use std::ptr;
 use std::sync::mpsc;
-
-pub(super) fn register_ets_test_thread() -> UnmanagedRegistration {
-    let callbacks = ErtsThrPrgrCallbacks::unmanaged(ptr::null_mut(), |_| {});
-    // SAFETY: This test caller does not sleep on thread progress. Its wakeup ignores the argument.
-    unsafe { erts_thr_progress_register_unmanaged_thread(callbacks) }
-}
 
 /// `struct debug_lop` of a test thread-progress wait: the later-op node and its waiter.
 struct ThreadProgressWait {

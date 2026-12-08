@@ -11,8 +11,8 @@ use crate::spawn_drv::{Blocking, MAXIOV, SysDriverData};
 
 // SAFETY: the driver data is owned by the port. `pkey` is accessed by serialized port callbacks;
 // `res`/`err` are written by one async job and read only after `job.invoke.run` then `async_reply`
-// enqueue completion (`crates/drv/src/asyncq.rs`). `ThrQueue::push/pop` supplies the hand-off
-// (`crates/sched/src/thr_queue.rs`), and a new job starts only after the prior ready callback.
+// enqueue completion (`crates/vm/src/drv/erl_async.rs`). The ready queue's `ErtsThrQ`
+// enqueue/dequeue supplies the hand-off, and a new job starts only after the prior ready callback.
 unsafe impl Sync for SysDriverData {}
 
 // Port of erts/emulator/sys/unix/sys_drivers.c:1502 (`fd_async`), OTP-29.1.1.
@@ -66,8 +66,8 @@ extern "C" fn invoke_write(async_data: *mut c_void) {
 
     let blocking = data.blocking.as_ref().expect("fd async has blocking state");
     let blocking = blocking.get();
-    // SAFETY: `asyncq` runs `job.invoke.run` before `async_reply` queues completion; the
-    // scheduler reads after `ThrQueue::push/pop` hand-off. Inline execution is serialized by the
+    // SAFETY: `async_main` runs `async_invoke` before `async_reply` queues completion; the
+    // scheduler reads after the ready queue's enqueue/dequeue hand-off. Inline execution is serialized by the
     // port callback, and `pkey` is a disjoint field from these worker-written values.
     unsafe {
         (*blocking).res = res;
@@ -89,8 +89,8 @@ pub(crate) fn submit(port: &Port, data: &SysDriverData) {
 
 // Port of erts/emulator/sys/unix/sys_drivers.c:1536 (`fd_ready_async`), OTP-29.1.1.
 pub(crate) fn ready_result(async_data: *mut c_void) -> (isize, i32) {
-    // SAFETY: `asyncq` calls `job.invoke.run` before `async_reply` queues this job for
-    // `Job::ready`; `ThrQueue::push/pop` publishes the plain writes. No next job starts until this
+    // SAFETY: `async_main` calls `async_invoke` before `async_reply` queues this job for
+    // `call_async_ready`; the ready queue's enqueue/dequeue publishes the plain writes. No next job starts until this
     // completion returns, so this read does not overlap a write.
     unsafe {
         let data = &*async_data.cast::<SysDriverData>();

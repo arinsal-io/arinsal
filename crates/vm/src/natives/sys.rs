@@ -935,10 +935,12 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
             })
         }
         Some("ethread_info") => Some(ethread_info(p)),
-        // Port of erts/emulator/beam/erl_bif_info.c (system_info_1) and
-        // erts/lib_src/common/ethr_aux.c (ethr_no_used_tse), OTP-29.1.1. Arinsal does not
-        // allocate ETHR thread-specific event objects, so its used-event count is zero.
-        Some("ethread_used_tse") => Some(non_neg(p, 0)),
+        // Port of erts/emulator/beam/erl_bif_info.c:3437 (system_info_1) and
+        // erts/lib_src/common/ethr_aux.c (ethr_no_used_tse), OTP-29.1.1.
+        Some("ethread_used_tse") => Some(non_neg(
+            p,
+            arinsal_thr_progress::ethread::ethr_no_used_tse() as u64,
+        )),
         Some("max_integer") => Some(max_integer(p)),
         // Port of erts/emulator/beam/erl_bif_info.c:3179 (system_info_1), OTP-29.1.1.
         Some("creation") => Some(non_neg(p, u64::from(crate::node_tables::this_node().1))),

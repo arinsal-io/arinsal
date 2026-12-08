@@ -382,6 +382,9 @@ pub struct EmulatorFlags {
     pub debugger_line_breakpoints: Option<bool>,
     /// `+A` async thread count.
     pub async_threads: Option<u32>,
+    /// `+a` suggested async thread stack size in kilo words
+    /// (`erts_async_thread_suggested_stack_size`).
+    pub async_thread_stack_size: Option<u32>,
     /// `+S` and `+SP`.
     pub schedulers: Option<SchedulerCount>,
     /// `+dcg`: maximum number of decentralized counter groups.
@@ -600,6 +603,10 @@ pub struct Launch {
     pub boot_args: Vec<String>,
     /// `PATH` as erlexec leaves it for the emulator and its children.
     pub path: String,
+    /// Command erlexec runs through `system()` before it starts the emulator:
+    /// `"$BINDIR/epmd" -daemon` or the `-epmd` value, for a node with `-sname` or
+    /// `-name` unless `-start_epmd false` or `-no_epmd` turns it off.
+    pub epmd_daemon: Option<String>,
 }
 
 /// Compute the `PATH` erlexec exports: ERTS bindir first, then `<root>/bin`
@@ -1163,6 +1170,10 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     let mut emu_type: Option<String> = None;
     let mut emu_flavor: Option<String> = None;
     let mut saw_emulator_selector = false;
+    // Port of erts/etc/common/erlexec.c:428-434 (isdistributed, start_epmd, epmd_prog), OTP-29.1.1.
+    let mut is_distributed = false;
+    let mut start_epmd = true;
+    let mut epmd_prog: Option<String> = None;
     while i < args.len() {
         let token = &args[i];
         if extra {
@@ -1194,6 +1205,9 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
             // Port of erts/etc/common/erlexec.c:412 (NEXT_ARG_CHECK) and the
             // -sname/-name/-emu_type/-emu_flavor arms, OTP-29.1.1.
             let value = require_erl_value(&args, i, token)?;
+            if token == "-sname" || token == "-name" {
+                is_distributed = true;
+            }
             if token == "-emu_type" {
                 emu_type = Some(value.clone());
                 saw_emulator_selector = true;
@@ -1224,6 +1238,34 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         if token == "-emu_args" {
             i += 1;
             continue;
+        }
+        if token == "-epmd" {
+            // Port of erts/etc/common/erlexec.c:728 (-epmd), OTP-29.1.1: the command replaces
+            // the default epmd start and is not passed on.
+            epmd_prog = Some(require_erl_value(&args, i, token)?);
+            i += 2;
+            continue;
+        }
+        if token == "-start_epmd" {
+            // Port of erts/etc/common/erlexec.c:835 (-start_epmd), OTP-29.1.1.
+            let value = require_erl_value(&args, i, token)?;
+            start_epmd = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(ArgsError::ErlDiagnostic(format!(
+                        "Expected boolean argument for '-start_epmd'.\n{ERL_USAGE}\n"
+                    )));
+                }
+            };
+            init_tokens.push(token.clone());
+            init_tokens.push(value);
+            i += 2;
+            continue;
+        }
+        if token == "-no_epmd" {
+            // Port of erts/etc/common/erlexec.c:792 (-no_epmd), OTP-29.1.1.
+            start_epmd = false;
         }
         if token == "-detached" {
             init_tokens.extend(["-detached".into(), "-noshell".into(), "-noinput".into()]);
@@ -1276,6 +1318,9 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
             .and_then(|groups| groups.first().and_then(|values| values.first()).cloned())
     };
     let path = erlexec_path(&bin_dir, &root_dir, env.get("PATH").as_deref());
+    // Port of erts/etc/common/erlexec.c:1131 and :1328 (start_epmd_daemon), OTP-29.1.1.
+    let epmd_daemon = (is_distributed && start_epmd)
+        .then(|| epmd_prog.unwrap_or_else(|| format!("\"{bin_dir}/epmd\" -daemon")));
     Ok(Launch {
         path,
         boot_script: first("boot"),
@@ -1290,6 +1335,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         bin_dir,
         set_env,
         boot_args,
+        epmd_daemon,
     })
 }
 
@@ -2058,6 +2104,17 @@ fn parse_emulator_flag(
                     )));
                 }
                 out.async_threads = Some(threads as u32);
+            } else if name == "+a" {
+                // Port of erts/emulator/beam/erl_init.c:2274 (erl_start +a), OTP-29.1.1:
+                // ERTS_ASYNC_THREAD_MIN_STACK_SIZE..ERTS_ASYNC_THREAD_MAX_STACK_SIZE.
+                let arg = v.as_deref().unwrap_or("");
+                let size = c_atoi(arg);
+                if !(16..=8192).contains(&size) {
+                    return Err(ArgsError::ErlDiagnostic(format!(
+                        "bad stack size for async threads {arg}"
+                    )));
+                }
+                out.async_thread_stack_size = Some(size as u32);
             } else if name == "+sbwt" {
                 // Port of erts/emulator/beam/erl_process.c:5852
                 // (erts_sched_set_busy_wait_threshold), OTP-29.1.1.
@@ -2490,8 +2547,8 @@ fn sscanf_pair(value: &str) -> Option<ScanPair> {
     Some(ScanPair::Second(second))
 }
 
-// C `atoi`: optional sign and digits, with a zero result when none are present.
-fn c_atoi(value: &str) -> i32 {
+/// C `atoi`: optional sign and digits, with a zero result when none are present.
+pub fn c_atoi(value: &str) -> i32 {
     scan_i32(value).map(|(n, _)| n).unwrap_or(0)
 }
 

@@ -108,7 +108,7 @@ extern "C" fn thr_wrapper(vtwd: *mut c_void) -> *mut c_void {
         ethr_setname(name);
     }
     twd.result.store(0, Release);
-    tsep.event().signal();
+    tsep.event.signal();
     let result = thr_func(arg);
     ethr_run_exit_handlers__();
     result
@@ -211,11 +211,11 @@ pub fn ethr_thr_create(
             ETHR_CHILD_WAIT_SPIN_COUNT
         };
         loop {
-            tse.0.event().reset();
+            tse.0.event.reset();
             if twd.result.load(Acquire) == 0 {
                 break;
             }
-            tse.0.event().swait(spin_count);
+            tse.0.event.swait(spin_count);
             spin_count = 0;
         }
     }

@@ -2,15 +2,11 @@
 
 use crate::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::cell::UnsafeCell;
-use std::ffi::c_void;
-use std::marker::{PhantomData, PhantomPinned};
-use std::mem::MaybeUninit;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
-use std::sync::atomic::{
-    AtomicI32, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, Ordering::*, fence,
-};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering::*, fence};
 
 #[path = "cond/raw.rs"]
 mod cond;
@@ -24,13 +20,17 @@ pub use thread::{
     ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 
-#[cfg(target_os = "macos")]
-use arinsal_thr_progress::raw::DarwinEvent as PlatformEvent;
-#[cfg(not(target_os = "macos"))]
-use arinsal_thr_progress::raw::FutexEvent as PlatformEvent;
+pub use arinsal_thr_progress::ethread::{
+    CACHE_LINE, ETHR_TS_EV_BUSY as BUSY, ETHR_TS_EV_ETHREAD as ETHREAD,
+    ETHR_TS_EV_INITED as INITED, ETHR_TS_EV_MAIN_THR as MAIN_THR, ETHR_TS_EV_TMP as TMP, EthrMutex,
+    EthrMutexGuard, EthrTsEvent as TsEvent, ethr_mutex_destroy, ethr_no_used_tse,
+};
+use arinsal_thr_progress::ethread::{
+    ethr_get_ts_event, ethr_get_tse__, ethr_leave_ts_event, ethr_lookup_ts_event__,
+    ethr_peek_ts_event, ethr_ts_event_key_create, ethr_unpeek_ts_event, ethr_use_ts_event,
+    init_ts_event_alloc, tse_load as event_load, tse_store as event_store,
+};
 
-/// `ETHR_CACHE_LINE_SIZE` (ethread.h).
-pub const CACHE_LINE: usize = 64;
 const W: u32 = 1 << 31;
 /// `ETHR_RWMTX_W_WAIT_FLG__` (ethr_mutex.h): a writer waits in the queue.
 pub const W_WAIT: u32 = 1 << 30;
@@ -42,105 +42,6 @@ const R_PENDING: u32 = R_ABORT - 1;
 const WAITERS: u32 = W_WAIT | R_WAIT;
 const MAX_FLAGS_SPIN: i32 = 10;
 const YIELD_AFTER_BUSY_LOOPS: i32 = 50;
-
-/// `ETHR_TS_EV_ETHREAD` (ethread.h).
-pub const ETHREAD: u32 = 1;
-/// `ETHR_TS_EV_INITED` (ethread.h).
-pub const INITED: u32 = 1 << 1;
-/// `ETHR_TS_EV_TMP` (ethread.h).
-pub const TMP: u32 = 1 << 2;
-/// `ETHR_TS_EV_MAIN_THR` (ethread.h).
-pub const MAIN_THR: u32 = 1 << 3;
-/// `ETHR_TS_EV_BUSY` (ethread.h).
-pub const BUSY: u32 = 1 << 4;
-const PEEK: u32 = 1 << 5;
-
-// Port of ethr_mutex.c, pthread ethr_mutex_init, and ethr_mutex.h, pthread
-// ethr_mutex_lock/trylock/unlock. ethread.h disables the custom mutex on pthread builds.
-/// The pthread implementation of `ethr_mutex`.
-#[repr(transparent)]
-pub struct EthrMutex {
-    pt_mtx: UnsafeCell<libc::pthread_mutex_t>,
-    pinned: PhantomPinned,
-}
-
-// SAFETY: pthread serializes access, and acquisition requires a stable address.
-unsafe impl Sync for EthrMutex {}
-
-impl Default for EthrMutex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EthrMutex {
-    /// Initialize an unlocked pthread mutex with default attributes.
-    pub const fn new() -> Self {
-        Self {
-            pt_mtx: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
-            pinned: PhantomPinned,
-        }
-    }
-
-    /// Acquire the mutex.
-    #[inline]
-    pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
-        // SAFETY: the initialized pthread object is pinned until the guard is dropped.
-        assert_eq!(unsafe { libc::pthread_mutex_lock(self.pt_mtx.get()) }, 0);
-        EthrMutexGuard(self.get_ref(), PhantomData)
-    }
-
-    /// Try to acquire the mutex, returning `None` when it is busy.
-    #[inline]
-    pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
-        // SAFETY: as for lock; failure leaves the mutex unowned by the caller.
-        match unsafe { libc::pthread_mutex_trylock(self.pt_mtx.get()) } {
-            0 => Some(EthrMutexGuard(self.get_ref(), PhantomData)),
-            libc::EBUSY => None,
-            error => panic!("ethr_mutex_trylock: {error}"),
-        }
-    }
-
-    /// Release the mutex held by this thread whose guard was forgotten.
-    ///
-    /// # Safety
-    /// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
-    #[inline]
-    pub unsafe fn unlock(self: Pin<&Self>) {
-        // SAFETY: the caller owns the lock; its guard was forgotten, so this is the release.
-        assert_eq!(unsafe { libc::pthread_mutex_unlock(self.pt_mtx.get()) }, 0);
-    }
-}
-
-impl Drop for EthrMutex {
-    fn drop(&mut self) {
-        // SAFETY: no guard can borrow this mutex while it is being destroyed.
-        assert_eq!(unsafe { libc::pthread_mutex_destroy(self.pt_mtx.get()) }, 0);
-    }
-}
-
-/// `ethr_mutex_destroy`; returns the pthread result (`EBUSY` for a locked mutex).
-///
-/// # Safety
-/// `mutex` points to an initialized mutex which is not used or dropped after a zero result.
-// Port of ethr_mutex.c (pthread ethr_mutex_destroy), OTP-29.1.1.
-pub unsafe fn ethr_mutex_destroy(mutex: *mut EthrMutex) -> i32 {
-    // SAFETY: forwarded from the caller; `pt_mtx` is the transparent field.
-    unsafe { libc::pthread_mutex_destroy(mutex.cast::<libc::pthread_mutex_t>()) }
-}
-
-/// Ownership of a pthread mutex. It must be released by the acquiring thread.
-#[must_use]
-pub struct EthrMutexGuard<'a>(&'a EthrMutex, PhantomData<*mut ()>);
-
-impl Drop for EthrMutexGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: only successful lock operations create this non-Send token.
-        let result = unsafe { libc::pthread_mutex_unlock(self.0.pt_mtx.get()) };
-        assert_eq!(result, 0);
-    }
-}
 
 #[inline]
 pub(super) fn erts_mtx(lock: Pin<&super::ErtsMtx>) -> Pin<&EthrMutex> {
@@ -263,18 +164,7 @@ pub fn ethr_init(id: Option<&EthrInitData>) {
     }
     let cpu_conf = crate::cpuinfo::cpu_info().configured;
     assert!(NO_SPIN.set(cpu_conf == 1).is_ok(), "ethr_init called twice");
-    TS_EV_KEY.get_or_init(|| {
-        let mut key = MaybeUninit::uninit();
-        // SAFETY: pthread initializes the key on success and calls the destructor with the
-        // pointer registered by `set_current_ts_event`.
-        unsafe {
-            assert_eq!(
-                libc::pthread_key_create(key.as_mut_ptr(), Some(ts_event_destructor)),
-                0
-            );
-            key.assume_init()
-        }
-    });
+    ethr_ts_event_key_create();
 }
 
 /// Set up the event pool and lock defaults from the topology computed at boot.
@@ -293,7 +183,9 @@ pub fn ethr_late_init(reader_groups: u16, main_threads: u16) {
     };
     RWMTX_CONFIG.get_or_init(|| {
         init_ts_event_alloc();
-        lookup_ts_event().iflgs.fetch_or(ETHREAD, Relaxed);
+        ethr_lookup_ts_event__(false)
+            .iflgs
+            .fetch_or(ETHREAD, Relaxed);
         initialized = true;
         RwMutexConfig {
             reader_groups_array_size: array_size(reader_groups),
@@ -311,228 +203,13 @@ fn configuration() -> &'static RwMutexConfig {
         .expect("ethr_late_init must precede rwmutex initialization")
 }
 
-// Port of ethread.h:ethr_ts_event_ and ethr_aux.c:ts_event_pool.
-/// `ethr_ts_event` (ethread.h): the thread-specific event of a thread.
-#[repr(C)]
-pub struct TsEvent {
-    next: AtomicPtr<Self>,
-    prev: AtomicPtr<Self>,
-    event: UnsafeCell<MaybeUninit<PlatformEvent>>,
-    udata: AtomicPtr<c_void>,
-    uaflgs: AtomicU32,
-    uflgs: AtomicU32,
-    /// `iflgs`: the `ETHR_TS_EV_*` flags.
-    pub iflgs: AtomicU32,
-    /// `rgix`: the reader group index.
-    pub rgix: AtomicU16,
-    /// `mtix`: the main thread index.
-    pub mtix: AtomicU16,
-}
-
-#[repr(C, align(64))]
-struct AlignedTsEvent(TsEvent);
-
-// SAFETY: checkout initializes the platform event before publication and never moves or
-// destroys it again. Its waits and sets have their own synchronization.
-unsafe impl Sync for TsEvent {}
-
-impl TsEvent {
-    fn new() -> Self {
-        Self {
-            next: AtomicPtr::new(ptr::null_mut()),
-            prev: AtomicPtr::new(ptr::null_mut()),
-            event: UnsafeCell::new(MaybeUninit::uninit()),
-            udata: AtomicPtr::new(ptr::null_mut()),
-            uaflgs: AtomicU32::new(0),
-            uflgs: AtomicU32::new(0),
-            iflgs: AtomicU32::new(0),
-            rgix: AtomicU16::new(0),
-            mtix: AtomicU16::new(0),
-        }
-    }
-
-    fn next(&self) -> Option<&'static Self> {
-        event_load(&self.next)
-    }
-
-    fn prev(&self) -> &'static Self {
-        event_load(&self.prev).expect("queued event has a predecessor")
-    }
-
-    fn initialized_event(&self) -> &PlatformEvent {
-        // SAFETY: event references are only taken after a slot has been checked out and initialized.
-        unsafe { (&*self.event.get()).assume_init_ref() }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn event(&'static self) -> Pin<&'static PlatformEvent> {
-        Pin::static_ref(self.initialized_event())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn event(&self) -> &PlatformEvent {
-        self.initialized_event()
-    }
-
-    fn signal_grant(&'static self) {
-        self.uaflgs.store(0, Release);
-        self.event().signal();
-    }
-}
-
-fn event_load(link: &AtomicPtr<TsEvent>) -> Option<&'static TsEvent> {
-    // SAFETY: event links only hold addresses from permanently resident event pool blocks.
-    unsafe { link.load(Relaxed).as_ref() }
-}
-
-fn event_store(link: &AtomicPtr<TsEvent>, event: Option<&'static TsEvent>) {
-    link.store(
-        event.map_or(ptr::null_mut(), |event| ptr::from_ref(event).cast_mut()),
-        Relaxed,
-    );
-}
-
-static TS_EV_ALLOC_LOCK: EthrMutex = EthrMutex::new();
-static FREE_TS_EV: AtomicPtr<TsEvent> = AtomicPtr::new(ptr::null_mut());
-static USED_EVENTS: AtomicI64 = AtomicI64::new(0);
-
-fn ts_event_pool(size: usize) -> (&'static TsEvent, &'static TsEvent) {
-    let bytes = size * size_of::<AlignedTsEvent>() + CACHE_LINE - 1;
-    let block = ethr_alloc(ErtsAlcType::ETHR_STD, bytes).as_ptr();
-    // SAFETY: the retained block has `size` whole cache-aligned slots after rounding up.
-    // Initialize every object before publishing any links into it.
-    unsafe {
-        let first = block
-            .add(block.align_offset(CACHE_LINE))
-            .cast::<AlignedTsEvent>();
-        for ix in 0..size {
-            let entry = TsEvent::new();
-            if ix + 1 < size {
-                entry.next.store(first.add(ix + 1).cast(), Relaxed);
-            }
-            first.add(ix).write(AlignedTsEvent(entry));
-        }
-        (&(*first).0, &(*first.add(size - 1)).0)
-    }
-}
-
-fn ts_event_alloc_lock() -> EthrMutexGuard<'static> {
-    Pin::static_ref(&TS_EV_ALLOC_LOCK).lock()
-}
-
-fn init_ts_event_alloc() {
-    let _guard = ts_event_alloc_lock();
-    let (first, _) = ts_event_pool(2048);
-    event_store(&FREE_TS_EV, Some(first));
-}
-
-fn ts_event_alloc() -> &'static TsEvent {
-    let guard = ts_event_alloc_lock();
-    let event = if let Some(first) = event_load(&FREE_TS_EV) {
-        event_store(&FREE_TS_EV, first.next());
-        first
-    } else {
-        drop(guard);
-        let (first, last) = ts_event_pool(32);
-        let _guard = ts_event_alloc_lock();
-        event_store(&last.next, event_load(&FREE_TS_EV));
-        event_store(&FREE_TS_EV, first.next());
-        USED_EVENTS.fetch_add(1, Relaxed);
-        return first;
-    };
-    USED_EVENTS.fetch_add(1, Relaxed);
-    event
-}
-
-fn ts_event_free(event: &'static TsEvent) {
-    debug_assert!(event.udata.load(Relaxed).is_null());
-    let _guard = ts_event_alloc_lock();
-    USED_EVENTS.fetch_sub(1, Relaxed);
-    event_store(&event.next, event_load(&FREE_TS_EV));
-    event_store(&FREE_TS_EV, Some(event));
-}
-
-/// `ethr_no_used_tse`, the count of checked-out thread-specific events.
-pub fn ethr_no_used_tse() -> i64 {
-    let _guard = ts_event_alloc_lock();
-    USED_EVENTS.load(Relaxed)
-}
-
-// Port of pthread/ethread.c:ethr_set_tse__/ethr_get_tse__ and
-// common/ethr_aux.c:ethr_ts_event_destructor__, OTP-29.1.1.
-static TS_EV_KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
-
-fn current_ts_event() -> Option<&'static TsEvent> {
-    let key = *TS_EV_KEY
-        .get()
-        .expect("ethr_init must precede thread registration");
-    // SAFETY: pthread TSD is empty or holds this thread's node in a resident pool block.
-    unsafe { libc::pthread_getspecific(key).cast::<TsEvent>().as_ref() }
-}
-
-fn set_current_ts_event(event: Option<&'static TsEvent>) {
-    let key = *TS_EV_KEY
-        .get()
-        .expect("ethr_init must precede thread registration");
-    let event = event.map_or(ptr::null(), |event| ptr::from_ref(event).cast());
-    // SAFETY: the key is initialized; the pointer, if present, refers to a resident pool node.
-    let result = unsafe { libc::pthread_setspecific(key, event) };
-    assert_eq!(result, 0);
-}
-
-unsafe extern "C" fn ts_event_destructor(event: *mut c_void) {
-    // SAFETY: pthread supplies the value installed by `set_current_ts_event` on this key.
-    if let Some(event) = unsafe { event.cast::<TsEvent>().as_ref() } {
-        ts_event_free(event);
-        set_current_ts_event(None);
-    }
-}
-
-// Port of common/ethr_aux.c:ethr_make_ts_event__ and ethread.h:ethr_lookup_ts_event__.
-fn make_ts_event(source: Option<&TsEvent>) -> &'static TsEvent {
-    let event = ts_event_alloc();
-    let already_initialized = event.iflgs.load(Relaxed) & INITED != 0;
-    if let Some(source) = source {
-        event.next.store(source.next.load(Relaxed), Relaxed);
-        event.prev.store(source.prev.load(Relaxed), Relaxed);
-        event.udata.store(source.udata.load(Relaxed), Relaxed);
-        event.uaflgs.store(source.uaflgs.load(Relaxed), Relaxed);
-        event.uflgs.store(source.uflgs.load(Relaxed), Relaxed);
-        event
-            .iflgs
-            .store((source.iflgs.load(Relaxed) & !BUSY) | TMP, Relaxed);
-        event.rgix.store(source.rgix.load(Relaxed), Relaxed);
-        event.mtix.store(source.mtix.load(Relaxed), Relaxed);
-    } else {
-        event.iflgs.store(INITED, Relaxed);
-        event.rgix.store(0, Relaxed);
-        event.mtix.store(0, Relaxed);
-        event.udata.store(ptr::null_mut(), Relaxed);
-    }
-    if already_initialized {
-        // A grant can publish completion before setting the event. Keep the platform event
-        // valid on a free node so a late set is a spurious wake of the next waiter.
-        event.event().reset();
-    } else {
-        // SAFETY: the checkout owns this virgin slot, which has never been published to a waiter.
-        unsafe { (*event.event.get()).write(PlatformEvent::new()) };
-    }
-    event
-}
-
-fn lookup_ts_event() -> &'static TsEvent {
-    current_ts_event().unwrap_or_else(|| {
-        let event = make_ts_event(None);
-        set_current_ts_event(Some(event));
-        event
-    })
-}
-
 /// Mark the calling thread as an ethread thread after late initialization, as
 /// `ethr_thr_create` does at entry.
 pub fn ethr_register_thread() {
     configuration();
-    lookup_ts_event().iflgs.fetch_or(ETHREAD, Relaxed);
+    ethr_lookup_ts_event__(false)
+        .iflgs
+        .fetch_or(ETHREAD, Relaxed);
 }
 
 /// Set the calling thread's topology reader group.
@@ -557,7 +234,7 @@ pub unsafe fn ethr_rwmutex_set_reader_group(ix: u16) -> Result<(), i32> {
 /// Each nonzero index must belong to at most one thread at a time. The calling
 /// thread must not hold or be waiting on an extremely-frequent-read rwmutex.
 pub unsafe fn ethr_set_main_thread_status(on: bool, no: u16) -> Result<(), i32> {
-    let tse = current_ts_event().ok_or(libc::EINVAL)?;
+    let tse = ethr_get_tse__().ok_or(libc::EINVAL)?;
     if on {
         if no == 0 || no > configuration().main_threads {
             return Err(libc::EINVAL);
@@ -573,11 +250,11 @@ pub unsafe fn ethr_set_main_thread_status(on: bool, no: u16) -> Result<(), i32> 
 
 /// Port of `erts_thr_get_main_status` in erl_threads.h, OTP-29.1.1.
 pub fn erts_thr_get_main_status() -> bool {
-    TS_EV_KEY.get().is_some()
-        && current_ts_event().is_some_and(|tse| tse.iflgs.load(Relaxed) & MAIN_THR != 0)
+    ethr_get_tse__().is_some_and(|tse| tse.iflgs.load(Relaxed) & MAIN_THR != 0)
 }
 
-// Port of ethread.h:ethr_peek_ts_event, ethr_use_ts_event, ethr_get_ts_event and their returns.
+// Port of ethread.h:ethr_peek_ts_event/ethr_unpeek_ts_event and
+// ethr_get_ts_event/ethr_leave_ts_event, each pair bound to the scope that uses the event.
 /// The event `ethr_peek_ts_event` returned; dropping it is `ethr_unpeek_ts_event`.
 pub struct PeekTsEvent(pub &'static TsEvent);
 /// The event `ethr_get_ts_event` returned; dropping it is `ethr_leave_ts_event`.
@@ -585,42 +262,36 @@ pub struct UseTsEvent(pub &'static TsEvent);
 
 /// `ethr_peek_ts_event` (ethread.h).
 pub fn peek_ts_event() -> PeekTsEvent {
-    let event = lookup_ts_event();
-    debug_assert_eq!(event.iflgs.load(Relaxed) & PEEK, 0);
-    event.iflgs.fetch_or(PEEK, Relaxed);
-    PeekTsEvent(event)
-}
-
-fn use_ts_event(event: &'static TsEvent) -> UseTsEvent {
-    let event = if event.iflgs.load(Relaxed) & BUSY != 0 {
-        make_ts_event(Some(event))
-    } else {
-        event
-    };
-    event.iflgs.fetch_or(BUSY, Relaxed);
-    UseTsEvent(event)
+    PeekTsEvent(ethr_peek_ts_event())
 }
 
 /// `ethr_get_ts_event` (ethread.h): the thread's event, or a temporary one when it is busy.
 pub fn get_ts_event() -> UseTsEvent {
-    use_ts_event(lookup_ts_event())
+    UseTsEvent(ethr_get_ts_event())
+}
+
+/// `ethr_use_ts_event` (ethread.h).
+fn use_ts_event(tsep: &'static TsEvent) -> UseTsEvent {
+    UseTsEvent(ethr_use_ts_event(tsep))
+}
+
+/// Grant a queued waiter its lock: clear `uaflgs`, then set its event.
+// Port of ethr_mutex.c (rwmutex_transfer_write_lock / rwmutex_unlock_wake: `ethr_atomic32_set_relb
+// (&tse->uaflgs, 0); ethr_event_set(&tse->event)`), OTP-29.1.1.
+fn signal_grant(tse: &TsEvent) {
+    tse.uaflgs.store(0, Release);
+    tse.event.signal();
 }
 
 impl Drop for PeekTsEvent {
     fn drop(&mut self) {
-        let flags = self.0.iflgs.fetch_and(!PEEK, Relaxed);
-        if flags & (TMP | BUSY) == TMP {
-            ts_event_free(self.0);
-        }
+        ethr_unpeek_ts_event(self.0);
     }
 }
 
 impl Drop for UseTsEvent {
     fn drop(&mut self) {
-        let flags = self.0.iflgs.fetch_and(!BUSY, Relaxed);
-        if flags & (TMP | PEEK) == TMP {
-            ts_event_free(self.0);
-        }
+        ethr_leave_ts_event(self.0);
     }
 }
 
@@ -1009,7 +680,7 @@ impl EthrRwMutex {
 // Port of ethr_mutex.c:enqueue, dequeue and insert; the caller owns qlck.
 fn enqueue(queue: &AtomicPtr<TsEvent>, tse: &'static TsEvent) {
     if let Some(head) = event_load(queue) {
-        let previous = head.prev();
+        let previous = head.prev().unwrap();
         event_store(&tse.next, Some(head));
         event_store(&tse.prev, Some(previous));
         event_store(&previous.next, Some(tse));
@@ -1022,7 +693,7 @@ fn enqueue(queue: &AtomicPtr<TsEvent>, tse: &'static TsEvent) {
 }
 
 fn dequeue(queue: &AtomicPtr<TsEvent>, start: &'static TsEvent, end: &'static TsEvent) {
-    let prev = start.prev();
+    let prev = start.prev().unwrap();
     if ptr::eq(prev, end) {
         event_store(queue, None);
     } else {
@@ -1109,11 +780,11 @@ impl EthrRwMutex {
         }
 
         loop {
-            tse.event().reset();
+            tse.event.reset();
             if tse.uaflgs.load(Acquire) == 0 {
                 return;
             }
-            tse.event().swait(spincount);
+            tse.event.swait(spincount);
             if tse.uaflgs.load(Acquire) == 0 {
                 return;
             }
@@ -1489,7 +1160,7 @@ impl EthrRwMutex {
             }
             dequeue(&self.base.q, head, head);
             drop(queue);
-            head.signal_grant();
+            signal_grant(head);
         } else {
             let mut new = if self.kind == EthrRwMutexType::Normal {
                 // SAFETY: this normal mutex's waiting count is protected by `queue`.
@@ -1519,7 +1190,7 @@ impl EthrRwMutex {
             let mut current = Some(head);
             while let Some(tse) = current {
                 current = tse.next();
-                tse.signal_grant();
+                signal_grant(tse);
             }
         }
     }

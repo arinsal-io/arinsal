@@ -858,97 +858,99 @@ mod tests {
     /// the in-order sequence, and `slot_search` agrees with the sequence from any stack state.
     #[test]
     fn avl_operations_match_a_sorted_set() {
-        let _registration = crate::nif_test_support::register_ets_test_thread();
-        let mut heap = VecHeap::new();
-        let mut rng = Lcg(7);
-        let counters = FlxCtr::new(false);
-        let mut tree = TreeRoot::new(&counters);
-        let mut model = BTreeSet::new();
-        for round in 0..4000 {
-            let key = (rng.next() % 600) as i64;
-            if !rng.next().is_multiple_of(3) {
-                let result = tree.insert_with_key(
-                    &counters,
-                    object(&mut heap, key),
-                    Term::small(key).unwrap(),
-                    1,
-                    false,
-                );
-                assert_eq!(model.insert(key), matches!(result, InsertResult::Inserted));
-            } else {
-                let removed =
-                    tree.remove_matching(&counters, Term::small(key).unwrap(), 1, |_| true);
-                assert_eq!(model.remove(&key), removed);
-            }
-            assert!(Node::validate(&tree.root), "round {round}");
-            if round % 50 == 0 {
-                let expected: Vec<_> = model.iter().copied().collect();
-                assert_eq!(keys(&tree.root), expected);
-                assert_eq!(TreeRoot::count(&counters), model.len());
-                // Callers range-check the slot against the item count first (db_slot_tree_common).
-                for _ in 0..20 {
-                    if expected.is_empty() {
-                        break;
-                    }
-                    let slot = (rng.next() as usize % expected.len()) + 1;
-                    match tree.slot_search(&counters, slot) {
-                        SlotSearch::Found(found) => {
-                            assert_eq!(found.key(1).as_small(), Some(expected[slot - 1]));
+        crate::nif_test_support::run_on_normal_scheduler(|| {
+            let mut heap = VecHeap::new();
+            let mut rng = Lcg(7);
+            let counters = FlxCtr::new(false);
+            let mut tree = TreeRoot::new(&counters);
+            let mut model = BTreeSet::new();
+            for round in 0..4000 {
+                let key = (rng.next() % 600) as i64;
+                if !rng.next().is_multiple_of(3) {
+                    let result = tree.insert_with_key(
+                        &counters,
+                        object(&mut heap, key),
+                        Term::small(key).unwrap(),
+                        1,
+                        false,
+                    );
+                    assert_eq!(model.insert(key), matches!(result, InsertResult::Inserted));
+                } else {
+                    let removed =
+                        tree.remove_matching(&counters, Term::small(key).unwrap(), 1, |_| true);
+                    assert_eq!(model.remove(&key), removed);
+                }
+                assert!(Node::validate(&tree.root), "round {round}");
+                if round % 50 == 0 {
+                    let expected: Vec<_> = model.iter().copied().collect();
+                    assert_eq!(keys(&tree.root), expected);
+                    assert_eq!(TreeRoot::count(&counters), model.len());
+                    // Callers range-check the slot against the item count first (db_slot_tree_common).
+                    for _ in 0..20 {
+                        if expected.is_empty() {
+                            break;
                         }
-                        _ => panic!("slot {slot} of {} not found", expected.len()),
+                        let slot = (rng.next() as usize % expected.len()) + 1;
+                        match tree.slot_search(&counters, slot) {
+                            SlotSearch::Found(found) => {
+                                assert_eq!(found.key(1).as_small(), Some(expected[slot - 1]));
+                            }
+                            _ => panic!("slot {slot} of {} not found", expected.len()),
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     /// Splitting a tree and joining the halves again gives back the same sequence in a valid tree.
     #[test]
     fn split_and_join_round_trip() {
-        let _registration = crate::nif_test_support::register_ets_test_thread();
-        let mut heap = VecHeap::new();
-        for size in [2_i64, 3, 10, 100, 777] {
-            let counters = FlxCtr::new(false);
-            let mut tree = TreeRoot::new(&counters);
-            for key in 0..size {
-                tree.insert(&counters, object(&mut heap, key), 1);
+        crate::nif_test_support::run_on_normal_scheduler(|| {
+            let mut heap = VecHeap::new();
+            for size in [2_i64, 3, 10, 100, 777] {
+                let counters = FlxCtr::new(false);
+                let mut tree = TreeRoot::new(&counters);
+                for key in 0..size {
+                    tree.insert(&counters, object(&mut heap, key), 1);
+                }
+                let (left, right, split_key) = split_tree(tree.root.take().unwrap(), 1);
+                assert!(Node::validate(&left) && Node::validate(&right));
+                let split = split_key.as_small().unwrap();
+                assert!(keys(&left).iter().all(|&key| key < split));
+                assert_eq!(keys(&right).first().copied(), Some(split));
+                assert_eq!(keys(&left).len() + keys(&right).len(), size as usize);
+                let joined = join_trees(left, right);
+                assert!(Node::validate(&joined));
+                assert_eq!(keys(&joined), (0..size).collect::<Vec<_>>());
             }
-            let (left, right, split_key) = split_tree(tree.root.take().unwrap(), 1);
-            assert!(Node::validate(&left) && Node::validate(&right));
-            let split = split_key.as_small().unwrap();
-            assert!(keys(&left).iter().all(|&key| key < split));
-            assert_eq!(keys(&right).first().copied(), Some(split));
-            assert_eq!(keys(&left).len() + keys(&right).len(), size as usize);
-            let joined = join_trees(left, right);
+            // Unbalanced halves exercise the descent of `join_trees`.
+            let counters_small = FlxCtr::new(false);
+            let mut small = TreeRoot::new(&counters_small);
+            let counters_big = FlxCtr::new(false);
+            let mut big = TreeRoot::new(&counters_big);
+            for key in 0..3 {
+                small.insert(&counters_small, object(&mut heap, key), 1);
+            }
+            for key in 3..500 {
+                big.insert(&counters_big, object(&mut heap, key), 1);
+            }
+            let joined = join_trees(small.root.take(), big.root.take());
             assert!(Node::validate(&joined));
-            assert_eq!(keys(&joined), (0..size).collect::<Vec<_>>());
-        }
-        // Unbalanced halves exercise the descent of `join_trees`.
-        let counters_small = FlxCtr::new(false);
-        let mut small = TreeRoot::new(&counters_small);
-        let counters_big = FlxCtr::new(false);
-        let mut big = TreeRoot::new(&counters_big);
-        for key in 0..3 {
-            small.insert(&counters_small, object(&mut heap, key), 1);
-        }
-        for key in 3..500 {
-            big.insert(&counters_big, object(&mut heap, key), 1);
-        }
-        let joined = join_trees(small.root.take(), big.root.take());
-        assert!(Node::validate(&joined));
-        assert_eq!(keys(&joined), (0..500).collect::<Vec<_>>());
-        let counters_left = FlxCtr::new(false);
-        let mut left = TreeRoot::new(&counters_left);
-        let counters_right = FlxCtr::new(false);
-        let mut right = TreeRoot::new(&counters_right);
-        for key in 0..500 {
-            left.insert(&counters_left, object(&mut heap, key), 1);
-        }
-        for key in 500..503 {
-            right.insert(&counters_right, object(&mut heap, key), 1);
-        }
-        let joined = join_trees(left.root.take(), right.root.take());
-        assert!(Node::validate(&joined));
-        assert_eq!(keys(&joined), (0..503).collect::<Vec<_>>());
+            assert_eq!(keys(&joined), (0..500).collect::<Vec<_>>());
+            let counters_left = FlxCtr::new(false);
+            let mut left = TreeRoot::new(&counters_left);
+            let counters_right = FlxCtr::new(false);
+            let mut right = TreeRoot::new(&counters_right);
+            for key in 0..500 {
+                left.insert(&counters_left, object(&mut heap, key), 1);
+            }
+            for key in 500..503 {
+                right.insert(&counters_right, object(&mut heap, key), 1);
+            }
+            let joined = join_trees(left.root.take(), right.root.take());
+            assert!(Node::validate(&joined));
+            assert_eq!(keys(&joined), (0..503).collect::<Vec<_>>());
+        });
     }
 }

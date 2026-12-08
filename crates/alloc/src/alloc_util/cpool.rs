@@ -94,22 +94,48 @@ pub struct CarrierPool {
     sentinel: Sentinel,
 }
 
+/// `ERTS_ALC_NO_CPOOLS` (erl_alloc_util.h): one pool per allocator number, `ERTS_ALC_A_MAX + 1`.
+pub(crate) const ERTS_ALC_NO_CPOOLS: usize = crate::raw::ERTS_ALC_A_MAX + 1;
+
+/// `ERTS_ALC_TEST_CPOOL_IX` (erl_alloc_util.h): `ERTS_ALC_A_INVALID`, the pool every
+/// `test_alloc` instance uses whether or not its carrier pool is enabled.
+pub(crate) const ERTS_ALC_TEST_CPOOL_IX: usize = 0;
+
+/// `ERTS_ALC_COMMON_CPOOL_IX` (erl_alloc_util.h): `ERTS_ALC_A_SYSTEM`, the pool of `+M<X>cp @`.
+pub(crate) const ERTS_ALC_COMMON_CPOOL_IX: usize = crate::raw::ERTS_ALC_A_SYSTEM;
+
+/// `firstfit_carrier_pools[ERTS_ALC_NO_CPOOLS]` of erl_alloc_util.c: the pools, indexed by
+/// `init->cp`. Their sentinels link to themselves from [`erts_alcu_init_cpools`] on.
+// Port of erts/emulator/beam/erl_alloc_util.c (firstfit_carrier_pools), OTP-29.1.1.
+pub(crate) static FIRSTFIT_CARRIER_POOLS: [CarrierPool; ERTS_ALC_NO_CPOOLS] =
+    [const { CarrierPool::uninit() }; ERTS_ALC_NO_CPOOLS];
+
+/// The sentinel loop of every pool, as the first part of `erts_alcu_init` writes it.
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_init), OTP-29.1.1.
+pub(crate) fn erts_alcu_init_cpools() {
+    for pool in &FIRSTFIT_CARRIER_POOLS {
+        let me = pool.sentinel_ref().addr();
+        pool.sentinel.next.store(me, Ordering::Relaxed);
+        pool.sentinel.prev.store(me, Ordering::Relaxed);
+    }
+}
+
 impl CarrierPool {
-    /// An empty pool: the sentinel links to itself (`cpool_init` of
-    /// `erts_alcu_init`).
-    pub fn new() -> Arc<Self> {
-        let pool = Arc::new(Self {
+    /// A pool whose sentinel `erts_alcu_init` has not linked yet.
+    const fn uninit() -> Self {
+        Self {
             sentinel: Sentinel {
                 homecoming: [0; 2],
                 next: AtomicUsize::new(0),
                 prev: AtomicUsize::new(0),
                 rest: [0; SENTINEL_REST],
             },
-        });
-        let me = pool.sentinel_ref().addr();
-        pool.sentinel.next.store(me, Ordering::Relaxed);
-        pool.sentinel.prev.store(me, Ordering::Relaxed);
-        pool
+        }
+    }
+
+    /// `&firstfit_carrier_pools[cp]`.
+    pub(crate) fn of(cp: usize) -> &'static Self {
+        &FIRSTFIT_CARRIER_POOLS[cp]
     }
 
     #[inline(always)]
@@ -559,8 +585,8 @@ impl AllctrState {
     }
 
     #[inline(always)]
-    fn pool(&self) -> &CarrierPool {
-        self.cpool.as_deref().expect("carrier pool enabled")
+    pub(super) fn pool(&self) -> &'static CarrierPool {
+        self.cpool.expect("allctr->cpool.sentinel set")
     }
 
     /// The owner word of this instance with `flags`.

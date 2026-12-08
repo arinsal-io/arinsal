@@ -23,6 +23,9 @@ use crate::{MsaccState, Pid, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind};
+use arinsal_thr_progress::ethread::{
+    ErtsTse, erts_tse_fetch, erts_tse_reset, erts_tse_set, erts_tse_wait, tse_load, tse_store,
+};
 
 use crate::module::ModuleInstance;
 use crate::{Process, VmError};
@@ -276,8 +279,7 @@ pub(crate) fn instance_nif_functions(instance: &ModuleInstance) -> Option<Vec<(S
 const ERTS_NIF_HALT_INFO_FLAG_BLOCK: u32 = 1 << 0;
 const ERTS_NIF_HALT_INFO_FLAG_HALTING: u32 = 1 << 1;
 const ERTS_NIF_HALT_INFO_FLAG_WAITING: u32 = 1 << 2;
-static HALT_TSE: AtomicPtr<arinsal_thr_progress::ThreadEvent> =
-    AtomicPtr::new(std::ptr::null_mut());
+static HALT_TSE: AtomicPtr<ErtsTse> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Port of erts/emulator/beam/erl_nif.c:5566-5595 (`erts_nif_notify_halt`), OTP-29.1.1.
 pub(crate) fn erts_nif_notify_halt<'a>(dirty_schedulers: impl Iterator<Item = &'a AtomicU32>) {
@@ -288,7 +290,7 @@ pub(crate) fn erts_nif_notify_halt<'a>(dirty_schedulers: impl Iterator<Item = &'
 }
 
 // Port of erts/emulator/beam/erl_nif.c:5602-5623 (wait_dirty_call_blocking_halt), OTP-29.1.1.
-fn wait_dirty_call_blocking_halt(info: &AtomicU32, event: &arinsal_thr_progress::ThreadEvent) {
+fn wait_dirty_call_blocking_halt(info: &AtomicU32, event: &ErtsTse) {
     let flags = info.load(Ordering::Acquire);
     debug_assert_ne!(flags & ERTS_NIF_HALT_INFO_FLAG_HALTING, 0);
     if flags & ERTS_NIF_HALT_INFO_FLAG_BLOCK == 0 {
@@ -299,14 +301,14 @@ fn wait_dirty_call_blocking_halt(info: &AtomicU32, event: &arinsal_thr_progress:
         return;
     }
     loop {
-        event.reset();
+        erts_tse_reset(event);
         if info.load(Ordering::Acquire) & ERTS_NIF_HALT_INFO_FLAG_BLOCK == 0 {
             return;
         }
         loop {
             let result = {
                 let _msacc = erts_msacc_push_and_set_state(MsaccState::Sleep);
-                arinsal_thr_progress::raw::erts_tse_wait(event)
+                erts_tse_wait(event)
             };
             if result != libc::EINTR {
                 break;
@@ -317,8 +319,8 @@ fn wait_dirty_call_blocking_halt(info: &AtomicU32, event: &arinsal_thr_progress:
 
 /// Port of erts/emulator/beam/erl_nif.c:5626-5644 (`erts_nif_wait_calls`), OTP-29.1.1.
 pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a AtomicU32>) {
-    let event = arinsal_thr_progress::raw::erts_tse_fetch();
-    HALT_TSE.store(std::ptr::from_ref(event).cast_mut(), Ordering::Relaxed);
+    let event = erts_tse_fetch();
+    tse_store(&HALT_TSE, Some(event));
     for info in dirty_schedulers {
         wait_dirty_call_blocking_halt(info, event);
     }
@@ -776,7 +778,8 @@ fn eternal_sleep() -> ! {
 fn handle_halting_unblocked_halt(flags: u32) -> ! {
     if flags & ERTS_NIF_HALT_INFO_FLAG_WAITING != 0 {
         fence(Ordering::SeqCst);
-        raw::signal_halt_tse(&HALT_TSE);
+        let tse = tse_load(&HALT_TSE).expect("erts_nif_wait_calls published halt_tse");
+        erts_tse_set(tse);
     }
     eternal_sleep()
 }

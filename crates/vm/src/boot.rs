@@ -74,12 +74,19 @@ pub fn erl_start(
     if let Some(limit) = arinsal_args::active_emulator_flags().atom_limit {
         arinsal_term::set_atom_table_limit(usize::try_from(limit).unwrap_or(usize::MAX));
     }
-    let async_threads = arinsal_args::active_emulator_flags()
-        .async_threads
-        .unwrap_or(1)
-        .max(1) as usize;
-    // Port of erts/emulator/beam/erl_init.c:925, 1162-1163 (+A), OTP-29.1.1.
-    crate::drv::set_async_threads(async_threads);
+    // Port of erts/emulator/beam/erl_init.c:872-878, 925, 1162-1163 (ERL_THREAD_POOL_SIZE, +A),
+    // OTP-29.1.1.
+    let mut async_threads = std::env::var("ERL_THREAD_POOL_SIZE")
+        .map_or(1, |size| i64::from(arinsal_args::c_atoi(&size)))
+        .min(crate::drv::ERTS_MAX_NO_OF_ASYNC_THREADS as i64);
+    if let Some(threads) = arinsal_args::active_emulator_flags().async_threads {
+        async_threads = i64::from(threads);
+    }
+    crate::drv::set_async_threads(async_threads.max(1) as usize);
+    // Port of erts/emulator/beam/erl_init.c:2274 (+a), OTP-29.1.1.
+    if let Some(kilo_words) = arinsal_args::active_emulator_flags().async_thread_stack_size {
+        crate::drv::set_async_thread_stack_size(kilo_words as usize);
+    }
     // Port of erts/emulator/beam/erl_init.c:303 (erl_init -> erts_init_node_tables), OTP-29.1.1.
     crate::node_tables::init_node_tab_delete_delay(
         arinsal_args::active_emulator_flags().delayed_node_table_gc,

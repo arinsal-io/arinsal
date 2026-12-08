@@ -108,12 +108,6 @@ pub fn test_c_p(process: &mut crate::EmptyProcess) -> crate::CP<'_> {
     process.c_p()
 }
 
-/// Register an external ETS caller with the test runtime's thread progress.
-pub fn register_ets_test_thread() -> crate::UnmanagedRegistration {
-    start_nif_test_scheduler();
-    raw::register_ets_test_thread()
-}
-
 /// Run `f` on normal scheduler 1 and return its result: code that erts runs only on a normal
 /// scheduler, such as a caller of `erts_schedule_thr_prgr_later_op` (erl_process.c
 /// `enqueue_later_op` asserts `esdp && !dirty`), runs there as misc aux work.

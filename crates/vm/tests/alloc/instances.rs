@@ -836,7 +836,7 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
             ..AllocUtilOptions::default()
         },
         "std_alloc",
-        Arc::clone(fixed.cpool()),
+        fixed.cpool(),
     ));
     let carrier = |payload: usize| erts_ablk_to_mbc(payload - ABLK_HDR_SZ);
     let live = on_owner(&fixed, 1, move |fixed| {

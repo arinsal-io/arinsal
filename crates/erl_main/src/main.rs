@@ -82,6 +82,22 @@ fn main() {
     }
 }
 
+/// Runs the epmd command as erlexec's `system()` call does and leaves epmd's own exit
+/// status alone: `epmd -daemon` fails when an epmd already listens, which is fine.
+// Port of erts/etc/common/erlexec.c:1328 (start_epmd_daemon), OTP-29.1.1.
+fn start_epmd_daemon(command: &str) {
+    if let Err(error) = std::process::Command::new("/bin/sh")
+        .args(["-c", command])
+        .status()
+    {
+        eprintln!(
+            "Error spawning {command} (error {})",
+            error.raw_os_error().unwrap_or(0)
+        );
+        std::process::exit(1);
+    }
+}
+
 fn erl_launch(args: &[String], detached_child: bool) -> ! {
     use arinsal_args::{Env, parse};
     use std::collections::BTreeMap;
@@ -150,6 +166,11 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         arinsal_term::ptab::set_process_table_layout(arinsal_term::ptab::PtabLayout::new(
             u32::try_from(limit).unwrap_or(u32::MAX),
         ));
+    }
+    // Port of erts/etc/common/erlexec.c:1131 (start_epmd_daemon), OTP-29.1.1: before the
+    // emulator starts or detaches, so a detached child does not start epmd again.
+    if let Some(epmd) = launch.epmd_daemon.as_deref().filter(|_| !detached_child) {
+        start_epmd_daemon(epmd);
     }
     if launch.detached && !detached_child {
         // Port of erts/etc/common/erlexec.c:start_emulator, OTP-29.1.1.

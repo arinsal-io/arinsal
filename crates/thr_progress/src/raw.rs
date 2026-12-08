@@ -272,9 +272,8 @@ impl Internal {
     // Port of erts/emulator/beam/erl_thr_progress.c (wakeup_unmanaged), OTP-29.1.1.
     pub(super) fn wakeup_unmanaged(&self, id: usize) {
         let slot = self.header().unmanaged.callback(id);
-        // SAFETY: Unmanaged wakeup requests are only issued by the unit tests, which
-        // register before starting the managed thread. Only arg can change after that.
-        // Registration guarantees
+        // SAFETY: a wakeup request names a registered unmanaged thread, whose slot was written
+        // before its first request; only `arg` changes after that. Registration guarantees
         // the callback can run with the loaded argument, including NULL after unregister.
         unsafe {
             let arg = AtomicPtr::from_ptr(&raw mut (*slot).arg).load(Ordering::Relaxed);
@@ -469,7 +468,7 @@ pub unsafe fn erts_thr_progress_register_unmanaged_thread(
 #[cfg(test)]
 pub(super) mod test_registrations {
     use super::*;
-    use crate::ThreadEvent;
+    use crate::EthrEvent;
     use crate::tests::{Probe, UNREGISTERED_WAKEUP};
     use std::sync::atomic::AtomicBool;
 
@@ -480,13 +479,13 @@ pub(super) mod test_registrations {
     ) -> ManagedThread {
         unsafe fn wakeup(arg: *mut c_void) {
             // SAFETY: The argument is the registered thread's permanent event.
-            unsafe { &*arg.cast::<ThreadEvent>() }.signal();
+            unsafe { &*arg.cast::<EthrEvent>() }.signal();
         }
         unsafe fn wait(arg: *mut c_void) {
             // SAFETY: The argument is the registered thread's permanent event.
-            unsafe { &*arg.cast::<ThreadEvent>() }.wait();
+            unsafe { &*arg.cast::<EthrEvent>() }.wait();
         }
-        let event = Box::leak(Box::new(ThreadEvent::new()));
+        let event = Box::leak(Box::new(EthrEvent::new()));
         let callbacks = ErtsThrPrgrCallbacks {
             arg: ptr::from_ref(event).cast_mut().cast(),
             wakeup: Some(wakeup),
@@ -1090,7 +1089,7 @@ impl FutexEvent {
 
     /// `wait__` with `spincount == 0`, the only count `ethr_event_wait`/`ethr_event_twait`
     /// pass: no spin, the timeout counted from the call on the monotonic clock.
-    fn wait__(&self, timeout: Option<std::time::Duration>) -> crate::WaitResult {
+    pub(crate) fn wait__(&self, timeout: Option<std::time::Duration>) -> crate::WaitResult {
         let timed = timeout.map(|timeout| (timeout, std::time::Instant::now()));
         let mut val;
         loop {
@@ -1163,98 +1162,28 @@ fn event_spin(spincount: i32, is_on: impl Fn() -> bool) -> bool {
     false
 }
 
-thread_local! {
-    /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_fetch` / `ethr_get_ts_event`).
-    static TSE: super::ThreadEvent = super::ThreadEvent::new();
-}
-
-/// Port of erts/emulator/beam/erl_threads.h (`erts_tse_fetch`), OTP-29.1.1.
-///
-/// The thread-local `erts_tse` lives until thread exit (`ethr_get_ts_event`).
-pub fn erts_tse_fetch() -> &'static super::ThreadEvent {
-    TSE.with(|event| {
-        let p = ptr::from_ref(event);
-        // SAFETY: `TSE` is this thread's `erts_tse`; erts keeps that object until the
-        // thread is gone, so a `'static` borrow is the fetch's lifetime.
-        unsafe { &*p }
-    })
-}
-
-/// Port of erts/emulator/beam/erl_threads.h (`erts_tse_reset`), OTP-29.1.1.
-pub fn erts_tse_reset(event: &super::ThreadEvent) {
-    event.reset();
-}
-
-/// Port of erts/emulator/beam/erl_threads.h (`erts_tse_set`), OTP-29.1.1.
-pub fn erts_tse_set(event: &super::ThreadEvent) {
-    event.signal();
-}
-
-/// Wait for the event to be set, returning zero or `EINTR`.
-// Port of erts/emulator/beam/erl_threads.h:2484-2492 (erts_tse_wait), OTP-29.1.1.
-pub fn erts_tse_wait(event: &super::ThreadEvent) -> libc::c_int {
-    #[cfg(target_os = "macos")]
-    {
-        event.wait();
-        0
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if event.event().wait__(None) == crate::WaitResult::Signaled {
-            0
-        } else {
-            libc::EINTR
-        }
-    }
-}
-
-/// Port of erts/emulator/beam/erl_threads.h (`erts_tse_return`), OTP-29.1.1: the thread-local
-/// event stays with the thread, as `ethr_leave_ts_event` of a fetch from `ethr_get_ts_event`.
-pub fn erts_tse_return(_event: &super::ThreadEvent) {}
-
-/// A process lock waiter link (`lck->queue[ix]`, `wtr->next`, `wtr->prev`): a possibly-null
-/// tse, read under the pix lock that guards every write of it.
-// Port of erts/emulator/beam/erl_process_lock.c:189-232 (enqueue_waiter, dequeue_waiter),
-// OTP-29.1.1.
-pub fn proc_lock_waiter_load(
-    slot: &AtomicPtr<super::ThreadEvent>,
-) -> Option<&'static super::ThreadEvent> {
-    // A linked tse belongs to a thread blocked in wait_for_locks until a transfer_locks
-    // unlinks and wakes it, so the thread (and its thread-local event) outlives the link.
-    tse_from_ptr(slot.load(Ordering::Relaxed))
-}
-
 /// `intrnl->misc.data.blocker_event` load of a possibly-null tse.
 pub(crate) fn blocker_event_load(
-    slot: &AtomicPtr<super::ThreadEvent>,
-) -> Option<&'static super::ThreadEvent> {
-    tse_from_ptr(slot.load(Ordering::Relaxed))
+    slot: &AtomicPtr<crate::ethread::ErtsTse>,
+) -> Option<&'static crate::ethread::ErtsTse> {
+    crate::ethread::tse_load(slot)
 }
 
 /// `erts_atomic_set_nob(&intrnl->misc.data.blocker_event, event)`.
 pub(crate) fn blocker_event_store(
-    slot: &AtomicPtr<super::ThreadEvent>,
-    event: &super::ThreadEvent,
+    slot: &AtomicPtr<crate::ethread::ErtsTse>,
+    event: &'static crate::ethread::ErtsTse,
 ) {
-    slot.store(ptr::from_ref(event).cast_mut(), Ordering::Relaxed);
+    crate::ethread::tse_store(slot, Some(event));
 }
 
 /// `erts_atomic_read_nob` followed by `erts_atomic_set_nob` in `erts_thr_progress_unblock`.
 pub(crate) fn blocker_event_take(
-    slot: &AtomicPtr<super::ThreadEvent>,
-) -> Option<&'static super::ThreadEvent> {
+    slot: &AtomicPtr<crate::ethread::ErtsTse>,
+) -> Option<&'static crate::ethread::ErtsTse> {
     let event = blocker_event_load(slot);
-    slot.store(ptr::null_mut(), Ordering::Relaxed);
+    crate::ethread::tse_store(slot, None);
     event
-}
-
-fn tse_from_ptr(event: *mut super::ThreadEvent) -> Option<&'static super::ThreadEvent> {
-    if event.is_null() {
-        None
-    } else {
-        // SAFETY: stored by `blocker_event_store` from `erts_tse_fetch`; live until take.
-        Some(unsafe { &*event })
-    }
 }
 
 /// `esdp->aux_work_data` later-op fields: only the owning scheduler thread mutates them.

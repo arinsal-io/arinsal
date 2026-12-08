@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+pub mod alc_test;
 pub mod alloc_util;
 pub mod allocator;
 pub mod cpuinfo;

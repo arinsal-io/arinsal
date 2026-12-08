@@ -1121,14 +1121,26 @@ pub(crate) fn proc_dead(scheduler: &Scheduler, c_p: &crate::Process) {
 /// keeps the driver loaded.
 pub(crate) fn reference_referenced(driver: &Driver) {
     if let Some(handle) = driver.handle() {
-        handle.reference_referenced();
+        erts_ddll_reference_referenced_driver(handle);
     }
+}
+
+/// Port of erl_bif_ddll.c:1096 (erts_ddll_reference_referenced_driver), OTP-29.1.1.
+pub(crate) fn erts_ddll_reference_referenced_driver(handle: HandlePtr) {
+    handle.reference_referenced();
 }
 
 /// Port of erl_bif_ddll.c:1103 (erts_ddll_dereference_driver): the reference of
 /// [`reference_referenced`] ends, which may complete a pending unload.
 pub(crate) fn dereference_referenced(scheduler: &Scheduler, driver: &Driver) {
     port_freed(scheduler, driver);
+}
+
+/// Port of erl_bif_ddll.c:1103 (erts_ddll_dereference_driver), OTP-29.1.1, on a scheduler.
+pub(crate) fn erts_ddll_dereference_driver(handle: HandlePtr) {
+    let scheduler = crate::erl_process::erts_scheduler_if_started()
+        .expect("a driver handle is released on a started runtime");
+    dereference_driver(scheduler, handle);
 }
 
 /// Port of io.c:3753 (erts_ddll_decrement_port_count) at `terminate_port`. The port's

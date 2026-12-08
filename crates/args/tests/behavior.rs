@@ -616,3 +616,62 @@ fn scheduler_polling_flag_is_a_boolean() {
             .contains("bad +IOs boolean argument: maybe")
     );
 }
+
+/// erlexec starts `"$BINDIR/epmd" -daemon` for a distributed node unless `-start_epmd false`
+/// or `-no_epmd` says not to; `-epmd` replaces the command and is not passed on.
+#[test]
+fn distributed_nodes_start_epmd_as_erlexec_does() {
+    let default = concat!(
+        "\"/otp/from-wrapper/erts-",
+        env!("ARINSAL_ERTS_VERSION"),
+        "/bin/epmd\" -daemon"
+    );
+    for (argv, expected) in [
+        (&["erl"][..], None),
+        (&["erl", "-sname", "a"], Some(default)),
+        (&["erl", "-name", "a@example.org"], Some(default)),
+        (&["erl", "-sname", "a", "-start_epmd", "false"], None),
+        (
+            &[
+                "erl",
+                "-start_epmd",
+                "false",
+                "-start_epmd",
+                "true",
+                "-sname",
+                "a",
+            ],
+            Some(default),
+        ),
+        (&["erl", "-sname", "a", "-no_epmd"], None),
+        (
+            &["erl", "-sname", "a", "-epmd", "my_epmd -daemon"],
+            Some("my_epmd -daemon"),
+        ),
+        (&["erl", "-epmd", "my_epmd -daemon"], None),
+    ] {
+        let launch = parse(argv, &environment()).unwrap();
+        assert_eq!(launch.epmd_daemon.as_deref(), expected, "{argv:?}");
+    }
+    let launch = parse(
+        &["erl", "-sname", "a", "-start_epmd", "false", "-epmd", "x"],
+        &environment(),
+    )
+    .unwrap();
+    assert_eq!(
+        launch
+            .init
+            .get_argument("start_epmd")
+            .map(|values| values.concat()),
+        Some(vec!["false".to_owned()])
+    );
+    assert_eq!(launch.init.get_argument("epmd"), None);
+    let error = parse(&["erl", "-start_epmd", "maybe"], &environment()).unwrap_err();
+    assert!(
+        error
+            .exit_report()
+            .1
+            .starts_with("Expected boolean argument for '-start_epmd'.\nUsage: erl "),
+        "{error:?}"
+    );
+}

@@ -11,7 +11,11 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Duration;
 
 use crate::erl_poll::ErtsPollThread;
-use arinsal_thr_progress::{ThreadEvent, WaitResult};
+use arinsal_thr_progress::WaitResult;
+use arinsal_thr_progress::ethread::{
+    ErtsTse, erts_tse_reset, erts_tse_return, erts_tse_set, erts_tse_twait, erts_tse_use,
+    erts_tse_wait, tse_load, tse_store,
+};
 
 pub mod raw;
 
@@ -45,8 +49,9 @@ pub struct ErtsSchedulerSleepInfo {
     links: raw::SleepListLinks,
     /// The scheduling and sleep state.
     pub flags: AtomicU32,
-    /// `ssi->event`: the erts_tse the scheduler sleeps on.
-    pub event: ThreadEvent,
+    /// `ssi->event`: the erts_tse the scheduler sleeps on, fetched by the owning thread at
+    /// its start (`sched_thread_func`, `aux_thread`, `sched_dirty_*_thread_func`).
+    event: AtomicPtr<ErtsTse>,
     /// Pending auxiliary work bits.
     pub aux_work: AtomicU32,
     /// `erts_check_io_interrupt(ssi->psi, 1)`: interrupt the pollset this thread poll-sleeps
@@ -61,11 +66,21 @@ impl ErtsSchedulerSleepInfo {
         Self {
             links: raw::SleepListLinks::default(),
             flags: AtomicU32::new(flags),
-            // Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-            event: ThreadEvent::new(),
+            // `ssi->event = NULL; /* initialized in sched_thread_func */`.
+            event: AtomicPtr::new(std::ptr::null_mut()),
             aux_work: AtomicU32::new(0),
             psi: AtomicPtr::new(std::ptr::null_mut()),
         }
+    }
+
+    /// `ssi->event`.
+    pub fn event(&self) -> &'static ErtsTse {
+        tse_load(&self.event).expect("ssi->event is set when its thread starts")
+    }
+
+    /// `ssi->event = erts_tse_fetch()` on the owning thread before it can sleep.
+    pub fn set_event(&self, event: &'static ErtsTse) {
+        tse_store(&self.event, Some(event));
     }
 
     /// `erts_check_io_interrupt(ssi->psi, 1)`.
@@ -213,13 +228,15 @@ pub fn sched_spin_wait(ssi: &ErtsSchedulerSleepInfo, spincount: u32) -> u32 {
 }
 
 /// `sched_set_sleeptype`: commit to `sleep_type` (TSE or poll) unless woken meanwhile.
-/// For a TSE sleep the event is reset first. For a poll sleep the pollset clears a stale
+/// For a TSE sleep the event is taken (`erts_tse_use`; the caller returns it after the
+/// sleep) and reset first. For a poll sleep the pollset clears a stale
 /// pollset interrupt (`erts_check_io_interrupt(ssi->psi, 0)`).
 pub fn sched_set_sleeptype(ssi: &ErtsSchedulerSleepInfo, sleep_type: u32) -> u32 {
     let mut nflgs = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING | sleep_type;
     let mut xflgs = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING;
     if sleep_type == ERTS_SSI_FLG_TSE_SLEEPING {
-        ssi.event.reset();
+        erts_tse_use(ssi.event());
+        erts_tse_reset(ssi.event());
     } else {
         debug_assert_eq!(sleep_type, ERTS_SSI_FLG_POLL_SLEEPING);
         ssi.erts_check_io_interrupt(false);
@@ -259,7 +276,7 @@ pub fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
 // Port of erts/emulator/beam/erl_process.c:3602 (scheduler_wait) and
 // erts/lib_src/pthread/ethr_event.c (ethr_event_twait), OTP-29.1.1.
 pub fn tse_twait(ssi: &ErtsSchedulerSleepInfo, timeout_ns: u64) -> WaitResult {
-    ssi.event.twait(Duration::from_nanos(timeout_ns))
+    erts_tse_twait(ssi.event(), Duration::from_nanos(timeout_ns))
 }
 
 const ERTS_SSI_FLGS_SUSPENDED_WAIT: u32 =
@@ -318,7 +335,8 @@ fn sched_spin_suspended(ssi: &ErtsSchedulerSleepInfo, spincount: u32) -> u32 {
 fn sched_set_suspended_sleeptype(ssi: &ErtsSchedulerSleepInfo) -> u32 {
     let nflgs = ERTS_SSI_FLGS_SUSPENDED_WAIT | ERTS_SSI_FLG_TSE_SLEEPING;
     let mut xflgs = ERTS_SSI_FLGS_SUSPENDED_WAIT;
-    ssi.event.reset();
+    erts_tse_use(ssi.event());
+    erts_tse_reset(ssi.event());
     loop {
         match ssi
             .flags
@@ -351,7 +369,7 @@ pub fn suspend_scheduler_sleep(
         let flgs = sched_set_suspended_sleeptype(ssi);
         if flgs == ERTS_SSI_FLGS_SUSPENDED_WAIT | ERTS_SSI_FLG_TSE_SLEEPING {
             match timeout {
-                None => ssi.event.wait(),
+                None => while erts_tse_wait(ssi.event()) == libc::EINTR {},
                 Some((initial_time, timeout_time)) => {
                     let mut current_time = initial_time;
                     loop {
@@ -367,6 +385,7 @@ pub fn suspend_scheduler_sleep(
                 }
             }
         }
+        erts_tse_return(ssi.event());
     }
 }
 
@@ -441,9 +460,9 @@ fn erts_sched_finish_poke(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
         // Thread progress blocking while poll sleeping: signal both.
         ERTS_SSI_FLGS_SLEEP_TYPE => {
             ssi.erts_check_io_interrupt(true);
-            ssi.event.signal();
+            erts_tse_set(ssi.event());
         }
-        ERTS_SSI_FLG_TSE_SLEEPING => ssi.event.signal(),
+        ERTS_SSI_FLG_TSE_SLEEPING => erts_tse_set(ssi.event()),
         _ => {}
     }
 }
@@ -472,7 +491,8 @@ pub(crate) fn thr_prgr_prep_wait(ssi: &ErtsSchedulerSleepInfo) {
 /// `thr_prgr_wait`.
 pub(crate) fn thr_prgr_wait(ssi: &ErtsSchedulerSleepInfo) {
     let mut xflgs = ERTS_SSI_FLG_SLEEPING;
-    ssi.event.reset();
+    erts_tse_use(ssi.event());
+    erts_tse_reset(ssi.event());
     loop {
         let nflgs = xflgs | ERTS_SSI_FLG_TSE_SLEEPING;
         match ssi
@@ -480,7 +500,7 @@ pub(crate) fn thr_prgr_wait(ssi: &ErtsSchedulerSleepInfo) {
             .compare_exchange(xflgs, nflgs, Ordering::Acquire, Ordering::Acquire)
         {
             Ok(_) => {
-                ssi.event.wait();
+                erts_tse_wait(ssi.event());
                 break;
             }
             Err(aflgs) => {
@@ -491,6 +511,7 @@ pub(crate) fn thr_prgr_wait(ssi: &ErtsSchedulerSleepInfo) {
             }
         }
     }
+    erts_tse_return(ssi.event());
 }
 
 /// `thr_prgr_fin_wait`.

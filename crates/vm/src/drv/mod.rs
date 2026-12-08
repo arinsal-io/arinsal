@@ -13,9 +13,9 @@
 #[macro_use]
 mod export_macro;
 pub mod api;
-mod asyncq;
 pub(crate) mod binary;
 pub mod check_io;
+mod erl_async;
 mod exports;
 mod exports_lib;
 mod ext;
@@ -31,22 +31,18 @@ mod select;
 mod task;
 mod timer;
 
-pub(crate) use asyncq::erts_async_max_threads;
-pub use asyncq::{
-    AsyncReadyClean, erts_async_ready_clean, erts_check_async_ready, erts_init_async,
-    set_async_threads,
+pub(crate) use erl_async::erts_async_max_threads;
+pub use erl_async::{
+    AsyncReadyClean, ERTS_MAX_NO_OF_ASYNC_THREADS, erts_async_ready_clean, erts_check_async_ready,
+    erts_exit_flush_async, erts_get_async_ready_queue, erts_init_async,
+    set_async_thread_stack_size, set_async_threads,
 };
-/// Drain queued async driver calls and join the async workers during runtime exit.
-pub fn flush_async_exit() {
-    asyncq::flush_exit();
-}
 pub(crate) mod mem;
 pub mod termspec;
 mod threads;
 
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
 use arinsal_drv::{errno_id, thr_queue};
-use arinsal_erts_process::ssi;
 pub use msacc::raw::erts_msacc_init_thread;
 pub use timer::PortTimerReceiver;
 mod msacc {
@@ -1100,17 +1096,6 @@ impl Port {
             .or(self.driver.lock.as_ref())
             .expect("port or driver lock")
             .as_ref()
-    }
-
-    /// Reductions at the first task of a batch: `ERTS_PORT_REDS_EXECUTE` plus the
-    /// virtual reductions added before every task (erl_port_task.c:1730, :1851).
-    fn start_task(&self) {
-        self.reds
-            .store(REDS_EXECUTE + CALLBACK_VREDS, Ordering::Release);
-    }
-
-    fn add_reds(&self, reds: i32) {
-        self.reds.fetch_add(reds, Ordering::AcqRel);
     }
 
     /// Port of erl_port_task.c:1282 (erl_drv_consume_timeslice): `true` when the task

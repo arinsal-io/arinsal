@@ -301,8 +301,8 @@ impl Port {
         async_data: *mut c_void,
         async_free: Option<extern "C" fn(*mut c_void)>,
     ) {
-        crate::drv::asyncq::driver_async(
-            self.arc(),
+        crate::drv::erl_async::driver_async(
+            self,
             Some(key),
             invoke as crate::drv::DrvFn1,
             async_data,
@@ -312,7 +312,7 @@ impl Port {
 
     /// `driver_async_port_key(port)` (erl_async.c:518).
     pub fn async_port_key(&self) -> u32 {
-        self.number() as u32
+        crate::drv::erl_async::driver_async_port_key(self)
     }
 
     /// `erl_drv_set_os_pid(port, pid)` (io.c:2965).

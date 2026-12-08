@@ -395,6 +395,9 @@ dependencies = [
 [[package]]
 name = "arinsal_test_child"
 version = "0.0.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "arinsal_thr_progress"

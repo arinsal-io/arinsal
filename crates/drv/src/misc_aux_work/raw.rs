@@ -16,7 +16,7 @@ use arinsal_erts_process::{
 };
 
 use crate::thr_queue::CleanState;
-use crate::thr_queue::raw::{ErtsThrQ, notify_misc_aux_work};
+use crate::thr_queue::raw::{ErtsThrQ, ErtsThrQInit, notify_misc_aux_work};
 
 /// The function pointer in `erts_misc_aux_work_t`.
 pub type ErtsMiscAuxWorkFunction = unsafe fn(*mut c_void);
@@ -51,7 +51,11 @@ pub fn init_misc_aux_work(ssi: &'static [ErtsSchedulerSleepInfo], schedulers: us
         for (tid, ssi) in ssi.iter().enumerate() {
             let queue = queues.add(tid);
             let arg = ptr::from_ref(ssi).cast_mut().cast();
-            queue.write(ErtsThrQ::unlinked(notify_misc_aux_work, arg));
+            queue.write(ErtsThrQ::unlinked(&ErtsThrQInit {
+                arg,
+                notify: Some(notify_misc_aux_work),
+                ..ErtsThrQInit::default()
+            }));
             Pin::new_unchecked(&mut *queue).initialize_marker();
         }
         std::slice::from_raw_parts(queues, ssi.len())

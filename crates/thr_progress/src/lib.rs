@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+pub mod ethread;
 /// Thread-event and later-operation pointer primitives.
 pub mod raw;
 pub use raw::{
@@ -166,63 +167,30 @@ struct UnmanagedWakeupData<'a> {
 }
 
 struct UnmanagedTpd {
-    /// Used by `request_wakeup_unmanaged` (tests and erts unmanaged wait).
-    #[allow(dead_code)]
     progress: Arc<ThrProgress>,
     id: usize,
-    #[allow(dead_code)]
     wakeup_request: [u64; WAKEUP_DATA_SIZE],
 }
 
-/// The process lock waiter fields of `erts_tse_t` (`uflgs`, `uaflgs`, `next`, `prev`).
-/// Every field but `uaflgs` is written under the pix lock of the process waited on.
-// Port of erts/emulator/beam/erl_threads.h (erts_tse_t), OTP-29.1.1.
-#[derive(Debug)]
-#[repr(C)]
-pub struct ErtsProcLockWaiter {
-    /// `uflgs`: the locks this thread still waits for.
-    pub uflgs: AtomicU32,
-    /// `uaflgs`: 1 while the thread waits; the transferring thread clears it.
-    pub uaflgs: AtomicU32,
-    /// Next waiter under the pix lock.
-    pub next: AtomicPtr<ThreadEvent>,
-    /// Previous waiter under the pix lock.
-    pub prev: AtomicPtr<ThreadEvent>,
-}
-
-impl ErtsProcLockWaiter {
-    const fn new() -> Self {
-        Self {
-            uflgs: AtomicU32::new(0),
-            uaflgs: AtomicU32::new(0),
-            next: AtomicPtr::new(std::ptr::null_mut()),
-            prev: AtomicPtr::new(std::ptr::null_mut()),
-        }
-    }
-}
-
-/// The per-thread event erts exposes as `erts_tse_t`.
+/// `ethr_event`: the platform event a thread sleeps on.
+// Port of erts/include/internal/pthread/ethr_event.h (ethr_event), OTP-29.1.1.
 #[derive(Debug)]
 #[cfg(target_os = "macos")]
 #[repr(C)]
-pub struct ThreadEvent {
-    /// `ethr_event`, held inline as in `erts_tse_t`.
+pub struct EthrEvent {
     event: raw::DarwinEvent,
-    /// The process lock waiter fields of `erts_tse_t`.
-    pub waiter: ErtsProcLockWaiter,
 }
 
-/// The per-thread event erts exposes as `erts_tse_t`.
+/// `ethr_event`: the platform event a thread sleeps on.
+// Port of erts/include/internal/pthread/ethr_event.h (ethr_event), OTP-29.1.1.
 #[derive(Debug)]
 #[cfg(not(target_os = "macos"))]
 #[repr(C)]
-pub struct ThreadEvent {
+pub struct EthrEvent {
     event: raw::FutexEvent,
-    /// The process lock waiter fields of `erts_tse_t`.
-    pub waiter: ErtsProcLockWaiter,
 }
 
-impl Default for ThreadEvent {
+impl Default for EthrEvent {
     fn default() -> Self {
         Self::new()
     }
@@ -241,21 +209,19 @@ pub enum WaitResult {
     Interrupted,
 }
 
-impl ThreadEvent {
+impl EthrEvent {
     /// Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         #[cfg(target_os = "macos")]
         {
             Self {
                 event: raw::DarwinEvent::new(),
-                waiter: ErtsProcLockWaiter::new(),
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
             Self {
                 event: raw::FutexEvent::new(),
-                waiter: ErtsProcLockWaiter::new(),
             }
         }
     }
@@ -293,6 +259,11 @@ impl ThreadEvent {
         self.event().wait();
     }
 
+    /// Port of `ethr_event_swait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
+    pub fn swait(&self, spincount: i32) {
+        self.event().swait(spincount);
+    }
+
     /// Port of `ethr_event_twait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
     /// Returns [`WaitResult::Signaled`] (`0`), [`WaitResult::TimedOut`] (`ETIMEDOUT`), or
     /// [`WaitResult::Interrupted`] (`EINTR`); the event stays set.
@@ -314,7 +285,7 @@ pub struct ThrProgress {
 struct Misc {
     lflgs: AtomicU32,
     block_count: AtomicU32,
-    blocker_event: AtomicPtr<ThreadEvent>,
+    blocker_event: AtomicPtr<ethread::ErtsTse>,
     pref_wakeup_used: AtomicU32,
     managed_count: AtomicU32,
     managed_id: AtomicU32,
@@ -581,7 +552,7 @@ impl ThrProgress {
         mb_after_write();
         if block_count == 0 {
             if let Some(event) = raw::blocker_event_load(&misc.blocker_event) {
-                raw::erts_tse_set(event);
+                ethread::erts_tse_set(event);
             }
             return true;
         }
@@ -946,7 +917,6 @@ fn request_wakeup_managed(tpd: &mut ThrPrgrData, mut value: u64) {
 }
 
 // Port of erl_thr_progress.c:1172 (request_wakeup_unmanaged), OTP-29.1.1.
-#[cfg(test)]
 fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
     let progress = Arc::clone(&tpd.progress);
     if progress.has_reached_wakeup(value) {
@@ -971,6 +941,24 @@ fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
     } else {
         tpd.wakeup_request[wix] = value;
     }
+}
+
+/// Wake the calling registered thread through its callbacks once thread progress reaches
+/// `value`.
+// Port of erts/emulator/beam/erl_thr_progress.c:1214 (erts_thr_progress_wakeup), OTP-29.1.1.
+pub fn erts_thr_progress_wakeup(value: u64) {
+    if let Some(managed) = TPD.with(|tpd| tpd.borrow().clone()) {
+        request_wakeup_managed(&mut managed.0.borrow_mut(), value);
+        return;
+    }
+    UNMANAGED_TPD.with(|tpd| {
+        request_wakeup_unmanaged(
+            tpd.borrow_mut()
+                .as_mut()
+                .expect("erts_thr_progress_wakeup on a registered thread"),
+            value,
+        );
+    });
 }
 
 // Port of erl_thr_progress.c:1337 (thr_progress_block), OTP-29.1.1.
@@ -1003,8 +991,8 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
         }
     }
     // Port of erl_thr_progress.c:1361-1377: `erts_tse_fetch`, publish `blocker_event`, wait.
-    let event = raw::erts_tse_fetch();
-    raw::erts_tse_reset(event);
+    let event = ethread::erts_tse_fetch();
+    ethread::erts_tse_reset(event);
     raw::blocker_event_store(&misc.blocker_event, event);
     if managed {
         misc.block_count.fetch_sub(1, Ordering::Relaxed);
@@ -1015,8 +1003,8 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
         & !BC_FLG_NOT_BLOCKING;
     mb_after_write();
     while bc != 0 {
-        raw::erts_tse_wait(event);
-        raw::erts_tse_reset(event);
+        ethread::erts_tse_wait(event);
+        ethread::erts_tse_reset(event);
         bc = misc.block_count.load(Ordering::Acquire);
     }
 }
@@ -1075,7 +1063,7 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
         }
     }
     if let Some(event) = event {
-        raw::erts_tse_return(event);
+        ethread::erts_tse_return(event);
     }
 }
 
@@ -1551,7 +1539,7 @@ mod tests {
     }
 
     pub(super) struct Probe {
-        pub(super) event: ThreadEvent,
+        pub(super) event: EthrEvent,
         pub(super) waiting: std::sync::mpsc::Sender<()>,
     }
 
@@ -1562,7 +1550,7 @@ mod tests {
         let progress = progress(2);
         let (waiting, wait) = std::sync::mpsc::channel();
         let probe = Box::leak(Box::new(Probe {
-            event: ThreadEvent::new(),
+            event: EthrEvent::new(),
             waiting,
         }));
         std::thread::scope(|scope| {
@@ -1587,7 +1575,7 @@ mod tests {
         erts_thr_progress_pre_init();
         let (waiting, wait) = std::sync::mpsc::channel();
         let probe = Box::leak(Box::new(Probe {
-            event: ThreadEvent::new(),
+            event: EthrEvent::new(),
             waiting,
         }));
         std::thread::scope(|scope| {
@@ -2162,6 +2150,8 @@ mod tests {
 
     #[test]
     fn block_waits_for_managed_threads_at_their_progress_point() {
+        // `ethr_init`: the blocker fetches its tse through `ethr_ts_event_key__`.
+        crate::ethread::ethr_ts_event_key_create();
         let progress = progress(2);
         let stop = Arc::new(AtomicBool::new(false));
         let passes = Arc::new(AtomicU64::new(0));
@@ -2195,6 +2185,8 @@ mod tests {
     /// `wakeup` callback signals, so thr_progress_unblock wakes it.
     #[test]
     fn blocked_aux_thread_wakes_on_unblock() {
+        // `ethr_init`: the blocker fetches its tse through `ethr_ts_event_key__`.
+        crate::ethread::ethr_ts_event_key_create();
         let progress = Arc::new(ThrProgress::new(1));
         let stop = AtomicBool::new(false);
         let passes = AtomicU64::new(0);

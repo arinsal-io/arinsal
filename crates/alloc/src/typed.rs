@@ -162,6 +162,10 @@ impl ErtsAlcType {
     pub const DRV_CMD_DATA: Self = Self::named("DRV_CMD_DATA");
     /// `ErlDrvThreadOpts` (`ERTS_ALC_T_DRV_THR_OPTS`).
     pub const DRV_THR_OPTS: Self = Self::named("DRV_THR_OPTS");
+    /// `ErtsAsync` driver async jobs (`ERTS_ALC_T_ASYNC`).
+    pub const ASYNC: Self = Self::named("ASYNC");
+    /// The permanent `ErtsAsyncData` of erl_async.c (`ERTS_ALC_T_ASYNC_DATA`).
+    pub const ASYNC_DATA: Self = Self::named("ASYNC_DATA");
     /// `struct ErlDrvTid_` (`ERTS_ALC_T_DRV_TID`).
     pub const DRV_TID: Self = Self::named("DRV_TID");
     /// `ErlDrvMutex` (`ERTS_ALC_T_DRV_MTX`).
@@ -200,6 +204,8 @@ impl ErtsAlcType {
     pub const DCTRL_BUF: Self = Self::named("DCTRL_BUF");
     /// Short-lived scratch (`ERTS_ALC_T_TMP`), the temporary allocator.
     pub const TMP: Self = Self::named("TMP");
+    /// `ERTS_ALC_T_TEST`.
+    pub const TEST: Self = Self::named("TEST");
     /// Map BIF work arrays and continuation state (`ERTS_ALC_T_MAP_TRAP`).
     pub const MAP_TRAP: Self = Self::named("MAP_TRAP");
     /// `phash2` trapping unaligned binary scratch buffers (`ERTS_ALC_T_PHASH2_TRAP`).
@@ -267,6 +273,8 @@ impl ErtsAlcType {
     pub const DB_NTAB_ENT: Self = Self::named("DB_NTAB_ENT");
     /// Word-sized magic indirections (`ERTS_ALC_T_MINDIRECTION`), served by fix_alloc.
     pub const MINDIRECTION: Self = Self::named("MINDIRECTION");
+    /// Thread-queue elements of queues whose objects are not short-lived (`ERTS_ALC_T_THR_Q_EL`).
+    pub const THR_Q_EL: Self = Self::named("THR_Q_EL");
     /// Scheduler-preferred short-lived thread-queue elements (`ERTS_ALC_T_THR_Q_EL_SL`).
     pub const THR_Q_EL_SL: Self = Self::named("THR_Q_EL_SL");
     /// The two-pointer work record published to a misc auxiliary queue.
@@ -2054,7 +2062,7 @@ const ALLOCATOR_CHARS: [char; ALLOCATOR_NAMES.len()] =
     ['T', 'S', 'D', 'L', 'H', 'E', 'F', 'I', 'B', 'R', 'Z'];
 
 // Port of erl_alloc.c (handle_au_arg), OTP-29.1.1.
-fn apply_allocator_start_option(
+pub(crate) fn apply_allocator_start_option(
     spec: &mut crate::allocator::AllocatorSpec,
     switch: &str,
     value: &str,
@@ -2113,7 +2121,8 @@ fn apply_allocator_start_option(
         }
         "acnl" if util.cpool.is_some() => util.acnl = amount().unwrap_or(util.acnl),
         "acfml" if util.cpool.is_some() => util.acfml = amount().unwrap_or(util.acfml),
-        "as" if util.cpool.is_some() => {
+        // erl_alloc.c (handle_au_arg) sets the strategy whatever the pool setting.
+        "as" => {
             let strategy = match value {
                 "bf" => Strategy::BestFit,
                 "aobf" => Strategy::AddressOrderBestFit,
@@ -2227,9 +2236,7 @@ fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
         },
     );
     crate::raw::apply_sys_alloc_opts(parsed.trim_threshold, parsed.top_pad);
-    // Port of erl_alloc_util.c (erts_alcu_init, erts_alcu_start), OTP-29.1.1.
-    // Each default pool index names one sentinel shared by its scheduler-local instances.
-    let pools = ALLOCATOR_CHARS.map(|_| CarrierPool::new());
+    crate::alloc_util::erts_alcu_init_cpools();
     for spec in parsed.specs {
         if !spec.enabled {
             // Port of erl_alloc.c:885-894 (`set_au_allocator` disabled branch):
@@ -2256,8 +2263,14 @@ fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
                 thr_spec,
             },
         );
-        let pool_index = spec.options.cpool.map_or(index, |cp| {
-            ALLOCATOR_CHARS.iter().position(|&name| name == cp).unwrap()
+        // `init->cp` of the `+M<S>cp` switch (erl_alloc.c, handle_au_arg): the pool of the
+        // allocator a letter names, `@` the common pool.
+        let cp = spec.options.cpool.map_or(spec.alloc_no, |cp| match cp {
+            '@' => crate::alloc_util::ERTS_ALC_COMMON_CPOOL_IX,
+            _ => {
+                crate::allocator::ERTS_ALC_A_TEMPORARY
+                    + ALLOCATOR_CHARS.iter().position(|&name| name == cp).unwrap()
+            }
         });
         let allocators = ThreadSpecificAllocators::new_with_pool(
             count,
@@ -2266,7 +2279,7 @@ fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
             spec.global_strategy,
             spec.options,
             spec.name,
-            std::sync::Arc::clone(&pools[pool_index]),
+            CarrierPool::of(cp),
         );
         crate::raw::start_allocator_entry(index, allocators);
     }
@@ -2674,12 +2687,22 @@ pub fn nif_realloc(ptr: *mut u8, bytes: usize) -> *mut u8 {
     if ptr.is_null() {
         return nif_alloc(bytes);
     }
-    let Ok(allocators) = allocator_dispatch(ErtsAlcType::NIF) else {
+    erts_realloc_fnf(ErtsAlcType::NIF, ptr, bytes)
+}
+
+/// `erts_realloc_fnf(allocation_type, ptr, bytes)` of a live block: the moved block, or null.
+// Port of erts/emulator/beam/erl_alloc.h (erts_realloc_fnf), OTP-29.1.1.
+pub(crate) fn erts_realloc_fnf(
+    allocation_type: ErtsAlcType,
+    ptr: *mut u8,
+    bytes: usize,
+) -> *mut u8 {
+    let Ok(allocators) = allocator_dispatch(allocation_type) else {
         return std::ptr::null_mut();
     };
     match allocators {
         AllocatorDispatch::AllocUtil(allocators) => {
-            match allocators.realloc_with_ptr_for(ErtsAlcType::NIF, driver_handle(ptr), bytes) {
+            match allocators.realloc_with_ptr_for(allocation_type, driver_handle(ptr), bytes) {
                 Ok((_, base)) => base.cast::<u8>(),
                 Err(_) => std::ptr::null_mut(),
             }

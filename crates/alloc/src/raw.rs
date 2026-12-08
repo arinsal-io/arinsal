@@ -188,6 +188,11 @@ pub(crate) fn write_block_alloc_tag(payload: *mut u64, tag: crate::alloc_util::A
 #[repr(C, align(128))]
 pub(crate) struct Allctr {
     pub(crate) ix: usize,
+    /// `allctr->thread_safe`: users other than the owner take `mutex` (`ts` of
+    /// `erts_alcu_start`).
+    pub(crate) thread_safe: bool,
+    /// `allctr->mutex`, taken around every operation on a thread-safe instance.
+    pub(crate) mutex: parking_lot::Mutex<()>,
     pub(crate) tail: DdTail,
     pub(crate) cpool_stat: CpoolStat,
     /// `allctr->try_set_dyn_param` and `allctr->sbc_threshold` are shared with the BIF.
@@ -203,12 +208,15 @@ unsafe impl Sync for Allctr {}
 impl Allctr {
     pub(crate) fn new(
         ix: usize,
+        thread_safe: bool,
         sbc_threshold: usize,
         try_set_dyn_sbct: fn(&AtomicUsize, usize) -> bool,
         state: AllctrState,
     ) -> Self {
         Self {
             ix,
+            thread_safe,
+            mutex: parking_lot::Mutex::new(()),
             tail: DdTail::new(),
             cpool_stat: CpoolStat::default(),
             try_set_dyn_sbct,
@@ -270,6 +278,39 @@ pub(crate) fn with_allctr_carrier<R>(
     // live carrier of that instance.
     let (state, crr) = unsafe { (&mut *allctr.state.get(), CarrierRef::at(crr)) };
     f(state, crr)
+}
+
+/// Runs `f` on the state of the `Allctr_t *` at `owner` under `allctr->mutex` when the
+/// instance is thread safe, as `erts_alcu_alloc_ts` and its siblings do.
+pub(crate) fn with_allctr_ts<R>(
+    owner: usize,
+    f: impl FnOnce(&mut crate::alloc_util::AllctrState) -> R,
+) -> R {
+    let allctr = carrier_allctr(owner);
+    let _lock = allctr.thread_safe.then(|| allctr.mutex.lock());
+    // SAFETY: a thread-safe instance is only touched under its mutex, held above; any other
+    // instance is touched only by its owner, the caller.
+    f(unsafe { &mut *allctr.state.get() })
+}
+
+/// The `Allctr_t` that [`std::sync::Arc::into_raw`] gave the address `owner` of, as
+/// `erts_alc_test` op `0xf04` takes back the allocator op `0xf03` started.
+pub(crate) fn allctr_from_raw(owner: usize) -> std::sync::Arc<Allctr> {
+    // SAFETY: `owner` came from `Arc::into_raw` of an `Allctr` (op 0xf03), and op 0xf04 is
+    // its one release.
+    unsafe { std::sync::Arc::from_raw(std::ptr::with_exposed_provenance::<Allctr>(owner)) }
+}
+
+/// `allctr->thread_safe` of the `Allctr_t *` at `owner`.
+#[inline(always)]
+pub(crate) fn allctr_thread_safe(owner: usize) -> bool {
+    carrier_allctr(owner).thread_safe
+}
+
+/// `allctr->mutex` of the `Allctr_t *` at `owner`.
+#[inline(always)]
+pub(crate) fn allctr_mutex(owner: usize) -> &'static parking_lot::Mutex<()> {
+    &carrier_allctr(owner).mutex
 }
 
 /// Statistics held at `allctr->cpool.stat`.

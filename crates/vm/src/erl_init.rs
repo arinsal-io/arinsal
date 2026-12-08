@@ -86,7 +86,7 @@ pub(crate) fn erts_flush_exit() -> ! {
     use std::io::Write;
 
     arinsal_nif::erts_nif_execute_on_halt();
-    crate::drv::flush_async_exit();
+    crate::drv::erts_exit_flush_async();
     let scheduler =
         crate::erl_process::erts_scheduler_if_started().expect("an orderly halt has a scheduler");
     crate::natives::nif::erts_nif_wait_calls(scheduler.dirty_nif_halt_info());

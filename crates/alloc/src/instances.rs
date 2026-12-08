@@ -12,7 +12,7 @@ use arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout;
 use arinsal_erts_process::erts_alloc_notify_delayed_dealloc;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 #[path = "raw/instances.rs"]
 mod raw;
@@ -356,10 +356,6 @@ unsafe impl Sync for OwnerCell {}
 /// An allocator instance with its owner lock.
 #[repr(C, align(128))]
 struct Slot {
-    lock: parking_lot::Mutex<()>,
-    /// `allctr->thread_safe`: false for scheduler-owned instances (`1..=scheduler_instances`),
-    /// true for instance 0, dirty instances, and non-thread-specific allocators.
-    thread_safe: bool,
     /// `ERTS_ALC_IS_CPOOL_ENABLED(allctr)`: immutable after instance creation.
     cpool_enabled: bool,
     allctr: usize,
@@ -367,6 +363,18 @@ struct Slot {
 }
 
 impl Slot {
+    /// `allctr->thread_safe`: false for scheduler-owned instances (`1..=scheduler_instances`),
+    /// true for instance 0, dirty instances, and non-thread-specific allocators.
+    #[inline(always)]
+    fn thread_safe(&self) -> bool {
+        crate::raw::allctr_thread_safe(self.allctr)
+    }
+
+    /// `allctr->mutex`.
+    #[inline(always)]
+    fn lock(&self) -> &'static parking_lot::Mutex<()> {
+        crate::raw::allctr_mutex(self.allctr)
+    }
     #[inline(always)]
     fn dd_tail(&self) -> &'static DdTail {
         crate::raw::allctr_delayed(self.allctr).1
@@ -383,7 +391,7 @@ impl Slot {
     #[allow(unsafe_code)]
     #[inline(always)]
     fn lock_instance(&self) -> InstanceGuard<'_> {
-        if !self.thread_safe {
+        if !self.thread_safe() {
             // SAFETY: `thread_safe == false` only on scheduler-owned instances, and the caller
             // is the registered owner (verified below in debug builds).
             let state = unsafe { &mut *self.state.0.get() };
@@ -394,7 +402,7 @@ impl Slot {
             );
             InstanceGuard { state, _lock: None }
         } else {
-            let lock = self.lock.lock();
+            let lock = self.lock().lock();
             // SAFETY: the instance lock is held, and every other access to a locked instance
             // takes it first.
             let state = unsafe { &mut *self.state.0.get() };
@@ -507,7 +515,7 @@ pub struct ThreadSpecificAllocators {
     /// Instances `1..=scheduler_instances` belong to scheduler threads and take no lock.
     scheduler_instances: usize,
     /// The carrier pool of the scheduler instances (`allctr->cpool.sentinel`).
-    cpool: Arc<CarrierPool>,
+    cpool: &'static CarrierPool,
     thread_specific: bool,
     /// `set_au_allocator`: temp_alloc uses the thread-specific free entry.
     thread_specific_free: bool,
@@ -552,6 +560,8 @@ impl ThreadSpecificAllocators {
 
     /// Like [`ThreadSpecificAllocators::new_for_type`], with a separate strategy for instance 0.
     /// Thread-safe temporary allocators use goodfit when the configured strategy is afit.
+    /// An allocator started after `erts_alloc_init` shares the test pool, as the allocators of
+    /// `erts_alc_test` op `0xf03` (`START_ALC`) do.
     pub fn new_with_global(
         instance_count: usize,
         thread_specific: bool,
@@ -567,7 +577,7 @@ impl ThreadSpecificAllocators {
             global_strategy,
             options,
             allocation_type,
-            CarrierPool::new(),
+            CarrierPool::of(crate::alloc_util::ERTS_ALC_TEST_CPOOL_IX),
         )
     }
 
@@ -583,7 +593,7 @@ impl ThreadSpecificAllocators {
         global_strategy: Strategy,
         options: AllocUtilOptions,
         allocation_type: &'static str,
-        cpool: Arc<CarrierPool>,
+        cpool: &'static CarrierPool,
     ) -> Self {
         let count = instance_count.max(1);
         // Port of erl_alloc.c (set_default_temp_alloc_opts, set_au_allocator), OTP-29.1.1.
@@ -618,7 +628,8 @@ impl ThreadSpecificAllocators {
                     options,
                     allocation_type,
                     instance,
-                    (pooled && !thread_specific_free).then(|| Arc::clone(&cpool)),
+                    !pooled,
+                    (pooled && !thread_specific_free).then_some(cpool),
                 );
                 allocator.set_mseg_scheduler_specific(thread_specific);
                 // Port of the `ix != 0 || init->mmbc0` condition in `erts_alcu_start`,
@@ -642,8 +653,6 @@ impl ThreadSpecificAllocators {
                     let cpool_enabled = allocator.cpool_enabled();
                     let ddq = DdHead::new(allocator.dd_tail());
                     Slot {
-                        lock: parking_lot::Mutex::new(()),
-                        thread_safe: !(1..=scheduler_instances).contains(&instance),
                         cpool_enabled,
                         allctr,
                         state: OwnerCell(UnsafeCell::new(Instance {
@@ -684,21 +693,21 @@ impl ThreadSpecificAllocators {
     /// `allctr->cpool.sentinel`: the carrier pool the scheduler instances abandon carriers to
     /// and fetch them from, shared with every allocator started on it.
     // Port of erts/emulator/beam/erl_alloc_util.h (Allctr_t.cpool.sentinel), OTP-29.1.1.
-    pub fn cpool(&self) -> &Arc<CarrierPool> {
-        &self.cpool
+    pub fn cpool(&self) -> &'static CarrierPool {
+        self.cpool
     }
 
     /// `allctr->thread_safe` of instance `ix`: false for a scheduler instance, which its owner
     /// uses without taking `allctr->mutex`.
     // Port of erts/emulator/beam/erl_alloc_util.h (Allctr_t.thread_safe), OTP-29.1.1.
     pub fn thread_safe(&self, ix: usize) -> bool {
-        self.instances[ix].thread_safe
+        self.instances[ix].thread_safe()
     }
 
     /// `allctr->mutex` of instance `ix`, taken by every user of a thread-safe instance.
     // Port of erts/emulator/beam/erl_alloc_util.h (Allctr_t.mutex), OTP-29.1.1.
     pub fn mutex(&self, ix: usize) -> &parking_lot::Mutex<()> {
-        &self.instances[ix].lock
+        self.instances[ix].lock()
     }
 
     /// Whether this allocator owns scheduler-local instances (`ai->thr_spec`).
@@ -726,7 +735,7 @@ impl ThreadSpecificAllocators {
     ) -> bool {
         let slot = &self.instances[instance];
         let mut guard = slot.lock_instance();
-        f(&mut guard.allocator, slot.thread_safe)
+        f(&mut guard.allocator, slot.thread_safe())
     }
 
     /// Whether this allocator uses delayed deallocations (`tspec->enabled && tspec->dd` in

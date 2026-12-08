@@ -20,7 +20,7 @@ use crate::run_queue::raw::{
     erts_get_migration_paths, erts_get_migration_paths_managed, migration_paths, runq_from_ptr,
 };
 use crate::run_queue::{ErtsRunQueue, RqHold, normal_run_queues, runq};
-use crate::thr_progress::ThreadEvent;
+use crate::thr_progress::EthrEvent;
 use raw::{BalanceArray, sort_run_queue_compare};
 
 // Port of erts/emulator/beam/erl_process.c:304-350 (`balance_info`, `no_empty_run_queues`,
@@ -31,7 +31,7 @@ static NO_WAITING_SCHEDS: AtomicUsize = AtomicUsize::new(0);
 static ERTS_NO_RUN_QUEUES: AtomicUsize = AtomicUsize::new(0);
 static RUNQ_SUPERVISION_INTERVAL: AtomicU64 = AtomicU64::new(0);
 static RUNQ_SUPERVISOR_SLEEPING: AtomicBool = AtomicBool::new(false);
-static RUNQ_SUPERVISION_EVENT: OnceLock<ThreadEvent> = OnceLock::new();
+static RUNQ_SUPERVISION_EVENT: EthrEvent = EthrEvent::new();
 
 #[inline(always)]
 fn balance_info() -> &'static BalanceInfo {
@@ -91,7 +91,8 @@ pub(super) fn runq_supervision_interval() -> u64 {
 // Port of erts/emulator/beam/erl_process.c (erts_start_schedulers), OTP-29.1.1.
 pub(super) fn init_runq_supervision() {
     RUNQ_SUPERVISOR_SLEEPING.store(false, Ordering::Relaxed);
-    RUNQ_SUPERVISION_EVENT.get_or_init(ThreadEvent::new);
+    // `ethr_event_init(&runq_supervision_event)`.
+    RUNQ_SUPERVISION_EVENT.reset();
 }
 
 // Port of erts/emulator/beam/erl_process.h:128-132, OTP-29.1.1.
@@ -343,7 +344,7 @@ impl ErtsRunQueue {
             } else {
                 NO_EMPTY_RUN_QUEUES.fetch_add(1, Ordering::SeqCst);
                 if RUNQ_SUPERVISOR_SLEEPING.load(Ordering::Relaxed) {
-                    RUNQ_SUPERVISION_EVENT.get().unwrap().signal();
+                    RUNQ_SUPERVISION_EVENT.signal();
                 }
             }
         }
@@ -363,7 +364,7 @@ impl ErtsRunQueue {
             } else {
                 let no = NO_EMPTY_RUN_QUEUES.fetch_sub(1, Ordering::SeqCst) - 1;
                 if no > 0 && RUNQ_SUPERVISOR_SLEEPING.load(Ordering::Relaxed) {
-                    RUNQ_SUPERVISION_EVENT.get().unwrap().signal();
+                    RUNQ_SUPERVISION_EVENT.signal();
                 }
             }
         }
@@ -695,7 +696,7 @@ pub(crate) fn no_runqs_to_supervise() -> usize {
 /// `runq_supervision_event`, look again, wait. Returns the run queues to supervise.
 // Port of erts/emulator/beam/erl_process.c:5766-5779 (runq_supervisor), OTP-29.1.1.
 pub(crate) fn runq_supervisor_wait() -> usize {
-    let event = RUNQ_SUPERVISION_EVENT.get().unwrap();
+    let event = &RUNQ_SUPERVISION_EVENT;
     RUNQ_SUPERVISOR_SLEEPING.store(true, Ordering::Relaxed);
     loop {
         event.reset();
@@ -1762,6 +1763,9 @@ mod tests {
         assert!(runq_got_work_to_execute_flags(FLG_HALTING | FLG_MISC_OP));
 
         crate::boot::early_init(4, 1).expect("early_init");
+        // erl_init.c:1220 (erl_start): check_io before erts_thr_progress_init counts its
+        // poll threads.
+        crate::drv::check_io::erts_init_check_io(true);
         let _scheduler = crate::Scheduler::build(
             crate::Config {
                 workers: 4,

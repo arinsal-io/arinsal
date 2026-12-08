@@ -16,6 +16,7 @@ use crate::ddq::{DdStatus, DdTail};
 pub use alcu_test::{erts_alcu_test, erts_aoffalc_test};
 pub use cpool::CarrierPool;
 pub(crate) use cpool::{CpoolStat, get_used_allctr_cpool, homecoming_carrier};
+pub(crate) use cpool::{ERTS_ALC_COMMON_CPOOL_IX, ERTS_ALC_TEST_CPOOL_IX, erts_alcu_init_cpools};
 use cpool::{carrier_list_link, carrier_list_relink, carrier_list_unlink};
 
 /// Multiplicative hasher for the integer keys of the allocator model; SipHash dominated the hot path.
@@ -1271,9 +1272,9 @@ pub struct AllctrState {
     link_free_block: UpdateFreeBlock,
     unlink_free_block: fn(&mut AllctrState, usize),
     strategy: Strategy,
-    /// `allctr->cpool.sentinel`: the carrier pool, present when the pool is enabled for this
-    /// instance (`ERTS_ALC_IS_CPOOL_ENABLED`).
-    cpool: Option<Arc<CarrierPool>>,
+    /// `allctr->cpool.sentinel`: `&firstfit_carrier_pools[cp]` when the pool is enabled for this
+    /// instance (`ERTS_ALC_IS_CPOOL_ENABLED`), and the test pool on every `test_alloc` instance.
+    cpool: Option<&'static CarrierPool>,
     /// `allctr->cpool.pooled_tree`.
     pooled_tree: Cell<usize>,
     /// `allctr->cpool.dc_list`: empty carriers waiting for thread progress before release.
@@ -1331,7 +1332,7 @@ impl AllocUtil {
         options: AllocUtilOptions,
         allocation_type: &'static str,
     ) -> Self {
-        Self::new_for_instance(strategy, options, allocation_type, 0, None)
+        Self::new_for_instance(strategy, options, allocation_type, 0, false, None)
     }
 
     pub(crate) fn new_for_instance(
@@ -1339,10 +1340,12 @@ impl AllocUtil {
         options: AllocUtilOptions,
         allocation_type: &'static str,
         instance_index: usize,
-        cpool: Option<Arc<CarrierPool>>,
+        thread_safe: bool,
+        cpool: Option<&'static CarrierPool>,
     ) -> Self {
         let allctr = Arc::new(crate::raw::Allctr::new(
             instance_index,
+            thread_safe,
             options.sbct,
             if strategy == Strategy::GoodFit {
                 gfalc_try_set_dyn_sbct
@@ -1355,6 +1358,19 @@ impl AllocUtil {
         Arc::as_ptr(&allctr).expose_provenance();
         Self {
             allctr,
+            access: AllctrAccess(()),
+        }
+    }
+
+    /// Hands the instance over as its `Allctr_t *` (`erts_alc_test` op `0xf03`).
+    pub(crate) fn into_raw(self) -> usize {
+        std::sync::Arc::into_raw(self.allctr).expose_provenance()
+    }
+
+    /// Takes back an instance [`AllocUtil::into_raw`] handed over (`erts_alc_test` op `0xf04`).
+    pub(crate) fn from_raw(owner: usize) -> Self {
+        Self {
+            allctr: crate::raw::allctr_from_raw(owner),
             access: AllctrAccess(()),
         }
     }
@@ -1583,7 +1599,7 @@ impl AllctrState {
         strategy: Strategy,
         mut options: AllocUtilOptions,
         allocation_type: &'static str,
-        cpool: Option<Arc<CarrierPool>>,
+        cpool: Option<&'static CarrierPool>,
     ) -> Self {
         // Port of the `!init->ts && init->acul && init->acnl && init->cp >= 0` test of
         // erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: the caller passes a pool only to the
@@ -1625,7 +1641,13 @@ impl AllctrState {
                 .position(|&name| name == allocation_type)
                 .unwrap_or(ALLOCATOR_COUNT - 1),
             abandon: enabled,
-            cpool: cpool.filter(|_| enabled),
+            // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: the invasive tests use
+            // the test pool whether or not the pool is enabled for `test_alloc`.
+            cpool: if allocation_type == "test_alloc" {
+                Some(CarrierPool::of(cpool::ERTS_ALC_TEST_CPOOL_IX))
+            } else {
+                cpool.filter(|_| enabled)
+            },
             pooled_tree: Cell::new(0),
             dc_list: CarrierList::default(),
             cpool_stat: CarrierPoolStats::default(),
@@ -2142,11 +2164,8 @@ impl AllctrState {
         exiting: bool,
         scan_carrier: &mut impl FnMut(usize, usize, CarrierRef) -> usize,
     ) {
-        let Some(pool) = self.cpool.as_ref() else {
-            cursor.current_op = Some(BlockscanOp::SweepCpool);
-            cursor.next_op = Some(BlockscanOp::SweepMbcs);
-            return;
-        };
+        // Only a cursor of an instance with the pool enabled starts with this op.
+        let pool = self.pool();
         let owner = self.owner_address();
         if cursor.current_op != Some(BlockscanOp::SweepCpool) {
             let dummy = cursor.dummy_carrier();
@@ -2684,7 +2703,7 @@ impl AllctrState {
     /// Resizes a block in the branch order of `do_erts_alcu_realloc`, then returns the resized
     /// payload address encoded by its block header.
     // Port of erts/emulator/beam/erl_alloc_util.c (`do_erts_alcu_realloc`), OTP-29.1.1.
-    fn realloc(
+    pub(crate) fn realloc(
         &mut self,
         allocation: Allocation,
         size: usize,
@@ -3187,7 +3206,7 @@ impl AllctrState {
             },
             // Port of info_cpool, erl_alloc_util.c, OTP-29.1.1: only an instance with the pool
             // enabled reports it, with its own statistics and call counters.
-            mbcs_pool: self.cpool.as_ref().map(|_| {
+            mbcs_pool: self.cpool_enabled().then(|| {
                 let (carriers, carriers_size, blocks, blocks_size) =
                     crate::raw::allctr_cpool_stat(self.owner_address()).read_stat();
                 CarrierPoolStats {

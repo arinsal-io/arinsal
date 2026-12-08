@@ -1,0 +1,17 @@
+# case	erl	arinsal	erl_seconds
+backtrace_depth	ok	ok	0.000
+badmatch	ok	ok	0.000
+change_exception_class	ok	ok	0.000
+error_3	ok	ok	0.000
+error_info	ok	failed	0.108
+exception_with_heap_frag	ok	ok	0.002
+gunilla	ok	ok	0.000
+line_numbers	failed	failed	0.000
+nested_stacktrace	ok	ok	0.000
+nil_arith	ok	ok	0.001
+no_line_numbers	ok	ok	0.042
+pending_errors	ok	ok	0.004
+per	ok	ok	0.000
+raise	ok	ok	0.000
+stacktrace	ok	ok	0.000
+top_of_stacktrace	ok	ok	0.001

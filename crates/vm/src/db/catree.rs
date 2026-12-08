@@ -1823,14 +1823,15 @@ mod tests {
 
     #[test]
     fn split_empty_base_uses_tree_shape_not_item_count() {
-        let _registration = crate::nif_test_support::register_ets_test_thread();
-        let common = catree_common();
-        let mut tree = CATree::new(&common);
-        let key = Term::small(0).unwrap();
-        tree.adjust_contention(&common, key, 30_000);
-        assert_eq!(tree.stats().0, 1);
-        assert!(tree.validate(&common));
-        tree.free_suffix(&common);
+        crate::nif_test_support::run_on_normal_scheduler(|| {
+            let common = catree_common();
+            let mut tree = CATree::new(&common);
+            let key = Term::small(0).unwrap();
+            tree.adjust_contention(&common, key, 30_000);
+            assert_eq!(tree.stats().0, 1);
+            assert!(tree.validate(&common));
+            tree.free_suffix(&common);
+        });
     }
 
     #[test]

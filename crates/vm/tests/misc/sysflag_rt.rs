@@ -383,6 +383,28 @@ fn sysflag_rt_system_flag_request_limit_and_async_pool_match_otp() {
     similar_asserts::assert_eq!(actual, expected);
 }
 
+/// erl_async.c (erts_init_async, async_thread_init): `+A` async threads with a `+a` stack,
+/// each counted in microstate accounting as `{async, no}` with the zero-based `no` of its
+/// initialization.
+#[test]
+fn sysflag_rt_async_threads_and_their_msacc_ids_match_otp() {
+    let flags = ["+A", "4", "+a", "32"];
+    let Ok(reference) = RefErl::start_with_erl_args(&flags) else {
+        eprintln!("erl unavailable; skipping async thread differential test");
+        return;
+    };
+    let expr = r#"begin
+        erlang:system_flag(microstate_accounting, true),
+        Stats = erlang:statistics(microstate_accounting),
+        erlang:system_flag(microstate_accounting, false),
+        {erlang:system_info(thread_pool_size),
+         lists:sort([Id || #{type := async, id := Id} <- Stats])}
+    end"#;
+    let expected = reference.eval(expr).expect("evaluate OTP async threads");
+    let actual = crate::common::peer_eval(&flags, &[], expr);
+    similar_asserts::assert_eq!(actual, expected);
+}
+
 #[test]
 fn sysflag_rt_cpu_topology_and_system_info_match_otp() {
     compare("topology");

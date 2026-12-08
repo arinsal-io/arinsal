@@ -121,6 +121,9 @@ use crate::Process;
 use arinsal_alloc::ethread::{ETHR_THR_NAME_MAX, ErtsTid, EthrThrOpts, ethr_thr_create};
 use arinsal_term::ptab::PtabIdRing;
 use arinsal_term::{Term, atoms, message::sigtag};
+use arinsal_thr_progress::ethread::{
+    erts_tse_fetch, erts_tse_prepare_timed, erts_tse_return, erts_tse_wait,
+};
 pub use proc_list::{
     ErtsProcList, ErtsProcListEntry, ErtsProcListU, PortProcList, PortProcListEntry, ProcListP,
     ProcPtr as ErtsProcPtr, erts_proclist_create, erts_proclist_pid, erts_proclist_same,
@@ -1459,10 +1462,6 @@ pub enum DirtySignals {
 pub struct Config {
     /// Number of worker threads; defaults to available parallelism minus two.
     pub workers: usize,
-    /// Managed threads started by the VM in addition to the schedulers and aux thread.
-    pub additional_managed_threads: usize,
-    /// Unmanaged thread-progress registrations in addition to dirty schedulers.
-    pub additional_unmanaged_threads: usize,
     /// Maximum live processes, bounded by the pid index representation.
     pub max_processes: u32,
     /// Reductions in a fresh scheduling quantum.
@@ -1503,8 +1502,6 @@ impl Default for Config {
         let available = arinsal_alloc::cpuinfo::default_schedulers().0;
         Self {
             workers: available.max(1),
-            additional_managed_threads: 0,
-            additional_unmanaged_threads: 0,
             max_processes: 1_048_576,
             reductions: 4_000,
             dirty_cpu_schedulers: available.max(1),
@@ -4562,7 +4559,7 @@ fn handle_async_ready(aux_work_data: &ErtsAuxWorkData, tid: usize, mut aux_work:
         aux_work_data.ssi,
         ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY,
     );
-    if crate::drv::erts_check_async_ready(tid) {
+    if crate::drv::erts_check_async_ready(aux_work_data.async_ready_queue.get()) {
         if set_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY)
             & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN
             != 0
@@ -4593,7 +4590,7 @@ fn handle_async_ready_clean(
         }
     }
     aux_work_data.async_ready_thr_prgr.set(None);
-    match crate::drv::erts_async_ready_clean(tid) {
+    match crate::drv::erts_async_ready_clean(aux_work_data.async_ready_queue.get()) {
         AsyncReadyClean::Clean => {
             unset_aux_work_flags_tid(tid, flag);
             aux_work & !flag
@@ -8690,22 +8687,6 @@ impl Scheduler {
         start_timer_callback_global(ms, callback, arg);
     }
 
-    /// Initializes a standalone scheduler runtime before building its run queues and dirty
-    /// pools. Call this once per OS process. Threads start in
-    /// [`Scheduler::erts_start_schedulers`].
-    // Port of erts/emulator/beam/erl_init.c (erl_start: early_init, erl_init), OTP-29.1.1.
-    pub fn erts_init_scheduling(mut config: Config, dirty_cpu_online: usize) -> &'static Self {
-        let workers = config.workers.max(1);
-        // erl_init.c:1193-1211 (erl_start): apply the normal counts before early init.
-        config.dirty_cpu_schedulers = config.dirty_cpu_schedulers.clamp(1, workers);
-        let dirty_cpu_online = dirty_cpu_online.min(config.dirty_cpu_schedulers);
-        crate::boot::early_init(workers, config.dirty_cpu_schedulers)
-            .expect("initialize standalone scheduler runtime");
-        crate::boot::early_init_thread_topology(workers);
-        erts_init_process(config.max_processes, workers);
-        Self::init_scheduling(config, workers, dirty_cpu_online)
-    }
-
     /// Builds the run queues, scheduler data and dirty pools after early runtime initialization.
     /// Processes spawned before [`Scheduler::erts_start_schedulers`] wait in the run queues.
     ///
@@ -8760,10 +8741,13 @@ impl Scheduler {
         let dirty_allocators = arinsal_alloc::typed::dirty_alloc_instances();
         let sleep_info = ssi::init_sched_sleep_info(workers, dirty_allocators);
         aux_work_raw::init(workers, sleep_info);
+        // Port of erts/emulator/beam/erl_init.c:1235 (erl_start -> erts_thr_progress_init),
+        // OTP-29.1.1: managed are the schedulers, aux threads, the sys message dispatcher and
+        // the poll threads; unmanaged are the async threads and the dirty schedulers.
         let progress = thr_progress::init(
             workers,
-            sleep_info.len() + config.additional_managed_threads,
-            dirty_cpu + dirty_io + config.additional_unmanaged_threads,
+            sleep_info.len() + 1 + crate::check_io::erts_no_poll_threads(),
+            crate::drv::erts_async_max_threads() + dirty_cpu + dirty_io,
         );
         assert!(
             ERTS_THR_PROGRESS.set(progress).is_ok(),
@@ -11206,6 +11190,7 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
                             }
                         }
                     }
+                    erts_tse_return(ssi.event());
                 }
                 thr_progress::erts_thr_progress_finalize_wait();
             }
@@ -11268,8 +11253,12 @@ pub(super) fn worker_loop(esdp: &'static ErtsSchedulerData) {
         erts_aux_work_timeout_late_init(esdp);
     }
     esdp.runq().set_executing(true);
-    #[cfg(target_os = "macos")]
-    esdp.ssi.event.prepare_timed();
+    // Port of erl_process.c (sched_thread_func: tse = erts_tse_fetch();
+    // erts_tse_prepare_timed(tse); ssi->event = tse; erts_tse_return(tse)).
+    let tse = erts_tse_fetch();
+    erts_tse_prepare_timed(tse);
+    esdp.ssi.set_event(tse);
+    erts_tse_return(tse);
     erts_msacc_init_thread("scheduler", id + 1, true);
     let managed_thread =
         ssi::raw::register_managed(erts_thr_progress(), esdp.ssi, Some(id + 1), false);
@@ -11287,6 +11276,10 @@ pub(super) fn worker_loop(esdp: &'static ErtsSchedulerData) {
     .expect("scheduler owns its allocator instance");
     arinsal_term::set_reader_group(id);
     arinsal_alloc::mseg::erts_mseg_late_init();
+    // Port of erts/emulator/beam/erl_process.c:8782 (sched_thread_func), OTP-29.1.1.
+    esdp.aux_work_data
+        .async_ready_queue
+        .set(crate::drv::erts_get_async_ready_queue(id + 1));
     erts_sched_init_check_cpu_bind(esdp);
     crate::process::schedule::process_main(esdp)
 }
@@ -11530,6 +11523,10 @@ extern "C" fn aux_thread(vix: *mut c_void) -> *mut c_void {
         tid,
     );
     let ssi = aux_work_data.data.ssi;
+    // Port of erl_process.c:3204 (aux_thread: ssi->event = erts_tse_fetch();
+    // erts_tse_return(ssi->event)).
+    ssi.set_event(erts_tse_fetch());
+    erts_tse_return(ssi.event());
     let managed = ssi::raw::register_managed(erts_thr_progress(), ssi, None, true);
     if tid == 0 {
         let sched_poll = erts_sched_poll_enabled();
@@ -11608,9 +11605,10 @@ extern "C" fn aux_thread(vix: *mut c_void) -> *mut c_void {
                     let flgs = ssi::sched_set_sleeptype(ssi, ssi::ERTS_SSI_FLG_TSE_SLEEPING);
                     if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
                         crate::msacc::erts_msacc_set_state(MsaccState::Sleep);
-                        ssi.event.wait();
+                        while erts_tse_wait(ssi.event()) == libc::EINTR {}
                         crate::msacc::erts_msacc_set_state(MsaccState::Other);
                     }
+                    erts_tse_return(ssi.event());
                 }
                 thr_progress::erts_thr_progress_finalize_wait();
             }
@@ -11831,6 +11829,10 @@ pub(super) fn dirty_scheduler_loop(esdp: &'static ErtsSchedulerData) {
         false,
     );
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
+    // Port of erl_process.c:8820, 8870 (sched_dirty_*_thread_func: ssi->event =
+    // erts_tse_fetch(); erts_tse_return(ssi->event)).
+    esdp.ssi.set_event(erts_tse_fetch());
+    erts_tse_return(esdp.ssi.event());
     let _unmanaged = ssi::raw::register_unmanaged(erts_thr_progress(), esdp.ssi);
     let _sched_data_key = sched_data_key::SchedDataKey::set(esdp);
     erts_dirty_process_main(esdp);
@@ -12014,9 +12016,10 @@ fn dirty_scheduler_sleep(ssi: &ErtsSchedulerSleepInfo, spincount: u32, aux_work_
             flgs = ssi::sched_set_sleeptype(ssi, ssi::ERTS_SSI_FLG_TSE_SLEEPING);
             if flgs & ssi::ERTS_SSI_FLG_SLEEPING != 0 {
                 crate::msacc::erts_msacc_set_state(MsaccState::Sleep);
-                ssi.event.wait();
+                while erts_tse_wait(ssi.event()) == libc::EINTR {}
                 crate::msacc::erts_msacc_set_state(MsaccState::Other);
             }
+            erts_tse_return(ssi.event());
         }
         if flgs & ssi::ERTS_SSI_FLG_WAITING == 0 {
             break;

@@ -33,6 +33,9 @@ pub struct ErtsAuxWorkData {
     pub misc_thr_prgr: Cell<Option<u64>>,
     /// Thread progress required to clean up completed async work.
     pub async_ready_thr_prgr: Cell<Option<u64>>,
+    /// `awdp->async_ready.queue`: this normal scheduler's async ready queue
+    /// (`erts_get_async_ready_queue`), null on other threads.
+    pub async_ready_queue: Cell<*mut std::ffi::c_void>,
     /// Work flags that must finish and the callback they release.
     pub debug_wait_completed: RefCell<DebugWaitCompleted>,
 }
@@ -107,6 +110,7 @@ impl ErtsAuxWorkData {
             cncld_tmrs_thr_prgr: Cell::new(None),
             misc_thr_prgr: Cell::new(None),
             async_ready_thr_prgr: Cell::new(None),
+            async_ready_queue: Cell::new(std::ptr::null_mut()),
             debug_wait_completed: RefCell::new(DebugWaitCompleted::default()),
         }
     }
