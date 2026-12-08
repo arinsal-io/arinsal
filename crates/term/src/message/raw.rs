@@ -971,7 +971,7 @@ impl FragmentMut<'_> {
     /// `erts_make_dist_ext_copy(dist_ext, hp)` after `ErtsExitSignalData` of a combined exit
     /// signal from another node whose message was not fragmented.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
-    pub fn place_exit_dist_ext(&mut self, tag: usize, edep: crate::dist_ext::ErtsDistExternal) {
+    pub fn place_exit_dist_ext(&mut self, tag: usize, edep: crate::dist_ext::DistExtCopy<'_>) {
         crate::raw::dist_ext::place_dist_ext_at(self.header, ExitSignalData::words(tag), edep);
     }
 
@@ -1045,6 +1045,21 @@ impl FragmentMut<'_> {
 pub struct HeapFragmentTerm(AtomicU64);
 
 impl HeapFragmentTerm {
+    /// Nothing saved (`NIL`, no buffer), as `nodedown = {NIL, NULL}` in dist.c.
+    pub const fn nil() -> Self {
+        Self(AtomicU64::new(Term::NIL.0))
+    }
+
+    /// Save `term` in an empty holder (`nodedown.reason` / `nodedown.bp` of dist.c
+    /// erts_do_net_exits).
+    pub fn set(&self, term: Term) {
+        let saved = std::mem::ManuallyDrop::new(Self::new(term));
+        let old = self
+            .0
+            .swap(saved.0.load(Ordering::Relaxed), Ordering::Relaxed);
+        debug_assert!(!crate::is_cp(old), "the holder was empty");
+    }
+
     /// Save a tag in the monitor, with the boxed term's root in the buffer's final word.
     pub fn new(term: Term) -> Self {
         let word = if term.is_pointer() {

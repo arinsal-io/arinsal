@@ -401,7 +401,7 @@ fn queued_event_stays_compact() {
 #[test]
 fn message_node_prefix_matches_erl_message_h() {
     use arinsal_term::message::ErtsMessageRef;
-    arinsal_difftest::start_test_allocators();
+    crate::nif_test_support::start_nif_test_scheduler();
     assert_eq!(ErtsMessageRef::DATA_OFFSET, 8);
     assert_eq!(ErtsMessageRef::TERM_OFFSET, 16);
     assert_eq!(ErtsMessageRef::TOKEN_OFFSET, 24);
@@ -489,7 +489,7 @@ fn process_state_word_offset_is_a_single_load_from_c_p() {
 /// `ldr x, [c_p, #imm]` (unsigned scaled immediate: up to 4095 * 8).
 #[test]
 fn sig_qs_fields_are_at_their_exported_offsets() {
-    arinsal_difftest::start_test_allocators();
+    crate::nif_test_support::start_nif_test_scheduler();
     let mut qs = Box::<arinsal_term::ErtsSignalPrivQueues>::default();
     let mut queue = super::MessageQueue::new(&mut qs);
     queue.init_in_place();

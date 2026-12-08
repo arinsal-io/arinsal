@@ -24,6 +24,7 @@ pub extern "C" fn erts_cmp_atoms(a: u64, b: u64) -> i32 {
         b.as_atom().expect("erts_cmp_atoms operand is an atom"),
     ) as i32
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCmpAtomsFn = erts_cmp_atoms;
 
 /// Arithmetic term order (`exact == 0`) or exact term order, with an equality-only mode.
 // Port of erts/emulator/beam/utils.c:1658 (erts_cmp_compound), OTP-29.1.1.
@@ -31,6 +32,7 @@ pub extern "C" fn erts_cmp_atoms(a: u64, b: u64) -> i32 {
 pub extern "C" fn erts_cmp_compound(a: u64, b: u64, exact: i32, eq_only: i32) -> isize {
     cmp_compound(from_raw(a), from_raw(b), exact != 0, eq_only != 0)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCmpCompoundFn = erts_cmp_compound;
 
 /// Resolves a `bif.tab` utility BIF function to its stable export MFA.
 // Port of erts/emulator/beam/beam_common.c:357-366 (ubif2mfa), OTP-29.1.1.
@@ -44,6 +46,7 @@ pub extern "C" fn ubif2mfa(function: *const core::ffi::c_void) -> *const arinsal
     }
     std::process::abort()
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::Ubif2mfaFn = ubif2mfa;
 
 /// Fun view for native ABI terms already recovered via [`from_raw`].
 pub(crate) fn fun_view(term: Term) -> Option<arinsal_term::FunRef<'static>> {

@@ -1468,7 +1468,12 @@ mod tests {
     fn test_scheduler(workers: usize) -> &'static crate::Scheduler {
         static POLL_THREADS: std::sync::Once = std::sync::Once::new();
         let scheduler = crate::boot::test_scheduler_unstarted(workers);
-        POLL_THREADS.call_once(crate::check_io::erts_start_poll_threads);
+        POLL_THREADS.call_once(|| {
+            crate::check_io::erts_start_poll_threads(&arinsal_alloc::ethread::EthrThrOpts {
+                detached: true,
+                ..Default::default()
+            })
+        });
         scheduler
     }
 

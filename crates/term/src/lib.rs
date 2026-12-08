@@ -47,18 +47,14 @@ mod record;
 pub mod record_table;
 mod rwmutex;
 pub mod stack;
-#[cfg(test)]
-mod test_support;
-#[cfg(test)]
-mod test_support_tables;
 pub mod validate;
 mod views;
 
 pub use arinsal_alloc::raw::OwnedBinaryRef;
 pub use arinsal_erts_process::sched_random::erts_sched_local_random_no_scheduler;
 pub use atom::{
-    Atom, AtomEncoding, AtomEntryRef, AtomError, AtomTable, DEFAULT_ATOM_TABLE_LIMIT, HashInfo,
-    IndexInfo, atoms, global_atoms, init_atom_table, set_atom_table_limit,
+    Atom, AtomEncoding, AtomEntryRef, AtomError, AtomRec, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
+    HashInfo, IndexInfo, atoms, global_atoms, init_atom_table, set_atom_table_limit,
 };
 pub use bits::{
     BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
@@ -71,7 +67,7 @@ pub use copy::{
     copy_shared_perform, copy_struct, copy_struct_litopt, copy_term, copy_term_litopt,
     nc_heap_size, shallow_copyable, size_shared, store_nc,
 };
-pub use erl_init::{init_term_test_runtime, intern_erl_init_atoms, intern_erl_init_atoms_into};
+pub use erl_init::{ExitMode, erts_exit, intern_erl_init_atoms, intern_erl_init_atoms_into};
 pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,
@@ -82,8 +78,9 @@ pub use fun::{
     local_fun_header, set_fun_dispatch_fragments,
 };
 pub use gc::{
-    FragmentAlloc, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck, erts_next_heap_size,
-    erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum, spawned_heap_words,
+    FragmentAlloc, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck, MoveRange,
+    erts_next_heap_size, erts_system_monitor_long_gc, gc_cost, heap_sizes, normalize_heap_minimum,
+    offset_heap, offset_off_heap_head, spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,
@@ -122,13 +119,17 @@ pub use index_table::{
     Hash, HashBucket, HashEntry, HashFunctions, HashValue, IndexEntry, IndexSlot, IndexTable,
 };
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
-pub use literal::{ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas};
+pub use literal::{
+    ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas, is_literal_address,
+    literal_area,
+};
 pub use magic::{magic_handle, magic_handle_owner};
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
-    ERL_NODE_SYSNAME_OFFSET, ErlNode, Node, erts_this_node_addr, find_node_refc,
-    node_table_entries, node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
+    DistEntryHead, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO, ErlNode, Node,
+    erts_this_node_addr, find_node_refc, node_table_entries, node_table_len, set_this_node,
+    this_node, this_node_dist_entry_addr,
 };
 pub use node_table::{node_tab_delete_delay, set_node_tab_delete_delay};
 pub use ops::{

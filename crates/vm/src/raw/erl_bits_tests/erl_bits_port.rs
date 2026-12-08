@@ -346,7 +346,7 @@ fn copy_bits_unaligned_vs_erl() {
 
 #[test]
 fn private_append_loop_is_amortised() {
-    arinsal_difftest::start_test_allocators();
+    crate::nif_test_support::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let mut binary = arinsal_bits::init_writable(&mut heap);
     let mut capacity_changes = 0usize;

@@ -33,7 +33,7 @@ pub struct ErlHeapFragment {
 }
 
 /// `offsetof(ErlHeapFragment, mem)`.
-pub(crate) const HEAP_FRAG_MEM_OFFSET: usize = std::mem::offset_of!(ErlHeapFragment, mem);
+pub const HEAP_FRAG_MEM_OFFSET: usize = std::mem::offset_of!(ErlHeapFragment, mem);
 const _: () = assert!(HEAP_FRAG_MEM_OFFSET == std::mem::size_of::<ErlHeapFragment>());
 
 const NEXT: usize = std::mem::offset_of!(ErlHeapFragment, next);
@@ -52,14 +52,14 @@ pub const INVALID_HFRAG_PTR: usize = !7;
 /// [`free_message_buffer`] frees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub(crate) struct HeapFrag(NonNull<ErlHeapFragment>);
+pub struct HeapFrag(NonNull<ErlHeapFragment>);
 
 impl HeapFrag {
     /// The fragment at `ptr`, `None` for null.
     ///
     /// Contract: a non-null `ptr` is a live fragment of [`HeapFrag::new_message_buffer`].
     #[inline(always)]
-    pub(crate) fn from_ptr(ptr: *mut ErlHeapFragment) -> Option<Self> {
+    pub fn from_ptr(ptr: *mut ErlHeapFragment) -> Option<Self> {
         NonNull::new(ptr).map(Self)
     }
 
@@ -67,7 +67,7 @@ impl HeapFrag {
     ///
     /// Contract: `mem` is the `mem` of a live fragment.
     #[inline(always)]
-    pub(crate) fn from_mem(mem: *mut u64) -> Self {
+    pub fn from_mem(mem: *mut u64) -> Self {
         let header = mem
             .cast::<u8>()
             .wrapping_sub(HEAP_FRAG_MEM_OFFSET)
@@ -80,7 +80,7 @@ impl HeapFrag {
     /// empty off-heap list. The words are not initialized.
     // Port of erts/emulator/beam/erl_message.c:69 (new_message_buffer) and
     // erl_message.h (ERTS_INIT_HEAP_FRAG), OTP-29.1.1.
-    pub(crate) fn new_message_buffer(size: usize, used: usize) -> Self {
+    pub fn new_message_buffer(size: usize, used: usize) -> Self {
         debug_assert!(used <= size);
         let layout = Layout::new::<ErlHeapFragment>()
             .extend(Layout::array::<u64>(size).expect("heap fragment size fits"))
@@ -149,14 +149,15 @@ impl HeapFrag {
         crate::raw::store(self.0.as_ptr() as usize + field, value);
     }
 
+    /// `bp`.
     #[inline(always)]
-    pub(crate) fn as_ptr(self) -> *mut ErlHeapFragment {
+    pub fn as_ptr(self) -> *mut ErlHeapFragment {
         self.0.as_ptr()
     }
 
     /// `bp->mem`.
     #[inline(always)]
-    pub(crate) fn mem(self) -> *mut u64 {
+    pub fn mem(self) -> *mut u64 {
         self.0
             .as_ptr()
             .cast::<u8>()
@@ -166,7 +167,7 @@ impl HeapFrag {
 
     /// `bp->next`.
     #[inline(always)]
-    pub(crate) fn next(self) -> *mut ErlHeapFragment {
+    pub fn next(self) -> *mut ErlHeapFragment {
         self.load(NEXT) as *mut ErlHeapFragment
     }
 
@@ -177,13 +178,13 @@ impl HeapFrag {
 
     /// `bp->alloc_size`.
     #[inline(always)]
-    pub(crate) fn alloc_size(self) -> usize {
+    pub fn alloc_size(self) -> usize {
         self.load(ALLOC_SIZE) as usize
     }
 
     /// `bp->used_size`.
     #[inline(always)]
-    pub(crate) fn used_size(self) -> usize {
+    pub fn used_size(self) -> usize {
         self.load(USED_SIZE) as usize
     }
 
@@ -195,7 +196,7 @@ impl HeapFrag {
 
     /// Whether the fragment has off-heap objects of its own (`bp->off_heap.first`).
     #[inline]
-    pub(crate) fn has_off_heap(self) -> bool {
+    pub fn has_off_heap(self) -> bool {
         self.load(OFF_HEAP_FIRST) != 0
     }
 
@@ -248,6 +249,12 @@ impl<'a> TemporaryHeapFactory<'a> {
         let mut buffer = AllocBlock::new(alloc_type, words).expect("erts_alloc of a factory block");
         let hp = buffer.as_mut_ptr();
         Self::init(hp, words, alloc_type, Some(buffer))
+    }
+
+    /// `factory->heap_frags`: the fragments the factory chained once its block was full, null
+    /// while every term fits the block.
+    pub fn heap_frags(&self) -> *mut ErlHeapFragment {
+        self.heap_frags
     }
 
     fn init(
@@ -394,6 +401,11 @@ pub struct LiteralFragments(*mut ErlHeapFragment);
 impl LiteralFragments {
     /// No fragment.
     pub const NULL: Self = Self(std::ptr::null_mut());
+
+    /// `heap_fragments`: the newest fragment, null when there is none.
+    pub fn head(self) -> *mut ErlHeapFragment {
+        self.0
+    }
 
     /// Whether the literal has no fragment.
     pub fn is_null(self) -> bool {
@@ -636,7 +648,7 @@ impl HeapAlloc for DummyHeapFactory {
 }
 
 /// Iterator over a fragment list from its head along `next`.
-pub(crate) struct HeapFragIter(*mut ErlHeapFragment);
+pub struct HeapFragIter(*mut ErlHeapFragment);
 
 impl Iterator for HeapFragIter {
     type Item = HeapFrag;
@@ -653,7 +665,7 @@ impl Iterator for HeapFragIter {
 ///
 /// Contract: `head` is null or a live list that does not change during the walk.
 #[inline]
-pub(crate) fn iter(head: *mut ErlHeapFragment) -> HeapFragIter {
+pub fn iter(head: *mut ErlHeapFragment) -> HeapFragIter {
     HeapFragIter(head)
 }
 
@@ -661,7 +673,7 @@ pub(crate) fn iter(head: *mut ErlHeapFragment) -> HeapFragIter {
 ///
 /// Contract: `bp` is the head of a list nothing else refers to any more.
 // Port of erts/emulator/beam/erl_message.c (erts_factory_undo, free_message_buffer), OTP-29.1.1.
-pub(crate) fn free_message_buffer(bp: HeapFrag) {
+pub fn free_message_buffer(bp: HeapFrag) {
     // A message factory keeps its off-heap anchor in the initial fragment while prepending
     // new fragments. Its list can therefore refer to headers in any fragment in the chain.
     for frag in iter(bp.as_ptr()) {
@@ -680,7 +692,7 @@ pub struct MbufList(*mut ErlHeapFragment);
 
 impl MbufList {
     /// `NULL`.
-    pub(crate) const EMPTY: Self = Self(std::ptr::null_mut());
+    pub const EMPTY: Self = Self(std::ptr::null_mut());
 
     /// Take ownership of a chain of standalone heap fragments.
     pub(crate) fn from_head(head: *mut ErlHeapFragment) -> Self {
@@ -689,12 +701,13 @@ impl MbufList {
 
     /// `c_p->mbuf`.
     #[inline(always)]
-    pub(crate) fn head(&self) -> Option<HeapFrag> {
+    pub fn head(&self) -> Option<HeapFrag> {
         HeapFrag::from_ptr(self.0)
     }
 
+    /// `c_p->mbuf` as a pointer.
     #[inline(always)]
-    pub(crate) fn as_ptr(&self) -> *mut ErlHeapFragment {
+    pub fn as_ptr(&self) -> *mut ErlHeapFragment {
         self.0
     }
 
@@ -713,7 +726,7 @@ impl MbufList {
 
     /// `bp->next = MBUF(p); MBUF(p) = bp;`.
     #[inline(always)]
-    pub(crate) fn push(&mut self, bp: HeapFrag) {
+    pub fn push(&mut self, bp: HeapFrag) {
         bp.set_next(self.0);
         self.0 = bp.as_ptr();
     }
@@ -725,7 +738,7 @@ impl MbufList {
     }
 
     /// Splice `other` in front of this list (erts_flush_dirty_shadow_proc).
-    pub(crate) fn prepend(&mut self, other: Self) {
+    pub fn prepend(&mut self, other: Self) {
         let Some(first) = HeapFrag::from_ptr(other.0) else {
             return;
         };
@@ -745,7 +758,7 @@ impl MbufList {
 
     /// Free the fragments from the head up to `keep` (not included), which becomes the head:
     /// the rollback of `erts_factory_undo`.
-    pub(crate) fn free_until(&mut self, keep: *mut ErlHeapFragment) {
+    pub fn free_until(&mut self, keep: *mut ErlHeapFragment) {
         while self.0 != keep {
             let Some(frag) = HeapFrag::from_ptr(self.0) else {
                 return;
@@ -758,7 +771,7 @@ impl MbufList {
 
     /// The fragments, newest first.
     #[inline]
-    pub(crate) fn iter(&self) -> HeapFragIter {
+    pub fn iter(&self) -> HeapFragIter {
         iter(self.0)
     }
 }
@@ -774,108 +787,5 @@ impl Drop for MbufList {
         if let Some(head) = self.head() {
             free_message_buffer(head);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn literal_fragment_factory_grows_and_moves_into_one_area() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        // A list of 40 cons cells and a refc binary (an off-heap object) on a fragment of
-        // only 4 words: `erts_reserve_heap__` chains newer fragments in front.
-        let mut factory = HeapFragsFactory::new_literal_fragment(4);
-        let text = "a literal list longer than its first fragment";
-        let mut builder = crate::TermBuilder::new(&mut factory);
-        let list = builder.string_to_list(text);
-        let binary = builder.binary(&[7u8; 200]);
-        let mut value = builder.tuple(&[list, binary]).unwrap();
-        let mut fragments = factory.close();
-        assert!(!HeapFrag::from_ptr(fragments.0).unwrap().next().is_null());
-        let used = fragments.used_frag_sz();
-        assert!(used >= 2 * text.len());
-        let expected = crate::to_owned(value).unwrap();
-        let area = crate::move_literal_entries(&mut [(fragments, &mut value)]);
-        assert!(iter(fragments.0).all(|frag| !frag.has_off_heap()));
-        fragments.free();
-        assert!(fragments.is_null());
-        assert_eq!(crate::to_owned(value).unwrap(), expected);
-        drop(area);
-    }
-
-    #[test]
-    fn an_unclosed_literal_factory_frees_its_fragments() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut factory = HeapFragsFactory::new_literal_fragment(2);
-        crate::TermBuilder::new(&mut factory).binary(&[1u8; 100]);
-        drop(factory);
-    }
-
-    #[test]
-    fn a_record_literal_fits_its_tmp_size_block() {
-        crate::init_term_test_runtime();
-        let atom = |text: &str| crate::global_atoms().intern(text).unwrap();
-        for num_fields in 0..6u32 {
-            let words = crate::native_record_literal_words(num_fields as usize);
-            let mut factory = TemporaryHeapFactory::with_alloc_block(words, ErtsAlcType::TMP);
-            let fields: Vec<_> = (0..num_fields)
-                .map(|i| (atom(&format!("field_{}", 9 - i)), Some(crate::Term::NIL)))
-                .collect();
-            crate::TermBuilder::new(&mut factory)
-                .native_record_literal(atom("module"), atom("record"), true, &fields)
-                .unwrap();
-            assert!(
-                factory.heap_frags.is_null(),
-                "{num_fields} fields grew the block"
-            );
-        }
-    }
-
-    #[test]
-    fn new_message_buffer_initializes_the_header() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let bp = HeapFrag::new_message_buffer(10, 4);
-        assert_eq!(bp.alloc_size(), 10);
-        assert_eq!(bp.used_size(), 4);
-        assert!(bp.next().is_null());
-        assert!(!bp.has_off_heap());
-        assert_eq!(HeapFrag::from_mem(bp.mem()), bp);
-        assert_eq!(
-            bp.mem() as usize - bp.as_ptr() as usize,
-            HEAP_FRAG_MEM_OFFSET
-        );
-        free_message_buffer(bp);
-    }
-
-    #[test]
-    fn list_links_newest_first_and_frees_up_to_a_kept_fragment() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut list = MbufList::EMPTY;
-        let a = HeapFrag::new_message_buffer(4, 1);
-        let b = HeapFrag::new_message_buffer(4, 2);
-        let c = HeapFrag::new_message_buffer(4, 3);
-        list.push(a);
-        list.push(b);
-        list.push(c);
-        let used: Vec<usize> = list.iter().map(HeapFrag::used_size).collect();
-        assert_eq!(used, [3, 2, 1]);
-        list.free_until(a.as_ptr());
-        assert_eq!(list.head(), Some(a));
-        assert_eq!(list.iter().count(), 1);
-
-        let mut other = MbufList::EMPTY;
-        other.push(HeapFrag::new_message_buffer(2, 2));
-        other.push(HeapFrag::new_message_buffer(2, 1));
-        list.prepend(other);
-        let used: Vec<usize> = list.iter().map(HeapFrag::used_size).collect();
-        assert_eq!(used, [1, 2, 1]);
-        drop(list);
-    }
-
-    #[test]
-    fn invalid_hfrag_ptr_is_erts_value() {
-        assert_eq!(INVALID_HFRAG_PTR, usize::MAX - 7);
     }
 }

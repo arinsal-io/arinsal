@@ -32,6 +32,11 @@ impl<T: Copy> Default for SavedPStack<T> {
 }
 
 impl<T: Copy> SavedPStack<T> {
+    /// The saved `ErtsPStack.pstart`: the block `PSTACK_SAVE` handed over, or null.
+    pub fn pstart(&self) -> *mut T {
+        self.pstart
+    }
+
     /// `PSTACK_DESTROY_SAVED`: free the saved allocation with its recorded allocator.
     pub fn clear(&mut self) {
         if let Some(start) = NonNull::new(self.pstart.cast::<u8>()) {
@@ -74,6 +79,16 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
             pdefault,
             _default: PhantomData,
         }
+    }
+
+    /// `ErtsPStack.pstart`: the default array or the allocated block.
+    pub fn pstart(&self) -> *mut T {
+        self.pstart
+    }
+
+    /// `ErtsPStack.alloc_type`: the allocator a grown stack uses.
+    pub fn alloc_type(&self) -> ErtsAlcType {
+        self.alloc_type
     }
 
     /// `PSTACK_CHANGE_ALLOCATOR`: select the allocator before leaving the default array.
@@ -226,71 +241,5 @@ impl<T: Copy, const N: usize> Drop for PStack<'_, T, N> {
             let start = NonNull::new(self.pstart.cast::<u8>()).expect("grown pstack");
             erts_free(self.alloc_type, start);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pstack_uses_its_inline_array() {
-        let mut default = [MaybeUninit::uninit(); 2];
-        let mut stack = PStack::declare(&mut default);
-        assert_eq!(stack.top_mut().copied(), None);
-        stack.push(10);
-        stack.push(20);
-        assert_eq!(stack.top_mut().copied(), Some(20));
-        stack.pop();
-        assert_eq!(stack.top_mut().copied(), Some(10));
-        stack.pop();
-        assert!(stack.is_empty());
-    }
-
-    #[test]
-    fn pstack_growth_preserves_the_stack_order() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut default = [MaybeUninit::uninit(); 2];
-        let mut stack = PStack::declare(&mut default);
-        for value in [10, 20, 30, 40] {
-            stack.push(value);
-        }
-        for value in [40, 30, 20, 10] {
-            assert_eq!(stack.top_mut().copied(), Some(value));
-            stack.pop();
-        }
-        assert_eq!(stack.top_mut().copied(), None);
-    }
-
-    #[test]
-    fn pstack_save_restore_copies_and_transfers() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut saved = SavedPStack::default();
-        let mut default = [MaybeUninit::uninit(); 2];
-        let mut stack = PStack::declare(&mut default);
-        stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-        stack.push(10);
-        stack.save(&mut saved);
-
-        let mut default = [MaybeUninit::uninit(); 2];
-        let mut stack = PStack::declare(&mut default);
-        assert!(stack.restore(&mut saved));
-        assert_eq!(stack.alloc_type, ErtsAlcType::SAVED_ESTACK);
-        assert_eq!(stack.top_mut().copied(), Some(10));
-        stack.push(20);
-        stack.push(30);
-        let grown = stack.pstart;
-        stack.save(&mut saved);
-        assert_eq!(saved.pstart, grown);
-
-        let mut default = [MaybeUninit::uninit(); 2];
-        let mut stack = PStack::declare(&mut default);
-        assert!(stack.restore(&mut saved));
-        assert_eq!(stack.alloc_type, ErtsAlcType::SAVED_ESTACK);
-        for value in [30, 20, 10] {
-            assert_eq!(stack.top_mut().copied(), Some(value));
-            stack.pop();
-        }
-        assert_eq!(stack.top_mut().copied(), None);
     }
 }

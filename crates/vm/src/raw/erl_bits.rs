@@ -164,6 +164,8 @@ pub extern "C" fn erts_bs_put_integer_be(ebs: *mut u64, value: u64, num_bits: u6
     })
     .unwrap_or(0)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerBeFn =
+    erts_bs_put_integer_be;
 
 /// `erts_bs_put_integer_le`: write the integer and advance `ErlBitsState` on success.
 // Port of erts/emulator/beam/erl_bits.c:1031-1156 (erts_bs_put_integer_le), OTP-29.1.1.
@@ -176,6 +178,8 @@ pub extern "C" fn erts_bs_put_integer_le(ebs: *mut u64, value: u64, num_bits: u6
     })
     .unwrap_or(0)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerLeFn =
+    erts_bs_put_integer_le;
 
 /// `erts_bs_put_utf16`: encode one scalar in the current destination byte order.
 // Port of erts/emulator/beam/erl_bits.c:1222-1280 (erts_bs_put_utf16), OTP-29.1.1.
@@ -194,6 +198,7 @@ pub extern "C" fn erts_bs_put_utf16(ebs: *mut u64, value: u64, flags: u64) -> i3
     };
     with_state(ebs, |state| write_segment(state, &segment).is_ok().into()).unwrap_or(0)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutUtf16Fn = erts_bs_put_utf16;
 
 /// `erts_bs_put_binary`: copy the requested range, set `fvalue` on type/size failure, and charge
 /// the reductions for bits copied.
@@ -221,6 +226,7 @@ pub extern "C" fn erts_bs_put_binary(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutBinaryFn = erts_bs_put_binary;
 
 /// `erts_bs_put_binary_all`: validate its unit, copy the full bitstring, and charge reductions.
 // Port of erts/emulator/beam/erl_bits.c:1311-1332 (erts_bs_put_binary_all), OTP-29.1.1.
@@ -255,6 +261,8 @@ pub extern "C" fn erts_bs_put_binary_all(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutBinaryAllFn =
+    erts_bs_put_binary_all;
 
 /// The common full-bitstring copy used by the C and BeamAsm helpers.
 // Port of erts/emulator/beam/erl_bits.c:1311-1332 and jit/beam_jit_common.cpp:1043-1057,
@@ -274,6 +282,8 @@ fn put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: u64) {
 pub extern "C" fn beam_jit_bs_put_binary_all(ebs: *mut u64, c_p: *mut ProcessHeader, value: u64) {
     put_binary_all(ebs, c_p, value);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsPutBinaryAllFn =
+    beam_jit_bs_put_binary_all;
 
 /// `erts_bs_put_float`: write a float and preserve its specific fvalue failure.
 // Port of erts/emulator/beam/erl_bits.c:1341-1637 (erts_bs_put_float), OTP-29.1.1.
@@ -321,6 +331,7 @@ pub extern "C" fn erts_bs_put_float(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutFloatFn = erts_bs_put_float;
 
 /// `erts_bs_put_string`: copy literal bytes at the current bit offset.
 // Port of erts/emulator/beam/erl_bits.c:1641-1656 (erts_bs_put_string), OTP-29.1.1.
@@ -364,6 +375,7 @@ pub extern "C" fn erts_bs_put_string(ebs: *mut u64, source: *const u8, num_bytes
     };
     let _ = result;
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutStringFn = erts_bs_put_string;
 
 /// `erts_bs_start_match_3` returns the untagged address of the new `ErlSubBits`.
 // Port of erts/emulator/beam/erl_bits.c:81-101 (erts_bs_start_match_3), OTP-29.1.1.
@@ -429,6 +441,7 @@ pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> 
     }
     hp
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsStartMatch3Fn = erts_bs_start_match_3;
 
 fn set_bs_append_error(p: &mut crate::CP<'_>, detail: &str, reason: &str) {
     p.heap_mut().abi.exc.freason = match reason {
@@ -658,6 +671,8 @@ pub extern "C" fn erts_bs_append_checked(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsAppendCheckedFn =
+    erts_bs_append_checked;
 
 /// Private append of `extra_bits` into the unique writable `bin`.
 ///
@@ -742,6 +757,8 @@ pub extern "C" fn erts_bs_private_append_checked(
         result
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPrivateAppendCheckedFn =
+    erts_bs_private_append_checked;
 
 /// `erts_build_sub_bitstring` copies small ranges and otherwise allocates a `SUB_BITS` pointing
 /// at the supplied `BinRef`.
@@ -812,6 +829,8 @@ pub extern "C" fn erts_build_sub_bitstring(
         Term::from_raw_bits(object as u64 | ERTS_BOXED_TAG).tagged_word()
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBuildSubBitstringFn =
+    erts_build_sub_bitstring;
 
 /// `erts_cmp_bits` compares the exact ranges and returns the first byte/bit difference.
 // Port of erts/emulator/beam/erl_bits.h:560-577 and erl_bits.c:2293-2375
@@ -853,6 +872,7 @@ pub extern "C" fn erts_cmp_bits(
     };
     arinsal_bits::cmp_bits(a, a_offset, b, b_offset, size)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCmpBitsFn = erts_cmp_bits;
 
 /// `beam_jit_bs_field_size_argument_error` distinguishes an oversized positive size from badarg.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:792-803
@@ -869,6 +889,8 @@ pub extern "C" fn beam_jit_bs_field_size_argument_error(c_p: *mut ProcessHeader,
         arinsal_beamasm::exc::EXC_BADARG
     };
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsFieldSizeArgumentErrorFn =
+    beam_jit_bs_field_size_argument_error;
 
 /// Initializes `ErlBitsState` for the binary construction emitted by BeamAsm.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:816-858 (beam_jit_bs_init_bits), OTP-29.1.1.
@@ -905,6 +927,7 @@ pub extern "C" fn beam_jit_bs_init_bits(
     };
     crate::native_hooks::raw(term)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsInitBitsFn = beam_jit_bs_init_bits;
 
 /// Returns a bitstring's size in bits or `-1` when the term is not a bitstring.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1011 (`beam_jit_bs_bit_size`), OTP-29.1.1.
@@ -914,6 +937,7 @@ pub extern "C" fn beam_jit_bs_bit_size(term: u64) -> i64 {
         .and_then(|bits| i64::try_from(bits).ok())
         .unwrap_or(-1)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsBitSizeFn = beam_jit_bs_bit_size;
 
 /// Builds `badarg` or `system_limit` extended error info for a binary construction failure.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:911-1010
@@ -990,3 +1014,5 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
     p.heap_mut().abi.exc.fvalue = crate::native_hooks::raw(error_info);
     p.heap_mut().abi.exc.freason = reason | arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsConstructFailInfoFn =
+    beam_jit_bs_construct_fail_info;

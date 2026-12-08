@@ -48,3 +48,4 @@ pub extern "Rust" fn erts_start_timer_callback(timeout_ms: u64, callback: fn(usi
         scheduler.erts_start_timer_callback(timeout_ms, callback, arg);
     }
 }
+const _: arinsal_term::raw::ErtsStartTimerCallbackFn = erts_start_timer_callback;

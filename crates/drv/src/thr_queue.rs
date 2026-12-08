@@ -90,20 +90,12 @@ impl<T> Drop for ThrQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier, OnceLock};
-
-    fn init_progress() {
-        static INIT: OnceLock<()> = OnceLock::new();
-        INIT.get_or_init(|| {
-            let _ = crate::thr_progress::init(0, 1, 4);
-            erts_thr_q_init(1);
-        });
-    }
+    use arinsal_vm::nif_test_support::start_nif_test_scheduler;
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn many_producers_preserve_each_producers_fifo_order() {
-        crate::start_test_allocators();
-        init_progress();
+        start_nif_test_scheduler();
         const PRODUCERS: usize = 4;
         const ITEMS: usize = 500;
         let queue = Arc::new(ThrQueue::new());
@@ -141,8 +133,7 @@ mod tests {
 
     #[test]
     fn clean_and_inspect_report_thread_progress_waits() {
-        crate::start_test_allocators();
-        init_progress();
+        start_nif_test_scheduler();
         let queue = ThrQueue::new();
         queue.push(1usize);
         similar_asserts::assert_eq!(queue.pop(), Some(1));

@@ -16,6 +16,7 @@ use crate::ProcRef;
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret};
 use arinsal_alloc::alloc_util::{
     AllocatorCallCounts, AllocatorClassInfo, AllocatorInfo, CarrierPoolStats, Strategy,
+    erts_alc_cc_giga_val, erts_alc_cc_val,
 };
 use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
 use arinsal_term::{HeapAlloc, MagicBin, Term, TermBuilder, atoms, global_atoms};
@@ -570,8 +571,8 @@ fn bld_series4<H: HeapAlloc + ?Sized>(
 }
 
 #[inline]
-fn call_entry_size(giga: u64, count: u32) -> usize {
-    6 + uint_words(giga) + uint_words(u64::from(count))
+fn call_entry_size(giga: u64, count: u64) -> usize {
+    6 + uint_words(giga) + uint_words(count)
 }
 
 #[inline]
@@ -579,11 +580,11 @@ fn bld_call_entry<H: HeapAlloc + ?Sized>(
     builder: &mut TermBuilder<'_, H>,
     name: &str,
     giga: u64,
-    count: u32,
+    count: u64,
     tail: Term,
 ) -> Term {
     let g = builder.int_from_u64(giga);
-    let c = builder.int_from_u64(u64::from(count));
+    let c = builder.int_from_u64(count);
     let item = builder.tuple3(crate::atom_cache::put(name), g, c);
     builder.cons(item, tail)
 }
@@ -714,7 +715,7 @@ fn mseg_details_size(info: &arinsal_alloc::mseg::InstanceInfo, only_sizes: bool)
         calls.check_cache,
     ]
     .into_iter()
-    .map(|c| call_entry_size(c.giga, c.count))
+    .map(|c| call_entry_size(u64::from(c.giga), u64::from(c.count)))
     .sum::<usize>();
     let config = info.config;
     let options_sz = (5 + uint_words(config.absolute_bad_fit as u64))
@@ -787,7 +788,13 @@ fn bld_mseg_details<H: HeapAlloc + ?Sized>(
     ];
     let mut calls_list = Term::NIL;
     for (name, count) in call_entries.into_iter().rev() {
-        calls_list = bld_call_entry(builder, name, count.giga, count.count, calls_list);
+        calls_list = bld_call_entry(
+            builder,
+            name,
+            u64::from(count.giga),
+            u64::from(count.count),
+            calls_list,
+        );
     }
 
     let mut memkind = Term::NIL;
@@ -1010,7 +1017,7 @@ fn info_calls_size(calls: &AllocatorCallCounts) -> usize {
         calls.sys_realloc,
     ]
     .into_iter()
-    .map(|c| call_entry_size(c.giga, c.count))
+    .map(|c| call_entry_size(erts_alc_cc_giga_val(c), erts_alc_cc_val(c)))
     .sum()
 }
 
@@ -1048,7 +1055,13 @@ fn bld_info_calls<H: HeapAlloc + ?Sized>(
     ];
     let mut list = Term::NIL;
     for (name, count) in entries.into_iter().rev() {
-        list = bld_call_entry(builder, name, count.giga, count.count, list);
+        list = bld_call_entry(
+            builder,
+            name,
+            erts_alc_cc_giga_val(count),
+            erts_alc_cc_val(count),
+            list,
+        );
     }
     list
 }
@@ -1178,7 +1191,7 @@ fn info_cpool_size(pool: &CarrierPoolStats, only_sizes: bool) -> usize {
             pool.fail_shared,
             pool.fail_pooled,
         ] {
-            sections += call_entry_size(count.giga, count.count);
+            sections += call_entry_size(erts_alc_cc_giga_val(count), erts_alc_cc_val(count));
         }
     }
     5 + sections
@@ -1208,7 +1221,13 @@ fn bld_info_cpool<H: HeapAlloc + ?Sized>(
             ("fail_pooled", pool.fail_pooled),
         ];
         for (name, count) in calls.into_iter().rev() {
-            sections = bld_call_entry(builder, name, count.giga, count.count, sections);
+            sections = bld_call_entry(
+                builder,
+                name,
+                erts_alc_cc_giga_val(count),
+                erts_alc_cc_val(count),
+                sections,
+            );
         }
     }
     let carriers_size = builder.int_from_u64(pool.carriers_size as u64);

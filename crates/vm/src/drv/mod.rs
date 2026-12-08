@@ -10,19 +10,11 @@
 // Port of erts/emulator/beam/io.c, OTP-29.1.1.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-#[cfg(test)]
-fn start_test_allocators() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        arinsal_alloc::typed::configure(1, 0).expect("start emulator allocators");
-    });
-}
-
 #[macro_use]
 mod export_macro;
 pub mod api;
 mod asyncq;
-mod binary;
+pub(crate) mod binary;
 pub mod check_io;
 mod exports;
 mod exports_lib;
@@ -587,34 +579,50 @@ pub enum ControlReply {
 /// in the preallocated `default_buf` of `erts_port_control`.
 pub type ControlBytes = smallvec::SmallVec<[u8; ERL_ONHEAP_BINARY_LIMIT]>;
 
-const SFLG_BINARY_IO: u32 = 1;
-const SFLG_SOFT_EOF: u32 = 2;
-const SFLG_LINEBUF_IO: u32 = 4;
-const SFLG_EXITING: u32 = 8;
-// Port of erts/emulator/beam/erl_port.h (ERTS_PORT_SFLG_INVALID), OTP-29.1.1.
-const SFLG_INVALID: u32 = 1 << 11;
-const SFLG_STARTED: u32 = 16;
-/// `stop` is running: unlike a closing port, it may still output (io.c:3698).
-const SFLG_STOPPING: u32 = 32;
-/// `ERTS_PORT_SFLG_FREE`: the port is terminated; driver lookups of its handle fail while
-/// the record lives on (async jobs and the port data lock keep it, as `erts_port_inc_refc`).
-const SFLG_FREE: u32 = 64;
+// Port state flags (`prt->state`).
+// Port of erts/emulator/beam/erl_port.h:317-357 (ERTS_PORT_SFLG_*, ERTS_PORT_SFLGS_*), OTP-29.1.1.
+
+/// `ERTS_PORT_SFLG_CONNECTED`: the port is connected to a process.
+pub const SFLG_CONNECTED: u32 = 1 << 0;
+/// `ERTS_PORT_SFLG_EXITING`: `erts_deliver_port_exit` is in progress.
+pub const SFLG_EXITING: u32 = 1 << 1;
+/// `ERTS_PORT_SFLG_DISTRIBUTION`: the port is the controller of a distribution channel.
+pub const SFLG_DISTRIBUTION: u32 = 1 << 2;
+/// `ERTS_PORT_SFLG_BINARY_IO`.
+pub const SFLG_BINARY_IO: u32 = 1 << 3;
+/// `ERTS_PORT_SFLG_SOFT_EOF`.
+pub const SFLG_SOFT_EOF: u32 = 1 << 4;
 /// `ERTS_PORT_SFLG_CLOSING`: the exit was delivered but the driver queue still holds data;
 /// the port stays in limbo until the queue is flushed (io.c:3955).
-const SFLG_CLOSING: u32 = 128;
+pub const SFLG_CLOSING: u32 = 1 << 5;
+/// `ERTS_PORT_SFLG_SEND_CLOSED`: termination must acknowledge a close from the connected process.
+pub const SFLG_SEND_CLOSED: u32 = 1 << 6;
+/// `ERTS_PORT_SFLG_LINEBUF_IO`.
+pub const SFLG_LINEBUF_IO: u32 = 1 << 7;
+/// `ERTS_PORT_SFLG_FREE`: the port is terminated; driver lookups of its handle fail while
+/// the record lives on (async jobs and the port data lock keep it, as `erts_port_inc_refc`).
+pub const SFLG_FREE: u32 = 1 << 8;
+/// `ERTS_PORT_SFLG_INITIALIZING`: the port is in the table but `create_port` has not finished.
+pub const SFLG_INITIALIZING: u32 = 1 << 9;
+/// `ERTS_PORT_SFLG_PORT_SPECIFIC_LOCK`: `prt->lock` is the port's own mutex, not the driver's.
+pub const SFLG_PORT_SPECIFIC_LOCK: u32 = 1 << 10;
+/// `ERTS_PORT_SFLG_INVALID`: what `erts_portid2status` reports for an id with no port.
+pub const SFLG_INVALID: u32 = 1 << 11;
 /// `ERTS_PORT_SFLG_HALT`: an orderly halt waits for this port's terminate_port (erl_process.c
 /// handle_reap_ports).
-const SFLG_HALT: u32 = 256;
-/// `ERTS_PORT_SFLG_SEND_CLOSED`: termination must acknowledge a close from the connected process.
-const SFLG_SEND_CLOSED: u32 = 512;
+pub const SFLG_HALT: u32 = 1 << 12;
 /// `ERTS_PORT_SFLG_CHECK_FD_CLEANUP`: `driver_select` deselected a scheduler-pollset fd while
 /// its `ready_input` task was executing (erl_check_io.c:1173, erl_port_task.c:595).
-const SFLG_CHECK_FD_CLEANUP: u32 = 1 << 10;
+pub const SFLG_CHECK_FD_CLEANUP: u32 = 1 << 13;
 
-/// `ERTS_PORT_SFLGS_DEAD`, using the driver's inverse STARTED bit for INITIALIZING.
-pub const SFLGS_DEAD: u32 = SFLG_STARTED | SFLG_FREE;
+/// `ERTS_PORT_SFLGS_DEAD`.
+pub const SFLGS_DEAD: u32 = SFLG_FREE | SFLG_INITIALIZING;
+/// `ERTS_PORT_SFLGS_INVALID_DRIVER_LOOKUP`.
+pub const SFLGS_INVALID_DRIVER_LOOKUP: u32 = SFLGS_DEAD | SFLG_INVALID;
 /// `ERTS_PORT_SFLGS_INVALID_LOOKUP` for operations that require an open port.
-pub const SFLGS_INVALID_LOOKUP: u32 = SFLGS_DEAD | SFLG_EXITING | SFLG_CLOSING;
+pub const SFLGS_INVALID_LOOKUP: u32 = SFLGS_INVALID_DRIVER_LOOKUP | SFLG_EXITING | SFLG_CLOSING;
+/// `ERTS_PORT_SFLGS_INVALID_TRACER_LOOKUP`: a distribution port is never a tracer or profiler.
+pub const SFLGS_INVALID_TRACER_LOOKUP: u32 = SFLGS_INVALID_LOOKUP | SFLG_DISTRIBUTION;
 
 /// `Port` (`struct _erl_drv_port`): the one port record, with `ErtsPTabElementCommon` first
 /// and the driver fields after it. Ports are allocated in an `Arc` whose count is
@@ -720,6 +728,8 @@ struct PortSpecificData {
 const PRTSD_SCHED_ID: usize = 0;
 /// `ERTS_PRTSD_DIST_ENTRY`.
 pub(crate) const PRTSD_DIST_ENTRY: usize = 1;
+/// `ERTS_PRTSD_CONN_ID`: the connection id of the entry in `ERTS_PRTSD_DIST_ENTRY`.
+pub(crate) const PRTSD_CONN_ID: usize = 2;
 
 impl PortSpecificData {
     fn new() -> Self {
@@ -910,7 +920,8 @@ impl Port {
             driver,
             drv_data: AtomicUsize::new(0),
             os_pid: AtomicI64::new(-1),
-            state: AtomicU32::new(0),
+            // io.c:284 (port_init_instr): a port enters the table INITIALIZING.
+            state: AtomicU32::new(SFLG_INITIALIZING),
             control_flags: AtomicI32::new(0),
             pdl: AtomicUsize::new(0),
             psd: OnceLock::new(),
@@ -1041,7 +1052,8 @@ impl Port {
         self.caller.store(caller | CALLER_SET, Ordering::Release);
     }
 
-    fn clear_caller(&self) {
+    /// `prt->caller = NIL`.
+    pub(crate) fn clear_caller(&self) {
         self.caller.store(0, Ordering::Release);
     }
 
@@ -1062,7 +1074,7 @@ impl Port {
 
     /// Not yet terminated (`!ERTS_PORT_SFLGS_INVALID_DRIVER_LOOKUP`).
     pub(crate) fn is_valid(&self) -> bool {
-        self.state.load(Ordering::Acquire) & SFLG_FREE == 0
+        self.state.load(Ordering::Acquire) & SFLGS_INVALID_DRIVER_LOOKUP == 0
     }
 
     fn data(&self) -> DrvData {
@@ -1129,15 +1141,37 @@ impl Port {
         self.port_state() & invalid_state == 0
     }
 
-    fn port_state(&self) -> u32 {
-        self.state.load(Ordering::Acquire) ^ SFLG_STARTED
+    /// `erts_atomic32_read_acqb(&prt->state)`.
+    pub(crate) fn port_state(&self) -> u32 {
+        self.state.load(Ordering::Acquire)
+    }
+
+    /// The tail of `create_port`: the port leaves `ERTS_PORT_SFLG_INITIALIZING` once it is in
+    /// the table, still locked by its creator, before the driver's `start` runs.
+    // Port of erts/emulator/beam/io.c:300, :349 and :452 (create_port), OTP-29.1.1.
+    pub(crate) fn create_port_state(&self) {
+        let mut state = SFLG_CONNECTED;
+        if self.lock.is_some() {
+            state |= SFLG_PORT_SPECIFIC_LOCK;
+        }
+        self.state.store(state, Ordering::Release);
+    }
+
+    /// `erts_atomic32_read_bor_nob(&prt->state, ERTS_PORT_SFLG_DISTRIBUTION)` (setnode_3), or
+    /// `read_band` with its complement (setnode_3 failure, erts_deliver_port_exit).
+    // Port of erts/emulator/beam/dist.c:5297, :5316 and io.c:3918, OTP-29.1.1.
+    pub(crate) fn set_distribution(&self, on: bool) {
+        if on {
+            self.state.fetch_or(SFLG_DISTRIBUTION, Ordering::Relaxed);
+        } else {
+            self.state.fetch_and(!SFLG_DISTRIBUTION, Ordering::Release);
+        }
     }
 
     /// Port of io.c:542 (erts_open_driver, the `start` call under the port lock).
     pub fn start(&self, caller: u64) -> Result<(), StartError> {
         let command = self.command_name();
         let c_command = CString::new(command).map_err(|_| StartError::Badarg)?;
-        self.state.fetch_or(SFLG_STARTED, Ordering::AcqRel);
         if let Some(native) = &self.driver.native {
             self.set_caller(caller);
             let result = native.start(self, command);
@@ -1222,8 +1256,9 @@ impl Port {
         self.call_output(data);
     }
 
-    // `data` is followed by the one guard byte the callback's buffer has.
-    fn call_output(&self, data: &mut [u8]) {
+    /// `(*prt->drv_ptr->output)(prt->drv_data, data, size)`. `data` is followed by the one
+    /// guard byte the callback's buffer has.
+    pub(crate) fn call_output(&self, data: &mut [u8]) {
         let size = data.len();
         if let Some(native) = &self.driver.native {
             native.output(self, data);
@@ -1242,6 +1277,14 @@ impl Port {
         }
         let size = ev.size;
         self.set_caller(caller);
+        self.call_outputv(ev);
+        self.clear_caller();
+        self.add_bytes_out(size);
+        true
+    }
+
+    /// `(*prt->drv_ptr->outputv)(prt->drv_data, ev)`.
+    pub(crate) fn call_outputv(&self, ev: &mut ErlIOVec) {
         if let Some(native) = &self.driver.native {
             native.outputv(self, ev);
         } else if let Some(outputv) = self.driver.callbacks.outputv {
@@ -1249,9 +1292,6 @@ impl Port {
             // the call; `drv_data` came from `start`.
             unsafe { outputv(self.data(), ev) };
         }
-        self.clear_caller();
-        self.add_bytes_out(size);
-        true
     }
 
     /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).
@@ -1355,7 +1395,6 @@ impl Port {
     pub fn stop(&self) {
         self.cancel_timer();
         debug_assert!(self.live());
-        self.state.fetch_or(SFLG_STOPPING, Ordering::AcqRel);
         if let Some(native) = &self.driver.native {
             native.stop(self);
         } else if let Some(stop) = self.driver.callbacks.stop {
@@ -1363,7 +1402,6 @@ impl Port {
             unsafe { stop(self.data()) };
         }
         self.erts_port_handle_xports();
-        self.state.fetch_and(!SFLG_STOPPING, Ordering::AcqRel);
     }
 
     /// Whether this port has been counted by `handle_reap_ports`.
@@ -1375,7 +1413,7 @@ impl Port {
     // Port of erts/emulator/beam/erl_process.c:2537 (handle_reap_ports, the port loop body),
     // OTP-29.1.1.
     pub fn can_reap(&self) -> bool {
-        (self.state.load(Ordering::Acquire) ^ SFLG_STARTED) & (SFLGS_DEAD | SFLG_HALT) == 0
+        self.state.load(Ordering::Acquire) & (SFLGS_DEAD | SFLG_HALT) == 0
     }
 
     /// Under the port lock, recheck the state, set `ERTS_PORT_SFLG_HALT` and count the port.
@@ -1383,7 +1421,7 @@ impl Port {
     // Port of erts/emulator/beam/erl_process.c:2563-2576 (handle_reap_ports), OTP-29.1.1.
     pub fn set_halt(&self) -> bool {
         let state = self.state.load(Ordering::Relaxed);
-        if (state ^ SFLG_STARTED) & (SFLGS_DEAD | SFLG_HALT) != 0 {
+        if state & (SFLGS_DEAD | SFLG_HALT) != 0 {
             return false;
         }
         let state = self.state.fetch_or(SFLG_HALT, Ordering::Release);
@@ -1422,12 +1460,14 @@ impl Port {
         reds + self.erts_port_handle_xports()
     }
 
-    /// `driver_failure_atom` from outside a callback (erl_bif_ddll.c:123
-    /// kill_ports_driver_unloaded), under the port lock.
-    pub fn fail_atom(&self, reason: &str) {
+    /// `driver_failure_atom(prt, "driver_unloaded")` under the port lock when the port is
+    /// not dead and still runs a driver of `handle`.
+    // Port of erts/emulator/beam/erl_bif_ddll.c:139-145 (kill_ports_driver_unloaded),
+    // OTP-29.1.1.
+    pub(crate) fn fail_driver_unloaded(&self, handle: io::HandlePtr) {
         let _guard = self.guard();
-        if self.live() {
-            self.failure(ExitReason::Atom(reason.to_owned()), false);
+        if self.live() && self.driver.handle() == Some(handle) {
+            self.failure(ExitReason::Atom("driver_unloaded".to_owned()), false);
         }
     }
 
@@ -1439,6 +1479,20 @@ impl Port {
             return 0;
         }
         self.add_bytes_in(header.len() + data.map_or(0, <[u8]>::len));
+        if state & SFLG_DISTRIBUTION != 0 {
+            // io.c:6402 (`ERTS_PORT_SFLG_DISTRIBUTION`): erts_net_message with
+            // ERTS_PRTSD_DIST_ENTRY and ERTS_PRTSD_CONN_ID over the caller's buffer (`bin`
+            // NULL), `hbuf` itself when there is no `buf`.
+            let dep = self
+                .dist_entry()
+                .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
+            let buf = match data {
+                Some(buf) if !buf.is_empty() => buf,
+                _ => header,
+            };
+            crate::dist::ingest_port_data(&dep, self.dist_conn_id(), None, buf);
+            return 0;
+        }
         let binary = state & SFLG_BINARY_IO != 0;
         if state & SFLG_LINEBUF_IO != 0 {
             // Port of io.c:3460 (deliver_linebuf_message).
@@ -1472,9 +1526,6 @@ impl Port {
             for (line, eol) in lines {
                 crate::port::io::deliver_data(self, &[], Some(&line), binary, Some(eol));
             }
-        }
-        if state & SFLG_STOPPING != 0 {
-            return 0;
         }
         if state & SFLG_CLOSING != 0 {
             // Port of io.c:7206: a closing port's failure ends its limbo.

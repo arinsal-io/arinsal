@@ -51,6 +51,7 @@ pub extern "C" fn erts_gc_new_map(
     let registers = crate::proc_create::raw::registers_at(reg);
     new_map(p, registers, reg, live as usize, n as usize, data)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcNewMapFn = erts_gc_new_map;
 
 // Port of erts/emulator/beam/beam_common.c:1864-1923 (erts_gc_new_map), OTP-29.1.1.
 fn new_map(
@@ -310,6 +311,8 @@ pub extern "C" fn erts_gc_update_map_assoc(
         res
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
+    erts_gc_update_map_assoc;
 
 /// Apply an exact map update from an embedded key/value vector.
 // Port of erts/emulator/beam/beam_common.c:2203-2344 (erts_gc_update_map_exact), OTP-29.1.1.
@@ -400,3 +403,5 @@ pub extern "C" fn erts_gc_update_map_exact(
         set_map_error(p, MapError::Badkey(new_key))
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =
+    erts_gc_update_map_exact;

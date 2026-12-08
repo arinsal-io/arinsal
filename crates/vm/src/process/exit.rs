@@ -235,7 +235,7 @@ impl Process {
                 } else {
                     1
                 };
-                crate::dist::demonitor_remote(p.pid(), monitor);
+                crate::dist::erts_proc_exit_dist_demonitor(p.pid(), monitor);
                 return cost;
             }
             _ => {}

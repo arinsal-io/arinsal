@@ -877,7 +877,10 @@ impl Port {
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 Some(
-                    (state & !(crate::drv::SFLG_EXITING | crate::drv::SFLG_CLOSING))
+                    (state
+                        & !(crate::drv::SFLG_CONNECTED
+                            | crate::drv::SFLG_EXITING
+                            | crate::drv::SFLG_CLOSING))
                         | crate::drv::SFLG_FREE,
                 )
             });
@@ -1312,10 +1315,8 @@ pub(crate) mod test_support {
     pub(crate) struct ScheduledIo(TaskPtr);
 
     pub(crate) fn scheduled_io(pthp: &ErtsPortTaskHandle) -> ScheduledIo {
-        static THR_PROGRESS: std::sync::Once = std::sync::Once::new();
-        // erts_port_task_abort delays thread progress.
-        THR_PROGRESS.call_once(|| drop(arinsal_thr_progress::init(0, 0, 0)));
-        crate::drv::start_test_allocators();
+        // erts_port_task_abort delays thread progress, which the booted runtime runs.
+        crate::nif_test_support::start_nif_test_scheduler();
         let task = port_task_alloc(
             ErtsPortTaskType::Input,
             0,

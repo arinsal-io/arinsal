@@ -1684,21 +1684,3 @@ pub const ALLOCATION_TYPES: &[AllocationType] = &[
         value: 30572,
     },
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::ALLOCATION_TYPES;
-
-    #[test]
-    fn generated_values_match_otp_29_beamasm_numbers() {
-        for (name, value) in [("PROC", 26_328), ("DB_TABLE", 25_159), ("NIF", 29_419)] {
-            assert_eq!(
-                ALLOCATION_TYPES
-                    .iter()
-                    .find(|entry| entry.name == name)
-                    .map(|entry| entry.value),
-                Some(value)
-            );
-        }
-    }
-}

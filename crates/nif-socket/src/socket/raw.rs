@@ -885,28 +885,38 @@ pub(crate) extern "C" fn esock_down(
 
 // `prim_socket_nif.c` calls these emulator functions through `erl_nif.h`; they are
 // defined by the VM executable, as `prim_tty` links `enif_select`.
+// ErlNifEnv is opaque to C; only its address crosses the ABI.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "enif_select_x"]
-    fn c_enif_select_x(
-        env: *mut c_void,
+    safe fn c_enif_select_x(
+        env: *mut ErlNifEnv,
         event: c_int,
         flags: c_int,
         obj: *mut c_void,
         pid: *const Term,
         msg: Term,
-        msg_env: *mut c_void,
+        msg_env: *mut ErlNifEnv,
     ) -> c_int;
     #[link_name = "enif_send"]
-    fn c_enif_send(env: *mut c_void, pid: *const Term, msg_env: *mut c_void, msg: Term) -> c_int;
+    safe fn c_enif_send(
+        env: *mut ErlNifEnv,
+        pid: *const Term,
+        msg_env: *mut ErlNifEnv,
+        msg: Term,
+    ) -> c_int;
     #[link_name = "enif_dynamic_resource_call"]
-    fn c_enif_dynamic_resource_call(
-        env: *mut c_void,
+    safe fn c_enif_dynamic_resource_call(
+        env: *mut ErlNifEnv,
         module: Term,
         name: Term,
         rsrc: Term,
         call_data: *mut c_void,
     ) -> c_int;
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSelectXFn = c_enif_select_x;
+const _: arinsal_nif::erl_nif_api_funcs::EnifSendFn = c_enif_send;
+const _: arinsal_nif::erl_nif_api_funcs::EnifDynamicResourceCallFn = c_enif_dynamic_resource_call;
 
 /// `enif_dynamic_resource_call(env, prim_file, efile, f_ref, &dc_dup)` for the prim_file
 /// dup dyncall; non-zero when `f_ref` is no `prim_file:efile` resource.
@@ -917,17 +927,7 @@ pub(crate) fn enif_dynamic_resource_call_dup(
     f_ref: Term,
     dc_dup: &mut arinsal_nif_file::PrimFileNifDyncallDup,
 ) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol; `dc_dup` is a live, exclusive
-    // `struct prim_file_nif_dyncall_dup` for the call.
-    unsafe {
-        c_enif_dynamic_resource_call(
-            env.cast(),
-            module,
-            name,
-            f_ref,
-            std::ptr::from_mut(dc_dup).cast(),
-        )
-    }
+    c_enif_dynamic_resource_call(env, module, name, f_ref, std::ptr::from_mut(dc_dup).cast())
 }
 
 /// `enif_select_x(env, fd, mode, descP, pid, msg, NULL)`; `pid` `None` is `NULL`.
@@ -940,9 +940,7 @@ pub(crate) fn enif_select_x(
     msg: Term,
 ) -> c_int {
     let pid = pid.map_or(ptr::null(), ptr::from_ref);
-    // SAFETY: the VM exports the OTP C ABI symbol; `env` is the caller's environment,
-    // `obj` a live socket resource and `pid` NULL or a live local pid.
-    unsafe { c_enif_select_x(env.cast(), event, flags, obj, pid, msg, ptr::null_mut()) }
+    c_enif_select_x(env, event, flags, obj, pid, msg, ptr::null_mut())
 }
 
 /// `enif_send(env, pid, msg_env, msg)`; `msg_env` null means `msg` lives in `env`.
@@ -952,9 +950,7 @@ pub(crate) fn enif_send(
     msg_env: *mut ErlNifEnv,
     msg: Term,
 ) -> bool {
-    // SAFETY: the VM exports the OTP C ABI symbol; `pid` is a pid term and `msg` was built
-    // in `msg_env` (or `env` when it is null).
-    unsafe { c_enif_send(env.cast(), pid, msg_env.cast(), msg) != 0 }
+    c_enif_send(env, pid, msg_env, msg) != 0
 }
 
 /// `dup(2)`: a new descriptor for `fd`, or -1 with `errno` set.
@@ -1174,27 +1170,30 @@ pub(crate) fn sock_recvmmsg(
     }
 }
 
+// ErlNifEnv is opaque to C; only its address crosses the ABI.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "enif_thread_type"]
-    fn c_enif_thread_type() -> c_int;
+    safe fn c_enif_thread_type() -> c_int;
     #[link_name = "enif_schedule_nif"]
-    fn c_enif_schedule_nif(
-        env: *mut c_void,
+    safe fn c_enif_schedule_nif(
+        env: *mut ErlNifEnv,
         fun_name: *const std::ffi::c_char,
         flags: c_int,
-        fp: arinsal_nif::NifFn,
+        fp: Option<arinsal_nif::NifFn>,
         argc: c_int,
         argv: *const Term,
     ) -> Term;
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifThreadTypeFn = c_enif_thread_type;
+const _: arinsal_nif::erl_nif_api_funcs::EnifScheduleNifFn = c_enif_schedule_nif;
 
 /// `ERL_NIF_THR_NORMAL_SCHEDULER`.
 pub(crate) const ERL_NIF_THR_NORMAL_SCHEDULER: c_int = 1;
 
 /// `enif_thread_type()`.
 pub(crate) fn enif_thread_type() -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol; it reads the calling thread's type.
-    unsafe { c_enif_thread_type() }
+    c_enif_thread_type()
 }
 
 /// `enif_schedule_nif(env, name, flags, fp, argc, argv)`.
@@ -1205,18 +1204,14 @@ pub(crate) fn enif_schedule_nif(
     fp: arinsal_nif::NifFn,
     args: &[Term],
 ) -> Term {
-    // SAFETY: the VM exports the OTP C ABI symbol; `env` is the calling NIF's environment and
-    // `args` its live argument array.
-    unsafe {
-        c_enif_schedule_nif(
-            env.cast(),
-            fun_name.as_ptr(),
-            flags,
-            fp,
-            args.len() as c_int,
-            args.as_ptr(),
-        )
-    }
+    c_enif_schedule_nif(
+        env,
+        fun_name.as_ptr(),
+        flags,
+        Some(fp),
+        args.len() as c_int,
+        args.as_ptr(),
+    )
 }
 
 /// `sock_recv` into `descP->buf`.

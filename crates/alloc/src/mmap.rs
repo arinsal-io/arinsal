@@ -673,8 +673,10 @@ impl MemMapper {
         }
     }
 
+    /// `erts_mmap` (erl_mmap.h): a mapping of at least `size` bytes, superaligned when asked,
+    /// only from the supercarrier when `supercarrier_only` (`ERTS_MMAPFLG_SUPERCARRIER_ONLY`).
     // Port of erts_mmap, erl_mmap.c, OTP-29.1.1.
-    pub(crate) fn map(
+    pub fn map(
         &self,
         size: usize,
         superaligned: bool,
@@ -701,8 +703,9 @@ impl MemMapper {
         Ok(region)
     }
 
+    /// `erts_munmap` (erl_mmap.h): release a mapping [`MemMapper::map`] made.
     // Port of erts_munmap, erl_mmap.c, OTP-29.1.1.
-    pub(crate) fn unmap(&self, region: RawRegion) {
+    pub fn unmap(&self, region: RawRegion) {
         let address = region.as_ptr() as usize;
         if let Some(sc) = self.supercarrier.get().filter(|sc| sc.contains(address)) {
             let (address, size) = region.into_raw_parts();
@@ -713,8 +716,9 @@ impl MemMapper {
         }
     }
 
+    /// `erts_mremap` (erl_mmap.h): resize a mapping in place or move it.
     // Port of erts_mremap and remap_move, erl_mmap.c, OTP-29.1.1.
-    pub(crate) fn resize(
+    pub fn resize(
         &self,
         region: &mut RawRegion,
         size: usize,
@@ -777,67 +781,5 @@ impl MemMapper {
             .copy_from_slice(&region.bytes().expect("readable segment")[..len]);
         self.unmap(std::mem::replace(region, replacement));
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use similar_asserts::assert_eq;
-
-    #[test]
-    fn mmap_os_usage_tracks_mapping_resize_and_release() {
-        let mapper = MemMapper::new();
-        let page = page_size();
-        let mut region = mapper.map(page * 2, false, false).unwrap();
-        assert_eq!(mapper.info().os_used, Some(page * 2));
-        mapper.resize(&mut region, page, false).unwrap();
-        assert_eq!(mapper.info().os_used, Some(page));
-        mapper.unmap(region);
-        assert_eq!(mapper.info().os_used, Some(0));
-    }
-
-    #[test]
-    fn mmap_supercarrier_reuses_and_coalesces_free_segments() {
-        let mapper = MemMapper::new();
-        let supercarrier = Supercarrier::init(MmapInit {
-            scs: 8 * 1024 * 1024,
-            ..LITERAL_INIT
-        })
-        .unwrap();
-        assert!(mapper.supercarrier.set(supercarrier).is_ok());
-        let unit = ALIGN.max(page_size());
-        for superaligned in [true, false] {
-            let mut segments: Vec<_> = (0..16)
-                .map(|index| {
-                    mapper
-                        .map(unit * (index % 3 + 1), superaligned, true)
-                        .unwrap()
-                })
-                .map(Some)
-                .collect();
-            let first_address = segments[1].as_ref().unwrap().as_ptr();
-            for index in [1, 3, 5, 7, 9, 11, 13] {
-                mapper.unmap(segments[index].take().unwrap());
-            }
-            let info = mapper.info().supercarrier.unwrap();
-            assert_eq!(info.free_segs[0], 7);
-            assert_eq!(info.free_segs[if superaligned { 4 } else { 5 }], 7);
-            let reused = mapper.map(unit * 2, superaligned, true).unwrap();
-            if superaligned {
-                assert_eq!(reused.as_ptr(), first_address);
-            }
-            mapper.unmap(reused);
-            for region in segments.into_iter().flatten() {
-                mapper.unmap(region);
-            }
-            let info = mapper.info().supercarrier.unwrap();
-            assert_eq!(info.sizes[1], 0);
-            assert_eq!(info.sizes[2], 0);
-            assert_eq!(info.sizes[4], 0);
-            assert_eq!(info.sizes[5], 0);
-            assert_eq!(info.free_segs[0], 0);
-            assert_eq!(info.free_segs[1], 7);
-        }
     }
 }

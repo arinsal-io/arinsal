@@ -84,7 +84,7 @@ pub(crate) fn profile_set(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
             } else {
                 profiler.is_port()
                     && crate::port::erts_port()
-                        .lookup(profiler, crate::drv::SFLGS_INVALID_LOOKUP, |_| ())
+                        .lookup(profiler, crate::drv::SFLGS_INVALID_TRACER_LOOKUP, |_| ())
                         .is_some()
             };
             if !alive {

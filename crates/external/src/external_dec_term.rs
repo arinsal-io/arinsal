@@ -5,7 +5,7 @@
 //! `B2TDecodeContext`), OTP-29.1.1.
 
 mod raw;
-pub use raw::{WordPtr, erts_decode_ext_ets};
+pub use raw::{ErtsActiveExportEntryFn, WordPtr, erts_decode_ext_ets};
 
 use super::external_dec_size::ValidatedBytes;
 use arinsal_alloc::typed::ErtsAlcType;
@@ -204,7 +204,7 @@ pub struct DecFlags<'e> {
     pub attab: Option<&'e [Atom]>,
     /// `edep->data->binp` and the offset in its bytes of the input's first byte; `None` for
     /// `edep == NULL` or a NULL `binp`.
-    pub binp: Option<(&'e RefcBinary, usize)>,
+    pub binp: Option<(&'e arinsal_alloc::raw::OwnedBinaryRef, usize)>,
 }
 
 /// The parts of `B2TContext` that `dec_term` uses when it is resumable.
@@ -858,8 +858,9 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         size_in_bits -= 8 - trailing_bits;
                     }
                     if let Some((binp, base)) = flags.binp
+                        && let binp_len = binp.view().len().unwrap_or(0)
                         && size_in_bits > ERL_ONHEAP_BITS_LIMIT
-                        && nu > binp.len() / 4
+                        && nu > binp_len / 4
                     {
                         // A large binary from a distribution data entry references the entry's
                         // Binary, which then lives until this binary goes; only done when it
@@ -867,12 +868,12 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         let start_bit = (base + r.at()) * 8;
                         if start_bit
                             .checked_add(size_in_bits)
-                            .is_none_or(|end| end > binp.len().saturating_mul(8))
+                            .is_none_or(|end| end > binp_len.saturating_mul(8))
                         {
                             fail!(TermError::BadArg);
                         }
                         let owner = try_dec!(
-                            binp.share()
+                            binp.try_clone()
                                 .ok_or(TermError::SystemLimit)
                                 .map_err(map_term_build_error)
                         );
@@ -881,8 +882,8 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                             fac,
                             &mut hp,
                             owner,
-                            binp.as_ptr(),
-                            (binp.len() / 8) as u64,
+                            binp.payload_ptr(),
+                            (binp_len / 8) as u64,
                             start_bit,
                             size_in_bits,
                         ));

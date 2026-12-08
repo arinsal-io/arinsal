@@ -20,6 +20,10 @@ unsafe extern "C" {
     #[link_name = "erts_line_breakpoint_hit__cleanup"]
     fn line_breakpoint_hit_cleanup(registers: *mut u64, stack: *mut u64) -> u64;
 }
+const _: crate::common::beam_jit_common_hpp::ErtsLineBreakpointHitPrepareCallFn =
+    line_breakpoint_hit_prepare_call;
+const _: crate::common::beam_jit_common_hpp::ErtsLineBreakpointHitCleanupFn =
+    line_breakpoint_hit_cleanup;
 
 pub(crate) fn line_breakpoint_prepare() -> usize {
     line_breakpoint_hit_prepare_call as *const () as usize

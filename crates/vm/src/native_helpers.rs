@@ -26,6 +26,7 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::GetOnLoadAddressFn = get_on_load_address;
 
 /// `ERTS_VBUMP_REDS`: take `reds` from the slice without counting them in the process's own
 /// reductions; the part beyond what is left ends the slice.

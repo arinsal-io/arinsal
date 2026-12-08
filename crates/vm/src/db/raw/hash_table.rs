@@ -838,10 +838,8 @@ mod tests {
     #[test]
     fn write_statistics_request_growth_and_shrink_when_unfixed() {
         // The slot locks are ethread rwmutexes, whose type `ethr_rwmutex_init_opt` settles from
-        // the late-init topology, as `erl_start` orders it.
-        arinsal_alloc::ethread::erts_thr_init();
-        arinsal_difftest::start_test_allocators();
-        arinsal_alloc::ethread::erts_thr_late_init(2, 4);
+        // the late-init topology that erl_start set up on the booted runtime.
+        crate::nif_test_support::start_nif_test_scheduler();
         let counters = FlxCtr::new(false);
         let mut locks = HashLocks::new(&counters, 64, false);
         let state = AtomicUsize::new(RESIZE_NORMAL);

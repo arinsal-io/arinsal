@@ -8,7 +8,7 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms, pflags};
 use std::io::Write;
 
-use crate::node_tables;
+use crate::node_tables::{self, DeList};
 
 use arinsal_term::exc::EXC_NOTALIVE;
 
@@ -218,53 +218,58 @@ fn nodes(p: &mut crate::CP<'_>, types: Term, options: Option<Term>) -> Term {
             return erts_bif_prep_error(p, exc::EXC_BADARG);
         }
     }
-    let tables = node_tables::lock();
-    // erts allocates one temporary ErtsNodeInfo array after counting the matching entries.
-    // The local node table does not keep per-kind counters, so reserve its maximum scan size
-    // before the single pass instead of growing the temporary array as matches are found.
-    let dist_entries = node_tables::dist_entries();
-    let this_atom = arinsal_term::this_node().0;
-    let mut entries = Vec::with_capacity(dist_entries.len() + usize::from(want_this));
-    if want_this {
-        entries.push((this_atom, node_tables::NodeKind::This, None));
-    }
-    for (sysname, dep) in dist_entries {
-        if sysname == this_atom {
-            continue;
-        }
-        let entry = dep.lock();
-        if !entry.connected {
-            if want_known {
-                entries.push((sysname, node_tables::NodeKind::Known, None));
-            }
-            continue;
-        }
-        let kind = if entry.visible {
-            node_tables::NodeKind::Visible
-        } else {
-            node_tables::NodeKind::Hidden
-        };
-        if (kind == node_tables::NodeKind::Visible && want_visible)
-            || (kind == node_tables::NodeKind::Hidden && want_hidden)
-        {
-            entries.push((sysname, kind, Some(entry.connection_id)));
-        }
-    }
-    drop(tables);
+    // The `ErtsNodeInfo` array, filled under the read lock of erts_dist_table_rwmtx.
+    let table = node_tables::erts_dist_table_rlock();
+    let mut length = 0;
     if want_known {
-        for (sysname, _creation) in arinsal_term::node_table_entries() {
-            if sysname != atoms::NONAME && !entries.iter().any(|&(known, _, _)| known == sysname) {
-                entries.push((sysname, node_tables::NodeKind::Known, None));
-            }
-        }
+        length += (table.count(DeList::NotConnected) - 1) + table.count(DeList::Pending);
     }
+    if want_hidden {
+        length += table.count(DeList::Hidden);
+    }
+    if want_visible {
+        length += table.count(DeList::Visible);
+    }
+    if want_this {
+        length += 1;
+    }
+    let mut entries = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+    if want_this {
+        entries.push((
+            arinsal_term::this_node().0,
+            node_tables::NodeKind::This,
+            None,
+        ));
+    }
+    let mut connected = |list, kind| {
+        table.walk(list, |dep: &node_tables::DistEntry| {
+            entries.push((dep.sysname, kind, Some(dep.connection_id())));
+        });
+    };
+    if want_visible {
+        connected(DeList::Visible, node_tables::NodeKind::Visible);
+    }
+    if want_hidden {
+        connected(DeList::Hidden, node_tables::NodeKind::Hidden);
+    }
+    if want_known {
+        table.walk(DeList::NotConnected, |dep| {
+            if !dep.is_this_entry() {
+                entries.push((dep.sysname, node_tables::NodeKind::Known, None));
+            }
+        });
+        table.walk(DeList::Pending, |dep| {
+            entries.push((dep.sysname, node_tables::NodeKind::Known, None));
+        });
+    }
+    drop(table);
     if entries.is_empty() {
         return Term::NIL;
     }
     let mut heap = crate::ProcessHeapHandle(p.heap_mut());
     let mut builder = TermBuilder::new(&mut heap);
     let mut result = Term::NIL;
-    for (sysname, kind, cid) in entries.into_iter().rev() {
+    for (sysname, kind, cid) in entries {
         let node = Term::atom(sysname);
         if options.is_none() {
             result = builder.cons(node, result);
@@ -640,25 +645,6 @@ safe(F) -> try F() catch error:badarg -> badarg end.
 badarg(F) -> try F() of _ -> unexpected catch error:badarg -> badarg end.
 caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
 "#;
-
-    #[test]
-    fn node_of_a_local_pid_does_not_wait_for_the_node_table_lock() {
-        let _node = crate::boot::test_node();
-        let pid = arinsal_term::Term::pid(1, 0).expect("pid in range");
-        let _ = arinsal_term::this_node();
-        let held = crate::node_tables::lock();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = sender.send(super::node(pid).map(|node| node.tagged_word()));
-        });
-        let answer = receiver.recv_timeout(std::time::Duration::from_secs(5));
-        drop(held);
-        worker.join().unwrap();
-        assert!(
-            matches!(answer, Ok(Some(_))),
-            "node/1 blocked on the node table lock"
-        );
-    }
 
     #[test]
     fn node_distribution_bifs_match_otp_29_on_scheduler() {

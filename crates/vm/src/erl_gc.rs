@@ -164,6 +164,8 @@ pub extern "C" fn erts_garbage_collect_nobump(
     })
     .expect("erts_garbage_collect_nobump: objv holds nobj registers")
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGarbageCollectNobumpFn =
+    erts_garbage_collect_nobump;
 
 /// `ARINSAL_GC_STRESS=1`: every process is spawned with the smallest heap, so collections
 /// run as often as possible (erts' `ERTS_GC_DEBUG` builds force the same pressure).

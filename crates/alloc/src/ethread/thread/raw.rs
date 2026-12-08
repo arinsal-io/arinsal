@@ -1,9 +1,6 @@
 //! Port of erts/lib_src/pthread/ethread.c (`ethr_thr_create`, `thr_wrapper`, `ethr_thr_join`,
 //! `ethr_thr_exit`, `ethr_tsd_*`) and erts/lib_src/common/ethr_aux.c
 //! (`ethr_install_exit_handler`, `ethr_run_exit_handlers__`), OTP-29.1.1.
-//!
-//! This is the `ethr_thr_create` with a C entry point, whose threads may leave through
-//! `pthread_exit`; the emulator's own threads use [`crate::ethr::ethr_thr_create`].
 
 use super::{
     EthrRwMutex, EthrRwMutexOptions, NO_SPIN, TsEvent, ethr_alloc, ethr_register_thread,
@@ -18,7 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 
 /// `ETHR_THR_NAME_MAX` (ethread.h).
-const ETHR_THR_NAME_MAX: usize = 15;
+pub const ETHR_THR_NAME_MAX: usize = 15;
 /// `ETHR_CHILD_WAIT_SPIN_COUNT` (pthread/ethread.c).
 const ETHR_CHILD_WAIT_SPIN_COUNT: i32 = 4000;
 
@@ -57,7 +54,23 @@ unsafe extern "C" {
     fn pthread_attr_setguardsize(attr: *mut libc::pthread_attr_t, size: libc::size_t) -> c_int;
 }
 
-type ThrFunc = extern "C" fn(*mut c_void) -> *mut c_void;
+/// The entry function of a thread: `void *(*func)(void *)`.
+pub type ThrFunc = extern "C" fn(*mut c_void) -> *mut c_void;
+
+/// `ethr_init_data`: functions `ethr_thr_create` calls around every thread it creates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EthrInitData {
+    /// Called in the parent before the thread is created; its result goes to the other two.
+    pub thread_create_prepare_func: Option<fn() -> *mut c_void>,
+    /// Called in the parent after the thread is created, or after creation failed.
+    pub thread_create_parent_func: Option<fn(*mut c_void)>,
+    /// Called in the child before it signals the parent.
+    pub thread_create_child_func: Option<fn(*mut c_void)>,
+}
+
+/// `ethr_thr_prepare_func__`, `ethr_thr_parent_func__` and `ethr_thr_child_func__`
+/// (common/ethr_aux.c), set once by `ethr_init`.
+pub(super) static ETHR_THR_CREATE_FUNCS: OnceLock<EthrInitData> = OnceLock::new();
 
 /// `ethr_thr_wrap_data__`.
 struct ThrWrapData<'a> {
@@ -65,6 +78,7 @@ struct ThrWrapData<'a> {
     tse: &'static TsEvent,
     thr_func: ThrFunc,
     arg: *mut c_void,
+    prep_func_res: *mut c_void,
     stacksize: usize,
     name: Option<&'a CStr>,
 }
@@ -82,6 +96,12 @@ extern "C" fn thr_wrapper(vtwd: *mut c_void) -> *mut c_void {
         twd.stacksize,
     );
     ethr_register_thread();
+    if let Some(child_func) = ETHR_THR_CREATE_FUNCS
+        .get()
+        .and_then(|funcs| funcs.thread_create_child_func)
+    {
+        child_func(twd.prep_func_res);
+    }
     // `twd` must not be followed after `result` is set.
     let tsep = twd.tse;
     if let Some(name) = twd.name {
@@ -111,15 +131,12 @@ fn ethr_setname(name: &CStr) {
     }
 }
 
-/// `ethr_thr_create`: start `func(arg)` on a new system thread and wait until it is set up.
-/// The thread id is written to `tid` before the new thread runs. Returns zero or the errno.
-///
-/// # Safety
-/// `tid` is writable, and `func` may be called with `arg` on another thread for as long as that
-/// thread runs.
+/// `ethr_thr_create`: start `func(arg)` on a new system thread and return once the child has
+/// taken its ts event, registered and set its stack limit. The thread id is written to `tid`.
+/// Returns zero or the errno.
 // Port of pthread/ethread.c (ethr_thr_create).
-pub unsafe fn ethr_thr_create(
-    tid: *mut libc::pthread_t,
+pub fn ethr_thr_create(
+    tid: &mut libc::pthread_t,
     func: ThrFunc,
     arg: *mut c_void,
     opts: Option<&EthrThrOpts<'_>>,
@@ -142,6 +159,7 @@ pub unsafe fn ethr_thr_create(
         tse: tse.0,
         thr_func: func,
         arg,
+        prep_func_res: ptr::null_mut(),
         stacksize: 0,
         name: opts.and_then(|opts| opts.name),
     };
@@ -167,9 +185,16 @@ pub unsafe fn ethr_thr_create(
         // SAFETY: `attr` is initialised.
         res = unsafe { libc::pthread_attr_setdetachstate(attr.as_mut_ptr(), detach) };
     }
+    // erts reaches the parent function with an unset `prep_func_res` when an attribute call
+    // fails; these calls never fail on the supported systems, and the parent function runs
+    // here only after the prepare function did.
+    let funcs = ETHR_THR_CREATE_FUNCS.get().filter(|_| res == 0);
+    if let Some(prepare_func) = funcs.and_then(|funcs| funcs.thread_create_prepare_func) {
+        twd.prep_func_res = prepare_func();
+    }
     if res == 0 {
         // SAFETY: the child reads `twd` only until it sets `result`, which this thread awaits
-        // below; the caller vouches for `func` and `arg`.
+        // below; `func` is a safe function, so any `arg` may be passed to it.
         res = unsafe {
             libc::pthread_create(
                 tid,
@@ -200,6 +225,9 @@ pub unsafe fn ethr_thr_create(
     if res == 0 {
         res = dres;
     }
+    if let Some(parent_func) = funcs.and_then(|funcs| funcs.thread_create_parent_func) {
+        parent_func(twd.prep_func_res);
+    }
     res
 }
 
@@ -225,6 +253,23 @@ pub unsafe fn ethr_thr_exit(result: *mut c_void) -> ! {
     ethr_run_exit_handlers__();
     // SAFETY: forwarded from the caller.
     unsafe { libc::pthread_exit(result) }
+}
+
+/// `ethr_sigmask`: `pthread_sigmask(how, set, oset)`. Returns zero or the errno.
+// Port of pthread/ethread.c (ethr_sigmask).
+pub fn ethr_sigmask(
+    how: c_int,
+    set: Option<&libc::sigset_t>,
+    oset: Option<&mut libc::sigset_t>,
+) -> c_int {
+    // SAFETY: both sets are valid or null; `oset` is writable.
+    unsafe {
+        libc::pthread_sigmask(
+            how,
+            set.map_or(ptr::null(), ptr::from_ref),
+            oset.map_or(ptr::null_mut(), ptr::from_mut),
+        )
+    }
 }
 
 /// `ethr_tsd_key_create`.

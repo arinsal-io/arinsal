@@ -118,58 +118,85 @@ unsafe impl Sync for ErtsModuleNif {}
 
 // `erl_nif.c` calls these emulator functions through declarations in its headers. The NIF
 // crate uses the same link-time contract for the two process-signal operations it owns.
+// `safe`: a call's only precondition is that the definition has this signature, which the
+// `const _` checks below and at each definition make the compiler enforce.
 unsafe extern "Rust" {
-    fn erts_proc_sig_send_monitor(
+    safe fn erts_proc_sig_send_monitor(
         target: Term,
         monitor: crate::res_monitor::ResourceMonitor,
     ) -> Result<(), crate::res_monitor::ResourceMonitor>;
     #[link_name = "erts_proc_sig_send_demonitor"]
-    fn c_erts_proc_sig_send_demonitor(origin: ResourceMonitor);
+    safe fn c_erts_proc_sig_send_demonitor(origin: ResourceMonitor);
 }
 
 // erl_nif.c calls these erl_time_sup.c functions, which read `erts_get_scheduler_data()`;
 // the VM defines them next to `ErtsSchedulerData` and the link binds them as in beam.smp.
+// `safe`: a call's only precondition is that the definition has this signature, which the
+// `const _` checks below and at each definition make the compiler enforce.
 unsafe extern "Rust" {
     #[link_name = "erts_napi_convert_time_unit"]
-    fn erts_napi_convert_time_unit_ffi(val: i64, from: i32, to: i32) -> i64;
+    safe fn erts_napi_convert_time_unit_ffi(val: i64, from: i32, to: i32) -> i64;
     #[link_name = "erts_napi_monotonic_time"]
-    fn erts_napi_monotonic_time_ffi(time_unit: i32) -> i64;
+    safe fn erts_napi_monotonic_time_ffi(time_unit: i32) -> i64;
     #[link_name = "erts_napi_time_offset"]
-    fn erts_napi_time_offset_ffi(time_unit: i32) -> i64;
+    safe fn erts_napi_time_offset_ffi(time_unit: i32) -> i64;
     #[link_name = "erts_get_now_micros"]
-    fn get_now_micros_ffi() -> i64;
+    safe fn get_now_micros_ffi() -> i64;
     #[link_name = "erts_get_now_cpu"]
-    fn erts_get_now_cpu_ffi() -> (i64, i64, i64);
+    safe fn erts_get_now_cpu_ffi() -> (i64, i64, i64);
 }
+
+// Signatures of the declarations above, checked against the same alias at each definition so
+// a mismatch fails the build instead of linking a wrong Rust ABI.
+/// Signature of `erts_proc_sig_send_monitor`.
+pub type ErtsProcSigSendMonitorFn = fn(
+    Term,
+    crate::res_monitor::ResourceMonitor,
+) -> Result<(), crate::res_monitor::ResourceMonitor>;
+/// Signature of `erts_proc_sig_send_demonitor`.
+pub type ErtsProcSigSendDemonitorFn = fn(ResourceMonitor);
+/// Signature of `erts_napi_convert_time_unit`.
+pub type ErtsNapiConvertTimeUnitFn = fn(i64, i32, i32) -> i64;
+/// Signature of `erts_napi_monotonic_time`.
+pub type ErtsNapiMonotonicTimeFn = fn(i32) -> i64;
+/// Signature of `erts_napi_time_offset`.
+pub type ErtsNapiTimeOffsetFn = fn(i32) -> i64;
+/// Signature of `erts_get_now_micros`.
+pub type ErtsGetNowMicrosFn = fn() -> i64;
+/// Signature of `erts_get_now_cpu`.
+pub type ErtsGetNowCpuFn = fn() -> (i64, i64, i64);
+
+const _: ErtsProcSigSendMonitorFn = erts_proc_sig_send_monitor;
+const _: ErtsProcSigSendDemonitorFn = c_erts_proc_sig_send_demonitor;
+const _: ErtsNapiConvertTimeUnitFn = erts_napi_convert_time_unit_ffi;
+const _: ErtsNapiMonotonicTimeFn = erts_napi_monotonic_time_ffi;
+const _: ErtsNapiTimeOffsetFn = erts_napi_time_offset_ffi;
+const _: ErtsGetNowMicrosFn = get_now_micros_ffi;
+const _: ErtsGetNowCpuFn = erts_get_now_cpu_ffi;
 
 /// `erts_napi_convert_time_unit` (erl_time_sup.c).
 pub(crate) fn erts_napi_convert_time_unit(val: i64, from: i32, to: i32) -> i64 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_napi_convert_time_unit_ffi(val, from, to) }
+    erts_napi_convert_time_unit_ffi(val, from, to)
 }
 
 /// `erts_napi_monotonic_time` (erl_time_sup.c).
 pub(crate) fn erts_napi_monotonic_time(time_unit: i32) -> i64 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_napi_monotonic_time_ffi(time_unit) }
+    erts_napi_monotonic_time_ffi(time_unit)
 }
 
 /// `erts_napi_time_offset` (erl_time_sup.c).
 pub(crate) fn erts_napi_time_offset(time_unit: i32) -> i64 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_napi_time_offset_ffi(time_unit) }
+    erts_napi_time_offset_ffi(time_unit)
 }
 
 /// `get_now` (erl_time_sup.c) in microseconds.
 pub(crate) fn get_now_micros() -> i64 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { get_now_micros_ffi() }
+    get_now_micros_ffi()
 }
 
 /// `erts_get_now_cpu` (erl_time_sup.c).
 pub(crate) fn erts_get_now_cpu() -> (i64, i64, i64) {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_get_now_cpu_ffi() }
+    erts_get_now_cpu_ffi()
 }
 
 unsafe extern "C" {
@@ -178,27 +205,26 @@ unsafe extern "C" {
     #[allow(improper_ctypes)]
     pub safe fn enif_self(env: *mut ErlNifEnv, out: *mut Term) -> *mut Term;
 }
+const _: crate::erl_nif_api_funcs::EnifSelfFn = enif_self;
 
 // Unit tests run without a scheduler, so their process demonitor signals have no receiver.
 #[cfg(test)]
 #[unsafe(no_mangle)]
 pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(_origin: ResourceMonitor) {}
+#[cfg(test)]
+const _: ErtsProcSigSendDemonitorFn = erts_proc_sig_send_demonitor;
 
 /// Send the target half of a resource monitor through the emulator signal path.
 pub(crate) fn send_resource_monitor(
     target: Term,
     monitor: crate::res_monitor::ResourceMonitor,
 ) -> Result<(), crate::res_monitor::ResourceMonitor> {
-    // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
-    // process signal path, which accepts ownership or returns the rejected target.
-    unsafe { erts_proc_sig_send_monitor(target, monitor) }
+    erts_proc_sig_send_monitor(target, monitor)
 }
 
 /// Send the demonitor signal through the emulator signal path.
 pub(crate) fn send_resource_demonitor(origin: ResourceMonitor) {
-    // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
-    // process signal path.
-    unsafe { c_erts_proc_sig_send_demonitor(origin) }
+    c_erts_proc_sig_send_demonitor(origin)
 }
 
 /// The callback a word stored from `type->fn.*` stands for: a C function pointer of type `F`, or

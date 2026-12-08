@@ -3466,11 +3466,16 @@ impl VecHeap {
         }
     }
 
+    /// Number of chunks the heap holds.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
     /// Clear allocated values and reuse the first chunk at the given initial capacity.
     pub fn reset(&mut self, initial_chunk_words: usize) {
         while self.chunks.len() > 1 {
             let chunk = self.chunks.pop().unwrap();
-            #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+            #[cfg(any(feature = "validate-terms", debug_assertions))]
             crate::validate::forget_stable_range(chunk.as_ptr() as usize);
             drop(chunk);
         }
@@ -3575,7 +3580,7 @@ impl Default for VecHeap {
 impl Drop for VecHeap {
     fn drop(&mut self) {
         crate::gc::release_off_heap_chain(self.off_heap.first);
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         for chunk in &self.chunks {
             crate::validate::forget_stable_range(chunk.as_ptr() as usize);
         }
@@ -3608,7 +3613,7 @@ impl HeapAlloc for VecHeap {
             let literal_bit = self.chunk_words & LITERAL_HEAP_BIT;
             self.chunk_words = self.next_chunk_words().saturating_mul(2) | literal_bit;
             // g_asan: literal areas and other VecHeaps stay address-stable.
-            #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+            #[cfg(any(feature = "validate-terms", debug_assertions))]
             if let Some(chunk) = self.chunks.last() {
                 crate::validate::note_stable_range(chunk.as_ptr() as usize, chunk.capacity() * 8);
             }
@@ -3686,7 +3691,7 @@ impl TemporaryHeap {
         let mut block = AllocBlock::new(ErtsAlcType::TMP, allocation_words)?;
         block.as_mut_slice()[..2].fill(0);
         block.as_mut_slice()[1] = words as u64;
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::note_stable_range(block.as_mut_ptr() as usize, allocation_words * 8);
         Ok(Self {
             block,
@@ -3738,7 +3743,7 @@ impl Drop for TemporaryHeap {
     fn drop(&mut self) {
         self.block.as_mut_slice()[0] = self.off_heap.first as u64;
         crate::gc::release_off_heap_chain(self.off_heap.first);
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::forget_stable_range(self.block.as_mut_ptr() as usize);
     }
 }
@@ -3819,11 +3824,11 @@ impl TemporaryTermBuffer {
     /// Allocate exactly `words` term words from `ERTS_ALC_T_TMP`.
     pub fn new(words: usize) -> Result<Self, arinsal_alloc::alloc_util::AllocError> {
         #[cfg_attr(
-            not(any(feature = "validate-terms", debug_assertions, test)),
+            not(any(feature = "validate-terms", debug_assertions)),
             allow(unused_mut)
         )]
         let mut block = AllocBlock::new(ErtsAlcType::TMP, words)?;
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::note_stable_range(block.as_mut_ptr() as usize, words * 8);
         Ok(Self {
             block,
@@ -3835,7 +3840,7 @@ impl TemporaryTermBuffer {
 
 impl Drop for TemporaryTermBuffer {
     fn drop(&mut self) {
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::forget_stable_range(self.block.as_mut_ptr() as usize);
     }
 }
@@ -6644,200 +6649,5 @@ impl Term {
         } else {
             None
         }
-    }
-}
-#[cfg(test)]
-mod heap_block_tests {
-    use super::{HeapAlloc, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder, VecHeap, pflags};
-
-    #[test]
-    fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        // Port of erts/emulator/beam/erl_process.c:13394 (delete_process) and
-        // erl_gc.c:2101 (erts_deallocate_young_generation): heap ownership ends, while the
-        // process prefix remains available to the post-exit scheduler path.
-        let mut heap = ProcessHeap::with_words(64);
-        heap.abi.self_pid = 0x1234;
-        heap.abi.fcalls = 3882;
-        heap.abi.i = crate::ErtsCodePtr::from_addr(0x1111);
-        heap.abi.current = 0x2222_usize as *const core::ffi::c_void;
-        heap.abi.flags = pflags::F_FORCE_GC;
-        heap.abi.def_arg_reg[5] = Term(4000);
-        heap.abi.exc.fvalue = 0x3333;
-        heap.abi
-            .state
-            .store(0x4444, std::sync::atomic::Ordering::Relaxed);
-        heap.clear_for_exit();
-        similar_asserts::assert_eq!(heap.abi.self_pid, 0x1234);
-        similar_asserts::assert_eq!(heap.abi.fcalls, 3882);
-        similar_asserts::assert_eq!(heap.abi.i, crate::ErtsCodePtr::from_addr(0x1111));
-        similar_asserts::assert_eq!(heap.abi.current, 0x2222_usize as *const core::ffi::c_void);
-        similar_asserts::assert_eq!(heap.abi.flags, pflags::F_FORCE_GC);
-        similar_asserts::assert_eq!(heap.abi.def_arg_reg[5].tagged_word(), 4000);
-        similar_asserts::assert_eq!(heap.abi.exc.fvalue, 0x3333);
-        similar_asserts::assert_eq!(
-            heap.abi.state.load(std::sync::atomic::Ordering::Relaxed),
-            0x4444
-        );
-        assert!(heap.abi.heap.is_null());
-        assert!(heap.abi.hend.is_null());
-        similar_asserts::assert_eq!(heap.abi.heap_sz, 0);
-        similar_asserts::assert_eq!(heap.abi.mbuf_sz, 0);
-    }
-
-    #[test]
-    fn clear_for_exit_frees_the_temporary_heap_fragment_of_an_abandoned_generation() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(64);
-        heap.delay_collection(1);
-        assert!(heap.has_abandoned_heap());
-        heap.clear_for_exit();
-        assert!(!heap.has_abandoned_heap());
-        assert!(heap.abi.heap.is_null());
-        assert!(heap.abi.mbuf.is_empty());
-        assert!(!heap.has_flag(pflags::F_ABANDONED_HEAP_USE));
-    }
-
-    #[test]
-    fn positive_bignum_block_leaves_digits_for_incremental_fill() {
-        let mut heap = VecHeap::new();
-        let mut block = TermBuilder::new(&mut heap).pos_bignum_block(3).unwrap();
-        let term = block.term_at(0);
-        for digit in [11, 22, 33] {
-            block.write_header(digit);
-        }
-        similar_asserts::assert_eq!(block.finish_at(0), term);
-        similar_asserts::assert_eq!(
-            term.with_bignum_digits_mut(|digits| digits.to_vec()),
-            Some(vec![11, 22, 33])
-        );
-    }
-
-    #[test]
-    fn temporary_factory_grows_and_keeps_prior_terms_stable() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = TemporaryHeapFactory::new();
-        let first = TermBuilder::new(&mut heap)
-            .tuple(&[Term::small(17).unwrap()])
-            .unwrap();
-        let values = (0..400).map(|value| Term::small(value).unwrap());
-        let list = TermBuilder::new(&mut heap).list_from_iter(values);
-
-        // SAFETY: Both terms are allocated by `heap`, which remains alive through these reads.
-        let tuple_value = unsafe { first.tuple_ref().unwrap().get(0).unwrap() };
-        similar_asserts::assert_eq!(tuple_value, Term::small(17).unwrap());
-        similar_asserts::assert_eq!(crate::term_sequence(list).unwrap().len(), 400);
-    }
-
-    #[test]
-    #[ignore = "timing: cargo test --release -p arinsal_term heap_fragment_cycle_bench -- --ignored --nocapture"]
-    fn heap_fragment_cycle_bench() {
-        std::thread::spawn(|| {
-            similar_asserts::assert_eq!(
-                arinsal_alloc::register_thread(arinsal_alloc::ThreadKind::Scheduler(1)),
-                Ok(1)
-            );
-            let mut state = 0x2545_f491_4f6c_dd1d_u64;
-            let mut next = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-            let cycles: usize = std::env::var("FRAG_CYCLES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(200_000);
-            let mut heap = ProcessHeap::with_words(64);
-            let mut best = f64::MAX;
-            for _ in 0..5 {
-                let started = std::time::Instant::now();
-                for _ in 0..cycles {
-                    for _ in 0..26 {
-                        std::hint::black_box(heap.heap_fragment(1 + (next() % 12) as usize));
-                    }
-                    // free_message_buffer(c_p->mbuf), as a collection does.
-                    drop(heap.abi.mbuf.take());
-                    heap.abi.mbuf_sz = 0;
-                }
-                best = best.min(started.elapsed().as_nanos() as f64 / (cycles as f64 * 26.0));
-            }
-            eprintln!("heap fragment path: {best:.2} ns per alloc+free pair");
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn hrelease_returns_the_tail_to_the_young_heap_or_the_newest_fragment() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(64);
-        let block = heap.alloc_halloc(8);
-        let endp = block.wrapping_add(8);
-        heap.hrelease(endp, endp);
-        similar_asserts::assert_eq!(heap.abi.htop, endp);
-        heap.hrelease(endp, block.wrapping_add(3));
-        similar_asserts::assert_eq!(heap.abi.htop, block.wrapping_add(3));
-
-        // Larger than the young heap: `HAlloc` takes a heap fragment.
-        let fragment = heap.alloc_halloc(200);
-        similar_asserts::assert_eq!(heap.mbuf_size(), 200);
-        heap.hrelease(fragment.wrapping_add(200), fragment.wrapping_add(5));
-        similar_asserts::assert_eq!(heap.mbuf_size(), 5);
-        similar_asserts::assert_eq!(heap.abi.htop, block.wrapping_add(3));
-    }
-
-    #[test]
-    fn vec_heap_reset_reuses_the_first_chunk_and_discards_overflow() {
-        let mut heap = VecHeap::with_initial_chunk_words(8);
-        let first = heap.alloc(8).unwrap();
-        heap.alloc(8).unwrap();
-        similar_asserts::assert_eq!(heap.chunks.len(), 2);
-
-        heap.reset(8);
-
-        similar_asserts::assert_eq!(heap.chunks.len(), 1);
-        similar_asserts::assert_eq!(heap.alloc(8).unwrap(), first);
-    }
-
-    #[test]
-    fn heap_realloc_preserves_words_and_can_shrink() {
-        use crate::raw::heap_words::heap_realloc;
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(64);
-        assert!(heap.abi.old_heap.is_null());
-        super::store(heap.abi.heap, 0x1111);
-        super::store(heap.abi.heap.wrapping_add(3), 0x2222);
-        super::store(heap.abi.heap.wrapping_add(60), 0x3333);
-        let grown = heap_realloc(heap.abi.heap, heap.abi.heap_sz, 128);
-        heap.set_young_heap(grown, 128);
-        similar_asserts::assert_eq!(heap.capacity_words(), 128);
-        similar_asserts::assert_eq!(super::load(grown), 0x1111);
-        similar_asserts::assert_eq!(super::load(grown.wrapping_add(3)), 0x2222);
-        similar_asserts::assert_eq!(super::load(grown.wrapping_add(60)), 0x3333);
-        let shrunk = heap_realloc(heap.abi.heap, heap.abi.heap_sz, 32);
-        heap.set_young_heap(shrunk, 32);
-        similar_asserts::assert_eq!(heap.capacity_words(), 32);
-        similar_asserts::assert_eq!(super::load(shrunk), 0x1111);
-        similar_asserts::assert_eq!(super::load(shrunk.wrapping_add(3)), 0x2222);
-    }
-
-    #[test]
-    fn heap_fragment_reuses_hallocx_extra_words() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(1);
-        let first = heap.heap_fragment_with_extra(2, 200);
-        let second = heap.heap_fragment_with_extra(3, 200);
-
-        similar_asserts::assert_eq!(
-            second as usize,
-            first as usize + 2 * std::mem::size_of::<u64>()
-        );
-        similar_asserts::assert_eq!(heap.mbuf_size(), 5);
-        let released_to = second as usize + std::mem::size_of::<u64>();
-        let end = (second as usize + 3 * std::mem::size_of::<u64>()) as *mut u64;
-        heap.hrelease(end, released_to as *mut u64);
-        similar_asserts::assert_eq!(heap.mbuf_size(), 3);
-        similar_asserts::assert_eq!(heap.heap_fragment_with_extra(1, 200) as usize, released_to);
     }
 }

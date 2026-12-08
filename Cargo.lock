@@ -201,6 +201,7 @@ name = "arinsal_external"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_arith",
  "arinsal_difftest",
  "arinsal_erts_process",
  "arinsal_maps",

@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 validate-terms = []
+# `ERTS_RBT_HARD_DEBUG`: check the monitor/link trees after each insert and delete.
+rbt-hard-debug = []
 
 [dependencies]
 arinsal_alloc = { path = "../alloc" }

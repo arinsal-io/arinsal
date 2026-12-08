@@ -14,16 +14,15 @@
 //! turns that into `{error, eprotonosupport}`.
 
 use crate::Pid;
+use crate::drv::ports::raw::PortLocked;
 use crate::drv::{ControlReply, NativeDriver, Port};
 use crate::inet_drv::{
     self, err_bytes, errno_name, last_errno, ok_bytes, set_nonblock, set_nosigpipe, split_caller,
     zeroed,
 };
-use crate::process::Message;
-use arinsal_term::{ProcessHeap, Term, TermBuilder};
+use arinsal_term::Term;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 const REQ_OPEN: i64 = 1;
 const REQ_FDOPEN: i64 = 13;
@@ -89,8 +88,6 @@ const OPT_TTL: u8 = 46;
 const OPT_RECVTTL: u8 = 47;
 const OPT_DEBUG: u8 = 99;
 
-const F_OPEN: u32 = 0x0001;
-const F_ACTIVE: u32 = 0x0004;
 const INFINITY: u32 = 0xffff_ffff;
 
 /// `driver_flags` of `udp_inet_driver_entry`: `ERL_DRV_FLAG_USE_PORT_LOCKING`.
@@ -110,165 +107,122 @@ pub(crate) static UDP_INET_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::N
 /// The callbacks of `udp_inet_driver_entry`.
 struct UdpInet;
 
-/// The socket of a port together with its port handle, which stays alive for the whole
-/// callback: the callback may close the port and still emits after that.
-fn sock_of(port: &Port) -> Option<(Arc<Sock>, crate::drv::PortRef)> {
-    let sock = port.native_data::<Sock>()?;
-    let handle = sock.handle.upgrade()?;
-    Some((sock, handle))
+/// The `udp_descriptor` of a port (`prt->drv_data`).
+fn sock_of(port: &Port) -> Option<Arc<Sock>> {
+    port.native_data::<Sock>()
 }
 
 impl NativeDriver for UdpInet {
     // Port of inet_drv.c (packet_inet_stop).
     fn stop(&self, port: &Port) {
-        if let Some((sock, _handle)) = sock_of(port) {
-            udp_inet_stop(&sock);
+        if let Some(sock) = sock_of(port) {
+            packet_inet_stop(port, &mut sock.inner.borrow_mut(port));
         }
     }
 
     // Port of inet_drv.c (packet_inet_command).
     fn output(&self, port: &Port, data: &[u8]) {
-        if let Some((sock, _handle)) = sock_of(port) {
-            command(&sock, Pid::from_data(port.caller()), data);
+        if let Some(sock) = sock_of(port) {
+            packet_inet_command(
+                port,
+                &mut sock.inner.borrow_mut(port),
+                Pid::from_data(port.caller()),
+                data,
+            );
         }
     }
 
     // Port of inet_drv.c (packet_inet_ctl).
     fn control(&self, port: &Port, op: u32, data: &[u8]) -> Option<ControlReply> {
-        let (sock, _handle) = sock_of(port)?;
+        let sock = sock_of(port)?;
         // Port of inet_drv.c:14574 (packet_inet_ctl subtracts the magic), OTP-29.1.1.
         let cmd = i64::from(op).wrapping_sub(inet_drv::MAGIC);
-        let reply = dispatch(&sock, Pid::from_data(port.caller()), cmd, data);
-        settle(&sock);
+        let reply = packet_inet_ctl(port, &mut sock.inner.borrow_mut(port), cmd, data);
         Some(ControlReply::List(reply.into()))
     }
 
-    // Port of inet_drv.c (packet_inet_input).
+    // Port of inet_drv.c (packet_inet_drv_input → packet_inet_input).
     fn ready_input(&self, port: &Port, _fd: i32) {
-        if let Some((sock, _handle)) = sock_of(port) {
-            pump(&sock);
-            settle(&sock);
+        if let Some(sock) = sock_of(port) {
+            packet_inet_input(port, &mut sock.inner.borrow_mut(port));
         }
     }
 
     // Port of inet_drv.c (packet_inet_timeout).
     fn timeout(&self, port: &Port) {
-        if let Some((sock, _handle)) = sock_of(port) {
-            sock.inner.lock().unwrap().timer_at = None;
-            expire(&sock);
-            settle(&sock);
+        if let Some(sock) = sock_of(port) {
+            packet_inet_timeout(port, &mut sock.inner.borrow_mut(port));
         }
     }
 
     fn stop_select(&self, _fd: i32) {}
 }
 
-/// Bring selection and port timer in line with the socket after a callback.
-fn settle(sock: &Arc<Sock>) {
-    sock_select(sock);
-    arm_timer(sock);
-}
-
 /// Install the driver state of a `udp_inet` port.
 pub(crate) fn attach(port: &crate::drv::PortRef) {
-    let sock = Arc::new(Sock::new(port.id(), port));
+    let sock = Arc::new(Sock::new(port));
     port.start_native(sock);
 }
 
-/// Port of inet_drv.c (packet_inet_stop): drop the datagram socket. A waiting `recv`
-/// sees `{error, closed}`.
-fn udp_inet_stop(sock: &Arc<Sock>) {
-    let (fd, pending) = {
-        let mut inner = sock.inner.lock().unwrap();
-        let fd = inner.take_fd(sock.port().as_deref());
-        inner.open = false;
-        inner.connected = false;
-        (fd, inner.recv.take())
-    };
-    drop(fd);
-    if let Some(recv) = pending {
-        emit(
-            sock,
-            Out::AsyncError {
-                caller: recv.caller,
-                aref: recv.aref,
-                reason: "closed",
-            },
-        );
-    }
+/// The port terminates: a waiting `recv` sees `{error, closed}`, then the socket closes.
+// Port of erts/emulator/drivers/common/inet_drv.c (packet_inet_stop, inet_stop), OTP-29.1.1.
+fn packet_inet_stop(port: &Port, inner: &mut Inner) {
+    inet_drv::async_error_am_all(port, &mut inner.inet, "closed");
+    // inet_stop → erl_inet_close
+    drop(inner.take_fd(Some(port)));
+    inner.inet.state = inet_drv::INET_STATE_CLOSED;
 }
 
-fn command(sock: &Arc<Sock>, caller: Pid, data: &[u8]) {
-    // Port of inet_drv.c:15037 (packet_inet_command), OTP-29.1.1.
-    let Some((ids, payload)) = split_caller(data) else {
+// Port of inet_drv.c:15037 (packet_inet_command), OTP-29.1.1.
+fn packet_inet_command(port: &Port, inner: &mut Inner, caller: Pid, data: &[u8]) {
+    let Some((tag, payload)) = split_caller(data) else {
+        driver_failure_posix(port, inner, libc::EINVAL);
         return;
     };
-    let error = send_command(sock, payload);
-    emit(sock, Out::InetReply { caller, ids, error });
-    settle(sock);
+    let error = send_command(inner, payload);
+    inet_drv::inet_reply_status(port, (caller, tag), error);
 }
 
-fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> Vec<u8> {
-    let (reply, closed) = {
-        let mut inner = sock.inner.lock().unwrap();
-        match cmd {
-            REQ_OPEN => (open_socket(&mut inner, data), None),
-            REQ_FDOPEN => (fdopen_socket(&mut inner, data), None),
-            2 => {
-                // INET_REQ_CLOSE. Port of inet_drv.c:14701 (packet_inet_ctl CLOSE).
-                let fd = inner.take_fd(sock.port().as_deref());
-                inner.fd_external = None;
-                inner.open = false;
-                inner.connected = false;
-                (ok_bytes(&[]), Some((fd, inner.recv.take())))
-            }
-            REQ_BIND => (bind_socket(&mut inner, data), None),
-            REQ_CONNECT => (connect_socket(&mut inner, data), None),
-            REQ_NAME => (name_of(&inner, true), None),
-            REQ_PEER => (name_of(&inner, false), None),
-            REQ_SETOPTS => (setopts(sock.port().as_deref(), &mut inner, data), None),
-            REQ_GETOPTS => (getopts(&inner, data), None),
-            REQ_GETSTAT => (getstat(&inner, data), None),
-            REQ_GETHOSTNAME => (gethostname(data), None),
-            REQ_GETFD => (getfd(&inner), None),
-            // Port of inet_drv.c:11067-11086 (common inet_ctl), OTP-29.1.1.
-            REQ_GETIFLIST if inner.open => (inet_drv::getiflist(), None),
-            REQ_IFGET if inner.open => (inet_drv::ifget(data), None),
-            REQ_GETIFADDRS if inner.open => (inet_drv::getifaddrs_reply(), None),
-            REQ_GETIFLIST | REQ_IFGET | REQ_GETIFADDRS => (err_bytes("exbadport"), None),
-            REQ_GETTYPE => (gettype(&inner), None),
-            REQ_GETSTATUS => (getstatus(&inner), None),
-            REQ_SUBSCRIBE => (subscribe(data), None),
-            PACKET_REQ_RECV => (recv_req(sock, &mut inner, caller, data), None),
-            _ => match inet_drv::interface_control(cmd, data, inner.open) {
-                Some(reply) => (reply, None),
-                None => (err_bytes("exbadport"), None),
-            },
+// Port of erts/emulator/drivers/common/inet_drv.c:14574 (packet_inet_ctl), OTP-29.1.1.
+fn packet_inet_ctl(port: &Port, inner: &mut Inner, cmd: i64, data: &[u8]) -> Vec<u8> {
+    match cmd {
+        REQ_OPEN => open_socket(port, inner, data),
+        REQ_FDOPEN => fdopen_socket(port, inner, data),
+        2 => {
+            // INET_REQ_CLOSE. Port of inet_drv.c:14701 (packet_inet_ctl CLOSE) and
+            // :5101 (erl_inet_close), OTP-29.1.1: only the descriptor closes; a queued
+            // receive is answered by `packet_inet_stop` (async_error_am_all).
+            drop(inner.take_fd(Some(port)));
+            inner.fd_external = None;
+            inner.inet.state = inet_drv::INET_STATE_CLOSED;
+            ok_bytes(&[])
         }
-    };
-    if let Some((fd, pending)) = closed {
-        drop(fd);
-        if let Some(recv) = pending {
-            emit(
-                sock,
-                Out::AsyncError {
-                    caller: recv.caller,
-                    aref: recv.aref,
-                    reason: "closed",
-                },
-            );
-        }
+        REQ_BIND => bind_socket(inner, data),
+        REQ_CONNECT => connect_socket(inner, data),
+        REQ_NAME => name_of(inner, true),
+        REQ_PEER => name_of(inner, false),
+        REQ_SETOPTS => setopts(port, inner, data),
+        REQ_GETOPTS => getopts(inner, data),
+        REQ_GETSTAT => getstat(inner, data),
+        REQ_GETHOSTNAME => gethostname(data),
+        REQ_GETFD => getfd(inner),
+        // Port of inet_drv.c:11067-11086 (common inet_ctl), OTP-29.1.1.
+        REQ_GETIFLIST if inet_drv::is_open(&inner.inet) => inet_drv::getiflist(),
+        REQ_IFGET if inet_drv::is_open(&inner.inet) => inet_drv::ifget(data),
+        REQ_GETIFADDRS if inet_drv::is_open(&inner.inet) => inet_drv::getifaddrs_reply(),
+        REQ_GETIFLIST | REQ_IFGET | REQ_GETIFADDRS => err_bytes("exbadport"),
+        REQ_GETTYPE => gettype(inner),
+        REQ_GETSTATUS => getstatus(inner),
+        REQ_SUBSCRIBE => subscribe(data),
+        PACKET_REQ_RECV => recv_req(port, inner, data),
+        _ => match inet_drv::interface_control(cmd, data, inet_drv::is_open(&inner.inet)) {
+            Some(reply) => reply,
+            None => err_bytes("exbadport"),
+        },
     }
-    let passive = std::mem::take(&mut sock.inner.lock().unwrap().emit_passive);
-    if passive {
-        let owner = sock.handle().owner_pid();
-        emit(sock, Out::UdpPassive { owner });
-    }
-    pump(sock);
-    reply
 }
 
-fn open_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn open_socket(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     // Port of inet_drv.c:14577 (packet_inet_ctl INET_REQ_OPEN), OTP-29.1.1.
     if data.len() != 3 {
         return err_bytes("einval");
@@ -308,11 +262,15 @@ fn open_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     inner.fd = Some(UdpFd::new(fd));
     inner.domain = domain;
     inner.family_code = data[0];
-    inner.open = true;
+    inner.inet.state = inet_drv::INET_STATE_OPEN;
+    // Port of inet_drv.c:14620 (packet_inet_ctl INET_REQ_OPEN), OTP-29.1.1.
+    if active_is(&inner.active) {
+        sock_select(port, inner, FD_READ, true);
+    }
     ok_bytes(&[])
 }
 
-fn fdopen_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn fdopen_socket(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     // Port of inet_drv.c:14639-14678 (packet_inet_ctl INET_REQ_FDOPEN), OTP-29.1.1.
     if (data.len() != 6 && data.len() != 10) || inner.fd.is_some() {
         return err_bytes("einval");
@@ -360,13 +318,17 @@ fn fdopen_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     inner.fd_external = Some(raw_fd);
     inner.domain = domain;
     inner.family_code = data[0];
-    inner.open = true;
+    inner.inet.state = inet_drv::INET_STATE_OPEN;
+    // Port of inet_drv.c:14681 (packet_inet_ctl INET_REQ_FDOPEN), OTP-29.1.1.
+    if active_is(&inner.active) {
+        sock_select(port, inner, FD_READ, true);
+    }
     ok_bytes(&[])
 }
 
 fn bind_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     // Port of inet_drv.c:11409 (INET_REQ_BIND), OTP-29.1.1.
-    if !inner.open || inner.fd.is_none() {
+    if !inet_drv::is_open(&inner.inet) || inner.fd.is_none() {
         return err_bytes("exbadport");
     }
     let Ok((dest, _)) = parse_addr(inner.domain, data) else {
@@ -407,45 +369,55 @@ const IPV6_ADD_MEMBERSHIP: i32 = libc::IPV6_ADD_MEMBERSHIP;
 #[cfg(target_os = "linux")]
 const IPV6_DROP_MEMBERSHIP: i32 = libc::IPV6_DROP_MEMBERSHIP;
 
+/// `connect(desc->s, &disassoc_sa, disassoc_sa_size)`: dissolve the association of a
+/// datagram socket. `disassoc_sa` is a zeroed `sockaddr` with family `AF_UNSPEC`, its size
+/// `offsetof(struct sockaddr, sa_data)`.
+// Port of erts/emulator/drivers/common/inet_drv.c:14484 (packet_inet_init, disassoc_sa),
+// OTP-29.1.1.
+fn disassociate(fd: RawFd) {
+    let mut sa: libc::sockaddr = zeroed();
+    sa.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+    let size = std::mem::offset_of!(libc::sockaddr, sa_data) as libc::socklen_t;
+    // SAFETY: fd is the datagram socket this driver owns; `sa` outlives the call.
+    unsafe { libc::connect(fd, &sa, size) };
+}
+
 fn connect_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
-    // Port of inet_drv.c:14710 (packet_inet_ctl INET_REQ_CONNECT, UDP), OTP-29.1.1.
-    if !inner.open || inner.fd.is_none() {
+    // Port of inet_drv.c:14800-14841 (packet_inet_ctl INET_REQ_CONNECT, UDP), OTP-29.1.1:
+    // UDP connect only sets the default peer locally, so it is synchronous.
+    if !inet_drv::is_open(&inner.inet) || inner.fd.is_none() {
         return err_bytes("exbadport");
     }
     let fd = inner.fd.as_ref().unwrap().as_raw_fd();
     if data.is_empty() {
-        let mut sa: libc::sockaddr = zeroed();
-        #[cfg(target_os = "macos")]
-        {
-            sa.sa_len = 2;
-        }
-        sa.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
-        // SAFETY: fd is the datagram socket this driver owns.
-        unsafe { libc::connect(fd, &sa, 2) };
-        inner.connected = false;
+        disassociate(fd);
+        inner.inet.state &= !inet_drv::INET_F_ACTIVE;
         return ok_bytes(&[]);
     }
     if data.len() < 6 {
         return err_bytes("einval");
     }
-    // Timeout is ignored; UDP connect is synchronous.
+    // Ignore timeout.
     let Ok((dest, _)) = parse_addr(inner.domain, &data[4..]) else {
-        return err_bytes("eafnosupport");
+        return err_bytes("einval");
     };
+    inner.remote = dest.inet_address();
+    // Workaround for Linux's misbehaviour to not change the source address when connecting
+    // a datagram socket to a new destination: dissolve the association first.
+    if cfg!(target_os = "linux") && (inner.inet.state & inet_drv::INET_F_ACTIVE != 0) {
+        disassociate(fd);
+    }
     let rc = dest.call(|ptr, len| {
         // SAFETY: ptr/len is the sockaddr this driver built; fd is its socket.
         unsafe { libc::connect(fd, ptr, len) }
     });
     if rc < 0 {
         let err = last_errno();
-        let mut sa: libc::sockaddr = zeroed();
-        sa.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
-        // SAFETY: fd is the datagram socket this driver owns.
-        unsafe { libc::connect(fd, &sa, 2) };
-        inner.connected = false;
+        disassociate(fd);
+        inner.inet.state &= !inet_drv::INET_F_ACTIVE;
         return err_bytes(errno_name(err));
     }
-    inner.connected = true;
+    inner.inet.state |= inet_drv::INET_F_ACTIVE;
     ok_bytes(&[])
 }
 
@@ -454,7 +426,7 @@ fn name_of(inner: &Inner, local: bool) -> Vec<u8> {
     let Some(fd) = inner.fd.as_ref() else {
         return err_bytes("einval");
     };
-    if !local && !inner.connected {
+    if !local && (inner.inet.state & inet_drv::INET_F_ACTIVE == 0) {
         return err_bytes("enotconn");
     }
     let fd = fd.as_raw_fd();
@@ -516,8 +488,9 @@ fn sock_port(inner: &Inner) -> Result<u16, &'static str> {
     }
 }
 
-fn setopts(port: Option<&Port>, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn setopts(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     // Port of inet_drv.c:6871 (inet_set_opts) and the UDP cases, OTP-29.1.1.
+    let old_active = std::mem::discriminant(&inner.active);
     let mut i = 0;
     while i < data.len() {
         let code = data[i];
@@ -527,9 +500,17 @@ fn setopts(port: Option<&Port>, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         }
         let val = i32::from_be_bytes(data[i..i + 4].try_into().unwrap());
         i += 4;
-        if !apply_opt(port, inner, code, val, data, &mut i) {
+        if !apply_opt(Some(port), inner, code, val, data, &mut i) {
             return err_bytes("einval");
         }
+    }
+    // Port of inet_drv.c:7945-7967 (inet_set_opts, SOCK_DGRAM), OTP-29.1.1: a changed
+    // `active` turns the read selection on or off; going passive cancels the timer.
+    if inet_drv::is_open(&inner.inet) && std::mem::discriminant(&inner.active) != old_active {
+        if !active_is(&inner.active) {
+            port.cancel_timer();
+        }
+        sock_select(port, inner, FD_READ, active_is(&inner.active));
     }
     ok_bytes(&[])
 }
@@ -636,7 +617,7 @@ fn apply_opt(
             inner.header = val as usize;
             true
         }
-        OPT_ACTIVE => set_active(inner, val, data, i),
+        OPT_ACTIVE => set_active(port, inner, val, data, i),
         OPT_PACKET => {
             inner.htype = val;
             true
@@ -709,7 +690,13 @@ fn apply_opt(
     }
 }
 
-fn set_active(inner: &mut Inner, val: i32, data: &[u8], i: &mut usize) -> bool {
+fn set_active(
+    port: Option<&Port>,
+    inner: &mut Inner,
+    val: i32,
+    data: &[u8],
+    i: &mut usize,
+) -> bool {
     // Port of inet_drv.c:6968 (inet_set_opts, INET_LOPT_ACTIVE), OTP-29.1.1.
     if val == 3 {
         if *i + 2 > data.len() {
@@ -727,7 +714,9 @@ fn set_active(inner: &mut Inner, val: i32, data: &[u8], i: &mut usize) -> bool {
         }
         if sum <= 0 {
             inner.active = Active::Passive;
-            inner.emit_passive = true;
+            if let Some(port) = port {
+                inet_drv::packet_passive_message(port, inet_drv::am().udp_passive);
+            }
         } else {
             inner.active = Active::Multi(sum as i16);
         }
@@ -1087,7 +1076,7 @@ fn gethostname(data: &[u8]) -> Vec<u8> {
 
 fn gettype(inner: &Inner) -> Vec<u8> {
     // Port of inet_drv.c:11165 (INET_REQ_GETTYPE), OTP-29.1.1.
-    if !inner.open {
+    if !inet_drv::is_open(&inner.inet) {
         return err_bytes("einval");
     }
     let mut out = Vec::new();
@@ -1097,15 +1086,8 @@ fn gettype(inner: &Inner) -> Vec<u8> {
 }
 
 fn getstatus(inner: &Inner) -> Vec<u8> {
-    // Port of inet_drv.c:11153 (INET_REQ_GETSTATUS), OTP-29.1.1.
-    let mut flags = 0u32;
-    if inner.open {
-        flags |= F_OPEN;
-    }
-    if inner.connected {
-        flags |= F_ACTIVE;
-    }
-    ok_bytes(&flags.to_be_bytes())
+    // Port of inet_drv.c:11153 (INET_REQ_GETSTATUS: `desc->state`), OTP-29.1.1.
+    ok_bytes(&inner.inet.state.to_be_bytes())
 }
 
 fn getfd(inner: &Inner) -> Vec<u8> {
@@ -1130,43 +1112,28 @@ fn subscribe(data: &[u8]) -> Vec<u8> {
     ok_bytes(&out)
 }
 
-fn recv_req(sock: &Arc<Sock>, inner: &mut Inner, caller: Pid, data: &[u8]) -> Vec<u8> {
-    // Port of inet_drv.c:14968 (PACKET_REQ_RECV), OTP-29.1.1.
-    if !inner.open {
+fn recv_req(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+    // Port of inet_drv.c:14968 (PACKET_REQ_RECV), OTP-29.1.1: enqueue the receive, then
+    // `packet_inet_input` answers it with a datagram already there; otherwise the timer
+    // (`driver_set_timer`, also for a zero timeout) bounds the wait.
+    if !inet_drv::is_open(&inner.inet) {
         return err_bytes("exbadport");
     }
     if active_is(&inner.active) || data.len() != 8 {
         return err_bytes("einval");
     }
-    if inner.recv.is_some() {
-        return err_bytes("ealready");
-    }
     let timeout = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    let aref = alloc_async(inner);
-    inner.recv = Some(Recv {
-        caller,
-        aref,
-        deadline: if timeout == INFINITY {
-            None
-        } else {
-            Some(Instant::now() + Duration::from_millis(u64::from(timeout)))
-        },
-        timeout_if_empty: timeout == 0,
-    });
-    let _ = sock;
-    ok_bytes(&aref.to_be_bytes())
+    let Some(id) = inet_drv::enq_async(port, &mut inner.inet) else {
+        return err_bytes("ealready");
+    };
+    if packet_inet_input(port, inner) == 0 && timeout != INFINITY {
+        port.set_timer(i64::from(timeout));
+    }
+    ok_bytes(&id.to_be_bytes())
 }
 
-fn alloc_async(inner: &mut Inner) -> u16 {
-    // Port of inet_drv.c:1549 (NEW_ASYNC_ID), OTP-29.1.1.
-    let id = inner.op_ref;
-    inner.op_ref = inner.op_ref.wrapping_add(1);
-    id
-}
-
-fn send_command(sock: &Sock, payload: &[u8]) -> Option<&'static str> {
-    let mut inner = sock.inner.lock().unwrap();
-    if !inner.open || inner.fd.is_none() {
+fn send_command(inner: &mut Inner, payload: &[u8]) -> Option<&'static str> {
+    if !inet_drv::is_open(&inner.inet) || inner.fd.is_none() {
         return Some("einval");
     }
     let Ok((dest, used)) = parse_addr(inner.domain, payload) else {
@@ -1182,7 +1149,7 @@ fn send_command(sock: &Sock, payload: &[u8]) -> Option<&'static str> {
     let anc = &payload[used + 4..used + 4 + anc_len];
     let body = &payload[used + 4 + anc_len..];
     let fd = inner.fd.as_ref().unwrap().as_raw_fd();
-    let connected = inner.connected;
+    let connected = inner.inet.state & inet_drv::INET_F_ACTIVE != 0;
     let rc = if anc.is_empty() {
         if connected {
             // SAFETY: fd is the connected datagram socket this driver owns.
@@ -1202,7 +1169,7 @@ fn send_command(sock: &Sock, payload: &[u8]) -> Option<&'static str> {
     if rc < 0 {
         return Some(errno_name(last_errno()));
     }
-    note_send(&mut inner, body.len() as u64);
+    note_send(inner, body.len() as u64);
     None
 }
 
@@ -1285,182 +1252,371 @@ fn note_recv(inner: &mut Inner, len: u64) {
     inner.recv_oct = inner.recv_oct.wrapping_add(len);
 }
 
-fn pump(sock: &Arc<Sock>) {
-    let outs = {
-        let mut inner = sock.inner.lock().unwrap();
-        let mut outs = Vec::new();
-        pull(&sock.handle(), &mut inner, &mut outs);
-        timeout_if_empty(&mut inner, &mut outs);
-        outs
-    };
-    for out in outs {
-        emit(sock, out);
+/// `sizeof(inet_address)`: the union of the socket address types `packet_inet_input` reserves
+/// in front of each datagram for its formatted source address.
+// Port of erts/emulator/drivers/common/inet_drv.c:1110 (inet_address), OTP-29.1.1.
+/// Kept as the bytes the kernel writes, aligned as the union; `inet_get_address` reads the
+/// members' fields at their C offsets.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct InetAddress([u8; INET_ADDRESS_SIZE]);
+
+const INET_ADDRESS_SIZE: usize = {
+    let sa = std::mem::size_of::<libc::sockaddr>();
+    let sai = std::mem::size_of::<libc::sockaddr_in>();
+    let sai6 = std::mem::size_of::<libc::sockaddr_in6>();
+    let sal = std::mem::size_of::<libc::sockaddr_un>();
+    let mut max = sa;
+    if sai > max {
+        max = sai;
     }
+    if sai6 > max {
+        max = sai6;
+    }
+    if sal > max {
+        max = sal;
+    }
+    // Rounded to the union's alignment.
+    max.div_ceil(8) * 8
+};
+
+/// `BIN_REALLOC_MARGIN(x)`: 25%.
+// Port of erts/emulator/drivers/common/inet_drv.c:1107 (BIN_REALLOC_MARGIN), OTP-29.1.1.
+const fn bin_realloc_margin(x: usize) -> usize {
+    x / 4
 }
 
-fn timeout_if_empty(inner: &mut Inner, outs: &mut Vec<Out>) {
-    let Some(recv) = inner.recv.as_ref() else {
-        return;
-    };
-    if recv.timeout_if_empty {
-        let recv = inner.recv.take().unwrap();
-        outs.push(Out::AsyncError {
-            caller: recv.caller,
-            aref: recv.aref,
-            reason: "timeout",
-        });
-    }
-}
+const INET_AF_UNSPEC: u8 = 0;
+/// `INET_DELIVER_PORT`: `{deliver, port}`.
+// Port of erts/emulator/drivers/common/inet_drv.c (INET_DELIVER_PORT), OTP-29.1.1.
+const INET_DELIVER_PORT: i32 = 0;
+const INET_AF_UNDEFINED: u8 = 6;
 
-fn pull(handle: &Port, inner: &mut Inner, outs: &mut Vec<Out>) {
-    if inner.fd.is_none() || !inner.open {
-        return;
-    }
-    let want = if inner.recv.is_some() {
-        // One datagram completes a passive recv. Port of packet_inet_input.
-        1
-    } else if active_is(&inner.active) {
-        inner.read_packets.max(1)
-    } else {
-        return;
+/// Read up to `read_packets` datagrams, each into a buffer of the thread's buffer stack with
+/// its formatted source address in front, and deliver them; a passive socket takes one.
+/// Returns the number of packets delivered.
+// Port of erts/emulator/drivers/common/inet_drv.c:15361 (packet_inet_input), OTP-29.1.1.
+fn packet_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
+    let mut packet_count = inner.read_packets;
+    let mut count = 0;
+    let Some(fd) = inner.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+        return 0;
     };
-    let mut left = want;
-    while left > 0 {
-        left -= 1;
-        match recv_one(inner) {
-            RecvOne::Empty => break,
-            RecvOne::Error(reason) => {
-                if let Some(recv) = inner.recv.take() {
-                    outs.push(Out::AsyncError {
-                        caller: recv.caller,
-                        aref: recv.aref,
-                        reason,
-                    });
-                } else if active_is(&inner.active) {
-                    outs.push(Out::UdpError {
-                        owner: handle.owner_pid(),
-                        reason,
-                    });
+    let bufsz = inner.buffer.max(0) as usize;
+    while packet_count > 0 {
+        packet_count -= 1;
+        let mut other: InetAddress = zeroed();
+        let mut len = INET_ADDRESS_SIZE;
+        let i_bufsz = bufsz + len;
+        let Some(mut i_buf) = inet_drv::alloc_buffer(i_bufsz) else {
+            return packet_error(handle, inner, libc::ENOMEM);
+        };
+        // The message starts after the room reserved for the address.
+        let mut i_ptr = len;
+        let mut ancd = Aligned([0u8; 256]);
+        let want_cmsg = inner.recvtos || inner.recvtclass || inner.recvttl;
+        // `desc->state & INET_F_ACTIVE`: a connected socket reads with recv() and takes the
+        // source from `desc->remote`; `recv_cmsgflags` reads with recvmsg(), else recvfrom().
+        let connected = inner.inet.state & inet_drv::INET_F_ACTIVE != 0;
+        let (n, msg_controllen) = {
+            let buf = i_buf
+                .bytes_mut_unique()
+                .expect("alloc_buffer hands out an unshared buffer");
+            let data: *mut libc::c_void = buf[i_ptr..].as_mut_ptr().cast();
+            let mut iov = libc::iovec {
+                iov_base: data,
+                iov_len: bufsz,
+            };
+            let mut mhdr: libc::msghdr = zeroed();
+            mhdr.msg_name = (&mut other as *mut InetAddress).cast();
+            mhdr.msg_namelen = len as libc::socklen_t;
+            mhdr.msg_iov = &mut iov;
+            mhdr.msg_iovlen = 1;
+            mhdr.msg_control = ancd.0.as_mut_ptr().cast();
+            mhdr.msg_controllen = ancd.0.len() as _;
+            let mut alen = len as libc::socklen_t;
+            let name: *mut libc::sockaddr = (&mut other as *mut InetAddress).cast();
+            // SAFETY: fd is the datagram socket this driver owns; `data` and the iovec cover
+            // the `bufsz` bytes of `i_buf` past the reserved address room, and `other`,
+            // `alen`, `mhdr` and `ancd` outlive the call.
+            let n = unsafe {
+                if connected {
+                    libc::recv(fd, data, bufsz, 0)
+                } else if want_cmsg {
+                    libc::recvmsg(fd, &mut mhdr, 0)
+                } else {
+                    libc::recvfrom(fd, data, bufsz, 0, name, &mut alen)
                 }
-                break;
+            };
+            if connected {
+                other = inner.remote;
+            } else if want_cmsg {
+                len = mhdr.msg_namelen as usize;
+            } else {
+                len = alen as usize;
             }
-            RecvOne::Packet(packet) => {
-                note_recv(inner, packet.data.len() as u64);
-                deliver(handle, inner, packet, outs);
-                if inner.recv.is_none() && !active_is(&inner.active) {
-                    break;
-                }
-                if inner.recv.is_none() && !active_is(&inner.active) {
-                    break;
-                }
-                // Passive mode delivers a single datagram.
+            #[allow(clippy::unnecessary_cast)] // msg_controllen is u32 on macOS, usize on Linux
+            (
+                n,
+                if want_cmsg && !connected {
+                    mhdr.msg_controllen as usize
+                } else {
+                    0
+                },
+            )
+        };
+        if n < 0 {
+            let err = last_errno();
+            inet_drv::release_buffer(i_buf);
+            if err != libc::EWOULDBLOCK && err != libc::EAGAIN {
+                // A real error.
                 if !active_is(&inner.active) {
-                    break;
+                    inet_drv::async_error(handle, &mut inner.inet, err);
+                    handle.cancel_timer();
+                    sock_select(handle, inner, FD_READ, false);
+                } else {
+                    // This is for an active desc only.
+                    packet_error_message(handle, err);
                 }
+                return count;
             }
+            // Would block: a passive socket waits for the next datagram.
+            if !active_is(&inner.active) {
+                sock_select(handle, inner, FD_READ, true);
+            }
+            return count;
+        }
+        let n = n as usize;
+        // Message received.
+        note_recv(inner, n as u64);
+        i_ptr += n;
+        let mut abuf = [0u8; 2 + 255];
+        len = inet_get_address(&mut abuf, &other, len);
+        // The formatted address goes right before the data, so the two are contiguous from
+        // `ptr`.
+        let ptr = INET_ADDRESS_SIZE - len;
+        i_buf
+            .bytes_mut_unique()
+            .expect("alloc_buffer hands out an unshared buffer")[ptr..INET_ADDRESS_SIZE]
+            .copy_from_slice(&abuf[..len]);
+        let nsz = i_ptr - ptr;
+        // Shrink the binary when the datagram fills it poorly; a failed realloc keeps it.
+        if inner.binary && inner.header < nsz - len && nsz + bin_realloc_margin(bufsz) < i_bufsz {
+            let _ = i_buf.realloc_fnf(i_ptr);
+        }
+        // The control buffer of the `recvmsg`, walked into the message by
+        // `udp_parse_ancillary_data`.
+        let anc = want_cmsg.then(|| &ancd.0[..msg_controllen]);
+        let code = packet_reply_binary_data(handle, inner, len, (&i_buf, ptr, nsz), anc);
+        inet_drv::free_buffer(i_buf);
+        if code < 0 {
+            return count;
+        }
+        count += 1;
+        if !active_is(&inner.active) {
+            // Passive mode reads one packet only.
+            handle.cancel_timer();
+            sock_select(handle, inner, FD_READ, false);
+            return count;
         }
     }
+    count
 }
 
-fn deliver(handle: &Port, inner: &mut Inner, packet: Packet, outs: &mut Vec<Out>) {
-    // Port of inet_drv.c:4334 (packet_reply_binary_data), OTP-29.1.1.
-    let owner = handle.owner_pid();
-    if let Some(recv) = inner.recv.take() {
-        outs.push(Out::AsyncData {
-            caller: recv.caller,
-            aref: recv.aref,
-            packet,
-            binary: inner.binary,
-            header: inner.header,
-            with_anc: inner.recvtos || inner.recvtclass || inner.recvttl,
-        });
-        return;
+/// `inet_get_address`: the source address of a datagram in the driver's address format,
+/// written to `dst`; returns its length. `len` is the address length `recvmsg` reported.
+// Port of erts/emulator/drivers/common/inet_drv.c:4890 (inet_get_address), OTP-29.1.1.
+fn inet_get_address(dst: &mut [u8], src: &InetAddress, len: usize) -> usize {
+    use std::mem::{offset_of, size_of};
+    let src = &src.0;
+    // `sa_family`, the members' common prefix, tells the member the kernel wrote.
+    let fam_off = offset_of!(libc::sockaddr, sa_family);
+    let family = match size_of::<libc::sa_family_t>() {
+        1 => i32::from(src[fam_off]),
+        _ => i32::from(u16::from_ne_bytes([src[fam_off], src[fam_off + 1]])),
+    };
+    if family == libc::AF_INET && len >= size_of::<libc::sockaddr_in>() {
+        let port = offset_of!(libc::sockaddr_in, sin_port);
+        let addr = offset_of!(libc::sockaddr_in, sin_addr);
+        dst[0] = AF_INET_CODE;
+        // sin_port and sin_addr are in network byte order already.
+        dst[1..3].copy_from_slice(&src[port..port + 2]);
+        dst[3..7].copy_from_slice(&src[addr..addr + 4]);
+        return 7;
     }
+    if family == libc::AF_INET6 && len >= size_of::<libc::sockaddr_in6>() {
+        let port = offset_of!(libc::sockaddr_in6, sin6_port);
+        let addr = offset_of!(libc::sockaddr_in6, sin6_addr);
+        dst[0] = AF_INET6_CODE;
+        dst[1..3].copy_from_slice(&src[port..port + 2]);
+        dst[3..19].copy_from_slice(&src[addr..addr + 16]);
+        return 19;
+    }
+    if family == libc::AF_UNIX {
+        let off = offset_of!(libc::sockaddr_un, sun_path);
+        if len < off || len - off > 255 {
+            // erts returns -1 and leaves `len` as reported.
+            return len;
+        }
+        let path_len = size_of::<libc::sockaddr_un>() - off;
+        let path = &src[off..off + path_len];
+        let n = (len - off).min(path_len);
+        let mut m = path[..n].iter().position(|c| *c == 0).unwrap_or(n);
+        // Linux abstract addresses start with a zero byte: the reported length counts.
+        if cfg!(target_os = "linux") && m == 0 {
+            m = n;
+        }
+        dst[0] = AF_LOCAL_CODE;
+        dst[1] = m as u8;
+        dst[2..2 + m].copy_from_slice(&path[..m]);
+        return 2 + m;
+    }
+    dst[0] = if family == libc::AF_UNSPEC {
+        INET_AF_UNSPEC
+    } else {
+        INET_AF_UNDEFINED
+    };
+    1
+}
+
+/// Deliver the datagram at `offs..offs + len` of `bin` (its first `hsz` bytes the formatted
+/// address): to the queued receive of a passive socket, else as an active message, which
+/// may turn the socket passive.
+// Port of erts/emulator/drivers/common/inet_drv.c:4335 (packet_reply_binary_data), OTP-29.1.1.
+fn packet_reply_binary_data(
+    handle: &Port,
+    inner: &mut Inner,
+    hsz: usize,
+    (bin, offs, len): (&arinsal_term::RefcBinary, usize, usize),
+    anc: Option<&[u8]>,
+) -> i32 {
     if !active_is(&inner.active) {
-        return;
+        return inet_async_binary_data(handle, inner, hsz, (bin, offs, len), anc);
     }
-    outs.push(Out::Udp {
-        owner,
-        packet,
-        binary: inner.binary,
-        header: inner.header,
-        with_anc: inner.recvtos || inner.recvtclass || inner.recvttl,
-    });
+    // INET_ACTIVE or INET_ONCE.
+    if inner.deliver == INET_DELIVER_PORT {
+        let mode = (inner.binary, inner.header);
+        inet_drv::inet_port_binary_data(handle, mode, bin, offs, len);
+    } else {
+        packet_binary_message(handle, inner, (bin, offs, len), anc);
+    }
+    // INET_CHECK_ACTIVE_TO_PASSIVE
     match inner.active {
         Active::Once => inner.active = Active::Passive,
         Active::Multi(n) => {
-            let next = n - 1;
-            if next <= 0 {
+            if n - 1 == 0 {
                 inner.active = Active::Passive;
-                outs.push(Out::UdpPassive { owner });
+                inet_drv::packet_passive_message(handle, inet_drv::am().udp_passive);
             } else {
-                inner.active = Active::Multi(next);
+                inner.active = Active::Multi(n - 1);
             }
         }
         Active::True | Active::Passive => {}
     }
+    0
 }
 
-struct Packet {
-    addr: Vec<u8>,
-    data: Vec<u8>,
-    anc: Vec<Anc>,
-}
-
-enum Anc {
-    Tos(i32),
-    Ttl(i32),
-    Tclass(i32),
-}
-
-enum RecvOne {
-    Empty,
-    Error(&'static str),
-    Packet(Packet),
-}
-
-fn recv_one(inner: &mut Inner) -> RecvOne {
-    // Port of inet_drv.c:15361 (packet_inet_input), OTP-29.1.1.
-    let fd = inner.fd.as_ref().unwrap().as_raw_fd();
-    let mut buf = vec![0u8; inner.buffer.max(1) as usize];
-    let mut storage: libc::sockaddr_storage = zeroed();
-    let mut ctrl = Aligned([0u8; 256]);
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast(),
-        iov_len: buf.len(),
+/// `{inet_async, S, Ref, {ok, Data}}` (`{ok, {Data, AncData}}` with ancillary data) to the
+/// queued receive, `Data` being `[Addr..., H1..Hsz | Binary]` that references `bin`.
+// Port of erts/emulator/drivers/common/inet_drv.c:3870 (inet_async_binary_data), OTP-29.1.1.
+fn inet_async_binary_data(
+    handle: &Port,
+    inner: &mut Inner,
+    phsz: usize,
+    (bin, offs, len): (&arinsal_term::RefcBinary, usize, usize),
+    anc: Option<&[u8]>,
+) -> i32 {
+    let hsz = inner.header + phsz;
+    let Some(op) = inet_drv::deq_async(&mut inner.inet) else {
+        return -1;
     };
-    let mut msg: libc::msghdr = zeroed();
-    msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    let want_cmsg = inner.recvtos || inner.recvtclass || inner.recvttl;
-    if want_cmsg {
-        msg.msg_control = ctrl.0.as_mut_ptr().cast();
-        msg.msg_controllen = ctrl.0.len() as _;
+    let buf = &bin.bytes()[offs..offs + len];
+    let mut spec = inet_drv::Spec::new();
+    spec.atom(inet_drv::am().inet_async)
+        .port(handle.id())
+        .int(i64::from(op.id))
+        .atom(Term::atom(arinsal_term::atoms::OK));
+    inet_drv::load_packet_data(&mut spec, buf, Some((bin, offs)), inner.binary, hsz);
+    if let Some(anc) = anc {
+        // Insert an additional tuple level {[F|AddrData], AncData}.
+        udp_parse_ancillary_data(&mut spec, anc);
+        spec.tuple(2);
     }
-    // SAFETY: fd is the datagram socket this driver owns; buffers outlive the call.
-    let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-    if n < 0 {
-        let err = last_errno();
-        if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
-            return RecvOne::Empty;
-        }
-        return RecvOne::Error(errno_name(err));
+    spec.tuple(2).tuple(4);
+    inet_drv::erl_drv_send_term(handle, op.caller, &spec)
+}
+
+/// `{udp, S, IP, Port, Data}` (`{udp, S, IP, Port, AncData, Data}` with ancillary data) to the
+/// owner, `Data` being `[H1..Hsz | Binary]` that references `bin`.
+// Port of erts/emulator/drivers/common/inet_drv.c:4106 (packet_binary_message), OTP-29.1.1.
+fn packet_binary_message(
+    handle: &Port,
+    inner: &Inner,
+    (bin, offs, len): (&arinsal_term::RefcBinary, usize, usize),
+    anc: Option<&[u8]>,
+) -> i32 {
+    let data = &bin.bytes()[offs..offs + len];
+    let mut spec = inet_drv::Spec::new();
+    spec.atom(inet_drv::am().udp).port(handle.id());
+    let alen = addrlen(data);
+    load_address(&mut spec, &data[..alen]);
+    let (offs, len) = (offs + alen, len - alen);
+    if let Some(anc) = anc {
+        udp_parse_ancillary_data(&mut spec, anc);
     }
-    let addr = encode_addr(&storage, msg.msg_namelen).unwrap_or_else(|| vec![0]);
-    let anc = if want_cmsg {
-        #[allow(clippy::unnecessary_cast)] // msg_controllen is u32 on macOS, usize on Linux
-        parse_cmsgs(&ctrl.0[..msg.msg_controllen as usize])
-    } else {
-        Vec::new()
-    };
-    buf.truncate(n as usize);
-    RecvOne::Packet(Packet {
-        addr,
-        data: buf,
-        anc,
-    })
+    let buf = &bin.bytes()[offs..offs + len];
+    inet_drv::load_packet_data(
+        &mut spec,
+        buf,
+        Some((bin, offs)),
+        inner.binary,
+        inner.header,
+    );
+    // Close up the outer 5-or-6-tuple.
+    spec.tuple(if anc.is_some() { 6 } else { 5 });
+    inet_drv::erl_drv_output_term(handle, &spec)
+}
+
+/// `{udp_error, S, Error}` to the owner.
+// Port of erts/emulator/drivers/common/inet_drv.c:4245 (packet_error_message), OTP-29.1.1.
+fn packet_error_message(handle: &Port, err: i32) -> i32 {
+    let mut spec = inet_drv::Spec::new();
+    spec.atom(inet_drv::am().udp_error)
+        .port(handle.id())
+        .atom(crate::atom_cache::put(errno_name(err)))
+        .tuple(3);
+    inet_drv::erl_drv_output_term(handle, &spec)
+}
+
+/// `packet_error`: a passive receive gets the error, then the port fails with it
+/// (`driver_failure_posix`; `packet_inet_stop` runs nested with this descriptor).
+// Port of erts/emulator/drivers/common/inet_drv.c:14552 (packet_error), OTP-29.1.1.
+fn packet_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
+    if !active_is(&inner.active) {
+        inet_drv::async_error(handle, &mut inner.inet, err);
+    }
+    driver_failure_posix(handle, inner, err);
+    -1
+}
+
+/// `driver_failure_posix(desc->port, err)`: the port terminates at once and
+/// `packet_inet_stop` runs nested with this descriptor (one `drv_data` pointer, as in C).
+fn driver_failure_posix(port: &Port, inner: &mut Inner, err: i32) {
+    match port.native_data::<Sock>() {
+        Some(sock) => sock.inner.lend(inner, || port.failure_posix(err)),
+        None => port.failure_posix(err),
+    }
+}
+
+/// `addrlen`: the length of the formatted address at the start of `data`.
+// Port of erts/emulator/drivers/common/inet_drv.c (addrlen), OTP-29.1.1.
+fn addrlen(data: &[u8]) -> usize {
+    match data.first().copied() {
+        Some(AF_INET_CODE) => 7,
+        Some(AF_INET6_CODE) => 19,
+        Some(AF_LOCAL_CODE) => 2 + usize::from(data[1]),
+        _ => 1,
+    }
 }
 
 fn active_is(active: &Active) -> bool {
@@ -1486,6 +1642,70 @@ impl Dest {
             ),
             Dest::Unix(addr, len) => f((addr as *const libc::sockaddr_un).cast(), *len),
         }
+    }
+
+    /// The address as `inet_set_faddress` stores it in `desc->remote`: the fields
+    /// `inet_get_address` reads, written at their C offsets.
+    // Port of erts/emulator/drivers/common/inet_drv.c (inet_set_faddress into desc->remote),
+    // OTP-29.1.1.
+    fn inet_address(&self) -> InetAddress {
+        use std::mem::{offset_of, size_of};
+        fn put(dst: &mut [u8], off: usize, bytes: &[u8]) {
+            dst[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        fn put_family(dst: &mut [u8], family: libc::sa_family_t) {
+            let off = offset_of!(libc::sockaddr, sa_family);
+            let bytes = family.to_ne_bytes();
+            put(dst, off, &bytes[..size_of::<libc::sa_family_t>()]);
+        }
+        let mut out = InetAddress([0; INET_ADDRESS_SIZE]);
+        let dst = &mut out.0;
+        match self {
+            Dest::V4(addr) => {
+                put_family(dst, addr.sin_family);
+                put(
+                    dst,
+                    offset_of!(libc::sockaddr_in, sin_port),
+                    &addr.sin_port.to_ne_bytes(),
+                );
+                put(
+                    dst,
+                    offset_of!(libc::sockaddr_in, sin_addr),
+                    &addr.sin_addr.s_addr.to_ne_bytes(),
+                );
+            }
+            Dest::V6(addr) => {
+                put_family(dst, addr.sin6_family);
+                put(
+                    dst,
+                    offset_of!(libc::sockaddr_in6, sin6_port),
+                    &addr.sin6_port.to_ne_bytes(),
+                );
+                put(
+                    dst,
+                    offset_of!(libc::sockaddr_in6, sin6_flowinfo),
+                    &addr.sin6_flowinfo.to_ne_bytes(),
+                );
+                put(
+                    dst,
+                    offset_of!(libc::sockaddr_in6, sin6_addr),
+                    &addr.sin6_addr.s6_addr,
+                );
+                put(
+                    dst,
+                    offset_of!(libc::sockaddr_in6, sin6_scope_id),
+                    &addr.sin6_scope_id.to_ne_bytes(),
+                );
+            }
+            Dest::Unix(addr, _) => {
+                put_family(dst, addr.sun_family);
+                let off = offset_of!(libc::sockaddr_un, sun_path);
+                for (i, c) in addr.sun_path.iter().enumerate() {
+                    dst[off + i] = c.to_ne_bytes()[0];
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1675,339 +1895,128 @@ fn write_cmsg(buf: &mut [u8], used: &mut usize, level: i32, opt: i32, val: i32) 
     true
 }
 
-fn parse_cmsgs(buf: &[u8]) -> Vec<Anc> {
-    // Port of inet_drv.c:3230 (parse_ancillary_data_item), OTP-29.1.1.
-    let mut out = Vec::new();
+/// `[{tos | ttl | tclass, Value}]` of the `cmsg` headers in `control` (the `recvmsg`
+/// control buffer, `CMSG_FIRSTHDR` .. `CMSG_NXTHDR`), loaded into `spec`.
+// Port of erts/emulator/drivers/common/inet_drv.c:3769 (udp_parse_ancillary_data), OTP-29.1.1.
+fn udp_parse_ancillary_data(spec: &mut inet_drv::Spec<'_>, control: &[u8]) {
+    let mut n = 0;
     let mut off = 0;
     let hdr_len = std::mem::size_of::<libc::cmsghdr>();
-    while off + hdr_len <= buf.len() {
-        // SAFETY: off is within buf and cmsghdr is a plain integer struct.
-        let hdr: libc::cmsghdr = unsafe { std::ptr::read_unaligned(buf[off..].as_ptr().cast()) };
+    while off + hdr_len <= control.len() {
+        // SAFETY: off is within control and cmsghdr is a plain integer struct.
+        let hdr: libc::cmsghdr =
+            unsafe { std::ptr::read_unaligned(control[off..].as_ptr().cast()) };
         let total = hdr.cmsg_len as usize;
-        if total < hdr_len || off + total > buf.len() {
+        if total < hdr_len || off + total > control.len() {
             break;
         }
         let data_off = off + cmsg_align(hdr_len);
-        let data_len = total.saturating_sub(cmsg_align(hdr_len));
-        if data_off + data_len.min(4) <= buf.len() && data_len > 0 {
-            let val = cmsg_int(&buf[data_off..data_off + data_len]);
-            let anc = match (hdr.cmsg_level, hdr.cmsg_type) {
-                (x, y) if x == libc::IPPROTO_IP && (y == libc::IP_TOS || y == libc::IP_RECVTOS) => {
-                    Some(Anc::Tos(val))
-                }
-                (x, y) if x == libc::IPPROTO_IP && (y == libc::IP_TTL || y == libc::IP_RECVTTL) => {
-                    Some(Anc::Ttl(val))
-                }
-                (x, y)
-                    if x == libc::IPPROTO_IPV6
-                        && (y == libc::IPV6_TCLASS || y == libc::IPV6_RECVTCLASS) =>
-                {
-                    Some(Anc::Tclass(val))
-                }
-                _ => None,
-            };
-            if let Some(anc) = anc {
-                out.push(anc);
-            }
-        }
-        let step = cmsg_align(total).max(cmsg_align(hdr_len));
-        off += step;
+        let data = &control[data_off.min(off + total)..off + total];
+        parse_ancillary_data_item(spec, hdr.cmsg_level, hdr.cmsg_type, data, &mut n);
+        off += cmsg_align(total).max(cmsg_align(hdr_len));
     }
-    out
+    spec.nil().list(n + 1);
 }
 
-fn cmsg_int(bytes: &[u8]) -> i32 {
-    match bytes.len() {
-        1 => i32::from(bytes[0]),
-        2 => i32::from(u16::from_ne_bytes([bytes[0], bytes[1]])),
-        n if n >= 4 => i32::from_ne_bytes(bytes[..4].try_into().unwrap()),
-        _ => 0,
-    }
-}
-
-enum Out {
-    AsyncError {
-        caller: Pid,
-        aref: u16,
-        reason: &'static str,
-    },
-    AsyncData {
-        caller: Pid,
-        aref: u16,
-        packet: Packet,
-        binary: bool,
-        header: usize,
-        with_anc: bool,
-    },
-    InetReply {
-        caller: Pid,
-        ids: [u32; 3],
-        error: Option<&'static str>,
-    },
-    Udp {
-        owner: Pid,
-        packet: Packet,
-        binary: bool,
-        header: usize,
-        with_anc: bool,
-    },
-    UdpPassive {
-        owner: Pid,
-    },
-    UdpError {
-        owner: Pid,
-        reason: &'static str,
-    },
-}
-
-fn emit(sock: &Sock, out: Out) {
-    let sched = sock.handle().scheduler();
-    let port = sock.id;
-    let words = 256
-        + match &out {
-            Out::AsyncData { packet, .. } | Out::Udp { packet, .. } => packet.data.len() * 2,
-            _ => 0,
-        };
-    let mut heap = ProcessHeap::with_words(words);
-    let term = match &out {
-        Out::AsyncError {
-            caller,
-            aref,
-            reason,
-        } => error_tuple(&mut heap, reason)
-            .and_then(|status| message_async(&mut heap, port, *aref, status))
-            .map(|term| (*caller, term)),
-        Out::AsyncData {
-            caller,
-            aref,
-            packet,
-            binary,
-            header,
-            with_anc,
-        } => {
-            let data = passive_data(&mut heap, packet, *binary, *header, *with_anc);
-            let status = data.and_then(|data| {
-                TermBuilder::new(&mut heap)
-                    .tuple(&[Term::atom(arinsal_term::atoms::OK), data])
-                    .ok()
-            });
-            status.and_then(|status| {
-                message_async(&mut heap, port, *aref, status).map(|term| (*caller, term))
-            })
-        }
-        Out::InetReply { caller, ids, error } => {
-            let status = if let Some(reason) = error {
-                error_tuple(&mut heap, reason)
-            } else {
-                Some(Term::atom(arinsal_term::atoms::OK))
-            };
-            let tag = TermBuilder::new(&mut heap).local_ref(*ids);
-            status.and_then(|status| {
-                TermBuilder::new(&mut heap)
-                    .tuple(&[crate::inet_drv::am().inet_reply, port, status, tag])
-                    .ok()
-                    .map(|term| (*caller, term))
-            })
-        }
-        Out::Udp {
-            owner,
-            packet,
-            binary,
-            header,
-            with_anc,
-        } => active_message(&mut heap, port, packet, *binary, *header, *with_anc)
-            .map(|term| (*owner, term)),
-        Out::UdpPassive { owner } => TermBuilder::new(&mut heap)
-            .tuple(&[crate::inet_drv::am().udp_passive, port])
-            .ok()
-            .map(|term| (*owner, term)),
-        Out::UdpError { owner, reason } => TermBuilder::new(&mut heap)
-            .tuple(&[
-                crate::inet_drv::am().udp_error,
-                port,
-                crate::atom_cache::put(reason),
-            ])
-            .ok()
-            .map(|term| (*owner, term)),
-    };
-    if let Some((to, term)) = term
-        && let Ok(message) = Message::copy_from(term)
+/// `{tos | tclass | ttl, Value}` of one `cmsg` (BSD reports the `RECV*` names); other items
+/// are skipped.
+// Port of erts/emulator/drivers/common/inet_drv.c:3230 (parse_ancillary_data_item),
+// OTP-29.1.1.
+fn parse_ancillary_data_item(
+    spec: &mut inet_drv::Spec<'_>,
+    level: i32,
+    ty: i32,
+    data: &[u8],
+    n: &mut usize,
+) {
+    let name = if level == libc::IPPROTO_IP && (ty == libc::IP_TOS || ty == libc::IP_RECVTOS) {
+        "tos"
+    } else if level == libc::IPPROTO_IPV6
+        && (ty == libc::IPV6_TCLASS || ty == libc::IPV6_RECVTCLASS)
     {
-        let _ = sched.send(to, to, message);
-    }
-}
-
-fn message_async(heap: &mut ProcessHeap, port: Term, aref: u16, status: Term) -> Option<Term> {
-    // Port of inet_drv.c:2493 (send_async_ok / send_async_error), OTP-29.1.1.
-    TermBuilder::new(heap)
-        .tuple(&[
-            crate::inet_drv::am().inet_async,
-            port,
-            Term::small(i64::from(aref)).unwrap(),
-            status,
-        ])
-        .ok()
-}
-
-fn error_tuple(heap: &mut ProcessHeap, reason: &'static str) -> Option<Term> {
-    TermBuilder::new(heap)
-        .tuple(&[
-            Term::atom(arinsal_term::atoms::ERROR),
-            crate::atom_cache::put(reason),
-        ])
-        .ok()
-}
-
-fn passive_data(
-    heap: &mut ProcessHeap,
-    packet: &Packet,
-    binary: bool,
-    header: usize,
-    with_anc: bool,
-) -> Option<Term> {
-    // Address bytes then datagram. Ancillary data wraps that in a 2-tuple
-    // when RECVTOS / RECVTTL is set (inet_drv.c:3964).
-    let mut bytes = packet.addr.clone();
-    bytes.extend_from_slice(&packet.data);
-    let hsz = packet.addr.len() + header;
-    let body = byte_term(heap, &bytes, binary, hsz)?;
-    if !with_anc {
-        return Some(body);
-    }
-    let anc = anc_term(heap, &packet.anc)?;
-    TermBuilder::new(heap).tuple(&[body, anc]).ok()
-}
-
-fn active_message(
-    heap: &mut ProcessHeap,
-    port: Term,
-    packet: &Packet,
-    binary: bool,
-    header: usize,
-    with_anc: bool,
-) -> Option<Term> {
-    // Port of inet_drv.c:4106 (packet_binary_message), OTP-29.1.1.
-    let (ip, udp_port) = load_address(heap, &packet.addr)?;
-    let data = byte_term(heap, &packet.data, binary, header)?;
-    if with_anc {
-        let anc = anc_term(heap, &packet.anc)?;
-        TermBuilder::new(heap)
-            .tuple(&[crate::inet_drv::am().udp, port, ip, udp_port, anc, data])
-            .ok()
+        "tclass"
+    } else if level == libc::IPPROTO_IP && (ty == libc::IP_TTL || ty == libc::IP_RECVTTL) {
+        "ttl"
     } else {
-        TermBuilder::new(heap)
-            .tuple(&[crate::inet_drv::am().udp, port, ip, udp_port, data])
-            .ok()
-    }
+        return;
+    };
+    spec.atom(crate::atom_cache::put(name));
+    load_cmsg_int(spec, data);
+    spec.tuple(2);
+    *n += 1;
 }
 
-fn load_address(heap: &mut ProcessHeap, addr: &[u8]) -> Option<(Term, Term)> {
-    // Port of inet_drv.c:1916 (load_address), OTP-29.1.1.
-    match addr.first().copied()? {
-        AF_INET_CODE if addr.len() >= 7 => {
-            let port = u16::from_be_bytes([addr[1], addr[2]]);
-            let ip = TermBuilder::new(heap)
-                .tuple(&[
-                    small(addr[3])?,
-                    small(addr[4])?,
-                    small(addr[5])?,
-                    small(addr[6])?,
-                ])
-                .ok()?;
-            Some((ip, Term::small(i64::from(port))?))
-        }
-        AF_INET6_CODE if addr.len() >= 19 => {
-            let port = u16::from_be_bytes([addr[1], addr[2]]);
-            let mut words = [Term::NIL; 8];
-            for (i, word) in words.iter_mut().enumerate() {
-                let n = u16::from_be_bytes([addr[3 + i * 2], addr[4 + i * 2]]);
-                *word = Term::small(i64::from(n))?;
+/// The `cmsg` data as an integer of its own width (0 for any other width).
+// Port of erts/emulator/drivers/common/inet_drv.c (load_cmsg_int), OTP-29.1.1.
+fn load_cmsg_int(spec: &mut inet_drv::Spec<'_>, data: &[u8]) {
+    let value = match data.len() {
+        1 => i64::from(data[0]),
+        2 => i64::from(u16::from_ne_bytes([data[0], data[1]])),
+        4 => i64::from(u32::from_ne_bytes(data[..4].try_into().unwrap())),
+        8 => u64::from_ne_bytes(data[..8].try_into().unwrap()) as i64,
+        _ => 0,
+    };
+    spec.int(value);
+}
+
+/// `IP, Port` of a formatted address (`{local, Path}, 0` for AF_LOCAL,
+/// `{unspec | undefined, <<>>}, 0` otherwise).
+// Port of erts/emulator/drivers/common/inet_drv.c:1916 (load_address), OTP-29.1.1.
+fn load_address<'a>(spec: &mut inet_drv::Spec<'a>, addr: &'a [u8]) {
+    let port = |b: &[u8]| i64::from(u16::from_be_bytes([b[0], b[1]]));
+    match addr[0] {
+        AF_INET_CODE => {
+            for byte in &addr[3..7] {
+                spec.int(i64::from(*byte));
             }
-            let ip = TermBuilder::new(heap).tuple(&words).ok()?;
-            Some((ip, Term::small(i64::from(port))?))
+            spec.tuple(4).int(port(&addr[1..3]));
         }
-        AF_LOCAL_CODE if addr.len() >= 2 => {
+        AF_INET6_CODE => {
+            for pair in addr[3..19].as_chunks::<2>().0 {
+                spec.int(port(pair));
+            }
+            spec.tuple(8).int(port(&addr[1..3]));
+        }
+        AF_LOCAL_CODE => {
             let n = addr[1] as usize;
-            if addr.len() < 2 + n {
-                return None;
-            }
-            let path = TermBuilder::new(heap).binary(&addr[2..2 + n]);
-            let local = TermBuilder::new(heap)
-                .tuple(&[Term::atom(arinsal_term::atoms::LOCAL), path])
-                .ok()?;
-            Some((local, Term::small(0)?))
+            spec.atom(Term::atom(arinsal_term::atoms::LOCAL))
+                .buf2binary(&addr[2..2 + n])
+                .tuple(2)
+                .int(0);
         }
-        _ => None,
+        family => {
+            let name = if family == INET_AF_UNSPEC {
+                "unspec"
+            } else {
+                "undefined"
+            };
+            spec.atom(crate::atom_cache::put(name))
+                .buf2binary(&[])
+                .tuple(2)
+                .int(0);
+        }
     }
-}
-
-fn small(b: u8) -> Option<Term> {
-    Term::small(i64::from(b))
-}
-
-fn byte_term(heap: &mut ProcessHeap, bytes: &[u8], binary: bool, hsz: usize) -> Option<Term> {
-    // Port of inet_drv.c:3951 (list, or [H1..Hsz | Binary]), OTP-29.1.1.
-    let mut builder = TermBuilder::new(heap);
-    if !binary || hsz > bytes.len() {
-        return Some(
-            builder.list_from_iter(bytes.iter().map(|b| Term::small(i64::from(*b)).unwrap())),
-        );
-    }
-    let mut tail = builder.binary(&bytes[hsz..]);
-    for byte in bytes[..hsz].iter().rev() {
-        tail = builder.cons(Term::small(i64::from(*byte)).unwrap(), tail);
-    }
-    Some(tail)
-}
-
-fn anc_term(heap: &mut ProcessHeap, anc: &[Anc]) -> Option<Term> {
-    let mut items = Vec::with_capacity(anc.len());
-    for item in anc {
-        let (name, val) = match item {
-            Anc::Tos(v) => ("tos", *v),
-            Anc::Ttl(v) => ("ttl", *v),
-            Anc::Tclass(v) => ("tclass", *v),
-        };
-        let pair = TermBuilder::new(heap)
-            .tuple(&[crate::atom_cache::put(name), Term::small(i64::from(val))?])
-            .ok()?;
-        items.push(pair);
-    }
-    Some(TermBuilder::new(heap).list_from_iter(items))
 }
 
 pub(crate) struct Sock {
-    id: Term,
     handle: crate::drv::WeakPortRef,
-    inner: Mutex<Inner>,
+    /// The `udp_descriptor`: driver data protected by the port lock alone.
+    inner: PortLocked<Inner>,
 }
 
 impl Sock {
-    fn new(id: Term, port: &crate::drv::PortRef) -> Self {
+    fn new(port: &crate::drv::PortRef) -> Self {
         Self {
-            id,
             handle: port.downgrade(),
-            inner: Mutex::new(Inner::default()),
+            inner: PortLocked::new(Inner::default()),
         }
-    }
-
-    fn handle(&self) -> crate::drv::PortRef {
-        self.handle.upgrade().expect("live udp inet port handle")
-    }
-
-    fn port(&self) -> Option<crate::drv::PortRef> {
-        self.handle.upgrade()
     }
 }
 
 impl Drop for Sock {
     fn drop(&mut self) {
         let port = self.handle.upgrade();
-        let inner = self
-            .inner
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        drop(inner.take_fd(port.as_deref()));
+        drop(self.inner.get_mut().take_fd(port.as_deref()));
     }
 }
 
@@ -2017,6 +2026,8 @@ impl Inner {
     /// descriptor out of the poll set (inet_drv.c, OTP-29.1.1). `port` is `desc->inet.port`.
     fn take_fd(&mut self, port: Option<&Port>) -> Option<UdpFd> {
         let fd = self.fd.take()?;
+        // Port of inet_drv.c:5074 (desc_close): `desc->event_mask = 0`.
+        self.event_mask = 0;
         if let Some(port) = port {
             use crate::drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
             port.select(fd.select_fd, SELECT_READ | SELECT_WRITE | SELECT_USE, false);
@@ -2033,24 +2044,15 @@ enum Active {
     Multi(i16),
 }
 
-struct Recv {
-    caller: Pid,
-    aref: u16,
-    deadline: Option<Instant>,
-    timeout_if_empty: bool,
-}
-
 struct Inner {
-    /// `{udp_passive, S}` is due after `setopts` (the `{active,N}` count reached zero).
-    emit_passive: bool,
-    /// The deadline the port timer is armed for.
-    timer_at: Option<Instant>,
+    /// `desc->event_mask`: the events `sock_select` turned on.
+    event_mask: i32,
+    /// `desc->remote`: the peer of a connected socket (`inet_set_faddress`).
+    remote: InetAddress,
     fd: Option<UdpFd>,
     fd_external: Option<RawFd>,
     domain: i32,
     family_code: u8,
-    open: bool,
-    connected: bool,
     binary: bool,
     active: Active,
     htype: i32,
@@ -2077,8 +2079,8 @@ struct Inner {
     /// `desc->netns` (`HAVE_SETNS`).
     #[allow(clippy::box_collection)]
     netns: Option<Box<Vec<u8>>>,
-    op_ref: u16,
-    recv: Option<Recv>,
+    /// The `inet_descriptor` fields shared with `tcp_inet`.
+    inet: inet_drv::InetDescriptor,
     recv_cnt: u32,
     send_cnt: u32,
     recv_max: u32,
@@ -2094,15 +2096,13 @@ impl Default for Inner {
     fn default() -> Self {
         // Port of inet_drv.c:10891 (inet_start) and :14508 (read_packets), OTP-29.1.1.
         Self {
-            timer_at: None,
+            event_mask: 0,
+            remote: zeroed(),
             fd: None,
             fd_external: None,
             domain: libc::AF_INET,
             family_code: AF_INET_CODE,
-            open: false,
-            connected: false,
             binary: false,
-            emit_passive: false,
             active: Active::Passive,
             htype: 0,
             header: 0,
@@ -2126,8 +2126,7 @@ impl Default for Inner {
             recvttl: false,
             debug: false,
             netns: None,
-            op_ref: 0,
-            recv: None,
+            inet: inet_drv::InetDescriptor::default(),
             recv_cnt: 0,
             send_cnt: 0,
             recv_max: 0,
@@ -2141,31 +2140,29 @@ impl Default for Inner {
     }
 }
 
-/// Bring the poll-set selection of `sock` in line with its state.
-///
-/// Port of the `sock_select` calls of inet_drv.c, OTP-29.1.1: FD_READ while active or a
-/// receive is pending.
-fn sock_select(sock: &Arc<Sock>) {
-    use crate::drv::{SELECT_READ, SELECT_USE};
-    let Some(port) = sock.port() else {
-        return;
-    };
-    let mut inner = sock.inner.lock().unwrap();
-    let readable = inner.open && (inner.recv.is_some() || active_is(&inner.active));
-    let Some(fd) = inner.fd.as_mut() else {
-        return;
-    };
-    if readable == fd.selected {
-        return;
-    }
-    // Port of inet_drv.c (inet_driver_select): `ERL_DRV_USE` only when turning events on.
-    let mode = if readable {
-        SELECT_READ | SELECT_USE
+/// `FD_READ`: the read event of `sock_select` (`ERL_DRV_READ`).
+// Port of erts/emulator/drivers/common/inet_drv.c:627 (FD_READ), OTP-29.1.1.
+const FD_READ: i32 = crate::drv::SELECT_READ;
+
+/// `sock_select(desc, flags, onoff)`: record the events in `event_mask` and select them on
+/// the descriptor, with `ERL_DRV_USE` when turning them on (`inet_driver_select`).
+// Port of erts/emulator/drivers/common/inet_drv.c:670-680 (inet_driver_select, sock_select),
+// OTP-29.1.1.
+fn sock_select(port: &Port, inner: &mut Inner, flags: i32, on: bool) {
+    inner.event_mask = if on {
+        inner.event_mask | flags
     } else {
-        SELECT_READ
+        inner.event_mask & !flags
     };
-    port.select(fd.select_fd, mode, readable);
-    fd.selected = readable;
+    let Some(fd) = inner.fd.as_ref() else {
+        return;
+    };
+    let mode = if on {
+        flags | crate::drv::SELECT_USE
+    } else {
+        flags
+    };
+    port.select(fd.select_fd, mode, on);
 }
 
 /// The socket of a `udp_inet` port. `Inner::take_fd` deselects it before it closes.
@@ -2173,8 +2170,6 @@ struct UdpFd {
     fd: OwnedFd,
     /// The descriptor number given to `driver_select` (the caller's one for `{fd, Fd}`).
     select_fd: RawFd,
-    /// FD_READ is selected through `driver_select`.
-    selected: bool,
 }
 
 impl UdpFd {
@@ -2182,7 +2177,6 @@ impl UdpFd {
         Self {
             select_fd: fd.as_raw_fd(),
             fd,
-            selected: false,
         }
     }
 }
@@ -2193,55 +2187,9 @@ impl AsRawFd for UdpFd {
     }
 }
 
-/// Keep the port timer at the receive deadline (`driver_set_timer`).
-fn arm_timer(sock: &Arc<Sock>) {
-    let Some(port) = sock.port() else {
-        return;
-    };
-    let next = {
-        let mut inner = sock.inner.lock().unwrap();
-        let next = inner.recv.as_ref().and_then(|recv| recv.deadline);
-        if next == inner.timer_at {
-            return;
-        }
-        inner.timer_at = next;
-        next
-    };
-    match next {
-        Some(at) => {
-            let left = at.saturating_duration_since(Instant::now());
-            // Round up so the callback never runs before the deadline.
-            let millis = left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0);
-            port.set_timer(i64::try_from(millis).unwrap_or(i64::MAX));
-        }
-        None => port.cancel_timer(),
-    }
-}
-
-/// Port of inet_drv.c (packet_inet_timeout): a passive `recv` ran out of time.
-fn expire(sock: &Arc<Sock>) {
-    let now = Instant::now();
-    let due = {
-        let mut inner = sock.inner.lock().unwrap();
-        if inner
-            .recv
-            .as_ref()
-            .and_then(|recv| recv.deadline)
-            .is_some_and(|at| at <= now)
-        {
-            inner.recv.take()
-        } else {
-            None
-        }
-    };
-    if let Some(recv) = due {
-        emit(
-            sock,
-            Out::AsyncError {
-                caller: recv.caller,
-                aref: recv.aref,
-                reason: "timeout",
-            },
-        );
-    }
+/// The receive timer ran out: the queued receive gets `{error, timeout}`.
+// Port of erts/emulator/drivers/common/inet_drv.c:15013 (packet_inet_timeout), OTP-29.1.1.
+fn packet_inet_timeout(port: &Port, inner: &mut Inner) {
+    sock_select(port, inner, FD_READ, false);
+    inet_drv::async_error_am(port, &mut inner.inet, "timeout");
 }

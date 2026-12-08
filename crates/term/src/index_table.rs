@@ -375,18 +375,3 @@ pub(crate) fn free_entry<T>(ptr: *mut T, ty: ErtsAlcType) {
     const { assert!(!std::mem::needs_drop::<T>()) };
     free_words(ty, ptr as usize, std::mem::size_of::<T>().div_ceil(WORD));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slot_map_matches_hash_h() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        // hash.h:108 (hash_get_slot) with the shift `hash_init` picks for the atom table (the
-        // shift itself is asserted by `arinsal_alloc::hash`'s own test).
-        let hash = Hash::init(ErtsAlcType::ATOM_TABLE, 3 * 3000 / 4);
-        assert_eq!(hash.slot_of(crate::atom::atom_hash(b"false")), 3389);
-        assert_eq!(hash.slot_of(crate::atom::atom_hash(b"ok")), 3104);
-    }
-}

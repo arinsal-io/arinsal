@@ -24,6 +24,10 @@ run(Case) ->
         http_full -> http_full();
         packet_trunc -> packet_trunc();
         ibuf -> ibuf();
+        closeseq -> closeseq();
+        closepend -> closepend();
+        port_send_trace -> port_send_trace();
+        deliver_port -> deliver_port();
         partial -> partial();
         stats -> stats();
         ifaces -> ifaces();
@@ -278,6 +282,38 @@ ibuf(Opts, Sends) ->
     gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
     {Opts, B, M}.
 
+%% `{deliver, port}`: the packet body goes to the owner as `{S, {data, Data}}`
+%% (inet_port_data / inet_port_binary_data), a packet of at least 75% of the input
+%% buffer referencing it.
+deliver_port() ->
+    [ibuf_deliver_port(Opts, Sends) || {Opts, Sends} <-
+        [{[{buffer, 1000}], [900]},
+         {[{buffer, 1000}], [2000]},
+         {[{buffer, 1000}], [100]},
+         {[{buffer, 1000}, {packet, 4}], [5000]},
+         {[{buffer, 1000}, {packet, 4}], [700, 10]},
+         {[{buffer, 1000}, {packet, 2}], [800, 100]},
+         {[{buffer, 1000}, {header, 3}], [900]},
+         {[{buffer, 1000}, {header, 3}], [2]},
+         {[{buffer, 1000}, list], [900]}]].
+
+ibuf_deliver_port(Opts, Sends) ->
+    {ok, L} = listen([binary]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [{tcp_module, inet_tcp}, binary, {active, false}], 2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    ok = inet:setopts(S, [{deliver, port} | Opts]),
+    [ok = gen_tcp:send(C, ibuf_frame(Opts, N)) || N <- Sends],
+    timer:sleep(100),
+    ok = inet:setopts(S, [{active, true}]),
+    M = deliver_port_flush(S),
+    gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
+    {Opts, M}.
+
+deliver_port_flush(S) ->
+    receive {S, {data, D}} -> [ibuf_shape(D) | deliver_port_flush(S)] after 200 -> [] end.
+
 ibuf_passive() ->
     {ok, L} = listen([binary]),
     {ok, Port} = inet:port(L),
@@ -301,6 +337,116 @@ ibuf_passive() ->
     R8 = gen_tcp:recv(S, 0, 1000),
     gen_tcp:close(S), gen_tcp:close(L),
     [R1, R2, R3, R4, R5, R6, R7, R8].
+
+%% Close and error sequences: tcp_recv_closed / tcp_recv_error, tcp_send_or_shutdown_error and
+%% the TCP_ADDF_DELAYED_CLOSE_RECV/SEND and TCP_ADDF_DELAYED_ECONNRESET replies, with
+%% exit_on_close and show_econnreset, passive and active.
+cs_pair(Opts) ->
+    {ok, L} = listen([binary]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [{tcp_module, inet_tcp}, binary, {active, false}], 2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    ok = inet:setopts(S, Opts),
+    gen_tcp:close(L),
+    {C, S}.
+cs_flush(S) -> receive {tcp, S, D} -> [{tcp, D} | cs_flush(S)]; {tcp_closed, S} -> [tcp_closed | cs_flush(S)];
+                    {tcp_error, S, E} -> [{tcp_error, E} | cs_flush(S)]; {tcp_passive, S} -> [tcp_passive | cs_flush(S)]
+            after 200 -> [] end.
+cs_alive(S) -> case erlang:port_info(S) of undefined -> dead; _ -> alive end.
+cs_reset_peer(C) -> ok = inet:setopts(C, [{linger, {true, 0}}]), gen_tcp:close(C).
+closeseq() ->
+    [{N, F()} || {N, F} <- [
+      {passive_close, fun() -> {C, S} = cs_pair([]), gen_tcp:close(C), timer:sleep(100),
+           R = [gen_tcp:recv(S, 0, 500), gen_tcp:send(S, <<"x">>), gen_tcp:send(S, <<"x">>), gen_tcp:recv(S, 0, 500), cs_alive(S)],
+           gen_tcp:close(S), R end},
+      {passive_close_noexit, fun() -> {C, S} = cs_pair([{exit_on_close, false}]), gen_tcp:send(C, <<"ab">>), gen_tcp:close(C), timer:sleep(100),
+           R = [gen_tcp:recv(S, 0, 500), gen_tcp:recv(S, 0, 500), gen_tcp:send(S, <<"x">>), gen_tcp:recv(S, 0, 500), cs_alive(S)],
+           gen_tcp:close(S), R end},
+      {active_close, fun() -> {C, S} = cs_pair([]), gen_tcp:send(C, <<"ab">>), gen_tcp:close(C), timer:sleep(100),
+           ok = inet:setopts(S, [{active, true}]), M = cs_flush(S),
+           R = [M, cs_alive(S)], close_quiet(S), R end},
+      {active_close_noexit, fun() -> {C, S} = cs_pair([{exit_on_close, false}, {active, true}]), gen_tcp:close(C), timer:sleep(100),
+           M = cs_flush(S), Snd = gen_tcp:send(S, <<"x">>), Snd2 = gen_tcp:send(S, <<"y">>), ok = inet:setopts(S, [{active, false}]),
+           ok = inet:setopts(S, [{active, true}]), M2 = cs_flush(S), Rcv = gen_tcp:recv(S, 0, 100),
+           R = [M, Snd, Snd2, M2, Rcv, cs_alive(S)], gen_tcp:close(S), R end},
+      {passive_reset, fun() -> {C, S} = cs_pair([]), cs_reset_peer(C), timer:sleep(100),
+           R = [gen_tcp:recv(S, 0, 500), gen_tcp:send(S, <<"x">>), gen_tcp:recv(S, 0, 500)], gen_tcp:close(S), R end},
+      {passive_reset_show, fun() -> {C, S} = cs_pair([{show_econnreset, true}]), cs_reset_peer(C), timer:sleep(100),
+           R = [gen_tcp:recv(S, 0, 500), gen_tcp:send(S, <<"x">>), gen_tcp:recv(S, 0, 500)], gen_tcp:close(S), R end},
+      {active_reset_show, fun() -> {C, S} = cs_pair([{show_econnreset, true}, {active, true}]), cs_reset_peer(C), timer:sleep(100),
+           R = [cs_flush(S), cs_alive(S)], close_quiet(S), R end},
+      {send_reset_passive, fun() -> {C, S} = cs_pair([]), cs_reset_peer(C), timer:sleep(100),
+           Sends = cs_send_until_error(S, 20), R = [Sends, gen_tcp:recv(S, 0, 500), gen_tcp:send(S, <<"x">>), gen_tcp:recv(S, 0, 500)],
+           ok = inet:setopts(S, [{active, true}]), R2 = cs_flush(S), gen_tcp:close(S), R ++ [R2] end},
+      {send_reset_passive_show, fun() -> {C, S} = cs_pair([{show_econnreset, true}]), cs_reset_peer(C), timer:sleep(100),
+           Sends = cs_send_until_error(S, 20), R = [Sends, gen_tcp:send(S, <<"x">>), gen_tcp:recv(S, 0, 500), gen_tcp:recv(S, 0, 500)],
+           gen_tcp:close(S), R end},
+      {send_reset_passive_show_active, fun() -> {C, S} = cs_pair([{show_econnreset, true}]), cs_reset_peer(C), timer:sleep(100),
+           Sends = cs_send_until_error(S, 20), ok = inet:setopts(S, [{active, true}]), M = cs_flush(S), R = [Sends, M, cs_alive(S)],
+           close_quiet(S), R end},
+      {send_reset_active_show, fun() -> {C, S} = cs_pair([{show_econnreset, true}, {active, true}]), cs_reset_peer(C), timer:sleep(100),
+           M0 = cs_flush(S), Sends = cs_send_until_error(S, 20), M = cs_flush(S), R = [M0, Sends, M, cs_alive(S)], close_quiet(S), R end},
+      {once_data_close, fun() -> {C, S} = cs_pair([{packet, 2}]), gen_tcp:send(C, <<0,2,"ab",0,1,"c">>), gen_tcp:close(C), timer:sleep(100),
+           ok = inet:setopts(S, [{active, once}]), M1 = cs_flush(S), ok = inet:setopts(S, [{active, 1}]), M2 = cs_flush(S),
+           R3 = gen_tcp:recv(S, 0, 300), R = [M1, M2, R3, cs_alive(S)], close_quiet(S), R end},
+      {recv_pending_close, fun() -> {C, S} = cs_pair([]), Self = self(),
+           spawn(fun() -> timer:sleep(100), gen_tcp:close(C), Self ! done end),
+           R1 = gen_tcp:recv(S, 0, 2000), receive done -> ok end, R = [R1, gen_tcp:recv(S, 0, 200), cs_alive(S)], gen_tcp:close(S), R end},
+      {shutdown_write_peer, fun() -> {C, S} = cs_pair([{active, true}]), ok = gen_tcp:shutdown(C, write), M = cs_flush(S),
+           Snd = gen_tcp:send(S, <<"back">>), Got = gen_tcp:recv(C, 0, 500), gen_tcp:close(C), timer:sleep(50), R = [M, Snd, Got, cs_alive(S)],
+           close_quiet(S), R end}
+    ]].
+%% A port closed with output queued stays open until the queue drains (tcp_inet_flush keeps
+%% it while FD_WRITE is selected); a close of a listening socket fails its accept
+%% (tcp_close_check).
+cs_drain(C, N) -> case gen_tcp:recv(C, 0, 2000) of {ok, D} -> cs_drain(C, N + byte_size(D)); E -> {N, E} end.
+closepend() ->
+  [{close_pending_output, fun() ->
+       {ok, L} = listen([binary]), {ok, P} = inet:port(L),
+       {ok, C} = gen_tcp:connect({127,0,0,1}, P, [binary, {active, false}]), {ok, S} = gen_tcp:accept(L), gen_tcp:close(L),
+       ok = inet:setopts(S, [{high_watermark, 64000000}, {sndbuf, 4096}]),
+       ok = gen_tcp:send(S, binary:copy(<<7>>, 4000000)), {queue_size, Q} = erlang:port_info(S, queue_size),
+       Self = self(), spawn(fun() -> Self ! {drained, cs_drain(C, 0)} end),
+       Cl = gen_tcp:close(S), D = receive {drained, X} -> X after 10000 -> timeout end, gen_tcp:close(C), [Q > 0, Cl, D] end()},
+   {accept_closed, fun() -> {ok, L} = listen([]), Self = self(),
+       spawn(fun() -> Self ! {acc, gen_tcp:accept(L, 2000)} end), timer:sleep(100),
+       gen_tcp:close(L), receive {acc, R} -> R after 3000 -> timeout end end()}].
+%% Port `send` tracing of the driver's messages (io.c deliver_term with the port traced):
+%% inet_async, inet_reply, tcp, tcp_passive and udp messages each give a trace event.
+pst_norm(T, S) when T =:= S -> sock;
+pst_norm(T, _) when is_pid(T) -> pid;
+pst_norm(T, _) when is_reference(T) -> ref;
+pst_norm(T, S) when is_tuple(T) -> list_to_tuple([pst_norm(E, S) || E <- tuple_to_list(T)]);
+pst_norm(T, _) -> T.
+pst_flush(S) -> receive {trace, S, send, M, To} -> [{M, To} | pst_flush(S)] after 300 -> [] end.
+port_send_trace() ->
+  [{tcp, fun() ->
+       {ok, L} = listen([binary]), {ok, P} = inet:port(L),
+       {ok, C} = gen_tcp:connect({127,0,0,1}, P, [binary, {active, false}]), {ok, S} = gen_tcp:accept(L),
+       1 = erlang:trace(S, true, [send]),
+       ok = gen_tcp:send(C, <<"hi">>), {ok, <<"hi">>} = gen_tcp:recv(S, 2, 2000),
+       ok = inet:setopts(S, [{active, 1}]), ok = gen_tcp:send(C, <<"yo">>),
+       R = receive {tcp, S, D} -> D after 2000 -> timeout end,
+       ok = gen_tcp:send(S, <<"z">>),
+       erlang:trace(S, false, [send]),
+       Ts = pst_flush(S), gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
+       {R, [pst_norm(T, S) || T <- Ts]} end()},
+   {udp, fun() ->
+       {ok, A} = gen_udp:open(0, [binary, {ip, {127,0,0,1}}, {active, false}]),
+       {ok, B} = gen_udp:open(0, [binary, {ip, {127,0,0,1}}, {active, once}]), {ok, BP} = inet:port(B),
+       1 = erlang:trace(B, true, [send]),
+       ok = gen_udp:send(A, {127,0,0,1}, BP, <<"u1">>),
+       R = receive {udp, B, _, _, D} -> D after 2000 -> timeout end,
+       ok = gen_udp:send(A, {127,0,0,1}, BP, <<"u2">>), R2 = gen_udp:recv(B, 0, 2000),
+       erlang:trace(B, false, [send]),
+       Ts = [case T of {{udp, _, Ip, _, D2}, To} -> {{udp, Ip, D2}, To};
+                         {{inet_async, P2, Rf, {ok, [F, _, _ | D2]}}, To} -> {{inet_async, P2, Rf, {ok, [F | D2]}}, To};
+                         T -> T end || T <- pst_flush(B)],
+       gen_udp:close(A), gen_udp:close(B),
+       {R, element(1, R2), [pst_norm(T, B) || T <- Ts]} end()}].
+cs_send_until_error(_S, 0) -> no_error;
+cs_send_until_error(S, N) -> case gen_tcp:send(S, binary:copy(<<1>>, 1000)) of ok -> timer:sleep(20), cs_send_until_error(S, N - 1); E -> {20 - N, E} end.
+close_quiet(S) -> try gen_tcp:close(S) catch _:_ -> ok end.
 
 ibuf_frame(Opts, N) ->
     D = binary:copy(<<"y">>, N),
@@ -563,6 +709,26 @@ fn debug_on_oneshot_expected(beam: &[u8]) -> String {
 }
 
 #[test]
+fn tcp_close_sequences_match_erts() {
+    let _ports = ports_lock();
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping inet_full closeseq differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named("inet_full_diff", source(), &[])
+        .expect("compile inet_full_diff");
+    reference
+        .load("inet_full_diff", &beam)
+        .expect("load reference module");
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    run_case(&reference, &mut vm, "closeseq");
+    run_case(&reference, &mut vm, "closepend");
+    run_case(&reference, &mut vm, "port_send_trace");
+}
+
+#[test]
 fn tcp_inet_matches_erts() {
     let _ports = ports_lock();
     let Ok(reference) = RefErl::start() else {
@@ -592,6 +758,7 @@ fn tcp_inet_matches_erts() {
         "http_full",
         "packet_trunc",
         "ibuf",
+        "deliver_port",
         "partial",
         "stats",
         "ifaces",

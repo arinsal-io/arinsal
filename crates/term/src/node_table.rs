@@ -73,6 +73,49 @@ impl ErlNode {
     }
 }
 
+/// `ERST_INTERNAL_CHANNEL_NO` (erl_node_tables.h).
+pub const ERST_INTERNAL_CHANNEL_NO: u32 = 0;
+
+/// The leading fields of `struct dist_entry_` (erl_node_tables.h): `hash_bucket`, first as the
+/// hash table requires, and `sysname`. The runtime's `#[repr(C)] DistEntry` starts with it, so
+/// a `&DistEntryHead` is the `DistEntry *` that external.c holds in `ErtsDistExternal.dep`.
+#[repr(C)]
+pub struct DistEntryHead {
+    hash_bucket: HashBucket,
+    /// `dep->sysname`: atom identity is the key of `erts_dist_table`.
+    pub sysname: Atom,
+}
+
+impl DistEntryHead {
+    /// The head of a new entry for `sysname`.
+    ///
+    /// # Safety
+    /// The head becomes the first field of the runtime's `#[repr(C)] DistEntry`: every
+    /// `&DistEntryHead` is read back as that entry.
+    pub const unsafe fn new(sysname: Atom) -> Self {
+        Self {
+            hash_bucket: HashBucket::new(),
+            sysname,
+        }
+    }
+
+    /// `dep == erts_this_dist_entry`.
+    pub fn is_this(&self) -> bool {
+        std::ptr::from_ref(self) as usize == this_node_dist_entry_addr()
+    }
+
+    /// `dist_entry_channel_no(dep)`.
+    // Port of erts/emulator/beam/erl_node_container_utils.h (dist_entry_channel_no),
+    // OTP-29.1.1.
+    pub fn channel_no(&self) -> u32 {
+        if self.is_this() {
+            ERST_INTERNAL_CHANNEL_NO
+        } else {
+            self.sysname.0
+        }
+    }
+}
+
 /// Some large primes (erl_node_tables.c).
 const PRIME0: HashValue = 268_438_039;
 
@@ -384,80 +427,4 @@ pub fn node_table_len() -> usize {
     let mut n = 0;
     table.foreach::<ErlNode>(|_| n += 1);
     n
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn atom(name: &str) -> Atom {
-        crate::global_atoms().intern(name).unwrap()
-    }
-
-    #[test]
-    fn one_entry_per_sysname_and_creation() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        crate::init_global_literals();
-        crate::init_atom_table();
-        set_node_tab_delete_delay(0);
-        let name = atom("node_table_unit_a@127.0.0.1");
-        let a = Node::new(name, 7);
-        let b = Node::new(name, 7);
-        assert_eq!(a, b);
-        assert_eq!(a.refc(), 2);
-        let c = Node::new(name, 8);
-        assert_ne!(a, c);
-        drop(b);
-        assert_eq!(a.refc(), 1);
-        let d = a.clone();
-        assert_eq!(a.refc(), 2);
-        drop(d);
-        assert!(node_table_entries().contains(&(name, 7)));
-        drop(a);
-        drop(c);
-        assert!(!node_table_entries().contains(&(name, 7)));
-        assert!(!node_table_entries().contains(&(name, 8)));
-    }
-
-    #[test]
-    fn deleted_entry_is_recreated() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        crate::init_global_literals();
-        crate::init_atom_table();
-        set_node_tab_delete_delay(0);
-        let name = atom("node_table_unit_b@127.0.0.1");
-        drop(Node::new(name, 1));
-        assert!(!node_table_entries().contains(&(name, 1)));
-        let again = Node::new(name, 1);
-        assert_eq!(again.refc(), 1);
-        assert_eq!((again.sysname(), again.creation()), (name, 1));
-    }
-
-    #[test]
-    fn delayed_delete_rechecks_the_reference_count() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        crate::init_global_literals();
-        crate::init_atom_table();
-        const DELAY_MS: u64 = 40;
-        set_node_tab_delete_delay(DELAY_MS as i64);
-        let name = atom("node_table_unit_delayed@127.0.0.1");
-        drop(Node::new(name, 2));
-        assert!(node_table_entries().contains(&(name, 2)));
-
-        // The entry is looked up again while its delete timer is pending: the timer's
-        // `try_delete_node` releases one count and finds the entry still referenced.
-        let again = Node::new(name, 2);
-        crate::test_support::erts_test_advance_timers(DELAY_MS - 1);
-        assert_eq!(again.refc(), 2);
-        crate::test_support::erts_test_advance_timers(1);
-        assert_eq!(again.refc(), 1);
-        assert!(node_table_entries().contains(&(name, 2)));
-
-        drop(again);
-        crate::test_support::erts_test_advance_timers(DELAY_MS - 1);
-        assert!(node_table_entries().contains(&(name, 2)));
-        crate::test_support::erts_test_advance_timers(1);
-        assert!(!node_table_entries().contains(&(name, 2)));
-        set_node_tab_delete_delay(0);
-    }
 }

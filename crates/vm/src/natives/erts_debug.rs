@@ -377,22 +377,10 @@ pub(crate) fn notify_busy_port(sender: Pid, port: Term) {
     }
 }
 
-/// The controller of a busy distribution entry, the `spec` of a `busy_dist_port` event: a port
-/// or, for a process controller, its pid (`dep->cid`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DistCid {
-    Port(Term),
-    Pid(crate::Pid),
-}
-
 /// Emit the event when a sender is suspended on a busy distribution entry.
 // Port of erts/emulator/beam/erl_trace.c:1942-1948 (monitor_busy_dist_port), OTP-29.1.1.
-pub(crate) fn monitor_busy_dist_port(sender: Pid, spec: DistCid) {
+pub(crate) fn monitor_busy_dist_port(sender: Pid, cid: Term) {
     if ERTS_SYSTEM_MONITOR_BUSY_DIST_PORT_CNT.load(Ordering::Relaxed) != 0 {
-        let cid = match spec {
-            DistCid::Port(port) => port,
-            DistCid::Pid(pid) => pid.into(),
-        };
         walk_sessions(|session| {
             if session.system_monitor.busy_dist_port() {
                 monitor_generic(sender.into(), atoms::BUSY_DIST_PORT, cid, session);
@@ -1378,11 +1366,11 @@ fn internal_state_tuple_get(
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             };
             let con_id = {
-                let entry = dep.lock();
-                if !entry.connected {
+                let _entry = dep.rlock();
+                if dep.cid() == Term::NIL {
                     return Some(erts_bif_prep_error(p, EXC_BADARG));
                 }
-                u64::from(entry.connection_id)
+                u64::from(dep.connection_id())
             };
             Some(TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(con_id))
         }
@@ -1441,8 +1429,8 @@ fn internal_state_tuple_get(
             Some(atoms::NONAME) => Some(Term::make_small(0)),
             Some(node) => {
                 let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
-                    let entry = dep.lock();
-                    entry.connected.then_some(u64::from(entry.connection_id))
+                    let _entry = dep.rlock();
+                    (dep.cid() != Term::NIL).then_some(u64::from(dep.connection_id()))
                 });
                 match channel {
                     Some(channel) => Some(
@@ -1458,13 +1446,9 @@ fn internal_state_tuple_get(
         "dist_ctrl" => {
             let controller = value.as_atom().and_then(|node| {
                 let dep = crate::node_tables::find_dist_entry(node)?;
-                let entry = dep.lock();
-                entry.connected.then(|| {
-                    entry
-                        .dist
-                        .as_ref()
-                        .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))
-                })?
+                let _entry = dep.rwlock();
+                let cid = dep.cid();
+                (cid != Term::NIL).then_some(cid)
             });
             Some(controller.unwrap_or_else(|| Term::atom(atoms::UNDEFINED)))
         }
@@ -2560,13 +2544,13 @@ pub(crate) fn internal_state_set(
                 return Term::atom(atoms::FALSE);
             };
             let connection_id = {
-                let entry = dep.lock();
-                if !entry.connected {
+                let _entry = dep.rlock();
+                if dep.cid() == Term::NIL {
                     return Term::atom(atoms::FALSE);
                 }
-                entry.connection_id
+                dep.connection_id()
             };
-            crate::dist::kill_connection(&dep, connection_id);
+            crate::dist::erts_kill_dist_connection(&dep, connection_id);
             return Term::atom(atoms::TRUE);
         }
         // Port of erts/emulator/beam/erl_bif_info.c:5184-5194 (colliding_names), OTP-29.1.1.

@@ -250,39 +250,3 @@ pub fn refn_for_key(id: u64) -> [u32; 3] {
         (value >> 32) as u32,
     ]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn lookup(refn: [u32; 3]) -> Option<usize> {
-        erts_magic_ref_lookup_bin(refn, Some)
-    }
-
-    /// `thr_id` of 1..=erts_no_schedulers has its own table; every other one uses table 0.
-    #[test]
-    fn entries_live_in_the_table_of_their_scheduler() {
-        crate::ethread::erts_thr_init();
-        crate::typed::start_test_allocators();
-        crate::ethread::erts_thr_late_init(0, 1);
-        init_magic_ref_tables(4);
-        let key = |thr_id: u32, value: u32| [value, thr_id | (1 << 17), 0];
-        for (thr_id, table) in [(0, 0), (1, 1), (4, 4), (5, 0), (0xffff, 0)] {
-            let refn = key(thr_id, 7);
-            assert!(std::ptr::eq(
-                magic_ref_table(ref_numbers_thr_id(refn)).0,
-                &raw::tables().unwrap()[table]
-            ));
-            erts_magic_ref_save_bin(refn, 8 + thr_id as usize);
-            // An existing entry is kept.
-            erts_magic_ref_save_bin(refn, 1);
-            assert_eq!(lookup(refn), Some(8 + thr_id as usize));
-        }
-        // Table 0 tells equal values of different `thr_id`s apart.
-        assert_eq!(lookup(key(0, 7)), Some(8));
-        assert_eq!(lookup(key(5, 7)), Some(13));
-        erts_magic_ref_remove_bin(key(5, 7));
-        assert_eq!(lookup(key(5, 7)), None);
-        assert_eq!(lookup(key(0, 7)), Some(8));
-    }
-}

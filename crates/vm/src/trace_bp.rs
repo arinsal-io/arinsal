@@ -900,6 +900,8 @@ pub extern "C" fn erts_generic_breakpoint(
         .expect("a breakpoint fragment is entered only for a function with a GenericBp")
         .orig_instr()
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGenericBreakpointFn =
+    erts_generic_breakpoint;
 
 /// What `trace_info` reports about one function of one session.
 pub(crate) struct FunctionInfo {

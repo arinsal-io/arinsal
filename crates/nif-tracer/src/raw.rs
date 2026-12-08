@@ -6,32 +6,41 @@ use std::ffi::{c_int, c_void};
 use arinsal_nif::ErlNifEnv;
 use arinsal_term::Term;
 
+// ErlNifEnv is opaque to C; only its address crosses the ABI.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "enif_is_process_alive"]
-    fn c_enif_is_process_alive(env: *mut c_void, pid: *const Term) -> c_int;
+    safe fn c_enif_is_process_alive(env: *mut ErlNifEnv, pid: *const Term) -> c_int;
     #[link_name = "enif_is_port_alive"]
-    fn c_enif_is_port_alive(env: *mut c_void, port: *const Term) -> c_int;
+    safe fn c_enif_is_port_alive(env: *mut ErlNifEnv, port: *const Term) -> c_int;
     #[link_name = "enif_port_command"]
-    fn c_enif_port_command(
-        env: *mut c_void,
+    safe fn c_enif_port_command(
+        env: *mut ErlNifEnv,
         port: *const Term,
-        msg_env: *mut c_void,
+        msg_env: *mut ErlNifEnv,
         msg: Term,
     ) -> c_int;
     #[link_name = "enif_send"]
-    fn c_enif_send(env: *mut c_void, pid: *const Term, msg_env: *mut c_void, msg: Term) -> c_int;
+    safe fn c_enif_send(
+        env: *mut ErlNifEnv,
+        pid: *const Term,
+        msg_env: *mut ErlNifEnv,
+        msg: Term,
+    ) -> c_int;
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifIsProcessAliveFn = c_enif_is_process_alive;
+const _: arinsal_nif::erl_nif_api_funcs::EnifIsPortAliveFn = c_enif_is_port_alive;
+const _: arinsal_nif::erl_nif_api_funcs::EnifPortCommandFn = c_enif_port_command;
+const _: arinsal_nif::erl_nif_api_funcs::EnifSendFn = c_enif_send;
 
 /// Query a process through the emulator's `enif_is_process_alive` export.
 pub(crate) fn is_process_alive(env: *mut ErlNifEnv, pid: *const Term) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
-    unsafe { c_enif_is_process_alive(env.cast(), pid) }
+    c_enif_is_process_alive(env, pid)
 }
 
 /// Query a port through the emulator's `enif_is_port_alive` export.
 pub(crate) fn is_port_alive(env: *mut ErlNifEnv, port: *const Term) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
-    unsafe { c_enif_is_port_alive(env.cast(), port) }
+    c_enif_is_port_alive(env, port)
 }
 
 /// Send data through the emulator's `enif_port_command` export.
@@ -41,8 +50,7 @@ pub(crate) fn port_command(
     msg_env: *mut ErlNifEnv,
     msg: Term,
 ) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
-    unsafe { c_enif_port_command(env.cast(), port, msg_env.cast(), msg) }
+    c_enif_port_command(env, port, msg_env, msg)
 }
 
 /// Send a message through the emulator's `enif_send` export.
@@ -52,8 +60,7 @@ pub(crate) fn send(
     msg_env: *mut ErlNifEnv,
     msg: Term,
 ) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol and the pointer arguments are live.
-    unsafe { c_enif_send(env.cast(), pid, msg_env.cast(), msg) }
+    c_enif_send(env, pid, msg_env, msg)
 }
 
 /// The arguments supplied to one NIF entry point.

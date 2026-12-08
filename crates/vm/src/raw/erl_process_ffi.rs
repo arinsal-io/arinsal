@@ -35,6 +35,7 @@ pub extern "C" fn erts_schedule(
     // ProcessHeader is the first repr(C) field of the VM Process: the two addresses are one.
     crate::erts_schedule_c_abi(p.cast(), scheduler_data, calls).cast()
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsScheduleFn = erts_schedule;
 
 /// `void *erts_psd_get(Process *p, int ix)`: the process-specific pointer at `ix`, or null.
 // Port of erts/emulator/beam/erl_process.h:2307-2325 (`erts_psd_get`), OTP-29.1.1.
@@ -51,6 +52,7 @@ pub extern "C" fn erts_psd_get(p: *mut ProcessHeader, ix: i32) -> *mut core::ffi
     let psd = unsafe { &(*p.cast::<crate::Process>()).psd() };
     crate::proc_create::raw::erts_psd_get_ptr(psd, ix as usize)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPsdGetFn = erts_psd_get;
 
 /// `void erts_do_exit_process(Process *p, Eterm reason)`: terminate `c_p` with `reason`. On
 /// return the process is FREE in `p->state`, or its exit yielded with `p->u.terminate` set;
@@ -62,6 +64,7 @@ pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: u64) {
     let reason = crate::native_hooks::from_raw(reason);
     p.erts_do_exit_process(reason);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsDoExitProcessFn = erts_do_exit_process;
 
 /// `void erts_continue_exit_process(Process *p)`: resume the exit yielded into
 /// `p->u.terminate`.
@@ -77,6 +80,8 @@ pub extern "C" fn erts_continue_exit_process(c_p: *mut ProcessHeader) {
         crate::proc_create::raw::continue_exit_process(process, esdp);
     });
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsContinueExitProcessFn =
+    erts_continue_exit_process;
 
 /// `Uint64 erts_timestamp_millis(void)`, called by the generated `schedule_next` to take the
 /// long_schedule `start_time`.
@@ -85,6 +90,8 @@ pub extern "C" fn erts_continue_exit_process(c_p: *mut ProcessHeader) {
 pub extern "C" fn erts_timestamp_millis() -> u64 {
     crate::natives::erts_debug::erts_timestamp_millis()
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsTimestampMillisFn =
+    erts_timestamp_millis;
 
 /// `void check_monitor_long_schedule(Process *c_p, Uint64 start_time, ErtsCodePtr
 /// start_time_i)`, called by the generated `schedule_next` before `erts_schedule` when the
@@ -111,6 +118,8 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::CheckMonitorLongScheduleFn =
+    check_monitor_long_schedule;
 
 /// `Uint erts_system_monitor_long_schedule`: the lowest `long_schedule` limit (ms) of the
 /// system monitor sessions, 0 when none monitors it. The generated `schedule_next` reads it
@@ -120,6 +129,9 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
 pub static erts_system_monitor_long_schedule: AtomicU64 = AtomicU64::new(0);
+const _: fn()
+    -> *const arinsal_beamasm::common::beam_jit_common_hpp::ErtsSystemMonitorLongSchedule =
+    || &raw const erts_system_monitor_long_schedule;
 
 /// `Uint erts_system_monitor_long_msgq_on`: the lowest `long_message_queue` upper limit of
 /// the system monitor sessions, 0 when none monitors it.

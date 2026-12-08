@@ -15,6 +15,7 @@ pub(crate) static BIF_TABLE: [BifEntry; BIF_SIZE] = {
     let functions = bif_functions(implementations);
     arinsal_spec::bif_entries!(predefined_atom, functions, implementations)
 };
+const _: &arinsal_beamjit::BifTable = &BIF_TABLE;
 
 /// The [`Bif`] whose address is `address`.
 ///

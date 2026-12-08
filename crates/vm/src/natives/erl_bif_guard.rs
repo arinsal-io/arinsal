@@ -151,6 +151,8 @@ pub extern "C" fn erts_trapping_length_1(header: *mut ProcessHeader, raw_args: *
         None => crate::native_hooks::raw(Term::NON_VALUE),
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsTrappingLength1Fn =
+    erts_trapping_length_1;
 
 /// `erlang:min/2`.
 // Port of erts/emulator/beam/erl_bif_guard.c (min_2), OTP-29.1.1.

@@ -156,38 +156,6 @@ pub(crate) fn allocator_entry(
     Ok(unsafe { &*entry })
 }
 
-// Port of erl_thr_progress.c (erts_thr_progress_register_managed_thread), OTP-29.1.1.
-#[cfg(test)]
-pub(crate) fn register_test_progress(
-    progress: &std::sync::Arc<arinsal_thr_progress::ThrProgress>,
-    id: usize,
-) {
-    use arinsal_thr_progress::{ErtsThrPrgrCallbacks, ThreadEvent, register_managed_thread};
-    use std::ffi::c_void;
-
-    unsafe fn wakeup(arg: *mut c_void) {
-        // SAFETY: The callback points to this scheduler's permanent event.
-        unsafe { &*arg.cast::<ThreadEvent>() }.signal();
-    }
-
-    unsafe fn wait(arg: *mut c_void) {
-        // SAFETY: The callback points to this scheduler's permanent event.
-        unsafe { &*arg.cast::<ThreadEvent>() }.wait();
-    }
-
-    let event = Box::leak(Box::new(ThreadEvent::new()));
-    let callbacks = ErtsThrPrgrCallbacks {
-        arg: std::ptr::from_ref(event).cast_mut().cast(),
-        wakeup: Some(wakeup),
-        prepare_wait: Some(|_| {}),
-        wait: Some(wait),
-        finalize_wait: Some(|_| {}),
-    };
-    // SAFETY: Allocator tests assign one managed thread to each ID and start work
-    // only after the registration barrier. The event lives for the test process.
-    unsafe { register_managed_thread(progress, Some(id), callbacks, false, false) };
-}
-
 /// Set `ATAG_BLK_HDR_FLG` in the header of the block whose payload starts at `payload` and write
 /// `tag` into its reserved `ATAG_SIZE` footer.
 // Port of erts/emulator/beam/erl_alloc_util.c:802-854 (`set_alloc_tag`), OTP-29.1.1.
@@ -281,6 +249,29 @@ pub(crate) fn allctr_delayed(owner: usize) -> (usize, &'static DdTail) {
     (owner.ix, &owner.tail)
 }
 
+/// The owner-only fields of the `Allctr_t *` at `owner`, read in place as `erts_alcu_test` and
+/// `erts_aoffalc_test` read them: the caller is the instance's owner between two operations.
+#[inline(always)]
+pub(crate) fn allctr_state(owner: usize) -> &'static crate::alloc_util::AllctrState {
+    carrier_allctr(owner).state()
+}
+
+/// The owner-only fields of the `Allctr_t *` at `owner` and the carrier at `crr`, for the
+/// `erts_alcu_test` ops that change them: the caller is the instance's owner between two
+/// operations, and `crr` is one of its multiblock carriers.
+pub(crate) fn with_allctr_carrier<R>(
+    owner: usize,
+    crr: usize,
+    f: impl FnOnce(&mut crate::alloc_util::AllctrState, CarrierRef) -> R,
+) -> R {
+    let allctr = carrier_allctr(owner);
+    // SAFETY: the test op runs on the instance's owner, which holds no other borrow of its
+    // state across the call (erts_alcu_test reads and writes `Allctr_t` in place); `crr` is a
+    // live carrier of that instance.
+    let (state, crr) = unsafe { (&mut *allctr.state.get(), CarrierRef::at(crr)) };
+    f(state, crr)
+}
+
 /// Statistics held at `allctr->cpool.stat`.
 #[inline(always)]
 pub(crate) fn allctr_cpool_stat(owner: usize) -> &'static CpoolStat {
@@ -313,16 +304,6 @@ pub const ERTS_MMAP_SUPERALIGNED_BITS: u32 = 14;
 /// Port of erts/emulator/sys/common/erl_mseg.h:51 (`MSEG_ALIGNED_SIZE`), OTP-29.1.1.
 pub const ERTS_MMAP_SUPERALIGNED_SIZE: usize = 1usize << ERTS_MMAP_SUPERALIGNED_BITS;
 
-#[cfg(test)]
-thread_local! {
-    /// Count of `NodeRef::set_word` calls on this thread, for the tree upkeep tests.
-    pub(crate) static NODE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Count of `NodeRef::word` calls on this thread, for the tree upkeep tests.
-    pub(crate) static NODE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Count of node address resolutions (`NodeRef::at`) on this thread, for the tree upkeep tests.
-    pub(crate) static NODE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Words of a free-block tree node, header included: the bestfit and aoff layout of
 /// erl_bestfit_alloc.c and erl_ao_firstfit_alloc.c.
 pub(crate) const NODE_WORDS: usize = 7;
@@ -348,8 +329,6 @@ impl NodeRef {
     /// linked only while its free block, which holds the node, is intact in an indexed carrier.
     #[inline(always)]
     pub(crate) unsafe fn at(key: usize) -> Self {
-        #[cfg(test)]
-        NODE_CHECKS.with(|checks| checks.set(checks.get() + 1));
         Self { ptr: key }
     }
 
@@ -376,8 +355,6 @@ impl NodeRef {
     #[inline(always)]
     pub(crate) fn load<T: Copy>(self, byte: usize) -> T {
         assert!(byte + std::mem::size_of::<T>() <= NODE_WORDS * WORD_BYTES);
-        #[cfg(test)]
-        NODE_READS.with(|reads| reads.set(reads.get() + 1));
         // SAFETY: `at` requires that `NODE_WORDS` words from `ptr` lie inside a live carrier, and
         // the access stays inside them. The read is unaligned, which costs nothing on the targets
         // of this runtime and does not depend on the alignment half of that contract.
@@ -393,8 +370,6 @@ impl NodeRef {
     #[inline(always)]
     pub(crate) fn store<T: Copy>(self, byte: usize, value: T) {
         assert!(byte + std::mem::size_of::<T>() <= NODE_WORDS * WORD_BYTES);
-        #[cfg(test)]
-        NODE_WRITES.with(|writes| writes.set(writes.get() + 1));
         // SAFETY: as in `load`; the allocator owns its carriers exclusively while it is borrowed.
         unsafe {
             (self.ptr as *mut u8)
@@ -1788,106 +1763,4 @@ fn round_pages(size: usize) -> Option<usize> {
         return Some(page);
     }
     size.checked_add(page - 1).map(|n| n & !(page - 1))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_map_reads_writes() {
-        let mut r = RawRegion::map(32).unwrap();
-        assert!(r.write_byte(0, 9));
-        assert_eq!(r.read_byte(0), Some(9));
-    }
-    #[test]
-    fn preserving_resize_keeps_the_prefix() {
-        let mut region = RawRegion::map(32).unwrap();
-        assert!(region.write_byte(0, 0x5a));
-        region
-            .resize_preserving(page_size() * 2, page_size())
-            .unwrap();
-        assert_eq!(region.len(), page_size() * 2);
-        assert_eq!(region.read_byte(0), Some(0x5a));
-    }
-
-    #[test]
-    fn same_size_resize_keeps_the_mapping() {
-        let mut region = RawRegion::map(page_size()).unwrap();
-        let address = region.as_ptr();
-        region.resize_preserving(page_size(), page_size()).unwrap();
-        assert_eq!(region.as_ptr(), address);
-        assert_eq!(region.len(), page_size());
-    }
-
-    #[test]
-    fn shrink_unmaps_the_tail_in_place() {
-        let mut region = RawRegion::map(page_size() * 2).unwrap();
-        let address = region.as_ptr();
-        region.write_byte(page_size(), 0x5a);
-        region.resize_preserving(page_size(), page_size()).unwrap();
-        assert_eq!(region.as_ptr(), address);
-        assert_eq!(region.len(), page_size());
-    }
-    #[test]
-    fn raw_byte_rejects_end() {
-        let mut r = RawRegion::map(1).unwrap();
-        assert!(!r.write_byte(r.len(), 1));
-        assert_eq!(r.read_byte(r.len()), None);
-    }
-    #[test]
-    fn raw_word_roundtrip() {
-        let mut r = RawRegion::map(32).unwrap();
-        assert!(r.write_word(8, 0x1234));
-        assert_eq!(r.read_word(8), Some(0x1234));
-    }
-    #[test]
-    fn raw_word_rejects_unaligned() {
-        let r = RawRegion::map(32).unwrap();
-        assert_eq!(r.read_word(1), None);
-    }
-    #[test]
-    fn raw_word_rejects_overrun() {
-        let r = RawRegion::map(1).unwrap();
-        assert_eq!(r.read_word(r.len()), None);
-    }
-    #[test]
-    fn aligned_mapping_respects_alignment() {
-        let r = RawRegion::map_aligned(4096, 1 << 20).unwrap();
-        assert_eq!((r.as_ptr() as usize) % (1 << 20), 0);
-    }
-    #[test]
-    fn mapping_is_page_aligned() {
-        let r = RawRegion::map(2).unwrap();
-        assert_eq!((r.as_ptr() as usize) % page_size(), 0);
-        assert_eq!(r.len(), page_size());
-    }
-    #[test]
-    fn protect_roundtrip() {
-        let mut r = RawRegion::map(1).unwrap();
-        r.protect(Protection::READ_WRITE).unwrap();
-    }
-    #[test]
-    fn protection_blocks_safe_writes() {
-        let mut r = RawRegion::map(1).unwrap();
-        r.protect(Protection {
-            read: true,
-            write: false,
-            execute: false,
-        })
-        .unwrap();
-        assert!(!r.write_byte(0, 1));
-        assert_eq!(r.read_byte(0), Some(0));
-    }
-    #[test]
-    fn bounds_word_last_valid() {
-        let mut r = RawRegion::map(16).unwrap();
-        assert!(r.write_word(8, 7));
-        assert_eq!(r.read_word(8), Some(7));
-    }
-    #[test]
-    fn zero_length_still_has_page() {
-        let r = RawRegion::map(0).unwrap();
-        assert_eq!(r.len(), page_size());
-    }
 }

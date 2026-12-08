@@ -639,7 +639,7 @@ mod subtract_tree_tests {
 
     #[test]
     fn insertion_and_deletion_preserve_tree_and_multiset_counts() {
-        arinsal_alloc::typed::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let repeated = Term::small(17).unwrap();
         let mut multiset = SubtractTree::with_capacity(3);
         multiset.insert(repeated);

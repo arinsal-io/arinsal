@@ -8,6 +8,7 @@
 //! erts_dsend_export_trap_context, erts_dsend_context_dtor), OTP-29.1.1.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 
 use arinsal_external::dist::{
     DFLAG_DIST_HDR_ATOM_CACHE, DsigFin, ErtsAtomCacheMap, ErtsDistObufs, ErtsDistOutputBuf,
@@ -86,7 +87,7 @@ enum DsigSendU {
 pub(crate) struct ErtsDSigSendContext {
     pub(crate) no_suspend: bool,
     pub(crate) no_trap: bool,
-    ignore_busy: bool,
+    pub(super) ignore_busy: bool,
     /// `ctx->ctl`: the control tuple, built in `ctl_heap` by the `erts_dsig_send_*` sender.
     ctl: Term,
     /// `ctx->msg`: the payload, `THE_NON_VALUE` (`None`) for a control-only signal.
@@ -114,10 +115,8 @@ pub(crate) struct ErtsDSigSendContext {
     /// `ctx->acmp != NULL`: the signal goes through an atom cache map, the scheduler's
     /// (`erts_get_atom_cache_map`) or, once exported, `acm`.
     acmp: bool,
-    /// `exported_ctx.acm`: the exported copy of the atom cache map. Only `&mut self`
-    /// reaches it (`Mutex::get_mut`); the mutex makes the context `Sync` for the magic
-    /// binary that holds it without ever locking.
-    acm: Option<Box<std::sync::Mutex<ErtsAtomCacheMap>>>,
+    /// `exported_ctx.acm`: the exported copy of the atom cache map.
+    acm: Option<Box<ErtsAtomCacheMap>>,
     /// `ctx->obuf` from `ALLOC` to `FIN`: the signal's buffer, uniquely owned.
     obuf: Option<ErtsDistObufs>,
     /// `ctx->obuf[0..ctx->fragments]` from `FIN`: the output buffers still to be enqueued.
@@ -202,7 +201,7 @@ impl ErtsDSigSendContext {
 
     /// `erts_kill_dist_connection(ctx->dep, ctx->connection_id)`.
     pub(crate) fn kill_connection(&self) {
-        super::kill_connection(
+        super::erts_kill_dist_connection(
             self.dep.as_ref().expect("a prepared context has its entry"),
             self.connection_id,
         );
@@ -231,31 +230,25 @@ pub(crate) fn erts_dsig_prepare<'d>(
     no_suspend: bool,
     no_trap: bool,
     connect: bool,
-) -> (
-    DsigPrep,
-    Option<parking_lot::MutexGuard<'d, node_tables::NodeEntry>>,
-) {
+) -> (DsigPrep, Option<node_tables::DeReadLock<'d>>) {
     debug_assert!(no_trap || proc.is_some());
     if !node_tables::is_alive() {
         return (DsigPrep::NotAlive, None);
     }
     let (res, entry) = loop {
         use node_tables::ConnState::{Connected, Exiting, Idle, Pending};
-        let mut entry = dep.lock();
+        let entry = dep.rlock();
         match entry.state {
             Connected => break (DsigPrep::Connected, entry),
             Pending => break (DsigPrep::Pending, entry),
             Exiting => return (DsigPrep::NotConnected, None),
             Idle if !connect => return (DsigPrep::NotConnected, None),
             Idle => {
-                // erts_auto_connect.
-                entry.set_pending(dep.sysname);
-                let conn_id = entry.connection_id;
                 drop(entry);
                 let p = proc
                     .as_deref_mut()
                     .expect("an auto-connecting sender is a process");
-                if !super::notify_auto_connect(p, dep, conn_id) {
+                if !super::erts_auto_connect(p, dep) {
                     return (DsigPrep::NotAlive, None);
                 }
             }
@@ -264,16 +257,19 @@ pub(crate) fn erts_dsig_prepare<'d>(
     let ignore_busy = proc
         .as_deref()
         .is_none_or(|p| p.process().heap.abi.flags & arinsal_term::pflags::F_ASYNC_DIST != 0);
-    if !ignore_busy && no_suspend && entry.dist.as_ref().is_some_and(|state| state.busy) {
+    if !ignore_busy
+        && no_suspend
+        && super::de_qflags_read(dep) & node_tables::ERTS_DE_QFLG_BUSY != 0
+    {
         return (DsigPrep::WouldSuspend, None);
     }
     ctx.c_p = proc.is_some();
     ctx.dep = Some(dep.clone());
-    ctx.connection_id = entry.connection_id;
+    ctx.connection_id = dep.connection_id();
     ctx.no_suspend = no_suspend;
     ctx.no_trap = no_trap;
     ctx.ignore_busy = ignore_busy;
-    ctx.dflags = entry.dflags();
+    ctx.dflags = entry.dflags;
     ctx.return_term = Term::atom(arinsal_term::atoms::TRUE);
     ctx.phase = DsigSendPhase::Init;
     ctx.from = dsig_from(proc.as_deref().and_then(|p| p.process().self_pid()));
@@ -314,16 +310,14 @@ pub(crate) fn erts_dsig_send(
 /// The atom cache map of the signal: the exported copy, else the scheduler's.
 fn with_acmp<R>(
     acmp: bool,
-    acm: &mut Option<Box<std::sync::Mutex<ErtsAtomCacheMap>>>,
+    acm: Option<&ErtsAtomCacheMap>,
     f: impl FnOnce(Option<&ErtsAtomCacheMap>) -> R,
 ) -> R {
     if !acmp {
         return f(None);
     }
     match acm {
-        Some(acm) => f(Some(
-            &*acm.get_mut().unwrap_or_else(|poison| poison.into_inner()),
-        )),
+        Some(acm) => f(Some(acm)),
         None => {
             // erts_get_atom_cache_map(ctx->c_p).
             let esdp = crate::erl_process::sched_data_key::erts_get_scheduler_data_ref()
@@ -346,8 +340,8 @@ fn dsig_send_phases(ctx: &mut ErtsDSigSendContext, c_p: Option<&mut crate::CP<'_
         ctx.acmp = ctx.dflags & DFLAG_DIST_HDR_ATOM_CACHE != 0;
     }
     if ctx.phase != DsigSendPhase::Send {
-        let mut acm = ctx.acm.take();
-        let res = with_acmp(ctx.acmp, &mut acm, |acmp| dsig_send_encode(ctx, acmp));
+        let acm = ctx.acm.take();
+        let res = with_acmp(ctx.acmp, acm.as_deref(), |acmp| dsig_send_encode(ctx, acmp));
         ctx.acm = acm;
         if let Some(res) = res {
             return res;
@@ -441,7 +435,8 @@ fn dsig_send_encode(
                 let data_size = ctx.dhdr_ext_size
                     + ctx.data_size
                     + (ctx.fragments - 1) * arinsal_external::dist::ERTS_DIST_FRAGMENT_HEADER_SIZE;
-                let (mut obuf, mut ec) = alloc_dist_obufs(data_size, ctx.fragments, ctx.vlen);
+                let (mut obuf, mut ec) =
+                    alloc_dist_obufs(data_size, ctx.fragments, ctx.vlen, ctx.ignore_busy);
                 ctx.alloced_fragments = ctx.fragments;
                 // Encode the internal version of the dist header.
                 ctx.extp = ctx.dhdr_ext_size;
@@ -564,10 +559,10 @@ fn dsig_send_phase_send(
     use arinsal_term::pflags::F_FRAGMENTED_SEND;
 
     let dep = ctx.dep.clone().expect("a prepared context has its entry");
-    let mut entry = dep.lock();
+    let entry = dep.rlock();
     if entry.state == node_tables::ConnState::Exiting
         || entry.state == node_tables::ConnState::Idle
-        || entry.connection_id != ctx.connection_id
+        || dep.connection_id() != ctx.connection_id
     {
         // Not the same connection as when we started; drop message.
         drop(entry);
@@ -577,55 +572,79 @@ fn dsig_send_phase_send(
         }
         return DsigSendRes::Ok;
     }
-    let Some(state) = entry.dist.as_mut().filter(|state| state.handle != 0) else {
-        // ERTS_DE_STATE_PENDING: the buffers wait in the entry's queue for the controller;
-        // no dist command is scheduled.
-        let pending = std::mem::take(&mut ctx.obufs);
-        entry.pending_out.extend(pending);
-        drop(entry);
-        if let Some(p) = c_p {
-            p.heap_mut().abi.flags &= !F_FRAGMENTED_SEND;
+    let limit = super::erts_dist_buf_busy_limit();
+    let mut qsize = dep.qsize.load(Ordering::Relaxed);
+    // How many fragments to send: depends on the space left in the queue and the reductions.
+    let mut fragments = 0;
+    let mut obsz = 0i64;
+    while fragments < ctx.obufs.len()
+        && ((ctx.reds > 0 && (ctx.ignore_busy || qsize + obsz < limit))
+            || ctx.no_trap
+            || ctx.no_suspend)
+    {
+        if !ctx.no_trap && !ctx.no_suspend {
+            ctx.reds -= DSIG_FRAGMENT_REDS;
         }
-        return DsigSendRes::Ok;
-    };
-    let kick = super::dsig_send_enqueue_locked(
-        state,
-        &mut ctx.obufs,
-        &mut ctx.reds,
-        ctx.ignore_busy,
-        ctx.no_trap,
-        ctx.no_suspend,
-    );
-    let busy = state.busy && !ctx.ignore_busy && !ctx.no_suspend;
-    let cid = match state.port_id {
-        Some(port_id) => crate::natives::erts_debug::DistCid::Port(port_id),
-        None => crate::natives::erts_debug::DistCid::Pid(state.owner),
-    };
+        obsz += ctx.obufs[fragments].size_obuf() as i64;
+        fragments += 1;
+    }
+    debug_assert!(fragments == ctx.obufs.len() || (!ctx.no_trap && !ctx.no_suspend));
+    let cid = dep.cid();
+    let mut notify_proc = None;
     let mut suspended = false;
     let mut resume = None;
-    if busy {
+    let mut q = dep.qlock();
+    let mut empty_fill = false;
+    super::update_qsizes(
+        &dep,
+        &q,
+        Some(&mut empty_fill),
+        Some(&mut qsize),
+        obsz,
+        if ctx.ignore_busy { obsz } else { 0 },
+    );
+    let mut qflgs = super::de_qflags_read(&dep);
+    if qflgs & node_tables::ERTS_DE_QFLG_BUSY == 0 && qsize >= limit {
+        qflgs = super::de_qflags_read_set(&dep, &q, node_tables::ERTS_DE_QFLG_BUSY)
+            | node_tables::ERTS_DE_QFLG_BUSY;
+    }
+    if empty_fill && cid.is_pid() && dep.notify.swap(false, Ordering::SeqCst) {
+        // Previously empty queue and notification requested.
+        notify_proc = Pid::from_term(cid);
+    }
+    q.out_queue.extend(ctx.obufs.drain(..fragments));
+    if qflgs & node_tables::ERTS_DE_QFLG_BUSY != 0 && !ctx.ignore_busy && !ctx.no_suspend {
+        drop(q);
         let p = c_p
             .as_deref_mut()
             .expect("a sender that can suspend is a process");
-        // The queue lock is released around erts_suspend, then the busy flag is read again.
-        drop(entry);
         let probe = p.proc_ptr();
         let plp = crate::erts_proclist_create(&probe.erts_proc_inc_refc());
         // erts_suspend only: the BIF that gets ERTS_DSIG_SEND_YIELD gives up its slice
         // (ERTS_BIF_YIELD_RETURN), the exit continuation yields with BUMP_ALL_REDS.
         crate::suspend::suspend_self(p);
         suspended = true;
-        let mut entry = dep.lock();
-        match entry.dist.as_mut() {
-            // Enqueue suspended process on dist entry (erts_proclist_store_last).
-            Some(state) if state.busy => state.suspended.store_last(plp),
+        q = dep.qlock();
+        if super::de_qflags_read(&dep) & node_tables::ERTS_DE_QFLG_BUSY != 0 {
+            // Enqueue suspended process on dist entry.
+            q.suspended.store_last(plp);
+        } else {
             // was busy, but isn't now
-            _ => resume = Some(plp),
+            resume = Some(plp);
+        }
+    }
+    drop(q);
+    if entry.state != node_tables::ConnState::Pending {
+        if cid.is_port() {
+            super::erts_schedule_dist_command(&dep, cid);
         }
     } else {
-        drop(entry);
+        notify_proc = None;
     }
-    super::dist_cmd_kick(kick);
+    drop(entry);
+    if let Some(pid) = notify_proc {
+        super::notify_dist_data(pid);
+    }
     let Some(p) = c_p else {
         debug_assert!(ctx.obufs.is_empty());
         return DsigSendRes::Ok;
@@ -682,9 +701,9 @@ pub(crate) fn erts_dsend_export_trap_context(
         (3_usize * 4 + 2048 * 4).next_multiple_of(8) + 2048 * 16;
     debug_assert_eq!(ctx.ctl, arinsal_term::make_tuple(&ctx.ctl_heap));
     if ctx.acmp && ctx.acm.is_none() {
-        with_acmp(true, &mut None, |acmp| {
+        with_acmp(true, None, |acmp| {
             let acmp = acmp.expect("the scheduler's atom cache map");
-            ctx.acm = Some(Box::new(std::sync::Mutex::new(acmp.clone())));
+            ctx.acm = Some(Box::new(acmp.clone()));
         });
     }
     let dst = crate::bif_traps::TrapContext::new(std::mem::take(ctx));

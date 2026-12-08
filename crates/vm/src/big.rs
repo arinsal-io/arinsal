@@ -15,3 +15,4 @@ pub extern "C" fn big_to_double(x: u64, resp: *mut f64) -> i32 {
         Err(_) => -1,
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BigToDoubleFn = big_to_double;

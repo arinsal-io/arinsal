@@ -6,8 +6,6 @@
 use std::ffi::c_int;
 use std::ptr;
 
-use arinsal_drv::erl_io_queue::ErtsIOVec;
-
 use crate::drv::{ErlDrvBinary, ErlIOVec, SMALL_WRITE_VEC, SysIOVec, binary};
 
 /// Non-empty byte segments of an `ErlIOVec` in order (`0..ev.vsize`).
@@ -99,16 +97,6 @@ pub(crate) fn iovec_send_slice(ev: &ErlIOVec, max: usize) -> &[libc::iovec] {
         } else {
             std::slice::from_raw_parts(ev.iov.add(start).cast::<libc::iovec>(), len)
         }
-    }
-}
-
-/// Convert `&ErlIOVec` to `ErtsIOVec` for `ErtsIOQueue::enqv` (same C layout).
-pub(crate) fn iovec_as_erts(ev: &ErlIOVec) -> ErtsIOVec {
-    ErtsIOVec {
-        vsize: ev.vsize,
-        size: ev.size,
-        iov: ev.iov,
-        binv: ev.binv.cast(),
     }
 }
 

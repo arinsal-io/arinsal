@@ -65,6 +65,7 @@ bench = false
 cc = "1.4.7"
 
 [dev-dependencies]
+arinsal_term = { workspace = true, features = ["rbt-hard-debug"] }
 num-bigint.workspace = true
 arinsal_beamjit = { path = "../beamjit" }
 arinsal_beamasm = { path = "../beamasm", features = ["jdump"] }

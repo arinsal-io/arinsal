@@ -136,3 +136,27 @@ fn setnode_creation_skips_live_incarnations() {
 fn normalize(text: &str) -> String {
     text.lines().collect::<Vec<_>>().join("\n")
 }
+
+/// bif.c `demonitor` of a monitor by name whose node has no connection yet: the entry is
+/// looked up with `erts_sysname_to_connected_dist_entry`, finds no controller and returns
+/// `am_false` (`demonitor/2` `info` gives `false`); the monitor's DOWN is `noconnection`.
+#[test]
+fn demonitor_of_name_monitor_without_connection_matches_erl() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let expression = |tag: &str| {
+        format!(
+            "{{ok,_}}=net_kernel:start([dm_{tag}{unique},shortnames]), \
+             N=list_to_atom(\"dm_nobody{unique}@localhost\"), \
+             R=erlang:monitor(process,{{foo,N}}), A=erlang:demonitor(R,[info]), \
+             R2=erlang:monitor(process,{{foo,N}}), B=erlang:demonitor(R2,[info,flush]), \
+             R3=erlang:monitor(process,{{foo,N}}), \
+             C=receive {{'DOWN',R3,_,_,W}} -> W after 10000 -> timeout end, \
+             io:format(\"dm=~p~n\",[{{A,B,C}}]), halt()."
+        )
+    };
+    let expected = run(std::path::Path::new("erl"), &expression("e"));
+    assert_eq!(expected.trim(), "dm={false,false,noconnection}");
+    assert_eq!(run(&arinsal_binary(), &expression("a")), expected);
+}

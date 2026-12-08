@@ -76,3 +76,4 @@ pub(crate) fn erts_fun_entries_sz() -> usize {
 pub extern "Rust" fn erts_fun_entry_get_or_make_stub(candidate: &FunEntry) -> &'static FunEntry {
     table().upsert(candidate)
 }
+const _: arinsal_term::raw::ErtsFunEntryGetOrMakeStubFn = erts_fun_entry_get_or_make_stub;

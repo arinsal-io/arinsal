@@ -5,6 +5,7 @@ mod ets;
 use super::{DirtySignalHandlers, ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use std::cell::UnsafeCell;
+use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::OnceLock;
@@ -123,4 +124,32 @@ pub(super) fn erts_thr_set_main_status(on: bool, no: usize) {
     // ethread rwmutex while switching between the scheduler's private slot and slot zero.
     unsafe { arinsal_alloc::ethread::ethr_set_main_thread_status(on, index) }
         .expect("scheduler main-thread status");
+}
+
+/// `sched_thread_func(void *vesdp)`.
+// Port of erts/emulator/beam/erl_process.c (sched_thread_func), OTP-29.1.1.
+pub(super) extern "C" fn sched_thread_func(vesdp: *mut c_void) -> *mut c_void {
+    super::worker_loop(esdp_of(vesdp));
+    std::ptr::null_mut()
+}
+
+/// `sched_dirty_cpu_thread_func(void *vesdp)`.
+// Port of erts/emulator/beam/erl_process.c (sched_dirty_cpu_thread_func), OTP-29.1.1.
+pub(super) extern "C" fn sched_dirty_cpu_thread_func(vesdp: *mut c_void) -> *mut c_void {
+    super::dirty_scheduler_loop(esdp_of(vesdp));
+    std::ptr::null_mut()
+}
+
+/// `sched_dirty_io_thread_func(void *vesdp)`.
+// Port of erts/emulator/beam/erl_process.c (sched_dirty_io_thread_func), OTP-29.1.1.
+pub(super) extern "C" fn sched_dirty_io_thread_func(vesdp: *mut c_void) -> *mut c_void {
+    super::dirty_scheduler_loop(esdp_of(vesdp));
+    std::ptr::null_mut()
+}
+
+// `ErtsSchedulerData *esdp = vesdp`.
+fn esdp_of(vesdp: *mut c_void) -> &'static super::ErtsSchedulerData {
+    // SAFETY: `erts_start_schedulers` is the only creator of these threads and passes an
+    // `ERTS_SCHEDULER_IX` / `ERTS_DIRTY_*_SCHEDULER_IX` entry, which lives for the whole run.
+    unsafe { &*vesdp.cast_const().cast::<super::ErtsSchedulerData>() }
 }

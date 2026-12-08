@@ -52,6 +52,7 @@ pub extern "C" fn raw_raise(
     p.heap_mut().abi.ftrace = trace_raw;
     0
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::RawRaiseFn = raw_raise;
 
 /// Materializes a process-owned raw trace on the process heap.
 // Port of erts/emulator/beam/beam_common.c (build_stacktrace), OTP-29.1.1.
@@ -64,6 +65,7 @@ pub extern "C" fn build_stacktrace(
     let trace = crate::native_hooks::from_raw(trace_raw);
     crate::native_hooks::raw(stacktrace::build_stacktrace(p, trace))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BuildStacktraceFn = build_stacktrace;
 
 #[cfg(test)]
 mod tail_apply_exception_stacktrace_matches_otp {

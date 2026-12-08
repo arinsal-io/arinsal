@@ -8,8 +8,8 @@ use crate::drv::PortRef;
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::termspec;
 use crate::drv::{
-    ErlIOVec, ExitReason, Port, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, SFLG_STARTED,
-    StartError, SysIOVec, layout, threads,
+    ErlIOVec, ExitReason, Port, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, StartError,
+    SysIOVec, layout, threads,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_drv::erl_io_queue::{ErtsIOQueue, ErtsIOVec};
@@ -238,6 +238,76 @@ impl Port {
         0
     }
 
+    /// Port of io.c:6333 (driver_output_binary) for a C driver's `ErlDrvBinary`: `hbuf` as list
+    /// header and the `bytes` of `bin` it passed. A distribution port hands the bytes to
+    /// `erts_net_message`; any other port delivers `{Port, {data, [H.. | Bin]}}` with `Bin`
+    /// referencing `bin` (deliver_bin_message).
+    pub(crate) fn output_drv_binary(
+        &self,
+        header: &[u8],
+        bin: *mut crate::drv::ErlDrvBinary,
+        bytes: &[u8],
+    ) -> c_int {
+        let state = self.state.load(Ordering::Acquire);
+        if state & SFLG_CLOSING != 0 {
+            return 0;
+        }
+        self.add_bytes_in(header.len() + bytes.len());
+        if state & crate::drv::SFLG_DISTRIBUTION != 0 {
+            // `ERTS_PORT_SFLG_DISTRIBUTION`: erts_net_message with `ErlDrvBinary2Binary(bin)`
+            // as `binp`; the input holds its own count on it.
+            let dep = self
+                .dist_entry()
+                .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
+            binary::inc_refc(bin);
+            let binp = binary::take_binary(bin);
+            crate::dist::ingest_port_data(&dep, self.dist_conn_id(), Some(binp), bytes);
+            return 0;
+        }
+        let part = crate::drv::VecPart::new(bin, bytes);
+        crate::port::io::deliver_vec(
+            self,
+            header,
+            &[part],
+            bytes.len(),
+            state & SFLG_BINARY_IO != 0,
+        );
+        0
+    }
+
+    /// Port of io.c:6333 (driver_output_binary) for a binary the runtime holds as a
+    /// `RefcBinary`: `hbuf` as list header and `len` bytes of `bin` from `offs`. A distribution
+    /// port hands the bytes and their Binary to `erts_net_message`; any other port delivers
+    /// `{Port, {data, [H.. | Bin]}}` with `Bin` referencing `bin` (deliver_bin_message).
+    pub(crate) fn output_binary(
+        &self,
+        header: &[u8],
+        bin: &arinsal_term::RefcBinary,
+        offs: usize,
+        len: usize,
+    ) -> c_int {
+        let state = self.state.load(Ordering::Acquire);
+        if state & SFLG_CLOSING != 0 {
+            return 0;
+        }
+        self.add_bytes_in(header.len() + len);
+        let bytes = &bin.bytes()[offs..offs + len];
+        if state & crate::drv::SFLG_DISTRIBUTION != 0 {
+            // `ERTS_PORT_SFLG_DISTRIBUTION`: erts_net_message with ERTS_PRTSD_DIST_ENTRY and
+            // ERTS_PRTSD_CONN_ID; it ignores `hbuf` (`hlen == 0`).
+            let dep = self
+                .dist_entry()
+                .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
+            let binp = bin.share().expect("a live Binary");
+            crate::dist::ingest_port_data(&dep, self.dist_conn_id(), Some(binp), bytes);
+            return 0;
+        }
+        // deliver_bin_message: one element, `binv[0]` the binary.
+        let part = crate::drv::VecPart::new(binary::of_refc(bin), bytes);
+        crate::port::io::deliver_vec(self, header, &[part], len, state & SFLG_BINARY_IO != 0);
+        0
+    }
+
     /// The pid word of the connected process (`driver_connected`).
     pub(crate) fn connected_word(&self) -> usize {
         termspec::mk_pid(self.connected())
@@ -453,10 +523,9 @@ impl Port {
         crate::port::io::create_port(self, owner, name, |port| port.adopt(drv_data))
     }
 
-    /// Mark a port made by `driver_create_port` as started with `drv_data`
-    /// (no `start` callback runs for it).
+    /// Install `drv_data` of a port made by `driver_create_port` (no `start` callback runs
+    /// for it).
     pub fn adopt(&self, drv_data: usize) {
-        self.state.fetch_or(SFLG_STARTED, Ordering::AcqRel);
         self.drv_data.store(drv_data, Ordering::Release);
     }
 

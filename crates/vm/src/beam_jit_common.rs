@@ -10,6 +10,11 @@ use arinsal_term::Term;
 /// `ErtsBifFunc`: a BIF body called with `(Process *, Eterm *, ErtsCodePtr)`.
 pub type ErtsBifFunc = crate::bif_table::Bif;
 
+// `beam_jit_get_map_elements` (beam_jit_common.cpp) is defined by the maps crate, which sits
+// below BeamAsm; its prototype is checked here, in the file erts defines it in.
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitGetMapElementsFn =
+    arinsal_maps::beam_jit_get_map_elements;
+
 /// Calls a BIF body and performs the post-call collection required by BeamAsm.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:588-616 (`beam_jit_call_bif`), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -35,6 +40,7 @@ pub extern "C" fn beam_jit_call_bif(
     }
     result
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitCallBifFn = beam_jit_call_bif;
 
 /// Returns the first non-trace continuation address at or below the stack pointer `E`.
 // Port of erts/emulator/beam/beam_common.c:413-435 (`erts_printable_return_address`),
@@ -43,6 +49,8 @@ pub extern "C" fn beam_jit_call_bif(
 pub extern "C" fn erts_printable_return_address(p: *const ProcessHeader, e: *const u64) -> usize {
     crate::raw::beam_common_ffi::printable_return_address(p, e)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPrintableReturnAddressFn =
+    erts_printable_return_address;
 
 /// `static void i_emit_nyi(char *msg)`: the JIT hit an instruction it cannot emit.
 // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:397-399 (i_emit_nyi),
@@ -53,6 +61,7 @@ pub extern "C" fn i_emit_nyi(msg: *const core::ffi::c_char) {
     eprintln!("NYI: {text}");
     crate::erts_exit(1);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::IEmitNyiFn = i_emit_nyi;
 
 /// `Eterm beam_jit_build_argument_list(Process *c_p, const Eterm *regs, int arity)`: the
 /// list `[regs[0], ..., regs[arity-1]]` on the process heap.
@@ -75,6 +84,8 @@ pub extern "C" fn beam_jit_build_argument_list(
             .list_from_iter(args),
     )
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBuildArgumentListFn =
+    beam_jit_build_argument_list;
 
 /// `const Export *beam_jit_handle_unloaded_fun(Process *c_p, Eterm *reg, int arity,
 /// Eterm fun_thing, ErtsCodeIndex code_ix)`: the export to call (an address), or 0 with
@@ -112,6 +123,8 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
         code_ix as usize,
     )
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitHandleUnloadedFunFn =
+    beam_jit_handle_unloaded_fun;
 
 /// A call of a local fun whose module has no current code: `error_handler:undefined_lambda/3`
 /// with X0..X3 set up, `badfun` when the module is loaded without the fun, `undef` without an
@@ -238,6 +251,8 @@ pub extern "C" fn beam_jit_remove_message(
     p.remove_message();
     remove_message_leave_reds(p, fcalls, htop, e)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitRemoveMessageFn =
+    beam_jit_remove_message;
 
 /// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1173-1180 (beam_jit_remove_message),
 /// OTP-29.1.1: when the received message's fragments outgrew the free young area, the
@@ -271,6 +286,8 @@ fn remove_message_leave_reds(
 pub extern "C" fn beam_jit_take_receive_lock(header: *mut ProcessHeader) {
     crate::proc_create::raw::receive_probe_from_header(header).take_receive_lock();
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTakeReceiveLockFn =
+    beam_jit_take_receive_lock;
 
 /// `beam_jit_wait_locked` after taking the receive lock.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1203-1206, OTP-29.1.1.
@@ -282,6 +299,8 @@ pub extern "C" fn beam_jit_wait_unlocked(
     beam_jit_take_receive_lock(header);
     beam_jit_wait_locked(header, resume);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitUnlockedFn =
+    beam_jit_wait_unlocked;
 
 /// Starts a timed wait: zero means the timeout already expired, one that the process waits.
 #[unsafe(no_mangle)]
@@ -323,6 +342,7 @@ pub extern "C" fn beam_jit_wait_timeout(
     }
     1 // RET_wait
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitTimeoutFn = beam_jit_wait_timeout;
 
 /// Clears the receive timeout state.
 #[unsafe(no_mangle)]
@@ -345,6 +365,7 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
         );
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTimeoutFn = beam_jit_timeout;
 
 /// `beam_jit_timeout` after releasing the receive lock.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1253-1256, OTP-29.1.1.
@@ -353,9 +374,130 @@ pub extern "C" fn beam_jit_timeout_locked(header: *mut ProcessHeader) {
     crate::proc_create::raw::receive_probe_from_header(header).release_receive_lock();
     beam_jit_timeout(header);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTimeoutLockedFn =
+    beam_jit_timeout_locked;
 
-/// The runtime symbols native code calls keep their erts names and C signatures: a type
-/// mismatch is a compile error here, and `no_mangle` keeps the erts name for the linker.
+/// Calls the NIF of a `call_nif` sequence: `fp` of library `nif_mod`, for the function whose
+/// code (or `ErtsNifBeamStub` code) `I` is.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif), OTP-29.1.1.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:870-911, OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_call_nif(
+    c_p: *mut ProcessHeader,
+    i: usize,
+    reg: *mut u64,
+    fp: usize,
+    nif_mod: usize,
+) -> u64 {
+    // erts_code_to_codemfa(I); `current` is set to please handle_error.
+    let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
+    crate::natives::raw::set_nif_current(c_p, codemfa as *const arinsal_term::ErtsCodeMfa);
+    let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
+    let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
+    let value =
+        crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg.cast(), arity);
+    let result = crate::native_hooks::raw(value);
+    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
+        return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
+            c_p,
+            live_hf_end,
+            result,
+            reg,
+            arity as u64,
+        );
+    }
+    result
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitCallNifFn = beam_jit_call_nif;
+
+pub use arinsal_beamasm::common::beam_jit_common_hpp::BeamJitNifLoadRet;
+
+/// `i_load_nif`: loads the NIF library of the module whose code `I` is in, holding the code
+/// modification permission; a process not given it yields and retries the instruction.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:679-704 (beam_jit_load_nif), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_load_nif(
+    c_p: *mut ProcessHeader,
+    i: usize,
+    reg: *mut u64,
+) -> BeamJitNifLoadRet {
+    let p = &mut crate::CP::bif_p(c_p);
+    if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
+        // Yield and try again.
+        p.heap_mut().abi.current = std::ptr::null();
+        p.heap_mut().abi.arity = 2;
+        return BeamJitNifLoadRet::Yield;
+    }
+    let path = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 0));
+    let info = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 1));
+    let result = crate::natives::nif::erts_load_nif(c_p.cast(), i, path, info);
+    crate::code_ix::release_code_mod_permission();
+    match result {
+        Ok(value) if !value.is_non_value() => {
+            crate::raw::beam_common_ffi::write_word(reg, crate::native_hooks::raw(value));
+            BeamJitNifLoadRet::Success
+        }
+        _ => {
+            crate::raw::beam_common_ffi::exception_fields(c_p).freason =
+                arinsal_term::exc::EXC_BADARG;
+            BeamJitNifLoadRet::Error
+        }
+    }
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitLoadNifFn = beam_jit_load_nif;
+
+/// `beam_jit_decode_dist(c_p, msgp)`: decode the external message `loop_rec` found at the save
+/// pointer; a corrupt one is unlinked and freed and `NULL` is returned, so the receive loop
+/// restarts at the next message.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1059-1075 (beam_jit_decode_dist),
+// OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_decode_dist(
+    c_p: *mut ProcessHeader,
+    msgp: *mut arinsal_beamasm::ErtsMessage,
+) -> *mut arinsal_beamasm::ErtsMessage {
+    let p = &mut crate::CP::bif_p(c_p);
+    debug_assert_eq!(
+        p.msgq().peek_node().map(|node| node.as_ptr() as usize),
+        Some(msgp as usize),
+        "loop_rec decodes the message at the save pointer"
+    );
+    let decoded = p
+        .msgq()
+        .peek_node()
+        .is_some_and(|msgp| crate::process::erts_proc_sig_decode_dist(msgp, false));
+    if !decoded {
+        // A corrupt distribution message that we weren't able to decode; remove it...
+        // (erts_msgq_unlink_msg, then erts_cleanup_messages).
+        drop(p.msgq().unlink_at_save());
+        return std::ptr::null_mut();
+    }
+    msgp
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitDecodeDistFn = beam_jit_decode_dist;
+
+/// `Eterm beam_jit_int128_to_big(Process *p, Uint sign, Uint low, Uint high)`: the integer
+/// `(-1)^sign * (high:low)`, the result of a 128-bit product that is not a small.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1025-1040, OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_int128_to_big(
+    c_p: *mut ProcessHeader,
+    sign: u64,
+    low: u64,
+    high: u64,
+) -> u64 {
+    let p = &mut crate::CP::bif_p(c_p);
+    let digits = [low, high];
+    // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
+    // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.
+    arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(p.heap_mut()))
+        .int_from_digits(&digits, sign != 0)
+        .map(crate::native_hooks::raw)
+        .unwrap_or(arinsal_term::THE_NON_VALUE)
+}
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitInt128ToBigFn =
+    beam_jit_int128_to_big;
+
 #[cfg(test)]
 mod tests {
     use arinsal_beamasm::ProcessHeader as P;
@@ -426,164 +568,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn erts_runtime_symbols_have_erts_signatures() {
-        let _: extern "C" fn(*const core::ffi::c_char) = super::i_emit_nyi;
-        let _: extern "C" fn(*mut P, *mut u64, usize, super::ErtsBifFunc, usize) -> u64 =
-            super::beam_jit_call_bif;
-        let _: extern "C" fn(*const P, *const u64) -> usize = super::erts_printable_return_address;
-        let _: extern "C" fn(*mut P, *const u64, i32) -> u64 = super::beam_jit_build_argument_list;
-        let _: extern "C" fn(*mut P, *mut u64, i32, u64, u32) -> usize =
-            super::beam_jit_handle_unloaded_fun;
-        let _: extern "C" fn(*mut P, i32, *mut u64, *mut u64, u32) -> i32 =
-            super::beam_jit_remove_message;
-        let _: extern "C" fn(*mut P) = super::beam_jit_take_receive_lock;
-        let _: extern "C" fn(*mut P, arinsal_term::ErtsCodePtr) = super::beam_jit_wait_locked;
-        let _: extern "C" fn(*mut P, arinsal_term::ErtsCodePtr) = super::beam_jit_wait_unlocked;
-        let _: extern "C" fn(*mut P, u64, arinsal_term::ErtsCodePtr) -> i32 =
-            super::beam_jit_wait_timeout;
-        let _: extern "C" fn(*mut P) = super::beam_jit_timeout;
-        let _: extern "C" fn(*mut P) = super::beam_jit_timeout_locked;
-        let _: extern "C" fn(u64, *mut f64) -> i32 = crate::big::big_to_double;
-        let _: extern "C" fn(u64, u64, u64, *mut P) -> i32 = crate::exceptions::raw_raise;
-        let _: extern "C" fn(*mut P, u64) -> u64 = crate::exceptions::build_stacktrace;
-        let _: extern "C" fn(*mut P, u64) -> u64 = crate::erl_bits::erts_bs_init_writable;
-        let _: extern "C" fn(*mut P) -> u64 = crate::receive::erts_msgq_recv_marker_insert;
-        let _: extern "C" fn(*mut P, u64, u64) = crate::receive::erts_msgq_recv_marker_bind;
-        let _: extern "C" fn(*mut P, u64) = crate::receive::erts_msgq_recv_marker_clear;
-        let _: extern "C" fn(*mut P, u64) = crate::receive::erts_msgq_recv_marker_set_save;
-        let _: extern "C" fn(*mut P) = crate::receive::erts_msgq_set_save_next;
-        let _: extern "C" fn(*mut P, i32, i32, *mut u64, *mut i32) -> i32 =
-            crate::receive::erts_proc_sig_receive_helper;
-        let _: extern "C" fn(u64, *mut u64, *mut u64, u64, *mut u64) -> u64 =
-            arinsal_maps::beam_jit_get_map_elements;
-    }
-}
-
-/// Calls the NIF of a `call_nif` sequence: `fp` of library `nif_mod`, for the function whose
-/// code (or `ErtsNifBeamStub` code) `I` is.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif), OTP-29.1.1.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:870-911, OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_call_nif(
-    c_p: *mut ProcessHeader,
-    i: usize,
-    reg: *mut u64,
-    fp: usize,
-    nif_mod: usize,
-) -> u64 {
-    // erts_code_to_codemfa(I); `current` is set to please handle_error.
-    let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
-    crate::natives::raw::set_nif_current(c_p, codemfa as *const arinsal_term::ErtsCodeMfa);
-    let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
-    let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
-    let value =
-        crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg.cast(), arity);
-    let result = crate::native_hooks::raw(value);
-    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
-        return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
-            c_p,
-            live_hf_end,
-            result,
-            reg,
-            arity as u64,
-        );
-    }
-    result
-}
-
-/// `enum beam_jit_nif_load_ret`.
-// Port of erts/emulator/beam/jit/beam_jit_common.hpp:517, OTP-29.1.1.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BeamJitNifLoadRet {
-    /// `RET_NIF_success`.
-    Success = 0,
-    /// `RET_NIF_error`.
-    Error = 1,
-    /// `RET_NIF_yield`.
-    Yield = 2,
-}
-
-/// `i_load_nif`: loads the NIF library of the module whose code `I` is in, holding the code
-/// modification permission; a process not given it yields and retries the instruction.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:679-704 (beam_jit_load_nif), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_load_nif(
-    c_p: *mut ProcessHeader,
-    i: usize,
-    reg: *mut u64,
-) -> BeamJitNifLoadRet {
-    let p = &mut crate::CP::bif_p(c_p);
-    if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
-        // Yield and try again.
-        p.heap_mut().abi.current = std::ptr::null();
-        p.heap_mut().abi.arity = 2;
-        return BeamJitNifLoadRet::Yield;
-    }
-    let path = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 0));
-    let info = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 1));
-    let result = crate::natives::nif::erts_load_nif(c_p.cast(), i, path, info);
-    crate::code_ix::release_code_mod_permission();
-    match result {
-        Ok(value) if !value.is_non_value() => {
-            crate::raw::beam_common_ffi::write_word(reg, crate::native_hooks::raw(value));
-            BeamJitNifLoadRet::Success
-        }
-        _ => {
-            crate::raw::beam_common_ffi::exception_fields(c_p).freason =
-                arinsal_term::exc::EXC_BADARG;
-            BeamJitNifLoadRet::Error
-        }
-    }
-}
-
-/// `beam_jit_decode_dist(c_p, msgp)`: decode the external message `loop_rec` found at the save
-/// pointer; a corrupt one is unlinked and freed and `NULL` is returned, so the receive loop
-/// restarts at the next message.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1059-1075 (beam_jit_decode_dist),
-// OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_decode_dist(
-    c_p: *mut ProcessHeader,
-    msgp: *mut arinsal_beamasm::ErtsMessage,
-) -> *mut arinsal_beamasm::ErtsMessage {
-    let p = &mut crate::CP::bif_p(c_p);
-    debug_assert_eq!(
-        p.msgq().peek_node().map(|node| node.as_ptr() as usize),
-        Some(msgp as usize),
-        "loop_rec decodes the message at the save pointer"
-    );
-    let decoded = p
-        .msgq()
-        .peek_node()
-        .is_some_and(|msgp| crate::process::erts_proc_sig_decode_dist(msgp, false));
-    if !decoded {
-        // A corrupt distribution message that we weren't able to decode; remove it...
-        // (erts_msgq_unlink_msg, then erts_cleanup_messages).
-        drop(p.msgq().unlink_at_save());
-        return std::ptr::null_mut();
-    }
-    msgp
-}
-
-/// `Eterm beam_jit_int128_to_big(Process *p, Uint sign, Uint low, Uint high)`: the integer
-/// `(-1)^sign * (high:low)`, the result of a 128-bit product that is not a small.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1025-1040, OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_int128_to_big(
-    c_p: *mut ProcessHeader,
-    sign: u64,
-    low: u64,
-    high: u64,
-) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
-    let digits = [low, high];
-    // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
-    // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.
-    arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(p.heap_mut()))
-        .int_from_digits(&digits, sign != 0)
-        .map(crate::native_hooks::raw)
-        .unwrap_or(arinsal_term::THE_NON_VALUE)
 }

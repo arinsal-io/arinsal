@@ -505,28 +505,44 @@ pub(crate) fn copy_literal_area() -> (usize, usize) {
     })
 }
 
+// The signatures are compiler-checked (`const _` below and at each definition), so
+// `erts_start_timer_callback` and `erts_find_or_insert_dist_entry` are `safe`. The dist entry
+// reference calls stay unsafe: they act on a `DistEntry` reference the caller must hold.
 unsafe extern "Rust" {
     #[link_name = "erts_start_timer_callback"]
-    fn start_timer_callback_ffi(timeout_ms: u64, callback: fn(usize), arg: usize);
+    safe fn start_timer_callback_ffi(timeout_ms: u64, callback: fn(usize), arg: usize);
     #[link_name = "erts_find_or_insert_dist_entry"]
-    fn find_or_insert_dist_entry_ffi(sysname: u64) -> *mut std::ffi::c_void;
+    safe fn find_or_insert_dist_entry_ffi(sysname: u64) -> *mut std::ffi::c_void;
     #[link_name = "erts_deref_dist_entry"]
     fn deref_dist_entry_ffi(dep: *mut std::ffi::c_void);
     #[link_name = "erts_ref_dist_entry"]
     fn ref_dist_entry_ffi(dep: *mut std::ffi::c_void);
 }
 
+// Signatures of the declarations above, checked against the same alias at each definition so
+// a mismatch fails the build instead of linking a wrong Rust ABI.
+/// Signature of `erts_start_timer_callback`.
+pub type ErtsStartTimerCallbackFn = fn(u64, fn(usize), usize);
+/// Signature of `erts_find_or_insert_dist_entry`.
+pub type ErtsFindOrInsertDistEntryFn = fn(u64) -> *mut std::ffi::c_void;
+/// Signature of `erts_deref_dist_entry`.
+pub type ErtsDerefDistEntryFn = unsafe fn(*mut std::ffi::c_void);
+/// Signature of `erts_ref_dist_entry`.
+pub type ErtsRefDistEntryFn = unsafe fn(*mut std::ffi::c_void);
+
+const _: ErtsStartTimerCallbackFn = start_timer_callback_ffi;
+const _: ErtsFindOrInsertDistEntryFn = find_or_insert_dist_entry_ffi;
+const _: ErtsDerefDistEntryFn = deref_dist_entry_ffi;
+const _: ErtsRefDistEntryFn = ref_dist_entry_ffi;
+
 /// Start the erts timer callback for a node-table entry.
 pub(crate) fn start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
-    // SAFETY: the VM defines the matching scheduler callback ABI, and the node table keeps the
-    // entry linked until the callback's refcount recheck.
-    unsafe { start_timer_callback_ffi(timeout_ms, callback, arg) }
+    start_timer_callback_ffi(timeout_ms, callback, arg)
 }
 
 /// Find or create the distribution entry whose atom is stored in an `ErlNode`.
 pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> usize {
-    // SAFETY: the VM defines the erts-shaped table operation and returns one owned reference.
-    unsafe { find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word()) as usize }
+    find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word()) as usize
 }
 
 /// Release a `DistEntry` reference held by an `ErlNode` or an external descriptor.
@@ -543,20 +559,31 @@ pub(crate) fn ref_dist_entry(dep: usize) {
 
 // The VM owns the staged tables. Term construction crosses this link-time boundary just as
 // erts' external.c calls the fun/export table functions directly.
+// `safe`: a call's only precondition is that the definition has this signature, which the
+// `const _` checks below and at each definition make the compiler enforce.
 unsafe extern "Rust" {
-    fn erts_fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'static crate::FunEntry;
-    fn erts_export_get_or_make_stub(
+    safe fn erts_fun_entry_get_or_make_stub(
+        candidate: &crate::FunEntry,
+    ) -> &'static crate::FunEntry;
+    safe fn erts_export_get_or_make_stub(
         module: crate::Atom,
         function: crate::Atom,
         arity: u32,
     ) -> &'static crate::ExportEntry;
 }
 
+/// Signature of `erts_fun_entry_get_or_make_stub`.
+pub type ErtsFunEntryGetOrMakeStubFn = fn(&crate::FunEntry) -> &'static crate::FunEntry;
+/// Signature of `erts_export_get_or_make_stub`.
+pub type ErtsExportGetOrMakeStubFn =
+    fn(crate::Atom, crate::Atom, u32) -> &'static crate::ExportEntry;
+
+const _: ErtsFunEntryGetOrMakeStubFn = erts_fun_entry_get_or_make_stub;
+const _: ErtsExportGetOrMakeStubFn = erts_export_get_or_make_stub;
+
 /// Calls the runtime's staged local-fun table.
 pub(crate) fn fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'static crate::FunEntry {
-    // SAFETY: the VM defines this symbol with the matching Rust ABI and retains its result in
-    // the runtime's staged fun table.
-    unsafe { erts_fun_entry_get_or_make_stub(candidate) }
+    erts_fun_entry_get_or_make_stub(candidate)
 }
 
 /// Allocates the word for a zero-capture `ErlFunThing` before the loader publishes it.
@@ -596,9 +623,7 @@ pub(crate) fn export_get_or_make_stub(
     function: crate::Atom,
     arity: u32,
 ) -> &'static crate::ExportEntry {
-    // SAFETY: the VM defines this symbol with the matching Rust ABI and retains its result in
-    // the runtime's code-indexed export table.
-    unsafe { erts_export_get_or_make_stub(module, function, arity) }
+    erts_export_get_or_make_stub(module, function, arity)
 }
 
 pub(crate) mod copy;
@@ -608,11 +633,11 @@ pub use copy::{
     for_each_off_heap_binary, for_each_off_heap_binary_comp,
 };
 pub mod estack;
-pub(crate) mod heap_frag;
+pub mod heap_frag;
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h), the `live_hf_end` of a collection no BIF epilogue started.
 pub use heap_frag::INVALID_HFRAG_PTR;
 pub(crate) mod atom_table;
-pub(crate) mod heap_words;
+pub mod heap_words;
 pub mod magic_bin;
 pub mod pstack;
 
@@ -1682,6 +1707,7 @@ pub fn term_at_pointer(pointer: u64) -> Term {
     // preserved in the same walk; no GC or heap-fragment release occurs during that walk.
     unsafe { Term::from_raw_bits(*(pointer as *const u64)) }
 }
+
 /// Element cursor of a [`Tuple`].
 #[derive(Clone, Copy)]
 pub struct TupleElements {
@@ -1834,36 +1860,6 @@ pub fn erts_bin_bytes_to_list(
         }
     }
     previous
-}
-
-#[cfg(test)]
-mod bin_bytes_to_list_tests {
-    use super::Cons;
-    use super::erts_bin_bytes_to_list;
-    use crate::{HeapAlloc, Term, VecHeap};
-    use similar_asserts::assert_eq;
-
-    #[test]
-    fn aligned_bytes_become_a_list_backwards() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        crate::init_global_literals();
-        let mut heap = VecHeap::new();
-        let hp = heap.alloc(6).expect("test heap");
-        let list = erts_bin_bytes_to_list(
-            Term::NIL,
-            hp as usize,
-            [10u8, 20, 30].as_ptr() as usize,
-            3,
-            0,
-        );
-        let first = Cons::try_from(list).unwrap();
-        assert_eq!(first.head(), Term::small(10).unwrap());
-        let second = Cons::try_from(first.tail()).unwrap();
-        assert_eq!(second.head(), Term::small(20).unwrap());
-        let third = Cons::try_from(second.tail()).unwrap();
-        assert_eq!(third.head(), Term::small(30).unwrap());
-        assert_eq!(third.tail(), Term::NIL);
-    }
 }
 
 /// A flatmap: size, keys tuple and value array. Hash-array-mapped nodes are not viewed here.
@@ -2672,7 +2668,8 @@ pub struct WordStack<'a, const N: usize = DEF_WSTACK_SIZE> {
     wsp: *mut u64,
     wend: *mut u64,
     wdefault: *mut u64,
-    alloc_type: ErtsAlcType,
+    /// `ErtsWStack.alloc_type` (global.h): the allocator type of a grown stack.
+    pub alloc_type: ErtsAlcType,
     _default: PhantomData<&'a mut WStackDefault<N>>,
 }
 
@@ -3241,141 +3238,4 @@ impl<'heap> UninitBitstringWithAddress<'heap> {
 /// End the unique writer before the completed binary is shared with Erlang code.
 pub fn finish_iolist_binary_output(term: Term) {
     crate::writable_finalize(term);
-}
-
-#[cfg(test)]
-mod word_stack_tests {
-    use super::{ErtsAlcType, SavedWordStack, WStackDefault, WordStack};
-    use arinsal_alloc::instances::{ThreadKind, register_thread};
-    use similar_asserts::assert_eq;
-
-    #[test]
-    fn declare_push_pop_matches_wstack_macros() {
-        let mut default = WStackDefault::<16>::new();
-        let mut stack = WordStack::declare(&mut default);
-        assert!(stack.is_empty());
-        stack.push2(1, 2);
-        stack.push3(3, 4, 5);
-        assert_eq!(stack.len(), 5);
-        assert_eq!(stack.pop_word(), 5);
-        assert_eq!(stack.pop_word(), 4);
-        assert_eq!(stack.pop(), Some(3));
-        assert_eq!(stack.pop(), Some(2));
-        assert_eq!(stack.pop(), Some(1));
-        assert!(stack.is_empty());
-    }
-
-    #[test]
-    fn grow_leaves_default_array_and_preserves_words() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut default = WStackDefault::<2>::new();
-        let mut stack = WordStack::declare(&mut default);
-        stack.push4(10, 20, 30, 40);
-        assert_eq!(stack.len(), 4);
-        assert_eq!(stack.pop_word(), 40);
-        assert_eq!(stack.pop_word(), 30);
-        assert_eq!(stack.pop_word(), 20);
-        assert_eq!(stack.pop_word(), 10);
-        assert!(stack.is_empty());
-    }
-
-    #[test]
-    fn save_restore_transfers_the_saved_stack() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut default = WStackDefault::<4>::new();
-        let mut stack = WordStack::declare(&mut default);
-        stack.push2(7, 8);
-        let mut saved = SavedWordStack::new();
-        stack.save(&mut saved);
-        let mut default = WStackDefault::<4>::new();
-        let mut stack = WordStack::declare(&mut default);
-        stack.restore(&mut saved);
-        assert_eq!(stack.pop_word(), 8);
-        assert_eq!(stack.pop_word(), 7);
-    }
-
-    #[test]
-    fn save_restore_transfers_a_grown_stack_block() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut default = WStackDefault::<2>::new();
-        let mut stack = WordStack::declare(&mut default);
-        stack.push4(10, 20, 30, 40);
-        let mut saved = SavedWordStack::new();
-        stack.save(&mut saved);
-        let mut default = WStackDefault::<2>::new();
-        let mut stack = WordStack::declare(&mut default);
-        stack.restore(&mut saved);
-        assert_eq!(stack.pop_word(), 40);
-        assert_eq!(stack.pop_word(), 30);
-        assert_eq!(stack.pop_word(), 20);
-        assert_eq!(stack.pop_word(), 10);
-        assert!(stack.is_empty());
-    }
-
-    #[test]
-    fn saved_word_stack_can_grow_and_be_destroyed_on_another_scheduler() {
-        arinsal_alloc::typed::configure(2, 0).unwrap();
-        arinsal_erts_process::ssi::init_sched_sleep_info(2, 0);
-        register_thread(ThreadKind::Scheduler(1)).unwrap();
-        let mut default = WStackDefault::<2>::new();
-        let mut stack = WordStack::declare(&mut default);
-        stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-        stack.push2(10, 20);
-        stack.push2(30, 40);
-        let mut saved = SavedWordStack::new();
-        stack.save(&mut saved);
-
-        let mut inline_default = WStackDefault::<2>::new();
-        let mut inline = WordStack::declare(&mut inline_default);
-        inline.change_allocator(ErtsAlcType::SAVED_ESTACK);
-        inline.push(7);
-        let mut saved_inline = SavedWordStack::new();
-        inline.save(&mut saved_inline);
-
-        std::thread::spawn(move || {
-            register_thread(ThreadKind::Scheduler(2)).unwrap();
-            drop(saved_inline);
-            let mut default = WStackDefault::<2>::new();
-            let mut stack = WordStack::declare(&mut default);
-            stack.restore(&mut saved);
-            similar_asserts::assert_eq!(stack.alloc_type, ErtsAlcType::SAVED_ESTACK);
-            stack.push4(50, 60, 70, 80);
-            for expected in [80, 70, 60, 50, 40, 30, 20, 10] {
-                similar_asserts::assert_eq!(stack.pop_word(), expected);
-            }
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn erts_code_ptr_make_cp_and_cp_val_match_erl_term_h() {
-        use crate::{ErtsCodePtr, Term, cp_val, is_cp, make_cp};
-
-        assert_eq!(
-            std::mem::size_of::<ErtsCodePtr>(),
-            std::mem::size_of::<*const core::ffi::c_void>()
-        );
-        assert_eq!(
-            std::mem::align_of::<ErtsCodePtr>(),
-            std::mem::align_of::<*const core::ffi::c_void>()
-        );
-        assert!(ErtsCodePtr::NULL.is_null());
-        assert_eq!(ErtsCodePtr::NULL.non_null_addr(), None);
-        assert!(ErtsCodePtr::NULL.is_legal_cp());
-        assert_eq!(cp_val(make_cp(ErtsCodePtr::NULL)), ErtsCodePtr::NULL);
-
-        let aligned = ErtsCodePtr::from_addr(0x1004);
-        assert!(!aligned.is_null());
-        assert_eq!(aligned.non_null_addr(), Some(0x1004));
-        assert!(aligned.is_legal_cp());
-        let cp = make_cp(aligned);
-        assert!(is_cp(cp.tagged_word()));
-        assert_eq!(cp_val(cp), aligned);
-
-        let unaligned = ErtsCodePtr::from_addr(0x1001);
-        assert!(!unaligned.is_legal_cp());
-        assert!(!is_cp(0x1001));
-        assert!(!is_cp(Term::NIL.tagged_word()));
-    }
 }

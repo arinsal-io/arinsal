@@ -36,7 +36,7 @@ struct GlobalLiteralChunk {
 impl GlobalLiteralChunk {
     fn new(words: usize) -> Self {
         let chunk = allocate_chunk(words).expect("global literal area");
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::note_stable_range(chunk.as_ptr() as usize, chunk.capacity() * 8);
         let this = Self { chunk, end: 0 };
         this.publish_end();
@@ -275,28 +275,4 @@ pub fn set_global_os_version(term: Term) {
 /// `ERTS_GLOBAL_LIT_DFLAGS_RECORD = tuple` (`init_dist`).
 pub fn set_global_dflags_record(term: Term) {
     ERTS_GLOBAL_LIT_DFLAGS_RECORD.store(term.bits(), Ordering::Relaxed);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::global_atoms;
-
-    #[test]
-    fn slots_live_in_the_literal_range_and_atom_names_point_into_it() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        init_global_literals();
-        crate::init_atom_table();
-        let empty = global_empty_tuple();
-        assert!(crate::literal::is_literal_address(
-            (empty.bits() & !7) as usize
-        ));
-        let (start, end) = global_literal_iterate_area(None).unwrap();
-        assert!(start < end);
-        let name = global_atoms().intern("global_literals_probe_atom").unwrap();
-        let bin = global_atoms().utf8_literal(name).unwrap();
-        let bytes = crate::raw::BinRef::try_from(bin).unwrap().bytes().unwrap();
-        assert!(crate::literal::is_literal_address(bytes.as_ptr() as usize));
-        assert_eq!(bytes, b"global_literals_probe_atom");
-    }
 }

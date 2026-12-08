@@ -58,6 +58,8 @@ pub(crate) unsafe extern "C" fn line_breakpoint_hit_prepare_call(
     crate::CP::bif_p(header).heap_mut().abi.arity = 4;
     export as *const arinsal_term::ExportEntry as usize as u64
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsLineBreakpointHitPrepareCallFn =
+    line_breakpoint_hit_prepare_call;
 
 /// Restores the live X-register prefix after `erts_internal:breakpoint/4` returns.
 // Port of erts/emulator/beam/beam_bp.c:1868-1882
@@ -77,3 +79,5 @@ pub(crate) unsafe extern "C" fn line_breakpoint_hit_cleanup(
     let mut stack = StackWords { stack, index: 0 };
     crate::natives::beam_bp::cleanup(registers, &mut stack)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsLineBreakpointHitCleanupFn =
+    line_breakpoint_hit_cleanup;

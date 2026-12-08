@@ -2426,17 +2426,18 @@ pub fn decode_dist_packet(
     bytes: &[u8],
     cache: &mut AtomCache,
 ) -> Result<DistributionPacket, DecodeError> {
-    decode_dist_packet_impl(bytes, cache, None)
+    decode_dist_packet_impl(bytes, Some(cache), None)
 }
 
 /// Decode a distribution packet while retaining incoming cache values as atom indices.
 ///
 /// `intern` stores newly received names in the runtime atom table; `atom_name` resolves
-/// old cache references without keeping atom strings in the per-connection cache.
+/// old cache references without keeping atom strings in the per-connection cache. `cache` is
+/// `dep->cache`, absent on a connection without `DFLAG_DIST_HDR_ATOM_CACHE`.
 /// Port of `erts/emulator/beam/external.c` distribution-header decode, OTP-29.1.1.
 pub fn decode_dist_packet_indexed(
     bytes: &[u8],
-    cache: &mut AtomCache,
+    cache: Option<&mut AtomCache>,
     intern: impl Fn(&str) -> Option<u32>,
     atom_name: impl Fn(u32) -> Option<String>,
 ) -> Result<DistributionPacket, DecodeError> {
@@ -2445,9 +2446,21 @@ pub fn decode_dist_packet_indexed(
 
 fn decode_dist_packet_impl(
     bytes: &[u8],
-    cache: &mut AtomCache,
+    cache: Option<&mut AtomCache>,
     atom_callbacks: Option<AtomCallbacks<'_>>,
 ) -> Result<DistributionPacket, DecodeError> {
+    let (header, at) = decode_dist_header_impl(bytes, cache, atom_callbacks)?;
+    Ok(DistributionPacket {
+        header,
+        payload: bytes[at..].to_vec(),
+    })
+}
+
+fn decode_dist_header_impl(
+    bytes: &[u8],
+    cache: Option<&mut AtomCache>,
+    atom_callbacks: Option<AtomCallbacks<'_>>,
+) -> Result<(DistributionHeader, usize), DecodeError> {
     // Port of erts_prepare_dist_ext, external.c:908-1160, OTP-29.1.1.
     let mut r = Reader { bytes, at: 0 };
     let version = r.u8()?;
@@ -2458,13 +2471,13 @@ fn decode_dist_packet_impl(
     if tag == 70 {
         let sequence_id = r.u64()?;
         let fragment_id = r.u64()?;
-        return Ok(DistributionPacket {
-            header: DistributionHeader::Continuation {
+        return Ok((
+            DistributionHeader::Continuation {
                 sequence_id,
                 fragment_id,
             },
-            payload: bytes[r.at..].to_vec(),
-        });
+            r.at,
+        ));
     }
     let (sequence_id, fragment_id) = if tag == 69 {
         (Some(r.u64()?), Some(r.u64()?))
@@ -2481,6 +2494,9 @@ fn decode_dist_packet_impl(
     if count > 0 {
         let flag_len = (count + 2) / 2;
         let flags_at = r.at;
+        // Atom cache references need the connection's cache (`dep->cache`).
+        let cache =
+            cache.ok_or_else(|| invalid(flags_at, "atom cache reference without an atom cache"))?;
         let flags = r.take(flag_len)?.to_vec();
         let long_nibble = (flags[count / 2] >> ((count % 2) * 4)) & 0x0f;
         let long_atoms = (long_nibble & 1) != 0;
@@ -2524,14 +2540,14 @@ fn decode_dist_packet_impl(
             table.atoms.push(atom);
         }
     }
-    Ok(DistributionPacket {
-        header: DistributionHeader::Start {
+    Ok((
+        DistributionHeader::Start {
             sequence_id,
             fragment_id,
             translations: table,
         },
-        payload: bytes[r.at..].to_vec(),
-    })
+        r.at,
+    ))
 }
 
 /// Decode only the control message of a start packet: the term and the payload offset after

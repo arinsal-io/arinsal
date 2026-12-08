@@ -12,162 +12,114 @@
 
 use crate::SchedulerType;
 
+// `safe`: a call's only precondition is that the definition has this signature, which the
+// `const _` checks below and at each definition make the compiler enforce.
 unsafe extern "Rust" {
     #[link_name = "erts_get_scheduler_id"]
-    fn erts_get_scheduler_id_ffi() -> usize;
+    safe fn erts_get_scheduler_id_ffi() -> usize;
     #[link_name = "erts_current_scheduler_type"]
-    fn current_scheduler_type_ffi() -> SchedulerType;
+    safe fn current_scheduler_type_ffi() -> SchedulerType;
     #[link_name = "erts_sched_local_random"]
-    fn erts_sched_local_random_ffi(additional_seed: u64) -> u32;
+    safe fn erts_sched_local_random_ffi(additional_seed: u64) -> u32;
     #[link_name = "erts_make_ref_in_array"]
-    fn erts_make_ref_in_array_ffi(ref_n: &mut [u32; 3]);
+    safe fn erts_make_ref_in_array_ffi(ref_n: &mut [u32; 3]);
     #[link_name = "erts_unique_integer"]
-    fn next_unique_integer_ffi(positive: bool) -> i128;
+    safe fn next_unique_integer_ffi(positive: bool) -> i128;
     #[link_name = "erts_alloc_notify_delayed_dealloc"]
-    fn erts_alloc_notify_delayed_dealloc_ffi(ix: usize);
+    safe fn erts_alloc_notify_delayed_dealloc_ffi(ix: usize);
     #[link_name = "erts_alloc_ensure_handle_delayed_dealloc_call"]
-    fn erts_alloc_ensure_handle_delayed_dealloc_call_ffi(ix: usize);
+    safe fn erts_alloc_ensure_handle_delayed_dealloc_call_ffi(ix: usize);
     #[link_name = "erts_setup_aux_work_timer"]
-    fn erts_setup_aux_work_timer_ffi();
+    safe fn erts_setup_aux_work_timer_ffi();
     #[link_name = "erts_get_monotonic_time_null"]
-    fn erts_get_monotonic_time_null_ffi() -> i64;
+    safe fn erts_get_monotonic_time_null_ffi() -> i64;
     #[link_name = "erts_current_alloc_origin"]
-    fn current_alloc_origin_ffi(code_atags: bool, default_id: u32) -> (u32, u64);
+    safe fn current_alloc_origin_ffi(code_atags: bool, default_id: u32) -> (u32, u64);
 }
+
+// Signatures of the declarations above. arinsal_vm checks each definition against the same
+// alias, so a mismatch on either side fails the build instead of linking a wrong Rust ABI.
+/// Signature of `erts_get_scheduler_id`.
+pub type ErtsGetSchedulerIdFn = fn() -> usize;
+/// Signature of `erts_current_scheduler_type`.
+pub type ErtsCurrentSchedulerTypeFn = fn() -> SchedulerType;
+/// Signature of `erts_sched_local_random`.
+pub type ErtsSchedLocalRandomFn = fn(u64) -> u32;
+/// Signature of `erts_make_ref_in_array`.
+pub type ErtsMakeRefInArrayFn = fn(&mut [u32; 3]);
+/// Signature of `erts_unique_integer`.
+pub type ErtsUniqueIntegerFn = fn(bool) -> i128;
+/// Signature of `erts_alloc_notify_delayed_dealloc`.
+pub type ErtsAllocNotifyDelayedDeallocFn = fn(usize);
+/// Signature of `erts_alloc_ensure_handle_delayed_dealloc_call`.
+pub type ErtsAllocEnsureHandleDelayedDeallocCallFn = fn(usize);
+/// Signature of `erts_setup_aux_work_timer`.
+pub type ErtsSetupAuxWorkTimerFn = fn();
+/// Signature of `erts_get_monotonic_time_null`.
+pub type ErtsGetMonotonicTimeNullFn = fn() -> i64;
+/// Signature of `erts_current_alloc_origin`.
+pub type ErtsCurrentAllocOriginFn = fn(bool, u32) -> (u32, u64);
+
+const _: ErtsGetSchedulerIdFn = erts_get_scheduler_id_ffi;
+const _: ErtsCurrentSchedulerTypeFn = current_scheduler_type_ffi;
+const _: ErtsSchedLocalRandomFn = erts_sched_local_random_ffi;
+const _: ErtsMakeRefInArrayFn = erts_make_ref_in_array_ffi;
+const _: ErtsUniqueIntegerFn = next_unique_integer_ffi;
+const _: ErtsAllocNotifyDelayedDeallocFn = erts_alloc_notify_delayed_dealloc_ffi;
+const _: ErtsAllocEnsureHandleDelayedDeallocCallFn =
+    erts_alloc_ensure_handle_delayed_dealloc_call_ffi;
+const _: ErtsSetupAuxWorkTimerFn = erts_setup_aux_work_timer_ffi;
+const _: ErtsGetMonotonicTimeNullFn = erts_get_monotonic_time_null_ffi;
+const _: ErtsCurrentAllocOriginFn = current_alloc_origin_ffi;
 
 #[inline]
 pub(crate) fn erts_get_scheduler_id() -> usize {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_get_scheduler_id_ffi() }
+    erts_get_scheduler_id_ffi()
 }
 
 #[inline]
 pub(crate) fn current_scheduler_type() -> SchedulerType {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { current_scheduler_type_ffi() }
+    current_scheduler_type_ffi()
 }
 
 #[inline]
 pub(crate) fn erts_sched_local_random(additional_seed: u64) -> u32 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_sched_local_random_ffi(additional_seed) }
+    erts_sched_local_random_ffi(additional_seed)
 }
 
 #[inline]
 pub(crate) fn erts_make_ref_in_array(ref_n: &mut [u32; 3]) {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_make_ref_in_array_ffi(ref_n) }
+    erts_make_ref_in_array_ffi(ref_n)
 }
 
 #[inline]
 pub(crate) fn next_unique_integer(positive: bool) -> i128 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { next_unique_integer_ffi(positive) }
+    next_unique_integer_ffi(positive)
 }
 
 #[inline]
 pub(crate) fn erts_alloc_notify_delayed_dealloc(ix: usize) {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_alloc_notify_delayed_dealloc_ffi(ix) }
+    erts_alloc_notify_delayed_dealloc_ffi(ix)
 }
 
 #[inline]
 pub(crate) fn erts_alloc_ensure_handle_delayed_dealloc_call(ix: usize) {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_alloc_ensure_handle_delayed_dealloc_call_ffi(ix) }
+    erts_alloc_ensure_handle_delayed_dealloc_call_ffi(ix)
 }
 
 #[inline]
 pub(crate) fn erts_setup_aux_work_timer() {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_setup_aux_work_timer_ffi() }
+    erts_setup_aux_work_timer_ffi()
 }
 
 #[inline]
 pub(crate) fn current_alloc_origin(code_atags: bool, default_id: u32) -> (u32, u64) {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { current_alloc_origin_ffi(code_atags, default_id) }
+    current_alloc_origin_ffi(code_atags, default_id)
 }
 
 /// `erts_get_monotonic_time(NULL)`: Erlang monotonic time, refreshing the calling scheduler's
 /// `last_monotonic_time` when the thread is a scheduler.
 #[inline]
 pub fn erts_get_monotonic_time() -> i64 {
-    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
-    unsafe { erts_get_monotonic_time_null_ffi() }
-}
-
-/// Defines, in a test binary that links the crates below the VM without `arinsal_vm`, the
-/// symbols declared above as each erts function behaves on a thread without scheduler data
-/// (`erts_get_scheduler_data() == NULL`), which every thread of such a binary is. Invoke once
-/// at the root of the binary.
-#[macro_export]
-macro_rules! vm_less_scheduler_symbols {
-    () => {
-        const _: () = {
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_get_scheduler_id() -> usize {
-                0
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_current_scheduler_type() -> $crate::SchedulerType {
-                $crate::SchedulerType::Normal
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_sched_local_random(additional_seed: u64) -> u32 {
-                $crate::sched_random::erts_sched_local_random_no_scheduler(additional_seed)
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_make_ref_in_array(ref_n: &mut [u32; 3]) {
-                $crate::unique::global_make_ref_in_array(0, ref_n);
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_unique_integer(positive: bool) -> i128 {
-                $crate::unique::global_unique_integer(positive)
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_alloc_notify_delayed_dealloc(ix: usize) {
-                $crate::ssi::set_aux_work_flags_wakeup_relb(
-                    &$crate::ssi::aligned_sched_sleep_info()[ix],
-                    $crate::ERTS_SSI_AUX_WORK_DD,
-                );
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_alloc_ensure_handle_delayed_dealloc_call(ix: usize) {
-                $crate::ssi::set_aux_work_flags_wakeup_nob(
-                    &$crate::ssi::aligned_sched_sleep_info()[ix],
-                    $crate::ERTS_SSI_AUX_WORK_DD,
-                );
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_setup_aux_work_timer() {
-                $crate::ssi::set_aux_work_flags_wakeup_nob(
-                    &$crate::ssi::aligned_sched_sleep_info()[1],
-                    $crate::aux_work_tmo::ERTS_SSI_AUX_WORK_SET_TMO,
-                );
-            }
-
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_current_alloc_origin(
-                _code_atags: bool,
-                default_id: u32,
-            ) -> (u32, u64) {
-                (default_id, 0)
-            }
-
-            // No `time_sup` exists without the VM: erl_poll's timed waits read the OS monotonic
-            // clock that `erts_get_monotonic_time` corrects.
-            #[unsafe(no_mangle)]
-            extern "Rust" fn erts_get_monotonic_time_null() -> i64 {
-                $crate::raw::sys_time::erts_os_monotonic_time()
-            }
-        };
-    };
+    erts_get_monotonic_time_null_ffi()
 }

@@ -293,20 +293,8 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
         false,
         true,
     );
-    let mld = match (code, entry) {
-        (DsigPrep::Connected | DsigPrep::Pending, Some(entry)) => {
-            if code == DsigPrep::Connected && entry.dflags() & crate::node_tables::DFLAG_SPAWN == 0
-            {
-                drop(entry);
-                send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg);
-                return result;
-            }
-            entry
-                .mld
-                .clone()
-                .expect("a connected or pending entry has its mld")
-        }
-        (DsigPrep::NotAlive | DsigPrep::NotConnected, _) => {
+    let entry = match code {
+        DsigPrep::NotAlive | DsigPrep::NotConnected => {
             send_spawn_error(
                 p,
                 tag,
@@ -316,7 +304,16 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
             );
             return result;
         }
-        _ => unreachable!("spawn request allows suspension"),
+        DsigPrep::Connected | DsigPrep::Pending => {
+            let entry = entry.expect("ERTS_DSP_RLOCK returns the locked entry");
+            if code == DsigPrep::Connected && entry.dflags & crate::node_tables::DFLAG_SPAWN == 0 {
+                drop(entry);
+                send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg);
+                return result;
+            }
+            entry
+        }
+        DsigPrep::WouldSuspend => unreachable!("spawn request allows suspension"),
     };
 
     // Port of erts/emulator/beam/dist.c:6100-6110 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
@@ -344,27 +341,35 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
         tag,
         monitor_tag,
     );
+    let mld = entry
+        .mld
+        .clone()
+        .expect("a connected or pending entry has its mld");
     origin.set_dist(mld.clone());
     p.monitors_mut().insert(origin);
-    if let Err(target) = mld.monitor_insert(target) {
-        crate::dist::send_monitor_down_noconnection(target);
-    }
+    // erts_monitor_dist_insert(&mdp->u.target, dep->mld) under the entry lock.
+    let inserted = mld.monitor_insert(target);
+    debug_assert!(inserted.is_ok());
+    drop(entry);
     if monitor_oflags & node_flag::PRIO_ML != 0 {
         p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
 
     ctx.reds =
         i64::from(p.process().heap.abi.fcalls.max(0)) * crate::dist::TERM_TO_BINARY_LOOP_FACTOR;
-    // Port of erts/emulator/beam/dist.c:1843-1878 (dsig_send_spawn_request), OTP-29.1.1.
-    let fields = [
-        reference,
-        crate::dist::local_pid_term(me),
-        group_leader,
-        mfna,
-        opts,
-    ];
-    ctx.set_ctl(29, &fields);
-    ctx.set_msg(Some(alist));
+    dsig_send_spawn_request_ctl(
+        &mut ctx,
+        p,
+        dep.sysname,
+        [
+            reference,
+            crate::dist::local_pid_term(me),
+            group_leader,
+            mfna,
+            opts,
+        ],
+        alist,
+    );
     match crate::dist::erts_dsig_send(&mut ctx, Some(&mut *p)) {
         DsigSendRes::Ok => {}
         DsigSendRes::Yield => {
@@ -391,6 +396,57 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
         }
     }
     result
+}
+
+/// The control message and payload of `dsig_send_spawn_request(ctx, ref, from, gl, mfa,
+/// alist, opts)`: `DOP_SPAWN_REQUEST`, or with a seq-trace token `DOP_SPAWN_REQUEST_TT`,
+/// presented to the tracer as two sends (all data but the argument list, then the argument
+/// list, which becomes a message; see erl_create_process).
+// Port of erts/emulator/beam/dist.c:1843-1879 (dsig_send_spawn_request), OTP-29.1.1.
+fn dsig_send_spawn_request_ctl(
+    ctx: &mut ErtsDSigSendContext,
+    sender: &mut crate::CP<'_>,
+    node: arinsal_term::Atom,
+    [reference, from, gl, mfa, opts]: [Term; 5],
+    alist: Term,
+) {
+    if !crate::seq_trace::has_token(sender.process()) {
+        ctx.set_ctl(29, &[reference, from, gl, mfa, opts]);
+    } else {
+        let node = Term::atom(node);
+        let mut tmp_heap = [0u64; 8];
+        crate::seq_trace::update_serial(sender.as_ptr());
+        let token = crate::seq_trace::token_of(sender.process());
+        let msg = arinsal_term::tuple_in(
+            &mut tmp_heap,
+            &[
+                Term::atom(atoms::SPAWN_REQUEST),
+                reference,
+                from,
+                gl,
+                mfa,
+                opts,
+            ],
+        );
+        crate::seq_trace::seq_trace_output(
+            token,
+            msg,
+            crate::seq_trace::SEND,
+            node,
+            sender.process(),
+        );
+        crate::seq_trace::update_serial(sender.as_ptr());
+        let token = crate::seq_trace::token_of(sender.process());
+        crate::seq_trace::seq_trace_output(
+            token,
+            alist,
+            crate::seq_trace::SEND,
+            node,
+            sender.process(),
+        );
+        ctx.set_ctl(30, &[reference, from, gl, mfa, opts, token]);
+    }
+    ctx.set_msg(Some(alist));
 }
 
 // Port of erts/emulator/beam/dist.c:5762 (spawn_request_yield_3), OTP-29.1.1.

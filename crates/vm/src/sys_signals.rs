@@ -7,6 +7,65 @@ use crate::process::Message;
 use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
 mod raw;
 
+use arinsal_alloc::ethread::erts_thr_sigmask;
+
+/// `erts_thr_create_data_t`: what `thr_create_prepare` hands to the child and back to
+/// `thr_create_cleanup`.
+pub(crate) struct ErtsThrCreateData {
+    saved_sigmask: libc::sigset_t,
+    sched_bind_data: bool,
+}
+
+/// Called in the parent before thread creation; the result is passed to
+/// [`thr_create_cleanup`] and [`thr_create_prepare_child`].
+// Port of erts/emulator/sys/unix/sys.c (thr_create_prepare), OTP-29.1.1.
+fn thr_create_prepare() -> *mut std::ffi::c_void {
+    // Any valid set; `erts_thr_sigmask` overwrites it.
+    let mut saved_sigmask = raw::THR_CREATE_SIGMASK;
+    erts_thr_sigmask(
+        libc::SIG_BLOCK,
+        Some(&raw::THR_CREATE_SIGMASK),
+        Some(&mut saved_sigmask),
+    );
+    let sched_bind_data = crate::erl_process::erts_sched_bind_atthrcreate_prepare();
+    raw::thr_create_data_alloc(ErtsThrCreateData {
+        saved_sigmask,
+        sched_bind_data,
+    })
+}
+
+/// Called in the parent after thread creation.
+// Port of erts/emulator/sys/unix/sys.c (thr_create_cleanup), OTP-29.1.1.
+fn thr_create_cleanup(vtcdp: *mut std::ffi::c_void) {
+    let tcdp = raw::thr_create_data(vtcdp);
+    crate::erl_process::erts_sched_bind_atthrcreate_parent(tcdp.sched_bind_data);
+    // Restore signalmask...
+    erts_thr_sigmask(libc::SIG_SETMASK, Some(&tcdp.saved_sigmask), None);
+    raw::thr_create_data_free(vtcdp);
+}
+
+/// Called in the child before it signals its creator.
+// Port of erts/emulator/sys/unix/sys.c (thr_create_prepare_child), OTP-29.1.1.
+fn thr_create_prepare_child(vtcdp: *mut std::ffi::c_void) {
+    let tcdp = raw::thr_create_data(vtcdp);
+    crate::erl_process::erts_sched_bind_atthrcreate_child(tcdp.sched_bind_data);
+}
+
+/// The thread-library part of `erts_sys_pre_init`: every thread `ethr_thr_create` makes from
+/// now on runs the three functions above.
+// Port of erts/emulator/sys/unix/sys.c (erts_sys_pre_init), OTP-29.1.1.
+pub(crate) fn erts_sys_pre_init() {
+    let eid = arinsal_alloc::ethread::ErtsThrInitData {
+        thread_create_child_func: Some(thr_create_prepare_child),
+        // Before creation in parent
+        thread_create_prepare_func: Some(thr_create_prepare),
+        // After creation in parent
+        thread_create_parent_func: Some(thr_create_cleanup),
+    };
+    arinsal_alloc::ethread::erts_thr_init(&eid);
+    crate::erl_time_sup::erts_init_sys_time_sup();
+}
+
 /// Port of `erts_sys_unix_later_init` and `init_break_handler` in
 /// erts/emulator/sys/unix/sys.c: install the dispatcher before any handled disposition.
 pub(crate) fn install_boot_signals() -> Result<(), VmError> {

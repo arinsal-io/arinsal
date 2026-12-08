@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 
 /// Allocate the process's uninitialized Eterms from the scheduler's typed allocator.
 #[inline]
-pub(crate) fn heap_alloc(allocation_type: ErtsAlcType, words: usize) -> *mut u64 {
+pub fn heap_alloc(allocation_type: ErtsAlcType, words: usize) -> *mut u64 {
     let bytes = words.checked_mul(size_of::<u64>()).expect("heap size fits");
     erts_alloc_fnf(allocation_type, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(allocation_type, bytes))
@@ -17,7 +17,7 @@ pub(crate) fn heap_alloc(allocation_type: ErtsAlcType, words: usize) -> *mut u64
 
 /// Resize the live young heap, whose size comes from `p->heap_sz`.
 #[inline]
-pub(crate) fn heap_realloc(base: *mut u64, old_words: usize, new_words: usize) -> *mut u64 {
+pub fn heap_realloc(base: *mut u64, old_words: usize, new_words: usize) -> *mut u64 {
     let base = NonNull::new(base).expect("resize_new_heap has a heap");
     let old_bytes = old_words * size_of::<u64>();
     let new_bytes = new_words
@@ -31,7 +31,7 @@ pub(crate) fn heap_realloc(base: *mut u64, old_words: usize, new_words: usize) -
 
 /// Return an owned heap to its typed allocator.
 #[inline]
-pub(crate) fn heap_free(allocation_type: ErtsAlcType, base: *mut u64) {
+pub fn heap_free(allocation_type: ErtsAlcType, base: *mut u64) {
     if let Some(base) = NonNull::new(base) {
         erts_free(allocation_type, base.cast());
     }

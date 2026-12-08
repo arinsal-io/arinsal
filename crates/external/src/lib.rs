@@ -9,6 +9,7 @@ use arinsal_vm as _;
 pub mod dist;
 pub mod external_dec_size;
 pub mod external_dec_term;
+pub mod external_dist;
 mod raw;
 
 use std::io::Write;
@@ -19,8 +20,10 @@ use arinsal_term::raw::{
     Cons, DEF_WSTACK_SIZE, PinnedBitstring, SavedWordStack, Tuple, WStackDefault, WordStack,
     erts_pin_bitstring, term_at_pointer, term_from_bits,
 };
+pub use external_dec_term::ErtsActiveExportEntryFn;
 use raw::Ep;
 pub use raw::erts_encode_ext_ets;
+pub use raw::{ErtsKillDistConnectionFn, ErtsSendWarningToLoggerNoglFn};
 
 use arinsal_term::erl_term::{TagValDef, tag_val_def};
 use arinsal_term::{

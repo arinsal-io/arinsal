@@ -16,10 +16,10 @@ use crate::natives::bif::{
 use crate::natives::erl_iolist::gc_enable;
 use crate::natives::external_dec::{B2tContext, B2tState};
 use crate::natives::external_dist::{
-    ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData, erts_decode_dist_ext,
-    erts_decode_dist_ext_size,
+    ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData,
 };
 use arinsal_beamasm::ProcessHeader;
+use arinsal_external::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
 use arinsal_external::{
     EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbContextStorage, TtbStep,
 };
@@ -757,7 +757,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if arity > ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES {
         return bif_badarg(c_p);
     }
-    let mut attab = Vec::with_capacity(arity);
+    let mut attab = arinsal_term::dist_ext::ErtsAtomTranslationTable::new();
     for index in 0..arity {
         let Some(entry) = arinsal_term::erl_term::tuple_element(cache, index) else {
             return bif_badarg(c_p);
@@ -776,15 +776,13 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if bytes.is_empty() {
         return bif_badarg(c_p);
     }
-    let mut ede: ErtsDistExternal = ErtsDistExternal {
-        data: ErtsDistExternalData::input(bytes.into()),
-        flags: ERTS_DIST_EXT_ATOM_TRANS_TAB,
-        connection_id: 0,
-        heap_size: -1,
-        dep: None,
-        attab: attab.into_boxed_slice(),
-        validation: None,
-    };
+    let mut ede = ErtsDistExternal::new(
+        None,
+        ErtsDistExternalData::new(bytes, None),
+        ERTS_DIST_EXT_ATOM_TRANS_TAB,
+        0,
+        attab,
+    );
     let hsz = erts_decode_dist_ext_size(&mut ede, true);
     if hsz < 0 {
         return bif_badarg(c_p);

@@ -547,6 +547,54 @@ fn dist_exit_signals_carry_the_seq_trace_token_like_otp() {
     assert_eq!(arinsal, otp);
 }
 
+/// A remote `spawn_request` by a process with a sequential trace token sends
+/// `DOP_SPAWN_REQUEST_TT` (dist.c dsig_send_spawn_request): the sender's system tracer gets two
+/// send events to the node, the request without its argument list and then the argument
+/// list, and the child starts with the token.
+#[test]
+fn dist_spawn_request_carries_the_seq_trace_token_like_otp() {
+    const SCRIPT: &str = r#"
+        N = NODE, pong = net_adm:ping(N), Me = self(),
+        Tracer = spawn(fun() -> (fun Loop() ->
+            receive
+                {seq_trace, Label, {send, {Last, Serial}, From, To, Msg}} ->
+                    Shape = case Msg of
+                        {spawn_request, _, From2, _, MFA, _} -> {request, From2 =:= From, MFA};
+                        Other -> Other
+                    end,
+                    Me ! {traced, Label, Serial - Last, To =:= N, Shape}, Loop();
+                _ -> Loop()
+            end end)() end),
+        seq_trace:set_system_tracer(Tracer),
+        Child = fun(Parent) -> Parent ! {child_token, seq_trace:get_token(label)} end,
+        spawn(fun() ->
+            seq_trace:set_token(label, 23), seq_trace:set_token(send, true),
+            R = spawn_request(N, erlang, apply, [Child, [Me]]),
+            seq_trace:set_token([]),
+            receive {spawn_reply, R, ok, _} -> ok after 10000 -> exit(no_reply) end
+        end),
+        E1 = receive {traced, 23, _, _, {request, _, _}} = A -> A after 10000 -> no_event end,
+        E2 = receive {traced, 23, _, _, [_, _]} = B -> B after 10000 -> no_event end,
+        Token = receive {child_token, T} -> T after 10000 -> no_child end,
+        seq_trace:set_system_tracer(false),
+        io:format("DIST_MIXED_OK ~w~n", [{E1, E2, Token}])
+    "#;
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let script = SCRIPT.replace("NODE", &node_literal(&node));
+    let result = |output: String| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK"))
+            .expect("the script prints its result")
+            .to_owned()
+    };
+    let otp = result(otp_eval(&cookie, &script));
+    let arinsal = result(arinsal_eval(&cookie, &host, &script));
+    assert!(!otp.contains("no_"), "{otp}");
+    assert_eq!(arinsal, otp);
+}
+
 /// A process with remote links and remote watchers exits with a large, non-immediate reason
 /// on a 1 KB distribution buffer. The exit signals are sent from the exit continuation's
 /// DIST_LINKS and DIST_MONITORS phases (erl_process.c erts_continue_exit_process,
@@ -713,6 +761,41 @@ fn dist_mixed_otp_to_arinsal_pid_name_alias_and_rich_payload() {
 /// rest (beam_jit_decode_dist), and a send to a name nobody has is dropped without taking the
 /// connection down (dist.c, DOP_REG_SEND). A pid returned by `erpc:call` travels in the
 /// monitor-exit payload and must name the Arinsal node (external.c enc_pid, erts_this_node).
+/// A distribution controller port carries `ERTS_PORT_SFLG_DISTRIBUTION`: tracer lookups
+/// (`ERTS_PORT_SFLGS_INVALID_TRACER_LOOKUP`, `system_profile/2`) reject it, plain port lookups
+/// (`trace/3` on the port, `port_info/2`) accept it. Output of an OTP client and of an Arinsal
+/// client of the same OTP node must be equal.
+#[test]
+fn dist_port_distribution_flag_matches_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), [{{N,D}}]=erlang:system_info(dist_ctrl), ",
+            "T=fun(F) -> try F() catch C:R -> {{C,R}} end end, ",
+            "R=[is_port(D), ",
+            "T(fun() -> erlang:system_profile(D,[runnable_ports]) end), ",
+            "T(fun() -> erlang:system_profile() end), ",
+            "T(fun() -> erlang:trace(D,true,[send]) end), ",
+            "T(fun() -> erlang:trace(D,false,[send]) end), ",
+            "erlang:port_info(D,name), is_pid(element(2,erlang:port_info(D,connected))), ",
+            "T(fun() -> erlang:system_monitor(D,[busy_port]) end), ",
+            "pong=net_adm:ping(N)], ",
+            "io:format(\"DIST_MIXED_OK sflg ~p~n\",[R])"
+        ),
+        n = node_literal(&node)
+    );
+    let expected = otp_eval(&cookie, &expression);
+    let actual = arinsal_eval(&cookie, &host, &expression);
+    let line = |out: &str| {
+        out.lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK sflg"))
+            .map(str::to_owned)
+    };
+    assert!(line(&expected).is_some(), "erl output: {expected}");
+    assert_eq!(line(&actual), line(&expected), "arinsal output: {actual}");
+}
+
 #[test]
 fn dist_mixed_otp_messages_decoded_on_receive() {
     let _serial = serial_test();
@@ -2076,4 +2159,85 @@ fn dist_entry_thr_prgr_delayed_delete_matches_otp() {
     let marker = "DIST_ENTRY_GC";
     let expected = local_eval(false, true, expression, marker);
     assert_eq!(local_eval(true, true, expression, marker), expected);
+}
+
+/// A binary in a message from an OTP node references the distribution input buffer when it is
+/// over a quarter of it: the inet driver hands its input binary to erts_net_message
+/// (inet_port_binary_data → driver_output_binary), erts_prepare_dist_ext keeps it as `binp`
+/// and dec_term wraps the binary in it. The referenced sizes on an Arinsal receiver equal those
+/// on an OTP receiver.
+#[test]
+fn dist_mixed_received_binary_references_input_buffer() {
+    let _serial = serial_test();
+    let client = concat!(
+        "N=@N@, pong=net_adm:ping(N), Me=self(), ",
+        "P=erpc:call(N,erlang,spawn,[fun() -> (fun Loop() -> receive {B,F} -> ",
+        "F ! {sizes,[{byte_size(X),binary:referenced_byte_size(X)} || X <- B]}, Loop() end end)() end]), ",
+        "Sizes=[begin P ! {[binary:copy(<<7>>,S) || S <- Ss],Me}, ",
+        "receive {sizes,Sz} -> Sz after 10000 -> exit(no_sizes) end end ",
+        "|| Ss <- [[300000],[65,1000,300000],[20000,20000],[2000000]]], ",
+        "io:format(\"SIZES ~w~n\",[Sizes])"
+    );
+    let sizes = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("SIZES "))
+            .unwrap_or_else(|| panic!("no sizes in {output}"))
+            .to_owned()
+    };
+    let id = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
+    let cookie = format!("dm_cookie_{}_{id:04x}", std::process::id() % 100_000);
+    let host = short_hostname();
+    let arinsal = {
+        let (_arinsal, node) = start_arinsal_server(&cookie, &host);
+        sizes(&otp_eval(
+            &cookie,
+            &client.replace("@N@", &node_literal(&node)),
+        ))
+    };
+    let otp = {
+        let (_erl, node, cookie, _host) = start_erl();
+        sizes(&otp_eval(
+            &cookie,
+            &client.replace("@N@", &node_literal(&node)),
+        ))
+    };
+    assert_eq!(arinsal, otp);
+}
+
+/// `erlang:system_info(dist)` prints the links and monitors a connection holds
+/// (dist.c distribution_info: print_monitor_info, print_link_info), on `erl` and on
+/// Arinsal: the kind and shape of each "Remote..." line against the same OTP peer.
+#[test]
+fn dist_info_prints_connection_links_and_monitors_like_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Self=self(), ",
+            "P=spawn(N, fun() -> receive stop -> ok end end), link(P), monitor(process, P), ",
+            "monitor(process, {{rex, N}}), ",
+            "W=spawn(N, fun() -> monitor(process, Self), Self ! watching, receive stop -> ok end end), ",
+            "receive watching -> ok after 20000 -> exit(no_watch) end, ",
+            "D=binary_to_list(erlang:system_info(dist)), ",
+            "Ls=[L || L <- string:split(D, \"\\n\", all), lists:prefix(\"Remote\", L)], ",
+            "K=lists:sort([hd(string:split(L, \":\")) ++ \"/\" ++ integer_to_list(length(string:lexemes(L, \" \"))) || L <- Ls]), ",
+            "P ! stop, W ! stop, ",
+            "io:format(\"DIST_MIXED_OK info ~s~n\", [lists:join(\",\", K)])"
+        ),
+        n = n
+    );
+    let otp_output = otp_eval(&cookie, &expression);
+    let line = otp_output
+        .lines()
+        .find(|l| l.contains("DIST_MIXED_OK info"))
+        .unwrap_or_else(|| panic!("{otp_output}"))
+        .to_owned();
+    assert!(line.contains("Remote link"), "{line}");
+    let arinsal_output = arinsal_eval(&cookie, &host, &expression);
+    assert!(
+        arinsal_output.contains(&line),
+        "erl: {line}\narinsal: {arinsal_output}"
+    );
 }

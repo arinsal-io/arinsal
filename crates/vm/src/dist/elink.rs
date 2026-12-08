@@ -52,15 +52,6 @@ impl Drop for DistLinkHalf {
     }
 }
 
-/// The node name, connection id and `mld` of the connection with handle `handle`.
-pub(super) fn connection_of_handle(
-    handle: u64,
-) -> Option<(String, u32, Arc<crate::monitor_link::MonLnkDist>)> {
-    let dep = node_tables::lock().dep_by_handle(handle)?;
-    let entry = dep.lock();
-    Some((entry.name.clone(), entry.connection_id, entry.mld.clone()?))
-}
-
 /// `ERTS_MAX_UINT64_HEAP_SIZE` (big.h, 64-bit): a one-digit bignum.
 const ERTS_MAX_UINT64_HEAP_SIZE: usize = 1 + 1;
 
@@ -163,12 +154,16 @@ pub(super) fn erts_dsig_send_exit_tt(
 /// dist half into the connection and queue its proc half to the local process; an old
 /// incarnation of this node or a dead process gets a `noproc` exit back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_LINK), OTP-29.1.1.
-pub(super) fn incoming_link(handle: u64, remote: Term, to: Term) -> Option<()> {
-    let (_node, connection_id, mld) = connection_of_handle(handle)?;
+pub(super) fn incoming_link(
+    mld: &crate::natives::external_dist::EdepMld,
+    remote: Term,
+    to: Term,
+) -> Option<()> {
+    let connection_id = mld.connection_id;
     if let Some(to) = Pid::from_term(to) {
         let (proc_half, dist_half) =
             Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
-        let not_inserted = dist_half.dist_insert(&mld).err();
+        let not_inserted = dist_half.dist_insert(mld).err();
         let signal = Signal::DistLink(crate::SharedPayload(Arc::new(DistLinkHalf::new(proc_half))));
         if crate::proc_queue_signal(
             None,
@@ -243,18 +238,18 @@ pub(super) fn link_connection_down(link: Link) -> isize {
 
 /// Incoming `DOP_UNLINK_ID` (`ack == false`) or `DOP_UNLINK_ID_ACK`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_unlink and
-// erts_proc_sig_send_dist_unlink_ack), OTP-29.1.1.
+// erts_proc_sig_send_dist_unlink_ack: `dep->sysname`, `conn_id`), OTP-29.1.1.
 pub(super) fn incoming_unlink(
-    handle: u64,
+    dep: &node_tables::DistEntry,
+    conn_id: u32,
     id: u64,
     remote: Term,
     to: Pid,
     ack: bool,
-) -> Option<()> {
-    let (_node, connection_id, mld) = connection_of_handle(handle)?;
+) {
     let op = Box::new(crate::DistUnlinkOp {
-        nodename: mld.nodename,
-        connection_id,
+        nodename: dep.sysname.0,
+        connection_id: conn_id,
         local: to,
         remote: arinsal_term::raw::InlineExternalPid::copy_from(remote),
         id,
@@ -275,7 +270,6 @@ pub(super) fn incoming_unlink(
     {
         reply_dist_unlink_ack(&op);
     }
-    Some(())
 }
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c (reply_dist_unlink_ack) and

@@ -838,8 +838,8 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
         // Port of erts/emulator/beam/erl_bif_info.c:3418 (dist_buf_busy_limit), OTP-29.1.1:
         // `erts_dist_buf_busy_limit` in bytes (+zdbbl, set before the node is alive).
         Some("dist_buf_busy_limit") => {
-            let limit = crate::node_tables::lock().distribution_buffer_busy_limit;
-            Some(non_neg(p, limit))
+            let limit = crate::dist::erts_dist_buf_busy_limit();
+            Some(non_neg(p, limit as u64))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:3426 (delayed_node_table_gc) and
         // erl_node_tables.c (erts_delayed_node_table_gc), OTP-29.1.1: the live delay, which
@@ -1305,17 +1305,7 @@ pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
             }
             dump
         }
-        "dist" => {
-            let mut dump = String::new();
-            for (_, dep) in crate::node_tables::dist_entries() {
-                let entry = dep.lock();
-                if entry.connected {
-                    use std::fmt::Write as _;
-                    let _ = writeln!(dump, "{} ({})", entry.name, entry.connection_id);
-                }
-            }
-            dump
-        }
+        "dist" => String::from_utf8_lossy(&crate::dist::distribution_info()).into_owned(),
         _ => unreachable!("system_info_dump only handles info and procs"),
     };
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(dump.as_bytes())
@@ -2205,30 +2195,21 @@ fn parse_flag_integer(value: &str) -> Option<u64> {
 
 fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Term {
     // Port of erts/emulator/beam/erl_bif_info.c:2984-3012 (system_info_1 dist_ctrl), OTP-29.1.1:
-    // enumerate the distribution table under its membership lock, HAlloc i*(3+2) once, and
-    // build `{dep->sysname, dep->cid}` pairs directly.
-    let entries = crate::node_tables::dist_entries()
-        .into_iter()
-        .filter_map(|(_, dep)| {
-            let entry = dep.lock();
-            // `{dep->sysname, dep->cid}`: the controlling port or process.
-            let cid = entry
-                .dist
-                .as_ref()
-                .filter(|_| entry.connected)
-                .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))?;
-            Some((crate::atom_cache::put(&entry.name), cid))
-        })
-        .collect::<Vec<_>>();
-    if entries.is_empty() {
-        return Term::NIL;
-    }
-    let mut hp = HeapReservation::new(p.heap_mut(), entries.len() * 5);
+    // under the read lock of erts_dist_table_rwmtx, HAlloc i*(3+2) for the visible and hidden
+    // entries and build `{dep->sysname, dep->cid}` pairs.
+    use crate::node_tables::DeList;
+    let table = crate::node_tables::erts_dist_table_rlock();
+    let i = table.count(DeList::Visible) + table.count(DeList::Hidden);
+    let mut hp = HeapReservation::new(p.heap_mut(), usize::try_from(i).unwrap_or(0) * 5);
     let mut builder = TermBuilder::new(&mut hp);
     let mut res = Term::NIL;
-    for (node, cid) in entries.into_iter().rev() {
-        res = bld_kv_cons(&mut builder, node, cid, res);
+    for list in [DeList::Hidden, DeList::Visible] {
+        table.walk(list, |dep| {
+            debug_assert!(dep.cid().is_immed());
+            res = bld_kv_cons(&mut builder, Term::atom(dep.sysname), dep.cid(), res);
+        });
     }
+    drop(table);
     debug_assert_eq!(hp.cursor(), hp.limit());
     res
 }
@@ -2479,7 +2460,7 @@ pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
         ("fun_list", &[code.fun_list]),
         ("module_refs", &[code.module_refs]),
         ("loaded_code", &[code.loaded_code]),
-        ("dist_table", &[0]),
+        ("dist_table", &[crate::node_tables::erts_dist_table_size()]),
         ("node_table", &[0]),
         ("bif_timer", &[0]),
         (
@@ -2516,10 +2497,10 @@ pub(crate) fn memory_values() -> [(&'static str, u64); 9] {
     let code_tables = crate::load::code_table_bytes();
     let blocks =
         |allocator: &str| arinsal_alloc::typed::allocator_blocks_bytes(allocator).unwrap_or(0);
-    // The temporary allocator is skipped (erts_memory: "Often not thread safe").
+    // The temporary allocator ("Often not thread safe") and the test allocator are skipped.
     let mut total = arinsal_alloc::typed::allocator_names()
         .iter()
-        .filter(|name| **name != "temp_alloc")
+        .filter(|name| !matches!(**name, "temp_alloc" | "test_alloc"))
         .fold(0_u64, |sum, name| sum.saturating_add(blocks(name)));
     // `external_alloc`: JIT code is not held by an alloc_util allocator.
     total = total.saturating_add(code_tables.loaded_code);
@@ -2550,19 +2531,27 @@ pub(crate) fn memory_values() -> [(&'static str, u64); 9] {
         ("atom_used", atom_used),
         ("binary", blocks("binary_alloc")),
         ("code", code),
-        ("ets", blocks("ets_alloc")),
+        (
+            "ets",
+            blocks("ets_alloc").saturating_add(crate::db::erts_get_ets_misc_mem_size() as u64),
+        ),
     ]
 }
 
-/// Bytes of fixed-size process, monitor, and message-reference allocations, as in `erts_memory`.
-// Port of erts/emulator/beam/erl_alloc.c:2452-2469 (`add_fix_values` for PROC, MONITOR, and MSG_REF),
-// OTP-29.1.1.
+/// Bytes of the fixed-size types `erts_memory` counts as process memory.
+// Port of erts/emulator/beam/erl_alloc.c (erts_memory: `add_fix_values` for PROC, MONITOR,
+// LINK, MSG_REF, LL_PTIMER, HL_PTIMER and BIF_TIMER), OTP-29.1.1.
 pub(crate) fn fix_process_bytes() -> (u64, u64) {
+    use arinsal_alloc::typed::ErtsAlcType;
     let instances = arinsal_alloc::typed::instance_count("fix_alloc").unwrap_or(0);
     [
-        arinsal_alloc::typed::ErtsAlcType::PROC,
-        arinsal_alloc::typed::ErtsAlcType::MONITOR,
-        arinsal_alloc::typed::ErtsAlcType::MSG_REF,
+        ErtsAlcType::PROC,
+        ErtsAlcType::MONITOR,
+        ErtsAlcType::LINK,
+        ErtsAlcType::MSG_REF,
+        ErtsAlcType::LL_PTIMER,
+        ErtsAlcType::HL_PTIMER,
+        ErtsAlcType::BIF_TIMER,
     ]
     .into_iter()
     .flat_map(|allocation_type| {

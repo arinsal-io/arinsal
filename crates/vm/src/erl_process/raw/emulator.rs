@@ -16,72 +16,90 @@ use std::sync::atomic::Ordering;
 extern "Rust" fn erts_get_scheduler_id() -> usize {
     sched_data_key::erts_get_scheduler_id()
 }
+const _: arinsal_erts_process::raw::emulator::ErtsGetSchedulerIdFn = erts_get_scheduler_id;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_current_scheduler_type() -> SchedulerType {
     sched_data_key::current_scheduler_type()
 }
+const _: arinsal_erts_process::raw::emulator::ErtsCurrentSchedulerTypeFn =
+    erts_current_scheduler_type;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_sched_local_random(additional_seed: u64) -> u32 {
     sched_data_key::erts_sched_local_random(additional_seed)
 }
+const _: arinsal_erts_process::raw::emulator::ErtsSchedLocalRandomFn = erts_sched_local_random;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_make_ref_in_array(ref_n: &mut [u32; 3]) {
     sched_data_key::erts_make_ref_in_array(ref_n);
 }
+const _: arinsal_erts_process::raw::emulator::ErtsMakeRefInArrayFn = erts_make_ref_in_array;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_unique_integer(positive: bool) -> i128 {
     sched_data_key::erts_unique_integer(positive)
 }
+const _: arinsal_erts_process::raw::emulator::ErtsUniqueIntegerFn = erts_unique_integer;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_alloc_notify_delayed_dealloc(ix: usize) {
     sched_data_key::erts_alloc_notify_delayed_dealloc(ix);
 }
+const _: arinsal_erts_process::raw::emulator::ErtsAllocNotifyDelayedDeallocFn =
+    erts_alloc_notify_delayed_dealloc;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_alloc_ensure_handle_delayed_dealloc_call(ix: usize) {
     sched_data_key::erts_alloc_ensure_handle_delayed_dealloc_call(ix);
 }
+const _: arinsal_erts_process::raw::emulator::ErtsAllocEnsureHandleDelayedDeallocCallFn =
+    erts_alloc_ensure_handle_delayed_dealloc_call;
 
 // erts_set_aux_work_timeout: `setup_aux_work_timer(erts_get_scheduler_data())`.
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_setup_aux_work_timer() {
     sched_data_key::with_scheduler_data(crate::erl_process::setup_aux_work_timer);
 }
+const _: arinsal_erts_process::raw::emulator::ErtsSetupAuxWorkTimerFn = erts_setup_aux_work_timer;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_get_monotonic_time_null() -> i64 {
     erl_time_sup::erts_get_monotonic_time_opt(None)
 }
+const _: arinsal_erts_process::raw::emulator::ErtsGetMonotonicTimeNullFn =
+    erts_get_monotonic_time_null;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_napi_convert_time_unit(val: i64, from: i32, to: i32) -> i64 {
     erl_time_sup::erts_napi_convert_time_unit(val, from, to)
 }
+const _: arinsal_nif::ErtsNapiConvertTimeUnitFn = erts_napi_convert_time_unit;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_napi_monotonic_time(time_unit: i32) -> i64 {
     erl_time_sup::erts_napi_monotonic_time(time_unit)
 }
+const _: arinsal_nif::ErtsNapiMonotonicTimeFn = erts_napi_monotonic_time;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_napi_time_offset(time_unit: i32) -> i64 {
     erl_time_sup::erts_napi_time_offset(time_unit)
 }
+const _: arinsal_nif::ErtsNapiTimeOffsetFn = erts_napi_time_offset;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_get_now_micros() -> i64 {
     erl_time_sup::get_now_micros()
 }
+const _: arinsal_nif::ErtsGetNowMicrosFn = erts_get_now_micros;
 
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_get_now_cpu() -> (i64, i64, i64) {
     erl_time_sup::erts_get_now_cpu()
 }
+const _: arinsal_nif::ErtsGetNowCpuFn = erts_get_now_cpu;
 
 /// The scheduler part of `set_alloc_tag`: `(id_atom_index, term)`.
 ///
@@ -134,6 +152,7 @@ extern "Rust" fn erts_current_alloc_origin(code_atags: bool, default_id: u32) ->
     });
     (id, term)
 }
+const _: arinsal_erts_process::raw::emulator::ErtsCurrentAllocOriginFn = erts_current_alloc_origin;
 
 #[cfg(test)]
 mod tests {

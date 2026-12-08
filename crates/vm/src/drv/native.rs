@@ -97,17 +97,13 @@ impl Driver {
 }
 
 impl Port {
-    /// Mark the port as started with `data` as its driver state; no `start` callback
-    /// runs (the VM built the state while creating the port).
+    /// Install `data` as the native driver state; no `start` callback runs (the VM built
+    /// the state while creating the port).
     pub fn start_native(&self, data: Arc<dyn Any + Send + Sync>) {
         let psd = self
             .psd
             .get_or_init(|| Box::new(super::PortSpecificData::new()));
         let _ = psd.native_data.set(data);
-        self.state.fetch_or(
-            crate::drv::SFLG_STARTED,
-            std::sync::atomic::Ordering::AcqRel,
-        );
     }
 
     /// The driver state set by [`Port::start_native`].
@@ -138,11 +134,18 @@ impl Port {
         crate::drv::select::driver_select(self, fd, mode, on)
     }
 
-    /// `driver_exit(port, 0)` (io.c:7230): unlink the connected process, then exit
-    /// with reason `normal`.
-    pub fn driver_exit(&self) {
+    /// `driver_exit(port, err)` (io.c:7230): unlink the connected process, then exit
+    /// with reason `normal` (`err == 0`) or the errno atom.
+    pub fn driver_exit(&self, err: i32) {
         crate::port::io::unlink_connected(self);
-        self.failure(crate::drv::ExitReason::Normal, false);
+        if err == 0 {
+            self.failure(crate::drv::ExitReason::Normal, false);
+        } else {
+            self.failure(
+                crate::drv::ExitReason::Atom(crate::drv::errno_id(err)),
+                false,
+            );
+        }
     }
 
     /// `set_busy_port(port, on)` (io.c:5203).
@@ -181,6 +184,18 @@ impl Port {
     /// `driver_output2` (io.c:6381). The header is prepended as a list to the payload.
     pub fn driver_output2(&self, header: &[u8], data: Option<&[u8]>) {
         self.output2(header, data);
+    }
+
+    /// `driver_output_binary(port, hbuf, hlen, bin, offs, len)` (io.c:6333): the header as a
+    /// list, then `len` bytes of `bin` from `offs`, referenced.
+    pub fn driver_output_binary(
+        &self,
+        header: &[u8],
+        bin: &arinsal_term::RefcBinary,
+        offs: usize,
+        len: usize,
+    ) {
+        self.output_binary(header, bin, offs, len);
     }
 
     /// `driver_failure_eof(port)` (io.c:7272).

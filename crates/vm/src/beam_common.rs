@@ -165,6 +165,7 @@ pub extern "C" fn apply(
     apply_bif_error_adjustment(p, export, reg, arity, i, stack_offset);
     Some(export)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ApplyFn = apply;
 
 /// `Module:Function(Args...)` of a fixed arity: the arguments are in `reg[0..arity]`, followed
 /// by the module and the function. Returns as [`apply`].
@@ -199,6 +200,7 @@ pub extern "C" fn fixed_apply(
     apply_bif_error_adjustment(p, export, registers, arity, i, stack_offset);
     Some(export)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::FixedApplyFn = fixed_apply;
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
 /// `F_HIBERNATE_SCHED`.
@@ -344,6 +346,7 @@ pub extern "C" fn handle_error(
     terminate_proc(p, value);
     0
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::HandleErrorFn = handle_error;
 
 /// Terminates `c_p`, whose exception found no catch: an error gets its symbolic stacktrace
 /// (`add_stacktrace`), an EXF_LOG exception is logged, then `erts_do_exit_process`. The
@@ -395,6 +398,7 @@ pub extern "C" fn call_error_handler_abi(
     };
     call_error_handler_core(p, registers, mfa, mfa_pointer, function)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::CallErrorHandlerFn = call_error_handler_abi;
 
 /// Implements the lookup and argument setup shared with the current ARM trampoline ABI.
 // Port of erts/emulator/beam/beam_common.c:1308-1345 (call_error_handler), OTP-29.1.1.
@@ -468,6 +472,7 @@ pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception:
     let p = &mut crate::CP::bif_p(c_p);
     raw(add_stacktrace_term(p, term(value), term(exception)))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::AddStacktraceFn = add_stacktrace;
 
 /// Restores the primary exception bits from a saved stacktrace.
 // Port of erts/emulator/beam/beam_common.c:1089-1097 (erts_sanitize_freason), OTP-29.1.1.
@@ -478,6 +483,8 @@ pub extern "C" fn erts_sanitize_freason(c_p: *mut ProcessHeader, exception: u64)
         .map(arinsal_term::exc::primary_exception)
         .unwrap_or(arinsal_beamasm::exc::EXC_ERROR);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsSanitizeFreasonFn =
+    erts_sanitize_freason;
 
 /// Generic fallback lookup for non-immediate keys.
 // Port of erts/emulator/beam/beam_common.c:1775-1808 (get_map_element), OTP-29.1.1.
@@ -489,6 +496,7 @@ pub extern "C" fn get_map_element(map: u64, key: u64) -> u64 {
         Err(_) => Term::NON_VALUE.tagged_word(),
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::GetMapElementFn = get_map_element;
 
 /// Generic fallback lookup using a compiler supplied internal key hash.
 // Port of erts/emulator/beam/beam_common.c:1810-1861 (get_map_element_hash), OTP-29.1.1.
@@ -500,6 +508,7 @@ pub extern "C" fn get_map_element_hash(map: u64, key: u64, hash: u64) -> u64 {
         Err(_) => Term::NON_VALUE.tagged_word(),
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::GetMapElementHashFn = get_map_element_hash;
 
 #[cfg(test)]
 mod tests {

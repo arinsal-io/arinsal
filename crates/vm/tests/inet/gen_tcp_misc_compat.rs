@@ -2,7 +2,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(gen_tcp_misc_compat).
--export([primitive_accept/0, several_accepts_waiting/0]).
+-export([primitive_accept/0, several_accepts_waiting/0, accept_states/0]).
 
 primitive_accept() ->
     catch ets:new(ac_tab, [named_table, public, set]),
@@ -46,6 +46,75 @@ several_accepts_waiting() ->
     gen_tcp:close(Listen),
     Result.
 
+%% INET_STATE_ACCEPTING / INET_STATE_MULTI_ACCEPTING of tcp_inet: the status bits, a single
+%% and a multi acceptor timing out, acceptors exiting and a close with acceptors waiting.
+%% Each multi-acceptor is its own process: erts removes a timed-out multi-acceptor by caller.
+accept_states() ->
+    {ok, L} = gen_tcp:listen(0, [{tcp_module, inet_tcp}, {ip, {127,0,0,1}},
+                                 {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(L),
+    Self = self(),
+    Acceptor = fun(Tag, Timeout) ->
+                       spawn(fun() ->
+                                     {ok, R} = prim_inet:async_accept(L, Timeout),
+                                     Self ! {Tag, queued},
+                                     receive
+                                         {inet_async, L, R, {ok, A}} ->
+                                             gen_tcp:close(A),
+                                             Self ! {Tag, ok};
+                                         {inet_async, L, R, Res} ->
+                                             Self ! {Tag, Res}
+                                     end,
+                                     receive stop -> ok end
+                             end)
+               end,
+    Queued = fun(Tag) -> receive {Tag, queued} -> ok end end,
+    Result = fun(Tag) -> receive {Tag, Res} -> Res after 3000 -> none end end,
+    Kill = fun(P) ->
+                   M = monitor(process, P),
+                   exit(P, kill),
+                   receive {'DOWN', M, _, _, _} -> ok end,
+                   timer:sleep(50)
+           end,
+    S0 = prim_inet:getstatus(L),
+    {ok, R1} = prim_inet:async_accept(L, 200),
+    S1 = prim_inet:getstatus(L),
+    T1 = receive {inet_async, L, R1, Res1} -> Res1 after 3000 -> none end,
+    S2 = prim_inet:getstatus(L),
+    _ = Acceptor(a, -1),
+    Queued(a),
+    _ = Acceptor(b, 100),
+    Queued(b),
+    S3 = prim_inet:getstatus(L),
+    T3 = Result(b),
+    S4 = prim_inet:getstatus(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [{tcp_module, inet_tcp}, {active, false}],
+                              2000),
+    T2 = Result(a),
+    gen_tcp:close(C),
+    S5 = prim_inet:getstatus(L),
+    P1 = Acceptor(c, -1),
+    Queued(c),
+    P2 = Acceptor(d, -1),
+    Queued(d),
+    S6 = prim_inet:getstatus(L),
+    Kill(P1),
+    S7 = prim_inet:getstatus(L),
+    Kill(P2),
+    S8 = prim_inet:getstatus(L),
+    P3 = Acceptor(e, -1),
+    Queued(e),
+    Kill(P3),
+    S9 = prim_inet:getstatus(L),
+    _ = Acceptor(f, -1),
+    Queued(f),
+    _ = Acceptor(g, 5000),
+    Queued(g),
+    gen_tcp:close(L),
+    T4 = Result(f),
+    T5 = Result(g),
+    {S0, S1, T1, S2, S3, T3, S4, T2, S5, S6, S7, S8, S9, T4, T5}.
+
 collect_accepts(0) -> ok;
 collect_accepts(N) ->
     receive
@@ -85,4 +154,9 @@ fn primitive_accept_matches_erts() {
 #[test]
 fn several_accepts_waiting_matches_erts() {
     compare("several_accepts_waiting");
+}
+
+#[test]
+fn accept_states_match_erts() {
+    compare("accept_states");
 }

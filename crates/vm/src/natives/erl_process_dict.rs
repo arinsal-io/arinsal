@@ -29,6 +29,7 @@ pub extern "C" fn erts_pd_hash_get(c_p: *mut ProcessHeader, key: u64) -> u64 {
     let c_p = crate::CP::bif_p(c_p);
     term_word(pd_hash_get(c_p.process(), from_raw(key)))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPdHashGetFn = erts_pd_hash_get;
 
 /// Dictionary lookup with the hash computed when loading the native instruction.
 // Port of erl_process_dict.c (erts_pd_hash_get_with_hx), OTP-29.1.1.
@@ -45,6 +46,8 @@ pub extern "C" fn erts_pd_hash_get_with_hx(c_p: *mut ProcessHeader, hx: u64, key
             .unwrap_or(UNDEFINED),
     )
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPdHashGetWithHxFn =
+    erts_pd_hash_get_with_hx;
 
 fn pd_hash_get(process: &Process, key: Term) -> Term {
     process

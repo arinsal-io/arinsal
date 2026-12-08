@@ -514,16 +514,10 @@ pub(super) fn thread_create(
     if dtid.is_null() {
         return libc::ENOMEM;
     }
-    // SAFETY: `tid` is the object's own field; the object lives until the thread is joined, and
-    // the caller vouches for `func` and `arg`.
-    let res = unsafe {
-        ethr_thr_create(
-            object(dtid).tid.get(),
-            erl_drv_thread_wrapper,
-            dtid.cast(),
-            use_opts,
-        )
-    };
+    // SAFETY: `tid` is the object's own field, written only here before the thread is known
+    // to anyone; the object lives until the thread is joined.
+    let tid_field = unsafe { &mut *object(dtid).tid.get() };
+    let res = ethr_thr_create(tid_field, erl_drv_thread_wrapper, dtid.cast(), use_opts);
     if res != 0 {
         free(ErtsAlcType::DRV_TID, dtid);
         return res;

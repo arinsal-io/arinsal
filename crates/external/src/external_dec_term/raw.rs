@@ -109,14 +109,21 @@ impl WordPtr {
     }
 }
 
+// `safe`: a call's only precondition is that the definition has this signature, which the
+// `const _` checks below and at each definition make the compiler enforce.
 unsafe extern "Rust" {
-    fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
+    safe fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
 }
+
+/// Signature of `erts_active_export_entry`, checked against the same alias at its definition
+/// so a mismatch fails the build instead of linking a wrong Rust ABI.
+pub type ErtsActiveExportEntryFn = fn((Atom, Atom, u32)) -> Option<&'static ExportEntry>;
+
+const _: ErtsActiveExportEntryFn = erts_active_export_entry;
 
 // Port of erts/emulator/beam/external.c (dec_term, EXPORT_EXT), OTP-29.1.1.
 pub(super) fn active_export_exists(mfa: (Atom, Atom, u32)) -> bool {
-    // SAFETY: export.c's runtime provider uses this Rust ABI and retains its table entries.
-    unsafe { erts_active_export_entry(mfa).is_some() }
+    erts_active_export_entry(mfa).is_some()
 }
 
 /// Decode the first field from a trusted compressed ETS row into its heap factory.

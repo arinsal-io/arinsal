@@ -270,6 +270,8 @@ pub extern "C" fn erl_get_record_elements(
         },
     )
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlGetRecordElementsFn =
+    erl_get_record_elements;
 
 /// Port of erts/emulator/beam/erl_record.c:254-379 (erl_create_local_native_record), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -283,6 +285,8 @@ pub extern "C" fn erl_create_local_native_record(
 ) -> u64 {
     create_native_record(header, reg, definition, live, count, elements, false)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlCreateLocalNativeRecordFn =
+    erl_create_local_native_record;
 
 /// Port of erts/emulator/beam/erl_record.c:337-379 (erl_create_native_record), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -296,6 +300,8 @@ pub extern "C" fn erl_create_native_record(
 ) -> u64 {
     create_native_record(header, reg, definition_id, live, count, elements, true)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlCreateNativeRecordFn =
+    erl_create_native_record;
 
 fn create_native_record(
     header: *mut ProcessHeader,
@@ -380,6 +386,8 @@ pub extern "C" fn erl_update_native_record(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlUpdateNativeRecordFn =
+    erl_update_native_record;
 
 /// Port of erts/emulator/beam/erl_record.c:470-578 (erl_get_local_record_field), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -391,6 +399,8 @@ pub extern "C" fn erl_get_local_record_field(
 ) -> u64 {
     get_field(header, source, definition_id, name, true)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlGetLocalRecordFieldFn =
+    erl_get_local_record_field;
 
 /// Port of erts/emulator/beam/erl_record.c:507-578 (erl_get_record_field), OTP-29.1.1.
 #[unsafe(no_mangle)]
@@ -402,6 +412,7 @@ pub extern "C" fn erl_get_record_field(
 ) -> u64 {
     get_field(header, source, definition_id, name, false)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlGetRecordFieldFn = erl_get_record_field;
 
 /// Port of erts/emulator/beam/erl_record.c:470-578 (erl_get_local_record_field,
 /// erl_get_record_field), OTP-29.1.1.

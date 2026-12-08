@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn decentralized_snapshot_moves_the_sum_to_the_new_array() {
-        arinsal_difftest::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let counters = FlxCtr::new(true);
         counters.add(0, 7);
         counters.add(1, -3);
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_second_snapshot_waits_while_the_first_is_ongoing() {
-        arinsal_difftest::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let counters = FlxCtr::new(true);
         counters.add(0, 2);
         let first = counters.try_begin_snapshot().unwrap();
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn destroy_during_a_snapshot_leaves_the_free_to_the_operation() {
-        arinsal_difftest::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let counters = FlxCtr::new(true);
         counters.add(0, 2);
         let snapshot = counters.try_begin_snapshot().unwrap();

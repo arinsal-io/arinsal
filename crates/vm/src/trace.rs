@@ -485,6 +485,7 @@ pub extern "C" fn save_calls(c_p: *mut ProcessHeader, export: usize) {
     let p = &mut crate::CP::bif_p(c_p);
     save_export_call(p, export);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::SaveCallsFn = save_calls;
 
 /// Reads the MFA stored in a stable export entry.
 pub(crate) fn saved_export_mfa(
@@ -2716,6 +2717,8 @@ pub extern "C" fn beam_jit_return_to_trace(
         }
     });
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitReturnToTraceFn =
+    beam_jit_return_to_trace;
 
 /// Emits `{trace, Pid, return_from, MFA, Value}` for a native return trace.
 // Port of erts/emulator/beam/erl_trace.c:1062-1099 (erts_trace_return), OTP-29.1.1.
@@ -2736,6 +2739,7 @@ pub extern "C" fn erts_trace_return(
         crate::native_hooks::from_raw(session_id),
     );
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsTraceReturnFn = erts_trace_return;
 
 /// Updates call time and memory accounting when a traced call frame returns.
 // Port of erts/emulator/beam/beam_bp.c (erts_call_trace_return), OTP-29.1.1.
@@ -2763,6 +2767,8 @@ pub extern "C" fn erts_call_trace_return(
     let previous = (!previous_info.is_null()).then_some(previous_info as usize);
     crate::trace_bp::call_trace_return(p, session, bp_flags, previous);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCallTraceReturnFn =
+    erts_call_trace_return;
 
 /// Send a sequential trace event with no current Erlang process.
 // Port of erts/emulator/beam/erl_trace.c:1023 (seq_trace_output_generic), OTP-29.1.1.

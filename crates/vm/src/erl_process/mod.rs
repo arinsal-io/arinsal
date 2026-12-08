@@ -118,6 +118,7 @@ use timer::BifTimerYieldCursor;
 pub use timer::{BifTimerYieldState, PortTimerReceiver, TimeoutPos};
 
 use crate::Process;
+use arinsal_alloc::ethread::{ETHR_THR_NAME_MAX, ErtsTid, EthrThrOpts, ethr_thr_create};
 use arinsal_term::ptab::PtabIdRing;
 use arinsal_term::{Term, atoms, message::sigtag};
 pub use proc_list::{
@@ -144,7 +145,9 @@ use sched_data_key::{
 use ssi::{ERTS_SSI_FLG_SUSPENDED, ErtsSchedulerSleepInfo};
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
+use std::ffi::{CString, c_int, c_void};
 use std::fmt;
+use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
@@ -1259,6 +1262,56 @@ impl From<DirtyKind> for SchedulerType {
     }
 }
 
+/// `erts_is_scheduler_bound(esdp)`: `esdp->cpu_id >= 0`.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_is_scheduler_bound), OTP-29.1.1.
+fn erts_is_scheduler_bound(esdp: &ErtsSchedulerData) -> bool {
+    esdp.cpu_id.get().is_some_and(|cpu| cpu.is_some())
+}
+
+/// `erts_unbind_from_cpu(cpuinfo)`: give the calling thread the CPU set the runtime started
+/// with. Returns zero or a negated errno.
+// Port of erts/lib_src/common/erl_misc_utils.c (erts_unbind_from_cpu), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+fn erts_unbind_from_cpu() -> i32 {
+    match CPUINFO_AFFINITY.get().and_then(Option::as_ref) {
+        Some(inherited) => match rustix::thread::sched_setaffinity(None, inherited) {
+            Ok(()) => 0,
+            Err(errno) => -errno.raw_os_error(),
+        },
+        None => -libc::EINVAL,
+    }
+}
+
+/// Without thread affinity there is no binding to undo.
+#[cfg(not(target_os = "linux"))]
+fn erts_unbind_from_cpu() -> i32 {
+    -libc::ENOTSUP
+}
+
+/// Whether a thread created now must unbind itself: the creator is a bound scheduler.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_bind_atthrcreate_prepare),
+// OTP-29.1.1.
+pub(crate) fn erts_sched_bind_atthrcreate_prepare() -> bool {
+    erts_get_scheduler_data(erts_is_scheduler_bound).unwrap_or(false)
+}
+
+/// Unbind the new thread from the CPU of the bound scheduler that created it.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_bind_atthrcreate_child),
+// OTP-29.1.1.
+pub(crate) fn erts_sched_bind_atthrcreate_child(unbind: bool) -> i32 {
+    if unbind {
+        let _cpuinfo = crate::natives::erl_cpu_topology::read_topology();
+        erts_unbind_from_cpu()
+    } else {
+        0
+    }
+}
+
+/// Nothing to do in the creating thread.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_bind_atthrcreate_parent),
+// OTP-29.1.1.
+pub(crate) fn erts_sched_bind_atthrcreate_parent(_unbind: bool) {}
+
 /// The binding state held across `fork()` by `erts_sched_bind_atfork_prepare`.
 pub struct AtForkBinding {
     #[cfg(target_os = "linux")]
@@ -1272,9 +1325,7 @@ pub struct AtForkBinding {
 pub fn erts_sched_bind_atfork_prepare() -> AtForkBinding {
     #[cfg(target_os = "linux")]
     {
-        let unbind =
-            erts_get_scheduler_data(|esdp| esdp.cpu_id.get().is_some_and(|cpu| cpu.is_some()))
-                .unwrap_or(false);
+        let unbind = erts_get_scheduler_data(erts_is_scheduler_bound).unwrap_or(false);
         let lock = unbind.then(crate::natives::erl_cpu_topology::read_topology);
         AtForkBinding {
             unbind,
@@ -1292,10 +1343,8 @@ pub fn erts_sched_bind_atfork_prepare() -> AtForkBinding {
 // Port of erts/emulator/beam/erl_cpu_topology.c:822-830 (erts_sched_bind_atfork_child), OTP-29.1.1.
 pub fn erts_sched_bind_atfork_child(binding: &AtForkBinding) {
     #[cfg(target_os = "linux")]
-    if binding.unbind
-        && let Some(inherited) = CPUINFO_AFFINITY.get().and_then(Option::as_ref)
-    {
-        let _ = rustix::thread::sched_setaffinity(None, inherited);
+    if binding.unbind {
+        erts_unbind_from_cpu();
     }
     #[cfg(not(target_os = "linux"))]
     let _ = binding;
@@ -8808,58 +8857,117 @@ impl Scheduler {
         // Port of erts/emulator/beam/erl_process.c:8909 (erts_start_schedulers), OTP-29.1.1,
         // in its order: the run-queue supervisor, the normal schedulers, the dirty CPU and
         // dirty I/O schedulers.
-        // `opts.detached = 1`: dropping each thread handle detaches the worker immediately.
-        //
-        // The run-queue supervisor exists only when `+sfwi` (`erts_runq_supervision_interval`)
-        // is non-zero; erl_process.c gives it a 16 kilo word stack.
-        let interval = balance::runq_supervision_interval();
-        if interval > 0 {
+        let mut opts = EthrThrOpts {
+            detached: true,
+            ..EthrThrOpts::default()
+        };
+        // `ethr_tid tid`: erts keeps a scheduler's id in `esdp->tid`, which only the crash
+        // dump's thread signals read; the other threads' ids are dropped as here.
+        let mut tid: ErtsTid = 0;
+        let abort = |slogan: String| -> ! {
+            arinsal_term::erts_exit(arinsal_term::ExitMode::Abort, &slogan)
+        };
+        if balance::runq_supervision_interval() > 0 {
+            opts.suggested_stack_size = 16;
+            let name = thr_name("erts_runq_sup".to_owned());
             balance::init_runq_supervision();
-            arinsal_alloc::ethr::ethr_thr_create(
-                Some("erts_runq_sup".to_owned()),
-                Some(16),
-                move || runq_supervisor(interval),
-            )
-            .expect("spawn run queue supervisor thread");
-        }
-        let normal_stack = ERTS_SCHED_THREAD_SUGGESTED_STACK_SIZE[0].load(Ordering::Relaxed);
-        let dcpu_stack = ERTS_SCHED_THREAD_SUGGESTED_STACK_SIZE[1].load(Ordering::Relaxed);
-        let dio_stack = ERTS_SCHED_THREAD_SUGGESTED_STACK_SIZE[2].load(Ordering::Relaxed);
-        for id in 0..workers {
-            let esdp = erts_scheduler_ix(id);
-            // `opts.suggested_stack_size = erts_sched_thread_suggested_stack_size`.
-            arinsal_alloc::ethr::ethr_thr_create(
-                Some(format!("erts_sched_{}", id + 1)),
-                Some(normal_stack),
-                move || worker_loop(esdp, id),
-            )
-            .expect("spawn scheduler thread");
-        }
-        for (kind, count) in [(DirtyKind::Cpu, dirty_cpu), (DirtyKind::Io, dirty_io)] {
-            for index in 0..count {
-                let esdp = match kind {
-                    DirtyKind::Cpu => erts_dirty_cpu_scheduler_ix(index),
-                    DirtyKind::Io => erts_dirty_io_scheduler_ix(index),
-                };
-                let (name, stack_size) = match kind {
-                    DirtyKind::Cpu => (format!("erts_dcpus_{}", index + 1), dcpu_stack),
-                    DirtyKind::Io => (format!("erts_dios_{}", index + 1), dio_stack),
-                };
-                arinsal_alloc::ethr::ethr_thr_create(Some(name), Some(stack_size), move || {
-                    dirty_scheduler_loop(esdp)
-                })
-                .expect("spawn dirty scheduler thread");
+            let res = ethr_thr_create(
+                &mut tid,
+                runq_supervisor,
+                ptr::null_mut(),
+                Some(&EthrThrOpts {
+                    name: Some(&name),
+                    ..opts
+                }),
+            );
+            if res != 0 {
+                abort(format!(
+                    "Failed to create run-queue supervision thread, error = {res}"
+                ));
             }
         }
-        for tid in std::iter::once(0).chain(workers + 1..ssi::aligned_sched_sleep_info().len()) {
-            let id = if tid == 0 { 1 } else { tid + 1 - workers };
-            arinsal_alloc::ethr::ethr_thr_create(
-                Some(format!("erts_aux_{id}")),
-                Some(normal_stack),
-                move || aux_thread_loop(tid, id),
-            )
-            .expect("spawn aux thread");
+        opts.suggested_stack_size = sched_stack_kw(0);
+        for ix in 0..workers {
+            let esdp = erts_scheduler_ix(ix);
+            let name = thr_name(format!("erts_sched_{}", ix + 1));
+            let res = ethr_thr_create(
+                &mut tid,
+                raw::sched_thread_func,
+                thr_arg(esdp),
+                Some(&EthrThrOpts {
+                    name: Some(&name),
+                    ..opts
+                }),
+            );
+            if res != 0 {
+                abort(format!(
+                    "Failed to create scheduler thread {ix}, error = {res}"
+                ));
+            }
         }
+        for ix in 0..dirty_cpu {
+            let esdp = erts_dirty_cpu_scheduler_ix(ix);
+            let name = thr_name(format!("erts_dcpus_{}", ix + 1));
+            opts.suggested_stack_size = sched_stack_kw(1);
+            let res = ethr_thr_create(
+                &mut tid,
+                raw::sched_dirty_cpu_thread_func,
+                thr_arg(esdp),
+                Some(&EthrThrOpts {
+                    name: Some(&name),
+                    ..opts
+                }),
+            );
+            if res != 0 {
+                abort(format!(
+                    "Failed to create dirty cpu scheduler thread {ix}, error = {res}"
+                ));
+            }
+        }
+        for ix in 0..dirty_io {
+            let esdp = erts_dirty_io_scheduler_ix(ix);
+            let name = thr_name(format!("erts_dios_{}", ix + 1));
+            opts.suggested_stack_size = sched_stack_kw(2);
+            let res = ethr_thr_create(
+                &mut tid,
+                raw::sched_dirty_io_thread_func,
+                thr_arg(esdp),
+                Some(&EthrThrOpts {
+                    name: Some(&name),
+                    ..opts
+                }),
+            );
+            if res != 0 {
+                abort(format!(
+                    "Failed to create dirty io scheduler thread {ix}, error = {res}"
+                ));
+            }
+        }
+        let no_aux_work_threads = ssi::aligned_sched_sleep_info().len();
+        let mut ix = 0;
+        while ix < no_aux_work_threads {
+            let id = if ix == 0 { 1 } else { ix + 1 - workers };
+            let name = thr_name(format!("erts_aux_{id}"));
+            // `(void *) (Sint) ix`.
+            let res = ethr_thr_create(
+                &mut tid,
+                aux_thread,
+                ptr::without_provenance_mut(ix),
+                Some(&EthrThrOpts {
+                    name: Some(&name),
+                    ..opts
+                }),
+            );
+            if res != 0 {
+                abort(format!("Failed to create aux thread {ix}, error = {res}"));
+            }
+            if ix == 0 {
+                ix = 1 + workers;
+            } else {
+                ix += 1;
+            }
+        }
+        crate::check_io::erts_start_poll_threads(&opts);
     }
 
     /// Run `f` on the state word (`p->state`, [`psflg`]) of `pid`.
@@ -11125,11 +11233,31 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
     sched_active(id as u32 + 1, run_queue);
 }
 
+/// `erts_snprintf(opts.name, sizeof(name), ...)` of `erts_start_schedulers`: a thread name of
+/// at most `ETHR_THR_NAME_MAX` bytes.
+pub(crate) fn thr_name(mut text: String) -> CString {
+    text.truncate(ETHR_THR_NAME_MAX);
+    CString::new(text).expect("thread names have no NUL")
+}
+
+/// `erts_sched_thread_suggested_stack_size` (`erts_dcpu_...`, `erts_dio_...`) as the
+/// `opts.suggested_stack_size` of `ethr_thr_create`.
+fn sched_stack_kw(kind: usize) -> c_int {
+    c_int::try_from(ERTS_SCHED_THREAD_SUGGESTED_STACK_SIZE[kind].load(Ordering::Relaxed))
+        .expect("scheduler stack sizes fit an int")
+}
+
+/// `(void*)esdp`: the argument `erts_start_schedulers` gives a scheduler thread.
+fn thr_arg(esdp: &'static ErtsSchedulerData) -> *mut c_void {
+    ptr::from_ref(esdp).cast_mut().cast()
+}
+
 /// Start function of a normal scheduler thread: initializes its time service, runs [`process_main`],
 /// then leaves thread progress.
 // Port of erts/emulator/beam/erl_process.c:8840 (sched_thread_func) and :5994
 // (init_scheduler_data), OTP-29.1.1.
-fn worker_loop(esdp: &'static ErtsSchedulerData, id: usize) {
+pub(super) fn worker_loop(esdp: &'static ErtsSchedulerData) {
+    let id = esdp.worker.expect("a normal scheduler has its number");
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: erts_sched_init_time_sup
     // creates the timer wheel and the timer service on the scheduler thread), OTP-29.1.1.
     erts_sched_init_time_sup(esdp);
@@ -11385,8 +11513,15 @@ fn apply_cpu_binding(
 
 /// Each auxiliary thread handles work for its allocator instance from the corresponding SSI.
 // Port of erts/emulator/beam/erl_process.c:3177 (aux_thread), OTP-29.1.1.
-fn aux_thread_loop(tid: usize, id: usize) -> ! {
+extern "C" fn aux_thread(vix: *mut c_void) -> *mut c_void {
+    // `int ix = (int) (Sint) vix`.
+    let tid = vix.addr();
     // Port of erl_process.c:3180,3207 (aux_thread: id = ix==0 ? 1 : …).
+    let id = if tid == 0 {
+        1
+    } else {
+        tid + 1 - erts_no_schedulers()
+    };
     erts_msacc_init_thread("aux", id, true);
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
     let aux_work_data = aux_work_raw::aux_work_data_for_tid(tid, erts_no_schedulers());
@@ -11527,7 +11662,8 @@ impl WakeupOtherParams {
 
 /// Body of the run queue supervisor thread.
 // Port of erts/emulator/beam/erl_process.c:5761 (runq_supervisor), OTP-29.1.1.
-fn runq_supervisor(interval_ms: u64) {
+extern "C" fn runq_supervisor(_unused: *mut c_void) -> *mut c_void {
+    let interval_ms = balance::runq_supervision_interval();
     loop {
         // erts_milli_sleep(erts_runq_supervision_interval)
         thread::sleep(Duration::from_millis(interval_ms));
@@ -11675,7 +11811,7 @@ fn build_dirty_scheduler_data(
 /// Start function of a dirty scheduler thread.
 // Port of erts/emulator/beam/erl_process.c:8830, 8880 (sched_dirty_cpu_thread_func,
 // sched_dirty_io_thread_func), OTP-29.1.1.
-fn dirty_scheduler_loop(esdp: &'static ErtsSchedulerData) {
+pub(super) fn dirty_scheduler_loop(esdp: &'static ErtsSchedulerData) {
     let (kind, index) = esdp.dirty_no.expect("a dirty scheduler has its pool");
     // Port of erts/emulator/beam/erl_alloc.c:1896 (erts_alloc_register_scheduler), OTP-29.1.1: a dirty
     // scheduler uses instance 0 unless dirty allocator instances are configured.

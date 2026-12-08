@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn enq_push_and_deq_follow_erts() {
-        crate::start_test_allocators();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let (bin, header, data) = binary(b"abcdef");
         let mut vec = Vector::new(&[(bin, data, 6)]);
         let mut queue = ErtsIOQueue::boxed(ErtsAlcType::IOQ, true);
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn missing_binary_is_copied() {
-        crate::start_test_allocators();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         for driver in [true, false] {
             let mut bytes = *b"xyz";
             let mut vec = Vector::new(&[(std::ptr::null_mut(), bytes.as_mut_ptr(), 3)]);
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn grows_past_the_small_arrays_at_both_ends() {
-        crate::start_test_allocators();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let (bin, header, data) = binary(b"0123456789abcdef");
         let mut queue = ErtsIOQueue::boxed(ErtsAlcType::IOQ, true);
         // Tail growth: eight one-byte elements need the allocated arrays.
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn peekqv_describes_the_queue() {
-        crate::start_test_allocators();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let (bin, header, data) = binary(b"hello");
         let mut queue = ErtsIOQueue::boxed(ErtsAlcType::IOQ, true);
         let mut ev = ErtsIOVec {

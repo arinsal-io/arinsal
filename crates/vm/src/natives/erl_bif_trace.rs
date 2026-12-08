@@ -967,7 +967,7 @@ fn trace(
     let matched = if let Some(pid) = Pid::from_term(spec) {
         crate::trace::start_trace(process, trace_session, pid, on, mask, &tracer)
     } else if spec.is_port() {
-        // erl_bif_trace.c:978: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_TRACER_LOOKUP).
+        // erl_bif_trace.c:978: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
         crate::port::erts_port()
             .id2port_sflgs(spec, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
                 crate::trace::start_port_trace(trace_session, port, on, mask, &tracer)

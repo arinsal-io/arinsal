@@ -5,6 +5,7 @@
 pub mod args;
 pub mod beam_asm_h;
 pub mod beam_code;
+pub mod beam_jit_common_hpp;
 pub mod bs;
 pub mod process;
 pub mod process_offsets;

@@ -66,13 +66,15 @@ fn indexed_outgoing_atom_cache_header_matches_erts_layout() {
         4095 => Some("c".to_owned()),
         _ => None,
     };
-    let decoded = decode_dist_packet_indexed(&packet, &mut incoming, atom_id, atom_name).unwrap();
+    let decoded =
+        decode_dist_packet_indexed(&packet, Some(&mut incoming), atom_id, atom_name).unwrap();
     assert_eq!(decode_dist_payload(&decoded).unwrap(), vec![term.clone()]);
     assert_eq!(incoming.get(1), None); // Indexed cache entries retain no atom text.
 
     let reused = encode_dist_packet_terms_indexed(&[&term], &mut cache, None, atom_id);
     assert_eq!(&reused[..8], &[131, 68, 3, 0, 0, 1, 0, 17]);
-    let decoded = decode_dist_packet_indexed(&reused, &mut incoming, atom_id, atom_name).unwrap();
+    let decoded =
+        decode_dist_packet_indexed(&reused, Some(&mut incoming), atom_id, atom_name).unwrap();
     assert_eq!(decode_dist_payload(&decoded).unwrap(), vec![term]);
 }
 

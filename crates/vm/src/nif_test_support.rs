@@ -82,9 +82,16 @@ pub(crate) fn erl_init_test_scheduler(workers: usize) -> &'static crate::Schedul
 /// Start the scheduler threads of the test runtime before a standalone test loads a NIF
 /// library or uses a table.
 pub fn start_nif_test_scheduler() {
+    start_test_schedulers(1);
+}
+
+/// Start the test runtime with `workers` normal schedulers (`+S workers`), for a test whose
+/// code runs on several scheduler threads. The first start in the OS process decides the count,
+/// as one runtime runs per OS process.
+pub fn start_test_schedulers(workers: usize) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = erl_init_test_scheduler(1);
+        let _ = erl_init_test_scheduler(workers);
         crate::process::erts_start_schedulers().expect("erts_start_schedulers");
     });
 }
@@ -111,9 +118,14 @@ pub fn register_ets_test_thread() -> crate::UnmanagedRegistration {
 /// scheduler, such as a caller of `erts_schedule_thr_prgr_later_op` (erl_process.c
 /// `enqueue_later_op` asserts `esdp && !dirty`), runs there as misc aux work.
 pub fn run_on_normal_scheduler<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    run_on_scheduler(1, f)
+}
+
+/// Run `f` as misc aux work on normal scheduler `ix` (1-based) and return its result.
+pub fn run_on_scheduler<R: Send + 'static>(ix: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
     start_nif_test_scheduler();
     let (done, result) = mpsc::channel::<R>();
-    arinsal_drv::misc_aux_work::schedule_owned(1, move || done.send(f()).unwrap());
+    arinsal_drv::misc_aux_work::schedule_owned(ix, move || done.send(f()).unwrap());
     result.recv_timeout(Duration::from_secs(60)).unwrap()
 }
 

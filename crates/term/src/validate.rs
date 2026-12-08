@@ -50,7 +50,7 @@ fn debug_flag() -> bool {
 
 #[cfg(debug_assertions)]
 fn tracking() -> bool {
-    cfg!(test) || active() || gc_verify_active()
+    active() || gc_verify_active()
 }
 
 #[cfg(debug_assertions)]
@@ -63,7 +63,7 @@ fn gc_verify_active() -> bool {
 
 #[cfg(not(debug_assertions))]
 fn tracking() -> bool {
-    cfg!(test) || active()
+    active()
 }
 
 /// Record the address and size of a live, stable heap or literal allocation.
@@ -179,8 +179,9 @@ fn fail(heap: &ProcessHeap, term: Term, context: &str) -> ! {
     panic!("term validation failed\n  word: {word:#x}\n  context: {context}\n  {ranges}");
 }
 
-#[cfg(test)]
-pub(crate) fn check_term(heap: &ProcessHeap, term: Term, context: &str) {
+/// Check one term load whether or not the checker is active: panics with the word, `context`
+/// and the heap's areas when `term` points outside every live allocation.
+pub fn check_term(heap: &ProcessHeap, term: Term, context: &str) {
     if accepted(heap, term) {
         return;
     }
@@ -441,99 +442,5 @@ pub fn check_heap_bits_if_active(heap: &ProcessHeap, context: &str) {
         }
         node = crate::raw::load(node + 16) as usize;
         count += 1;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::check_term;
-    use crate::{ProcessHeap, Term, TermBuilder, VecHeap};
-
-    #[test]
-    fn immediates_and_heap_pointers_pass() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(64);
-        let list = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
-        let empty = TermBuilder::new(&mut heap).tuple(&[]).unwrap();
-        check_term(&heap, Term::NIL, "term:imm/0 move");
-        check_term(&heap, Term::small(3).unwrap(), "term:imm/0 move");
-        check_term(&heap, list, "term:imm/0 move");
-        check_term(&ProcessHeap::new(), empty, "term:empty/0 move");
-    }
-
-    #[test]
-    fn literal_and_fragment_pointers_pass() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut literals = VecHeap::new();
-        let literal = TermBuilder::new(&mut literals)
-            .tuple(&[Term::small(7).unwrap()])
-            .unwrap();
-        let heap = ProcessHeap::with_words(64);
-        check_term(&heap, literal, "lit:mod/0 move");
-
-        let mut owner = ProcessHeap::with_words(64);
-        let raw = owner.heap_fragment(2);
-        // SAFETY: the fragment reserves two words and stays live until `owner` drops.
-        unsafe {
-            *raw = Term::small(1).unwrap().0;
-            *raw.add(1) = Term::NIL.0;
-        }
-        let fragment_term = Term::from_ptr(raw, 1);
-        check_term(&owner, fragment_term, "frag:bif/2 move");
-    }
-
-    #[test]
-    fn roots_after_collection_stay_in_the_new_heap() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(128);
-        let term = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
-        let mut roots = [term];
-        heap.collect(&mut roots, &mut [], 0);
-        check_term(&heap, roots[0], "gc:root/1 after GC");
-    }
-
-    #[test]
-    fn dangling_pointer_reports_word_context_and_ranges() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let heap = ProcessHeap::new();
-        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_term(&heap, Term(0x1002), "demo:run/0 move");
-        }))
-        .expect_err("dangling boxed pointer");
-        let message = error
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| error.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(message.contains("word: 0x1002"), "{message}");
-        assert!(message.contains("context: demo:run/0 move"), "{message}");
-        assert!(message.contains("young:"), "{message}");
-        assert!(message.contains("old:"), "{message}");
-        assert!(message.contains("fragments:"), "{message}");
-    }
-
-    #[test]
-    fn inactive_checker_ignores_dangling_pointers() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        if super::active() {
-            return;
-        }
-        let heap = ProcessHeap::new();
-        super::check_if_active(&heap, Term(0x1002), "test");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn nonzero_image_word_is_not_an_empty_tuple() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        static NONZERO: u64 = 0x11;
-        let heap = ProcessHeap::new();
-        let term = Term((std::ptr::from_ref(&NONZERO) as u64) | 2);
-        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_term(&heap, term, "term:static/0 move");
-        }))
-        .expect_err("nonzero static");
-        let message = error.downcast_ref::<String>().map(String::as_str).unwrap();
-        assert!(message.contains("term:static/0 move"), "{message}");
     }
 }

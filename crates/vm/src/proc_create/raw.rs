@@ -1443,12 +1443,7 @@ unsafe fn continue_exit(
                 } else {
                     state.reason
                 };
-                crate::dist::erts_do_net_exits(
-                    &mut crate::CP::bif_p(c_p.cast()),
-                    &dep,
-                    process.pid(),
-                    reason,
-                );
+                crate::dist::erts_do_net_exits(&mut crate::CP::bif_p(c_p.cast()), &dep, reason);
             }
             (*c_p).heap.set_gc_enabled(false);
             process.erts_exit_clear_rcount();
@@ -1583,6 +1578,7 @@ pub extern "C" fn beam_jit_wait_locked(
         (*c_p).i = cp;
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitLockedFn = beam_jit_wait_locked;
 
 /// Run the schedule-in message queue monitor check on the PSD slot and the private queue.
 // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.

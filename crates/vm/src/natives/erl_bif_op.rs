@@ -148,6 +148,7 @@ pub extern "C" fn erl_is_function(c_p: *mut ProcessHeader, function: u64, arity:
         None => bif_badarg(c_p),
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlIsFunctionFn = erl_is_function;
 comparison!(
     /// `erlang:'/='/2`. Port of erl_bif_op.c (sneqeq_2).
     sneqeq_2, |a, b| !loose_eq(a, b)

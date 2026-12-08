@@ -325,7 +325,7 @@ mod tests {
     use super::{BusyCallerTablePtr, TaskQueue};
 
     fn task() -> super::TaskPtr {
-        crate::drv::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         port_task_alloc(ErtsPortTaskType::DistCmd, 0, ErtsPortTaskTypeData::None)
     }
 

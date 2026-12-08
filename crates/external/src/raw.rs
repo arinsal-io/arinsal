@@ -892,3 +892,19 @@ impl ObufBin {
         (header, start..start + self.word(l))
     }
 }
+
+// The VM's dist.c and utils.c functions that external.c calls (`bad_dist_ext`). `safe`: a
+// call's only precondition is that the definition has this signature, which the `const _`
+// checks below and at each definition make the compiler enforce.
+unsafe extern "Rust" {
+    pub(crate) safe fn erts_kill_dist_connection(dep: &arinsal_term::DistEntryHead, conn_id: u32);
+    pub(crate) safe fn erts_send_warning_to_logger_nogl(text: &str);
+}
+
+/// Signature of `erts_kill_dist_connection` (dist.h).
+pub type ErtsKillDistConnectionFn = fn(&arinsal_term::DistEntryHead, u32);
+/// Signature of `erts_send_warning_to_logger_nogl` (global.h).
+pub type ErtsSendWarningToLoggerNoglFn = fn(&str);
+
+const _: ErtsKillDistConnectionFn = erts_kill_dist_connection;
+const _: ErtsSendWarningToLoggerNoglFn = erts_send_warning_to_logger_nogl;

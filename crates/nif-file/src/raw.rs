@@ -114,19 +114,26 @@ pub(crate) fn demonitor_process(env: *mut ErlNifEnv, d: Efile) -> c_int {
     arinsal_nif::enif_demonitor_process(env, d.0.as_ptr().cast(), d.common.monitor.get())
 }
 
+// ErlNifEnv is opaque to C; only its address crosses the ABI.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "enif_self"]
-    fn c_enif_self(env: *mut c_void, pid: *mut Term) -> *mut Term;
+    safe fn c_enif_self(env: *mut ErlNifEnv, pid: *mut Term) -> *mut Term;
     #[link_name = "enif_send"]
-    fn c_enif_send(env: *mut c_void, pid: *const Term, msg_env: *mut c_void, msg: Term) -> c_int;
+    safe fn c_enif_send(
+        env: *mut ErlNifEnv,
+        pid: *const Term,
+        msg_env: *mut ErlNifEnv,
+        msg: Term,
+    ) -> c_int;
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSelfFn = c_enif_self;
+const _: arinsal_nif::erl_nif_api_funcs::EnifSendFn = c_enif_send;
 
 /// `enif_self(env, &pid)`: the calling process, or `None` outside a process environment.
 pub(crate) fn enif_self(env: *mut ErlNifEnv) -> Option<Term> {
     let mut pid = Term::NIL;
-    // SAFETY: the VM exports the OTP C ABI symbol; `env` is the caller's environment and
-    // `pid` writable storage for one term.
-    let out = unsafe { c_enif_self(env.cast(), &mut pid) };
+    let out = c_enif_self(env, &mut pid);
     (!out.is_null()).then_some(pid)
 }
 
@@ -137,9 +144,7 @@ pub(crate) fn enif_send(
     msg_env: *mut ErlNifEnv,
     msg: Term,
 ) -> bool {
-    // SAFETY: the VM exports the OTP C ABI symbol; `pid` is a local pid and `msg` was built
-    // in `msg_env` (or `env` when it is null).
-    unsafe { c_enif_send(env.cast(), pid, msg_env.cast(), msg) != 0 }
+    c_enif_send(env, pid, msg_env, msg) != 0
 }
 
 /// A `static ERL_NIF_TERM am_*` slot set in `load`.
@@ -604,7 +609,7 @@ mod tests {
     #[test]
     fn write_iovec_references_aligned_refc_and_copies_other_bytes() {
         arinsal_vm::ensure_nif_exports();
-        arinsal_difftest::start_test_allocators();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut heap = ProcessHeap::with_words(1024);
         let mut builder = TermBuilder::new(&mut heap);
         let refc = builder.binary(&[0x5a; 128]);

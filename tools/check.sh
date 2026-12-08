@@ -9,6 +9,10 @@ cd "$(dirname "$0")/.."
 # About 4 seconds. Fails if any crate exceeds tools/unsafe_census/baseline.json.
 python3 tools/unsafe_census/census.py --check
 
+# Every Rust-to-Rust link-time symbol (`extern "Rust"`, and `extern "C"` defined in Rust) and
+# its definitions name one checked type alias, with matching safety.
+python3 tools/extern_sigcheck.py
+
 cargo fmt --all -- --check
 # multiple_unsafe_ops_per_block is warn until those blocks are split.
 # -D warnings would promote it, so keep that one lint at warn.

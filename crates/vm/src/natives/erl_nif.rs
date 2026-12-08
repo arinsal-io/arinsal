@@ -704,6 +704,7 @@ pub extern "C" fn enif_schedule_nif(
         arinsal_nif::enif_make_badarg(env)
     }
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifScheduleNifFn = enif_schedule_nif;
 
 /// A dirty NIF call taken by a dirty scheduler: the wrapper's `dfunc` with the argument
 /// registers, run without the process.
@@ -1230,6 +1231,7 @@ pub extern "C" fn erts_call_nif_early(
     // after the code barrier that follows the removal of the call_nif_early breakpoint.
     stub.map_or(0, ErtsNifBeamStub::code_at)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCallNifEarlyFn = erts_call_nif_early;
 
 /// `ErtsStaticNif`: a NIF library linked into the executable.
 // Port of erts/emulator/beam/erl_nif.c:5311-5331 (static_nifs_init, is_static_nif_module) and
@@ -1429,6 +1431,7 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_monitor(
     };
     send_resource_monitor(pid, monitor)
 }
+const _: arinsal_nif::ErtsProcSigSendMonitorFn = erts_proc_sig_send_monitor;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
 fn send_resource_monitor(
@@ -1456,6 +1459,7 @@ pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::Re
         crate::Signal::DemonitorOrigin(origin),
     );
 }
+const _: arinsal_nif::ErtsProcSigSendDemonitorFn = erts_proc_sig_send_demonitor;
 
 // Port of erts/emulator/beam/erl_nif.c:3586 (enif_thread_type / is_scheduler), OTP-29.1.1.
 // No scheduler data is `ERL_NIF_THR_UNDEFINED` (0). A dirty job publishes its type on the

@@ -92,10 +92,15 @@ pub fn erl_start(
     if flags.replace_intr {
         crate::natives::tty::replace_intr();
     }
-    crate::node_tables::lock().set_distribution_buffer_busy_limit(
-        distribution_buffer_busy_limit_kb
-            .unwrap_or(1024)
-            .saturating_mul(1024),
+    // Port of erts/emulator/beam/erl_init.c (erl_start, +zdbbl): erts_dist_buf_busy_limit.
+    crate::dist::ERTS_DIST_BUF_BUSY_LIMIT.store(
+        i64::try_from(
+            distribution_buffer_busy_limit_kb
+                .unwrap_or(1024)
+                .saturating_mul(1024),
+        )
+        .unwrap_or(i64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
     );
     // `load_preloaded` is the VM's only file-based loading step; init and code_server handle
     // the boot path after the first process starts.
@@ -140,11 +145,7 @@ pub fn erl_start(
 
 // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
 pub(crate) fn early_init(workers: usize, dirty_cpu_workers: usize) -> Result<(), VmError> {
-    // Port of erts/emulator/sys/unix/sys.c (erts_sys_pre_init), OTP-29.1.1.
-    arinsal_alloc::ethread::erts_thr_init();
-    // Port of erts/emulator/sys/unix/sys.c:375 (erl_sys_init -> erts_init_sys_time_sup),
-    // OTP-29.1.1.
-    crate::erl_time_sup::erts_init_sys_time_sup();
+    crate::sys_signals::erts_sys_pre_init();
     let flags = arinsal_args::active_emulator_flags();
     if let Some(size) = flags.initial_process_dictionary_size {
         crate::natives::erl_process_dict::erts_pd_set_initial_size(size);

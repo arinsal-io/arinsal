@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use arinsal_nif::{ErlNifBinary, ErlNifEnv, ErlNifIOVec, ErlNifMutex, SysIOVec};
 use arinsal_term::Term;
 
+// ErlNifEnv is opaque to C; only its address crosses the ABI.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "enif_select"]
-    fn c_enif_select(
-        env: *mut c_void,
+    safe fn c_enif_select(
+        env: *mut ErlNifEnv,
         event: c_int,
         flags: c_int,
         obj: *mut c_void,
@@ -24,6 +26,7 @@ unsafe extern "C" {
         msg: Term,
     ) -> c_int;
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSelectFn = c_enif_select;
 
 /// `enif_select(env, event, mode, obj, pid, ref)`.
 pub(crate) fn enif_select(
@@ -34,9 +37,7 @@ pub(crate) fn enif_select(
     pid: *const Term,
     msg: Term,
 ) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol; `obj` is a live `tty` resource and `pid`
-    // is null or a live `ErlNifPid`.
-    unsafe { c_enif_select(env.cast(), event, mode, obj.as_obj(), pid, msg) }
+    c_enif_select(env, event, mode, obj.as_obj(), pid, msg)
 }
 
 /// `enum TTYState`.

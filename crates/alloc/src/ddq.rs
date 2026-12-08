@@ -19,10 +19,6 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 const NULL: usize = 0;
 
-/// Smallest payload that can hold a queue node (`sizeof(ErtsAllctrDDBlock_t)`).
-#[cfg(test)]
-pub(crate) const NODE_BYTES: usize = 2 * std::mem::size_of::<usize>();
-
 /// `ErtsAllctrDDBlock_t`: the first two words of a queued block's payload.
 #[repr(C)]
 struct DdBlock {
@@ -39,9 +35,6 @@ pub(crate) struct DdTail {
     last: AtomicUsize,
     um_refc: [AtomicUsize; 2],
     um_refc_ix: AtomicU32,
-    /// Blocks enqueued minus blocks dequeued, for tests.
-    #[cfg(test)]
-    queued: AtomicUsize,
 }
 
 /// The dequeue side (`ErtsAllctrDDQueue_t.head`), owned by whoever holds the instance.
@@ -90,15 +83,7 @@ impl DdTail {
             last: AtomicUsize::new(NULL),
             um_refc: [AtomicUsize::new(0), AtomicUsize::new(0)],
             um_refc_ix: AtomicU32::new(0),
-            #[cfg(test)]
-            queued: AtomicUsize::new(0),
         }
-    }
-
-    /// Blocks in the queue, markers excluded; counted in test builds only.
-    #[cfg(test)]
-    pub(crate) fn queued(&self) -> usize {
-        self.queued.load(Ordering::Relaxed)
     }
 
     /// Port of `init_dd_queue` (tail half): the queue holds only its marker. The tail must not
@@ -142,10 +127,8 @@ impl DdTail {
                 um_refc_ix = current;
             }
         }
-        #[cfg(test)]
-        self.queued.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `node` is the payload of a block this caller owns (its contract), at least
-        // `NODE_BYTES` long and word aligned.
+        // `sizeof(ErtsAllctrDDBlock_t)` long and word aligned.
         let last_elem = unsafe { self.managed_thread_enqueue(node, cinit) };
         if !managed {
             self.um_refc[um_refc_ix].fetch_sub(1, Ordering::Release);
@@ -157,7 +140,8 @@ impl DdTail {
     ///
     /// # Safety
     ///
-    /// `this` is the exclusively owned payload of a block of at least `NODE_BYTES`, and every
+    /// `this` is the exclusively owned payload of a block of at least
+    /// `sizeof(ErtsAllctrDDBlock_t)`, and every
     /// node reachable from `last` is either the marker or a queued block that stays allocated
     /// until the owner dequeues it past `unref_end`, which cannot happen while the calling
     /// thread is counted in `um_refc` or has not passed a thread progress point.
@@ -257,8 +241,6 @@ impl DdHead {
         // moved past it.
         self.first = unsafe { node_next(blk) }.load(Ordering::Relaxed);
         debug_assert_ne!(self.first, NULL);
-        #[cfg(test)]
-        tail.queued.fetch_sub(1, Ordering::Relaxed);
         Some(blk)
     }
 
@@ -335,12 +317,6 @@ impl DdHead {
         }
         ilast
     }
-
-    /// Whether the queue waits for thread progress (`!thr_progress_reached`).
-    #[cfg(test)]
-    pub(crate) fn waiting_for_progress(&self) -> bool {
-        !self.next_thr_progress_reached
-    }
 }
 
 /// Writes the packed allocation type and flags of a block before queue publication.
@@ -350,7 +326,8 @@ impl DdHead {
 pub(crate) fn set_node_info(node: usize, allocation_type: ErtsAlcType, flags: u32) {
     let block = node as *mut DdBlock;
     // SAFETY: the caller exclusively owns this live, word-aligned payload of at least
-    // NODE_BYTES until enqueue publishes it. The pointer is also used for redirections
+    // `sizeof(ErtsAllctrDDBlock_t)` until enqueue publishes it. The pointer is also used for
+    // redirections
     // after dequeue has returned exclusive ownership.
     unsafe {
         (*block).allocation_type = allocation_type;
@@ -365,163 +342,17 @@ pub(crate) fn set_node_info(node: usize, allocation_type: ErtsAlcType, flags: u3
 pub(crate) fn node_info(node: usize) -> (ErtsAlcType, u32) {
     let block = node as *const DdBlock;
     // SAFETY: the owner dequeued a block with initialized metadata and a word-aligned
-    // payload of at least NODE_BYTES. Homecoming nodes are identified before this call.
+    // payload of at least `sizeof(ErtsAllctrDDBlock_t)`. Homecoming nodes are identified before
+    // this call.
     unsafe { ((*block).allocation_type, (*block).flags) }
 }
 
 /// # Safety
 ///
 /// `node` is the marker of a live tail or the word-aligned payload of a block of at least
-/// `NODE_BYTES` that stays allocated for the duration of the returned reference.
+/// `sizeof(ErtsAllctrDDBlock_t)` that stays allocated for the duration of the returned reference.
 #[allow(unsafe_code)]
 unsafe fn node_next<'a>(node: usize) -> &'a AtomicUsize {
     // SAFETY: see the function contract. Only the atomic link is shared with producers.
     unsafe { &*std::ptr::addr_of!((*(node as *const DdBlock)).next) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_progress::{advance, advance_to, register_current};
-    use similar_asserts::assert_eq;
-
-    /// Passes of `check_incoming` and `dequeue`, as `handle_delayed_dealloc` runs them.
-    fn pass(head: &mut DdHead, tail: &DdTail) -> Vec<usize> {
-        let mut out = Vec::new();
-        let mut checked = false;
-        loop {
-            match head.dequeue(tail) {
-                Some(node) => out.push(node),
-                None if checked => return out,
-                None => {
-                    head.check_incoming(tail);
-                    checked = true;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn queue_delivers_in_order_after_the_unref_protocol() {
-        register_current();
-        let tail = Box::new(DdTail::new());
-        tail.init();
-        let mut head = DdHead::new(&tail);
-        assert!(!tail.pending(&head));
-        let mut nodes: Vec<Box<[usize; 2]>> = (0..5).map(|_| Box::new([0usize; 2])).collect();
-        let addresses: Vec<usize> = nodes
-            .iter_mut()
-            .map(|node| node.as_mut_ptr() as usize)
-            .collect();
-        let types = [
-            ErtsAlcType::BINARY,
-            ErtsAlcType::PROC,
-            ErtsAlcType::UNDEF,
-            ErtsAlcType::MONITOR,
-            ErtsAlcType::CONT_EXIT_TRAP,
-        ];
-        for (index, (&node, ty)) in addresses.iter().zip(types).enumerate() {
-            set_node_info(node, ty, index as u32 + 100);
-            assert!(tail.enqueue(node, 0));
-        }
-        assert!(tail.pending(&head));
-        let mut got = Vec::new();
-        for _ in 0..4 {
-            got.extend(pass(&mut head, &tail));
-            advance();
-        }
-        assert_eq!(got, addresses);
-        for (index, (&node, ty)) in got.iter().zip(types).enumerate() {
-            assert_eq!(node_info(node), (ty, index as u32 + 100));
-        }
-        assert!(!tail.pending(&head));
-    }
-
-    #[test]
-    fn a_node_stays_queued_until_progress_passes() {
-        register_current();
-        arinsal_thr_progress::erts_thr_progress_update();
-        let tail = Box::new(DdTail::new());
-        tail.init();
-        let mut head = DdHead::new(&tail);
-        let mut node = Box::new([0usize; 2]);
-        let address = node.as_mut_ptr() as usize;
-        set_node_info(address, ErtsAlcType::PROC, 1);
-        tail.enqueue(address, 0);
-        for _ in 0..5 {
-            assert!(pass(&mut head, &tail).is_empty());
-        }
-        assert!(head.waiting_for_progress());
-        assert_eq!(head.next_thr_progress, later_value());
-        assert_eq!(head.next_thr_progress, current_value() + 3);
-        let mut status = DdStatus::default();
-        status.store_earliest_thr_prgr(head.next_thr_progress + 1);
-        head.store_earliest_thr_prgr(&mut status);
-        assert!(status.need_thr_progress);
-        assert_eq!(status.earliest_thr_progress, Some(head.next_thr_progress));
-        advance_to(head.next_thr_progress - 1);
-        assert!(pass(&mut head, &tail).is_empty());
-        advance_to(head.next_thr_progress);
-        let mut got = Vec::new();
-        for _ in 0..4 {
-            got.extend(pass(&mut head, &tail));
-            advance();
-        }
-        assert_eq!(got, vec![address]);
-    }
-
-    #[test]
-    fn concurrent_producers_lose_nothing() {
-        register_current();
-        let tail = std::sync::Arc::new(DdTail::new());
-        tail.init();
-        let mut head = DdHead::new(&tail);
-        let per_thread = 20_000usize;
-        let threads = 4usize;
-        let mut storage: Vec<Vec<[usize; 2]>> = (0..threads)
-            .map(|_| vec![[0usize; 2]; per_thread])
-            .collect();
-        let bases: Vec<usize> = storage
-            .iter_mut()
-            .map(|v| v.as_mut_ptr() as usize)
-            .collect();
-        let handles: Vec<_> = bases
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(t, base)| {
-                let tail = std::sync::Arc::clone(&tail);
-                std::thread::spawn(move || {
-                    for i in 0..per_thread {
-                        let node = base + i * NODE_BYTES;
-                        set_node_info(node, ErtsAlcType::PROC, t as u32);
-                        tail.enqueue(node, t);
-                    }
-                })
-            })
-            .collect();
-        let mut seen = 0usize;
-        let mut seen_nodes = std::collections::HashSet::new();
-        let mut done = false;
-        while seen < per_thread * threads {
-            for node in pass(&mut head, &tail) {
-                let (ty, t) = node_info(node);
-                assert_eq!(ty, ErtsAlcType::PROC);
-                let t = t as usize;
-                let base = bases[t];
-                let index = (node - base) / NODE_BYTES;
-                assert!(index < per_thread);
-                assert!(seen_nodes.insert(node), "a node is delivered once");
-                seen += 1;
-            }
-            advance();
-            if !done && handles.iter().all(|handle| handle.is_finished()) {
-                done = true;
-            }
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert_eq!(seen, per_thread * threads);
-    }
 }

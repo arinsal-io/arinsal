@@ -2827,9 +2827,7 @@ mod concurrent_tests {
     #[test]
     fn adaptive_hash_locks_keep_bucket_addresses_and_item_counters() {
         // The fine locks are frequent-read rwlocks, sized by the late-init topology as in erts.
-        arinsal_alloc::ethread::erts_thr_init();
-        arinsal_difftest::start_test_allocators();
-        arinsal_alloc::ethread::erts_thr_late_init(2, 4);
+        crate::nif_test_support::start_nif_test_scheduler();
         let counters = FlxCtr::new(true);
         let mut storage = HashStorage::new();
         storage.db_create_hash(
@@ -2879,15 +2877,19 @@ mod concurrent_tests {
 
     #[test]
     fn unfix_restores_and_restarts_a_fixdel_tail() {
-        arinsal_difftest::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let counters = FlxCtr::new(false);
         let mut storage = HashStorage::new();
         storage.db_create_hash(&counters, crate::db::DB_SET, 0);
         let mem_before = counters.read_approx(crate::db::MEM_COUNTER_ID);
         let table_memory = || counters.read_approx(crate::db::MEM_COUNTER_ID) - mem_before;
         let misc_before = crate::db::erts_get_ets_misc_mem_size();
-        let short_lived_bytes =
-            || arinsal_alloc::typed::allocator_blocks_bytes("sl_alloc").unwrap();
+        // The test thread is no scheduler, so it allocates on instance 0; the scheduler
+        // instances are owned by their live threads and cannot be read from here.
+        let short_lived_bytes = || {
+            let info = arinsal_alloc::typed::allocator_info("sl_alloc", 0).unwrap();
+            info.mbcs.blocks_size + info.sbcs.blocks_size
+        };
         let short_lived_before = short_lived_bytes();
         assert!(!add_fixed_deletion(&storage.fixdel, &counters, 0, || 1, 1,));
         similar_asserts::assert_eq!(table_memory(), 0);

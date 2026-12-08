@@ -35,6 +35,7 @@ mod literal_exit_reason;
 mod logger_differential;
 mod logger_sender_differential;
 mod make_fun_light_differential;
+mod misc_aux_work;
 mod mix_loop1;
 mod mix_loop2;
 mod mix_loop3;

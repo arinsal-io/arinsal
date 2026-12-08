@@ -15,6 +15,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FD_LOCK_COUNT: usize = 128;
 const FD_TABLE_MIN_LENGTH: usize = 1024;
 
+/// `poll_thread(void *arg)`.
+// Port of erl_process.c (poll_thread), OTP-29.1.1.
+pub(super) extern "C" fn poll_thread(arg: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    // SAFETY: `erts_start_poll_threads` passes an entry of the permanent
+    // `block_poll_thread_data` array.
+    super::poll_thread_main(unsafe { &*arg.cast_const().cast::<PollThread>() });
+    ptr::null_mut()
+}
+
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
 pub(super) fn register_poll_thread(thread_data: &'static PollThread) {
     let callbacks = ErtsThrPrgrCallbacks {

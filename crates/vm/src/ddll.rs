@@ -409,12 +409,17 @@ fn notify_proc(
     });
 }
 
+/// `FREE_PORT_FLAGS`: a port still initializing is locked and rechecked, a freed one is not.
+// Port of erts/emulator/beam/erl_bif_ddll.c:120, OTP-29.1.1.
+const FREE_PORT_FLAGS: u32 = crate::drv::SFLGS_DEAD & !crate::drv::SFLG_INITIALIZING;
+
 /// Port of erl_bif_ddll.c:123 (kill_ports_driver_unloaded).
 fn kill_ports(handle: HandlePtr) {
     crate::port::erts_port().for_each(|port| {
-        if port.driver().handle() == Some(handle) {
-            port.fail_atom("driver_unloaded");
+        if port.port_state() & FREE_PORT_FLAGS != 0 {
+            return;
         }
+        port.fail_driver_unloaded(handle);
     });
 }
 

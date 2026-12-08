@@ -86,7 +86,8 @@ pub struct HashStats {
 /// allocated from `ty`.
 pub struct Hash {
     ty: ErtsAlcType,
-    shift: i32,
+    /// `Hash.shift` (hash.h): how far the hash value is shifted to index the bucket array.
+    pub shift: i32,
     max_shift: i32,
     grow_threshold: i32,
     shrink_threshold: i32,
@@ -352,17 +353,4 @@ pub fn alloc_zeroed(ty: ErtsAlcType, words: usize) -> usize {
 #[inline(always)]
 fn bucket_ref<'a>(addr: usize) -> &'a HashBucket {
     entry_ref::<HashBucket>(addr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `hash_init` for the atom table's `3 * 3000 / 4` expected entries picks shift 52.
-    #[test]
-    fn hash_init_picks_the_shift_of_hash_c() {
-        let _ = crate::typed::configure(1, 0);
-        let hash = Hash::init(ErtsAlcType::ATOM_TABLE, 3 * 3000 / 4);
-        assert_eq!(hash.shift, 52);
-    }
 }

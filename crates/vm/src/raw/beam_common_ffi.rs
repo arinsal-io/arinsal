@@ -73,6 +73,7 @@ pub(crate) extern "C" fn copy_in_registers(c_p: *mut ProcessHeader, reg: *mut u6
         std::ptr::copy_nonoverlapping((*c_p).arg_reg, reg, usize::from((*c_p).arity));
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::CopyInRegistersFn = copy_in_registers;
 
 /// `void copy_out_registers(Process *c_p, Eterm *reg)`: process_main's schedule-out save of
 /// the `c_p->arity` live registers (`context_switch_simplified`).
@@ -91,6 +92,7 @@ pub(crate) extern "C" fn copy_out_registers(c_p: *mut ProcessHeader, reg: *mut u
         );
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::CopyOutRegistersFn = copy_out_registers;
 
 /// `void erts_hibernate(Process *c_p, Eterm *regs, int arity)`.
 // Port of erts/emulator/beam/beam_common.c:1568-1602 (`erts_hibernate`), OTP-29.1.1.
@@ -103,6 +105,7 @@ pub extern "C" fn erts_hibernate(c_p: *mut ProcessHeader, regs: *mut u64, arity:
     let registers = crate::proc_create::raw::registers_at(regs);
     crate::beam_common::erts_hibernate(p, &mut registers.x_reg_array, arity);
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsHibernateFn = erts_hibernate;
 
 /// Reads a caller-owned word at `index`.
 pub(crate) fn read_word(words: *const u64, index: usize) -> u64 {

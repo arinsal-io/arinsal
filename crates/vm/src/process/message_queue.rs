@@ -304,7 +304,7 @@ pub(crate) fn erts_msg_attached_data_size_aux(message: &mut MessageWords) -> usi
     if external.heap_size < 0 {
         external.join_payload_fragments();
         external.heap_size =
-            crate::natives::external_dist::erts_decode_dist_ext_size(external, true);
+            arinsal_external::external_dist::erts_decode_dist_ext_size(external, true);
     }
     if external.heap_size < 0 {
         return 0;
@@ -320,13 +320,16 @@ mod tests {
     #[test]
     fn received_message_fragments_are_collected_with_the_process() {
         let mut process = crate::boot::test_empty_process();
-        let (_, combined) = Message::node_built(16, |fragment| {
-            let mut builder = TermBuilder::new(fragment);
+        // A message built in its own inline heap fragment (erts_factory_message_create).
+        let mut combined = crate::erts_alloc_message(16);
+        let term = {
+            let mut fragment = combined.heap_fragment().unwrap();
+            let mut builder = TermBuilder::new(&mut fragment);
             let binary = builder.binary(&[1; 80]);
-            let term = builder.tuple(&[binary, Term::small(3).unwrap()]).unwrap();
-            Some((Pid::from_data(0), term))
-        })
-        .unwrap();
+            builder.tuple(&[binary, Term::small(3).unwrap()]).unwrap()
+        };
+        combined.set_from(Pid::from_data(0).into());
+        combined.message_words_mut().term = term;
         let combined_term = combined.message_words().term;
         let combined_node = combined.raw_header();
         process.c_p().erts_save_message_in_proc(combined);

@@ -864,6 +864,8 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerInsertFn =
+    erts_msgq_recv_marker_insert;
 
 /// Binds a receive marker to a reference (`recv_marker_bind`).
 #[unsafe(no_mangle)]
@@ -878,6 +880,8 @@ pub extern "C" fn erts_msgq_recv_marker_bind(
         crate::native_hooks::from_raw(reference),
     );
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerBindFn =
+    erts_msgq_recv_marker_bind;
 
 /// Clears the marker of a reference (`recv_marker_clear`).
 #[unsafe(no_mangle)]
@@ -888,6 +892,8 @@ pub extern "C" fn erts_msgq_recv_marker_clear(
     let p = &mut crate::CP::bif_p(header);
     p.clear_receive_marker(crate::native_hooks::from_raw(reference));
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerClearFn =
+    erts_msgq_recv_marker_clear;
 
 /// Moves the save pointer to the marker of a reference (`recv_marker_use`).
 #[unsafe(no_mangle)]
@@ -898,6 +904,8 @@ pub extern "C" fn erts_msgq_recv_marker_set_save(
     let p = &mut crate::CP::bif_p(header);
     p.use_receive_marker(crate::native_hooks::from_raw(reference));
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerSetSaveFn =
+    erts_msgq_recv_marker_set_save;
 
 /// `erts_proc_sig_receive_helper`, called by `i_loop_rec_shared` when the message queue is
 /// exhausted at the save pointer: fetch the outer queue and handle signals until a message is
@@ -929,6 +937,8 @@ pub extern "C" fn erts_proc_sig_receive_helper(
     crate::raw::jit_ffi::write_out(get_outp, get_out);
     consumed
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsProcSigReceiveHelperFn =
+    erts_proc_sig_receive_helper;
 
 /// Advances the save pointer (`loop_rec_end`).
 #[unsafe(no_mangle)]
@@ -936,6 +946,8 @@ pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessH
     let p = &mut crate::CP::bif_p(header);
     p.loop_rec_end();
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqSetSaveNextFn =
+    erts_msgq_set_save_next;
 
 #[cfg(test)]
 mod tests {

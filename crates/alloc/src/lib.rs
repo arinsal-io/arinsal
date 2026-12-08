@@ -17,11 +17,6 @@ pub mod mseg;
 pub mod raw;
 #[allow(unsafe_code)]
 pub mod sspa;
-#[cfg(test)]
-mod test_progress;
-// Unit tests link without the VM.
-#[cfg(test)]
-arinsal_erts_process::vm_less_scheduler_symbols!();
 pub mod typed;
 pub mod types;
 

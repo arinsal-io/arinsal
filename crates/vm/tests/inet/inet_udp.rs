@@ -66,6 +66,10 @@ run(Case) ->
         sctp -> sctp();
         udp6drv -> udp6drv();
         subbin -> subbin();
+        ibuf -> ibuf();
+        reconnect -> reconnect();
+        deliver_port -> deliver_port();
+        rtimeout -> rtimeout();
         stress -> stress()
     end.
 
@@ -346,6 +350,124 @@ udp6drv() ->
         Other -> {unexpected, Other}
     end.
 
+%% packet_inet_input reads each datagram into a buffer of the thread's buffer stack, behind
+%% room for the source address: a large body is a sub-binary of that buffer, shrunk when the
+%% datagram fills it poorly (its referenced size); a small one a copy; `buffer` truncates.
+ibuf() ->
+    [ibuf(Mode, Extra, N) || Mode <- [active, passive],
+                             Extra <- [[], [{header, 2}], [{buffer, 2000}], [list]],
+                             N <- [10, 64, 65, 200, 1000, 8000]].
+
+ibuf(Mode, Extra, N) ->
+    {ok, R} = gen_udp:open(0, udp([binary, {active, false}, {recbuf, 65536} | Extra])),
+    {ok, Port} = inet:port(R),
+    {ok, S} = gen_udp:open(0, udp([binary])),
+    Data = list_to_binary([I rem 251 || I <- lists:seq(1, N)]),
+    ok = gen_udp:send(S, {127,0,0,1}, Port, Data),
+    Got = case Mode of
+              active ->
+                  ok = inet:setopts(R, [{active, once}]),
+                  receive {udp, R, _, _, D} -> D after 2000 -> timeout end;
+              passive ->
+                  case gen_udp:recv(R, 0, 2000) of
+                      {ok, {_, _, D}} -> D;
+                      Other -> Other
+                  end
+          end,
+    gen_udp:close(S), gen_udp:close(R),
+    {Mode, Extra, N, ibuf_shape(Got), iolist_size(ibuf_flat(Got))}.
+
+ibuf_flat(D) when is_binary(D) -> D;
+ibuf_flat(L) when is_list(L) -> L;
+ibuf_flat(_) -> [].
+
+ibuf_shape(D) when is_binary(D) -> {byte_size(D), binary:referenced_byte_size(D)};
+ibuf_shape([H | T]) when is_integer(H), is_binary(T) -> [H | ibuf_shape(T)];
+ibuf_shape([H1, H2 | T]) when is_integer(H1), is_integer(H2), is_binary(T) ->
+    [H1, H2 | ibuf_shape(T)];
+ibuf_shape(L) when is_list(L) -> {list, length(L), erlang:phash2(L)};
+ibuf_shape(X) -> X.
+
+%% packet_inet_ctl INET_REQ_CONNECT: a connected socket reads with recv() and reports its
+%% peer as the source; connecting again re-associates (Linux dissolves the association
+%% first, which also gives up an autobound port); an empty address unconnects.
+reconnect() ->
+    {ok, A} = gen_udp:open(0, udp([binary, {active, false}])),
+    {ok, PA} = inet:port(A),
+    {ok, C} = gen_udp:open(0, udp([binary, {active, false}])),
+    {ok, PC} = inet:port(C),
+    {ok, B} = gen_udp:open(0, udp([binary, {active, false}])),
+    {ok, PB} = inet:port(B),
+    ok = gen_udp:connect(B, {127,0,0,1}, PA),
+    Peer1 = inet:peername(B),
+    ok = gen_udp:send(A, {127,0,0,1}, PB, <<"from a">>),
+    {ok, {IP1, P1, D1}} = gen_udp:recv(B, 0, 2000),
+    ok = gen_udp:connect(B, {127,0,0,1}, PC),
+    Peer2 = inet:peername(B),
+    ok = gen_udp:send(B, <<"to c">>),
+    {ok, {_, PB2, D2}} = gen_udp:recv(C, 0, 2000),
+    ok = gen_udp:send(C, {127,0,0,1}, PB2, <<"from c">>),
+    {ok, {IP3, P3, D3}} = gen_udp:recv(B, 0, 2000),
+    Magic = 16#03f1a300,
+    Unconnect = erlang:port_control(B, 3 + Magic, []),
+    Peer3 = inet:peername(B),
+    Port3 = inet:port(B),
+    ok = gen_udp:send(B, {127,0,0,1}, PA, <<"after">>),
+    {ok, {_, PB4, D4}} = gen_udp:recv(A, 0, 2000),
+    ok = gen_udp:send(A, {127,0,0,1}, PB4, <<"back">>),
+    {ok, {IP5, P5, D5}} = gen_udp:recv(B, 0, 2000),
+    BadAddr = erlang:port_control(B, 3 + Magic, [0,0,0,0,1]),
+    [gen_udp:close(X) || X <- [A, B, C]],
+    {Peer1 =:= {ok, {{127,0,0,1}, PA}}, {IP1, P1 =:= PA, D1},
+     Peer2 =:= {ok, {{127,0,0,1}, PC}}, PB2 =:= PB, D2, {IP3, P3 =:= PC, D3},
+     Unconnect, Peer3, Port3, D4, {IP5, P5 =:= PA, D5}, BadAddr}.
+
+%% packet_reply_binary_data with {deliver, port}: inet_port_binary_data hands the formatted
+%% address and the datagram to the owner as port data, the first `header` bytes a list.
+deliver_port() ->
+    [deliver_port(Extra) || Extra <- [[binary], [binary, {header, 3}], [list],
+                                      [binary, {header, 64}]]].
+
+deliver_port(Extra) ->
+    {ok, R} = gen_udp:open(0, udp([{active, once}, {deliver, port} | Extra])),
+    {ok, Port} = inet:port(R),
+    {ok, S} = gen_udp:open(0, udp([binary])),
+    {ok, SP} = inet:port(S),
+    ok = gen_udp:send(S, {127,0,0,1}, Port, <<"port data">>),
+    Got = receive {R, {data, D}} -> D after 2000 -> timeout end,
+    Again = receive {R, _} = M -> M after 100 -> none end,
+    gen_udp:close(S), gen_udp:close(R),
+    {Extra, deliver_port_shape(Got, SP), Again}.
+
+deliver_port_shape(Got, SP) when is_list(Got); is_binary(Got) ->
+    case iolist_to_binary(Got) of
+        <<1, SP:16, 127, 0, 0, 1, Rest/binary>> -> {heads(Got, 0), Rest};
+        Other -> Other
+    end;
+deliver_port_shape(Other, _) -> Other.
+
+heads([H | T], N) when is_integer(H) -> heads(T, N + 1);
+heads(T, N) -> {N, is_binary(T)}.
+
+%% packet_inet_timeout drops the read selection; the next receive selects it again.
+rtimeout() ->
+    {ok, R} = gen_udp:open(0, udp([binary, {active, false}])),
+    {ok, Port} = inet:port(R),
+    {ok, S} = gen_udp:open(0, udp([binary])),
+    T1 = gen_udp:recv(R, 0, 30),
+    ok = gen_udp:send(S, {127,0,0,1}, Port, <<"one">>),
+    {ok, {_, _, D1}} = gen_udp:recv(R, 0, 2000),
+    T2 = gen_udp:recv(R, 0, 0),
+    ok = inet:setopts(R, [{active, true}]),
+    ok = gen_udp:send(S, {127,0,0,1}, Port, <<"two">>),
+    D2 = receive {udp, R, _, _, X} -> X after 2000 -> timeout end,
+    ok = inet:setopts(R, [{active, false}]),
+    ok = gen_udp:send(S, {127,0,0,1}, Port, <<"three">>),
+    Quiet = receive {udp, R, _, _, _} -> leaked after 100 -> quiet end,
+    {ok, {_, _, D3}} = gen_udp:recv(R, 0, 2000),
+    gen_udp:close(S), gen_udp:close(R),
+    {T1, D1, T2, D2, Quiet, D3}.
+
 stress() ->
     Workers = [spawn_monitor(fun() -> stress_worker(20) end) || _ <- lists:seq(1, 6)],
     wait_workers(Workers, 15000).
@@ -414,6 +536,10 @@ fn gen_udp_matches_erts() {
         "sctp",
         "udp6drv",
         "subbin",
+        "ibuf",
+        "rtimeout",
+        "deliver_port",
+        "reconnect",
         "stress",
     ] {
         if case == "mcast" && !multicast_available {

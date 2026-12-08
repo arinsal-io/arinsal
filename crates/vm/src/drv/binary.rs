@@ -44,6 +44,12 @@ pub(crate) fn driver_binary(header: *const u64) -> *mut ErlDrvBinary {
         .cast()
 }
 
+/// `Binary2ErlDrvBinary` of a driver binary the runtime holds as a `RefcBinary`: the
+/// `ErlDrvBinary` whose `orig_bytes` is the payload.
+pub(crate) fn of_refc(bin: &arinsal_term::RefcBinary) -> *mut ErlDrvBinary {
+    bin.as_ptr().wrapping_sub(DATA_OFFSET).cast_mut().cast()
+}
+
 /// `ErlDrvBinary2Binary`: the header and its allocation, bounded by `orig_size`.
 pub(crate) fn view<'a>(bin: *mut ErlDrvBinary) -> BinaryView<'a> {
     let header = header_of_driver_binary(bin.cast::<u8>());
@@ -148,7 +154,7 @@ mod tests {
     /// count of one; the driver reference operations use that header's count.
     #[test]
     fn driver_binary_is_an_erts_binary() {
-        crate::drv::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let bin = alloc_binary(5);
         assert!(!bin.is_null());
         let header = header_of_driver_binary(bin.cast::<u8>());
@@ -175,7 +181,7 @@ mod tests {
     /// `driver_realloc_binary` keeps the bytes and updates `orig_size`; NULL allocates.
     #[test]
     fn realloc_keeps_bytes_and_size() {
-        crate::drv::start_test_allocators();
+        crate::nif_test_support::start_nif_test_scheduler();
         let bin = realloc_binary(std::ptr::null_mut(), 3);
         assert!(!bin.is_null());
         crate::drv::mem::slice_mut(bytes_ptr(bin), 3).copy_from_slice(b"abc");

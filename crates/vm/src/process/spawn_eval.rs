@@ -417,7 +417,6 @@ pub(crate) fn erts_init_scheduling(
 // Port of erts/emulator/beam/erl_process.c:8909 (erts_start_schedulers), OTP-29.1.1.
 pub(crate) fn erts_start_schedulers() -> Result<(), VmError> {
     crate::erl_process::try_erts_scheduler()?.erts_start_schedulers();
-    crate::check_io::erts_start_poll_threads();
     Ok(())
 }
 

@@ -109,7 +109,7 @@ impl crate::CP<'_> {
                 crate::port::demonitor_port(self, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
-                crate::dist::demonitor_remote(pid, origin);
+                crate::dist::erts_proc_exit_dist_demonitor(pid, origin);
             }
             node_type::MONITOR_TIME_OFFSET => {
                 crate::natives::erl_time_sup::erts_demonitor_time_offset(origin);

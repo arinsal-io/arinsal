@@ -823,4 +823,5 @@ mod dyn_export {
     ) -> c_int {
         super::enif_dynamic_resource_call(a0, a1, a2, a3, a4)
     }
+    const _: crate::erl_nif_api_funcs::EnifDynamicResourceCallFn = enif_dynamic_resource_call;
 }

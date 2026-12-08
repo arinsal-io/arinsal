@@ -296,7 +296,7 @@ pub(crate) fn set_busy(port: &crate::drv::Port, on: bool) {
     let handle = port;
     // Processes suspended on distribution ports are normally queued on the dist entry.
     if !on && handle.dist_entry().is_some() {
-        crate::dist::erts_dist_port_not_busy(port.id());
+        crate::dist::erts_dist_port_not_busy(port);
     }
 }
 
@@ -449,6 +449,7 @@ pub(crate) fn create_port(
             crate::ddll::port_closed(&driver);
             return None;
         };
+        drv_port.create_port_state();
         crate::trace::port_opened(&drv_port);
         // io.c (driver_create_port): a failed link still releases the port's
         // driver reference through the normal erts_port_free path.

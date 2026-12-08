@@ -3,6 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod binref;
+pub mod erl_nif_api_funcs;
 mod extras;
 mod internal_test;
 mod ioq;
@@ -55,6 +56,8 @@ pub use iterators::{
     enif_map_iterator_destroy, enif_map_iterator_get_pair, enif_map_iterator_next,
 };
 pub use raw::{
+    ErtsGetNowCpuFn, ErtsGetNowMicrosFn, ErtsNapiConvertTimeUnitFn, ErtsNapiMonotonicTimeFn,
+    ErtsNapiTimeOffsetFn, ErtsProcSigSendDemonitorFn, ErtsProcSigSendMonitorFn,
     adopt_allocated_resource, enif_self, erts_nif_execute_on_halt, with_callback_resource,
 };
 pub use res_monitor::{

@@ -3,9 +3,8 @@
 
 use super::{DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData};
 use crate::erl_rbtree::raw::{Links, Rbt, YieldState};
-use crate::natives::external_dist::erts_make_dist_ext_copy;
-use crate::node_tables::DistEntry;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use arinsal_external::external_dist::erts_make_dist_ext_copy;
 use arinsal_term::dist_ext::{DistExtFragment, ExternalHeader, dist_ext_words};
 use arinsal_term::message::{
     HFRAG_MEM_OFFSET, NodeFragment, from_message_buffer, into_message_buffer,
@@ -51,7 +50,7 @@ pub(crate) fn decode_control(
 ) -> Option<arinsal_term::Term> {
     let control = external.decode_control(|target, edep| {
         let mut factory = arinsal_term::HeapReservation::new(target, ctl_len);
-        crate::natives::external_dist::erts_decode_dist_ext(&mut factory, edep, false)
+        arinsal_external::external_dist::erts_decode_dist_ext(&mut factory, edep, false)
     })?;
     external.close_control_area(ctl_len.max(NODE_WORDS));
     Some(control)
@@ -84,11 +83,12 @@ impl DistSeqTree {
         seq_id: u64,
         frag_id: u64,
         ctl_len: usize,
-        edep: &mut ErtsDistExternal<&'dep DistEntry>,
+        edep: &ErtsDistExternal<'dep>,
     ) -> Option<Option<DistInput<'dep>>> {
         let used = ctl_len.max(NODE_WORDS);
         let continuations = usize::try_from(frag_id - 1).ok()?;
-        let words = dist_ext_words(continuations).and_then(|extra| used.checked_add(extra))?;
+        let words = dist_ext_words(edep.attab.size(), continuations)
+            .and_then(|extra| used.checked_add(extra))?;
         let mut hfrag = NodeFragment::new_message_buffer(words);
         hfrag.set_head_used(used);
         let node: NodePtr = into_message_buffer(hfrag).as_ptr().cast();
@@ -106,7 +106,7 @@ impl DistSeqTree {
         }
         let edep = erts_make_dist_ext_copy(edep);
         // SAFETY: the buffer reserves the descriptor and its continuations after the control.
-        unsafe { ExternalHeader::place(ext(node), continuations, edep) };
+        unsafe { ExternalHeader::place(ext_thin(node), continuations, edep) };
         // SAFETY: this controller is the sole writer under the entry lock and has initialized cnt.
         unsafe {
             if frag_id > 1 {
@@ -171,8 +171,14 @@ impl Drop for DistSeqTree {
     }
 }
 
-// Port of erts/emulator/beam/external.h (erts_get_dist_ext), OTP-29.1.1.
+/// `erts_get_dist_ext(&seq->hfrag)` of a placed descriptor.
 fn ext(node: NodePtr) -> NonNull<ExternalHeader> {
+    // SAFETY: called only after `start` placed the descriptor, before it is freed.
+    unsafe { ExternalHeader::at(ext_thin(node)) }
+}
+
+// Port of erts/emulator/beam/external.h (erts_get_dist_ext), OTP-29.1.1.
+fn ext_thin(node: NodePtr) -> NonNull<u64> {
     // SAFETY: the sequence node's ctl_len is initialized at allocation, and its HEAP_FRAG
     // reserves the aligned descriptor immediately after the larger of the node and control.
     let used = unsafe { (*node).ctl_len }.max(NODE_WORDS);

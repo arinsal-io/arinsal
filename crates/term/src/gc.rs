@@ -2466,11 +2466,16 @@ fn move_one_frag(mut source: usize, words: usize, top: &mut HeapTop, off_heap: &
     debug_assert_eq!(source, end);
 }
 
+/// The `(offs, low, high)` arguments of `erts_offset_heap` / `erts_offset_off_heap`
+/// (erl_gc.h): the words at `[old_start, old_end)` moved to `new_start`.
 #[derive(Clone, Copy)]
-struct MoveRange {
-    old_start: usize,
-    old_end: usize,
-    new_start: usize,
+pub struct MoveRange {
+    /// `low`: the first byte of the old area.
+    pub old_start: usize,
+    /// `high`: the end of the old area.
+    pub old_end: usize,
+    /// `low + offs`: where the area starts now.
+    pub new_start: usize,
 }
 
 // Port of erts/emulator/beam/beam_file.c (beamfile_move_literals) and erl_gc.c
@@ -2524,9 +2529,11 @@ pub(crate) fn offset_message_fragment(
     }
 }
 
+/// `erts_offset_off_heap` (erl_gc.h): rebase the head of an off-heap list that points into
+/// the moved area; the heap scan of [`offset_heap`] offsets the links inside it.
 // Port of erts/emulator/beam/erl_gc.c:407 (erts_offset_off_heap) and
-// erl_gc.c:3433 (offset_off_heap), OTP-29.1.1. The heap scan offsets the intrusive links.
-fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
+// erl_gc.c:3433 (offset_off_heap), OTP-29.1.1.
+pub fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
     if *head >= range.old_start && *head < range.old_end {
         *head = rebase_address(*head, range);
     }
@@ -2708,9 +2715,10 @@ fn offset_frame_pointer(fp: *mut u64, stack_move: MoveRange) -> *mut u64 {
     (fp as usize).wrapping_add(offset) as *mut u64
 }
 
-/// Rewrite term pointers and intrusive off-heap links in the moved heap.
+/// `erts_offset_heap` (erl_gc.h): rewrite term pointers and intrusive off-heap links in the
+/// `words` words at `base` that moved by `range`.
 // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
-fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
+pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
     let offs = (range.new_start as u64).wrapping_sub(range.old_start as u64);
     let area = Area {
         start: range.old_start,
@@ -2891,205 +2899,6 @@ fn next_vheap_size(used: u64, current: u64, minimum: u64) -> u64 {
         size >>= 1;
     }
     size.max(minimum)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn heap_offset_rebases_young_off_heap_links_and_keeps_old_tail() {
-        use similar_asserts::assert_eq;
-
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        crate::init_global_literals();
-        let mut heap = ProcessHeap::with_words(64);
-        let mut roots = [crate::TermBuilder::new(&mut heap).binary(&[1; 100])];
-        heap.collect(&mut roots, &mut [], 0);
-        heap.collect(&mut roots, &mut [], 0);
-        let old_bin = heap.abi.off_heap.first;
-        assert!(old_bin >= heap.abi.old_heap as usize && old_bin < heap.abi.old_htop as usize);
-        crate::TermBuilder::new(&mut heap).binary(&[2; 100]);
-        let first = heap.abi.off_heap.first;
-        crate::TermBuilder::new(&mut heap).binary(&[3; 100]);
-        let second = heap.abi.off_heap.first;
-
-        let words = heap.htop_index();
-        let mut moved = vec![0; words];
-        let old_start = heap.abi.heap as usize;
-        let range = MoveRange {
-            old_start,
-            old_end: old_start + words * size_of::<u64>(),
-            new_start: moved.as_mut_ptr() as usize,
-        };
-        copy_words(old_start, range.new_start, words);
-        offset_heap(moved.as_mut_ptr(), words, range);
-        let mut head = second;
-        offset_off_heap_head(&mut head, range);
-
-        assert_eq!(head, rebase_address(second, range));
-        assert_eq!(load(head + 16) as usize, rebase_address(first, range));
-        assert_eq!(load(rebase_address(first, range) + 16) as usize, old_bin);
-        assert_eq!(load(old_bin + 16), 0);
-    }
-
-    #[test]
-    fn next_heap_size_matches_erts_table_bisection() {
-        let sizes = heap_sizes();
-        let mut probes: Vec<usize> = (1..5000).collect();
-        for &size in sizes {
-            probes.extend([size - 1, size, size + 1]);
-        }
-        probes.extend([usize::MAX / 2, 1 << 40]);
-        for target in probes {
-            let index = sizes.partition_point(|&size| size < target);
-            let expected = sizes.get(index).copied();
-            assert_eq!(
-                // Past the table erts_next_heap_size ends the node.
-                expected.map(|_| next_heap_size(target, 0, 0)),
-                expected,
-                "target {target}"
-            );
-            let expected_offset = if target < sizes[0] {
-                Some(sizes[0])
-            } else {
-                index
-                    .checked_add(1)
-                    .and_then(|next| sizes.get(next).copied())
-            };
-            assert_eq!(
-                expected_offset.map(|_| next_heap_size(target, 1, 0)),
-                expected_offset,
-                "offset target {target}"
-            );
-        }
-    }
-
-    #[test]
-    fn literal_area_scan_finds_raw_heap_references() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(16);
-        let mut literals = ProcessHeap::with_words(16);
-        assert!(heap.alloc(1).is_some());
-        let literal = crate::TermBuilder::new(&mut literals)
-            .tuple(&[Term::NIL])
-            .unwrap();
-        assert!(heap.debug_write_heap_word(0, literal.bits()));
-
-        assert!(heap.has_heap_reference(|term| term == literal));
-        assert!(!heap.has_heap_reference(|_| false));
-    }
-
-    #[test]
-    fn moving_a_message_fragment_chain_rebases_cross_fragment_terms() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut older = crate::message::NodeFragment::new_message_buffer(8);
-        let inner = {
-            let mut fragment = older.fragment_mut();
-            crate::TermBuilder::new(&mut fragment).binary(&[0x5a; 100])
-        };
-        let mut newer = crate::message::NodeFragment::new_message_buffer(8);
-        let outer = {
-            let mut fragment = newer.fragment_mut();
-            crate::TermBuilder::new(&mut fragment)
-                .tuple(&[inner])
-                .unwrap()
-        };
-        older.prepend(newer);
-        similar_asserts::assert_eq!(older.fragment_areas().count(), 2);
-        let expected = crate::to_owned(outer).unwrap();
-
-        let mut heap = ProcessHeap::with_words(64);
-        let mut refs = [outer];
-        heap.move_message_heap(crate::message::MessageHeap::Node(older), &mut refs);
-
-        similar_asserts::assert_eq!(heap.off_heap_count(), 1);
-        similar_asserts::assert_eq!(crate::to_owned(refs[0]).unwrap(), expected);
-    }
-
-    #[test]
-    fn fragment_pressure_tracks_allocated_and_adopted_fragment_words() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(128);
-        heap.gc_fragment(64);
-        assert_eq!(heap.fragment_words(), 64);
-        assert!(!heap.gc_desired());
-        heap.gc_fragment(65);
-        assert_eq!(heap.fragment_words(), 129);
-        assert!(heap.gc_desired());
-
-        let mut message_heap = crate::message::MessageHeapBlock::with_words(32);
-        let _ = message_heap.alloc(7).unwrap();
-        heap.link_message_buffer(message_heap.into_fragment());
-        assert_eq!(heap.fragment_words(), 136);
-
-        let mut dirty_shadow = heap.dirty_shadow_view();
-        assert_eq!(dirty_shadow.htop_index(), heap.htop_index());
-        dirty_shadow.set_htop_index(heap.htop_index() + 9);
-        dirty_shadow.gc_fragment(5);
-        heap.flush_dirty_shadow(&mut dirty_shadow);
-        assert_eq!(heap.used_words(), 9);
-        assert_eq!(heap.fragment_words(), 141);
-    }
-
-    #[test]
-    fn list_that_fits_the_heap_lands_entirely_on_it() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(64);
-        crate::TermBuilder::new(&mut heap).string_to_list("12345");
-        assert_eq!(heap.fragment_words(), 0);
-        assert_eq!(heap.used_words(), 10);
-    }
-
-    #[test]
-    fn adopted_message_fragment_exposes_only_the_words_below_its_heap_top() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        // The message heap block is not cleared; words above its heap top are not objects, so a
-        // literal-area scan must not walk them (heap fragment `used_size`).
-        let mut message_heap = crate::message::MessageHeapBlock::with_words(256);
-        crate::TermBuilder::new(&mut message_heap)
-            .tuple(&[Term::NIL, Term::NIL])
-            .unwrap();
-        let mut heap = ProcessHeap::with_words(64);
-        heap.link_message_buffer(message_heap.into_fragment());
-        assert_eq!(heap.fragment_count(), 1);
-        assert_eq!(heap.mbufs().next().unwrap().1, 3);
-        assert_eq!(heap.message_data_size(), 3);
-    }
-
-    #[test]
-    fn minor_collection_keeps_empty_off_heap_lists() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(128);
-        heap.init_old_heap(128);
-
-        heap.collect(&mut [], &mut [], 0);
-
-        assert!(!heap.collection_is_major());
-        similar_asserts::assert_eq!((heap.abi.off_heap.first, heap.abi.wrt_bins), (0, 0));
-        similar_asserts::assert_eq!(heap.abi.off_heap.overhead, 0);
-    }
-
-    #[test]
-    fn old_heap_capacity_failure_stays_a_minor_attempt_until_minor_collection() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = ProcessHeap::with_words(512);
-        heap.init_old_heap(100);
-        heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
-        heap.set_high_water_index(80);
-
-        assert!(!heap.collection_is_major());
-        assert!(heap.minor_falls_back_to_major());
-
-        heap_free(ErtsAlcType::OLD_HEAP, heap.take_old_heap());
-        heap.init_old_heap(128);
-        heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
-        assert!(!heap.minor_falls_back_to_major());
-
-        heap.request_full_sweep();
-        assert!(heap.collection_is_major());
-        assert!(!heap.minor_falls_back_to_major());
-    }
 }
 
 /// Word counts reported by `process_info(Pid, garbage_collection_info)`.

@@ -1,16 +1,14 @@
-//! Thread creation with a known stack size and the per-thread stack limit.
+//! Thread stack sizes and the per-thread stack limit.
 //!
-//! Port of erts/lib_src/pthread/ethread.c (`ethr_thr_create`, `thr_wrapper`) and
+//! Port of erts/lib_src/pthread/ethread.c (`ethr_thr_create` stack size) and
 //! erts/lib_src/common/ethr_aux.c (`ethr_set_stacklimit__`, `ethr_get_stacklimit`),
 //! OTP-29.1.1. Recursive erts code (the match-spec compiler, PCRE compile) bounds its
 //! recursion by this limit instead of a fixed depth.
 
 use std::cell::Cell;
 use std::hint::spin_loop;
-use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering, compiler_fence};
-use std::thread::{self, JoinHandle};
 
 /// Result of destroying a spinlock that is still held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,7 +166,8 @@ pub fn erts_spin_unlock(lock: &ErtsSpinlock) {
 
 thread_local! {
     /// `ethr_stacklimit_key__`: the lowest usable stack address of an ethr-created thread,
-    /// or 0 on a thread that was not created by [`ethr_thr_create`].
+    /// or 0 on a thread that was not created by
+    /// [`crate::ethread::ethr_thr_create`].
     static STACKLIMIT: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -215,46 +214,6 @@ pub(crate) fn thread_stack_size(suggested_kw: usize) -> (usize, usize) {
     (stack_size, stack_size - 2 * bounds.page)
 }
 
-/// Create a named thread with a stack of `suggested_stack_size` kilo words (the system default
-/// when `None`), and record its stack limit before `f` runs.
-// Port of erts/lib_src/pthread/ethread.c (ethr_thr_create), OTP-29.1.1.
-pub fn ethr_thr_create<F, T>(
-    name: Option<String>,
-    suggested_stack_size: Option<usize>,
-    f: F,
-) -> io::Result<JoinHandle<T>>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let mut builder = thread::Builder::new();
-    if let Some(name) = name {
-        builder = builder.name(name);
-    }
-    let mut usable = 0;
-    if let Some(kw) = suggested_stack_size {
-        let (stack_size, stacksize) = thread_stack_size(kw);
-        builder = builder.stack_size(stack_size);
-        usable = stacksize;
-    }
-    builder.spawn(move || thr_wrapper(usable, f))
-}
-
-// Port of erts/lib_src/pthread/ethread.c (thr_wrapper), OTP-29.1.1.
-#[inline(never)]
-fn thr_wrapper<F: FnOnce() -> T, T>(stacksize: usize, f: F) -> T {
-    super::ethread::ethr_register_thread();
-    let c = 0u8;
-    ethr_set_stacklimit__(
-        std::hint::black_box(std::ptr::addr_of!(c)) as usize,
-        stacksize,
-    );
-    let result = f();
-    // `thr_exit_cleanup`.
-    super::ethread::ethr_run_exit_handlers__();
-    result
-}
-
 /// Record the stack limit of the current thread from an address near its stack start.
 // Port of erts/lib_src/common/ethr_aux.c (ethr_set_stacklimit__), OTP-29.1.1.
 #[inline(never)]
@@ -274,7 +233,7 @@ pub(crate) fn ethr_set_stacklimit__(prev_c: usize, stacksize: usize) {
 }
 
 /// The stack limit of the current thread, or 0 when it was not created by
-/// [`ethr_thr_create`] with a stack size.
+/// [`crate::ethread::ethr_thr_create`] with a stack size.
 // Port of erts/lib_src/common/ethr_aux.c (ethr_get_stacklimit), OTP-29.1.1.
 pub fn ethr_get_stacklimit() -> usize {
     STACKLIMIT.with(Cell::get)
@@ -313,116 +272,4 @@ pub fn erts_check_if_stack_grows_downwards(ptr: usize) -> bool {
 pub fn stack_marker() -> usize {
     let c = 0u8;
     std::hint::black_box(std::ptr::addr_of!(c)) as usize
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn created_thread_has_a_limit_inside_its_stack() {
-        super::super::ethread::erts_thr_init();
-        crate::typed::start_test_allocators();
-        super::super::ethread::erts_thr_late_init(0, 1);
-        let handle = ethr_thr_create(Some("ethr_test".into()), Some(128), || {
-            let limit = erts_get_stacklimit();
-            let here = stack_marker();
-            (limit, here)
-        })
-        .unwrap();
-        let (limit, here) = handle.join().unwrap();
-        assert_ne!(limit, 0);
-        assert!(here > limit);
-        // 128 kilo words is 1 MiB on 64-bit.
-        assert!(here - limit <= 128 * KW_BYTES);
-        assert!(here - limit > 128 * KW_BYTES - 64 * 1024);
-    }
-
-    #[test]
-    fn foreign_thread_has_no_limit() {
-        assert_eq!(thread::spawn(erts_get_stacklimit).join().unwrap(), 0);
-    }
-
-    #[test]
-    fn ethr_spinlock_excludes_contending_threads() {
-        const THREADS: usize = 8;
-        const ITERATIONS: usize = 20_000;
-
-        let mut lock = EthrSpinlock::new();
-        ethr_spinlock_init(&mut lock);
-        let lock = Arc::new(lock);
-        let inside = Arc::new(AtomicUsize::new(0));
-        let entries = Arc::new(AtomicUsize::new(0));
-        let workers: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let lock = Arc::clone(&lock);
-                let inside = Arc::clone(&inside);
-                let entries = Arc::clone(&entries);
-                thread::spawn(move || {
-                    for _ in 0..ITERATIONS {
-                        ethr_spin_lock(&lock);
-                        let previous = inside.fetch_add(1, Ordering::Relaxed);
-                        entries.fetch_add(1, Ordering::Relaxed);
-                        let remaining = inside.fetch_sub(1, Ordering::Relaxed);
-                        ethr_spin_unlock(&lock);
-                        assert_eq!(previous, 0);
-                        assert_eq!(remaining, 1);
-                    }
-                })
-            })
-            .collect();
-
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        assert_eq!(entries.load(Ordering::Relaxed), THREADS * ITERATIONS);
-        assert_eq!(ethr_spinlock_destroy(&lock), Ok(()));
-    }
-
-    #[test]
-    fn erts_spinlock_excludes_contending_threads() {
-        const THREADS: usize = 8;
-        const ITERATIONS: usize = 20_000;
-
-        let mut lock = ErtsSpinlock::new();
-        erts_spinlock_init(&mut lock);
-        let lock = Arc::new(lock);
-        let inside = Arc::new(AtomicUsize::new(0));
-        let entries = Arc::new(AtomicUsize::new(0));
-        let workers: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let lock = Arc::clone(&lock);
-                let inside = Arc::clone(&inside);
-                let entries = Arc::clone(&entries);
-                thread::spawn(move || {
-                    for _ in 0..ITERATIONS {
-                        erts_spin_lock(&lock);
-                        let previous = inside.fetch_add(1, Ordering::Relaxed);
-                        entries.fetch_add(1, Ordering::Relaxed);
-                        let remaining = inside.fetch_sub(1, Ordering::Relaxed);
-                        erts_spin_unlock(&lock);
-                        assert_eq!(previous, 0);
-                        assert_eq!(remaining, 1);
-                    }
-                })
-            })
-            .collect();
-
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        assert_eq!(entries.load(Ordering::Relaxed), THREADS * ITERATIONS);
-        assert_eq!(lock.destroy(), Ok(()));
-    }
-
-    #[test]
-    fn ethr_spinlock_destroy_reports_busy_lock() {
-        let lock = EthrSpinlock::new();
-        ethr_spin_lock(&lock);
-        assert_eq!(ethr_spinlock_destroy(&lock), Err(SpinlockBusy));
-        ethr_spin_unlock(&lock);
-        assert_eq!(ethr_spinlock_destroy(&lock), Ok(()));
-    }
 }

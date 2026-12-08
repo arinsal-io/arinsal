@@ -7,7 +7,8 @@ use arinsal_thr_progress::{current_value, has_reached_value, is_managed_thread, 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-const CACHE_LINE: usize = 64;
+/// `ERTS_CACHE_LINE_SIZE` (sys.h), the alignment of `erts_sspa_chunk_header_t.tail`.
+pub const CACHE_LINE: usize = 64;
 const FORCE_PROGRESS: i32 = 10;
 const MAX_REMOTE: i32 = 5;
 
@@ -21,21 +22,24 @@ struct SspaDataHeader {
     id_generator: AtomicUsize,
 }
 
+/// `erts_sspa_blk_t` (erl_sched_spec_pre_alloc.h).
 #[repr(C)]
-struct Block {
+pub struct Block {
     next: AtomicUsize,
 }
 
+/// `erts_sspa_tail_t` (erl_sched_spec_pre_alloc.h).
 #[repr(C, align(64))]
-struct Tail {
+pub struct Tail {
     marker: Block,
     last: AtomicUsize,
     um_refc: [AtomicUsize; 2],
     um_refc_ix: AtomicU32,
 }
 
+/// The `head` member of `erts_sspa_chunk_header_t` (erl_sched_spec_pre_alloc.h).
 #[repr(C)]
-struct Head {
+pub struct Head {
     no_progress_check: i32,
     used_marker: i32,
     first: usize,
@@ -46,16 +50,18 @@ struct Head {
     next_unref_end: usize,
 }
 
+/// `erts_sspa_local_freelist_t` (erl_sched_spec_pre_alloc.h).
 #[repr(C)]
-struct LocalFreeList {
+pub struct LocalFreeList {
     first: usize,
     last: usize,
     count: i32,
     limit: i32,
 }
 
+/// `erts_sspa_chunk_header_t` (erl_sched_spec_pre_alloc.h).
 #[repr(C, align(64))]
-struct ChunkHeader {
+pub struct ChunkHeader {
     tail: Tail,
     head: std::cell::UnsafeCell<Head>,
     local: std::cell::UnsafeCell<LocalFreeList>,
@@ -467,56 +473,4 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
     value
         .checked_add(alignment - 1)
         .map(|v| v & !(alignment - 1))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Block, CACHE_LINE, ChunkHeader, Head, LocalFreeList, SspaPool, Tail};
-    use crate::test_progress::{advance, register_current};
-    use similar_asserts::assert_eq;
-    use std::collections::HashSet;
-
-    #[test]
-    fn remote_frees_return_to_the_owner_chunk() {
-        assert_eq!(std::mem::size_of::<Block>(), 8);
-        assert_eq!(std::mem::size_of::<Tail>(), CACHE_LINE);
-        assert_eq!(std::mem::size_of::<Head>(), 48);
-        assert_eq!(std::mem::size_of::<LocalFreeList>(), 24);
-        assert_eq!(std::mem::size_of::<ChunkHeader>(), 192);
-        crate::typed::configure(1, 0).unwrap();
-        register_current();
-        let pool = SspaPool::new(40, 12, 1).unwrap();
-        let blocks: Vec<_> = (0..12).map(|_| pool.alloc(0).unwrap()).collect();
-        assert!(pool.alloc(0).is_none());
-        let addresses: Vec<_> = blocks.iter().map(|block| block.as_ptr() as usize).collect();
-        let pool_ref = &pool;
-        std::thread::scope(|scope| {
-            for (scheduler, batch) in addresses.chunks(3).enumerate() {
-                scope.spawn(move || {
-                    for address in batch {
-                        let block = std::ptr::NonNull::new(*address as *mut u8).unwrap();
-                        assert!(pool_ref.free(scheduler as isize + 1, block));
-                    }
-                });
-            }
-        });
-
-        let expected: HashSet<_> = addresses.into_iter().collect();
-        let mut actual = HashSet::new();
-        let mut recycled = Vec::new();
-        for _ in 0..256 {
-            advance();
-            if let Some(block) = pool.alloc(0) {
-                actual.insert(block.as_ptr() as usize);
-                recycled.push(block);
-                if actual.len() == expected.len() {
-                    break;
-                }
-            }
-        }
-        assert_eq!(actual, expected);
-        for block in recycled {
-            assert!(pool.free(0, block));
-        }
-    }
 }

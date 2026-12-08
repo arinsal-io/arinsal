@@ -115,6 +115,7 @@ pub extern "C" fn beam_catches_cons(cp: usize, cdr: u32, cdrpp: *mut *mut usize)
     raw::write(table, i, cp, cdr, cdrpp);
     i
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamCatchesConsFn = beam_catches_cons;
 
 /// Handler address of catch `i` in `bccix[erts_active_code_ix()]`.
 // Port of erts/emulator/beam/beam_catches.c:146-154 (beam_catches_car), OTP-29.1.1.

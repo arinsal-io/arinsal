@@ -27,6 +27,31 @@ pub(crate) fn with_mseg_opt<R>(opts: MsegOptions, f: impl FnOnce(&mut MsegAlloca
     with_mseg_allocator(ix, f)
 }
 
+/// `erts_mseg_alloc_opt` (erl_mseg.h): a segment of at least `size` bytes from the instance
+/// `opts` selects.
+// Port of erl_mseg.c (erts_mseg_alloc_opt), OTP-29.1.1.
+pub fn erts_mseg_alloc_opt(
+    size: usize,
+    flags: SegmentFlags,
+    opts: MsegOptions,
+) -> Result<Segment, MapError> {
+    with_mseg_opt(opts, |ma| ma.alloc(size, flags))
+}
+
+/// `erts_mseg_dealloc_opt` (erl_mseg.h): cache or unmap a segment of the instance `opts` selects.
+// Port of erl_mseg.c (erts_mseg_dealloc_opt), OTP-29.1.1.
+pub fn erts_mseg_dealloc_opt(segment: Segment, opts: MsegOptions) {
+    with_mseg_opt(opts, |ma| ma.dealloc(segment, opts));
+}
+
+/// `erts_mseg_clear_cache` (erl_mseg.h): destroy the cached segments of the calling thread's
+/// instance and of instance 0.
+// Port of erl_mseg.c:681 (erts_mseg_clear_cache), OTP-29.1.1.
+pub fn erts_mseg_clear_cache() {
+    with_mseg_allocator(thread_alloc_ix(), MsegAllocator::clear_cache);
+    with_mseg_allocator(0, MsegAllocator::clear_cache);
+}
+
 /// Enables cache checks for the allocator of the initializing thread.
 // Port of erl_mseg.c (erts_mseg_late_init), OTP-29.1.1.
 pub fn erts_mseg_late_init() {
@@ -66,7 +91,7 @@ pub fn erts_mseg_info(ix: usize) -> InstanceInfo {
 /// below by the host page size.
 /// Port of erts/emulator/sys/common/erl_mseg.h:46-51, OTP-29.1.1.
 #[inline]
-fn superaligned_size() -> usize {
+pub fn superaligned_size() -> usize {
     ERTS_MMAP_SUPERALIGNED_SIZE.max(page_size())
 }
 
@@ -214,26 +239,35 @@ impl Drop for Segment {
     }
 }
 
+/// `CallCounter`: the `{giga_no, no}` pair of 32-bit counters of a mseg call.
+// Port of erts/emulator/sys/common/erl_mseg.c (CallCounter), OTP-29.1.1.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-/// ERTS's wrapping giga/no counter pair.
 pub struct CallCount {
-    pub giga: u64,
+    /// `giga_no`.
+    pub giga: u32,
+    /// `no`, below `ONE_GIGA`.
     pub count: u32,
 }
 
+/// `ONE_GIGA` (erl_mseg.c).
+const ONE_GIGA: u32 = 1_000_000_000;
+
 impl CallCount {
+    // Port of erts/emulator/sys/common/erl_mseg.c (INC_CC), OTP-29.1.1.
     pub(crate) fn inc(&mut self) {
-        if self.count == 999_999_999 {
-            self.giga += 1;
+        if self.count == ONE_GIGA - 1 {
+            self.giga = self.giga.wrapping_add(1);
             self.count = 0;
         } else {
             self.count += 1;
         }
     }
+
+    // Port of erts/emulator/sys/common/erl_mseg.c (DEC_CC), OTP-29.1.1.
     fn dec(&mut self) {
         if self.count == 0 {
-            self.giga = self.giga.saturating_sub(1);
-            self.count = 999_999_999;
+            self.giga = self.giga.wrapping_sub(1);
+            self.count = ONE_GIGA - 1;
         } else {
             self.count -= 1;
         }
@@ -659,235 +693,5 @@ fn rounded_size(size: usize, flags: SegmentFlags) -> usize {
         aligned.checked_next_power_of_two().unwrap_or(aligned)
     } else {
         aligned
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn defaults_match_header() {
-        assert_eq!(
-            CacheConfig::default(),
-            CacheConfig {
-                absolute_bad_fit: 4_194_304,
-                relative_bad_fit: 20,
-                max_cache_size: 10
-            }
-        );
-    }
-    #[test]
-    fn runtime_defaults_match_erl() {
-        let output = std::process::Command::new("erl")
-            .args([
-                "-noshell",
-                "-eval",
-                "io:format(\"~p\", [erlang:system_info({allocator,mseg_alloc})]), halt().",
-            ])
-            .output()
-            .expect("erl must be installed per task environment");
-        let output = String::from_utf8_lossy(&output.stdout);
-        assert!(output.contains("{amcbf,4194304}"), "{output}");
-        assert!(output.contains("{rmcbf,20}"), "{output}");
-        assert!(output.contains("{mcs,10}"), "{output}");
-    }
-    #[test]
-    fn mseg_cache_hit_counts() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let s = a.alloc(4096, SegmentFlags::PageAligned).unwrap();
-        a.dealloc(s, MsegOptions::default());
-        let s = a.alloc(4096, SegmentFlags::PageAligned).unwrap();
-        assert_eq!(a.info().status.cache_hits, 1);
-        a.dealloc(s, MsegOptions::default());
-        a.clear_cache();
-    }
-    #[test]
-    fn mseg_cache_capacity_obeys_mcs() {
-        let mut a = MsegAllocator::new(
-            0,
-            CacheConfig {
-                max_cache_size: 2,
-                ..Default::default()
-            },
-        );
-        let mut segments = Vec::new();
-        for _ in 0..4 {
-            segments.push(a.alloc(4096, SegmentFlags::PageAligned).unwrap());
-        }
-        for s in segments {
-            a.dealloc(s, MsegOptions::default());
-        }
-        assert_eq!(a.info().status.cached_segments, 2);
-        a.clear_cache();
-    }
-    #[test]
-    fn mseg_check_cache_drops_one() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let s = a.alloc(4096, SegmentFlags::PageAligned).unwrap();
-        a.dealloc(s, MsegOptions::default());
-        assert!(a.check_cache());
-        assert_eq!(a.info().status.cached_segments, 0);
-    }
-
-    #[test]
-    fn mseg_check_cache_evicts_oldest_in_smallest_powered_class_first() {
-        let mut allocator = MsegAllocator::new(0, CacheConfig::default());
-        let small = superaligned_size();
-        let segments = [
-            allocator
-                .alloc(small * 2, SegmentFlags::PowerOfTwo)
-                .unwrap(),
-            allocator.alloc(small, SegmentFlags::PowerOfTwo).unwrap(),
-            allocator.alloc(small, SegmentFlags::PowerOfTwo).unwrap(),
-            allocator.alloc(small, SegmentFlags::PageAligned).unwrap(),
-        ];
-        let addresses = segments.each_ref().map(Segment::as_ptr);
-        for segment in segments {
-            allocator.dealloc(segment, MsegOptions::default());
-        }
-        for victim in [addresses[1], addresses[2], addresses[0], addresses[3]] {
-            assert!(allocator.check_cache());
-            assert!(!allocator.cache.iter().any(|node| {
-                node.segment
-                    .as_ref()
-                    .is_some_and(|segment| segment.as_ptr() == victim)
-            }));
-        }
-        similar_asserts::assert_eq!(allocator.info().calls.destroy.count, 4);
-        similar_asserts::assert_eq!(allocator.info().status.cached_segments, 0);
-    }
-    #[test]
-    fn mseg_instance_counters_are_separate() {
-        let mut all = instances(2, CacheConfig::default());
-        let _ = all[1].alloc(4096, SegmentFlags::PageAligned).unwrap();
-        assert_eq!(all[0].info().calls.alloc.count, 0);
-        assert_eq!(all[1].info().calls.alloc.count, 1);
-    }
-    #[test]
-    fn mseg_sizes_track_realloc() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let s = a.alloc(4096, SegmentFlags::PageAligned).unwrap();
-        let s = a
-            .realloc(
-                Some(s),
-                8192,
-                SegmentFlags::PageAligned,
-                MsegOptions::default(),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(a.info().status.size_current, s.len());
-        a.dealloc(
-            s,
-            MsegOptions {
-                cache: false,
-                ..Default::default()
-            },
-        );
-    }
-    #[test]
-    fn mseg_calls_and_watermark_report() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let s = a.alloc(1, SegmentFlags::PageAligned).unwrap();
-        a.dealloc(s, MsegOptions::default());
-        let i = a.info();
-        assert_eq!(i.calls.alloc.count, 1);
-        assert_eq!(i.calls.dealloc.count, 1);
-        assert!(i.status.segments_watermark > 0);
-        a.clear_cache();
-    }
-    #[test]
-    fn mseg_zero_realloc_frees() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let s = a.alloc(4096, SegmentFlags::PageAligned).unwrap();
-        assert!(
-            a.realloc(
-                Some(s),
-                0,
-                SegmentFlags::PageAligned,
-                MsegOptions {
-                    cache: false,
-                    ..Default::default()
-                }
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert_eq!(a.info().status.segments_current, 0);
-    }
-    #[test]
-    fn powered_cache_reuses_aligned_segment() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let s = a.alloc(1, SegmentFlags::PowerOfTwo).unwrap();
-        assert_eq!((s.as_ptr() as usize) % superaligned_size(), 0);
-        a.dealloc(s, MsegOptions::default());
-        let s = a.alloc(1, SegmentFlags::PowerOfTwo).unwrap();
-        assert_eq!(a.info().status.cache_hits, 1);
-        a.dealloc(
-            s,
-            MsegOptions {
-                cache: false,
-                ..Default::default()
-            },
-        );
-    }
-    #[test]
-    fn realloc_respects_preserve_and_shrink_thresholds() {
-        let mut a = MsegAllocator::new(0, CacheConfig::default());
-        let page = page_size();
-        let s = a.alloc(4 * page, SegmentFlags::PageAligned).unwrap();
-        let s = a
-            .realloc(
-                Some(s),
-                2 * page,
-                SegmentFlags::PageAligned,
-                MsegOptions {
-                    absolute_shrink_threshold: 4 * page,
-                    relative_shrink_threshold: 100,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.len(), 4 * page);
-        let s = a
-            .realloc(
-                Some(s),
-                8 * page,
-                SegmentFlags::PageAligned,
-                MsegOptions {
-                    preserve: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.len(), 8 * page);
-        let info = a.info();
-        assert_eq!(info.calls.alloc.count, 1);
-        assert_eq!(info.calls.dealloc.count, 0);
-        assert_eq!(info.calls.realloc.count, 2);
-        a.dealloc(
-            s,
-            MsegOptions {
-                cache: false,
-                ..Default::default()
-            },
-        );
-    }
-    proptest! {
-        #[test] fn cache_policy_matches_fifo_model(sizes in prop::collection::vec(1u16..32, 1..80)) {
-            let mut a = MsegAllocator::new(0, CacheConfig { max_cache_size: 4, ..Default::default() });
-            let segments = sizes.iter().map(|size| a.alloc(*size as usize * page_size(), SegmentFlags::PageAligned).unwrap()).collect::<Vec<_>>();
-            let mut model_count = 0usize;
-            for segment in segments {
-                a.dealloc(segment, MsegOptions::default());
-                model_count = (model_count + 1).min(4);
-                prop_assert_eq!(a.info().status.cached_segments, model_count);
-            }
-            a.clear_cache();
-        }
     }
 }

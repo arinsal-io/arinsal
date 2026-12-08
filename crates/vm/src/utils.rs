@@ -38,11 +38,20 @@ pub extern "C" fn eq(a: u64, b: u64) -> i32 {
     let right = crate::native_hooks::from_raw(b);
     i32::from(arinsal_term::exact_eq(left, right))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::EqFn = eq;
 
 /// Port of utils.c `erts_send_warning_to_logger_str`.
 pub(crate) fn send_warning_to_logger_str(gleader: Term, text: &str) {
     do_send_to_logger(erts_error_logger_warnings(), gleader, text);
 }
+
+/// `erts_send_warning_to_logger_nogl`: no group leader.
+// Port of erts/emulator/beam/utils.c (erts_send_warning_to_logger_nogl), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_send_warning_to_logger_nogl(text: &str) {
+    send_warning_to_logger_str(Term::NIL, text);
+}
+const _: arinsal_external::ErtsSendWarningToLoggerNoglFn = erts_send_warning_to_logger_nogl;
 
 /// Port of utils.c `erts_send_error_to_logger_str` with the caller's group leader.
 pub(crate) fn send_error_to_logger_str(gleader: Term, text: &str) {

@@ -1,6 +1,6 @@
 //! Raw `DistEntry *` operations from erl_node_tables.c.
 
-use super::{DistEntry, DistEntryRef, find_or_insert_dist_entry};
+use super::{DeList, DistEntry, DistEntryRef, find_or_insert_dist_entry};
 use arinsal_alloc::ethread::{
     ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
     EthrRwMutexType, EthrRwMutexWriteGuard,
@@ -10,11 +10,11 @@ use arinsal_term::{MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagic
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 /// Build the debug view of the global `monitor_nodes` subscription list.
 // Port of erts/emulator/beam/dist.c (erts_processes_monitoring_nodes, nodes_monitor_info), OTP-29.1.1.
@@ -67,19 +67,20 @@ pub(super) fn dist_entry_ref(dep: &DistEntryRef) -> &DistEntry {
     unsafe { &*(dep.0 as *const DistEntry) }
 }
 
-/// Take the reference owned by a copied `ErtsDistExternal`.
-// Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
-pub(crate) fn retain_dist_ext_entry(dep: &DistEntry) -> arinsal_term::dist_ext::DistEntryRef {
-    let addr = NonZeroUsize::new(std::ptr::from_ref(dep) as usize).expect("live DistEntry pointer");
-    // SAFETY: `dep` is live through the borrow while the descriptor takes its own reference.
-    unsafe { arinsal_term::dist_ext::DistEntryRef::retain(addr) }
+/// `struct dist_entry_`'s leading fields for a new entry.
+pub(super) fn dist_entry_head(sysname: arinsal_term::Atom) -> arinsal_term::DistEntryHead {
+    // SAFETY: the head becomes `DistEntry.head`, the first field of the `#[repr(C)]` entry,
+    // and is never moved out of it.
+    unsafe { arinsal_term::DistEntryHead::new(sysname) }
 }
 
-impl AsRef<DistEntry> for arinsal_term::dist_ext::DistEntryRef {
-    fn as_ref(&self) -> &DistEntry {
-        // SAFETY: the descriptor owns one erts reference, so the entry stays live.
-        unsafe { &*(self.addr().get() as *const DistEntry) }
-    }
+const _: () = assert!(std::mem::offset_of!(DistEntry, head) == 0);
+
+/// `DistEntry *` of the `edep->dep` external.c holds: the entry whose first field is `head`.
+pub(crate) fn dist_entry_of_head(head: &arinsal_term::DistEntryHead) -> &DistEntry {
+    // SAFETY: every `DistEntryHead` is the first field of a `#[repr(C)] DistEntry`
+    // (`dist_entry_head`), so the head's address is the entry's, live for the borrow.
+    unsafe { &*std::ptr::from_ref(head).cast::<DistEntry>() }
 }
 
 /// Access an entry while the caller's table lock or timer callback keeps its allocation live.
@@ -87,8 +88,9 @@ pub(super) fn with_dist_entry<R>(
     dep: *mut DistEntry,
     f: impl for<'a> FnOnce(&'a DistEntry) -> R,
 ) -> R {
-    // SAFETY: table lookups call this while holding `DIST_TABLE`; the delete callback calls it
-    // before it can remove the entry, while the hash table still owns the allocation.
+    // SAFETY: table lookups and the `erts_*_dist_entries` list walks call this while holding
+    // `erts_dist_table_rwmtx`; the delete callback calls it before it can remove the entry,
+    // while the hash table still owns the allocation.
     f(unsafe { &*dep })
 }
 
@@ -188,13 +190,10 @@ pub(crate) fn dist_entry_ref_from_addr(addr: usize) -> Option<DistEntryRef> {
     if addr == 0 {
         return None;
     }
-    let dep = addr as *mut DistEntry;
-    with_dist_entry(dep, |entry| {
-        if de_refc_inc_read(entry) == 1 {
-            de_refc_inc(entry);
-        }
-    });
-    Some(DistEntryRef(addr))
+    Some(with_dist_entry(
+        addr as *mut DistEntry,
+        DistEntryRef::from_live,
+    ))
 }
 
 /// `erts_find_or_insert_dist_entry(sysname)`: one owned `DistEntry` reference.
@@ -207,27 +206,44 @@ pub extern "Rust" fn erts_find_or_insert_dist_entry(sysname: u64) -> *mut c_void
     let dep = find_or_insert_dist_entry(sysname);
     dist_entry_into_raw(dep).cast()
 }
+const _: arinsal_term::raw::ErtsFindOrInsertDistEntryFn = erts_find_or_insert_dist_entry;
 
 /// `erts_deref_dist_entry`: release a reference owned by an `ErlNode` or external descriptor.
+///
+/// # Safety
+/// `dep` is a live `DistEntry` and the caller owns one reference to it, which this releases.
 #[unsafe(no_mangle)]
-pub extern "Rust" fn erts_deref_dist_entry(dep: *mut c_void) {
+pub unsafe extern "Rust" fn erts_deref_dist_entry(dep: *mut c_void) {
     drop(dist_entry_from_raw(dep.cast()));
 }
+const _: arinsal_term::raw::ErtsDerefDistEntryFn = erts_deref_dist_entry;
 
 /// `erts_ref_dist_entry`: retain a distribution entry.
+///
+/// # Safety
+/// `dep` is a live `DistEntry` the caller holds a reference to.
 // Port of erts/emulator/beam/erl_node_tables.c:110 (erts_ref_dist_entry), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "Rust" fn erts_ref_dist_entry(dep: *mut c_void) {
-    with_dist_entry(dep.cast(), |entry| {
-        if de_refc_inc_read(entry) == 1 {
-            de_refc_inc(entry);
-        }
-    });
+pub unsafe extern "Rust" fn erts_ref_dist_entry(dep: *mut c_void) {
+    // The caller keeps the reference it took as a raw `DistEntry *`.
+    std::mem::forget(with_dist_entry(dep.cast(), DistEntryRef::from_live));
+}
+const _: arinsal_term::raw::ErtsRefDistEntryFn = erts_ref_dist_entry;
+
+/// `erts_dist_table` and the `erts_*_dist_entries` lists with their counts, all protected by
+/// `erts_dist_table_rwmtx`.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_dist_table, erts_dist_table_rwmtx,
+// erts_{hidden,visible,pending,not_connected}_dist_entries, erts_no_of_*_dist_entries),
+// OTP-29.1.1.
+pub(crate) struct DistTables {
+    pub(super) hash: arinsal_term::Hash,
+    /// List heads, indexed by `DeList`; relaxed atomics written under the write lock.
+    heads: [std::sync::atomic::AtomicPtr<DistEntry>; 4],
+    /// `erts_no_of_*_dist_entries`, indexed by `DeList`.
+    counts: [isize; 4],
 }
 
-// Port of erts/emulator/beam/erl_node_tables.c (erts_dist_table, erts_dist_table_rwmtx),
-// OTP-29.1.1.
-struct DistTable(UnsafeCell<arinsal_term::Hash>);
+struct DistTable(UnsafeCell<DistTables>);
 
 // SAFETY: every access to the table holds ERTS_DIST_TABLE_RWMTX.
 unsafe impl Sync for DistTable {}
@@ -244,7 +260,11 @@ pub(super) fn init_dist_table() {
         ..Default::default()
     });
     assert!(ERTS_DIST_TABLE_RWMTX.set(lock).is_ok());
-    let table = arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, 11);
+    let table = DistTables {
+        hash: arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, 11),
+        heads: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+        counts: [0; 4],
+    };
     assert!(
         ERTS_DIST_TABLE
             .set(DistTable(UnsafeCell::new(table)))
@@ -260,7 +280,7 @@ fn erts_dist_table_rwmtx() -> Pin<&'static ErtsRwMtx> {
     )
 }
 
-fn erts_dist_table() -> *mut arinsal_term::Hash {
+fn erts_dist_table() -> *mut DistTables {
     ERTS_DIST_TABLE
         .get()
         .expect("erts_init_node_tables has run")
@@ -268,8 +288,64 @@ fn erts_dist_table() -> *mut arinsal_term::Hash {
         .get()
 }
 
+impl DistTables {
+    /// `erts_no_of_*_dist_entries`.
+    pub(crate) fn count(&self, list: DeList) -> isize {
+        self.counts[list as usize]
+    }
+
+    /// `for (dep = erts_*_dist_entries; dep; dep = dep->next)`.
+    pub(crate) fn walk(&self, list: DeList, mut visit: impl FnMut(&DistEntry)) {
+        let mut dep = self.heads[list as usize].load(Ordering::Relaxed);
+        // An entry on a list stays allocated until `dist_table_free` unlinks it under the
+        // write lock, which this `&self` borrow of a held guard excludes.
+        while !dep.is_null() {
+            dep = with_dist_entry(dep, |entry| {
+                visit(entry);
+                entry.next.load(Ordering::Relaxed)
+            });
+        }
+    }
+
+    /// Link `dep` in at the head of `list` (`dep->next = head; head->prev = dep; head = dep`).
+    pub(super) fn link(&mut self, list: DeList, dep: &DistEntry) {
+        let head = self.heads[list as usize].load(Ordering::Relaxed);
+        let ptr = std::ptr::from_ref(dep).cast_mut();
+        dep.prev.store(std::ptr::null_mut(), Ordering::Relaxed);
+        dep.next.store(head, Ordering::Relaxed);
+        if !head.is_null() {
+            with_dist_entry(head, |head| {
+                debug_assert!(head.prev.load(Ordering::Relaxed).is_null());
+                head.prev.store(ptr, Ordering::Relaxed);
+            });
+        }
+        self.heads[list as usize].store(ptr, Ordering::Relaxed);
+        self.counts[list as usize] += 1;
+    }
+
+    /// Unlink `dep` from `list`.
+    pub(super) fn unlink(&mut self, list: DeList, dep: &DistEntry) {
+        let next = dep.next.load(Ordering::Relaxed);
+        let prev = dep.prev.load(Ordering::Relaxed);
+        if prev.is_null() {
+            debug_assert_eq!(
+                self.heads[list as usize].load(Ordering::Relaxed),
+                std::ptr::from_ref(dep).cast_mut()
+            );
+            self.heads[list as usize].store(next, Ordering::Relaxed);
+        } else {
+            with_dist_entry(prev, |prev| prev.next.store(next, Ordering::Relaxed));
+        }
+        if !next.is_null() {
+            with_dist_entry(next, |next| next.prev.store(prev, Ordering::Relaxed));
+        }
+        debug_assert!(self.counts[list as usize] > 0);
+        self.counts[list as usize] -= 1;
+    }
+}
+
 /// `erts_dist_table` under the read lock of `erts_dist_table_rwmtx`.
-pub(super) struct DistTableRead {
+pub(crate) struct DistTableRead {
     _held: EthrRwMutexReadGuard<'static>,
 }
 
@@ -291,7 +367,7 @@ pub(super) fn dist_table_rwlock() -> DistTableWrite {
 }
 
 impl Deref for DistTableRead {
-    type Target = arinsal_term::Hash;
+    type Target = DistTables;
 
     fn deref(&self) -> &Self::Target {
         // SAFETY: the read lock excludes writers for the guard's lifetime.
@@ -300,7 +376,7 @@ impl Deref for DistTableRead {
 }
 
 impl Deref for DistTableWrite {
-    type Target = arinsal_term::Hash;
+    type Target = DistTables;
 
     fn deref(&self) -> &Self::Target {
         // SAFETY: the write lock excludes every other reader and writer.
@@ -363,5 +439,164 @@ impl DerefMut for NodesMonitorsLocked {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: `_held` and the exclusive guard borrow make this the only reference.
         unsafe { &mut *nodes_monitors() }
+    }
+}
+
+/// A `DistEntry` field behind one of its locks. The fields `rwmtx` protects live in one cell
+/// (`entry`), as does what `qlock` protects (`out_queue`). Inside `entry`, a field erts writes
+/// while holding only `erts_de_rlock(dep)` has its own cell: the connection has one
+/// controller (`dep->cid`: `opts`, `tmp_out_queue`, `finalized_out_queue`, the cache's
+/// `out_arr`) and one input handler (`sequences`, the cache's `in_arr`), and each touches
+/// only its own fields ([`DeOwned::with`]). Every other writer holds `erts_de_rwlock(dep)`.
+// Port of erts/emulator/beam/erl_node_tables.h (struct dist_entry_: rwmtx, qlock) and the
+// fields dist.c (dist_ctrl_set_opt_3, dist_ctrl_get_data_1, erts_dist_command,
+// erts_net_message) and external.c (erts_prepare_dist_ext) write under `erts_de_rlock`,
+// OTP-29.1.1.
+pub(crate) struct DeOwned<T>(UnsafeCell<T>);
+
+// SAFETY: a shared `DeOwned` is reached only through its lock's guards (`locked_*`) or, for
+// a field with a single owner, through `with` by that owner (type doc).
+unsafe impl<T: Send> Sync for DeOwned<T> {}
+
+impl<T> DeOwned<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    /// The field under `erts_de_rwlock(dep)`.
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    /// The field under `erts_de_rlock(dep)`, used by its owner: the connection's controller or
+    /// its input handler.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: erts' ownership rule for this field (type doc) makes the caller the only
+        // thread touching it while it holds the read lock; writers hold the write lock, which
+        // excludes the caller. The closure scope keeps the borrow from escaping.
+        f(unsafe { &mut *self.0.get() })
+    }
+
+    /// The cell's value for as long as `held`, a read guard of the lock protecting it, lives.
+    fn locked_shared<'a, G>(&'a self, held: G) -> Shared<'a, G, T> {
+        // SAFETY: `held` is the read guard of the cell's lock (callers below), which excludes
+        // every writer for `'a`.
+        let data = unsafe { &*self.0.get() };
+        Shared { _held: held, data }
+    }
+
+    /// The cell's value for as long as `held`, the exclusive guard of its lock, lives.
+    fn locked_exclusive<'a, G>(&'a self, held: G) -> Exclusive<'a, G, T> {
+        // SAFETY: `held` is the write or mutex guard of the cell's lock (callers below), which
+        // excludes every other access for `'a`.
+        let data = unsafe { &mut *self.0.get() };
+        Exclusive { _held: held, data }
+    }
+}
+
+impl<T: Default> Default for DeOwned<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> std::fmt::Debug for DeOwned<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeOwned(..)")
+    }
+}
+
+/// A locked cell's value under a read guard.
+pub(crate) struct Shared<'a, G, T> {
+    _held: G,
+    data: &'a T,
+}
+
+/// A locked cell's value under an exclusive guard.
+pub(crate) struct Exclusive<'a, G, T> {
+    _held: G,
+    data: &'a mut T,
+}
+
+impl<G, T> Deref for Shared<'_, G, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.data
+    }
+}
+
+impl<G, T> Deref for Exclusive<'_, G, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.data
+    }
+}
+
+impl<G, T> DerefMut for Exclusive<'_, G, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.data
+    }
+}
+
+/// `dep` with `erts_de_rlock` held.
+pub(crate) type DeReadLock<'a> = Shared<'a, EthrRwMutexReadGuard<'a>, super::NodeEntry>;
+/// `dep` with `erts_de_rwlock` held.
+pub(crate) type DeWriteLock<'a> = Exclusive<'a, EthrRwMutexWriteGuard<'a>, super::NodeEntry>;
+/// `dep` with `dep->qlock` held.
+pub(crate) type DeQLock<'a> = Exclusive<'a, EthrMutexGuard<'a>, super::DistOutQueue>;
+
+/// A lock field of a `DistEntry`, pinned where the entry lives.
+fn pinned<T>(lock: &T) -> Pin<&T> {
+    // SAFETY: a `DistEntry` is the inline payload of its magic binary and never moves, so
+    // neither do its lock fields.
+    unsafe { Pin::new_unchecked(lock) }
+}
+
+impl DistEntry {
+    /// `erts_de_rlock(dep)`.
+    // Port of erts/emulator/beam/dist.h (erts_de_rlock), OTP-29.1.1.
+    pub(crate) fn rlock(&self) -> DeReadLock<'_> {
+        self.entry.locked_shared(pinned(&self.rwmtx).read())
+    }
+
+    /// `erts_de_rwlock(dep)`.
+    // Port of erts/emulator/beam/dist.h (erts_de_rwlock), OTP-29.1.1.
+    pub(crate) fn rwlock(&self) -> DeWriteLock<'_> {
+        self.entry.locked_exclusive(pinned(&self.rwmtx).write())
+    }
+
+    /// `erts_mtx_lock(&dep->qlock)`.
+    pub(crate) fn qlock(&self) -> DeQLock<'_> {
+        self.out_queue.locked_exclusive(pinned(&self.qlock).lock())
+    }
+}
+
+impl DistEntry {
+    /// `dep->cache` and `dep->finalized_out_queue` as `erts_dist_command` reads them: without
+    /// `dep->rwmtx`, under the lock of the controlling port. Both change only under the write
+    /// lock at connection setup and teardown, which for a port controller run with the port
+    /// locked (`setnode_3`, `erts_do_net_exits`), so the port lock excludes those writers.
+    // Port of erts/emulator/beam/dist.c (erts_dist_command: dep->finalized_out_queue,
+    // erts_encode_ext_dist_header_finalize(ob, dep, ...)), OTP-29.1.1.
+    pub(crate) fn with_port_controller<R>(
+        &self,
+        f: impl FnOnce(
+            Option<&super::ErtsDistCache>,
+            &DeOwned<std::collections::VecDeque<arinsal_external::dist::ErtsDistOutputBuf>>,
+        ) -> R,
+    ) -> R {
+        let entry = self.entry.0.get();
+        // SAFETY: only the two fields are read, through raw place projections, and the port
+        // lock the caller holds excludes their writers (see above). `finalized_out_queue` is
+        // a `DeOwned` cell owned by the port controller.
+        let (cache, finalized_out_queue) = unsafe {
+            (
+                (*std::ptr::addr_of!((*entry).cache)).as_deref(),
+                &*std::ptr::addr_of!((*entry).finalized_out_queue),
+            )
+        };
+        f(cache, finalized_out_queue)
     }
 }

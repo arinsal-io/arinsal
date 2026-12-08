@@ -23,6 +23,12 @@ const CPD_MAX_SIZE: usize = std::mem::offset_of!(CarrierPoolLayout, max_size);
 const CPD_STATE: usize = std::mem::offset_of!(CarrierPoolLayout, state);
 const CPD_POOLED: usize = std::mem::offset_of!(CarrierPoolLayout, pooled_tree_node);
 const CPD_HOMECOMING: usize = std::mem::offset_of!(CarrierPoolLayout, homecoming);
+const CPD_ORIG_ALLCTR: usize = std::mem::offset_of!(CarrierPoolLayout, original_allocator);
+const CPD_ABANDON_LIMIT: usize = std::mem::offset_of!(CarrierPoolLayout, abandon_limit);
+const CPD_DISCARD_LIMIT: usize = std::mem::offset_of!(CarrierPoolLayout, discard_limit);
+const CPD_BLOCKS: usize = std::mem::offset_of!(CarrierPoolLayout, blocks);
+const CPD_BLOCKS_SIZE: usize = std::mem::offset_of!(CarrierPoolLayout, blocks_size);
+const CPD_TOTAL_BLOCKS_SIZE: usize = std::mem::offset_of!(CarrierPoolLayout, total_blocks_size);
 
 /// `HOMECOMING_MBC_BLK_HDR` (erl_alloc_util.h): the header of `crr->cpool.homecoming_dd.blk`,
 /// a combination no queued block has, so the origin tells a homecoming carrier from a block.
@@ -48,13 +54,18 @@ const MBC_WAS_POOLED: usize = 1;
 const MBC_WAS_TRAITOR: usize = 2;
 
 /// The `ErtsAlcCPoolData_t` sentinel of a pool: only its `next` / `prev` words are used, at the
-/// offsets they have in a carrier's `cpool` field.
+/// offsets they have in a carrier's `cpool` field; the rest pads it to a whole
+/// `ErtsAlcCPoolData_t`, as the C union holds one.
 #[repr(C)]
 struct Sentinel {
     homecoming: [usize; 2],
     next: AtomicUsize,
     prev: AtomicUsize,
+    rest: [u8; SENTINEL_REST],
 }
+
+/// Bytes of `ErtsAlcCPoolData_t` after `prev`.
+const SENTINEL_REST: usize = std::mem::size_of::<CarrierPoolLayout>() - CPD_PREV - WORD;
 
 const _: () = {
     assert!(std::mem::offset_of!(Sentinel, next) == CPD_NEXT);
@@ -79,19 +90,20 @@ pub(crate) struct CpoolStat {
 /// Port of `ErtsAlcCrrPool_t` (`firstfit_carrier_pools[cp]`) and the `stat` atomics of
 /// `Allctr_t.cpool`, erl_alloc_util.c, OTP-29.1.1.
 #[repr(C, align(64))]
-pub(crate) struct CarrierPool {
+pub struct CarrierPool {
     sentinel: Sentinel,
 }
 
 impl CarrierPool {
     /// An empty pool: the sentinel links to itself (`cpool_init` of
     /// `erts_alcu_init`).
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         let pool = Arc::new(Self {
             sentinel: Sentinel {
                 homecoming: [0; 2],
                 next: AtomicUsize::new(0),
                 prev: AtomicUsize::new(0),
+                rest: [0; SENTINEL_REST],
             },
         });
         let me = pool.sentinel_ref().addr();
@@ -103,29 +115,6 @@ impl CarrierPool {
     #[inline(always)]
     fn sentinel_ref(&self) -> CpoolRef {
         CpoolRef::of_sentinel(&self.sentinel)
-    }
-
-    /// Port of cpool_is_empty, erl_alloc_util.c, OTP-29.1.1.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        let me = self.sentinel_ref().addr();
-        self.sentinel.next.load(Ordering::Acquire) == me
-            && self.sentinel.prev.load(Ordering::Acquire) == me
-    }
-
-    /// Number of carriers in the pool, by a walk of the list (`cpool_dbg_is_in_pool` style).
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        let sentinel = self.sentinel_ref();
-        let mut cpdp = sentinel;
-        let mut n = 0;
-        loop {
-            cpdp = cpdp.link(cpool_aint2cpd(cpdp.word(CPD_NEXT).load(Ordering::Acquire)));
-            if cpdp == sentinel {
-                return n;
-            }
-            n += 1;
-        }
     }
 }
 
@@ -247,13 +236,7 @@ impl CarrierPool {
 /// Initialize a dummy blockscan cursor carrier's `cpool` fields and `allctr` word.
 // Port of erts/emulator/beam/erl_alloc_util.c:7454-7458 (`blockscan_dispatch`), OTP-29.1.1.
 pub(super) fn init_dummy_carrier(owner: usize, crr: CarrierRef) {
-    let base = crr.start() + CPOOL_BYTE;
-    crr.store(crr.start(), 0);
-    crr.store(base + CPD_HOMECOMING, HOMECOMING_MBC_BLK_HDR);
-    crr.store(crr.start() + CPOOL_ORIG_ALLCTR_BYTE, owner);
-    crr.store(base + CPD_THR_PRGR, THR_PRGR_INVALID);
-    crr.atomic(base + CPD_MAX_SIZE).store(0, Ordering::Relaxed);
-    crr.set_state(MBC_IS_HOME);
+    crate::raw::allctr_state(owner).cpool_init_carrier_data(crr);
     crr.allctr().store(
         crr_allctr_word(owner, CRR_ALCTR_FLG_BUSY) as usize,
         Ordering::Relaxed,
@@ -587,7 +570,7 @@ impl AllctrState {
     }
 
     /// Port of cpool_insert, erl_alloc_util.c, OTP-29.1.1.
-    fn cpool_insert(&mut self, crr: CarrierRef) {
+    fn cpool_insert(&self, crr: CarrierRef) {
         let pool = self.pool();
         let stat = crate::raw::allctr_cpool_stat(crr.orig_allctr());
         let (blocks, blocks_size) = crr.blocks_stat();
@@ -606,7 +589,7 @@ impl AllctrState {
     }
 
     /// Port of cpool_delete, erl_alloc_util.c, OTP-29.1.1.
-    fn cpool_delete(&mut self, prev_allctr: usize, crr: CarrierRef) {
+    fn cpool_delete(&self, prev_allctr: usize, crr: CarrierRef) {
         debug_assert_eq!(crr.orig_allctr(), prev_allctr);
         cpool_unlink(crr.cpd());
         let stat = crate::raw::allctr_cpool_stat(prev_allctr);
@@ -615,6 +598,41 @@ impl AllctrState {
         stat.no_blocks.fetch_sub(blocks, Ordering::Relaxed);
         stat.carriers_size.fetch_sub(crr.size(), Ordering::Relaxed);
         stat.no_carriers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// `cpool_insert(allctr, crr)` of `erts_alcu_test` op `0x021`.
+    pub(super) fn test_cpool_insert(&self, crr: CarrierRef) {
+        self.cpool_insert(crr);
+    }
+
+    /// `cpool_delete(allctr, allctr, crr)` of `erts_alcu_test` op `0x022`.
+    pub(super) fn test_cpool_delete(&self, crr: CarrierRef) {
+        self.cpool_delete(self.owner_address(), crr);
+    }
+
+    /// Whether the pool sentinel links only to itself.
+    // Port of erl_alloc_util.c (cpool_is_empty), OTP-29.1.1.
+    pub(super) fn cpool_is_empty(&self) -> bool {
+        let pool = self.pool();
+        let sentinel = pool.sentinel_ref().addr();
+        pool.sentinel.next.load(Ordering::Acquire) == sentinel
+            && pool.sentinel.prev.load(Ordering::Acquire) == sentinel
+    }
+
+    /// Whether `crr` is reached by following the pool list from the sentinel.
+    // Port of erl_alloc_util.c (cpool_dbg_is_in_pool), OTP-29.1.1.
+    pub(super) fn cpool_dbg_is_in_pool(&self, crr: CarrierRef) -> bool {
+        let sentinel = self.pool().sentinel_ref();
+        let mut node = sentinel;
+        loop {
+            node = sentinel.link(cpool_aint2cpd(cpool_read(node.word(CPD_NEXT))));
+            if node == sentinel {
+                return false;
+            }
+            if node.carrier(CPOOL_BYTE).start() == crr.start() {
+                return true;
+            }
+        }
     }
 
     /// `cpool_delete(allctr, allctr, crr)` of destroy_carrier for a BUSY pooled carrier.
@@ -827,7 +845,7 @@ impl AllctrState {
                         debug_assert_ne!(exp & CRR_ALCTR_FLG_HOMECOMING, 0);
                         crr.store(crr.pooled_node(), crr.max_size().load(Ordering::Relaxed));
                         self.aoff_add_pooled_mbc(crr);
-                        self.cpool_stat.skip_size.inc();
+                        inc_cc(&mut self.cpool_stat.skip_size);
                         break 'body;
                     } else if exp & CRR_ALCTR_FLG_BUSY != 0 {
                         // This must be our own carrier as part of a realloc call. Skip it to
@@ -835,7 +853,7 @@ impl AllctrState {
                         // by lookup.
                         debug_assert!(reinsert_crr.is_none());
                         reinsert_crr = Some(crr);
-                        self.cpool_stat.skip_busy.inc();
+                        inc_cc(&mut self.cpool_stat.skip_busy);
                         break 'body;
                     }
                     // Try to fetch it...
@@ -854,9 +872,9 @@ impl AllctrState {
                         return Some(crr);
                     }
                     exp = act;
-                    self.cpool_stat.skip_race.inc();
+                    inc_cc(&mut self.cpool_stat.skip_race);
                 } else {
-                    self.cpool_stat.skip_not_pooled.inc();
+                    inc_cc(&mut self.cpool_stat.skip_not_pooled);
                 }
                 // Not in pool anymore.
                 debug_assert_eq!(exp & CRR_ALCTR_FLG_BUSY, 0);
@@ -886,7 +904,7 @@ impl AllctrState {
             crr.set_state(MBC_WAS_TRAITOR);
             i -= 1;
             if i <= 0 {
-                self.cpool_stat.fail_pooled.inc();
+                inc_cc(&mut self.cpool_stat.fail_pooled);
                 return None;
             }
         }
@@ -906,7 +924,7 @@ impl AllctrState {
                 if cpdp == sentinel {
                     if seen_sentinel {
                         // We been here before. cpool_entrance must have been removed.
-                        self.cpool_stat.entrance_removed.inc();
+                        inc_cc(&mut self.cpool_stat.entrance_removed);
                         break;
                     }
                     seen_sentinel = true;
@@ -919,7 +937,7 @@ impl AllctrState {
                 let crr = cpdp.carrier(CPOOL_BYTE);
                 let exp = crr.allctr().load(Ordering::Acquire);
                 if cpdp.word(CPD_MAX_SIZE).load(Ordering::Relaxed) < size {
-                    self.cpool_stat.skip_size.inc();
+                    inc_cc(&mut self.cpool_stat.skip_size);
                 } else if exp & (CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_BUSY)
                     == CRR_ALCTR_FLG_IN_POOL
                 {
@@ -936,13 +954,13 @@ impl AllctrState {
                     }
                 }
                 if exp & CRR_ALCTR_FLG_BUSY != 0 {
-                    self.cpool_stat.skip_busy.inc();
+                    inc_cc(&mut self.cpool_stat.skip_busy);
                 } else {
-                    self.cpool_stat.skip_race.inc();
+                    inc_cc(&mut self.cpool_stat.skip_race);
                 }
                 i -= 1;
                 if i <= 0 {
-                    self.cpool_stat.fail_shared.inc();
+                    inc_cc(&mut self.cpool_stat.fail_shared);
                     return None;
                 }
                 if cpdp == cpool_entrance {
@@ -966,12 +984,12 @@ impl AllctrState {
             next = crr.prev();
             i -= 1;
             if i <= 0 {
-                self.cpool_stat.fail_pend_dealloc.inc();
+                inc_cc(&mut self.cpool_stat.fail_pend_dealloc);
                 return None;
             }
         }
         if i != MAX_FETCH_INSPECT {
-            self.cpool_stat.fail.inc();
+            inc_cc(&mut self.cpool_stat.fail);
         }
         None
     }
@@ -1176,12 +1194,31 @@ impl AllctrState {
 
     /// `crr->cpool` of a new multiblock carrier.
     ///
-    /// Port of cpool_init_carrier_data, erl_alloc_util.c, OTP-29.1.1 (the fields the zeroed
-    /// header does not already hold).
+    /// Initialize the `cpool` field of multiblock carrier `crr` for this instance as its origin.
+    // Port of erts/emulator/beam/erl_alloc_util.c (cpool_init_carrier_data), OTP-29.1.1.
     pub(super) fn cpool_init_carrier_data(&self, crr: CarrierRef) {
         let base = crr.start() + CPOOL_BYTE;
         crr.store(base + CPD_HOMECOMING, HOMECOMING_MBC_BLK_HDR);
+        crr.atomic(base + CPD_NEXT).store(0, Ordering::Relaxed);
+        crr.atomic(base + CPD_PREV).store(0, Ordering::Relaxed);
+        crr.store(base + CPD_ORIG_ALLCTR, self.owner_address());
         crr.store(base + CPD_THR_PRGR, THR_PRGR_INVALID);
+        crr.atomic(base + CPD_MAX_SIZE).store(0, Ordering::Relaxed);
+        for ix in 0..ALLOCATOR_COUNT {
+            crr.store(base + CPD_BLOCKS_SIZE + ix * WORD, 0);
+            crr.store(base + CPD_BLOCKS + ix * WORD, 0);
+        }
+        crr.store(base + CPD_TOTAL_BLOCKS_SIZE, 0);
+        let (abandon_limit, discard_limit) = if self.cpool_enabled() {
+            (
+                percent_limit(crr.size(), self.options.acul),
+                percent_limit(crr.size(), self.options.acful),
+            )
+        } else {
+            (0, 0)
+        };
+        crr.store(base + CPD_ABANDON_LIMIT, abandon_limit);
+        crr.store(base + CPD_DISCARD_LIMIT, discard_limit);
         crr.set_state(MBC_IS_HOME);
     }
 

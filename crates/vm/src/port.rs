@@ -544,13 +544,6 @@ impl Port {
         self.command_name().to_owned()
     }
 
-    /// The tcp socket of a `tcp_inet` port (`prt->drv_data`, the one copy kept with the driver
-    /// state) until `tcp_inet_stop`.
-    pub(crate) fn tcp_driver_data(&self) -> Option<Arc<crate::inet_drv::Sock>> {
-        self.native_data::<crate::inet_drv::Sock>()
-            .filter(|sock| !sock.stopped())
-    }
-
     /// The distribution entry this port is the controller of, if any
     /// (`erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`, read without the port lock).
     pub(crate) fn dist_entry(&self) -> Option<crate::node_tables::DistEntryRef> {
@@ -559,18 +552,26 @@ impl Port {
         )
     }
 
-    /// Bind (or with `None`, unbind) the distribution entry this port controls.
-    // Port of erts/emulator/beam/dist.c:5299 (setup_connection: erts_prtsd_set) and
+    /// `ERTS_PRTSD_CONN_ID`: the connection id of the channel this port controls.
+    pub(crate) fn dist_conn_id(&self) -> u32 {
+        self.prtsd_get(crate::drv::PRTSD_CONN_ID) as u32
+    }
+
+    /// Bind (or with `None`, unbind) the distribution entry this port controls, with the
+    /// connection id stored beside it.
+    // Port of erts/emulator/beam/dist.c:5299-5300 (setnode_3: erts_prtsd_set) and
     // io.c:3911-3917 (terminate_port), OTP-29.1.1.
     pub(crate) fn set_dist_entry(
         &self,
         dep: Option<crate::node_tables::DistEntryRef>,
+        conn_id: u32,
     ) -> Option<crate::node_tables::DistEntryRef> {
         // The slot owns one count of the entry it names.
         let new = dep.map_or(0, |dep| {
             crate::node_tables::raw::dist_entry_into_raw(dep) as usize
         });
         let old = self.prtsd_set(crate::drv::PRTSD_DIST_ENTRY, new);
+        self.prtsd_set(crate::drv::PRTSD_CONN_ID, conn_id as usize);
         (old != 0).then(|| {
             crate::node_tables::raw::dist_entry_from_raw(old as *mut crate::node_tables::DistEntry)
         })
@@ -1170,6 +1171,7 @@ pub(crate) fn open_sys_driver_port(
         let port_id = erts_port()
             .insert(handle.clone())
             .ok_or_else(|| VmError::Load(format!("cannot open the {name} port: system_limit")))?;
+        drv_port.create_port_state();
         crate::trace::port_opened(drv_port);
         let started = start(drv_port).and_then(|()| {
             drv_port
@@ -1216,6 +1218,7 @@ fn open_driver_port(
             crate::ddll::port_closed(&driver);
             return Term::atom(arinsal_term::atoms::SYSTEM_LIMIT);
         };
+        drv_port.create_port_state();
         crate::trace::port_opened(drv_port);
         // Port of io.c (erts_open_driver): the open trace follows publication and precedes start.
         if crate::trace::is_port_handle_traced_fl(drv_port, crate::trace::PORTS)
@@ -1756,7 +1759,7 @@ pub(crate) fn port_call(p: &mut crate::CP<'_>, port: Term, op: Term, data: Term)
     result.unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG))
 }
 
-const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
+pub(crate) const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
 
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3) and
 // io.c:4268 (erts_port_control) for a loaded driver.
@@ -2080,12 +2083,14 @@ pub(crate) fn erts_deliver_port_exit(
     let monitors = handle.monitors.with(handle, |monitors| monitors.drain());
     let lt_monitors = handle.lt_monitors.with(handle, |monitors| monitors.drain());
     release_port_name(handle);
-    if let Some(dep) = handle.set_dist_entry(None) {
-        crate::dist::erts_do_net_exits_ctrl(
-            &dep,
-            crate::natives::erts_debug::DistCid::Port(id),
-            modified_reason,
-        );
+    // io.c:3910-3920: a distribution port takes its connection down before its links fire.
+    if handle.port_state() & crate::drv::SFLG_DISTRIBUTION != 0 {
+        let dep = handle
+            .dist_entry()
+            .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
+        crate::dist::erts_do_net_exits_ctrl(&dep, modified_reason);
+        drop(handle.set_dist_entry(None, 0));
+        handle.set_distribution(false);
     }
     notify_links_monitors(handle, modified_reason, links, monitors, lt_monitors);
     if reason != Term::atom(arinsal_term::atoms::KILL) && drv.queue_size() != 0 {
@@ -2587,13 +2592,7 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
             memory += handle.linebuf_memory();
             bld_port_info_uint(heap.as_deref_mut(), words, memory)
         }
-        "queue_size" => {
-            let size = match handle.tcp_driver_data() {
-                Some(sock) => sock.out_queue_size(),
-                None => drv.queue_size(),
-            };
-            bld_port_info_uint(heap.as_deref_mut(), words, size as u64)
-        }
+        "queue_size" => bld_port_info_uint(heap.as_deref_mut(), words, drv.queue_size() as u64),
         "locking" => crate::atom_cache::put(
             if drv.driver().flags() & ERL_DRV_FLAG_USE_PORT_LOCKING != 0 {
                 "port_level"

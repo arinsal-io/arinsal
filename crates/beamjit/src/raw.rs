@@ -77,7 +77,7 @@ pub(crate) fn emit_with_file<R>(
 mod bif {
     use arinsal_beamops::BifImport;
     use arinsal_spec::erl_bif_table::{BIF_SEND_2, BIF_SIZE, Bif, BifEntry, bif_trap_exports__};
-    use arinsal_term::{Atom, ExportEntry, NativeAbi};
+    use arinsal_term::{Atom, ExportEntry};
     use std::num::NonZeroUsize;
 
     // SAFETY: the VM defines these symbols with the same types and initializes the hidden
@@ -87,10 +87,21 @@ mod bif {
         static bif_table: [BifEntry; BIF_SIZE];
     }
 
+    // Types of the declarations above, checked against the same alias at each definition so
+    // a mismatch fails the build instead of linking a wrong Rust ABI.
+    /// Signature of `erts_active_export_entry`.
+    pub type ErtsActiveExportEntryFn = fn((Atom, Atom, u32)) -> Option<&'static ExportEntry>;
+    /// Type of `bif_table`.
+    pub type BifTable = [BifEntry; BIF_SIZE];
+
+    const _: ErtsActiveExportEntryFn = erts_active_export_entry;
+    const _: fn() -> *const BifTable = || &raw const bif_table;
+
     // SAFETY: the bif.c port defines send_2 with the same ABI. Emitters take its address.
     unsafe extern "C" {
-        safe fn send_2(c_p: *mut NativeAbi, reg: *mut u64, i: u64) -> u64;
+        safe fn send_2(c_p: *mut arinsal_beamasm::ProcessHeader, reg: *mut u64, i: u64) -> u64;
     }
+    const _: arinsal_beamasm::common::beam_jit_common_hpp::Send2Fn = send_2;
 
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (emit_call_bif_mfa), OTP-29.1.1.
     pub(crate) fn bif_mfa(module: u32, function: u32, arity: u32) -> Result<usize, String> {
@@ -120,19 +131,31 @@ mod bif {
     }
 }
 
+pub use bif::{BifTable, ErtsActiveExportEntryFn};
 pub(crate) use bif::{active_bif_import, bif_mfa, send_target};
 
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1. The module
 // assembler embeds the addresses of these runtime functions.
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
-    pub(crate) fn erts_pd_hash_get(c_p: *mut arinsal_beamasm::ProcessHeader, key: u64) -> u64;
-    pub(crate) fn raw_raise(
+    pub(crate) safe fn erts_pd_hash_get(c_p: *mut arinsal_beamasm::ProcessHeader, key: u64) -> u64;
+    pub(crate) safe fn raw_raise(
         trace: u64,
         class: u64,
         value: u64,
         c_p: *mut arinsal_beamasm::ProcessHeader,
     ) -> i32;
-    pub(crate) fn build_stacktrace(c_p: *mut arinsal_beamasm::ProcessHeader, trace: u64) -> u64;
-    pub(crate) fn big_to_double(term: u64, result: *mut f64) -> i32;
+    pub(crate) safe fn build_stacktrace(
+        c_p: *mut arinsal_beamasm::ProcessHeader,
+        trace: u64,
+    ) -> u64;
+    pub(crate) safe fn big_to_double(term: u64, result: *mut f64) -> i32;
 }
+#[cfg(target_arch = "aarch64")]
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPdHashGetFn = erts_pd_hash_get;
+#[cfg(target_arch = "aarch64")]
+const _: arinsal_beamasm::common::beam_jit_common_hpp::RawRaiseFn = raw_raise;
+#[cfg(target_arch = "aarch64")]
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BuildStacktraceFn = build_stacktrace;
+#[cfg(target_arch = "aarch64")]
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BigToDoubleFn = big_to_double;

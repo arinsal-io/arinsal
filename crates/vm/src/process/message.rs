@@ -208,22 +208,6 @@ impl Message {
         mp
     }
 
-    /// A node for a message built directly in its own inline heap fragment: the driver's
-    /// `erts_factory_message_create` takes `erts_alloc_message_heap(need)`, builds the term
-    /// there and keeps the combined node. `build` returns the term, or `None` when it cannot.
-    // Port of erts/emulator/beam/erl_message.c (erts_factory_message_create, erts_alloc_message_heap)
-    // and io.c (driver_deliver_term), OTP-29.1.1.
-    pub(crate) fn node_built(
-        words: usize,
-        build: impl FnOnce(&mut arinsal_term::message::FragmentMut<'_>) -> Option<(Pid, Term)>,
-    ) -> Option<(Pid, MessageNode)> {
-        let mut node = crate::erts_alloc_message(words);
-        let (to, term) = build(&mut node.heap_fragment()?)?;
-        node.set_from(to.into());
-        node.message_words_mut().term = term;
-        Some((to, node))
-    }
-
     /// Build and queue a message for the receiver found by the caller's process lookup.
     // Port of erts/emulator/beam/erl_process.h (erts_alloc_message_heap) and
     // erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
@@ -541,10 +525,10 @@ pub(crate) fn make_dist_message_node(
             mp
         }
         // Un-fragmented message, the token and the dist ext in the message's own fragment.
-        crate::dist::DistInput::Stack(mut edep) => MessageNode::new_dist_message(
+        crate::dist::DistInput::Stack(_, edep) => MessageNode::new_dist_message(
             node,
             token,
-            crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
+            arinsal_external::external_dist::erts_make_dist_ext_copy(&edep),
         ),
     }
 }
@@ -594,7 +578,7 @@ fn decode_dist_ext_buffer<R>(
     extra: usize,
     wrap: impl FnOnce(&mut MessageHeapBuilder<'_>, Term) -> R,
 ) -> Option<(Term, R, arinsal_term::message::NodeFragment)> {
-    use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
+    use arinsal_external::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let need = if edep.heap_size >= 0 {
         edep.heap_size
     } else {

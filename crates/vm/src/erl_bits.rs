@@ -19,6 +19,7 @@ pub extern "C" fn erts_bs_init_writable(header: *mut ProcessHeader, size: u64) -
     p.ensure_objv(8, &mut []);
     crate::native_hooks::raw(arinsal_bits::init_writable_with_size(size, p.heap_mut()))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsInitWritableFn = erts_bs_init_writable;
 
 /// Extracts an integer from a live native match context.
 // Port of erts/emulator/beam/erl_bits.c:170-347 (erts_bs_get_integer_2), OTP-29.1.1.
@@ -43,6 +44,7 @@ pub extern "C" fn erts_bs_get_integer_2(
     let p = &mut crate::CP::bif_p(header);
     get_integer_inner(p, context, num_bits, flags)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetInteger2Fn = erts_bs_get_integer_2;
 
 /// Extracts a bitstring slice and advances the match context after allocation.
 // Port of erts/emulator/beam/erl_bits.c:401-427 (erts_bs_get_binary_2), OTP-29.1.1.
@@ -65,6 +67,7 @@ pub extern "C" fn erts_bs_get_binary_2(
         Ok(None) | Err(_) => crate::native_hooks::raw(Term::NON_VALUE),
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetBinary2Fn = erts_bs_get_binary_2;
 
 /// Extracts a floating-point field from a live native match context.
 // Port of erts/emulator/beam/erl_bits.c:550-609 (erts_bs_get_float_2), OTP-29.1.1.
@@ -92,6 +95,7 @@ pub extern "C" fn erts_bs_get_float_2(
     };
     crate::native_hooks::raw(term)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetFloat2Fn = erts_bs_get_float_2;
 
 /// Extracts one UTF-8 scalar from a live native match context.
 // Port of erts/emulator/beam/erl_bits.c:2129-2221 (erts_bs_get_utf8), OTP-29.1.1.
@@ -105,6 +109,7 @@ pub extern "C" fn erts_bs_get_utf8(sub_bits: *mut u64) -> u64 {
         .map(crate::native_hooks::raw)
         .unwrap_or_else(|| crate::native_hooks::raw(Term::NON_VALUE))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetUtf8Fn = erts_bs_get_utf8;
 
 /// Extracts one UTF-16 scalar from a live native match context.
 // Port of erts/emulator/beam/erl_bits.c:2224-2290 (erts_bs_get_utf16), OTP-29.1.1.
@@ -118,6 +123,7 @@ pub extern "C" fn erts_bs_get_utf16(sub_bits: *mut u64, flags: u64) -> u64 {
         .map(crate::native_hooks::raw)
         .unwrap_or_else(|| crate::native_hooks::raw(Term::NON_VALUE))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsGetUtf16Fn = erts_bs_get_utf16;
 
 /// Integer extraction after the C ABI entry has entered the process.
 // Port of erts/emulator/beam/erl_bits.c:170-347 (erts_bs_get_integer_2), OTP-29.1.1.
@@ -183,3 +189,5 @@ pub extern "C" fn beam_jit_bs_get_integer(
     }
     get_integer_inner(p, context, size as u64, flags as u32)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsGetIntegerFn =
+    beam_jit_bs_get_integer;

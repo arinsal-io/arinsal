@@ -93,6 +93,7 @@ pub extern "C" fn erts_mixed_plus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64)
     );
     mixed_plus(p, arg1, arg2)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedPlusFn = erts_mixed_plus;
 
 /// `Eterm erts_mixed_minus(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:571-715 (erts_mixed_minus), OTP-29.1.1.
@@ -107,6 +108,7 @@ pub extern "C" fn erts_mixed_minus(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
         arinsal_arith::sub(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedMinusFn = erts_mixed_minus;
 
 /// `Eterm erts_mixed_times(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:716-918 (erts_mixed_times), OTP-29.1.1.
@@ -133,6 +135,7 @@ pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedTimesFn = erts_mixed_times;
 
 /// `Eterm erts_mixed_div(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:1015-1170 (erts_mixed_div), OTP-29.1.1.
@@ -147,6 +150,7 @@ pub extern "C" fn erts_mixed_div(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) 
         arinsal_arith::fdiv(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMixedDivFn = erts_mixed_div;
 
 /// `int erts_int_div_rem(Process *, Eterm, Eterm, Eterm *, Eterm *)`.
 // Port of erts/emulator/beam/erl_arith.c:1172-1249 (erts_int_div_rem), OTP-29.1.1.
@@ -182,6 +186,7 @@ pub extern "C" fn erts_int_div_rem(
         }
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsIntDivRemFn = erts_int_div_rem;
 
 /// `Eterm erts_band(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:1252-1278 (erts_band), OTP-29.1.1.
@@ -196,6 +201,7 @@ pub extern "C" fn erts_band(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u6
         arinsal_arith::band(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBandFn = erts_band;
 
 /// `Eterm erts_bor(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:1280-1306 (erts_bor), OTP-29.1.1.
@@ -210,6 +216,7 @@ pub extern "C" fn erts_bor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
         arinsal_arith::bor(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBorFn = erts_bor;
 
 /// `Eterm erts_bxor(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:1308-1337 (erts_bxor), OTP-29.1.1.
@@ -224,6 +231,7 @@ pub extern "C" fn erts_bxor(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u6
         arinsal_arith::bxor(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBxorFn = erts_bxor;
 
 /// `Eterm erts_bnot(Process *, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:1339-1355 (erts_bnot), OTP-29.1.1.
@@ -233,6 +241,7 @@ pub extern "C" fn erts_bnot(c_p: *mut ProcessHeader, arg: u64) -> u64 {
     let arg = crate::native_hooks::from_raw(arg);
     arithmetic(p, "bnot", &[arg], |heap| arinsal_arith::bnot(arg, heap))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBnotFn = erts_bnot;
 
 /// `Eterm erts_bsl(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:311-313 (erts_bsl), OTP-29.1.1.
@@ -247,6 +256,7 @@ pub extern "C" fn erts_bsl(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
         arinsal_arith::bsl(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBslFn = erts_bsl;
 
 /// `Eterm erts_bsr(Process *, Eterm, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:315-317 (erts_bsr), OTP-29.1.1.
@@ -261,6 +271,7 @@ pub extern "C" fn erts_bsr(c_p: *mut ProcessHeader, arg1: u64, arg2: u64) -> u64
         arinsal_arith::bsr(arg1, arg2, heap)
     })
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsrFn = erts_bsr;
 
 /// `Eterm erts_unary_minus(Process *, Eterm)`.
 // Port of erts/emulator/beam/erl_arith.c:318-338 (erts_unary_minus), OTP-29.1.1.
@@ -270,6 +281,7 @@ pub extern "C" fn erts_unary_minus(c_p: *mut ProcessHeader, arg: u64) -> u64 {
     let arg = crate::native_hooks::from_raw(arg);
     arithmetic(p, "-", &[arg], |heap| arinsal_arith::neg(arg, heap))
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsUnaryMinusFn = erts_unary_minus;
 
 /// `Eterm erts_mul_add(Process *, Eterm, Eterm, Eterm, Eterm *)`.
 // Port of erts/emulator/beam/erl_arith.c:919-1013 (erts_mul_add), OTP-29.1.1.
@@ -301,6 +313,7 @@ pub extern "C" fn erts_mul_add(
     }
     erts_mixed_plus(c_p, product, arg3.tagged_word())
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMulAddFn = erts_mul_add;
 
 #[cfg(test)]
 mod tests {

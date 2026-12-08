@@ -505,31 +505,3 @@ pub(crate) fn mul_add_into(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Digits, i_sqr};
-    use num_bigint::{BigInt, Sign};
-
-    #[test]
-    fn square_matches_bigint_for_dense_and_sparse_digits() {
-        let cases = [
-            vec![u64::MAX],
-            vec![u64::MAX; 2],
-            vec![u64::MAX; 3],
-            vec![u64::MAX; 4],
-            vec![0, 0, 0, 0xff],
-        ];
-        for digits in cases {
-            let bytes = digits
-                .iter()
-                .flat_map(|digit| digit.to_le_bytes())
-                .collect::<Vec<_>>();
-            let input = BigInt::from_bytes_le(Sign::Plus, &bytes);
-            let expected = (input.clone() * input).to_u64_digits().1;
-            let mut output = [u64::MAX; 16];
-            let size = i_sqr(Digits::from_slice(&digits), output.as_mut_ptr());
-            similar_asserts::assert_eq!(&output[..size], expected.as_slice());
-        }
-    }
-}

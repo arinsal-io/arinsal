@@ -802,22 +802,3 @@ impl<T, const N: usize> Drop for WStack<T, N> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::WStack;
-
-    #[test]
-    fn cursor_tracks_frames_across_growth_and_parent_steps() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut stack = WStack::<usize, 1>::new();
-        stack.push(10);
-        let mut cursor = stack.cursor_at(0);
-        cursor.push(20);
-        assert_eq!(*cursor.top_mut(), 20);
-        cursor.retreat();
-        assert_eq!(*cursor.top_mut(), 10);
-        cursor.advance();
-        assert_eq!(*cursor.top_mut(), 20);
-    }
-}

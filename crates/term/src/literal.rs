@@ -61,7 +61,7 @@ impl LiteralAreaOwner {
         let base = erts_alloc_fnf(ErtsAlcType::LITERAL, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::LITERAL, bytes));
         let chunk = initialize_chunk(base, words, bytes);
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::note_stable_range(chunk.as_ptr() as usize, words * size_of::<u64>());
         Self::from_chunk(chunk, words, 0)
     }
@@ -133,7 +133,7 @@ impl ErtsLiteralArea {
 impl Drop for LiteralAreaOwner {
     fn drop(&mut self) {
         crate::gc::release_off_heap_chain(self.off_heap());
-        #[cfg(any(feature = "validate-terms", debug_assertions, test))]
+        #[cfg(any(feature = "validate-terms", debug_assertions))]
         crate::validate::forget_stable_range(self.range().0);
         erts_free(
             ErtsAlcType::LITERAL,
@@ -177,7 +177,7 @@ fn initialize_chunk(base: NonNull<u8>, words: usize, bytes: usize) -> LiteralChu
 // Mirrors `erts_literals_start` and `erts_literals_size` in erl_alloc.h (OTP-29.1.1): a
 // collection reads the globals once and tests every pointer against them.
 #[inline(always)]
-pub(crate) fn literal_area() -> (usize, usize) {
+pub fn literal_area() -> (usize, usize) {
     let (start, size) = literals_range();
     (start, start + size)
 }
@@ -199,7 +199,7 @@ pub(crate) fn is_literal_pointer(ptr: *const u64) -> bool {
 // Port of erts/emulator/beam/erl_alloc.h:337 (`erts_is_in_literal_range`) and
 // global.h:1572 (`erts_is_literal`), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn is_literal_address(address: usize) -> bool {
+pub fn is_literal_address(address: usize) -> bool {
     precise(address)
 }
 
@@ -269,36 +269,4 @@ impl LiteralAreas {
 pub fn copy_literal_areas() -> LiteralAreas {
     let (start, bytes) = crate::raw::copy_literal_area();
     LiteralAreas { start, bytes }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::HeapAlloc;
-
-    #[test]
-    fn literal_chunks_share_the_reserved_range_and_keep_purge_tracking() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
-        let mut heap = crate::VecHeap::new_literal();
-        let first = heap.alloc(1024).unwrap() as usize;
-        heap.alloc(1025).unwrap();
-
-        let (space_start, space_end) = literal_area();
-        let ranges = heap.pointer_ranges();
-        assert_eq!(ranges.len(), 2);
-        for &(start, end) in &ranges {
-            assert!(start >= space_start && end <= space_end);
-            assert!(is_literal_address(start));
-            assert!(is_literal_address(end - 1));
-        }
-        assert!(LiteralAreas::empty().keeps(first as u64));
-
-        let literals = LiteralAreas::from_purge_range(ranges.first().copied());
-        assert!(!literals.keeps(first as u64));
-        assert!(LiteralAreas::empty().keeps(first as u64));
-
-        drop(heap);
-        assert!(is_literal_address(first));
-        assert!(LiteralAreas::empty().is_literal(first as u64));
-    }
 }

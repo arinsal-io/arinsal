@@ -9,7 +9,7 @@
 //! monitor by name), the target half in the monitored process' monitor tree, and both share
 //! the external watcher, the remote reference and the connection.
 
-use super::elink::{connection_of_handle, dsig_prepare_no_proc};
+use super::elink::dsig_prepare_no_proc;
 use super::{
     DsigPrep, DsigSendRes, DspLock, ErtsDSigSendContext, dsig_send_ctl, erts_dsig_prepare,
     erts_dsig_send, local_pid_term,
@@ -41,13 +41,13 @@ fn watched_process(watched: Term) -> Option<(Option<Pid>, Term)> {
 /// process; a process that is not there gets a `noproc` `DOP_MONITOR_P_EXIT` back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_MONITOR_P), OTP-29.1.1.
 pub(super) fn incoming_monitor(
-    handle: u64,
+    mld: &crate::natives::external_dist::EdepMld,
     remote: Term,
     watched: Term,
     reference: Term,
 ) -> Option<()> {
     let (pid, name) = watched_process(watched)?;
-    let (_node, connection_id, mld) = connection_of_handle(handle)?;
+    let connection_id = mld.connection_id;
     if let Some(pid) = pid {
         let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
             node_type::MONITOR_DIST_PROC,
@@ -103,12 +103,11 @@ pub(super) fn incoming_monitor(
 /// of this node is ignored, a name takes the origin half out of `mld->orig_name_monitors`.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_DEMONITOR_P), OTP-29.1.1.
 pub(super) fn incoming_demonitor(
-    handle: u64,
+    mld: &crate::natives::external_dist::EdepMld,
     remote: Term,
     watched: Term,
     reference: Term,
 ) -> Option<()> {
-    let (_node, _connection_id, mld) = connection_of_handle(handle)?;
     if let Some(pid) = watched.as_pid_data() {
         let payload = Signal::DistDemonitor(Term::NON_VALUE);
         let words = arinsal_term::size_object(reference);
@@ -461,46 +460,107 @@ pub(crate) fn release_origin(origin: ProcessMonitor) -> bool {
     }
 }
 
-/// `demonitor` of a monitor of a remote process, and its exit-time variant
-/// `erts_proc_exit_dist_demonitor`: the target half leaves the connection and the remote
-/// node gets `DOP_DEMONITOR_P` over the connection the monitor was made on.
-// Port of erts/emulator/beam/bif.c (demonitor, ERTS_MON_TYPE_DIST_PROC) and
-// erl_process.c (erts_proc_exit_handle_monitor, origin ERTS_MON_TYPE_DIST_PROC), OTP-29.1.1.
-pub(crate) fn demonitor_remote(watcher: Pid, origin: ProcessMonitor) {
-    // bif.c demonitor: erts_monitor_dist_delete(&mdp->u.target), erts_dsig_send_demonitor
-    // with `mdp->ref` from the monitor's heap, then erts_monitor_release.
-    let dist = origin
-        .view()
-        .info()
-        .dist_target()
-        .map(|target| target.dist().clone());
-    let target_half = dist
-        .as_ref()
-        .and_then(|dist| dist.monitor_delete_other(&origin));
+/// What bif.c `demonitor` returns for a monitor: `am_false`, `am_true` or `am_yield` (the
+/// caller suspended on a busy connection).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DemonitorRes {
+    False,
+    True,
+    Yield,
+}
+
+/// The `ERTS_MON_TYPE_DIST_PROC` case of bif.c `demonitor`: the entry of the monitored pid
+/// (or, for a monitor by name, the connected entry of its node) is prepared with the
+/// process (`ERTS_DSP_RLOCK`, may suspend, no trap, no connect); the target half leaves the
+/// connection under the entry lock (`erts_monitor_dist_delete(&mdp->u.target)`), then
+/// `DOP_DEMONITOR_P` is sent, which may suspend the caller on a busy entry (`am_yield`).
+// Port of erts/emulator/beam/bif.c (demonitor, ERTS_MON_TYPE_DIST_PROC), OTP-29.1.1.
+pub(crate) fn demonitor_dist_proc(p: &mut crate::CP<'_>, origin: ProcessMonitor) -> DemonitorRes {
     let view = origin.view();
     let info = view.info();
-    if let Some(target) = info.dist_target() {
-        let mut ctx = ErtsDSigSendContext::default();
-        if dsig_prepare_no_proc(
-            &mut ctx,
-            target.dist().nodename,
-            target.dist().connection_id,
-            true,
-        ) {
-            let code = erts_dsig_send_demonitor(
-                &mut ctx,
-                None,
-                local_pid_term(watcher),
-                watched_remote(target),
-                target.reference_term(),
-            );
-            debug_assert_eq!(code, DsigSendRes::Ok);
+    let to = info.target();
+    let dep = match crate::node_tables::external_dist_entry(to) {
+        Some(dep) => Some(dep),
+        // Monitoring a name at node `to`: erts_sysname_to_connected_dist_entry.
+        None => to
+            .as_atom()
+            .and_then(crate::node_tables::find_dist_entry)
+            .filter(|dep| dep.is_this() || dep.cid() != Term::NIL),
+    };
+    let Some(dep) = dep.filter(|dep| !dep.is_this()) else {
+        drop(origin);
+        return DemonitorRes::False;
+    };
+    let watched = watched_remote(info);
+    let reference = info.reference_term();
+    let watcher = local_pid_term(p.process().pid());
+    let mut ctx = ErtsDSigSendContext::default();
+    let (code, entry) = erts_dsig_prepare(
+        &mut ctx,
+        &dep,
+        Some(&mut *p),
+        DspLock::RLock,
+        false,
+        true,
+        false,
+    );
+    let target_half = info
+        .dist_target()
+        .map(|target| target.dist().clone())
+        .and_then(|dist| dist.monitor_delete_other(&origin));
+    let code = match code {
+        // The node can go down just before the call to demonitor.
+        DsigPrep::NotAlive | DsigPrep::NotConnected => DsigSendRes::Ok,
+        DsigPrep::Pending | DsigPrep::Connected => {
+            drop(entry);
+            // Soft (no force) send; yield if necessary.
+            erts_dsig_send_demonitor(&mut ctx, Some(p), watcher, watched, reference)
         }
-    }
+        DsigPrep::WouldSuspend => unreachable!("demonitor prepares with no_suspend = 0"),
+    };
     match target_half {
         Some(target) => ProcessMonitor::release_both(origin, target),
         None => drop(origin),
     }
+    if code == DsigSendRes::Yield {
+        DemonitorRes::Yield
+    } else {
+        DemonitorRes::True
+    }
+}
+
+/// `erts_proc_exit_dist_demonitor(c_p, dep, dist->connection_id, mdp->ref, watched)`, then
+/// `erts_monitor_dist_delete(&mdp->u.target)` and the release of the monitor: the origin half
+/// of a monitor of a remote process leaves an exiting process (or an `ERTS_ML_STATE_ALIAS_ONCE`
+/// alias that got its message); `DOP_DEMONITOR_P` goes without a process, only over the
+/// connection the monitor was made on.
+// Port of erts/emulator/beam/erl_process.c (erts_proc_exit_dist_demonitor,
+// erts_proc_exit_handle_monitor origin ERTS_MON_TYPE_DIST_PROC) and erl_proc_sig_queue.c
+// (handle_alias_message, ERTS_MON_TYPE_DIST_PROC), OTP-29.1.1.
+pub(crate) fn erts_proc_exit_dist_demonitor(watcher: Pid, origin: ProcessMonitor) {
+    {
+        let view = origin.view();
+        let info = view.info();
+        if let Some(target) = info.dist_target() {
+            let mut ctx = ErtsDSigSendContext::default();
+            if dsig_prepare_no_proc(
+                &mut ctx,
+                target.dist().nodename,
+                target.dist().connection_id,
+                true,
+            ) {
+                let code = erts_dsig_send_demonitor(
+                    &mut ctx,
+                    None,
+                    local_pid_term(watcher),
+                    watched_remote(target),
+                    target.reference_term(),
+                );
+                debug_assert_eq!(code, DsigSendRes::Ok);
+            }
+        }
+    }
+    release_origin(origin);
 }
 
 /// The monitored object of a DOWN or `process_info(monitors)` entry of a monitor of a remote

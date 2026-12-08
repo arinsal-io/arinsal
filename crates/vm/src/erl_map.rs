@@ -43,6 +43,7 @@ pub extern "C" fn erts_maps_update(
         0
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsUpdateFn = erts_maps_update;
 
 /// Inserts or replaces one key in a map.
 // Port of erts/emulator/beam/erl_map.c:2105-2232 (erts_maps_put), OTP-29.1.1.
@@ -56,3 +57,4 @@ pub extern "C" fn erts_maps_put(c_p: *mut ProcessHeader, key: u64, value: u64, m
         Err(error) => crate::beam_common::set_map_error(p, error),
     }
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMapsPutFn = erts_maps_put;

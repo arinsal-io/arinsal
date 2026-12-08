@@ -173,10 +173,18 @@ pub(crate) fn erts_init_trace() {
 // Port of erts/emulator/beam/erl_trace.c (init_sys_msg_dispatcher), OTP-29.1.1.
 fn init_sys_msg_dispatcher() {
     SYS_MESSAGE_QUEUE.init();
-    std::thread::Builder::new()
-        .name("erts_smsg_disp".into())
-        .spawn(|| sys_msg_dispatcher_func(&SYS_MESSAGE_QUEUE))
-        .expect("system message dispatcher thread");
+    let thr_opts = arinsal_alloc::ethread::EthrThrOpts {
+        detached: true,
+        name: Some(c"erts_smsg_disp"),
+        ..Default::default()
+    };
+    let mut sys_msg_dispatcher_tid: arinsal_alloc::ethread::ErtsTid = 0;
+    arinsal_alloc::ethread::erts_thr_create(
+        &mut sys_msg_dispatcher_tid,
+        sys_msg_dispatcher_func,
+        std::ptr::null_mut(),
+        Some(&thr_opts),
+    );
 }
 
 /// `msg` and `bp` of an `ErtsSysMsgQ`: the term and the message buffer it was built in.
@@ -283,7 +291,8 @@ pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: SysMsg) {
 }
 
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
-fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue) {
+extern "C" fn sys_msg_dispatcher_func(_unused: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    let smq: &'static SysMessageQueue = &SYS_MESSAGE_QUEUE;
     use crate::{
         erts_thr_progress_active, erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
         erts_thr_progress_update,
@@ -368,7 +377,7 @@ fn dispatch(smqp: &mut SysMsgQ) {
     } else if receiver == Term::atom(atoms::UNDEFINED) {
     } else if !receiver.is_port()
         || crate::port::erts_port()
-            .id2port_sflgs(receiver, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+            .id2port_sflgs(receiver, crate::drv::SFLGS_INVALID_TRACER_LOOKUP, |port| {
                 write_sys_msg_to_port(port, smqp.term);
             })
             .is_none()

@@ -9,8 +9,8 @@ use std::ffi::{CStr, c_char};
 
 mod raw;
 pub(crate) use raw::{
-    iovec_advance_first, iovec_as_erts, iovec_first_payload, iovec_segments, iovec_send_slice,
-    iovec_with_header, with_dist_iovec,
+    iovec_advance_first, iovec_first_payload, iovec_segments, iovec_send_slice, iovec_with_header,
+    with_dist_iovec,
 };
 
 /// `len` elements at `ptr`; NULL or zero length is empty.

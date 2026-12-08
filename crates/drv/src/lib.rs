@@ -7,14 +7,6 @@
 #[cfg(test)]
 use arinsal_vm as _;
 
-#[cfg(test)]
-fn start_test_allocators() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        arinsal_alloc::typed::configure(1, 0).expect("start emulator allocators");
-    });
-}
-
 pub mod erl_drv_thread;
 pub mod erl_io_queue;
 pub mod misc_aux_work;

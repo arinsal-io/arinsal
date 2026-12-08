@@ -332,7 +332,9 @@ impl PtabIdRing {
         self.slot(dix).swap(value as usize as *mut (), ordering) as usize as u64
     }
 
-    fn load_ring_word(&self, dix: u32, ordering: Ordering) -> u64 {
+    /// `erts_atomic_read(&ptab->r.o.free_id_data[dix])` (erl_ptab.h `ErtsPTab`): the free
+    /// identifier ring entry `dix`.
+    pub fn load_ring_word(&self, dix: u32, ordering: Ordering) -> u64 {
         self.slot(dix).load(ordering) as usize as u64
     }
 
@@ -591,140 +593,5 @@ impl PtabIdRing {
         }
         let id_ix = self.aid_ix.load(Ordering::Relaxed).wrapping_add(1);
         self.load_ring_word(self.layout.ix_to_free_id_data_ix(id_ix), Ordering::Relaxed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use similar_asserts::assert_eq;
-
-    #[test]
-    fn table_words_match_erts_aligned_allocation_sizes() {
-        arinsal_alloc::typed::start_test_allocators();
-        let before = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
-        let process = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 1 << 20);
-        let port = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 1 << 20);
-        let after = arinsal_alloc::typed::allocator_blocks_bytes("ll_alloc").unwrap();
-        assert_eq!(std::mem::size_of_val(process.words), 16 << 20);
-        assert_eq!(std::mem::size_of_val(port.words), 8 << 20);
-        assert!(after - before >= (24 << 20));
-        assert_eq!(process.mem_size(), 12 << 20);
-        assert_eq!(port.mem_size(), 8 << 20);
-        assert_eq!(process.process_slot_count(), 1 << 20);
-        assert_eq!(port.process_slot_count(), 1 << 20);
-        assert_eq!(port.free_id_bytes(), 0);
-        assert_eq!((process.words.as_ptr() as usize) % 64, 0);
-        assert_eq!((port.words.as_ptr() as usize) % 64, 0);
-    }
-
-    #[test]
-    fn legacy_allocator_restarts_from_last_data_after_slot_contention() {
-        arinsal_alloc::typed::start_test_allocators();
-        let table = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 16);
-        assert!(table.reserve_count());
-        assert_eq!(table.reserve_legacy_slot(Some(1)), Some(0));
-        table.test_next_legacy_id(true, 15);
-        assert!(table.reserve_count());
-        assert_eq!(table.reserve_legacy_slot(Some(1)), None);
-        assert_eq!(table.reserve_legacy_slot(None), Some(17));
-        assert_eq!(table.count(), 2);
-    }
-
-    #[test]
-    fn slot_chunks_walk_the_table_words_in_index_order() {
-        arinsal_alloc::typed::start_test_allocators();
-        let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 64);
-        for (marker, pix) in (1_usize..).zip([0, 5, 8, 13, 63]) {
-            table.process_slot_store(pix, marker as *mut (), Ordering::Relaxed);
-        }
-        for first in [0_u32, 5, 8, 13, 60] {
-            let seen: Vec<(u32, usize)> = table
-                .process_slot_chunks(first)
-                .flatten()
-                .zip(first..table.process_slot_count())
-                .filter_map(|(slot, pix)| {
-                    let word = slot.load(Ordering::Relaxed) as usize;
-                    (word != 0).then_some((pix, word))
-                })
-                .collect();
-            let want: Vec<(u32, usize)> = [(0, 1), (5, 2), (8, 3), (13, 4), (63, 5)]
-                .into_iter()
-                .filter(|&(pix, _)| pix >= first)
-                .collect();
-            assert_eq!(seen, want, "scan from {first}");
-        }
-        let ports = PtabIdRing::new(ErtsAlcType::PORT_TABLE, 64);
-        assert_eq!(ports.process_slot_chunks(0).count(), 0);
-    }
-
-    #[test]
-    fn permutation_round_trips() {
-        for size in [16, 1024, 1 << 20, PTAB_MAX_SIZE] {
-            let layout = PtabLayout::new(size);
-            for data in [
-                0,
-                1,
-                7,
-                8,
-                131_071,
-                131_072,
-                1_048_585,
-                PTAB_INVALID_DATA - 5,
-            ] {
-                let pixdata = layout.data2pixdata(data);
-                assert_eq!(layout.pixdata2data(pixdata), data);
-                assert_eq!(layout.pixdata2pix(pixdata), layout.data2pix(data));
-            }
-            let mut seen = vec![false; layout.max() as usize];
-            for dix in 0..layout.max().min(1 << 16) {
-                let data = layout.initial_free_id_data(dix);
-                assert!(!std::mem::replace(
-                    &mut seen[layout.data2pix(data) as usize],
-                    true
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn ring_hands_out_sequential_then_recycled_data() {
-        arinsal_alloc::typed::start_test_allocators();
-        let ring = PtabIdRing::new(ErtsAlcType::PROC_TABLE, 16);
-        let first: Vec<u64> = (0..16).map(|_| ring.reserve().unwrap()).collect();
-        assert_eq!(first, (0..16).collect::<Vec<_>>());
-        assert_eq!(ring.reserve(), None);
-        ring.release(5);
-        assert_eq!(ring.reserve(), Some(21));
-        assert_eq!(
-            ring.test_next_id(true, 99, |pix| pix != ring.layout().data2pix(5)),
-            101
-        );
-    }
-
-    #[test]
-    fn rounding_matches_erts() {
-        assert_eq!(PtabLayout::new(1_048_576).max(), 1_048_576);
-        assert_eq!(PtabLayout::new(1000).max(), 1024);
-        assert_eq!(PtabLayout::new(1025).max(), 2048);
-        assert_eq!(PtabLayout::new(u32::MAX).max(), PTAB_MAX_SIZE);
-    }
-
-    #[test]
-    fn init_table_populates_free_ring_and_zeroes_slots() {
-        arinsal_alloc::typed::start_test_allocators();
-        for size in [16, 64, 1024, 1 << 16] {
-            let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, size);
-            let layout = table.layout();
-            for pix in 0..layout.max() {
-                assert!(table.word(pix).load(Ordering::Relaxed).is_null());
-            }
-            for dix in 0..layout.max() {
-                assert_eq!(
-                    table.load_ring_word(dix, Ordering::Relaxed),
-                    layout.initial_free_id_data(dix)
-                );
-            }
-        }
     }
 }

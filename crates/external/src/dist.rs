@@ -7,7 +7,8 @@
 //! erts_encode_ext_dist_header_finalize, erts_encode_ext_dist_header_fragment) and the
 //! `ErtsAtomCache` of erts/emulator/beam/dist.h, OTP-29.1.1.
 
-use std::cell::Cell;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicUsize};
 
 use arinsal_term::{Atom, Term, global_atoms};
 
@@ -61,33 +62,61 @@ impl ErtsAtomCache {
 
 /// `ErtsAtomCacheMap`: the atoms of one signal that go through the connection's atom cache,
 /// collected by the size pass and turned into `ATOM_CACHE_REF`s by the encode pass. The size
-/// pass inserts through a shared reference, so the fields are cells.
-#[derive(Clone)]
+/// pass inserts through a shared reference, so the fields are relaxed atomics: plain loads and
+/// stores as the C ints, and the map stays `Sync` so a parked send keeps its exported copy in
+/// the context's magic binary without a lock (dist.c `struct exported_ctx`).
 pub struct ErtsAtomCacheMap {
     /// `cache[cix].iix`, -1 when unused.
-    iix: Box<[Cell<i16>]>,
+    iix: Box<[AtomicI16]>,
     /// `cache[cix].atom`.
-    atom: Box<[Cell<u32>]>,
+    atom: Box<[AtomicU32]>,
     /// `cix[iix]`.
-    cix: [Cell<u16>; ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES],
+    cix: [AtomicU16; ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES],
     /// `sz`.
-    sz: Cell<usize>,
+    sz: AtomicUsize,
     /// `long_atoms`.
-    long_atoms: Cell<bool>,
+    long_atoms: AtomicBool,
     /// `hdr_sz`: set by `erts_finalize_atom_cache_map`.
-    hdr_sz: Cell<usize>,
+    hdr_sz: AtomicUsize,
 }
 
 impl Default for ErtsAtomCacheMap {
     /// `erts_init_atom_cache_map`.
     fn default() -> Self {
         Self {
-            iix: (0..ERTS_ATOM_CACHE_SIZE).map(|_| Cell::new(-1)).collect(),
-            atom: (0..ERTS_ATOM_CACHE_SIZE).map(|_| Cell::new(0)).collect(),
-            cix: std::array::from_fn(|_| Cell::new(0)),
-            sz: Cell::new(0),
-            long_atoms: Cell::new(false),
-            hdr_sz: Cell::new(0),
+            iix: (0..ERTS_ATOM_CACHE_SIZE)
+                .map(|_| AtomicI16::new(-1))
+                .collect(),
+            atom: (0..ERTS_ATOM_CACHE_SIZE)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            cix: std::array::from_fn(|_| AtomicU16::new(0)),
+            sz: AtomicUsize::new(0),
+            long_atoms: AtomicBool::new(false),
+            hdr_sz: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Clone for ErtsAtomCacheMap {
+    /// The `sys_memcpy` of the map into an exported context (dist.c
+    /// erts_dsend_export_trap_context).
+    fn clone(&self) -> Self {
+        Self {
+            iix: self
+                .iix
+                .iter()
+                .map(|v| AtomicI16::new(v.load(Relaxed)))
+                .collect(),
+            atom: self
+                .atom
+                .iter()
+                .map(|v| AtomicU32::new(v.load(Relaxed)))
+                .collect(),
+            cix: std::array::from_fn(|i| AtomicU16::new(self.cix[i].load(Relaxed))),
+            sz: AtomicUsize::new(self.sz.load(Relaxed)),
+            long_atoms: AtomicBool::new(self.long_atoms.load(Relaxed)),
+            hdr_sz: AtomicUsize::new(self.hdr_sz.load(Relaxed)),
         }
     }
 }
@@ -95,7 +124,7 @@ impl Default for ErtsAtomCacheMap {
 impl std::fmt::Debug for ErtsAtomCacheMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ErtsAtomCacheMap")
-            .field("sz", &self.sz.get())
+            .field("sz", &self.sz.load(Relaxed))
             .finish()
     }
 }
@@ -103,23 +132,23 @@ impl std::fmt::Debug for ErtsAtomCacheMap {
 impl ErtsAtomCacheMap {
     /// `erts_reset_atom_cache_map`.
     pub fn reset(&self) {
-        self.long_atoms.set(false);
-        for i in 0..self.sz.get() {
-            self.iix[self.cix[i].get() as usize].set(-1);
+        self.long_atoms.store(false, Relaxed);
+        for i in 0..self.sz.load(Relaxed) {
+            self.iix[self.cix[i].load(Relaxed) as usize].store(-1, Relaxed);
         }
-        self.sz.set(0);
+        self.sz.store(0, Relaxed);
     }
 
     /// `insert_acache_map`.
     pub(crate) fn insert(&self, atom: Atom) {
-        let sz = self.sz.get();
+        let sz = self.sz.load(Relaxed);
         if sz < ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES {
             let ix = atom2cix(atom);
-            if self.iix[ix].get() < 0 {
-                self.iix[ix].set(sz as i16);
-                self.cix[sz].set(ix as u16);
-                self.sz.set(sz + 1);
-                self.atom[ix].set(atom.0);
+            if self.iix[ix].load(Relaxed) < 0 {
+                self.iix[ix].store(sz as i16, Relaxed);
+                self.cix[sz].store(ix as u16, Relaxed);
+                self.sz.store(sz + 1, Relaxed);
+                self.atom[ix].store(atom.0, Relaxed);
             }
         }
     }
@@ -127,21 +156,21 @@ impl ErtsAtomCacheMap {
     /// `get_iix_acache_map`.
     pub(crate) fn get_iix(&self, atom: Atom) -> Option<u8> {
         let ix = atom2cix(atom);
-        let iix = self.iix[ix].get();
-        (iix >= 0 && self.atom[ix].get() == atom.0).then_some(iix as u8)
+        let iix = self.iix[ix].load(Relaxed);
+        (iix >= 0 && self.atom[ix].load(Relaxed) == atom.0).then_some(iix as u8)
     }
 
     /// `erts_finalize_atom_cache_map`: whether any atom needs a 2-byte length, and
     /// `hdr_sz`, the room the header needs when every atom is a new cache entry.
     pub fn finalize(&self) {
         let table = global_atoms();
-        let sz = self.sz.get();
+        let sz = self.sz.load(Relaxed);
         let mut long_atoms = false;
         let mut hdr_sz = 0;
         // Make sure cache update instructions fit.
         let min_sz = (2 + 4) * sz;
         for i in 0..sz {
-            let atom = Atom(self.atom[self.cix[i].get() as usize].get());
+            let atom = Atom(self.atom[self.cix[i].load(Relaxed) as usize].load(Relaxed));
             let len = table.text(atom).map_or(0, str::len);
             if len > 255 {
                 long_atoms = true;
@@ -154,8 +183,8 @@ impl ErtsAtomCacheMap {
             hdr_sz += sz;
         }
         hdr_sz += erts_dist_hdr_atom_cache_flag_bytes(sz);
-        self.long_atoms.set(long_atoms);
-        self.hdr_sz.set(hdr_sz.max(min_sz));
+        self.long_atoms.store(long_atoms, Relaxed);
+        self.hdr_sz.store(hdr_sz.max(min_sz), Relaxed);
     }
 }
 
@@ -614,7 +643,7 @@ pub fn erts_encode_ext_dist_header_size(
             fix_sz += 8 + 8; // sequence id, number of fragments
         }
         if let Some(acmp) = acmp {
-            fix_sz += acmp.hdr_sz.get();
+            fix_sz += acmp.hdr_sz.load(Relaxed);
         }
         fix_sz
     }
@@ -654,23 +683,23 @@ pub fn erts_encode_ext_dist_header_setup(
         buf[ep] = PASS_THROUGH;
         return ep;
     }
-    let dist_hdr_flags = if acmp.is_some_and(|acmp| acmp.long_atoms.get()) {
+    let dist_hdr_flags = if acmp.is_some_and(|acmp| acmp.long_atoms.load(Relaxed)) {
         ERTS_DIST_HDR_LONG_ATOMS_FLG
     } else {
         0
     };
     match acmp {
         Some(acmp) => {
-            for i in (0..acmp.sz.get()).rev() {
-                let cix = acmp.cix[i].get();
-                let aval = acmp.atom[cix as usize].get();
+            for i in (0..acmp.sz.load(Relaxed)).rev() {
+                let cix = acmp.cix[i].load(Relaxed);
+                let aval = acmp.atom[cix as usize].load(Relaxed);
                 ep -= 4;
                 buf[ep..ep + 4].copy_from_slice(&aval.to_be_bytes());
                 ep -= 2;
                 buf[ep..ep + 2].copy_from_slice(&cix.to_be_bytes());
             }
             ep -= 1;
-            buf[ep] = acmp.sz.get() as u8;
+            buf[ep] = acmp.sz.load(Relaxed) as u8;
         }
         None => {
             // A dist header without an atom cache: 0 in the atom cache size slot.
@@ -787,6 +816,8 @@ pub use raw::DistIov;
 pub struct ErtsDistOutputBuf {
     bin: raw::ObufBin,
     obuf: usize,
+    /// `obuf->ignore_busy`: the bytes of this buffer are kept out of `dep->qsize`.
+    ignore_busy: bool,
 }
 
 impl std::fmt::Debug for ErtsDistOutputBuf {
@@ -842,9 +873,29 @@ impl ErtsDistOutputBuf {
         self.set_record(eiov + EIOV_SIZE, 0);
     }
 
-    /// `size_obuf`: the bytes this buffer puts on the wire (`eiov->size`).
+    /// The bytes this buffer puts on the wire (`eiov->size`).
     pub fn size(&self) -> usize {
         self.record(self.eiov() + EIOV_SIZE)
+    }
+
+    /// `size_obuf`: what the buffer counts for in the queue sizes of its entry, the buffer
+    /// record, its `ErlIOVec` and its `iov`/`binv` arrays included.
+    // Port of erts/emulator/beam/dist.c (size_obuf), OTP-29.1.1.
+    pub fn size_obuf(&self) -> usize {
+        // sizeof(ErtsDistOutputBuf) + sizeof(ErlIOVec), then per element sizeof(SysIOVec)
+        // and sizeof(ErlDrvBinary*), on a 64-bit build.
+        const ERTS_DIST_OUTPUT_BUF_SZ: usize = 32;
+        const SYS_IOVEC_SZ: usize = 16;
+        const ERL_DRV_BINARY_PTR_SZ: usize = 8;
+        ERTS_DIST_OUTPUT_BUF_SZ
+            + ERLIOVEC_SZ
+            + self.size()
+            + (SYS_IOVEC_SZ + ERL_DRV_BINARY_PTR_SZ) * self.vsize()
+    }
+
+    /// `obuf->ignore_busy`.
+    pub fn ignore_busy(&self) -> bool {
+        self.ignore_busy
     }
 
     /// The I/O vector the buffer is output as (`eiov->iov[1..vsize]`): the header, then the
@@ -915,7 +966,7 @@ pub enum DistHeaderFinalize {
 // Port of erts/emulator/beam/external.c (erts_encode_ext_dist_header_finalize), OTP-29.1.1.
 pub fn erts_encode_ext_dist_header_finalize(
     ob: &mut ErtsDistOutputBuf,
-    cache: &mut ErtsAtomCache,
+    cache: Option<&mut ErtsAtomCache>,
     dflags: u64,
     reds: &mut i64,
 ) -> DistHeaderFinalize {
@@ -937,6 +988,9 @@ pub fn erts_encode_ext_dist_header_finalize(
         debug_assert_eq!(hdr_len, ERTS_DIST_FRAGMENT_HEADER_SIZE);
         return DistHeaderFinalize::Done;
     }
+    // A DIST_HEADER is built only for a connection with DFLAG_DIST_HDR_ATOM_CACHE, whose
+    // `dep->cache` exists.
+    let cache = cache.expect("dep->cache of a DFLAG_DIST_HDR_ATOM_CACHE connection");
     let mut ip = 2;
     let mut frag = None;
     if ep[1] == DIST_FRAG_HEADER {
@@ -1247,6 +1301,8 @@ fn transcode_dist_obuf(
 // Port of erts/emulator/beam/dist.c (alloc_dist_obufs), OTP-29.1.1.
 pub struct ErtsDistObufs {
     block: raw::ObufBlock,
+    /// `obuf[ix].ignore_busy` of every fragment.
+    ignore_busy: bool,
 }
 
 impl std::fmt::Debug for ErtsDistObufs {
@@ -1265,6 +1321,7 @@ pub fn alloc_dist_obufs(
     data_size: usize,
     fragments: usize,
     vlen: isize,
+    ignore_busy: bool,
 ) -> (ErtsDistObufs, TtbDistEncodeContext) {
     let vlen = usize::try_from(vlen).expect("the size pass set vlen");
     let obsz = OBUF_SZ * fragments;
@@ -1284,7 +1341,7 @@ pub fn alloc_dist_obufs(
         // obuf[ix].eiov = &ctx->fragment_eiovs[ix].
         meta.set_word(OBUF_SZ * ix, ec.fragment_eiovs + ERLIOVEC_SZ * ix);
     }
-    (ErtsDistObufs { block }, ec)
+    (ErtsDistObufs { block, ignore_busy }, ec)
 }
 
 /// The fields of the send context the `ERTS_DSIG_SEND_PHASE_FIN` buffer setup reads.
@@ -1321,6 +1378,7 @@ impl ErtsDistObufs {
         fin: DsigFin,
         extp: &mut usize,
     ) -> Vec<ErtsDistOutputBuf> {
+        let ignore_busy = self.ignore_busy;
         let (mut meta, bin) = self.block.split();
         let data_base = meta.data_base();
         let mut fid = fin.fragments as u64;
@@ -1363,6 +1421,7 @@ impl ErtsDistObufs {
                 ErtsDistOutputBuf {
                     bin,
                     obuf: OBUF_SZ * fix,
+                    ignore_busy,
                 }
             })
             .collect()
@@ -1416,7 +1475,7 @@ mod tests {
         }
         let dhdr_ext_size = erts_encode_ext_dist_header_size(dflags, acmp, fragments);
         let size = dhdr_ext_size + data_size + (fragments - 1) * ERTS_DIST_FRAGMENT_HEADER_SIZE;
-        let (mut obuf, mut ec) = alloc_dist_obufs(size, fragments, vlen);
+        let (mut obuf, mut ec) = alloc_dist_obufs(size, fragments, vlen, false);
         let alloced_fragments = fragments;
         let mut extp = dhdr_ext_size;
         let dhdrp = erts_encode_ext_dist_header_setup(
@@ -1470,7 +1529,7 @@ mod tests {
             .into_iter()
             .map(|mut ob| {
                 assert_eq!(
-                    erts_encode_ext_dist_header_finalize(&mut ob, cache, dflags, &mut 0),
+                    erts_encode_ext_dist_header_finalize(&mut ob, Some(cache), dflags, &mut 0),
                     DistHeaderFinalize::Done
                 );
                 ob.to_vec()
@@ -1566,12 +1625,7 @@ mod tests {
     fn transcoded(ctl: Term, msg: Option<Term>, dflags: u64) -> (Vec<u8>, DistHeaderFinalize) {
         let mut ob = pending(ctl, msg);
         assert_eq!(ob.to_vec()[0], HOPEFUL_DATA);
-        let result = erts_encode_ext_dist_header_finalize(
-            &mut ob,
-            &mut ErtsAtomCache::default(),
-            dflags,
-            &mut 0,
-        );
+        let result = erts_encode_ext_dist_header_finalize(&mut ob, None, dflags, &mut 0);
         (ob.to_vec(), result)
     }
 
@@ -1609,12 +1663,7 @@ mod tests {
         let mut ob = encode(ctl, None, 0, None, 1).pop().unwrap();
         let before = ob.to_vec();
         assert_eq!(
-            erts_encode_ext_dist_header_finalize(
-                &mut ob,
-                &mut ErtsAtomCache::default(),
-                DFLAGS,
-                &mut 0
-            ),
+            erts_encode_ext_dist_header_finalize(&mut ob, None, DFLAGS, &mut 0),
             DistHeaderFinalize::Done
         );
         assert_eq!(ob.to_vec(), before);
@@ -1721,8 +1770,7 @@ mod tests {
         let mut ob = pending(altact, Some(msg));
         let before: Vec<usize> = ob.data_elements().iter().map(|(h, _)| *h).collect();
         assert!(before.contains(&(owner.header_ptr() as usize)));
-        let result =
-            erts_encode_ext_dist_header_finalize(&mut ob, &mut ErtsAtomCache::default(), 0, &mut 0);
+        let result = erts_encode_ext_dist_header_finalize(&mut ob, None, 0, &mut 0);
         assert_eq!(result, DistHeaderFinalize::Done);
         let after: Vec<usize> = ob.data_elements().iter().map(|(h, _)| *h).collect();
         assert_eq!(before, after);
@@ -1826,7 +1874,7 @@ mod tests {
         let mut cache = ErtsAtomCache::default();
         let mut stream = Vec::new();
         for (i, ob) in obufs.iter_mut().enumerate() {
-            erts_encode_ext_dist_header_finalize(ob, &mut cache, DFLAGS, &mut 0);
+            erts_encode_ext_dist_header_finalize(ob, Some(&mut cache), DFLAGS, &mut 0);
             let bytes = ob.to_vec();
             let hdr = if i == 0 { 18 + 5 } else { 18 };
             stream.extend_from_slice(&bytes[hdr..]);
@@ -1862,7 +1910,7 @@ mod tests {
         assert_eq!(elements.len(), 3);
         assert_eq!(elements[2].1.len(), data.len());
         let mut cache = ErtsAtomCache::default();
-        erts_encode_ext_dist_header_finalize(&mut obufs[0], &mut cache, DFLAGS, &mut 0);
+        erts_encode_ext_dist_header_finalize(&mut obufs[0], Some(&mut cache), DFLAGS, &mut 0);
         let bytes = obufs[0].to_vec();
         let plain = crate::encode_term_to_binary(bin).unwrap();
         assert_eq!(&bytes[7 + 6..], &plain[1..]);
@@ -1889,7 +1937,7 @@ mod tests {
             assert_eq!(elements[3].1.len(), 1);
         }
         let mut cache = ErtsAtomCache::default();
-        erts_encode_ext_dist_header_finalize(&mut obufs[0], &mut cache, DFLAGS, &mut 0);
+        erts_encode_ext_dist_header_finalize(&mut obufs[0], Some(&mut cache), DFLAGS, &mut 0);
         let bytes = obufs[0].to_vec();
         let plain = crate::encode_term_to_binary(msg).unwrap();
         // Header with one new atom (7 bytes), the control message {2, a} (6 bytes).

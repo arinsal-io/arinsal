@@ -238,9 +238,8 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        // deliver_bin_message: one element, `binv[0]` the driver's binary.
-        let part = VecPart::new(bin, mem::slice(binary::bytes_ptr(bin).wrapping_add(offs), len));
-        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &[part], len)
+        let bytes = mem::slice(binary::bytes_ptr(bin).wrapping_add(offs), len);
+        port.output_drv_binary(mem::slice(hbuf.cast::<u8>(), hlen), bin, bytes)
     }
 
     /// Port of io.c:6442 (driver_outputv).

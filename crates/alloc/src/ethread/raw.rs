@@ -19,8 +19,9 @@ mod thread;
 
 pub use cond::{EthrCond, ethr_cond_destroy, ethr_cond_wait};
 pub use thread::{
-    EthrThrOpts, ethr_install_exit_handler, ethr_run_exit_handlers__, ethr_thr_create,
-    ethr_thr_exit, ethr_thr_join, ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
+    ETHR_THR_NAME_MAX, EthrInitData, EthrThrOpts, ThrFunc, ethr_install_exit_handler,
+    ethr_run_exit_handlers__, ethr_sigmask, ethr_thr_create, ethr_thr_exit, ethr_thr_join,
+    ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 
 #[cfg(target_os = "macos")]
@@ -28,10 +29,13 @@ use arinsal_thr_progress::raw::DarwinEvent as PlatformEvent;
 #[cfg(not(target_os = "macos"))]
 use arinsal_thr_progress::raw::FutexEvent as PlatformEvent;
 
-const CACHE_LINE: usize = 64;
+/// `ETHR_CACHE_LINE_SIZE` (ethread.h).
+pub const CACHE_LINE: usize = 64;
 const W: u32 = 1 << 31;
-const W_WAIT: u32 = 1 << 30;
-const R_WAIT: u32 = 1 << 29;
+/// `ETHR_RWMTX_W_WAIT_FLG__` (ethr_mutex.h): a writer waits in the queue.
+pub const W_WAIT: u32 = 1 << 30;
+/// `ETHR_RWMTX_R_WAIT_FLG__` (ethr_mutex.h): a reader waits in the queue.
+pub const R_WAIT: u32 = 1 << 29;
 const R: u32 = 1 << 28;
 const R_ABORT: u32 = 1 << 27;
 const R_PENDING: u32 = R_ABORT - 1;
@@ -39,11 +43,16 @@ const WAITERS: u32 = W_WAIT | R_WAIT;
 const MAX_FLAGS_SPIN: i32 = 10;
 const YIELD_AFTER_BUSY_LOOPS: i32 = 50;
 
-const ETHREAD: u32 = 1;
-const INITED: u32 = 1 << 1;
-const TMP: u32 = 1 << 2;
-const MAIN_THR: u32 = 1 << 3;
-const BUSY: u32 = 1 << 4;
+/// `ETHR_TS_EV_ETHREAD` (ethread.h).
+pub const ETHREAD: u32 = 1;
+/// `ETHR_TS_EV_INITED` (ethread.h).
+pub const INITED: u32 = 1 << 1;
+/// `ETHR_TS_EV_TMP` (ethread.h).
+pub const TMP: u32 = 1 << 2;
+/// `ETHR_TS_EV_MAIN_THR` (ethread.h).
+pub const MAIN_THR: u32 = 1 << 3;
+/// `ETHR_TS_EV_BUSY` (ethread.h).
+pub const BUSY: u32 = 1 << 4;
 const PEEK: u32 = 1 << 5;
 
 // Port of ethr_mutex.c, pthread ethr_mutex_init, and ethr_mutex.h, pthread
@@ -241,8 +250,18 @@ struct RwMutexConfig {
     main_spincount: i32,
 }
 
-/// Initialize ethread for the configured CPU count before late initialization.
-pub fn ethr_init(cpu_conf: usize) {
+/// Initialize ethread before late initialization: install the thread-create functions of `id`
+/// and turn off the child-wait spin on a one-CPU machine.
+// Port of erts/lib_src/pthread/ethread.c (ethr_init) and common/ethr_aux.c
+// (ethr_init_common__), OTP-29.1.1.
+pub fn ethr_init(id: Option<&EthrInitData>) {
+    if let Some(id) = id {
+        assert!(
+            thread::ETHR_THR_CREATE_FUNCS.set(*id).is_ok(),
+            "ethr_init called twice"
+        );
+    }
+    let cpu_conf = crate::cpuinfo::cpu_info().configured;
     assert!(NO_SPIN.set(cpu_conf == 1).is_ok(), "ethr_init called twice");
     TS_EV_KEY.get_or_init(|| {
         let mut key = MaybeUninit::uninit();
@@ -293,17 +312,21 @@ fn configuration() -> &'static RwMutexConfig {
 }
 
 // Port of ethread.h:ethr_ts_event_ and ethr_aux.c:ts_event_pool.
+/// `ethr_ts_event` (ethread.h): the thread-specific event of a thread.
 #[repr(C)]
-struct TsEvent {
+pub struct TsEvent {
     next: AtomicPtr<Self>,
     prev: AtomicPtr<Self>,
     event: UnsafeCell<MaybeUninit<PlatformEvent>>,
     udata: AtomicPtr<c_void>,
     uaflgs: AtomicU32,
     uflgs: AtomicU32,
-    iflgs: AtomicU32,
-    rgix: AtomicU16,
-    mtix: AtomicU16,
+    /// `iflgs`: the `ETHR_TS_EV_*` flags.
+    pub iflgs: AtomicU32,
+    /// `rgix`: the reader group index.
+    pub rgix: AtomicU16,
+    /// `mtix`: the main thread index.
+    pub mtix: AtomicU16,
 }
 
 #[repr(C, align(64))]
@@ -555,10 +578,13 @@ pub fn erts_thr_get_main_status() -> bool {
 }
 
 // Port of ethread.h:ethr_peek_ts_event, ethr_use_ts_event, ethr_get_ts_event and their returns.
-struct PeekTsEvent(&'static TsEvent);
-struct UseTsEvent(&'static TsEvent);
+/// The event `ethr_peek_ts_event` returned; dropping it is `ethr_unpeek_ts_event`.
+pub struct PeekTsEvent(pub &'static TsEvent);
+/// The event `ethr_get_ts_event` returned; dropping it is `ethr_leave_ts_event`.
+pub struct UseTsEvent(pub &'static TsEvent);
 
-fn peek_ts_event() -> PeekTsEvent {
+/// `ethr_peek_ts_event` (ethread.h).
+pub fn peek_ts_event() -> PeekTsEvent {
     let event = lookup_ts_event();
     debug_assert_eq!(event.iflgs.load(Relaxed) & PEEK, 0);
     event.iflgs.fetch_or(PEEK, Relaxed);
@@ -575,7 +601,8 @@ fn use_ts_event(event: &'static TsEvent) -> UseTsEvent {
     UseTsEvent(event)
 }
 
-fn get_ts_event() -> UseTsEvent {
+/// `ethr_get_ts_event` (ethread.h): the thread's event, or a temporary one when it is busy.
+pub fn get_ts_event() -> UseTsEvent {
     use_ts_event(lookup_ts_event())
 }
 
@@ -649,10 +676,13 @@ impl Default for EthrRwMutexOptions {
 }
 
 // Port of ethr_mutex.h:ethr_rwmtx_readers_array__ and ethr_mutex.c:alloc_readers_array.
+/// One cache line of `ethr_rwmtx_readers_array__` (ethr_mutex.h).
 #[repr(C, align(64))]
-struct ReaderSlot {
-    readers: AtomicI32,
-    waiting_readers: AtomicI32,
+pub struct ReaderSlot {
+    /// `data.readers`: readers holding the lock through this slot.
+    pub readers: AtomicI32,
+    /// `data.waiting_readers`: readers of this slot queued on the lock.
+    pub waiting_readers: AtomicI32,
     byte_offset: i32,
     lived: EthrRwMutexLived,
 }
@@ -883,7 +913,8 @@ impl EthrRwMutex {
         Self::size_for(self.kind)
     }
 
-    fn qlock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
+    /// Lock `mtxb.qlck` (ethr_mutex.h), the mutex of the wait queue.
+    pub fn qlock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
         // SAFETY: the queue mutex is an embedded field that stays pinned with its owner.
         unsafe { self.map_unchecked(|lock| &lock.base.qlck) }.lock()
     }
@@ -902,10 +933,34 @@ impl EthrRwMutex {
         unsafe { (*self.tdata.get()).array }
     }
 
-    fn readers(&self, ix: usize) -> &ReaderSlot {
+    /// `tdata.ra[ix]` (ethr_mutex.h) of a frequent-read lock.
+    pub fn readers(&self, ix: usize) -> &ReaderSlot {
         assert!(ix < Self::array_length(self.kind));
         // SAFETY: the frequent-read mutex owns at least this many initialized slots.
         unsafe { &*self.array().as_ptr().add(ix) }
+    }
+
+    /// `mtxb.flgs` (ethr_mutex.h).
+    pub fn flags(&self) -> u32 {
+        self.base.flags()
+    }
+
+    /// `mtxb.q` (ethr_mutex.h): the first waiter of the queue.
+    pub fn queue_head(&self) -> Option<&'static TsEvent> {
+        self.base.head()
+    }
+
+    /// `rq_end` (ethr_mutex.h): the last queued reader of the first reader batch.
+    pub fn rq_end(&self) -> Option<&'static TsEvent> {
+        event_load(&self.rq_end)
+    }
+
+    /// `tdata.rs.waiting_readers` (ethr_mutex.h) of a normal lock, read under its queue lock.
+    pub fn normal_waiting_readers(&self, _queue: &EthrMutexGuard<'_>) -> i32 {
+        assert_eq!(self.kind, EthrRwMutexType::Normal);
+        // SAFETY: a normal lock's union holds the waiting count, which only changes under the
+        // queue mutex the caller holds.
+        unsafe { (*self.tdata.get()).waiting_readers }
     }
 
     fn add_waiting_reader(&self, tse: &TsEvent, _queue: &EthrMutexGuard<'_>) {
@@ -1688,519 +1743,5 @@ pub struct EthrRwMutexWriteGuard<'a>(Pin<&'a EthrRwMutex>, PhantomData<*mut ()>)
 impl Drop for EthrRwMutexWriteGuard<'_> {
     fn drop(&mut self) {
         self.0.rwunlock();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ethread::{ErtsMtx, ErtsRwMtx};
-    use similar_asserts::assert_eq;
-    use std::sync::{Barrier, Once, mpsc};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    const TYPES: [EthrRwMutexType; 3] = [
-        EthrRwMutexType::Normal,
-        EthrRwMutexType::FrequentRead,
-        EthrRwMutexType::ExtremelyFrequentRead,
-    ];
-
-    fn init() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            ethr_init(8);
-            crate::typed::start_test_allocators();
-            ethr_late_init(3, 8);
-        });
-    }
-
-    fn register(group: u16, main: u16) {
-        ethr_register_thread();
-        // SAFETY: tests assign distinct main IDs per live thread before acquiring any locks.
-        unsafe {
-            ethr_rwmutex_set_reader_group(group).unwrap();
-            ethr_set_main_thread_status(main != 0, main).unwrap();
-        }
-    }
-
-    #[test]
-    fn main_status_is_per_thread() {
-        init();
-        thread::spawn(|| {
-            assert!(!erts_thr_get_main_status());
-            register(0, 3);
-            assert!(erts_thr_get_main_status());
-            thread::spawn(|| assert!(!erts_thr_get_main_status()))
-                .join()
-                .unwrap();
-            register(0, 0);
-            assert!(!erts_thr_get_main_status());
-        })
-        .join()
-        .unwrap();
-    }
-
-    fn new_lock(kind: EthrRwMutexType) -> EthrRwMutex {
-        EthrRwMutex::with_options(EthrRwMutexOptions {
-            kind,
-            main_spincount: 0,
-            aux_spincount: 0,
-            ..Default::default()
-        })
-    }
-
-    fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !condition() {
-            assert!(Instant::now() < deadline, "waiter did not enter the queue");
-            thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn pthread_mutex_trylock_and_contention() {
-        let mutex = std::pin::pin!(ErtsMtx::new());
-        let mutex = mutex.as_ref();
-        let counter = AtomicI32::new(0);
-        let (tx, rx) = mpsc::channel();
-        thread::scope(|scope| {
-            let guard = mutex.lock();
-            let count = &counter;
-            scope.spawn(move || {
-                assert!(mutex.try_lock().is_none());
-                tx.send(()).unwrap();
-                for _ in 0..1_000 {
-                    let _guard = mutex.lock();
-                    count.store(count.load(Relaxed) + 1, Relaxed);
-                }
-            });
-            rx.recv().unwrap();
-            counter.store(1, Relaxed);
-            drop(guard);
-            for _ in 0..1_000 {
-                let _guard = mutex.lock();
-                counter.store(counter.load(Relaxed) + 1, Relaxed);
-            }
-        });
-        assert_eq!(counter.load(Relaxed), 2_001);
-        assert!(mutex.try_lock().is_some());
-    }
-
-    #[test]
-    fn erts_mtx_raw_lock_and_unlock() {
-        let mutex = std::pin::pin!(ErtsMtx::new());
-        let mutex = mutex.as_ref();
-        erts_mtx_lock(mutex);
-        assert!(mutex.try_lock().is_none());
-        // SAFETY: this thread holds `mutex` from `erts_mtx_lock` above.
-        unsafe { erts_mtx_unlock(mutex) };
-        assert!(mutex.try_lock().is_some());
-    }
-
-    #[test]
-    fn ts_event_busy_duplication_and_thread_reuse() {
-        init();
-        let used = ethr_no_used_tse();
-        for _ in 0..2 {
-            thread::spawn(|| {
-                register(2, 4);
-                let tsa = get_ts_event();
-                let tsb = get_ts_event();
-                assert_ne!(ptr::from_ref(tsa.0), ptr::from_ref(tsb.0));
-                assert_eq!(
-                    tsb.0.iflgs.load(Relaxed),
-                    INITED | ETHREAD | MAIN_THR | TMP | BUSY
-                );
-                assert_eq!(tsb.0.rgix.load(Relaxed), 2);
-                assert_eq!(tsb.0.mtix.load(Relaxed), 4);
-                assert_eq!(ptr::from_ref(peek_ts_event().0), ptr::from_ref(tsa.0));
-                drop(tsb);
-                let tsb = get_ts_event();
-                assert_ne!(ptr::from_ref(tsa.0), ptr::from_ref(tsb.0));
-            })
-            .join()
-            .unwrap();
-        }
-        // Nextest gives each test its own event pool and process.
-        assert_eq!(ethr_no_used_tse(), used);
-    }
-
-    #[test]
-    fn reader_groups_and_private_main_slots() {
-        init();
-        for kind in TYPES {
-            let lock = std::pin::pin!(new_lock(kind));
-            let lock = lock.as_ref();
-            assert_eq!(lock.kind(), kind);
-            let expected = match kind {
-                EthrRwMutexType::Normal => 0,
-                EthrRwMutexType::FrequentRead => 5 * CACHE_LINE,
-                EthrRwMutexType::ExtremelyFrequentRead => 10 * CACHE_LINE,
-            };
-            assert_eq!(lock.reader_array_size(), expected);
-            let entered = Barrier::new(4);
-            let leave = Barrier::new(4);
-            thread::scope(|scope| {
-                for (group, main) in [(2, 5), (2, 0), (3, 7)] {
-                    let entered = &entered;
-                    let leave = &leave;
-                    scope.spawn(move || {
-                        register(group, main);
-                        let _reader = lock.read();
-                        entered.wait();
-                        leave.wait();
-                    });
-                }
-                entered.wait();
-                assert!(lock.try_write().is_none());
-                match kind {
-                    EthrRwMutexType::Normal => assert_eq!(lock.base.flags(), 3),
-                    EthrRwMutexType::FrequentRead => {
-                        assert_eq!(lock.readers(2).readers.load(Relaxed), 2);
-                        assert_eq!(lock.readers(3).readers.load(Relaxed), 1);
-                    }
-                    EthrRwMutexType::ExtremelyFrequentRead => {
-                        for ix in [0, 5, 7] {
-                            assert_eq!(lock.readers(ix).readers.load(Relaxed), 1);
-                        }
-                    }
-                }
-                leave.wait();
-            });
-            assert!(lock.try_write().is_some());
-        }
-    }
-
-    #[test]
-    fn rwmutex_hands_off_writers_and_batches_readers_in_queue_order() {
-        init();
-        for kind in TYPES {
-            let lock = std::pin::pin!(new_lock(kind));
-            let lock = lock.as_ref();
-            let (tx, rx) = mpsc::channel();
-            let readers_acquired = Barrier::new(3);
-            thread::scope(|scope| {
-                let initial = lock.write();
-                let reader = |main, tx: mpsc::Sender<_>| {
-                    let readers_acquired = &readers_acquired;
-                    move || {
-                        register(main % 3 + 1, main);
-                        let _r = lock.read();
-                        tx.send(main).unwrap();
-                        readers_acquired.wait();
-                    }
-                };
-                scope.spawn(reader(2, tx.clone()));
-                wait_until(|| lock.base.flags() & R_WAIT != 0);
-                scope.spawn(|| {
-                    register(1, 1);
-                    let _w = lock.write();
-                    tx.send(1).unwrap();
-                });
-                wait_until(|| lock.base.flags() & W_WAIT != 0);
-                scope.spawn(reader(3, tx.clone()));
-                wait_until(|| {
-                    let _queue = lock.qlock();
-                    // The initial writer is still held; both readers must now be queued.
-                    let head = lock.base.head().unwrap();
-                    !ptr::eq(head, event_load(&lock.rq_end).unwrap())
-                });
-                assert!(lock.try_read().is_none());
-                drop(initial);
-                let a = rx.recv().unwrap();
-                let b = rx.recv().unwrap();
-                assert_eq!((a.min(b), a.max(b)), (2, 3));
-                assert!(lock.try_read().is_none());
-                readers_acquired.wait();
-                assert_eq!(rx.recv().unwrap(), 1);
-            });
-            assert!(lock.try_read().is_some());
-            assert!(lock.try_write().is_some());
-        }
-    }
-
-    #[test]
-    fn mixed_contenders_for_all_rwmutex_types() {
-        init();
-        for kind in TYPES {
-            let lock = std::pin::pin!(ErtsRwMtx::with_options(EthrRwMutexOptions {
-                kind,
-                ..Default::default()
-            }));
-            let lock = lock.as_ref();
-            let value = AtomicI32::new(0);
-            let active = AtomicI32::new(0);
-            let start = Barrier::new(8);
-            thread::scope(|scope| {
-                for main in 1..=8 {
-                    let (value, active, start) = (&value, &active, &start);
-                    scope.spawn(move || {
-                        register(main % 3 + 1, main);
-                        start.wait();
-                        for i in 0..3_000 {
-                            if (i + main) % 4 == 0 {
-                                let _write = lock.try_write().unwrap_or_else(|| lock.write());
-                                assert_eq!(active.swap(-1, Relaxed), 0);
-                                value.store(value.load(Relaxed) + 1, Relaxed);
-                                assert_eq!(active.swap(0, Relaxed), -1);
-                            } else {
-                                let _read = lock.try_read().unwrap_or_else(|| lock.read());
-                                assert!(active.fetch_add(1, Relaxed) >= 0);
-                                let previous = value.load(Relaxed);
-                                std::hint::spin_loop();
-                                assert_eq!(value.load(Relaxed), previous);
-                                assert!(active.fetch_sub(1, Relaxed) > 0);
-                            }
-                        }
-                    });
-                }
-            });
-            assert_eq!(value.load(Relaxed), 6_000);
-        }
-    }
-
-    fn reference_trace(groups: u16, main_threads: u16) {
-        use std::fmt::Write;
-        use std::path::Path;
-
-        let output = arinsal_test_child::timeout()
-            .args([
-                "60", "erl", "+S", "1:1", "-noshell", "-eval",
-                "io:format(\"~s/erts-~s\", [code:root_dir(), erlang:system_info(version)]), halt().",
-            ])
-            .output()
-            .unwrap();
-        if output.status.code() == Some(127) {
-            eprintln!("skipping libethread differential: erl is unavailable");
-            return;
-        }
-        assert!(
-            output.status.success(),
-            "erl: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let expected_otp_version =
-            std::fs::read_to_string(crate_dir.join("../../third_party/otp/OTP_VERSION"))
-                .unwrap()
-                .trim()
-                .to_owned();
-        let expected_otp_major = expected_otp_version.split('.').next().unwrap();
-        let expected_erts_vsn =
-            std::fs::read_to_string(crate_dir.join("../../third_party/otp/erts/vsn.mk"))
-                .unwrap()
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once('=')?;
-                    (k.trim() == "VSN").then(|| v.trim().to_owned())
-                })
-                .unwrap();
-        let otp_dir = String::from_utf8(output.stdout).unwrap();
-        let host_otp = Path::new(otp_dir.trim());
-        let version = host_otp.file_name().unwrap();
-        assert_eq!(version, format!("erts-{expected_erts_vsn}").as_str());
-        let otp_dir = std::env::var_os("ARINSAL_OTP_ROOT").map_or_else(
-            || host_otp.to_path_buf(),
-            |root| Path::new(&root).join(version),
-        );
-        let otp_version = std::fs::read_to_string(
-            otp_dir
-                .parent()
-                .unwrap()
-                .join(format!("releases/{expected_otp_major}/OTP_VERSION")),
-        )
-        .unwrap();
-        assert_eq!(otp_version.trim(), expected_otp_version);
-        let scratch = crate_dir.join("../../tmp");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let probe = scratch.join(format!("ethread-probe-{}", std::process::id()));
-        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-        let lib_flags =
-            std::fs::read_to_string(otp_dir.join("include/internal/ethread.mk")).unwrap();
-        let flags = |key| {
-            lib_flags
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .unwrap()
-                .split_whitespace()
-        };
-        let build = arinsal_test_child::timeout()
-            .arg("60")
-            .arg(cc)
-            .args(flags("ETHR_DEFS="))
-            .arg("-I")
-            .arg(otp_dir.join("include"))
-            .arg("-I")
-            .arg(otp_dir.join("include/internal"))
-            .arg(crate_dir.join("tests/fixtures/ethread_probe.c"))
-            .arg("-L")
-            .arg(otp_dir.join("lib/internal"))
-            .args(flags("ETHR_LIBS="))
-            .arg("-o")
-            .arg(&probe)
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "cc: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let mut run = arinsal_test_child::timeout();
-        run.arg("60");
-        if let Some(runner) = std::env::var_os("ARINSAL_ETHREAD_PROBE_RUNNER") {
-            run.arg(runner);
-        }
-        let output = run
-            .arg(&probe)
-            .args([groups.to_string(), main_threads.to_string()])
-            .output()
-            .unwrap();
-        std::fs::remove_file(probe).unwrap();
-        assert!(
-            output.status.success(),
-            "probe: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        ethr_init(8);
-        crate::typed::start_test_allocators();
-        ethr_late_init(groups, main_threads);
-        let plain = std::pin::pin!(ErtsMtx::new());
-        let plain = plain.as_ref();
-        let mut rust = format!(
-            "layout {} {} {}\n",
-            size_of::<ErtsMtx>(),
-            size_of::<ErtsRwMtx>(),
-            size_of::<TsEvent>()
-        );
-        for kind in TYPES {
-            let lock = std::pin::pin!(new_lock(kind));
-            let lock = lock.as_ref();
-            let reader = lock.try_read();
-            let blocked = lock.try_write().is_none();
-            let read = reader.is_some();
-            drop(reader);
-            let write = lock.try_write();
-            writeln!(
-                rust,
-                "rw {} {} {} {} {}",
-                lock.kind() as u32,
-                lock.reader_array_size(),
-                i32::from(read),
-                i32::from(blocked),
-                i32::from(write.is_some())
-            )
-            .unwrap();
-            if kind == EthrRwMutexType::ExtremelyFrequentRead && groups >= 2 && main_threads >= 5 {
-                let _guard = plain.lock();
-                thread::scope(|scope| {
-                    scope.spawn(|| {
-                        register(2, 5);
-                        let first = get_ts_event();
-                        let second = get_ts_event();
-                        let peek = peek_ts_event();
-                        writeln!(
-                            rust,
-                            "event {} {} {} {} {}",
-                            i32::from(!ptr::eq(first.0, second.0)),
-                            i32::from(ptr::eq(first.0, peek.0)),
-                            second.0.rgix.load(Relaxed),
-                            second.0.mtix.load(Relaxed),
-                            i32::from(second.0.iflgs.load(Relaxed) & TMP != 0)
-                        )
-                        .unwrap();
-                        drop(peek);
-                        drop(second);
-                        drop(first);
-                        writeln!(
-                            rust,
-                            "busy {} {} {}",
-                            i32::from(plain.try_lock().is_none()),
-                            i32::from(lock.try_read().is_none()),
-                            i32::from(lock.try_write().is_none())
-                        )
-                        .unwrap();
-                    });
-                });
-            }
-            drop(write);
-            if groups >= 2 && main_threads >= 7 {
-                reference_queue_trace(lock, &mut rust);
-            }
-        }
-        assert_eq!(rust, String::from_utf8(output.stdout).unwrap());
-    }
-
-    fn reference_queue_trace(lock: Pin<&EthrRwMutex>, trace: &mut String) {
-        use std::fmt::Write;
-
-        let reader_entered = Barrier::new(3);
-        let release_readers = Barrier::new(3);
-        let writer_entered = AtomicI32::new(0);
-        thread::scope(|scope| {
-            let initial = lock.write();
-            for main in [5, 7] {
-                let reader_entered = &reader_entered;
-                let release_readers = &release_readers;
-                scope.spawn(move || {
-                    register(2, main);
-                    let _read = lock.read();
-                    reader_entered.wait();
-                    release_readers.wait();
-                });
-            }
-            wait_until(|| {
-                let _queue = lock.qlock();
-                let waiting = |ix| lock.readers(ix).waiting_readers.load(Relaxed);
-                let readers = match lock.kind() {
-                    EthrRwMutexType::Normal => {
-                        // SAFETY: this normal mutex's waiting count is protected by `_queue`.
-                        unsafe { (*lock.tdata.get()).waiting_readers }
-                    }
-                    EthrRwMutexType::FrequentRead => waiting(2),
-                    EthrRwMutexType::ExtremelyFrequentRead => waiting(5) + waiting(7),
-                };
-                readers == 2
-            });
-            scope.spawn(|| {
-                let _write = lock.write();
-                writer_entered.store(1, Relaxed);
-            });
-            wait_until(|| lock.base.flags() & W_WAIT != 0);
-            drop(initial);
-            reader_entered.wait();
-
-            let readers = |ix| lock.readers(ix).readers.load(Relaxed);
-            let (group, last) = match lock.kind() {
-                EthrRwMutexType::Normal => ((lock.base.flags() & (R_WAIT - 1)) as i32, 0),
-                EthrRwMutexType::FrequentRead => (readers(2), readers(0)),
-                EthrRwMutexType::ExtremelyFrequentRead => (readers(5), readers(7)),
-            };
-            write!(
-                trace,
-                "queued {group} {last} {} {} ",
-                i32::from(lock.try_read().is_none()),
-                writer_entered.load(Relaxed)
-            )
-            .unwrap();
-            release_readers.wait();
-        });
-        writeln!(trace, "{}", writer_entered.load(Relaxed)).unwrap();
-    }
-
-    #[test]
-    fn ethread_matches_installed_otp_with_reader_groups() {
-        reference_trace(3, 8);
-    }
-
-    #[test]
-    fn ethread_matches_installed_otp_when_groups_cover_main_threads() {
-        reference_trace(4, 4);
-    }
-
-    #[test]
-    fn ethread_matches_installed_otp_on_single_main_thread() {
-        reference_trace(0, 1);
     }
 }

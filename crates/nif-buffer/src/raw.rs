@@ -34,21 +34,26 @@ unsafe extern "C" {
     fn memchr(memory: *const c_void, byte: c_int, size: usize) -> *mut c_void;
     // VM-hosted NIF symbols (defined in arinsal_vm, which depends on this crate).
     #[link_name = "enif_thread_type"]
-    fn c_enif_thread_type() -> c_int;
+    safe fn c_enif_thread_type() -> c_int;
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifThreadTypeFn = c_enif_thread_type;
 
 #[cfg(not(test))]
+// ErlNifEnv is opaque to C; only its address crosses the ABI.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "enif_schedule_nif"]
-    fn c_enif_schedule_nif(
-        env: *mut c_void,
-        function_name: *const c_char,
+    safe fn c_enif_schedule_nif(
+        env: *mut ErlNifEnv,
+        fun_name: *const std::ffi::c_char,
         flags: c_int,
-        function: Option<arinsal_nif::NifFn>,
+        fp: Option<arinsal_nif::NifFn>,
         argc: c_int,
         argv: *const Term,
     ) -> Term;
 }
+#[cfg(not(test))]
+const _: arinsal_nif::erl_nif_api_funcs::EnifScheduleNifFn = c_enif_schedule_nif;
 
 /// `argv[0..argc]` of a NIF callback.
 pub(crate) fn args<'a>(argc: c_int, argv: *const Term) -> Option<&'a [Term]> {
@@ -338,8 +343,7 @@ pub(crate) fn find_byte(buffer: *mut BufferData, byte: u8) -> Option<u64> {
 }
 
 pub(crate) fn thread_type() -> c_int {
-    // SAFETY: `enif_thread_type` takes no pointers and is safe for any NIF thread.
-    unsafe { c_enif_thread_type() }
+    c_enif_thread_type()
 }
 
 pub(crate) fn schedule_nif(
@@ -369,9 +373,7 @@ fn call_schedule_nif(
     argc: c_int,
     argv: *const Term,
 ) -> Term {
-    // SAFETY: the current NIF owns `env`; the callback and live terms remain valid until
-    // `enif_schedule_nif` copies them into the process's native-function wrapper.
-    unsafe { c_enif_schedule_nif(env.cast(), function_name, flags, function, argc, argv) }
+    c_enif_schedule_nif(env, function_name, flags, function, argc, argv)
 }
 
 #[cfg(test)]

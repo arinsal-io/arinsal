@@ -125,6 +125,12 @@ impl<T> FrequentReadRwLock<T> {
         }
     }
 
+    /// The `ETHR_RWMTX_WAIT_FLGS__` bits of `mtxb.flgs` (ethr_mutex.h `ethr_rwmutex`): nonzero
+    /// while a reader or writer is blocked on the lock.
+    pub fn wait_flags(&self) -> u32 {
+        self.waiters.load(Ordering::SeqCst)
+    }
+
     /// Access the value exclusively borrowed through the lock itself.
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
@@ -271,66 +277,5 @@ impl<T> DerefMut for FrequentWriteGuard<'_, T> {
 impl<T> Drop for FrequentWriteGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.unlock_write();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Pair {
-        a: u64,
-        b: u64,
-    }
-
-    #[test]
-    fn readers_observe_only_complete_writes() {
-        let lock = FrequentReadRwLock::new(Pair { a: 0, b: 0 });
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..2_000 {
-                        let guard = lock.read();
-                        assert_eq!(guard.a, guard.b);
-                    }
-                });
-            }
-            scope.spawn(|| {
-                for i in 0..2_000 {
-                    let mut guard = lock.write();
-                    guard.a = i;
-                    guard.b = i;
-                }
-            });
-        });
-    }
-
-    #[test]
-    fn blocked_writer_and_reader_are_woken() {
-        let lock = FrequentReadRwLock::new(Pair { a: 0, b: 0 });
-        let reader = lock.read();
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                let mut guard = lock.write();
-                guard.a = 1;
-                guard.b = 1;
-            });
-            while lock.waiters.load(Ordering::SeqCst) == 0 {
-                std::thread::yield_now();
-            }
-            // The last reader leaving with a writer counted in `waiters` wakes it.
-            drop(reader);
-            writer.join().expect("writer");
-        });
-        let guard = lock.write();
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| lock.read().a);
-            while lock.waiters.load(Ordering::SeqCst) == 0 {
-                std::thread::yield_now();
-            }
-            drop(guard);
-            assert_eq!(reader.join().expect("reader"), 1);
-        });
-        assert_eq!(lock.waiters.load(Ordering::SeqCst), 0);
     }
 }

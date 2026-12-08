@@ -1819,8 +1819,8 @@ mod tests {
 
     #[test]
     fn deselect_cancels_a_queued_ready_callback() {
-        crate::drv::start_test_allocators();
-        crate::check_io::erts_init_check_io(true);
+        // erl_start ran erts_init_check_io on the booted runtime.
+        crate::nif_test_support::start_nif_test_scheduler();
         let mut state = FdState::default();
         state.sel = FdSel {
             ty: EventStateType::DrvSel,
@@ -1843,8 +1843,8 @@ mod tests {
 
     #[test]
     fn deselect_keeps_an_executing_callback_serialized() {
-        crate::drv::start_test_allocators();
-        crate::check_io::erts_init_check_io(true);
+        // erl_start ran erts_init_check_io on the booted runtime.
+        crate::nif_test_support::start_nif_test_scheduler();
         let mut state = FdState::default();
         state.sel = FdSel {
             ty: EventStateType::DrvSel,

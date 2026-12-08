@@ -1075,8 +1075,9 @@ fn send_gen_exit_signal(
         words += reason_words + if op == sigtag::OP_MONITOR_DOWN { 6 } else { 4 };
         reason_words
     } else {
-        if let Some(crate::dist::DistInput::Stack(_)) = dist_ext {
-            words += arinsal_term::dist_ext::dist_ext_words(0).expect("descriptor size");
+        if let Some(crate::dist::DistInput::Stack(_, edep)) = &dist_ext {
+            words += arinsal_term::dist_ext::dist_ext_words(edep.attab.size(), 0)
+                .expect("descriptor size");
         }
         0
     };
@@ -1139,9 +1140,9 @@ fn send_gen_exit_signal(
     );
     match dist_ext {
         None => {}
-        Some(crate::dist::DistInput::Stack(mut edep)) => heap.place_exit_dist_ext(
+        Some(crate::dist::DistInput::Stack(_, edep)) => heap.place_exit_dist_ext(
             tag,
-            crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
+            arinsal_external::external_dist::erts_make_dist_ext_copy(&edep),
         ),
         Some(crate::dist::DistInput::Fragmented { external, .. }) => {
             heap.set_exit_dist_ext_hfrag(external);

@@ -282,7 +282,8 @@ pub(crate) extern "C" fn demonitor_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
     match erts_demonitor(p, args[0]) {
-        Ok(_) => Term::atom(atoms::TRUE).word(),
+        Ok((Demonitor::False | Demonitor::True, _)) => Term::atom(atoms::TRUE).word(),
+        Ok((Demonitor::Yield, _)) => erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE)).word(),
         Err(()) => erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word(),
     }
 }
@@ -295,21 +296,31 @@ pub(crate) extern "C" fn demonitor_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     let Some((flush, info)) = crate::signals::demonitor_flags(args[1]) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word();
     };
-    let (was_active, multi) = match erts_demonitor(p, args[0]) {
+    let (res, multi) = match erts_demonitor(p, args[0]) {
         Ok(state) => state,
         Err(()) => {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG).word();
         }
     };
-    let result = Term::atom(if info && !was_active {
+    let result = Term::atom(if info && res == Demonitor::False {
         atoms::FALSE
     } else {
         atoms::TRUE
     });
-    if flush && (!was_active || multi) {
-        return crate::signals::flush_monitor_trap(p, args[0], multi, result).word();
+    match res {
+        Demonitor::False | Demonitor::True => {
+            if flush && (res == Demonitor::False || multi) {
+                return crate::signals::flush_monitor_trap(p, args[0], multi, result).word();
+            }
+            result.word()
+        }
+        // Return true after yield.
+        Demonitor::Yield if flush => {
+            crate::bif_traps::vbump_all_reds(p);
+            crate::signals::flush_monitor_trap(p, args[0], multi, result).word()
+        }
+        Demonitor::Yield => erts_bif_prep_yield_return(p, result).word(),
     }
-    result.word()
 }
 
 /// `monitor(Type, Item [, Opts])`: `erts_monitor_opts` for `monitor/3`, then the type arms.
@@ -495,31 +506,33 @@ pub(crate) fn erts_monitor_opts(opts: Term) -> Option<(u32, Option<Term>)> {
 
 #[cold]
 #[inline(never)]
-fn demonitor_non_internal_ref(reference: Term) -> Result<(bool, bool), ()> {
+fn demonitor_non_internal_ref(reference: Term) -> Result<(Demonitor, bool), ()> {
     if reference.classify() == arinsal_term::TermKind::Ref
         && crate::dist::ctl_is_this_node(reference)
     {
-        Ok((false, false))
+        Ok((Demonitor::False, false))
     } else {
         Err(())
     }
 }
 
-/// bif.c `demonitor(c_p, ref, multip)`: `Ok((true, multi))` for `am_true`,
-/// `Ok((false, false))` for `am_false`, `Err` for `am_badarg`.
+use crate::dist::DemonitorRes as Demonitor;
+
+/// bif.c `demonitor(c_p, ref, multip)`: `Ok((res, multi))` for `am_false`, `am_true` and
+/// `am_yield`, `Err` for `am_badarg`.
 // Port of erts/emulator/beam/bif.c:437 (demonitor), OTP-29.1.1.
-fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(bool, bool), ()> {
+fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(Demonitor, bool), ()> {
     if !reference.is_internal_ref() {
         return demonitor_non_internal_ref(reference);
     }
     if reference.is_magic_ref() {
-        return Ok((false, false));
+        return Ok((Demonitor::False, false));
     }
     let me = p.process().pid();
     let mon = match p.monitors_mut().demonitor_delete(reference, me.into()) {
         Ok(mon) => mon,
         Err(code) if code == Term::atom(atoms::BADARG) => return Err(()),
-        Err(_) => return Ok((false, false)),
+        Err(_) => return Ok((Demonitor::False, false)),
     };
     let flags = mon.view().flags();
     if flags & crate::monitor_link::node_flag::STATE_ALIAS_MASK
@@ -548,7 +561,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(bool, bool)
     match flags & crate::monitor_link::node_flag::TYPE_MASK {
         node_type::MONITOR_TIME_OFFSET => {
             crate::natives::erl_time_sup::erts_demonitor_time_offset(mon);
-            return Ok((true, true));
+            return Ok((Demonitor::True, true));
         }
         node_type::MONITOR_PORT => {
             let port = mon.view().other();
@@ -559,10 +572,12 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(bool, bool)
         node_type::MONITOR_DIST_PORT => drop(mon),
         // The origin half itself is the demonitor signal (erts_proc_sig_send_demonitor).
         node_type::MONITOR_PROC => crate::signals::erts_proc_sig_send_demonitor(p.process(), mon),
-        node_type::MONITOR_DIST_PROC => crate::dist::demonitor_remote(me, mon),
+        node_type::MONITOR_DIST_PROC => {
+            return Ok((crate::dist::demonitor_dist_proc(p, mon), false));
+        }
         kind => unreachable!("demonitor of an origin of monitor type {kind}"),
     }
-    Ok((true, false))
+    Ok((Demonitor::True, false))
 }
 
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
@@ -902,6 +917,7 @@ pub(crate) extern "C" fn ebif_bang_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 pub(crate) extern "C" fn send_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     erl_send(c_p, reg)
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::Send2Fn = send_2;
 
 /// `erl_send(c_p, reg, BIF_ARG_1, BIF_ARG_2)`: `do_send`, then `ERTS_VBUMP_REDS(p, 4)` and the
 /// message as the value, or `ERTS_BIF_PREP_YIELD_RETURN` when that used up the slice.

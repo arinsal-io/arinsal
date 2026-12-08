@@ -41,6 +41,7 @@ pub extern "C" fn enif_self(env: *mut arinsal_nif::ErlNifEnv, out: *mut Term) ->
     crate::natives::raw::put_nif_term(out, pid);
     out
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSelfFn = enif_self;
 
 /// `enif_send`: look the receiver up once, build the message (the heap of `msg_env` becomes
 /// the message, or the term is sized once and copied) and queue it on that receiver.
@@ -175,6 +176,7 @@ pub extern "C" fn enif_send(
     }
     send(proc)
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSendFn = enif_send;
 
 /// Resolve a registered process name in the calling runtime.
 // Port of erts/emulator/beam/erl_nif.c (call_whereis, enif_whereis_pid), OTP-29.1.1.
@@ -218,6 +220,7 @@ pub extern "C" fn enif_is_process_alive(
     };
     c_int::from(super::is_process_alive(target))
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifIsProcessAliveFn = enif_is_process_alive;
 
 /// Test whether a local port is present in the caller's runtime.
 // Port of erts/emulator/beam/erl_nif.c (enif_is_port_alive), OTP-29.1.1.
@@ -228,6 +231,7 @@ pub extern "C" fn enif_is_port_alive(
 ) -> c_int {
     crate::natives::raw::nif_term(port).map_or(0, |port| c_int::from(super::port_alive(port)))
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifIsPortAliveFn = enif_is_port_alive;
 
 /// Test whether the process executing this NIF is exiting.
 // Port of erts/emulator/beam/erl_nif.c (enif_is_current_process_alive), OTP-29.1.1.
@@ -267,6 +271,7 @@ pub extern "C" fn enif_port_command(
     let from = process_id(super::execution_state(env)).unwrap_or(arinsal_term::ptab::INVALID_PID);
     c_int::from(super::port_command(from, port, msg))
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifPortCommandFn = enif_port_command;
 
 /// Select an event in the descriptor's check-io state.
 // Port of erts/emulator/sys/common/erl_check_io.c (enif_select_x), OTP-29.1.1:
@@ -296,6 +301,7 @@ pub extern "C" fn enif_select_x(
     }
     crate::drv::nif_select(resource, event, flags, recipient, msg, msg_env)
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSelectXFn = enif_select_x;
 
 /// Select an event without an independent message environment.
 // Port of erts/emulator/sys/common/erl_check_io.c:1231 (enif_select), OTP-29.1.1.
@@ -310,6 +316,7 @@ pub extern "C" fn enif_select(
 ) -> c_int {
     enif_select_x(env, event, flags, obj, pid, msg, std::ptr::null_mut())
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifSelectFn = enif_select;
 
 /// The scheduler type of the calling thread.
 // Port of erts/emulator/beam/erl_nif.c (enif_thread_type), OTP-29.1.1.
@@ -317,3 +324,4 @@ pub extern "C" fn enif_select(
 pub extern "C" fn enif_thread_type() -> c_int {
     super::thread_type()
 }
+const _: arinsal_nif::erl_nif_api_funcs::EnifThreadTypeFn = enif_thread_type;

@@ -58,3 +58,5 @@ pub(crate) extern "C" fn erts_gc_after_bif_call_lhf(
         arity as usize,
     )
 }
+const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcAfterBifCallLhfFn =
+    erts_gc_after_bif_call_lhf;

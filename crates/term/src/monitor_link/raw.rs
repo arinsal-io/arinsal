@@ -878,3 +878,21 @@ pub(super) fn set_other(node: NodePtr, value: arinsal_term::Term) {
     // SAFETY: the caller owns this unqueued half or borrows it exclusively under its tree lock.
     unsafe { (*node.as_ptr()).other = MonitorOther { item: value } }
 }
+
+/// `erts_link_to_other(lnk, NULL)` of a half of the live `ELink` at `elink`.
+// Port of erts/emulator/beam/erl_monitor_link.h (erts_link_to_other), OTP-29.1.1.
+pub(super) fn elink_other_half(elink: NonNull<super::ELink>, half: NodePtr) -> NodePtr {
+    // SAFETY: the caller borrows `half`, a node of the live `ELink` at `elink`; the
+    // addresses of its two halves are formed without reading them.
+    let (proc_half, dist_half) = unsafe {
+        (
+            NonNull::new_unchecked(std::ptr::addr_of_mut!((*elink.as_ptr()).proc_half)),
+            NonNull::new_unchecked(std::ptr::addr_of_mut!((*elink.as_ptr()).dist_half)),
+        )
+    };
+    if half == dist_half {
+        proc_half
+    } else {
+        dist_half
+    }
+}

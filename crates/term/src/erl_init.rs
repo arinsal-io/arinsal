@@ -12,7 +12,7 @@ use crate::atom::{AtomError, AtomTable};
 
 /// `erts_exit` modes (sys.h `ERTS_DUMP_EXIT`, `ERTS_ERROR_EXIT`, `ERTS_ABORT_EXIT`).
 #[derive(Clone, Copy)]
-pub(crate) enum ExitMode {
+pub enum ExitMode {
     /// `ERTS_DUMP_EXIT`: crash dump, then `exit(1)`.
     Dump,
     /// `ERTS_ERROR_EXIT`: crash dump, then `abort()`.
@@ -23,7 +23,7 @@ pub(crate) enum ExitMode {
 
 /// `erts_exit(mode, slogan)`: print the slogan (`erl_error`) and the crash dump banner
 /// (erl_crash_dump.c:509), then end the OS process as `erts_exit_epilogue`.
-pub(crate) fn erts_exit(mode: ExitMode, slogan: &str) -> ! {
+pub fn erts_exit(mode: ExitMode, slogan: &str) -> ! {
     // erts_fprintf writes `\r\n` on this platform.
     let message = match mode {
         ExitMode::Abort => format!("{slogan}\r\n"),
@@ -55,22 +55,6 @@ fn os_flavor() -> &'static str {
     } else {
         std::env::consts::OS
     }
-}
-
-/// Run the term-level portion of `erl_init.c` (`early_init` + `erl_init`: ethread, allocators,
-/// global literals, atom table, and `erts_bif_unique_init` magic-ref tables) once for a
-/// standalone test process that constructs terms or magic binaries without booting the VM.
-// Port of erts/emulator/beam/erl_init.c (early_init, erl_init), OTP-29.1.1.
-pub fn init_term_test_runtime() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        arinsal_alloc::ethread::erts_thr_init();
-        arinsal_alloc::typed::start_test_allocators();
-        arinsal_alloc::ethread::erts_thr_late_init(0, 1);
-        crate::init_global_literals();
-        crate::init_atom_table();
-        arinsal_alloc::magic_ref::init_magic_ref_tables(1);
-    });
 }
 
 /// Intern the atoms `erl_init` creates after `init_atom_table` and before `load_preloaded`,

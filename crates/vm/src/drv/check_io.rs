@@ -7,6 +7,7 @@
 use crate::drv::port_task::erts_port_task_dec_outstanding_io_tasks;
 use crate::drv::select::{self, SelSlot};
 use crate::{ErtsSchedulerData, erts_get_scheduler_data};
+use arinsal_alloc::ethread::{ErtsTid, EthrThrOpts, ethr_thr_create};
 use arinsal_erts_process::MsaccState;
 #[cfg(test)]
 use arinsal_erts_process::erl_poll::ERTS_POLL_EV_OUT;
@@ -21,10 +22,10 @@ use arinsal_term::Term;
 use arinsal_thr_progress::erts_thr_progress_active;
 use std::io;
 use std::os::fd::RawFd;
+use std::ptr;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread;
 
 mod raw;
 
@@ -382,18 +383,32 @@ pub fn erts_init_check_io(scheduler_polling: bool) {
     );
 }
 
-/// Start the managed I/O poll threads.
-// Port of erts/emulator/beam/erl_process.c (erts_start_schedulers), OTP-29.1.1.
-pub fn erts_start_poll_threads() {
+/// Start the managed I/O poll threads with the thread options `erts_start_schedulers` used
+/// last.
+// Port of erts/emulator/beam/erl_process.c (erts_start_schedulers: the poll threads),
+// OTP-29.1.1.
+pub fn erts_start_poll_threads(opts: &EthrThrOpts<'_>) {
     // erl_process.c (erts_start_schedulers): permanent block_poll_thread_data array.
     let block_poll_thread_data: &'static [_] =
         Box::leak((0..erts_no_poll_threads()).map(PollThread::new).collect());
-    for thread_data in block_poll_thread_data {
-        let id = thread_data.id();
-        thread::Builder::new()
-            .name(format!("erts_poll_{id}"))
-            .spawn(move || poll_thread(thread_data))
-            .expect("start ERTS poll thread");
+    let mut tid: ErtsTid = 0;
+    for bpt in block_poll_thread_data {
+        let name = crate::erl_process::thr_name(format!("erts_poll_{}", bpt.id()));
+        let res = ethr_thr_create(
+            &mut tid,
+            raw::poll_thread,
+            ptr::from_ref(bpt).cast_mut().cast(),
+            Some(&EthrThrOpts {
+                name: Some(&name),
+                ..*opts
+            }),
+        );
+        if res != 0 {
+            arinsal_term::erts_exit(
+                arinsal_term::ExitMode::Abort,
+                "Failed to create poll thread",
+            );
+        }
     }
 }
 
@@ -551,7 +566,7 @@ pub fn deregister(registration: Registration) {
 }
 
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
-fn poll_thread(thread_data: &'static PollThread) {
+fn poll_thread_main(thread_data: &'static PollThread) {
     let id = thread_data.id();
     crate::drv::erts_msacc_init_thread("poll", id, false);
     raw::register_poll_thread(thread_data);

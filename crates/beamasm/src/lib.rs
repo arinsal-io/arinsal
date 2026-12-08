@@ -242,19 +242,7 @@ const _: () = {
 
 #[cfg(test)]
 pub(crate) fn init_test_runtime() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        // Port of erts/emulator/beam/erl_init.c (erl_sys_pre_init -> erts_alloc_init ->
-        // erts_thr_late_init -> init_global_literals -> erts_code_ix_init -> init_atom_table ->
-        // init_export_table -> erts_init_node_tables -> beamfile_init), OTP-29.1.1.
-        arinsal_alloc::ethread::erts_thr_init();
-        arinsal_alloc::typed::start_test_allocators();
-        arinsal_alloc::ethread::erts_thr_late_init(1, 1);
-        arinsal_term::init_global_literals();
-        arinsal_vm::erts_code_ix_init();
-        arinsal_term::init_atom_table();
-        arinsal_vm::init_export_table();
-        arinsal_vm::erts_init_node_tables();
-        arinsal_beam::beamfile_init();
-    });
+    // The tables codegen reads (code_ix, atoms, exports, node tables, beamfile) are set up by
+    // erl_init on the booted test runtime, as erts has no emulator without schedulers.
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
 }
