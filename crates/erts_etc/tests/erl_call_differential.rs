@@ -127,13 +127,14 @@ impl ReferenceNode {
             "file:write_file(\"{}\", <<\"ready\">>), Port=open_port({{fd,0,1}},[eof]), receive {{Port,eof}}->halt() end.",
             ready_file.display()
         );
+        let full_name = format!("{name}@localhost");
         let mut command = Command::new(reference_binary("erl"));
         command
             .current_dir(directory)
             .args([
                 "-noshell",
                 "-sname",
-                &name,
+                &full_name,
                 "-setcookie",
                 "erl_call_test_cookie",
                 "-kernel",
@@ -504,11 +505,22 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
 }
 
 #[test]
+fn erl_call_start_listener_accepts_on_its_port() {
+    let (listener, port) = arinsal_erts_etc::raw::start_listener().unwrap();
+    assert_ne!(port, 0);
+    assert_eq!(listener.local_addr().unwrap().port(), port);
+    let _client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    // The connection is already queued, so accept returns at once.
+    let (_, peer) = listener.accept().unwrap();
+    assert!(peer.ip().is_loopback());
+}
+
+#[test]
 #[cfg_attr(
     target_os = "macos",
-    ignore = "the gethostname shim does not reach erl started by erl_call -s: SIP drops \
-              DYLD_INSERT_LIBRARIES for /bin/sh, and OTP erl_call crashes when the real host \
-              name does not resolve"
+    ignore = "OTP erl_call -s keeps the node address in the hostent of one host lookup and \
+              makes another before using it. Darwin frees the first result, so OTP reads \
+              0.0.0.0 and starts the node through ssh"
 )]
 fn erl_call_start_and_halt_match_otp() {
     let temp = TempDir::new();

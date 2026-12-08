@@ -8,7 +8,7 @@ mod common;
 
 fn run(runtime: &Path, node: &str, peer: &str) -> String {
     let eval = format!(
-        "{{ok,Peer,Remote}}=peer:start_link(#{{name=>{peer},connection=>standard_io}}), Parent=self(), Ref=make_ref(), ParentPid=self(), _=spawn(Remote,fun()->Parent!{{echo,Ref,ParentPid}} end), Result=receive {{echo,Received,ReceivedPid}}->{{Ref=:=Received,Ref==Received,ParentPid=:=ReceivedPid,Ref=:=binary_to_term(term_to_binary(Ref))}} after 5000->timeout end, io:format(\"result=~p~n\",[Result]), peer:stop(Peer), halt()."
+        "{{ok,Peer,Remote}}=peer:start_link(#{{name=>{peer},host=>\"localhost\",connection=>standard_io}}), Parent=self(), Ref=make_ref(), ParentPid=self(), _=spawn(Remote,fun()->Parent!{{echo,Ref,ParentPid}} end), Result=receive {{echo,Received,ReceivedPid}}->{{Ref=:=Received,Ref==Received,ParentPid=:=ReceivedPid,Ref=:=binary_to_term(term_to_binary(Ref))}} after 5000->timeout end, io:format(\"result=~p~n\",[Result]), peer:stop(Peer), halt()."
     );
     let output = arinsal_difftest::child::timeout()
         .args([
@@ -41,7 +41,7 @@ fn run(runtime: &Path, node: &str, peer: &str) -> String {
 #[test]
 fn peer_standard_io_spawn_reply_matches_erts() {
     let suffix = std::process::id() % 100_000;
-    let node = format!("a{suffix}");
+    let node = format!("a{suffix}@localhost");
     let peer = format!("b{suffix}");
     let erl = std::env::var_os("ERL")
         .map(std::path::PathBuf::from)
