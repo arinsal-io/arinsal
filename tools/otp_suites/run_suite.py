@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -28,10 +29,19 @@ PILOT = "big tuple map binary bs_match_bin bs_match_int bs_match_misc bs_match_t
 
 # Exit status of a command killed at its time limit, as coreutils `timeout` reports it.
 TIMED_OUT = 124
+# How long a case may outlive its arinsal_case_timeout_cth limit before the node is killed.
+CASE_GRACE = 60.0
+CASE_START = re.compile(r"^ARINSAL_CASE_START (\S+) (\d+)$")
+CASE_END = re.compile(r"^ARINSAL_CASE_END (\S+)$")
 
 
 def run(cmd: list[str], timeout: int, **kwargs: object) -> subprocess.CompletedProcess[str]:
-    """Run cmd in its own process group and kill the whole group at the time limit."""
+    """Run cmd in its own process group and kill the whole group at the time limit.
+
+    A node that reports a case through arinsal_case_timeout_cth is also killed when that
+    case outlives its limit by CASE_GRACE, and the output then ends with
+    `ARINSAL_CASE_HANG <case>`.
+    """
     proc = subprocess.Popen(
         cmd,
         text=True,
@@ -42,13 +52,50 @@ def run(cmd: list[str], timeout: int, **kwargs: object) -> subprocess.CompletedP
         start_new_session=True,
         **kwargs,
     )
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-        return subprocess.CompletedProcess(cmd, proc.returncode, out)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        return subprocess.CompletedProcess(cmd, TIMED_OUT, (out or "") + f"\nkilled after {timeout} s\n")
+    lines: list[str] = []
+    running: dict[str, float] = {}
+    lock = threading.Lock()
+
+    def read() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            with lock:
+                lines.append(line)
+                if started := CASE_START.match(line.strip()):
+                    running[started.group(1)] = time.monotonic() + int(started.group(2)) / 1000 + CASE_GRACE
+                elif ended := CASE_END.match(line.strip()):
+                    running.pop(ended.group(1), None)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    note = ""
+    while True:
+        try:
+            code = proc.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        with lock:
+            late = sorted(case for case, until in running.items() if now > until)
+        if late or now > deadline:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            if late:
+                code = 1
+                note = f"\nARINSAL_CASE_HANG {late[0]}\n"
+            else:
+                code = TIMED_OUT
+                note = f"\nkilled after {timeout} s\n"
+            break
+    reader.join(timeout=10)
+    with lock:
+        out = "".join(lines)
+    return subprocess.CompletedProcess(cmd, code, out + note)
 
 
 def compile_helpers(build: pathlib.Path) -> None:
