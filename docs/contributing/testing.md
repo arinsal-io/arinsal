@@ -82,3 +82,16 @@ groups rather than whole suites:
 tools/otp_suites/run.sh lists_SUITE --case sort_1
 tools/otp_suites/run.sh <suite> --group <group>
 ```
+
+The test node runs with `-sname`, so suites can start peer nodes. Peers run
+Arinsal too: the runner gives Arinsal an OTP root whose `erl` is Arinsal.
+
+CI runs the suites listed in `tools/otp_suites/gate.txt` on Arinsal and fails
+when a case that `tools/otp_suites/baseline/<app>_<suite>.tsv` records as
+passing no longer passes. When a change makes more cases pass, or a suite joins
+the list, record its results against erl and Arinsal on Linux:
+
+```sh
+tools/otp_suites/run.sh kernel:gen_udp --baseline
+tools/otp_suites/run.sh gate --check
+```
